@@ -657,3 +657,85 @@ fn form_controls_match_roles_names_and_states_on_both_frontends() {
     assert_eq!(ts_forms[1].2, AxStates::CHECKED.bits());
     assert_eq!(ts_forms[2].2, AxStates::DISABLED.bits());
 }
+
+// ---------------------------------------------------------------------------
+// M5 对拍:焦点环像素——同一焦点状态在两端的 P5 场景里画同一圈颜色。
+// ---------------------------------------------------------------------------
+
+/// 统计缓冲中与 `rgba` 完全相同的像素个数(用于证明焦点环被绘制)。
+fn count_pixels(buffer: &PixelBuffer, rgba: [u8; 4]) -> usize {
+    let (pixels, _) = buffer.rgba.as_chunks::<4>();
+    pixels.iter().filter(|px| **px == rgba).count()
+}
+
+#[test]
+fn focus_ring_pixels_match_on_both_frontends() {
+    let runtime = TsRuntime::new(160, 100);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":160,"height":100}');
+            const btn = forma.createNode("view", '{"width":120,"height":40,"background":5}');
+            const label = forma.createNode("text", '{"role":"body","color":6}');
+            forma.setText(label, "Go");
+            forma.appendChild(btn, label);
+            forma.setAccessible(btn, "button", "Go");
+            forma.appendChild(root, btn);
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+    let ts_btn = runtime
+        .engine()
+        .ax
+        .entries()
+        .find(|(_, entry)| entry.name == "Go")
+        .expect("ts button entry")
+        .0;
+    runtime.set_focus(Some(ts_btn)).unwrap();
+    let ts = runtime.render().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 100.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(160, 100));
+    let view = Element::column(0.0).width(160.0).height(100.0).push(
+        Element::new(Role::Button, "Go")
+            .width(120.0)
+            .height(40.0)
+            .fill(tokens.colors.accent)
+            .push(Text::new("Go").color(tokens.colors.on_accent)),
+    );
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    let rust_btn = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Go")
+        .expect("rust button semantics")
+        .node;
+    engine.ax.set_focus(Some(rust_btn)).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs = engine.capture_rgba().unwrap();
+
+    // 诊断落盘(像素对拍产物,可人工查看)。
+    let dir = std::path::Path::new("target/parity-m5");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("ts.png"), forma_render::encode_png(&ts).unwrap()).unwrap();
+    std::fs::write(dir.join("rs.png"), forma_render::encode_png(&rs).unwrap()).unwrap();
+    // 焦点环颜色由引擎统一提供(两端共用同一 P5 场景生成器)。
+    let ring = engine.focus_ring_color;
+    assert!(
+        count_pixels(&ts, ring) > 0,
+        "TS 侧应绘制焦点环像素 ({ring:?})"
+    );
+    assert_eq!(
+        count_pixels(&ts, ring),
+        count_pixels(&rs, ring),
+        "两端焦点环像素数应一致"
+    );
+    assert_eq!(first_diff(&ts, &rs), None, "焦点状态下两端光栅应逐字节一致");
+}
