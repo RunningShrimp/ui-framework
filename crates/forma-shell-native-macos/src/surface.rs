@@ -97,11 +97,23 @@ impl MacSurface {
                 y,
                 delta_y: ffi::event_scroll_y(event),
             }),
-            NSEventType::KeyDown => map_key(event).map(|key| NativeEvent::KeyPressed {
-                id,
-                key,
-                shift: ffi::event_shift(event),
-            }),
+            NSEventType::KeyDown => {
+                if let Some(key) = map_key(event) {
+                    Some(NativeEvent::KeyPressed {
+                        id,
+                        key,
+                        shift: ffi::event_shift(event),
+                    })
+                } else {
+                    // 可打印字符(文本 M8.6):单字符键入作为壳事件进入编辑模型。
+                    let chars = ffi::event_key_chars(event).unwrap_or_default();
+                    if chars.chars().count() == 1 && chars != " " {
+                        self.pending_shell
+                            .push_back(ShellEvent::TextInput { id, text: chars });
+                    }
+                    None
+                }
+            }
             NSEventType::KeyUp => map_key(event).map(|key| NativeEvent::KeyReleased {
                 id,
                 key,

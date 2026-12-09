@@ -290,7 +290,8 @@ fn event_id(event: &ShellEvent) -> WindowId {
         | ShellEvent::CompositionBegan { id }
         | ShellEvent::CompositionUpdated { id, .. }
         | ShellEvent::CompositionEnded { id, .. }
-        | ShellEvent::CompositionCancelled { id } => *id,
+        | ShellEvent::CompositionCancelled { id }
+        | ShellEvent::TextInput { id, .. } => *id,
     }
 }
 

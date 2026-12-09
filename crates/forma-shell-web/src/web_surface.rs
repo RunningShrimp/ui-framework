@@ -138,12 +138,23 @@ impl WebSurface {
                     return;
                 }
                 if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
-                    let mapped = map_key(&keyboard.key());
+                    let key = keyboard.key();
+                    let mapped = map_key(&key);
                     // Tab 默认会被浏览器用于移动焦点,画布内焦点遍历须阻止。
                     if matches!(mapped, Some(Key::Tab)) {
                         keyboard.prevent_default();
                     }
                     push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
+                    // 可打印字符(文本 M8.6):单字符、无修饰键、非空格(空格走
+                    // P0 Space 路径,避免输入框内重复插入)→ 作为壳事件交给编辑模型。
+                    let modifiers =
+                        keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
+                    if key.chars().count() == 1 && key != " " && !modifiers {
+                        queues.borrow_mut().events.push(ShellEvent::TextInput {
+                            id: WINDOW_ID,
+                            text: key,
+                        });
+                    }
                 }
             }
         })?;

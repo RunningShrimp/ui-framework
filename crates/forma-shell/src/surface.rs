@@ -117,6 +117,16 @@ pub enum ShellEvent {
         /// 窗口句柄。
         id: WindowId,
     },
+    /// 可打印字符输入(无输入法组合的普通键入;文本 M8.6)。
+    ///
+    /// 平台后端把「单字符按键」翻译成该事件,宿主经 [`apply_event`]
+    /// 落入当前聚焦文本叶;与组合输入共用同一条编辑路径。
+    TextInput {
+        /// 窗口句柄。
+        id: WindowId,
+        /// 输入的字符(通常长度 1,UTF-8)。
+        text: String,
+    },
 }
 
 /// 平台表面实现(窗口后端)。
@@ -175,6 +185,10 @@ pub fn apply_event(engine: &mut FrameEngine, event: &ShellEvent) -> bool {
             engine.cancel_composition_to_focus();
             false
         }
+        ShellEvent::TextInput { text, .. } => {
+            engine.insert_text_to_focus(text);
+            false
+        }
         ShellEvent::Opened { .. }
         | ShellEvent::ScaleChanged { .. }
         | ShellEvent::FocusChanged { .. }
@@ -201,6 +215,32 @@ mod tests {
         assert_eq!(spec.size().width, 640.0);
         assert_eq!(spec.size().height, 480.0);
         assert_eq!(spec.scale_factor, 2.0);
+    }
+
+    #[test]
+    fn text_input_event_inserts_character_at_focused_text_leaf() {
+        use forma_kernel::Role;
+
+        let mut engine = engine();
+        let node = engine.tree.create_node();
+        engine.set_leaf_text(node, "ab", 14.0, 400, None);
+        engine.ax.register(node, Role::TextInput, "昵称").unwrap();
+        engine.ax.set_focus(Some(node)).unwrap();
+        // 光标缺省在 0(文本 M8.3 语义),字符插在句首。
+        let exit = apply_event(
+            &mut engine,
+            &ShellEvent::TextInput {
+                id: WindowId(1),
+                text: "a".into(),
+            },
+        );
+        assert!(!exit);
+        let content = engine
+            .leaf_texts
+            .get(&node)
+            .map(|leaf| leaf.content.as_str());
+        assert_eq!(content, Some("aab"));
+        assert_eq!(engine.caret.get(&node), Some(&1));
     }
 
     #[test]

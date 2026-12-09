@@ -29,7 +29,7 @@
     document.getElementById("stage").addEventListener("pointerdown", (e) => e.target.focus());
     // `#[wasm_bindgen(start)]` 在 init() 内执行;帧调度由页面驱动(每帧调 `tick()`)。
     window.__forma_boot = "importing";
-    import("./pkg/forma_shell_web_demo.js?v=24").then((m) => {
+    import("./pkg/forma_shell_web_demo.js?v=25").then((m) => {
       window.__forma = m;
       window.__forma_boot = "imported";
       return m.default().then(() => {
