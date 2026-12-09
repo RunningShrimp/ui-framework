@@ -1,10 +1,10 @@
-//! 一次性挂载:视图树 → `NodeArena` + 样式表 + 叶子文本 + 底色表。
+//! 一次性挂载与增量更新:视图树 → `NodeArena` + 样式表 + 叶子文本 + 底色表。
 //!
-//! 语义登记表交给宿主(HOST 层做 `AccessibilityTree::register`),
-//! 前端不直接依赖 L6(与 `forma-runtime-ts` 同一分层)。
+//! 语义登记表与行动表交给宿主(HOST 层做 `AccessibilityTree::register` /
+//! 事件绑定),前端不直接依赖 L6(与 `forma-runtime-ts` 同一分层)。
 
 use forma_engine::FrameEngine;
-use forma_kernel::{FormaError, InsertPos, NodeId, Role};
+use forma_kernel::{EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, Role};
 use forma_layout::{Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style};
 
 use crate::view::{Direction, Element, Text, View};
@@ -20,24 +20,86 @@ pub struct Semantic {
     pub name: String,
 }
 
-/// 挂载结果。
+/// 行动绑定(名字 → 节点;宿主用 [`bind`] 挂点击闭包)。
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActionRef {
+    /// 行动名(与 `Button::action` 对应)。
+    pub name: String,
+    /// 触发节点(按钮容器;点击经冒泡到达)。
+    pub node: NodeId,
+}
+
+/// 挂载结果(保留视图快照供增量更新比对)。
+#[derive(Clone, Debug)]
 pub struct Mounted {
     /// 挂载出的子树根。
     pub root: NodeId,
     /// 语义登记表(先父后子,深度优先)。
     pub semantics: Vec<Semantic>,
+    /// 行动表(先父后子)。
+    pub actions: Vec<ActionRef>,
+    view: View,
 }
 
-/// 把视图树挂到 `parent` 之下(`None` 表示独立根);返回子树根与语义表。
+/// 把视图树挂到 `parent` 之下(`None` 表示独立根);返回子树根与语义/行动表。
 pub fn mount(
     engine: &mut FrameEngine,
     parent: Option<NodeId>,
     view: &View,
 ) -> Result<Mounted, FormaError> {
     let mut semantics = Vec::new();
-    let root = mount_view(engine, parent, view, &mut semantics)?;
-    Ok(Mounted { root, semantics })
+    let mut actions = Vec::new();
+    let root = mount_view(engine, parent, view, &mut semantics, &mut actions)?;
+    Ok(Mounted {
+        root,
+        semantics,
+        actions,
+        view: view.clone(),
+    })
+}
+
+/// 增量更新:把已挂载子树就地改写为新视图(节点复用,`Mounted` 持有的快照
+/// 被替换)。形状变化只需调用一次;语义/行动表随更新重建。
+pub fn update(
+    engine: &mut FrameEngine,
+    mounted: &mut Mounted,
+    view: &View,
+) -> Result<(), FormaError> {
+    let mut semantics = Vec::new();
+    let mut actions = Vec::new();
+    diff_view(
+        engine,
+        &mounted.view,
+        view,
+        mounted.root,
+        &mut semantics,
+        &mut actions,
+    )?;
+    mounted.semantics = semantics;
+    mounted.actions = actions;
+    mounted.view = view.clone();
+    Ok(())
+}
+
+/// 把行动名绑到点击(在容器冒泡相位执行;点击先命中子文本再冒泡)。
+///
+/// 宿主应在挂载/更新后为每个 [`ActionRef`] 调用一次;重复绑定同一行动以
+/// 后调用为准(旧监听器需宿主自行 [`forma_engine::FrameEngine`] 的
+/// `bus.remove_listener` 清理,或每次更新后重建绑定)。
+pub fn bind<F>(
+    engine: &mut FrameEngine,
+    action: &ActionRef,
+    callback: F,
+) -> Result<ListenerId, FormaError>
+where
+    F: Fn() + 'static,
+{
+    engine.bus.add_listener(
+        action.node,
+        EventType::Click,
+        EventPhase::Bubble,
+        move |_event| callback(),
+    )
 }
 
 fn mount_view(
@@ -45,11 +107,21 @@ fn mount_view(
     parent: Option<NodeId>,
     view: &View,
     semantics: &mut Vec<Semantic>,
+    actions: &mut Vec<ActionRef>,
 ) -> Result<NodeId, FormaError> {
     match view {
         View::Text(text) => mount_text(engine, parent, text, semantics),
-        View::Element(element) => mount_element(engine, parent, element, semantics),
-        View::Button(button) => mount_element(engine, parent, &button.to_element(), semantics),
+        View::Element(element) => mount_element(engine, parent, element, semantics, actions),
+        View::Button(button) => {
+            let node = mount_element(engine, parent, &button.to_element(), semantics, actions)?;
+            if let Some(name) = &button.action {
+                actions.push(ActionRef {
+                    name: name.clone(),
+                    node,
+                });
+            }
+            Ok(node)
+        }
     }
 }
 
@@ -60,6 +132,21 @@ fn link(engine: &mut FrameEngine, parent: Option<NodeId>, node: NodeId) -> Resul
     Ok(())
 }
 
+fn update_text(engine: &mut FrameEngine, node: NodeId, text: &Text, semantics: &mut Vec<Semantic>) {
+    let (size, weight, line_height) = text.kind.style();
+    engine.set_leaf_text(node, text.content.clone(), size, weight, Some(line_height));
+    if let Some(color) = text.color {
+        engine.colors.insert(node, color);
+    } else {
+        engine.colors.remove(&node);
+    }
+    semantics.push(Semantic {
+        node,
+        role: Role::Text,
+        name: text.content.clone(),
+    });
+}
+
 fn mount_text(
     engine: &mut FrameEngine,
     parent: Option<NodeId>,
@@ -68,16 +155,7 @@ fn mount_text(
 ) -> Result<NodeId, FormaError> {
     let node = engine.tree.create_node();
     link(engine, parent, node)?;
-    let (size, weight, line_height) = text.kind.style();
-    engine.set_leaf_text(node, text.content.clone(), size, weight, Some(line_height));
-    if let Some(color) = text.color {
-        engine.colors.insert(node, color);
-    }
-    semantics.push(Semantic {
-        node,
-        role: Role::Text,
-        name: text.content.clone(),
-    });
+    update_text(engine, node, text, semantics);
     Ok(node)
 }
 
@@ -86,13 +164,11 @@ fn mount_element(
     parent: Option<NodeId>,
     element: &Element,
     semantics: &mut Vec<Semantic>,
+    actions: &mut Vec<ActionRef>,
 ) -> Result<NodeId, FormaError> {
     let node = engine.tree.create_node();
     link(engine, parent, node)?;
-    engine.styles.insert(node, element_style(element));
-    if let Some(fill) = element.fill {
-        engine.colors.insert(node, fill);
-    }
+    apply_element_style(engine, node, element);
     if !element.name.is_empty() {
         semantics.push(Semantic {
             node,
@@ -101,9 +177,18 @@ fn mount_element(
         });
     }
     for child in &element.children {
-        mount_view(engine, Some(node), child, semantics)?;
+        mount_view(engine, Some(node), child, semantics, actions)?;
     }
     Ok(node)
+}
+
+fn apply_element_style(engine: &mut FrameEngine, node: NodeId, element: &Element) {
+    engine.styles.insert(node, element_style(element));
+    if let Some(fill) = element.fill {
+        engine.colors.insert(node, fill);
+    } else {
+        engine.colors.remove(&node);
+    }
 }
 
 fn element_style(element: &Element) -> Style {
@@ -136,12 +221,108 @@ fn element_style(element: &Element) -> Style {
     }
 }
 
+/// 同形判定:文本对文本、容器对容器、按钮对按钮才可复用节点。
+fn same_kind(old: &View, new: &View) -> bool {
+    matches!(
+        (old, new),
+        (View::Text(_), View::Text(_))
+            | (View::Element(_), View::Element(_))
+            | (View::Button(_), View::Button(_))
+    )
+}
+
+fn diff_view(
+    engine: &mut FrameEngine,
+    old: &View,
+    new: &View,
+    node: NodeId,
+    semantics: &mut Vec<Semantic>,
+    actions: &mut Vec<ActionRef>,
+) -> Result<(), FormaError> {
+    match (old, new) {
+        (View::Text(_), View::Text(new_text)) => {
+            update_text(engine, node, new_text, semantics);
+        }
+        (View::Element(old_element), View::Element(new_element)) => {
+            diff_element(engine, old_element, new_element, node, semantics, actions)?;
+        }
+        (View::Button(old_button), View::Button(new_button)) => {
+            // 按钮的节点形状是「容器 + 标签文本」;按展开后的元素做差量。
+            let old_element = old_button.to_element();
+            let new_element = new_button.to_element();
+            diff_element(engine, &old_element, &new_element, node, semantics, actions)?;
+            if let Some(name) = &new_button.action {
+                actions.push(ActionRef {
+                    name: name.clone(),
+                    node,
+                });
+            }
+        }
+        // 调用方已用 `same_kind` 过滤,此分支不可达;防御性报错避免静默错配。
+        _ => {
+            return Err(FormaError::InvalidOperation {
+                reason: "diff_view 收到不同形状的视图,应先替换子树".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn diff_element(
+    engine: &mut FrameEngine,
+    old_element: &Element,
+    new_element: &Element,
+    node: NodeId,
+    semantics: &mut Vec<Semantic>,
+    actions: &mut Vec<ActionRef>,
+) -> Result<(), FormaError> {
+    apply_element_style(engine, node, new_element);
+    if !new_element.name.is_empty() {
+        semantics.push(Semantic {
+            node,
+            role: new_element.role,
+            name: new_element.name.clone(),
+        });
+    }
+    let old_children = engine.tree.children(node)?;
+    let common = old_children.len().min(new_element.children.len());
+    let mut mismatch_at = None;
+    for index in 0..common {
+        if !same_kind(&old_element.children[index], &new_element.children[index]) {
+            mismatch_at = Some(index);
+            break;
+        }
+    }
+    let prefix = mismatch_at.unwrap_or(common);
+    for (index, &child_node) in old_children.iter().take(prefix).enumerate() {
+        diff_view(
+            engine,
+            &old_element.children[index],
+            &new_element.children[index],
+            child_node,
+            semantics,
+            actions,
+        )?;
+    }
+    // 形状变化:从分歧点起整体替换(保证后续子节点序号稳定)。
+    for &stale in &old_children[prefix..] {
+        engine.tree.remove_subtree(stale)?;
+    }
+    for child in &new_element.children[prefix..] {
+        mount_view(engine, Some(node), child, semantics, actions)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
     use crate::view::{Button, Text};
+    use forma_engine::EngineInput;
+    use forma_kernel::{InputSource, ReactiveGraph};
+    use forma_layout::Point;
 
     fn engine() -> FrameEngine {
         FrameEngine::new(Size {
@@ -211,5 +392,114 @@ mod tests {
         // 按钮子文本也被登记(先父后子)。
         assert_eq!(mounted.semantics.len(), 2);
         assert_eq!(mounted.semantics[1].role, Role::Text);
+    }
+
+    #[test]
+    fn update_rewrites_text_in_place() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mut mounted = mount(&mut engine, Some(root), &View::Text(Text::new("旧"))).unwrap();
+        let node = mounted.root;
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Text(Text::title("新标题")),
+        )
+        .unwrap();
+        assert_eq!(mounted.root, node, "文本更新复用同一节点");
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "新标题");
+        assert_eq!(leaf.font_size, 20.0);
+        assert_eq!(mounted.semantics[0].name, "新标题");
+    }
+
+    #[test]
+    fn update_rewrites_element_style_and_fill() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mut mounted = mount(
+            &mut engine,
+            Some(root),
+            &View::Element(Element::column(8.0).fill([1, 2, 3, 255])),
+        )
+        .unwrap();
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Element(Element::row(16.0)),
+        )
+        .unwrap();
+        let style = engine.styles.get(&mounted.root).unwrap();
+        assert_eq!(style.flex_direction, FlexDirection::Row);
+        assert_eq!(style.gap.width, LengthPercentage::length(16.0));
+        assert_eq!(engine.colors.get(&mounted.root), None, "未设底色应清除旧色");
+    }
+
+    #[test]
+    fn update_appends_and_removes_children() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let one = View::Element(Element::column(8.0).push(Text::new("A")));
+        let mut mounted = mount(&mut engine, Some(root), &one).unwrap();
+        let three = View::Element(
+            Element::column(8.0)
+                .push(Text::new("A"))
+                .push(Text::new("B"))
+                .push(Text::new("C")),
+        );
+        update(&mut engine, &mut mounted, &three).unwrap();
+        assert_eq!(engine.tree.child_count(mounted.root).unwrap(), 3);
+        assert_eq!(mounted.semantics.len(), 3);
+        update(&mut engine, &mut mounted, &one).unwrap();
+        assert_eq!(engine.tree.child_count(mounted.root).unwrap(), 1);
+        assert_eq!(mounted.semantics.len(), 1);
+    }
+
+    #[test]
+    fn update_replaces_child_when_shape_changes() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let text_child = View::Element(Element::column(8.0).push(Text::new("A")));
+        let mut mounted = mount(&mut engine, Some(root), &text_child).unwrap();
+        let old_child = engine.tree.children(mounted.root).unwrap()[0];
+        let element_child =
+            View::Element(Element::column(8.0).push(Element::row(4.0).push(Text::new("A"))));
+        update(&mut engine, &mut mounted, &element_child).unwrap();
+        let new_child = engine.tree.children(mounted.root).unwrap()[0];
+        assert_ne!(old_child, new_child, "形状变化应替换子树");
+        assert_eq!(engine.tree.child_count(new_child).unwrap(), 1);
+    }
+
+    #[test]
+    fn bind_click_reaches_callback_through_bubble() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(8.0)
+                .padding(12.0)
+                .push(Text::new("标题"))
+                .push(Button::new("加一").action("inc")),
+        );
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let action = mounted.actions[0].clone();
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let hits_in = hits.clone();
+        bind(&mut engine, &action, move || hits_in.set(hits_in.get() + 1)).unwrap();
+        // 首帧布局(命中测试依赖上一帧布局)。
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+        let layout = engine.cache.final_layout(action.node).unwrap();
+        let point = Point {
+            x: layout.location.x + layout.size.width / 2.0,
+            y: layout.location.y + layout.size.height / 2.0,
+        };
+        let click = EngineInput {
+            event_type: EventType::Click,
+            source: InputSource::Human,
+            at: point,
+            delta: 0.0,
+        };
+        engine.tick_with_inputs(&graph, root, &[click]).unwrap();
+        assert_eq!(hits.get(), 1, "点击经冒泡命中按钮回调");
     }
 }

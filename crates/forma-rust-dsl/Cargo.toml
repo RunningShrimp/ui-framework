@@ -3,13 +3,16 @@ name = "forma-rust-dsl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI Forma-Rust 前端 M1:同构 DSL(core-engine §7.2 示例 B 的可运行子集)"
+description = "FormaUI Forma-Rust 前端:同构 DSL(core-engine §7.2 示例 B 的可运行子集;M1 挂载 + M2 增量更新与事件)"
 publish = false
 
 [dependencies]
 forma-engine = { path = "../forma-engine" }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
+
+[dev-dependencies]
+forma-render = { path = "../forma-render" }
 
 [lints]
 workspace = true

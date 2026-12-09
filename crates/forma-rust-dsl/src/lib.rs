@@ -8,21 +8,24 @@
 //! - 一次性挂载:[`mount`] 写入 `NodeArena` + 样式表 + 叶子文本 + 底色,
 //!   并返回语义登记表(宿主负责 AX 登记,前端不直接依赖 L6)。
 //!
-//! 动态差量与事件回调为 M2;本层不向引擎注入回调,保证单调数据流。
+//! M2:增量更新([`update`],节点复用 + 形状变化整体替换)与事件回传
+//! ([`bind`] 把行动名绑到点击;闭包经引擎 `tick_with_inputs` 派发)。
+//! 设计:`docs/design/PHASE-4-FORMA-RUST-M2-DETAILED-DESIGN.md`。
 #![forbid(unsafe_code)]
 
 pub mod mount;
 pub mod scope;
 pub mod view;
 
-pub use mount::{Mounted, Semantic, mount};
+pub use mount::{ActionRef, Mounted, Semantic, bind, mount, update};
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{Button, Direction, Element, Text, TextKind, View};
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
 pub mod prelude {
     pub use super::{
-        Binding, Button, Direction, Element, MemoBinding, Scope, Text, TextKind, View, mount,
+        ActionRef, Binding, Button, Direction, Element, MemoBinding, Mounted, Scope, Semantic,
+        Text, TextKind, View, bind, mount, update,
     };
     pub use forma_engine::FrameEngine;
     pub use forma_kernel::{FormaError, Role};

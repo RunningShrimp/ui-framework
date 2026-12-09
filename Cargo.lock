@@ -276,6 +276,7 @@ dependencies = [
  "forma-engine",
  "forma-kernel",
  "forma-layout",
+ "forma-render",
 ]
 
 [[package]]

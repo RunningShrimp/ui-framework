@@ -231,6 +231,8 @@ pub struct Button {
     pub fill: [u8; 4],
     /// 文字色。
     pub label_color: [u8; 4],
+    /// 行动名(宿主/`bind` 据此把闭包挂到点击上;`None` 表示无行为)。
+    pub action: Option<String>,
 }
 
 impl Button {
@@ -246,6 +248,7 @@ impl Button {
             label: label.into(),
             fill: Self::ACCENT,
             label_color: Self::ON_ACCENT,
+            action: None,
         }
     }
 
@@ -256,8 +259,14 @@ impl Button {
         self
     }
 
-    /// 展开为「按钮容器 + 文本叶子」(M1 一次性构造,避免挂载期分支)。
+    /// 给按钮挂行动名(点击行为由 `mount`/`bind` 绑定)。
     #[must_use]
+    pub fn action(mut self, name: impl Into<String>) -> Self {
+        self.action = Some(name.into());
+        self
+    }
+
+    /// 展开为容器元素(容器角色为 `Button`,标签文本单独成叶)。
     pub fn to_element(&self) -> Element {
         Element::new(Role::Button, self.label.clone())
             .padding(10.0)
