@@ -1,0 +1,383 @@
+//! WebSocket(RFC 6455)最小帧层:握手 accept-key、文本/控制帧编解码。
+//!
+//! 只覆盖 MCP 宿主需要的部分:文本帧承载一条 JSON-RPC 报文,ping/pong/close 控制帧;
+//! 不做分片重组、不做长度 > 65535 的帧、不做压缩扩展。宿主把「一条报文」交给
+//! [`crate::GovernedSession::handle_request`],与 stdio/HTTP 完全同构。
+//!
+//! 规范锚点:AI-native §2.2(MCP 传输可替换)、ADR-006(协议层与传输解耦)。
+
+/// WebSocket 帧操作码(RFC 6455 §5.2)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opcode {
+    /// 续帧(本实现不发出,解码时返回错误并关闭)。
+    Continuation,
+    /// 文本帧(UTF-8 JSON 报文)。
+    Text,
+    /// 二进制帧(本实现视为协议错误)。
+    Binary,
+    /// 关闭。
+    Close,
+    /// 心跳。
+    Ping,
+    /// 心跳应答。
+    Pong,
+}
+
+impl Opcode {
+    /// opcode 数值 → 枚举;0x3..=0x7 与 0xB..=0xF 保留。
+    #[must_use]
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x0 => Some(Self::Continuation),
+            0x1 => Some(Self::Text),
+            0x2 => Some(Self::Binary),
+            0x8 => Some(Self::Close),
+            0x9 => Some(Self::Ping),
+            0xA => Some(Self::Pong),
+            _ => None,
+        }
+    }
+
+    /// 枚举 → opcode 数值。
+    #[must_use]
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Continuation => 0x0,
+            Self::Text => 0x1,
+            Self::Binary => 0x2,
+            Self::Close => 0x8,
+            Self::Ping => 0x9,
+            Self::Pong => 0xA,
+        }
+    }
+}
+
+/// 解析出的一帧。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    /// 操作码。
+    pub opcode: Opcode,
+    /// 已完成去掩码的负载。
+    pub payload: Vec<u8>,
+}
+
+/// RFC 6455 握手用的固定 GUID。
+pub const HANDSHAKE_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+/// 由客户端 `Sec-WebSocket-Key` 计算 `Sec-WebSocket-Accept`。
+#[must_use]
+pub fn accept_key(client_key: &str) -> String {
+    let mut input = client_key.trim().to_owned();
+    input.push_str(HANDSHAKE_GUID);
+    base64_encode(&sha1(input.as_bytes()))
+}
+
+/// 把一条完整消息编码为**服务端→客户端**帧(不掩码,fin=1)。
+#[must_use]
+pub fn encode_frame(opcode: Opcode, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x80 | opcode.as_u8());
+    if payload.len() < 126 {
+        out.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// 从缓冲区解析**客户端→服务端**的一帧(必须掩码;fin 必须为 1)。
+///
+/// 返回 `Some((frame, consumed))`;数据不完整返回 `None`。
+#[must_use]
+pub fn decode_frame(buf: &[u8]) -> Option<(Frame, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = Opcode::from_u8(buf[0] & 0x0F)?;
+    let masked = buf[1] & 0x80 != 0;
+    if !fin || !masked {
+        return None;
+    }
+    let mut offset = 2;
+    let len = match buf[1] & 0x7F {
+        126 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            let len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+            offset = 4;
+            len
+        }
+        127 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            let len = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]) as usize;
+            offset = 10;
+            len
+        }
+        len => usize::from(len),
+    };
+    if buf.len() < offset + 4 {
+        return None;
+    }
+    let mask = [
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+    ];
+    offset += 4;
+    if buf.len() < offset + len {
+        return None;
+    }
+    let payload = buf[offset..offset + len]
+        .iter()
+        .enumerate()
+        .map(|(i, byte)| byte ^ mask[i % 4])
+        .collect();
+    Some((Frame { opcode, payload }, offset + len))
+}
+
+/// 客户端编码:带掩码的完整帧(测试与示例客户端用)。
+#[must_use]
+pub fn encode_masked_frame(opcode: Opcode, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode.as_u8());
+    if payload.len() < 126 {
+        out.push(0x80 | payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        out.push(0x80 | 126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        out.push(0x80 | 127);
+        out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    out.extend_from_slice(&mask);
+    out.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    out
+}
+
+/// 客户端解析**服务端→客户端**帧(不掩码;fin 必须为 1)。
+#[must_use]
+pub fn decode_server_frame(buf: &[u8]) -> Option<(Frame, usize)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let fin = buf[0] & 0x80 != 0;
+    let opcode = Opcode::from_u8(buf[0] & 0x0F)?;
+    if !fin || buf[1] & 0x80 != 0 {
+        return None;
+    }
+    let mut offset = 2;
+    let len = match buf[1] & 0x7F {
+        126 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            offset = 4;
+            u16::from_be_bytes([buf[2], buf[3]]) as usize
+        }
+        127 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            offset = 10;
+            u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]) as usize
+        }
+        len => usize::from(len),
+    };
+    if buf.len() < offset + len {
+        return None;
+    }
+    Some((
+        Frame {
+            opcode,
+            payload: buf[offset..offset + len].to_vec(),
+        },
+        offset + len,
+    ))
+}
+
+/// 最小 SHA-1(FIPS 180-4),仅用于握手;不是密码学用途。
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let (chunks, _) = msg.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, value) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    out
+}
+
+/// 标准字母表 Base64(带 `=` 填充)。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(ALPHABET[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn rfc6455_handshake_vector_matches() {
+        // RFC 6455 §1.3 的示例 key → accept。
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+    }
+
+    #[test]
+    fn masked_text_frame_roundtrip() {
+        let payload = br#"{"jsonrpc":"2.0","id":1}"#;
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        let mask = [1u8, 2, 3, 4];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        let (decoded, consumed) = decode_frame(&frame).unwrap();
+        assert_eq!(decoded.opcode, Opcode::Text);
+        assert_eq!(decoded.payload, payload);
+        assert_eq!(consumed, frame.len());
+    }
+
+    #[test]
+    fn partial_frame_returns_none_until_complete() {
+        let payload = b"hello";
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        let mask = [9u8, 8, 7, 6];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        for cut in 1..frame.len() {
+            assert!(decode_frame(&frame[..cut]).is_none(), "cut={cut}");
+        }
+        assert!(decode_frame(&frame).is_some());
+    }
+
+    #[test]
+    fn server_frames_are_unmasked_and_fin() {
+        let bytes = encode_frame(Opcode::Pong, b"ping-data");
+        assert_eq!(bytes[0], 0x80 | 0x0A);
+        assert_eq!(bytes[1], 9);
+        assert_eq!(&bytes[2..], b"ping-data");
+    }
+
+    #[test]
+    fn unmasked_client_frame_is_rejected() {
+        let frame = encode_frame(Opcode::Text, b"x");
+        assert!(decode_frame(&frame).is_none());
+    }
+
+    #[test]
+    fn masked_encode_then_decode_roundtrip() {
+        let bytes = encode_masked_frame(Opcode::Text, br#"{"id":7}"#, [5, 6, 7, 8]);
+        let (frame, consumed) = decode_frame(&bytes).unwrap();
+        assert_eq!(frame.opcode, Opcode::Text);
+        assert_eq!(frame.payload, br#"{"id":7}"#);
+        assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn server_frame_decode_roundtrip() {
+        let bytes = encode_frame(Opcode::Text, b"ok");
+        let (frame, _) = decode_server_frame(&bytes).unwrap();
+        assert_eq!(frame.opcode, Opcode::Text);
+        assert_eq!(frame.payload, b"ok");
+        assert!(
+            decode_frame(&bytes).is_none(),
+            "server frame 不应被客户端解码器接受"
+        );
+    }
+
+    #[test]
+    fn base64_roundtrip_known_values() {
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b"M"), "TQ==");
+        assert_eq!(base64_encode(b""), "");
+    }
+}

@@ -75,3 +75,37 @@ call:   {"error":{"code":-32000,"data":{"forma_error":"HitlApprovalRequired"},..
 
 - `handle_request` 是同步阻塞的,单连接串行;并发宿主需按连接建独立 `GovernedSession`(审计/台账隔离)。
 - WebSocket 同理:每帧文本 = 一条报文;二进制帧需先转 UTF-8 JSON 文本。
+
+## WebSocket 适配(M8b 落地)
+
+`ws.rs` 提供最小 RFC 6455 编解码(仅文本/二进制/关闭/ping/pong,不处理分片与
+`permessage-deflate`),宿主示例 `examples/ws_host_demo.rs` 每帧一条报文:
+
+```
+ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
+```
+
+- 握手:`Sec-WebSocket-Key` → `Sec-WebSocket-Accept`(SHA-1 + base64,仅握手用);
+- 服务端帧不掩码;客户端帧必须掩码(`encode_masked_frame`/`decode_frame`);
+- `Text` → `GovernedSession::handle_request`,有响应回 `Text`,通知不回;
+- `Ping` 回同载荷 `Pong`;`Close` 回 `Close` 后断开;
+- 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`)。
+
+### 实测(2026-12-10)
+
+macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
+
+| 断言 | 结果 |
+| --- | --- |
+| 握手 101 | 通过 |
+| initialize protocolVersion | `2025-03-26` |
+| tools/list 工具数 | 9 |
+| 破坏性调用被治理门拒绝 | `-32000` + `HitlApprovalRequired` |
+
+单元测试:`ws` 模块 9 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64)。
+
+### 边界
+
+- 不做分片重组(仅 FIN=1 单帧);不做 `permessage-deflate`;
+- 单连接串行处理(非并发服务器;生产可换 tokio-tungstenite);
+- 与 HTTP 示例共享同一 `handle_request`,治理语义零差异。

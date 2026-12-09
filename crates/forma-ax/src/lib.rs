@@ -14,6 +14,7 @@ pub mod governance;
 pub mod server;
 pub mod transport;
 pub mod typography;
+pub mod ws;
 
 pub use actions::{ActionHandler, UiActionRegistry};
 pub use audit::{ErgonomicsReport, ErgonomicsViolation, audit, audit_with};
