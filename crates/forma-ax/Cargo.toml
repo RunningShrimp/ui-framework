@@ -1,0 +1,15 @@
+[package]
+name = "forma-ax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI L1 embedded MCP tool surface (ADR-006): static catalog + deterministic dispatch"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-engine = { path = "../forma-engine" }
+
+[lints]
+workspace = true

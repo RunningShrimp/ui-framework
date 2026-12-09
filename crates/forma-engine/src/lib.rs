@@ -10,5 +10,5 @@ mod engine;
 mod render;
 
 pub use bridge::TextBridgeAdapter;
-pub use engine::{FrameEngine, TickReport};
+pub use engine::{EngineInput, FrameEngine, TickReport};
 pub use render::{NullBackend, RenderBackend};
