@@ -18,7 +18,7 @@ use forma_layout::{
 use forma_text::{FontStack, TextEngine, TextStyleSpec};
 
 use crate::bridge::TextBridgeAdapter;
-use crate::motion::ScrollInertia;
+use crate::motion::{EnterFade, ScrollInertia};
 use crate::render::NullBackend;
 
 /// 文本编辑历史深度上限(文本 M8.3;超出丢弃最旧快照)。
@@ -148,6 +148,8 @@ pub struct FrameEngine {
     pub scroll: BTreeMap<NodeId, f32>,
     /// 滚动惯性(节点 → 速度 px/s;`step_motion` 逐帧推进,platform-dlp §3.3)。
     scroll_inertia: BTreeMap<NodeId, ScrollInertia>,
+    /// 入场过渡(节点 → 透明度/位移弹簧;子树继承,`step_motion` 逐帧推进)。
+    fades: BTreeMap<NodeId, EnterFade>,
     /// 聚焦环颜色(设备 RGBA8;P5 对焦点交互节点绘制 2px 环,M6)。
     pub focus_ring_color: [u8; 4],
     /// 已渲染帧号。
@@ -233,6 +235,15 @@ fn next_char_boundary(text: &str, index: usize) -> usize {
     i
 }
 
+/// 按 0..=1 不透明度缩放 RGBA8 的 alpha 通道(场景过渡用)。
+fn with_alpha(rgba: [u8; 4], alpha: f32) -> [u8; 4] {
+    if alpha >= 1.0 {
+        return rgba;
+    }
+    let a = (f32::from(rgba[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
+    [rgba[0], rgba[1], rgba[2], a]
+}
+
 fn rect_contains(rect: Rect, point: Point<f32>) -> bool {
     point.x >= rect.x
         && point.y >= rect.y
@@ -275,6 +286,7 @@ impl FrameEngine {
             glyphs: BTreeMap::new(),
             scroll: BTreeMap::new(),
             scroll_inertia: BTreeMap::new(),
+            fades: BTreeMap::new(),
             focus_ring_color: [24, 24, 27, 255],
             frame: 0,
             prev_snapshot: None,
@@ -421,7 +433,30 @@ impl FrameEngine {
             }
         }
         self.scroll_inertia.retain(|_, inertia| inertia.is_active());
+        // 入场过渡:淡入 + 上移,静止后清理(子树继承由 collect_scene 处理)。
+        let fading: Vec<NodeId> = self.fades.keys().copied().collect();
+        for node in fading {
+            let Some(fade) = self.fades.get_mut(&node) else {
+                continue;
+            };
+            fade.step(dt_seconds);
+            if fade.is_settled() {
+                self.fades.remove(&node);
+            }
+            moved += 1;
+        }
         moved
+    }
+
+    /// 启动子树入场过渡(platform-dlp §3.3 spatial 档:8px 上移 + 淡入)。
+    ///
+    /// 每帧在 [`Self::tick`] 前调 [`Self::step_motion`] 推进;子树继承透明度与位移,
+    /// 静止后自动清理。已存在的过渡会被替换(可中断)。
+    pub fn begin_enter_transition(&mut self, node: NodeId) {
+        if self.tree.children(node).is_err() {
+            return;
+        }
+        self.fades.insert(node, EnterFade::default());
     }
 
     /// 可滚动内容高度(直接子项包围盒底边)与容器高之差,非负。
@@ -571,6 +606,12 @@ impl FrameEngine {
                 Some(l) => (origin_x + l.location.x, origin_y + l.location.y),
                 None => (origin_x, origin_y),
             };
+            let dy = self
+                .fades
+                .get(&node)
+                .map(EnterFade::offset_y)
+                .unwrap_or(0.0);
+            let y = y + dy;
             if let Some(leaf) = self.leaf_texts.get(&node)
                 && let Some(l) = &layout
             {
@@ -1287,7 +1328,7 @@ impl FrameEngine {
     /// 录制场景帧(P5):遍历树,把颜色表命中的节点按绝对矩形展开(§5.2)。
     pub fn record_scene(&self, root: NodeId) -> Result<RecordedSceneFrame, FormaError> {
         let mut items = Vec::new();
-        self.collect_scene(root, 0.0, 0.0, None, &mut items)?;
+        self.collect_scene(root, 0.0, 0.0, None, 1.0, &mut items)?;
         Ok(RecordedSceneFrame {
             frame_index: self.frame,
             items,
@@ -1301,6 +1342,7 @@ impl FrameEngine {
         origin_x: f32,
         origin_y: f32,
         clip: Option<Rect>,
+        alpha: f32,
         items: &mut Vec<SceneItem>,
     ) -> Result<(), FormaError> {
         let layout = self.cache.final_layout(node);
@@ -1313,6 +1355,12 @@ impl FrameEngine {
             ),
             None => (origin_x, origin_y, 0.0, 0.0),
         };
+        // 入场过渡:不透明度与位移由本节点决定并下传子树(platform-dlp §3.3)。
+        let (node_alpha, dy) = match self.fades.get(&node) {
+            Some(fade) => (alpha * fade.alpha(), fade.offset_y()),
+            None => (alpha, 0.0),
+        };
+        let y = y + dy;
         let node_rect = Rect {
             x,
             y,
@@ -1328,7 +1376,7 @@ impl FrameEngine {
         {
             items.push(SceneItem::Rect {
                 rect: node_rect,
-                rgba: *rgba,
+                rgba: with_alpha(*rgba, node_alpha),
                 clip,
             });
         }
@@ -1373,7 +1421,7 @@ impl FrameEngine {
             for bar in bars {
                 items.push(SceneItem::Rect {
                     rect: bar,
-                    rgba,
+                    rgba: with_alpha(rgba, node_alpha),
                     clip,
                 });
             }
@@ -1384,7 +1432,7 @@ impl FrameEngine {
                 for path in paths {
                     items.push(SceneItem::Path {
                         path: path.clone(),
-                        rgba,
+                        rgba: with_alpha(rgba, node_alpha),
                         clip,
                     });
                 }
@@ -1428,7 +1476,7 @@ impl FrameEngine {
         // 滚动偏移只平移子树(节点自身不动),负偏移已在 set_scroll_offset 钳制。
         let scroll_offset = self.scroll.get(&node).copied().unwrap_or(0.0);
         for child in self.tree.children(node)? {
-            self.collect_scene(child, x, y - scroll_offset, child_clip, items)?;
+            self.collect_scene(child, x, y - scroll_offset, child_clip, node_alpha, items)?;
         }
         Ok(())
     }
@@ -2265,7 +2313,7 @@ mod tests {
 
         let mut items = Vec::new();
         engine
-            .collect_scene(root, 0.0, 0.0, None, &mut items)
+            .collect_scene(root, 0.0, 0.0, None, 1.0, &mut items)
             .unwrap();
 
         // 容器自身不裁剪(其 clip 来自祖先,无)。
@@ -2956,5 +3004,66 @@ mod tests {
             .tick_with_inputs(&graph, root, &[key_input(Key::ArrowRight, false)])
             .unwrap();
         assert_eq!(engine.caret.get(&text).copied(), Some(1));
+    }
+    // MOTION-M5:入场过渡淡入 + 上移,静止后自动清理,子项继承透明度。
+    #[test]
+    fn enter_transition_fades_in_and_settles() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        engine.colors.insert(root, [200, 100, 50, 255]);
+        engine.tick(&graph, root).unwrap();
+        let child = engine.tree.children(root).unwrap()[0];
+        engine.colors.insert(child, [255, 0, 0, 255]);
+        engine.begin_enter_transition(child);
+        engine.step_motion(1.0 / 60.0);
+        engine.tick(&graph, root).unwrap();
+
+        let mut items = Vec::new();
+        engine
+            .collect_scene(root, 0.0, 0.0, None, 1.0, &mut items)
+            .unwrap();
+        let faded = items
+            .iter()
+            .find(|i| matches!(i, SceneItem::Rect { rect, .. } if rect.width == 50.0 && rect.height == 50.0))
+            .unwrap();
+        match faded {
+            SceneItem::Rect { rgba, rect, .. } => {
+                assert!(
+                    rgba[3] > 0 && rgba[3] < 200,
+                    "首帧应半透明,实际 alpha={}",
+                    rgba[3]
+                );
+                let y_initial = rect.y;
+                for _ in 0..120 {
+                    engine.step_motion(1.0 / 60.0);
+                }
+                engine.tick(&graph, root).unwrap();
+                assert!(engine.fades.is_empty(), "静止后过渡应清理");
+                let mut settled = Vec::new();
+                engine
+                    .collect_scene(root, 0.0, 0.0, None, 1.0, &mut settled)
+                    .unwrap();
+                let settled_rect = settled
+                    .iter()
+                    .find(|i| matches!(i, SceneItem::Rect { rect, .. } if rect.width == 50.0 && rect.height == 50.0))
+                    .unwrap();
+                match settled_rect {
+                    SceneItem::Rect { rgba, rect, .. } => {
+                        assert_eq!(rgba[3], 255, "静止后不透明");
+                        assert!(y_initial > rect.y, "初始下移应在过渡后回到原位");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn with_alpha_scales_alpha_channel_only() {
+        assert_eq!(with_alpha([10, 20, 30, 255], 0.5), [10, 20, 30, 128]);
+        assert_eq!(with_alpha([10, 20, 30, 255], 1.0), [10, 20, 30, 255]);
+        assert_eq!(with_alpha([10, 20, 30, 0], 0.9), [10, 20, 30, 0]);
     }
 }

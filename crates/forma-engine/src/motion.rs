@@ -224,3 +224,55 @@ mod tests {
         assert_eq!(again, 0.0);
     }
 }
+
+/// 入场过渡:整棵子树淡入 + 上移(platform-dlp §3.3 spatial 档)。
+///
+/// 只动 opacity 与位移两轴(EI-05:颜色/透明度不做弹簧过冲的材质属性;两轴用同一
+/// 参数集,默认 ζ0.84/k520)。子树继承由 `FrameEngine::collect_scene` 处理。
+#[derive(Debug, Clone)]
+pub struct EnterFade {
+    alpha: SpringSolver,
+    offset: SpringSolver,
+}
+
+impl EnterFade {
+    /// 从 `from_offset_y`(px,正数=初始下移)开始入场。
+    #[must_use]
+    pub fn new(spring: Spring, from_offset_y: f32) -> Self {
+        let mut alpha = SpringSolver::new(spring, 0.0);
+        alpha.retarget(1.0);
+        let mut offset = SpringSolver::new(spring, from_offset_y);
+        offset.retarget(0.0);
+        Self { alpha, offset }
+    }
+
+    /// 当前不透明度(0..=1)。
+    #[must_use]
+    pub fn alpha(&self) -> f32 {
+        self.alpha.state().value.clamp(0.0, 1.0)
+    }
+
+    /// 当前位移(px,子树继承)。
+    #[must_use]
+    pub fn offset_y(&self) -> f32 {
+        self.offset.state().value
+    }
+
+    /// 推进一帧(`dt_seconds` 会被 [`MAX_STEP_SECONDS`] 钳制)。
+    pub fn step(&mut self, dt_seconds: f32) {
+        self.alpha.step(dt_seconds);
+        self.offset.step(dt_seconds);
+    }
+
+    /// 是否已静止到目标。
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.alpha.is_settled(0.004) && self.offset.is_settled(0.05)
+    }
+}
+
+impl Default for EnterFade {
+    fn default() -> Self {
+        Self::new(Spring::new(840, 520), 8.0)
+    }
+}
