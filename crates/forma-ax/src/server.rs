@@ -994,4 +994,24 @@ mod tests {
         );
         assert_eq!(m.get("width"), Some(&PayloadValue::Num(200.0)));
     }
+
+    #[test]
+    fn capture_pixels_paint_recorded_color() {
+        let mut engine = FrameEngine::new(viewport());
+        // 引擎默认 NullBackend 无光栅面:像素断言需显式装入 CPU 后端。
+        engine.backend = Box::new(CpuBackend::new(200, 200));
+        let (root, _b) = sample_tree(&mut engine);
+        engine.colors.insert(root, [255, 0, 0, 255]);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let buffer = engine.capture_rgba().unwrap();
+        assert_eq!((buffer.width, buffer.height), (200, 200));
+        // 根节点 100x100 红块覆盖 (0..100,0..100):中心像素必须是纯红不透明。
+        let idx = (50 * 200 + 50) as usize * 4;
+        assert_eq!(&buffer.rgba[idx..idx + 4], &[255, 0, 0, 255]);
+        // 视口右下角未被任何节点覆盖:Pixmap 初始为零(全透明)。
+        let corner = (199 * 200 + 199) as usize * 4;
+        assert_eq!(buffer.rgba[corner + 3], 0);
+    }
 }

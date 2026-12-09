@@ -196,15 +196,30 @@ fn error_envelope(id: Value, code: i64, message: impl Into<String>, data: Option
 }
 
 fn tool_result(output: &PayloadValue) -> Value {
-    let text = match output {
-        PayloadValue::Map(map) => match map.get("untrusted_text") {
-            Some(PayloadValue::Str(s)) => s.clone(),
-            _ => "ok".into(),
+    let content = match output {
+        PayloadValue::Map(map) => match map.get("type") {
+            // §2.3 族 4:视觉验证结果为 MCP image 内容块(base64 PNG),
+            // 与文本结果并列透传,宿主可直接渲染。
+            Some(PayloadValue::Str(kind)) if kind == "image" => {
+                let data = match map.get("data") {
+                    Some(PayloadValue::Str(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let mime = match map.get("mimeType") {
+                    Some(PayloadValue::Str(s)) => s.clone(),
+                    _ => "image/png".into(),
+                };
+                json!({ "type": "image", "data": data, "mimeType": mime })
+            }
+            _ => match map.get("untrusted_text") {
+                Some(PayloadValue::Str(s)) => json!({ "type": "text", "text": s }),
+                _ => json!({ "type": "text", "text": "ok" }),
+            },
         },
-        other => format!("{other:?}"),
+        other => json!({ "type": "text", "text": format!("{other:?}") }),
     };
     json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": [content],
         "isError": false,
     })
 }
@@ -243,7 +258,7 @@ fn value_to_payload(value: &Value) -> PayloadValue {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use crate::{AgentActionDispatcher, AgentActionSpec, TOOL_INSPECT_TREE};
+    use crate::{AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE};
     use forma_engine::FrameEngine;
     use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
 
@@ -399,6 +414,40 @@ mod tests {
         assert_eq!(content[0]["type"], "text");
         assert!(content[0]["text"].as_str().unwrap().contains("OK"));
         assert_eq!(resp["result"]["isError"], false);
+    }
+
+    #[test]
+    fn tools_call_capture_frame_returns_image_content_block() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": TOOL_CAPTURE_FRAME, "arguments": {} },
+        });
+        let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert!(
+            content[0]["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo")
+        );
     }
 
     #[test]
