@@ -4,7 +4,9 @@
 //! 事件绑定),前端不直接依赖 L6(与 `forma-runtime-ts` 同一分层)。
 
 use forma_engine::FrameEngine;
-use forma_kernel::{EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, Role};
+use forma_kernel::{
+    EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, RiskTier, Role,
+};
 use forma_layout::{
     Dimension, Display, FlexDirection, LengthPercentage, Overflow, Point, Rect, Size, Style,
 };
@@ -31,6 +33,19 @@ pub struct ActionRef {
     pub node: NodeId,
 }
 
+/// UI-as-API 行动声明(ai-native §2.3 族 2 `invoke_agent_action` 的注册项)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentActionRef {
+    /// 行动名(全局唯一;宿主映射为 MCP 工具名)。
+    pub name: String,
+    /// 一句可读描述(AI 选工具依据)。
+    pub description: String,
+    /// 风险分级(`Destructive` 必挂 HITL 审批盾)。
+    pub risk: RiskTier,
+    /// 触发节点。
+    pub node: NodeId,
+}
+
 /// 挂载结果(保留视图快照供增量更新比对)。
 #[derive(Clone, Debug)]
 pub struct Mounted {
@@ -40,6 +55,8 @@ pub struct Mounted {
     pub semantics: Vec<Semantic>,
     /// 行动表(先父后子)。
     pub actions: Vec<ActionRef>,
+    /// UI-as-API 行动表(仅带 `agent_action` 声明的按钮;先父后子)。
+    pub agent_actions: Vec<AgentActionRef>,
     view: View,
 }
 
@@ -51,11 +68,20 @@ pub fn mount(
 ) -> Result<Mounted, FormaError> {
     let mut semantics = Vec::new();
     let mut actions = Vec::new();
-    let root = mount_view(engine, parent, view, &mut semantics, &mut actions)?;
+    let mut agent_actions = Vec::new();
+    let root = mount_view(
+        engine,
+        parent,
+        view,
+        &mut semantics,
+        &mut actions,
+        &mut agent_actions,
+    )?;
     Ok(Mounted {
         root,
         semantics,
         actions,
+        agent_actions,
         view: view.clone(),
     })
 }
@@ -69,6 +95,7 @@ pub fn update(
 ) -> Result<(), FormaError> {
     let mut semantics = Vec::new();
     let mut actions = Vec::new();
+    let mut agent_actions = Vec::new();
     diff_view(
         engine,
         &mounted.view,
@@ -76,9 +103,11 @@ pub fn update(
         mounted.root,
         &mut semantics,
         &mut actions,
+        &mut agent_actions,
     )?;
     mounted.semantics = semantics;
     mounted.actions = actions;
+    mounted.agent_actions = agent_actions;
     mounted.view = view.clone();
     Ok(())
 }
@@ -110,20 +139,45 @@ fn mount_view(
     view: &View,
     semantics: &mut Vec<Semantic>,
     actions: &mut Vec<ActionRef>,
+    agent_actions: &mut Vec<AgentActionRef>,
 ) -> Result<NodeId, FormaError> {
     match view {
         View::Text(text) => mount_text(engine, parent, text, semantics),
-        View::Element(element) => mount_element(engine, parent, element, semantics, actions),
+        View::Element(element) => {
+            mount_element(engine, parent, element, semantics, actions, agent_actions)
+        }
         View::ScrollView(scroll) => {
-            let node = mount_element(engine, parent, &scroll.to_element(), semantics, actions)?;
+            let node = mount_element(
+                engine,
+                parent,
+                &scroll.to_element(),
+                semantics,
+                actions,
+                agent_actions,
+            )?;
             pin_children_against_shrink(engine, node);
             Ok(node)
         }
         View::Button(button) => {
-            let node = mount_element(engine, parent, &button.to_element(), semantics, actions)?;
+            let node = mount_element(
+                engine,
+                parent,
+                &button.to_element(),
+                semantics,
+                actions,
+                agent_actions,
+            )?;
             if let Some(name) = &button.action {
                 actions.push(ActionRef {
                     name: name.clone(),
+                    node,
+                });
+            }
+            if let Some(tool) = &button.agent {
+                agent_actions.push(AgentActionRef {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    risk: tool.risk,
                     node,
                 });
             }
@@ -172,6 +226,7 @@ fn mount_element(
     element: &Element,
     semantics: &mut Vec<Semantic>,
     actions: &mut Vec<ActionRef>,
+    agent_actions: &mut Vec<AgentActionRef>,
 ) -> Result<NodeId, FormaError> {
     let node = engine.tree.create_node();
     link(engine, parent, node)?;
@@ -184,7 +239,7 @@ fn mount_element(
         });
     }
     for child in &element.children {
-        mount_view(engine, Some(node), child, semantics, actions)?;
+        mount_view(engine, Some(node), child, semantics, actions, agent_actions)?;
     }
     Ok(node)
 }
@@ -266,13 +321,22 @@ fn diff_view(
     node: NodeId,
     semantics: &mut Vec<Semantic>,
     actions: &mut Vec<ActionRef>,
+    agent_actions: &mut Vec<AgentActionRef>,
 ) -> Result<(), FormaError> {
     match (old, new) {
         (View::Text(_), View::Text(new_text)) => {
             update_text(engine, node, new_text, semantics);
         }
         (View::Element(old_element), View::Element(new_element)) => {
-            diff_element(engine, old_element, new_element, node, semantics, actions)?;
+            diff_element(
+                engine,
+                old_element,
+                new_element,
+                node,
+                semantics,
+                actions,
+                agent_actions,
+            )?;
         }
         (View::ScrollView(old_scroll), View::ScrollView(new_scroll)) => {
             diff_element(
@@ -282,6 +346,7 @@ fn diff_view(
                 node,
                 semantics,
                 actions,
+                agent_actions,
             )?;
             pin_children_against_shrink(engine, node);
         }
@@ -289,10 +354,26 @@ fn diff_view(
             // 按钮的节点形状是「容器 + 标签文本」;按展开后的元素做差量。
             let old_element = old_button.to_element();
             let new_element = new_button.to_element();
-            diff_element(engine, &old_element, &new_element, node, semantics, actions)?;
+            diff_element(
+                engine,
+                &old_element,
+                &new_element,
+                node,
+                semantics,
+                actions,
+                agent_actions,
+            )?;
             if let Some(name) = &new_button.action {
                 actions.push(ActionRef {
                     name: name.clone(),
+                    node,
+                });
+            }
+            if let Some(tool) = &new_button.agent {
+                agent_actions.push(AgentActionRef {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    risk: tool.risk,
                     node,
                 });
             }
@@ -314,6 +395,7 @@ fn diff_element(
     node: NodeId,
     semantics: &mut Vec<Semantic>,
     actions: &mut Vec<ActionRef>,
+    agent_actions: &mut Vec<AgentActionRef>,
 ) -> Result<(), FormaError> {
     apply_element_style(engine, node, new_element);
     if !new_element.name.is_empty() {
@@ -341,6 +423,7 @@ fn diff_element(
             child_node,
             semantics,
             actions,
+            agent_actions,
         )?;
     }
     // 形状变化:从分歧点起整体替换(保证后续子节点序号稳定)。
@@ -348,7 +431,7 @@ fn diff_element(
         engine.tree.remove_subtree(stale)?;
     }
     for child in &new_element.children[prefix..] {
-        mount_view(engine, Some(node), child, semantics, actions)?;
+        mount_view(engine, Some(node), child, semantics, actions, agent_actions)?;
     }
     Ok(())
 }
@@ -358,7 +441,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::view::{Button, ScrollView, Text};
+    use crate::view::{AgentActionTool, Button, ScrollView, Text};
     use forma_engine::EngineInput;
     use forma_kernel::{InputSource, ReactiveGraph};
     use forma_layout::Point;
@@ -609,5 +692,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mounted.semantics[0].name, "更新后列表");
+    }
+
+    #[test]
+    fn mount_registers_agent_action_metadata() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let tool =
+            AgentActionTool::new("increment", RiskTier::ReversibleMutation).description("计数加一");
+        let view = View::Button(Button::new("加一").agent_action(tool));
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        assert_eq!(mounted.agent_actions.len(), 1);
+        let action = &mounted.agent_actions[0];
+        assert_eq!(action.name, "increment");
+        assert_eq!(action.description, "计数加一");
+        assert_eq!(action.risk, RiskTier::ReversibleMutation);
+        assert_eq!(action.node, mounted.root);
+    }
+
+    #[test]
+    fn update_replaces_agent_action_name() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mut mounted = mount(
+            &mut engine,
+            Some(root),
+            &View::Button(
+                Button::new("旧").agent_action(AgentActionTool::new("old", RiskTier::ReadOnly)),
+            ),
+        )
+        .unwrap();
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Button(
+                Button::new("新").agent_action(AgentActionTool::new("new", RiskTier::Destructive)),
+            ),
+        )
+        .unwrap();
+        assert_eq!(mounted.agent_actions.len(), 1);
+        assert_eq!(mounted.agent_actions[0].name, "new");
+        assert_eq!(mounted.agent_actions[0].risk, RiskTier::Destructive);
     }
 }

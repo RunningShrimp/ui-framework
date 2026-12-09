@@ -4,7 +4,7 @@
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
 use forma_design::{ScrollOrientation, ScrollViewProps};
-use forma_kernel::Role;
+use forma_kernel::{RiskTier, Role};
 
 /// 主轴方向(容器子项排列)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -241,6 +241,39 @@ impl Text {
     }
 }
 
+/// 按钮的 UI-as-API 声明:同一交互同时暴露给人类点击与 AI Agent 工具调用。
+///
+/// 规范锚点:core-engine §7.2 `agentAction(...)`,ai-native §2.3 族 2
+/// `forma/invoke_agent_action`(`Destructive` 必挂 HITL 审批盾)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentActionTool {
+    /// 行动名(全局唯一,宿主映射为 MCP 工具名)。
+    pub name: String,
+    /// 一句可读描述(AI 选工具依据,不得为空)。
+    pub description: String,
+    /// 风险分级(ReadOnly/ReversibleMutation/Destructive)。
+    pub risk: RiskTier,
+}
+
+impl AgentActionTool {
+    /// 新建声明(名字 + 风险分级;描述随后用 [`Self::description`] 补)。
+    #[must_use]
+    pub fn new(name: impl Into<String>, risk: RiskTier) -> Self {
+        Self {
+            name: name.into(),
+            description: String::new(),
+            risk,
+        }
+    }
+
+    /// 补描述。
+    #[must_use]
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+}
+
 /// 按钮快捷件(M1:标签 + 强调底色 + 白字;回调在 M2)。
 #[derive(Clone, Debug)]
 pub struct Button {
@@ -252,6 +285,8 @@ pub struct Button {
     pub label_color: [u8; 4],
     /// 行动名(宿主/`bind` 据此把闭包挂到点击上;`None` 表示无行为)。
     pub action: Option<String>,
+    /// UI-as-API 声明(可同时暴露给 AI Agent;`None` 表示仅人类可点)。
+    pub agent: Option<AgentActionTool>,
 }
 
 impl Button {
@@ -268,6 +303,7 @@ impl Button {
             fill: Self::ACCENT,
             label_color: Self::ON_ACCENT,
             action: None,
+            agent: None,
         }
     }
 
@@ -282,6 +318,13 @@ impl Button {
     #[must_use]
     pub fn action(mut self, name: impl Into<String>) -> Self {
         self.action = Some(name.into());
+        self
+    }
+
+    /// 挂 UI-as-API 声明(与 [`Self::action`] 独立:前者给 Agent,后者给 `bind`)。
+    #[must_use]
+    pub fn agent_action(mut self, tool: AgentActionTool) -> Self {
+        self.agent = Some(tool);
         self
     }
 

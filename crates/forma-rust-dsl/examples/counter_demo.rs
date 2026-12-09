@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use forma_engine::{EngineInput, FrameEngine};
-use forma_kernel::{EventType, InputSource, ReactiveGraph};
+use forma_kernel::{EventType, InputSource, ReactiveGraph, RiskTier};
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
 use forma_rust_dsl::prelude::*;
@@ -33,11 +33,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .padding(20.0)
             .push(Text::title("Forma-Rust 前端"))
             .push(Text::new(format!("点击 {} 次", count.get()?)))
-            .push(Button::new("加一").action("inc")),
+            .push(
+                Button::new("加一").action("inc").agent_action(
+                    AgentActionTool::new("increment", RiskTier::ReversibleMutation)
+                        .description("把点击计数加一"),
+                ),
+            ),
     );
 
+    // UI-as-API:宿主把 agent_actions 映射为 MCP 工具(此处打印清单)。
     let root = engine.tree.create_node();
     let mut mounted = mount(&mut engine, Some(root), &view)?;
+    for tool in &mounted.agent_actions {
+        println!(
+            "[agent] forma/invoke_agent_action name={} risk={:?} desc={}",
+            tool.name, tool.risk, tool.description
+        );
+    }
     let action = mounted.actions[0].clone();
     let count_in = count.clone();
     bind(&mut engine, &action, move || {

@@ -17,16 +17,16 @@ pub mod mount;
 pub mod scope;
 pub mod view;
 
-pub use mount::{ActionRef, Mounted, Semantic, bind, mount, update};
+pub use mount::{ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, update};
 pub use scope::{Binding, MemoBinding, Scope};
-pub use view::{Button, Direction, Element, Text, TextKind, View};
+pub use view::{AgentActionTool, Button, Direction, Element, Text, TextKind, View};
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
 pub mod prelude {
     pub use super::{
-        ActionRef, Binding, Button, Direction, Element, MemoBinding, Mounted, Scope, Semantic,
-        Text, TextKind, View, bind, mount, update,
+        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Direction, Element,
+        MemoBinding, Mounted, Scope, Semantic, Text, TextKind, View, bind, mount, update,
     };
     pub use forma_engine::FrameEngine;
-    pub use forma_kernel::{FormaError, Role};
+    pub use forma_kernel::{FormaError, RiskTier, Role};
 }
