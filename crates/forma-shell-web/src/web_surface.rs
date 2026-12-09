@@ -290,6 +290,15 @@ impl WebSurface {
         std::mem::take(&mut self.queues.borrow_mut().inputs)
     }
 
+    /// 排空自上次调用以来的壳事件(组合输入/尺寸/焦点/重绘)。
+    ///
+    /// IME 组合与窗口级事件走的是这一条队列:宿主每帧必须逐条
+    /// [`forma_shell::apply_event`](forma_shell::apply_event),只取
+    /// [`Self::take_inputs`] 会丢掉组合输入。
+    pub fn take_events(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.queues.borrow_mut().events)
+    }
+
     /// 画布元素(供宿主绑定 `CanvasTarget` 时复用)。
     #[must_use]
     pub fn canvas(&self) -> &HtmlCanvasElement {

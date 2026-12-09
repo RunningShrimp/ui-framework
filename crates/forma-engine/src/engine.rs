@@ -722,7 +722,7 @@ impl FrameEngine {
 
     /// 对当前焦点节点应用文本编辑按键(宿主/P0 调用;文本 M8.2)。
     pub fn apply_text_key_to_focus(&mut self, key: Key, shift: bool) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.apply_text_key(node, key, shift)
@@ -945,6 +945,29 @@ impl FrameEngine {
         self.text_redo.get(&node).is_some_and(|s| !s.is_empty())
     }
 
+    /// 焦点节点的编辑目标:焦点若是交互容器(如 `input`),下沉到其文本叶子。
+    ///
+    /// 宿主把焦点放在容器上(无障碍名/角色在容器),文本编辑却发生在叶子上;
+    /// 组合输入与直接键入都必须按此解析,否则容器焦点下编辑静默无效。
+    fn text_edit_target(&self, node: NodeId) -> Option<NodeId> {
+        if self.leaf_texts.contains_key(&node) {
+            return Some(node);
+        }
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            let Ok(children) = self.tree.children(current) else {
+                continue;
+            };
+            for child in children {
+                if self.leaf_texts.contains_key(&child) {
+                    return Some(child);
+                }
+                stack.push(child);
+            }
+        }
+        None
+    }
+
     /// 开始输入法组合(文本 M8.4):记录组合前快照与预编辑区间(选区或光标处)。
     pub fn begin_composition(&mut self, node: NodeId) -> bool {
         let Some(leaf) = self.leaf_texts.get(&node) else {
@@ -1078,7 +1101,7 @@ impl FrameEngine {
 
     /// 向焦点文本节点开始输入法组合(宿主调用;文本 M8.4)。
     pub fn begin_composition_to_focus(&mut self) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.begin_composition(node)
@@ -1086,7 +1109,7 @@ impl FrameEngine {
 
     /// 更新焦点文本节点的预编辑文本(宿主调用;文本 M8.4)。
     pub fn update_composition_to_focus(&mut self, preedit: &str) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.update_composition(node, preedit)
@@ -1094,7 +1117,7 @@ impl FrameEngine {
 
     /// 提交焦点文本节点的组合文本(宿主调用;文本 M8.4)。
     pub fn commit_composition_to_focus(&mut self, final_text: &str) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.commit_composition(node, final_text)
@@ -1102,7 +1125,7 @@ impl FrameEngine {
 
     /// 取消焦点文本节点的组合(宿主调用;文本 M8.4)。
     pub fn cancel_composition_to_focus(&mut self) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.cancel_composition(node)
@@ -1110,7 +1133,7 @@ impl FrameEngine {
 
     /// 向焦点文本节点插入字符(宿主调用;文本 M8.3)。
     pub fn insert_text_to_focus(&mut self, text: &str) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.insert_text(node, text)
@@ -1186,13 +1209,14 @@ impl FrameEngine {
             Some(Key::Enter) => {
                 if let Some(focused) = self.ax.focus() {
                     // 多行文本:Enter 插入硬换行(独立撤销步,文本 M8.4)。
-                    if self
-                        .leaf_texts
-                        .get(&focused)
-                        .is_some_and(|leaf| leaf.multiline)
+                    if let Some(leaf) = self.text_edit_target(focused)
+                        && self
+                            .leaf_texts
+                            .get(&leaf)
+                            .is_some_and(|item| item.multiline)
                     {
-                        self.last_edit.remove(&focused);
-                        self.insert_text(focused, "\n");
+                        self.last_edit.remove(&leaf);
+                        self.insert_text(leaf, "\n");
                         return Ok(());
                     }
                     self.bus
@@ -1203,8 +1227,8 @@ impl FrameEngine {
             Some(Key::Space) => {
                 if let Some(focused) = self.ax.focus() {
                     // 文本编辑:空格是输入字符而非激活(文本 M8.4)。
-                    if self.leaf_texts.contains_key(&focused) {
-                        self.insert_text(focused, " ");
+                    if let Some(leaf) = self.text_edit_target(focused) {
+                        self.insert_text(leaf, " ");
                         return Ok(());
                     }
                     self.bus
@@ -2619,6 +2643,49 @@ mod tests {
         assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab");
         assert_eq!(engine.caret.get(&node).copied(), Some(2));
         assert!(!engine.can_undo_text(node), "取消不应产生撤销步");
+    }
+
+    // 文本 M8.4b:焦点在 input 容器上时,组合输入必须下沉到文本叶子。
+    #[test]
+    fn composition_commits_into_focused_container_leaf() {
+        let mut engine = FrameEngine::new(viewport());
+        let leaf = text_with(&mut engine, "ab");
+        let input = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(input, leaf, InsertPos::Append)
+            .unwrap();
+        engine.ax.register(input, Role::TextInput, "昵称").unwrap();
+        engine.ax.set_focus(Some(input)).expect("焦点可设");
+        engine.set_text_caret(leaf, 2);
+        assert!(engine.begin_composition_to_focus());
+        assert!(engine.update_composition_to_focus("ni"));
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "abni");
+        assert!(engine.commit_composition_to_focus("你"));
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab你");
+    }
+
+    // 文本 M8.4b:容器焦点下空格同样下沉到文本叶子。
+    #[test]
+    fn space_inserts_into_focused_container_leaf() {
+        let mut engine = FrameEngine::new(viewport());
+        let leaf = text_with(&mut engine, "ab");
+        let input = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(input, leaf, InsertPos::Append)
+            .unwrap();
+        engine.ax.register(input, Role::TextInput, "昵称").unwrap();
+        engine.ax.set_focus(Some(input)).expect("焦点可设");
+        engine.set_text_caret(leaf, 2);
+        engine
+            .tick_with_inputs(
+                &ReactiveGraph::new(),
+                input,
+                &[key_input(Key::Space, false)],
+            )
+            .unwrap();
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab ");
     }
 
     // 文本 M8.4:更新预编辑时原位替换,不累积。

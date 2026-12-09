@@ -39,6 +39,10 @@ struct Demo {
 impl Demo {
     /// 单帧:输入 → P0..P7 → 状态变化时重建子树 → 回读 → 呈现。
     fn frame(&mut self) -> Result<(), forma_kernel::FormaError> {
+        // 两条队列:组合输入等窗口级事件先落到引擎,再消费本帧输入。
+        for event in self.surface.take_events() {
+            forma_shell::apply_event(&mut self.engine, &event);
+        }
         let inputs = self.surface.take_inputs();
         self.engine
             .tick_with_inputs(&self.graph, self.root, &inputs)?;
@@ -74,6 +78,7 @@ fn build_view(count: &Binding<u32>) -> View {
                     .push(Button::new("加一").action("inc"))
                     .push(Button::new("重置")),
             )
+            .push(Input::new("昵称", "ab").fill([255, 255, 255, 255]))
             .push(rows),
     )
 }
@@ -147,6 +152,38 @@ fn start_impl() -> Result<(), JsValue> {
 pub fn tick() -> Result<(), JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => demo.borrow_mut().frame().map_err(err),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:返回「焦点 + 文本输入内容/光标/锚点」(M8.4 组合输入 E2E 验证用)。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_text() -> Result<String, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => {
+            let demo = demo.borrow();
+            let engine = &demo.engine;
+            let focus = engine.ax.focus();
+            let input = engine
+                .ax
+                .entries()
+                .find(|(_, e)| e.role == forma_kernel::Role::TextInput)
+                .map(|(node, _)| node);
+            let leaf = input.and_then(|node| {
+                engine
+                    .tree
+                    .children(node)
+                    .ok()
+                    .and_then(|children| children.first().copied())
+            });
+            let content = leaf
+                .and_then(|node| engine.leaf_texts.get(&node).map(|t| t.content.clone()))
+                .unwrap_or_default();
+            let caret = leaf.and_then(|node| engine.caret.get(&node).copied());
+            Ok(format!(
+                "focus={focus:?} input={input:?} content={content:?} caret={caret:?}"
+            ))
+        }
         None => Err(JsValue::from_str("demo 未初始化")),
     })
 }
