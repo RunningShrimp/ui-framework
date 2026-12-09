@@ -32,6 +32,12 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 - 测试行为化命名(如 `diamond_dependency_evaluates_each_node_once`),一个测试只验证一个行为,放 `#[cfg(test)] mod tests`(允许 unwrap/expect)。
 - 新增外部依赖必须先在此登记理由;kernel 现状:零依赖。
 
+## 外部依赖登记
+
+| crate | 宿主 crate | 理由(规范锚点) |
+| --- | --- | --- |
+| `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |
+
 ## 目录速览
 
 `docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 实现

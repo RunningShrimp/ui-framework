@@ -1,0 +1,386 @@
+//! 零拷贝布局适配器(core-engine §4.4 + 总纲 L77):为内核保留树直接实现 Taffy 树 Trait。
+//!
+//! 全程零中间树拷贝:遍历/风格/计算都直接打到 `NodeArena` + [`StyleTable`],
+//! 结果经 `set_unrounded_layout`/`set_final_layout` 原地写回 [`LayoutCacheTable`]。
+//! L-M1 叶子无文本测量(空测量闭包,样式驱动尺寸);L-M2 接 Parley。
+
+use crate::cache::LayoutCacheTable;
+use core::cell::Cell;
+use forma_kernel::{FormaError, NodeArena, NodeId};
+use std::collections::BTreeMap;
+use taffy::{
+    AvailableSpace, CacheTree, CoreStyle, Display, Layout, LayoutBlockContainer,
+    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    NodeId as TaffyNodeId, RoundTree, RunMode, Size, Style, TraversePartialTree, TraverseTree,
+    compute_block_layout, compute_flexbox_layout, compute_grid_layout, compute_leaf_layout,
+    compute_root_layout, round_layout,
+};
+
+/// 每节点布局风格表:内核 `NodeId` → Taffy `Style`。
+/// `taffy::Style` 自身实现全部 Style Trait,getter 克隆返回即零包装开销。
+pub type StyleTable = BTreeMap<NodeId, Style>;
+
+/// 内核 `NodeId{index,generation}` → Taffy `NodeId(u64)`。
+fn pack(id: NodeId) -> TaffyNodeId {
+    TaffyNodeId::new(((u64::from(id.generation)) << 32) | u64::from(id.index))
+}
+
+/// Taffy `NodeId` → 内核 `NodeId`(双射反解)。
+fn unpack(id: TaffyNodeId) -> NodeId {
+    let raw = u64::from(id);
+    NodeId {
+        index: raw as u32,
+        generation: (raw >> 32) as u32,
+    }
+}
+
+/// 树 + 风格表 + 缓存表的三方借用合体,实现全部 Taffy 树 Trait。
+pub(crate) struct LayoutWorld<'a> {
+    tree: &'a NodeArena,
+    styles: &'a StyleTable,
+    cache: &'a mut LayoutCacheTable,
+    /// 遍历途中 `children()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
+    /// `run_layout` 收口成 `Err(FormaError::StaleNode)`。
+    broken: Cell<bool>,
+}
+
+impl LayoutWorld<'_> {
+    fn kernel_id(&self, id: TaffyNodeId) -> NodeId {
+        unpack(id)
+    }
+
+    fn style_for(&self, id: NodeId) -> Style {
+        // 树中节点缺风格 = 调用方契约缺口;落默认风格保持确定性(测试与冷启动路径)。
+        self.styles.get(&id).cloned().unwrap_or_default()
+    }
+}
+
+impl TraversePartialTree for LayoutWorld<'_> {
+    type ChildIter<'a>
+        = std::vec::IntoIter<TaffyNodeId>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, parent_node_id: TaffyNodeId) -> Self::ChildIter<'_> {
+        match self.tree.children(self.kernel_id(parent_node_id)) {
+            Ok(children) => children
+                .into_iter()
+                .map(pack)
+                .collect::<Vec<_>>()
+                .into_iter(),
+            Err(_) => {
+                self.broken.set(true);
+                Vec::new().into_iter()
+            }
+        }
+    }
+
+    fn child_count(&self, parent_node_id: TaffyNodeId) -> usize {
+        match self.tree.child_count(self.kernel_id(parent_node_id)) {
+            Ok(count) => count as usize,
+            Err(_) => {
+                self.broken.set(true);
+                0
+            }
+        }
+    }
+
+    fn get_child_id(&self, parent_node_id: TaffyNodeId, child_index: usize) -> TaffyNodeId {
+        match self.tree.children(self.kernel_id(parent_node_id)) {
+            Ok(children) => children
+                .into_iter()
+                .nth(child_index)
+                .map(pack)
+                .unwrap_or_else(|| {
+                    self.broken.set(true);
+                    TaffyNodeId::new(u64::MAX)
+                }),
+            Err(_) => {
+                self.broken.set(true);
+                TaffyNodeId::new(u64::MAX)
+            }
+        }
+    }
+}
+
+impl LayoutPartialTree for LayoutWorld<'_> {
+    type CoreContainerStyle<'a>
+        = Style
+    where
+        Self: 'a;
+
+    type CustomIdent = <Style as CoreStyle>::CustomIdent;
+
+    fn get_core_container_style(&self, node_id: TaffyNodeId) -> Self::CoreContainerStyle<'_> {
+        self.style_for(self.kernel_id(node_id))
+    }
+
+    fn set_unrounded_layout(&mut self, node_id: TaffyNodeId, layout: &Layout) {
+        self.cache
+            .unrounded
+            .insert(self.kernel_id(node_id), *layout);
+    }
+
+    fn compute_child_layout(&mut self, node_id: TaffyNodeId, inputs: LayoutInput) -> LayoutOutput {
+        let kernel_id = self.kernel_id(node_id);
+        let style = self.style_for(kernel_id);
+
+        // Display::None:零布局,不递归(隐藏子树)。
+        if style.display == Display::None {
+            self.cache.unrounded.insert(kernel_id, Layout::new());
+            return LayoutOutput::from_outer_size(Size::ZERO);
+        }
+        // 叶子(L-M1 无子节点):样式驱动尺寸,空测量闭包;L-M2 在此接 Parley 文本测量。
+        if self.tree.child_count(kernel_id).unwrap_or(0) == 0 {
+            return compute_leaf_layout(inputs, &style, |_, _| 0.0, |_, _| Size::ZERO);
+        }
+        // 容器:按 display 分派三种算法(§4.4)。
+        match style.display {
+            Display::Grid => compute_grid_layout(self, node_id, inputs),
+            Display::Block => compute_block_layout(self, node_id, inputs),
+            _ => compute_flexbox_layout(self, node_id, inputs),
+        }
+    }
+}
+
+impl TraverseTree for LayoutWorld<'_> {}
+
+impl LayoutFlexboxContainer for LayoutWorld<'_> {
+    type FlexboxContainerStyle<'a>
+        = Style
+    where
+        Self: 'a;
+    type FlexboxItemStyle<'a>
+        = Style
+    where
+        Self: 'a;
+
+    fn get_flexbox_container_style(&self, node_id: TaffyNodeId) -> Self::FlexboxContainerStyle<'_> {
+        self.style_for(self.kernel_id(node_id))
+    }
+
+    fn get_flexbox_child_style(&self, child_node_id: TaffyNodeId) -> Self::FlexboxItemStyle<'_> {
+        self.style_for(self.kernel_id(child_node_id))
+    }
+}
+
+impl LayoutGridContainer for LayoutWorld<'_> {
+    type GridContainerStyle<'a>
+        = Style
+    where
+        Self: 'a;
+    type GridItemStyle<'a>
+        = Style
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, node_id: TaffyNodeId) -> Self::GridContainerStyle<'_> {
+        self.style_for(self.kernel_id(node_id))
+    }
+
+    fn get_grid_child_style(&self, child_node_id: TaffyNodeId) -> Self::GridItemStyle<'_> {
+        self.style_for(self.kernel_id(child_node_id))
+    }
+}
+
+impl LayoutBlockContainer for LayoutWorld<'_> {
+    type BlockContainerStyle<'a>
+        = Style
+    where
+        Self: 'a;
+    type BlockItemStyle<'a>
+        = Style
+    where
+        Self: 'a;
+
+    fn get_block_container_style(&self, node_id: TaffyNodeId) -> Self::BlockContainerStyle<'_> {
+        self.style_for(self.kernel_id(node_id))
+    }
+
+    fn get_block_child_style(&self, child_node_id: TaffyNodeId) -> Self::BlockItemStyle<'_> {
+        self.style_for(self.kernel_id(child_node_id))
+    }
+}
+
+impl CacheTree for LayoutWorld<'_> {
+    fn cache_get(
+        &self,
+        node_id: TaffyNodeId,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        run_mode: RunMode,
+    ) -> Option<LayoutOutput> {
+        self.cache.measure_get(
+            self.kernel_id(node_id),
+            known_dimensions,
+            available_space,
+            run_mode,
+        )
+    }
+
+    fn cache_store(
+        &mut self,
+        node_id: TaffyNodeId,
+        known_dimensions: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        run_mode: RunMode,
+        layout_output: LayoutOutput,
+    ) {
+        self.cache.measure_store(
+            self.kernel_id(node_id),
+            known_dimensions,
+            available_space,
+            run_mode,
+            layout_output,
+        );
+    }
+
+    fn cache_clear(&mut self, node_id: TaffyNodeId) {
+        self.cache.measure_clear(self.kernel_id(node_id));
+    }
+}
+
+impl RoundTree for LayoutWorld<'_> {
+    fn get_unrounded_layout(&self, node_id: TaffyNodeId) -> Layout {
+        self.cache
+            .unrounded_layout(self.kernel_id(node_id))
+            .unwrap_or_default()
+    }
+
+    fn set_final_layout(&mut self, node_id: TaffyNodeId, layout: &Layout) {
+        self.cache
+            .final_layout
+            .insert(self.kernel_id(node_id), *layout);
+    }
+}
+
+/// 对根执行一次完整布局(§4.4):测量 + 子树递归 + 像素取整,结果写回 `cache`。
+///
+/// P3 卫生:本函数只读树与风格表,不触碰业务 Signal;驱动范围裁剪(dirty 子树)
+/// 由调用方(内核 `FrameScheduler`)在 P3 相位承担,L-M1 全树运行。
+pub fn run_layout(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    cache: &mut LayoutCacheTable,
+) -> Result<(), FormaError> {
+    // 根有效性:未知/过期句柄直接透传内核错误。
+    tree.flags(root)?;
+
+    let mut world = LayoutWorld {
+        tree,
+        styles,
+        cache,
+        broken: Cell::new(false),
+    };
+    // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
+    // set_unrounded_layout 写回(compute_cached_layout 不做这两件事)。
+    compute_root_layout(
+        &mut world,
+        pack(root),
+        Size {
+            width: AvailableSpace::Definite(viewport.width),
+            height: AvailableSpace::Definite(viewport.height),
+        },
+    );
+    round_layout(&mut world, pack(root));
+
+    if world.broken.get() {
+        return Err(FormaError::StaleNode);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // 行为化测试允许断言式解包
+    use super::*;
+    use forma_kernel::InsertPos;
+    use taffy::{Dimension, FlexDirection};
+
+    fn leaf(
+        tree: &mut NodeArena,
+        parent: NodeId,
+        styles: &mut StyleTable,
+        w: f32,
+        h: f32,
+    ) -> NodeId {
+        let id = tree.create_node();
+        tree.insert_child(parent, id, InsertPos::Append).unwrap();
+        styles.insert(
+            id,
+            Style {
+                size: Size {
+                    width: Dimension::length(w),
+                    height: Dimension::length(h),
+                },
+                ..Style::default()
+            },
+        );
+        id
+    }
+
+    // §4.4 零拷贝通路冒烟:行向 flex 两个 50px 子节点,x 落在 0/50。
+    #[test]
+    fn flex_row_positions_children() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        );
+        let a = leaf(&mut tree, root, &mut styles, 50.0, 50.0);
+        let b = leaf(&mut tree, root, &mut styles, 50.0, 50.0);
+
+        let mut cache = LayoutCacheTable::new();
+        run_layout(
+            &tree,
+            root,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+            &styles,
+            &mut cache,
+        )
+        .unwrap();
+
+        assert_eq!(cache.final_layout(a).unwrap().location.x, 0.0);
+        assert_eq!(cache.final_layout(b).unwrap().location.x, 50.0);
+        assert_eq!(cache.final_layout(root).unwrap().size.width, 100.0);
+    }
+
+    // 未知根句柄透传内核错误(代际校验是内核 flags 的职责)。
+    #[test]
+    fn run_layout_rejects_unknown_root() {
+        let tree = NodeArena::new();
+        let ghost = NodeId {
+            index: 9999,
+            generation: 7,
+        };
+        let mut cache = LayoutCacheTable::new();
+        assert!(
+            run_layout(
+                &tree,
+                ghost,
+                Size {
+                    width: 100.0,
+                    height: 100.0
+                },
+                &StyleTable::new(),
+                &mut cache
+            )
+            .is_err()
+        );
+    }
+}
