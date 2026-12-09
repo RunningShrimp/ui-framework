@@ -5,6 +5,7 @@
 //!
 //! 模块:
 //! - [`primitives`]:四族原语目录 + SurfaceRole/MaterialTier + AX 角色与焦点策略映射;
+//! - [`scroll`]:滚动容器契约(方向/间距/滚轮步进/AX 角色与焦点);
 //! - [`state`]:交互原语的无头行为状态机(事件驱动、边界校验、AX 状态对齐)。
 //!
 //! 设计文档:`docs/design/PHASE-2-PRIMITIVES-M1-DETAILED-DESIGN.md`。
@@ -15,6 +16,7 @@ extern crate alloc;
 pub mod dlp;
 pub mod environment;
 pub mod primitives;
+pub mod scroll;
 pub mod state;
 pub mod typography;
 
@@ -30,6 +32,7 @@ pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,
 };
+pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
     ActionPhase, ActionTriggerState, OverlayState, SegmentedSelectionState, SelectionControlState,
     SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
