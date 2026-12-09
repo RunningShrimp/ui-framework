@@ -151,16 +151,26 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                     &style,
                     |_, _| 0.0,
                     |known, available| {
-                        // 确定宽 > 折行约束;否则自然测量。available_space 兜底父约束。
-                        let width = known
-                            .width
-                            .or(match available.width {
-                                AvailableSpace::Definite(w) => Some(w),
-                                _ => None,
-                            })
-                            .filter(|w| *w > 0.0);
-                        let (w, h) =
-                            bridge.measure(&query.content, query.font_size, query.weight, width);
+                        // MinContent 求最窄断行宽(row/flex 收缩的 flex base);
+                        // 其余情形:确定宽优先,available 兜底父约束,否则自然测量(§4.4)。
+                        let (w, h) = if known.width.is_none()
+                            && matches!(available.width, AvailableSpace::MinContent)
+                        {
+                            bridge.measure_min_content(
+                                &query.content,
+                                query.font_size,
+                                query.weight,
+                            )
+                        } else {
+                            let width = known
+                                .width
+                                .or(match available.width {
+                                    AvailableSpace::Definite(w) => Some(w),
+                                    _ => None,
+                                })
+                                .filter(|w| *w > 0.0);
+                            bridge.measure(&query.content, query.font_size, query.weight, width)
+                        };
                         Size {
                             width: w,
                             height: h,

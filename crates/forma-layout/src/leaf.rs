@@ -37,6 +37,14 @@ pub trait LeafTextBridge {
         weight: u16,
         available: Option<f32>,
     ) -> (f32, f32);
+
+    /// 最小内容宽度测量(§4.4 两遍测量):返回最窄可断行宽与其折行高度。
+    ///
+    /// 默认退化为自然测量;真实适配器(forma-engine)按断行点精确实现,
+    /// 让文本在紧凑的 row/flex 布局中可以被压缩并按最终宽度重新折行。
+    fn measure_min_content(&mut self, text: &str, font_size: f32, weight: u16) -> (f32, f32) {
+        self.measure(text, font_size, weight, None)
+    }
 }
 
 /// 行为化测试桩:文本表驱动,固定度量(每字符 0.5×字号行宽,行高 1.4×)。

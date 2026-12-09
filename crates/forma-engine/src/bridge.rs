@@ -55,6 +55,21 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
         };
         (width, m.height)
     }
+
+    /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
+    /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
+    fn measure_min_content(&mut self, text: &str, font_size: f32, weight: u16) -> (f32, f32) {
+        let spec = TextStyleSpec {
+            font_size,
+            weight,
+            stack: FontStack::EmbeddedNotoSans,
+            line_height_px: None,
+        };
+        let natural = self.text.measure(text, &spec, None);
+        let min_width = natural.min_content_width.max(1.0);
+        let wrapped = self.text.measure(text, &spec, Some(min_width));
+        (min_width, wrapped.height)
+    }
 }
 
 #[cfg(test)]
@@ -81,6 +96,19 @@ mod tests {
             m.line_count, 1,
             "measured width {w} must hold the whole line"
         );
+    }
+
+    // §4.4:最小内容宽必须比自然宽窄,且按最窄断行宽折行后高度变大。
+    #[test]
+    fn min_content_measure_is_narrower_and_wraps() {
+        let mut engine = TextEngine::new();
+        let texts = BTreeMap::new();
+        let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
+        let text = "这是一段很长的中文说明文字用来验证最小内容宽度与折行高度";
+        let (natural_w, natural_h) = adapter.measure(text, 14.0, 400, None);
+        let (min_w, min_h) = adapter.measure_min_content(text, 14.0, 400);
+        assert!(min_w < natural_w, "min {min_w} 应小于 natural {natural_w}");
+        assert!(min_h > natural_h, "min 高度 {min_h} 应大于单行 {natural_h}");
     }
 
     #[test]

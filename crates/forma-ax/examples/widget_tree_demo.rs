@@ -173,6 +173,17 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         .ax
         .register(subtitle, Role::Text, "同一棵组件树,两套皮肤")?;
 
+    // §4.4 两遍测量演示:容器定宽 → 长文本自动折行,按真实行数占高度。
+    let paragraph = text_node(
+        engine,
+        card,
+        tokens,
+        TextRole::Body,
+        "这是一段用于验证两遍测量的长文本:容器宽度固定,文本应当自动折行并按真实行数占高度,不再与下一行重叠。",
+        Some(tokens.colors.text_muted),
+    )?;
+    engine.ax.register(paragraph, Role::Text, "两遍测量说明")?;
+
     let button = add_node(
         engine,
         Some(card),

@@ -20,6 +20,9 @@ use forma_text::{FontStack, TextEngine, TextStyleSpec};
 use crate::bridge::TextBridgeAdapter;
 use crate::render::NullBackend;
 
+/// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
+const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
+
 /// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
 #[derive(Debug, Clone, Copy)]
 pub struct EngineInput {
@@ -284,6 +287,49 @@ impl FrameEngine {
                 line_height_px,
             },
         );
+    }
+
+    /// §4.4 两遍测量判定:按每个文本叶子的**最终布局宽度**复测,折行高度
+    /// 与布局高度相差超过迟滞阈值即返回 `true`(触发清缓存重排一次)。
+    ///
+    /// 跳过:非文本叶子、无最终布局、内容宽 ≤0、样式写死高度(Height::Length)。
+    fn needs_text_resettle(&mut self) -> bool {
+        let ids: Vec<NodeId> = self.leaf_texts.keys().copied().collect();
+        for node in ids {
+            let Some(leaf) = self.leaf_texts.get(&node) else {
+                continue;
+            };
+            let Some(layout) = self.cache.final_layout(node) else {
+                continue;
+            };
+            if self
+                .styles
+                .get(&node)
+                .is_some_and(|style| !style.size.height.is_auto())
+            {
+                continue;
+            }
+            let available = (layout.size.width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            if available <= 0.0 {
+                continue;
+            }
+            let spec = TextStyleSpec {
+                font_size: leaf.font_size,
+                weight: leaf.weight,
+                stack: FontStack::EmbeddedNotoSans,
+                line_height_px: None,
+            };
+            let measured = self.text.measure(&leaf.content, &spec, Some(available));
+            if (measured.height - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
+                return true;
+            }
+        }
+        false
     }
 
     /// P3 之后刷新文本节点字形轮廓(P5 场景消费)。
@@ -598,46 +644,55 @@ impl FrameEngine {
         // P3:布局迟滞循环;起守卫禁写业务 Signal(§4.1)。
         self.scheduler.advance_to(FramePhase::LayoutTextCoPass)?;
         graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
-        let mut prev_size: Option<(f32, f32)> = None;
         let mut layout_err: Option<FormaError> = None;
-        let layout_passes = run_layout_passes(|_round| {
-            let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts);
-            if let Err(e) = run_layout_with_text(
-                &self.tree,
-                root,
-                self.viewport,
-                &self.styles,
-                &mut self.cache,
-                Some(&mut bridge),
-                None,
-            ) {
-                layout_err = Some(e);
-                return PassOutcome::Stable;
-            }
-            let (w, h) = match self.cache.final_layout(root) {
-                Some(l) => (l.size.width, l.size.height),
-                None => return PassOutcome::Stable,
-            };
-            match prev_size {
-                None => {
-                    prev_size = Some((w, h));
-                    PassOutcome::Changed(0.0)
+        let mut layout_passes = 0u32;
+        let mut settle_round = 0u32;
+        loop {
+            let mut prev_size: Option<(f32, f32)> = None;
+            layout_passes += run_layout_passes(|_round| {
+                let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts);
+                if let Err(e) = run_layout_with_text(
+                    &self.tree,
+                    root,
+                    self.viewport,
+                    &self.styles,
+                    &mut self.cache,
+                    Some(&mut bridge),
+                    None,
+                ) {
+                    layout_err = Some(e);
+                    return PassOutcome::Stable;
                 }
-                Some((pw, ph)) => {
-                    let delta = (w - pw).abs().max((h - ph).abs());
-                    prev_size = Some((w, h));
-                    if delta <= LAYOUT_HYSTERESIS_DP {
-                        PassOutcome::Stable
-                    } else {
-                        PassOutcome::Changed(delta)
+                let (w, h) = match self.cache.final_layout(root) {
+                    Some(l) => (l.size.width, l.size.height),
+                    None => return PassOutcome::Stable,
+                };
+                match prev_size {
+                    None => {
+                        prev_size = Some((w, h));
+                        PassOutcome::Changed(0.0)
+                    }
+                    Some((pw, ph)) => {
+                        let delta = (w - pw).abs().max((h - ph).abs());
+                        prev_size = Some((w, h));
+                        if delta <= LAYOUT_HYSTERESIS_DP {
+                            PassOutcome::Stable
+                        } else {
+                            PassOutcome::Changed(delta)
+                        }
                     }
                 }
+            })?;
+            if let Some(e) = layout_err.take() {
+                return Err(e);
             }
-        });
-        if let Some(e) = layout_err {
-            return Err(e);
+            settle_round += 1;
+            // P4 前置两遍测量:最终宽度下文本高度失配 → 清缓存重排一次(§4.4)。
+            if settle_round > MAX_TEXT_SETTLE_ROUNDS || !self.needs_text_resettle() {
+                break;
+            }
+            self.cache.clear();
         }
-        let layout_passes = layout_passes?;
         self.refresh_glyphs(root);
 
         // P4:人体工学几何守卫(M1 占位,管线不跳相)。
@@ -685,6 +740,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use forma_kernel::{InsertPos, Role};
+    use forma_layout::Dimension;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -864,6 +920,127 @@ mod tests {
     }
 
     // 详设 §7-1/2:tick 走完主链产出报告;固定树首轮即收敛(轮数 ≥1 且 ≤4)。
+    // §4.4 两遍测量:row 内长文本按 MinContent 收缩,最终宽度下折行高度被重测,
+    // 不再以单行高度占位(否则与下一行重叠 / 撑破容器)。
+    #[test]
+    fn long_text_in_row_shrinks_and_wraps_instead_of_overflowing() {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        let button = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine
+            .tree
+            .insert_child(root, button, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(300.0),
+                    height: Dimension::auto(),
+                },
+                flex_direction: forma_layout::FlexDirection::Row,
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                flex_shrink: 1.0,
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            button,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(90.0),
+                    height: Dimension::length(32.0),
+                },
+                flex_shrink: 0.0,
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(
+            text,
+            "这是一段很长的中文说明文字用来验证行内收缩后换行高度是否被重新测量而不是按单行占位",
+            14.0,
+            400,
+            None,
+        );
+        engine.tick(&graph, root).unwrap();
+        let text_layout = engine.cache.final_layout(text).unwrap();
+        let root_layout = engine.cache.final_layout(root).unwrap();
+        assert!(
+            text_layout.size.width <= 210.5,
+            "文本必须收缩到按钮之外的空间,实际 {}",
+            text_layout.size.width
+        );
+        assert!(
+            text_layout.size.height > 40.0,
+            "多行文本高度必须重测,实际 {}",
+            text_layout.size.height
+        );
+        assert!(
+            text_layout.location.x + text_layout.size.width <= root_layout.size.width + 0.5,
+            "文本右缘不得溢出 row"
+        );
+    }
+
+    // 定宽 column 内长文本:布局高度 = 折行后高度(多行),而非单行。
+    #[test]
+    fn long_text_in_fixed_width_column_gets_wrapped_height() {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                flex_direction: forma_layout::FlexDirection::Column,
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(
+            text,
+            "这是一段很长的中文说明文字用来验证定宽列内文本按折行高度占位而不是按单行高度",
+            14.0,
+            400,
+            None,
+        );
+        engine.tick(&graph, root).unwrap();
+        let text_layout = engine.cache.final_layout(text).unwrap();
+        let root_layout = engine.cache.final_layout(root).unwrap();
+        assert!(
+            text_layout.size.height > 40.0,
+            "定宽列内文本应为多行高度,实际 {}",
+            text_layout.size.height
+        );
+        assert!(
+            (root_layout.size.height - text_layout.size.height).abs() < 1.0,
+            "列高度应包住文本折行高度"
+        );
+    }
+
     #[test]
     fn tick_drives_phases_and_converges_within_cap() {
         let mut engine = FrameEngine::new(viewport());
