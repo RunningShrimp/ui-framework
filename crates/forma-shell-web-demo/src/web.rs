@@ -1,0 +1,143 @@
+//! wasm 门面:绑定画布 → 首帧;帧循环由宿主页面驱动(`tick()`)。
+//!
+//! 设计取舍:demo 直接持有 [`FrameEngine`](forma_engine::FrameEngine)(不经
+//! `ShellRuntime`)——运行时的窗口表把引擎封装在私有字段里,而本 demo 需要在
+//! 信号变化时对同一引擎做 `update` 重建子树;平台边界(输入/呈现)仍全部走
+//! `WebSurface` + `CanvasTarget` 两个真实后端。
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use forma_engine::FrameEngine;
+use forma_kernel::ReactiveGraph;
+use forma_layout::Size;
+use forma_render::CpuBackend;
+use forma_rust_dsl::prelude::*;
+use forma_shell::PresentTarget;
+use forma_shell_web::{CanvasTarget, WebSurface};
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
+
+use crate::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
+
+// 单线程 wasm 下的 demo 持有(宿主 JS 每帧调用 `tick()` 驱动)。
+thread_local! {
+    static DEMO: RefCell<Option<Rc<RefCell<Demo>>>> = const { RefCell::new(None) };
+}
+
+/// demo 状态:引擎、图、视图快照、两个平台对象。
+struct Demo {
+    engine: FrameEngine,
+    graph: ReactiveGraph,
+    root: forma_kernel::NodeId,
+    mounted: Mounted,
+    count: Binding<u32>,
+    last_count: u32,
+    surface: WebSurface,
+    target: CanvasTarget,
+}
+
+impl Demo {
+    /// 单帧:输入 → P0..P7 → 状态变化时重建子树 → 回读 → 呈现。
+    fn frame(&mut self) -> Result<(), forma_kernel::FormaError> {
+        let inputs = self.surface.take_inputs();
+        self.engine
+            .tick_with_inputs(&self.graph, self.root, &inputs)?;
+
+        let count = self.count.get().unwrap_or(self.last_count);
+        if count != self.last_count {
+            self.last_count = count;
+            let view = build_view(&self.count);
+            update(&mut self.engine, &mut self.mounted, &view)?;
+            self.engine.tick(&self.graph, self.root)?;
+        }
+
+        let frame = self.engine.capture_rgba()?;
+        self.target.present(&frame)?;
+        Ok(())
+    }
+}
+
+/// 视图树:标题 + 说明 + 计数 + 按钮。
+fn build_view(count: &Binding<u32>) -> View {
+    let n = count.get().unwrap_or(0);
+    View::Element(
+        Element::column(12.0)
+            .padding(20.0)
+            .push(Text::title("FormaUI · Web E2E"))
+            .push(Text::new("WebSurface input -> P0..P7 -> CanvasTarget"))
+            .push(Text::new(format!("Clicks: {n}")))
+            .push(Button::new("Add one").action("inc")),
+    )
+}
+
+/// 入口(`#[wasm_bindgen(start)]`,模块实例化即执行)。
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() -> Result<(), JsValue> {
+    start_impl()
+}
+
+/// 启动主体:平台附着 → 视图挂载 → 首帧 → rAF 循环。
+fn start_impl() -> Result<(), JsValue> {
+    let surface = WebSurface::attach("stage").map_err(err)?;
+    let target = CanvasTarget::attach("stage")?;
+    target.set_backing_size(VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+
+    let mut engine = FrameEngine::new(Size {
+        width: VIEWPORT_WIDTH as f32,
+        height: VIEWPORT_HEIGHT as f32,
+    });
+    engine.backend = Box::new(CpuBackend::new(
+        VIEWPORT_WIDTH as u16,
+        VIEWPORT_HEIGHT as u16,
+    ));
+    let graph = ReactiveGraph::new();
+    let cx = Scope::new(&graph);
+    let count = cx.signal(0u32).map_err(err)?;
+
+    let root = engine.tree.create_node();
+    let view = build_view(&count);
+    let mut mounted = mount(&mut engine, Some(root), &view).map_err(err)?;
+    let action = mounted
+        .actions
+        .first()
+        .cloned()
+        .ok_or_else(|| JsValue::from_str("按钮行动未注册"))?;
+    let count_in = count.clone();
+    bind(&mut engine, &action, move || {
+        let _ = count_in.set(count_in.get().unwrap_or(0) + 1);
+    })
+    .map_err(err)?;
+
+    let mut demo = Demo {
+        engine,
+        graph,
+        root,
+        mounted,
+        count,
+        last_count: 0,
+        surface,
+        target,
+    };
+    // 先同步渲染首帧,避免 rAF 前白屏。
+    demo.frame().map_err(err)?;
+
+    DEMO.with(|d| *d.borrow_mut() = Some(Rc::new(RefCell::new(demo))));
+    Ok(())
+}
+
+/// 宿主每帧调用:消费输入 → 引擎一帧 → 呈现(`requestAnimationFrame` 由页面驱动)。
+///
+/// 把帧调度交给宿主 JS 是 Web 后端的常规集成方式;wasm 侧只暴露单帧推进。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn tick() -> Result<(), JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => demo.borrow_mut().frame().map_err(err),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// [`forma_kernel::FormaError`] → `JsValue` 错误。
+fn err(e: forma_kernel::FormaError) -> JsValue {
+    JsValue::from_str(&format!("{e:?}"))
+}

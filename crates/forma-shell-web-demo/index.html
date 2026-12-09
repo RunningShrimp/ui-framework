@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FormaUI · Web 端到端 demo</title>
+  <style>
+    body {
+      margin: 0;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      background: #f4f5f7;
+      font-family: system-ui, -apple-system, "PingFang SC", sans-serif;
+    }
+    #stage {
+      width: 480px;
+      height: 320px;
+      background: #ffffff;
+      border-radius: 8px;
+      box-shadow: 0 2px 16px rgba(0, 0, 0, 0.12);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="480" height="320"></canvas>
+  <script type="module">
+    // `#[wasm_bindgen(start)]` 在 init() 内执行;帧调度由页面驱动(每帧调 `tick()`)。
+    window.__forma_boot = "importing";
+    import("./pkg12/forma_shell_web_demo.js?v=14").then((m) => {
+      window.__forma = m;
+      window.__forma_boot = "imported";
+      return m.default().then(() => {
+        window.__forma_boot = "ready";
+        const loop = () => {
+          try { m.tick(); } catch (e) { console.error("FormaUI tick 失败:", e); }
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+        // 隐藏页/后台标签会暂停 rAF(dsh 内嵌浏览器窗口不可见时),用定时器兜底驱动。
+        setInterval(() => {
+          if (document.hidden) {
+            try { m.tick(); } catch (e) { console.error("FormaUI tick 失败:", e); }
+          }
+        }, 200);
+      });
+    }).catch((err) => {
+      window.__forma_boot = "error";
+      console.error("FormaUI wasm 启动失败:", err);
+      document.body.insertAdjacentHTML(
+        "beforeend",
+        `<pre style="color:#b00;margin-top:16px">${String(err)}</pre>`,
+      );
+    });
+  </script>
+</body>
+</html>

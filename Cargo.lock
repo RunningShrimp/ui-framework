@@ -313,6 +313,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-shell-web-demo"
+version = "0.1.0"
+dependencies = [
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-rust-dsl",
+ "forma-shell",
+ "forma-shell-web",
+ "js-sys",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "forma-text"
 version = "0.1.0"
 dependencies = [

@@ -460,6 +460,11 @@ impl FrameEngine {
             };
             self.bus
                 .dispatch(&self.tree, input.event_type, input.source, target)?;
+            // 平台惯例:浏览器在 pointerup 后补发 click;同目标补派一次 (§4.1 P0)。
+            if input.event_type == EventType::PointerUp {
+                self.bus
+                    .dispatch(&self.tree, EventType::Click, input.source, target)?;
+            }
             if input.event_type == EventType::Wheel {
                 self.scroll_wheel(root, input.at, input.delta)?;
             }
@@ -698,6 +703,45 @@ mod tests {
         assert_eq!(report.frame, 1, "预热帧后本帧 frame=1");
         assert_eq!(report.layout_passes, 1);
         assert_eq!(*hits.borrow(), 1, "P0 派发恰触发一次目标段监听器");
+    }
+
+    // 平台惯例:pointerup 后引擎补派 click(浏览器同目标 click 语义)。
+    #[test]
+    fn pointer_up_synthesizes_click_on_same_target() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let b = engine.tree.children(root).unwrap()[1];
+        let clicks = Rc::new(RefCell::new(0u32));
+        let sink = clicks.clone();
+        engine
+            .bus
+            .add_listener(
+                b,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        *clicks.borrow_mut() = 0;
+        engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::PointerUp,
+                    source: InputSource::Human,
+                    at: Point { x: 60.0, y: 10.0 },
+                    delta: 0.0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(*clicks.borrow(), 1, "pointerup 合成 click 触发一次监听器");
     }
 
     // 详设 §8/EI-07:审批盾保护节点拒绝 Agent 合成输入,帧被熔断。
