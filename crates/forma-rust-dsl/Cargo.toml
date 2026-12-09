@@ -6,9 +6,13 @@ rust-version.workspace = true
 description = "FormaUI Forma-Rust 前端:同构 DSL(core-engine §7.2 示例 B 的可运行子集;M1 挂载 + M2 增量更新与事件)"
 publish = false
 
+[features]
+default = ["cjk-segmentation"]
+cjk-segmentation = ["forma-engine/cjk-segmentation"]
+
 [dependencies]
 forma-design = { path = "../forma-design" }
-forma-engine = { path = "../forma-engine" }
+forma-engine = { path = "../forma-engine", default-features = false }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 

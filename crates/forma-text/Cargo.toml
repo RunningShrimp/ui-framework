@@ -3,9 +3,16 @@ name = "forma-text"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["cjk-segmentation"]
+# CJK 词典分词(ICU4X complex scripts):宿主/桌面默认开启;
+# wasm 构建可经 forma-engine 关闭该特性,省 ~3MB 体积(行内折行退化为逐字符断行)。
+cjk-segmentation = ["parley/complex-scripts"]
+
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }
-parley = { version = "0.14.0", features = ["complex-scripts"] }
+# 说明:parley 0.14 的 complex-scripts 需显式开启(否则 ICU 缺 CJ 词典,告警 NotoSans 分词缺失)。
+parley = { version = "0.14.0" }
 ttf-parser = "0.25"
 
 [lints]

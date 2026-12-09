@@ -10,13 +10,13 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-forma-engine = { path = "../forma-engine" }
+forma-engine = { path = "../forma-engine", default-features = false }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 forma-render = { path = "../forma-render" }
-forma-rust-dsl = { path = "../forma-rust-dsl" }
-forma-shell = { path = "../forma-shell" }
-forma-shell-web = { path = "../forma-shell-web" }
+forma-rust-dsl = { path = "../forma-rust-dsl", default-features = false }
+forma-shell = { path = "../forma-shell", default-features = false }
+forma-shell-web = { path = "../forma-shell-web", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"

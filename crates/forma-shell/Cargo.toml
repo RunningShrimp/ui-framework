@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 description = "FormaUI 壳层 L1:窗口生命周期、事件泵与表面抽象(无头实现先行)"
 
+[features]
+default = ["cjk-segmentation"]
+cjk-segmentation = ["forma-engine/cjk-segmentation"]
+
 [dependencies]
-forma-engine = { path = "../forma-engine" }
+forma-engine = { path = "../forma-engine", default-features = false }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 

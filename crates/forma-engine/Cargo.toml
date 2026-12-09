@@ -6,10 +6,15 @@ rust-version.workspace = true
 description = "FormaUI frame-loop orchestrator (ADR-005): L2 底座帧循环总编,依赖收口 kernel+layout+text"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["cjk-segmentation"]
+# 透传 forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
+cjk-segmentation = ["forma-text/cjk-segmentation"]
+
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
-forma-text = { path = "../forma-text" }
+forma-text = { path = "../forma-text", default-features = false }
 
 [lints]
 workspace = true
