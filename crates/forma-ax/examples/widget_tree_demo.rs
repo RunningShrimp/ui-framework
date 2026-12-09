@@ -9,7 +9,9 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
+use forma_ax::typography::text_style;
 use forma_design::dlp::{CjkPack, DefaultPack, DesignLanguagePack, Tokens};
+use forma_design::typography::TextRole;
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::{
@@ -112,8 +114,9 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
     let title = text_node(
         engine,
         root,
+        tokens,
+        TextRole::Title,
         "FormaUI 组件树演示",
-        tokens.type_scale.title,
         Some(tokens.colors.text),
     )?;
     engine
@@ -149,8 +152,9 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
     let card_title = text_node(
         engine,
         card,
+        tokens,
+        TextRole::Body,
         "语义原语 × DLP × 引擎",
-        tokens.type_scale.body,
         Some(tokens.colors.text),
     )?;
     engine
@@ -160,8 +164,9 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
     let subtitle = text_node(
         engine,
         card,
+        tokens,
+        TextRole::Caption,
         "同一棵组件树,两套皮肤",
-        tokens.type_scale.caption,
         Some(tokens.colors.text_muted),
     )?;
     engine
@@ -184,7 +189,14 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         Some(tokens.colors.accent),
     )?;
     engine.ax.register(button, Role::Button, "运行")?;
-    let button_label = text_node(engine, button, "运行", 14, Some(tokens.colors.on_accent))?;
+    let button_label = text_node(
+        engine,
+        button,
+        tokens,
+        TextRole::Body,
+        "运行",
+        Some(tokens.colors.on_accent),
+    )?;
     engine
         .ax
         .register(button_label, Role::Text, "运行按钮标签")?;
@@ -192,8 +204,9 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
     let footer = text_node(
         engine,
         root,
+        tokens,
+        TextRole::Caption,
         "P0→P7 单帧闭环 · 无平台窗口",
-        tokens.type_scale.caption,
         Some(tokens.colors.text_muted),
     )?;
     engine.ax.register(footer, Role::Text, "单帧闭环说明")?;
@@ -224,12 +237,20 @@ fn add_node(
 fn text_node(
     engine: &mut FrameEngine,
     parent: NodeId,
+    tokens: &Tokens,
+    role: TextRole,
     text: &str,
-    font_size: u16,
     color: Option<[u8; 4]>,
 ) -> Result<NodeId, FormaError> {
+    let style = text_style(tokens, role);
     let node = add_node(engine, Some(parent), Style::default(), color)?;
-    engine.set_leaf_text(node, text, f32::from(font_size), 400);
+    engine.set_leaf_text(
+        node,
+        text,
+        style.font_size,
+        style.weight,
+        style.line_height_px,
+    );
     Ok(node)
 }
 

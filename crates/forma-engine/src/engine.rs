@@ -113,6 +113,7 @@ impl FrameEngine {
         text: impl Into<String>,
         font_size: f32,
         weight: u16,
+        line_height_px: Option<f32>,
     ) {
         self.leaf_texts.insert(
             node,
@@ -120,6 +121,7 @@ impl FrameEngine {
                 content: text.into(),
                 font_size,
                 weight,
+                line_height_px,
             },
         );
     }
@@ -154,6 +156,7 @@ impl FrameEngine {
                     font_size: leaf.font_size,
                     weight: leaf.weight,
                     stack: FontStack::EmbeddedNotoSans,
+                    line_height_px: None,
                 };
                 let paths = self.text.outline(
                     &leaf.content,

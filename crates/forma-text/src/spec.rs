@@ -16,6 +16,8 @@ pub struct TextStyleSpec {
     pub weight: u16,
     /// 字体栈选择。
     pub stack: FontStack,
+    /// 行高(px);`None` 用字体度量默认。DLP 行高百分比由适配层折算。
+    pub line_height_px: Option<f32>,
 }
 
 impl TextStyleSpec {
@@ -25,6 +27,7 @@ impl TextStyleSpec {
             font_size: 16.0,
             weight: 400,
             stack: FontStack::EmbeddedNotoSans,
+            line_height_px: None,
         }
     }
 }

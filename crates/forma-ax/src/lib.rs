@@ -3,16 +3,18 @@
 //! 把内核三基元(`@eN` 紧凑树、accesskit 语义树、HITL 台账)包装为 Agent 可调用的
 //! [`AxServer`]。M1 只做工具面内核;JSON-RPC 传输层属 AX-M2。
 //!
-//! 依赖收口:kernel + layout + engine;禁依赖 harness/test/shell/前端。
+//! 依赖收口:kernel + layout + engine + design + text(排版适配);禁依赖 harness/test/shell/前端。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod server;
 pub mod transport;
+pub mod typography;
 
 pub use server::AxServer;
 pub use transport::{AxTransport, StdioTransport};
+pub use typography::text_style;
 
 use forma_engine::FrameEngine;
 use forma_kernel::{

@@ -197,6 +197,7 @@ dependencies = [
  "forma-kernel",
  "forma-layout",
  "forma-render",
+ "forma-text",
  "png",
  "serde_json",
 ]

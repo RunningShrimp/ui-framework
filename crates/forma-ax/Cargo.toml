@@ -13,9 +13,8 @@ serde_json = "1"
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 forma-engine = { path = "../forma-engine" }
-
-[dev-dependencies]
 forma-design = { path = "../forma-design" }
+forma-text = { path = "../forma-text" }
 
 [lints]
 workspace = true

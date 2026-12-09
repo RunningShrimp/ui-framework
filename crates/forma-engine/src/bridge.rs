@@ -42,6 +42,7 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
             font_size,
             weight,
             stack: FontStack::EmbeddedNotoSans,
+            line_height_px: None,
         };
         let m = self.text.measure(text, &spec, available);
         (m.width, m.height)
@@ -66,6 +67,7 @@ mod tests {
                 content: "hello".to_string(),
                 font_size: 16.0,
                 weight: 400,
+                line_height_px: None,
             },
         );
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
@@ -93,6 +95,7 @@ mod tests {
                 font_size: 16.0,
                 weight: 400,
                 stack: FontStack::EmbeddedNotoSans,
+                line_height_px: None,
             };
             let m = engine.measure("hello", &spec, None);
             (m.width, m.height)

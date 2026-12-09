@@ -16,6 +16,7 @@ pub mod dlp;
 pub mod environment;
 pub mod primitives;
 pub mod state;
+pub mod typography;
 
 pub use dlp::{
     CjkPack, Colors, DefaultPack, DesignLanguagePack, MaterialSpec, Motion, SlotDirective,
@@ -33,3 +34,4 @@ pub use state::{
     ActionPhase, ActionTriggerState, OverlayState, SegmentedSelectionState, SelectionControlState,
     SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
 };
+pub use typography::TextRole;

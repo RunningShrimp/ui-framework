@@ -19,6 +19,8 @@ pub struct LeafText {
     pub font_size: f32,
     /// 字重(100–900)。
     pub weight: u16,
+    /// 行高(px);`None` 用字体度量默认。DLP 行高百分比折算后经此进入文本层。
+    pub line_height_px: Option<f32>,
 }
 
 /// 调度层注入的叶子文本桥:内容查询 + 测量,两步分离。
@@ -62,6 +64,7 @@ impl LeafTextBridge for MockBridge {
             content: content.clone(),
             font_size: 16.0,
             weight: 400,
+            line_height_px: None,
         })
     }
 

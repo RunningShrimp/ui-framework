@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use parley::{
-    FontContext, FontFamily, GenericFamily, LayoutContext, StyleProperty,
+    FontContext, FontFamily, GenericFamily, LayoutContext, LineHeight, StyleProperty,
     fontique::{Blob, FontWeight},
 };
 
@@ -145,6 +145,9 @@ impl TextEngine {
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
             spec.weight,
         ))));
+        if let Some(px) = spec.line_height_px {
+            builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(px)));
+        }
         builder.build(text)
     }
 
