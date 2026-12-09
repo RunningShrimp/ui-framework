@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }
-parley = "0.14.0"
+parley = { version = "0.14.0", features = ["complex-scripts"] }
 ttf-parser = "0.25"
 
 [lints]
