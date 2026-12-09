@@ -124,6 +124,13 @@ pub(crate) fn event_key_code(event: &NSEvent) -> u16 {
     event.keyCode()
 }
 
+/// `Shift` 是否按下(Shift+Tab 反向遍历焦点)。
+pub(crate) fn event_shift(event: &NSEvent) -> bool {
+    event
+        .modifierFlags()
+        .contains(objc2_app_kit::NSEventModifierFlags::Shift)
+}
+
 pub(crate) fn window_visible(window: &NSWindow) -> bool {
     window.isVisible()
 }

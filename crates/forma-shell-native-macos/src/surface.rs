@@ -97,8 +97,16 @@ impl MacSurface {
                 y,
                 delta_y: ffi::event_scroll_y(event),
             }),
-            NSEventType::KeyDown => map_key(event).map(|key| NativeEvent::KeyPressed { id, key }),
-            NSEventType::KeyUp => map_key(event).map(|key| NativeEvent::KeyReleased { id, key }),
+            NSEventType::KeyDown => map_key(event).map(|key| NativeEvent::KeyPressed {
+                id,
+                key,
+                shift: ffi::event_shift(event),
+            }),
+            NSEventType::KeyUp => map_key(event).map(|key| NativeEvent::KeyReleased {
+                id,
+                key,
+                shift: ffi::event_shift(event),
+            }),
             _ => None,
         };
         if let Some(native) = native {

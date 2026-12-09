@@ -140,6 +140,8 @@ pub enum NativeEvent {
         id: WindowId,
         /// 键位。
         key: NativeKey,
+        /// Shift 组合(Shift+Tab 反向遍历焦点,M6)。
+        shift: bool,
     },
     /// 键盘抬起。
     KeyReleased {
@@ -147,6 +149,8 @@ pub enum NativeEvent {
         id: WindowId,
         /// 键位。
         key: NativeKey,
+        /// Shift 组合。
+        shift: bool,
     },
 }
 
@@ -245,12 +249,14 @@ pub fn input_event(event: &NativeEvent) -> Option<EngineInput> {
             delta: delta_y,
             ..make(EventType::Wheel, Point { x, y })
         }),
-        NativeEvent::KeyPressed { key, .. } => Some(EngineInput {
+        NativeEvent::KeyPressed { key, shift, .. } => Some(EngineInput {
             key: Some(key.to_kernel()),
+            shift,
             ..make(EventType::KeyDown, Point { x: 0.0, y: 0.0 })
         }),
-        NativeEvent::KeyReleased { key, .. } => Some(EngineInput {
+        NativeEvent::KeyReleased { key, shift, .. } => Some(EngineInput {
             key: Some(key.to_kernel()),
+            shift,
             ..make(EventType::KeyUp, Point { x: 0.0, y: 0.0 })
         }),
         NativeEvent::Open { .. }
@@ -286,6 +292,19 @@ mod tests {
         );
     }
 
+    // M7.2b:Shift+Tab(焦点反向遍历)必须把 Shift 带进引擎输入。
+    #[test]
+    fn shift_tab_propagates_shift_flag() {
+        let input = input_event(&NativeEvent::KeyPressed {
+            id: WindowId(1),
+            key: NativeKey::Tab,
+            shift: true,
+        })
+        .expect("键事件应翻译");
+        assert_eq!(input.key, Some(Key::Tab));
+        assert!(input.shift, "Shift+Tab 必须携带 shift");
+    }
+
     #[test]
     fn pointer_press_translates_to_pointer_down_at_position() {
         let event = NativeEvent::PointerPressed {
@@ -314,10 +333,12 @@ mod tests {
         let tab = input_event(&NativeEvent::KeyPressed {
             id: WindowId(1),
             key: NativeKey::Tab,
+            shift: false,
         })
         .expect("键事件应翻译");
         assert_eq!(tab.event_type, EventType::KeyDown);
         assert_eq!(tab.key, Some(Key::Tab));
+        assert!(!tab.shift, "普通 Tab 不应带 Shift");
     }
 
     #[test]

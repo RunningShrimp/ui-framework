@@ -8,9 +8,10 @@
 fn main() -> Result<(), forma_kernel::FormaError> {
     use std::time::{Duration, Instant};
 
-    use forma_engine::FrameEngine;
-    use forma_kernel::ReactiveGraph;
-    use forma_layout::Size;
+    use forma_engine::{EngineInput, FrameEngine};
+    use forma_kernel::events::EventType;
+    use forma_kernel::{InputSource, Key, ReactiveGraph};
+    use forma_layout::{Point, Size};
     use forma_render::{CpuBackend, encode_png};
     use forma_rust_dsl::mount;
     use forma_rust_dsl::view::{Button, Element, Text, View};
@@ -51,6 +52,10 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     });
     engine.backend = Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16));
     let mounted = mount(&mut engine, None, &view)?;
+    // 语义登记(与 web demo 同口径):交互节点必须入无障碍树,Tab 才能遍历到。
+    for sem in &mounted.semantics {
+        engine.ax.register(sem.node, sem.role, &sem.name)?;
+    }
     runtime.attach(id, engine, mounted.root)?;
 
     let started = Instant::now();
@@ -66,6 +71,21 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             native.iter().filter_map(input_event).collect()
         };
         runtime.tick_with_inputs(id, &graph, &inputs)?;
+        if !snapshot_saved && std::env::var_os("FORMA_SNAPSHOT").is_some() {
+            // 快照前合成一次 Tab:验证「原生键事件→焦点遍历→聚焦环」可渲染。
+            runtime.tick_with_inputs(
+                id,
+                &graph,
+                &[EngineInput {
+                    event_type: EventType::KeyDown,
+                    source: InputSource::Human,
+                    at: Point { x: 0.0, y: 0.0 },
+                    delta: 0.0,
+                    key: Some(Key::Tab),
+                    shift: false,
+                }],
+            )?;
+        }
         if !snapshot_saved
             && std::env::var_os("FORMA_SNAPSHOT").is_some()
             && let Some(engine) = runtime.engine_mut(id)

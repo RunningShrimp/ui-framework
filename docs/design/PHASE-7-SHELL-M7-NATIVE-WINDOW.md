@@ -57,3 +57,18 @@ platform event → NativeEvent → shell_event/input_event → (队列 | tick_wi
   - 系统 `screencapture` 需「屏幕录制」权限,CI/无头环境改用 snapshot hook 取帧;
   - ICU4X 缺 CJK 分词数据(`No segmentation model for complex script: Chinese/Japanese`),中英混排的长短句折行不稳定 → M3 适配器已对定宽测量加 0.5px 余量(`constrained_measure_pads_width_so_last_glyph_does_not_wrap`),demo 文案暂用 ASCII 规避;根治(嵌 CJK 分词模型/自定义断行)列后续文本里程碑;
   - 仅 macOS;Win32(C++/COM)/Android(JNI)/GNOME/Windows/Mobile 由 M7.3+ 按同一 `NativeEvent` 契约补齐。
+
+## 6b. M7.2b 补充：Shift 组合与焦点可见性（2026-12-10）
+
+- **Shift 传播**：`NativeEvent::KeyPressed/KeyReleased` 增 `shift: bool`；macOS 后端从
+  `NSEvent.modifierFlags` 读 `NSEventModifierFlags::Shift`（`ffi::event_shift`），
+  `input_event` 原样带入 `EngineInput.shift` → `EngineInput` 已在 M6 支持
+  `Tab`/`Shift+Tab` 焦点遍历。
+- **焦点可见性**：`forma-engine` 的 `collect_scene` 已为焦点节点绘制 2px 聚焦环
+  （`focus_ring_color`，默认 ink）；原生示例在语义登记后合成一次 `Tab`，快照
+  `target/native-window-frame.png` 可见按钮四周墨色聚焦环，证明
+  「原生键事件 → 焦点遍历 → 聚焦环绘制」全链路成立。
+- **语义登记**：`mount` 不自动登记无障碍语义；宿主（示例/演示）必须在 attach 前
+  逐条 `engine.ax.register(node, role, name)`，否则 Tab 无可遍历节点。
+- **验证**：macOS 316 测试 + podman Linux 316 全绿；wasm32 目标构建绿；
+  已知限制不变（ICU4X 缺 CJK 分词、screencapture 无屏幕录制权限）。
