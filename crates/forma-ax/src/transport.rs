@@ -4,6 +4,7 @@
 //! 不新增工具逻辑。传输抽象 [`AxTransport`] 一行为一个消息,stdio 实现
 //! [`StdioTransport`] 供真实宿主使用,内存实现供测试。
 
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
 use forma_kernel::{FormaError, PayloadValue};
@@ -47,6 +48,51 @@ impl<R: BufRead, W: Write> AxTransport for StdioTransport<R, W> {
         self.writer.write_all(line.as_bytes())?;
         self.writer.write_all(b"\n")?;
         self.writer.flush()
+    }
+}
+
+/// 内存传输:非 stdio 宿主(HTTP/WebSocket/内嵌调用)与测试的落点。
+///
+/// 输入行先进先出读出,输出按行累积。宿主可把一条报文 `push_line` 后调用
+/// [`GovernedSession::handle_request`] 取单条响应,也可交给 `serve` 跑完整流。
+#[derive(Clone, Debug, Default)]
+pub struct MemoryTransport {
+    input: VecDeque<String>,
+    output: Vec<String>,
+}
+
+impl MemoryTransport {
+    /// 空传输。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加一行输入。
+    pub fn push_line(&mut self, line: impl Into<String>) {
+        self.input.push_back(line.into());
+    }
+
+    /// 取走已写出的全部输出行。
+    pub fn take_output(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.output)
+    }
+
+    /// 已写出的输出行(只读)。
+    #[must_use]
+    pub fn output(&self) -> &[String] {
+        &self.output
+    }
+}
+
+impl AxTransport for MemoryTransport {
+    fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
+        Ok(self.input.pop_front())
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), std::io::Error> {
+        self.output.push(line.to_owned());
+        Ok(())
     }
 }
 
@@ -148,6 +194,13 @@ impl AxServer {
             }
         }
         Ok(())
+    }
+
+    /// 处理一条消息并序列化为响应字符串(非 stdio 宿主:HTTP/WS 每请求调用一次)。
+    #[must_use]
+    pub fn handle_request(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<String> {
+        self.handle_line(ctx, line)
+            .map(|response| serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()))
     }
 
     fn tools_list_result(&self) -> Value {
@@ -254,6 +307,13 @@ impl GovernedSession {
             }
         }
         Ok(())
+    }
+
+    /// 处理一条消息并序列化为响应字符串(非 stdio 宿主入口)。
+    #[must_use]
+    pub fn handle_request(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<String> {
+        self.handle_line(ctx, line)
+            .map(|response| serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()))
     }
 
     /// 处理一行 JSON-RPC:`tools/call` 走治理门,其余委托 [`AxServer::handle_line`]。
@@ -407,7 +467,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::governance::AuditVerdict;
-    use crate::{AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE};
+    use crate::{
+        AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE,
+        TOOL_INVOKE_AGENT_ACTION,
+    };
     use forma_engine::FrameEngine;
     use forma_kernel::extension::RiskTier;
     use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
@@ -873,5 +936,69 @@ mod tests {
         assert_eq!(transport.output.len(), 2);
         assert!(transport.output[0].contains("\"result\""));
         assert!(transport.output[1].contains("\"tools\""));
+    }
+
+    #[test]
+    fn memory_transport_reuses_governed_session_without_stdio() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let mut transport = MemoryTransport::new();
+        transport.push_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        );
+        transport.push_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+        session.serve(&mut ctx, &mut transport).unwrap();
+        let out = transport.take_output();
+        assert_eq!(out.len(), 2);
+        let init: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+        let list: Value = serde_json::from_str(&out[1]).unwrap();
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn memory_transport_routes_destructive_call_through_governance() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": TOOL_INVOKE_AGENT_ACTION, "arguments": { "action": "demo" } },
+        });
+        let reply = session.handle_request(&mut ctx, &req.to_string()).unwrap();
+        let value: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(value["error"]["code"], -32000);
+        assert_eq!(
+            value["error"]["data"]["forma_error"],
+            "HitlApprovalRequired"
+        );
+        let records = session.gate().audit().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verdict, AuditVerdict::Blocked);
     }
 }

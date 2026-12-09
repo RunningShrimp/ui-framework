@@ -1,0 +1,47 @@
+# AX-M8 · 传输无关的治理会话接入
+
+> 依据:ai-native §2.1(MCP 等价协议面)+ §2.3(宿主工具面)。
+> 结论:治理路径 `GovernedSession` 不再绑定 stdio;HTTP/WebSocket/内嵌宿主可按「一条报文一次调用」直接复用,行为与 stdio 完全一致。
+
+## 现状与缺口
+
+`transport.rs` 已有 [`AxTransport`] 抽象(读一行/写一行)与 `StdioTransport`,但缺两件东西:
+
+1. 一个**库内**的非 stdio 实现(此前只有测试里的 `MockTransport`);
+2. 按报文处理的便捷入口——HTTP/WS 宿主通常一次请求只能处理一行,不该被迫跑 `serve` 循环。
+
+## 新增面
+
+```rust
+// 传输实现:内存(内嵌/测试/HTTP 适配器的落点)
+let mut t = MemoryTransport::new();
+t.push_line(request_line);
+session.serve(&mut ctx, &mut t)?;           // 或逐条:
+let reply = session.handle_request(&mut ctx, line); // -> Option<String>
+
+// 非治理的纯工具面同形
+let reply = server.handle_request(&mut ctx, line);
+```
+
+- `MemoryTransport`:`push_line` / `take_output` / `output`;实现 `AxTransport`,零 I/O。
+- `AxServer::handle_request` 与 `GovernedSession::handle_request`:解析→分发→序列化一条完成;通知返回 `None`,请求返回 `Some(JSON 字符串)`。
+- 语义不变:`tools/call` 仍先过治理门(风险登记→审计→可逆事务→破坏性 HITL),未 `initialize` 仍 `-32002`;破坏性工具经 MCP 仍无证明可带、必然被拒并落审计。
+
+## 宿主接法(示例)
+
+```text
+HTTP  handler: body → session.handle_request(ctx, &body) → 200 application/json
+WS    loop:   每收到一帧 → handle_request;响应帧原样回写
+内嵌:         直接调 handle_request,不经任何 socket
+```
+
+## 验证
+
+- `memory_transport_reuses_governed_session_without_stdio`:initialize + tools/list 两条报文,协议版本协商与 9 工具目录与 stdio 一致。
+- `memory_transport_routes_destructive_call_through_governance`:`forma/invoke_agent_action`(Destructive)无证明 → `-32000` + `HitlApprovalRequired`,审计记 `Blocked` 一条。
+- 全 crate 57 测试通过;workspace 455 → 457(新增 2)。
+
+## 边界
+
+- 传输抽象是逐行文本(JSON-RPC 换行分隔);帧式传输(WebSocket binary)需宿主自行转换。
+- 并发模型未变:一个 `GovernedSession` 一次只处理一条(内部 `&mut self`);多连接需各自会话或外部串行化。
