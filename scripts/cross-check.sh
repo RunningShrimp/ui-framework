@@ -8,18 +8,26 @@
 #   - forma-runtime-ts:rquickjs-sys 需目标平台的 C 工具链(mingw/NDK),由原生 CI 矩阵覆盖;
 #   - forma-shell-web-demo:仅 wasm32;
 #   - forma-shell-native-macos:非 macOS 目标编译为空壳(cfg 门控),无需交叉检查。
+#
+# 说明:forma-shell-native-win32 在非 Windows 目标编译为空壳,列在 Windows 目标下检查;
+# 真正平台代码由 windows-gnu 目标类型检查覆盖。
 set -euo pipefail
 
 CRATES=(
   forma-kernel forma-layout forma-text forma-design forma-render
   forma-engine forma-shell forma-shell-native forma-ax forma-parity forma-shell-web
 )
+WINDOWS_EXTRA=(forma-shell-native-win32)
 TARGETS=(x86_64-pc-windows-gnu aarch64-linux-android)
 
 for target in "${TARGETS[@]}"; do
   echo "== cross-check: $target"
-  for crate in "${CRATES[@]}"; do
+  crates=("${CRATES[@]}")
+  if [[ "$target" == *windows* ]]; then
+    crates+=("${WINDOWS_EXTRA[@]}")
+  fi
+  for crate in "${crates[@]}"; do
     cargo check -q -p "$crate" --target "$target"
   done
 done
-echo "cross-check: OK (11 crates × ${#TARGETS[@]} targets)"
+echo "cross-check: OK ($(( ${#CRATES[@]} + ${#WINDOWS_EXTRA[@]} )) crate-slots × ${#TARGETS[@]} targets)"
