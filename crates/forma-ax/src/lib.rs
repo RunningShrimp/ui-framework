@@ -15,7 +15,9 @@ pub use server::AxServer;
 pub use transport::{AxTransport, StdioTransport};
 
 use forma_engine::FrameEngine;
-use forma_kernel::{FormaError, HitlLedger, NodeId, PayloadValue, ReactiveGraph, RiskTier};
+use forma_kernel::{
+    FormaError, HitlLedger, NodeId, PayloadValue, PixelBuffer, ReactiveGraph, RiskTier,
+};
 
 /// `inspect_tree` 工具名(治理规范 §2.3 工具族 1)。
 pub const TOOL_INSPECT_TREE: &str = "forma/inspect_tree";
@@ -31,6 +33,8 @@ pub const TOOL_ESCALATE_TO_HUMAN: &str = "forma/escalate_to_human";
 pub const TOOL_ADVANCE_CLOCK: &str = "forma/advance_clock";
 /// `query_telemetry` 工具名(工具族 1:遥测观测)。
 pub const TOOL_QUERY_TELEMETRY: &str = "forma/query_telemetry";
+/// `capture_frame` 工具名(工具族 4:产物导出,视觉验证)。
+pub const TOOL_CAPTURE_FRAME: &str = "forma/capture_frame";
 
 /// 一次工具调用的宿主上下文:借用收口,工具面不持有运行态。
 pub struct AxContext<'a> {
@@ -61,4 +65,51 @@ pub struct AgentActionSpec {
     pub action: String,
     /// 风险分级(决定是否挂起 HITL)。
     pub risk: RiskTier,
+}
+
+/// PNG 编码(props 只取 RGBA8 行主序;编码失败映射为 `CapabilityDenied`)。
+pub(crate) fn encode_png(buffer: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, buffer.width, buffer.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|_| png_error())?;
+        writer
+            .write_image_data(&buffer.rgba)
+            .map_err(|_| png_error())?;
+    }
+    Ok(out)
+}
+
+fn png_error() -> FormaError {
+    FormaError::CapabilityDenied {
+        extension: "ax".into(),
+        reason: "png encoding failed".into(),
+    }
+}
+
+/// 标准 base64 编码(RFC 4648,带 `=` 填充)。
+pub(crate) fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
+        out.push(if chunk.len() > 1 {
+            char::from(TABLE[((n >> 6) & 63) as usize])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(TABLE[(n & 63) as usize])
+        } else {
+            '='
+        });
+    }
+    out
 }

@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
     AccessibilityTree, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource,
-    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, ReactiveGraph, VirtualClock,
-    run_layout_passes,
+    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock, run_layout_passes,
 };
 use forma_layout::{LayoutCacheTable, LeafText, Point, Size, StyleTable, run_layout_with_text};
 use forma_text::TextEngine;
 
 use crate::bridge::TextBridgeAdapter;
-use crate::render::{NullBackend, RenderBackend};
+use crate::render::NullBackend;
 
 /// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
 #[derive(Debug, Clone, Copy)]
@@ -69,6 +69,8 @@ pub struct FrameEngine {
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
     pub last_report: Option<TickReport>,
+    /// 背景色表(节点 → 非预乘 RGBA8;P5 场景录制源,R-M1)。
+    pub colors: BTreeMap<NodeId, [u8; 4]>,
     /// 已渲染帧号。
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
@@ -91,6 +93,7 @@ impl FrameEngine {
             leaf_texts: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
+            colors: BTreeMap::new(),
             frame: 0,
             prev_snapshot: None,
         }
@@ -112,6 +115,59 @@ impl FrameEngine {
                 weight,
             },
         );
+    }
+
+    /// 录制场景帧(P5):遍历树,把颜色表命中的节点按绝对矩形展开(§5.2)。
+    pub fn record_scene(&self, root: NodeId) -> Result<RecordedSceneFrame, FormaError> {
+        let mut items = Vec::new();
+        self.collect_scene(root, 0.0, 0.0, &mut items)?;
+        Ok(RecordedSceneFrame {
+            frame_index: self.frame,
+            items,
+        })
+    }
+
+    fn collect_scene(
+        &self,
+        node: NodeId,
+        origin_x: f32,
+        origin_y: f32,
+        items: &mut Vec<SceneItem>,
+    ) -> Result<(), FormaError> {
+        let layout = self.cache.final_layout(node);
+        let (x, y, width, height) = match layout {
+            Some(l) => (
+                origin_x + l.location.x,
+                origin_y + l.location.y,
+                l.size.width,
+                l.size.height,
+            ),
+            None => (origin_x, origin_y, 0.0, 0.0),
+        };
+        if width > 0.0
+            && height > 0.0
+            && let Some(rgba) = self.colors.get(&node)
+            && rgba[3] > 0
+        {
+            items.push(SceneItem::Rect {
+                rect: Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                rgba: *rgba,
+            });
+        }
+        for child in self.tree.children(node)? {
+            self.collect_scene(child, x, y, items)?;
+        }
+        Ok(())
+    }
+
+    /// 回读最近一帧像素(全帧);后端不支持时返回 `CapabilityDenied`。
+    pub fn capture_rgba(&mut self) -> Result<PixelBuffer, FormaError> {
+        self.backend.readback_rgba(None)
     }
 
     /// 驱动一帧:P0 输入派发 → P1 flush → P2 → P3 布局迟滞 → P4 → P5 渲染
@@ -210,10 +266,11 @@ impl FrameEngine {
         self.scheduler
             .advance_to(FramePhase::ErgonomicGeometryGuard)?;
 
-        // P5:增量绘制(后端调用)。
+        // P5:增量绘制——录制场景帧(颜色表 + 布局矩形)并交后端(P5/P6 契约)。
         self.scheduler
             .advance_to(FramePhase::IncrementalPaintScene)?;
-        self.backend.render(self.frame)?;
+        let scene = self.record_scene(root)?;
+        self.backend.submit_frame(&scene)?;
 
         // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
         self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;

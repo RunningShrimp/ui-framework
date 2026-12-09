@@ -1,0 +1,13 @@
+[package]
+name = "forma-render"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI Vello CPU 无头渲染后端(L6;ADR-003/ADR-005,§5.2 契约实现)"
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
+
+[lints]
+workspace = true

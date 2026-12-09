@@ -11,4 +11,5 @@ mod render;
 
 pub use bridge::TextBridgeAdapter;
 pub use engine::{EngineInput, FrameEngine, TickReport};
-pub use render::{NullBackend, RenderBackend};
+pub use forma_kernel::RenderBackend;
+pub use render::NullBackend;

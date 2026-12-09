@@ -54,7 +54,7 @@ pub use extension::{
     EnvSignalSink, ExtensionManifest, FilePickerRequest, FrameStats, HitlApprovalProof,
     LuminanceStats, MotionPhysicsTable, NativeBackdrop, OsShellBridge, PaintContext, PayloadValue,
     PickerFuture, PixelBuffer, PlatformIdioms, PluginRegisterContext, RecordedSceneFrame, Rect,
-    RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier,
+    RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, SceneItem,
     SemanticsBuilder, ServicePlugin, Size, SurfaceRole, WindowChromeSpec, require_hitl_approval,
 };
 pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};

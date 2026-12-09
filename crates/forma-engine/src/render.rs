@@ -1,17 +1,13 @@
-//! 渲染后端抽象(详设 §5):P4 相位调用点,M1 以 [`NullBackend`] 占位。
-//!
-//! `vello_cpu` 真后端随 `crates/forma-render` 落地;本 trait 只约定帧级
-//! 同步渲染签名,不引入任何渲染依赖(ADR-005 依赖收口)。
+//! 渲染后端契约复用(ADR-005 依赖收口):`RenderBackend` 以内核 §5.2 契约为
+//! SSOT,本模块只保留 P4 占位后端 [`NullBackend`](真实 vello_cpu 后端随
+//! `crates/forma-render` 落地)。
 
-use forma_kernel::FormaError;
+use forma_kernel::{
+    BackendKind, FormaError, FrameStats, LuminanceStats, PixelBuffer, RecordedSceneFrame, Rect,
+    RenderBackend, RenderCapabilities,
+};
 
-/// P4 渲染后端契约(详设 §5)。
-pub trait RenderBackend {
-    /// 渲染第 `frame` 帧并返回渲染错误(Phase 2 M1 由 [`NullBackend`] 实现)。
-    fn render(&mut self, frame: u64) -> Result<(), FormaError>;
-}
-
-/// 占位后端:只计数,验证 P4 相位被调度(详设 §7 测试 7)。
+/// 占位后端:只计帧数,验证 P4 相位被调度(详设 §7 测试 7)。
 #[derive(Debug, Default)]
 pub struct NullBackend {
     /// 已渲染帧数。
@@ -19,9 +15,34 @@ pub struct NullBackend {
 }
 
 impl RenderBackend for NullBackend {
-    fn render(&mut self, _frame: u64) -> Result<(), FormaError> {
+    fn backend_kind(&self) -> BackendKind {
+        BackendKind::Custom
+    }
+
+    fn capabilities(&self) -> RenderCapabilities {
+        RenderCapabilities {
+            supports_readback: false,
+            max_layers: 0,
+        }
+    }
+
+    fn submit_frame(&mut self, _frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
         self.frames += 1;
-        Ok(())
+        Ok(FrameStats {
+            raster_time_ns: 0,
+            draw_calls: 0,
+        })
+    }
+
+    fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: "render".into(),
+            reason: "null backend has no raster surface".into(),
+        })
+    }
+
+    fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+        None
     }
 }
 
@@ -34,8 +55,21 @@ mod tests {
     #[test]
     fn null_backend_counts_frames() {
         let mut backend = NullBackend::default();
-        backend.render(0).unwrap();
-        backend.render(1).unwrap();
+        let scene = RecordedSceneFrame {
+            frame_index: 0,
+            items: Vec::new(),
+        };
+        backend.submit_frame(&scene).unwrap();
+        backend.submit_frame(&scene).unwrap();
         assert_eq!(backend.frames, 2);
+    }
+
+    #[test]
+    fn null_backend_readback_is_capability_denied() {
+        let mut backend = NullBackend::default();
+        assert!(matches!(
+            backend.readback_rgba(None),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

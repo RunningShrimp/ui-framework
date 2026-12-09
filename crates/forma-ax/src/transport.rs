@@ -344,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_returns_seven_static_specs() {
+    fn tools_list_returns_eight_static_specs() {
         let mut engine = FrameEngine::new(viewport());
         let root = sample_tree(&mut engine);
         let graph = ReactiveGraph::new();
@@ -366,7 +366,7 @@ mod tests {
             )
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         assert!(tools.iter().any(|t| t["name"] == TOOL_INSPECT_TREE));
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
     }

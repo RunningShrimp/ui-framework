@@ -5,13 +5,16 @@ use std::collections::BTreeMap;
 use forma_engine::EngineInput;
 use forma_kernel::compact::{CompactDiff, CompactProjector, render_compact};
 use forma_kernel::{
-    AgentToolSpec, EventType, FormaError, InputSource, NodeArena, NodeId, PayloadValue, RiskTier,
+    AgentToolSpec, EventType, FormaError, InputSource, NodeArena, NodeId, PayloadValue,
+    RenderBackend, RiskTier,
 };
 use forma_layout::Point;
 
+use forma_render::CpuBackend;
+
 use crate::{
-    AxContext, TOOL_ADVANCE_CLOCK, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE,
-    TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_QUERY_TELEMETRY,
+    AxContext, TOOL_ADVANCE_CLOCK, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN,
+    TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_QUERY_TELEMETRY,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -77,6 +80,12 @@ impl AxServer {
                 r#"{"type":"object","properties":{}}"#,
                 RiskTier::ReadOnly,
             ),
+            tool_spec(
+                TOOL_CAPTURE_FRAME,
+                "Capture the current frame as a PNG (base64) for visual verification; ReadOnly.",
+                r#"{"type":"object","properties":{"format":{"type":"string"}}}"#,
+                RiskTier::ReadOnly,
+            ),
         ]
     }
 
@@ -99,6 +108,7 @@ impl AxServer {
             TOOL_ESCALATE_TO_HUMAN => escalate_to_human(payload),
             TOOL_ADVANCE_CLOCK => advance_clock(ctx, payload),
             TOOL_QUERY_TELEMETRY => query_telemetry(ctx),
+            TOOL_CAPTURE_FRAME => capture_frame(ctx, payload),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
     }
@@ -446,6 +456,36 @@ fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> 
     Ok(PayloadValue::Map(out))
 }
 
+fn capture_frame(
+    ctx: &mut AxContext<'_>,
+    _payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let width = ctx.engine.viewport.width.max(1.0) as u16;
+    let height = ctx.engine.viewport.height.max(1.0) as u16;
+    let mut backend = CpuBackend::new(width, height);
+    let scene = ctx.engine.record_scene(ctx.root)?;
+    backend.submit_frame(&scene)?;
+    let buffer = backend.readback_rgba(None)?;
+    let png = crate::encode_png(&buffer)?;
+    let data = crate::base64_encode(&png);
+    Ok(PayloadValue::Map(BTreeMap::from([
+        ("type".to_string(), PayloadValue::Str("image".into())),
+        (
+            "mimeType".to_string(),
+            PayloadValue::Str("image/png".into()),
+        ),
+        ("data".to_string(), PayloadValue::Str(data)),
+        (
+            "width".to_string(),
+            PayloadValue::Num(f64::from(buffer.width)),
+        ),
+        (
+            "height".to_string(),
+            PayloadValue::Num(f64::from(buffer.height)),
+        ),
+    ])))
+}
+
 fn count_nodes(tree: &NodeArena, root: NodeId) -> u32 {
     let Ok(children) = tree.children(root) else {
         return 0;
@@ -565,10 +605,10 @@ mod tests {
     }
 
     #[test]
-    fn tools_returns_static_catalog_with_seven_entries() {
+    fn tools_returns_static_catalog_with_eight_entries() {
         let server = AxServer::new();
         let tools = server.tools();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             TOOL_INSPECT_TREE,
@@ -578,6 +618,7 @@ mod tests {
             TOOL_ESCALATE_TO_HUMAN,
             TOOL_ADVANCE_CLOCK,
             TOOL_QUERY_TELEMETRY,
+            TOOL_CAPTURE_FRAME,
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
@@ -915,5 +956,42 @@ mod tests {
         assert_eq!(m.get("ax_entries"), Some(&PayloadValue::Num(1.0)));
         assert!(matches!(m.get("layout_passes"), Some(PayloadValue::Num(n)) if *n >= 1.0));
         assert!(matches!(m.get("viewport"), Some(PayloadValue::Map(v)) if v.contains_key("width")));
+    }
+
+    #[test]
+    fn capture_frame_emits_png_image_base64() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.colors.insert(root, [255, 0, 0, 255]);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_CAPTURE_FRAME,
+                &PayloadValue::Map(BTreeMap::new()),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        assert!(matches!(m.get("type"), Some(PayloadValue::Str(s)) if s == "image"));
+        assert!(matches!(m.get("mimeType"), Some(PayloadValue::Str(s)) if s == "image/png"));
+        // PNG 文件头 base64 恒以 "iVBORw0KGgo" 开头(89 50 4E 47 0D 0A 1A 0A)。
+        assert!(
+            matches!(m.get("data"), Some(PayloadValue::Str(s)) if s.starts_with("iVBORw0KGgo"))
+        );
+        assert_eq!(m.get("width"), Some(&PayloadValue::Num(200.0)));
     }
 }

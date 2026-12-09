@@ -73,11 +73,25 @@ pub struct RenderCapabilities {
     pub max_layers: u32,
 }
 
-/// 已录制场景帧(M1 占位:M2 落 Vello 场景录制格式)。
-#[derive(Clone, Debug)]
+/// 已录制场景帧(P5 录制、P6 提交消费;§4.1 相位契约)。
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecordedSceneFrame {
-    /// 帧序号(确定性回放用,见 [`crate::determinism`]。
+    /// 帧序号(确定性回放用,见 [`crate::determinism`])。
     pub frame_index: u64,
+    /// 按绘制序排列的场景项(坐标为设备像素,左上原点)。
+    pub items: Vec<SceneItem>,
+}
+
+/// 单条场景绘制指令(§5.2 渲染契约的最小确定性面)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneItem {
+    /// 实心矩形(背景/分隔线/占位块)。
+    Rect {
+        /// 目标矩形(设备像素)。
+        rect: Rect,
+        /// 非预乘 RGBA8。
+        rgba: [u8; 4],
+    },
 }
 
 /// 单帧提交统计。
