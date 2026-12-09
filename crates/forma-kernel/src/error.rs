@@ -63,6 +63,17 @@ pub enum FormaError {
         /// 该事务关联的检查点。
         checkpoint: crate::determinism::CheckpointId,
     },
+    /// `InputSource::Agent` 合成输入命中审批盾保护节点,被内核 100% 拦截
+    /// (core-engine §6.3/EI-07:审批盾确认按钮屏蔽一切 Agent/MCP 合成点击)。
+    SyntheticInputBlocked {
+        /// 审批盾保护的命中节点。
+        node: crate::id::NodeId,
+    },
+    /// 事件监听表达到上限 [`crate::events::MAX_EVENT_LISTENERS`](实现护栏,防监听泄漏)。
+    ListenerLimitReached {
+        /// 当前上限值。
+        limit: u32,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -110,6 +121,14 @@ impl fmt::Display for FormaError {
                     "transaction checkpoint {} is stale or already closed",
                     checkpoint.0
                 )
+            }
+            Self::SyntheticInputBlocked { node } => write!(
+                f,
+                "synthetic input from InputSource::Agent blocked by approval shield at node #{}",
+                node.index
+            ),
+            Self::ListenerLimitReached { limit } => {
+                write!(f, "event listener table full (limit={limit})")
             }
         }
     }

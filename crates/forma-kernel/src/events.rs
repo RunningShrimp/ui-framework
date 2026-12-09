@@ -1,27 +1,978 @@
-//! 事件通道占位:三段派发相位(设计 §4.4;M2 落三段派发与焦点栈)。
+//! 事件、焦点与手势仲裁总线(规范 core-engine §2.2-4「事件、焦点与手势仲裁总线」)。
 //!
-//! M1 仅锁定 `EventPhase` 词汇,供调度器与扩展契约引用;
-//! 事件总线、焦点栈与合成点击屏蔽(InputSource)随 M2 落地。
+//! 本模块落地 W3C `Capture → Target → Bubble` 三段派发(沿保留树祖先链)、
+//! 传播控制(`stop_propagation` / `stop_immediate_propagation` / `prevent_default`)
+//! 与 `InputSource::Agent` 合成输入的审批盾拦截(EI-07:审批盾确认按钮屏蔽
+//! 一切 Agent/MCP 合成点击,拦截发生在派发之前,监听器不可观测)。
+//!
+//! 焦点管理器(Roving Tabindex / Focus Trap / Focus Restoration 栈,§2.2-4)
+//! 与多点手势竞技场(Gesture Arena)随 M2+ 后续提交。
+//!
+//! `InputSource` 词汇对齐治理规范 EI-07 攻击模型(合成点击审批盾攻击 100% 拦截)。
 
-/// 事件传播相位(DOM 同构三段模型)。
+use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+
+use crate::FormaError;
+use crate::id::NodeId;
+use crate::tree::NodeArena;
+
+/// 监听表护栏上限(实现级护栏,防监听泄漏撑爆内存;满员拒绝新注册,
+/// 返回 [`FormaError::ListenerLimitReached`],不作静默淘汰)。
+pub const MAX_EVENT_LISTENERS: u32 = 4096;
+
+/// 事件传播相位(DOM 同构三段模型;core-engine §2.2-4)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum EventPhase {
-    /// 捕获段:自根向目标下行。
+    /// 捕获段:自根向目标下行(仅严格祖先)。
     Capture,
     /// 目标段:命中节点自身。
     Target,
-    /// 冒泡段:自目标向根上行。
+    /// 冒泡段:自目标父节点向根上行(仅严格祖先)。
     Bubble,
+}
+
+/// 输入来源(治理规范 EI-07:审批盾按来源仲裁,`Agent` 为不可信合成输入)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum InputSource {
+    /// 人类真实硬件键鼠/触控。
+    Human,
+    /// AI 代理/MCP 注入的合成输入(审批盾命中即拦截)。
+    Agent,
+    /// 系统注入(IME、OS 偏好流等,core-engine §4.1 P0)。
+    System,
+}
+
+/// 内核事件类型(DOM 同构常用集的闭式枚举,Flat Rust 原则:不做开放字符串)。
+/// 前端层若需自定义事件,经扩展系统(§5.2)携带 `RiskTier` 走注册表分发。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EventType {
+    /// 单击/合成点击(审批盾攻击向量,EI-07)。
+    Click,
+    /// 指针按下。
+    PointerDown,
+    /// 指针抬起。
+    PointerUp,
+    /// 指针移动。
+    PointerMove,
+    /// 键盘按下。
+    KeyDown,
+    /// 键盘抬起。
+    KeyUp,
+    /// 文本输入(IME 提交后)。
+    Input,
+    /// 滚轮/滚动。
+    Wheel,
+}
+
+/// 监听器句柄(代际式 [`Copy`],红线 4:公共句柄一律 Copy 代际句柄)。
+/// `generation` 与槽位代龄比对,过期句柄的移除为幂等 `false` 而非误删他人。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ListenerId {
+    /// 监听表槽位下标。
+    pub index: u32,
+    /// 槽位代龄:每轮复用 +1。
+    pub generation: u32,
+}
+
+/// 传播状态(W3C 语义:`stop_propagation` 完成当前节点后终止;
+/// `stop_immediate_propagation` 立即终止,连当前节点剩余监听器也跳过)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Propagation {
+    Continue,
+    StopAfterNode,
+    StopNow,
+}
+
+/// 派发中的事件对象(监听器经 `&mut UiEvent` 控制传播与默认行为)。
+pub struct UiEvent {
+    event_type: EventType,
+    source: InputSource,
+    target: Option<NodeId>,
+    phase: EventPhase,
+    propagation: Propagation,
+    default_prevented: bool,
+}
+
+impl UiEvent {
+    /// 新事件(目标与相位由总线在派发途中写入)。
+    #[must_use]
+    pub fn new(event_type: EventType, source: InputSource) -> Self {
+        Self {
+            event_type,
+            source,
+            target: None,
+            phase: EventPhase::Capture,
+            propagation: Propagation::Continue,
+            default_prevented: false,
+        }
+    }
+
+    /// 事件类型。
+    #[must_use]
+    pub const fn event_type(&self) -> EventType {
+        self.event_type
+    }
+
+    /// 输入来源(监听器可据此区分人类/代理输入)。
+    #[must_use]
+    pub const fn source(&self) -> InputSource {
+        self.source
+    }
+
+    /// 命中目标(派发途中始终为 `Some`)。
+    #[must_use]
+    pub const fn target(&self) -> Option<NodeId> {
+        self.target
+    }
+
+    /// 当前传播相位(随派发推进变化)。
+    #[must_use]
+    pub const fn phase(&self) -> EventPhase {
+        self.phase
+    }
+
+    /// 阻止默认行为(W3C `preventDefault`)。
+    pub fn prevent_default(&mut self) {
+        self.default_prevented = true;
+    }
+
+    /// 默认行为是否已被阻止。
+    #[must_use]
+    pub const fn default_prevented(&self) -> bool {
+        self.default_prevented
+    }
+
+    /// 终止传播,但当前节点的剩余监听器仍执行(W3C `stopPropagation`)。
+    pub fn stop_propagation(&mut self) {
+        self.propagation = Propagation::StopAfterNode;
+    }
+
+    /// 立即终止传播,当前节点剩余监听器一并跳过(W3C `stopImmediatePropagation`)。
+    pub fn stop_immediate_propagation(&mut self) {
+        self.propagation = Propagation::StopNow;
+    }
+}
+
+/// 监听器闭包类型(仅可观察/修改事件对象,不可触达树与总线,零重入风险)。
+type ListenerFn = Rc<dyn Fn(&mut UiEvent)>;
+
+/// 一次派发的结果报告(确定性:监听器计数与传播终止点可断言)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DispatchReport {
+    /// 实际执行的监听器个数(跨全部相位求和)。
+    pub listeners_called: u32,
+    /// 任一监听器调用了 [`UiEvent::prevent_default`]。
+    pub default_prevented: bool,
+    /// 传播被提前终止时,终止发生的 (节点, 相位);完整走完三段则为 `None`。
+    pub stopped_at: Option<(NodeId, EventPhase)>,
+}
+
+/// 监听表单槽(SoA 分表的代龄列)。
+struct SlotState {
+    generation: u32,
+    alive: bool,
+}
+
+/// 事件、焦点与手势仲裁总线(本切片:三段派发 + 传播控制 + 审批盾)。
+///
+/// 监听表为 SoA 分表(红线 4:查询全量返回 `Copy` 值,无借用迭代器);
+/// 派发按「收集匹配监听器快照 → 快照外逐个调用」两步走,监听器执行期间
+/// 表结构可变但本次派发不可见(快照语义,类 DOM)。
+pub struct EventBus {
+    node: Vec<NodeId>,
+    phase: Vec<EventPhase>,
+    event_type: Vec<EventType>,
+    callback: Vec<ListenerFn>,
+    slot: Vec<SlotState>,
+    free: Vec<usize>,
+    live_count: u32,
+    shield_armed: bool,
+    protected: BTreeSet<NodeId>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EventBus {
+    /// 空总线(盾未武装,无保护节点)。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            node: Vec::new(),
+            phase: Vec::new(),
+            event_type: Vec::new(),
+            callback: Vec::new(),
+            slot: Vec::new(),
+            free: Vec::new(),
+            live_count: 0,
+            shield_armed: false,
+            protected: BTreeSet::new(),
+        }
+    }
+
+    /// 存活监听器数(诊断用)。
+    #[must_use]
+    pub const fn listener_count(&self) -> u32 {
+        self.live_count
+    }
+
+    /// 注册监听器,返回代际句柄;表满返回 [`FormaError::ListenerLimitReached`]。
+    /// 同节点同相位同类型内按注册顺序执行(表序,确定性)。
+    pub fn add_listener(
+        &mut self,
+        node: NodeId,
+        event_type: EventType,
+        phase: EventPhase,
+        listener: impl Fn(&mut UiEvent) + 'static,
+    ) -> Result<ListenerId, FormaError> {
+        if self.live_count >= MAX_EVENT_LISTENERS {
+            return Err(FormaError::ListenerLimitReached {
+                limit: MAX_EVENT_LISTENERS,
+            });
+        }
+        let callback: ListenerFn = Rc::new(listener);
+        let id = if let Some(index) = self.free.pop() {
+            let generation = self.slot[index].generation + 1;
+            self.node[index] = node;
+            self.phase[index] = phase;
+            self.event_type[index] = event_type;
+            self.callback[index] = callback;
+            self.slot[index] = SlotState {
+                generation,
+                alive: true,
+            };
+            ListenerId {
+                index: index as u32,
+                generation,
+            }
+        } else {
+            let index = self.node.len();
+            self.node.push(node);
+            self.phase.push(phase);
+            self.event_type.push(event_type);
+            self.callback.push(callback);
+            self.slot.push(SlotState {
+                generation: 1,
+                alive: true,
+            });
+            ListenerId {
+                index: index as u32,
+                generation: 1,
+            }
+        };
+        self.live_count += 1;
+        Ok(id)
+    }
+
+    /// 按句柄移除监听器。句柄过期(代龄不符或已移除)返回 `false`,
+    /// 属幂等取消订阅而非错误;命中返回 `true`。
+    pub fn remove_listener(&mut self, id: ListenerId) -> bool {
+        let index = id.index as usize;
+        if index >= self.slot.len() {
+            return false;
+        }
+        let slot = &mut self.slot[index];
+        if !slot.alive || slot.generation != id.generation {
+            return false;
+        }
+        slot.alive = false;
+        self.free.push(index);
+        self.live_count -= 1;
+        true
+    }
+
+    /// 移除某节点的全部监听器(节点销毁级联清理的内核侧入口),返回移除数。
+    pub fn remove_node_listeners(&mut self, node: NodeId) -> u32 {
+        let mut removed = 0;
+        for (index, slot) in self.slot.iter_mut().enumerate() {
+            if slot.alive && self.node[index] == node {
+                slot.alive = false;
+                self.free.push(index);
+                removed += 1;
+            }
+        }
+        self.live_count -= removed;
+        removed
+    }
+
+    /// 武装审批盾并登记保护节点(core-engine §6.3:审批盾自身的确认按钮等
+    /// 受保护节点屏蔽一切 `InputSource::Agent` 合成事件)。重复武装为增量登记。
+    pub fn arm_approval_shield(&mut self, protected: impl IntoIterator<Item = NodeId>) {
+        self.protected.extend(protected);
+        self.shield_armed = true;
+    }
+
+    /// 解除审批盾(清空保护集)。
+    pub fn disarm_approval_shield(&mut self) {
+        self.shield_armed = false;
+        self.protected.clear();
+    }
+
+    /// 盾是否武装。
+    #[must_use]
+    pub const fn is_shield_armed(&self) -> bool {
+        self.shield_armed
+    }
+
+    /// 某节点当前是否受审批盾保护。
+    #[must_use]
+    pub fn is_protected(&self, node: NodeId) -> bool {
+        self.protected.contains(&node)
+    }
+
+    /// 派发一次事件:审批盾先行仲裁(EI-07 拦截在监听器之前),随后按
+    /// `Capture(根→父) → Target → Bubble(父→根)` 三段沿祖先链执行
+    /// 同类型同相位监听器。目标句柄失效(代龄不符/已回收)透传
+    /// [`FormaError::StaleNode`]。
+    pub fn dispatch(
+        &mut self,
+        tree: &NodeArena,
+        event_type: EventType,
+        source: InputSource,
+        target: NodeId,
+    ) -> Result<DispatchReport, FormaError> {
+        if self.shield_armed && source == InputSource::Agent && self.protected.contains(&target) {
+            return Err(FormaError::SyntheticInputBlocked { node: target });
+        }
+
+        // 自目标上溯根节点建链,再反转得 root..target(确定性拓扑序)。
+        let mut chain = Vec::new();
+        let mut current = target;
+        loop {
+            chain.push(current);
+            match tree.parent(current)? {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        chain.reverse();
+        let strict_ancestors = chain.len() - 1;
+
+        let mut event = UiEvent::new(event_type, source);
+        event.target = Some(target);
+        let mut report = DispatchReport {
+            listeners_called: 0,
+            default_prevented: false,
+            stopped_at: None,
+        };
+        let mut halted: Option<(NodeId, EventPhase)> = None;
+
+        // 捕获段:严格祖先,自根向目标下行(链序 root..父 的正序)。
+        for &node in chain[..strict_ancestors].iter() {
+            event.phase = EventPhase::Capture;
+            if self.run_node(node, &mut event, &mut report)
+                || event.propagation == Propagation::StopAfterNode
+            {
+                halted = Some((node, EventPhase::Capture));
+                break;
+            }
+        }
+
+        // 目标段。
+        if halted.is_none() {
+            event.phase = EventPhase::Target;
+            if self.run_node(target, &mut event, &mut report)
+                || event.propagation == Propagation::StopAfterNode
+            {
+                halted = Some((target, EventPhase::Target));
+            }
+        }
+
+        // 冒泡段:严格祖先,自目标父节点向根上行(链序 root..父 的逆序)。
+        if halted.is_none() {
+            for &node in chain[..strict_ancestors].iter().rev() {
+                event.phase = EventPhase::Bubble;
+                if self.run_node(node, &mut event, &mut report)
+                    || event.propagation == Propagation::StopAfterNode
+                {
+                    halted = Some((node, EventPhase::Bubble));
+                    break;
+                }
+            }
+        }
+
+        report.stopped_at = halted;
+        report.default_prevented = event.default_prevented;
+        Ok(report)
+    }
+
+    /// 执行单节点上与当前事件(类型+相位)匹配的全部监听器(表序)。
+    /// 返回是否触发了立即终止(`StopNow`)。
+    fn run_node(&mut self, node: NodeId, event: &mut UiEvent, report: &mut DispatchReport) -> bool {
+        // 先收集匹配回调快照(Rc 克隆),再快照外调用:监听器闭包与表互不借用。
+        let mut snapshot = Vec::new();
+        for index in 0..self.slot.len() {
+            if self.slot[index].alive
+                && self.node[index] == node
+                && self.phase[index] == event.phase
+                && self.event_type[index] == event.event_type
+            {
+                snapshot.push(Rc::clone(&self.callback[index]));
+            }
+        }
+        for callback in snapshot {
+            callback(event);
+            report.listeners_called += 1;
+            if event.propagation == Propagation::StopNow {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::tree::InsertPos;
+
+    /// 根 → 中 → 叶 三节点链。
+    fn chain_tree() -> (NodeArena, NodeId, NodeId, NodeId) {
+        let mut tree = NodeArena::new();
+        let root = tree.create_node();
+        let mid = tree.create_node();
+        let leaf = tree.create_node();
+        tree.insert_child(root, mid, InsertPos::Append).unwrap();
+        tree.insert_child(mid, leaf, InsertPos::Append).unwrap();
+        (tree, root, mid, leaf)
+    }
 
     #[test]
-    fn phases_order_capture_target_bubble() {
-        assert!(EventPhase::Capture < EventPhase::Target);
-        assert!(EventPhase::Target < EventPhase::Bubble);
+    fn capture_target_bubble_visit_ancestor_chain_in_order() {
+        let (tree, root, mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            root,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "root-capture"),
+        )
+        .unwrap();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "mid-capture"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "leaf-target"),
+        )
+        .unwrap();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Bubble,
+            log_cb(&log, "mid-bubble"),
+        )
+        .unwrap();
+        bus.add_listener(
+            root,
+            EventType::Click,
+            EventPhase::Bubble,
+            log_cb(&log, "root-bubble"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(
+            *log.borrow(),
+            [
+                "root-capture",
+                "mid-capture",
+                "leaf-target",
+                "mid-bubble",
+                "root-bubble"
+            ]
+        );
+        assert_eq!(report.listeners_called, 5);
+        assert_eq!(report.stopped_at, None);
+        assert!(!report.default_prevented);
+    }
+
+    #[test]
+    fn capture_listener_on_target_node_is_not_invoked() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "leaf-capture"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "leaf-target"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["leaf-target"]);
+        assert_eq!(report.listeners_called, 1);
+    }
+
+    #[test]
+    fn stop_propagation_finishes_current_node_then_halts() {
+        let (tree, root, mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            root,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "root-capture"),
+        )
+        .unwrap();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "mid-capture-a"),
+        )
+        .unwrap();
+        bus.add_listener(mid, EventType::Click, EventPhase::Capture, stop_after_cb())
+            .unwrap();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "mid-capture-b"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "leaf-target"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(
+            *log.borrow(),
+            ["root-capture", "mid-capture-a", "mid-capture-b"]
+        );
+        assert_eq!(report.stopped_at, Some((mid, EventPhase::Capture)));
+        assert_ne!(mid, root);
+        let _ = leaf;
+    }
+
+    #[test]
+    fn stop_immediate_propagation_skips_remaining_listeners_on_node() {
+        let (tree, _root, mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "mid-a"),
+        )
+        .unwrap();
+        bus.add_listener(mid, EventType::Click, EventPhase::Capture, stop_now_cb())
+            .unwrap();
+        bus.add_listener(
+            mid,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "mid-b"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "leaf-target"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["mid-a"]);
+        assert_eq!(report.stopped_at, Some((mid, EventPhase::Capture)));
+    }
+
+    #[test]
+    fn prevent_default_is_reported() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            |e: &mut UiEvent| {
+                e.prevent_default();
+            },
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert!(report.default_prevented);
+        assert_eq!(report.stopped_at, None);
+    }
+
+    #[test]
+    fn same_node_listeners_run_in_registration_order() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "first"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "second"),
+        )
+        .unwrap();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "third"),
+        )
+        .unwrap();
+
+        bus.dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn other_event_types_do_not_match_listener() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::KeyDown,
+            EventPhase::Target,
+            log_cb(&log, "keydown"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), Vec::<alloc::string::String>::new());
+        assert_eq!(report.listeners_called, 0);
+    }
+
+    #[test]
+    fn root_target_runs_target_phase_only() {
+        let (tree, root, _mid, _leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            root,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "root-target"),
+        )
+        .unwrap();
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, root)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["root-target"]);
+        assert_eq!(report.stopped_at, None);
+    }
+
+    #[test]
+    fn removed_listener_is_skipped_and_remove_is_idempotent() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        let id = bus
+            .add_listener(
+                leaf,
+                EventType::Click,
+                EventPhase::Target,
+                log_cb(&log, "kept"),
+            )
+            .unwrap();
+        let stale = bus
+            .add_listener(
+                leaf,
+                EventType::Click,
+                EventPhase::Target,
+                log_cb(&log, "dropped"),
+            )
+            .unwrap();
+
+        assert!(bus.remove_listener(stale));
+        assert!(!bus.remove_listener(stale));
+        assert_eq!(bus.listener_count(), 1);
+
+        bus.dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+        assert_eq!(*log.borrow(), ["kept"]);
+        let _ = id;
+    }
+
+    #[test]
+    fn stale_listener_handle_after_slot_reuse_never_hits_new_listener() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        let first = bus
+            .add_listener(
+                leaf,
+                EventType::Click,
+                EventPhase::Target,
+                log_cb(&log, "first"),
+            )
+            .unwrap();
+        assert!(bus.remove_listener(first));
+        let second = bus
+            .add_listener(
+                leaf,
+                EventType::Click,
+                EventPhase::Target,
+                log_cb(&log, "second"),
+            )
+            .unwrap();
+
+        // 旧句柄代龄落后于复用槽位,不得误删新监听器。
+        assert!(!bus.remove_listener(first));
+        assert!(bus.remove_listener(second));
+        assert_eq!(bus.listener_count(), 0);
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+        assert_eq!(report.listeners_called, 0);
+    }
+
+    #[test]
+    fn remove_node_listeners_cascades_node_only() {
+        let (tree, root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "leaf"),
+        )
+        .unwrap();
+        bus.add_listener(
+            root,
+            EventType::Click,
+            EventPhase::Capture,
+            log_cb(&log, "root"),
+        )
+        .unwrap();
+
+        assert_eq!(bus.remove_node_listeners(leaf), 1);
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["root"]);
+        assert_eq!(report.listeners_called, 1);
+    }
+
+    #[test]
+    fn approval_shield_blocks_agent_synthetic_click_before_any_listener() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "target"),
+        )
+        .unwrap();
+        bus.arm_approval_shield([leaf]);
+
+        let err = bus
+            .dispatch(&tree, EventType::Click, InputSource::Agent, leaf)
+            .unwrap_err();
+
+        assert_eq!(err, FormaError::SyntheticInputBlocked { node: leaf });
+        assert!(log.borrow().is_empty(), "EI-07: 拦截发生在监听器之前");
+    }
+
+    #[test]
+    fn human_input_passes_armed_shield() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "target"),
+        )
+        .unwrap();
+        bus.arm_approval_shield([leaf]);
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["target"]);
+        assert_eq!(report.listeners_called, 1);
+    }
+
+    #[test]
+    fn shield_only_blocks_protected_nodes() {
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let (mut tree, _root, _mid, leaf) = chain_tree();
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "target"),
+        )
+        .unwrap();
+        let guard = tree.create_node();
+        bus.arm_approval_shield([guard]);
+        assert!(bus.is_protected(guard));
+        assert!(!bus.is_protected(leaf));
+
+        bus.dispatch(&tree, EventType::Click, InputSource::Agent, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["target"]);
+    }
+
+    #[test]
+    fn disarm_approval_shield_restores_dispatch() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "target"),
+        )
+        .unwrap();
+        bus.arm_approval_shield([leaf]);
+        bus.disarm_approval_shield();
+        assert!(!bus.is_shield_armed());
+        assert!(!bus.is_protected(leaf));
+
+        let report = bus
+            .dispatch(&tree, EventType::Click, InputSource::Agent, leaf)
+            .unwrap();
+
+        assert_eq!(*log.borrow(), ["target"]);
+        assert_eq!(report.listeners_called, 1);
+    }
+
+    #[test]
+    fn listener_limit_is_enforced_without_silent_eviction() {
+        let (_tree, _root, _mid, leaf) = chain_tree();
+        let mut bus = EventBus::new();
+        for _ in 0..MAX_EVENT_LISTENERS {
+            bus.add_listener(leaf, EventType::Click, EventPhase::Target, |_| {})
+                .unwrap();
+        }
+        let err = bus
+            .add_listener(leaf, EventType::Click, EventPhase::Target, |_| {})
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            FormaError::ListenerLimitReached {
+                limit: MAX_EVENT_LISTENERS
+            }
+        );
+        assert_eq!(bus.listener_count(), MAX_EVENT_LISTENERS);
+    }
+
+    #[test]
+    fn stale_target_handle_propagates_stale_node() {
+        let (mut tree, root, _mid, leaf) = chain_tree();
+        let mut bus = EventBus::new();
+        tree.remove_subtree(leaf).unwrap();
+        let _ = root;
+
+        let err = bus
+            .dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap_err();
+
+        assert_eq!(err, FormaError::StaleNode);
+    }
+
+    #[test]
+    fn freed_slot_is_reused_and_keeps_new_generation() {
+        let mut bus = EventBus::new();
+        let node = NodeId {
+            index: 0,
+            generation: 0,
+        };
+        let first = bus
+            .add_listener(node, EventType::Click, EventPhase::Target, |_| {})
+            .unwrap();
+        bus.remove_listener(first);
+        let second = bus
+            .add_listener(node, EventType::Click, EventPhase::Target, |_| {})
+            .unwrap();
+
+        assert_eq!(second.index, first.index);
+        assert_eq!(second.generation, first.generation + 1);
+        assert_eq!(bus.listener_count(), 1);
+    }
+
+    /// 记录调用序列的监听器工厂。
+    fn log_cb(
+        log: &Rc<core::cell::RefCell<Vec<alloc::string::String>>>,
+        tag: &'static str,
+    ) -> impl Fn(&mut UiEvent) + 'static {
+        let log = Rc::clone(log);
+        move |_| {
+            log.borrow_mut().push(alloc::string::String::from(tag));
+        }
+    }
+
+    /// 调用 `stop_propagation` 的监听器。
+    fn stop_after_cb() -> impl Fn(&mut UiEvent) + 'static {
+        |e: &mut UiEvent| e.stop_propagation()
+    }
+
+    /// 调用 `stop_immediate_propagation` 的监听器。
+    fn stop_now_cb() -> impl Fn(&mut UiEvent) + 'static {
+        |e: &mut UiEvent| e.stop_immediate_propagation()
     }
 }
