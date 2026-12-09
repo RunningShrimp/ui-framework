@@ -1,0 +1,15 @@
+[package]
+name = "forma-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "forma"
+path = "src/main.rs"
+
+[dependencies]
+forma-harness = { path = "../forma-harness" }
+forma-kernel = { path = "../forma-kernel", default-features = false }
+
+[lints]
+workspace = true

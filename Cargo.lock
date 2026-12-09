@@ -235,6 +235,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-cli"
+version = "0.1.0"
+dependencies = [
+ "forma-harness",
+ "forma-kernel",
+]
+
+[[package]]
 name = "forma-design"
 version = "0.1.0"
 dependencies = [

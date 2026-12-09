@@ -98,6 +98,14 @@ impl GitRepo {
         Ok(())
     }
 
+    /// 指定提交与当前工作树的差异摘要(`git diff --stat <commit>`)。
+    pub fn diff_stat(&self, commit: &str) -> Result<String, FormaError> {
+        if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit() || c == '^') {
+            return Err(invalid("invalid commit id"));
+        }
+        self.git(&["diff", "--stat", commit])
+    }
+
     /// 清空某会话的全部 Shadow Ref(返回删除数量)。
     pub fn prune_session(&self, session: &str) -> Result<usize, FormaError> {
         let refs = self.list_shadow_refs(session)?;
