@@ -18,13 +18,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use forma_engine::EngineInput;
-use forma_kernel::{EventType, FormaError};
+use forma_kernel::{EventType, FormaError, Key};
 use forma_layout::Size;
 use forma_shell::{ShellEvent, Surface, WindowId, WindowSpec};
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{HtmlCanvasElement, PointerEvent, WheelEvent};
+use web_sys::{HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent};
 
 /// 本平台表面固定单窗口句柄。
 const WINDOW_ID: WindowId = WindowId(1);
@@ -130,11 +130,29 @@ impl WebSurface {
         })?;
         register(&mut listeners, canvas_target, "keydown", {
             let queues = Rc::clone(&queues);
-            move |_event: web_sys::Event| push_key(&queues, EventType::KeyDown)
+            move |event: web_sys::Event| {
+                if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                    let mapped = map_key(&keyboard.key());
+                    // Tab 默认会被浏览器用于移动焦点,画布内焦点遍历须阻止。
+                    if matches!(mapped, Some(Key::Tab)) {
+                        keyboard.prevent_default();
+                    }
+                    push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
+                }
+            }
         })?;
         register(&mut listeners, canvas_target, "keyup", {
             let queues = Rc::clone(&queues);
-            move |_event: web_sys::Event| push_key(&queues, EventType::KeyUp)
+            move |event: web_sys::Event| {
+                if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                    push_key(
+                        &queues,
+                        EventType::KeyUp,
+                        map_key(&keyboard.key()),
+                        keyboard.shift_key(),
+                    );
+                }
+            }
         })?;
         register(&mut listeners, canvas_target, "wheel", {
             let queues = Rc::clone(&queues);
@@ -332,11 +350,26 @@ fn push_input(queues: &Rc<RefCell<Queues>>, event_type: EventType, x: f64, y: f6
         .push(EngineInput { delta, ..input });
 }
 
-fn push_key(queues: &Rc<RefCell<Queues>>, event_type: EventType) {
+fn push_key(queues: &Rc<RefCell<Queues>>, event_type: EventType, key: Option<Key>, shift: bool) {
     queues
         .borrow_mut()
         .inputs
-        .push(crate::mapping::key(event_type));
+        .push(crate::mapping::key(event_type, key, shift));
+}
+
+/// DOM `KeyboardEvent.key` → 内核键位(M6 焦点遍历/激活的最小集合)。
+fn map_key(key: &str) -> Option<Key> {
+    match key {
+        "Tab" => Some(Key::Tab),
+        "Enter" => Some(Key::Enter),
+        " " => Some(Key::Space),
+        "Escape" => Some(Key::Escape),
+        "ArrowUp" => Some(Key::ArrowUp),
+        "ArrowDown" => Some(Key::ArrowDown),
+        "ArrowLeft" => Some(Key::ArrowLeft),
+        "ArrowRight" => Some(Key::ArrowRight),
+        _ => None,
+    }
 }
 
 fn register(

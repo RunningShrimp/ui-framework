@@ -6,7 +6,7 @@
 //! 规范锚点:core-engine §4.1 P0(输入源)、EI-07(输入来源 HITL 分流)。
 
 use forma_engine::EngineInput;
-use forma_kernel::{EventType, InputSource};
+use forma_kernel::{EventType, InputSource, Key};
 use forma_layout::Point;
 
 /// 指针/点击类输入(坐标取事件相对画布的 CSS px;逻辑 px 与布局单位一致)。
@@ -20,6 +20,8 @@ pub fn pointer(event_type: EventType, x: f64, y: f64) -> EngineInput {
             y: y as f32,
         },
         delta: 0.0,
+        key: None,
+        shift: false,
     }
 }
 
@@ -34,17 +36,24 @@ pub fn wheel(x: f64, y: f64, delta_y: f64) -> EngineInput {
             y: y as f32,
         },
         delta: delta_y as f32,
+        key: None,
+        shift: false,
     }
 }
 
 /// 键盘输入(无坐标;焦点路由在 P0,键盘类事件落焦点或根)。
+///
+/// `key` 为平台键位映射(`None` 表示未映射键,引擎只做焦点回退);
+/// `shift` 参与 Tab 反向遍历(§2.2-4)。
 #[must_use]
-pub fn key(event_type: EventType) -> EngineInput {
+pub fn key(event_type: EventType, key: Option<Key>, shift: bool) -> EngineInput {
     EngineInput {
         event_type,
         source: InputSource::Human,
         at: Point { x: 0.0, y: 0.0 },
         delta: 0.0,
+        key,
+        shift,
     }
 }
 
@@ -75,7 +84,9 @@ mod tests {
 
     #[test]
     fn key_lands_at_origin_without_delta() {
-        let input = key(EventType::KeyDown);
+        let input = key(EventType::KeyDown, Some(Key::Tab), true);
+        assert_eq!(input.key, Some(Key::Tab));
+        assert!(input.shift);
         assert_eq!(input.event_type, EventType::KeyDown);
         assert_eq!(input.at.x, 0.0);
         assert_eq!(input.at.y, 0.0);

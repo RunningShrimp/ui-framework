@@ -522,6 +522,8 @@ mod tests {
             source: forma_kernel::InputSource::Human,
             at: forma_layout::Point { x: 60.0, y: 10.0 },
             delta: 0.0,
+            key: None,
+            shift: false,
         };
         let report = runtime.tick_with_inputs(id, &graph, &[click]).unwrap();
         assert_eq!(report.frame, 1);

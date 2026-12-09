@@ -377,6 +377,8 @@ fn dispatch_input(
         source: InputSource::Agent,
         at,
         delta: 0.0,
+        key: None,
+        shift: false,
     };
     let report = ctx.engine.tick_with_inputs(ctx.graph, ctx.root, &[input])?;
     let mut out = BTreeMap::new();

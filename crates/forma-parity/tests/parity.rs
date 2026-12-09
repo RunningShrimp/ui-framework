@@ -321,6 +321,8 @@ fn wheel_scroll_shifts_content_identically_on_both_frontends() {
         source: InputSource::Human,
         at: Point { x: 20.0, y: 20.0 },
         delta: 40.0,
+        key: None,
+        shift: false,
     };
     runtime.tick_with_inputs(&[wheel]).unwrap();
     engine
@@ -441,6 +443,8 @@ fn approval_shield_blocks_agent_click_on_both_frontends() {
         source: InputSource::Agent,
         at: Point { x: 5.0, y: 5.0 },
         delta: 0.0,
+        key: None,
+        shift: false,
     };
     let ts_err = runtime.tick_with_inputs(&[click]).unwrap_err();
     let rust_err = engine

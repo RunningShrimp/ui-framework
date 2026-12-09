@@ -733,6 +733,8 @@ mod tests {
             source: InputSource::Human,
             at: point,
             delta: 0.0,
+            key: None,
+            shift: false,
         };
         engine.tick_with_inputs(&graph, root, &[click]).unwrap();
         assert_eq!(hits.get(), 1, "点击经冒泡命中按钮回调");

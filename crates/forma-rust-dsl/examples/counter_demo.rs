@@ -74,6 +74,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             source: InputSource::Human,
             at: click_at,
             delta: 0.0,
+            key: None,
+            shift: false,
         }],
     )?;
     println!("[counter] 点击后计数 = {}", count.get()?);

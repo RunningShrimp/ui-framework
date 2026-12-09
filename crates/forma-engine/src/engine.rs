@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
-    AccessibilityTree, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource,
-    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock, run_layout_passes,
+    AccessibilityTree, AxStates, EventBus, EventType, FormaError, FramePhase, FrameScheduler,
+    InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock,
+    run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -30,6 +31,10 @@ pub struct EngineInput {
     pub at: Point<f32>,
     /// Wheel 垂直增量(px,其他事件忽略;ADR-007 滚动步进)。
     pub delta: f32,
+    /// 键盘键位(KeyDown/KeyUp 有效;其余 `None`,§2.2-4 焦点遍历/激活)。
+    pub key: Option<Key>,
+    /// Shift 按住(Tab 反向遍历;其余事件忽略)。
+    pub shift: bool,
 }
 
 /// 单帧执行报告(详设 §6)。
@@ -79,6 +84,8 @@ pub struct FrameEngine {
     pub glyphs: BTreeMap<NodeId, Vec<forma_kernel::Path>>,
     /// 滚动偏移表(节点 → 垂直偏移 px;P5 绘制与命中平移,ADR-007)。
     pub scroll: BTreeMap<NodeId, f32>,
+    /// 聚焦环颜色(设备 RGBA8;P5 对焦点交互节点绘制 2px 环,M6)。
+    pub focus_ring_color: [u8; 4],
     /// 已渲染帧号。
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
@@ -116,6 +123,7 @@ impl FrameEngine {
             colors: BTreeMap::new(),
             glyphs: BTreeMap::new(),
             scroll: BTreeMap::new(),
+            focus_ring_color: [24, 24, 27, 255],
             frame: 0,
             prev_snapshot: None,
         }
@@ -320,14 +328,71 @@ impl FrameEngine {
                     collected.push((node, paths));
                 }
             }
+            // 滚动偏移只平移子树(与 collect_scene/hit_test 同规则,ADR-007):
+            // 字形路径按绝对坐标烘焙,必须在此扣减,否则滚动时文字不动。
+            let scroll_offset = self.scroll.get(&node).copied().unwrap_or(0.0);
             if let Ok(children) = self.tree.children(node) {
                 for child in children {
-                    stack.push((child, x, y));
+                    stack.push((child, x, y - scroll_offset));
                 }
             }
         }
         for (node, paths) in collected {
             self.glyphs.insert(node, paths);
+        }
+    }
+
+    /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
+    /// (`Role::is_interactive` 且非 DISABLED),首尾回绕;无焦点时从头/尾进入。
+    pub fn focus_step(&mut self, root: NodeId, forward: bool) -> Result<(), FormaError> {
+        let mut nodes = Vec::new();
+        self.collect_focusables(root, &mut nodes)?;
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let current = self.ax.focus();
+        let index = current.and_then(|c| nodes.iter().position(|n| *n == c));
+        let next = match (index, forward) {
+            (Some(i), true) => nodes[(i + 1) % nodes.len()],
+            (Some(i), false) => nodes[(i + nodes.len() - 1) % nodes.len()],
+            (None, true) => nodes[0],
+            (None, false) => nodes[nodes.len() - 1],
+        };
+        self.ax.set_focus(Some(next))
+    }
+
+    /// 文档序(DFS 先序)收集可聚焦节点;DISABLED 节点跳过。
+    fn collect_focusables(&self, root: NodeId, out: &mut Vec<NodeId>) -> Result<(), FormaError> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            let role = self.ax.role(node).ok();
+            let disabled = self
+                .ax
+                .states(node)
+                .map(|s| s.intersects(AxStates::DISABLED))
+                .unwrap_or(false);
+            if role.map(|r| r.is_interactive()).unwrap_or(false) && !disabled {
+                out.push(node);
+            }
+            let mut children = self.tree.children(node)?;
+            children.reverse();
+            stack.extend(children);
+        }
+        Ok(())
+    }
+
+    /// 键盘动作:Tab 遍历;Enter/Space 对焦点节点派发 Click(键盘激活)。
+    fn apply_key_action(&mut self, root: NodeId, input: &EngineInput) -> Result<(), FormaError> {
+        match input.key {
+            Some(Key::Tab) => self.focus_step(root, !input.shift),
+            Some(Key::Enter | Key::Space) => {
+                if let Some(focused) = self.ax.focus() {
+                    self.bus
+                        .dispatch(&self.tree, EventType::Click, input.source, focused)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -378,6 +443,52 @@ impl FrameEngine {
                 rgba: *rgba,
                 clip,
             });
+        }
+        // 聚焦环(M6):焦点交互节点四边 2px 环(§2.2-4 可见焦点契约)。
+        if self.ax.focus() == Some(node)
+            && width > 0.0
+            && height > 0.0
+            && self
+                .ax
+                .role(node)
+                .map(|r| r.is_interactive())
+                .unwrap_or(false)
+        {
+            let t = 2.0_f32.min(width / 2.0).min(height / 2.0);
+            let rgba = self.focus_ring_color;
+            let bars = [
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height: t,
+                },
+                Rect {
+                    x,
+                    y: y + height - t,
+                    width,
+                    height: t,
+                },
+                Rect {
+                    x,
+                    y,
+                    width: t,
+                    height,
+                },
+                Rect {
+                    x: x + width - t,
+                    y,
+                    width: t,
+                    height,
+                },
+            ];
+            for bar in bars {
+                items.push(SceneItem::Rect {
+                    rect: bar,
+                    rgba,
+                    clip,
+                });
+            }
         }
         if let Some(paths) = glyph_paths {
             let rgba = self.colors.get(&node).copied().unwrap_or([0, 0, 0, 255]);
@@ -467,6 +578,12 @@ impl FrameEngine {
             }
             if input.event_type == EventType::Wheel {
                 self.scroll_wheel(root, input.at, input.delta)?;
+            }
+            // 键盘语义(M6,§2.2-4):Tab/Shift+Tab 遍历焦点;Enter/Space 激活焦点。
+            if input.event_type == EventType::KeyDown
+                && matches!(input.key, Some(Key::Tab | Key::Enter | Key::Space))
+            {
+                self.apply_key_action(root, input)?;
             }
         }
 
@@ -606,6 +723,146 @@ mod tests {
         root
     }
 
+    // M6:root 下三个 50×30 按钮(P2 注册交互角色),供焦点遍历测试。
+    fn three_button_tree(engine: &mut FrameEngine) -> (NodeId, [NodeId; 3]) {
+        let root = engine.tree.create_node();
+        let mut buttons = [root; 3];
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(160.0),
+                    height: forma_layout::Dimension::length(120.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        for (index, button) in buttons.iter_mut().enumerate() {
+            let b = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(root, b, InsertPos::Append)
+                .unwrap();
+            engine.styles.insert(
+                b,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(50.0),
+                        height: forma_layout::Dimension::length(30.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+            engine
+                .ax
+                .register(b, Role::Button, format!("按钮{}", index + 1))
+                .unwrap();
+            *button = b;
+        }
+        (root, buttons)
+    }
+
+    fn key_input(key: Key, shift: bool) -> EngineInput {
+        EngineInput {
+            event_type: EventType::KeyDown,
+            source: InputSource::Human,
+            at: forma_layout::Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(key),
+            shift,
+        }
+    }
+
+    // M6 §2.2-4:Tab 按文档序前进,末个回绕到首个;Shift+Tab 反向。
+    #[test]
+    fn tab_traverses_focusables_in_document_order_and_wraps() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Tab, false)])
+            .unwrap();
+        assert_eq!(
+            engine.ax.focus(),
+            Some(buttons[0]),
+            "首个焦点为文档序第一个"
+        );
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Tab, false)])
+            .unwrap();
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Tab, false)])
+            .unwrap();
+        assert_eq!(engine.ax.focus(), Some(buttons[2]));
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Tab, false)])
+            .unwrap();
+        assert_eq!(engine.ax.focus(), Some(buttons[0]), "末尾回绕到首个");
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Tab, true)])
+            .unwrap();
+        assert_eq!(engine.ax.focus(), Some(buttons[2]), "Shift+Tab 反向回绕");
+    }
+
+    // M6:Enter 对焦点节点派发 Click(键盘激活),监听器恰触发一次。
+    #[test]
+    fn enter_dispatches_click_to_focused_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        engine.ax.set_focus(Some(buttons[1])).unwrap();
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                buttons[1],
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Enter, false)])
+            .unwrap();
+        assert_eq!(*hits.borrow(), 1);
+    }
+
+    // M6:P5 对焦点交互节点绘制 2px 聚焦环(四边条,颜色 focus_ring_color)。
+    #[test]
+    fn focus_ring_drawn_for_focused_interactive_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        engine.ax.set_focus(Some(buttons[0])).unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let scene = engine.record_scene(root).unwrap();
+        let ring = engine.focus_ring_color;
+        let bars: Vec<_> = scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SceneItem::Rect { rect, rgba, .. } if *rgba == ring => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 4, "四边各一条聚焦环");
+        for bar in bars {
+            assert!(
+                (bar.width - 2.0).abs() < f32::EPSILON || (bar.height - 2.0).abs() < f32::EPSILON,
+                "环条 2px: {bar:?}"
+            );
+        }
+    }
+
     // 详设 §7-1/2:tick 走完主链产出报告;固定树首轮即收敛(轮数 ≥1 且 ≤4)。
     #[test]
     fn tick_drives_phases_and_converges_within_cap() {
@@ -697,6 +954,8 @@ mod tests {
                     source: InputSource::Human,
                     at: Point { x: 60.0, y: 10.0 },
                     delta: 0.0,
+                    key: None,
+                    shift: false,
                 }],
             )
             .unwrap();
@@ -738,6 +997,8 @@ mod tests {
                     source: InputSource::Human,
                     at: Point { x: 60.0, y: 10.0 },
                     delta: 0.0,
+                    key: None,
+                    shift: false,
                 }],
             )
             .unwrap();
@@ -764,6 +1025,8 @@ mod tests {
                 source: InputSource::Agent,
                 at: Point { x: 60.0, y: 10.0 },
                 delta: 0.0,
+                key: None,
+                shift: false,
             }],
         );
         assert!(result.is_err(), "Agent 对受保护节点的合成输入应被拒");
@@ -941,6 +1204,41 @@ mod tests {
         (root, list, row_a, row_b)
     }
 
+    // ADR-007:字形路径按绝对坐标烘焙,滚动偏移必须在 refresh_glyphs 扣减,
+    // 否则滚动只移动矩形、文字留在原地。
+    #[test]
+    fn scroll_offset_translates_glyph_paths() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let (root, list, row_a, _) = scrollable_list(&mut engine);
+        engine.set_leaf_text(row_a, "滚动文字", 14.0, 400, None);
+        let graph = forma_kernel::ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        let first_y = |engine: &FrameEngine| -> f32 {
+            let path = engine
+                .glyphs
+                .get(&row_a)
+                .and_then(|paths| paths.first())
+                .expect("row_a 应有字形路径");
+            match path.commands.first() {
+                Some(forma_kernel::PathCommand::MoveTo(_, y)) => *y,
+                _ => panic!("首条指令应为 MoveTo"),
+            }
+        };
+        let before = first_y(&engine);
+
+        engine.set_scroll_offset(list, 40.0).unwrap();
+        engine.tick(&graph, root).unwrap();
+        let after = first_y(&engine);
+        assert!(
+            (before - after - 40.0).abs() < 0.01,
+            "滚动 40px 后字形应上移 40px:before={before} after={after}"
+        );
+    }
+
     // ADR-007 滚动步进:命中容器内任意点 → 最近可滚动祖先;钳制到 [0, 内容高-视口高]。
     #[test]
     fn wheel_scrolls_container_and_clamps_to_extent() {
@@ -1015,6 +1313,8 @@ mod tests {
                     source: InputSource::Human,
                     at: Point { x: 50.0, y: 50.0 },
                     delta: 100.0,
+                    key: None,
+                    shift: false,
                 }],
             )
             .unwrap();
@@ -1028,6 +1328,8 @@ mod tests {
                     source: InputSource::Human,
                     at: Point { x: 50.0, y: 50.0 },
                     delta: -100.0,
+                    key: None,
+                    shift: false,
                 }],
             )
             .unwrap();

@@ -57,16 +57,24 @@ impl Demo {
     }
 }
 
-/// 视图树:标题 + 说明 + 计数 + 按钮。
+/// 视图树:标题 + 计数 + 两个按钮 + 裁剪滚动列表(M6 输入演示)。
 fn build_view(count: &Binding<u32>) -> View {
     let n = count.get().unwrap_or(0);
+    let rows = (1..=6).fold(
+        Element::column(4.0).height(90.0).width(240.0).clip(),
+        |list, i| list.push(Text::new(format!("列表项 {i}"))),
+    );
     View::Element(
-        Element::column(12.0)
+        Element::column(10.0)
             .padding(20.0)
-            .push(Text::title("FormaUI 网页端到端"))
-            .push(Text::new("事件 → P0–P7 → 画布"))
+            .push(Text::title("FormaUI 输入演示"))
             .push(Text::new(format!("点击次数:{n}")))
-            .push(Button::new("加一").action("inc")),
+            .push(
+                Element::row(8.0)
+                    .push(Button::new("加一").action("inc"))
+                    .push(Button::new("重置")),
+            )
+            .push(rows),
     )
 }
 
@@ -97,6 +105,13 @@ fn start_impl() -> Result<(), JsValue> {
     let root = engine.tree.create_node();
     let view = build_view(&count);
     let mounted = mount(&mut engine, Some(root), &view).map_err(err)?;
+    // P2:把 DSL 语义登记表写入引擎 ax(M6 焦点遍历依赖交互角色)。
+    for semantic in &mounted.semantics {
+        engine
+            .ax
+            .register(semantic.node, semantic.role, semantic.name.clone())
+            .map_err(err)?;
+    }
     let action = mounted
         .actions
         .first()

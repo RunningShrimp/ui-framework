@@ -66,6 +66,29 @@ pub enum EventType {
     Wheel,
 }
 
+/// 键盘键位(P0 焦点遍历与激活的最小集合,core-engine §2.2-4)。
+///
+/// 平台后端把原生键值映射到本枚举;文本输入走 [`EventType::Input`],不在此列。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Key {
+    /// Tab:焦点前进(Shift+Tab 反向)。
+    Tab,
+    /// Enter:激活当前焦点节点。
+    Enter,
+    /// Space:激活当前焦点节点。
+    Space,
+    /// Escape:取消/退出。
+    Escape,
+    /// 方向键上。
+    ArrowUp,
+    /// 方向键下。
+    ArrowDown,
+    /// 方向键左。
+    ArrowLeft,
+    /// 方向键右。
+    ArrowRight,
+}
+
 /// 监听器句柄(代际式 [`Copy`],红线 4:公共句柄一律 Copy 代际句柄)。
 /// `generation` 与槽位代龄比对,过期句柄的移除为幂等 `false` 而非误删他人。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

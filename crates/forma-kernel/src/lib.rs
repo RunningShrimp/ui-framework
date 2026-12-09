@@ -47,8 +47,8 @@ pub use compact::{
 };
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{
-    DispatchReport, EventBus, EventPhase, EventType, InputSource, ListenerId, MAX_EVENT_LISTENERS,
-    UiEvent,
+    DispatchReport, EventBus, EventPhase, EventType, InputSource, Key, ListenerId,
+    MAX_EVENT_LISTENERS, UiEvent,
 };
 pub use extension::{
     AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec,
