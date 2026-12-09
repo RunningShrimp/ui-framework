@@ -93,13 +93,30 @@ impl AxServer {
                 None,
             ));
         };
-        if method.starts_with("notifications/") {
-            // MCP 通知无 id、无响应(含 notifications/initialized)。
+        if method == "notifications/initialized" {
+            // 通知无响应;握手完成标记(§2.2 生命周期)。
+            self.mark_initialized();
             return None;
+        }
+        if method.starts_with("notifications/") {
+            // 其余通知无 id、无响应。
+            return None;
+        }
+        if method != "initialize" && !self.is_initialized() {
+            return Some(error_envelope(
+                id,
+                -32002,
+                "server not initialized: send initialize first",
+                None,
+            ));
         }
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
-            "initialize" => Ok(initialize_result()),
+            "initialize" => {
+                self.mark_initialized();
+                Ok(initialize_result(&params))
+            }
+            "ping" => Ok(json!({})),
             "tools/list" => Ok(self.tools_list_result()),
             "tools/call" => self.tools_call(ctx, &params),
             other => Err(RpcError::new(
@@ -178,10 +195,18 @@ impl AxServer {
     }
 }
 
-fn initialize_result() -> Value {
+/// 支持的 MCP 协议版本(新→旧;协商规则:请求方版本受支持则回显,否则用最新)。
+const PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", "2024-11-05"];
+
+fn initialize_result(params: &Value) -> Value {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    let version = match requested {
+        Some(v) if PROTOCOL_VERSIONS.contains(&v) => v,
+        _ => PROTOCOL_VERSIONS[0],
+    };
     json!({
-        "protocolVersion": "2024-11-05",
-        "capabilities": { "tools": {} },
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "forma-ax", "version": env!("CARGO_PKG_VERSION") },
     })
 }
@@ -339,7 +364,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -350,7 +375,7 @@ mod tests {
         let resp = server
             .handle_line(
                 &mut ctx,
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
             )
             .unwrap();
         assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
@@ -366,7 +391,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -395,7 +420,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -424,7 +449,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -458,7 +483,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -485,7 +510,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -507,7 +532,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -527,7 +552,7 @@ mod tests {
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut server = AxServer::new();
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -543,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn serve_processes_lines_through_transport() {
+    fn tools_list_before_initialize_is_rejected() {
         let mut engine = FrameEngine::new(viewport());
         let root = sample_tree(&mut engine);
         let graph = ReactiveGraph::new();
@@ -551,6 +576,94 @@ mod tests {
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
         let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            )
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn initialize_negotiates_requested_version_then_allows_tools() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let init = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            )
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        // 通知无响应,但完成握手。
+        assert!(
+            server
+                .handle_line(
+                    &mut ctx,
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+                )
+                .is_none()
+        );
+        let list = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            )
+            .unwrap();
+        assert!(list["result"]["tools"].is_array());
+    }
+
+    #[test]
+    fn ping_returns_empty_object() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::with_initialized_session();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server
+            .handle_line(&mut ctx, r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#)
+            .unwrap();
+        assert_eq!(resp["result"], json!({}));
+    }
+
+    #[test]
+    fn serve_processes_lines_through_transport() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::with_initialized_session();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,

@@ -23,6 +23,7 @@ const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
 /// L1 内嵌 MCP 工具面:静态目录 + 确定性分发。
 pub struct AxServer {
     projector: CompactProjector,
+    initialized: bool,
 }
 
 impl AxServer {
@@ -31,7 +32,28 @@ impl AxServer {
     pub fn new() -> Self {
         Self {
             projector: CompactProjector::default(),
+            initialized: false,
         }
+    }
+
+    /// 以"已完成 initialize 握手"状态构造(嵌入宿主自行完成协商时使用)。
+    #[must_use]
+    pub fn with_initialized_session() -> Self {
+        Self {
+            projector: CompactProjector::default(),
+            initialized: true,
+        }
+    }
+
+    /// 会话是否已通过 `initialize` 握手(§2.2 MCP 生命周期)。
+    #[must_use]
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// 标记会话已初始化(`initialize` 响应后或 `notifications/initialized`)。
+    pub fn mark_initialized(&mut self) {
+        self.initialized = true;
     }
 
     /// 静态工具目录:每次从常量构造新 `Vec`,不读取任何运行态数据(§2.2)。
