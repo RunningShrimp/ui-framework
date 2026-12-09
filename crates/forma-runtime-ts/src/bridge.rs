@@ -258,6 +258,58 @@ impl BridgeState {
         }
     }
 
+    /// 收集以 `node` 为根的子树节点(含自身),用于句柄与语义表清理。
+    fn subtree_ids(&self, node: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![node];
+        while let Some(cur) = stack.pop() {
+            out.push(cur);
+            if let Ok(children) = self.engine.tree.children(cur) {
+                stack.extend(children);
+            }
+        }
+        out
+    }
+
+    /// `removeNode(handle)` → 0 / -1(回收整棵子树;句柄与语义条目一并清理)。
+    pub fn remove_node(&mut self, handle: f64) -> f64 {
+        let Some(node) = self.resolve(handle) else {
+            return self.fail("invalid node handle");
+        };
+        let ids = self.subtree_ids(node);
+        match self.engine.tree.remove_subtree(node) {
+            Ok(_) => {
+                for id in ids {
+                    self.handles.retain(|_, mapped| *mapped != id);
+                    self.roles.remove(&id);
+                    let _ = self.engine.ax.unregister(id);
+                }
+                0.0
+            }
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// `insertBefore(parent, child, index)` → 0 / -1(先摘出 child,再插到 `index`)。
+    pub fn insert_before(&mut self, parent: f64, child: f64, index: f64) -> f64 {
+        let (Some(parent), Some(child)) = (self.resolve(parent), self.resolve(child)) else {
+            return self.fail("invalid node handle");
+        };
+        if !(0.0..=f64::from(u32::MAX)).contains(&index) {
+            return self.fail("invalid insert index");
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let at = index as u32;
+        match self
+            .engine
+            .tree
+            .insert_child(parent, child, InsertPos::At(at))
+        {
+            Ok(()) => 0.0,
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
     /// `setText(node, text)` → 0 / -1(按建节点时的 `role` 折算字号与行高)。
     pub fn set_text(&mut self, node: f64, text: &str) -> f64 {
         let Some(node) = self.resolve(node) else {
@@ -561,6 +613,29 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
             Function::new(ctx.clone(), move |parent: f64, child: f64| -> f64 {
                 state_append.borrow_mut().append_child(parent, child)
             }),
+        )
+        .map_err(js_err)?;
+    let state_remove = Rc::clone(&state);
+    forma
+        .set(
+            "removeNode",
+            Function::new(ctx.clone(), move |node: f64| -> f64 {
+                state_remove.borrow_mut().remove_node(node)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_insert = Rc::clone(&state);
+    forma
+        .set(
+            "insertBefore",
+            Function::new(
+                ctx.clone(),
+                move |parent: f64, child: f64, index: f64| -> f64 {
+                    state_insert
+                        .borrow_mut()
+                        .insert_before(parent, child, index)
+                },
+            ),
         )
         .map_err(js_err)?;
     let state_text = Rc::clone(&state);

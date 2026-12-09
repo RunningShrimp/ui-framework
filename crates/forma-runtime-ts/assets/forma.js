@@ -171,21 +171,35 @@
       if (forma.setText(tree.handle, text) < 0) throw new Error(forma.lastError());
     }
     var next = [];
-    for (var i = 0; i < vnode.children.length; i += 1) {
-      if (i < tree.children.length) {
-        next.push(patchNode(tree.children[i], vnode.children[i]));
+    var oldKids = tree.children;
+    var newKids = vnode.children;
+    var common = oldKids.length < newKids.length ? oldKids.length : newKids.length;
+    for (var i = 0; i < common; i += 1) {
+      if (oldKids[i].vnode.kind === newKids[i].kind) {
+        next.push(patchNode(oldKids[i], newKids[i]));
       } else {
-        var child = createNode(vnode.children[i]);
-        if (forma.appendChild(tree.handle, child.handle) < 0) throw new Error(forma.lastError());
-        next.push(child);
+        // 同位置换型:摘除旧子树,按原索引插入新子树(M4 结构 diff)。
+        if (forma.removeNode(oldKids[i].handle) < 0) throw new Error(forma.lastError());
+        next.push(insertChildAt(tree.handle, newKids[i], i));
       }
     }
-    if (vnode.children.length < tree.children.length) {
-      throw new Error("shrinking children requires M4 structural diff");
+    for (var j = common; j < oldKids.length; j += 1) {
+      if (forma.removeNode(oldKids[j].handle) < 0) throw new Error(forma.lastError());
+    }
+    for (var k = oldKids.length; k < newKids.length; k += 1) {
+      next.push(insertChildAt(tree.handle, newKids[k], k));
     }
     tree.vnode = vnode;
     tree.children = next;
     return tree;
+  }
+
+  function insertChildAt(parentHandle, vnode, index) {
+    var child = createNode(vnode);
+    if (forma.insertBefore(parentHandle, child.handle, index) < 0) {
+      throw new Error(forma.lastError());
+    }
+    return child;
   }
 
   function mount(vnode) {

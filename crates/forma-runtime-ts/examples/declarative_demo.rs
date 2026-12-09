@@ -45,6 +45,14 @@ fn main() {
     let second_png = encode_png(&second).expect("png encodes");
     fs::write("target/declarative-demo/declarative-after.png", second_png).expect("write png");
 
+    // M4:条件节点收回(子节点减少)——结构 diff 的删除路径。
+    runtime
+        .eval("app.state.done.set(false);")
+        .expect("removal applies");
+    let third = runtime.render().expect("third frame renders");
+    let third_png = encode_png(&third).expect("png encodes");
+    fs::write("target/declarative-demo/declarative-removed.png", third_png).expect("write png");
+
     let pixels = second.rgba.len() / 4;
     let opaque = second
         .rgba
@@ -60,6 +68,7 @@ fn main() {
         opaque as f32 / pixels as f32 * 100.0,
         first.rgba != second.rgba
     );
-    println!("before → target/declarative-demo/declarative-before.png");
-    println!("after  → target/declarative-demo/declarative-after.png");
+    println!("before  → target/declarative-demo/declarative-before.png");
+    println!("after   → target/declarative-demo/declarative-after.png");
+    println!("removed → target/declarative-demo/declarative-removed.png");
 }

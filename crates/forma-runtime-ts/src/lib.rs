@@ -136,6 +136,127 @@ mod tests {
         assert_eq!(pixels.rgba.len(), 120 * 90 * 4);
     }
 
+    fn pixel_at(pixels: &forma_kernel::PixelBuffer, x: u32, y: u32) -> [u8; 4] {
+        let offset = ((y * pixels.width + x) * 4) as usize;
+        [
+            pixels.rgba[offset],
+            pixels.rgba[offset + 1],
+            pixels.rgba[offset + 2],
+            pixels.rgba[offset + 3],
+        ]
+    }
+
+    #[test]
+    fn js_insert_before_moves_child_to_front() {
+        let runtime = TsRuntime::new(80, 100);
+        runtime
+            .eval(
+                r#"
+                globalThis.root = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 100, direction: "column",
+                }));
+                globalThis.a = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 40, background: 5,
+                }));
+                globalThis.b = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 40, background: 3,
+                }));
+                forma.appendChild(root, a);
+                forma.appendChild(root, b);
+                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let before = runtime.render().unwrap();
+        assert_eq!(pixel_at(&before, 4, 4), [59, 130, 246, 255], "accent first");
+        runtime
+            .eval(
+                r#"
+                if (forma.insertBefore(root, b, 0) < 0) throw new Error(forma.lastError());
+                if (forma.tick() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let after = runtime.render().unwrap();
+        assert_eq!(
+            pixel_at(&after, 4, 4),
+            [24, 24, 27, 255],
+            "dark moved to front"
+        );
+    }
+
+    #[test]
+    fn js_remove_node_frees_subtree_and_repaints_background() {
+        let runtime = TsRuntime::new(80, 100);
+        runtime
+            .eval(
+                r#"
+                globalThis.root = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 100, direction: "column",
+                }));
+                globalThis.a = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 40, background: 5,
+                }));
+                globalThis.b = forma.createNode("view", JSON.stringify({
+                  width: 80, height: 40, background: 3,
+                }));
+                forma.appendChild(root, a);
+                forma.appendChild(root, b);
+                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let before = runtime.render().unwrap();
+        assert_eq!(
+            pixel_at(&before, 4, 44),
+            [24, 24, 27, 255],
+            "dark second row"
+        );
+        runtime
+            .eval(
+                r#"
+                if (forma.removeNode(b) < 0) throw new Error(forma.lastError());
+                if (forma.tick() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let after = runtime.render().unwrap();
+        assert_eq!(
+            pixel_at(&after, 4, 44),
+            [0, 0, 0, 0],
+            "removed row no longer paints"
+        );
+    }
+
+    #[test]
+    fn js_defineview_shrinks_children_on_state_switch() {
+        let runtime = TsRuntime::new(120, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ extra: true }),
+                  render: (vm) => {
+                    const kids = [FormaTS.h("text", { text: "base" })];
+                    if (vm.state.extra.get()) kids.push(FormaTS.h("text", { text: "extra" }));
+                    return FormaTS.h(
+                      "view",
+                      { width: 120, height: 90, background: 0 },
+                      kids[0],
+                      ...kids.slice(1)
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let before = runtime.render().unwrap();
+        runtime.eval("app.state.extra.set(false);").unwrap();
+        let after = runtime.render().unwrap();
+        assert_ne!(before.rgba, after.rgba, "removing a child must repaint");
+    }
+
     #[test]
     fn script_error_surfaces_as_invalid_operation() {
         let runtime = TsRuntime::new(64, 48);
