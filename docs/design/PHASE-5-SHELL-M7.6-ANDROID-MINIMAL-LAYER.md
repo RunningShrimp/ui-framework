@@ -65,3 +65,8 @@ JNI 入口（`android_main`/native-glue）留在宿主编排层，不在本 crat
 - 未处理多指/触摸轴之外的轴、IME 组合输入（需要 `AInputQueue` 的 key 事件 + `android.text` 层）。
 - 逐行贴图假设 `ANativeWindow` 为 `RGBA_8888`；其他格式需增加转换分支。
 - 空壳在非 Android 目标返回错误而不是 panic，便于上层按能力矩阵降级。
+## 6. 运行级验证(未执行,占位)
+
+运行级判据见 [PHASE-5-SHELL-M7.6-ANDROID-RUN-CHECKLIST.md](PHASE-5-SHELL-M7.6-ANDROID-RUN-CHECKLIST.md)(A1–A5 与取证格式);
+自动探测:`bash scripts/check-android-run.sh`(无 NDK/设备/APK 时输出 BLOCKED,不伪造 PASS)。
+当前状态:仅类型级证据(§5),运行级为 **未执行**。
