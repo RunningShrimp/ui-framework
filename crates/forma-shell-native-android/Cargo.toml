@@ -1,0 +1,16 @@
+[package]
+name = "forma-shell-native-android"
+version = "0.1.0"
+edition = "2024"
+description = "FormaUI Android 原生窗口后端骨架(仅 target_os=android 编译;ADR-008 / M7.6)"
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-engine = { path = "../forma-engine" }
+forma-shell = { path = "../forma-shell" }
+forma-render = { path = "../forma-render" }
+forma-shell-native = { path = "../forma-shell-native" }
+
+[lints]
+workspace = true

@@ -353,6 +353,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-shell-native-android"
+version = "0.1.0"
+dependencies = [
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-shell",
+ "forma-shell-native",
+]
+
+[[package]]
 name = "forma-shell-native-macos"
 version = "0.1.0"
 dependencies = [

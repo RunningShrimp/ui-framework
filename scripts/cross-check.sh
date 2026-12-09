@@ -18,6 +18,7 @@ CRATES=(
   forma-engine forma-shell forma-shell-native forma-ax forma-parity forma-shell-web forma-harness forma-cli
 )
 WINDOWS_EXTRA=(forma-shell-native-win32)
+ANDROID_EXTRA=(forma-shell-native-android)
 TARGETS=(x86_64-pc-windows-gnu aarch64-linux-android)
 
 for target in "${TARGETS[@]}"; do
@@ -26,8 +27,11 @@ for target in "${TARGETS[@]}"; do
   if [[ "$target" == *windows* ]]; then
     crates+=("${WINDOWS_EXTRA[@]}")
   fi
+  if [[ "$target" == *android* ]]; then
+    crates+=("${ANDROID_EXTRA[@]}")
+  fi
   for crate in "${crates[@]}"; do
     cargo check -q -p "$crate" --target "$target"
   done
 done
-echo "cross-check: OK ($(( ${#CRATES[@]} + ${#WINDOWS_EXTRA[@]} )) crate-slots × ${#TARGETS[@]} targets)"
+echo "cross-check: OK ($(( ${#CRATES[@]} + ${#WINDOWS_EXTRA[@]} + ${#ANDROID_EXTRA[@]} )) crate-slots × ${#TARGETS[@]} targets)"
