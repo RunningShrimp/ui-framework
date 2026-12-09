@@ -1,0 +1,16 @@
+[package]
+name = "forma-kernel"
+description = "FormaUI Rust 微内核:响应式 DAG、保留节点树、脏标记调度与扩展契约(规范 §2/§4/§5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+# M1 红线:零外部依赖(规范 §2.2)
+[dependencies]
+
+[lints]
+workspace = true

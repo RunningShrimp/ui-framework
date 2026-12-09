@@ -1,0 +1,37 @@
+# FormaUI 开发者守则(AGENTS.md)
+
+FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)的跨端 UI 框架。
+真相源:`docs/architecture/`(总纲 + 4 专题规范 + 4 ADR);实现级设计:`docs/design/`。
+改动本文件或规范常量,必须先改 `docs/architecture/` 并走 ADR,再动代码。
+
+## 常用命令
+
+- 构建与测试:`cargo build --workspace` / `cargo test --workspace`
+- 提交前必须全绿:`cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace`
+- 内核 no_std 线:`cargo build -p forma-kernel --no-default-features`
+- LOC 预算(内核 ≤15000):`find crates/forma-kernel -name '*.rs' | xargs wc -l`
+- Linux 交叉验证(Phase 1 门禁):`podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`
+
+## 架构红线(违反即打回)
+
+1. `forma-kernel` 零外部依赖(仅 core+alloc;`std` 特性默认开,只用于 panic 隔离),不依赖任何 sibling crate。
+2. layout/text/design/render 仅依赖 kernel,彼此禁依赖。
+3. 全 workspace `unsafe_code = deny`;库代码禁 `unwrap/expect`(clippy deny);错误统一 `forma_kernel::FormaError`。
+4. 公共句柄一律 `Copy` 代际句柄(NodeId);公共 API 禁返回借用生命周期、禁 `<‘a>` 借用迭代器(Flat Rust for Agents)。
+5. 常量是护栏不是配置:`MAX_REACTIVE_DEPTH=64`、`MAX_LAYOUT_PASSES=4`、`LAYOUT_HYSTERESIS_DP=4.0`、DirtyFlags 位定义,改前先改规范。
+
+## 帧循环不变量(core-engine §4.1,内核守卫强制)
+
+- P1 冲刺 Glitch-Free(菱形依赖仅算一次),单帧重入深度 ≤64,闭环写入熔断 `ReactiveCycleDetected`。
+- P3 起(布局到帧末)禁写业务 Signal,布局期禁增删节点;单帧重排 ≤4 轮,迟滞 ±4dp。
+- 新交互节点必须携带 Role + 非空 AccessibleName(P2 校验,M2 落地)。
+
+## 代码风格
+
+- 公共项一律 `///` 文档并标注规范出处;`//` 只写"为什么"。
+- 测试行为化命名(如 `diamond_dependency_evaluates_each_node_once`),一个测试只验证一个行为,放 `#[cfg(test)] mod tests`(允许 unwrap/expect)。
+- 新增外部依赖必须先在此登记理由;kernel 现状:零依赖。
+
+## 目录速览
+
+`docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 实现

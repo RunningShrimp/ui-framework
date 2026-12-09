@@ -1,0 +1,73 @@
+//! 内核统一错误类型(M1 子集;完整 §3.3 分类随 M2 扩展)。
+
+use core::fmt;
+
+use crate::schedule::FramePhase;
+
+/// FormaUI 内核统一错误(变体命名对齐规范 §3.3/§4.1 词汇)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormaError {
+    /// 句柄指向已回收或代际过期的树节点。
+    StaleNode,
+    /// 目标节点或作用域已被 `dispose`,句柄失效。
+    Disposed,
+    /// 树操作会构成环(把祖先插入到其后代之下)。
+    NodeCycle,
+    /// 响应式链路成环,或重入深度超过 [`crate::reactive::MAX_REACTIVE_DEPTH`](规范 §4.2)。
+    ReactiveCycleDetected,
+    /// Memo/Effect 计算失败:闭包返回 Err,或 panic 被 std 隔离(§6.1 ErrorBoundary 精神)。
+    ReactiveComputeFailed,
+    /// 违反帧状态机重入守卫(§4.1:渲染期禁写 Signal、布局期禁增删节点)。
+    GuardViolation(FramePhase),
+    /// 帧相位跳跃或倒退(§4.1 严格单向状态机)。
+    PhaseSkipped {
+        /// 状态机期望的下一个相位。
+        expected: FramePhase,
+        /// 实际请求推进到的相位。
+        got: FramePhase,
+    },
+    /// 单帧布局重排超过 `MAX_LAYOUT_PASSES`(§4.1 P3)。
+    LayoutThrash {
+        /// 熔断时已执行的轮数上限。
+        passes: u32,
+    },
+    /// 子节点插入位置越界。
+    InsertIndexOutOfBounds {
+        /// 请求的位置索引。
+        index: u32,
+        /// 目标父节点当前的子节点数。
+        child_count: u32,
+    },
+}
+
+impl fmt::Display for FormaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StaleNode => write!(f, "stale node handle (recycled or generation mismatch)"),
+            Self::Disposed => write!(f, "node or owner already disposed"),
+            Self::NodeCycle => write!(f, "tree insert would create a cycle"),
+            Self::ReactiveCycleDetected => {
+                write!(
+                    f,
+                    "reactive cycle detected (depth or flush rounds > MAX_REACTIVE_DEPTH)"
+                )
+            }
+            Self::ReactiveComputeFailed => write!(f, "reactive computation failed"),
+            Self::GuardViolation(phase) => write!(f, "frame guard violation during {phase:?}"),
+            Self::PhaseSkipped { expected, got } => {
+                write!(f, "frame phase skipped: expected {expected:?}, got {got:?}")
+            }
+            Self::LayoutThrash { passes } => {
+                write!(f, "layout thrash: {passes} passes without convergence")
+            }
+            Self::InsertIndexOutOfBounds { index, child_count } => {
+                write!(
+                    f,
+                    "insert index {index} out of bounds (child_count={child_count})"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for FormaError {}
