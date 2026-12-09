@@ -1,8 +1,9 @@
-//! FormaUI 微内核(Phase 0 / M1)。
+//! FormaUI 微内核(Phase 0 / M1,M2 前置基建起步)。
 //!
-//! 九大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 十一大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
 //! 帧调度状态机([`schedule`])、SoA 分表脏标记([`dirty`])、代际句柄([`id`])、
-//! 错误分类([`error`])、扩展契约([`extension`])、确定性基元([`determinism`])、
+//! 错误分类([`error`])、扩展契约([`extension`])、扩展注册表([`registry`])、
+//! 事务日志([`transaction`])、确定性基元([`determinism`])、
 //! 事件相位占位([`events`])。
 //!
 //! 约束:零外部依赖(仅 `core` + `alloc`;`std` 特性只用于 panic 隔离,
@@ -21,7 +22,9 @@ pub mod events;
 pub mod extension;
 pub mod id;
 pub mod reactive;
+pub mod registry;
 pub mod schedule;
+pub mod transaction;
 pub mod tree;
 
 pub use dirty::DirtyFlags;
@@ -41,6 +44,10 @@ pub use extension::{
     PickerFuture, PixelBuffer, PlatformIdioms, PluginRegisterContext, RecordedSceneFrame, Rect,
     RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier,
     SemanticsBuilder, ServicePlugin, Size, SurfaceRole, WindowChromeSpec, require_hitl_approval,
+};
+pub use registry::{ExtensionRegistry, KERNEL_ABI, Version};
+pub use transaction::{
+    MAX_TRANSACTION_RECORDS, TransactionHandle, TransactionLog, TransactionRecord, TxState,
 };
 
 /// P1 冲刺最大重入深度(core-engine §4.1;超出即熔断 `ReactiveCycleDetected`)。

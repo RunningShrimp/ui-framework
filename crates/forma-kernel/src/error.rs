@@ -51,6 +51,18 @@ pub enum FormaError {
         /// 被拒绝调用的工具名。
         tool: alloc::string::String,
     },
+    /// 扩展调用被最小权限沙箱拒绝(core-engine §2.2-5:注册校验 / ACL / 令牌校验)。
+    CapabilityDenied {
+        /// 被拒绝的扩展名。
+        extension: alloc::string::String,
+        /// 拒绝原因(诊断用)。
+        reason: alloc::string::String,
+    },
+    /// 事务句柄已淘汰或处于终态,不可再推进(core-engine §2.2-6 TransactionLog)。
+    TransactionStale {
+        /// 该事务关联的检查点。
+        checkpoint: crate::determinism::CheckpointId,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -87,6 +99,16 @@ impl fmt::Display for FormaError {
                 write!(
                     f,
                     "destructive tool '{tool}' requires a valid HITL approval proof"
+                )
+            }
+            Self::CapabilityDenied { extension, reason } => {
+                write!(f, "extension '{extension}' denied by sandbox: {reason}")
+            }
+            Self::TransactionStale { checkpoint } => {
+                write!(
+                    f,
+                    "transaction checkpoint {} is stale or already closed",
+                    checkpoint.0
                 )
             }
         }
