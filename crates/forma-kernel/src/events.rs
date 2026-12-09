@@ -87,6 +87,10 @@ pub enum Key {
     ArrowLeft,
     /// 方向键右。
     ArrowRight,
+    /// Home:文本编辑行首(文本 M8.2)。
+    Home,
+    /// End:文本编辑行尾(文本 M8.2)。
+    End,
 }
 
 /// 监听器句柄(代际式 [`Copy`],红线 4:公共句柄一律 Copy 代际句柄)。

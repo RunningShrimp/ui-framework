@@ -89,6 +89,8 @@ pub struct FrameEngine {
     pub caret_rects: BTreeMap<NodeId, Rect>,
     /// 光标颜色(预乘 RGBA,默认正文墨色)。
     pub caret_color: [u8; 4],
+    /// 文本编辑锚点(Shift 扩展选区的起点;文本 M8.2)。
+    pub text_edit_anchor: BTreeMap<NodeId, usize>,
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -108,6 +110,30 @@ pub struct FrameEngine {
 }
 
 /// 点是否落在矩形内(半开区间,RustDoc 不导出)。
+/// 前一个 UTF-8 字符边界(文本 M8.2;光标左移/退格用)。
+fn previous_char_boundary(text: &str, index: usize) -> usize {
+    if index == 0 {
+        return 0;
+    }
+    let mut i = index - 1;
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// 后一个 UTF-8 字符边界(文本 M8.2;光标右移/删字用)。
+fn next_char_boundary(text: &str, index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    let mut i = index + 1;
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 fn rect_contains(rect: Rect, point: Point<f32>) -> bool {
     point.x >= rect.x
         && point.y >= rect.y
@@ -139,6 +165,7 @@ impl FrameEngine {
             caret: BTreeMap::new(),
             caret_rects: BTreeMap::new(),
             caret_color: [24, 24, 27, 255],
+            text_edit_anchor: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -525,14 +552,67 @@ impl FrameEngine {
         self.selection.remove(&node);
     }
 
-    /// 设置节点文本光标(字节索引;文本 M4c)。越界由文本层钳制。
+    /// 设置节点文本光标(字节索引;文本 M4c)。越界由文本层钳制;
+    /// 同时把编辑锚点重置到同一位置(文本 M8.2)。
     pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
         self.caret.insert(node, byte_index);
+        self.text_edit_anchor.insert(node, byte_index);
     }
 
     /// 清除节点文本光标。
     pub fn clear_text_caret(&mut self, node: NodeId) {
         self.caret.remove(&node);
+    }
+
+    /// 处理文本编辑按键(文本 M8.2):方向键左右移动一个字符、Home/End 到行首尾;
+    /// `shift` 时从锚点扩展选区。返回是否消费该键。
+    pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let text = &leaf.content;
+        let len = text.len();
+        let current = self.caret.get(&node).copied().unwrap_or(0).min(len);
+        let next = match key {
+            Key::ArrowLeft => previous_char_boundary(text, current),
+            Key::ArrowRight => next_char_boundary(text, current),
+            Key::Home => 0,
+            Key::End => len,
+            _ => return false,
+        };
+        if shift {
+            let anchor = self
+                .text_edit_anchor
+                .get(&node)
+                .copied()
+                .unwrap_or(current)
+                .min(len);
+            self.text_edit_anchor.insert(node, anchor);
+            self.caret.insert(node, next);
+            let (start, end) = if anchor < next {
+                (anchor, next)
+            } else {
+                (next, anchor)
+            };
+            if start == end {
+                self.selection.remove(&node);
+            } else {
+                self.selection.insert(node, (start, end));
+            }
+        } else {
+            self.caret.insert(node, next);
+            self.text_edit_anchor.insert(node, next);
+            self.selection.remove(&node);
+        }
+        true
+    }
+
+    /// 对当前焦点节点应用文本编辑按键(宿主/P0 调用;文本 M8.2)。
+    pub fn apply_text_key_to_focus(&mut self, key: Key, shift: bool) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.apply_text_key(node, key, shift)
     }
 
     /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
@@ -790,11 +870,18 @@ impl FrameEngine {
             if input.event_type == EventType::Wheel {
                 self.scroll_wheel(root, input.at, input.delta)?;
             }
-            // 键盘语义(M6,§2.2-4):Tab/Shift+Tab 遍历焦点;Enter/Space 激活焦点。
-            if input.event_type == EventType::KeyDown
-                && matches!(input.key, Some(Key::Tab | Key::Enter | Key::Space))
-            {
-                self.apply_key_action(root, input)?;
+            // 键盘语义(M6,§2.2-4):Tab/Shift+Tab 遍历焦点;Enter/Space 激活焦点;
+            // 文本编辑(M8.2):方向键/Home/End 在焦点文本叶子上移动光标与选区。
+            if input.event_type == EventType::KeyDown {
+                match input.key {
+                    Some(Key::Tab | Key::Enter | Key::Space) => {
+                        self.apply_key_action(root, input)?;
+                    }
+                    Some(k @ (Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End)) => {
+                        self.apply_text_key_to_focus(k, input.shift);
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -1790,5 +1877,88 @@ mod tests {
             )
             .unwrap();
         assert_eq!(engine.scroll.get(&list).copied(), Some(0.0));
+    }
+
+    // 文本 M8.2:可编辑文本叶子(注册为 TextInput 并聚焦),供编辑按键测试。
+    fn editable_text(engine: &mut FrameEngine) -> (NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(60.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(20.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "ab中c", 14.0, 400, Some(20.0));
+        engine.ax.register(text, Role::TextInput, "昵称").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        (root, text)
+    }
+
+    #[test]
+    fn text_edit_arrow_keys_move_caret_by_char_boundaries() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.set_text_caret(text, 1);
+        assert!(engine.apply_text_key(text, Key::ArrowRight, false));
+        assert_eq!(engine.caret.get(&text).copied(), Some(2));
+        engine.apply_text_key(text, Key::ArrowRight, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(5));
+        engine.apply_text_key(text, Key::ArrowLeft, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(2));
+    }
+
+    #[test]
+    fn shift_arrow_extends_selection_from_anchor() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.set_text_caret(text, 1);
+        engine.apply_text_key(text, Key::ArrowRight, true);
+        assert_eq!(engine.caret.get(&text).copied(), Some(2));
+        assert_eq!(engine.selection.get(&text).copied(), Some((1, 2)));
+        engine.apply_text_key(text, Key::ArrowRight, true);
+        assert_eq!(engine.selection.get(&text).copied(), Some((1, 5)));
+        engine.apply_text_key(text, Key::ArrowRight, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(6));
+        assert_eq!(engine.selection.get(&text).copied(), None);
+    }
+
+    #[test]
+    fn home_and_end_jump_to_text_bounds() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.apply_text_key(text, Key::End, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(6));
+        engine.apply_text_key(text, Key::Home, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(0));
+    }
+
+    #[test]
+    fn p0_arrow_key_updates_caret_on_focused_text_leaf() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(viewport());
+        let (root, text) = editable_text(&mut engine);
+        engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::ArrowRight, false)])
+            .unwrap();
+        assert_eq!(engine.caret.get(&text).copied(), Some(1));
     }
 }
