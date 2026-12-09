@@ -9,6 +9,8 @@ use crate::leaf::LeafTextBridge;
 use core::cell::Cell;
 use forma_kernel::{FormaError, NodeArena, NodeId};
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::vec::Vec;
 use taffy::{
     AvailableSpace, CacheTree, CoreStyle, Display, Layout, LayoutBlockContainer,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
@@ -42,6 +44,9 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
+    /// dirty 子树节点集(详设 §6):Prune 查询命中集合内节点时返回 None,
+    /// 强制 Taffy 重算;None = 全树驱动(冷启动/测试)。
+    dirty: Option<BTreeSet<NodeId>>,
     /// 遍历途中 `children()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
     /// `run_layout` 收口成 `Err(FormaError::StaleNode)`。
     broken: Cell<bool>,
@@ -241,12 +246,14 @@ impl CacheTree for LayoutWorld<'_, '_> {
         available_space: Size<AvailableSpace>,
         run_mode: RunMode,
     ) -> Option<LayoutOutput> {
-        self.cache.measure_get(
-            self.kernel_id(node_id),
-            known_dimensions,
-            available_space,
-            run_mode,
-        )
+        let kernel_id = self.kernel_id(node_id);
+        // 详设 §6 dirty 子树裁剪:taffy compute_cached 对任意 RunMode 先查缓存,
+        // 命中即整子树剪枝;dirty 集内节点一律拒绝,强制重算。集合外照常剪枝。
+        if self.dirty.as_ref().is_some_and(|d| d.contains(&kernel_id)) {
+            return None;
+        }
+        self.cache
+            .measure_get(kernel_id, known_dimensions, available_space, run_mode)
     }
 
     fn cache_store(
@@ -285,6 +292,23 @@ impl RoundTree for LayoutWorld<'_, '_> {
     }
 }
 
+/// 收集 roots 及其全部后代为 dirty 集(详设 §6)。
+///
+/// 迭代栈实现,沿用 `children()` 的 owned `Vec` 返回,不引入借用迭代器。
+fn collect_subtrees(tree: &NodeArena, roots: &[NodeId]) -> BTreeSet<NodeId> {
+    let mut set = BTreeSet::new();
+    let mut stack = Vec::from(roots);
+    while let Some(id) = stack.pop() {
+        if !set.insert(id) {
+            continue;
+        }
+        if let Ok(children) = tree.children(id) {
+            stack.extend(children);
+        }
+    }
+    set
+}
+
 /// 对根执行一次完整布局(§4.4):测量 + 子树递归 + 像素取整,结果写回 `cache`。
 ///
 /// P3 卫生:本函数只读树与风格表,不触碰业务 Signal;驱动范围裁剪(dirty 子树)
@@ -296,11 +320,14 @@ pub fn run_layout(
     styles: &StyleTable,
     cache: &mut LayoutCacheTable,
 ) -> Result<(), FormaError> {
-    run_layout_with_text(tree, root, viewport, styles, cache, None)
+    run_layout_with_text(tree, root, viewport, styles, cache, None, None)
 }
 
-/// 同 [`run_layout`],另注入叶子文本桥(L-M3):文本叶子改走桥测量
-/// (§4.4 L318 调度层 Trait 注入,layout/text 彼此零依赖)。
+/// 同 [`run_layout`],另注入叶子文本桥(L-M3)与 dirty 子树裁剪(详设 §6):
+/// `dirty_roots = Some(roots)` 时只重算 roots 后代子树,其余沿缓存剪枝;
+/// `None` = 全树驱动(冷启动/测试)。
+///
+/// 桥由调度层组装注入(§4.4 L318 Trait 注入,layout/text 彼此零依赖)。
 pub fn run_layout_with_text(
     tree: &NodeArena,
     root: NodeId,
@@ -308,15 +335,18 @@ pub fn run_layout_with_text(
     styles: &StyleTable,
     cache: &mut LayoutCacheTable,
     leaf_bridge: Option<&mut dyn LeafTextBridge>,
+    dirty_roots: Option<&[NodeId]>,
 ) -> Result<(), FormaError> {
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
 
+    let dirty = dirty_roots.map(|roots| collect_subtrees(tree, roots));
     let mut world = LayoutWorld {
         tree,
         styles,
         cache,
         leaf_bridge,
+        dirty,
         broken: Cell::new(false),
     };
     // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
@@ -474,6 +504,7 @@ mod tests {
             &styles,
             &mut cache,
             Some(&mut bridge),
+            None,
         )
         .unwrap();
 
@@ -482,6 +513,88 @@ mod tests {
         assert!((text_layout.size.width - 40.0).abs() < 0.01);
         assert!((text_layout.size.height - 22.0).abs() < 0.01); // 22.4 取整
         assert!(bridge.calls() >= 1, "桥测量至少被问询一次");
+    }
+
+    // 详设 §6:dirty_roots 限定的子树真重算(拦截生效,叶子回退空测量),
+    // 集合外子树走缓存剪枝(布局保持上轮结果)。
+    #[test]
+    fn dirty_rerun_recomputes_dirty_subtree_and_prunes_rest() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        );
+        let a = leaf(&mut tree, root, &mut styles, 50.0, 50.0);
+        let b = tree.create_node();
+        tree.insert_child(root, b, InsertPos::Append).unwrap();
+        styles.insert(
+            b,
+            Style {
+                align_self: Some(taffy::AlignSelf::FlexStart),
+                ..Style::default()
+            },
+        );
+
+        let mut texts = std::collections::BTreeMap::new();
+        texts.insert(b, "hello".to_string());
+        let mut bridge = crate::leaf::MockBridge::new(texts);
+
+        let mut cache = LayoutCacheTable::new();
+        let viewport = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        run_layout_with_text(
+            &tree,
+            root,
+            viewport,
+            &styles,
+            &mut cache,
+            Some(&mut bridge),
+            None,
+        )
+        .unwrap();
+        assert!((cache.final_layout(b).unwrap().size.width - 40.0).abs() < 0.01);
+
+        // 第二轮:桥缺位 + dirty_roots=[b]。b 在集合内 → cache_get 拒绝 →
+        // 空测量重算(回退样式驱动,Style::default 无尺寸 → 0);a 在集合外 →
+        // 缓存剪枝,保持 50×50。
+        run_layout_with_text(&tree, root, viewport, &styles, &mut cache, None, Some(&[b])).unwrap();
+        assert!(
+            cache.final_layout(b).unwrap().size.width < 1.0,
+            "b 被强制重算,回退空测量"
+        );
+        assert!(
+            (cache.final_layout(a).unwrap().size.width - 50.0).abs() < 0.01,
+            "a 被剪枝,保持上轮布局"
+        );
+    }
+
+    // 详设 §6:collect_subtrees 去重收 roots 与全部后代,不含集合外节点。
+    #[test]
+    fn collect_subtrees_gathers_roots_and_descendants_deduped() {
+        let mut tree = NodeArena::new();
+        let root = tree.create_node();
+        let mid = tree.create_node();
+        let tip = tree.create_node();
+        let stray = tree.create_node();
+        tree.insert_child(root, mid, InsertPos::Append).unwrap();
+        tree.insert_child(mid, tip, InsertPos::Append).unwrap();
+
+        let set = collect_subtrees(&tree, &[mid, mid, tip]);
+        assert!(set.contains(&mid) && set.contains(&tip));
+        assert_eq!(set.len(), 2, "重复 root 去重");
+        assert!(!set.contains(&root) && !set.contains(&stray));
     }
 
     // L-M3:桥缺位(普通 run_layout)或非文本叶子时,维持 L-M1 样式驱动路径。
