@@ -307,10 +307,17 @@ impl BridgeState {
             {
                 return self.fail_err(&err);
             }
+            // 输入框的可见文本是「值」;复选/单选的可见文本是标签。与 Forma-Rust
+            // 的 Input(名=文本值)对齐,否则两侧文本节点内容不一致(对拍 M4 暴露)。
+            let display = if kind == "input" {
+                props.value.clone().unwrap_or_default()
+            } else {
+                label.clone()
+            };
             self.engine
-                .set_leaf_text(child, label.clone(), 14.0, 400, Some(20.0));
+                .set_leaf_text(child, display.clone(), 14.0, 400, Some(20.0));
             self.engine.colors.insert(child, self.palette(3));
-            if let Err(err) = self.engine.ax.register(child, Role::Text, &label) {
+            if let Err(err) = self.engine.ax.register(child, Role::Text, &display) {
                 return self.fail_err(&err);
             }
         } else {
