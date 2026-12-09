@@ -14,5 +14,8 @@ forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 forma-engine = { path = "../forma-engine" }
 
+[dev-dependencies]
+forma-design = { path = "../forma-design" }
+
 [lints]
 workspace = true

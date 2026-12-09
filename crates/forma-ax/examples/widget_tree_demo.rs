@@ -1,0 +1,239 @@
+//! 组件树端到端演示:DLP Token → 节点树 → 帧循环 → CPU 渲染 → PNG。
+//!
+//! 同一棵组件树用 `dlp-default` 与 `dlp-cjk` 两套皮肤各渲染一帧,验证
+//! 语义原语 × DLP × 引擎链路(P0→P7)不依赖任何平台窗口系统。
+//!
+//! 运行:`cargo run -p forma-ax --example widget_tree_demo [输出目录]`
+//! 产出:`widget-tree-default.png`、`widget-tree-cjk.png`(默认写到 target/widget-demo/)。
+
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+
+use forma_design::dlp::{CjkPack, DefaultPack, DesignLanguagePack, Tokens};
+use forma_engine::FrameEngine;
+use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
+use forma_layout::{Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style};
+use forma_render::CpuBackend;
+
+/// 视口尺寸。
+const VIEWPORT_W: u16 = 480;
+/// 视口高度。
+const VIEWPORT_H: u16 = 320;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let out_dir = std::env::args()
+        .nth(1)
+        .map_or_else(|| PathBuf::from("target/widget-demo"), PathBuf::from);
+    std::fs::create_dir_all(&out_dir)?;
+
+    let default_png = render_pack(&DefaultPack, "widget-tree-default", &out_dir)?;
+    let cjk_png = render_pack(&CjkPack, "widget-tree-cjk", &out_dir)?;
+
+    println!("default 皮肤 → {}", default_png.display());
+    println!("cjk 皮肤    → {}", cjk_png.display());
+    Ok(())
+}
+
+/// 用指定皮肤渲染同一棵组件树并写出 PNG。
+fn render_pack(
+    pack: &dyn DesignLanguagePack,
+    name: &str,
+    out_dir: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let tokens = pack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: f32::from(VIEWPORT_W),
+        height: f32::from(VIEWPORT_H),
+    });
+    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H));
+
+    let graph = ReactiveGraph::new();
+    let _owner = graph.owner();
+
+    let root = build_tree(&mut engine, &tokens)?;
+    engine.tick(&graph, root)?;
+    // 第二帧:验证增量路径(缓存命中)后的录制仍一致。
+    engine.tick(&graph, root)?;
+
+    let scene = engine.record_scene(root)?;
+    println!("[{name}] 场景项 {} 条", scene.items.len());
+    let pixels = engine.capture_rgba()?;
+    let mut opaque = 0usize;
+    for px in pixels.rgba.as_chunks::<4>().0 {
+        if px[3] > 0 {
+            opaque += 1;
+        }
+    }
+    println!(
+        "[{name}] 覆盖 {} / {} px ({:.1}%)",
+        opaque,
+        (pixels.width * pixels.height) as usize,
+        f64::from(u32::try_from(opaque).unwrap_or(u32::MAX))
+            / f64::from(pixels.width * pixels.height)
+            * 100.0
+    );
+    let path = out_dir.join(format!("{name}.png"));
+    write_png(&path, &pixels)?;
+    Ok(path)
+}
+
+/// 组装演示树:标题 → 卡片(标题/说明/按钮)→ 页脚。
+fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, FormaError> {
+    let spacing = f32::from(tokens.spacing.lg);
+    let root = add_node(
+        engine,
+        None,
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::length(f32::from(VIEWPORT_W)),
+                height: Dimension::length(f32::from(VIEWPORT_H)),
+            },
+            padding: Rect {
+                left: LengthPercentage::length(spacing),
+                right: LengthPercentage::length(spacing),
+                top: LengthPercentage::length(spacing),
+                bottom: LengthPercentage::length(spacing),
+            },
+            gap: Size {
+                width: LengthPercentage::length(f32::from(tokens.spacing.sm)),
+                height: LengthPercentage::length(f32::from(tokens.spacing.sm)),
+            },
+            ..Style::default()
+        },
+        Some(tokens.colors.background),
+    )?;
+    engine.ax.register(root, Role::Generic, "演示窗口")?;
+
+    let title = text_node(
+        engine,
+        root,
+        "FormaUI 组件树演示",
+        tokens.type_scale.title,
+        Some(tokens.colors.text),
+    )?;
+    engine
+        .ax
+        .register(title, Role::Heading, "FormaUI 组件树演示")?;
+
+    let card = add_node(
+        engine,
+        Some(root),
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::auto(),
+            },
+            padding: Rect {
+                left: LengthPercentage::length(16.0),
+                right: LengthPercentage::length(16.0),
+                top: LengthPercentage::length(16.0),
+                bottom: LengthPercentage::length(16.0),
+            },
+            gap: Size {
+                width: LengthPercentage::length(8.0),
+                height: LengthPercentage::length(8.0),
+            },
+            ..Style::default()
+        },
+        Some(tokens.colors.surface),
+    )?;
+    engine.ax.register(card, Role::Generic, "内容卡片")?;
+
+    let card_title = text_node(
+        engine,
+        card,
+        "语义原语 × DLP × 引擎",
+        tokens.type_scale.body,
+        Some(tokens.colors.text),
+    )?;
+    engine
+        .ax
+        .register(card_title, Role::Text, "语义原语 × DLP × 引擎")?;
+
+    let subtitle = text_node(
+        engine,
+        card,
+        "同一棵组件树,两套皮肤",
+        tokens.type_scale.caption,
+        Some(tokens.colors.text_muted),
+    )?;
+    engine
+        .ax
+        .register(subtitle, Role::Text, "同一棵组件树,两套皮肤")?;
+
+    let button = add_node(
+        engine,
+        Some(card),
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::length(120.0),
+                height: Dimension::length(40.0),
+            },
+            ..Style::default()
+        },
+        Some(tokens.colors.accent),
+    )?;
+    engine.ax.register(button, Role::Button, "运行")?;
+    engine.set_leaf_text(button, "运行", 14.0, 500);
+
+    let footer = text_node(
+        engine,
+        root,
+        "P0→P7 单帧闭环 · 无平台窗口",
+        tokens.type_scale.caption,
+        Some(tokens.colors.text_muted),
+    )?;
+    engine.ax.register(footer, Role::Text, "单帧闭环说明")?;
+
+    Ok(root)
+}
+
+/// 新建节点并挂载(可选父节点、样式、底色)。
+fn add_node(
+    engine: &mut FrameEngine,
+    parent: Option<NodeId>,
+    style: Style,
+    fill: Option<[u8; 4]>,
+) -> Result<NodeId, FormaError> {
+    let node = engine.tree.create_node();
+    if let Some(parent) = parent {
+        engine.tree.insert_child(parent, node, InsertPos::Append)?;
+    }
+    engine.styles.insert(node, style);
+    if let Some(rgba) = fill {
+        engine.colors.insert(node, rgba);
+    }
+    Ok(node)
+}
+
+/// 叶子文本节点(高度由文本测量桥给出);`color` 仅作骨架色块填充,
+/// 字形光栅化不在本演示范围。
+fn text_node(
+    engine: &mut FrameEngine,
+    parent: NodeId,
+    text: &str,
+    font_size: u16,
+    color: Option<[u8; 4]>,
+) -> Result<NodeId, FormaError> {
+    let node = add_node(engine, Some(parent), Style::default(), color)?;
+    engine.set_leaf_text(node, text, f32::from(font_size), 400);
+    Ok(node)
+}
+
+/// 把 RGBA8 像素缓冲编码为 PNG。
+fn write_png(path: &Path, pixels: &PixelBuffer) -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::fs::File::create(path)?;
+    let writer = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, pixels.width, pixels.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&pixels.rgba)?;
+    Ok(())
+}
