@@ -45,3 +45,33 @@ WS    loop:   每收到一帧 → handle_request;响应帧原样回写
 
 - 传输抽象是逐行文本(JSON-RPC 换行分隔);帧式传输(WebSocket binary)需宿主自行转换。
 - 并发模型未变:一个 `GovernedSession` 一次只处理一条(内部 `&mut self`);多连接需各自会话或外部串行化。
+
+## 附录:HTTP 宿主示例(`mcp_http_demo`)
+
+`crates/forma-ax/examples/mcp_http_demo.rs` 把「一条报文一次调用」落到真实 HTTP:
+
+```bash
+FORMA_HTTP_PORT=18095 cargo run -q -p forma-ax --example mcp_http_demo &
+curl -s --max-time 3 localhost:18095/health
+curl -s --max-time 3 -X POST localhost:18095/mcp \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+curl -s --max-time 3 -X POST localhost:18095/mcp \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forma/invoke_agent_action","arguments":{}}}'
+```
+
+实测(macOS 与 `podman run rust:1.99-trixie` 结果一致):
+
+```
+health: {"status":"ok"}
+init:   {"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},...}}
+call:   {"error":{"code":-32000,"data":{"forma_error":"HitlApprovalRequired"},...}}
+```
+
+- 通知(无 `id`)回 `204 No Content`;非法报文回 200 + `-32600` 错误包(协议层不崩连接)。
+- 示例只解析 `Content-Length` + `Connection: close`,不做 TLS/chunked/keep-alive——生产宿主可换成 hyper/axum,只需把请求体交给 `handle_request`。
+- 破坏性工具经 HTTP 仍无 HITL 证明可用,必被拒并落审计:传输改变,治理语义不变。
+
+## 边界
+
+- `handle_request` 是同步阻塞的,单连接串行;并发宿主需按连接建独立 `GovernedSession`(审计/台账隔离)。
+- WebSocket 同理:每帧文本 = 一条报文;二进制帧需先转 UTF-8 JSON 文本。
