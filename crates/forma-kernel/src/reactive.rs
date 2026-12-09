@@ -84,6 +84,8 @@ struct GraphCore {
     subs: RefCell<Vec<Vec<Rid>>>,
     /// 正在求值的节点(依赖自动记录目标)。
     current: RefCell<Option<Rid>>,
+    /// 在算栈:递归重算的节点链,熔断时快照为依赖环路径(core-engine §4.2)。
+    path: RefCell<Vec<Rid>>,
     /// 标记期因求值守卫占用而延迟的下游节点(core-engine §5:标记不得静默丢失,
     /// 由最外层 `pull` 收尾时冲销)。
     pending: RefCell<Vec<Rid>>,
@@ -100,6 +102,7 @@ impl GraphCore {
             deps: RefCell::new(Vec::new()),
             subs: RefCell::new(Vec::new()),
             current: RefCell::new(None),
+            path: RefCell::new(Vec::new()),
             pending: RefCell::new(Vec::new()),
             depth: Cell::new(0),
             errors: RefCell::new(Vec::new()),
@@ -197,19 +200,29 @@ impl GraphCore {
         self.errors.borrow_mut().push(e);
     }
 
+    /// 在算栈快照(加可选环尖节点)构造带完整依赖环节点链的熔断错误
+    /// (core-engine §4.2:熔断必须输出完整依赖环路径;§6.1 同)。
+    fn cycle_error(&self, tip: Option<Rid>) -> FormaError {
+        let mut cycle: Vec<u32> = self.path.borrow().iter().map(|rid| rid.index).collect();
+        if let Some(t) = tip {
+            cycle.push(t.index);
+        }
+        FormaError::ReactiveCycleDetected { cycle }
+    }
+
     /// 记录 `current → target` 依赖边(读取时自动调用)。
     fn record_edge(&self, target: Rid) -> Result<(), FormaError> {
         let Some(cur) = *self.current.borrow() else {
             return Ok(());
         };
         if cur == target {
-            return Err(FormaError::ReactiveCycleDetected);
+            return Err(self.cycle_error(Some(target)));
         }
         let version = {
             let rc = self.slot_rc(target)?;
             let node = rc
                 .try_borrow()
-                .map_err(|_| FormaError::ReactiveCycleDetected)?;
+                .map_err(|_| self.cycle_error(Some(target)))?;
             node.version
         };
         let already = {
@@ -372,10 +385,8 @@ fn deps_stale(core: &Rc<GraphCore>, key: Rid) -> Result<bool, FormaError> {
             Ok(rc) => rc,
             Err(_) => return Ok(true),
         };
-        pull(core, &rc)?;
-        let node = rc
-            .try_borrow()
-            .map_err(|_| FormaError::ReactiveCycleDetected)?;
+        pull(core, &rc, None)?;
+        let node = rc.try_borrow().map_err(|_| core.cycle_error(None))?;
         if node.disposed || node.version != recorded {
             return Ok(true);
         }
@@ -383,14 +394,15 @@ fn deps_stale(core: &Rc<GraphCore>, key: Rid) -> Result<bool, FormaError> {
     Ok(false)
 }
 
-fn pull(core: &Rc<GraphCore>, rc: &NodeRef) -> Result<(), FormaError> {
+/// 求值入口;`tip` 为本次读取的目标槽位(重入熔断时并入环链,见 §4.2 完整依赖环)。
+fn pull(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<(), FormaError> {
     if core.depth.get() >= MAX_REACTIVE_DEPTH {
-        let e = FormaError::ReactiveCycleDetected;
+        let e = core.cycle_error(tip);
         core.record_error(e.clone());
         return Err(e);
     }
     core.depth.set(core.depth.get() + 1);
-    let result = pull_inner(core, rc);
+    let result = pull_inner(core, rc, tip);
     core.depth.set(core.depth.get() - 1);
     // 最外层收尾冲销延迟标记:此时全部求值守卫已释放,补标不再撞借用。
     if core.depth.get() == 0 {
@@ -399,11 +411,9 @@ fn pull(core: &Rc<GraphCore>, rc: &NodeRef) -> Result<(), FormaError> {
     result
 }
 
-fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef) -> Result<(), FormaError> {
+fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<(), FormaError> {
     let (tag, state, disposed) = {
-        let node = rc
-            .try_borrow()
-            .map_err(|_| FormaError::ReactiveCycleDetected)?;
+        let node = rc.try_borrow().map_err(|_| core.cycle_error(tip))?;
         (node.tag, node.state, node.disposed)
     };
     if disposed {
@@ -416,9 +426,7 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef) -> Result<(), FormaError> {
     if !needs_work {
         return Ok(());
     }
-    let mut node = rc
-        .try_borrow_mut()
-        .map_err(|_| FormaError::ReactiveCycleDetected)?;
+    let mut node = rc.try_borrow_mut().map_err(|_| core.cycle_error(tip))?;
     if node.disposed {
         return Err(FormaError::Disposed);
     }
@@ -429,9 +437,11 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef) -> Result<(), FormaError> {
     }
     core.detach_deps(key);
     let prev = core.current.replace(Some(key));
+    core.path.borrow_mut().push(key);
     let old_value = node.value.take();
     let ctx = context_of(core);
     let outcome = run_compute(&mut node, &ctx);
+    core.path.borrow_mut().pop();
     core.current.replace(prev);
     match outcome {
         Ok(Ok(new_value)) => {
@@ -507,9 +517,12 @@ impl ReactiveGraph {
         context_of(&self.core)
     }
 
-    /// P1 冲刷:按槽序拉取脏 Effect,递归先稳定上游;写循环超 64 轮熔断。
+    /// P1 冲刷:按槽序拉取脏 Effect,递归先稳定上游;写循环超 64 轮熔断,
+    /// 以末轮仍脏的 Effect 槽位集合作为环参与者路径输出(规范 §4.2)。
     pub fn flush(&self) -> Result<(), FormaError> {
+        let mut last_dirty: Vec<u32> = Vec::new();
         for _ in 0..MAX_REACTIVE_DEPTH {
+            let mut dirty_keys: Vec<u32> = Vec::new();
             let dirty: Vec<NodeRef> = {
                 let slots = self.core.slots.borrow();
                 let mut out = Vec::new();
@@ -521,20 +534,22 @@ impl ReactiveGraph {
                                 && node.state != NodeState::Clean
                         })
                     }) {
+                        dirty_keys.push(rc.borrow().key.index);
                         out.push(rc.clone());
                     }
                 }
                 out
             };
+            last_dirty = dirty_keys;
             if dirty.is_empty() {
                 return Ok(());
             }
             for rc in &dirty {
                 // 单个 Effect 失败已记录进 errors,不阻断同轮其余 Effect(图持续可用)。
-                let _ = pull(&self.core, rc);
+                let _ = pull(&self.core, rc, None);
             }
         }
-        let e = FormaError::ReactiveCycleDetected;
+        let e = FormaError::ReactiveCycleDetected { cycle: last_dirty };
         self.core.record_error(e.clone());
         Err(e)
     }
@@ -597,7 +612,7 @@ where
         let value = {
             let node = rc
                 .try_borrow()
-                .map_err(|_| FormaError::ReactiveCycleDetected)?;
+                .map_err(|_| core.cycle_error(Some(self.key)))?;
             if node.disposed {
                 return Err(FormaError::Disposed);
             }
@@ -621,7 +636,7 @@ where
         let changed = {
             let mut node = rc
                 .try_borrow_mut()
-                .map_err(|_| FormaError::ReactiveCycleDetected)?;
+                .map_err(|_| core.cycle_error(Some(self.key)))?;
             if node.disposed {
                 return Err(FormaError::Disposed);
             }
@@ -667,11 +682,11 @@ where
     pub fn get(&self, ctx: &ReactiveContext) -> Result<T, FormaError> {
         let core = ctx.core()?;
         let rc = core.slot_rc(self.key)?;
-        pull(&core, &rc)?;
+        pull(&core, &rc, Some(self.key))?;
         let value = {
             let node = rc
                 .try_borrow()
-                .map_err(|_| FormaError::ReactiveCycleDetected)?;
+                .map_err(|_| core.cycle_error(Some(self.key)))?;
             if node.disposed {
                 return Err(FormaError::Disposed);
             }
@@ -886,7 +901,7 @@ mod tests {
     use core::cell::{Cell, RefCell};
 
     fn matches_cycle(e: &FormaError) -> bool {
-        matches!(e, FormaError::ReactiveCycleDetected)
+        matches!(e, FormaError::ReactiveCycleDetected { .. })
     }
 
     // 保留树旧注释已作废:child() 已将子 Owner 登记进父 children(级联 dispose 覆盖子树)。
@@ -1034,6 +1049,29 @@ mod tests {
         assert!(!g.drain_errors().is_empty(), "循环错误已记录");
     }
 
+    // 规范 §4.2:熔断必须携带完整依赖环节点链(自环链=[自身,自身],首尾相接)。
+    #[test]
+    fn cycle_error_carries_dependency_chain() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let cell: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+        let c2 = cell.clone();
+        let m = o
+            .memo(move |ctx| {
+                let inner = c2.borrow().clone().ok_or(FormaError::Disposed)?;
+                inner.get(ctx)
+            })
+            .unwrap();
+        *cell.borrow_mut() = Some(m.clone());
+        let ctx = g.context();
+        let err = m.get(&ctx).unwrap_err();
+        let FormaError::ReactiveCycleDetected { cycle } = err else {
+            panic!("expected ReactiveCycleDetected, got {err}");
+        };
+        assert_eq!(cycle, vec![0, 0], "链=[在算栈M, 环尖M]");
+        assert_eq!(cycle.first(), cycle.last(), "首尾相接即闭环");
+    }
+
     #[test]
     fn effect_write_loop_hits_depth_fuse() {
         let g = ReactiveGraph::new();
@@ -1049,6 +1087,11 @@ mod tests {
             .unwrap();
         let err = g.flush().unwrap_err();
         assert!(matches_cycle(&err));
+        // 写循环熔断链:末轮仍脏的 Effect 槽位集合(signal 占 0,自写 Effect 占 1)。
+        let FormaError::ReactiveCycleDetected { cycle } = &err else {
+            panic!("expected ReactiveCycleDetected");
+        };
+        assert_eq!(cycle, &[1]);
         assert!(!g.drain_errors().is_empty());
     }
 

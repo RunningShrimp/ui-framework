@@ -1,5 +1,7 @@
-//! 内核统一错误类型(M1 子集;完整 §3.3 分类随 M2 扩展)。
+//! 内核统一错误类型(语义变体对齐 core-engine §4.1/§4.2/§6.1 与 §5.2 HITL;
+//! 治理规范 §2.5 `FormaDiagnosticEnvelope` 为 CLI 层 JSON 信封,不在 kernel 范围)。
 
+use alloc::vec::Vec;
 use core::fmt;
 
 use crate::schedule::FramePhase;
@@ -14,7 +16,12 @@ pub enum FormaError {
     /// 树操作会构成环(把祖先插入到其后代之下)。
     NodeCycle,
     /// 响应式链路成环,或重入深度超过 [`crate::reactive::MAX_REACTIVE_DEPTH`](规范 §4.2)。
-    ReactiveCycleDetected,
+    /// `cycle` 为依赖环节点链(规范 §4.2/§6.1:熔断必须输出完整依赖环路径);
+    /// 元素为反应式图槽位序号,序列首尾相接即闭环。
+    ReactiveCycleDetected {
+        /// 环路径槽位序号(入口节点在最前,最后一位回到入口)。
+        cycle: Vec<u32>,
+    },
     /// Memo/Effect 计算失败:闭包返回 Err,或 panic 被 std 隔离(§6.1 ErrorBoundary 精神)。
     ReactiveComputeFailed,
     /// 违反帧状态机重入守卫(§4.1:渲染期禁写 Signal、布局期禁增删节点)。
@@ -52,11 +59,15 @@ impl fmt::Display for FormaError {
             Self::StaleNode => write!(f, "stale node handle (recycled or generation mismatch)"),
             Self::Disposed => write!(f, "node or owner already disposed"),
             Self::NodeCycle => write!(f, "tree insert would create a cycle"),
-            Self::ReactiveCycleDetected => {
-                write!(
-                    f,
-                    "reactive cycle detected (depth or flush rounds > MAX_REACTIVE_DEPTH)"
-                )
+            Self::ReactiveCycleDetected { cycle } => {
+                write!(f, "reactive cycle detected: ")?;
+                for (i, slot) in cycle.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, " -> ")?;
+                    }
+                    write!(f, "#{slot}")?;
+                }
+                write!(f, " (depth or flush rounds > MAX_REACTIVE_DEPTH)")
             }
             Self::ReactiveComputeFailed => write!(f, "reactive computation failed"),
             Self::GuardViolation(phase) => write!(f, "frame guard violation during {phase:?}"),
