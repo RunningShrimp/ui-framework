@@ -11,9 +11,11 @@
 #![warn(missing_docs)]
 
 pub mod headless;
+pub mod runtime;
 pub mod surface;
 
 pub use headless::HeadlessShell;
+pub use runtime::{PumpReport, ShellRuntime};
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
 /// 壳层表面 ABI 版本(事件/窗口规格变更须递增并同步规范)。

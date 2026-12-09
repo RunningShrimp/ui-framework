@@ -1,0 +1,329 @@
+//! 事件泵运行时(壳层 M2):把 [`Surface`] 的事件流驱动成每窗口的帧循环。
+//!
+//! 设计:`docs/design/PHASE-5-SHELL-M2-DETAILED-DESIGN.md`。
+//! 规范锚点:core-engine §4.1(P0 输入 → P6 提交,宿主驱动)、总纲 L85/L213-216。
+//!
+//! 职责边界:本模块只做「事件 → 引擎」的确定性编排(排空、映射、重绘触发、
+//! 关闭回收),不含平台 SDK、不含线程与真实时钟;平台后端实现 [`Surface`]
+//! 后即可替换 `HeadlessShell` 获得真实窗口行为。
+
+use std::collections::BTreeMap;
+
+use forma_engine::{FrameEngine, TickReport};
+use forma_kernel::{FormaError, NodeId, ReactiveGraph};
+
+use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
+
+/// 单次 `pump` 的编排结果(供宿主统计与退出判断)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PumpReport {
+    /// 本次排空的事件数(含未附着窗口的事件)。
+    pub events: usize,
+    /// 因 `RedrawRequested` 实际驱动 tick 的窗口帧数。
+    pub redraws: usize,
+    /// 本帧被关闭并回收的窗口(按处理顺序)。
+    pub closed: Vec<WindowId>,
+    /// 是否收到关闭请求(宿主据此退出事件泵,§4.1)。
+    pub exited: bool,
+}
+
+/// 每窗口运行时:引擎 + 根节点 + 最近一次 tick 报告。
+struct WindowRuntime {
+    engine: FrameEngine,
+    root: NodeId,
+    last_report: Option<TickReport>,
+}
+
+/// 事件泵运行时:`Surface` + 窗口 → 引擎 的映射与驱动。
+pub struct ShellRuntime<S: Surface> {
+    shell: S,
+    windows: BTreeMap<WindowId, WindowRuntime>,
+}
+
+impl<S: Surface> ShellRuntime<S> {
+    /// 以平台表面构造运行时(尚未打开窗口)。
+    #[must_use]
+    pub fn new(shell: S) -> Self {
+        Self {
+            shell,
+            windows: BTreeMap::new(),
+        }
+    }
+
+    /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
+    pub fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        self.shell.open(spec)
+    }
+
+    /// 附着引擎与根节点到已打开窗口;视口取自窗口当前尺寸(size × scale 亦不混用,
+    /// 逻辑 px 与布局单位一致)。
+    ///
+    /// # Errors
+    /// 窗口未知/已关闭、或同一窗口重复附着 → [`FormaError::InvalidOperation`]。
+    pub fn attach(
+        &mut self,
+        id: WindowId,
+        mut engine: FrameEngine,
+        root: NodeId,
+    ) -> Result<(), FormaError> {
+        if self.windows.contains_key(&id) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口已附着运行时".to_owned(),
+            });
+        }
+        let size = self
+            .shell
+            .size(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未打开或已关闭".to_owned(),
+            })?;
+        engine.viewport = size;
+        self.windows.insert(
+            id,
+            WindowRuntime {
+                engine,
+                root,
+                last_report: None,
+            },
+        );
+        Ok(())
+    }
+
+    /// 排空一次壳层事件并编排:尺寸事件进引擎视口,重绘事件驱动 `tick`,
+    /// 关闭事件回收窗口并标记退出。
+    ///
+    /// # Errors
+    /// 引擎 tick 的错误(相位守卫、布局失败等)原样透传。
+    pub fn pump(&mut self, graph: &ReactiveGraph) -> Result<PumpReport, FormaError> {
+        let events = self.shell.poll();
+        let mut report = PumpReport {
+            events: events.len(),
+            ..PumpReport::default()
+        };
+        let mut closed: Vec<WindowId> = Vec::new();
+        for event in &events {
+            let id = event_id(event);
+            let exit = match self.windows.get_mut(&id) {
+                Some(window) => {
+                    let exit = apply_event(&mut window.engine, event);
+                    if matches!(event, ShellEvent::RedrawRequested { .. }) {
+                        let tick = window.engine.tick(graph, window.root)?;
+                        window.last_report = Some(tick);
+                        report.redraws += 1;
+                    }
+                    exit
+                }
+                // 未附着窗口的事件(如 Opened)只计数,不驱动引擎。
+                None => matches!(event, ShellEvent::CloseRequested { .. }),
+            };
+            if exit {
+                report.exited = true;
+                if self.windows.remove(&id).is_some() {
+                    self.shell.close(id)?;
+                    closed.push(id);
+                }
+            }
+        }
+        report.closed = closed;
+        Ok(report)
+    }
+
+    /// 最近一次 tick 报告(供遥测与测试断言)。
+    #[must_use]
+    pub fn last_report(&self, id: WindowId) -> Option<&TickReport> {
+        self.windows.get(&id).and_then(|w| w.last_report.as_ref())
+    }
+
+    /// 平台表面可变访问(测试注入事件 / 宿主查询)。
+    pub fn shell_mut(&mut self) -> &mut S {
+        &mut self.shell
+    }
+
+    /// 平台表面只读访问。
+    #[must_use]
+    pub fn shell(&self) -> &S {
+        &self.shell
+    }
+
+    /// 只读访问窗口引擎(测试与宿主探针)。
+    #[must_use]
+    pub fn engine(&self, id: WindowId) -> Option<&FrameEngine> {
+        self.windows.get(&id).map(|w| &w.engine)
+    }
+
+    /// 当前仍附着的窗口数。
+    #[must_use]
+    pub fn attached(&self) -> usize {
+        self.windows.len()
+    }
+}
+
+fn event_id(event: &ShellEvent) -> WindowId {
+    match event {
+        ShellEvent::Opened { id }
+        | ShellEvent::Resized { id, .. }
+        | ShellEvent::ScaleChanged { id, .. }
+        | ShellEvent::FocusChanged { id, .. }
+        | ShellEvent::RedrawRequested { id }
+        | ShellEvent::CloseRequested { id } => *id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use forma_kernel::InsertPos;
+    use forma_layout::{Dimension, Size, Style};
+
+    fn window_spec() -> WindowSpec {
+        WindowSpec::new("主窗", 480, 320)
+    }
+
+    /// 单盒树:root(100×100) 下挂一个固定尺寸盒子,保证 tick 有可布局内容。
+    fn engine_with_tree() -> (FrameEngine, NodeId) {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let child = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, child, InsertPos::Append)
+            .unwrap();
+        for (id, w, h) in [(root, 100.0, 100.0), (child, 50.0, 50.0)] {
+            engine.styles.insert(
+                id,
+                Style {
+                    size: Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..Style::default()
+                },
+            );
+        }
+        (engine, root)
+    }
+
+    fn graph() -> ReactiveGraph {
+        ReactiveGraph::new()
+    }
+
+    #[test]
+    fn pump_ticks_attached_window_on_redraw_event() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll(); // open 自带 Opened,先排空
+        runtime.shell_mut().push_event(ShellEvent::Opened { id });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        let report = runtime.pump(&graph()).unwrap();
+        assert_eq!(report.events, 2);
+        assert_eq!(report.redraws, 1);
+        assert!(report.closed.is_empty());
+        assert!(!report.exited);
+        assert_eq!(runtime.last_report(id).unwrap().frame, 0);
+    }
+
+    #[test]
+    fn resize_event_updates_viewport_before_next_tick() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        runtime.shell_mut().push_event(ShellEvent::Resized {
+            id,
+            width: 640,
+            height: 480,
+            scale_factor: 1.0,
+        });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let engine = runtime.engine(id).unwrap();
+        assert_eq!(engine.viewport.width, 640.0);
+        assert_eq!(engine.viewport.height, 480.0);
+        assert_eq!(engine.last_report.as_ref().unwrap().frame, 0);
+    }
+
+    #[test]
+    fn close_request_reclaims_window_and_reports_exit() {
+        let mut shell = crate::HeadlessShell::new();
+        let id = shell.open(&window_spec()).unwrap();
+        shell.push_event(ShellEvent::CloseRequested { id });
+        let mut runtime = ShellRuntime::new(shell);
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        let report = runtime.pump(&graph()).unwrap();
+        assert!(report.exited);
+        assert_eq!(report.closed, vec![id]);
+        assert_eq!(runtime.attached(), 0);
+        assert!(runtime.last_report(id).is_none());
+    }
+
+    #[test]
+    fn unattached_window_events_are_counted_without_ticking() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let _ = runtime.shell_mut().poll(); // open 自带 Opened,先排空
+        runtime.shell_mut().push_event(ShellEvent::Opened { id });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        let report = runtime.pump(&graph()).unwrap();
+        assert_eq!(report.events, 2);
+        assert_eq!(report.redraws, 0);
+        assert_eq!(runtime.attached(), 0);
+    }
+
+    #[test]
+    fn two_windows_tick_independently() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let a = runtime.open(&window_spec()).unwrap();
+        let b = runtime.open(&window_spec()).unwrap();
+        let (engine_a, root_a) = engine_with_tree();
+        let (engine_b, root_b) = engine_with_tree();
+        runtime.attach(a, engine_a, root_a).unwrap();
+        runtime.attach(b, engine_b, root_b).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id: a });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id: b });
+        let report = runtime.pump(&graph()).unwrap();
+        assert_eq!(report.redraws, 2);
+        assert!(runtime.last_report(a).is_some());
+        assert!(runtime.last_report(b).is_some());
+    }
+
+    #[test]
+    fn attach_to_unknown_window_fails() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let (engine, root) = engine_with_tree();
+        let err = runtime
+            .attach(WindowId(99), engine, root)
+            .expect_err("未知窗口应失败");
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+    }
+
+    #[test]
+    fn attach_twice_is_rejected() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        let (engine, root) = engine_with_tree();
+        let err = runtime
+            .attach(id, engine, root)
+            .expect_err("重复附着应失败");
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+    }
+}
