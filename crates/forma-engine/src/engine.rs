@@ -88,6 +88,32 @@ pub struct TickReport {
     pub compact_rendered: String,
     /// P7 增量 Diff 文本;首帧无前快照为 `None`(§7.3)。
     pub compact_diff: Option<String>,
+    /// 本帧场景项数(R-M3 帧间增量重绘遥测)。
+    pub scene_items: u32,
+    /// 相对上一帧变化的场景项数(0 表示整帧无变化,后端提交被跳过)。
+    pub scene_changed: u32,
+}
+
+/// 布局输入指纹(R-M3):树修订、视口、叶子文本与样式表规模。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct LayoutInputs {
+    tree_revision: u64,
+    viewport_w: u32,
+    viewport_h: u32,
+    leaf_fingerprint: u64,
+    styles_len: u32,
+}
+
+/// 场景项差异计数(R-M3 增量重绘判定:索引对齐比较 + 长度差)。
+fn scene_changed(prev: &[SceneItem], next: &[SceneItem]) -> usize {
+    let common = prev.len().min(next.len());
+    let mut changed = next.len().saturating_sub(common) + prev.len().saturating_sub(common);
+    for i in 0..common {
+        if prev[i] != next[i] {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 /// 帧循环总编(详设 §2):聚合应用树与各子系统,`tick` 驱动 P1→P7 主链。
@@ -156,6 +182,12 @@ pub struct FrameEngine {
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
     prev_snapshot: Option<forma_kernel::compact::CompactSnapshot>,
+    /// R-M3:布局输入显式失效标记(结构与文本自动检测;样式值直写需调用方置位)。
+    layout_dirty: bool,
+    /// 上一帧布局输入指纹;`None` 表示尚未成功布局(首帧必排)。
+    last_layout_inputs: Option<LayoutInputs>,
+    /// 上一帧场景项(帧间增量重绘比较基准,R-M3)。
+    prev_scene: Vec<SceneItem>,
 }
 
 /// 点是否落在矩形内(半开区间,RustDoc 不导出)。
@@ -290,6 +322,48 @@ impl FrameEngine {
             focus_ring_color: [24, 24, 27, 255],
             frame: 0,
             prev_snapshot: None,
+            layout_dirty: true,
+            last_layout_inputs: None,
+            prev_scene: Vec::new(),
+        }
+    }
+
+    /// 显式标记布局输入失效(R-M3):直接改写 `styles` 表值的调用方须调用本方法,
+    /// 否则干净帧会跳过 P3 重排(结构/文本变化由指纹自动检测)。
+    pub fn invalidate_layout(&mut self) {
+        self.layout_dirty = true;
+    }
+
+    /// 布局输入指纹(R-M3):指纹不变且非显式失效时,帧间跳过 P3 重排。
+    fn layout_inputs(&self) -> LayoutInputs {
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        for (node, leaf) in &self.leaf_texts {
+            let mut mix = |v: u64| {
+                fp ^= v;
+                fp = fp.wrapping_mul(0x0000_0100_0000_01B3);
+            };
+            mix(u64::from(node.index));
+            mix(u64::from(node.generation));
+            mix(leaf.content.len() as u64);
+            for b in leaf.content.as_bytes() {
+                mix(u64::from(*b));
+            }
+            mix(u64::from(leaf.weight));
+            mix(u64::from(leaf.font_size.to_bits()));
+            for span in &leaf.spans {
+                mix(u64::from(span.start));
+                mix(u64::from(span.end));
+                mix(u64::from(span.weight));
+                mix(u64::from(span.size.to_bits()));
+            }
+            mix(u64::from(leaf.multiline));
+        }
+        LayoutInputs {
+            tree_revision: self.tree.revision(),
+            viewport_w: self.viewport.width.to_bits(),
+            viewport_h: self.viewport.height.to_bits(),
+            leaf_fingerprint: fp,
+            styles_len: self.styles.len() as u32,
         }
     }
 
@@ -1559,54 +1633,63 @@ impl FrameEngine {
         // P3:布局迟滞循环;起守卫禁写业务 Signal(§4.1)。
         self.scheduler.advance_to(FramePhase::LayoutTextCoPass)?;
         graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
+        let layout_inputs = self.layout_inputs();
+        let relayout = self.layout_dirty || self.last_layout_inputs != Some(layout_inputs);
         let mut layout_err: Option<FormaError> = None;
         let mut layout_passes = 0u32;
         let mut settle_round = 0u32;
-        loop {
-            let mut prev_size: Option<(f32, f32)> = None;
-            layout_passes += run_layout_passes(|_round| {
-                let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts);
-                if let Err(e) = run_layout_with_text(
-                    &self.tree,
-                    root,
-                    self.viewport,
-                    &self.styles,
-                    &mut self.cache,
-                    Some(&mut bridge),
-                    None,
-                ) {
-                    layout_err = Some(e);
-                    return PassOutcome::Stable;
-                }
-                let (w, h) = match self.cache.final_layout(root) {
-                    Some(l) => (l.size.width, l.size.height),
-                    None => return PassOutcome::Stable,
-                };
-                match prev_size {
-                    None => {
-                        prev_size = Some((w, h));
-                        PassOutcome::Changed(0.0)
+        if relayout {
+            loop {
+                let mut prev_size: Option<(f32, f32)> = None;
+                layout_passes += run_layout_passes(|_round| {
+                    let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts);
+                    if let Err(e) = run_layout_with_text(
+                        &self.tree,
+                        root,
+                        self.viewport,
+                        &self.styles,
+                        &mut self.cache,
+                        Some(&mut bridge),
+                        None,
+                    ) {
+                        layout_err = Some(e);
+                        return PassOutcome::Stable;
                     }
-                    Some((pw, ph)) => {
-                        let delta = (w - pw).abs().max((h - ph).abs());
-                        prev_size = Some((w, h));
-                        if delta <= LAYOUT_HYSTERESIS_DP {
-                            PassOutcome::Stable
-                        } else {
-                            PassOutcome::Changed(delta)
+                    let (w, h) = match self.cache.final_layout(root) {
+                        Some(l) => (l.size.width, l.size.height),
+                        None => return PassOutcome::Stable,
+                    };
+                    match prev_size {
+                        None => {
+                            prev_size = Some((w, h));
+                            PassOutcome::Changed(0.0)
+                        }
+                        Some((pw, ph)) => {
+                            let delta = (w - pw).abs().max((h - ph).abs());
+                            prev_size = Some((w, h));
+                            if delta <= LAYOUT_HYSTERESIS_DP {
+                                PassOutcome::Stable
+                            } else {
+                                PassOutcome::Changed(delta)
+                            }
                         }
                     }
+                })?;
+                if let Some(e) = layout_err.take() {
+                    return Err(e);
                 }
-            })?;
-            if let Some(e) = layout_err.take() {
-                return Err(e);
+                settle_round += 1;
+                // P4 前置两遍测量:最终宽度下文本高度失配 → 清缓存重排一次(§4.4)。
+                if settle_round > MAX_TEXT_SETTLE_ROUNDS || !self.needs_text_resettle() {
+                    break;
+                }
+                self.cache.clear();
             }
-            settle_round += 1;
-            // P4 前置两遍测量:最终宽度下文本高度失配 → 清缓存重排一次(§4.4)。
-            if settle_round > MAX_TEXT_SETTLE_ROUNDS || !self.needs_text_resettle() {
-                break;
-            }
-            self.cache.clear();
+        }
+        // 布局已收敛:记录输入指纹,后续干净帧直接跳过 P3(过渡/滚动只重绘)。
+        if relayout {
+            self.last_layout_inputs = Some(layout_inputs);
+            self.layout_dirty = false;
         }
         self.refresh_glyphs(root);
 
@@ -1618,7 +1701,13 @@ impl FrameEngine {
         self.scheduler
             .advance_to(FramePhase::IncrementalPaintScene)?;
         let scene = self.record_scene(root)?;
-        self.backend.submit_frame(&scene)?;
+        // R-M3 帧间增量重绘:与上一帧逐项比较,全等则后端提交直接跳过。
+        let scene_changed = scene_changed(&self.prev_scene, &scene.items) as u32;
+        if scene_changed > 0 || self.frame == 0 {
+            self.backend.submit_frame(&scene)?;
+        }
+        let scene_items = scene.items.len() as u32;
+        self.prev_scene = scene.items;
 
         // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
         self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
@@ -1644,6 +1733,8 @@ impl FrameEngine {
             layout_passes,
             compact_rendered: rendered,
             compact_diff: diff,
+            scene_items,
+            scene_changed,
         };
         self.last_report = Some(report.clone());
         Ok(report)
@@ -2166,7 +2257,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.frame, 1, "预热帧后本帧 frame=1");
-        assert_eq!(report.layout_passes, 1);
+        // R-M3:输入帧不改布局输入,重排被跳过(命中用上一帧布局缓存)。
+        assert_eq!(report.layout_passes, 0);
         assert_eq!(*hits.borrow(), 1, "P0 派发恰触发一次目标段监听器");
     }
 
@@ -3065,5 +3157,104 @@ mod tests {
         assert_eq!(with_alpha([10, 20, 30, 255], 0.5), [10, 20, 30, 128]);
         assert_eq!(with_alpha([10, 20, 30, 255], 1.0), [10, 20, 30, 255]);
         assert_eq!(with_alpha([10, 20, 30, 0], 0.9), [10, 20, 30, 0]);
+    }
+
+    /// R-M3:干净帧不重排、不重提交(场景与上一帧逐项相等)。
+    #[test]
+    fn static_frame_skips_relayout_and_backend_submit() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingBackend {
+            submits: Arc<AtomicU64>,
+        }
+        impl forma_kernel::RenderBackend for CountingBackend {
+            fn backend_kind(&self) -> forma_kernel::BackendKind {
+                forma_kernel::BackendKind::Custom
+            }
+            fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+                forma_kernel::RenderCapabilities {
+                    supports_readback: false,
+                    max_layers: 0,
+                }
+            }
+            fn submit_frame(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+            ) -> Result<forma_kernel::FrameStats, FormaError> {
+                self.submits.fetch_add(1, Ordering::Relaxed);
+                Ok(forma_kernel::FrameStats {
+                    raster_time_ns: 0,
+                    draw_calls: 0,
+                })
+            }
+            fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+                Err(FormaError::CapabilityDenied {
+                    extension: "render".into(),
+                    reason: "test backend".into(),
+                })
+            }
+            fn sample_luminance_stats(
+                &self,
+                _region: Rect,
+            ) -> Option<forma_kernel::LuminanceStats> {
+                None
+            }
+        }
+
+        let submits = Arc::new(AtomicU64::new(0));
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        engine.backend = Box::new(CountingBackend {
+            submits: submits.clone(),
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        engine.colors.insert(root, [59, 130, 246, 255]);
+        let first = engine.tick(&graph, root).unwrap();
+        assert!(first.layout_passes > 0, "首帧必须布局");
+        assert_eq!(submits.load(Ordering::Relaxed), 1);
+        let second = engine.tick(&graph, root).unwrap();
+        assert_eq!(second.layout_passes, 0, "干净帧不得重排(R-M3)");
+        assert_eq!(second.scene_changed, 0, "场景未变化");
+        assert_eq!(submits.load(Ordering::Relaxed), 1, "场景全等时后端提交跳过");
+    }
+
+    /// R-M3:过渡帧只重绘、不重排(alpha/位移变化不触发 P3)。
+    #[test]
+    fn transition_frames_skip_relayout_but_repaint() {
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        engine.colors.insert(root, [59, 130, 246, 255]);
+        engine.tick(&graph, root).unwrap();
+        engine.begin_enter_transition(root);
+        for _ in 0..5 {
+            engine.step_motion(1.0 / 60.0);
+            let report = engine.tick(&graph, root).unwrap();
+            assert_eq!(report.layout_passes, 0, "过渡帧不得重排");
+            assert!(report.scene_changed > 0, "过渡帧应重绘");
+        }
+    }
+
+    /// R-M3:文本内容变化必须触发重排(指纹检测)。
+    #[test]
+    fn text_edit_triggers_relayout() {
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        engine.set_leaf_text(root, "标题", 14.0, 400, None);
+        engine.tick(&graph, root).unwrap();
+        engine.set_leaf_text(root, "标题变了", 14.0, 400, None);
+        let report = engine.tick(&graph, root).unwrap();
+        assert!(report.layout_passes > 0, "文本变化须重排(R-M3 指纹)");
     }
 }

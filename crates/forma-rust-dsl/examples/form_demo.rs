@@ -6,9 +6,11 @@
 
 use std::path::PathBuf;
 
-use forma_engine::FrameEngine;
+use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::ReactiveGraph;
-use forma_layout::Size;
+use forma_kernel::events::EventType;
+use forma_kernel::{InputSource, Key};
+use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
 use forma_rust_dsl::prelude::*;
 
@@ -52,6 +54,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
     let path = out_dir.join("form-default.png");
     std::fs::write(&path, encode_png(&frame)?)?;
+
+    // 合成一次 Tab(原生键路径):焦点应落到第一个表单控件,聚焦环随帧渲染。
+    engine.tick_with_inputs(
+        &graph,
+        mounted.root,
+        &[EngineInput {
+            event_type: EventType::KeyDown,
+            source: InputSource::Human,
+            at: Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(Key::Tab),
+            shift: false,
+        }],
+    )?;
+    let tabbed = engine
+        .backend
+        .readback_rgba(None)
+        .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
+    let tab_path = out_dir.join("form-tab-default.png");
+    std::fs::write(&tab_path, encode_png(&tabbed)?)?;
+    println!("tab 后焦点 → {}", tab_path.display());
 
     let mut forms = 0u32;
     for (node, entry) in engine.ax.entries() {

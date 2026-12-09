@@ -26,3 +26,12 @@
 ## 4. Out of scope(留 M8.2)
 
 文本编辑(光标/选择/IME)、表单提交聚合、校验错误样式、Android/Win32 原生控件映射。
+
+## 5. M8.1 · Tab traversal contract(补充)
+
+`FrameEngine::apply_key_action` 已按文档序(无障碍树条目顺序)实现 Tab / Shift+Tab 焦点遍历:
+只收集 `Role::is_interactive()` 且不带 `DISABLED` 的节点,首尾回绕;Enter/Space 对聚焦节点派发 `Click`。
+`collect_scene` 对聚焦节点绘制 2px 聚焦环(`focus_ring_color`,默认 accent),与滚动偏移/过渡 alpha 叠加。
+
+验证:`form_demo` 合成一次 `EngineInput{KeyDown, Key::Tab}`(原生键路径示例),快照 `form-tab-default.png`
+显示输入框获得聚焦环;单元测试 `focus_ring_drawn_for_focused_interactive_node` 覆盖渲染面。

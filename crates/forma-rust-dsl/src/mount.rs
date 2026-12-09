@@ -70,6 +70,8 @@ pub fn mount(
     parent: Option<NodeId>,
     view: &View,
 ) -> Result<Mounted, FormaError> {
+    // 样式表由本层直写:显式标记布局失效(R-M3)。
+    engine.invalidate_layout();
     let mut semantics = Vec::new();
     let mut actions = Vec::new();
     let mut agent_actions = Vec::new();
@@ -97,6 +99,8 @@ pub fn update(
     mounted: &mut Mounted,
     view: &View,
 ) -> Result<(), FormaError> {
+    // 样式表由本层直写:显式标记布局失效(R-M3)。
+    engine.invalidate_layout();
     let mut semantics = Vec::new();
     let mut actions = Vec::new();
     let mut agent_actions = Vec::new();

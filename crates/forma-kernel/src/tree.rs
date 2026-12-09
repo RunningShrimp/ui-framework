@@ -49,6 +49,8 @@ pub struct NodeArena {
     slots: Vec<Slot>,
     free: Vec<u32>,
     live: u32,
+    /// 结构修订号(拓扑变更自增;引擎 R-M3 据此跳过无变更帧的布局重排)。
+    revision: u64,
 }
 
 /// 子节点插入位置。
@@ -71,6 +73,12 @@ impl NodeArena {
     #[must_use]
     pub const fn live_count(&self) -> u32 {
         self.live
+    }
+
+    /// 结构修订号(拓扑变更自增;布局缓存可据此判断是否需重排,R-M3)。
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 新建孤立节点(未挂树)。
@@ -175,6 +183,7 @@ impl NodeArena {
             }
         };
         self.link_child(parent, child, index);
+        self.revision += 1;
         Ok(())
     }
 
@@ -182,6 +191,7 @@ impl NodeArena {
     pub fn detach(&mut self, id: NodeId) -> Result<(), FormaError> {
         let _ = self.row(id)?;
         self.detach_internal(id);
+        self.revision += 1;
         Ok(())
     }
 
@@ -191,6 +201,7 @@ impl NodeArena {
         let mut to_free = Vec::new();
         self.collect_subtree(id, &mut to_free);
         self.detach_internal(id);
+        self.revision += 1;
         let freed = to_free.len() as u32;
         for node in to_free {
             {
