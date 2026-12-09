@@ -11,7 +11,9 @@
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
-use forma_kernel::{EventType, InputSource, NodeId, PixelBuffer, ReactiveGraph, Role};
+use forma_kernel::{
+    EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
+};
 use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
 use forma_runtime_ts::TsRuntime;
@@ -458,4 +460,131 @@ fn approval_shield_blocks_agent_click_on_both_frontends() {
         matches!(rust_err, FormaError::SyntheticInputBlocked { node } if node == rust_btn),
         "Rust 侧应返回 SyntheticInputBlocked,got {rust_err:?}"
     );
+}
+
+/// 焦点节点的名字(对拍用)。
+fn rust_focus_name(engine: &FrameEngine) -> Option<String> {
+    engine.ax.focus().and_then(|n| engine.ax.name(n).ok())
+}
+
+/// 键盘对拍(M3):同一输入序列(Tab → Tab → Enter → Shift+Tab)在两侧
+/// 产生相同的焦点遍历顺序与键盘激活派发。
+#[test]
+fn keyboard_focus_traversal_and_activation_match_on_both_frontends() {
+    let runtime = TsRuntime::new(160, 120);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":160,"height":120}');
+            for (const name of ["A", "B"]) {
+                const btn = forma.createNode("button", '{"width":120,"height":40}');
+                const label = forma.createNode("text", '{"role":"body","color":6}');
+                forma.setText(label, name);
+                forma.appendChild(btn, label);
+                forma.setAccessible(btn, "button", name);
+                forma.appendChild(root, btn);
+            }
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 120.0,
+    });
+    let view = Element::column(0.0)
+        .width(160.0)
+        .height(120.0)
+        .push(Button::new("A"))
+        .push(Button::new("B"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+
+    let ts_b = runtime
+        .engine()
+        .ax
+        .entries()
+        .find(|(_, entry)| entry.name == "B")
+        .expect("ts button B")
+        .0;
+    let rs_b = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "B")
+        .expect("rust button B")
+        .node;
+
+    // 两侧都在 B 上挂 Click 监听:Enter 必须把 Click 派发到焦点节点。
+    let ts_hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let rs_hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    {
+        let hits = ts_hits.clone();
+        runtime
+            .engine_mut()
+            .bus
+            .add_listener(ts_b, EventType::Click, EventPhase::Target, move |_| {
+                hits.set(hits.get() + 1);
+            })
+            .unwrap();
+    }
+    {
+        let hits = rs_hits.clone();
+        engine
+            .bus
+            .add_listener(rs_b, EventType::Click, EventPhase::Target, move |_| {
+                hits.set(hits.get() + 1);
+            })
+            .unwrap();
+    }
+
+    let key = |k: Key, shift: bool| EngineInput {
+        event_type: EventType::KeyDown,
+        source: InputSource::Human,
+        at: Point { x: 0.0, y: 0.0 },
+        delta: 0.0,
+        key: Some(k),
+        shift,
+    };
+    let ts_focus_name = || {
+        runtime
+            .engine()
+            .ax
+            .focus()
+            .and_then(|n| runtime.engine().ax.name(n).ok())
+    };
+
+    runtime.tick_with_inputs(&[key(Key::Tab, false)]).unwrap();
+    engine
+        .tick_with_inputs(&ReactiveGraph::new(), mounted.root, &[key(Key::Tab, false)])
+        .unwrap();
+    assert_eq!(ts_focus_name(), Some("A".to_owned()));
+    assert_eq!(rust_focus_name(&engine), Some("A".to_owned()));
+
+    runtime.tick_with_inputs(&[key(Key::Tab, false)]).unwrap();
+    engine
+        .tick_with_inputs(&ReactiveGraph::new(), mounted.root, &[key(Key::Tab, false)])
+        .unwrap();
+    assert_eq!(ts_focus_name(), Some("B".to_owned()));
+    assert_eq!(rust_focus_name(&engine), Some("B".to_owned()));
+
+    runtime.tick_with_inputs(&[key(Key::Enter, false)]).unwrap();
+    engine
+        .tick_with_inputs(
+            &ReactiveGraph::new(),
+            mounted.root,
+            &[key(Key::Enter, false)],
+        )
+        .unwrap();
+    assert_eq!(ts_hits.get(), 1, "TS 侧 Enter 应激活焦点节点一次");
+    assert_eq!(rs_hits.get(), 1, "Rust 侧 Enter 应激活焦点节点一次");
+
+    runtime.tick_with_inputs(&[key(Key::Tab, true)]).unwrap();
+    engine
+        .tick_with_inputs(&ReactiveGraph::new(), mounted.root, &[key(Key::Tab, true)])
+        .unwrap();
+    assert_eq!(ts_focus_name(), Some("A".to_owned()));
+    assert_eq!(rust_focus_name(&engine), Some("A".to_owned()));
 }

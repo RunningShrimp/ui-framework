@@ -574,6 +574,11 @@ impl TsRuntime {
         std::cell::Ref::map(self.state.borrow(), |state| &state.engine)
     }
 
+    /// 可变引擎访问(宿主测试/诊断用:订阅事件、灌输入等)。
+    pub fn engine_mut(&self) -> std::cell::RefMut<'_, FrameEngine> {
+        std::cell::RefMut::map(self.state.borrow_mut(), |state| &mut state.engine)
+    }
+
     /// 带 P0 输入队列的帧推进(宿主每帧投递指针/滚轮/键盘事件)。
     pub fn tick_with_inputs(&self, inputs: &[EngineInput]) -> Result<TickReport, FormaError> {
         let mut state = self.state.borrow_mut();
