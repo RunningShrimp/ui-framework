@@ -3,3 +3,6 @@ crates/forma-shell-web-demo/pkg*
 
 # E2E 运行产物(CI 以 artifact 上传,不入库)
 tests/e2e/out/
+
+# Harness 运行时状态(租约/工作树)
+.forma/
