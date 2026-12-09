@@ -32,6 +32,9 @@ struct Demo {
     mounted: Mounted,
     count: Binding<u32>,
     last_count: u32,
+    replay: Binding<u32>,
+    last_replay: u32,
+    dt: f32,
     surface: WebSurface,
     target: CanvasTarget,
 }
@@ -42,6 +45,13 @@ impl Demo {
         // 两条队列:组合输入等窗口级事件先落到引擎,再消费本帧输入。
         for event in self.surface.take_events() {
             forma_shell::apply_event(&mut self.engine, &event);
+        }
+        // 动效运行时(MOTION-M4/M5):先推进弹簧/惯性/过渡,再跑帧循环。
+        self.engine.step_motion(self.dt);
+        let replay = self.replay.get().unwrap_or(self.last_replay);
+        if replay != self.last_replay {
+            self.last_replay = replay;
+            self.engine.begin_enter_transition(self.root);
         }
         let inputs = self.surface.take_inputs();
         self.engine
@@ -76,6 +86,7 @@ fn build_view(count: &Binding<u32>) -> View {
             .push(
                 Element::row(8.0)
                     .push(Button::new("加一").action("inc"))
+                    .push(Button::new("重播").action("replay"))
                     .push(Button::new("重置")),
             )
             .push(Input::new("昵称", "ab").fill([255, 255, 255, 255]))
@@ -106,6 +117,7 @@ fn start_impl() -> Result<(), JsValue> {
     let graph = ReactiveGraph::new();
     let cx = Scope::new(&graph);
     let count = cx.signal(0u32).map_err(err)?;
+    let replay = cx.signal(0u32).map_err(err)?;
 
     let root = engine.tree.create_node();
     let view = build_view(&count);
@@ -127,6 +139,17 @@ fn start_impl() -> Result<(), JsValue> {
         let _ = count_in.set(count_in.get().unwrap_or(0) + 1);
     })
     .map_err(err)?;
+    let replay_action = mounted
+        .actions
+        .iter()
+        .find(|a| a.name == "replay")
+        .cloned()
+        .ok_or_else(|| JsValue::from_str("重播按钮行动未注册"))?;
+    let replay_in = replay.clone();
+    bind(&mut engine, &replay_action, move || {
+        let _ = replay_in.set(replay_in.get().unwrap_or(0) + 1);
+    })
+    .map_err(err)?;
 
     let mut demo = Demo {
         engine,
@@ -135,9 +158,14 @@ fn start_impl() -> Result<(), JsValue> {
         mounted,
         count,
         last_count: 0,
+        replay,
+        last_replay: 0,
+        dt: 1.0 / 60.0,
         surface,
         target,
     };
+    // 首帧前启动入场过渡(MOTION-M5),整树淡入 + 上移。
+    demo.engine.begin_enter_transition(demo.root);
     // 先同步渲染首帧,避免 rAF 前白屏。
     demo.frame().map_err(err)?;
 
