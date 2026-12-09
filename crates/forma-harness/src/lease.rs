@@ -287,11 +287,18 @@ mod tests {
     use super::*;
 
     fn store() -> LeaseStore {
+        // 仅用时间戳会在并行测试里撞名(同一纳秒两次取样),导致 rename 竞态 ENOENT;
+        // 进程内序号 + 时间戳 + pid 保证唯一。
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        LeaseStore::new(std::env::temp_dir().join(format!("forma-lease-{unique}.json")))
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LeaseStore::new(std::env::temp_dir().join(format!(
+            "forma-lease-{}-{seq}-{unique}.json",
+            std::process::id()
+        )))
     }
 
     #[test]
