@@ -22,7 +22,7 @@ pub use governance::{
     params_digest,
 };
 pub use server::AxServer;
-pub use transport::{AxTransport, StdioTransport};
+pub use transport::{AxTransport, GovernedSession, StdioTransport};
 pub use typography::text_style;
 
 use forma_engine::FrameEngine;

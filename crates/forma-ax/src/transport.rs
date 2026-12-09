@@ -9,6 +9,7 @@ use std::io::{BufRead, Write};
 use forma_kernel::{FormaError, PayloadValue};
 use serde_json::{Value, json};
 
+use crate::governance::GovernanceGate;
 use crate::{AxContext, AxServer};
 
 /// 传输抽象:读一行 = 收一条 JSON-RPC 消息;写一行 = 回一条响应。
@@ -195,6 +196,128 @@ impl AxServer {
     }
 }
 
+/// 治理会话(AX-M7):把 MCP 的 `tools/call` 统一路由到 [`GovernanceGate`]。
+///
+/// 非工具方法原样委托 [`AxServer::handle_line`];工具调用先过治理门
+/// (风险登记 → 审计 → 可逆事务 → 破坏性 HITL 证明)。`HitlApprovalProof`
+/// 只能由宿主侧人类入口注入,JSON-RPC 报文中不携带,也无法伪造——
+/// 破坏性工具经 MCP 调用一律被拒并落审计。
+pub struct GovernedSession {
+    server: AxServer,
+    gate: GovernanceGate,
+    tick_ns: u64,
+}
+
+impl GovernedSession {
+    /// 以给定服务器与起始时钟构造;按当前工具目录自动登记风险等级。
+    #[must_use]
+    pub fn new(server: AxServer, start_tick_ns: u64) -> Self {
+        let mut gate = GovernanceGate::new(start_tick_ns);
+        gate.register_specs(&server.tools());
+        Self {
+            server,
+            gate,
+            tick_ns: start_tick_ns,
+        }
+    }
+
+    /// 底层服务器(只读)。
+    #[must_use]
+    pub fn server(&self) -> &AxServer {
+        &self.server
+    }
+
+    /// 治理门(审计/HITL 台账读取)。
+    #[must_use]
+    pub fn gate(&self) -> &GovernanceGate {
+        &self.gate
+    }
+
+    /// 治理门可变入口(人类确认/取消审批)。
+    pub fn gate_mut(&mut self) -> &mut GovernanceGate {
+        &mut self.gate
+    }
+
+    /// 从传输层逐行读取并处理,直到 EOF(与 [`AxServer::serve`] 同形)。
+    pub fn serve<T: AxTransport + ?Sized>(
+        &mut self,
+        ctx: &mut AxContext<'_>,
+        transport: &mut T,
+    ) -> Result<(), std::io::Error> {
+        while let Some(line) = transport.read_line()? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_line(ctx, &line) {
+                let encoded = serde_json::to_string(&response).map_err(std::io::Error::other)?;
+                transport.write_line(&encoded)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 处理一行 JSON-RPC:`tools/call` 走治理门,其余委托 [`AxServer::handle_line`]。
+    pub fn handle_line(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<Value> {
+        let parsed: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => return self.server.handle_line(ctx, line),
+        };
+        if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
+            return self.server.handle_line(ctx, line);
+        }
+        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        if !self.server.is_initialized() {
+            return Some(error_envelope(
+                id,
+                -32002,
+                "server not initialized: send initialize first",
+                None,
+            ));
+        }
+        let params = parsed.get("params").cloned().unwrap_or(Value::Null);
+        let Some(obj) = params.as_object() else {
+            return Some(error_envelope(
+                id,
+                -32602,
+                "invalid params: object expected",
+                None,
+            ));
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return Some(error_envelope(
+                id,
+                -32602,
+                "invalid params: missing `name`",
+                None,
+            ));
+        };
+        let arguments = obj
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let payload = value_to_payload(&arguments);
+        let tool = name.to_owned();
+        // MCP 通道不携带 HITL 证明:破坏性工具在此必然被治理门拒绝。
+        self.tick_ns = self.tick_ns.saturating_add(1_000_000);
+        let outcome =
+            self.server
+                .call_governed(ctx, &mut self.gate, &tool, &payload, None, self.tick_ns);
+        match outcome.map(|outcome| outcome.value) {
+            Ok(output) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": tool_result(&output),
+            })),
+            Err(err) => Some(error_envelope(
+                id,
+                -32000,
+                err.to_string(),
+                Some(json!({ "forma_error": forma_error_kind(&err) })),
+            )),
+        }
+    }
+}
+
 /// 支持的 MCP 协议版本(新→旧;协商规则:请求方版本受支持则回显,否则用最新)。
 const PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", "2024-11-05"];
 
@@ -283,8 +406,10 @@ fn value_to_payload(value: &Value) -> PayloadValue {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::governance::AuditVerdict;
     use crate::{AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE};
     use forma_engine::FrameEngine;
+    use forma_kernel::extension::RiskTier;
     use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
 
     fn viewport() -> forma_layout::Size<f32> {
@@ -409,6 +534,71 @@ mod tests {
         assert_eq!(tools.len(), 9);
         assert!(tools.iter().any(|t| t["name"] == TOOL_INSPECT_TREE));
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
+    }
+
+    #[test]
+    fn governed_session_routes_tool_call_through_gate_and_audits() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": TOOL_INSPECT_TREE, "arguments": {} },
+        });
+        let resp = session.handle_line(&mut ctx, &req.to_string()).unwrap();
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert!(content[0]["text"].as_str().unwrap().contains("OK"));
+        let records = session.gate().audit().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verdict, AuditVerdict::Allowed);
+        assert_eq!(records[0].tool, TOOL_INSPECT_TREE);
+    }
+
+    #[test]
+    fn governed_session_rejects_destructive_tool_without_proof() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0);
+        session
+            .gate_mut()
+            .register_tool(TOOL_INSPECT_TREE, RiskTier::Destructive);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": TOOL_INSPECT_TREE, "arguments": {} },
+        });
+        let resp = session.handle_line(&mut ctx, &req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+        assert_eq!(resp["error"]["data"]["forma_error"], "HitlApprovalRequired");
+        let records = session.gate().audit().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].verdict, AuditVerdict::Blocked);
     }
 
     #[test]

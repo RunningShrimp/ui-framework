@@ -10,7 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use forma_ax::{AgentActionDispatcher, AxContext, AxServer, StdioTransport};
+use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession, StdioTransport};
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
 
@@ -66,7 +66,8 @@ fn main() -> std::io::Result<()> {
     let _owner = graph.owner();
     let mut hitl = HitlLedger::new();
     let mut actions = NoActions;
-    let mut server = AxServer::new();
+    // 治理会话:所有 tools/call 先过风险登记/审计/可逆事务/破坏性 HITL 门。
+    let mut server = GovernedSession::new(AxServer::new(), 0);
     let mut ctx = AxContext {
         graph: &graph,
         engine: &mut engine,
