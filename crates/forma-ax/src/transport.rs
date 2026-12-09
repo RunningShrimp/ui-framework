@@ -1,0 +1,525 @@
+//! JSON-RPC 2.0 传输层(MCP 等价协议面,PHASE-3 AX-M2 详设 §2/§3)。
+//!
+//! 本模块只做协议翻译:JSON-RPC 报文 ⇆ [`AxServer`] 的 5 工具函数面;
+//! 不新增工具逻辑。传输抽象 [`AxTransport`] 一行为一个消息,stdio 实现
+//! [`StdioTransport`] 供真实宿主使用,内存实现供测试。
+
+use std::io::{BufRead, Write};
+
+use forma_kernel::{FormaError, PayloadValue};
+use serde_json::{Value, json};
+
+use crate::{AxContext, AxServer};
+
+/// 传输抽象:读一行 = 收一条 JSON-RPC 消息;写一行 = 回一条响应。
+pub trait AxTransport {
+    /// 读取一行;`Ok(None)` 表示流结束。
+    fn read_line(&mut self) -> Result<Option<String>, std::io::Error>;
+    /// 写出一行(不含换行符;实现负责补齐分隔符)。
+    fn write_line(&mut self, line: &str) -> Result<(), std::io::Error>;
+}
+
+/// stdio 传输:标准输入/输出逐行收发。
+pub struct StdioTransport<R: BufRead, W: Write> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: BufRead, W: Write> StdioTransport<R, W> {
+    /// 以给定读写端构造。
+    pub fn new(reader: R, writer: W) -> Self {
+        Self { reader, writer }
+    }
+}
+
+impl<R: BufRead, W: Write> AxTransport for StdioTransport<R, W> {
+    fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(line)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn write_line(&mut self, line: &str) -> Result<(), std::io::Error> {
+        self.writer.write_all(line.as_bytes())?;
+        self.writer.write_all(b"\n")?;
+        self.writer.flush()
+    }
+}
+
+/// JSON-RPC 错误对象。
+#[derive(Clone, Debug)]
+struct RpcError {
+    code: i64,
+    message: String,
+    data: Option<Value>,
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>, data: Option<Value>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data,
+        }
+    }
+}
+
+impl AxServer {
+    /// 处理一行输入:请求返回一个响应对象,通知返回 `None`(详设 §2.1)。
+    ///
+    /// 纯函数式:解析/分发/封包一步完成,便于宿主与测试直接驱动。
+    pub fn handle_line(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<Value> {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => return Some(error_envelope(Value::Null, -32700, "parse error", None)),
+        };
+        let Some(obj) = value.as_object() else {
+            return Some(error_envelope(
+                Value::Null,
+                -32700,
+                "parse error: message is not an object",
+                None,
+            ));
+        };
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(error_envelope(
+                id,
+                -32600,
+                "invalid request: missing method",
+                None,
+            ));
+        };
+        if method.starts_with("notifications/") {
+            // MCP 通知无 id、无响应(含 notifications/initialized)。
+            return None;
+        }
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        let result = match method {
+            "initialize" => Ok(initialize_result()),
+            "tools/list" => Ok(self.tools_list_result()),
+            "tools/call" => self.tools_call(ctx, &params),
+            other => Err(RpcError::new(
+                -32601,
+                format!("method not found: {other}"),
+                None,
+            )),
+        };
+        Some(match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(err) => error_envelope(id, err.code, err.message, err.data),
+        })
+    }
+
+    /// stdio 服务循环:逐行读取,直到流结束(详设 §3)。
+    pub fn serve<T: AxTransport + ?Sized>(
+        &mut self,
+        ctx: &mut AxContext<'_>,
+        transport: &mut T,
+    ) -> Result<(), std::io::Error> {
+        while let Some(line) = transport.read_line()? {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_line(ctx, &line) {
+                let encoded = serde_json::to_string(&response).map_err(std::io::Error::other)?;
+                transport.write_line(&encoded)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn tools_list_result(&self) -> Value {
+        let tools: Vec<Value> = self
+            .tools()
+            .into_iter()
+            .map(|spec| {
+                json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "inputSchema": id_map_to_value(&spec.input_schema),
+                })
+            })
+            .collect();
+        json!({ "tools": tools })
+    }
+
+    fn tools_call(&mut self, ctx: &mut AxContext<'_>, params: &Value) -> Result<Value, RpcError> {
+        let Some(obj) = params.as_object() else {
+            return Err(RpcError::new(
+                -32602,
+                "invalid params: object expected",
+                None,
+            ));
+        };
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return Err(RpcError::new(
+                -32602,
+                "invalid params: missing `name`",
+                None,
+            ));
+        };
+        let arguments = obj
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        let payload = value_to_payload(&arguments);
+        match self.call(ctx, name, &payload) {
+            Ok(output) => Ok(tool_result(&output)),
+            Err(err) => Err(RpcError::new(
+                -32000,
+                err.to_string(),
+                Some(json!({ "forma_error": forma_error_kind(&err) })),
+            )),
+        }
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": "2024-11-05",
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "forma-ax", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+fn error_envelope(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
+    let message: String = message.into();
+    let mut error = json!({ "code": code, "message": message });
+    if let Some(data) = data {
+        error["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": error})
+}
+
+fn tool_result(output: &PayloadValue) -> Value {
+    let text = match output {
+        PayloadValue::Map(map) => match map.get("untrusted_text") {
+            Some(PayloadValue::Str(s)) => s.clone(),
+            _ => "ok".into(),
+        },
+        other => format!("{other:?}"),
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn forma_error_kind(err: &FormaError) -> String {
+    // Debug 首词即变体名;不用 Display 因为那面向人类。
+    let debug = format!("{err:?}");
+    let first = debug.split(['(', ' ', '{']).next().unwrap_or("FormaError");
+    if first.is_empty() {
+        "FormaError".into()
+    } else {
+        first.into()
+    }
+}
+
+fn id_map_to_value(input_schema: &str) -> Value {
+    serde_json::from_str(input_schema).unwrap_or_else(|_| json!({ "type": "object" }))
+}
+
+fn value_to_payload(value: &Value) -> PayloadValue {
+    match value {
+        Value::Null => PayloadValue::Null,
+        Value::Bool(b) => PayloadValue::Bool(*b),
+        Value::Number(n) => PayloadValue::Num(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => PayloadValue::Str(s.clone()),
+        Value::Array(items) => PayloadValue::List(items.iter().map(value_to_payload).collect()),
+        Value::Object(map) => PayloadValue::Map(
+            map.iter()
+                .map(|(k, v)| (k.clone(), value_to_payload(v)))
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::{AgentActionDispatcher, AgentActionSpec, TOOL_INSPECT_TREE};
+    use forma_engine::FrameEngine;
+    use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
+
+    fn viewport() -> forma_layout::Size<f32> {
+        forma_layout::Size {
+            width: 200.0,
+            height: 200.0,
+        }
+    }
+
+    fn sample_tree(engine: &mut FrameEngine) -> NodeId {
+        let root = engine.tree.create_node();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(100.0),
+                    height: forma_layout::Dimension::length(100.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        let child = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, child, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            child,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(50.0),
+                    height: forma_layout::Dimension::length(50.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        root
+    }
+
+    struct NullActions;
+
+    impl AgentActionDispatcher for NullActions {
+        fn describe(&self, _: &str) -> Option<AgentActionSpec> {
+            None
+        }
+
+        fn invoke(&mut self, _: &str, _: &PayloadValue) -> Result<PayloadValue, FormaError> {
+            Ok(PayloadValue::Null)
+        }
+    }
+
+    struct MockTransport {
+        input: Vec<String>,
+        output: Vec<String>,
+    }
+
+    impl AxTransport for MockTransport {
+        fn read_line(&mut self) -> Result<Option<String>, std::io::Error> {
+            if self.input.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.input.remove(0)))
+            }
+        }
+
+        fn write_line(&mut self, line: &str) -> Result<(), std::io::Error> {
+            self.output.push(line.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn initialize_returns_protocol_version_and_tools_capability() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            )
+            .unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+        assert!(resp["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(resp["id"], 1);
+    }
+
+    #[test]
+    fn tools_list_returns_five_static_specs() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+            )
+            .unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        assert!(tools.iter().any(|t| t["name"] == TOOL_INSPECT_TREE));
+        assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
+    }
+
+    #[test]
+    fn tools_call_inspect_tree_returns_untrusted_text_content() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": TOOL_INSPECT_TREE, "arguments": {} },
+        });
+        let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+        let content = resp["result"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert!(content[0]["text"].as_str().unwrap().contains("OK"));
+        assert_eq!(resp["result"]["isError"], false);
+    }
+
+    #[test]
+    fn tools_call_unknown_tool_maps_to_rpc_error_with_forma_error_data() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "forma/nope", "arguments": {} },
+        });
+        let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32000);
+        assert_eq!(resp["error"]["data"]["forma_error"], "CapabilityDenied");
+    }
+
+    #[test]
+    fn unknown_method_returns_method_not_found() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server
+            .handle_line(&mut ctx, r#"{"jsonrpc":"2.0","id":5,"method":"nope"}"#)
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn malformed_json_returns_parse_error() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server.handle_line(&mut ctx, "{not json").unwrap();
+        assert_eq!(resp["error"]["code"], -32700);
+    }
+
+    #[test]
+    fn notification_produces_no_response() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let resp = server.handle_line(
+            &mut ctx,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        );
+        assert!(resp.is_none());
+    }
+
+    #[test]
+    fn serve_processes_lines_through_transport() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let mut transport = MockTransport {
+            input: vec![
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#.into(),
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.into(),
+                String::new(),
+            ],
+            output: Vec::new(),
+        };
+        server.serve(&mut ctx, &mut transport).unwrap();
+        assert_eq!(transport.output.len(), 2);
+        assert!(transport.output[0].contains("\"result\""));
+        assert!(transport.output[1].contains("\"tools\""));
+    }
+}

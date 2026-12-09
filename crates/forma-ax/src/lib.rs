@@ -9,8 +9,10 @@
 #![warn(missing_docs)]
 
 pub mod server;
+pub mod transport;
 
 pub use server::AxServer;
+pub use transport::{AxTransport, StdioTransport};
 
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, NodeId, PayloadValue, ReactiveGraph, RiskTier};
