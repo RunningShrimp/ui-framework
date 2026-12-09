@@ -1,0 +1,10 @@
+[package]
+name = "forma-harness"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel", default-features = false }
+
+[lints]
+workspace = true
