@@ -34,7 +34,20 @@ Forma-Rust 声明式视图树支持把按钮同时暴露为 AI Agent 工具:
 M4 只做元数据收集,不做 schema 校验;宿主注册时应检查 `description` 非空,
 否则按 ai-native 治理门禁拒注册(`Error` 不可豁免,AI-M1 承接)。
 
-## 5. 测试(dsl 20 测试)
+## 4b. 宿主接线(MCP 工具面)
+
+`forma-ax::UiActionRegistry` 实现 `AgentActionDispatcher`:
+
+- `register(name, description, risk, handler)`(同名替换,与"更新期重建"一致);
+- `describe` 返回 `AgentActionSpec{action, risk}`;`invoke` 对 `Destructive`
+  直接拒绝(`HitlApprovalRequired`,契约要求工具面先挂 HITL);
+- 宿主把 `Mounted.agent_actions` 逐条注册后即可 `AxServer::call(TOOL_INVOKE_AGENT_ACTION, …)`:
+  `ReversibleMutation` 直接执行并返回 `result`,`Destructive` 返回
+  `approval_required + request_id`(`HitlLedger` 挂待审批)。
+
+示例:`cargo run -p forma-rust-dsl --example agent_host_demo`(increment 执行、wipe 挂起)。
+
+## 5. 测试(dsl 20 测试 + ax 33 测试)
 
 - `mount_registers_agent_action_metadata`:名字/描述/风险/节点四字段落地;
 - `update_replaces_agent_action_name`:更新后旧名称消失、新风险生效;

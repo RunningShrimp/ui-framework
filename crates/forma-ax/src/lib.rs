@@ -8,10 +8,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod actions;
 pub mod server;
 pub mod transport;
 pub mod typography;
 
+pub use actions::{ActionHandler, UiActionRegistry};
 pub use server::AxServer;
 pub use transport::{AxTransport, StdioTransport};
 pub use typography::text_style;

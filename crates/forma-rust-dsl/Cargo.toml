@@ -13,6 +13,7 @@ forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 
 [dev-dependencies]
+forma-ax = { path = "../forma-ax" }
 forma-render = { path = "../forma-render" }
 
 [lints]
