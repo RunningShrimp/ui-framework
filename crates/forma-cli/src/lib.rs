@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use forma_harness::{GitRepo, ShadowRef};
+use forma_harness::{CheckpointCommand, execute_checkpoint};
 use forma_kernel::FormaError;
 
 /// 成功退出码。
@@ -42,43 +42,12 @@ impl From<FormaError> for CliError {
     }
 }
 
-/// checkpoint 子命令。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CheckpointCommand {
-    /// 在当前 `HEAD` 上创建 Shadow Ref。
-    Create {
-        /// 会话 id。
-        session: String,
-        /// 步数。
-        step: u32,
-    },
-    /// 列出会话的 Shadow Ref。
-    List {
-        /// 会话 id。
-        session: String,
-    },
-    /// 恢复工作树到指定步骤。
-    Restore {
-        /// 会话 id。
-        session: String,
-        /// 步数。
-        step: u32,
-    },
-    /// 查看工作树相对检查点的差异摘要。
-    Diff {
-        /// 会话 id。
-        session: String,
-        /// 步数。
-        step: u32,
-    },
-}
-
 /// 解析后的完整调用。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Invocation {
     /// 仓库根(缺省为当前目录)。
     pub repo: PathBuf,
-    /// 子命令。
+    /// 子命令(与 MCP 工具共用 [`forma_harness::execute`])。
     pub command: CheckpointCommand,
 }
 
@@ -127,17 +96,24 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
     }
 
     let session = session.ok_or_else(|| CliError::usage("missing --session"))?;
+    let repo_root = repo.clone();
     let command = match action {
         "create" => CheckpointCommand::Create {
+            repo: repo_root,
             session,
             step: step.ok_or_else(|| CliError::usage("create needs --step"))?,
         },
-        "list" => CheckpointCommand::List { session },
+        "list" => CheckpointCommand::List {
+            repo: repo_root,
+            session,
+        },
         "restore" => CheckpointCommand::Restore {
+            repo: repo_root,
             session,
             step: step.ok_or_else(|| CliError::usage("restore needs --step"))?,
         },
         "diff" => CheckpointCommand::Diff {
+            repo: repo_root,
             session,
             step: step.ok_or_else(|| CliError::usage("diff needs --step"))?,
         },
@@ -151,49 +127,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
 }
 
 /// 执行一次调用,返回要打印到 stdout 的文本。
+///
+/// 与 MCP 工具面共用 [`forma_harness::execute`]:CLI 只做参数解析与退出码映射。
 pub fn run(args: &[String]) -> Result<String, CliError> {
     let invocation = parse(args)?;
-    let repo = GitRepo::new(invocation.repo);
-    match invocation.command {
-        CheckpointCommand::Create { session, step } => {
-            let shadow = repo.create_shadow_ref(&session, step)?;
-            Ok(format!("created {} -> {}\n", shadow.name, shadow.commit))
-        }
-        CheckpointCommand::List { session } => {
-            let refs = repo.list_shadow_refs(&session)?;
-            let mut out = String::new();
-            for shadow in &refs {
-                use std::fmt::Write as _;
-                let _ = writeln!(out, "{} {}", shadow.name, shadow.commit);
-            }
-            Ok(out)
-        }
-        CheckpointCommand::Restore { session, step } => {
-            let shadow = find_shadow(&repo, &session, step)?;
-            repo.restore_worktree(&shadow)?;
-            Ok(format!("restored {} ({})\n", shadow.name, shadow.commit))
-        }
-        CheckpointCommand::Diff { session, step } => {
-            let shadow = find_shadow(&repo, &session, step)?;
-            let mut out = repo.diff_stat(&shadow.commit)?;
-            if out.is_empty() {
-                out.push_str("(no changes against checkpoint)\n");
-            }
-            Ok(out)
-        }
-    }
-}
-
-fn find_shadow(repo: &GitRepo, session: &str, step: u32) -> Result<ShadowRef, CliError> {
-    let name = forma_harness::shadow_ref_name(session, step)
-        .map_err(|_| CliError::usage("invalid session id"))?;
-    repo.list_shadow_refs(session)?
-        .into_iter()
-        .find(|shadow| shadow.name == name)
-        .ok_or_else(|| CliError {
-            code: EXIT_FAILURE,
-            message: format!("checkpoint not found: {name}"),
-        })
+    execute_checkpoint(&invocation.command).map_err(CliError::from)
 }
 
 #[cfg(test)]

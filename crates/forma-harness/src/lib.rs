@@ -20,12 +20,17 @@
 
 extern crate alloc;
 
+pub mod checkpoint;
 pub mod checkpoints;
 pub mod escalation;
 pub mod git;
 pub mod observations;
 pub mod session;
 
+pub use checkpoint::{
+    CheckpointCommand, CheckpointProvider, TOOL_CHECKPOINT_CREATE, TOOL_CHECKPOINT_DIFF,
+    TOOL_CHECKPOINT_LIST, TOOL_CHECKPOINT_RESTORE, execute as execute_checkpoint,
+};
 pub use checkpoints::{Checkpoint, CheckpointRegistry};
 pub use escalation::{EscalationBrief, MAX_BRIEF_TOKENS, brief_from_session};
 pub use git::{GitRepo, SHADOW_REF_PREFIX, ShadowRef, shadow_ref_name};
