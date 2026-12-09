@@ -259,6 +259,40 @@ impl TextEngine {
         paths
     }
 
+    /// 计算选中字节区间的矩形(文本 M4b,布局空间)。
+    ///
+    /// 与 parley 编辑器同源使用 `Selection::geometry`:返回逐行矩形
+    /// `(x0,y0,x1,y1)` 已折算为 [`forma_kernel::Rect`];调用方按叶节点
+    /// 布局位姿平移。区间越界/空选区返回空列表。
+    pub fn selection_rects(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        start: usize,
+        end: usize,
+    ) -> Vec<forma_kernel::Rect> {
+        if text.is_empty() || start >= end || start >= text.len() {
+            return Vec::new();
+        }
+        let end = end.min(text.len());
+        let mut layout = self.build_layout_spans(text, spec, spans);
+        layout.break_all_lines(available_width);
+        let anchor = parley::Cursor::from_byte_index(&layout, start, parley::Affinity::Downstream);
+        let focus = parley::Cursor::from_byte_index(&layout, end, parley::Affinity::Upstream);
+        parley::Selection::new(anchor, focus)
+            .geometry(&layout)
+            .into_iter()
+            .map(|(b, _line)| forma_kernel::Rect {
+                x: b.x0 as f32,
+                y: b.y0 as f32,
+                width: (b.x1 - b.x0) as f32,
+                height: (b.y1 - b.y0) as f32,
+            })
+            .collect()
+    }
+
     /// 提取整段文本的字形轮廓(逻辑像素,原点平移到 `origin`)。
     ///
     /// 与 [`TextEngine::measure`] 同源塑形:`available_width` 约束折行后
@@ -326,6 +360,30 @@ mod tests {
         assert_eq!(a, b, "同输入两次测量必须逐位一致");
         assert!(a.width > 0.0);
         assert!(a.height > 0.0);
+    }
+
+    // 文本 M4b:选区矩形覆盖选中字符;空选区/越界不产生矩形。
+    #[test]
+    fn selection_rects_cover_selected_portion() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "hello world";
+        let rects = e.selection_rects(text, &spec, &[], Some(400.0), 0, 5);
+        assert_eq!(rects.len(), 1, "单行选区一条矩形: {rects:?}");
+        let r = rects[0];
+        assert!(r.width > 0.0 && r.height > 0.0);
+        let total = e.measure(text, &spec, Some(400.0)).width;
+        assert!(r.width < total, "选中前 5 字符不应覆盖全宽");
+    }
+
+    #[test]
+    fn collapsed_selection_yields_no_rects() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "hello";
+        assert!(e.selection_rects(text, &spec, &[], None, 2, 2).is_empty());
+        let rects = e.selection_rects(text, &spec, &[], None, 3, 99);
+        assert!(rects.len() <= 1, "越界 end 钳制到文本末尾: {rects:?}");
     }
 
     #[test]

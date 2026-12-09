@@ -77,6 +77,12 @@ pub struct FrameEngine {
     pub viewport: Size<f32>,
     /// 引擎侧叶子文本载荷表(详设 §4)。
     pub leaf_texts: BTreeMap<NodeId, LeafText>,
+    /// 文本选区(节点 → `[start, end)` 字节区间;文本 M4b 选中高亮)。
+    pub selection: BTreeMap<NodeId, (usize, usize)>,
+    /// 选区矩形缓存(节点 → 绝对坐标矩形;refresh_glyphs 预计算,P5 只读)。
+    pub selection_rects: BTreeMap<NodeId, Vec<Rect>>,
+    /// 选区高亮色(预乘 RGBA;默认 accent #3B82F6 @ alpha 120)。
+    pub selection_color: [u8; 4],
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -121,6 +127,9 @@ impl FrameEngine {
             backend: Box::new(NullBackend::default()),
             viewport,
             leaf_texts: BTreeMap::new(),
+            selection: BTreeMap::new(),
+            selection_rects: BTreeMap::new(),
+            selection_color: [28, 61, 116, 120],
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -363,6 +372,7 @@ impl FrameEngine {
     /// 非文本节点与空轮廓不产生条目。
     fn refresh_glyphs(&mut self, root: NodeId) {
         self.glyphs.clear();
+        self.selection_rects.clear();
         let mut stack: Vec<(NodeId, f32, f32)> = vec![(root, 0.0, 0.0)];
         let mut collected: Vec<(NodeId, Vec<forma_kernel::Path>)> = Vec::new();
         while let Some((node, origin_x, origin_y)) = stack.pop() {
@@ -417,6 +427,39 @@ impl FrameEngine {
                 if !paths.is_empty() {
                     collected.push((node, paths));
                 }
+                // 选区矩形(文本 M4b):与字形同源布局,绝对坐标平移后存档。
+                if let Some(&(sel_start, sel_end)) = self.selection.get(&node) {
+                    let span_specs: Vec<forma_text::TextSpanSpec> = leaf
+                        .spans
+                        .iter()
+                        .map(|sp| forma_text::TextSpanSpec {
+                            start: sp.start,
+                            end: sp.end,
+                            weight: sp.weight,
+                            size: sp.size,
+                        })
+                        .collect();
+                    let rects = self.text.selection_rects(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        sel_start,
+                        sel_end,
+                    );
+                    if !rects.is_empty() {
+                        let placed: Vec<Rect> = rects
+                            .into_iter()
+                            .map(|r| Rect {
+                                x: x + inset_x + r.x,
+                                y: y + inset_y + r.y,
+                                width: r.width,
+                                height: r.height,
+                            })
+                            .collect();
+                        self.selection_rects.insert(node, placed);
+                    }
+                }
             }
             // 滚动偏移只平移子树(与 collect_scene/hit_test 同规则,ADR-007):
             // 字形路径按绝对坐标烘焙,必须在此扣减,否则滚动时文字不动。
@@ -430,6 +473,16 @@ impl FrameEngine {
         for (node, paths) in collected {
             self.glyphs.insert(node, paths);
         }
+    }
+
+    /// 设置节点文本选区(字节闭开区间;文本 M4b)。越界区间由文本层钳制。
+    pub fn set_text_selection(&mut self, node: NodeId, start: usize, end: usize) {
+        self.selection.insert(node, (start, end));
+    }
+
+    /// 清除节点文本选区。
+    pub fn clear_text_selection(&mut self, node: NodeId) {
+        self.selection.remove(&node);
     }
 
     /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
@@ -590,6 +643,16 @@ impl FrameEngine {
                         clip,
                     });
                 }
+            }
+        }
+        // 选区高亮(文本 M4b):在字形之后绘制半透明覆盖,clip 沿用所在容器。
+        if let Some(rects) = self.selection_rects.get(&node) {
+            for rect in rects {
+                items.push(SceneItem::Rect {
+                    rect: *rect,
+                    rgba: self.selection_color,
+                    clip,
+                });
             }
         }
         // 溢出裁剪:节点样式 overflow 非 Visible 时,子树绘制限制在其边框盒内。
@@ -961,6 +1024,63 @@ mod tests {
                 "环条 2px: {bar:?}"
             );
         }
+    }
+
+    // 文本 M4b:选区覆盖在字形之后绘制,颜色独立于焦点环。
+    #[test]
+    fn text_selection_draws_overlay_after_glyphs() {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(480.0),
+                    height: Dimension::length(320.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "selected text", 14.0, 400, None);
+        engine.colors.insert(text, [24, 24, 27, 255]);
+        engine.set_text_selection(text, 0, 8);
+        engine.tick(&graph, root).unwrap();
+        let scene = engine.record_scene(root).unwrap();
+        let glyph_pos = scene
+            .items
+            .iter()
+            .position(|item| matches!(item, SceneItem::Path { .. }))
+            .expect("字形路径存在");
+        let overlay_pos = scene
+            .items
+            .iter()
+            .position(|item| {
+                matches!(item, SceneItem::Rect { rgba, .. } if *rgba == engine.selection_color)
+            })
+            .expect("选区覆盖存在");
+        assert!(
+            overlay_pos > glyph_pos,
+            "选区覆盖必须在字形之后绘制: glyph={glyph_pos} overlay={overlay_pos}"
+        );
     }
 
     // 详设 §7-1/2:tick 走完主链产出报告;固定树首轮即收敛(轮数 ≥1 且 ≤4)。
