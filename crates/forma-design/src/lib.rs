@@ -1,0 +1,25 @@
+//! forma-design — Phase 2 语义原语层 M1(platform-dlp §3.2 第一支柱)。
+//!
+//! 原语层是"意图 SSOT":业务只写平台无关语义原语,DLP 在运行时解析皮肤与布局。
+//! 本 crate 只依赖 `forma-kernel`(红线 2),零外部依赖;公共句柄/枚举一律 `Copy`。
+//!
+//! 模块:
+//! - [`primitives`]:四族原语目录 + SurfaceRole/MaterialTier + AX 角色与焦点策略映射;
+//! - [`state`]:交互原语的无头行为状态机(事件驱动、边界校验、AX 状态对齐)。
+//!
+//! 设计文档:`docs/design/PHASE-2-PRIMITIVES-M1-DETAILED-DESIGN.md`。
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod primitives;
+pub mod state;
+
+pub use primitives::{
+    Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
+    TriggerIntent,
+};
+pub use state::{
+    ActionPhase, ActionTriggerState, OverlayState, SegmentedSelectionState, SelectionControlState,
+    SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
+};

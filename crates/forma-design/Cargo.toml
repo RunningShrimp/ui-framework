@@ -1,0 +1,13 @@
+[package]
+name = "forma-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI L5 语义原语层:四族原语目录 + 无头行为状态机(platform-dlp §3.2)"
+publish = false
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+
+[lints]
+workspace = true
