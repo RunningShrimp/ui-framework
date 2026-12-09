@@ -8,7 +8,6 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 forma-render = { path = "../forma-render" }
-png = "0.17"
 serde_json = "1"
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }

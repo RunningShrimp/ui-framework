@@ -86,6 +86,11 @@ pub enum FormaError {
         /// 当前上限值。
         limit: u32,
     },
+    /// 通用操作失败(桥接层/编码器等非内核语义错误;诊断用原因)。
+    InvalidOperation {
+        /// 失败原因(人类可读,不参与匹配)。
+        reason: alloc::string::String,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -147,6 +152,7 @@ impl fmt::Display for FormaError {
                 "interactive node #{} (generation {}) lacks a non-empty AccessibleName (P2)",
                 node.index, node.generation
             ),
+            Self::InvalidOperation { reason } => write!(f, "invalid operation: {reason}"),
             Self::ApprovalQueueFull { limit } => {
                 write!(f, "HITL pending approval queue full (limit={limit})")
             }

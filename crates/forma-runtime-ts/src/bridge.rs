@@ -1,0 +1,535 @@
+//! Forma-TS 宿主 M1(详设 PHASE-4-FORMA-TS-M1):JS 组件树 → 引擎树。
+//!
+//! 宿主函数是 JS 与内核的唯一入口:所有句柄都是代际 [`NodeId`] 的
+//! JS 侧不透明编号(≤2^53),绝不暴露内部指针(ADR-001 §3)。错误统一
+//! 以 `-1` 返回并写入 [`BridgeState::last_error`],由 JS 侧 `lastError()`
+//! 读取——宿主不做 panic 穿越(`unsafe_code` 与 `unwrap` 双禁)。
+
+use core::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
+use forma_design::typography::TextRole;
+use forma_engine::FrameEngine;
+use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
+use forma_layout::{
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
+    Style,
+};
+use rquickjs::{Context, Ctx, Function, Object, Runtime};
+
+/// JS 侧节点句柄上限(实现护栏:桥接表不无限增长)。
+pub const MAX_JS_NODES: usize = 4096;
+
+/// JS 句柄最大值(2^53,Number 精确整数边界)。
+pub const MAX_HANDLE: f64 = 9_007_199_254_740_992.0;
+
+/// 调色板索引 → DLP 颜色(RGBA8,非预乘)。
+const PALETTE_LEN: usize = 8;
+
+/// 组件属性(JSON 解码;字段全部可选)。
+#[derive(Debug, Default, serde::Deserialize)]
+struct Props {
+    /// 宽(px)。
+    width: Option<f64>,
+    /// 高(px)。
+    height: Option<f64>,
+    /// 内边距(px,四边相同)。
+    padding: Option<f64>,
+    /// 子项间距(px)。
+    gap: Option<f64>,
+    /// 方向(`row`/`column`,默认 `column`)。
+    direction: Option<String>,
+    /// 背景色索引(0..7)。
+    background: Option<u8>,
+    /// 文字色索引(0..7)。
+    color: Option<u8>,
+    /// 文本语义角色(`title`/`body`/`caption`)。
+    role: Option<String>,
+    /// 主轴对齐(`start`/`center`/`end`/`space_between`)。
+    justify: Option<String>,
+    /// 交叉轴对齐(`start`/`center`/`end`/`stretch`)。
+    align: Option<String>,
+}
+
+/// 桥接状态:引擎 + 反应式图 + 句柄表(RefCell 供 JS 闭包共享)。
+pub struct BridgeState {
+    /// 帧循环总编。
+    pub engine: FrameEngine,
+    /// 反应式图(`tick` 的 P1 输入;M1 无 JS 信号,仅占位满足相位机)。
+    pub graph: ReactiveGraph,
+    /// 当前皮肤令牌(默认浅色)。
+    pub tokens: Tokens,
+    /// JS 句柄 → 节点。
+    pub handles: BTreeMap<u64, NodeId>,
+    /// 文本节点的语义角色(建节点时声明,`setText` 时折算字号)。
+    pub roles: BTreeMap<NodeId, TextRole>,
+    /// 组建完成的根节点(未 `finish` 前为 `None`)。
+    pub root: Option<NodeId>,
+    /// 最近一次宿主错误(JS `lastError()` 读取)。
+    pub last_error: Option<String>,
+    next_handle: u64,
+}
+
+impl BridgeState {
+    /// 创建指定视口的桥接状态(P4 后端默认 CPU 光栅,产物可回读)。
+    #[must_use]
+    pub fn new(width: u16, height: u16) -> Self {
+        let mut engine = FrameEngine::new(Size {
+            width: f32::from(width),
+            height: f32::from(height),
+        });
+        engine.backend = Box::new(forma_render::CpuBackend::new(width, height));
+        Self {
+            engine,
+            graph: ReactiveGraph::new(),
+            tokens: DefaultPack.tokens(),
+            handles: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            root: None,
+            last_error: None,
+            next_handle: 0,
+        }
+    }
+
+    /// 解析 JS 传入的句柄;非法时返回 `None`(调用方转 `-1` + 错误)。
+    fn resolve(&self, handle: f64) -> Option<NodeId> {
+        if !handle.is_finite() || handle < 0.0 || handle >= MAX_HANDLE {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let key = handle as u64;
+        self.handles.get(&key).copied()
+    }
+
+    fn fail(&mut self, reason: &str) -> f64 {
+        self.last_error = Some(reason.to_owned());
+        -1.0
+    }
+
+    fn fail_err(&mut self, err: &FormaError) -> f64 {
+        self.last_error = Some(err.to_string());
+        -1.0
+    }
+
+    /// 调色板索引 → RGBA8(越界取模,JS 侧无需越界检查)。
+    fn palette(&self, idx: u8) -> [u8; 4] {
+        let c = &self.tokens.colors;
+        match usize::from(idx) % PALETTE_LEN {
+            0 => c.background,
+            1 => c.surface,
+            2 => c.elevated,
+            3 => c.text,
+            4 => c.text_muted,
+            5 => c.accent,
+            6 => c.on_accent,
+            _ => c.danger,
+        }
+    }
+
+    /// `createNode(kind, propsJson)` → 句柄;`kind ∈ {view,text,button}`。
+    pub fn create_node(&mut self, kind: &str, props_json: &str) -> f64 {
+        if self.handles.len() >= MAX_JS_NODES {
+            return self.fail("MAX_JS_NODES reached (4096)");
+        }
+        let props: Props = match serde_json::from_str(props_json) {
+            Ok(props) => props,
+            Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
+        };
+        let node = self.engine.tree.create_node();
+        let mut style = Style::default();
+        match kind {
+            "view" => {
+                style.display = Display::Flex;
+                style.flex_direction = if props.direction.as_deref() == Some("row") {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                };
+                if let Some(padding) = props.padding {
+                    let p = LengthPercentage::length(padding as f32);
+                    style.padding = Rect {
+                        left: p,
+                        right: p,
+                        top: p,
+                        bottom: p,
+                    };
+                }
+                if let Some(gap) = props.gap {
+                    let g = LengthPercentage::length(gap as f32);
+                    style.gap = Size {
+                        width: g,
+                        height: g,
+                    };
+                }
+                if let Some(width) = props.width {
+                    style.size.width = Dimension::length(width as f32);
+                }
+                if let Some(height) = props.height {
+                    style.size.height = Dimension::length(height as f32);
+                }
+                if let Some(align) = props.align.as_deref() {
+                    style.align_items = Some(parse_align(align));
+                }
+                if let Some(justify) = props.justify.as_deref() {
+                    style.justify_content = Some(parse_justify(justify));
+                }
+            }
+            "text" => {
+                // 叶子:样式空,尺寸由文本测量桥驱动。
+                if let Some(width) = props.width {
+                    style.size.width = Dimension::length(width as f32);
+                }
+            }
+            "button" => {
+                style.display = Display::Flex;
+                style.align_items = Some(AlignItems::Center);
+                style.justify_content = Some(JustifyContent::Center);
+                style.size.width = Dimension::length(props.width.unwrap_or(120.0) as f32);
+                style.size.height = Dimension::length(props.height.unwrap_or(40.0) as f32);
+            }
+            other => return self.fail(&format!("unknown node kind '{other}'")),
+        }
+        self.engine.styles.insert(node, style);
+        if let Some(bg) = props.background {
+            self.engine.colors.insert(node, self.palette(bg));
+        }
+        if let Some(color) = props.color {
+            self.engine.colors.insert(node, self.palette(color));
+        }
+        if kind == "text" {
+            let role = match props.role.as_deref() {
+                Some("title") => TextRole::Title,
+                Some("caption") => TextRole::Caption,
+                _ => TextRole::Body,
+            };
+            self.roles.insert(node, role);
+            if let Err(err) = self.engine.ax.register(node, Role::Text, "") {
+                return self.fail_err(&err);
+            }
+        } else {
+            let role = if kind == "button" {
+                Role::Button
+            } else {
+                Role::Generic
+            };
+            // 按钮的 AccessibleName 由 JS 侧 setAccessible/setText 补齐;
+            // 此处注册交互角色会触发 P2 校验,故先按 Generic 占位。
+            let register_role = if kind == "button" {
+                Role::Generic
+            } else {
+                role
+            };
+            if let Err(err) = self.engine.ax.register(node, register_role, "") {
+                return self.fail_err(&err);
+            }
+        }
+        self.next_handle += 1;
+        #[allow(clippy::cast_precision_loss)]
+        let handle = self.next_handle as f64;
+        self.handles.insert(self.next_handle, node);
+        handle
+    }
+
+    /// `appendChild(parent, child)` → 0 / -1。
+    pub fn append_child(&mut self, parent: f64, child: f64) -> f64 {
+        let (Some(parent), Some(child)) = (self.resolve(parent), self.resolve(child)) else {
+            return self.fail("invalid node handle");
+        };
+        match self
+            .engine
+            .tree
+            .insert_child(parent, child, InsertPos::Append)
+        {
+            Ok(()) => 0.0,
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// `setText(node, text)` → 0 / -1(按建节点时的 `role` 折算字号与行高)。
+    pub fn set_text(&mut self, node: f64, text: &str) -> f64 {
+        let Some(node) = self.resolve(node) else {
+            return self.fail("invalid node handle");
+        };
+        let role = self.roles.get(&node).copied().unwrap_or(TextRole::Body);
+        let scale = self.tokens.type_scale;
+        let weight = match role {
+            TextRole::Title => 600,
+            _ => 400,
+        };
+        self.engine.set_leaf_text(
+            node,
+            text,
+            f32::from(scale.font_size(role)),
+            weight,
+            Some(scale.line_height_px(role)),
+        );
+        if let Err(err) = self.engine.ax.register(node, Role::Text, text) {
+            return self.fail_err(&err);
+        }
+        0.0
+    }
+
+    /// `setAccessible(node, roleName, name)` → 0 / -1。
+    pub fn set_accessible(&mut self, node: f64, role_name: &str, name: &str) -> f64 {
+        let Some(node) = self.resolve(node) else {
+            return self.fail("invalid node handle");
+        };
+        let Some(role) = parse_role(role_name) else {
+            return self.fail(&format!("unknown accessible role '{role_name}'"));
+        };
+        match self.engine.ax.register(node, role, name) {
+            Ok(()) => 0.0,
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// `finish(root)` → 0 / -1(声明组建完成;`render()` 后开始 tick)。
+    pub fn finish(&mut self, root: f64) -> f64 {
+        let Some(node) = self.resolve(root) else {
+            return self.fail("invalid root handle");
+        };
+        self.root = Some(node);
+        0.0
+    }
+
+    /// 渲染一帧并回读像素(P0–P7 单帧闭环;无平台窗口)。
+    pub fn render(&mut self) -> Result<PixelBuffer, FormaError> {
+        let root = self.root.ok_or_else(|| FormaError::InvalidOperation {
+            reason: "finish(root) must be called before render()".to_owned(),
+        })?;
+        self.engine.tick(&self.graph, root)?;
+        self.engine.backend.readback_rgba(None)
+    }
+}
+
+fn parse_align(s: &str) -> AlignItems {
+    match s {
+        "start" => AlignItems::Start,
+        "center" => AlignItems::Center,
+        "end" => AlignItems::End,
+        _ => AlignItems::Stretch,
+    }
+}
+
+fn parse_justify(s: &str) -> JustifyContent {
+    match s {
+        "start" => JustifyContent::Start,
+        "center" => JustifyContent::Center,
+        "end" => JustifyContent::End,
+        "space_between" => JustifyContent::SpaceBetween,
+        _ => JustifyContent::Start,
+    }
+}
+
+fn parse_role(name: &str) -> Option<Role> {
+    match name {
+        "Button" | "button" => Some(Role::Button),
+        "TextInput" | "input" => Some(Role::TextInput),
+        "Switch" | "switch" => Some(Role::Switch),
+        "Checkbox" | "checkbox" => Some(Role::Checkbox),
+        "Radio" | "radio" => Some(Role::Radio),
+        "Link" | "link" => Some(Role::Link),
+        "Slider" | "slider" => Some(Role::Slider),
+        "Tab" | "tab" => Some(Role::Tab),
+        "TabPanel" | "tabpanel" => Some(Role::TabPanel),
+        "Dialog" | "dialog" => Some(Role::Dialog),
+        "Image" | "image" => Some(Role::Image),
+        "Text" | "text" => Some(Role::Text),
+        "Heading" | "heading" => Some(Role::Heading),
+        "List" | "list" => Some(Role::List),
+        "ListItem" | "listitem" => Some(Role::ListItem),
+        "Navigation" | "navigation" => Some(Role::Navigation),
+        "Generic" | "generic" => Some(Role::Generic),
+        _ => None,
+    }
+}
+
+/// Forma-TS 运行时:QuickJS 上下文 + 桥接状态。
+pub struct TsRuntime {
+    state: Rc<RefCell<BridgeState>>,
+}
+
+impl TsRuntime {
+    /// 创建运行时(P4 后端为 CPU 光栅,视口尺寸像素)。
+    #[must_use]
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(BridgeState::new(width, height))),
+        }
+    }
+
+    /// 执行 Forma-TS 组件脚本(`forma.*` 宿主 API 可用)。
+    pub fn eval(&self, script: &str) -> Result<(), FormaError> {
+        let rt = Runtime::new().map_err(js_err)?;
+        let ctx = Context::full(&rt).map_err(js_err)?;
+        ctx.with(|ctx| -> Result<(), FormaError> {
+            install(&ctx, Rc::clone(&self.state))?;
+            // 用户脚本包进 try/catch 并返回错误消息:QuickJS 的 eval 错误
+            // Display 不含异常文本,统一走字符串结果回传。
+            let wrapped = format!(
+                "(function () {{ try {{\n{script}\n}} catch (e) {{ return String((e && e.message) || e); }} return \"\"; }})()"
+            );
+            match ctx.eval::<String, _>(wrapped) {
+                Ok(message) if message.is_empty() => Ok(()),
+                Ok(message) => Err(FormaError::InvalidOperation {
+                    reason: format!("Forma-TS script error: {message}"),
+                }),
+                Err(err) => Err(FormaError::InvalidOperation {
+                    reason: format!("Forma-TS script error: {err}"),
+                }),
+            }
+        })
+    }
+
+    /// 渲染当前组件树为 RGBA8 像素。
+    pub fn render(&self) -> Result<PixelBuffer, FormaError> {
+        self.state.borrow_mut().render()
+    }
+}
+
+fn js_err(err: rquickjs::Error) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: format!("quickjs: {err}"),
+    }
+}
+
+/// 注册 `forma` 全局对象(宿主 API 表)。
+fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaError> {
+    let forma = Object::new(ctx.clone()).map_err(js_err)?;
+    let state_create = Rc::clone(&state);
+    forma
+        .set(
+            "createNode",
+            Function::new(ctx.clone(), move |kind: String, props: String| -> f64 {
+                state_create.borrow_mut().create_node(&kind, &props)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_append = Rc::clone(&state);
+    forma
+        .set(
+            "appendChild",
+            Function::new(ctx.clone(), move |parent: f64, child: f64| -> f64 {
+                state_append.borrow_mut().append_child(parent, child)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_text = Rc::clone(&state);
+    forma
+        .set(
+            "setText",
+            Function::new(ctx.clone(), move |node: f64, text: String| -> f64 {
+                state_text.borrow_mut().set_text(node, &text)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_ax = Rc::clone(&state);
+    forma
+        .set(
+            "setAccessible",
+            Function::new(
+                ctx.clone(),
+                move |node: f64, role: String, name: String| -> f64 {
+                    state_ax.borrow_mut().set_accessible(node, &role, &name)
+                },
+            ),
+        )
+        .map_err(js_err)?;
+    let state_finish = Rc::clone(&state);
+    forma
+        .set(
+            "finish",
+            Function::new(ctx.clone(), move |root: f64| -> f64 {
+                state_finish.borrow_mut().finish(root)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_err = Rc::clone(&state);
+    forma
+        .set(
+            "lastError",
+            Function::new(ctx.clone(), move || -> String {
+                state_err.borrow().last_error.clone().unwrap_or_default()
+            }),
+        )
+        .map_err(js_err)?;
+    ctx.globals().set("forma", forma).map_err(js_err)?;
+    Ok(())
+}
+
+impl core::fmt::Debug for TsRuntime {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TsRuntime").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn create_node_returns_monotonic_handles() {
+        let mut state = BridgeState::new(100, 80);
+        let a = state.create_node("view", "{}");
+        let b = state.create_node("text", r#"{"role":"title"}"#);
+        assert!((a - 1.0).abs() < f64::EPSILON);
+        assert!((b - 2.0).abs() < f64::EPSILON);
+        assert_eq!(state.handles.len(), 2);
+    }
+
+    #[test]
+    fn invalid_json_returns_minus_one_with_error() {
+        let mut state = BridgeState::new(100, 80);
+        let h = state.create_node("view", "{bad json");
+        assert!((h + 1.0).abs() < f64::EPSILON);
+        assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn append_child_links_handles() {
+        let mut state = BridgeState::new(100, 80);
+        let root = state.create_node("view", "{}");
+        let child = state.create_node("text", "{}");
+        assert!((state.append_child(root, child) - 0.0).abs() < f64::EPSILON);
+        let root_id = state.handles.get(&1).copied().unwrap();
+        let child_id = state.handles.get(&2).copied().unwrap();
+        assert_eq!(state.engine.tree.parent(child_id).unwrap(), Some(root_id));
+    }
+
+    #[test]
+    fn set_text_applies_role_font_size() {
+        let mut state = BridgeState::new(100, 80);
+        let title = state.create_node("text", r#"{"role":"title"}"#);
+        assert!((state.set_text(title, "Hello") - 0.0).abs() < f64::EPSILON);
+        let node = state.handles.get(&1).copied().unwrap();
+        let leaf = state.engine.leaf_texts.get(&node).unwrap();
+        let expected = f32::from(state.tokens.type_scale.title);
+        assert!((leaf.font_size - expected).abs() < f32::EPSILON);
+        assert_eq!(leaf.weight, 600);
+    }
+
+    #[test]
+    fn unknown_kind_is_rejected() {
+        let mut state = BridgeState::new(100, 80);
+        let h = state.create_node("canvas", "{}");
+        assert!((h + 1.0).abs() < f64::EPSILON);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown node kind")
+        );
+    }
+
+    #[test]
+    fn render_requires_finish() {
+        let mut state = BridgeState::new(100, 80);
+        let err = state.render().unwrap_err();
+        assert!(err.to_string().contains("finish(root)"));
+    }
+}

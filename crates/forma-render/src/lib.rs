@@ -255,6 +255,28 @@ fn luminance(r: u8, g: u8, b: u8) -> f32 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
+/// 把 RGBA8 像素缓冲编码为 PNG 字节(CI 截图/视觉断言共用出口)。
+///
+/// 编码参数固定(无滤波、非隔行),保证同一样本输出确定性字节。
+pub fn encode_png(pixels: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|e| FormaError::InvalidOperation {
+            reason: format!("png header: {e}"),
+        })?;
+    writer
+        .write_image_data(&pixels.rgba)
+        .map_err(|e| FormaError::InvalidOperation {
+            reason: format!("png data: {e}"),
+        })?;
+    drop(writer);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

@@ -18,7 +18,7 @@ use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
     Style,
 };
-use forma_render::CpuBackend;
+use forma_render::{CpuBackend, encode_png};
 
 /// 视口尺寸。
 const VIEWPORT_W: u16 = 480;
@@ -256,12 +256,9 @@ fn text_node(
 
 /// 把 RGBA8 像素缓冲编码为 PNG。
 fn write_png(path: &Path, pixels: &PixelBuffer) -> Result<(), Box<dyn std::error::Error>> {
+    let bytes = encode_png(pixels)?;
     let file = std::fs::File::create(path)?;
-    let writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, pixels.width, pixels.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(&pixels.rgba)?;
+    let mut writer = BufWriter::new(file);
+    std::io::Write::write_all(&mut writer, &bytes)?;
     Ok(())
 }

@@ -71,17 +71,8 @@ pub struct AgentActionSpec {
 
 /// PNG 编码(props 只取 RGBA8 行主序;编码失败映射为 `CapabilityDenied`)。
 pub(crate) fn encode_png(buffer: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
-    let mut out = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut out, buffer.width, buffer.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|_| png_error())?;
-        writer
-            .write_image_data(&buffer.rgba)
-            .map_err(|_| png_error())?;
-    }
-    Ok(out)
+    // PNG 编码收敛到渲染层单一出口(R-M2 后无重复实现)。
+    forma_render::encode_png(buffer).map_err(|_| png_error())
 }
 
 fn png_error() -> FormaError {
