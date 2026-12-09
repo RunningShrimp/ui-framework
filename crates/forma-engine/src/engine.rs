@@ -92,6 +92,9 @@ pub struct TickReport {
     pub scene_items: u32,
     /// 相对上一帧变化的场景项数(0 表示整帧无变化,后端提交被跳过)。
     pub scene_changed: u32,
+    /// 本帧脏矩形(设备像素,R-M4):变化场景项的旧/新包围盒并集,
+    /// 已合并重叠并按视口裁剪;空数组表示无需局部重绘。
+    pub damage: Vec<Rect>,
 }
 
 /// 布局输入指纹(R-M3):树修订、视口、叶子文本与样式表规模。
@@ -114,6 +117,144 @@ fn scene_changed(prev: &[SceneItem], next: &[SceneItem]) -> usize {
         }
     }
     changed
+}
+
+/// 单条场景项的包围盒(设备像素,R-M4):矩形取自身;路径取控制点包络,
+/// 再与条目裁剪矩形求交(裁剪区域外的像素不可能变化)。
+fn scene_item_bounds(item: &SceneItem) -> Rect {
+    let (bounds, clip) = match item {
+        SceneItem::Rect { rect, clip, .. } => (*rect, *clip),
+        SceneItem::Path { path, clip, .. } => (path_bounds(path), *clip),
+    };
+    match clip {
+        Some(clip) => bounds.intersect(clip).unwrap_or(Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        }),
+        None => bounds,
+    }
+}
+
+/// 路径控制点包络(贝塞尔控制点参与,略保守但保证覆盖真实绘制区域)。
+fn path_bounds(path: &forma_kernel::paint::Path) -> Rect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut visit = |x: f32, y: f32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for command in &path.commands {
+        match *command {
+            forma_kernel::paint::PathCommand::MoveTo(x, y)
+            | forma_kernel::paint::PathCommand::LineTo(x, y) => visit(x, y),
+            forma_kernel::paint::PathCommand::QuadTo(cx, cy, x, y) => {
+                visit(cx, cy);
+                visit(x, y);
+            }
+            forma_kernel::paint::PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                visit(c1x, c1y);
+                visit(c2x, c2y);
+                visit(x, y);
+            }
+            forma_kernel::paint::PathCommand::Close => {}
+        }
+    }
+    if min_x.is_infinite() {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    Rect {
+        x: min_x,
+        y: min_y,
+        width: max_x - min_x,
+        height: max_y - min_y,
+    }
+}
+
+/// 包围盒并集。
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    }
+}
+
+/// 合并相交/相邻矩形,直到稳定(脏矩形数量小,平方级合并可接受)。
+fn merge_rects(rects: Vec<Rect>) -> Vec<Rect> {
+    let mut pending = rects;
+    let mut merged = true;
+    while merged {
+        merged = false;
+        let mut out: Vec<Rect> = Vec::with_capacity(pending.len());
+        for rect in pending {
+            if let Some(index) = out
+                .iter()
+                .position(|existing| existing.intersect(rect).is_some())
+            {
+                out[index] = union_rect(out[index], rect);
+                merged = true;
+            } else {
+                out.push(rect);
+            }
+        }
+        pending = out;
+    }
+    pending
+}
+
+/// 脏矩形上限:超过则退化为整视口重绘(避免宿主端逐项开销失控)。
+const MAX_DAMAGE_RECTS: usize = 32;
+
+/// 计算两帧场景之间的脏矩形(R-M4):变化项取旧/新包围盒并集,
+/// 增删项取存在一侧的包围盒;合并重叠后按视口裁剪。
+fn damage_between(prev: &[SceneItem], next: &[SceneItem], viewport: Rect) -> Vec<Rect> {
+    let common = prev.len().min(next.len());
+    let mut raw: Vec<Rect> = Vec::new();
+    for i in 0..common {
+        if prev[i] != next[i] {
+            raw.push(union_rect(
+                scene_item_bounds(&prev[i]),
+                scene_item_bounds(&next[i]),
+            ));
+        }
+    }
+    for item in prev.iter().skip(common) {
+        raw.push(scene_item_bounds(item));
+    }
+    for item in next.iter().skip(common) {
+        raw.push(scene_item_bounds(item));
+    }
+    let raw: Vec<Rect> = raw
+        .into_iter()
+        .filter(|rect| rect.width > 0.0 && rect.height > 0.0)
+        .collect();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let merged = merge_rects(raw);
+    if merged.len() > MAX_DAMAGE_RECTS {
+        return vec![viewport];
+    }
+    merged
+        .into_iter()
+        .filter_map(|rect| rect.intersect(viewport))
+        .collect()
 }
 
 /// 帧循环总编(详设 §2):聚合应用树与各子系统,`tick` 驱动 P1→P7 主链。
@@ -1707,6 +1848,13 @@ impl FrameEngine {
             self.backend.submit_frame(&scene)?;
         }
         let scene_items = scene.items.len() as u32;
+        let viewport_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        let damage = damage_between(&self.prev_scene, &scene.items, viewport_rect);
         self.prev_scene = scene.items;
 
         // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
@@ -1735,6 +1883,7 @@ impl FrameEngine {
             compact_diff: diff,
             scene_items,
             scene_changed,
+            damage,
         };
         self.last_report = Some(report.clone());
         Ok(report)
@@ -3256,5 +3405,186 @@ mod tests {
         engine.set_leaf_text(root, "标题变了", 14.0, 400, None);
         let report = engine.tick(&graph, root).unwrap();
         assert!(report.layout_passes > 0, "文本变化须重排(R-M3 指纹)");
+    }
+
+    // ---- R-M4 脏矩形 ----
+
+    /// 帧间无变化:脏矩形为空,后端提交被跳过(R-M4)。
+    #[test]
+    fn damage_empty_for_identical_frames() {
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        engine.tick(&graph, root).unwrap();
+        let report = engine.tick(&graph, root).unwrap();
+        assert_eq!(report.scene_changed, 0);
+        assert!(report.damage.is_empty(), "无变化帧不得产生脏矩形");
+    }
+
+    /// 滚动平移子树时:脏矩形同时覆盖旧位置与新位置(R-M4)。
+    #[test]
+    fn damage_covers_old_and_new_bounds_on_scroll() {
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        for node in engine.tree.children(root).unwrap() {
+            engine.colors.insert(node, [200, 200, 200, 255]);
+        }
+        engine.tick(&graph, root).unwrap();
+        let b = engine.tree.children(root).unwrap()[1];
+        let before = layout_rect(&mut engine, b);
+        engine.scroll.insert(root, 10.0);
+        let report = engine.tick(&graph, root).unwrap();
+        assert!(report.scene_changed > 0, "滚动帧应检测到场景变化");
+        // 脏矩形按视口裁剪:新位置 -10..40 被裁到 0..40。
+        let shifted_clipped = Rect {
+            y: 0.0,
+            height: before.height - 10.0,
+            ..before
+        };
+        assert!(
+            contains_rect(&report.damage, before),
+            "脏矩形须覆盖旧位置 {before:?},实际 {damage:?}",
+            damage = report.damage
+        );
+        assert!(
+            contains_rect(&report.damage, shifted_clipped),
+            "脏矩形须覆盖新位置(视口裁剪后){shifted_clipped:?}"
+        );
+    }
+
+    /// 删除尾子节点:脏矩形覆盖腾空的原位置(R-M4)。
+    ///
+    /// 注意:前序节点被删时,后续兄弟会平移补位,原地可视结果可能不变——
+    /// 这正是脏矩形存在的意义(只重绘真正变化的区域)。
+    #[test]
+    fn damage_covers_vacated_area_when_child_removed() {
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        for node in engine.tree.children(root).unwrap() {
+            engine.colors.insert(node, [200, 200, 200, 255]);
+        }
+        engine.tick(&graph, root).unwrap();
+        let b = engine.tree.children(root).unwrap()[1];
+        let vacated = layout_rect(&mut engine, b);
+        engine.tree.detach(b).unwrap();
+        engine.invalidate_layout();
+        let report = engine.tick(&graph, root).unwrap();
+        assert!(
+            contains_rect(&report.damage, vacated),
+            "被删节点腾空区域必须进入脏矩形"
+        );
+    }
+
+    /// 重叠脏矩形合并为一块(R-M4)。
+    #[test]
+    fn damage_rects_merge_when_overlapping() {
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let prev = vec![SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            rgba: [255, 0, 0, 255],
+            clip: None,
+        }];
+        let next = vec![
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                rgba: [0, 255, 0, 255],
+                clip: None,
+            },
+            SceneItem::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                rgba: [0, 0, 255, 255],
+                clip: None,
+            },
+        ];
+        let damage = damage_between(&prev, &next, viewport);
+        assert_eq!(damage.len(), 1, "重叠脏矩形应合并为一块");
+        assert!(damage[0].width >= 30.0 && damage[0].height >= 30.0);
+    }
+
+    /// 脏矩形按视口裁剪;视口外变化不产生重绘(R-M4)。
+    #[test]
+    fn damage_is_clipped_to_viewport() {
+        let viewport = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let off_screen = vec![SceneItem::Rect {
+            rect: Rect {
+                x: 500.0,
+                y: 500.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            rgba: [255, 0, 0, 255],
+            clip: None,
+        }];
+        assert!(damage_between(&[], &off_screen, viewport).is_empty());
+        let partially = vec![SceneItem::Rect {
+            rect: Rect {
+                x: -5.0,
+                y: -5.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            rgba: [255, 0, 0, 255],
+            clip: None,
+        }];
+        let damage = damage_between(&[], &partially, viewport);
+        assert_eq!(damage.len(), 1);
+        assert!((damage[0].x - 0.0).abs() < 0.5 && (damage[0].width - 15.0).abs() < 0.5);
+    }
+
+    /// 布局矩形(round 后)辅助。
+    fn layout_rect(engine: &mut FrameEngine, node: NodeId) -> Rect {
+        let l = engine.cache.final_layout(node).unwrap();
+        Rect {
+            x: l.location.x,
+            y: l.location.y,
+            width: l.size.width,
+            height: l.size.height,
+        }
+    }
+
+    /// 脏矩形是否完整覆盖目标矩形(0.5px 容差)。
+    fn contains_rect(damage: &[Rect], target: Rect) -> bool {
+        damage.iter().any(|d| {
+            d.x <= target.x + 0.5
+                && d.y <= target.y + 0.5
+                && d.x + d.width >= target.x + target.width - 0.5
+                && d.y + d.height >= target.y + target.height - 0.5
+        })
     }
 }
