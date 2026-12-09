@@ -10,12 +10,17 @@
 
 pub mod actions;
 pub mod audit;
+pub mod governance;
 pub mod server;
 pub mod transport;
 pub mod typography;
 
 pub use actions::{ActionHandler, UiActionRegistry};
 pub use audit::{ErgonomicsReport, ErgonomicsViolation, audit, audit_with};
+pub use governance::{
+    AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
+    params_digest,
+};
 pub use server::AxServer;
 pub use transport::{AxTransport, StdioTransport};
 pub use typography::text_style;
