@@ -65,3 +65,9 @@ crates/forma-shell-native-win32/
   不在 `WindowsAndMessaging`;类型不实现 `Default`,须 `std::mem::zeroed()`。
 - `hbrBackground` 是 `*mut c_void`,`(COLOR_WINDOW+1)` 需 `as *mut c_void`。
 - 消息泵必须 `PeekMessageW(..., PM_REMOVE)` 非阻塞,否则 `present` 与事件处理互相饿死。
+
+## 运行级验证
+
+类型检查不等于运行验证。运行级步骤与判据见
+[`PHASE-5-SHELL-M7.5-WIN32-RUN-CHECKLIST.md`](PHASE-5-SHELL-M7.5-WIN32-RUN-CHECKLIST.md),
+一键脚本为 `scripts/check-win32-run.ps1`;在 Windows 真机执行前,能力矩阵仍标「仅类型检查」。
