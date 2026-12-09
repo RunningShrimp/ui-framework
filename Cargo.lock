@@ -98,6 +98,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-engine"
+version = "0.1.0"
+dependencies = [
+ "forma-kernel",
+ "forma-layout",
+ "forma-text",
+]
+
+[[package]]
 name = "forma-kernel"
 version = "0.1.0"
 

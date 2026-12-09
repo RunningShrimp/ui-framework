@@ -35,7 +35,7 @@ pub use dirty::DirtyFlags;
 pub use error::FormaError;
 pub use id::NodeId;
 pub use reactive::{Effect, Memo, Owner, ReactiveContext, ReactiveGraph, Signal};
-pub use schedule::{FramePhase, FrameScheduler, PassOutcome};
+pub use schedule::{FramePhase, FrameScheduler, PassOutcome, run_layout_passes};
 pub use tree::{InsertPos, NodeArena};
 
 pub use accesskit::{AccessibilityTree, AxEntry, AxStates, Role, TreeUpdate};

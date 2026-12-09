@@ -16,6 +16,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 
 1. `forma-kernel` 零外部依赖(仅 core+alloc;`std` 特性默认开,只用于 panic 隔离),不依赖任何 sibling crate。
 2. layout/text/design/render 仅依赖 kernel,彼此禁依赖。
+2b. `forma-engine`(帧循环总编,L2)依赖收口 kernel+layout+text(ADR-005),禁依赖 L6(ax/harness/test/shell)与前端;它不向红线 1/2 任何 crate 反向注依赖。
 3. 全 workspace `unsafe_code = deny`;库代码禁 `unwrap/expect`(clippy deny);错误统一 `forma_kernel::FormaError`。
 4. 公共句柄一律 `Copy` 代际句柄(NodeId);公共 API 禁返回借用生命周期、禁 `<‘a>` 借用迭代器(Flat Rust for Agents)。
 5. 常量是护栏不是配置:`MAX_REACTIVE_DEPTH=64`、`MAX_LAYOUT_PASSES=4`、`LAYOUT_HYSTERESIS_DP=4.0`、DirtyFlags 位定义,改前先改规范。

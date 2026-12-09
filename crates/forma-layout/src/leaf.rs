@@ -11,6 +11,7 @@ use forma_kernel::NodeId;
 ///
 /// 全 owned:同帧多次问询同一叶子的派生尺寸时,借用桥内缓冲会与
 /// `measure` 的 `&mut self` 冲突;拷贝一份进测量闭包,桥可自由复用。
+#[derive(Clone)]
 pub struct LeafText {
     /// 文本内容。
     pub content: String,

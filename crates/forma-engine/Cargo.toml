@@ -1,0 +1,15 @@
+[package]
+name = "forma-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI frame-loop orchestrator (ADR-005): L2 底座帧循环总编,依赖收口 kernel+layout+text"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-text = { path = "../forma-text" }
+
+[lints]
+workspace = true
