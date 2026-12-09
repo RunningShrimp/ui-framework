@@ -84,11 +84,20 @@ pub(crate) fn send_event(app: &NSApplication, event: &NSEvent) {
 }
 
 /// 把 PNG 字节解码为 `NSImage` 并挂到图像视图,随即重绘窗口。
+/// 让图像视图铺满窗口内容区(窗口 resize 后保持 1:1)。
+pub(crate) fn fit_view_to_content(view: &NSImageView, window: &NSWindow) {
+    // contentView 在窗口正常存在时恒为 Some;缺失时保持原 frame。
+    if let Some(content) = window.contentView() {
+        view.setFrame(content.bounds());
+    }
+}
+
 pub(crate) fn show_png(
     view: &NSImageView,
     window: &NSWindow,
     png: &[u8],
 ) -> Result<(), FormaError> {
+    fit_view_to_content(view, window);
     let data = NSData::with_bytes(png);
     // SAFETY: initWithData: 返回可能为 nil(解码失败),以 Option 承接,不假设非空。
     let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or_else(|| {

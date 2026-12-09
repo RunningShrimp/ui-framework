@@ -79,6 +79,9 @@ impl<S: Surface> ShellRuntime<S> {
                 reason: "窗口未打开或已关闭".to_owned(),
             })?;
         engine.viewport = size;
+        engine
+            .backend
+            .on_resize(size.width as u16, size.height as u16);
         self.windows.insert(
             id,
             WindowRuntime {
@@ -132,6 +135,14 @@ impl<S: Surface> ShellRuntime<S> {
             let exit = match self.windows.get_mut(&id) {
                 Some(window) => {
                     let exit = apply_event(&mut window.engine, event);
+                    // 尺寸事件须同步通知后端重建画布,否则下一帧回读仍是旧尺寸
+                    // (§5.2 呈现契约:帧尺寸必须等于窗口尺寸)。
+                    if let ShellEvent::Resized { width, height, .. } = event {
+                        window
+                            .engine
+                            .backend
+                            .on_resize(*width as u16, *height as u16);
+                    }
                     if matches!(event, ShellEvent::RedrawRequested { .. }) {
                         let tick = window.engine.tick(graph, window.root)?;
                         window.last_report = Some(tick);
@@ -389,6 +400,70 @@ mod tests {
         assert!(report.closed.is_empty());
         assert!(!report.exited);
         assert_eq!(runtime.last_report(id).unwrap().frame, 0);
+    }
+
+    /// 记录 resize 通知的后端桩(验证 §5.2 尺寸同步)。
+    struct RecordingBackend {
+        sizes: std::sync::Arc<std::sync::Mutex<Vec<(u16, u16)>>>,
+    }
+
+    impl RenderBackend for RecordingBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::Custom
+        }
+
+        fn capabilities(&self) -> RenderCapabilities {
+            RenderCapabilities {
+                supports_readback: false,
+                max_layers: 1,
+            }
+        }
+
+        fn submit_frame(&mut self, _frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            Ok(FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+            })
+        }
+
+        fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+            Err(FormaError::InvalidOperation {
+                reason: "stub backend".to_owned(),
+            })
+        }
+
+        fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+            None
+        }
+
+        fn on_resize(&mut self, width: u16, height: u16) {
+            if let Ok(mut sizes) = self.sizes.lock() {
+                sizes.push((width, height));
+            }
+        }
+    }
+
+    #[test]
+    fn resize_notifies_backend_with_new_pixel_size() {
+        let sizes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (mut engine, root) = engine_with_tree();
+        engine.backend = Box::new(RecordingBackend {
+            sizes: std::sync::Arc::clone(&sizes),
+        });
+        runtime.attach(id, engine, root).unwrap();
+        runtime.shell_mut().push_event(ShellEvent::Resized {
+            id,
+            width: 640,
+            height: 480,
+            scale_factor: 1.0,
+        });
+        runtime.pump(&graph()).unwrap();
+        let engine = runtime.engine(id).unwrap();
+        assert_eq!(engine.viewport.width, 640.0);
+        assert_eq!(engine.viewport.height, 480.0);
+        assert_eq!(sizes.lock().unwrap().last().copied(), Some((640, 480)));
     }
 
     #[test]

@@ -216,6 +216,10 @@ impl RenderBackend for CpuBackend {
         })
     }
 
+    fn on_resize(&mut self, width: u16, height: u16) {
+        self.resize(width, height);
+    }
+
     fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
         let x0 = region.x.max(0.0) as u32;
         let y0 = region.y.max(0.0) as u32;

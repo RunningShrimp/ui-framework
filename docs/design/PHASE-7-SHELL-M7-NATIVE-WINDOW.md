@@ -72,3 +72,18 @@ platform event → NativeEvent → shell_event/input_event → (队列 | tick_wi
   逐条 `engine.ax.register(node, role, name)`，否则 Tab 无可遍历节点。
 - **验证**：macOS 316 测试 + podman Linux 316 全绿；wasm32 目标构建绿；
   已知限制不变（ICU4X 缺 CJK 分词、screencapture 无屏幕录制权限）。
+
+## 6c. M7.2c 补充：窗口尺寸变化贯通（2026-12-10）
+
+- **后端契约**：`RenderBackend`（kernel `extension.rs`）新增默认钩子
+  `on_resize(&mut self, width: u16, height: u16)`；有状态后端（CPU 光栅画布）
+  在此重建像素缓冲。`forma-render::CpuBackend` 覆写为 `self.resize(w, h)`。
+- **事件编排**：`ShellRuntime` 在 `attach`（视口初始化）与 pump 收到
+  `ShellEvent::Resized` 时调用 `engine.backend.on_resize(w as u16, h as u16)`，
+  保证「帧尺寸 == 窗口尺寸」，否则 `present` 会按 §5.2 尺寸契约拒绝。
+- **Cocoa 跟随**：`ffi::fit_view_to_content` 在每次 `show_png` 前把 NSImageView
+  的 frame 设为窗口 contentView 的 bounds；窗口拖拽 resize 后 `detect_window_changes`
+  推送 `Resized`，下一帧即按新尺寸重绘并铺满。
+- **验证**：`forma-shell` 新增 `resize_notifies_backend_with_new_pixel_size`
+  （注入尺寸事件后断言后端收到 `(640, 480)` 且视口已更新），22 测试全绿；
+  Cocoa 帧跟随为编译期验证，真实拖拽需手动确认（screencapture 权限限制同前）。

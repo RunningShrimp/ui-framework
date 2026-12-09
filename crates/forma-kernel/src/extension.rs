@@ -169,6 +169,13 @@ pub trait RenderBackend: Send + Sync {
     fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, crate::FormaError>;
     /// 亮度采样;不支持时返回 `None`(EI-02 护栏数据源)。
     fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats>;
+    /// 视口尺寸变化通知(窗口 resize 时调用,单位 px;默认无操作)。
+    ///
+    /// 有状态后端(CPU 光栅画布)应在此重建像素缓冲,否则下一帧回读尺寸与
+    /// 窗口不符(§5.2 呈现契约)。
+    fn on_resize(&mut self, width: u16, height: u16) {
+        let _ = (width, height);
+    }
 }
 
 // ---------------------------------------------------------------------------
