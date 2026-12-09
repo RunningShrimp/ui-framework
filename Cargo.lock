@@ -315,6 +315,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-shell-native"
+version = "0.1.0"
+dependencies = [
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+ "forma-rust-dsl",
+ "forma-shell",
+]
+
+[[package]]
 name = "forma-shell-web"
 version = "0.1.0"
 dependencies = [
