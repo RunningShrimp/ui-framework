@@ -90,6 +90,31 @@ impl<S: Surface> ShellRuntime<S> {
         Ok(())
     }
 
+    /// 以宿主投递的输入驱动单窗口一帧(P0 派发:命中测试、审批盾、焦点路由)。
+    ///
+    /// 与 [`Self::pump`] 的分工:`pump` 服务「只重绘」的壳层事件循环;
+    /// 本方法服务「指针/键/滚轮 → 帧」的真实宿主循环(Web `requestAnimationFrame`
+    /// 等),输入顺序即派发顺序。
+    ///
+    /// # Errors
+    /// 窗口未知/已关闭,或引擎 tick 的错误(相位守卫、布局失败等)原样透传。
+    pub fn tick_with_inputs(
+        &mut self,
+        id: WindowId,
+        graph: &ReactiveGraph,
+        inputs: &[forma_engine::EngineInput],
+    ) -> Result<TickReport, FormaError> {
+        let window = self
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未附着运行时".to_owned(),
+            })?;
+        let tick = window.engine.tick_with_inputs(graph, window.root, inputs)?;
+        window.last_report = Some(tick.clone());
+        Ok(tick)
+    }
+
     /// 排空一次壳层事件并编排:尺寸事件进引擎视口,重绘事件驱动 `tick`,
     /// 关闭事件回收窗口并标记退出。
     ///
@@ -446,6 +471,68 @@ mod tests {
         let (engine, root) = engine_with_tree();
         let err = runtime
             .attach(WindowId(99), engine, root)
+            .expect_err("未知窗口应失败");
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+    }
+
+    #[test]
+    fn tick_with_inputs_dispatches_pointer_to_target_listener() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (mut engine, root) = engine_with_tree();
+        // 追加第二个子项使「右半」可命中;taffy 0.9 默认子流为横向。
+        let second = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, second, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            second,
+            Style {
+                size: Size {
+                    width: Dimension::length(50.0),
+                    height: Dimension::length(50.0),
+                },
+                ..Style::default()
+            },
+        );
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                second,
+                forma_kernel::EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_event| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        runtime.attach(id, engine, root).unwrap();
+        let graph = graph();
+        // 预热一帧建立布局(P0 基于上一帧布局命中)。
+        runtime.tick_with_inputs(id, &graph, &[]).unwrap();
+        *hits.borrow_mut() = 0;
+        let click = forma_engine::EngineInput {
+            event_type: forma_kernel::EventType::Click,
+            source: forma_kernel::InputSource::Human,
+            at: forma_layout::Point { x: 60.0, y: 10.0 },
+            delta: 0.0,
+        };
+        let report = runtime.tick_with_inputs(id, &graph, &[click]).unwrap();
+        assert_eq!(report.frame, 1);
+        assert_eq!(*hits.borrow(), 1, "P0 应把点击派发给目标监听器");
+    }
+
+    #[test]
+    fn tick_with_inputs_on_unknown_window_fails() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let err = runtime
+            .tick_with_inputs(WindowId(99), &graph(), &[])
             .expect_err("未知窗口应失败");
         assert!(matches!(err, FormaError::InvalidOperation { .. }));
     }

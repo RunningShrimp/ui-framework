@@ -303,7 +303,9 @@ dependencies = [
 name = "forma-shell-web"
 version = "0.1.0"
 dependencies = [
+ "forma-engine",
  "forma-kernel",
+ "forma-layout",
  "forma-shell",
  "js-sys",
  "wasm-bindgen",

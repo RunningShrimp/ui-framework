@@ -12,11 +12,18 @@
 #![deny(unsafe_code)]
 
 pub mod layout;
+pub mod mapping;
 
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 
 #[cfg(target_arch = "wasm32")]
+pub mod web_surface;
+
+#[cfg(target_arch = "wasm32")]
 pub use canvas::CanvasTarget;
+
+#[cfg(target_arch = "wasm32")]
+pub use web_surface::WebSurface;
 
 pub use layout::backing_size;
