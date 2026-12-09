@@ -15,4 +15,4 @@ pub mod spec;
 
 pub use cache::{CacheStats, TextMeasurement};
 pub use engine::TextEngine;
-pub use spec::{FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextStyleSpec};
+pub use spec::{FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextSpanSpec, TextStyleSpec};

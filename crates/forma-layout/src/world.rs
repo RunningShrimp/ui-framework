@@ -156,11 +156,7 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                         let (w, h) = if known.width.is_none()
                             && matches!(available.width, AvailableSpace::MinContent)
                         {
-                            bridge.measure_min_content(
-                                &query.content,
-                                query.font_size,
-                                query.weight,
-                            )
+                            bridge.measure_min_content(&query)
                         } else {
                             let width = known
                                 .width
@@ -169,7 +165,7 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                                     _ => None,
                                 })
                                 .filter(|w| *w > 0.0);
-                            bridge.measure(&query.content, query.font_size, query.weight, width)
+                            bridge.measure(&query, width)
                         };
                         Size {
                             width: w,

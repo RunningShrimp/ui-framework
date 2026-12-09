@@ -61,6 +61,21 @@ impl FontStack {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ShapeKey(u64);
 
+/// 富文本 span:对基础样式做局部覆盖(字重/字号)。
+///
+/// 字节偏移闭开区间,与 `&str` 的 UTF-8 边界对齐(文本 M4)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSpanSpec {
+    /// 起点字节偏移。
+    pub start: u32,
+    /// 终点字节偏移(不含)。
+    pub end: u32,
+    /// 覆盖字重(100–900)。
+    pub weight: u16,
+    /// 覆盖字号(px)。
+    pub size: f32,
+}
+
 impl ShapeKey {
     /// 组合文本与样式指纹为缓存键。FNV-1a 保证同进程内逐字节确定。
     pub fn of(text: &str, spec: &TextStyleSpec) -> Self {

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use forma_kernel::NodeId;
 use forma_layout::{LeafText, LeafTextBridge};
-use forma_text::{FontStack, TextEngine, TextStyleSpec};
+use forma_text::{FontStack, TextEngine, TextSpanSpec, TextStyleSpec};
 
 /// 把 [`forma_text::TextEngine`] 适配为布局叶子测量桥(详设 §4)。
 pub struct TextBridgeAdapter<'a> {
@@ -30,21 +30,30 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
         self.texts.get(&node).cloned()
     }
 
-    fn measure(
-        &mut self,
-        text: &str,
-        font_size: f32,
-        weight: u16,
-        available: Option<f32>,
-    ) -> (f32, f32) {
+    fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
         // 跨平台确定性首选内嵌 Noto Sans(forma-text spec 注释);字号即布局单位 px。
         let spec = TextStyleSpec {
-            font_size,
-            weight,
+            font_size: leaf.font_size,
+            weight: leaf.weight,
             stack: FontStack::EmbeddedNotoSans,
             line_height_px: None,
         };
-        let m = self.text.measure(text, &spec, available);
+        let m = if leaf.spans.is_empty() {
+            self.text.measure(&leaf.content, &spec, available)
+        } else {
+            let spans: Vec<TextSpanSpec> = leaf
+                .spans
+                .iter()
+                .map(|s| TextSpanSpec {
+                    start: s.start,
+                    end: s.end,
+                    weight: s.weight,
+                    size: s.size,
+                })
+                .collect();
+            self.text
+                .measure_rich(&leaf.content, &spec, &spans, available)
+        };
         // 量宽一律向上取整再加 0.5px,吸收塑形亚像素舍入(§4.4)。
         // 否则「宽度恰好等于整行」时末字被挤到第二行,而高度仍按一行返回:
         // 嵌套自动宽列里长描述曾复现(原生窗口 demo,avail 恰等于文本宽)。
@@ -54,16 +63,35 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
 
     /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
     /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
-    fn measure_min_content(&mut self, text: &str, font_size: f32, weight: u16) -> (f32, f32) {
+    fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
         let spec = TextStyleSpec {
-            font_size,
-            weight,
+            font_size: leaf.font_size,
+            weight: leaf.weight,
             stack: FontStack::EmbeddedNotoSans,
             line_height_px: None,
         };
-        let natural = self.text.measure(text, &spec, None);
+        let spans: Vec<TextSpanSpec> = leaf
+            .spans
+            .iter()
+            .map(|s| TextSpanSpec {
+                start: s.start,
+                end: s.end,
+                weight: s.weight,
+                size: s.size,
+            })
+            .collect();
+        let natural = if spans.is_empty() {
+            self.text.measure(&leaf.content, &spec, None)
+        } else {
+            self.text.measure_rich(&leaf.content, &spec, &spans, None)
+        };
         let min_width = natural.min_content_width.max(1.0);
-        let wrapped = self.text.measure(text, &spec, Some(min_width));
+        let wrapped = if spans.is_empty() {
+            self.text.measure(&leaf.content, &spec, Some(min_width))
+        } else {
+            self.text
+                .measure_rich(&leaf.content, &spec, &spans, Some(min_width))
+        };
         (min_width, wrapped.height)
     }
 }
@@ -71,6 +99,16 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn leaf(text: &str, size: f32, weight: u16) -> LeafText {
+        LeafText {
+            content: text.to_owned(),
+            font_size: size,
+            weight,
+            line_height_px: None,
+            spans: Vec::new(),
+        }
+    }
 
     // 详设 §7-6:适配器度量经真 TextEngine,与直调 measure 同值。
     // CJK 定宽叶子的回归:量宽后按同宽塑形必须仍是一行(否则末字折行、高度失配重叠)。
@@ -80,7 +118,7 @@ mod tests {
         let texts = BTreeMap::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "FormaUI 网页端到端";
-        let (w, _) = adapter.measure(text, 20.0, 600, None);
+        let (w, _) = adapter.measure(&leaf(text, 20.0, 600), None);
         let spec = TextStyleSpec {
             font_size: 20.0,
             weight: 600,
@@ -102,7 +140,7 @@ mod tests {
         let texts = BTreeMap::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "NSApplication event loop -> P0..P7 -> NSImageView";
-        let (w, _) = adapter.measure(text, 14.0, 400, Some(440.0));
+        let (w, _) = adapter.measure(&leaf(text, 14.0, 400), Some(440.0));
         let spec = TextStyleSpec {
             font_size: 14.0,
             weight: 400,
@@ -120,8 +158,8 @@ mod tests {
         let texts = BTreeMap::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "这是一段很长的中文说明文字用来验证最小内容宽度与折行高度";
-        let (natural_w, natural_h) = adapter.measure(text, 14.0, 400, None);
-        let (min_w, min_h) = adapter.measure_min_content(text, 14.0, 400);
+        let (natural_w, natural_h) = adapter.measure(&leaf(text, 14.0, 400), None);
+        let (min_w, min_h) = adapter.measure_min_content(&leaf(text, 14.0, 400));
         assert!(min_w < natural_w, "min {min_w} 应小于 natural {natural_w}");
         assert!(min_h > natural_h, "min 高度 {min_h} 应大于单行 {natural_h}");
     }
@@ -140,6 +178,7 @@ mod tests {
                 font_size: 16.0,
                 weight: 400,
                 line_height_px: None,
+                spans: Vec::new(),
             },
         );
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
@@ -161,7 +200,7 @@ mod tests {
                 .is_none()
         );
 
-        let (w, h) = adapter.measure("hello", 16.0, 400, None);
+        let (w, h) = adapter.measure(&leaf("hello", 16.0, 400), None);
         let direct = {
             let spec = TextStyleSpec {
                 font_size: 16.0,

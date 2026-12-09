@@ -8,7 +8,7 @@ use parley::{
 };
 
 use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
-use crate::spec::{MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextStyleSpec};
+use crate::spec::{MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextSpanSpec, TextStyleSpec};
 
 /// 内嵌 Noto Sans Regular 的字体族名。
 const EMBEDDED_FAMILY: &str = "Noto Sans";
@@ -129,6 +129,29 @@ impl TextEngine {
         }
     }
 
+    /// 富文本测量(文本 M4):基础样式 + span 覆盖;不进形态缓存(span 组合维度独立)。
+    pub fn measure_rich(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+    ) -> TextMeasurement {
+        if text.is_empty() {
+            return TextMeasurement::EMPTY;
+        }
+        let mut layout = self.build_layout_spans(text, spec, spans);
+        let widths = layout.calculate_content_widths();
+        layout.break_all_lines(available_width);
+        TextMeasurement {
+            width: layout.width(),
+            height: layout.height(),
+            line_count: layout.len() as u32,
+            min_content_width: widths.min,
+            max_content_width: widths.max,
+        }
+    }
+
     /// 无缓存 Parley 度量:塑形 → 内容宽 → 折行 → 读数。
     fn layout_uncached(
         &mut self,
@@ -152,6 +175,16 @@ impl TextEngine {
 
     /// 构建未折行的 Parley 布局(塑形参数与度量路径共用,保证同源)。
     fn build_layout(&mut self, text: &str, spec: &TextStyleSpec) -> parley::Layout<[u8; 4]> {
+        self.build_layout_spans(text, spec, &[])
+    }
+
+    /// 带富文本 span 的布局(文本 M4):span 按字节偏移覆盖字重/字号。
+    fn build_layout_spans(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+    ) -> parley::Layout<[u8; 4]> {
         let mut builder = self.layout_ctx.ranged_builder(
             &mut self.font_ctx,
             text,
@@ -169,7 +202,61 @@ impl TextEngine {
         if let Some(px) = spec.line_height_px {
             builder.push_default(StyleProperty::LineHeight(LineHeight::Absolute(px)));
         }
+        for span in spans {
+            let start = span.start as usize;
+            let end = (span.end as usize).min(text.len());
+            // 非 UTF-8 边界跳过,避免 parley panic(调用方负责给出合法 span)。
+            if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+                continue;
+            }
+            builder.push(
+                StyleProperty::FontWeight(FontWeight::new(f32::from(span.weight))),
+                start..end,
+            );
+            builder.push(StyleProperty::FontSize(span.size), start..end);
+        }
         builder.build(text)
+    }
+
+    /// 富文本字形轮廓(文本 M4):逐 span 应用字重/字号,run 级字号由 parley 解析。
+    pub fn outline_rich(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> Vec<forma_kernel::Path> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut layout = self.build_layout_spans(text, spec, spans);
+        layout.break_all_lines(available_width);
+        let mut paths = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let parley::layout::PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let font = run.run().font();
+                let Ok(face) = ttf_parser::Face::parse(font.data.as_ref(), font.index) else {
+                    continue;
+                };
+                let size = run.run().font_size();
+                for glyph in run.positioned_glyphs() {
+                    if let Some(path) = crate::outline::glyph_path(
+                        &face,
+                        glyph.id,
+                        size,
+                        origin.0 + glyph.x,
+                        origin.1 + glyph.y,
+                    ) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths
     }
 
     /// 提取整段文本的字形轮廓(逻辑像素,原点平移到 `origin`)。
@@ -280,6 +367,45 @@ mod tests {
             stats_after_second.break_hits > stats_after_first.break_hits,
             "同键同宽第二次必须 L2 命中"
         );
+    }
+
+    #[test]
+    fn rich_span_overrides_size_and_weight_for_the_run() {
+        let mut e = TextEngine::new();
+        let spec = TextStyleSpec::body();
+        let text = "富文本";
+        let base = e.measure(text, &spec, None);
+        let spans = [TextSpanSpec {
+            start: 0,
+            end: text.len() as u32,
+            weight: 700,
+            size: 28.0,
+        }];
+        let rich = e.measure_rich(text, &spec, &spans, None);
+        assert!(
+            rich.height > base.height,
+            "span 字号 28 的行高应高于基础 14:base={} rich={}",
+            base.height,
+            rich.height
+        );
+        assert!(rich.width > 0.0);
+        let paths = e.outline_rich(text, &spec, &spans, None, (0.0, 0.0));
+        assert_eq!(paths.len(), 3, "三个汉字各一条轮廓");
+    }
+
+    #[test]
+    fn invalid_span_boundaries_are_skipped_without_panic() {
+        let mut e = TextEngine::new();
+        let spec = TextStyleSpec::body();
+        // 字节 1 处于「富」的 UTF-8 序列中间,非法边界必须被跳过。
+        let spans = [TextSpanSpec {
+            start: 1,
+            end: 3,
+            weight: 700,
+            size: 28.0,
+        }];
+        let m = e.measure_rich("富文本", &spec, &spans, None);
+        assert!(m.height > 0.0);
     }
 
     #[test]

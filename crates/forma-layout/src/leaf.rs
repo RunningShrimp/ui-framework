@@ -21,6 +21,21 @@ pub struct LeafText {
     pub weight: u16,
     /// 行高(px);`None` 用字体度量默认。DLP 行高百分比折算后经此进入文本层。
     pub line_height_px: Option<f32>,
+    /// 富文本 span 覆盖(字节范围 + 字重/字号);空 = 单一基础样式(文本 M4)。
+    pub spans: Vec<LeafSpan>,
+}
+
+/// 叶子文本的样式覆盖 span(字节偏移,闭开区间)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeafSpan {
+    /// 起点字节偏移。
+    pub start: u32,
+    /// 终点字节偏移(不含)。
+    pub end: u32,
+    /// 覆盖字重(100–900)。
+    pub weight: u16,
+    /// 覆盖字号(px)。
+    pub size: f32,
 }
 
 /// 调度层注入的叶子文本桥:内容查询 + 测量,两步分离。
@@ -30,20 +45,14 @@ pub trait LeafTextBridge {
 
     /// 测量文本;`available = Some(w)` 为折行约束,`None` 为自然测量。
     /// 返回 (宽, 高)。
-    fn measure(
-        &mut self,
-        text: &str,
-        font_size: f32,
-        weight: u16,
-        available: Option<f32>,
-    ) -> (f32, f32);
+    fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32);
 
     /// 最小内容宽度测量(§4.4 两遍测量):返回最窄可断行宽与其折行高度。
     ///
     /// 默认退化为自然测量;真实适配器(forma-engine)按断行点精确实现,
     /// 让文本在紧凑的 row/flex 布局中可以被压缩并按最终宽度重新折行。
-    fn measure_min_content(&mut self, text: &str, font_size: f32, weight: u16) -> (f32, f32) {
-        self.measure(text, font_size, weight, None)
+    fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
+        self.measure(leaf, None)
     }
 }
 
@@ -69,6 +78,7 @@ impl MockBridge {
 impl LeafTextBridge for MockBridge {
     fn leaf_text(&mut self, node: NodeId) -> Option<LeafText> {
         self.texts.get(&node).map(|content| LeafText {
+            spans: Vec::new(),
             content: content.clone(),
             font_size: 16.0,
             weight: 400,
@@ -76,15 +86,10 @@ impl LeafTextBridge for MockBridge {
         })
     }
 
-    fn measure(
-        &mut self,
-        text: &str,
-        font_size: f32,
-        _weight: u16,
-        available: Option<f32>,
-    ) -> (f32, f32) {
+    fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
         self.calls += 1;
-        let chars = text.chars().count() as f32;
+        let chars = leaf.content.chars().count() as f32;
+        let font_size = leaf.font_size;
         let line_w = chars * font_size * 0.5;
         match available {
             Some(w) if line_w > w => {
@@ -121,7 +126,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(q.content, "hello");
-        let (w, h) = bridge.measure(&q.content, q.font_size, q.weight, None);
+        let (w, h) = bridge.measure(&q, None);
         assert!((w - 40.0).abs() < 0.01, "5 字符×16×0.5 = 40");
         assert!((h - 22.4).abs() < 0.01);
     }
@@ -129,7 +134,14 @@ mod tests {
     #[test]
     fn bridge_wraps_under_constraint() {
         let mut bridge = MockBridge::new(std::collections::BTreeMap::new());
-        let (w, h) = bridge.measure("hello world", 16.0, 400, Some(40.0));
+        let leaf = LeafText {
+            content: "hello world".to_owned(),
+            font_size: 16.0,
+            weight: 400,
+            line_height_px: None,
+            spans: Vec::new(),
+        };
+        let (w, h) = bridge.measure(&leaf, Some(40.0));
         assert!(w <= 40.0 + 0.01);
         assert!(h > 16.0 * 1.4, "折行后高 > 单行");
         assert_eq!(bridge.calls(), 1);

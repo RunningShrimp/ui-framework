@@ -356,6 +356,7 @@ mod tests {
         engine.leaf_texts.insert(
             text,
             LeafText {
+                spans: Vec::new(),
                 content: "low".to_owned(),
                 font_size: 14.0,
                 weight: 400,
@@ -390,6 +391,7 @@ mod tests {
         engine.leaf_texts.insert(
             text,
             LeafText {
+                spans: Vec::new(),
                 content: "body".to_owned(),
                 font_size: 14.0,
                 weight: 400,

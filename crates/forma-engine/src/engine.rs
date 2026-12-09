@@ -282,9 +282,33 @@ impl FrameEngine {
             node,
             LeafText {
                 content: text.into(),
+                spans: Vec::new(),
                 font_size,
                 weight,
                 line_height_px,
+            },
+        );
+    }
+
+    /// 设置富文本叶子(文本 M4):span 按字节偏移覆盖字重/字号。
+    ///
+    /// `spans` 为空等价于 [`FrameEngine::set_leaf_text`] 的基础样式路径。
+    pub fn set_leaf_rich_text(
+        &mut self,
+        node: NodeId,
+        text: impl Into<String>,
+        font_size: f32,
+        weight: u16,
+        spans: Vec<forma_layout::LeafSpan>,
+    ) {
+        self.leaf_texts.insert(
+            node,
+            LeafText {
+                content: text.into(),
+                font_size,
+                weight,
+                line_height_px: None,
+                spans,
             },
         );
     }
@@ -364,12 +388,32 @@ impl FrameEngine {
                     stack: FontStack::EmbeddedNotoSans,
                     line_height_px: None,
                 };
-                let paths = self.text.outline(
-                    &leaf.content,
-                    &spec,
-                    Some(available),
-                    (x + inset_x, y + inset_y),
-                );
+                let paths = if leaf.spans.is_empty() {
+                    self.text.outline(
+                        &leaf.content,
+                        &spec,
+                        Some(available),
+                        (x + inset_x, y + inset_y),
+                    )
+                } else {
+                    let spans: Vec<forma_text::TextSpanSpec> = leaf
+                        .spans
+                        .iter()
+                        .map(|s| forma_text::TextSpanSpec {
+                            start: s.start,
+                            end: s.end,
+                            weight: s.weight,
+                            size: s.size,
+                        })
+                        .collect();
+                    self.text.outline_rich(
+                        &leaf.content,
+                        &spec,
+                        &spans,
+                        Some(available),
+                        (x + inset_x, y + inset_y),
+                    )
+                };
                 if !paths.is_empty() {
                     collected.push((node, paths));
                 }
