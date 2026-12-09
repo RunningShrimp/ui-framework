@@ -4,9 +4,10 @@
 //! Verify → Correct → Escalate)、四维熔断器(步数/预算/自愈重试/重复指纹)、
 //! 观察折叠器、三级检查点编排(Level A/B 联合登记)与有界人工升级简报。
 //!
-//! 设计边界(M1):
-//! - 纯逻辑、零平台调用、零 `unsafe`;Git Worktree/Shadow Ref 与 SQLite 状态机
-//!   持久化(H-M2)不在本里程碑;
+//! 设计边界:
+//! - M1:纯逻辑控制面(零平台调用、零 `unsafe`);
+//! - M2 第一刀:`git` 模块封装 Shadow Ref(私有 refs 命名空间,不移动 HEAD),
+//!   见 ai-native §5.2 Level A;Worktree 池与 SQLite 状态机后续补;
 //! - 只依赖 `forma-kernel`(`CheckpointId` 与事务语义),不依赖前端 crate。
 //!
 //! # 规范锚点
@@ -21,11 +22,13 @@ extern crate alloc;
 
 pub mod checkpoints;
 pub mod escalation;
+pub mod git;
 pub mod observations;
 pub mod session;
 
 pub use checkpoints::{Checkpoint, CheckpointRegistry};
 pub use escalation::{EscalationBrief, MAX_BRIEF_TOKENS, brief_from_session};
+pub use git::{GitRepo, SHADOW_REF_PREFIX, ShadowRef, shadow_ref_name};
 pub use observations::{
     CollapsedView, KEEP_RECENT_ROUNDS, MAX_SUMMARY_CHARS, Observation, ObservationLog,
 };

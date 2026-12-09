@@ -15,7 +15,7 @@ set -euo pipefail
 
 CRATES=(
   forma-kernel forma-layout forma-text forma-design forma-render
-  forma-engine forma-shell forma-shell-native forma-ax forma-parity forma-shell-web
+  forma-engine forma-shell forma-shell-native forma-ax forma-parity forma-shell-web forma-harness
 )
 WINDOWS_EXTRA=(forma-shell-native-win32)
 TARGETS=(x86_64-pc-windows-gnu aarch64-linux-android)
