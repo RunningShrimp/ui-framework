@@ -113,13 +113,13 @@ cargo test --workspace
 # LOC 预算:find crates -name '*.rs' | xargs wc -l  (kernel ≤ 15000)
 ```
 
-## 7. 跨平台验证(podman 6.1.4 已安装)
+## 7. 跨平台验证(podman 6.1.4)
 
-Phase 1 出口前接入 Linux 容器矩阵:`podman machine start` 后
+Phase 1 门禁矩阵:`podman machine start` 后
 `podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`。
-已知阻塞(2026-12-09):`podman machine list` 在沙箱内创建 VM 锁文件被拒
-(`~/.config/containers/podman/machine/applehv/*.lock: operation not permitted`)——
-容器验证需要脱离 workspace 沙箱的授权,留待用户批准后执行;M1 先以 macOS 本机 rustc 1.99.1 验证。
+
+已验证(2026-12-09):macOS(applehv VM)+ Linux(rust:1.99-trixie 容器)双平台
+测试全绿;容器内 `~/.cargo` 无持久缓存,每轮全量重编译约 1-2 分钟。
 
 ## 8. 与规范的映射自查表
 

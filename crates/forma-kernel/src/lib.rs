@@ -1,8 +1,9 @@
 //! FormaUI 微内核(Phase 0 / M1)。
 //!
-//! 六大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 九大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
 //! 帧调度状态机([`schedule`])、SoA 分表脏标记([`dirty`])、代际句柄([`id`])、
-//! 错误分类([`error`])。
+//! 错误分类([`error`])、扩展契约([`extension`])、确定性基元([`determinism`])、
+//! 事件相位占位([`events`])。
 //!
 //! 约束:零外部依赖(仅 `core` + `alloc`;`std` 特性只用于 panic 隔离,
 //! 见 core-engine §6);`unsafe_code = deny`;错误统一 [`FormaError`]。
@@ -13,8 +14,11 @@
 
 extern crate alloc;
 
+pub mod determinism;
 pub mod dirty;
 pub mod error;
+pub mod events;
+pub mod extension;
 pub mod id;
 pub mod reactive;
 pub mod schedule;
@@ -26,6 +30,18 @@ pub use id::NodeId;
 pub use reactive::{Effect, Memo, Owner, ReactiveContext, ReactiveGraph, Signal};
 pub use schedule::{FramePhase, FrameScheduler, PassOutcome};
 pub use tree::{InsertPos, NodeArena};
+
+pub use determinism::{CheckpointId, VirtualClock};
+pub use events::EventPhase;
+pub use extension::{
+    AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec,
+    AvailableSpace, BackendKind, CapabilityToken, CommandTree, CustomElement, DesignLanguagePack,
+    EnvSignalSink, ExtensionManifest, FilePickerRequest, FrameStats, HitlApprovalProof,
+    LuminanceStats, MotionPhysicsTable, NativeBackdrop, OsShellBridge, PaintContext, PayloadValue,
+    PickerFuture, PixelBuffer, PlatformIdioms, PluginRegisterContext, RecordedSceneFrame, Rect,
+    RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier,
+    SemanticsBuilder, ServicePlugin, Size, SurfaceRole, WindowChromeSpec, require_hitl_approval,
+};
 
 /// P1 冲刺最大重入深度(core-engine §4.1;超出即熔断 `ReactiveCycleDetected`)。
 pub const MAX_REACTIVE_DEPTH: u32 = 64;

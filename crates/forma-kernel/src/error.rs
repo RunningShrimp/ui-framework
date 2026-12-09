@@ -38,6 +38,12 @@ pub enum FormaError {
         /// 目标父节点当前的子节点数。
         child_count: u32,
     },
+    /// `RiskTier::Destructive` 调用缺失有效 HITL 审批证明
+    /// (core-engine §5.2/§6.3:审批盾仅接受人类真实输入签发的一次性证明)。
+    HitlApprovalRequired {
+        /// 被拒绝调用的工具名。
+        tool: alloc::string::String,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -64,6 +70,12 @@ impl fmt::Display for FormaError {
                 write!(
                     f,
                     "insert index {index} out of bounds (child_count={child_count})"
+                )
+            }
+            Self::HitlApprovalRequired { tool } => {
+                write!(
+                    f,
+                    "destructive tool '{tool}' requires a valid HITL approval proof"
                 )
             }
         }
