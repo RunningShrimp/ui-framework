@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use forma_design::dlp::{CjkPack, DefaultPack, DesignLanguagePack, Tokens};
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
-use forma_layout::{Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style};
+use forma_layout::{
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
+    Style,
+};
 use forma_render::CpuBackend;
 
 /// 视口尺寸。
@@ -170,7 +173,8 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         Some(card),
         Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Column,
+            align_items: Some(AlignItems::Center),
+            justify_content: Some(JustifyContent::Center),
             size: Size {
                 width: Dimension::length(120.0),
                 height: Dimension::length(40.0),
@@ -180,7 +184,10 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         Some(tokens.colors.accent),
     )?;
     engine.ax.register(button, Role::Button, "运行")?;
-    engine.set_leaf_text(button, "运行", 14.0, 500);
+    let button_label = text_node(engine, button, "运行", 14, Some(tokens.colors.on_accent))?;
+    engine
+        .ax
+        .register(button_label, Role::Text, "运行按钮标签")?;
 
     let footer = text_node(
         engine,
@@ -212,8 +219,8 @@ fn add_node(
     Ok(node)
 }
 
-/// 叶子文本节点(高度由文本测量桥给出);`color` 仅作骨架色块填充,
-/// 字形光栅化不在本演示范围。
+/// 叶子文本节点(高度由文本测量桥给出);`color` 是文字色,
+/// 字形轮廓经 P5 场景以 `SceneItem::Path` 光栅化。
 fn text_node(
     engine: &mut FrameEngine,
     parent: NodeId,

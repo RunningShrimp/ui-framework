@@ -1,6 +1,6 @@
 //! FormaUI 微内核(Phase 0 / M1,M2 前置基建起步)。
 //!
-//! 十四大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 十五大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
 //! 帧调度状态机([`schedule`])、SoA 分表脏标记([`dirty`])、代际句柄([`id`])、
 //! 错误分类([`error`])、扩展契约([`extension`])、扩展注册表([`registry`])、
 //! 事务日志([`transaction`])、确定性基元([`determinism`])、
@@ -25,6 +25,7 @@ pub mod events;
 pub mod extension;
 pub mod hitl;
 pub mod id;
+pub mod paint;
 pub mod reactive;
 pub mod registry;
 pub mod schedule;
@@ -34,6 +35,7 @@ pub mod tree;
 pub use dirty::DirtyFlags;
 pub use error::FormaError;
 pub use id::NodeId;
+pub use paint::{Path, PathCommand};
 pub use reactive::{Effect, Memo, Owner, ReactiveContext, ReactiveGraph, Signal};
 pub use schedule::{FramePhase, FrameScheduler, PassOutcome, run_layout_passes};
 pub use tree::{InsertPos, NodeArena};

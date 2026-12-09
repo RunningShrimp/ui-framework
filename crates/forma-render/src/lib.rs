@@ -5,10 +5,14 @@
 //! 总纲 §4.5「无 GPU 环境下的确定性渲染」与 ADR-005 的依赖收口。
 
 use forma_kernel::{
-    BackendKind, FormaError, FrameStats, LuminanceStats, PixelBuffer, RecordedSceneFrame, Rect,
-    RenderBackend, RenderCapabilities, SceneItem,
+    BackendKind, FormaError, FrameStats, LuminanceStats, PathCommand, PixelBuffer,
+    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
 };
-use vello_cpu::{Pixmap, RenderContext, Resources, kurbo::Rect as KurboRect, peniko::Color};
+use vello_cpu::{
+    Pixmap, RenderContext, Resources,
+    kurbo::{BezPath, Rect as KurboRect},
+    peniko::Color,
+};
 
 /// Vello CPU 无头后端。
 #[derive(Debug)]
@@ -56,25 +60,62 @@ impl CpuBackend {
         let mut ctx = RenderContext::new(self.width, self.height);
         let mut draw_calls = 0u32;
         for item in &frame.items {
-            let SceneItem::Rect { rect, rgba } = item;
-            if rect.width <= 0.0
-                || rect.height <= 0.0
-                || rgba[3] == 0
-                || !rect.x.is_finite()
-                || !rect.y.is_finite()
-            {
-                continue;
+            match item {
+                SceneItem::Rect { rect, rgba } => {
+                    if rect.width <= 0.0
+                        || rect.height <= 0.0
+                        || rgba[3] == 0
+                        || !rect.x.is_finite()
+                        || !rect.y.is_finite()
+                    {
+                        continue;
+                    }
+                    let color = Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    let r = KurboRect::new(
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.x + rect.width),
+                        f64::from(rect.y + rect.height),
+                    );
+                    ctx.set_paint(color);
+                    ctx.fill_rect(&r);
+                    draw_calls = draw_calls.saturating_add(1);
+                }
+                SceneItem::Path { path, rgba } => {
+                    if rgba[3] == 0 {
+                        continue;
+                    }
+                    let mut bez = BezPath::new();
+                    for command in &path.commands {
+                        match *command {
+                            PathCommand::MoveTo(x, y) => {
+                                bez.move_to((f64::from(x), f64::from(y)));
+                            }
+                            PathCommand::LineTo(x, y) => {
+                                bez.line_to((f64::from(x), f64::from(y)));
+                            }
+                            PathCommand::QuadTo(cx, cy, x, y) => {
+                                bez.quad_to(
+                                    (f64::from(cx), f64::from(cy)),
+                                    (f64::from(x), f64::from(y)),
+                                );
+                            }
+                            PathCommand::CubicTo(x1, y1, x2, y2, x, y) => {
+                                bez.curve_to(
+                                    (f64::from(x1), f64::from(y1)),
+                                    (f64::from(x2), f64::from(y2)),
+                                    (f64::from(x), f64::from(y)),
+                                );
+                            }
+                            PathCommand::Close => bez.close_path(),
+                        }
+                    }
+                    let color = Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    ctx.set_paint(color);
+                    ctx.fill_path(&bez);
+                    draw_calls = draw_calls.saturating_add(1);
+                }
             }
-            let color = Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-            let r = KurboRect::new(
-                f64::from(rect.x),
-                f64::from(rect.y),
-                f64::from(rect.x + rect.width),
-                f64::from(rect.y + rect.height),
-            );
-            ctx.set_paint(color);
-            ctx.fill_rect(&r);
-            draw_calls = draw_calls.saturating_add(1);
         }
         ctx.flush();
         let mut resources = Resources::new();

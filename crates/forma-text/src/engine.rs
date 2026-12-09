@@ -115,25 +115,7 @@ impl TextEngine {
         spec: &TextStyleSpec,
         available_width: Option<f32>,
     ) -> TextMeasurement {
-        let mut layout;
-        {
-            let mut builder = self.layout_ctx.ranged_builder(
-                &mut self.font_ctx,
-                text,
-                1.0,
-                true, // quantize:跨平台逐位一致
-            );
-            builder.push_default(StyleProperty::FontFamily(match spec.stack {
-                crate::spec::FontStack::EmbeddedNotoSans => FontFamily::named(EMBEDDED_FAMILY),
-                crate::spec::FontStack::SansSerif => FontFamily::from(GenericFamily::SansSerif),
-            }));
-            builder.push_default(StyleProperty::FontSize(spec.font_size));
-            builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
-                spec.weight,
-            ))));
-            layout = builder.build(text);
-        }
-
+        let mut layout = self.build_layout(text, spec);
         // 内容宽不受折行影响,先于 break 读出(§4.4:L1 塑形摘要成分)。
         let widths = layout.calculate_content_widths();
         layout.break_all_lines(available_width);
@@ -145,6 +127,69 @@ impl TextEngine {
             min_content_width: widths.min,
             max_content_width: widths.max,
         }
+    }
+
+    /// 构建未折行的 Parley 布局(塑形参数与度量路径共用,保证同源)。
+    fn build_layout(&mut self, text: &str, spec: &TextStyleSpec) -> parley::Layout<[u8; 4]> {
+        let mut builder = self.layout_ctx.ranged_builder(
+            &mut self.font_ctx,
+            text,
+            1.0,
+            true, // quantize:跨平台逐位一致
+        );
+        builder.push_default(StyleProperty::FontFamily(match spec.stack {
+            crate::spec::FontStack::EmbeddedNotoSans => FontFamily::named(EMBEDDED_FAMILY),
+            crate::spec::FontStack::SansSerif => FontFamily::from(GenericFamily::SansSerif),
+        }));
+        builder.push_default(StyleProperty::FontSize(spec.font_size));
+        builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+            spec.weight,
+        ))));
+        builder.build(text)
+    }
+
+    /// 提取整段文本的字形轮廓(逻辑像素,原点平移到 `origin`)。
+    ///
+    /// 与 [`TextEngine::measure`] 同源塑形:`available_width` 约束折行后
+    /// 逐字形展开(ttf-parser),返回每条字形轮廓独立成 [`Path`] 的列表,
+    /// 顺序即绘制序。空白字形/无轮廓字形跳过;不缓存(演示级开销)。
+    pub fn outline(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> Vec<forma_kernel::Path> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut layout = self.build_layout(text, spec);
+        layout.break_all_lines(available_width);
+
+        let mut paths = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let parley::layout::PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let font = run.run().font();
+                let Ok(face) = ttf_parser::Face::parse(font.data.as_ref(), font.index) else {
+                    continue;
+                };
+                for glyph in run.positioned_glyphs() {
+                    if let Some(path) = crate::outline::glyph_path(
+                        &face,
+                        glyph.id,
+                        spec.font_size,
+                        origin.0 + glyph.x,
+                        origin.1 + glyph.y,
+                    ) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths
     }
 }
 
@@ -216,10 +261,27 @@ mod tests {
     #[test]
     fn cjk_text_measures_without_panic() {
         let mut e = engine();
-        // 内嵌 Noto Sans 无 CJK 字形,塑形走 .notdef,测量必须给出正尺寸。
+        // 缺字回退 .notdef 时塑形也必须给出正尺寸、不得 panic。
         let m = e.measure("布局引擎", &TextStyleSpec::body(), None);
         assert!(m.width > 0.0);
         assert!(m.height > 0.0);
+    }
+
+    #[test]
+    fn outlines_ascii_glyphs_as_paths() {
+        let mut e = engine();
+        let paths = e.outline("A", &TextStyleSpec::body(), None, (10.0, 20.0));
+        assert!(!paths.is_empty(), "ASCII 字形必须产生轮廓");
+        assert!(paths.iter().all(|p| !p.commands.is_empty()));
+    }
+
+    #[test]
+    fn outlines_empty_text_yields_no_paths() {
+        let mut e = engine();
+        assert!(
+            e.outline("", &TextStyleSpec::body(), None, (0.0, 0.0))
+                .is_empty()
+        );
     }
 
     #[test]

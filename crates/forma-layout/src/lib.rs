@@ -22,5 +22,6 @@ pub use leaf::{LeafText, LeafTextBridge};
 pub use world::{StyleTable, run_layout, run_layout_with_text};
 // re-export 视口尺寸类型:总编层(forma-engine)不直依 taffy,经本 crate 取类型。
 pub use taffy::{
-    Dimension, Display, FlexDirection, Layout, LengthPercentage, Point, Rect, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, Layout, LengthPercentage, Point,
+    Rect, Size, Style,
 };

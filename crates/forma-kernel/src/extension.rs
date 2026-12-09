@@ -92,6 +92,13 @@ pub enum SceneItem {
         /// 非预乘 RGBA8。
         rgba: [u8; 4],
     },
+    /// 具名矢量路径(文本字形轮廓/矢量图形;坐标为设备像素)。
+    Path {
+        /// 已定位路径(绝对坐标,左上原点)。
+        path: crate::paint::Path,
+        /// 非预乘 RGBA8。
+        rgba: [u8; 4],
+    },
 }
 
 /// 单帧提交统计。

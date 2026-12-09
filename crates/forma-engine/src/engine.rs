@@ -12,7 +12,7 @@ use forma_kernel::{
     RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock, run_layout_passes,
 };
 use forma_layout::{LayoutCacheTable, LeafText, Point, Size, StyleTable, run_layout_with_text};
-use forma_text::TextEngine;
+use forma_text::{FontStack, TextEngine, TextStyleSpec};
 
 use crate::bridge::TextBridgeAdapter;
 use crate::render::NullBackend;
@@ -71,6 +71,8 @@ pub struct FrameEngine {
     pub last_report: Option<TickReport>,
     /// 背景色表(节点 → 非预乘 RGBA8;P5 场景录制源,R-M1)。
     pub colors: BTreeMap<NodeId, [u8; 4]>,
+    /// 文本节点字形轮廓缓存(节点 → 绝对坐标路径;P3 后刷新,P5 消费)。
+    pub glyphs: BTreeMap<NodeId, Vec<forma_kernel::Path>>,
     /// 已渲染帧号。
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
@@ -84,7 +86,11 @@ impl FrameEngine {
             tree: NodeArena::new(),
             styles: StyleTable::new(),
             cache: LayoutCacheTable::new(),
-            text: TextEngine::new(),
+            text: {
+                let mut text = TextEngine::new();
+                text.register_embedded_noto_sans();
+                text
+            },
             scheduler: FrameScheduler::new(),
             bus: EventBus::new(),
             ax: AccessibilityTree::default(),
@@ -94,6 +100,7 @@ impl FrameEngine {
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
+            glyphs: BTreeMap::new(),
             frame: 0,
             prev_snapshot: None,
         }
@@ -115,6 +122,58 @@ impl FrameEngine {
                 weight,
             },
         );
+    }
+
+    /// P3 之后刷新文本节点字形轮廓(P5 场景消费)。
+    ///
+    /// 原点 = 节点绝对原点 + 边框 + 内边距;可用宽度取内容区宽度
+    /// (size 减左右边框/内边距);字形按叶子样式展开为绝对坐标路径,
+    /// 非文本节点与空轮廓不产生条目。
+    fn refresh_glyphs(&mut self, root: NodeId) {
+        self.glyphs.clear();
+        let mut stack: Vec<(NodeId, f32, f32)> = vec![(root, 0.0, 0.0)];
+        let mut collected: Vec<(NodeId, Vec<forma_kernel::Path>)> = Vec::new();
+        while let Some((node, origin_x, origin_y)) = stack.pop() {
+            let layout = self.cache.final_layout(node);
+            let (x, y) = match &layout {
+                Some(l) => (origin_x + l.location.x, origin_y + l.location.y),
+                None => (origin_x, origin_y),
+            };
+            if let Some(leaf) = self.leaf_texts.get(&node)
+                && let Some(l) = &layout
+            {
+                let inset_x = l.border.left + l.padding.left;
+                let inset_y = l.border.top + l.padding.top;
+                let available = (l.size.width
+                    - l.border.left
+                    - l.border.right
+                    - l.padding.left
+                    - l.padding.right)
+                    .max(0.0);
+                let spec = TextStyleSpec {
+                    font_size: leaf.font_size,
+                    weight: leaf.weight,
+                    stack: FontStack::EmbeddedNotoSans,
+                };
+                let paths = self.text.outline(
+                    &leaf.content,
+                    &spec,
+                    Some(available),
+                    (x + inset_x, y + inset_y),
+                );
+                if !paths.is_empty() {
+                    collected.push((node, paths));
+                }
+            }
+            if let Ok(children) = self.tree.children(node) {
+                for child in children {
+                    stack.push((child, x, y));
+                }
+            }
+        }
+        for (node, paths) in collected {
+            self.glyphs.insert(node, paths);
+        }
     }
 
     /// 录制场景帧(P5):遍历树,把颜色表命中的节点按绝对矩形展开(§5.2)。
@@ -144,7 +203,9 @@ impl FrameEngine {
             ),
             None => (origin_x, origin_y, 0.0, 0.0),
         };
-        if width > 0.0
+        let glyph_paths = self.glyphs.get(&node);
+        if glyph_paths.is_none()
+            && width > 0.0
             && height > 0.0
             && let Some(rgba) = self.colors.get(&node)
             && rgba[3] > 0
@@ -158,6 +219,17 @@ impl FrameEngine {
                 },
                 rgba: *rgba,
             });
+        }
+        if let Some(paths) = glyph_paths {
+            let rgba = self.colors.get(&node).copied().unwrap_or([0, 0, 0, 255]);
+            if rgba[3] > 0 {
+                for path in paths {
+                    items.push(SceneItem::Path {
+                        path: path.clone(),
+                        rgba,
+                    });
+                }
+            }
         }
         for child in self.tree.children(node)? {
             self.collect_scene(child, x, y, items)?;
@@ -261,6 +333,7 @@ impl FrameEngine {
             return Err(e);
         }
         let layout_passes = layout_passes?;
+        self.refresh_glyphs(root);
 
         // P4:人体工学几何守卫(M1 占位,管线不跳相)。
         self.scheduler

@@ -10,6 +10,7 @@
 
 pub mod cache;
 pub mod engine;
+pub mod outline;
 pub mod spec;
 
 pub use cache::{CacheStats, TextMeasurement};
