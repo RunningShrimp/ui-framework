@@ -310,6 +310,12 @@ impl WebSurface {
         std::mem::take(&mut self.queues.borrow_mut().events)
     }
 
+    /// 队列中尚未消费的壳事件数(E2E 探针:验证宿主确实 drain 了事件)。
+    #[must_use]
+    pub fn queued_event_count(&self) -> u32 {
+        u32::try_from(self.queues.borrow().events.len()).unwrap_or(u32::MAX)
+    }
+
     /// 画布元素(供宿主绑定 `CanvasTarget` 时复用)。
     #[must_use]
     pub fn canvas(&self) -> &HtmlCanvasElement {

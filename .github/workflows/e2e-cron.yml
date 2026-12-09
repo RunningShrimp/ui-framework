@@ -1,0 +1,73 @@
+# FormaUI Web 端到端 E2E(定时 + 手动):
+# 构建 wasm demo → 静态服务 → headless Chrome(CDP) → 真实指针/键盘事件断言。
+# 设计说明见 docs/design/PHASE-6-E2E-CRON.md。
+name: e2e-cron
+
+on:
+  schedule:
+    # 每日 03:00 UTC(北京时间 11:00),错开 push 门禁。
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-cron
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  web-e2e:
+    name: web e2e (chrome cdp)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build wasm demo
+        run: cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --release
+
+      - name: wasm-bindgen
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          wasm-bindgen \
+            target/wasm32-unknown-unknown/release/forma_shell_web_demo.wasm \
+            --target web --out-dir crates/forma-shell-web-demo/pkg
+
+      - name: serve demo
+        run: |
+          python3 -m http.server 8080 --directory crates/forma-shell-web-demo &
+          sleep 1
+
+      - name: start chrome
+        run: |
+          google-chrome --headless=new --disable-gpu --no-first-run \
+            --remote-debugging-port=9222 --user-data-dir=/tmp/chrome-e2e about:blank &
+          for _ in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:9222/json/version >/dev/null; then break; fi
+            sleep 1
+          done
+
+      - name: e2e
+        env:
+          E2E_SCREENSHOT: tests/e2e/out/screenshot.png
+        run: node tests/e2e/e2e.mjs
+
+      - name: upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshot
+          path: tests/e2e/out/screenshot.png
+          if-no-files-found: ignore

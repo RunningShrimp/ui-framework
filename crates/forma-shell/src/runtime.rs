@@ -198,7 +198,14 @@ impl<S: Surface> ShellRuntime<S> {
                 ),
             });
         }
-        <S as PresentTarget>::present(&mut self.shell, &frame)?;
+        // R-M5:把最近一次 tick 的脏矩形交给呈现目标做局部贴图。
+        let damage = window
+            .engine
+            .last_report
+            .as_ref()
+            .map(|report| report.damage.clone())
+            .unwrap_or_default();
+        <S as PresentTarget>::present_damaged(&mut self.shell, &frame, &damage)?;
         Ok(PresentReport {
             window: id,
             width,
@@ -235,7 +242,13 @@ impl<S: Surface> ShellRuntime<S> {
                 ),
             });
         }
-        target.present(&frame)?;
+        let damage = window
+            .engine
+            .last_report
+            .as_ref()
+            .map(|report| report.damage.clone())
+            .unwrap_or_default();
+        target.present_damaged(&frame, &damage)?;
         Ok(PresentReport {
             window: id,
             width,
@@ -591,6 +604,67 @@ mod tests {
             &[255, 0, 0, 255],
             "blit preserves pixels"
         );
+    }
+
+    /// R-M5:present 把最近一次 tick 的脏矩形交给目标;干净帧传空脏区。
+    #[test]
+    fn present_passes_tick_damage_to_target() {
+        use std::sync::{Arc, Mutex};
+
+        struct DamageTarget {
+            calls: Arc<Mutex<Vec<Vec<Rect>>>>,
+        }
+        impl crate::PresentTarget for DamageTarget {
+            fn size(&self) -> (u16, u16) {
+                (480, 320)
+            }
+            fn present(&mut self, _frame: &PixelBuffer) -> Result<(), FormaError> {
+                Ok(())
+            }
+            fn present_damaged(
+                &mut self,
+                _frame: &PixelBuffer,
+                damage: &[Rect],
+            ) -> Result<(), FormaError> {
+                self.calls.lock().unwrap().push(damage.to_vec());
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_filled_backend();
+        runtime.attach(id, engine, root).unwrap();
+        // 给根节点一个填充色,首帧才有场景项与脏区(空场景不产生脏区)。
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .colors
+            .insert(root, [255, 0, 0, 255]);
+        let _ = runtime.shell_mut().poll();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let mut target = DamageTarget {
+            calls: calls.clone(),
+        };
+        runtime.present(id, &mut target).unwrap();
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(!recorded[0].is_empty(), "首帧必须带脏区");
+        }
+
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime.present(id, &mut target).unwrap();
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[1].is_empty(), "干净帧无脏区");
     }
 
     #[test]

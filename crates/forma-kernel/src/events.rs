@@ -410,6 +410,17 @@ impl EventBus {
             }
         }
 
+        // 目标段之后再跑目标节点上的冒泡监听器(DOM 语义:冒泡监听器在目标上
+        // 同样触发;否则"点击按钮本体"时绑定在按钮上的冒泡回调永远收不到事件)。
+        if halted.is_none() {
+            event.phase = EventPhase::Bubble;
+            if self.run_node(target, &mut event, &mut report)
+                || event.propagation == Propagation::StopAfterNode
+            {
+                halted = Some((target, EventPhase::Bubble));
+            }
+        }
+
         // 冒泡段:严格祖先,自目标父节点向根上行(链序 root..父 的逆序)。
         if halted.is_none() {
             for &node in chain[..strict_ancestors].iter().rev() {
@@ -718,6 +729,24 @@ mod tests {
 
         assert_eq!(*log.borrow(), Vec::<alloc::string::String>::new());
         assert_eq!(report.listeners_called, 0);
+    }
+
+    /// DOM 语义:冒泡监听器在目标节点本身也触发(目标段之后)。
+    #[test]
+    fn bubble_listener_on_target_node_is_invoked() {
+        let (tree, _root, _mid, leaf) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            leaf,
+            EventType::Click,
+            EventPhase::Bubble,
+            log_cb(&log, "bubble-target"),
+        )
+        .unwrap();
+        bus.dispatch(&tree, EventType::Click, InputSource::Human, leaf)
+            .unwrap();
+        assert_eq!(*log.borrow(), ["bubble-target"]);
     }
 
     #[test]

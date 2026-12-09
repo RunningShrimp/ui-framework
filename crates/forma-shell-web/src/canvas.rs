@@ -3,7 +3,7 @@
 //! 把 [`PixelBuffer`] 以 `ImageData` 提交到页面 `<canvas>` 的 2D 上下文。
 //! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
 
-use forma_kernel::{FormaError, PixelBuffer};
+use forma_kernel::{FormaError, PixelBuffer, Rect};
 use forma_shell::present::PresentTarget;
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
@@ -88,6 +88,57 @@ impl PresentTarget for CanvasTarget {
             .map_err(|_| FormaError::InvalidOperation {
                 reason: String::from("putImageData 失败"),
             })?;
+        Ok(())
+    }
+
+    fn present_damaged(&mut self, frame: &PixelBuffer, damage: &[Rect]) -> Result<(), FormaError> {
+        if self.canvas.width() != frame.width || self.canvas.height() != frame.height {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("forma-shell-web"),
+                reason: format!(
+                    "canvas {}x{} != frame {}x{}",
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    frame.width,
+                    frame.height
+                ),
+            });
+        }
+        if damage.is_empty() {
+            return self.present(frame);
+        }
+        let width = usize::try_from(frame.width).unwrap_or(0);
+        let height = usize::try_from(frame.height).unwrap_or(0);
+        for rect in damage {
+            let x0 = (rect.x.max(0.0) as usize).min(width);
+            let y0 = (rect.y.max(0.0) as usize).min(height);
+            let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
+            let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            let mut region = Vec::with_capacity(rw * rh * 4);
+            for y in y0..y1 {
+                let start = (y * width + x0) * 4;
+                let end = (y * width + x1) * 4;
+                region.extend_from_slice(&frame.rgba[start..end]);
+            }
+            let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                Clamped(region.as_slice()),
+                rw as u32,
+                rh as u32,
+            )
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("ImageData 创建失败(脏区)"),
+            })?;
+            self.ctx
+                .put_image_data(&image, x0 as f64, y0 as f64)
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: String::from("putImageData(脏区)失败"),
+                })?;
+        }
         Ok(())
     }
 }

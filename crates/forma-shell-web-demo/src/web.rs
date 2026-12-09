@@ -66,7 +66,14 @@ impl Demo {
         }
 
         let frame = self.engine.capture_rgba()?;
-        self.target.present(&frame)?;
+        // R-M5:带上最近一次 tick 的脏矩形,CanvasTarget 只贴变化区域。
+        let damage = self
+            .engine
+            .last_report
+            .as_ref()
+            .map(|report| report.damage.clone())
+            .unwrap_or_default();
+        self.target.present_damaged(&frame, &damage)?;
         Ok(())
     }
 }
@@ -211,6 +218,50 @@ pub fn debug_text() -> Result<String, JsValue> {
             Ok(format!(
                 "focus={focus:?} input={input:?} content={content:?} caret={caret:?}"
             ))
+        }
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_queued() -> Result<u32, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => Ok(demo.borrow().surface.queued_event_count()),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:当前点击计数。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_count() -> Result<u32, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => Ok(demo.borrow().count.get().unwrap_or(0)),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:交互节点的布局矩形(定位 E2E 点击坐标)。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_layout() -> Result<String, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => {
+            let demo = demo.borrow();
+            let engine = &demo.engine;
+            let mut out = String::new();
+            for (node, entry) in engine.ax.entries() {
+                if let Some(layout) = engine.cache.final_layout(node) {
+                    out.push_str(&format!(
+                        "{node:?} {:?} {:?} @({},{}) {}x{}\n",
+                        entry.role,
+                        entry.name,
+                        layout.location.x,
+                        layout.location.y,
+                        layout.size.width,
+                        layout.size.height
+                    ));
+                }
+            }
+            Ok(out)
         }
         None => Err(JsValue::from_str("demo 未初始化")),
     })

@@ -1851,8 +1851,11 @@ impl FrameEngine {
             height: self.viewport.height,
         };
         let damage = damage_between(&self.prev_scene, &scene.items, viewport_rect);
-        // R-M5:把脏矩形交给后端;无状态后端走默认整帧,CPU 后端按区局部重绘。
-        if scene_changed > 0 || self.frame == 0 {
+        // R-M5:首帧永远是整帧(后端像素缓冲此时为透明底,局部绘制会留下空洞);
+        // 其余帧把脏矩形交给后端,无状态后端走默认整帧,CPU 后端按区局部重绘。
+        if self.frame == 0 {
+            self.backend.submit_frame(&scene)?;
+        } else if scene_changed > 0 {
             self.backend.submit_frame_damaged(&scene, &damage)?;
         }
         let scene_items = scene.items.len() as u32;
@@ -3379,6 +3382,7 @@ mod tests {
 
         struct DamageSpy {
             calls: Arc<Mutex<Vec<Vec<Rect>>>>,
+            full: Arc<Mutex<u32>>,
         }
         impl forma_kernel::RenderBackend for DamageSpy {
             fn backend_kind(&self) -> forma_kernel::BackendKind {
@@ -3394,6 +3398,7 @@ mod tests {
                 &mut self,
                 _frame: &RecordedSceneFrame,
             ) -> Result<forma_kernel::FrameStats, FormaError> {
+                *self.full.lock().unwrap() += 1;
                 Ok(forma_kernel::FrameStats {
                     raster_time_ns: 0,
                     draw_calls: 0,
@@ -3425,43 +3430,36 @@ mod tests {
         }
 
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let full = Arc::new(Mutex::new(0));
         let mut engine = FrameEngine::new(Size {
             width: 300.0,
             height: 200.0,
         });
         engine.backend = Box::new(DamageSpy {
             calls: calls.clone(),
+            full: full.clone(),
         });
         let graph = ReactiveGraph::new();
         let root = sample_tree(&mut engine);
         engine.colors.insert(root, [59, 130, 246, 255]);
         engine.tick(&graph, root).unwrap();
         {
-            let recorded = calls.lock().unwrap();
-            assert_eq!(recorded.len(), 1, "首帧提交一次");
-            // 首帧无前基准:脏区由场景项包围盒合成(至少覆盖根内容 100×100)。
-            assert_eq!(recorded[0].len(), 1, "首帧脏区应合并为一块");
-            let first = recorded[0][0];
-            assert!(
-                first.x <= 0.0
-                    && first.y <= 0.0
-                    && first.x + first.width >= 100.0
-                    && first.y + first.height >= 100.0,
-                "首帧脏区必须覆盖根内容"
-            );
+            // 首帧一律整帧提交(像素缓冲为透明底,局部绘制会留空洞)。
+            assert_eq!(*full.lock().unwrap(), 1, "首帧整帧提交一次");
+            assert!(calls.lock().unwrap().is_empty(), "首帧不走脏区路径");
         }
 
         // 干净帧不提交。
         engine.tick(&graph, root).unwrap();
-        assert_eq!(calls.lock().unwrap().len(), 1, "场景全等时跳过提交");
+        assert_eq!(*full.lock().unwrap(), 1, "场景全等时跳过提交");
 
         // 改色后变化帧应带非空脏区,且不超出视口。
         engine.colors.insert(root, [10, 200, 10, 255]);
         let report = engine.tick(&graph, root).unwrap();
         assert!(report.scene_changed > 0);
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 2, "变化帧提交一次");
-        let damage = &recorded[1];
+        assert_eq!(recorded.len(), 1, "变化帧走脏区提交一次");
+        let damage = &recorded[0];
         assert!(!damage.is_empty(), "变化帧必须给出脏区");
         for r in damage {
             assert!(r.x >= 0.0 && r.y >= 0.0, "脏区不得越出视口左上");
