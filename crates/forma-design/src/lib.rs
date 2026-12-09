@@ -12,9 +12,14 @@
 
 extern crate alloc;
 
+pub mod dlp;
 pub mod primitives;
 pub mod state;
 
+pub use dlp::{
+    CjkPack, Colors, DefaultPack, DesignLanguagePack, MaterialSpec, Motion, SlotDirective,
+    SpacingScale, Tokens, TypeScale, VisualState,
+};
 pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,
