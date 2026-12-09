@@ -9,11 +9,13 @@
 #![warn(missing_docs)]
 
 pub mod actions;
+pub mod audit;
 pub mod server;
 pub mod transport;
 pub mod typography;
 
 pub use actions::{ActionHandler, UiActionRegistry};
+pub use audit::{ErgonomicsReport, ErgonomicsViolation, audit, audit_with};
 pub use server::AxServer;
 pub use transport::{AxTransport, StdioTransport};
 pub use typography::text_style;
@@ -39,6 +41,8 @@ pub const TOOL_ADVANCE_CLOCK: &str = "forma/advance_clock";
 pub const TOOL_QUERY_TELEMETRY: &str = "forma/query_telemetry";
 /// `capture_frame` 工具名(工具族 4:产物导出,视觉验证)。
 pub const TOOL_CAPTURE_FRAME: &str = "forma/capture_frame";
+/// `audit_ergonomics` 工具名(工具族 1:EI-01/02/03/04/08 体检)。
+pub const TOOL_AUDIT_ERGONOMICS: &str = "forma/audit_ergonomics";
 
 /// 一次工具调用的宿主上下文:借用收口,工具面不持有运行态。
 pub struct AxContext<'a> {

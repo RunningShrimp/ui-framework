@@ -13,8 +13,9 @@ use forma_layout::Point;
 use forma_render::CpuBackend;
 
 use crate::{
-    AxContext, TOOL_ADVANCE_CLOCK, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN,
-    TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_QUERY_TELEMETRY,
+    AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT,
+    TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION,
+    TOOL_QUERY_TELEMETRY,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -108,6 +109,12 @@ impl AxServer {
                 r#"{"type":"object","properties":{"format":{"type":"string"}}}"#,
                 RiskTier::ReadOnly,
             ),
+            tool_spec(
+                TOOL_AUDIT_ERGONOMICS,
+                "Audit ergonomic invariants EI-01/02/03/04/08; returns violations with @eN NodeIds.",
+                r#"{"type":"object","properties":{"min_target_px":{"type":"number"}}}"#,
+                RiskTier::ReadOnly,
+            ),
         ]
     }
 
@@ -131,6 +138,7 @@ impl AxServer {
             TOOL_ADVANCE_CLOCK => advance_clock(ctx, payload),
             TOOL_QUERY_TELEMETRY => query_telemetry(ctx),
             TOOL_CAPTURE_FRAME => capture_frame(ctx, payload),
+            TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
     }
@@ -481,6 +489,42 @@ fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> 
     Ok(PayloadValue::Map(out))
 }
 
+/// `forma/audit_ergonomics`:人体工学体检(EI-01/02/03/04/08,只读)。
+fn audit_ergonomics(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let min_target = match payload {
+        PayloadValue::Map(map) => match map.get("min_target_px") {
+            Some(PayloadValue::Num(v)) if v.is_finite() && *v > 0.0 => *v as f32,
+            Some(_) => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "forma/audit_ergonomics".into(),
+                    reason: "min_target_px 必须是正数".into(),
+                });
+            }
+            None => crate::audit::DEFAULT_MIN_TARGET_PX,
+        },
+        _ => {
+            return Err(FormaError::CapabilityDenied {
+                extension: "forma/audit_ergonomics".into(),
+                reason: "payload 必须是对象".into(),
+            });
+        }
+    };
+    let report = crate::audit::audit_with(ctx.engine, min_target);
+    let mut out = BTreeMap::new();
+    out.insert(
+        "checked".into(),
+        PayloadValue::Num(f64::from(report.checked)),
+    );
+    out.insert(
+        "violations".into(),
+        PayloadValue::Str(report.violations_json()),
+    );
+    Ok(PayloadValue::Map(out))
+}
+
 fn capture_frame(
     ctx: &mut AxContext<'_>,
     _payload: &PayloadValue,
@@ -630,10 +674,10 @@ mod tests {
     }
 
     #[test]
-    fn tools_returns_static_catalog_with_eight_entries() {
+    fn tools_returns_static_catalog_with_nine_entries() {
         let server = AxServer::new();
         let tools = server.tools();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             TOOL_INSPECT_TREE,
@@ -644,6 +688,7 @@ mod tests {
             TOOL_ADVANCE_CLOCK,
             TOOL_QUERY_TELEMETRY,
             TOOL_CAPTURE_FRAME,
+            TOOL_AUDIT_ERGONOMICS,
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
@@ -981,6 +1026,46 @@ mod tests {
         assert_eq!(m.get("ax_entries"), Some(&PayloadValue::Num(1.0)));
         assert!(matches!(m.get("layout_passes"), Some(PayloadValue::Num(n)) if *n >= 1.0));
         assert!(matches!(m.get("viewport"), Some(PayloadValue::Map(v)) if v.contains_key("width")));
+    }
+
+    #[test]
+    fn audit_ergonomics_returns_violation_json() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        // 审计需要语义树;sample_tree 只建布局节点,这里补登记。
+        engine
+            .ax
+            .register(root, forma_kernel::Role::Generic, "Root")
+            .unwrap();
+        engine
+            .ax
+            .register(b, forma_kernel::Role::Button, "OK")
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(&mut ctx, TOOL_AUDIT_ERGONOMICS, &map(&[]))
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        let PayloadValue::Str(violations) = m.get("violations").expect("violations") else {
+            panic!("string expected");
+        };
+        // 样本树 50×50 按钮全部达标 → 只校验结构;EI-01 违规由 audit.rs 单测覆盖。
+        assert!(matches!(m.get("checked"), Some(PayloadValue::Num(n)) if *n == 2.0));
+        assert!(violations.starts_with('['), "JSON 数组: {violations}");
     }
 
     #[test]
