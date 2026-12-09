@@ -74,6 +74,12 @@ pub enum FormaError {
         /// 当前上限值。
         limit: u32,
     },
+    /// P2 语义校验失败:交互角色节点缺少非空 `AccessibleName`
+    /// (core-engine §4.1 P2 行 L267)。
+    MissingAccessibleName {
+        /// 未通过校验的节点。
+        node: crate::id::NodeId,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -130,6 +136,11 @@ impl fmt::Display for FormaError {
             Self::ListenerLimitReached { limit } => {
                 write!(f, "event listener table full (limit={limit})")
             }
+            Self::MissingAccessibleName { node } => write!(
+                f,
+                "interactive node #{} (generation {}) lacks a non-empty AccessibleName (P2)",
+                node.index, node.generation
+            ),
         }
     }
 }

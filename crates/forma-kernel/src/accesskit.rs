@@ -1,0 +1,584 @@
+//! 内核无障碍语义树:渲染树、AccessKit 与 MCP `@eN` 的同源镜像(P7 语义同步域)。
+//!
+//! 出处:core-engine §4.1 P2 行 L267(新建交互节点必须通过 `Role` + 非空
+//! `AccessibleName` 校验)、§4.1 P7 行 L272(`DIRTY_SEMANTICS` 时生成增量
+//! `AccessKit::TreeUpdate` 与 MCP `@eN` Diff)、§4.3 L292(`NodeId` 为三方
+//! 唯一真相源)。本模块只维护内核侧数据模型、校验与变更暂存;真正桥接
+//! UIA/NSAccessibility/AT-SPI2 的 `accesskit` crate 适配器属于 L1
+//! `forma-shell`(单向扩展子系统,见 ADR-001),内核保持零外部依赖。
+//!
+//! 设计要点:
+//! - 键即 [`NodeId`](crate::id::NodeId)(含代际),槽位复用时旧句柄天然失效,
+//!   与 [`tree`](crate::tree) 的生命周期约束一致;
+//! - 增量暂存(`changed`/`removed`)按 `NodeId` 去重,天然以注册量上界,
+//!   无需额外护栏常量,亦不存在静默淘汰;
+//! - [`TreeUpdate`] 为纯 owned 结构(Flat Rust for Agents:公共 API 不返回
+//!   借用、不暴露 `<'a>` 迭代器)。
+
+use crate::error::FormaError;
+use crate::id::NodeId;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+
+/// 语义角色(core-engine §4.1 P2;ADR-002 语义原语层强制绑定项之一)。
+///
+/// 闭集枚举:内核只认机器可校验的最小角色集;平台专属角色映射由 L1
+/// `forma-shell` 完成。交互角色决定 P2 非空名校验是否强制。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum Role {
+    /// 可激活控件(点击/回车触发动作)。
+    Button,
+    /// 单行文本录入。
+    TextInput,
+    /// 二态开关。
+    Switch,
+    /// 复选框。
+    Checkbox,
+    /// 单选项。
+    Radio,
+    /// 超链接。
+    Link,
+    /// 数值滑杆。
+    Slider,
+    /// 页签。
+    Tab,
+    /// 页签面板。
+    TabPanel,
+    /// 模态对话框(焦点容器,非叶子交互)。
+    Dialog,
+    /// 图片。
+    Image,
+    /// 静态文本。
+    Text,
+    /// 标题。
+    Heading,
+    /// 列表容器。
+    List,
+    /// 列表项。
+    ListItem,
+    /// 导航容器。
+    Navigation,
+    /// 无语义纯容器。
+    Generic,
+}
+
+impl Role {
+    /// 是否为交互角色:P2 相位校验(`Role` + 非空 `AccessibleName`)仅对
+    /// 交互角色强制(core-engine §4.1 P2 L267)。
+    pub fn is_interactive(self) -> bool {
+        matches!(
+            self,
+            Role::Button
+                | Role::TextInput
+                | Role::Switch
+                | Role::Checkbox
+                | Role::Radio
+                | Role::Link
+                | Role::Slider
+                | Role::Tab
+        )
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Role::Button => "button",
+            Role::TextInput => "text_input",
+            Role::Switch => "switch",
+            Role::Checkbox => "checkbox",
+            Role::Radio => "radio",
+            Role::Link => "link",
+            Role::Slider => "slider",
+            Role::Tab => "tab",
+            Role::TabPanel => "tab_panel",
+            Role::Dialog => "dialog",
+            Role::Image => "image",
+            Role::Text => "text",
+            Role::Heading => "heading",
+            Role::List => "list",
+            Role::ListItem => "list_item",
+            Role::Navigation => "navigation",
+            Role::Generic => "generic",
+        };
+        f.write_str(text)
+    }
+}
+
+/// 节点级无障碍状态位掩码(手工位定义,内核零依赖约定与 [`DirtyFlags`](crate::DirtyFlags) 同法)。
+///
+/// 仅收录跨平台共识状态;平台专属状态由 L1 适配器自行翻译。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct AxStates(u16);
+
+impl AxStates {
+    /// 焦点位于该节点。
+    pub const FOCUSED: AxStates = AxStates(1 << 0);
+    /// 节点被禁用,不可交互。
+    pub const DISABLED: AxStates = AxStates(1 << 1);
+    /// 选中态为"是"(Checkbox/Switch/Radio)。
+    pub const CHECKED: AxStates = AxStates(1 << 2);
+    /// 可折叠容器处于展开态。
+    pub const EXPANDED: AxStates = AxStates(1 << 3);
+    /// 节点在集合中被选中(Tab/ListItem)。
+    pub const SELECTED: AxStates = AxStates(1 << 4);
+    /// 表单校验必填。
+    pub const REQUIRED: AxStates = AxStates(1 << 5);
+    /// 只读(可见但不可改写)。
+    pub const READONLY: AxStates = AxStates(1 << 6);
+    /// 容器允许多选。
+    pub const MULTISELECTABLE: AxStates = AxStates(1 << 7);
+
+    /// 组合多个状态位。
+    pub const fn union(self, other: AxStates) -> AxStates {
+        AxStates(self.0 | other.0)
+    }
+
+    /// 移除状态位。
+    pub const fn minus(self, other: AxStates) -> AxStates {
+        AxStates(self.0 & !other.0)
+    }
+
+    /// 是否包含任一给定状态位。
+    pub const fn intersects(self, other: AxStates) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// 是否为空(无任何状态置位)。
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// 原始位值(供增量 Diff 比较与遥测)。
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for AxStates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        let named = [
+            (Self::FOCUSED, "focused"),
+            (Self::DISABLED, "disabled"),
+            (Self::CHECKED, "checked"),
+            (Self::EXPANDED, "expanded"),
+            (Self::SELECTED, "selected"),
+            (Self::REQUIRED, "required"),
+            (Self::READONLY, "readonly"),
+            (Self::MULTISELECTABLE, "multiselectable"),
+        ];
+        for (bit, label) in named {
+            if self.intersects(bit) {
+                if !first {
+                    f.write_str("|")?;
+                }
+                f.write_str(label)?;
+                first = false;
+            }
+        }
+        if first {
+            f.write_str("-")?;
+        }
+        Ok(())
+    }
+}
+
+/// 单节点语义条目(内核侧镜像,不含几何与绘制信息)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AxEntry {
+    /// 语义角色。
+    pub role: Role,
+    /// 可访问名(P2 交互角色强制非空)。
+    pub name: String,
+    /// 状态位掩码。
+    pub states: AxStates,
+}
+
+/// P7 增量语义更新包(core-engine §4.1 P7 L272)。
+///
+/// owned 快照:`changed` 为需重推 AccessKit/`@eN` 的存活节点,
+/// `removed` 为已注销节点,`focus` 仅在焦点于本窗口内发生变更时为
+/// 最新焦点(焦点是持久状态,未变更则保持 `None`,避免重复投递)。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TreeUpdate {
+    /// 窗口内语义发生变更的存活节点(增序)。
+    pub changed: Vec<NodeId>,
+    /// 窗口内注销的节点(增序)。
+    pub removed: Vec<NodeId>,
+    /// 窗口内变更后的焦点;未变更为 `None`。
+    pub focus: Option<NodeId>,
+}
+
+/// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
+///
+/// 焦点不变量:焦点必须指向已注册节点;注销焦点节点时焦点自动清空。
+#[derive(Clone, Debug, Default)]
+pub struct AccessibilityTree {
+    entries: alloc::collections::BTreeMap<NodeId, AxEntry>,
+    changed: alloc::collections::BTreeSet<NodeId>,
+    removed: alloc::collections::BTreeSet<NodeId>,
+    focus: Option<NodeId>,
+    /// 焦点自上次 `take_tree_update` 后是否发生过变更。
+    focus_dirty: bool,
+}
+
+impl AccessibilityTree {
+    /// 登记一个节点的语义条目(P2 入口)。
+    ///
+    /// 交互角色(`Role::is_interactive`)要求非空 `name`(仅空白同样拒绝),
+    /// 违反即 [`FormaError::MissingAccessibleName`];重复登记按整条覆盖
+    /// (以最后一次调用为准,确定性语义)。
+    pub fn register(
+        &mut self,
+        node: NodeId,
+        role: Role,
+        name: impl Into<String>,
+    ) -> Result<(), FormaError> {
+        let name = name.into();
+        if role.is_interactive() && name.trim().is_empty() {
+            return Err(FormaError::MissingAccessibleName { node });
+        }
+        let existed = self
+            .entries
+            .insert(
+                node,
+                AxEntry {
+                    role,
+                    name,
+                    states: AxStates::default(),
+                },
+            )
+            .is_some();
+        if !existed {
+            // 首次登记:若此前有待投递的移除项,登记抵消移除。
+            self.removed.remove(&node);
+        }
+        self.changed.insert(node);
+        Ok(())
+    }
+
+    /// 注销节点(P7 移除语义)。未注册的句柄返回 [`FormaError::StaleNode`]。
+    pub fn unregister(&mut self, node: NodeId) -> Result<(), FormaError> {
+        if self.entries.remove(&node).is_none() {
+            return Err(FormaError::StaleNode);
+        }
+        self.changed.remove(&node);
+        self.removed.insert(node);
+        if self.focus == Some(node) {
+            self.focus = None;
+            self.focus_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// 更新可访问名(非交互角色允许置空;交互角色仍受 P2 非空校验)。
+    pub fn update_name(&mut self, node: NodeId, name: impl Into<String>) -> Result<(), FormaError> {
+        let name = name.into();
+        let entry = self.entries.get_mut(&node).ok_or(FormaError::StaleNode)?;
+        if entry.role.is_interactive() && name.trim().is_empty() {
+            return Err(FormaError::MissingAccessibleName { node });
+        }
+        entry.name = name;
+        self.changed.insert(node);
+        Ok(())
+    }
+
+    /// 覆盖状态位掩码(与旧值相等时不产生变更条目)。
+    pub fn update_states(&mut self, node: NodeId, states: AxStates) -> Result<(), FormaError> {
+        let entry = self.entries.get_mut(&node).ok_or(FormaError::StaleNode)?;
+        if entry.states != states {
+            entry.states = states;
+            self.changed.insert(node);
+        }
+        Ok(())
+    }
+
+    /// 设置焦点节点;未注册句柄拒绝(`StaleNode`)。`None` 表示清除焦点。
+    pub fn set_focus(&mut self, node: Option<NodeId>) -> Result<(), FormaError> {
+        if let Some(id) = node
+            && !self.entries.contains_key(&id)
+        {
+            return Err(FormaError::StaleNode);
+        }
+        if self.focus != node {
+            self.focus = node;
+            self.focus_dirty = true;
+            // 焦点变更本身即语义变化:焦点节点进入增量集。
+            if let Some(id) = node {
+                self.changed.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// 当前焦点(若已注册)。
+    pub fn focus(&self) -> Option<NodeId> {
+        self.focus
+    }
+
+    /// 节点是否已登记。
+    pub fn is_registered(&self, node: NodeId) -> bool {
+        self.entries.contains_key(&node)
+    }
+
+    /// 读取角色。
+    pub fn role(&self, node: NodeId) -> Result<Role, FormaError> {
+        self.entries
+            .get(&node)
+            .map(|entry| entry.role)
+            .ok_or(FormaError::StaleNode)
+    }
+
+    /// 读取可访问名(owned 克隆,Flat Rust:不返回借用)。
+    pub fn name(&self, node: NodeId) -> Result<String, FormaError> {
+        self.entries
+            .get(&node)
+            .map(|entry| entry.name.clone())
+            .ok_or(FormaError::StaleNode)
+    }
+
+    /// 读取状态位掩码。
+    pub fn states(&self, node: NodeId) -> Result<AxStates, FormaError> {
+        self.entries
+            .get(&node)
+            .map(|entry| entry.states)
+            .ok_or(FormaError::StaleNode)
+    }
+
+    /// 已登记节点总数(遥测/MCP 快照预算用)。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 是否无任何登记。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// 取走并清空 P7 增量更新包(`changed` 剔除已注销节点;无变更返回 `None`)。
+    ///
+    /// 焦点仅在窗口内变更过才随包投递,取走后焦点位复位(持久状态不重报)。
+    pub fn take_tree_update(&mut self) -> Option<TreeUpdate> {
+        if self.changed.is_empty() && self.removed.is_empty() && !self.focus_dirty {
+            return None;
+        }
+        let changed: Vec<NodeId> = self
+            .changed
+            .iter()
+            .copied()
+            .filter(|id| !self.removed.contains(id))
+            .collect();
+        let removed: Vec<NodeId> = self.removed.iter().copied().collect();
+        let focus = if self.focus_dirty { self.focus } else { None };
+        self.changed.clear();
+        self.removed.clear();
+        self.focus_dirty = false;
+        Some(TreeUpdate {
+            changed,
+            removed,
+            focus,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use alloc::format;
+    use alloc::vec;
+
+    fn nid(index: u64, generation: u32) -> NodeId {
+        NodeId {
+            index: index as u32,
+            generation,
+        }
+    }
+
+    #[test]
+    fn interactive_role_with_empty_name_is_rejected() {
+        let mut tree = AccessibilityTree::default();
+        let err = tree.register(nid(1, 0), Role::Button, "   ").unwrap_err();
+        assert_eq!(err, FormaError::MissingAccessibleName { node: nid(1, 0) });
+        assert!(!tree.is_registered(nid(1, 0)));
+    }
+
+    #[test]
+    fn non_interactive_role_allows_empty_name() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(1, 0), Role::Text, "").unwrap();
+        assert!(tree.is_registered(nid(1, 0)));
+        assert_eq!(tree.name(nid(1, 0)).unwrap(), "");
+    }
+
+    #[test]
+    fn updating_interactive_name_to_blank_is_rejected_and_keeps_old_name() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(2, 0), Role::Button, "提交").unwrap();
+        let err = tree.update_name(nid(2, 0), "  ").unwrap_err();
+        assert_eq!(err, FormaError::MissingAccessibleName { node: nid(2, 0) });
+        assert_eq!(tree.name(nid(2, 0)).unwrap(), "提交");
+    }
+
+    #[test]
+    fn register_replaces_existing_entry_whole() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(3, 0), Role::Button, "旧名").unwrap();
+        tree.update_states(nid(3, 0), AxStates::DISABLED).unwrap();
+        tree.register(nid(3, 0), Role::Text, "新条目").unwrap();
+        assert_eq!(tree.role(nid(3, 0)).unwrap(), Role::Text);
+        assert_eq!(tree.name(nid(3, 0)).unwrap(), "新条目");
+        assert!(tree.states(nid(3, 0)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn slot_reuse_never_touches_previous_registration() {
+        let mut tree = AccessibilityTree::default();
+        let old = nid(4, 1);
+        let reused = nid(4, 2);
+        tree.register(old, Role::Button, "旧代").unwrap();
+        tree.register(reused, Role::Button, "新代").unwrap();
+        tree.unregister(old).unwrap();
+        assert!(!tree.is_registered(old));
+        assert!(tree.is_registered(reused));
+        assert_eq!(tree.name(reused).unwrap(), "新代");
+    }
+
+    #[test]
+    fn stale_handle_propagates_stale_node() {
+        let mut tree = AccessibilityTree::default();
+        assert!(!tree.is_registered(nid(9, 0)));
+        assert_eq!(tree.role(nid(9, 0)), Err(FormaError::StaleNode));
+        assert_eq!(tree.name(nid(9, 0)), Err(FormaError::StaleNode));
+        assert_eq!(tree.states(nid(9, 0)), Err(FormaError::StaleNode));
+        assert_eq!(tree.unregister(nid(9, 0)), Err(FormaError::StaleNode));
+        assert_eq!(
+            tree.update_states(nid(9, 0), AxStates::FOCUSED),
+            Err(FormaError::StaleNode)
+        );
+        assert_eq!(tree.set_focus(Some(nid(9, 0))), Err(FormaError::StaleNode));
+    }
+
+    #[test]
+    fn tree_update_carries_changes_and_surviving_focus() {
+        let mut tree = AccessibilityTree::default();
+        let btn = nid(5, 0);
+        let label = nid(6, 0);
+        tree.register(btn, Role::Button, "批准").unwrap();
+        tree.register(label, Role::Text, "说明").unwrap();
+        tree.set_focus(Some(btn)).unwrap();
+        tree.update_states(
+            label,
+            AxStates::union(AxStates::READONLY, AxStates::REQUIRED),
+        )
+        .unwrap();
+
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed, vec![btn, label]);
+        assert!(update.removed.is_empty());
+        assert_eq!(update.focus, Some(btn));
+
+        // 取走后暂存清空;等值状态覆写不产生新变更。
+        assert!(tree.take_tree_update().is_none());
+        tree.update_states(
+            label,
+            AxStates::union(AxStates::READONLY, AxStates::REQUIRED),
+        )
+        .unwrap();
+        assert!(tree.take_tree_update().is_none());
+    }
+
+    #[test]
+    fn removal_supersedes_pending_change_and_clears_focus() {
+        let mut tree = AccessibilityTree::default();
+        let a = nid(7, 0);
+        let b = nid(8, 0);
+        tree.register(a, Role::Button, "甲").unwrap();
+        tree.register(b, Role::Switch, "乙").unwrap();
+        tree.set_focus(Some(a)).unwrap();
+        tree.update_states(a, AxStates::CHECKED).unwrap();
+        tree.unregister(a).unwrap();
+
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed, vec![b]);
+        assert_eq!(update.removed, vec![a]);
+        assert_eq!(update.focus, None);
+        assert_eq!(tree.focus(), None);
+    }
+
+    #[test]
+    fn focus_to_unregistered_node_is_rejected() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(10, 0), Role::Button, "目标").unwrap();
+        assert_eq!(tree.set_focus(Some(nid(11, 0))), Err(FormaError::StaleNode));
+        assert_eq!(tree.focus(), None);
+        tree.set_focus(Some(nid(10, 0))).unwrap();
+        assert_eq!(tree.focus(), Some(nid(10, 0)));
+        tree.set_focus(None).unwrap();
+        assert_eq!(tree.focus(), None);
+    }
+
+    #[test]
+    fn role_display_uses_snake_case_names() {
+        assert_eq!(format!("{}", Role::TextInput), "text_input");
+        assert_eq!(format!("{}", Role::ListItem), "list_item");
+        assert_eq!(format!("{}", Role::Button), "button");
+    }
+
+    #[test]
+    fn states_display_lists_active_bits_and_dash_when_empty() {
+        assert_eq!(format!("{}", AxStates::default()), "-");
+        let combo = AxStates::union(
+            AxStates::union(AxStates::FOCUSED, AxStates::DISABLED),
+            AxStates::CHECKED,
+        );
+        assert_eq!(format!("{}", combo), "focused|disabled|checked");
+    }
+
+    #[test]
+    fn interactivity_matrix_matches_p2_contract() {
+        // 交互角色必须过 P2 非空名校验;容器/静态角色不强制。
+        let interactive = [
+            Role::Button,
+            Role::TextInput,
+            Role::Switch,
+            Role::Checkbox,
+            Role::Radio,
+            Role::Link,
+            Role::Slider,
+            Role::Tab,
+        ];
+        let passive = [
+            Role::TabPanel,
+            Role::Dialog,
+            Role::Image,
+            Role::Text,
+            Role::Heading,
+            Role::List,
+            Role::ListItem,
+            Role::Navigation,
+            Role::Generic,
+        ];
+        for role in interactive {
+            assert!(role.is_interactive());
+        }
+        for role in passive {
+            assert!(!role.is_interactive());
+        }
+    }
+
+    #[test]
+    fn reregister_after_removal_yields_change_not_removal() {
+        let mut tree = AccessibilityTree::default();
+        let node = nid(12, 0);
+        tree.register(node, Role::Button, "首次").unwrap();
+        tree.unregister(node).unwrap();
+        tree.register(node, Role::Button, "复生").unwrap();
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed, vec![node]);
+        assert!(update.removed.is_empty());
+    }
+}

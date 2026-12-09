@@ -1,10 +1,10 @@
 //! FormaUI 微内核(Phase 0 / M1,M2 前置基建起步)。
 //!
-//! 十一大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 十二大模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
 //! 帧调度状态机([`schedule`])、SoA 分表脏标记([`dirty`])、代际句柄([`id`])、
 //! 错误分类([`error`])、扩展契约([`extension`])、扩展注册表([`registry`])、
 //! 事务日志([`transaction`])、确定性基元([`determinism`])、
-//! 事件总线三段派发与审批盾([`events`])。
+//! 事件总线三段派发与审批盾([`events`])、无障碍语义树([`accesskit`])。
 //!
 //! 约束:零外部依赖(仅 `core` + `alloc`;`std` 特性只用于 panic 隔离,
 //! 见 core-engine §6);`unsafe_code = deny`;错误统一 [`FormaError`]。
@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+pub mod accesskit;
 pub mod determinism;
 pub mod dirty;
 pub mod error;
@@ -34,6 +35,7 @@ pub use reactive::{Effect, Memo, Owner, ReactiveContext, ReactiveGraph, Signal};
 pub use schedule::{FramePhase, FrameScheduler, PassOutcome};
 pub use tree::{InsertPos, NodeArena};
 
+pub use accesskit::{AccessibilityTree, AxEntry, AxStates, Role, TreeUpdate};
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{
     DispatchReport, EventBus, EventPhase, EventType, InputSource, ListenerId, MAX_EVENT_LISTENERS,
