@@ -78,8 +78,9 @@ call:   {"error":{"code":-32000,"data":{"forma_error":"HitlApprovalRequired"},..
 
 ## WebSocket 适配(M8b 落地)
 
-`ws.rs` 提供最小 RFC 6455 编解码(仅文本/二进制/关闭/ping/pong,不处理分片与
-`permessage-deflate`),宿主示例 `examples/ws_host_demo.rs` 每条**消息**一条报文:
+`ws.rs` 提供最小 RFC 6455 编解码(文本/二进制/关闭/ping/pong;分片按 §5.4 重组,
+控制帧可穿插在分片之间;不做 `permessage-deflate`),宿主示例 `examples/ws_host_demo.rs`
+用有状态 `Connection` 逐事件消费,每条**消息**一条报文:
 
 ```
 ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
@@ -103,10 +104,24 @@ macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
 | tools/list 工具数 | 9 |
 | 破坏性调用被治理门拒绝 | `-32000` + `HitlApprovalRequired` |
 
-单元测试:`ws` 模块 14 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64、分片重组/二进制标志/无起始续帧/控制帧混入/超限/半包)。
+单元测试:`ws` 模块 22 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64、分片重组/二进制标志/无起始续帧/控制帧混入/超限/半包、连接级事件流)。
 
 ### 边界
 
 - 不做 `permessage-deflate`;不做扩展协商;
 - 单连接串行处理(非并发服务器;生产可换 tokio-tungstenite);
 - 与 HTTP 示例共享同一 `handle_request`,治理语义零差异。
+
+### 连接级解码器(`Connection`,M8d)
+
+`decode_message` 适合「一次拿到完整消息」的缓冲;真实 TCP 流用 `Connection`:
+
+- `push(bytes)` 追加到达字节(半包/粘包由内部处理);
+- `poll() -> Result<Option<Event>, &'static str>` 返回 `Text/Binary/Ping/Pong/Close`
+  之一,数据不足返回 `Ok(None)` 并保留缓冲与分片状态;
+- 控制帧允许穿插在分片之间(RFC 6455 §5.4),按到达顺序先于消息返回;
+- 消息超过 `MAX_MESSAGE_BYTES` 或分片结构非法返回 `Err`,宿主应关闭连接;
+- `is_closed()` 在收到 close 帧后为真。
+
+`ws_host_demo` 已改用该解码器:读循环只做 `push`,事件循环按事件类型处理
+(Text/Binary → `handle_request`;Ping → Pong;Close → 回包后退出)。

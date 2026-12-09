@@ -296,6 +296,104 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>, &'static s
     }
 }
 
+/// 连接级事件(按到达顺序;控制帧可穿插在分片之间,RFC 6455 §5.4)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// 完整文本消息(UTF-8 校验由调用方决定是否解析 JSON)。
+    Text(String),
+    /// 完整二进制消息。
+    Binary(Vec<u8>),
+    /// ping(负载由宿主原样回 pong)。
+    Ping(Vec<u8>),
+    /// pong(通常忽略)。
+    Pong(Vec<u8>),
+    /// close(宿主应回 close 并结束连接)。
+    Close,
+}
+
+/// 有状态连接解码器:维护未完成分片,允许控制帧穿插在分片之间。
+///
+/// 与 [`decode_message`] 的区别:后者要求一次调用拿到完整消息且不允许消息内出现控制帧;
+/// 本类型按「到达多少解析多少」工作,适合真实 TCP 流。消息内超过
+/// [`MAX_MESSAGE_BYTES`] 或分片结构非法时返回 `Err`,宿主应关闭连接。
+#[derive(Default)]
+pub struct Connection {
+    buf: Vec<u8>,
+    frag: Option<(bool, Vec<u8>)>,
+    closed: bool,
+}
+
+impl Connection {
+    /// 空连接(尚无收到字节)。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加到达字节;可重复调用(半包/粘包由内部缓冲处理)。
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// 取下一个完整事件;数据不足返回 `Ok(None)`,保持缓冲与分片状态。
+    pub fn poll(&mut self) -> Result<Option<Event>, &'static str> {
+        loop {
+            let Some((frame, used)) = decode_frame(&self.buf) else {
+                return Ok(None);
+            };
+            self.buf.drain(..used);
+            match frame.opcode {
+                Opcode::Text | Opcode::Binary => {
+                    if self.frag.is_some() {
+                        return Err("数据帧打断了未完成的分片消息");
+                    }
+                    let is_binary = frame.opcode == Opcode::Binary;
+                    if frame.fin {
+                        return Ok(Some(self.finish(is_binary, frame.payload)));
+                    }
+                    self.frag = Some((is_binary, frame.payload));
+                }
+                Opcode::Continuation => {
+                    let Some((is_binary, mut payload)) = self.frag.take() else {
+                        return Err("续帧前没有起始数据帧");
+                    };
+                    if payload.len().saturating_add(frame.payload.len()) > MAX_MESSAGE_BYTES {
+                        return Err("消息超过 MAX_MESSAGE_BYTES");
+                    }
+                    payload.extend_from_slice(&frame.payload);
+                    if frame.fin {
+                        return Ok(Some(self.finish(is_binary, payload)));
+                    }
+                    self.frag = Some((is_binary, payload));
+                }
+                Opcode::Ping => return Ok(Some(Event::Ping(frame.payload))),
+                Opcode::Pong => return Ok(Some(Event::Pong(frame.payload))),
+                Opcode::Close => {
+                    self.closed = true;
+                    return Ok(Some(Event::Close));
+                }
+            }
+        }
+    }
+
+    /// 连接是否已收到 close 帧。
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn finish(&self, binary: bool, payload: Vec<u8>) -> Event {
+        if binary {
+            return Event::Binary(payload);
+        }
+        match String::from_utf8(payload) {
+            Ok(text) => Event::Text(text),
+            // 非法 UTF-8 在帧层不 panic:文本消息交给调用方时按替换字符处理前先标记。
+            Err(err) => Event::Binary(err.into_bytes()),
+        }
+    }
+}
+
 /// 把一条**服务端→客户端**消息按 `max_fragment` 字节分片编码(RFC 6455 §5.4)。
 ///
 /// 空消息编码为单个 FIN=1 空帧;`max_fragment` 为 0 时按 1 处理。
@@ -630,5 +728,63 @@ mod tests {
         assert_eq!(base64_encode(b"Ma"), "TWE=");
         assert_eq!(base64_encode(b"M"), "TQ==");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn connection_reassembles_fragments_across_single_byte_pushes() {
+        let first = encode_masked_frame(Opcode::Text, b"hel", [1, 2, 3, 4]);
+        let mut first_fragment = first;
+        // 把首帧改成 FIN=0:首字节 0x81 → 0x01。
+        first_fragment[0] = 0x01;
+        let second = encode_masked_frame(Opcode::Continuation, b"lo", [5, 6, 7, 8]);
+        let mut second_fragment = second;
+        second_fragment[0] = 0x80; // Continuation + FIN=1
+        let mut conn = Connection::new();
+        for byte in first_fragment.iter().chain(second_fragment.iter()) {
+            conn.push(std::slice::from_ref(byte));
+        }
+        assert_eq!(conn.poll().unwrap(), Some(Event::Text("hello".to_owned())));
+        assert_eq!(conn.poll().unwrap(), None);
+    }
+
+    #[test]
+    fn control_frame_between_fragments_is_delivered_before_message() {
+        let mut first = encode_masked_frame(Opcode::Text, b"a", [1, 2, 3, 4]);
+        first[0] = 0x01;
+        let ping = encode_masked_frame(Opcode::Ping, b"p", [9, 9, 9, 9]);
+        let mut last = encode_masked_frame(Opcode::Continuation, b"b", [5, 6, 7, 8]);
+        last[0] = 0x80;
+        let mut conn = Connection::new();
+        conn.push(&first);
+        conn.push(&ping);
+        conn.push(&last);
+        assert_eq!(conn.poll().unwrap(), Some(Event::Ping(b"p".to_vec())));
+        assert_eq!(conn.poll().unwrap(), Some(Event::Text("ab".to_owned())));
+    }
+
+    #[test]
+    fn binary_message_emits_binary_event() {
+        let bytes = encode_masked_frame(Opcode::Binary, &[0, 1, 2], [1, 2, 3, 4]);
+        let mut conn = Connection::new();
+        conn.push(&bytes);
+        assert_eq!(conn.poll().unwrap(), Some(Event::Binary(vec![0, 1, 2])));
+    }
+
+    #[test]
+    fn close_frame_marks_connection_closed() {
+        let bytes = encode_masked_frame(Opcode::Close, &[], [1, 2, 3, 4]);
+        let mut conn = Connection::new();
+        conn.push(&bytes);
+        assert_eq!(conn.poll().unwrap(), Some(Event::Close));
+        assert!(conn.is_closed());
+    }
+
+    #[test]
+    fn connection_continuation_without_start_is_rejected() {
+        let mut bytes = encode_masked_frame(Opcode::Continuation, b"x", [1, 2, 3, 4]);
+        bytes[0] = 0x80;
+        let mut conn = Connection::new();
+        conn.push(&bytes);
+        assert!(conn.poll().is_err());
     }
 }
