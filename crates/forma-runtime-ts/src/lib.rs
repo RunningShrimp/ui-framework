@@ -53,6 +53,90 @@ mod tests {
     }
 
     #[test]
+    fn js_defineview_mounts_declarative_tree() {
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ count: 0 }),
+                  render: (vm) => FormaTS.h(
+                    "view",
+                    { width: 200, height: 120, padding: 8, gap: 4, background: 0 },
+                    FormaTS.h("text", { role: "title", text: "计数器" }),
+                    FormaTS.h("text", { role: "body", text: "n=" + vm.state.count.get() })
+                  ),
+                });
+                const root = app.mount();
+                if (root < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let pixels = runtime.render().unwrap();
+        let opaque = pixels
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] == 255)
+            .count();
+        assert!(opaque > 0, "declarative view must paint opaque pixels");
+    }
+
+    #[test]
+    fn js_defineview_state_change_patches_text_in_place() {
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ count: 0 }),
+                  render: (vm) => FormaTS.h(
+                    "view",
+                    { width: 200, height: 120, padding: 8, background: 0 },
+                    FormaTS.h("text", { role: "body", text: "n=" + vm.state.count.get() })
+                  ),
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let before = runtime.render().unwrap();
+        runtime.eval("app.state.count.set(5);").unwrap();
+        let after = runtime.render().unwrap();
+        assert_ne!(before.rgba, after.rgba, "state change must repaint text");
+    }
+
+    #[test]
+    fn js_defineview_grows_children_on_state_switch() {
+        let runtime = TsRuntime::new(120, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ extra: false }),
+                  render: (vm) => {
+                    const kids = [FormaTS.h("text", { text: "base" })];
+                    if (vm.state.extra.get()) kids.push(FormaTS.h("text", { text: "extra" }));
+                    return FormaTS.h(
+                      "view",
+                      { width: 120, height: 90, background: 0 },
+                      kids[0],
+                      ...kids.slice(1)
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        runtime.render().unwrap();
+        runtime.eval("app.state.extra.set(true);").unwrap();
+        let pixels = runtime.render().unwrap();
+        assert_eq!(pixels.rgba.len(), 120 * 90 * 4);
+    }
+
+    #[test]
     fn script_error_surfaces_as_invalid_operation() {
         let runtime = TsRuntime::new(64, 48);
         let err = runtime.eval("throw new Error('boom');").unwrap_err();

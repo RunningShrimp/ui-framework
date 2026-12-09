@@ -482,8 +482,12 @@ fn parse_role(name: &str) -> Option<Role> {
 }
 
 /// Forma-TS 运行时:QuickJS 上下文 + 桥接状态。
+///
+/// 上下文与全局对象在首次 `eval` 时创建并**跨 eval 持久**(M3:组件脚本
+/// 可以分多步执行,状态与已挂载视图保留在同一 JS 世界里)。
 pub struct TsRuntime {
     state: Rc<RefCell<BridgeState>>,
+    ctx: RefCell<Option<Context>>,
 }
 
 impl TsRuntime {
@@ -492,15 +496,23 @@ impl TsRuntime {
     pub fn new(width: u16, height: u16) -> Self {
         Self {
             state: Rc::new(RefCell::new(BridgeState::new(width, height))),
+            ctx: RefCell::new(None),
         }
     }
 
     /// 执行 Forma-TS 组件脚本(`forma.*` 宿主 API 可用)。
     pub fn eval(&self, script: &str) -> Result<(), FormaError> {
-        let rt = Runtime::new().map_err(js_err)?;
-        let ctx = Context::full(&rt).map_err(js_err)?;
+        let mut slot = self.ctx.borrow_mut();
+        if slot.is_none() {
+            let rt = Runtime::new().map_err(js_err)?;
+            let ctx = Context::full(&rt).map_err(js_err)?;
+            ctx.with(|ctx| install(&ctx, Rc::clone(&self.state)))?;
+            *slot = Some(ctx);
+        }
+        let ctx = slot.as_ref().ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Forma-TS context initialization failed".into(),
+        })?;
         ctx.with(|ctx| -> Result<(), FormaError> {
-            install(&ctx, Rc::clone(&self.state))?;
             // 用户脚本包进 try/catch 并返回错误消息:QuickJS 的 eval 错误
             // Display 不含异常文本,统一走字符串结果回传。
             let wrapped = format!(

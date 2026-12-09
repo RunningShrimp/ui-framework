@@ -113,11 +113,143 @@
     };
   }
 
+  // ---- M3:声明式组件树(h/mount/defineView) -------------------------------
+  // 契约:render 返回 vnode 树({kind, props, children});patch 只做同形更新
+  // 与子节点增长(结构化删除需宿主 removeNode,属 M4);变更统一经
+  // forma.updateNode/setText,不触碰内核树以外状态。
+
+  function h(kind, props) {
+    var children = Array.prototype.slice.call(arguments, 2);
+    return { kind: kind, props: props || {}, children: children };
+  }
+
+  function propsJson(vnode) {
+    var out = {};
+    var keys = Object.keys(vnode.props);
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      if (key === "text" || key === "label") continue;
+      out[key] = vnode.props[key];
+    }
+    return JSON.stringify(out);
+  }
+
+  function createNode(vnode) {
+    var handle = forma.createNode(vnode.kind, propsJson(vnode));
+    if (handle < 0) throw new Error(forma.lastError());
+    if (vnode.kind === "text") {
+      var text = vnode.props.text == null ? "" : String(vnode.props.text);
+      if (forma.setText(handle, text) < 0) throw new Error(forma.lastError());
+    }
+    var children = [];
+    for (var i = 0; i < vnode.children.length; i += 1) {
+      var child = createNode(vnode.children[i]);
+      if (forma.appendChild(handle, child.handle) < 0) throw new Error(forma.lastError());
+      children.push(child);
+    }
+    if (vnode.kind === "button") {
+      var label = vnode.props.label;
+      if (label == null && vnode.children.length && vnode.children[0].kind === "text") {
+        label = vnode.children[0].props.text;
+      }
+      if (forma.setAccessible(handle, "button", label || "button") < 0) {
+        throw new Error(forma.lastError());
+      }
+    }
+    return { vnode: vnode, handle: handle, children: children };
+  }
+
+  function patchNode(tree, vnode) {
+    if (tree.vnode.kind !== vnode.kind) {
+      throw new Error("cannot change node kind at runtime (M3)");
+    }
+    if (forma.updateNode(tree.handle, propsJson(vnode)) < 0) {
+      throw new Error(forma.lastError());
+    }
+    if (vnode.kind === "text") {
+      var text = vnode.props.text == null ? "" : String(vnode.props.text);
+      if (forma.setText(tree.handle, text) < 0) throw new Error(forma.lastError());
+    }
+    var next = [];
+    for (var i = 0; i < vnode.children.length; i += 1) {
+      if (i < tree.children.length) {
+        next.push(patchNode(tree.children[i], vnode.children[i]));
+      } else {
+        var child = createNode(vnode.children[i]);
+        if (forma.appendChild(tree.handle, child.handle) < 0) throw new Error(forma.lastError());
+        next.push(child);
+      }
+    }
+    if (vnode.children.length < tree.children.length) {
+      throw new Error("shrinking children requires M4 structural diff");
+    }
+    tree.vnode = vnode;
+    tree.children = next;
+    return tree;
+  }
+
+  function mount(vnode) {
+    var tree = createNode(vnode);
+    if (forma.finish(tree.handle) < 0) throw new Error(forma.lastError());
+    return {
+      root: tree.handle,
+      patch: function (next) {
+        return patchNode(tree, next).handle;
+      },
+    };
+  }
+
+  function defineView(def) {
+    if (!def || typeof def.render !== "function") {
+      throw new Error("defineView requires {render}");
+    }
+    var initial = typeof def.state === "function" ? def.state() : {};
+    var signals = {};
+    Object.keys(initial).forEach(function (key) {
+      signals[key] = signal(initial[key]);
+    });
+    var vm = {
+      state: signals,
+      set: function (key, value) {
+        if (!signals[key]) throw new Error("unknown state key: " + key);
+        signals[key].set(value);
+      },
+    };
+    var tree = null;
+    var mounted = false;
+    var controller = {
+      vm: vm,
+      state: signals,
+      mount: function (parent) {
+        var node = createNode(def.render(vm));
+        if (parent) {
+          if (forma.appendChild(parent, node.handle) < 0) throw new Error(forma.lastError());
+        }
+        if (forma.finish(node.handle) < 0) throw new Error(forma.lastError());
+        tree = node;
+        mounted = true;
+        return node.handle;
+      },
+      update: function () {
+        if (!mounted) throw new Error("defineView.mount() first");
+        tree = patchNode(tree, def.render(vm));
+      },
+    };
+    // 订阅:render 读取到的信号在变更时触发重渲染(同帧内就地 patch)。
+    effect(function () {
+      def.render(vm);
+      if (mounted) controller.update();
+    });
+    return controller;
+  }
+
   global.FormaTS = {
     signal: signal,
     computed: computed,
     effect: effect,
     defineView: defineView,
     agentAction: agentAction,
+    h: h,
+    mount: mount,
   };
 })(globalThis);
