@@ -15,5 +15,8 @@ forma-engine = { path = "../forma-engine" }
 forma-design = { path = "../forma-design" }
 forma-text = { path = "../forma-text" }
 
+[dev-dependencies]
+forma-rust-dsl = { path = "../forma-rust-dsl" }
+
 [lints]
 workspace = true
