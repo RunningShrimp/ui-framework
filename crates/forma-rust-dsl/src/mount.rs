@@ -5,7 +5,9 @@
 
 use forma_engine::FrameEngine;
 use forma_kernel::{EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, Role};
-use forma_layout::{Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style};
+use forma_layout::{
+    Dimension, Display, FlexDirection, LengthPercentage, Overflow, Point, Rect, Size, Style,
+};
 
 use crate::view::{Direction, Element, Text, View};
 
@@ -112,6 +114,11 @@ fn mount_view(
     match view {
         View::Text(text) => mount_text(engine, parent, text, semantics),
         View::Element(element) => mount_element(engine, parent, element, semantics, actions),
+        View::ScrollView(scroll) => {
+            let node = mount_element(engine, parent, &scroll.to_element(), semantics, actions)?;
+            pin_children_against_shrink(engine, node);
+            Ok(node)
+        }
         View::Button(button) => {
             let node = mount_element(engine, parent, &button.to_element(), semantics, actions)?;
             if let Some(name) = &button.action {
@@ -182,6 +189,18 @@ fn mount_element(
     Ok(node)
 }
 
+/// 滚动内容反压缩:直属子项 `flex-shrink: 0`(契约 §3 宿主适配规则,ADR-007)。
+fn pin_children_against_shrink(engine: &mut FrameEngine, node: NodeId) {
+    let Ok(children) = engine.tree.children(node) else {
+        return;
+    };
+    for child in children {
+        let mut style = engine.styles.get(&child).cloned().unwrap_or_default();
+        style.flex_shrink = 0.0;
+        engine.styles.insert(child, style);
+    }
+}
+
 fn apply_element_style(engine: &mut FrameEngine, node: NodeId, element: &Element) {
     engine.styles.insert(node, element_style(element));
     if let Some(fill) = element.fill {
@@ -217,6 +236,14 @@ fn element_style(element: &Element) -> Style {
                 .height
                 .map_or_else(Dimension::auto, Dimension::length),
         },
+        overflow: if element.overflow_hidden {
+            Point {
+                x: Overflow::Hidden,
+                y: Overflow::Hidden,
+            }
+        } else {
+            Point::default()
+        },
         ..Style::default()
     }
 }
@@ -228,6 +255,7 @@ fn same_kind(old: &View, new: &View) -> bool {
         (View::Text(_), View::Text(_))
             | (View::Element(_), View::Element(_))
             | (View::Button(_), View::Button(_))
+            | (View::ScrollView(_), View::ScrollView(_))
     )
 }
 
@@ -245,6 +273,17 @@ fn diff_view(
         }
         (View::Element(old_element), View::Element(new_element)) => {
             diff_element(engine, old_element, new_element, node, semantics, actions)?;
+        }
+        (View::ScrollView(old_scroll), View::ScrollView(new_scroll)) => {
+            diff_element(
+                engine,
+                &old_scroll.to_element(),
+                &new_scroll.to_element(),
+                node,
+                semantics,
+                actions,
+            )?;
+            pin_children_against_shrink(engine, node);
         }
         (View::Button(old_button), View::Button(new_button)) => {
             // 按钮的节点形状是「容器 + 标签文本」;按展开后的元素做差量。
@@ -319,7 +358,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::view::{Button, Text};
+    use crate::view::{Button, ScrollView, Text};
     use forma_engine::EngineInput;
     use forma_kernel::{InputSource, ReactiveGraph};
     use forma_layout::Point;
@@ -501,5 +540,74 @@ mod tests {
         };
         engine.tick_with_inputs(&graph, root, &[click]).unwrap();
         assert_eq!(hits.get(), 1, "点击经冒泡命中按钮回调");
+    }
+
+    #[test]
+    fn scroll_view_mounts_clipped_container_with_pinned_children() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let props = forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical)
+            .with_name("列表");
+        let view = View::ScrollView(
+            ScrollView::new(props, 100.0)
+                .push(Text::new("一"))
+                .push(Text::new("二")),
+        );
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let style = engine.styles.get(&mounted.root).unwrap();
+        assert_eq!(style.overflow.y, Overflow::Hidden, "容器裁剪溢出");
+        assert_eq!(style.size.height, Dimension::length(100.0));
+        let children = engine.tree.children(mounted.root).unwrap();
+        assert_eq!(children.len(), 2);
+        for child in children {
+            let child_style = engine.styles.get(&child).unwrap();
+            assert_eq!(child_style.flex_shrink, 0.0, "内容子项不压缩");
+        }
+        assert_eq!(mounted.semantics[0].role, Role::Generic);
+        assert_eq!(mounted.semantics[0].name, "列表");
+    }
+
+    #[test]
+    fn wheel_scrolls_mounted_scroll_view() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let props = forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical)
+            .with_name("列表");
+        let view = View::ScrollView(
+            ScrollView::new(props, 100.0)
+                .push(Element::column(0.0).height(80.0))
+                .push(Element::column(0.0).height(80.0)),
+        );
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+        let point = Point { x: 20.0, y: 20.0 };
+        assert!(
+            engine.scroll_wheel(root, point, 40.0).unwrap(),
+            "内容溢出时可滚动"
+        );
+        assert_eq!(engine.scroll.get(&mounted.root), Some(&40.0));
+    }
+
+    #[test]
+    fn update_rewrites_scroll_view_name() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let props = forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical);
+        let mut mounted = mount(
+            &mut engine,
+            Some(root),
+            &View::ScrollView(ScrollView::new(props.clone(), 100.0).push(Text::new("一"))),
+        )
+        .unwrap();
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::ScrollView(
+                ScrollView::new(props.with_name("更新后列表"), 100.0).push(Text::new("一")),
+            ),
+        )
+        .unwrap();
+        assert_eq!(mounted.semantics[0].name, "更新后列表");
     }
 }

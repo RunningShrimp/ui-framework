@@ -7,6 +7,7 @@ description = "FormaUI Forma-Rust 前端:同构 DSL(core-engine §7.2 示例 B �
 publish = false
 
 [dependencies]
+forma-design = { path = "../forma-design" }
 forma-engine = { path = "../forma-engine" }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }

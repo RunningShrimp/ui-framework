@@ -3,6 +3,7 @@
 //! 视图形状是纯数据(无回调、无借用生命周期):构建期零 IO,挂载期一次性
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
+use forma_design::{ScrollOrientation, ScrollViewProps};
 use forma_kernel::Role;
 
 /// 主轴方向(容器子项排列)。
@@ -23,6 +24,8 @@ pub enum View {
     Text(Text),
     /// 按钮快捷件(内部展开为「容器 + 文本」并带默认强调底色)。
     Button(Button),
+    /// 滚动容器快捷件(按 [`ScrollViewProps`] 契约展开为裁剪容器)。
+    ScrollView(ScrollView),
 }
 
 impl From<Element> for View {
@@ -40,6 +43,12 @@ impl From<Text> for View {
 impl From<Button> for View {
     fn from(button: Button) -> Self {
         Self::Button(button)
+    }
+}
+
+impl From<ScrollView> for View {
+    fn from(scroll: ScrollView) -> Self {
+        Self::ScrollView(scroll)
     }
 }
 
@@ -62,6 +71,8 @@ pub struct Element {
     pub width: Option<f32>,
     /// 固定高度(px;`None` 由布局决定)。
     pub height: Option<f32>,
+    /// 是否裁剪溢出内容(滚动容器与浮层用;ADR-007)。
+    pub overflow_hidden: bool,
     /// 子视图。
     pub children: Vec<View>,
 }
@@ -79,6 +90,7 @@ impl Element {
             fill: None,
             width: None,
             height: None,
+            overflow_hidden: false,
             children: Vec::new(),
         }
     }
@@ -140,6 +152,13 @@ impl Element {
     #[must_use]
     pub fn height(mut self, px: f32) -> Self {
         self.height = Some(px);
+        self
+    }
+
+    /// 裁剪溢出内容(滚动容器/浮层;`Overflow::Hidden`)。
+    #[must_use]
+    pub fn clip(mut self) -> Self {
+        self.overflow_hidden = true;
         self
     }
 
@@ -312,5 +331,55 @@ mod tests {
         assert_eq!(TextKind::Title.style(), (20.0, 600, 28.0));
         assert_eq!(TextKind::Body.style(), (14.0, 400, 20.0));
         assert_eq!(TextKind::Caption.style(), (12.0, 400, 18.0));
+    }
+}
+
+/// 滚动容器快捷件:按 [`ScrollViewProps`] 契约展开为「裁剪容器 + 内容子项」。
+///
+/// 挂载期对直属子项清零 `flex-shrink`(内容保持自然尺寸,溢出由裁剪 +
+/// 引擎滚动偏移处理,ADR-007);偏移量为宿主/引擎状态,不属于视图数据。
+#[derive(Clone, Debug)]
+pub struct ScrollView {
+    /// 组件契约(方向/间距/步进/AX 角色与名称)。
+    pub props: ScrollViewProps,
+    /// 视口高度(px;内容超出时滚动)。
+    pub height: f32,
+    /// 内容子项。
+    pub children: Vec<View>,
+}
+
+impl ScrollView {
+    /// 新建滚动容器(视口高度 `height` px)。
+    #[must_use]
+    pub fn new(props: ScrollViewProps, height: f32) -> Self {
+        Self {
+            props,
+            height,
+            children: Vec::new(),
+        }
+    }
+
+    /// 追加内容子项。
+    #[must_use]
+    pub fn push(mut self, child: impl Into<View>) -> Self {
+        self.children.push(child.into());
+        self
+    }
+
+    /// 展开为裁剪容器元素(语义角色与名字来自契约)。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let direction = match self.props.orientation {
+            ScrollOrientation::Horizontal => Direction::Row,
+            ScrollOrientation::Vertical => Direction::Column,
+        };
+        let mut element = Element::new(self.props.ax_role(), self.props.name.clone())
+            .direction(direction)
+            .with_gap(self.props.gap_dp)
+            .padding(self.props.padding_dp)
+            .height(self.height)
+            .clip();
+        element.children = self.children.clone();
+        element
     }
 }

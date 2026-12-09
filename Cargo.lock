@@ -273,6 +273,7 @@ dependencies = [
 name = "forma-rust-dsl"
 version = "0.1.0"
 dependencies = [
+ "forma-design",
  "forma-engine",
  "forma-kernel",
  "forma-layout",
