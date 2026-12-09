@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod dlp;
 pub mod environment;
+pub mod motion;
 pub mod primitives;
 pub mod scroll;
 pub mod state;
@@ -29,6 +30,7 @@ pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
     PointerKind, WindowSizeClass, resolve,
 };
+pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
 pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,

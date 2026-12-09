@@ -4,6 +4,7 @@
 //! 本层只产出**平台无关的视觉指令值**,不接触渲染与几何;因此可被任何后端消费,
 //! 也保证 EI-01(业务禁用硬编码色)。
 
+use crate::motion::MotionPhysicsTable;
 use crate::primitives::{PrimitiveKind, SurfaceRole, TriggerIntent};
 
 /// 语义色板(RGBA8;色彩空间由 L1 适配器在显示时转换)。
@@ -75,8 +76,10 @@ pub struct Tokens {
     pub spacing: SpacingScale,
     /// 字号。
     pub type_scale: TypeScale,
-    /// 动效。
+    /// 动效(时长,毫秒)。
     pub motion: Motion,
+    /// 统一物理弹簧表(空间/效果各三档,§3.3)。
+    pub physics: MotionPhysicsTable,
     /// 控件圆角(dp)。
     pub corner_radius: u16,
     /// 描边宽度(dp)。
@@ -295,6 +298,7 @@ impl DefaultPack {
             standard_ms: 160,
             emphasized_ms: 240,
         },
+        physics: MotionPhysicsTable::liquid_glass(),
         corner_radius: 8,
         border_width: 1,
         focus_ring_width: 2,
@@ -380,6 +384,7 @@ impl CjkPack {
             standard_ms: 180,
             emphasized_ms: 260,
         },
+        physics: MotionPhysicsTable::liquid_glass(),
         corner_radius: 10,
         border_width: 1,
         focus_ring_width: 2,
@@ -451,6 +456,7 @@ impl M3ExpressivePack {
             standard_ms: 200,
             emphasized_ms: 300,
         },
+        physics: MotionPhysicsTable::material3_expressive(),
         corner_radius: 20,
         border_width: 1,
         focus_ring_width: 3,
@@ -562,6 +568,7 @@ impl HighContrastPack {
             standard_ms: 0,
             emphasized_ms: 0,
         },
+        physics: MotionPhysicsTable::web(),
         corner_radius: 4,
         border_width: 2,
         focus_ring_width: 4,
