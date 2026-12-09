@@ -24,8 +24,11 @@ pub mod checkpoint;
 pub mod checkpoints;
 pub mod escalation;
 pub mod git;
+pub mod lease;
 pub mod observations;
 pub mod session;
+pub mod worktree;
+pub mod worktree_tools;
 
 pub use checkpoint::{
     CheckpointCommand, CheckpointProvider, TOOL_CHECKPOINT_CREATE, TOOL_CHECKPOINT_DIFF,
@@ -34,10 +37,16 @@ pub use checkpoint::{
 pub use checkpoints::{Checkpoint, CheckpointRegistry};
 pub use escalation::{EscalationBrief, MAX_BRIEF_TOKENS, brief_from_session};
 pub use git::{GitRepo, SHADOW_REF_PREFIX, ShadowRef, shadow_ref_name};
+pub use lease::{DEFAULT_LEASE_TTL_MS, Lease, LeaseBook, LeaseManager, LeaseStore};
 pub use observations::{
     CollapsedView, KEEP_RECENT_ROUNDS, MAX_SUMMARY_CHARS, Observation, ObservationLog,
 };
 pub use session::{
     BUDGET_WARN_RATIO, EscalationReason, MAX_BUDGET_TOKENS, MAX_SELF_HEAL_RETRIES, MAX_STEPS,
     REPEAT_FINGERPRINT_LIMIT, ReviewVerdict, Session, SessionSnapshot, SessionState, StepOutcome,
+};
+pub use worktree::{MAX_CONCURRENT_WORKTREES, WORKTREE_ROOT, WorktreeEntry, WorktreePool};
+pub use worktree_tools::{
+    TOOL_LEASE_RENEW, TOOL_WORKTREE_ACQUIRE, TOOL_WORKTREE_LIST, TOOL_WORKTREE_RELEASE,
+    WorktreeProvider,
 };

@@ -263,6 +263,8 @@ name = "forma-harness"
 version = "0.1.0"
 dependencies = [
  "forma-kernel",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
