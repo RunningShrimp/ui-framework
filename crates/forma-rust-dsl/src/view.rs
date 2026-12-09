@@ -1,0 +1,307 @@
+//! 声明式视图树 M1(§7.2 示例 B 的构建器子集)。
+//!
+//! 视图形状是纯数据(无回调、无借用生命周期):构建期零 IO,挂载期一次性
+//! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
+
+use forma_kernel::Role;
+
+/// 主轴方向(容器子项排列)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// 横排。
+    Row,
+    /// 纵排。
+    Column,
+}
+
+/// 视图形状。
+#[derive(Clone, Debug)]
+pub enum View {
+    /// 容器元素(布局 + 语义 + 可选底色)。
+    Element(Element),
+    /// 文本叶子。
+    Text(Text),
+    /// 按钮快捷件(内部展开为「容器 + 文本」并带默认强调底色)。
+    Button(Button),
+}
+
+impl From<Element> for View {
+    fn from(element: Element) -> Self {
+        Self::Element(element)
+    }
+}
+
+impl From<Text> for View {
+    fn from(text: Text) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<Button> for View {
+    fn from(button: Button) -> Self {
+        Self::Button(button)
+    }
+}
+
+/// 容器元素:方向/间距/内边距/尺寸/底色 + 语义角色。
+#[derive(Clone, Debug)]
+pub struct Element {
+    /// 无障碍角色(P2 校验:交互角色必须有非空名)。
+    pub role: Role,
+    /// 无障碍名(可空;空名不登记)。
+    pub name: String,
+    /// 主轴方向。
+    pub direction: Direction,
+    /// 子项间距(px)。
+    pub gap: f32,
+    /// 内边距(px,四边等值)。
+    pub padding: f32,
+    /// 底色(非预乘 RGBA8;`None` 不绘制)。
+    pub fill: Option<[u8; 4]>,
+    /// 固定宽度(px;`None` 由布局决定)。
+    pub width: Option<f32>,
+    /// 固定高度(px;`None` 由布局决定)。
+    pub height: Option<f32>,
+    /// 子视图。
+    pub children: Vec<View>,
+}
+
+impl Element {
+    /// 新容器(带语义角色与名字;默认纵排、零间距)。
+    #[must_use]
+    pub fn new(role: Role, name: impl Into<String>) -> Self {
+        Self {
+            role,
+            name: name.into(),
+            direction: Direction::Column,
+            gap: 0.0,
+            padding: 0.0,
+            fill: None,
+            width: None,
+            height: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// 纵排容器(纯布局,无语义名)。
+    #[must_use]
+    pub fn column(gap: f32) -> Self {
+        let mut element = Self::new(Role::Generic, "");
+        element.direction = Direction::Column;
+        element.gap = gap;
+        element
+    }
+
+    /// 横排容器(纯布局,无语义名)。
+    #[must_use]
+    pub fn row(gap: f32) -> Self {
+        let mut element = Self::new(Role::Generic, "");
+        element.direction = Direction::Row;
+        element.gap = gap;
+        element
+    }
+
+    /// 设置主轴方向。
+    #[must_use]
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    /// 设置子项间距。
+    #[must_use]
+    pub fn with_gap(mut self, gap: f32) -> Self {
+        self.gap = gap;
+        self
+    }
+
+    /// 设置内边距。
+    #[must_use]
+    pub fn padding(mut self, padding: f32) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    /// 设置底色。
+    #[must_use]
+    pub fn fill(mut self, rgba: [u8; 4]) -> Self {
+        self.fill = Some(rgba);
+        self
+    }
+
+    /// 设置固定宽度。
+    #[must_use]
+    pub fn width(mut self, px: f32) -> Self {
+        self.width = Some(px);
+        self
+    }
+
+    /// 设置固定高度。
+    #[must_use]
+    pub fn height(mut self, px: f32) -> Self {
+        self.height = Some(px);
+        self
+    }
+
+    /// 追加子视图。
+    #[must_use]
+    pub fn push(mut self, child: impl Into<View>) -> Self {
+        self.children.push(child.into());
+        self
+    }
+}
+
+/// 文本语义档(§3.3 字号阶梯的 M1 固化档;M2 接 DLP `TypeScale`)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum TextKind {
+    /// 标题:20px / 600 / 行高 28。
+    Title,
+    /// 正文:14px / 400 / 行高 20。
+    Body,
+    /// 说明:12px / 400 / 行高 18。
+    Caption,
+}
+
+impl TextKind {
+    /// 字号、字重与行高(px)。
+    #[must_use]
+    pub const fn style(self) -> (f32, u16, f32) {
+        match self {
+            TextKind::Title => (20.0, 600, 28.0),
+            TextKind::Body => (14.0, 400, 20.0),
+            TextKind::Caption => (12.0, 400, 18.0),
+        }
+    }
+}
+
+/// 文本叶子。
+#[derive(Clone, Debug)]
+pub struct Text {
+    /// 语义档。
+    pub kind: TextKind,
+    /// 内容。
+    pub content: String,
+    /// 文字色(非预乘 RGBA8;`None` 沿用默认)。
+    pub color: Option<[u8; 4]>,
+}
+
+impl Text {
+    /// 正文文本。
+    #[must_use]
+    pub fn new(content: impl Into<String>) -> Self {
+        Self {
+            kind: TextKind::Body,
+            content: content.into(),
+            color: None,
+        }
+    }
+
+    /// 标题文本。
+    #[must_use]
+    pub fn title(content: impl Into<String>) -> Self {
+        Self {
+            kind: TextKind::Title,
+            ..Self::new(content)
+        }
+    }
+
+    /// 说明文本。
+    #[must_use]
+    pub fn caption(content: impl Into<String>) -> Self {
+        Self {
+            kind: TextKind::Caption,
+            ..Self::new(content)
+        }
+    }
+
+    /// 设置文字色。
+    #[must_use]
+    pub fn color(mut self, rgba: [u8; 4]) -> Self {
+        self.color = Some(rgba);
+        self
+    }
+}
+
+/// 按钮快捷件(M1:标签 + 强调底色 + 白字;回调在 M2)。
+#[derive(Clone, Debug)]
+pub struct Button {
+    /// 标签(同时作为无障碍名)。
+    pub label: String,
+    /// 底色。
+    pub fill: [u8; 4],
+    /// 文字色。
+    pub label_color: [u8; 4],
+}
+
+impl Button {
+    /// 默认强调色按钮。
+    pub const ACCENT: [u8; 4] = [59, 130, 246, 255];
+    /// 强调色上的前景色。
+    pub const ON_ACCENT: [u8; 4] = [255, 255, 255, 255];
+
+    /// 新按钮(默认强调色)。
+    #[must_use]
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            fill: Self::ACCENT,
+            label_color: Self::ON_ACCENT,
+        }
+    }
+
+    /// 自定义底色。
+    #[must_use]
+    pub fn fill(mut self, rgba: [u8; 4]) -> Self {
+        self.fill = rgba;
+        self
+    }
+
+    /// 展开为「按钮容器 + 文本叶子」(M1 一次性构造,避免挂载期分支)。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        Element::new(Role::Button, self.label.clone())
+            .padding(10.0)
+            .fill(self.fill)
+            .push(Text::new(self.label.clone()).color(self.label_color))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn column_builder_keeps_order_and_gap() {
+        let element = Element::column(8.0)
+            .padding(12.0)
+            .push(Text::title("标题"))
+            .push(Text::new("正文"));
+        assert_eq!(element.direction, Direction::Column);
+        assert_eq!(element.gap, 8.0);
+        assert_eq!(element.padding, 12.0);
+        assert_eq!(element.children.len(), 2);
+    }
+
+    #[test]
+    fn button_expands_to_container_with_label_text() {
+        let element = Button::new("运行").to_element();
+        assert_eq!(element.role, Role::Button);
+        assert_eq!(element.name, "运行");
+        assert_eq!(element.fill, Some(Button::ACCENT));
+        assert_eq!(element.children.len(), 1);
+        let View::Text(text) = &element.children[0] else {
+            panic!("按钮子项应为文本");
+        };
+        assert_eq!(text.content, "运行");
+        assert_eq!(text.color, Some(Button::ON_ACCENT));
+    }
+
+    #[test]
+    fn text_kinds_carry_distinct_type_scale() {
+        assert_eq!(TextKind::Title.style(), (20.0, 600, 28.0));
+        assert_eq!(TextKind::Body.style(), (14.0, 400, 20.0));
+        assert_eq!(TextKind::Caption.style(), (12.0, 400, 18.0));
+    }
+}

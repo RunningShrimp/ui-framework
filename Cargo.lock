@@ -270,6 +270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-rust-dsl"
+version = "0.1.0"
+dependencies = [
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+]
+
+[[package]]
 name = "forma-text"
 version = "0.1.0"
 dependencies = [

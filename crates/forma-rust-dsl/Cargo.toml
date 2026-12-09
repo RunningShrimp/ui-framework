@@ -1,0 +1,15 @@
+[package]
+name = "forma-rust-dsl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI Forma-Rust 前端 M1:同构 DSL(core-engine §7.2 示例 B 的可运行子集)"
+publish = false
+
+[dependencies]
+forma-engine = { path = "../forma-engine" }
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+
+[lints]
+workspace = true
