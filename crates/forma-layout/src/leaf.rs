@@ -1,0 +1,125 @@
+//! 叶子文本测量桥([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md) L318)。
+//!
+//! 红线 2:layout 与 text 彼此禁依赖。协同点是**调度层 Trait 注入**——
+//! 调度层同时持有 `forma-layout` 与 `forma-text`,实现本桥并把
+//! `&mut dyn LeafTextBridge` 交给 [`crate::run_layout_with_text`];
+//! 本 crate 对桥的实现一无所知,只消费 (宽, 高) 数值。
+
+use forma_kernel::NodeId;
+
+/// 叶子文本载荷。
+///
+/// 全 owned:同帧多次问询同一叶子的派生尺寸时,借用桥内缓冲会与
+/// `measure` 的 `&mut self` 冲突;拷贝一份进测量闭包,桥可自由复用。
+pub struct LeafText {
+    /// 文本内容。
+    pub content: String,
+    /// 字号(px)。
+    pub font_size: f32,
+    /// 字重(100–900)。
+    pub weight: u16,
+}
+
+/// 调度层注入的叶子文本桥:内容查询 + 测量,两步分离。
+pub trait LeafTextBridge {
+    /// 返回叶子的文本载荷;`None` = 非文本叶子,维持样式驱动尺寸(L-M1 路径)。
+    fn leaf_text(&mut self, node: NodeId) -> Option<LeafText>;
+
+    /// 测量文本;`available = Some(w)` 为折行约束,`None` 为自然测量。
+    /// 返回 (宽, 高)。
+    fn measure(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: u16,
+        available: Option<f32>,
+    ) -> (f32, f32);
+}
+
+/// 行为化测试桩:文本表驱动,固定度量(每字符 0.5×字号行宽,行高 1.4×)。
+#[cfg(test)]
+pub(crate) struct MockBridge {
+    texts: std::collections::BTreeMap<NodeId, String>,
+    calls: usize,
+}
+
+#[cfg(test)]
+impl MockBridge {
+    pub(crate) fn new(texts: std::collections::BTreeMap<NodeId, String>) -> Self {
+        Self { texts, calls: 0 }
+    }
+
+    pub(crate) fn calls(&self) -> usize {
+        self.calls
+    }
+}
+
+#[cfg(test)]
+impl LeafTextBridge for MockBridge {
+    fn leaf_text(&mut self, node: NodeId) -> Option<LeafText> {
+        self.texts.get(&node).map(|content| LeafText {
+            content: content.clone(),
+            font_size: 16.0,
+            weight: 400,
+        })
+    }
+
+    fn measure(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        _weight: u16,
+        available: Option<f32>,
+    ) -> (f32, f32) {
+        self.calls += 1;
+        let chars = text.chars().count() as f32;
+        let line_w = chars * font_size * 0.5;
+        match available {
+            Some(w) if line_w > w => {
+                let lines = (line_w / w).ceil();
+                (w, lines * font_size * 1.4)
+            }
+            _ => (line_w, font_size * 1.4),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn bridge_round_trips_text_and_measurement() {
+        let mut bridge = MockBridge::new(
+            std::iter::once((
+                NodeId {
+                    index: 1,
+                    generation: 0,
+                },
+                "hello".into(),
+            ))
+            .collect(),
+        );
+        let q = bridge
+            .leaf_text(NodeId {
+                index: 1,
+                generation: 0,
+            })
+            .unwrap();
+        assert_eq!(q.content, "hello");
+        let (w, h) = bridge.measure(&q.content, q.font_size, q.weight, None);
+        assert!((w - 40.0).abs() < 0.01, "5 字符×16×0.5 = 40");
+        assert!((h - 22.4).abs() < 0.01);
+    }
+
+    #[test]
+    fn bridge_wraps_under_constraint() {
+        let mut bridge = MockBridge::new(std::collections::BTreeMap::new());
+        let (w, h) = bridge.measure("hello world", 16.0, 400, Some(40.0));
+        assert!(w <= 40.0 + 0.01);
+        assert!(h > 16.0 * 1.4, "折行后高 > 单行");
+        assert_eq!(bridge.calls(), 1);
+    }
+}

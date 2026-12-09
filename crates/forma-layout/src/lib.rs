@@ -13,8 +13,10 @@
 
 pub mod cache;
 pub mod clamp;
+pub mod leaf;
 pub mod world;
 
 pub use cache::{LayoutCacheTable, hit_test};
 pub use clamp::{ContentClamp, content_clamp};
-pub use world::{StyleTable, run_layout};
+pub use leaf::{LeafText, LeafTextBridge};
+pub use world::{StyleTable, run_layout, run_layout_with_text};

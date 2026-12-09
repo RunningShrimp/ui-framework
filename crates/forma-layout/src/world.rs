@@ -5,6 +5,7 @@
 //! L-M1 叶子无文本测量(空测量闭包,样式驱动尺寸);L-M2 接 Parley。
 
 use crate::cache::LayoutCacheTable;
+use crate::leaf::LeafTextBridge;
 use core::cell::Cell;
 use forma_kernel::{FormaError, NodeArena, NodeId};
 use std::collections::BTreeMap;
@@ -35,16 +36,18 @@ fn unpack(id: TaffyNodeId) -> NodeId {
 }
 
 /// 树 + 风格表 + 缓存表的三方借用合体,实现全部 Taffy 树 Trait。
-pub(crate) struct LayoutWorld<'a> {
+pub(crate) struct LayoutWorld<'a, 'b> {
     tree: &'a NodeArena,
     styles: &'a StyleTable,
     cache: &'a mut LayoutCacheTable,
+    /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
+    leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
     /// 遍历途中 `children()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
     /// `run_layout` 收口成 `Err(FormaError::StaleNode)`。
     broken: Cell<bool>,
 }
 
-impl LayoutWorld<'_> {
+impl LayoutWorld<'_, '_> {
     fn kernel_id(&self, id: TaffyNodeId) -> NodeId {
         unpack(id)
     }
@@ -55,7 +58,7 @@ impl LayoutWorld<'_> {
     }
 }
 
-impl TraversePartialTree for LayoutWorld<'_> {
+impl TraversePartialTree for LayoutWorld<'_, '_> {
     type ChildIter<'a>
         = std::vec::IntoIter<TaffyNodeId>
     where
@@ -103,7 +106,7 @@ impl TraversePartialTree for LayoutWorld<'_> {
     }
 }
 
-impl LayoutPartialTree for LayoutWorld<'_> {
+impl LayoutPartialTree for LayoutWorld<'_, '_> {
     type CoreContainerStyle<'a>
         = Style
     where
@@ -130,8 +133,36 @@ impl LayoutPartialTree for LayoutWorld<'_> {
             self.cache.unrounded.insert(kernel_id, Layout::new());
             return LayoutOutput::from_outer_size(Size::ZERO);
         }
-        // 叶子(L-M1 无子节点):样式驱动尺寸,空测量闭包;L-M2 在此接 Parley 文本测量。
+        // 叶子:桥有文本载荷则文本驱动测量(L-M3);否则样式驱动(空测量,L-M1 路径)。
+        // 闭包是 FnOnce:桥可 move 进去调 &mut measure,测完即弃。
         if self.tree.child_count(kernel_id).unwrap_or(0) == 0 {
+            let query = self
+                .leaf_bridge
+                .as_deref_mut()
+                .and_then(|bridge| bridge.leaf_text(kernel_id));
+            if let (Some(query), Some(bridge)) = (query, self.leaf_bridge.as_deref_mut()) {
+                return compute_leaf_layout(
+                    inputs,
+                    &style,
+                    |_, _| 0.0,
+                    |known, available| {
+                        // 确定宽 > 折行约束;否则自然测量。available_space 兜底父约束。
+                        let width = known
+                            .width
+                            .or(match available.width {
+                                AvailableSpace::Definite(w) => Some(w),
+                                _ => None,
+                            })
+                            .filter(|w| *w > 0.0);
+                        let (w, h) =
+                            bridge.measure(&query.content, query.font_size, query.weight, width);
+                        Size {
+                            width: w,
+                            height: h,
+                        }
+                    },
+                );
+            }
             return compute_leaf_layout(inputs, &style, |_, _| 0.0, |_, _| Size::ZERO);
         }
         // 容器:按 display 分派三种算法(§4.4)。
@@ -143,9 +174,9 @@ impl LayoutPartialTree for LayoutWorld<'_> {
     }
 }
 
-impl TraverseTree for LayoutWorld<'_> {}
+impl TraverseTree for LayoutWorld<'_, '_> {}
 
-impl LayoutFlexboxContainer for LayoutWorld<'_> {
+impl LayoutFlexboxContainer for LayoutWorld<'_, '_> {
     type FlexboxContainerStyle<'a>
         = Style
     where
@@ -164,7 +195,7 @@ impl LayoutFlexboxContainer for LayoutWorld<'_> {
     }
 }
 
-impl LayoutGridContainer for LayoutWorld<'_> {
+impl LayoutGridContainer for LayoutWorld<'_, '_> {
     type GridContainerStyle<'a>
         = Style
     where
@@ -183,7 +214,7 @@ impl LayoutGridContainer for LayoutWorld<'_> {
     }
 }
 
-impl LayoutBlockContainer for LayoutWorld<'_> {
+impl LayoutBlockContainer for LayoutWorld<'_, '_> {
     type BlockContainerStyle<'a>
         = Style
     where
@@ -202,7 +233,7 @@ impl LayoutBlockContainer for LayoutWorld<'_> {
     }
 }
 
-impl CacheTree for LayoutWorld<'_> {
+impl CacheTree for LayoutWorld<'_, '_> {
     fn cache_get(
         &self,
         node_id: TaffyNodeId,
@@ -240,7 +271,7 @@ impl CacheTree for LayoutWorld<'_> {
     }
 }
 
-impl RoundTree for LayoutWorld<'_> {
+impl RoundTree for LayoutWorld<'_, '_> {
     fn get_unrounded_layout(&self, node_id: TaffyNodeId) -> Layout {
         self.cache
             .unrounded_layout(self.kernel_id(node_id))
@@ -265,6 +296,19 @@ pub fn run_layout(
     styles: &StyleTable,
     cache: &mut LayoutCacheTable,
 ) -> Result<(), FormaError> {
+    run_layout_with_text(tree, root, viewport, styles, cache, None)
+}
+
+/// 同 [`run_layout`],另注入叶子文本桥(L-M3):文本叶子改走桥测量
+/// (§4.4 L318 调度层 Trait 注入,layout/text 彼此零依赖)。
+pub fn run_layout_with_text(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    cache: &mut LayoutCacheTable,
+    leaf_bridge: Option<&mut dyn LeafTextBridge>,
+) -> Result<(), FormaError> {
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
 
@@ -272,6 +316,7 @@ pub fn run_layout(
         tree,
         styles,
         cache,
+        leaf_bridge,
         broken: Cell::new(false),
     };
     // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
@@ -382,5 +427,111 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // L-M3:文本叶子经桥测量驱动尺寸,样式表不再需要显式 width/height。
+    #[test]
+    fn text_leaf_sizes_from_bridge_measurement() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        );
+        let text_node = tree.create_node();
+        tree.insert_child(root, text_node, InsertPos::Append)
+            .unwrap();
+        styles.insert(
+            text_node,
+            Style {
+                // 关交叉轴 stretch,宽度才反映测量结果而非父宽拉伸。
+                align_self: Some(taffy::AlignSelf::FlexStart),
+                ..Style::default()
+            },
+        ); // 无显式尺寸,全靠文本
+
+        let mut texts = std::collections::BTreeMap::new();
+        texts.insert(text_node, "hello".to_string());
+        let mut bridge = crate::leaf::MockBridge::new(texts);
+
+        let mut cache = LayoutCacheTable::new();
+        run_layout_with_text(
+            &tree,
+            root,
+            Size {
+                width: 200.0,
+                height: 200.0,
+            },
+            &styles,
+            &mut cache,
+            Some(&mut bridge),
+        )
+        .unwrap();
+
+        // MockBridge:5 字符 × 16 × 0.5 = 40 宽,16 × 1.4 = 22.4 高。
+        let text_layout = cache.final_layout(text_node).unwrap();
+        assert!((text_layout.size.width - 40.0).abs() < 0.01);
+        assert!((text_layout.size.height - 22.0).abs() < 0.01); // 22.4 取整
+        assert!(bridge.calls() >= 1, "桥测量至少被问询一次");
+    }
+
+    // L-M3:桥缺位(普通 run_layout)或非文本叶子时,维持 L-M1 样式驱动路径。
+    #[test]
+    fn leaf_without_bridge_keeps_style_driven_size() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        );
+        let boxed = tree.create_node();
+        tree.insert_child(root, boxed, InsertPos::Append).unwrap();
+        let mut texts = std::collections::BTreeMap::new();
+        texts.insert(boxed, "hello".to_string());
+        styles.insert(
+            boxed,
+            Style {
+                size: Size {
+                    width: Dimension::length(80.0),
+                    height: Dimension::length(30.0),
+                },
+                ..Style::default()
+            },
+        );
+
+        let mut cache = LayoutCacheTable::new();
+        run_layout(
+            &tree,
+            root,
+            Size {
+                width: 200.0,
+                height: 200.0,
+            },
+            &styles,
+            &mut cache,
+        )
+        .unwrap();
+
+        let layout = cache.final_layout(boxed).unwrap();
+        assert!((layout.size.width - 80.0).abs() < 0.01);
+        assert!((layout.size.height - 30.0).abs() < 0.01);
     }
 }
