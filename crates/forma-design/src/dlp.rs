@@ -111,6 +111,72 @@ impl VisualState {
     }
 }
 
+/// 焦点指示器的绘制方式(§3.3 第 5 维)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum FocusKind {
+    /// 单描边环。
+    Ring,
+    /// 双描边环(Fluent 风格:内描边 + 外描边)。
+    DoubleRing,
+    /// 强调色外晕(Apple 风格)。
+    Glow,
+    /// 虚线框(高对比/复古风格)。
+    Dashed,
+}
+
+/// 焦点外观(DLP 输出;平台适配器据此绘制)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FocusStyle {
+    /// 绘制方式。
+    pub kind: FocusKind,
+    /// 环宽(dp)。
+    pub width: u16,
+    /// 与节点边缘的偏移(dp)。
+    pub offset: u16,
+    /// 环颜色。
+    pub color: [u8; 4],
+}
+
+/// 对话框主行动按钮位置(§3.3 第 4 维:PrimaryTrailing = 主按钮在右)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ButtonOrder {
+    /// 主行动在尾侧(Windows/GNOME/macOS 习惯:取消在左、确认在右)。
+    PrimaryTrailing,
+    /// 主行动在首侧(部分 Android 习惯)。
+    PrimaryLeading,
+}
+
+/// 主修饰键映射。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum PrimaryModifier {
+    /// Command。
+    Cmd,
+    /// Control。
+    Ctrl,
+}
+
+/// 滚动越界物理。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ScrollPhysics {
+    /// 橡皮筋回弹(Apple)。
+    RubberBand,
+    /// 边缘发光(Android 12+)。
+    EdgeGlow,
+    /// 硬夹紧(GNOME/Web 默认)。
+    Clamp,
+}
+
+/// 解剖模板与文化规则(§3.3 第 4 维)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct Anatomy {
+    /// 对话框按钮序。
+    pub button_order: ButtonOrder,
+    /// 主修饰键。
+    pub primary_modifier: PrimaryModifier,
+    /// 滚动越界物理。
+    pub scroll_physics: ScrollPhysics,
+}
+
 /// 原语的视觉槽位指令(DLP 输出;渲染层直接消费)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SlotDirective {
@@ -152,6 +218,47 @@ pub trait DesignLanguagePack {
     ) -> SlotDirective;
     /// 解析角色材质;`tier` 已由环境(EI-04)降级后传入。
     fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec;
+
+    /// 解析焦点外观(默认:单描边环,取 Token 的环宽与环色)。
+    fn focus_style(&self) -> FocusStyle {
+        let t = self.tokens();
+        FocusStyle {
+            kind: FocusKind::Ring,
+            width: t.focus_ring_width,
+            offset: 2,
+            color: t.colors.focus_ring,
+        }
+    }
+
+    /// 解剖与文化规则(默认:主按钮在尾侧、Ctrl、硬夹紧滚动)。
+    fn anatomy(&self) -> Anatomy {
+        Anatomy {
+            button_order: ButtonOrder::PrimaryTrailing,
+            primary_modifier: PrimaryModifier::Ctrl,
+            scroll_physics: ScrollPhysics::Clamp,
+        }
+    }
+
+    /// 按降级档位解析表面颜色(§3.3 四级强制降级):
+    /// `Full/Balanced` 用材质色,`Solid` 退纯色,`HighContrast` 黑/白实色。
+    fn material_color(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> [u8; 4] {
+        match tier {
+            crate::primitives::MaterialTier::Full | crate::primitives::MaterialTier::Balanced => {
+                self.material(role, tier).color
+            }
+            crate::primitives::MaterialTier::Solid => {
+                let t = self.tokens();
+                match role {
+                    SurfaceRole::Canvas => t.colors.background,
+                    _ => t.colors.surface,
+                }
+            }
+            crate::primitives::MaterialTier::HighContrast => match role {
+                SurfaceRole::Elevated => [255, 255, 255, 255],
+                _ => [0, 0, 0, 255],
+            },
+        }
+    }
 }
 
 /// 中性浅色皮肤(默认)。
@@ -309,6 +416,259 @@ impl DesignLanguagePack for CjkPack {
     }
 }
 
+/// Android Material 3 Expressive 皮肤(§3.3 官方五包之一的最小面):
+/// 紫调主色、20dp 胶囊圆角、双描边焦点、EdgeGlow 滚动。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct M3ExpressivePack;
+
+impl M3ExpressivePack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [255, 251, 254, 255],
+            surface: [255, 251, 254, 255],
+            elevated: [240, 234, 246, 255],
+            text: [28, 27, 31, 255],
+            text_muted: [73, 69, 79, 255],
+            accent: [103, 80, 164, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [179, 38, 30, 255],
+            border: [121, 116, 126, 255],
+            focus_ring: [103, 80, 164, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 22,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 200,
+            emphasized_ms: 300,
+        },
+        corner_radius: 20,
+        border_width: 1,
+        focus_ring_width: 3,
+    };
+}
+
+impl DesignLanguagePack for M3ExpressivePack {
+    fn id(&self) -> &'static str {
+        "dlp-android-m3e"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        let t = Self::TOKENS;
+        let c = t.colors;
+        let disabled = state == VisualState::Disabled;
+        let (fill, foreground) = match kind {
+            PrimitiveKind::Surface(SurfaceRole::Canvas) => (c.background, c.text),
+            PrimitiveKind::Surface(_) => (c.surface, c.text),
+            PrimitiveKind::ActionTrigger => match intent {
+                Some(TriggerIntent::Destructive) if !disabled => (c.danger, c.on_accent),
+                Some(TriggerIntent::Primary) if !disabled => (c.accent, c.on_accent),
+                _ => (c.elevated, c.text),
+            },
+            _ => (c.surface, c.text),
+        };
+        let fill = if disabled { dim(fill) } else { fill };
+        let border = if state == VisualState::Hover && kind.is_interactive() {
+            c.focus_ring
+        } else {
+            c.border
+        };
+        SlotDirective {
+            fill,
+            foreground,
+            border,
+            radius: t.corner_radius,
+            padding: t.spacing.md,
+            focus_ring: false,
+        }
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        let color = match role {
+            SurfaceRole::Canvas => self.tokens().colors.background,
+            SurfaceRole::Chrome | SurfaceRole::Elevated => self.tokens().colors.elevated,
+            SurfaceRole::Transient | SurfaceRole::Scrim => self.tokens().colors.surface,
+        };
+        MaterialSpec { tier, color }
+    }
+
+    fn focus_style(&self) -> FocusStyle {
+        FocusStyle {
+            kind: FocusKind::DoubleRing,
+            width: 2,
+            offset: 2,
+            color: self.tokens().colors.focus_ring,
+        }
+    }
+
+    fn anatomy(&self) -> Anatomy {
+        Anatomy {
+            button_order: ButtonOrder::PrimaryTrailing,
+            primary_modifier: PrimaryModifier::Ctrl,
+            scroll_physics: ScrollPhysics::EdgeGlow,
+        }
+    }
+}
+
+/// 高对比皮肤(轴 4:Forced Colors/高对比模式):黑底白字、黄强调、4dp 实线焦点。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HighContrastPack;
+
+impl HighContrastPack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [0, 0, 0, 255],
+            surface: [0, 0, 0, 255],
+            elevated: [32, 32, 32, 255],
+            text: [255, 255, 255, 255],
+            text_muted: [210, 210, 210, 255],
+            accent: [255, 212, 0, 255],
+            on_accent: [0, 0, 0, 255],
+            danger: [255, 110, 110, 255],
+            border: [255, 255, 255, 255],
+            focus_ring: [255, 255, 255, 255],
+        },
+        spacing: SpacingScale {
+            xs: 8,
+            sm: 12,
+            md: 16,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 16,
+            title: 24,
+            caption: 14,
+            line_height_pct: 150,
+        },
+        motion: Motion {
+            standard_ms: 0,
+            emphasized_ms: 0,
+        },
+        corner_radius: 4,
+        border_width: 2,
+        focus_ring_width: 4,
+    };
+}
+
+impl DesignLanguagePack for HighContrastPack {
+    fn id(&self) -> &'static str {
+        "dlp-high-contrast"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        let t = Self::TOKENS;
+        let c = t.colors;
+        let disabled = state == VisualState::Disabled;
+        let (fill, foreground) = match kind {
+            PrimitiveKind::Surface(_) => (c.background, c.text),
+            PrimitiveKind::ActionTrigger => match intent {
+                Some(TriggerIntent::Destructive) if !disabled => (c.danger, c.on_accent),
+                Some(TriggerIntent::Primary) if !disabled => (c.accent, c.on_accent),
+                _ => (c.elevated, c.text),
+            },
+            _ => (c.surface, c.text),
+        };
+        let fill = if disabled { dim(fill) } else { fill };
+        SlotDirective {
+            fill,
+            foreground,
+            border: c.border,
+            radius: t.corner_radius,
+            padding: t.spacing.md,
+            focus_ring: true,
+        }
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        MaterialSpec {
+            tier,
+            color: self.material_color(role, tier),
+        }
+    }
+
+    fn focus_style(&self) -> FocusStyle {
+        FocusStyle {
+            kind: FocusKind::Ring,
+            width: 4,
+            offset: 3,
+            color: self.tokens().colors.focus_ring,
+        }
+    }
+
+    fn anatomy(&self) -> Anatomy {
+        Anatomy {
+            button_order: ButtonOrder::PrimaryLeading,
+            primary_modifier: PrimaryModifier::Ctrl,
+            scroll_physics: ScrollPhysics::Clamp,
+        }
+    }
+}
+
+/// 按 id 查内置皮肤包(未知 id 返回 `None`)。
+#[must_use]
+pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
+    static DEFAULT: DefaultPack = DefaultPack;
+    static CJK: CjkPack = CjkPack;
+    static M3: M3ExpressivePack = M3ExpressivePack;
+    static HIGH_CONTRAST: HighContrastPack = HighContrastPack;
+    match id {
+        "dlp-default" => Some(&DEFAULT),
+        "dlp-cjk" => Some(&CJK),
+        "dlp-android-m3e" => Some(&M3),
+        "dlp-high-contrast" => Some(&HIGH_CONTRAST),
+        _ => None,
+    }
+}
+
+/// WCAG 2.x 相对亮度。
+fn relative_luminance(color: [u8; 4]) -> f32 {
+    fn channel(value: u8) -> f32 {
+        let s = f32::from(value) / 255.0;
+        if s <= 0.039_28 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+/// 两色对比度(1.0..=21.0;高对比皮肤按 WCAG AA 校验用)。
+#[must_use]
+pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (high, low) = if la >= lb { (la, lb) } else { (lb, la) };
+    (high + 0.05) / (low + 0.05)
+}
+
 /// 禁用态颜色压暗(75%)。
 fn dim(color: [u8; 4]) -> [u8; 4] {
     [
@@ -399,6 +759,75 @@ mod tests {
         assert_eq!(
             VisualState::from_phase(crate::state::ActionPhase::Idle, false),
             VisualState::Rest
+        );
+    }
+}
+#[cfg(test)]
+mod m2_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::primitives::{MaterialTier, SurfaceRole};
+
+    #[test]
+    fn pack_lookup_resolves_builtin_ids() {
+        assert_eq!(
+            pack("dlp-default").map(DesignLanguagePack::id),
+            Some("dlp-default")
+        );
+        assert_eq!(
+            pack("dlp-android-m3e").map(DesignLanguagePack::id),
+            Some("dlp-android-m3e")
+        );
+        assert!(pack("dlp-unknown").is_none());
+    }
+
+    #[test]
+    fn m3_pack_uses_capsule_radius_and_expressive_accent() {
+        let t = M3ExpressivePack.tokens();
+        assert_eq!(t.corner_radius, 20);
+        assert_eq!(t.colors.accent, [103, 80, 164, 255]);
+        assert_eq!(M3ExpressivePack.focus_style().kind, FocusKind::DoubleRing);
+    }
+
+    #[test]
+    fn material_degradation_walks_to_solid_then_high_contrast() {
+        let p = DefaultPack;
+        let solid = p.material_color(SurfaceRole::Canvas, MaterialTier::Solid);
+        assert_eq!(solid, p.tokens().colors.background);
+        let hc = p.material_color(SurfaceRole::Canvas, MaterialTier::HighContrast);
+        assert_eq!(hc, [0, 0, 0, 255]);
+        let hc_elevated = p.material_color(SurfaceRole::Elevated, MaterialTier::HighContrast);
+        assert_eq!(hc_elevated, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn high_contrast_pack_meets_wcag_aa_for_text() {
+        let t = HighContrastPack.tokens();
+        assert!(contrast_ratio(t.colors.text, t.colors.background) >= 7.0);
+        assert!(contrast_ratio(t.colors.on_accent, t.colors.accent) >= 4.5);
+    }
+
+    #[test]
+    fn focus_styles_differ_between_packs() {
+        assert_eq!(DefaultPack.focus_style().kind, FocusKind::Ring);
+        assert_eq!(M3ExpressivePack.focus_style().kind, FocusKind::DoubleRing);
+        assert_eq!(HighContrastPack.focus_style().width, 4);
+    }
+
+    #[test]
+    fn anatomy_declares_platform_idioms() {
+        assert_eq!(
+            DefaultPack.anatomy().primary_modifier,
+            PrimaryModifier::Ctrl
+        );
+        assert_eq!(
+            M3ExpressivePack.anatomy().scroll_physics,
+            ScrollPhysics::EdgeGlow
+        );
+        assert_eq!(
+            HighContrastPack.anatomy().button_order,
+            ButtonOrder::PrimaryLeading
         );
     }
 }

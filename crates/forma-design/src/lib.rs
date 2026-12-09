@@ -21,8 +21,9 @@ pub mod state;
 pub mod typography;
 
 pub use dlp::{
-    CjkPack, Colors, DefaultPack, DesignLanguagePack, MaterialSpec, Motion, SlotDirective,
-    SpacingScale, Tokens, TypeScale, VisualState,
+    Anatomy, ButtonOrder, CjkPack, Colors, DefaultPack, DesignLanguagePack, FocusKind, FocusStyle,
+    HighContrastPack, M3ExpressivePack, MaterialSpec, Motion, PrimaryModifier, ScrollPhysics,
+    SlotDirective, SpacingScale, Tokens, TypeScale, VisualState, contrast_ratio, pack,
 };
 pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
