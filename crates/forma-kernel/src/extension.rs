@@ -29,6 +29,28 @@ pub struct Rect {
     pub height: f32,
 }
 
+impl Rect {
+    /// 求两矩形交集;不相交或参与矩形为空时返回 [`None`](Option::None)。
+    ///
+    /// 依据 ADR-007:场景项裁剪矩形以交集传播(设备像素,左上原点)。
+    #[must_use]
+    pub fn intersect(self, other: Rect) -> Option<Rect> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        })
+    }
+}
+
 /// 尺寸(泛型承载 `Option<f32>` 已知约束或确定值)。
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Size<T> {
@@ -91,6 +113,8 @@ pub enum SceneItem {
         rect: Rect,
         /// 非预乘 RGBA8。
         rgba: [u8; 4],
+        /// 裁剪矩形(设备像素,ADR-007;`None` 表示无裁剪)。
+        clip: Option<Rect>,
     },
     /// 具名矢量路径(文本字形轮廓/矢量图形;坐标为设备像素)。
     Path {
@@ -98,6 +122,8 @@ pub enum SceneItem {
         path: crate::paint::Path,
         /// 非预乘 RGBA8。
         rgba: [u8; 4],
+        /// 裁剪矩形(设备像素,ADR-007;`None` 表示无裁剪)。
+        clip: Option<Rect>,
     },
 }
 

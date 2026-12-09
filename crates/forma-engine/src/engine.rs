@@ -11,7 +11,9 @@ use forma_kernel::{
     LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
     RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock, run_layout_passes,
 };
-use forma_layout::{LayoutCacheTable, LeafText, Point, Size, StyleTable, run_layout_with_text};
+use forma_layout::{
+    LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
+};
 use forma_text::{FontStack, TextEngine, TextStyleSpec};
 
 use crate::bridge::TextBridgeAdapter;
@@ -73,6 +75,8 @@ pub struct FrameEngine {
     pub colors: BTreeMap<NodeId, [u8; 4]>,
     /// 文本节点字形轮廓缓存(节点 → 绝对坐标路径;P3 后刷新,P5 消费)。
     pub glyphs: BTreeMap<NodeId, Vec<forma_kernel::Path>>,
+    /// 滚动偏移表(节点 → 垂直偏移 px;P5 绘制与命中平移,ADR-007)。
+    pub scroll: BTreeMap<NodeId, f32>,
     /// 已渲染帧号。
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
@@ -101,9 +105,28 @@ impl FrameEngine {
             last_report: None,
             colors: BTreeMap::new(),
             glyphs: BTreeMap::new(),
+            scroll: BTreeMap::new(),
             frame: 0,
             prev_snapshot: None,
         }
+    }
+
+    /// 设置节点的滚动偏移(垂直 px,ADR-007;节点须存在)。
+    ///
+    /// 偏移只平移该节点子树的绘制与命中;负值钳制为 0。
+    pub fn set_scroll_offset(&mut self, node: NodeId, offset: f32) -> Result<(), FormaError> {
+        if self.tree.children(node).is_err() {
+            return Err(FormaError::InvalidOperation {
+                reason: "scroll target node does not exist".into(),
+            });
+        }
+        let clamped = if offset.is_finite() {
+            offset.max(0.0)
+        } else {
+            0.0
+        };
+        self.scroll.insert(node, clamped);
+        Ok(())
     }
 
     /// 注册/更新叶子文本载荷(详设 §4)。
@@ -182,18 +205,20 @@ impl FrameEngine {
     /// 录制场景帧(P5):遍历树,把颜色表命中的节点按绝对矩形展开(§5.2)。
     pub fn record_scene(&self, root: NodeId) -> Result<RecordedSceneFrame, FormaError> {
         let mut items = Vec::new();
-        self.collect_scene(root, 0.0, 0.0, &mut items)?;
+        self.collect_scene(root, 0.0, 0.0, None, &mut items)?;
         Ok(RecordedSceneFrame {
             frame_index: self.frame,
             items,
         })
     }
 
+    /// 场景收集(P5,ADR-007):沿祖先溢出裁剪矩形求交,并按滚动表平移子树。
     fn collect_scene(
         &self,
         node: NodeId,
         origin_x: f32,
         origin_y: f32,
+        clip: Option<Rect>,
         items: &mut Vec<SceneItem>,
     ) -> Result<(), FormaError> {
         let layout = self.cache.final_layout(node);
@@ -206,6 +231,12 @@ impl FrameEngine {
             ),
             None => (origin_x, origin_y, 0.0, 0.0),
         };
+        let node_rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
         let glyph_paths = self.glyphs.get(&node);
         if glyph_paths.is_none()
             && width > 0.0
@@ -214,13 +245,9 @@ impl FrameEngine {
             && rgba[3] > 0
         {
             items.push(SceneItem::Rect {
-                rect: Rect {
-                    x,
-                    y,
-                    width,
-                    height,
-                },
+                rect: node_rect,
                 rgba: *rgba,
+                clip,
             });
         }
         if let Some(paths) = glyph_paths {
@@ -230,12 +257,32 @@ impl FrameEngine {
                     items.push(SceneItem::Path {
                         path: path.clone(),
                         rgba,
+                        clip,
                     });
                 }
             }
         }
+        // 溢出裁剪:节点样式 overflow 非 Visible 时,子树绘制限制在其边框盒内。
+        let mut child_clip = clip;
+        if let Some(style) = self.styles.get(&node) {
+            let clips_x = style.overflow.x != Overflow::Visible;
+            let clips_y = style.overflow.y != Overflow::Visible;
+            if (clips_x || clips_y) && width > 0.0 && height > 0.0 {
+                child_clip = Some(match clip {
+                    Some(outer) => outer.intersect(node_rect).unwrap_or(Rect {
+                        x: node_rect.x,
+                        y: node_rect.y,
+                        width: 0.0,
+                        height: 0.0,
+                    }),
+                    None => node_rect,
+                });
+            }
+        }
+        // 滚动偏移只平移子树(节点自身不动),负偏移已在 set_scroll_offset 钳制。
+        let scroll_offset = self.scroll.get(&node).copied().unwrap_or(0.0);
         for child in self.tree.children(node)? {
-            self.collect_scene(child, x, y, items)?;
+            self.collect_scene(child, x, y - scroll_offset, child_clip, items)?;
         }
         Ok(())
     }
@@ -541,5 +588,112 @@ mod tests {
             }],
         );
         assert!(result.is_err(), "Agent 对受保护节点的合成输入应被拒");
+    }
+    // ADR-007:溢出裁剪沿祖先求交,滚动偏移只平移子树。
+    #[test]
+    fn scroll_offset_translates_and_clips_subtree() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        let container = engine.tree.create_node();
+        let child_a = engine.tree.create_node();
+        let child_b = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, container, InsertPos::Append)
+            .unwrap();
+        engine
+            .tree
+            .insert_child(container, child_a, InsertPos::Append)
+            .unwrap();
+        engine
+            .tree
+            .insert_child(container, child_b, InsertPos::Append)
+            .unwrap();
+        for id in [root, container] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(if id == root {
+                            200.0
+                        } else {
+                            100.0
+                        }),
+                    },
+                    flex_direction: forma_layout::FlexDirection::Column,
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        for id in [child_a, child_b] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(80.0),
+                    },
+                    flex_shrink: 0.0,
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        // 容器定高 100 并裁剪;内容总高 160 溢出。
+        engine.styles.insert(
+            container,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(100.0),
+                },
+                flex_direction: forma_layout::FlexDirection::Column,
+                overflow: forma_layout::Point {
+                    x: Overflow::Visible,
+                    y: Overflow::Hidden,
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.colors.insert(container, [200, 200, 200, 255]);
+        engine.colors.insert(child_a, [255, 0, 0, 255]);
+        engine.colors.insert(child_b, [0, 255, 0, 255]);
+        engine.set_scroll_offset(container, 40.0).unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+
+        let mut items = Vec::new();
+        engine
+            .collect_scene(root, 0.0, 0.0, None, &mut items)
+            .unwrap();
+
+        // 容器自身不裁剪(其 clip 来自祖先,无)。
+        let container_items: Vec<_> = items
+            .iter()
+            .filter(|i| matches!(i, SceneItem::Rect { rect, .. } if rect.width == 200.0 && rect.height == 100.0))
+            .collect();
+        assert!(
+            container_items
+                .iter()
+                .all(|i| matches!(i, SceneItem::Rect { clip: None, .. }))
+        );
+        // 子项被平移 40 且裁剪到容器盒(200x100 @0,0)。
+        let clipped: Vec<_> = items
+            .iter()
+            .filter_map(|i| match i {
+                SceneItem::Rect {
+                    rect,
+                    clip: Some(c),
+                    ..
+                } if rect.height == 80.0 => Some((*rect, *c)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clipped.len(), 2, "两个子项都应带裁剪: {items:?}");
+        assert_eq!(clipped[0].0.y, -40.0);
+        assert_eq!(clipped[1].0.y, 40.0);
+        assert_eq!(clipped[0].1.height, 100.0);
+        assert_eq!(clipped[1].1.y, 0.0);
     }
 }

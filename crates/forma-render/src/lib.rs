@@ -61,7 +61,7 @@ impl CpuBackend {
         let mut draw_calls = 0u32;
         for item in &frame.items {
             match item {
-                SceneItem::Rect { rect, rgba } => {
+                SceneItem::Rect { rect, rgba, clip } => {
                     if rect.width <= 0.0
                         || rect.height <= 0.0
                         || rgba[3] == 0
@@ -77,11 +77,25 @@ impl CpuBackend {
                         f64::from(rect.x + rect.width),
                         f64::from(rect.y + rect.height),
                     );
+                    let clip_rect = clip.map(|c| {
+                        KurboRect::new(
+                            f64::from(c.x),
+                            f64::from(c.y),
+                            f64::from(c.x + c.width),
+                            f64::from(c.y + c.height),
+                        )
+                    });
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
                     ctx.set_paint(color);
                     ctx.fill_rect(&r);
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
                     draw_calls = draw_calls.saturating_add(1);
                 }
-                SceneItem::Path { path, rgba } => {
+                SceneItem::Path { path, rgba, clip } => {
                     if rgba[3] == 0 {
                         continue;
                     }
@@ -111,8 +125,22 @@ impl CpuBackend {
                         }
                     }
                     let color = Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+                    let clip_rect = clip.map(|c| {
+                        KurboRect::new(
+                            f64::from(c.x),
+                            f64::from(c.y),
+                            f64::from(c.x + c.width),
+                            f64::from(c.y + c.height),
+                        )
+                    });
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
                     ctx.set_paint(color);
                     ctx.fill_path(&bez);
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
                     draw_calls = draw_calls.saturating_add(1);
                 }
             }
@@ -296,6 +324,7 @@ mod tests {
                     height: 10.0,
                 },
                 rgba: [255, 0, 0, 255],
+                clip: None,
             }],
         };
         let stats = backend.submit_frame(&frame).unwrap();
@@ -330,6 +359,7 @@ mod tests {
                     height: 20.0,
                 },
                 rgba: [0, 255, 0, 255],
+                clip: None,
             }],
         };
         backend.submit_frame(&frame).unwrap();
@@ -358,6 +388,7 @@ mod tests {
                     height: 8.0,
                 },
                 rgba: [255, 255, 255, 255],
+                clip: None,
             }],
         };
         backend.submit_frame(&frame).unwrap();

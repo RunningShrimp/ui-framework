@@ -15,8 +15,8 @@ use forma_design::typography::TextRole;
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::{
-    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
-    Style,
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
+    Point, Rect, Size, Style,
 };
 use forma_render::{CpuBackend, encode_png};
 
@@ -201,6 +201,62 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         .ax
         .register(button_label, Role::Text, "运行按钮标签")?;
 
+    // 可滚动列表(ADR-007 裁剪+滚动偏移):高 90 的裁剪视口,内容 4×30=120 溢出,
+    // 滚动 40 后首行被裁掉、其余整体上移。
+    let list = add_node(
+        engine,
+        Some(root),
+        Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            size: Size {
+                width: Dimension::percent(1.0),
+                height: Dimension::length(90.0),
+            },
+            overflow: Point {
+                x: Overflow::Visible,
+                y: Overflow::Hidden,
+            },
+            gap: Size {
+                width: LengthPercentage::length(0.0),
+                height: LengthPercentage::length(0.0),
+            },
+            ..Style::default()
+        },
+        Some(tokens.colors.surface),
+    )?;
+    engine.ax.register(list, Role::List, "可滚动列表")?;
+    for row in 0..4 {
+        let row_node = add_node(
+            engine,
+            Some(list),
+            Style {
+                display: Display::Flex,
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(30.0),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            },
+            Some(if row % 2 == 0 {
+                tokens.colors.background
+            } else {
+                blend(tokens.colors.background, tokens.colors.accent, 0.18)
+            }),
+        )?;
+        engine.ax.register(
+            row_node,
+            Role::ListItem,
+            if row == 0 {
+                "列表项一"
+            } else {
+                "列表项"
+            },
+        )?;
+    }
+    engine.set_scroll_offset(list, 40.0)?;
+
     let footer = text_node(
         engine,
         root,
@@ -252,6 +308,16 @@ fn text_node(
         style.line_height_px,
     );
     Ok(node)
+}
+
+/// 两个不透明色按比例线性混合(demo 内联的浅色行底色)。
+fn blend(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let mix = |x: u8, y: u8| {
+        let x = f32::from(x);
+        let y = f32::from(y);
+        (x + (y - x) * t).round() as u8
+    };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]), 255]
 }
 
 /// 把 RGBA8 像素缓冲编码为 PNG。
