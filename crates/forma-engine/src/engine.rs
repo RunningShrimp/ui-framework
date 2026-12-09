@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
     AccessibilityTree, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource,
-    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, ReactiveGraph, run_layout_passes,
+    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, ReactiveGraph, VirtualClock,
+    run_layout_passes,
 };
 use forma_layout::{LayoutCacheTable, LeafText, Point, Size, StyleTable, run_layout_with_text};
 use forma_text::TextEngine;
@@ -64,6 +65,10 @@ pub struct FrameEngine {
     pub viewport: Size<f32>,
     /// 引擎侧叶子文本载荷表(详设 §4)。
     pub leaf_texts: BTreeMap<NodeId, LeafText>,
+    /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
+    pub clock: VirtualClock,
+    /// 最近一次 tick 报告(遥测查询面,AX-M2)。
+    pub last_report: Option<TickReport>,
     /// 已渲染帧号。
     frame: u64,
     /// 上一帧 `@eN` 快照(增量 Diff 基准)。
@@ -84,6 +89,8 @@ impl FrameEngine {
             backend: Box::new(NullBackend::default()),
             viewport,
             leaf_texts: BTreeMap::new(),
+            clock: VirtualClock::new(0),
+            last_report: None,
             frame: 0,
             prev_snapshot: None,
         }
@@ -227,12 +234,14 @@ impl FrameEngine {
         self.scheduler.end_frame();
         let frame = self.frame;
         self.frame += 1;
-        Ok(TickReport {
+        let report = TickReport {
             frame,
             layout_passes,
             compact_rendered: rendered,
             compact_diff: diff,
-        })
+        };
+        self.last_report = Some(report.clone());
+        Ok(report)
     }
 }
 

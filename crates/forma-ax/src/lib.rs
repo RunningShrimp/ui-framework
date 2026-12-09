@@ -27,6 +27,10 @@ pub const TOOL_DISPATCH_INPUT: &str = "forma/dispatch_input";
 pub const TOOL_INVOKE_AGENT_ACTION: &str = "forma/invoke_agent_action";
 /// `escalate_to_human` 工具名(§2.3 工具族 2)。
 pub const TOOL_ESCALATE_TO_HUMAN: &str = "forma/escalate_to_human";
+/// `advance_clock` 工具名(工具族 2:时间轴推进)。
+pub const TOOL_ADVANCE_CLOCK: &str = "forma/advance_clock";
+/// `query_telemetry` 工具名(工具族 1:遥测观测)。
+pub const TOOL_QUERY_TELEMETRY: &str = "forma/query_telemetry";
 
 /// 一次工具调用的宿主上下文:借用收口,工具面不持有运行态。
 pub struct AxContext<'a> {

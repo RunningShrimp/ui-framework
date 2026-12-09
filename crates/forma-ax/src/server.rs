@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use forma_engine::EngineInput;
 use forma_kernel::compact::{CompactDiff, CompactProjector, render_compact};
-use forma_kernel::{AgentToolSpec, EventType, FormaError, InputSource, PayloadValue, RiskTier};
+use forma_kernel::{
+    AgentToolSpec, EventType, FormaError, InputSource, NodeArena, NodeId, PayloadValue, RiskTier,
+};
 use forma_layout::Point;
 
 use crate::{
-    AxContext, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE,
-    TOOL_INVOKE_AGENT_ACTION,
+    AxContext, TOOL_ADVANCE_CLOCK, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE,
+    TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_QUERY_TELEMETRY,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -63,6 +65,18 @@ impl AxServer {
                 r#"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array"}},"required":["question"]}"#,
                 RiskTier::ReadOnly,
             ),
+            tool_spec(
+                TOOL_ADVANCE_CLOCK,
+                "Advance the deterministic virtual clock by `ns` nanoseconds (replay/synthetic).",
+                r#"{"type":"object","properties":{"ns":{"type":"number"}},"required":["ns"]}"#,
+                RiskTier::ReadOnly,
+            ),
+            tool_spec(
+                TOOL_QUERY_TELEMETRY,
+                "Read frame telemetry: frame number, layout passes, compact sizes, clock, viewport.",
+                r#"{"type":"object","properties":{}}"#,
+                RiskTier::ReadOnly,
+            ),
         ]
     }
 
@@ -83,6 +97,8 @@ impl AxServer {
             TOOL_DISPATCH_INPUT => dispatch_input(ctx, payload),
             TOOL_INVOKE_AGENT_ACTION => invoke_agent_action(ctx, payload),
             TOOL_ESCALATE_TO_HUMAN => escalate_to_human(payload),
+            TOOL_ADVANCE_CLOCK => advance_clock(ctx, payload),
+            TOOL_QUERY_TELEMETRY => query_telemetry(ctx),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
     }
@@ -370,6 +386,77 @@ fn invoke_agent_action(
     Ok(PayloadValue::Map(out))
 }
 
+fn advance_clock(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let map = as_map(payload)?;
+    let ns = match map.get("ns") {
+        Some(PayloadValue::Num(n)) if *n >= 0.0 => *n as u64,
+        _ => return Err(denied("missing or invalid `ns` (non-negative number)")),
+    };
+    let now = ctx.engine.clock.advance_ns(ns);
+    let mut out = BTreeMap::new();
+    out.insert("now_ns".into(), PayloadValue::Num(now as f64));
+    out.insert("advanced_ns".into(), PayloadValue::Num(ns as f64));
+    Ok(PayloadValue::Map(out))
+}
+
+fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> {
+    let mut out = BTreeMap::new();
+    let report = ctx.engine.last_report.as_ref();
+    out.insert(
+        "frame".into(),
+        PayloadValue::Num(report.map_or(0.0, |r| r.frame as f64)),
+    );
+    out.insert(
+        "layout_passes".into(),
+        PayloadValue::Num(report.map_or(0.0, |r| f64::from(r.layout_passes))),
+    );
+    out.insert(
+        "compact_rendered_bytes".into(),
+        PayloadValue::Num(report.map_or(0.0, |r| r.compact_rendered.len() as f64)),
+    );
+    out.insert(
+        "compact_diff_present".into(),
+        PayloadValue::Bool(report.is_some_and(|r| r.compact_diff.is_some())),
+    );
+    out.insert(
+        "now_ns".into(),
+        PayloadValue::Num(ctx.engine.clock.now_ns() as f64),
+    );
+    out.insert(
+        "ax_entries".into(),
+        PayloadValue::Num(ctx.engine.ax.entries().count() as f64),
+    );
+    out.insert(
+        "node_count".into(),
+        PayloadValue::Num(f64::from(count_nodes(&ctx.engine.tree, ctx.root))),
+    );
+    let mut viewport = BTreeMap::new();
+    viewport.insert(
+        "width".into(),
+        PayloadValue::Num(f64::from(ctx.engine.viewport.width)),
+    );
+    viewport.insert(
+        "height".into(),
+        PayloadValue::Num(f64::from(ctx.engine.viewport.height)),
+    );
+    out.insert("viewport".into(), PayloadValue::Map(viewport));
+    Ok(PayloadValue::Map(out))
+}
+
+fn count_nodes(tree: &NodeArena, root: NodeId) -> u32 {
+    let Ok(children) = tree.children(root) else {
+        return 0;
+    };
+    let mut total = 1u32;
+    for child in children {
+        total = total.saturating_add(count_nodes(tree, child));
+    }
+    total
+}
+
 fn escalate_to_human(payload: &PayloadValue) -> Result<PayloadValue, FormaError> {
     let map = as_map(payload)?;
     let question = require_str(map, "question")?;
@@ -478,10 +565,10 @@ mod tests {
     }
 
     #[test]
-    fn tools_returns_static_catalog_with_five_entries() {
+    fn tools_returns_static_catalog_with_seven_entries() {
         let server = AxServer::new();
         let tools = server.tools();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 7);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             TOOL_INSPECT_TREE,
@@ -489,6 +576,8 @@ mod tests {
             TOOL_DISPATCH_INPUT,
             TOOL_INVOKE_AGENT_ACTION,
             TOOL_ESCALATE_TO_HUMAN,
+            TOOL_ADVANCE_CLOCK,
+            TOOL_QUERY_TELEMETRY,
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
@@ -751,5 +840,80 @@ mod tests {
             m.get("options"),
             Some(PayloadValue::List(items)) if items.len() == 2
         ));
+    }
+
+    #[test]
+    fn advance_clock_advances_virtual_time() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_ADVANCE_CLOCK,
+                &map(&[("ns", PayloadValue::Num(1_500.0))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        assert_eq!(m.get("now_ns"), Some(&PayloadValue::Num(1500.0)));
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_ADVANCE_CLOCK,
+                &map(&[("ns", PayloadValue::Num(500.0))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        assert_eq!(m.get("now_ns"), Some(&PayloadValue::Num(2000.0)));
+    }
+
+    #[test]
+    fn query_telemetry_reports_frame_tree_and_viewport() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_QUERY_TELEMETRY,
+                &PayloadValue::Map(BTreeMap::new()),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        assert_eq!(m.get("frame"), Some(&PayloadValue::Num(0.0)));
+        assert_eq!(m.get("node_count"), Some(&PayloadValue::Num(3.0)));
+        assert_eq!(m.get("ax_entries"), Some(&PayloadValue::Num(1.0)));
+        assert!(matches!(m.get("layout_passes"), Some(PayloadValue::Num(n)) if *n >= 1.0));
+        assert!(matches!(m.get("viewport"), Some(PayloadValue::Map(v)) if v.contains_key("width")));
     }
 }
