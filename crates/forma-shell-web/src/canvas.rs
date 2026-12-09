@@ -1,0 +1,93 @@
+//! Canvas2D 呈现后端(`wasm32` 目标)。
+//!
+//! 把 [`PixelBuffer`] 以 `ImageData` 提交到页面 `<canvas>` 的 2D 上下文。
+//! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
+
+use forma_kernel::{FormaError, PixelBuffer};
+use forma_shell::present::PresentTarget;
+use wasm_bindgen::{Clamped, JsCast, JsValue};
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+
+/// Web Canvas2D 呈现目标。
+///
+/// 用法:`CanvasTarget::attach("view")?` 绑定页面中 `id="view"` 的画布,
+/// 由宿主按 `backing_size` 设置后备尺寸,再把 `ShellRuntime::present(id, &mut target)`
+/// 接到浏览器 `requestAnimationFrame` 循环。
+pub struct CanvasTarget {
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+}
+
+impl CanvasTarget {
+    /// 绑定页面中的画布元素(`id` 必须在文档中且为 `<canvas>`)。
+    ///
+    /// # Errors
+    /// 无 `window`/`document`、找不到元素、元素不是画布、拿不到 2D 上下文时返回 `JsValue` 错误。
+    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
+        let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| JsValue::from_str("no document"))?;
+        let element = document
+            .get_element_by_id(canvas_id)
+            .ok_or_else(|| JsValue::from_str("canvas not found"))?;
+        let canvas = element
+            .dyn_into::<HtmlCanvasElement>()
+            .map_err(|_| JsValue::from_str("element is not a canvas"))?;
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| JsValue::from_str("get_context failed"))?
+            .ok_or_else(|| JsValue::from_str("no 2d context"))?
+            .dyn_into::<CanvasRenderingContext2d>()
+            .map_err(|_| JsValue::from_str("context is not CanvasRenderingContext2d"))?;
+        Ok(Self { canvas, ctx })
+    }
+
+    /// 设置画布后备尺寸(设备像素;至少 1)。
+    pub fn set_backing_size(&self, width: u32, height: u32) {
+        self.canvas.set_width(width.max(1));
+        self.canvas.set_height(height.max(1));
+    }
+
+    /// 底层画布元素(宿主可自行挂事件监听)。
+    pub fn canvas(&self) -> &HtmlCanvasElement {
+        &self.canvas
+    }
+}
+
+impl PresentTarget for CanvasTarget {
+    fn size(&self) -> (u16, u16) {
+        let width = self.canvas.width().clamp(1, u32::from(u16::MAX)) as u16;
+        let height = self.canvas.height().clamp(1, u32::from(u16::MAX)) as u16;
+        (width, height)
+    }
+
+    fn present(&mut self, frame: &PixelBuffer) -> Result<(), FormaError> {
+        if self.canvas.width() != frame.width || self.canvas.height() != frame.height {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("forma-shell-web"),
+                reason: format!(
+                    "canvas {}x{} != frame {}x{}",
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    frame.width,
+                    frame.height
+                ),
+            });
+        }
+        let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+            Clamped(frame.rgba.as_slice()),
+            frame.width,
+            frame.height,
+        )
+        .map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("ImageData 创建失败:rgba 长度须为 width*height*4"),
+        })?;
+        self.ctx
+            .put_image_data(&image, 0.0, 0.0)
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("putImageData 失败"),
+            })?;
+        Ok(())
+    }
+}

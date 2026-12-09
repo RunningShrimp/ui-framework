@@ -11,6 +11,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 - 内核 no_std 线:`cargo build -p forma-kernel --no-default-features`
 - LOC 预算(内核 ≤15000):`find crates/forma-kernel -name '*.rs' | xargs wc -l`
 - Linux 交叉验证(Phase 1 门禁):`podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`
+- Web 平台构建(wasm32,壳层 M4):`rustup target add wasm32-unknown-unknown && cargo build -p forma-shell-web --target wasm32-unknown-unknown`
 
 ## 架构红线(违反即打回)
 
@@ -41,6 +42,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
 | `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 复用 render::encode_png) |
+| `wasm-bindgen` / `web-sys` / `js-sys` | forma-shell-web | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
 | `serde` | forma-runtime-ts | ADR-004 + ai-native §2.3:`createNode` 的 JSON props 解码与工具参数序列化(derive,纯 Rust) |
 
 ## 目录速览
