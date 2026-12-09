@@ -28,6 +28,8 @@ pub struct EngineInput {
     pub source: InputSource,
     /// 视口坐标(布局单位 px;指针类事件经 hit_test 定目标,其余落焦点/根)。
     pub at: Point<f32>,
+    /// Wheel 垂直增量(px,其他事件忽略;ADR-007 滚动步进)。
+    pub delta: f32,
 }
 
 /// 单帧执行报告(详设 §6)。
@@ -83,6 +85,14 @@ pub struct FrameEngine {
     prev_snapshot: Option<forma_kernel::compact::CompactSnapshot>,
 }
 
+/// 点是否落在矩形内(半开区间,RustDoc 不导出)。
+fn rect_contains(rect: Rect, point: Point<f32>) -> bool {
+    point.x >= rect.x
+        && point.y >= rect.y
+        && point.x < rect.x + rect.width
+        && point.y < rect.y + rect.height
+}
+
 impl FrameEngine {
     /// 构造:各子系统零值初始化,后端默认占位。
     pub fn new(viewport: Size<f32>) -> Self {
@@ -109,6 +119,125 @@ impl FrameEngine {
             frame: 0,
             prev_snapshot: None,
         }
+    }
+
+    /// P0 指针命中(ADR-007):考虑祖先裁剪与滚动偏移,返回命中的最深节点。
+    pub fn hit_test_scrolled(
+        &self,
+        root: NodeId,
+        point: Point<f32>,
+    ) -> Result<Option<NodeId>, FormaError> {
+        self.hit_test_node(root, point, 0.0, 0.0, None)
+    }
+
+    fn hit_test_node(
+        &self,
+        node: NodeId,
+        point: Point<f32>,
+        origin_x: f32,
+        origin_y: f32,
+        clip: Option<Rect>,
+    ) -> Result<Option<NodeId>, FormaError> {
+        let (x, y, width, height) = match self.cache.final_layout(node) {
+            Some(l) => (
+                origin_x + l.location.x,
+                origin_y + l.location.y,
+                l.size.width,
+                l.size.height,
+            ),
+            None => (origin_x, origin_y, 0.0, 0.0),
+        };
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        if let Some(c) = clip
+            && !rect_contains(c, point)
+        {
+            return Ok(None);
+        }
+        let scroll = self.scroll.get(&node).copied().unwrap_or(0.0);
+        let child_clip = if self
+            .styles
+            .get(&node)
+            .is_some_and(|s| s.overflow.y != Overflow::Visible)
+        {
+            Some(clip.map_or(rect, |c| {
+                c.intersect(rect).unwrap_or(Rect {
+                    x,
+                    y,
+                    width: 0.0,
+                    height: 0.0,
+                })
+            }))
+        } else {
+            clip
+        };
+        for child in self.tree.children(node)? {
+            if let Some(hit) = self.hit_test_node(child, point, x, y - scroll, child_clip)? {
+                return Ok(Some(hit));
+            }
+        }
+        if rect_contains(rect, point) {
+            Ok(Some(node))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Wheel 滚动(ADR-007):命中节点的最近可滚动祖先累加偏移并钳制。
+    ///
+    /// 返回本次是否实际改变了偏移(已在边界或无可滚动祖先时为 `false`)。
+    pub fn scroll_wheel(
+        &mut self,
+        root: NodeId,
+        at: Point<f32>,
+        delta_y: f32,
+    ) -> Result<bool, FormaError> {
+        if !delta_y.is_finite() || delta_y == 0.0 {
+            return Ok(false);
+        }
+        let Some(mut node) = self.hit_test_scrolled(root, at)? else {
+            return Ok(false);
+        };
+        loop {
+            if self
+                .styles
+                .get(&node)
+                .is_some_and(|s| s.overflow.y != Overflow::Visible)
+            {
+                let max = self.max_scroll(node);
+                let current = self.scroll.get(&node).copied().unwrap_or(0.0);
+                let next = (current + delta_y).clamp(0.0, max);
+                if (next - current).abs() < f32::EPSILON {
+                    return Ok(false);
+                }
+                self.scroll.insert(node, next);
+                return Ok(true);
+            }
+            match self.tree.parent(node)? {
+                Some(parent) => node = parent,
+                None => return Ok(false),
+            }
+        }
+    }
+
+    /// 可滚动内容高度(直接子项包围盒底边)与容器高之差,非负。
+    fn max_scroll(&self, node: NodeId) -> f32 {
+        let Some(container) = self.cache.final_layout(node) else {
+            return 0.0;
+        };
+        let mut bottom = 0.0f32;
+        if let Ok(children) = self.tree.children(node) {
+            for child in children {
+                if let Some(l) = self.cache.final_layout(child) {
+                    bottom = bottom.max(l.location.y + l.size.height);
+                }
+            }
+        }
+        (bottom - container.size.height).max(0.0)
     }
 
     /// 设置节点的滚动偏移(垂直 px,ADR-007;节点须存在)。
@@ -320,7 +449,8 @@ impl FrameEngine {
                 | EventType::PointerMove
                 | EventType::Click
                 | EventType::Wheel => {
-                    forma_layout::hit_test(&self.cache, &self.tree, root, input.at)?
+                    // ADR-007:指针命中考虑滚动偏移与祖先裁剪。
+                    self.hit_test_scrolled(root, input.at)?
                         .or(self.ax.focus())
                         .unwrap_or(root)
                 }
@@ -330,6 +460,9 @@ impl FrameEngine {
             };
             self.bus
                 .dispatch(&self.tree, input.event_type, input.source, target)?;
+            if input.event_type == EventType::Wheel {
+                self.scroll_wheel(root, input.at, input.delta)?;
+            }
         }
 
         // P1:Push-Pull 收敛;熔断错误原样上抛终止本帧(§4.2)。
@@ -558,6 +691,7 @@ mod tests {
                     event_type: EventType::Click,
                     source: InputSource::Human,
                     at: Point { x: 60.0, y: 10.0 },
+                    delta: 0.0,
                 }],
             )
             .unwrap();
@@ -585,6 +719,7 @@ mod tests {
                 event_type: EventType::Click,
                 source: InputSource::Agent,
                 at: Point { x: 60.0, y: 10.0 },
+                delta: 0.0,
             }],
         );
         assert!(result.is_err(), "Agent 对受保护节点的合成输入应被拒");
@@ -695,5 +830,163 @@ mod tests {
         assert_eq!(clipped[1].0.y, 40.0);
         assert_eq!(clipped[0].1.height, 100.0);
         assert_eq!(clipped[1].1.y, 0.0);
+    }
+    // 构造可滚动列表:root 200x200,list 200x100 裁剪,两行 200x80 不收缩(内容 160)。
+    fn scrollable_list(engine: &mut FrameEngine) -> (NodeId, NodeId, NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        let list = engine.tree.create_node();
+        let row_a = engine.tree.create_node();
+        let row_b = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, list, InsertPos::Append)
+            .unwrap();
+        engine
+            .tree
+            .insert_child(list, row_a, InsertPos::Append)
+            .unwrap();
+        engine
+            .tree
+            .insert_child(list, row_b, InsertPos::Append)
+            .unwrap();
+        for id in [root, list] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(if id == root {
+                            200.0
+                        } else {
+                            100.0
+                        }),
+                    },
+                    flex_direction: forma_layout::FlexDirection::Column,
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        engine.styles.insert(
+            list,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(100.0),
+                },
+                flex_direction: forma_layout::FlexDirection::Column,
+                overflow: forma_layout::Point {
+                    x: Overflow::Visible,
+                    y: Overflow::Hidden,
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        for id in [row_a, row_b] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(80.0),
+                    },
+                    flex_shrink: 0.0,
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        (root, list, row_a, row_b)
+    }
+
+    // ADR-007 滚动步进:命中容器内任意点 → 最近可滚动祖先;钳制到 [0, 内容高-视口高]。
+    #[test]
+    fn wheel_scrolls_container_and_clamps_to_extent() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let (root, list, _, _) = scrollable_list(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let at = Point { x: 50.0, y: 50.0 };
+        assert!(engine.scroll_wheel(root, at, 100.0).unwrap());
+        assert_eq!(engine.scroll.get(&list).copied(), Some(60.0));
+        assert!(!engine.scroll_wheel(root, at, 100.0).unwrap(), "已到边界");
+        assert!(engine.scroll_wheel(root, at, -100.0).unwrap());
+        assert_eq!(engine.scroll.get(&list).copied(), Some(0.0));
+    }
+
+    // ADR-007 命中平移:滚动后命中按屏幕坐标映射;裁剪区外不命中子树。
+    #[test]
+    fn hit_test_translates_through_scroll_offsets() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let (root, list, row_a, row_b) = scrollable_list(&mut engine);
+        engine.set_scroll_offset(list, 40.0).unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // 滚动 40:row_a 屏幕 y=-40..40,row_b 40..120(裁到 100)。
+        assert_eq!(
+            engine
+                .hit_test_scrolled(root, Point { x: 50.0, y: 10.0 })
+                .unwrap(),
+            Some(row_a)
+        );
+        assert_eq!(
+            engine
+                .hit_test_scrolled(root, Point { x: 50.0, y: 50.0 })
+                .unwrap(),
+            Some(row_b)
+        );
+        // 容器裁剪区外(y=150)→ 不命中列表子树,落回根。
+        assert_eq!(
+            engine
+                .hit_test_scrolled(root, Point { x: 50.0, y: 150.0 })
+                .unwrap(),
+            Some(root)
+        );
+    }
+
+    // P0 集成:Wheel 事件走 tick_with_inputs → 目标派发后步进容器偏移。
+    #[test]
+    fn tick_with_inputs_wheel_scrolls_container() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let (root, list, _, _) = scrollable_list(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        // 首帧完成布局(命中依赖上一帧布局,P0 先于 P3)。
+        engine.tick(&graph, root).unwrap();
+        engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::Wheel,
+                    source: InputSource::Human,
+                    at: Point { x: 50.0, y: 50.0 },
+                    delta: 100.0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(engine.scroll.get(&list).copied(), Some(60.0));
+        engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::Wheel,
+                    source: InputSource::Human,
+                    at: Point { x: 50.0, y: 50.0 },
+                    delta: -100.0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(engine.scroll.get(&list).copied(), Some(0.0));
     }
 }
