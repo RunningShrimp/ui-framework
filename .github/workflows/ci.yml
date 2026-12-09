@@ -57,6 +57,24 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-shell-web --target wasm32-unknown-unknown
 
+  android-ndk-smoke:
+    name: android NDK smoke (runtime-ts C deps)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: android-ndk/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          targets: aarch64-linux-android
+      - name: check-android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: bash scripts/check-android.sh
+
   portable-cross-check:
     name: portable cross-check (windows-gnu + android)
     runs-on: ubuntu-latest
