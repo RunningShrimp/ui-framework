@@ -1,8 +1,9 @@
 //! WebSocket(RFC 6455)最小帧层:握手 accept-key、文本/控制帧编解码。
 //!
-//! 只覆盖 MCP 宿主需要的部分:文本帧承载一条 JSON-RPC 报文,ping/pong/close 控制帧;
-//! 不做分片重组、不做长度 > 65535 的帧、不做压缩扩展。宿主把「一条报文」交给
-//! [`crate::GovernedSession::handle_request`],与 stdio/HTTP 完全同构。
+//! 覆盖 MCP 宿主需要的部分:文本/二进制帧承载 JSON-RPC 报文,分片按 RFC 6455 §5.4
+//! 重组(受 [`MAX_MESSAGE_BYTES`] 约束),ping/pong/close 控制帧由宿主先于消息解码处理;
+//! 不做压缩扩展。宿主把「一条报文」交给 [`crate::GovernedSession::handle_request`],
+//! 与 stdio/HTTP 完全同构。
 //!
 //! 规范锚点:AI-native §2.2(MCP 传输可替换)、ADR-006(协议层与传输解耦)。
 
@@ -59,6 +60,8 @@ pub struct Frame {
     pub opcode: Opcode,
     /// 已完成去掩码的负载。
     pub payload: Vec<u8>,
+    /// 是否为消息末帧(RFC 6455 §5.2 FIN 位)。
+    pub fin: bool,
 }
 
 /// RFC 6455 握手用的固定 GUID。
@@ -101,7 +104,7 @@ pub fn decode_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     let fin = buf[0] & 0x80 != 0;
     let opcode = Opcode::from_u8(buf[0] & 0x0F)?;
     let masked = buf[1] & 0x80 != 0;
-    if !fin || !masked {
+    if !masked {
         return None;
     }
     let mut offset = 2;
@@ -144,7 +147,14 @@ pub fn decode_frame(buf: &[u8]) -> Option<(Frame, usize)> {
         .enumerate()
         .map(|(i, byte)| byte ^ mask[i % 4])
         .collect();
-    Some((Frame { opcode, payload }, offset + len))
+    Some((
+        Frame {
+            opcode,
+            payload,
+            fin,
+        },
+        offset + len,
+    ))
 }
 
 /// 客户端编码:带掩码的完整帧(测试与示例客户端用)。
@@ -174,7 +184,7 @@ pub fn decode_server_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     }
     let fin = buf[0] & 0x80 != 0;
     let opcode = Opcode::from_u8(buf[0] & 0x0F)?;
-    if !fin || buf[1] & 0x80 != 0 {
+    if buf[1] & 0x80 != 0 {
         return None;
     }
     let mut offset = 2;
@@ -204,9 +214,79 @@ pub fn decode_server_frame(buf: &[u8]) -> Option<(Frame, usize)> {
         Frame {
             opcode,
             payload: buf[offset..offset + len].to_vec(),
+            fin,
         },
         offset + len,
     ))
+}
+
+/// 单条消息重组上限(1 MiB):超过即协议错误,避免无界内存。
+pub const MAX_MESSAGE_BYTES: usize = 1 << 20;
+
+/// 重组完成的一条 WebSocket 消息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// 是否二进制消息(Text 帧为 `false`)。
+    pub binary: bool,
+    /// 完整负载。
+    pub payload: Vec<u8>,
+}
+
+/// 从缓冲区重组一条**客户端→服务端**消息(允许 Text/Binary + 多个 Continuation 分片)。
+///
+/// 返回 `Ok(Some((message, consumed)))` 表示一条完整消息;数据不足返回 `Ok(None)`
+/// (调用方保留缓冲并继续 `poll`);协议错误(新数据帧打断分片、无起始的续帧、
+/// 消息内出现控制帧、超过 [`MAX_MESSAGE_BYTES`])返回 `Err(原因)`。
+pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>, &'static str> {
+    let mut offset = 0;
+    let mut binary: Option<bool> = None;
+    let mut payload = Vec::new();
+    loop {
+        let Some((frame, used)) = decode_frame(&buf[offset..]) else {
+            return Ok(None);
+        };
+        offset += used;
+        match frame.opcode {
+            Opcode::Text | Opcode::Binary => {
+                if binary.is_some() {
+                    return Err("数据帧打断了未完成的分片消息");
+                }
+                let is_binary = frame.opcode == Opcode::Binary;
+                if frame.fin {
+                    return Ok(Some((
+                        Message {
+                            binary: is_binary,
+                            payload: frame.payload,
+                        },
+                        offset,
+                    )));
+                }
+                binary = Some(is_binary);
+                payload = frame.payload;
+            }
+            Opcode::Continuation => {
+                let Some(is_binary) = binary else {
+                    return Err("续帧前没有起始数据帧");
+                };
+                if payload.len().saturating_add(frame.payload.len()) > MAX_MESSAGE_BYTES {
+                    return Err("消息超过 MAX_MESSAGE_BYTES");
+                }
+                payload.extend_from_slice(&frame.payload);
+                if frame.fin {
+                    return Ok(Some((
+                        Message {
+                            binary: is_binary,
+                            payload,
+                        },
+                        offset,
+                    )));
+                }
+            }
+            Opcode::Ping | Opcode::Pong | Opcode::Close => {
+                return Err("控制帧必须由宿主在消息解码前处理");
+            }
+        }
+    }
 }
 
 /// 最小 SHA-1(FIPS 180-4),仅用于握手;不是密码学用途。
@@ -371,6 +451,64 @@ mod tests {
             decode_frame(&bytes).is_none(),
             "server frame 不应被客户端解码器接受"
         );
+    }
+
+    #[test]
+    fn fragmented_text_message_assembles() {
+        let mask = [1u8, 2, 3, 4];
+        let mut bytes = encode_masked_frame(Opcode::Text, b"hel", mask);
+        bytes[0] &= 0x7F; // 清 FIN:首片未结束
+        bytes.extend(encode_masked_frame(Opcode::Continuation, b"lo", mask));
+        // 续帧开销 2 字节头 + 4 字节掩码 + 2 字节负载:首字节在 len-8。
+        let last_frame = bytes.len() - 8;
+        bytes[last_frame] |= 0x80; // 末片 FIN=1
+        let (message, consumed) = decode_message(&bytes).unwrap().unwrap();
+        assert!(!message.binary);
+        assert_eq!(message.payload, b"hello");
+        assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn binary_message_sets_flag() {
+        let mask = [7u8, 7, 7, 7];
+        let bytes = encode_masked_frame(Opcode::Binary, &[0, 1, 2], mask);
+        let (message, _) = decode_message(&bytes).unwrap().unwrap();
+        assert!(message.binary);
+        assert_eq!(message.payload, [0, 1, 2]);
+    }
+
+    #[test]
+    fn continuation_without_start_is_rejected() {
+        let mask = [1u8, 2, 3, 4];
+        let bytes = encode_masked_frame(Opcode::Continuation, b"x", mask);
+        assert!(decode_message(&bytes).is_err());
+    }
+
+    #[test]
+    fn control_frame_inside_message_is_rejected() {
+        let mask = [1u8, 2, 3, 4];
+        let mut bytes = encode_masked_frame(Opcode::Text, b"a", mask);
+        bytes[0] &= 0x7F;
+        bytes.extend(encode_masked_frame(Opcode::Ping, b"", mask));
+        assert!(decode_message(&bytes).is_err());
+    }
+
+    #[test]
+    fn oversized_message_is_rejected() {
+        let mask = [1u8, 2, 3, 4];
+        let big = vec![b'x'; MAX_MESSAGE_BYTES + 1];
+        let mut bytes = encode_masked_frame(Opcode::Text, &big[..1], mask);
+        bytes[0] &= 0x7F;
+        bytes.extend(encode_masked_frame(Opcode::Continuation, &big[1..], mask));
+        assert!(decode_message(&bytes).is_err());
+    }
+
+    #[test]
+    fn partial_fragment_returns_none() {
+        let mask = [1u8, 2, 3, 4];
+        let mut bytes = encode_masked_frame(Opcode::Text, b"a", mask);
+        bytes[0] &= 0x7F;
+        assert!(decode_message(&bytes).unwrap().is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use forma_ax::ws::{Opcode, accept_key, decode_frame, encode_frame};
+use forma_ax::ws::{Opcode, accept_key, decode_frame, decode_message, encode_frame};
 use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession};
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
@@ -128,28 +128,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         pending.extend_from_slice(&buf[..n]);
         while let Some((frame, used)) = take_frame(&pending) {
-            pending.drain(..used);
             match frame.opcode {
-                Opcode::Text => {
-                    let text = String::from_utf8_lossy(&frame.payload).into_owned();
-                    eprintln!("ws-host: <- {text}");
-                    match session.handle_request(&mut ctx, &text) {
-                        Some(reply) => {
-                            eprintln!("ws-host: -> {reply}");
-                            stream.write_all(&encode_frame(Opcode::Text, reply.as_bytes()))?;
+                Opcode::Text | Opcode::Binary => {
+                    // 数据帧走消息重组:RFC 6455 允许一条消息拆成多个分片。
+                    match decode_message(&pending) {
+                        Ok(Some((message, total))) => {
+                            pending.drain(..total);
+                            let text = String::from_utf8_lossy(&message.payload).into_owned();
+                            eprintln!("ws-host: <- {text}");
+                            match session.handle_request(&mut ctx, &text) {
+                                Some(reply) => {
+                                    eprintln!("ws-host: -> {reply}");
+                                    stream
+                                        .write_all(&encode_frame(Opcode::Text, reply.as_bytes()))?;
+                                }
+                                None => eprintln!("ws-host: (notification, no reply)"),
+                            }
                         }
-                        None => eprintln!("ws-host: (notification, no reply)"),
+                        Ok(None) => break, // 分片未收齐,等更多字节
+                        Err(reason) => return Err(reason.into()),
                     }
                 }
                 Opcode::Ping => {
+                    pending.drain(..used);
                     stream.write_all(&encode_frame(Opcode::Pong, &frame.payload))?;
                 }
                 Opcode::Close => {
+                    pending.drain(..used);
                     stream.write_all(&encode_frame(Opcode::Close, &[]))?;
                     eprintln!("ws-host: closed");
                     return Ok(());
                 }
-                Opcode::Pong | Opcode::Binary | Opcode::Continuation => {}
+                Opcode::Pong => {
+                    pending.drain(..used);
+                }
+                Opcode::Continuation => return Err("分片续帧必须由消息重组消费".into()),
             }
         }
     }

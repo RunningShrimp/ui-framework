@@ -79,7 +79,7 @@ call:   {"error":{"code":-32000,"data":{"forma_error":"HitlApprovalRequired"},..
 ## WebSocket 适配(M8b 落地)
 
 `ws.rs` 提供最小 RFC 6455 编解码(仅文本/二进制/关闭/ping/pong,不处理分片与
-`permessage-deflate`),宿主示例 `examples/ws_host_demo.rs` 每帧一条报文:
+`permessage-deflate`),宿主示例 `examples/ws_host_demo.rs` 每条**消息**一条报文:
 
 ```
 ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
@@ -87,6 +87,7 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 
 - 握手:`Sec-WebSocket-Key` → `Sec-WebSocket-Accept`(SHA-1 + base64,仅握手用);
 - 服务端帧不掩码;客户端帧必须掩码(`encode_masked_frame`/`decode_frame`);
+- 数据帧分片按 RFC 6455 §5.4 重组(`decode_message`):`Text`/`Binary` 起始 + 若干 `Continuation`,`FIN=1` 收尾;单条消息上限 `MAX_MESSAGE_BYTES = 1 MiB`,超限、无起始续帧、消息内夹控制帧均报协议错误;控制帧由宿主在消息层之前逐帧处理;
 - `Text` → `GovernedSession::handle_request`,有响应回 `Text`,通知不回;
 - `Ping` 回同载荷 `Pong`;`Close` 回 `Close` 后断开;
 - 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`)。
@@ -102,10 +103,10 @@ macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
 | tools/list 工具数 | 9 |
 | 破坏性调用被治理门拒绝 | `-32000` + `HitlApprovalRequired` |
 
-单元测试:`ws` 模块 9 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64)。
+单元测试:`ws` 模块 14 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64、分片重组/二进制标志/无起始续帧/控制帧混入/超限/半包)。
 
 ### 边界
 
-- 不做分片重组(仅 FIN=1 单帧);不做 `permessage-deflate`;
+- 不做 `permessage-deflate`;不做扩展协商;
 - 单连接串行处理(非并发服务器;生产可换 tokio-tungstenite);
 - 与 HTTP 示例共享同一 `handle_request`,治理语义零差异。
