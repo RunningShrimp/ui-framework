@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
-    AccessibilityTree, AxStates, EventBus, EventType, FormaError, FramePhase, FrameScheduler,
-    InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock,
+    AccessibilityTree, AxStates, DirtyFlags, EventBus, EventType, FormaError, FramePhase,
+    FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome,
+    PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock,
     run_layout_passes,
 };
 use forma_layout::{
@@ -19,6 +19,20 @@ use forma_text::{FontStack, TextEngine, TextStyleSpec};
 
 use crate::bridge::TextBridgeAdapter;
 use crate::render::NullBackend;
+
+/// 文本编辑历史深度上限(文本 M8.3;超出丢弃最旧快照)。
+pub const MAX_EDIT_HISTORY: usize = 32;
+
+/// 一次文本编辑前的快照(文本 M8.3;undo 用)。
+#[derive(Clone, Debug, Default)]
+struct EditSnapshot {
+    /// 编辑前全文。
+    content: String,
+    /// 编辑前光标位置(字节)。
+    caret: usize,
+    /// 编辑前选区(字节区间)。
+    selection: Option<(usize, usize)>,
+}
 
 /// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
 const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
@@ -91,6 +105,8 @@ pub struct FrameEngine {
     pub caret_color: [u8; 4],
     /// 文本编辑锚点(Shift 扩展选区的起点;文本 M8.2)。
     pub text_edit_anchor: BTreeMap<NodeId, usize>,
+    /// 文本编辑历史栈(节点 → 快照栈;文本 M8.3)。
+    text_history: BTreeMap<NodeId, Vec<EditSnapshot>>,
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -166,6 +182,7 @@ impl FrameEngine {
             caret_rects: BTreeMap::new(),
             caret_color: [24, 24, 27, 255],
             text_edit_anchor: BTreeMap::new(),
+            text_history: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -613,6 +630,148 @@ impl FrameEngine {
             return false;
         };
         self.apply_text_key(node, key, shift)
+    }
+
+    /// 记录一次编辑快照(文本 M8.3;深度超限丢最旧)。
+    fn push_edit_snapshot(&mut self, node: NodeId, content: &str, caret: usize) {
+        let selection = self.selection.get(&node).copied();
+        let history = self.text_history.entry(node).or_default();
+        if history.len() >= MAX_EDIT_HISTORY {
+            history.remove(0);
+        }
+        history.push(EditSnapshot {
+            content: content.to_owned(),
+            caret,
+            selection,
+        });
+    }
+
+    /// 在文本节点插入字符(文本 M8.3;有选区时替换选区)。
+    ///
+    /// 编辑按纯文本处理:插入后清空富文本 span(字节区间失效),文案由宿主重设。
+    pub fn insert_text(&mut self, node: NodeId, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        let caret = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        self.push_edit_snapshot(node, &content, caret);
+        let (start, end) = match self.selection.get(&node).copied() {
+            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
+            None => (caret, caret),
+        };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let mut updated = String::with_capacity(content.len() + text.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(text);
+        updated.push_str(&content[end..]);
+        let new_caret = start + text.len();
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = updated;
+            leaf.spans.clear();
+        }
+        self.caret.insert(node, new_caret);
+        self.text_edit_anchor.insert(node, new_caret);
+        self.selection.remove(&node);
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 退格:删除选区或光标前一个字符(文本 M8.3)。
+    pub fn backspace(&mut self, node: NodeId) -> bool {
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        if content.is_empty() {
+            return false;
+        }
+        let caret = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        self.push_edit_snapshot(node, &content, caret);
+        let (start, end) = match self.selection.get(&node).copied() {
+            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
+            None => (previous_char_boundary(&content, caret), caret),
+        };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let mut updated = String::with_capacity(content.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(&content[end..]);
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = updated;
+            leaf.spans.clear();
+        }
+        self.caret.insert(node, start);
+        self.text_edit_anchor.insert(node, start);
+        self.selection.remove(&node);
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 撤销最近一次文本编辑(文本 M8.3)。
+    pub fn undo_text(&mut self, node: NodeId) -> bool {
+        let Some(snapshot) = self.text_history.get_mut(&node).and_then(Vec::pop) else {
+            return false;
+        };
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = snapshot.content;
+        }
+        self.caret.insert(node, snapshot.caret);
+        self.text_edit_anchor.insert(node, snapshot.caret);
+        match snapshot.selection {
+            Some((start, end)) => {
+                self.selection.insert(node, (start, end));
+            }
+            None => {
+                self.selection.remove(&node);
+            }
+        }
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 向焦点文本节点插入字符(宿主调用;文本 M8.3)。
+    pub fn insert_text_to_focus(&mut self, text: &str) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.insert_text(node, text)
+    }
+
+    /// 对焦点文本节点退格(宿主调用;文本 M8.3)。
+    pub fn backspace_to_focus(&mut self) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.backspace(node)
+    }
+
+    /// 撤销焦点文本节点的最近编辑(宿主调用;文本 M8.3)。
+    pub fn undo_text_to_focus(&mut self) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.undo_text(node)
     }
 
     /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
@@ -1948,6 +2107,40 @@ mod tests {
         engine.apply_text_key(text, Key::End, false);
         assert_eq!(engine.caret.get(&text).copied(), Some(6));
         engine.apply_text_key(text, Key::Home, false);
+        assert_eq!(engine.caret.get(&text).copied(), Some(0));
+    }
+
+    #[test]
+    fn insert_text_replaces_selection_and_advances_caret() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.set_text_caret(text, 0);
+        engine.selection.insert(text, (0, 2));
+        assert!(engine.insert_text(text, "X"));
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "X中c");
+        assert_eq!(engine.caret.get(&text).copied(), Some(1));
+        assert_eq!(engine.selection.get(&text).copied(), None);
+    }
+
+    #[test]
+    fn backspace_deletes_previous_char_at_caret() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.set_text_caret(text, 5);
+        assert!(engine.backspace(text));
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "abc");
+        assert_eq!(engine.caret.get(&text).copied(), Some(2));
+    }
+
+    #[test]
+    fn undo_restores_previous_content_and_caret() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, text) = editable_text(&mut engine);
+        engine.set_text_caret(text, 0);
+        engine.insert_text(text, "X");
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "Xab中c");
+        assert!(engine.undo_text(text));
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "ab中c");
         assert_eq!(engine.caret.get(&text).copied(), Some(0));
     }
 
