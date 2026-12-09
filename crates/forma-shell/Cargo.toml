@@ -1,0 +1,16 @@
+[package]
+name = "forma-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI 壳层 L1:窗口生命周期、事件泵与表面抽象(无头实现先行)"
+
+[dependencies]
+forma-engine = { path = "../forma-engine" }
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+
+[dev-dependencies]
+forma-design = { path = "../forma-design" }
+forma-render = { path = "../forma-render" }
+forma-text = { path = "../forma-text" }

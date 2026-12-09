@@ -282,6 +282,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-shell"
+version = "0.1.0"
+dependencies = [
+ "forma-design",
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-text",
+]
+
+[[package]]
 name = "forma-text"
 version = "0.1.0"
 dependencies = [
