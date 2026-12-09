@@ -7,14 +7,25 @@ use std::collections::BTreeMap;
 
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
-    AccessibilityTree, EventBus, FormaError, FramePhase, FrameScheduler, LAYOUT_HYSTERESIS_DP,
-    NodeArena, NodeId, PassOutcome, ReactiveGraph, run_layout_passes,
+    AccessibilityTree, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource,
+    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, ReactiveGraph, run_layout_passes,
 };
-use forma_layout::{LayoutCacheTable, LeafText, Size, StyleTable, run_layout_with_text};
+use forma_layout::{LayoutCacheTable, LeafText, Point, Size, StyleTable, run_layout_with_text};
 use forma_text::TextEngine;
 
 use crate::bridge::TextBridgeAdapter;
 use crate::render::{NullBackend, RenderBackend};
+
+/// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
+#[derive(Debug, Clone, Copy)]
+pub struct EngineInput {
+    /// 事件类型(内核 `EventType` 八变体)。
+    pub event_type: EventType,
+    /// 输入来源(审批盾按 Human/Agent 分流,EI-07)。
+    pub source: InputSource,
+    /// 视口坐标(布局单位 px;指针类事件经 hit_test 定目标,其余落焦点/根)。
+    pub at: Point<f32>,
+}
 
 /// 单帧执行报告(详设 §6)。
 #[derive(Debug, Clone)]
@@ -96,20 +107,57 @@ impl FrameEngine {
         );
     }
 
-    /// 驱动一帧:P1 flush → P3 布局迟滞循环 → P4 渲染 → P7 快照/Diff。
+    /// 驱动一帧:P0 输入派发 → P1 flush → P2 → P3 布局迟滞 → P4 → P5 渲染
+    /// → P6 → P7 快照/Diff(详设 §3;相位机严格 +1,逐相位 advance)。
     ///
-    /// `root` 由组合根每帧显式传入(详设 §3,引擎不做根推断);P0 输入派发
-    /// 属组合根职责(M1);信号写守卫自 P3 起由内核强制(§4.1)。
+    /// `root` 由组合根每帧显式传入(详设 §3,引擎不做根推断);信号写守卫自
+    /// P3 起置位、帧末解除(§4.1 禁写窗口 P3..=帧末)。
     pub fn tick(&mut self, graph: &ReactiveGraph, root: NodeId) -> Result<TickReport, FormaError> {
+        self.tick_with_inputs(graph, root, &[])
+    }
+
+    /// 带 P0 输入队列的 `tick`(详设 §8/E-M2):指针类事件经 [`forma_layout::hit_test`]
+    /// 定目标,键盘/输入类落当前焦点(无焦点回退根);审批盾在
+    /// [`EventBus::dispatch`] 内核侧强制(EI-07)。
+    pub fn tick_with_inputs(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+    ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
 
-        // P1:Push-Pull 收敛;熔断错误原样上抛终止本帧(§4.2)。
-        graph.flush()?;
-        // P1→P3:布局起禁写业务 Signal(§4.1;P3 相位名 LayoutTextCoPass)。
-        graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
+        // P0:输入派发(守卫未置,监听器可写业务 Signal,由 P1 收敛)。
+        for input in inputs {
+            let target = match input.event_type {
+                EventType::PointerDown
+                | EventType::PointerUp
+                | EventType::PointerMove
+                | EventType::Click
+                | EventType::Wheel => {
+                    forma_layout::hit_test(&self.cache, &self.tree, root, input.at)?
+                        .or(self.ax.focus())
+                        .unwrap_or(root)
+                }
+                EventType::KeyDown | EventType::KeyUp | EventType::Input => {
+                    self.ax.focus().unwrap_or(root)
+                }
+            };
+            self.bus
+                .dispatch(&self.tree, input.event_type, input.source, target)?;
+        }
 
-        // P3:迟滞循环(内核守卫封顶 MAX_LAYOUT_PASSES)。闭包返回 PassOutcome
-        // 无错误通道,布局错误外带变量早停,循环结束上抛(详设 §3.1)。
+        // P1:Push-Pull 收敛;熔断错误原样上抛终止本帧(§4.2)。
+        self.scheduler.advance_to(FramePhase::ReactiveFlush)?;
+        graph.flush()?;
+
+        // P2:树与自适应解析——注册校验已由 AccessibilityTree::register 强制
+        // (P2 入口,内核侧);引擎无附加动作,推进相位(§4.1)。
+        self.scheduler.advance_to(FramePhase::TreeAdaptiveResolve)?;
+
+        // P3:布局迟滞循环;起守卫禁写业务 Signal(§4.1)。
+        self.scheduler.advance_to(FramePhase::LayoutTextCoPass)?;
+        graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
         let mut prev_size: Option<(f32, f32)> = None;
         let mut layout_err: Option<FormaError> = None;
         let layout_passes = run_layout_passes(|_round| {
@@ -151,10 +199,21 @@ impl FrameEngine {
         }
         let layout_passes = layout_passes?;
 
-        // P4:渲染后端调用(占位)。
+        // P4:人体工学几何守卫(M1 占位,管线不跳相)。
+        self.scheduler
+            .advance_to(FramePhase::ErgonomicGeometryGuard)?;
+
+        // P5:增量绘制(后端调用)。
+        self.scheduler
+            .advance_to(FramePhase::IncrementalPaintScene)?;
         self.backend.render(self.frame)?;
 
-        // P7:@eN 快照与增量 Diff(§7.3);首帧无基准无 Diff。
+        // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
+        self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
+
+        // P7:语义同步与遥测——@eN 快照与增量 Diff(§7.3);首帧无基准无 Diff。
+        self.scheduler
+            .advance_to(FramePhase::SemanticSyncTelemetry)?;
         let snapshot = render_compact(&self.ax);
         let diff = self
             .prev_snapshot
@@ -182,6 +241,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use forma_kernel::{InsertPos, Role};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn viewport() -> Size<f32> {
         Size {
@@ -272,5 +333,71 @@ mod tests {
         engine.tick(&graph, root).unwrap();
         // 帧外(P0 前)写业务 Signal 合法。
         signal.set(2).unwrap();
+    }
+
+    // 详设 §8/E-M2:P0 指针输入经 hit_test 定目标,目标段监听器恰触发一次。
+    #[test]
+    fn pointer_input_hits_child_and_dispatches_target_listener() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let b = engine.tree.children(root).unwrap()[1];
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                b,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        // P0 派发基于上一帧布局(用户所见画面):预热一帧建立布局缓存。
+        engine.tick(&graph, root).unwrap();
+        *hits.borrow_mut() = 0;
+        // taffy 0.9 默认子流:a 左 (0..50),b 右 (50..100)。
+        let report = engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::Click,
+                    source: InputSource::Human,
+                    at: Point { x: 60.0, y: 10.0 },
+                }],
+            )
+            .unwrap();
+        assert_eq!(report.frame, 1, "预热帧后本帧 frame=1");
+        assert_eq!(report.layout_passes, 1);
+        assert_eq!(*hits.borrow(), 1, "P0 派发恰触发一次目标段监听器");
+    }
+
+    // 详设 §8/EI-07:审批盾保护节点拒绝 Agent 合成输入,帧被熔断。
+    #[test]
+    fn agent_click_on_protected_node_is_blocked() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let b = engine.tree.children(root).unwrap()[1];
+        engine.bus.arm_approval_shield([b]);
+
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        // 预热一帧建立布局缓存(P0 hit_test 依赖上一帧布局)。
+        engine.tick(&graph, root).unwrap();
+        let result = engine.tick_with_inputs(
+            &graph,
+            root,
+            &[EngineInput {
+                event_type: EventType::Click,
+                source: InputSource::Agent,
+                at: Point { x: 60.0, y: 10.0 },
+            }],
+        );
+        assert!(result.is_err(), "Agent 对受保护节点的合成输入应被拒");
     }
 }
