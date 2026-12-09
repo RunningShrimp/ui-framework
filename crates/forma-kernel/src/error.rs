@@ -80,6 +80,12 @@ pub enum FormaError {
         /// 未通过校验的节点。
         node: crate::id::NodeId,
     },
+    /// HITL 待决审批队列达到上限 [`crate::hitl::MAX_PENDING_APPROVALS`]
+    /// (实现护栏:人类长期不响应时熔断新请求,不静默淘汰在决请求)。
+    ApprovalQueueFull {
+        /// 当前上限值。
+        limit: u32,
+    },
 }
 
 impl fmt::Display for FormaError {
@@ -141,6 +147,9 @@ impl fmt::Display for FormaError {
                 "interactive node #{} (generation {}) lacks a non-empty AccessibleName (P2)",
                 node.index, node.generation
             ),
+            Self::ApprovalQueueFull { limit } => {
+                write!(f, "HITL pending approval queue full (limit={limit})")
+            }
         }
     }
 }
