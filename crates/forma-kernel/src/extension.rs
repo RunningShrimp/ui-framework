@@ -165,6 +165,19 @@ pub trait RenderBackend: Send + Sync {
     /// 提交一帧已录制场景。
     fn submit_frame(&mut self, frame: &RecordedSceneFrame)
     -> Result<FrameStats, crate::FormaError>;
+    /// 提交一帧,并把「本帧变化的区域」(R-M4 脏矩形)一并交给后端。
+    ///
+    /// 默认实现直接整帧重绘;有状态后端(如 CPU 光栅)可覆盖以按脏区局部重绘,
+    /// 但必须保证输出与整帧重绘逐字节一致(§4.5 增量重绘)。
+    fn submit_frame_damaged(
+        &mut self,
+        frame: &RecordedSceneFrame,
+        damage: &[Rect],
+    ) -> Result<FrameStats, crate::FormaError> {
+        let _ = damage;
+        self.submit_frame(frame)
+    }
+
     /// 回读像素(全帧或指定区域)。
     fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, crate::FormaError>;
     /// 亮度采样;不支持时返回 `None`(EI-02 护栏数据源)。

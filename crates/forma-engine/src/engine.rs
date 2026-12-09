@@ -1844,10 +1844,6 @@ impl FrameEngine {
         let scene = self.record_scene(root)?;
         // R-M3 帧间增量重绘:与上一帧逐项比较,全等则后端提交直接跳过。
         let scene_changed = scene_changed(&self.prev_scene, &scene.items) as u32;
-        if scene_changed > 0 || self.frame == 0 {
-            self.backend.submit_frame(&scene)?;
-        }
-        let scene_items = scene.items.len() as u32;
         let viewport_rect = Rect {
             x: 0.0,
             y: 0.0,
@@ -1855,6 +1851,11 @@ impl FrameEngine {
             height: self.viewport.height,
         };
         let damage = damage_between(&self.prev_scene, &scene.items, viewport_rect);
+        // R-M5:把脏矩形交给后端;无状态后端走默认整帧,CPU 后端按区局部重绘。
+        if scene_changed > 0 || self.frame == 0 {
+            self.backend.submit_frame_damaged(&scene, &damage)?;
+        }
+        let scene_items = scene.items.len() as u32;
         self.prev_scene = scene.items;
 
         // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
@@ -3369,6 +3370,106 @@ mod tests {
         assert_eq!(second.layout_passes, 0, "干净帧不得重排(R-M3)");
         assert_eq!(second.scene_changed, 0, "场景未变化");
         assert_eq!(submits.load(Ordering::Relaxed), 1, "场景全等时后端提交跳过");
+    }
+
+    /// R-M5:脏矩形交给后端——首帧整视口,变化帧非空且落在视口内。
+    #[test]
+    fn damaged_submit_receives_change_region() {
+        use std::sync::{Arc, Mutex};
+
+        struct DamageSpy {
+            calls: Arc<Mutex<Vec<Vec<Rect>>>>,
+        }
+        impl forma_kernel::RenderBackend for DamageSpy {
+            fn backend_kind(&self) -> forma_kernel::BackendKind {
+                forma_kernel::BackendKind::Custom
+            }
+            fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+                forma_kernel::RenderCapabilities {
+                    supports_readback: false,
+                    max_layers: 0,
+                }
+            }
+            fn submit_frame(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+            ) -> Result<forma_kernel::FrameStats, FormaError> {
+                Ok(forma_kernel::FrameStats {
+                    raster_time_ns: 0,
+                    draw_calls: 0,
+                })
+            }
+            fn submit_frame_damaged(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+                damage: &[Rect],
+            ) -> Result<forma_kernel::FrameStats, FormaError> {
+                self.calls.lock().unwrap().push(damage.to_vec());
+                Ok(forma_kernel::FrameStats {
+                    raster_time_ns: 0,
+                    draw_calls: 0,
+                })
+            }
+            fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+                Err(FormaError::CapabilityDenied {
+                    extension: "render".into(),
+                    reason: "test backend".into(),
+                })
+            }
+            fn sample_luminance_stats(
+                &self,
+                _region: Rect,
+            ) -> Option<forma_kernel::LuminanceStats> {
+                None
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = FrameEngine::new(Size {
+            width: 300.0,
+            height: 200.0,
+        });
+        engine.backend = Box::new(DamageSpy {
+            calls: calls.clone(),
+        });
+        let graph = ReactiveGraph::new();
+        let root = sample_tree(&mut engine);
+        engine.colors.insert(root, [59, 130, 246, 255]);
+        engine.tick(&graph, root).unwrap();
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1, "首帧提交一次");
+            // 首帧无前基准:脏区由场景项包围盒合成(至少覆盖根内容 100×100)。
+            assert_eq!(recorded[0].len(), 1, "首帧脏区应合并为一块");
+            let first = recorded[0][0];
+            assert!(
+                first.x <= 0.0
+                    && first.y <= 0.0
+                    && first.x + first.width >= 100.0
+                    && first.y + first.height >= 100.0,
+                "首帧脏区必须覆盖根内容"
+            );
+        }
+
+        // 干净帧不提交。
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1, "场景全等时跳过提交");
+
+        // 改色后变化帧应带非空脏区,且不超出视口。
+        engine.colors.insert(root, [10, 200, 10, 255]);
+        let report = engine.tick(&graph, root).unwrap();
+        assert!(report.scene_changed > 0);
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "变化帧提交一次");
+        let damage = &recorded[1];
+        assert!(!damage.is_empty(), "变化帧必须给出脏区");
+        for r in damage {
+            assert!(r.x >= 0.0 && r.y >= 0.0, "脏区不得越出视口左上");
+            assert!(
+                r.x + r.width <= 300.0 + f32::EPSILON && r.y + r.height <= 200.0 + f32::EPSILON,
+                "脏区不得越出视口右下"
+            );
+        }
     }
 
     /// R-M3:过渡帧只重绘、不重排(alpha/位移变化不触发 P3)。
