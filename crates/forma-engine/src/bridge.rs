@@ -107,6 +107,7 @@ mod tests {
             weight,
             line_height_px: None,
             spans: Vec::new(),
+            multiline: false,
         }
     }
 
@@ -179,6 +180,7 @@ mod tests {
                 weight: 400,
                 line_height_px: None,
                 spans: Vec::new(),
+                multiline: false,
             },
         );
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);

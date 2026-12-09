@@ -24,7 +24,7 @@ use forma_shell::{ShellEvent, Surface, WindowId, WindowSpec};
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
-use web_sys::{HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent};
+use web_sys::{CompositionEvent, HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent};
 
 /// 本平台表面固定单窗口句柄。
 const WINDOW_ID: WindowId = WindowId(1);
@@ -82,6 +82,7 @@ impl WebSurface {
         let scale = Rc::new(Cell::new(sanitize_scale(window.device_pixel_ratio())));
         let focused = Rc::new(Cell::new(true));
         let open = Rc::new(Cell::new(true));
+        let composing = Rc::new(Cell::new(false));
         let queues = Rc::new(RefCell::new(Queues::default()));
 
         let mut listeners: Vec<EventClosure> = Vec::new();
@@ -130,7 +131,12 @@ impl WebSurface {
         })?;
         register(&mut listeners, canvas_target, "keydown", {
             let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
             move |event: web_sys::Event| {
+                // 组合期间的按键属于输入法候选操作,不进入应用键位(文本 M8.4)。
+                if composing.get() {
+                    return;
+                }
                 if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
                     let mapped = map_key(&keyboard.key());
                     // Tab 默认会被浏览器用于移动焦点,画布内焦点遍历须阻止。
@@ -152,6 +158,50 @@ impl WebSurface {
                         keyboard.shift_key(),
                     );
                 }
+            }
+        })?;
+        // 输入法组合(文本 M8.4):预编辑文本随事件携带,提交时整体入史。
+        register(&mut listeners, canvas_target, "compositionstart", {
+            let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
+            move |_event: web_sys::Event| {
+                composing.set(true);
+                queues
+                    .borrow_mut()
+                    .events
+                    .push(ShellEvent::CompositionBegan { id: WINDOW_ID });
+            }
+        })?;
+        register(&mut listeners, canvas_target, "compositionupdate", {
+            let queues = Rc::clone(&queues);
+            move |event: web_sys::Event| {
+                if let Some(composition) = event.dyn_ref::<CompositionEvent>() {
+                    queues
+                        .borrow_mut()
+                        .events
+                        .push(ShellEvent::CompositionUpdated {
+                            id: WINDOW_ID,
+                            text: composition.data().unwrap_or_default(),
+                        });
+                }
+            }
+        })?;
+        register(&mut listeners, canvas_target, "compositionend", {
+            let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
+            move |event: web_sys::Event| {
+                composing.set(false);
+                let text = event
+                    .dyn_ref::<CompositionEvent>()
+                    .and_then(|composition| composition.data())
+                    .unwrap_or_default();
+                queues
+                    .borrow_mut()
+                    .events
+                    .push(ShellEvent::CompositionEnded {
+                        id: WINDOW_ID,
+                        text,
+                    });
             }
         })?;
         register(&mut listeners, canvas_target, "wheel", {

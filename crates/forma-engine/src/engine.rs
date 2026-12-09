@@ -43,6 +43,17 @@ enum EditKind {
     Backspace,
 }
 
+/// 输入法组合态(文本 M8.4):预编辑文本内联进内容,提交时整体替换并只记一个撤销步。
+#[derive(Clone, Debug)]
+struct CompositionState {
+    /// 组合开始前的快照(取消时还原;提交时作为唯一撤销步)。
+    snapshot: EditSnapshot,
+    /// 预编辑区间起点(字节)。
+    start: usize,
+    /// 预编辑区间终点(字节,不含)。
+    end: usize,
+}
+
 /// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
 const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
@@ -120,6 +131,8 @@ pub struct FrameEngine {
     text_redo: BTreeMap<NodeId, Vec<EditSnapshot>>,
     /// 连续编辑合并锚点(节点 → (上次编辑类型, 编辑后光标);文本 M8.3b)。
     last_edit: BTreeMap<NodeId, (EditKind, usize)>,
+    /// 输入法组合态(节点 → 组合快照/预编辑区间;文本 M8.4)。
+    composition: BTreeMap<NodeId, CompositionState>,
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -198,6 +211,7 @@ impl FrameEngine {
             text_history: BTreeMap::new(),
             text_redo: BTreeMap::new(),
             last_edit: BTreeMap::new(),
+            composition: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -363,8 +377,16 @@ impl FrameEngine {
                 font_size,
                 weight,
                 line_height_px,
+                multiline: false,
             },
         );
+    }
+
+    /// 设置叶子是否多行编辑(文本 M8.4:P0 Enter 插入硬换行而非激活)。
+    pub fn set_leaf_multiline(&mut self, node: NodeId, multiline: bool) {
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.multiline = multiline;
+        }
     }
 
     /// 设置富文本叶子(文本 M4):span 按字节偏移覆盖字重/字号。
@@ -386,6 +408,7 @@ impl FrameEngine {
                 weight,
                 line_height_px: None,
                 spans,
+                multiline: false,
             },
         );
     }
@@ -682,6 +705,8 @@ impl FrameEngine {
             .copied()
             .unwrap_or(0)
             .min(content.len());
+        // 直接编辑会结束输入法组合(预编辑文本保留为内容,文本 M8.4)。
+        self.composition.remove(&node);
         // 连续同类插入(无选区、光标衔接)合并为一个撤销步(文本 M8.3b)。
         let merged = !self.selection.contains_key(&node)
             && self.last_edit.get(&node) == Some(&(EditKind::Insert, caret));
@@ -730,6 +755,8 @@ impl FrameEngine {
             .copied()
             .unwrap_or(0)
             .min(content.len());
+        // 直接编辑会结束输入法组合(预编辑文本保留为内容,文本 M8.4)。
+        self.composition.remove(&node);
         // 连续退格(无选区、光标衔接)合并为一个撤销步(文本 M8.3b)。
         let merged = !self.selection.contains_key(&node)
             && self.last_edit.get(&node) == Some(&(EditKind::Backspace, caret));
@@ -850,6 +877,167 @@ impl FrameEngine {
         self.text_redo.get(&node).is_some_and(|s| !s.is_empty())
     }
 
+    /// 开始输入法组合(文本 M8.4):记录组合前快照与预编辑区间(选区或光标处)。
+    pub fn begin_composition(&mut self, node: NodeId) -> bool {
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        let caret = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        let selection = self.selection.get(&node).copied();
+        self.composition.remove(&node);
+        let (start, end) = match selection {
+            Some((s, e)) if s != e => (s.min(content.len()), e.min(content.len())),
+            _ => (caret, caret),
+        };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        self.composition.insert(
+            node,
+            CompositionState {
+                snapshot: EditSnapshot {
+                    content,
+                    caret,
+                    selection,
+                },
+                start,
+                end,
+            },
+        );
+        true
+    }
+
+    /// 更新输入法预编辑文本(文本 M8.4):替换预编辑区间,不记历史、不影响合并锚点。
+    pub fn update_composition(&mut self, node: NodeId, preedit: &str) -> bool {
+        if !self.composition.contains_key(&node) && !self.begin_composition(node) {
+            return false;
+        }
+        let Some(state) = self.composition.get(&node) else {
+            return false;
+        };
+        let (start, end) = (state.start, state.end);
+        let Some(leaf) = self.leaf_texts.get_mut(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        if start > end || end > content.len() {
+            return false;
+        }
+        let mut updated = String::with_capacity(content.len() + preedit.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(preedit);
+        updated.push_str(&content[end..]);
+        leaf.content = updated;
+        leaf.spans.clear();
+        let new_end = start + preedit.len();
+        if let Some(state) = self.composition.get_mut(&node) {
+            state.end = new_end;
+        }
+        self.caret.insert(node, new_end);
+        self.text_edit_anchor.insert(node, new_end);
+        self.selection.remove(&node);
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 提交输入法组合(文本 M8.4):预编辑区间替换为最终文本,整体作为单个撤销步入史。
+    pub fn commit_composition(&mut self, node: NodeId, final_text: &str) -> bool {
+        let Some(state) = self.composition.remove(&node) else {
+            return false;
+        };
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        let (start, end) = (state.start.min(content.len()), state.end.min(content.len()));
+        let mut updated = String::with_capacity(content.len() + final_text.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(final_text);
+        updated.push_str(&content[end..]);
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = updated;
+            leaf.spans.clear();
+        }
+        let new_caret = start + final_text.len();
+        self.caret.insert(node, new_caret);
+        self.text_edit_anchor.insert(node, new_caret);
+        self.selection.remove(&node);
+        // 组合提交是独立撤销步:清合并锚点,压入组合前快照,清空重做栈。
+        self.last_edit.remove(&node);
+        let history = self.text_history.entry(node).or_default();
+        if history.len() >= MAX_EDIT_HISTORY {
+            history.remove(0);
+        }
+        history.push(state.snapshot);
+        self.text_redo.remove(&node);
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 取消输入法组合(文本 M8.4):还原组合前内容/光标/选区,不产生历史。
+    pub fn cancel_composition(&mut self, node: NodeId) -> bool {
+        let Some(state) = self.composition.remove(&node) else {
+            return false;
+        };
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = state.snapshot.content;
+            leaf.spans.clear();
+        }
+        self.caret.insert(node, state.snapshot.caret);
+        self.text_edit_anchor.insert(node, state.snapshot.caret);
+        match state.snapshot.selection {
+            Some((start, end)) => {
+                self.selection.insert(node, (start, end));
+            }
+            None => {
+                self.selection.remove(&node);
+            }
+        }
+        self.last_edit.remove(&node);
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 向焦点文本节点开始输入法组合(宿主调用;文本 M8.4)。
+    pub fn begin_composition_to_focus(&mut self) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.begin_composition(node)
+    }
+
+    /// 更新焦点文本节点的预编辑文本(宿主调用;文本 M8.4)。
+    pub fn update_composition_to_focus(&mut self, preedit: &str) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.update_composition(node, preedit)
+    }
+
+    /// 提交焦点文本节点的组合文本(宿主调用;文本 M8.4)。
+    pub fn commit_composition_to_focus(&mut self, final_text: &str) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.commit_composition(node, final_text)
+    }
+
+    /// 取消焦点文本节点的组合(宿主调用;文本 M8.4)。
+    pub fn cancel_composition_to_focus(&mut self) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.cancel_composition(node)
+    }
+
     /// 向焦点文本节点插入字符(宿主调用;文本 M8.3)。
     pub fn insert_text_to_focus(&mut self, text: &str) -> bool {
         let Some(node) = self.ax.focus() else {
@@ -925,8 +1113,30 @@ impl FrameEngine {
     fn apply_key_action(&mut self, root: NodeId, input: &EngineInput) -> Result<(), FormaError> {
         match input.key {
             Some(Key::Tab) => self.focus_step(root, !input.shift),
-            Some(Key::Enter | Key::Space) => {
+            Some(Key::Enter) => {
                 if let Some(focused) = self.ax.focus() {
+                    // 多行文本:Enter 插入硬换行(独立撤销步,文本 M8.4)。
+                    if self
+                        .leaf_texts
+                        .get(&focused)
+                        .is_some_and(|leaf| leaf.multiline)
+                    {
+                        self.last_edit.remove(&focused);
+                        self.insert_text(focused, "\n");
+                        return Ok(());
+                    }
+                    self.bus
+                        .dispatch(&self.tree, EventType::Click, input.source, focused)?;
+                }
+                Ok(())
+            }
+            Some(Key::Space) => {
+                if let Some(focused) = self.ax.focus() {
+                    // 文本编辑:空格是输入字符而非激活(文本 M8.4)。
+                    if self.leaf_texts.contains_key(&focused) {
+                        self.insert_text(focused, " ");
+                        return Ok(());
+                    }
                     self.bus
                         .dispatch(&self.tree, EventType::Click, input.source, focused)?;
                 }
@@ -2262,6 +2472,98 @@ mod tests {
         assert!(engine.backspace(text));
         assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "abc");
         assert_eq!(engine.caret.get(&text).copied(), Some(2));
+    }
+
+    // 文本 M8.4:多行文本 Enter 插入硬换行(独立撤销步)。
+    #[test]
+    fn enter_inserts_newline_in_multiline_text() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(60.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "ab", 14.0, 400, Some(20.0));
+        engine.set_leaf_multiline(text, true);
+        engine.ax.register(text, Role::TextInput, "留言").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        engine.set_text_caret(text, 2);
+        engine
+            .tick_with_inputs(&ReactiveGraph::new(), root, &[key_input(Key::Enter, false)])
+            .unwrap();
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "ab\n");
+        assert!(engine.undo_text(text), "换行应可单独撤销");
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "ab");
+    }
+
+    // 文本 M8.4:文本节点上空格是输入字符,不再触发激活。
+    #[test]
+    fn space_inserts_space_in_text_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = text_with(&mut engine, "ab");
+        engine.set_text_caret(node, 2);
+        engine
+            .tick_with_inputs(&ReactiveGraph::new(), node, &[key_input(Key::Space, false)])
+            .unwrap();
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab ");
+    }
+
+    // 文本 M8.4:组合提交整体作为单个撤销步。
+    #[test]
+    fn composition_commit_pushes_single_history_entry() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = text_with(&mut engine, "ab");
+        engine.set_text_caret(node, 2);
+        assert!(engine.begin_composition(node));
+        assert!(engine.update_composition(node, "ni"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abni");
+        assert!(engine.update_composition(node, "你好"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab你好");
+        assert!(engine.commit_composition(node, "你好"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab你好");
+        assert_eq!(engine.caret.get(&node).copied(), Some(2 + "你好".len()));
+        assert!(engine.undo_text(node), "组合应整体可撤销");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab");
+    }
+
+    // 文本 M8.4:取消组合还原内容且不产生历史。
+    #[test]
+    fn composition_cancel_restores_content_without_history() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = text_with(&mut engine, "ab");
+        engine.set_text_caret(node, 2);
+        assert!(engine.begin_composition(node));
+        assert!(engine.update_composition(node, "预编辑"));
+        assert!(engine.cancel_composition(node));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab");
+        assert_eq!(engine.caret.get(&node).copied(), Some(2));
+        assert!(!engine.can_undo_text(node), "取消不应产生撤销步");
+    }
+
+    // 文本 M8.4:更新预编辑时原位替换,不累积。
+    #[test]
+    fn composition_update_replaces_preedit_in_place() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = text_with(&mut engine, "ab");
+        engine.set_text_caret(node, 2);
+        assert!(engine.begin_composition(node));
+        assert!(engine.update_composition(node, "ni"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abni");
+        assert!(engine.update_composition(node, "n"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abn");
+        assert!(engine.commit_composition(node, "你"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab你");
     }
 
     #[test]

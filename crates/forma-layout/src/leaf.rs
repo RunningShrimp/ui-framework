@@ -23,6 +23,8 @@ pub struct LeafText {
     pub line_height_px: Option<f32>,
     /// 富文本 span 覆盖(字节范围 + 字重/字号);空 = 单一基础样式(文本 M4)。
     pub spans: Vec<LeafSpan>,
+    /// 多行编辑(文本 M8.4:P0 Enter 插入硬换行;单行输入仍触发激活)。
+    pub multiline: bool,
 }
 
 /// 叶子文本的样式覆盖 span(字节偏移,闭开区间)。
@@ -83,6 +85,7 @@ impl LeafTextBridge for MockBridge {
             font_size: 16.0,
             weight: 400,
             line_height_px: None,
+            multiline: false,
         })
     }
 
@@ -140,6 +143,7 @@ mod tests {
             weight: 400,
             line_height_px: None,
             spans: Vec::new(),
+            multiline: false,
         };
         let (w, h) = bridge.measure(&leaf, Some(40.0));
         assert!(w <= 40.0 + 0.01);

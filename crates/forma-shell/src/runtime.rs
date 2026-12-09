@@ -286,7 +286,11 @@ fn event_id(event: &ShellEvent) -> WindowId {
         | ShellEvent::ScaleChanged { id, .. }
         | ShellEvent::FocusChanged { id, .. }
         | ShellEvent::RedrawRequested { id }
-        | ShellEvent::CloseRequested { id } => *id,
+        | ShellEvent::CloseRequested { id }
+        | ShellEvent::CompositionBegan { id }
+        | ShellEvent::CompositionUpdated { id, .. }
+        | ShellEvent::CompositionEnded { id, .. }
+        | ShellEvent::CompositionCancelled { id } => *id,
     }
 }
 
@@ -400,6 +404,67 @@ mod tests {
         assert!(report.closed.is_empty());
         assert!(!report.exited);
         assert_eq!(runtime.last_report(id).unwrap().frame, 0);
+    }
+
+    // 文本 M8.4:组合事件经泵应用到焦点叶子,提交后整体可撤销。
+    #[test]
+    fn composition_events_apply_to_focused_text_node() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(60.0),
+                },
+                ..Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "", 14.0, 400, Some(20.0));
+        engine
+            .ax
+            .register(text, forma_kernel::Role::TextInput, "留言")
+            .unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::CompositionBegan { id });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::CompositionUpdated {
+                id,
+                text: "ni".to_owned(),
+            });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::CompositionUpdated {
+                id,
+                text: "你好".to_owned(),
+            });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::CompositionEnded {
+                id,
+                text: "你好".to_owned(),
+            });
+        let report = runtime.pump(&graph()).unwrap();
+        assert_eq!(report.events, 4);
+        let engine = runtime.engine(id).unwrap();
+        assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "你好");
+        assert!(engine.can_undo_text(text), "组合提交应可整体撤销");
     }
 
     /// 记录 resize 通知的后端桩(验证 §5.2 尺寸同步)。

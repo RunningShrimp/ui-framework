@@ -361,6 +361,7 @@ mod tests {
                 font_size: 14.0,
                 weight: 400,
                 line_height_px: Some(20.0),
+                multiline: false,
             },
         );
         let graph = ReactiveGraph::new();
@@ -396,6 +397,7 @@ mod tests {
                 font_size: 14.0,
                 weight: 400,
                 line_height_px: Some(16.0),
+                multiline: false,
             },
         );
         let graph = ReactiveGraph::new();

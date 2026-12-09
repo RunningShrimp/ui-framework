@@ -93,6 +93,30 @@ pub enum ShellEvent {
         /// 窗口句柄。
         id: WindowId,
     },
+    /// 输入法组合开始(焦点文本节点进入预编辑态;文本 M8.4)。
+    CompositionBegan {
+        /// 窗口句柄。
+        id: WindowId,
+    },
+    /// 输入法预编辑文本更新(替换当前预编辑区间;文本 M8.4)。
+    CompositionUpdated {
+        /// 窗口句柄。
+        id: WindowId,
+        /// 当前预编辑文本。
+        text: String,
+    },
+    /// 输入法组合提交(最终文本整体作为单个撤销步入史;文本 M8.4)。
+    CompositionEnded {
+        /// 窗口句柄。
+        id: WindowId,
+        /// 提交的最终文本。
+        text: String,
+    },
+    /// 输入法组合取消(还原组合前内容且不产生历史;文本 M8.4)。
+    CompositionCancelled {
+        /// 窗口句柄。
+        id: WindowId,
+    },
 }
 
 /// 平台表面实现(窗口后端)。
@@ -135,6 +159,22 @@ pub fn apply_event(engine: &mut FrameEngine, event: &ShellEvent) -> bool {
             false
         }
         ShellEvent::CloseRequested { .. } => true,
+        ShellEvent::CompositionBegan { .. } => {
+            engine.begin_composition_to_focus();
+            false
+        }
+        ShellEvent::CompositionUpdated { text, .. } => {
+            engine.update_composition_to_focus(text);
+            false
+        }
+        ShellEvent::CompositionEnded { text, .. } => {
+            engine.commit_composition_to_focus(text);
+            false
+        }
+        ShellEvent::CompositionCancelled { .. } => {
+            engine.cancel_composition_to_focus();
+            false
+        }
         ShellEvent::Opened { .. }
         | ShellEvent::ScaleChanged { .. }
         | ShellEvent::FocusChanged { .. }
