@@ -258,6 +258,127 @@ mod tests {
     }
 
     #[test]
+    fn js_keyed_reorder_reuses_identity_and_swaps_pixels() {
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ flipped: false }),
+                  render: (vm) => {
+                    const keys = vm.state.flipped.get() ? ["b", "a"] : ["a", "b"];
+                    const colors = { a: 1, b: 5 };
+                    const boxes = keys.map((key) =>
+                      FormaTS.h("view", { key: key, width: 100, height: 40, background: colors[key] })
+                    );
+                    return FormaTS.h(
+                      "view",
+                      { width: 200, height: 120, background: 0, flexDirection: "column", padding: 4, gap: 4 },
+                      ...boxes
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let root = runtime.node_of_handle(1.0).unwrap();
+        let before_ids = runtime.engine().tree.children(root).unwrap();
+        assert_eq!(before_ids.len(), 2, "two keyed boxes mounted");
+        let before = runtime.render().unwrap();
+        let top_before = pixel_at(&before, 10, 10);
+        let bottom_before = pixel_at(&before, 10, 55);
+
+        runtime.eval("app.state.flipped.set(true);").unwrap();
+        let after = runtime.render().unwrap();
+        let after_ids = runtime.engine().tree.children(root).unwrap();
+        assert_eq!(
+            after_ids,
+            vec![before_ids[1], before_ids[0]],
+            "keyed reorder must reuse node identity, not recreate"
+        );
+        assert_eq!(
+            pixel_at(&after, 10, 10),
+            bottom_before,
+            "top box shows b color"
+        );
+        assert_eq!(
+            pixel_at(&after, 10, 55),
+            top_before,
+            "bottom box shows a color"
+        );
+    }
+
+    #[test]
+    fn js_keyed_delete_and_insert_keep_survivors() {
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ mode: "abc" }),
+                  render: (vm) => {
+                    const keys = vm.state.mode.get() === "bd" ? ["b", "d"] : ["a", "b", "c"];
+                    const colors = { a: 1, b: 5, c: 3, d: 7 };
+                    const boxes = keys.map((key) =>
+                      FormaTS.h("view", { key: key, width: 100, height: 20, background: colors[key] })
+                    );
+                    return FormaTS.h(
+                      "view",
+                      { width: 200, height: 120, background: 0, flexDirection: "column", padding: 4, gap: 4 },
+                      ...boxes
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let root = runtime.node_of_handle(1.0).unwrap();
+        let before = runtime.engine().tree.children(root).unwrap();
+        assert_eq!(before.len(), 3);
+        runtime.eval("app.state.mode.set('bd');").unwrap();
+        let after = runtime.engine().tree.children(root).unwrap();
+        assert_eq!(after.len(), 2, "a and c removed");
+        assert_eq!(after[0], before[1], "b survives with its NodeId");
+        assert!(!before.contains(&after[1]), "d is a newly created node");
+        let _ = runtime.render().unwrap();
+    }
+
+    #[test]
+    fn js_duplicate_keys_fall_back_to_index_reconcile() {
+        let runtime = TsRuntime::new(160, 80);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ bump: 0 }),
+                  render: (vm) => {
+                    void vm.state.bump.get();
+                    return FormaTS.h(
+                      "view",
+                      { width: 160, height: 80, background: 0, flexDirection: "column" },
+                      FormaTS.h("view", { key: "x", width: 60, height: 20, background: 1 }),
+                      FormaTS.h("view", { key: "x", width: 60, height: 20, background: 2 })
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let root = runtime.node_of_handle(1.0).unwrap();
+        let before = runtime.engine().tree.children(root).unwrap();
+        runtime.eval("app.state.bump.set(1);").unwrap();
+        let after = runtime.engine().tree.children(root).unwrap();
+        assert_eq!(
+            after, before,
+            "duplicate keys fall back to in-place index update"
+        );
+        let _ = runtime.render().unwrap();
+    }
+
+    #[test]
     fn script_error_surfaces_as_invalid_operation() {
         let runtime = TsRuntime::new(64, 48);
         let err = runtime.eval("throw new Error('boom');").unwrap_err();

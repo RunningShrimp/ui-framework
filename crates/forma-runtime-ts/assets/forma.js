@@ -128,7 +128,7 @@
     var keys = Object.keys(vnode.props);
     for (var i = 0; i < keys.length; i += 1) {
       var key = keys[i];
-      if (key === "text" || key === "label") continue;
+      if (key === "text" || key === "label" || key === "key") continue;
       out[key] = vnode.props[key];
     }
     return JSON.stringify(out);
@@ -159,6 +159,89 @@
     return { vnode: vnode, handle: handle, children: children };
   }
 
+  // ---- M5:键控子节点差量 ------------------------------------------------
+  // 规则:两侧子节点全部带唯一 key 时按 key 复用/移动/回收;否则退回索引语义。
+  // key 只参与差分,不进入宿主 props(避免 createNode/updateNode 收到未知字段)。
+
+  function childKey(vnode) {
+    var props = vnode.props || {};
+    return props.key == null ? null : String(props.key);
+  }
+
+  function allKeyedUnique(nodes) {
+    if (!nodes.length) return false;
+    var seen = {};
+    for (var i = 0; i < nodes.length; i += 1) {
+      var key = childKey(nodes[i]);
+      if (key === null || seen[key]) return false;
+      seen[key] = true;
+    }
+    return true;
+  }
+
+  function patchChildrenByIndex(parentHandle, oldKids, newKids) {
+    var next = [];
+    var common = oldKids.length < newKids.length ? oldKids.length : newKids.length;
+    for (var i = 0; i < common; i += 1) {
+      if (oldKids[i].vnode.kind === newKids[i].kind) {
+        next.push(patchNode(oldKids[i], newKids[i]));
+      } else {
+        if (forma.removeNode(oldKids[i].handle) < 0) throw new Error(forma.lastError());
+        next.push(insertChildAt(parentHandle, newKids[i], i));
+      }
+    }
+    for (var j = common; j < oldKids.length; j += 1) {
+      if (forma.removeNode(oldKids[j].handle) < 0) throw new Error(forma.lastError());
+    }
+    for (var k = oldKids.length; k < newKids.length; k += 1) {
+      next.push(insertChildAt(parentHandle, newKids[k], k));
+    }
+    return next;
+  }
+
+  function patchChildrenKeyed(parentHandle, oldKids, newKids) {
+    var byKey = {};
+    for (var a = 0; a < oldKids.length; a += 1) {
+      byKey[childKey(oldKids[a].vnode)] = oldKids[a];
+    }
+    var next = [];
+    var kept = {};
+    for (var b = 0; b < newKids.length; b += 1) {
+      var key = childKey(newKids[b]);
+      var tree = byKey[key];
+      if (tree) {
+        delete byKey[key];
+        if (tree.vnode.kind === newKids[b].kind) {
+          kept[tree.handle] = true;
+          next.push(patchNode(tree, newKids[b]));
+        } else {
+          if (forma.removeNode(tree.handle) < 0) throw new Error(forma.lastError());
+          next.push(createNode(newKids[b]));
+        }
+      } else {
+        next.push(createNode(newKids[b]));
+      }
+    }
+    for (var c = 0; c < oldKids.length; c += 1) {
+      if (!kept[oldKids[c].handle]) {
+        if (forma.removeNode(oldKids[c].handle) < 0) throw new Error(forma.lastError());
+      }
+    }
+    var current = [];
+    for (var d = 0; d < oldKids.length; d += 1) {
+      if (kept[oldKids[d].handle]) current.push(oldKids[d].handle);
+    }
+    for (var e = 0; e < next.length; e += 1) {
+      var handle = next[e].handle;
+      var pos = current.indexOf(handle);
+      if (pos === e) continue;
+      if (forma.insertBefore(parentHandle, handle, e) < 0) throw new Error(forma.lastError());
+      if (pos >= 0) current.splice(pos, 1);
+      current.splice(e, 0, handle);
+    }
+    return next;
+  }
+
   function patchNode(tree, vnode) {
     if (tree.vnode.kind !== vnode.kind) {
       throw new Error("cannot change node kind at runtime (M3)");
@@ -170,27 +253,16 @@
       var text = vnode.props.text == null ? "" : String(vnode.props.text);
       if (forma.setText(tree.handle, text) < 0) throw new Error(forma.lastError());
     }
-    var next = [];
     var oldKids = tree.children;
     var newKids = vnode.children;
-    var common = oldKids.length < newKids.length ? oldKids.length : newKids.length;
-    for (var i = 0; i < common; i += 1) {
-      if (oldKids[i].vnode.kind === newKids[i].kind) {
-        next.push(patchNode(oldKids[i], newKids[i]));
-      } else {
-        // 同位置换型:摘除旧子树,按原索引插入新子树(M4 结构 diff)。
-        if (forma.removeNode(oldKids[i].handle) < 0) throw new Error(forma.lastError());
-        next.push(insertChildAt(tree.handle, newKids[i], i));
-      }
-    }
-    for (var j = common; j < oldKids.length; j += 1) {
-      if (forma.removeNode(oldKids[j].handle) < 0) throw new Error(forma.lastError());
-    }
-    for (var k = oldKids.length; k < newKids.length; k += 1) {
-      next.push(insertChildAt(tree.handle, newKids[k], k));
-    }
+    var keyed = oldKids.length > 0 &&
+      newKids.length > 0 &&
+      allKeyedUnique(oldKids.map(function (kid) { return kid.vnode; })) &&
+      allKeyedUnique(newKids);
+    tree.children = keyed
+      ? patchChildrenKeyed(tree.handle, oldKids, newKids)
+      : patchChildrenByIndex(tree.handle, oldKids, newKids);
     tree.vnode = vnode;
-    tree.children = next;
     return tree;
   }
 

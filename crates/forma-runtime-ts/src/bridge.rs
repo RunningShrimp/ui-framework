@@ -543,6 +543,18 @@ pub struct TsRuntime {
 }
 
 impl TsRuntime {
+    /// 测试/宿主探针:句柄对应的内核节点(不触发渲染)。
+    #[must_use]
+    pub fn node_of_handle(&self, handle: f64) -> Option<NodeId> {
+        self.state.borrow().resolve(handle)
+    }
+
+    /// 测试/宿主探针:只读访问引擎(结构断言用,不推进帧循环)。
+    #[must_use]
+    pub fn engine(&self) -> std::cell::Ref<'_, FrameEngine> {
+        std::cell::Ref::map(self.state.borrow(), |state| &state.engine)
+    }
+
     /// 创建运行时(P4 后端为 CPU 光栅,视口尺寸像素)。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {

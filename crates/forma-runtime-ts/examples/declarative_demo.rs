@@ -29,6 +29,25 @@ globalThis.app = FormaTS.defineView({
 if (app.mount() < 0) throw new Error(forma.lastError());
 "#;
 
+const KEYED_SCRIPT: &str = r#"
+globalThis.list = FormaTS.defineView({
+  state: () => ({ reversed: false }),
+  render: (vm) => {
+    const keys = vm.state.reversed.get() ? ["gamma", "beta", "alpha"] : ["alpha", "beta", "gamma"];
+    const colors = { alpha: 1, beta: 5, gamma: 3 };
+    const rows = keys.map((key) =>
+      FormaTS.h("view", { key: key, width: 448, height: 40, background: colors[key] })
+    );
+    return FormaTS.h(
+      "view",
+      { width: 480, height: 320, padding: 16, gap: 8, background: 0 },
+      ...rows
+    );
+  },
+});
+if (list.mount() < 0) throw new Error(forma.lastError());
+"#;
+
 fn main() {
     let runtime = TsRuntime::new(480, 320);
     runtime.eval(SCRIPT).expect("declarative script mounts");
@@ -71,4 +90,25 @@ fn main() {
     println!("before  → target/declarative-demo/declarative-before.png");
     println!("after   → target/declarative-demo/declarative-after.png");
     println!("removed → target/declarative-demo/declarative-removed.png");
+
+    // M5:键控列表重排——节点复用(身份不变),像素随 key 移动。
+    let keyed = TsRuntime::new(480, 320);
+    keyed.eval(KEYED_SCRIPT).expect("keyed script mounts");
+    let keyed_before = keyed.render().expect("keyed before renders");
+    fs::write(
+        "target/declarative-demo/keyed-before.png",
+        encode_png(&keyed_before).expect("png encodes"),
+    )
+    .expect("write png");
+    keyed
+        .eval("list.state.reversed.set(true);")
+        .expect("keyed reorder applies");
+    let keyed_after = keyed.render().expect("keyed after renders");
+    fs::write(
+        "target/declarative-demo/keyed-after.png",
+        encode_png(&keyed_after).expect("png encodes"),
+    )
+    .expect("write png");
+    println!("keyed before → target/declarative-demo/keyed-before.png");
+    println!("keyed after  → target/declarative-demo/keyed-after.png");
 }
