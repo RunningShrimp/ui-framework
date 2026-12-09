@@ -11,8 +11,8 @@
 //! - **审计宁可多记**:拒绝(未登记/缺证明/证明失效/执行失败)同样落审计记录。
 
 use forma_kernel::{
-    CheckpointId, FormaError, HitlApprovalProof, HitlLedger, RiskTier, TransactionHandle,
-    TransactionLog, require_hitl_approval,
+    AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof, HitlLedger, PayloadValue, RiskTier,
+    TransactionHandle, TransactionLog, require_hitl_approval,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -159,6 +159,15 @@ impl GovernanceGate {
     /// 登记工具风险等级(重复登记以最后一次为准)。
     pub fn register_tool(&mut self, tool: &str, risk: RiskTier) {
         self.policies.insert(tool.to_owned(), risk);
+    }
+
+    /// 按工具目录批量登记风险等级(AX-M6b:`AxServer::tools` 的 `risk_tier` 直连)。
+    ///
+    /// 目录是静态常量面,登记一次即可;重复登记后写覆盖同值。
+    pub fn register_specs(&mut self, specs: &[AgentToolSpec]) {
+        for spec in specs {
+            self.register_tool(&spec.name, spec.risk_tier);
+        }
     }
 
     /// 查询登记的风险等级。
@@ -335,6 +344,38 @@ fn fnv1a(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// `PayloadValue` → `serde_json::Value`(治理门与 MCP JSON-RPC 共用同一数据面)。
+pub(crate) fn payload_to_json(value: &PayloadValue) -> Value {
+    match value {
+        PayloadValue::Null => Value::Null,
+        PayloadValue::Bool(v) => Value::Bool(*v),
+        PayloadValue::Num(v) => Value::from(*v),
+        PayloadValue::Str(v) => Value::String(v.clone()),
+        PayloadValue::List(items) => Value::Array(items.iter().map(payload_to_json).collect()),
+        PayloadValue::Map(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), payload_to_json(item)))
+                .collect(),
+        ),
+    }
+}
+
+/// `serde_json::Value` → `PayloadValue`(类型一一对应;数字统一按 f64 落 `Num`)。
+pub(crate) fn json_to_payload(value: &Value) -> PayloadValue {
+    match value {
+        Value::Null => PayloadValue::Null,
+        Value::Bool(v) => PayloadValue::Bool(*v),
+        Value::Number(n) => PayloadValue::Num(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => PayloadValue::Str(s.clone()),
+        Value::Array(items) => PayloadValue::List(items.iter().map(json_to_payload).collect()),
+        Value::Object(map) => PayloadValue::Map(
+            map.iter()
+                .map(|(key, item)| (key.clone(), json_to_payload(item)))
+                .collect(),
+        ),
+    }
 }
 
 #[cfg(test)]

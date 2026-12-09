@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use forma_engine::EngineInput;
 use forma_kernel::compact::{CompactDiff, CompactProjector, render_compact};
 use forma_kernel::{
-    AgentToolSpec, EventType, FormaError, InputSource, NodeArena, NodeId, PayloadValue,
-    RenderBackend, RiskTier,
+    AgentToolSpec, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource, NodeArena,
+    NodeId, PayloadValue, RenderBackend, RiskTier,
 };
 use forma_layout::Point;
 
@@ -15,7 +15,7 @@ use forma_render::CpuBackend;
 use crate::{
     AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT,
     TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION,
-    TOOL_QUERY_TELEMETRY,
+    TOOL_QUERY_TELEMETRY, governance::GovernanceGate,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -25,6 +25,17 @@ const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
 pub struct AxServer {
     projector: CompactProjector,
     initialized: bool,
+}
+
+/// 经治理门执行的结果:业务值 + 审计序号 + 事务检查点证据(AX-M6b)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GovernedCall {
+    /// 工具返回的业务值。
+    pub value: PayloadValue,
+    /// 本次调用的审计序号(单调递增,可对外追账)。
+    pub audit_seq: u64,
+    /// 可逆工具提交后的检查点(`None` 表示只读直通)。
+    pub checkpoint: Option<CheckpointId>,
 }
 
 impl AxServer {
@@ -141,6 +152,36 @@ impl AxServer {
             TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
+    }
+
+    /// 经治理门执行一次工具调用(AX-M6b):与 [`AxServer::call`] 同一分发面,
+    /// 但执行前过 [`GovernanceGate`]——未登记直接拒绝并落审计、可逆自动开具
+    /// 事务检查点、破坏性强制人类一次性证明。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`AxServer::call`];治理层额外返回工具未登记(> `InvalidOperation`)与
+    /// HITL 证明失效(`HitlApprovalRequired`)。
+    pub fn call_governed(
+        &mut self,
+        ctx: &mut AxContext<'_>,
+        gate: &mut GovernanceGate,
+        tool: &str,
+        payload: &PayloadValue,
+        proof: Option<&HitlApprovalProof>,
+        tick_ns: u64,
+    ) -> Result<GovernedCall, FormaError> {
+        let params = crate::governance::payload_to_json(payload);
+        let outcome = gate.execute(tool, &params, proof, tick_ns, |params| {
+            let payload = crate::governance::json_to_payload(params);
+            self.call(ctx, tool, &payload)
+                .map(|value| crate::governance::payload_to_json(&value))
+        })?;
+        Ok(GovernedCall {
+            value: crate::governance::json_to_payload(&outcome.value),
+            audit_seq: outcome.audit_seq,
+            checkpoint: outcome.checkpoint,
+        })
     }
 }
 
@@ -594,6 +635,7 @@ fn escalate_to_human(payload: &PayloadValue) -> Result<PayloadValue, FormaError>
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::governance::{AuditVerdict, GovernanceGate};
     use crate::{AgentActionDispatcher, AgentActionSpec, AxContext};
     use forma_engine::FrameEngine;
     use forma_kernel::{EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
@@ -1123,5 +1165,197 @@ mod tests {
         // 视口右下角未被任何节点覆盖:Pixmap 初始为零(全透明)。
         let corner = (199 * 200 + 199) as usize * 4;
         assert_eq!(buffer.rgba[corner + 3], 0);
+    }
+
+    #[test]
+    fn governed_call_read_only_passes_and_audits() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&server.tools());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_QUERY_TELEMETRY,
+                &map(&[]),
+                None,
+                7,
+            )
+            .unwrap();
+        assert_eq!(out.audit_seq, 0);
+        assert!(out.checkpoint.is_none(), "只读不应产生检查点");
+        assert_eq!(gate.audit().count(AuditVerdict::Allowed), 1);
+        assert_eq!(gate.audit().records()[0].verdict, AuditVerdict::Allowed);
+        assert!(matches!(out.value, PayloadValue::Map(_)));
+    }
+
+    #[test]
+    fn governed_call_reversible_tool_commits_checkpoint() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        let hits = Rc::new(Cell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
+                sink.set(sink.get() + 1);
+            })
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&server.tools());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_DISPATCH_INPUT,
+                &map(&[
+                    ("kind", PayloadValue::Str("click".into())),
+                    (
+                        "at",
+                        PayloadValue::List(vec![PayloadValue::Num(75.0), PayloadValue::Num(25.0)]),
+                    ),
+                ]),
+                None,
+                9,
+            )
+            .unwrap();
+        assert_eq!(hits.get(), 1, "可逆工具的执行体应被调用");
+        assert_eq!(out.checkpoint, Some(forma_kernel::CheckpointId(0)));
+        assert_eq!(gate.transactions().records().len(), 1);
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn governed_call_blocks_destructive_without_human_proof() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&server.tools());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let payload = map(&[("action", PayloadValue::Str("archive".into()))]);
+        let err = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_INVOKE_AGENT_ACTION,
+                &payload,
+                None,
+                11,
+            )
+            .unwrap_err();
+        assert!(matches!(err, FormaError::HitlApprovalRequired { .. }));
+        assert_eq!(gate.audit().count(AuditVerdict::Blocked), 1);
+        assert_eq!(gate.audit().records()[0].verdict, AuditVerdict::Blocked);
+    }
+
+    #[test]
+    fn governed_call_destructive_proof_is_redeemed_once() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&server.tools());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let payload = map(&[("action", PayloadValue::Str("archive".into()))]);
+        let id = gate
+            .ledger_mut()
+            .request_approval(TOOL_INVOKE_AGENT_ACTION)
+            .unwrap();
+        let proof = gate.ledger_mut().confirm(id, InputSource::Human).unwrap();
+        // 业务侧 `archive` 未登记 → 执行体失败,但人类证明已被一次性核销。
+        let first = server.call_governed(
+            &mut ctx,
+            &mut gate,
+            TOOL_INVOKE_AGENT_ACTION,
+            &payload,
+            Some(&proof),
+            12,
+        );
+        assert!(first.is_err(), "未登记动作应失败");
+        let replay = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_INVOKE_AGENT_ACTION,
+                &payload,
+                Some(&proof),
+                13,
+            )
+            .unwrap_err();
+        assert!(matches!(replay, FormaError::HitlApprovalRequired { .. }));
+    }
+
+    #[test]
+    fn governed_call_unknown_tool_is_blocked_and_audited() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&server.tools());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let err = server
+            .call_governed(&mut ctx, &mut gate, "no_such_tool", &map(&[]), None, 14)
+            .unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+        assert_eq!(gate.audit().count(AuditVerdict::Blocked), 1);
+        assert_eq!(gate.audit().records()[0].verdict, AuditVerdict::Blocked);
     }
 }
