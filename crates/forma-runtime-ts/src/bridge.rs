@@ -549,6 +549,12 @@ impl TsRuntime {
         self.state.borrow().resolve(handle)
     }
 
+    /// 测试/宿主探针:最近一次 `finish` 的根节点(不触发渲染)。
+    #[must_use]
+    pub fn root_node(&self) -> Option<NodeId> {
+        self.state.borrow().root
+    }
+
     /// 测试/宿主探针:只读访问引擎(结构断言用,不推进帧循环)。
     #[must_use]
     pub fn engine(&self) -> std::cell::Ref<'_, FrameEngine> {

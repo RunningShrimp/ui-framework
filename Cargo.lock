@@ -252,6 +252,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-parity"
+version = "0.1.0"
+dependencies = [
+ "forma-design",
+ "forma-engine",
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-runtime-ts",
+ "forma-rust-dsl",
+ "forma-text",
+]
+
+[[package]]
 name = "forma-render"
 version = "0.1.0"
 dependencies = [
