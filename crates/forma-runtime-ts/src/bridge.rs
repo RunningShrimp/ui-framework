@@ -13,8 +13,8 @@ use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::TextRole;
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
-    ApprovalRequestId, FormaError, HitlLedger, InputSource, InsertPos, NodeId, PixelBuffer,
-    ReactiveGraph, Role,
+    ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos, NodeId,
+    PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
@@ -51,6 +51,14 @@ struct Props {
     background: Option<u8>,
     /// 文字色索引(0..7)。
     color: Option<u8>,
+    /// 表单值(输入框初值/复选框标签,M8)。
+    value: Option<String>,
+    /// 选中态(M8;复选/单选)。
+    checked: Option<bool>,
+    /// 禁用态(M8)。
+    disabled: Option<bool>,
+    /// 无障碍名(M8;交互节点必填)。
+    name: Option<String>,
     /// 文本语义角色(`title`/`body`/`caption`)。
     role: Option<String>,
     /// 主轴对齐(`start`/`center`/`end`/`space_between`)。
@@ -213,6 +221,32 @@ impl BridgeState {
                 style.size.width = Dimension::length(props.width.unwrap_or(120.0) as f32);
                 style.size.height = Dimension::length(props.height.unwrap_or(40.0) as f32);
             }
+            "input" => {
+                style.display = Display::Flex;
+                style.align_items = Some(AlignItems::Center);
+                style.gap = Size {
+                    width: LengthPercentage::length(6.0),
+                    height: LengthPercentage::length(6.0),
+                };
+                let p = LengthPercentage::length(8.0);
+                style.padding = Rect {
+                    left: p,
+                    right: p,
+                    top: p,
+                    bottom: p,
+                };
+                style.size.width = Dimension::length(props.width.unwrap_or(200.0) as f32);
+                style.size.height = Dimension::length(props.height.unwrap_or(32.0) as f32);
+            }
+            "checkbox" | "radio" => {
+                style.display = Display::Flex;
+                style.align_items = Some(AlignItems::Center);
+                style.gap = Size {
+                    width: LengthPercentage::length(8.0),
+                    height: LengthPercentage::length(8.0),
+                };
+                style.size.height = Dimension::length(props.height.unwrap_or(24.0) as f32);
+            }
             other => return self.fail(&format!("unknown node kind '{other}'")),
         }
         self.engine.styles.insert(node, style);
@@ -230,6 +264,53 @@ impl BridgeState {
             };
             self.roles.insert(node, role);
             if let Err(err) = self.engine.ax.register(node, Role::Text, "") {
+                return self.fail_err(&err);
+            }
+        } else if matches!(kind, "input" | "checkbox" | "radio") {
+            // 表单控件(M8):角色 + 状态位 + 非空名(P2 校验);值以文本子节点承载,
+            // 与 Forma-Rust DSL 的 Input/Checkbox/Radio 展开结构保持一致。
+            let (role, label) = match kind {
+                "input" => (
+                    Role::TextInput,
+                    props
+                        .name
+                        .clone()
+                        .or_else(|| props.value.clone())
+                        .unwrap_or_default(),
+                ),
+                "checkbox" => (Role::Checkbox, props.name.clone().unwrap_or_default()),
+                _ => (Role::Radio, props.name.clone().unwrap_or_default()),
+            };
+            if label.is_empty() {
+                return self.fail("form control requires non-empty value/name");
+            }
+            let mut states = AxStates::default();
+            if props.checked == Some(true) {
+                states = states.union(AxStates::CHECKED);
+            }
+            if props.disabled == Some(true) {
+                states = states.union(AxStates::DISABLED);
+            }
+            if let Err(err) = self.engine.ax.register(node, role, &label) {
+                return self.fail_err(&err);
+            }
+            if !states.is_empty()
+                && let Err(err) = self.engine.ax.update_states(node, states)
+            {
+                return self.fail_err(&err);
+            }
+            let child = self.engine.tree.create_node();
+            if let Err(err) = self
+                .engine
+                .tree
+                .insert_child(node, child, InsertPos::Append)
+            {
+                return self.fail_err(&err);
+            }
+            self.engine
+                .set_leaf_text(child, label.clone(), 14.0, 400, Some(20.0));
+            self.engine.colors.insert(child, self.palette(3));
+            if let Err(err) = self.engine.ax.register(child, Role::Text, &label) {
                 return self.fail_err(&err);
             }
         } else {

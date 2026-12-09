@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use forma_engine::FrameEngine;
 use forma_kernel::{
-    EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, RiskTier, Role,
+    AxStates, EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, RiskTier, Role,
 };
 use forma_layout::{
     Dimension, Display, FlexDirection, LengthPercentage, Overflow, Point, Rect, Size, Style,
@@ -24,6 +24,8 @@ pub struct Semantic {
     pub role: Role,
     /// 无障碍名(空串表示无名字,交互节点由宿主补 P2 校验)。
     pub name: String,
+    /// 无障碍状态位掩码(选中/禁用等;M8 表单元数据)。
+    pub states: AxStates,
 }
 
 /// 行动绑定(名字 → 节点;宿主用 [`bind`] 挂点击闭包)。
@@ -148,6 +150,30 @@ fn mount_view(
         View::Element(element) => {
             mount_element(engine, parent, element, semantics, actions, agent_actions)
         }
+        View::Input(input) => mount_element(
+            engine,
+            parent,
+            &input.to_element(),
+            semantics,
+            actions,
+            agent_actions,
+        ),
+        View::Checkbox(checkbox) => mount_element(
+            engine,
+            parent,
+            &checkbox.to_element(),
+            semantics,
+            actions,
+            agent_actions,
+        ),
+        View::Radio(radio) => mount_element(
+            engine,
+            parent,
+            &radio.to_element(),
+            semantics,
+            actions,
+            agent_actions,
+        ),
         View::ScrollView(scroll) => {
             let node = mount_element(
                 engine,
@@ -207,6 +233,7 @@ fn update_text(engine: &mut FrameEngine, node: NodeId, text: &Text, semantics: &
         node,
         role: Role::Text,
         name: text.content.clone(),
+        states: AxStates::default(),
     });
 }
 
@@ -238,6 +265,7 @@ fn mount_element(
             node,
             role: element.role,
             name: element.name.clone(),
+            states: element.states,
         });
     }
     for child in &element.children {
@@ -312,6 +340,9 @@ fn same_kind(old: &View, new: &View) -> bool {
         (View::Text(_), View::Text(_))
             | (View::Element(_), View::Element(_))
             | (View::Button(_), View::Button(_))
+            | (View::Input(_), View::Input(_))
+            | (View::Checkbox(_), View::Checkbox(_))
+            | (View::Radio(_), View::Radio(_))
             | (View::ScrollView(_), View::ScrollView(_))
     )
 }
@@ -380,6 +411,45 @@ fn diff_view(
                 });
             }
         }
+        (View::Input(old_input), View::Input(new_input)) => {
+            let old_element = old_input.to_element();
+            let new_element = new_input.to_element();
+            diff_element(
+                engine,
+                &old_element,
+                &new_element,
+                node,
+                semantics,
+                actions,
+                agent_actions,
+            )?;
+        }
+        (View::Checkbox(old_checkbox), View::Checkbox(new_checkbox)) => {
+            let old_element = old_checkbox.to_element();
+            let new_element = new_checkbox.to_element();
+            diff_element(
+                engine,
+                &old_element,
+                &new_element,
+                node,
+                semantics,
+                actions,
+                agent_actions,
+            )?;
+        }
+        (View::Radio(old_radio), View::Radio(new_radio)) => {
+            let old_element = old_radio.to_element();
+            let new_element = new_radio.to_element();
+            diff_element(
+                engine,
+                &old_element,
+                &new_element,
+                node,
+                semantics,
+                actions,
+                agent_actions,
+            )?;
+        }
         // 调用方已用 `same_kind` 过滤,此分支不可达;防御性报错避免静默错配。
         _ => {
             return Err(FormaError::InvalidOperation {
@@ -405,6 +475,7 @@ fn diff_element(
             node,
             role: new_element.role,
             name: new_element.name.clone(),
+            states: new_element.states,
         });
     }
     if can_key(engine, node, old_element, new_element)? {

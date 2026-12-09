@@ -23,13 +23,16 @@ pub mod view;
 
 pub use mount::{ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, update};
 pub use scope::{Binding, MemoBinding, Scope};
-pub use view::{AgentActionTool, Button, Direction, Element, Text, TextKind, View};
+pub use view::{
+    AgentActionTool, Button, Checkbox, Direction, Element, Input, Radio, Text, TextKind, View,
+};
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
 pub mod prelude {
     pub use super::{
-        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Direction, Element,
-        MemoBinding, Mounted, Scope, Semantic, Text, TextKind, View, bind, mount, update,
+        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction, Element,
+        Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind, View, bind, mount,
+        update,
     };
     pub use forma_engine::FrameEngine;
     pub use forma_kernel::{FormaError, RiskTier, Role};

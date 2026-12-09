@@ -4,7 +4,7 @@
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
 use forma_design::{ScrollOrientation, ScrollViewProps};
-use forma_kernel::{RiskTier, Role};
+use forma_kernel::{AxStates, RiskTier, Role};
 
 /// 主轴方向(容器子项排列)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -26,6 +26,12 @@ pub enum View {
     Button(Button),
     /// 滚动容器快捷件(按 [`ScrollViewProps`] 契约展开为裁剪容器)。
     ScrollView(ScrollView),
+    /// 文本输入框快捷件(M8:表单元数据跨端一致)。
+    Input(Input),
+    /// 复选快捷件(M8;展开为「行容器 + 标签文本」)。
+    Checkbox(Checkbox),
+    /// 单选快捷件(M8;展开为「行容器 + 标签文本」)。
+    Radio(Radio),
 }
 
 impl From<Element> for View {
@@ -46,6 +52,24 @@ impl From<Button> for View {
     }
 }
 
+impl From<Input> for View {
+    fn from(input: Input) -> Self {
+        Self::Input(input)
+    }
+}
+
+impl From<Checkbox> for View {
+    fn from(checkbox: Checkbox) -> Self {
+        Self::Checkbox(checkbox)
+    }
+}
+
+impl From<Radio> for View {
+    fn from(radio: Radio) -> Self {
+        Self::Radio(radio)
+    }
+}
+
 impl From<ScrollView> for View {
     fn from(scroll: ScrollView) -> Self {
         Self::ScrollView(scroll)
@@ -60,6 +84,9 @@ impl View {
             View::Element(element) => element.key.as_deref(),
             View::Text(text) => text.key.as_deref(),
             View::Button(button) => button.key.as_deref(),
+            View::Input(input) => input.key.as_deref(),
+            View::Checkbox(checkbox) => checkbox.key.as_deref(),
+            View::Radio(radio) => radio.key.as_deref(),
             View::ScrollView(_) => None,
         }
     }
@@ -74,6 +101,8 @@ pub struct Element {
     pub role: Role,
     /// 无障碍名(可空;空名不登记)。
     pub name: String,
+    /// 无障碍状态位掩码(选中/禁用等;M8 表单元数据)。
+    pub states: AxStates,
     /// 主轴方向。
     pub direction: Direction,
     /// 子项间距(px)。
@@ -100,6 +129,7 @@ impl Element {
             key: None,
             role,
             name: name.into(),
+            states: AxStates::default(),
             direction: Direction::Column,
             gap: 0.0,
             padding: 0.0,
@@ -154,6 +184,13 @@ impl Element {
     #[must_use]
     pub fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
+        self
+    }
+
+    /// 设置无障碍状态位(选中/禁用等;M8 表单元数据)。
+    #[must_use]
+    pub fn states(mut self, states: AxStates) -> Self {
+        self.states = states;
         self
     }
 
@@ -467,5 +504,254 @@ impl ScrollView {
             .clip();
         element.children = self.children.clone();
         element
+    }
+}
+
+/// 文本输入框快捷件(展开为「行容器 + 值文本」;`Role::TextInput`)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Input {
+    /// 列表键。
+    pub key: Option<String>,
+    /// 无障碍名(交互角色必填,如「邮箱」)。
+    pub name: String,
+    /// 当前值。
+    pub value: String,
+    /// 禁用态。
+    pub disabled: bool,
+    /// 底色(`None` 不绘制)。
+    pub fill: Option<[u8; 4]>,
+    /// 值文字色。
+    pub text_color: [u8; 4],
+}
+
+impl Input {
+    /// 默认前景色。
+    pub const TEXT: [u8; 4] = [24, 24, 27, 255];
+
+    /// 新输入框(名字 + 初始值)。
+    #[must_use]
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            name: name.into(),
+            value: value.into(),
+            disabled: false,
+            fill: None,
+            text_color: Self::TEXT,
+        }
+    }
+
+    /// 设置列表键。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// 设置禁用态。
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// 设置底色。
+    #[must_use]
+    pub fn fill(mut self, rgba: [u8; 4]) -> Self {
+        self.fill = Some(rgba);
+        self
+    }
+
+    /// 展开为容器元素(值文本作为子节点,供文本引擎塑形)。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let states = if self.disabled {
+            AxStates::DISABLED
+        } else {
+            AxStates::default()
+        };
+        let mut element = Element::new(Role::TextInput, self.name.clone())
+            .direction(Direction::Row)
+            .with_gap(6.0)
+            .padding(8.0)
+            .width(200.0)
+            .height(32.0)
+            .states(states)
+            .push(Text::new(self.value.clone()).color(self.text_color));
+        if let Some(fill) = self.fill {
+            element = element.fill(fill);
+        }
+        element
+    }
+}
+
+/// 复选快捷件(展开为「行容器 + 标签文本」;`Role::Checkbox`)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Checkbox {
+    /// 列表键。
+    pub key: Option<String>,
+    /// 标签(同时作为无障碍名)。
+    pub label: String,
+    /// 选中态。
+    pub checked: bool,
+    /// 禁用态。
+    pub disabled: bool,
+}
+
+impl Checkbox {
+    /// 新复选(标签 + 初始选中态)。
+    #[must_use]
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            label: label.into(),
+            checked: false,
+            disabled: false,
+        }
+    }
+
+    /// 设置列表键。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// 设置选中态。
+    #[must_use]
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    /// 设置禁用态。
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
+    fn marker_color(&self) -> [u8; 4] {
+        if self.disabled {
+            [200, 200, 200, 255]
+        } else if self.checked {
+            [59, 130, 246, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    }
+
+    /// 展开为容器元素。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let mut states = AxStates::default();
+        if self.checked {
+            states = states.union(AxStates::CHECKED);
+        }
+        if self.disabled {
+            states = states.union(AxStates::DISABLED);
+        }
+        // 视觉标记:16×16 方块(选中=accent,未选=surface;禁用=muted)。
+        let marker = Element::new(Role::Generic, "")
+            .width(16.0)
+            .height(16.0)
+            .fill(self.marker_color());
+        Element::new(Role::Checkbox, self.label.clone())
+            .direction(Direction::Row)
+            .with_gap(8.0)
+            .height(24.0)
+            .states(states)
+            .push(marker)
+            .push(Text::new(self.label.clone()).color(if self.disabled {
+                [150, 150, 150, 255]
+            } else {
+                Input::TEXT
+            }))
+    }
+}
+
+/// 单选快捷件(展开为「行容器 + 标签文本」;`Role::Radio`)。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Radio {
+    /// 列表键。
+    pub key: Option<String>,
+    /// 标签(同时作为无障碍名)。
+    pub label: String,
+    /// 选中态。
+    pub checked: bool,
+    /// 禁用态。
+    pub disabled: bool,
+}
+
+impl Radio {
+    /// 新单选(标签 + 初始选中态)。
+    #[must_use]
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            label: label.into(),
+            checked: false,
+            disabled: false,
+        }
+    }
+
+    /// 设置列表键。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// 设置选中态。
+    #[must_use]
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    /// 设置禁用态。
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
+    fn marker_color(&self) -> [u8; 4] {
+        if self.disabled {
+            [200, 200, 200, 255]
+        } else if self.checked {
+            [59, 130, 246, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    }
+
+    /// 展开为容器元素。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let mut states = AxStates::default();
+        if self.checked {
+            states = states.union(AxStates::CHECKED);
+        }
+        if self.disabled {
+            states = states.union(AxStates::DISABLED);
+        }
+        let marker = Element::new(Role::Generic, "")
+            .width(16.0)
+            .height(16.0)
+            .fill(self.marker_color());
+        Element::new(Role::Radio, self.label.clone())
+            .direction(Direction::Row)
+            .with_gap(8.0)
+            .height(24.0)
+            .states(states)
+            .push(marker)
+            .push(Text::new(self.label.clone()).color(if self.disabled {
+                [150, 150, 150, 255]
+            } else {
+                Input::TEXT
+            }))
     }
 }

@@ -12,7 +12,7 @@ use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
 use forma_kernel::{
-    EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
+    AxStates, EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
@@ -58,6 +58,9 @@ fn first_diff(a: &PixelBuffer, b: &PixelBuffer) -> Option<usize> {
 fn sync_semantics(engine: &mut FrameEngine, semantics: &[Semantic]) -> Result<(), FormaError> {
     for s in semantics {
         engine.ax.register(s.node, s.role, &s.name)?;
+        if !s.states.is_empty() {
+            engine.ax.update_states(s.node, s.states)?;
+        }
     }
     Ok(())
 }
@@ -587,4 +590,70 @@ fn keyboard_focus_traversal_and_activation_match_on_both_frontends() {
         .unwrap();
     assert_eq!(ts_focus_name(), Some("A".to_owned()));
     assert_eq!(rust_focus_name(&engine), Some("A".to_owned()));
+}
+
+/// 交互节点指纹 `(Role, Name, States.bits())`,按文档序(M8 表单对拍口径)。
+fn interactive_triples(engine: &FrameEngine, root: NodeId) -> Vec<(Role, String, u16)> {
+    fn walk(engine: &FrameEngine, node: NodeId, out: &mut Vec<(Role, String, u16)>) {
+        if let (Ok(role), Ok(name)) = (engine.ax.role(node), engine.ax.name(node))
+            && role.is_interactive()
+            && !name.is_empty()
+        {
+            let bits = engine.ax.states(node).map(|s| s.bits()).unwrap_or(0);
+            out.push((role, name, bits));
+        }
+        if let Ok(children) = engine.tree.children(node) {
+            for child in children {
+                walk(engine, child, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(engine, root, &mut out);
+    out
+}
+
+/// 表单对拍(M4):同一棵表单树,两侧 `(Role, Name, States)` 指纹逐项一致,
+/// 且 TextInput/Checkbox/Radio 三族节点都按文档序进入无障碍树。
+#[test]
+fn form_controls_match_roles_names_and_states_on_both_frontends() {
+    let runtime = TsRuntime::new(300, 220);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":300,"gap":8,"padding":12}');
+            const input = forma.createNode("input", '{"name":"昵称","value":"张三"}');
+            forma.appendChild(root, input);
+            const check = forma.createNode("checkbox", '{"name":"接收通知","checked":true}');
+            forma.appendChild(root, check);
+            const radio = forma.createNode("radio", '{"name":"标准版","disabled":true}');
+            forma.appendChild(root, radio);
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 220.0,
+    });
+    let view = Element::column(8.0)
+        .width(300.0)
+        .padding(12.0)
+        .push(Input::new("昵称", "张三"))
+        .push(Checkbox::new("接收通知").checked(true))
+        .push(Radio::new("标准版").disabled(true));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+
+    let ts_root = runtime.root_node().unwrap();
+    let ts_forms = interactive_triples(&runtime.engine(), ts_root);
+    let rs_forms = interactive_triples(&engine, mounted.root);
+    assert_eq!(ts_forms, rs_forms);
+    assert_eq!(ts_forms.len(), 3, "三族控件都必须进入无障碍树");
+    assert_eq!(ts_forms[0].0, Role::TextInput);
+    assert_eq!(ts_forms[1].2, AxStates::CHECKED.bits());
+    assert_eq!(ts_forms[2].2, AxStates::DISABLED.bits());
 }
