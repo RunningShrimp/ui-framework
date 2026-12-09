@@ -9,9 +9,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
-use forma_kernel::{NodeId, PixelBuffer, ReactiveGraph, Role};
-use forma_layout::Size;
+use forma_kernel::{EventType, InputSource, NodeId, PixelBuffer, ReactiveGraph, Role};
+use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
 use forma_runtime_ts::TsRuntime;
 use forma_rust_dsl::prelude::*;
@@ -265,5 +266,192 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
         first_diff(&ts, &rs).is_none(),
         "像素应在首差异位置处一致,got {:?}",
         first_diff(&ts, &rs)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M2 对拍:滚动偏移 / 焦点 / 审批盾(EI-07)——三个「行为面」在同一契约下一致。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wheel_scroll_shifts_content_identically_on_both_frontends() {
+    let runtime = TsRuntime::new(160, 100);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":160,"height":100,"overflow":"hidden"}');
+            const content = forma.createNode("view", '{"height":200,"shrink":false}');
+            const t1 = forma.createNode("text", '{"role":"body"}');
+            forma.setText(t1, "row one");
+            const t2 = forma.createNode("text", '{"role":"body"}');
+            forma.setText(t2, "row two");
+            forma.appendChild(content, t1);
+            forma.appendChild(content, t2);
+            forma.appendChild(root, content);
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+    let ts_root = runtime.root_node().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 100.0,
+    });
+    let view = Element::column(0.0).width(160.0).height(100.0).push(
+        Element::column(0.0)
+            .height(200.0)
+            .push(Text::new("row one").color(tokens.colors.text))
+            .push(Text::new("row two").color(tokens.colors.text)),
+    );
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let rust_root = mounted.root;
+    let rust_content = engine.tree.children(rust_root).unwrap()[0];
+    engine.styles.get_mut(&rust_root).unwrap().overflow = Point {
+        x: Overflow::Hidden,
+        y: Overflow::Hidden,
+    };
+    engine.styles.get_mut(&rust_content).unwrap().flex_shrink = 0.0;
+    engine.tick(&ReactiveGraph::new(), rust_root).unwrap();
+
+    let wheel = EngineInput {
+        event_type: EventType::Wheel,
+        source: InputSource::Human,
+        at: Point { x: 20.0, y: 20.0 },
+        delta: 40.0,
+    };
+    runtime.tick_with_inputs(&[wheel]).unwrap();
+    engine
+        .tick_with_inputs(&ReactiveGraph::new(), rust_root, &[wheel])
+        .unwrap();
+
+    let ts_scroll = runtime.engine().scroll.get(&ts_root).copied();
+    let rust_scroll = engine.scroll.get(&rust_root).copied();
+    assert_eq!(ts_scroll, Some(40.0), "TS 侧滚轮 40px 应产生 40px 偏移");
+    assert_eq!(rust_scroll, Some(40.0), "Rust 侧滚轮 40px 应产生 40px 偏移");
+    assert_eq!(ts_scroll, rust_scroll, "两侧滚动偏移应一致");
+}
+
+#[test]
+fn focus_lands_on_same_semantic_node_on_both_frontends() {
+    let runtime = TsRuntime::new(160, 100);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":160,"height":100}');
+            const btn = forma.createNode("button", '{"width":120,"height":40}');
+            const label = forma.createNode("text", '{"role":"body","color":6}');
+            forma.setText(label, "Go");
+            forma.appendChild(btn, label);
+            forma.setAccessible(btn, "button", "Go");
+            forma.appendChild(root, btn);
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+    let ts_btn = runtime
+        .engine()
+        .ax
+        .entries()
+        .find(|(_, entry)| entry.name == "Go")
+        .expect("ts button entry")
+        .0;
+
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 100.0,
+    });
+    let view = Element::column(0.0)
+        .width(160.0)
+        .height(100.0)
+        .push(Button::new("Go"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rust_btn = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Go")
+        .expect("rust button semantics")
+        .node;
+
+    runtime.set_focus(Some(ts_btn)).unwrap();
+    engine.ax.set_focus(Some(rust_btn)).unwrap();
+
+    assert_eq!(runtime.engine().ax.focus(), Some(ts_btn));
+    assert_eq!(engine.ax.focus(), Some(rust_btn));
+    // 两侧焦点节点的语义身份一致(Role + Name)。
+    let ts_role = runtime.engine().ax.role(ts_btn).unwrap();
+    let ts_name = runtime.engine().ax.name(ts_btn).unwrap();
+    let rs_role = engine.ax.role(rust_btn).unwrap();
+    let rs_name = engine.ax.name(rust_btn).unwrap();
+    assert_eq!((ts_role, ts_name), (rs_role, rs_name));
+}
+
+#[test]
+fn approval_shield_blocks_agent_click_on_both_frontends() {
+    let runtime = TsRuntime::new(160, 100);
+    runtime
+        .eval(
+            r#"
+            const root = forma.createNode("view", '{"width":160,"height":100}');
+            const btn = forma.createNode("button", '{"width":120,"height":40}');
+            forma.setAccessible(btn, "button", "Pay");
+            forma.appendChild(root, btn);
+            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        "#,
+        )
+        .unwrap();
+    runtime.render().unwrap();
+    let ts_btn = runtime
+        .engine()
+        .ax
+        .entries()
+        .find(|(_, entry)| entry.name == "Pay")
+        .expect("ts pay entry")
+        .0;
+
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 100.0,
+    });
+    let view = Element::column(0.0)
+        .width(160.0)
+        .height(100.0)
+        .push(Button::new("Pay"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rust_btn = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Pay")
+        .expect("rust pay semantics")
+        .node;
+
+    // 审批盾保护「支付」按钮(EI-07):Agent 合成点击必须被 100% 拦截。
+    runtime.arm_approval_shield(&[ts_btn]);
+    engine.bus.arm_approval_shield([rust_btn]);
+
+    let click = EngineInput {
+        event_type: EventType::Click,
+        source: InputSource::Agent,
+        at: Point { x: 5.0, y: 5.0 },
+        delta: 0.0,
+    };
+    let ts_err = runtime.tick_with_inputs(&[click]).unwrap_err();
+    let rust_err = engine
+        .tick_with_inputs(&ReactiveGraph::new(), mounted.root, &[click])
+        .unwrap_err();
+    assert!(
+        matches!(ts_err, FormaError::SyntheticInputBlocked { node } if node == ts_btn),
+        "TS 侧应返回 SyntheticInputBlocked,got {ts_err:?}"
+    );
+    assert!(
+        matches!(rust_err, FormaError::SyntheticInputBlocked { node } if node == rust_btn),
+        "Rust 侧应返回 SyntheticInputBlocked,got {rust_err:?}"
     );
 }

@@ -11,14 +11,14 @@ use std::rc::Rc;
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::TextRole;
-use forma_engine::FrameEngine;
+use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
     ApprovalRequestId, FormaError, HitlLedger, InputSource, InsertPos, NodeId, PixelBuffer,
     ReactiveGraph, Role,
 };
 use forma_layout::{
-    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
-    Style,
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
+    Point, Rect, Size, Style,
 };
 use rquickjs::{Context, Ctx, Function, Object, Runtime};
 
@@ -59,6 +59,10 @@ struct Props {
     align: Option<String>,
     /// 文本内容(仅 `updateNode` 合并更新时使用)。
     text: Option<String>,
+    /// 溢出裁剪(`hidden` 时双向裁剪,滚动容器必需;ADR-007)。
+    overflow: Option<String>,
+    /// flex 收缩开关(`false` 时不做布局收缩,滚动内容必需;ADR-007)。
+    shrink: Option<bool>,
 }
 
 /// 桥接状态:引擎 + 反应式图 + 句柄表(RefCell 供 JS 闭包共享)。
@@ -185,6 +189,15 @@ impl BridgeState {
                 }
                 if let Some(justify) = props.justify.as_deref() {
                     style.justify_content = Some(parse_justify(justify));
+                }
+                if props.overflow.as_deref() == Some("hidden") {
+                    style.overflow = Point {
+                        x: Overflow::Hidden,
+                        y: Overflow::Hidden,
+                    };
+                }
+                if props.shrink == Some(false) {
+                    style.flex_shrink = 0.0;
                 }
             }
             "text" => {
@@ -561,7 +574,36 @@ impl TsRuntime {
         std::cell::Ref::map(self.state.borrow(), |state| &state.engine)
     }
 
-    /// 创建运行时(P4 后端为 CPU 光栅,视口尺寸像素)。
+    /// 带 P0 输入队列的帧推进(宿主每帧投递指针/滚轮/键盘事件)。
+    pub fn tick_with_inputs(&self, inputs: &[EngineInput]) -> Result<TickReport, FormaError> {
+        let mut state = self.state.borrow_mut();
+        let root = state.root.ok_or_else(|| FormaError::InvalidOperation {
+            reason: "finish(root) must be called before tick".to_owned(),
+        })?;
+        let BridgeState { engine, graph, .. } = &mut *state;
+        engine.tick_with_inputs(graph, root, inputs)
+    }
+
+    /// 设置无障碍焦点(`ax.set_focus` 的宿主入口)。
+    pub fn set_focus(&self, node: Option<NodeId>) -> Result<(), FormaError> {
+        self.state.borrow_mut().engine.ax.set_focus(node)
+    }
+
+    /// 打开审批盾(core-engine §6.3/EI-07):保护节点屏蔽 Agent 合成输入。
+    pub fn arm_approval_shield(&self, nodes: &[NodeId]) {
+        self.state
+            .borrow_mut()
+            .engine
+            .bus
+            .arm_approval_shield(nodes.iter().copied());
+    }
+
+    /// 关闭审批盾。
+    pub fn disarm_approval_shield(&self) {
+        self.state.borrow_mut().engine.bus.disarm_approval_shield();
+    }
+
+    /// 新建运行时(视口宽高为逻辑 px;首次 `eval` 时惰性创建 QuickJS 上下文)。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
         Self {
