@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use parley::{
     FontContext, FontFamily, GenericFamily, LayoutContext, LineHeight, StyleProperty,
-    fontique::{Blob, FontWeight},
+    fontique::{Blob, FallbackKey, FontWeight, Script},
 };
 
 use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
@@ -47,16 +47,37 @@ impl TextEngine {
         }
     }
 
-    /// 注册内嵌 Noto Sans(OFL 1.1)。
+    /// 注册内嵌 Noto Sans 拉丁字体,并把内嵌 Noto Sans SC 设为 Han 脚本
+    /// 的回退族(OFL 1.1,`assets/NotoSans-Regular.ttf` 与
+    /// `assets/NotoSansSC-Regular.otf`)。
     ///
     /// 以 `FamilyId` 具名查询,macOS/Linux 均命中同一字体 blob,度量
-    /// 逐位一致;容器内无系统字体时它是唯一可用面。
+    /// 逐位一致;容器内无系统字体时它是唯一可用面。中文经 fontique
+    /// 的 Han 回退表落到内嵌 CJK 字体,与拉丁文同一次布局塑形,不依赖
+    /// 系统字体扫描(wasm 无系统字体时同样成立)。
     pub fn register_embedded_noto_sans(&mut self) {
-        const TTF: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
-        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(TTF);
-        let blob = Blob::new(data);
-        let registered = self.font_ctx.collection.register_fonts(blob, None);
+        const LATIN_TTF: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+        let latin: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(LATIN_TTF);
+        let registered = self
+            .font_ctx
+            .collection
+            .register_fonts(Blob::new(latin), None);
         debug_assert!(!registered.is_empty(), "内嵌字体必须可注册");
+
+        const CJK_OTF: &[u8] = include_bytes!("../assets/NotoSansSC-Regular.otf");
+        let cjk: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(CJK_OTF);
+        let cjk_registered = self
+            .font_ctx
+            .collection
+            .register_fonts(Blob::new(cjk), None);
+        debug_assert!(!cjk_registered.is_empty(), "内嵌 CJK 字体必须可注册");
+        if let Some((family, _)) = cjk_registered.first() {
+            let key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
+            let _ = self
+                .font_ctx
+                .collection
+                .set_fallbacks(key, core::iter::once(*family));
+        }
     }
 
     /// 注册任意字体数据(生产面动态字体;测试内嵌字体优先)。
@@ -262,12 +283,32 @@ mod tests {
     }
 
     #[test]
-    fn cjk_text_measures_without_panic() {
+    fn cjk_text_measures_with_embedded_fallback_font() {
         let mut e = engine();
-        // 缺字回退 .notdef 时塑形也必须给出正尺寸、不得 panic。
-        let m = e.measure("布局引擎", &TextStyleSpec::body(), None);
+        let spec = TextStyleSpec::body();
+        let m = e.measure("布局引擎", &spec, None);
         assert!(m.width > 0.0);
         assert!(m.height > 0.0);
+        assert_eq!(m, e.measure("布局引擎", &spec, None), "CJK 度量必须确定");
+    }
+
+    #[test]
+    fn cjk_outlines_use_embedded_fallback_font() {
+        let mut e = engine();
+        let paths = e.outline("布局引擎", &TextStyleSpec::body(), None, (0.0, 0.0));
+        assert_eq!(paths.len(), 4, "四个汉字应各产生一条轮廓");
+        assert!(
+            paths.iter().all(|p| !p.commands.is_empty()),
+            "CJK 字形必须由内嵌回退字体给出真实轮廓"
+        );
+    }
+
+    #[test]
+    fn mixed_latin_and_cjk_outlines_both_runs() {
+        let mut e = engine();
+        let paths = e.outline("A中", &TextStyleSpec::body(), None, (0.0, 0.0));
+        assert_eq!(paths.len(), 2, "拉丁与 Han 两个塑形 run 各出一个轮廓");
+        assert!(paths.iter().all(|p| !p.commands.is_empty()));
     }
 
     #[test]

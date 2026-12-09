@@ -45,7 +45,15 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
             line_height_px: None,
         };
         let m = self.text.measure(text, &spec, available);
-        (m.width, m.height)
+        // 定宽叶子:量宽加 0.5px 吸收塑形亚像素舍入(§4.4 两遍测量落地前的最小修复)。
+        // 否则「宽度恰好等于整行」时末字可能被挤到第二行,而高度仍按一行返回,
+        // 造成与下一行重叠(Web demo 标题曾复现)。
+        let width = if available.is_none() {
+            m.width.ceil() + 0.5
+        } else {
+            m.width
+        };
+        (width, m.height)
     }
 }
 
@@ -54,6 +62,27 @@ mod tests {
     use super::*;
 
     // 详设 §7-6:适配器度量经真 TextEngine,与直调 measure 同值。
+    // CJK 定宽叶子的回归:量宽后按同宽塑形必须仍是一行(否则末字折行、高度失配重叠)。
+    #[test]
+    fn unconstrained_measure_keeps_mixed_text_on_single_line() {
+        let mut engine = TextEngine::new();
+        let texts = BTreeMap::new();
+        let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
+        let text = "FormaUI 网页端到端";
+        let (w, _) = adapter.measure(text, 20.0, 600, None);
+        let spec = TextStyleSpec {
+            font_size: 20.0,
+            weight: 600,
+            stack: FontStack::EmbeddedNotoSans,
+            line_height_px: None,
+        };
+        let m = TextEngine::new().measure(text, &spec, Some(w));
+        assert_eq!(
+            m.line_count, 1,
+            "measured width {w} must hold the whole line"
+        );
+    }
+
     #[test]
     fn text_bridge_adapter_measures_via_text_engine() {
         let mut engine = TextEngine::new();
@@ -100,7 +129,9 @@ mod tests {
             let m = engine.measure("hello", &spec, None);
             (m.width, m.height)
         };
-        assert_eq!((w, h), direct);
+        // 桥对定宽叶子加舍入余量(见 `measure` 注释),宽度不小于直调值,高度一致。
+        assert!(w >= direct.0 && w - direct.0 < 1.0);
+        assert_eq!(h, direct.1);
         assert!(w > 0.0 && h > 0.0);
     }
 }

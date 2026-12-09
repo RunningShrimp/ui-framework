@@ -15,7 +15,6 @@ use forma_render::CpuBackend;
 use forma_rust_dsl::prelude::*;
 use forma_shell::PresentTarget;
 use forma_shell_web::{CanvasTarget, WebSurface};
-use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
 
 use crate::{VIEWPORT_HEIGHT, VIEWPORT_WIDTH};
@@ -64,10 +63,10 @@ fn build_view(count: &Binding<u32>) -> View {
     View::Element(
         Element::column(12.0)
             .padding(20.0)
-            .push(Text::title("FormaUI · Web E2E"))
-            .push(Text::new("WebSurface input -> P0..P7 -> CanvasTarget"))
-            .push(Text::new(format!("Clicks: {n}")))
-            .push(Button::new("Add one").action("inc")),
+            .push(Text::title("FormaUI 网页端到端"))
+            .push(Text::new("事件 → P0–P7 → 画布"))
+            .push(Text::new(format!("点击次数:{n}")))
+            .push(Button::new("加一").action("inc")),
     )
 }
 
@@ -97,7 +96,7 @@ fn start_impl() -> Result<(), JsValue> {
 
     let root = engine.tree.create_node();
     let view = build_view(&count);
-    let mut mounted = mount(&mut engine, Some(root), &view).map_err(err)?;
+    let mounted = mount(&mut engine, Some(root), &view).map_err(err)?;
     let action = mounted
         .actions
         .first()
