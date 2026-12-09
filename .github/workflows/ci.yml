@@ -56,3 +56,14 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo build -p forma-shell-web --target wasm32-unknown-unknown
+
+  portable-cross-check:
+    name: portable cross-check (windows-gnu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          targets: x86_64-pc-windows-gnu
+      - run: cargo check -p forma-kernel -p forma-layout -p forma-text -p forma-engine -p forma-ax -p forma-design -p forma-shell -p forma-shell-native -p forma-shell-web --all-targets --target x86_64-pc-windows-gnu
