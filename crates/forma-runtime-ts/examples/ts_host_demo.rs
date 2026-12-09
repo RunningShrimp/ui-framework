@@ -40,6 +40,48 @@ forma.setText(subtitle, "同一棵组件树,两套皮肤,一个内核");
 forma.setAccessible(subtitle, "Text", "同一棵组件树,两套皮肤,一个内核");
 if (forma.appendChild(card, subtitle) < 0) throw new Error(forma.lastError());
 
+// M2:信号驱动的增量更新 —— effect 在信号变更后重写文本并 tick 重绘。
+const count = FormaTS.signal(0);
+const counter = forma.createNode("text", '{"role":"body","color":3}');
+if (counter < 0) throw new Error(forma.lastError());
+forma.setText(counter, "点击 0 次");
+if (forma.appendChild(card, counter) < 0) throw new Error(forma.lastError());
+FormaTS.effect(() => {
+    forma.updateNode(counter, JSON.stringify({ text: "点击 " + count.get() + " 次" }));
+    forma.tick();
+});
+
+// M2:agentAction 运行时 —— reversible 立即执行,destructive 挂 HITL 待人工确认。
+const increment = FormaTS.agentAction({
+    name: "increment",
+    description: "计数器 +1",
+    risk: "reversible",
+    run: () => { count.set(count.get() + 1); },
+});
+increment.invokeFromUser();
+increment.invokeFromUser();
+
+const archive = FormaTS.agentAction({
+    name: "archive",
+    description: "归档演示(破坏性)",
+    risk: "destructive",
+    run: () => { count.set(99); },
+});
+let request = -1;
+try { archive.invokeFromAgent({}); } catch (e) {
+    if (!e || e.code !== "approval_required") throw e;
+    request = e.request;
+}
+if (request < 0) throw new Error("expected approval_required");
+// 二次 Agent 调用仍被拦(新请求入队,旧请求未批准不消失)。
+try { archive.invokeFromAgent({}); } catch (e) {
+    if (!e || e.code !== "approval_required") throw e;
+}
+// 人工确认通道:核销后执行,计数跳到 99。
+archive.approve(request);
+if (count.get() !== 99) throw new Error("approved action did not run");
+if (forma.pendingApprovals() !== 1) throw new Error("expected one pending approval");
+
 const button = forma.createNode("button",
     '{"width":140,"height":40,"background":5}');
 if (button < 0) throw new Error(forma.lastError());

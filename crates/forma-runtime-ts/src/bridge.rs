@@ -12,7 +12,10 @@ use std::rc::Rc;
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::TextRole;
 use forma_engine::FrameEngine;
-use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
+use forma_kernel::{
+    ApprovalRequestId, FormaError, HitlLedger, InputSource, InsertPos, NodeId, PixelBuffer,
+    ReactiveGraph, Role,
+};
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Rect, Size,
     Style,
@@ -27,6 +30,9 @@ pub const MAX_HANDLE: f64 = 9_007_199_254_740_992.0;
 
 /// 调色板索引 → DLP 颜色(RGBA8,非预乘)。
 const PALETTE_LEN: usize = 8;
+
+/// 内嵌 Forma-TS 反应式核心(signal/computed/effect/agentAction)。
+const FORMA_JS: &str = include_str!("../assets/forma.js");
 
 /// 组件属性(JSON 解码;字段全部可选)。
 #[derive(Debug, Default, serde::Deserialize)]
@@ -51,6 +57,8 @@ struct Props {
     justify: Option<String>,
     /// 交叉轴对齐(`start`/`center`/`end`/`stretch`)。
     align: Option<String>,
+    /// 文本内容(仅 `updateNode` 合并更新时使用)。
+    text: Option<String>,
 }
 
 /// 桥接状态:引擎 + 反应式图 + 句柄表(RefCell 供 JS 闭包共享)。
@@ -69,6 +77,8 @@ pub struct BridgeState {
     pub root: Option<NodeId>,
     /// 最近一次宿主错误(JS `lastError()` 读取)。
     pub last_error: Option<String>,
+    /// HITL 审批台账(§6.3:确认仅人类通道,核销一次性)。
+    pub hitl: HitlLedger,
     next_handle: u64,
 }
 
@@ -89,6 +99,7 @@ impl BridgeState {
             roles: BTreeMap::new(),
             root: None,
             last_error: None,
+            hitl: HitlLedger::new(),
             next_handle: 0,
         }
     }
@@ -285,6 +296,130 @@ impl BridgeState {
         }
     }
 
+    /// `updateNode(handle, propsJson)` → 0 / -1(合并更新文本/样式/颜色/角色并标脏)。
+    pub fn update_node(&mut self, node: f64, props_json: &str) -> f64 {
+        let Some(id) = self.resolve(node) else {
+            return self.fail("invalid node handle");
+        };
+        let props: Props = match serde_json::from_str(props_json) {
+            Ok(props) => props,
+            Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
+        };
+        let mut style = self.engine.styles.get(&id).cloned().unwrap_or_default();
+        if let Some(width) = props.width {
+            style.size.width = Dimension::length(width as f32);
+        }
+        if let Some(height) = props.height {
+            style.size.height = Dimension::length(height as f32);
+        }
+        if let Some(padding) = props.padding {
+            let p = LengthPercentage::length(padding as f32);
+            style.padding = Rect {
+                left: p,
+                right: p,
+                top: p,
+                bottom: p,
+            };
+        }
+        if let Some(gap) = props.gap {
+            let g = LengthPercentage::length(gap as f32);
+            style.gap = Size {
+                width: g,
+                height: g,
+            };
+        }
+        if let Some(direction) = props.direction.as_deref() {
+            style.flex_direction = if direction == "row" {
+                FlexDirection::Row
+            } else {
+                FlexDirection::Column
+            };
+        }
+        if let Some(align) = props.align.as_deref() {
+            style.align_items = Some(parse_align(align));
+        }
+        if let Some(justify) = props.justify.as_deref() {
+            style.justify_content = Some(parse_justify(justify));
+        }
+        self.engine.styles.insert(id, style);
+        if let Some(bg) = props.background {
+            self.engine.colors.insert(id, self.palette(bg));
+        }
+        if let Some(color) = props.color {
+            self.engine.colors.insert(id, self.palette(color));
+        }
+        if let Some(role) = props.role.as_deref() {
+            let role = match role {
+                "title" => TextRole::Title,
+                "caption" => TextRole::Caption,
+                _ => TextRole::Body,
+            };
+            self.roles.insert(id, role);
+        }
+        if let Some(text) = props.text.as_deref() {
+            let role = self.roles.get(&id).copied().unwrap_or(TextRole::Body);
+            let scale = self.tokens.type_scale;
+            let weight = match role {
+                TextRole::Title => 600,
+                _ => 400,
+            };
+            self.engine.set_leaf_text(
+                id,
+                text,
+                f32::from(scale.font_size(role)),
+                weight,
+                Some(scale.line_height_px(role)),
+            );
+            if let Err(err) = self.engine.ax.register(id, Role::Text, text) {
+                return self.fail_err(&err);
+            }
+        }
+        0.0
+    }
+
+    /// `tick()` → 帧序号 / -1(P0–P7 单帧;须先 `finish(root)`)。
+    pub fn tick(&mut self) -> f64 {
+        let Some(root) = self.root else {
+            return self.fail("finish(root) must be called before tick()");
+        };
+        match self.engine.tick_with_inputs(&self.graph, root, &[]) {
+            #[allow(clippy::cast_precision_loss)]
+            Ok(report) => report.frame as f64,
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// `requestApproval(name)` → 审批请求 id / -1(Destructive 动作挂起)。
+    pub fn request_approval(&mut self, name: &str) -> f64 {
+        match self.hitl.request_approval(name) {
+            #[allow(clippy::cast_precision_loss)]
+            Ok(id) => id.0 as f64,
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// `confirmApproval(id)` → 0 / -1(人工确认并一次性核销,再允许执行)。
+    pub fn confirm_approval(&mut self, request: f64) -> f64 {
+        if !request.is_finite() || request < 0.0 {
+            return self.fail("invalid approval request id");
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let id = ApprovalRequestId(request as u64);
+        match self.hitl.confirm(id, InputSource::Human) {
+            Ok(proof) => match self.hitl.redeem(&proof) {
+                Ok(()) => 0.0,
+                Err(err) => self.fail_err(&err),
+            },
+            Err(err) => self.fail_err(&err),
+        }
+    }
+
+    /// 待决审批数(`pendingApprovals()` 只读查询)。
+    #[must_use]
+    pub fn pending_approvals(&self) -> usize {
+        self.hitl.pending_len()
+    }
+
     /// `finish(root)` → 0 / -1(声明组建完成;`render()` 后开始 tick)。
     pub fn finish(&mut self, root: f64) -> f64 {
         let Some(node) = self.resolve(root) else {
@@ -455,7 +590,56 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
             }),
         )
         .map_err(js_err)?;
+    let state_update = Rc::clone(&state);
+    forma
+        .set(
+            "updateNode",
+            Function::new(ctx.clone(), move |node: f64, props: String| -> f64 {
+                state_update.borrow_mut().update_node(node, &props)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_tick = Rc::clone(&state);
+    forma
+        .set(
+            "tick",
+            Function::new(ctx.clone(), move || -> f64 {
+                state_tick.borrow_mut().tick()
+            }),
+        )
+        .map_err(js_err)?;
+    let state_request = Rc::clone(&state);
+    forma
+        .set(
+            "requestApproval",
+            Function::new(ctx.clone(), move |name: String| -> f64 {
+                state_request.borrow_mut().request_approval(&name)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_confirm = Rc::clone(&state);
+    forma
+        .set(
+            "confirmApproval",
+            Function::new(ctx.clone(), move |request: f64| -> f64 {
+                state_confirm.borrow_mut().confirm_approval(request)
+            }),
+        )
+        .map_err(js_err)?;
+    let state_pending = Rc::clone(&state);
+    forma
+        .set(
+            "pendingApprovals",
+            Function::new(ctx.clone(), move || -> f64 {
+                #[allow(clippy::cast_precision_loss)]
+                let count = state_pending.borrow().pending_approvals() as f64;
+                count
+            }),
+        )
+        .map_err(js_err)?;
     ctx.globals().set("forma", forma).map_err(js_err)?;
+    // 内嵌 Forma-TS 反应式核心(显式零魔法;见 assets/forma.js)。
+    ctx.eval::<(), _>(FORMA_JS).map_err(js_err)?;
     Ok(())
 }
 
@@ -524,6 +708,57 @@ mod tests {
                 .unwrap_or("")
                 .contains("unknown node kind")
         );
+    }
+
+    #[test]
+    fn update_node_rewrites_text_and_role() {
+        let mut state = BridgeState::new(120, 90);
+        let text = state.create_node("text", "{}");
+        assert!(text >= 0.0);
+        let rc = state.update_node(text, r#"{"text":"新的文本","role":"caption"}"#);
+        assert_eq!(rc, 0.0);
+        let node = state.resolve(text).unwrap();
+        assert_eq!(state.engine.ax.name(node).unwrap(), "新的文本");
+        assert_eq!(state.roles.get(&node).copied(), Some(TextRole::Caption));
+    }
+
+    #[test]
+    fn tick_advances_frame_after_finish() {
+        let mut state = BridgeState::new(120, 90);
+        let root = state.create_node("view", r#"{"width":120,"height":90}"#);
+        let text = state.create_node("text", r#"{"role":"body"}"#);
+        assert!(root >= 0.0 && text >= 0.0);
+        assert_eq!(state.append_child(root, text), 0.0);
+        assert_eq!(state.finish(root), 0.0);
+        let first = state.tick();
+        let second = state.tick();
+        assert!(first >= 0.0);
+        assert_eq!(second, first + 1.0);
+    }
+
+    #[test]
+    fn approval_roundtrip_is_single_use() {
+        let mut state = BridgeState::new(64, 48);
+        let request = state.request_approval("archive");
+        assert_eq!(request, 0.0);
+        assert_eq!(state.pending_approvals(), 1);
+        assert_eq!(state.confirm_approval(request), 0.0);
+        assert_eq!(state.pending_approvals(), 0);
+        // 一次性核销:同 id 重放一律失败。
+        assert_eq!(state.confirm_approval(request), -1.0);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("approval")
+        );
+    }
+
+    #[test]
+    fn unknown_approval_fails_closed() {
+        let mut state = BridgeState::new(64, 48);
+        assert_eq!(state.confirm_approval(99.0), -1.0);
     }
 
     #[test]

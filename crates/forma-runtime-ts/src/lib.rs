@@ -60,6 +60,58 @@ mod tests {
     }
 
     #[test]
+    fn js_reactive_effect_and_destructive_approval_flow() {
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                const root = forma.createNode("view", '{"width":200,"height":120,"background":0}');
+                if (root < 0) throw new Error(forma.lastError());
+                const text = forma.createNode("text", '{"role":"body","color":3}');
+                if (text < 0) throw new Error(forma.lastError());
+                forma.setText(text, "n=0");
+                if (forma.appendChild(root, text) < 0) throw new Error(forma.lastError());
+                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+
+                // 显式反应式:effect 在信号变更后重写文本并 tick 重绘。
+                const n = FormaTS.signal(0);
+                FormaTS.effect(() => {
+                    forma.updateNode(text, JSON.stringify({ text: "n=" + n.get() }));
+                    forma.tick();
+                });
+                if (n.get() !== 0) throw new Error("signal init");
+
+                // Destructive 动作:Agent 通道先挂审批,人工确认后才执行。
+                const archive = FormaTS.agentAction({
+                    name: "archive_js",
+                    risk: "destructive",
+                    run: () => { n.set(7); },
+                });
+                let request = -1;
+                try { archive.invokeFromAgent({}); } catch (e) {
+                    if (!e || e.code !== "approval_required") throw e;
+                    request = e.request;
+                }
+                if (request < 0) throw new Error("no approval request");
+                if (n.get() !== 0) throw new Error("destructive ran before approval");
+                if (forma.pendingApprovals() !== 1) throw new Error("expected pending");
+                archive.approve(request);
+                if (n.get() !== 7) throw new Error("approved action did not run");
+                "#,
+            )
+            .unwrap();
+        let pixels = runtime.render().unwrap();
+        let opaque = pixels
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] == 255)
+            .count();
+        assert!(opaque > 0);
+    }
+
+    #[test]
     fn js_uses_last_error_after_bad_handle() {
         let runtime = TsRuntime::new(64, 48);
         runtime
