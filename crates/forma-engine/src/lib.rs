@@ -7,9 +7,11 @@
 
 mod bridge;
 mod engine;
+mod motion;
 mod render;
 
 pub use bridge::TextBridgeAdapter;
 pub use engine::{EngineInput, FrameEngine, TickReport};
 pub use forma_kernel::RenderBackend;
+pub use motion::{ScrollInertia, Spring, SpringSolver, SpringState};
 pub use render::NullBackend;

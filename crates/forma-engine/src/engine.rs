@@ -18,6 +18,7 @@ use forma_layout::{
 use forma_text::{FontStack, TextEngine, TextStyleSpec};
 
 use crate::bridge::TextBridgeAdapter;
+use crate::motion::ScrollInertia;
 use crate::render::NullBackend;
 
 /// 文本编辑历史深度上限(文本 M8.3;超出丢弃最旧快照)。
@@ -145,6 +146,8 @@ pub struct FrameEngine {
     pub glyphs: BTreeMap<NodeId, Vec<forma_kernel::Path>>,
     /// 滚动偏移表(节点 → 垂直偏移 px;P5 绘制与命中平移,ADR-007)。
     pub scroll: BTreeMap<NodeId, f32>,
+    /// 滚动惯性(节点 → 速度 px/s;`step_motion` 逐帧推进,platform-dlp §3.3)。
+    scroll_inertia: BTreeMap<NodeId, ScrollInertia>,
     /// 聚焦环颜色(设备 RGBA8;P5 对焦点交互节点绘制 2px 环,M6)。
     pub focus_ring_color: [u8; 4],
     /// 已渲染帧号。
@@ -271,6 +274,7 @@ impl FrameEngine {
             colors: BTreeMap::new(),
             glyphs: BTreeMap::new(),
             scroll: BTreeMap::new(),
+            scroll_inertia: BTreeMap::new(),
             focus_ring_color: [24, 24, 27, 255],
             frame: 0,
             prev_snapshot: None,
@@ -378,6 +382,46 @@ impl FrameEngine {
                 None => return Ok(false),
             }
         }
+    }
+
+    /// 以 `velocity`(px/s,正向增大滚动偏移)开始滚动惯性;0 等价于取消。
+    ///
+    /// 动效运行时(platform-dlp §3.3):宿主在滚轮事件后调用,随后每帧在
+    /// [`Self::tick`] 前调 [`Self::step_motion`]。不新增帧相位。
+    pub fn begin_scroll_fling(&mut self, node: NodeId, velocity: f32) {
+        if self.tree.children(node).is_err() || !velocity.is_finite() {
+            return;
+        }
+        let mut inertia = ScrollInertia::default();
+        if velocity.abs() > 0.0 {
+            inertia.start(velocity);
+        } else {
+            inertia.stop();
+        }
+        self.scroll_inertia.insert(node, inertia);
+    }
+
+    /// 推进所有滚动惯性 `dt_seconds`,返回本帧发生位移的节点数。
+    ///
+    /// 位移经 [`Self::max_scroll`] 钳制并在边界停止;惯性耗尽后自动清理。
+    /// 应在 `tick` 之前调用,保证同帧刷新字形/场景读到新偏移。
+    pub fn step_motion(&mut self, dt_seconds: f32) -> usize {
+        let mut moved = 0_usize;
+        let nodes: Vec<NodeId> = self.scroll_inertia.keys().copied().collect();
+        for node in nodes {
+            let max = self.max_scroll(node);
+            let offset = self.scroll.get(&node).copied().unwrap_or(0.0);
+            let Some(inertia) = self.scroll_inertia.get_mut(&node) else {
+                continue;
+            };
+            let delta = inertia.step(dt_seconds, offset, max);
+            if delta != 0.0 {
+                self.scroll.insert(node, (offset + delta).clamp(0.0, max));
+                moved += 1;
+            }
+        }
+        self.scroll_inertia.retain(|_, inertia| inertia.is_active());
+        moved
     }
 
     /// 可滚动内容高度(直接子项包围盒底边)与容器高之差,非负。
