@@ -11,12 +11,14 @@ use std::ffi::c_void;
 use std::ptr;
 use std::time::Duration;
 
-use forma_kernel::{FormaError, PixelBuffer};
+use forma_kernel::{FormaError, PixelBuffer, Rect};
 use forma_layout::Size;
 use forma_shell::{PresentTarget, ShellEvent, Surface, WindowId, WindowSpec};
-use forma_shell_native::{NativeEvent, NativeKey};
+use forma_shell_native::NativeEvent;
 
+use crate::damage::rows_for_damage;
 use crate::ffi;
+use crate::keymap::map_android_key;
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -169,6 +171,21 @@ impl AndroidSurface {
         }
     }
 
+    /// 贴 `y0..y1` 行(RGBA→BGRA 转换后逐行拷贝)。
+    fn present_rows(&mut self, frame: &PixelBuffer, y0: u32, y1: u32) -> Result<(), FormaError> {
+        let Some(window) = self.windows.values_mut().next() else {
+            return Err(FormaError::InvalidOperation {
+                reason: "没有窗口可上屏".to_owned(),
+            });
+        };
+        self.bgra.clear();
+        self.bgra.reserve(frame.rgba.len());
+        for px in frame.rgba.as_chunks::<4>().0 {
+            self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+        }
+        blit(window.window, &self.bgra, frame.width, frame.height, y0, y1)
+    }
+
     fn window(&mut self, id: WindowId) -> Result<&mut AndroidWindow, FormaError> {
         self.windows
             .get_mut(&id.0)
@@ -279,24 +296,15 @@ impl PresentTarget for AndroidSurface {
     }
 
     fn present(&mut self, frame: &PixelBuffer) -> Result<(), FormaError> {
-        let Some(window) = self.windows.values_mut().next() else {
-            return Err(FormaError::InvalidOperation {
-                reason: "没有窗口可上屏".to_owned(),
-            });
-        };
-        self.bgra.clear();
-        self.bgra.reserve(frame.rgba.len());
-        for px in frame.rgba.as_chunks::<4>().0 {
-            self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+        self.present_rows(frame, 0, frame.height)
+    }
+
+    /// 按脏矩形行区间贴图(Android 一次 lock 只能写连续行,行区间由 `rows_for_damage` 归并)。
+    fn present_damaged(&mut self, frame: &PixelBuffer, damage: &[Rect]) -> Result<(), FormaError> {
+        match rows_for_damage(damage, frame.height) {
+            Some((y0, y1)) => self.present_rows(frame, y0, y1),
+            None => Ok(()),
         }
-        blit(
-            window.window,
-            &self.bgra,
-            frame.width,
-            frame.height,
-            0,
-            frame.height,
-        )
     }
 }
 
@@ -381,7 +389,7 @@ fn translate_event(event: *const ffi::AInputEvent, id: WindowId) -> Option<Nativ
         } else if event_type == ffi::AINPUT_EVENT_TYPE_KEY {
             let action = ffi::AKeyEvent_getAction(event);
             if action == ffi::AKEY_EVENT_ACTION_DOWN {
-                let key = map_key(ffi::AKeyEvent_getKeyCode(event));
+                let key = map_android_key(ffi::AKeyEvent_getKeyCode(event));
                 Some(NativeEvent::KeyPressed {
                     id,
                     key,
@@ -393,20 +401,5 @@ fn translate_event(event: *const ffi::AInputEvent, id: WindowId) -> Option<Nativ
         } else {
             None
         }
-    }
-}
-
-/// Android keycode → 内核 [`NativeKey`](未覆盖的键一律 `Escape` 占位并保持确定性)。
-fn map_key(keycode: i32) -> NativeKey {
-    match keycode {
-        61 => NativeKey::Tab,
-        66 => NativeKey::Enter,
-        62 => NativeKey::Space,
-        111 => NativeKey::Escape,
-        19 => NativeKey::ArrowUp,
-        20 => NativeKey::ArrowDown,
-        21 => NativeKey::ArrowLeft,
-        22 => NativeKey::ArrowRight,
-        _ => NativeKey::Escape,
     }
 }

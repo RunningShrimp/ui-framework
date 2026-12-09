@@ -15,6 +15,9 @@
 #![allow(unsafe_code)] // ADR-008:平台后端 ffi 是 workspace 内受控破例
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod damage;
+mod keymap;
+
 #[cfg(target_os = "android")]
 mod ffi;
 #[cfg(target_os = "android")]

@@ -23,7 +23,7 @@
 | 事件泵 | `ALooper_prepare` + `ALooper_pollOnce(0)`；`AInputQueue_attachLooper` 后从 `out_data` 取 `AInputEvent` |
 | 输入翻译 | motion：`DOWN/MOVE/UP` → `NativeEvent::Pointer{Pressed,Moved,Released}`；key：`KEYCODE → NativeKey`(Tab/Enter/Space/Escape/方向键) |
 | `PresentTarget::present` | `ANativeWindow_lock` → 逐行 RGBA→BGRA 拷贝（尊重 `stride`）→ `unlockAndPost` |
-| 局部重绘 | `blit(y0..y1)` 供后续按脏行区间贴图；`PresentPlanner` 的 Partial 决策可直接映射 |
+| 局部重绘 | `present_damaged` → `rows_for_damage` 归并行区间 → `blit(y0..y1)`；`PresentPlanner` 的 Partial 决策可直接映射 |
 | 焦点/尺寸变化 | `set_focus` / `resize`（宿主 `surfaceChanged`/`focusChanged` 时调用） |
 
 ## 3. 为什么不用 `jni`/`ndk` crate
@@ -44,7 +44,7 @@ JNI 入口（`android_main`/native-glue）留在宿主编排层，不在本 crat
 
 | 项 | 结果 |
 | --- | --- |
-| 宿主构建 + 空壳测试 | `cargo test -p forma-shell-native-android`：2 测试（attach/open 均报 `InvalidOperation`） |
+| 宿主构建 + 纯逻辑测试 | `cargo test -p forma-shell-native-android`：**10** 测试——2 空壳（attach/open 报 `InvalidOperation`）+ 3 `keymap`（导航/激活/未知键回退）+ 5 `damage`（空集/单矩形外扩/多矩形并集/裁剪/零尺寸） |
 | Android 目标类型检查 | `cargo check -p forma-shell-native-android --target aarch64-linux-android` 通过 |
 | cross-check 门禁 | `scripts/cross-check.sh` android 目标纳入本 crate |
 | 运行级 | **未验证**：本机无 NDK、无真机/模拟器；需要 `ANDROID_NDK_HOME` + API 21+ clang |
