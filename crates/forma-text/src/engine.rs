@@ -1,0 +1,234 @@
+//! Parley 文本测量引擎([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md))。
+
+use std::sync::Arc;
+
+use parley::{
+    FontContext, FontFamily, GenericFamily, LayoutContext, StyleProperty,
+    fontique::{Blob, FontWeight},
+};
+
+use crate::cache::{CacheStats, ShapeCache, TextMeasurement};
+use crate::spec::{MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextStyleSpec};
+
+/// 内嵌 Noto Sans Regular 的字体族名。
+const EMBEDDED_FAMILY: &str = "Noto Sans";
+
+/// 文本测量引擎:Parley 塑形 + 两级确定性缓存。
+///
+/// `FontContext`/`LayoutContext` 为引擎内部态,不对外借用(红线 4);
+/// 公共 API 只收发 owned 值。确定性契约:同输入(文本×样式×内嵌字体)
+/// 必得逐位相同输出——`quantize=true` 固定量化,内嵌字体绕开系统
+/// 字体差异,macOS 与 Linux 容器度量一致。
+pub struct TextEngine {
+    font_ctx: FontContext,
+    layout_ctx: LayoutContext<[u8; 4]>,
+    cache: ShapeCache,
+}
+
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TextEngine {
+    /// 新引擎:系统字体扫描可用(`FontContext::new`),但确定性测量应
+    /// 优先 `register_embedded_noto_sans` 内嵌字体。
+    pub fn new() -> Self {
+        Self::with_cache_capacity(MAX_SHAPE_CACHE_ENTRIES)
+    }
+
+    /// 以自定义 L1 容量建引擎(测试小容量用)。
+    pub fn with_cache_capacity(capacity: usize) -> Self {
+        Self {
+            font_ctx: FontContext::new(),
+            layout_ctx: LayoutContext::new(),
+            cache: ShapeCache::new(capacity),
+        }
+    }
+
+    /// 注册内嵌 Noto Sans(OFL 1.1)。
+    ///
+    /// 以 `FamilyId` 具名查询,macOS/Linux 均命中同一字体 blob,度量
+    /// 逐位一致;容器内无系统字体时它是唯一可用面。
+    pub fn register_embedded_noto_sans(&mut self) {
+        const TTF: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(TTF);
+        let blob = Blob::new(data);
+        let registered = self.font_ctx.collection.register_fonts(blob, None);
+        debug_assert!(!registered.is_empty(), "内嵌字体必须可注册");
+    }
+
+    /// 注册任意字体数据(生产面动态字体;测试内嵌字体优先)。
+    pub fn register_font_data(&mut self, data: Vec<u8>) {
+        let boxed: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data.into_boxed_slice());
+        let blob = Blob::new(boxed);
+        let _ = self.font_ctx.collection.register_fonts(blob, None);
+    }
+
+    /// 缓存命中统计只读快照。
+    pub fn cache_stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// 测量文本。
+    ///
+    /// * `available_width = None` → 不限宽测量(自然宽/行数)。
+    /// * `available_width = Some(w)` → 以 w 约束折行。
+    ///
+    /// 空、纯空白文本短路返回零测量,不进 Parley。
+    pub fn measure(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        available_width: Option<f32>,
+    ) -> TextMeasurement {
+        if text.is_empty() {
+            return TextMeasurement::EMPTY;
+        }
+
+        let key = ShapeKey::of(text, spec);
+        match available_width {
+            None => {
+                if let Some(m) = self.cache.unconstrained(key) {
+                    return m;
+                }
+                let m = self.layout_uncached(text, spec, None);
+                self.cache.store_unconstrained(key, m);
+                m
+            }
+            Some(w) => {
+                if let Some(m) = self.cache.constrained(key, w) {
+                    return m;
+                }
+                let m = self.layout_uncached(text, spec, Some(w));
+                self.cache.store_constrained(key, w, m);
+                m
+            }
+        }
+    }
+
+    /// 无缓存 Parley 度量:塑形 → 内容宽 → 折行 → 读数。
+    fn layout_uncached(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        available_width: Option<f32>,
+    ) -> TextMeasurement {
+        let mut layout;
+        {
+            let mut builder = self.layout_ctx.ranged_builder(
+                &mut self.font_ctx,
+                text,
+                1.0,
+                true, // quantize:跨平台逐位一致
+            );
+            builder.push_default(StyleProperty::FontFamily(match spec.stack {
+                crate::spec::FontStack::EmbeddedNotoSans => FontFamily::named(EMBEDDED_FAMILY),
+                crate::spec::FontStack::SansSerif => FontFamily::from(GenericFamily::SansSerif),
+            }));
+            builder.push_default(StyleProperty::FontSize(spec.font_size));
+            builder.push_default(StyleProperty::FontWeight(FontWeight::new(f32::from(
+                spec.weight,
+            ))));
+            layout = builder.build(text);
+        }
+
+        // 内容宽不受折行影响,先于 break 读出(§4.4:L1 塑形摘要成分)。
+        let widths = layout.calculate_content_widths();
+        layout.break_all_lines(available_width);
+
+        TextMeasurement {
+            width: layout.width(),
+            height: layout.height(),
+            line_count: layout.len() as u32,
+            min_content_width: widths.min,
+            max_content_width: widths.max,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::spec::TextStyleSpec;
+
+    fn engine() -> TextEngine {
+        let mut e = TextEngine::new();
+        e.register_embedded_noto_sans();
+        e
+    }
+
+    #[test]
+    fn embedded_font_measures_deterministically() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let a = e.measure("FormaUI measure", &spec, None);
+        let b = e.measure("FormaUI measure", &spec, None);
+        assert_eq!(a, b, "同输入两次测量必须逐位一致");
+        assert!(a.width > 0.0);
+        assert!(a.height > 0.0);
+    }
+
+    #[test]
+    fn empty_text_measures_zero() {
+        let mut e = engine();
+        let m = e.measure("", &TextStyleSpec::body(), None);
+        assert_eq!(m, TextMeasurement::EMPTY);
+    }
+
+    #[test]
+    fn narrower_constraint_yields_more_lines() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "the quick brown fox jumps over the lazy dog";
+        let wide = e.measure(text, &spec, Some(400.0));
+        let narrow = e.measure(text, &spec, Some(80.0));
+        assert!(narrow.line_count > wide.line_count);
+        assert!(narrow.width <= 80.0 + 1.0, "折行后不得显著超约束");
+    }
+
+    #[test]
+    fn min_content_is_at_most_max_content() {
+        let mut e = engine();
+        let m = e.measure("aa bb cc", &TextStyleSpec::body(), None);
+        assert!(m.min_content_width <= m.max_content_width);
+        assert!(m.min_content_width > 0.0);
+    }
+
+    #[test]
+    fn second_measure_within_two_widths_hits_cache() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "cache hit path";
+        let _ = e.measure(text, &spec, Some(120.0));
+        let stats_after_first = e.cache_stats();
+        let _ = e.measure(text, &spec, Some(120.0));
+        let stats_after_second = e.cache_stats();
+        assert!(
+            stats_after_second.break_hits > stats_after_first.break_hits,
+            "同键同宽第二次必须 L2 命中"
+        );
+    }
+
+    #[test]
+    fn cjk_text_measures_without_panic() {
+        let mut e = engine();
+        // 内嵌 Noto Sans 无 CJK 字形,塑形走 .notdef,测量必须给出正尺寸。
+        let m = e.measure("布局引擎", &TextStyleSpec::body(), None);
+        assert!(m.width > 0.0);
+        assert!(m.height > 0.0);
+    }
+
+    #[test]
+    fn small_capacity_engine_still_measures_correctly() {
+        let mut e = TextEngine::with_cache_capacity(1);
+        e.register_embedded_noto_sans();
+        let spec = TextStyleSpec::body();
+        let a = e.measure("x", &spec, None);
+        let b = e.measure("yy", &spec, None);
+        assert_ne!(a, b);
+    }
+}
