@@ -1,0 +1,32 @@
+[package]
+name = "forma-shell-native-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI macOS(Cocoa)平台后端:NSApplication 事件泵 + CPU 帧呈现(ADR-008)"
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-engine = { path = "../forma-engine" }
+forma-shell = { path = "../forma-shell" }
+forma-shell-native = { path = "../forma-shell-native" }
+forma-render = { path = "../forma-render" }
+
+# 平台依赖只挂在 macOS 目标上:workspace 在 Linux(podman)/CI 仍可整体构建与测试,
+# 本 crate 在非 macOS 目标编译为空壳(见 src/lib.rs 的 cfg 门)。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSString", "NSGeometry", "NSArray", "NSRunLoop"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSWindow", "NSView", "NSImageView", "NSImage", "NSEvent", "NSResponder", "NSGraphics", "NSRunningApplication", "NSCell", "NSMenu", "NSMenuItem", "NSControl", "objc2-core-foundation"] }
+
+[dev-dependencies]
+forma-rust-dsl = { path = "../forma-rust-dsl" }
+
+[lints.rust]
+unsafe_code = "allow"
+missing_docs = "warn"
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+

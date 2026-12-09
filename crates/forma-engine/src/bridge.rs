@@ -45,14 +45,10 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
             line_height_px: None,
         };
         let m = self.text.measure(text, &spec, available);
-        // 定宽叶子:量宽加 0.5px 吸收塑形亚像素舍入(§4.4 两遍测量落地前的最小修复)。
-        // 否则「宽度恰好等于整行」时末字可能被挤到第二行,而高度仍按一行返回,
-        // 造成与下一行重叠(Web demo 标题曾复现)。
-        let width = if available.is_none() {
-            m.width.ceil() + 0.5
-        } else {
-            m.width
-        };
+        // 量宽一律向上取整再加 0.5px,吸收塑形亚像素舍入(§4.4)。
+        // 否则「宽度恰好等于整行」时末字被挤到第二行,而高度仍按一行返回:
+        // 嵌套自动宽列里长描述曾复现(原生窗口 demo,avail 恰等于文本宽)。
+        let width = m.width.ceil() + 0.5;
         (width, m.height)
     }
 
@@ -96,6 +92,25 @@ mod tests {
             m.line_count, 1,
             "measured width {w} must hold the whole line"
         );
+    }
+
+    // §4.4 两遍测量:定宽约束下量宽留 0.5px 余量,按该宽再塑形仍是一行;
+    // 否则「可用宽恰等于文本宽」时末字折行、高度失配(原生窗口 demo 复现)。
+    #[test]
+    fn constrained_measure_pads_width_so_last_glyph_does_not_wrap() {
+        let mut engine = TextEngine::new();
+        let texts = BTreeMap::new();
+        let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
+        let text = "NSApplication event loop -> P0..P7 -> NSImageView";
+        let (w, _) = adapter.measure(text, 14.0, 400, Some(440.0));
+        let spec = TextStyleSpec {
+            font_size: 14.0,
+            weight: 400,
+            stack: FontStack::EmbeddedNotoSans,
+            line_height_px: None,
+        };
+        let m = TextEngine::new().measure(text, &spec, Some(w));
+        assert_eq!(m.line_count, 1, "padded width {w} must hold the line");
     }
 
     // §4.4:最小内容宽必须比自然宽窄,且按最窄断行宽折行后高度变大。

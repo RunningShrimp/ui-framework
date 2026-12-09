@@ -154,6 +154,47 @@ impl<S: Surface> ShellRuntime<S> {
         Ok(report)
     }
 
+    /// 把窗口最近一帧提交给**内部壳层**自身(壳层同时实现 `PresentTarget` 时)。
+    ///
+    /// 与 [`Self::present`] 的区别:目标就是 `self.shell`,不引入外部租借冲突。
+    ///
+    /// # Errors
+    /// 窗口未附着运行时;后端不支持回读(`CapabilityDenied`);尺寸不符。
+    pub fn present_in_shell(&mut self, id: WindowId) -> Result<PresentReport, FormaError>
+    where
+        S: PresentTarget,
+    {
+        let window = self
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未附着运行时".to_owned(),
+            })?;
+        let frame = window.engine.capture_rgba()?;
+        // Surface 与 PresentTarget 都有 size,显式限定避免歧义。
+        let size =
+            <S as Surface>::size(&self.shell, id).ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未在壳层打开".to_owned(),
+            })?;
+        let width = size.width as u16;
+        let height = size.height as u16;
+        if frame.width != u32::from(width) || frame.height != u32::from(height) {
+            return Err(FormaError::CapabilityDenied {
+                extension: "shell".to_owned(),
+                reason: format!(
+                    "呈现目标尺寸 {width}x{height} 与帧 {}x{} 不一致",
+                    frame.width, frame.height
+                ),
+            });
+        }
+        <S as PresentTarget>::present(&mut self.shell, &frame)?;
+        Ok(PresentReport {
+            window: id,
+            width,
+            height,
+        })
+    }
+
     /// 把窗口最近一帧提交给呈现目标(壳层 M3)。
     ///
     /// 须先经 `RedrawRequested` 驱动过 tick(引擎后端须支持像素回读);
@@ -208,7 +249,13 @@ impl<S: Surface> ShellRuntime<S> {
         &self.shell
     }
 
-    /// 只读访问窗口引擎(测试与宿主探针)。
+    /// 可变的引擎引用(宿主侧快照/调试用)。
+    #[must_use]
+    pub fn engine_mut(&mut self, id: WindowId) -> Option<&mut FrameEngine> {
+        self.windows.get_mut(&id).map(|w| &mut w.engine)
+    }
+
+    /// 引擎只读引用。
     #[must_use]
     pub fn engine(&self, id: WindowId) -> Option<&FrameEngine> {
         self.windows.get(&id).map(|w| &w.engine)

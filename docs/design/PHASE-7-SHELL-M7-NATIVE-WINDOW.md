@@ -45,3 +45,15 @@ platform event → NativeEvent → shell_event/input_event → (队列 | tick_wi
 - 弹窗/输入法/菜单（core-engine §2.4 与 §5.2 其余方法）；
 - Metal 绘制（M7 只做 CPU 帧 → 位图 blit）；
 - 事件节拍与 vsync 策略。
+
+## 6. M7.2 实现补充（macOS,Cocoa）
+
+- 依赖:`objc2 0.6` + `objc2-foundation 0.3` + `objc2-app-kit 0.3`(特性:NSApplication/NSWindow/NSView/NSImageView/NSImage/NSEvent/NSResponder/NSGraphics/NSRunningApplication/NSCell/NSMenu/NSMenuItem/NSControl/objc2-core-foundation)。`unsafe` 只出现在 `ffi.rs`;其余模块安全。
+- 事件泵:`NSApplication::nextEventMatchingMask_untilDate(...)`(默认 run loop 模式)→ `ffi::event_*` 取类型/坐标/滚轮增量/键位 → `NativeEvent`;`detect_window_changes` 对比上一帧窗口集合产出 Resized/CloseRequested。
+- 呈现:`PresentTarget::present` 把 RGBA 帧 `encode_png` → `NSData` → `NSImage` → `NSImageView::setImage`(ScaleNone + `frame=contentRect`)→ `display`;仅主线程,无 Metal 依赖。
+- 退出:窗口关闭 → `CloseRequested` → ShellRuntime 移除窗口 → `pump().exited` → 宿主循环退出;示例另有 30s 上限。
+- 验证:示例 `cargo run -p forma-shell-native-macos --example window` 正常运行(30s 自动退出,或无崩溃);`FORMA_SNAPSHOT=1` 首帧落盘 `target/native-window-frame.png`(480x320,中文标题/ASCII 说明/按钮均正确)。
+- 已知限制:
+  - 系统 `screencapture` 需「屏幕录制」权限,CI/无头环境改用 snapshot hook 取帧;
+  - ICU4X 缺 CJK 分词数据(`No segmentation model for complex script: Chinese/Japanese`),中英混排的长短句折行不稳定 → M3 适配器已对定宽测量加 0.5px 余量(`constrained_measure_pads_width_so_last_glyph_does_not_wrap`),demo 文案暂用 ASCII 规避;根治(嵌 CJK 分词模型/自定义断行)列后续文本里程碑;
+  - 仅 macOS;Win32(C++/COM)/Android(JNI)/GNOME/Windows/Mobile 由 M7.3+ 按同一 `NativeEvent` 契约补齐。

@@ -1,0 +1,137 @@
+//! AppKit 绑定:全部 `unsafe` 集中于此模块(ADR-008 边界)。
+//!
+//! 本模块只做「创建/查询/提交」三类薄封装,不含任何布局或业务逻辑;
+//! 安全层(surface)只以安全函数调用这里。
+
+use forma_kernel::FormaError;
+use objc2::AllocAnyThread;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
+    NSEventType, NSImage, NSImageScaling, NSImageView, NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+
+/// 取共享应用实例:常规激活策略 + 完成启动。
+pub(crate) fn make_app(mtm: MainThreadMarker) -> Retained<NSApplication> {
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.activate();
+    app.finishLaunching();
+    app
+}
+
+/// 建窗口:逻辑尺寸即内容尺寸,内容视图为 `NSImageView`(CPU 帧承载)。
+pub(crate) fn make_window(
+    mtm: MainThreadMarker,
+    title: &str,
+    width: f32,
+    height: f32,
+) -> Result<(Retained<NSWindow>, Retained<NSImageView>), FormaError> {
+    if width < 1.0 || height < 1.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "窗口尺寸必须为正".to_owned(),
+        });
+    }
+    let rect = NSRect {
+        origin: NSPoint { x: 120.0, y: 120.0 },
+        size: NSSize {
+            width: width as f64,
+            height: height as f64,
+        },
+    };
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+    // SAFETY: alloc + init 配对;contentRect/style/backing 均为合法值,defer=false 立即分配后备缓冲。
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc::<NSWindow>(),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    window.setTitle(&NSString::from_str(title));
+    let view = NSImageView::new(mtm);
+    view.setImageScaling(NSImageScaling::ScaleNone);
+    view.setFrame(NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize {
+            width: width as f64,
+            height: height as f64,
+        },
+    });
+    window.setContentView(Some(&view));
+    window.makeKeyAndOrderFront(None);
+    Ok((window, view))
+}
+
+/// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。
+pub(crate) fn next_event(app: &NSApplication, timeout_secs: f64) -> Option<Retained<NSEvent>> {
+    let date = NSDate::dateWithTimeIntervalSinceNow(timeout_secs);
+    // SAFETY: NSDefaultRunLoopMode 是 AppKit 提供的全局常量,只读访问;调用线程为主线程。
+    let mode = unsafe { NSDefaultRunLoopMode };
+    app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&date), mode, true)
+}
+
+/// 把事件交给 AppKit 自身分发(窗口按钮/菜单等系统行为)。
+pub(crate) fn send_event(app: &NSApplication, event: &NSEvent) {
+    app.sendEvent(event);
+}
+
+/// 把 PNG 字节解码为 `NSImage` 并挂到图像视图,随即重绘窗口。
+pub(crate) fn show_png(
+    view: &NSImageView,
+    window: &NSWindow,
+    png: &[u8],
+) -> Result<(), FormaError> {
+    let data = NSData::with_bytes(png);
+    // SAFETY: initWithData: 返回可能为 nil(解码失败),以 Option 承接,不假设非空。
+    let image = NSImage::initWithData(NSImage::alloc(), &data).ok_or_else(|| {
+        FormaError::CapabilityDenied {
+            extension: "shell".to_owned(),
+            reason: "NSImage 解码 PNG 失败".to_owned(),
+        }
+    })?;
+    view.setImage(Some(&image));
+    window.display();
+    Ok(())
+}
+
+pub(crate) fn event_type(event: &NSEvent) -> NSEventType {
+    event.r#type()
+}
+
+/// 窗口内坐标(原点左下,单位逻辑像素)。
+pub(crate) fn event_point(event: &NSEvent) -> (f32, f32) {
+    let p = event.locationInWindow();
+    (p.x as f32, p.y as f32)
+}
+
+pub(crate) fn event_scroll_y(event: &NSEvent) -> f32 {
+    event.scrollingDeltaY() as f32
+}
+
+pub(crate) fn event_key_chars(event: &NSEvent) -> Option<String> {
+    event.charactersIgnoringModifiers().map(|s| s.to_string())
+}
+
+pub(crate) fn event_key_code(event: &NSEvent) -> u16 {
+    event.keyCode()
+}
+
+pub(crate) fn window_visible(window: &NSWindow) -> bool {
+    window.isVisible()
+}
+
+pub(crate) fn window_close(window: &NSWindow) {
+    window.close();
+}
+
+pub(crate) fn window_set_title(window: &NSWindow, title: &str) {
+    window.setTitle(&NSString::from_str(title));
+}
