@@ -120,6 +120,21 @@ async function main() {
   await waitFor(sessionId, "window.__forma.debug_queued() === 0", "事件队列排空");
   console.log("PASS 壳事件队列排空");
 
+  // 2b) R-M6:上屏规划器在静态帧跳过贴图(全帧/局部/跳过统计)。
+  await waitFor(
+    sessionId,
+    "JSON.parse(window.__forma.debug_present_stats()).skipped >= 1",
+    "静态帧跳过上屏",
+  );
+  const stats = await evaluate(
+    sessionId,
+    "JSON.parse(window.__forma.debug_present_stats())",
+  );
+  assert(stats.full >= 1, `首帧应整帧上屏: ${JSON.stringify(stats)}`);
+  console.log(
+    `PASS 上屏规划器 full=${stats.full} partial=${stats.partial} skipped=${stats.skipped}`,
+  );
+
   // 3) 键盘 Tab 聚焦输入框(输出焦点 + 编辑目标)。
   await send(
     "Input.dispatchKeyEvent",

@@ -13,7 +13,7 @@ use forma_kernel::ReactiveGraph;
 use forma_layout::Size;
 use forma_render::CpuBackend;
 use forma_rust_dsl::prelude::*;
-use forma_shell::PresentTarget;
+use forma_shell::{PresentDecision, PresentPlanner, PresentTarget};
 use forma_shell_web::{CanvasTarget, WebSurface};
 use wasm_bindgen::JsValue;
 
@@ -37,6 +37,8 @@ struct Demo {
     dt: f32,
     surface: WebSurface,
     target: CanvasTarget,
+    /// R-M6:上屏规划器(静态帧跳过/局部提交/整帧)。
+    planner: PresentPlanner,
 }
 
 impl Demo {
@@ -65,15 +67,28 @@ impl Demo {
             self.engine.tick(&self.graph, self.root)?;
         }
 
-        let frame = self.engine.capture_rgba()?;
-        // R-M5:带上最近一次 tick 的脏矩形,CanvasTarget 只贴变化区域。
+        // R-M6:先把上屏决策定下来,静态帧不取帧、不贴图。
         let damage = self
             .engine
             .last_report
             .as_ref()
             .map(|report| report.damage.clone())
             .unwrap_or_default();
-        self.target.present_damaged(&frame, &damage)?;
+        let viewport = (
+            self.engine.viewport.width as u32,
+            self.engine.viewport.height as u32,
+        );
+        match self.planner.decide(viewport, &damage) {
+            PresentDecision::Skip => return Ok(()),
+            PresentDecision::Full => {
+                let frame = self.engine.capture_rgba()?;
+                self.target.present(&frame)?;
+            }
+            PresentDecision::Partial(damage) => {
+                let frame = self.engine.capture_rgba()?;
+                self.target.present_damaged(&frame, &damage)?;
+            }
+        }
         Ok(())
     }
 }
@@ -170,6 +185,7 @@ fn start_impl() -> Result<(), JsValue> {
         dt: 1.0 / 60.0,
         surface,
         target,
+        planner: PresentPlanner::new(),
     };
     // 首帧前启动入场过渡(MOTION-M5),整树淡入 + 上移。
     demo.engine.begin_enter_transition(demo.root);
@@ -236,6 +252,21 @@ pub fn debug_queued() -> Result<u32, JsValue> {
 pub fn debug_count() -> Result<u32, JsValue> {
     DEMO.with(|d| match d.borrow().as_ref() {
         Some(demo) => Ok(demo.borrow().count.get().unwrap_or(0)),
+        None => Err(JsValue::from_str("demo 未初始化")),
+    })
+}
+
+/// 调试探针:R-M6 上屏统计(JSON;E2E 断言静态帧确实被跳过)。
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn debug_present_stats() -> Result<String, JsValue> {
+    DEMO.with(|d| match d.borrow().as_ref() {
+        Some(demo) => {
+            let stats = demo.borrow().planner.stats();
+            Ok(format!(
+                "{{\"frames\":{},\"full\":{},\"partial\":{},\"skipped\":{}}}",
+                stats.frames, stats.full, stats.partial, stats.skipped
+            ))
+        }
         None => Err(JsValue::from_str("demo 未初始化")),
     })
 }
