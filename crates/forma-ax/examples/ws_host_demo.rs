@@ -7,7 +7,9 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use forma_ax::ws::{Opcode, accept_key, decode_frame, decode_message, encode_frame};
+use forma_ax::ws::{
+    Opcode, accept_key, decode_frame, decode_message, encode_frame, encode_message,
+};
 use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession};
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
@@ -139,8 +141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             match session.handle_request(&mut ctx, &text) {
                                 Some(reply) => {
                                     eprintln!("ws-host: -> {reply}");
-                                    stream
-                                        .write_all(&encode_frame(Opcode::Text, reply.as_bytes()))?;
+                                    // 大响应按 16 KiB 分片,验证服务端分片路径。
+                                    stream.write_all(&encode_message(
+                                        false,
+                                        reply.as_bytes(),
+                                        16 * 1024,
+                                    ))?;
                                 }
                                 None => eprintln!("ws-host: (notification, no reply)"),
                             }

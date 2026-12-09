@@ -78,8 +78,15 @@ pub fn accept_key(client_key: &str) -> String {
 /// 把一条完整消息编码为**服务端→客户端**帧(不掩码,fin=1)。
 #[must_use]
 pub fn encode_frame(opcode: Opcode, payload: &[u8]) -> Vec<u8> {
+    encode_frame_with_fin(opcode, payload, true)
+}
+
+/// 编码单帧,`fin` 控制 FIN 位(分片的首/中间帧为 `false`)。
+#[must_use]
+pub fn encode_frame_with_fin(opcode: Opcode, payload: &[u8], fin: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 10);
-    out.push(0x80 | opcode.as_u8());
+    let fin_bit = if fin { 0x80 } else { 0 };
+    out.push(fin_bit | opcode.as_u8());
     if payload.len() < 126 {
         out.push(payload.len() as u8);
     } else if payload.len() <= u16::MAX as usize {
@@ -243,6 +250,82 @@ pub fn decode_message(buf: &[u8]) -> Result<Option<(Message, usize)>, &'static s
     let mut payload = Vec::new();
     loop {
         let Some((frame, used)) = decode_frame(&buf[offset..]) else {
+            return Ok(None);
+        };
+        offset += used;
+        match frame.opcode {
+            Opcode::Text | Opcode::Binary => {
+                if binary.is_some() {
+                    return Err("数据帧打断了未完成的分片消息");
+                }
+                let is_binary = frame.opcode == Opcode::Binary;
+                if frame.fin {
+                    return Ok(Some((
+                        Message {
+                            binary: is_binary,
+                            payload: frame.payload,
+                        },
+                        offset,
+                    )));
+                }
+                binary = Some(is_binary);
+                payload = frame.payload;
+            }
+            Opcode::Continuation => {
+                let Some(is_binary) = binary else {
+                    return Err("续帧前没有起始数据帧");
+                };
+                if payload.len().saturating_add(frame.payload.len()) > MAX_MESSAGE_BYTES {
+                    return Err("消息超过 MAX_MESSAGE_BYTES");
+                }
+                payload.extend_from_slice(&frame.payload);
+                if frame.fin {
+                    return Ok(Some((
+                        Message {
+                            binary: is_binary,
+                            payload,
+                        },
+                        offset,
+                    )));
+                }
+            }
+            Opcode::Ping | Opcode::Pong | Opcode::Close => {
+                return Err("控制帧必须由宿主在消息解码前处理");
+            }
+        }
+    }
+}
+
+/// 把一条**服务端→客户端**消息按 `max_fragment` 字节分片编码(RFC 6455 §5.4)。
+///
+/// 空消息编码为单个 FIN=1 空帧;`max_fragment` 为 0 时按 1 处理。
+#[must_use]
+pub fn encode_message(binary: bool, payload: &[u8], max_fragment: usize) -> Vec<u8> {
+    let opcode = if binary { Opcode::Binary } else { Opcode::Text };
+    let max_fragment = max_fragment.max(1);
+    if payload.is_empty() {
+        return encode_frame_with_fin(opcode, &[], true);
+    }
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while offset < payload.len() {
+        let end = (offset + max_fragment).min(payload.len());
+        let first = offset == 0;
+        let fin = end == payload.len();
+        let op = if first { opcode } else { Opcode::Continuation };
+        out.extend(encode_frame_with_fin(op, &payload[offset..end], fin));
+        offset = end;
+    }
+    out
+}
+
+/// 从缓冲区重组一条**服务端→客户端**消息(客户端测试/示例用,与 [`decode_message`] 对称)。
+pub fn decode_server_message(buf: &[u8]) -> Result<Option<(Message, usize)>, &'static str> {
+    let mut offset = 0;
+    let mut binary: Option<bool> = None;
+    let mut payload = Vec::new();
+    loop {
+        let Some((frame, used)) = decode_server_frame(&buf[offset..]) else {
             return Ok(None);
         };
         offset += used;
@@ -509,6 +592,36 @@ mod tests {
         let mut bytes = encode_masked_frame(Opcode::Text, b"a", mask);
         bytes[0] &= 0x7F;
         assert!(decode_message(&bytes).unwrap().is_none());
+    }
+
+    #[test]
+    fn encode_message_fragments_and_roundtrips() {
+        let payload = b"0123456789";
+        let bytes = encode_message(false, payload, 4);
+        // 首帧 FIN=0,续帧 FIN=0,末帧 FIN=1。
+        assert_eq!(bytes[0], 0x01);
+        let (message, consumed) = decode_server_message(&bytes).unwrap().unwrap();
+        assert!(!message.binary);
+        assert_eq!(message.payload, payload);
+        assert_eq!(consumed, bytes.len());
+    }
+
+    #[test]
+    fn encode_message_empty_payload_is_single_frame() {
+        let bytes = encode_message(true, b"", 8);
+        assert_eq!(bytes[0], 0x82);
+        let (message, _) = decode_server_message(&bytes).unwrap().unwrap();
+        assert!(message.binary);
+        assert!(message.payload.is_empty());
+    }
+
+    #[test]
+    fn server_fragmented_binary_message_roundtrip() {
+        let payload: Vec<u8> = (0..=255).collect();
+        let bytes = encode_message(true, &payload, 100);
+        let (message, _) = decode_server_message(&bytes).unwrap().unwrap();
+        assert!(message.binary);
+        assert_eq!(message.payload, payload);
     }
 
     #[test]

@@ -87,8 +87,8 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 
 - 握手:`Sec-WebSocket-Key` → `Sec-WebSocket-Accept`(SHA-1 + base64,仅握手用);
 - 服务端帧不掩码;客户端帧必须掩码(`encode_masked_frame`/`decode_frame`);
-- 数据帧分片按 RFC 6455 §5.4 重组(`decode_message`):`Text`/`Binary` 起始 + 若干 `Continuation`,`FIN=1` 收尾;单条消息上限 `MAX_MESSAGE_BYTES = 1 MiB`,超限、无起始续帧、消息内夹控制帧均报协议错误;控制帧由宿主在消息层之前逐帧处理;
-- `Text` → `GovernedSession::handle_request`,有响应回 `Text`,通知不回;
+- 数据帧分片按 RFC 6455 §5.4 重组(`decode_message` / `decode_server_message`):`Text`/`Binary` 起始 + 若干 `Continuation`,`FIN=1` 收尾;单条消息上限 `MAX_MESSAGE_BYTES = 1 MiB`,超限、无起始续帧、消息内夹控制帧均报协议错误;控制帧由宿主在消息层之前逐帧处理;
+- `Text` → `GovernedSession::handle_request`,有响应经 `encode_message(false, …, 16 KiB)` 分片回 `Text`,通知不回;
 - `Ping` 回同载荷 `Pong`;`Close` 回 `Close` 后断开;
 - 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`)。
 
