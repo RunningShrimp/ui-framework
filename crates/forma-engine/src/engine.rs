@@ -83,6 +83,12 @@ pub struct FrameEngine {
     pub selection_rects: BTreeMap<NodeId, Vec<Rect>>,
     /// 选区高亮色(预乘 RGBA;默认 accent #3B82F6 @ alpha 120)。
     pub selection_color: [u8; 4],
+    /// 文本光标请求(文本 M4c):节点 → 字节索引。
+    pub caret: BTreeMap<NodeId, usize>,
+    /// 光标矩形缓存(节点 → 绝对坐标;refresh_glyphs 预计算,P5 只读)。
+    pub caret_rects: BTreeMap<NodeId, Rect>,
+    /// 光标颜色(预乘 RGBA,默认正文墨色)。
+    pub caret_color: [u8; 4],
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -130,6 +136,9 @@ impl FrameEngine {
             selection: BTreeMap::new(),
             selection_rects: BTreeMap::new(),
             selection_color: [28, 61, 116, 120],
+            caret: BTreeMap::new(),
+            caret_rects: BTreeMap::new(),
+            caret_color: [24, 24, 27, 255],
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -373,6 +382,7 @@ impl FrameEngine {
     fn refresh_glyphs(&mut self, root: NodeId) {
         self.glyphs.clear();
         self.selection_rects.clear();
+        self.caret_rects.clear();
         let mut stack: Vec<(NodeId, f32, f32)> = vec![(root, 0.0, 0.0)];
         let mut collected: Vec<(NodeId, Vec<forma_kernel::Path>)> = Vec::new();
         while let Some((node, origin_x, origin_y)) = stack.pop() {
@@ -460,6 +470,36 @@ impl FrameEngine {
                         self.selection_rects.insert(node, placed);
                     }
                 }
+                // 光标矩形(文本 M4c):与字形/选区同源布局,绝对坐标平移后存档。
+                if let Some(&index) = self.caret.get(&node) {
+                    let span_specs: Vec<forma_text::TextSpanSpec> = leaf
+                        .spans
+                        .iter()
+                        .map(|sp| forma_text::TextSpanSpec {
+                            start: sp.start,
+                            end: sp.end,
+                            weight: sp.weight,
+                            size: sp.size,
+                        })
+                        .collect();
+                    if let Some(r) = self.text.caret_rect(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        index,
+                    ) {
+                        self.caret_rects.insert(
+                            node,
+                            Rect {
+                                x: x + inset_x + r.x,
+                                y: y + inset_y + r.y,
+                                width: r.width,
+                                height: r.height,
+                            },
+                        );
+                    }
+                }
             }
             // 滚动偏移只平移子树(与 collect_scene/hit_test 同规则,ADR-007):
             // 字形路径按绝对坐标烘焙,必须在此扣减,否则滚动时文字不动。
@@ -483,6 +523,16 @@ impl FrameEngine {
     /// 清除节点文本选区。
     pub fn clear_text_selection(&mut self, node: NodeId) {
         self.selection.remove(&node);
+    }
+
+    /// 设置节点文本光标(字节索引;文本 M4c)。越界由文本层钳制。
+    pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
+        self.caret.insert(node, byte_index);
+    }
+
+    /// 清除节点文本光标。
+    pub fn clear_text_caret(&mut self, node: NodeId) {
+        self.caret.remove(&node);
     }
 
     /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
@@ -654,6 +704,14 @@ impl FrameEngine {
                     clip,
                 });
             }
+        }
+        // 光标(文本 M4c):绘制在字形与选区之上;闪烁由宿主节拍驱动(reduced-motion 静止)。
+        if let Some(rect) = self.caret_rects.get(&node) {
+            items.push(SceneItem::Rect {
+                rect: *rect,
+                rgba: self.caret_color,
+                clip,
+            });
         }
         // 溢出裁剪:节点样式 overflow 非 Visible 时,子树绘制限制在其边框盒内。
         let mut child_clip = clip;
@@ -1080,6 +1138,63 @@ mod tests {
         assert!(
             overlay_pos > glyph_pos,
             "选区覆盖必须在字形之后绘制: glyph={glyph_pos} overlay={overlay_pos}"
+        );
+    }
+
+    // 文本 M4c:光标矩形绘制在字形之后,颜色取 caret_color(默认墨色)。
+    #[test]
+    fn text_caret_draws_after_glyphs() {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let graph = ReactiveGraph::new();
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(480.0),
+                    height: Dimension::length(320.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "caret text", 14.0, 400, None);
+        engine.colors.insert(text, [24, 24, 27, 255]);
+        engine.set_text_caret(text, 3);
+        engine.tick(&graph, root).unwrap();
+        let scene = engine.record_scene(root).unwrap();
+        let glyph_pos = scene
+            .items
+            .iter()
+            .position(|item| matches!(item, SceneItem::Path { .. }))
+            .expect("字形路径存在");
+        let caret_pos = scene
+            .items
+            .iter()
+            .position(
+                |item| matches!(item, SceneItem::Rect { rgba, .. } if *rgba == engine.caret_color),
+            )
+            .expect("光标矩形存在");
+        assert!(
+            caret_pos > glyph_pos,
+            "光标必须在字形之后绘制: glyph={glyph_pos} caret={caret_pos}"
         );
     }
 

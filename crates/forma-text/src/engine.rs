@@ -293,6 +293,34 @@ impl TextEngine {
             .collect()
     }
 
+    /// 计算光标矩形(文本 M4c,布局空间)。
+    ///
+    /// `byte_index` 越界钳制到文本尾;非 UTF-8 边界由 parley 游标吸附到最近簇。
+    /// 光标宽度固定 2px(逻辑像素),高度取所在行高;空文本返回 `None`。
+    pub fn caret_rect(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        byte_index: usize,
+    ) -> Option<forma_kernel::Rect> {
+        if text.is_empty() {
+            return None;
+        }
+        let mut layout = self.build_layout_spans(text, spec, spans);
+        layout.break_all_lines(available_width);
+        let index = byte_index.min(text.len());
+        let cursor = parley::Cursor::from_byte_index(&layout, index, parley::Affinity::Downstream);
+        let b = cursor.geometry(&layout, 2.0);
+        Some(forma_kernel::Rect {
+            x: b.x0 as f32,
+            y: b.y0 as f32,
+            width: (b.x1 - b.x0) as f32,
+            height: (b.y1 - b.y0) as f32,
+        })
+    }
+
     /// 提取整段文本的字形轮廓(逻辑像素,原点平移到 `origin`)。
     ///
     /// 与 [`TextEngine::measure`] 同源塑形:`available_width` 约束折行后
@@ -384,6 +412,25 @@ mod tests {
         assert!(e.selection_rects(text, &spec, &[], None, 2, 2).is_empty());
         let rects = e.selection_rects(text, &spec, &[], None, 3, 99);
         assert!(rects.len() <= 1, "越界 end 钳制到文本末尾: {rects:?}");
+    }
+
+    // 文本 M4c:光标矩形落在字节索引处,前缀越长 x 越大;空文本无光标。
+    #[test]
+    fn caret_rect_tracks_byte_index() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "hello world";
+        let start = e
+            .caret_rect(text, &spec, &[], Some(400.0), 0)
+            .expect("光标");
+        let later = e
+            .caret_rect(text, &spec, &[], Some(400.0), 6)
+            .expect("光标");
+        assert!(start.height > 0.0 && later.height > 0.0);
+        assert!(later.x > start.x, "字节索引越大光标越靠右");
+        let total = e.measure(text, &spec, Some(400.0)).width;
+        assert!(later.x < total, "光标不应越过行尾");
+        assert!(e.caret_rect("", &spec, &[], Some(400.0), 0).is_none());
     }
 
     #[test]
