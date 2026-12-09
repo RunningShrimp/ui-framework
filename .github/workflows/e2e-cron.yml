@@ -1,6 +1,10 @@
 # FormaUI Web 端到端 E2E(定时 + 手动):
 # 构建 wasm demo → 静态服务 → headless Chrome(CDP) → 真实指针/键盘事件断言。
-# 设计说明见 docs/design/PHASE-6-E2E-CRON.md。
+# 断言契约(与 tests/e2e/e2e.mjs 同步维护):
+#   1) 指针点击「加一」→ 计数 1;2) 壳事件队列排空;3) 上屏规划器 full>=1 且 skipped>=1;
+#   4) Tab 聚焦 NodeId 非空;5) 按钮像素为不透明蓝色。
+# 环境假设:ubuntu-latest 预装 Chrome(headless=new 需 Chrome>=96);wasm-bindgen-cli 版本
+#   必须与 Cargo.lock 中 wasm-bindgen 精确一致(当前 0.2.130)。本地复现步骤见 tests/e2e/README.md。
 name: e2e-cron
 
 on:
@@ -21,6 +25,7 @@ jobs:
   web-e2e:
     name: web e2e (chrome cdp)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
