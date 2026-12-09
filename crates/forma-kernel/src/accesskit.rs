@@ -357,6 +357,16 @@ impl AccessibilityTree {
         self.entries.is_empty()
     }
 
+    /// 按注册序(`NodeId` 全序)枚举全部条目。
+    ///
+    /// 返回 owned 副本:公共 API 禁借用迭代器(Flat Rust for Agents,
+    /// AGENTS.md 架构红线 4)。
+    pub fn entries(&self) -> impl Iterator<Item = (NodeId, AxEntry)> {
+        self.entries
+            .iter()
+            .map(|(node, entry)| (*node, entry.clone()))
+    }
+
     /// 取走并清空 P7 增量更新包(`changed` 剔除已注销节点;无变更返回 `None`)。
     ///
     /// 焦点仅在窗口内变更过才随包投递,取走后焦点位复位(持久状态不重报)。
