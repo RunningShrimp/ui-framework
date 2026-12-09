@@ -52,9 +52,24 @@ impl From<ScrollView> for View {
     }
 }
 
-/// 容器元素:方向/间距/内边距/尺寸/底色 + 语义角色。
+impl View {
+    /// 列表键(M5 键控差量;`ScrollView` 恒为 `None`,混入列表即退索引语义)。
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            View::Element(element) => element.key.as_deref(),
+            View::Text(text) => text.key.as_deref(),
+            View::Button(button) => button.key.as_deref(),
+            View::ScrollView(_) => None,
+        }
+    }
+}
+
+/// 容器元素:方向/间距/内边距/尺寸/底色 + 语义角色 + 可选列键。
 #[derive(Clone, Debug)]
 pub struct Element {
+    /// 列表键(M5 键控差量;同一父级内须唯一)。
+    pub key: Option<String>,
     /// 无障碍角色(P2 校验:交互角色必须有非空名)。
     pub role: Role,
     /// 无障碍名(可空;空名不登记)。
@@ -82,6 +97,7 @@ impl Element {
     #[must_use]
     pub fn new(role: Role, name: impl Into<String>) -> Self {
         Self {
+            key: None,
             role,
             name: name.into(),
             direction: Direction::Column,
@@ -117,6 +133,13 @@ impl Element {
     #[must_use]
     pub fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    /// 设置列表键(M5 键控差量)。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
         self
     }
 
@@ -196,6 +219,8 @@ impl TextKind {
 /// 文本叶子。
 #[derive(Clone, Debug)]
 pub struct Text {
+    /// 列表键(M5 键控差量;同一父级内须唯一)。
+    pub key: Option<String>,
     /// 语义档。
     pub kind: TextKind,
     /// 内容。
@@ -209,6 +234,7 @@ impl Text {
     #[must_use]
     pub fn new(content: impl Into<String>) -> Self {
         Self {
+            key: None,
             kind: TextKind::Body,
             content: content.into(),
             color: None,
@@ -237,6 +263,13 @@ impl Text {
     #[must_use]
     pub fn color(mut self, rgba: [u8; 4]) -> Self {
         self.color = Some(rgba);
+        self
+    }
+
+    /// 设置列表键(M5 键控差量)。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
         self
     }
 }
@@ -277,6 +310,8 @@ impl AgentActionTool {
 /// 按钮快捷件(M1:标签 + 强调底色 + 白字;回调在 M2)。
 #[derive(Clone, Debug)]
 pub struct Button {
+    /// 列表键(M5 键控差量;同一父级内须唯一)。
+    pub key: Option<String>,
     /// 标签(同时作为无障碍名)。
     pub label: String,
     /// 底色。
@@ -299,12 +334,20 @@ impl Button {
     #[must_use]
     pub fn new(label: impl Into<String>) -> Self {
         Self {
+            key: None,
             label: label.into(),
             fill: Self::ACCENT,
             label_color: Self::ON_ACCENT,
             action: None,
             agent: None,
         }
+    }
+
+    /// 设置列表键(M5 键控差量)。
+    #[must_use]
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
     }
 
     /// 自定义底色。

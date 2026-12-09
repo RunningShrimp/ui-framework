@@ -11,6 +11,10 @@
 //! M2:增量更新([`update`],节点复用 + 形状变化整体替换)与事件回传
 //! ([`bind`] 把行动名绑到点击;闭包经引擎 `tick_with_inputs` 派发)。
 //! 设计:`docs/design/PHASE-4-FORMA-RUST-M2-DETAILED-DESIGN.md`。
+//!
+//! M5:列表键差量——[`Element`]/[`Text`]/[`Button`] 可带 `.key(...)`,
+//! 两侧子项全部带唯一 key 时按 key 复用/回收/重排,否则退回索引语义。
+//! 设计:`docs/design/PHASE-2-FORMA-RUST-M5-KEYED-LIST.md`。
 #![forbid(unsafe_code)]
 
 pub mod mount;

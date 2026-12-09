@@ -3,6 +3,8 @@
 //! 语义登记表与行动表交给宿主(HOST 层做 `AccessibilityTree::register` /
 //! 事件绑定),前端不直接依赖 L6(与 `forma-runtime-ts` 同一分层)。
 
+use std::collections::BTreeMap;
+
 use forma_engine::FrameEngine;
 use forma_kernel::{
     EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, RiskTier, Role,
@@ -405,6 +407,17 @@ fn diff_element(
             name: new_element.name.clone(),
         });
     }
+    if can_key(engine, node, old_element, new_element)? {
+        return diff_element_keyed(
+            engine,
+            old_element,
+            new_element,
+            node,
+            semantics,
+            actions,
+            agent_actions,
+        );
+    }
     let old_children = engine.tree.children(node)?;
     let common = old_children.len().min(new_element.children.len());
     let mut mismatch_at = None;
@@ -432,6 +445,106 @@ fn diff_element(
     }
     for child in &new_element.children[prefix..] {
         mount_view(engine, Some(node), child, semantics, actions, agent_actions)?;
+    }
+    Ok(())
+}
+
+/// 键控路径判定:两侧子项全部带 key 且各自列表内 key 唯一。
+fn can_key(
+    engine: &FrameEngine,
+    node: NodeId,
+    old: &Element,
+    new: &Element,
+) -> Result<bool, FormaError> {
+    if old.children.is_empty() || new.children.is_empty() {
+        return Ok(false);
+    }
+    if !old.children.iter().all(|view| view.key().is_some())
+        || !new.children.iter().all(|view| view.key().is_some())
+    {
+        return Ok(false);
+    }
+    let unique = |views: &[View]| {
+        let mut keys = std::collections::BTreeSet::new();
+        views.iter().all(|view| {
+            view.key()
+                .map(|k| keys.insert(k.to_string()))
+                .unwrap_or(false)
+        })
+    };
+    if !unique(&old.children) || !unique(&new.children) {
+        return Ok(false);
+    }
+    // 节点数须与视图数一致(挂载/更新后成立;防御性校验避免错位)。
+    Ok(engine.tree.children(node)?.len() == old.children.len())
+}
+
+/// 键控差量:按 key 复用/新建/回收,再按新顺序重排(M5)。
+fn diff_element_keyed(
+    engine: &mut FrameEngine,
+    old: &Element,
+    new: &Element,
+    node: NodeId,
+    semantics: &mut Vec<Semantic>,
+    actions: &mut Vec<ActionRef>,
+    agent_actions: &mut Vec<AgentActionRef>,
+) -> Result<(), FormaError> {
+    let old_children = engine.tree.children(node)?;
+    // key → (节点, 旧视图下标);先建表后遍历,避免借用冲突。
+    let mut by_key: BTreeMap<String, (NodeId, usize)> = BTreeMap::new();
+    for (index, (view, child)) in old.children.iter().zip(old_children.iter()).enumerate() {
+        if let Some(key) = view.key() {
+            by_key.insert(key.to_string(), (*child, index));
+        }
+    }
+    let mut desired: Vec<NodeId> = Vec::with_capacity(new.children.len());
+    for view in &new.children {
+        let key = view.key().unwrap_or_default();
+        match by_key.remove(key) {
+            Some((child, old_index)) => {
+                let old_view = &old.children[old_index];
+                if same_kind(old_view, view) {
+                    diff_view(
+                        engine,
+                        old_view,
+                        view,
+                        child,
+                        semantics,
+                        actions,
+                        agent_actions,
+                    )?;
+                    desired.push(child);
+                } else {
+                    // 键相同但形状变化:回收旧节点、新建节点(键仍保留)。
+                    engine.tree.remove_subtree(child)?;
+                    let new_child =
+                        mount_view(engine, Some(node), view, semantics, actions, agent_actions)?;
+                    desired.push(new_child);
+                }
+            }
+            None => {
+                let child =
+                    mount_view(engine, Some(node), view, semantics, actions, agent_actions)?;
+                desired.push(child);
+            }
+        }
+    }
+    for (stale, _) in by_key.values() {
+        engine.tree.remove_subtree(*stale)?;
+    }
+    // 重排:insert_child 先 detach 再按目标索引插入。
+    let mut order = engine.tree.children(node)?;
+    for (index, want) in desired.iter().enumerate() {
+        if order.get(index) == Some(want) {
+            continue;
+        }
+        engine
+            .tree
+            .insert_child(node, *want, InsertPos::At(index as u32))?;
+        if let Some(pos) = order.iter().position(|child| child == want) {
+            order.remove(pos);
+        }
+        order.insert(index, *want);
     }
     Ok(())
 }
@@ -733,5 +846,98 @@ mod tests {
         assert_eq!(mounted.agent_actions.len(), 1);
         assert_eq!(mounted.agent_actions[0].name, "new");
         assert_eq!(mounted.agent_actions[0].risk, RiskTier::Destructive);
+    }
+
+    #[test]
+    fn keyed_update_reuses_nodes_and_moves_by_key() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(4.0)
+                .push(Text::new("甲").key("a"))
+                .push(Text::new("乙").key("b")),
+        );
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let before = engine.tree.children(mounted.root).unwrap();
+        let next = View::Element(
+            Element::column(4.0)
+                .push(Text::new("乙改").key("b"))
+                .push(Text::new("甲改").key("a")),
+        );
+        update(&mut engine, &mut mounted, &next).unwrap();
+        let after = engine.tree.children(mounted.root).unwrap();
+        assert_eq!(after, vec![before[1], before[0]], "键控重排复用节点");
+        assert_eq!(engine.leaf_texts.get(&before[1]).unwrap().content, "乙改");
+        assert_eq!(engine.leaf_texts.get(&before[0]).unwrap().content, "甲改");
+    }
+
+    #[test]
+    fn keyed_insert_and_remove_children() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(0.0)
+                .push(Text::new("a").key("a"))
+                .push(Text::new("b").key("b")),
+        );
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let before = engine.tree.children(mounted.root).unwrap();
+        let next = View::Element(
+            Element::column(0.0)
+                .push(Text::new("a2").key("a"))
+                .push(Text::new("c").key("c")),
+        );
+        update(&mut engine, &mut mounted, &next).unwrap();
+        let after = engine.tree.children(mounted.root).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], before[0], "键 a 复用原节点");
+        assert!(!after.contains(&before[1]), "键 b 的对子树已回收");
+        assert_eq!(engine.leaf_texts.get(&before[0]).unwrap().content, "a2");
+    }
+
+    #[test]
+    fn duplicate_keys_fall_back_to_index_semantics() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(0.0)
+                .push(Text::new("x").key("dup"))
+                .push(Text::new("y").key("dup")),
+        );
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let before = engine.tree.children(mounted.root).unwrap();
+        let next = View::Element(
+            Element::column(0.0)
+                .push(Text::new("x2").key("dup"))
+                .push(Text::new("y2").key("dup")),
+        );
+        update(&mut engine, &mut mounted, &next).unwrap();
+        let after = engine.tree.children(mounted.root).unwrap();
+        assert_eq!(after, before, "重复 key 走索引语义,节点不移动");
+        assert_eq!(engine.leaf_texts.get(&before[0]).unwrap().content, "x2");
+        assert_eq!(engine.leaf_texts.get(&before[1]).unwrap().content, "y2");
+    }
+
+    #[test]
+    fn mixed_keys_fall_back_to_index_semantics() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(0.0)
+                .push(Text::new("a").key("a"))
+                .push(Text::new("b")),
+        );
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let before = engine.tree.children(mounted.root).unwrap();
+        let next = View::Element(
+            Element::column(0.0)
+                .push(Text::new("a2").key("a"))
+                .push(Text::new("b2")),
+        );
+        update(&mut engine, &mut mounted, &next).unwrap();
+        let after = engine.tree.children(mounted.root).unwrap();
+        assert_eq!(after, before, "混入无 key 子项时整体退索引语义");
+        assert_eq!(engine.leaf_texts.get(&before[0]).unwrap().content, "a2");
+        assert_eq!(engine.leaf_texts.get(&before[1]).unwrap().content, "b2");
     }
 }
