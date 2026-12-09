@@ -1,0 +1,16 @@
+[package]
+name = "forma-shell-native"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-engine = { path = "../forma-engine" }
+forma-shell = { path = "../forma-shell" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+forma-rust-dsl = { path = "../forma-rust-dsl" }
