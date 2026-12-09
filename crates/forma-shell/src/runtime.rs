@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use forma_engine::{FrameEngine, TickReport};
 use forma_kernel::{FormaError, NodeId, ReactiveGraph};
 
+use crate::present::{PresentReport, PresentTarget};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
 /// 单次 `pump` 的编排结果(供宿主统计与退出判断)。
@@ -128,6 +129,43 @@ impl<S: Surface> ShellRuntime<S> {
         Ok(report)
     }
 
+    /// 把窗口最近一帧提交给呈现目标(壳层 M3)。
+    ///
+    /// 须先经 `RedrawRequested` 驱动过 tick(引擎后端须支持像素回读);
+    /// 目标尺寸与帧不一致时拒绝而非缩放(§5.2 回读契约)。
+    ///
+    /// # Errors
+    /// 窗口未附着运行时;后端不支持回读(`CapabilityDenied`);目标尺寸不符。
+    pub fn present(
+        &mut self,
+        id: WindowId,
+        target: &mut dyn PresentTarget,
+    ) -> Result<PresentReport, FormaError> {
+        let window = self
+            .windows
+            .get_mut(&id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未附着运行时".to_owned(),
+            })?;
+        let frame = window.engine.capture_rgba()?;
+        let (width, height) = target.size();
+        if frame.width != u32::from(width) || frame.height != u32::from(height) {
+            return Err(FormaError::CapabilityDenied {
+                extension: "shell".to_owned(),
+                reason: format!(
+                    "呈现目标尺寸 {width}x{height} 与帧 {}x{} 不一致",
+                    frame.width, frame.height
+                ),
+            });
+        }
+        target.present(&frame)?;
+        Ok(PresentReport {
+            window: id,
+            width,
+            height,
+        })
+    }
+
     /// 最近一次 tick 报告(供遥测与测试断言)。
     #[must_use]
     pub fn last_report(&self, id: WindowId) -> Option<&TickReport> {
@@ -174,8 +212,58 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use forma_kernel::InsertPos;
+    use forma_kernel::{
+        BackendKind, FrameStats, InsertPos, LuminanceStats, PixelBuffer, RecordedSceneFrame, Rect,
+        RenderBackend, RenderCapabilities,
+    };
     use forma_layout::{Dimension, Size, Style};
+
+    /// 测试后端:任意场景都回读同一帧(验证呈现管线而非光栅)。
+    struct FilledBackend {
+        frame: PixelBuffer,
+    }
+
+    impl RenderBackend for FilledBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::Custom
+        }
+
+        fn capabilities(&self) -> RenderCapabilities {
+            RenderCapabilities {
+                supports_readback: true,
+                max_layers: 1,
+            }
+        }
+
+        fn submit_frame(&mut self, _frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            Ok(FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+            })
+        }
+
+        fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+            Ok(self.frame.clone())
+        }
+
+        fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+            None
+        }
+    }
+
+    fn engine_with_filled_backend() -> (FrameEngine, NodeId) {
+        let (mut engine, root) = engine_with_tree();
+        let mut frame = PixelBuffer {
+            width: 480,
+            height: 320,
+            rgba: vec![0; 480 * 320 * 4],
+        };
+        for pixel in frame.rgba.as_chunks_mut::<4>().0 {
+            *pixel = [255, 0, 0, 255];
+        }
+        engine.backend = Box::new(FilledBackend { frame });
+        (engine, root)
+    }
 
     fn window_spec() -> WindowSpec {
         WindowSpec::new("主窗", 480, 320)
@@ -266,6 +354,54 @@ mod tests {
         assert_eq!(report.closed, vec![id]);
         assert_eq!(runtime.attached(), 0);
         assert!(runtime.last_report(id).is_none());
+    }
+
+    #[test]
+    fn present_blits_last_frame_into_target() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_filled_backend();
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let mut target = crate::MemoryTarget::new(480, 320);
+        let report = runtime.present(id, &mut target).unwrap();
+        assert_eq!(report.window, id);
+        assert_eq!((report.width, report.height), (480, 320));
+        assert_eq!(target.presents(), 1);
+        let frame = target.last_frame().unwrap();
+        assert_eq!(
+            &frame.rgba[0..4],
+            &[255, 0, 0, 255],
+            "blit preserves pixels"
+        );
+    }
+
+    #[test]
+    fn present_rejects_mismatched_target_size() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_filled_backend();
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let mut target = crate::MemoryTarget::new(100, 100);
+        let err = runtime.present(id, &mut target).unwrap_err();
+        assert!(matches!(err, FormaError::CapabilityDenied { .. }));
+    }
+
+    #[test]
+    fn present_unknown_window_is_rejected() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let mut target = crate::MemoryTarget::new(10, 10);
+        let err = runtime.present(WindowId(99), &mut target).unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
     }
 
     #[test]

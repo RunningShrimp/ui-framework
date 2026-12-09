@@ -11,10 +11,12 @@
 #![warn(missing_docs)]
 
 pub mod headless;
+pub mod present;
 pub mod runtime;
 pub mod surface;
 
 pub use headless::HeadlessShell;
+pub use present::{MemoryTarget, PresentReport, PresentTarget};
 pub use runtime::{PumpReport, ShellRuntime};
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
