@@ -32,6 +32,8 @@ struct EditSnapshot {
     caret: usize,
     /// 编辑前选区(字节区间)。
     selection: Option<(usize, usize)>,
+    /// 编辑前富文本 span(文本 M8.5:撤销/重做同时恢复样式区间)。
+    spans: Vec<forma_layout::LeafSpan>,
 }
 
 /// 文本编辑类型(文本 M8.3b:同类连续编辑合并为一个撤销步)。
@@ -153,6 +155,58 @@ pub struct FrameEngine {
 
 /// 点是否落在矩形内(半开区间,RustDoc 不导出)。
 /// 前一个 UTF-8 字符边界(文本 M8.2;光标左移/退格用)。
+/// 按一次「把 `[at, at + removed)` 替换为 `inserted` 字节」迁移富文本 span(文本 M8.5)。
+///
+/// 规则:完全位于替换点之前保持不动;完全位于替换区之后整体平移;与替换区相交时
+/// 左缘夹到 `min(start, at)`、右缘保留替换区后的尾部长度,夹紧后为空则丢弃
+/// (整段样式随被删文本一起消失)。
+fn migrate_spans(
+    spans: &[forma_layout::LeafSpan],
+    at: usize,
+    removed: usize,
+    inserted: usize,
+) -> Vec<forma_layout::LeafSpan> {
+    let replace_end = at.saturating_add(removed);
+    let delta = inserted as isize - removed as isize;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let (start, end) = (span.start as usize, span.end as usize);
+        if end <= at {
+            out.push(*span);
+            continue;
+        }
+        if start >= replace_end {
+            let start = (start as isize + delta).max(0) as u32;
+            let end = (end as isize + delta).max(0) as u32;
+            if end > start {
+                out.push(forma_layout::LeafSpan {
+                    start,
+                    end,
+                    weight: span.weight,
+                    size: span.size,
+                });
+            }
+            continue;
+        }
+        let left = start.min(at);
+        // 右缘:跨过替换区尾部的保留尾长(end + delta);只到替换区内部的取替换后游标。
+        let right = if end >= replace_end {
+            (end as isize + delta).max(0) as usize
+        } else {
+            at + inserted
+        };
+        if right > left {
+            out.push(forma_layout::LeafSpan {
+                start: left as u32,
+                end: right as u32,
+                weight: span.weight,
+                size: span.size,
+            });
+        }
+    }
+    out
+}
+
 fn previous_char_boundary(text: &str, index: usize) -> usize {
     if index == 0 {
         return 0;
@@ -677,6 +731,11 @@ impl FrameEngine {
     /// 记录一次编辑快照(文本 M8.3;深度超限丢最旧)。
     fn push_edit_snapshot(&mut self, node: NodeId, content: &str, caret: usize) {
         let selection = self.selection.get(&node).copied();
+        let spans = self
+            .leaf_texts
+            .get(&node)
+            .map(|leaf| leaf.spans.clone())
+            .unwrap_or_default();
         let history = self.text_history.entry(node).or_default();
         if history.len() >= MAX_EDIT_HISTORY {
             history.remove(0);
@@ -685,6 +744,7 @@ impl FrameEngine {
             content: content.to_owned(),
             caret,
             selection,
+            spans,
         });
     }
 
@@ -729,8 +789,8 @@ impl FrameEngine {
         updated.push_str(&content[end..]);
         let new_caret = start + text.len();
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.spans = migrate_spans(&leaf.spans, start, end - start, text.len());
             leaf.content = updated;
-            leaf.spans.clear();
         }
         self.caret.insert(node, new_caret);
         self.text_edit_anchor.insert(node, new_caret);
@@ -777,8 +837,8 @@ impl FrameEngine {
         updated.push_str(&content[..start]);
         updated.push_str(&content[end..]);
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.spans = migrate_spans(&leaf.spans, start, end - start, 0);
             leaf.content = updated;
-            leaf.spans.clear();
         }
         self.caret.insert(node, start);
         self.text_edit_anchor.insert(node, start);
@@ -805,6 +865,11 @@ impl FrameEngine {
             return false;
         };
         // 当前状态进入重做栈(文本 M8.3b;上限同 MAX_EDIT_HISTORY)。
+        let spans_now = self
+            .leaf_texts
+            .get(&node)
+            .map(|leaf| leaf.spans.clone())
+            .unwrap_or_default();
         let redo = self.text_redo.entry(node).or_default();
         if redo.len() >= MAX_EDIT_HISTORY {
             redo.remove(0);
@@ -813,10 +878,12 @@ impl FrameEngine {
             content,
             caret: caret_now,
             selection: selection_now,
+            spans: spans_now,
         });
         self.last_edit.remove(&node);
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
             leaf.content = snapshot.content;
+            leaf.spans = snapshot.spans;
         }
         self.caret.insert(node, snapshot.caret);
         self.text_edit_anchor.insert(node, snapshot.caret);
@@ -852,6 +919,7 @@ impl FrameEngine {
         self.last_edit.remove(&node);
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
             leaf.content = snapshot.content;
+            leaf.spans = snapshot.spans;
         }
         self.caret.insert(node, snapshot.caret);
         self.text_edit_anchor.insert(node, snapshot.caret);
@@ -900,6 +968,7 @@ impl FrameEngine {
         } else {
             (end, start)
         };
+        let spans = leaf.spans.clone();
         self.composition.insert(
             node,
             CompositionState {
@@ -907,6 +976,7 @@ impl FrameEngine {
                     content,
                     caret,
                     selection,
+                    spans,
                 },
                 start,
                 end,
@@ -936,7 +1006,7 @@ impl FrameEngine {
         updated.push_str(preedit);
         updated.push_str(&content[end..]);
         leaf.content = updated;
-        leaf.spans.clear();
+        leaf.spans = migrate_spans(&leaf.spans, start, end - start, preedit.len());
         let new_end = start + preedit.len();
         if let Some(state) = self.composition.get_mut(&node) {
             state.end = new_end;
@@ -963,8 +1033,8 @@ impl FrameEngine {
         updated.push_str(final_text);
         updated.push_str(&content[end..]);
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.spans = migrate_spans(&leaf.spans, start, end - start, final_text.len());
             leaf.content = updated;
-            leaf.spans.clear();
         }
         let new_caret = start + final_text.len();
         self.caret.insert(node, new_caret);
@@ -989,7 +1059,7 @@ impl FrameEngine {
         };
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
             leaf.content = state.snapshot.content;
-            leaf.spans.clear();
+            leaf.spans = state.snapshot.spans;
         }
         self.caret.insert(node, state.snapshot.caret);
         self.text_edit_anchor.insert(node, state.snapshot.caret);
@@ -2653,6 +2723,117 @@ mod tests {
         assert!(engine.undo_text(text));
         assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "ab中c");
         assert_eq!(engine.caret.get(&text).copied(), Some(0));
+    }
+
+    // 文本 M8.5:带富文本 span 的可编辑叶子。
+    fn rich_editable(
+        engine: &mut FrameEngine,
+        content: &str,
+        spans: Vec<forma_layout::LeafSpan>,
+    ) -> NodeId {
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(20.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_rich_text(text, content, 14.0, 400, spans);
+        engine.ax.register(text, Role::TextInput, "样式").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        text
+    }
+
+    fn span(start: u32, end: u32) -> forma_layout::LeafSpan {
+        forma_layout::LeafSpan {
+            start,
+            end,
+            weight: 700,
+            size: 14.0,
+        }
+    }
+
+    #[test]
+    fn insert_before_span_shifts_offsets() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "hello world", vec![span(6, 11)]);
+        engine.set_text_caret(node, 0);
+        assert!(engine.insert_text(node, "X"));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "Xhello world");
+        assert_eq!(leaf.spans.len(), 1);
+        assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (7, 12));
+    }
+
+    #[test]
+    fn insert_inside_span_extends_span() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "hello world", vec![span(6, 11)]);
+        engine.set_text_caret(node, 8);
+        assert!(engine.insert_text(node, "AB"));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "hello woABrld");
+        assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (6, 13));
+    }
+
+    #[test]
+    fn backspace_before_span_shifts_offsets() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "hello world", vec![span(6, 11)]);
+        engine.set_text_caret(node, 5);
+        assert!(engine.backspace(node));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "hell world");
+        assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (5, 10));
+    }
+
+    #[test]
+    fn deleting_selection_inside_span_drops_span() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "abcdef", vec![span(2, 4)]);
+        engine.set_text_selection(node, 2, 4);
+        assert!(engine.backspace(node));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "abef");
+        assert!(leaf.spans.is_empty(), "整段样式随被删文本一起消失");
+    }
+
+    #[test]
+    fn undo_restores_spans_and_redo_reapplies() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "hello world", vec![span(6, 11)]);
+        engine.set_text_caret(node, 0);
+        assert!(engine.insert_text(node, "X"));
+        assert!(engine.undo_text(node));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (6, 11));
+        assert!(engine.redo_text(node));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (7, 12));
+    }
+
+    #[test]
+    fn composition_commit_migrates_spans() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = rich_editable(&mut engine, "ab", vec![span(0, 2)]);
+        engine.set_text_caret(node, 1);
+        assert!(engine.begin_composition(node));
+        assert!(engine.update_composition(node, "n"));
+        assert!(engine.commit_composition(node, "你"));
+        let leaf = engine.leaf_texts.get(&node).unwrap();
+        assert_eq!(leaf.content, "a你b");
+        assert_eq!(leaf.spans.len(), 1);
+        assert_eq!(leaf.spans[0].start, 0);
+        assert_eq!(leaf.spans[0].end as usize, leaf.content.len());
     }
 
     #[test]

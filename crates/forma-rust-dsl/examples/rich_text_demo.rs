@@ -89,5 +89,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = out_dir.join("rich-default.png");
     std::fs::write(&path, encode_png(&frame)?)?;
     println!("富文本 → {}", path.display());
+
+    // 文本 M8.5:编辑后 span 区间迁移(插入前缀不吞样式,粗体仍只覆盖原片段)。
+    engine.set_text_caret(mixed, 0);
+    assert!(engine.insert_text(mixed, "前缀:"), "插入前缀");
+    engine.tick(&graph, root)?;
+    engine.tick(&graph, root)?;
+    let (spans, content) = {
+        let leaf = engine
+            .leaf_texts
+            .get(&mixed)
+            .ok_or_else(|| Box::<dyn std::error::Error>::from("mixed leaf missing"))?;
+        let spans = leaf
+            .spans
+            .iter()
+            .map(|s| (s.start, s.end))
+            .collect::<Vec<_>>();
+        (spans, leaf.content.clone())
+    };
+    println!("编辑后 span={spans:?} content={content:?}");
+    let frame = engine
+        .backend
+        .readback_rgba(None)
+        .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
+    let path = out_dir.join("rich-edited.png");
+    std::fs::write(&path, encode_png(&frame)?)?;
+    println!("编辑后富文本 → {}", path.display());
     Ok(())
 }
