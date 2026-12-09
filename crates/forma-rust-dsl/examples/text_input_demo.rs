@@ -1,4 +1,4 @@
-//! 文本 M8.3 演示:字符插入、退格与撤销。
+//! 文本 M8.3b 演示:字符插入、退格、撤销与重做(M8.3b:重做栈+合并窗口)。
 //!
 //! 输出 `target/text-input-demo/text-input-default.png`。
 
@@ -63,8 +63,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let after_backspace = content_of(&engine, text);
     engine.undo_text(text);
     let after_undo = content_of(&engine, text);
+    let redo_ok = engine.redo_text(text);
+    let after_redo = content_of(&engine, text);
     println!(
-        "backspace→{after_backspace} | undo→{after_undo} | caret={:?}",
+        "backspace→{after_backspace} | undo→{after_undo} | redo({redo_ok})→{after_redo} | caret={:?}",
         engine.caret.get(&text)
     );
 

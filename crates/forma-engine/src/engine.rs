@@ -34,6 +34,15 @@ struct EditSnapshot {
     selection: Option<(usize, usize)>,
 }
 
+/// 文本编辑类型(文本 M8.3b:同类连续编辑合并为一个撤销步)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    /// 连续插入。
+    Insert,
+    /// 连续退格。
+    Backspace,
+}
+
 /// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
 const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
@@ -107,6 +116,10 @@ pub struct FrameEngine {
     pub text_edit_anchor: BTreeMap<NodeId, usize>,
     /// 文本编辑历史栈(节点 → 快照栈;文本 M8.3)。
     text_history: BTreeMap<NodeId, Vec<EditSnapshot>>,
+    /// 文本重做栈(节点 → 快照栈;文本 M8.3b)。
+    text_redo: BTreeMap<NodeId, Vec<EditSnapshot>>,
+    /// 连续编辑合并锚点(节点 → (上次编辑类型, 编辑后光标);文本 M8.3b)。
+    last_edit: BTreeMap<NodeId, (EditKind, usize)>,
     /// 确定性虚拟时钟(回放/合成输入时间轴,§2 L124)。
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
@@ -183,6 +196,8 @@ impl FrameEngine {
             caret_color: [24, 24, 27, 255],
             text_edit_anchor: BTreeMap::new(),
             text_history: BTreeMap::new(),
+            text_redo: BTreeMap::new(),
+            last_edit: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
@@ -574,6 +589,8 @@ impl FrameEngine {
     pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
         self.caret.insert(node, byte_index);
         self.text_edit_anchor.insert(node, byte_index);
+        // 光标外部移动打断连续编辑合并(文本 M8.3b)。
+        self.last_edit.remove(&node);
     }
 
     /// 清除节点文本光标。
@@ -621,6 +638,8 @@ impl FrameEngine {
             self.text_edit_anchor.insert(node, next);
             self.selection.remove(&node);
         }
+        // 按键移动光标/调整选区打断连续编辑合并(文本 M8.3b)。
+        self.last_edit.remove(&node);
         true
     }
 
@@ -663,7 +682,13 @@ impl FrameEngine {
             .copied()
             .unwrap_or(0)
             .min(content.len());
-        self.push_edit_snapshot(node, &content, caret);
+        // 连续同类插入(无选区、光标衔接)合并为一个撤销步(文本 M8.3b)。
+        let merged = !self.selection.contains_key(&node)
+            && self.last_edit.get(&node) == Some(&(EditKind::Insert, caret));
+        if !merged {
+            self.push_edit_snapshot(node, &content, caret);
+        }
+        self.text_redo.remove(&node);
         let (start, end) = match self.selection.get(&node).copied() {
             Some((s, e)) => (s.min(content.len()), e.min(content.len())),
             None => (caret, caret),
@@ -685,6 +710,7 @@ impl FrameEngine {
         self.caret.insert(node, new_caret);
         self.text_edit_anchor.insert(node, new_caret);
         self.selection.remove(&node);
+        self.last_edit.insert(node, (EditKind::Insert, new_caret));
         let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true
     }
@@ -704,7 +730,13 @@ impl FrameEngine {
             .copied()
             .unwrap_or(0)
             .min(content.len());
-        self.push_edit_snapshot(node, &content, caret);
+        // 连续退格(无选区、光标衔接)合并为一个撤销步(文本 M8.3b)。
+        let merged = !self.selection.contains_key(&node)
+            && self.last_edit.get(&node) == Some(&(EditKind::Backspace, caret));
+        if !merged {
+            self.push_edit_snapshot(node, &content, caret);
+        }
+        self.text_redo.remove(&node);
         let (start, end) = match self.selection.get(&node).copied() {
             Some((s, e)) => (s.min(content.len()), e.min(content.len())),
             None => (previous_char_boundary(&content, caret), caret),
@@ -724,15 +756,38 @@ impl FrameEngine {
         self.caret.insert(node, start);
         self.text_edit_anchor.insert(node, start);
         self.selection.remove(&node);
+        self.last_edit.insert(node, (EditKind::Backspace, start));
         let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true
     }
 
     /// 撤销最近一次文本编辑(文本 M8.3)。
     pub fn undo_text(&mut self, node: NodeId) -> bool {
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        let caret_now = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        let selection_now = self.selection.get(&node).copied();
         let Some(snapshot) = self.text_history.get_mut(&node).and_then(Vec::pop) else {
             return false;
         };
+        // 当前状态进入重做栈(文本 M8.3b;上限同 MAX_EDIT_HISTORY)。
+        let redo = self.text_redo.entry(node).or_default();
+        if redo.len() >= MAX_EDIT_HISTORY {
+            redo.remove(0);
+        }
+        redo.push(EditSnapshot {
+            content,
+            caret: caret_now,
+            selection: selection_now,
+        });
+        self.last_edit.remove(&node);
         if let Some(leaf) = self.leaf_texts.get_mut(&node) {
             leaf.content = snapshot.content;
         }
@@ -748,6 +803,51 @@ impl FrameEngine {
         }
         let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true
+    }
+
+    /// 重做最近一次被撤销的文本编辑(文本 M8.3b)。
+    pub fn redo_text(&mut self, node: NodeId) -> bool {
+        let Some(leaf) = self.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        let caret_now = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        let Some(snapshot) = self.text_redo.get_mut(&node).and_then(Vec::pop) else {
+            return false;
+        };
+        // 重做前状态回历史栈(不参与合并,文本 M8.3b)。
+        self.push_edit_snapshot(node, &content, caret_now);
+        self.last_edit.remove(&node);
+        if let Some(leaf) = self.leaf_texts.get_mut(&node) {
+            leaf.content = snapshot.content;
+        }
+        self.caret.insert(node, snapshot.caret);
+        self.text_edit_anchor.insert(node, snapshot.caret);
+        match snapshot.selection {
+            Some((start, end)) => {
+                self.selection.insert(node, (start, end));
+            }
+            None => {
+                self.selection.remove(&node);
+            }
+        }
+        let _ = self.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 节点是否可撤销(文本 M8.3b)。
+    pub fn can_undo_text(&self, node: NodeId) -> bool {
+        self.text_history.get(&node).is_some_and(|s| !s.is_empty())
+    }
+
+    /// 节点是否可重做(文本 M8.3b)。
+    pub fn can_redo_text(&self, node: NodeId) -> bool {
+        self.text_redo.get(&node).is_some_and(|s| !s.is_empty())
     }
 
     /// 向焦点文本节点插入字符(宿主调用;文本 M8.3)。
@@ -772,6 +872,14 @@ impl FrameEngine {
             return false;
         };
         self.undo_text(node)
+    }
+
+    /// 重做焦点文本节点的最近撤销(宿主调用;文本 M8.3b)。
+    pub fn redo_text_to_focus(&mut self) -> bool {
+        let Some(node) = self.ax.focus() else {
+            return false;
+        };
+        self.redo_text(node)
     }
 
     /// Tab/Shift+Tab 焦点遍历(M6,§2.2-4):按文档序 DFS 收集可聚焦节点
@@ -2072,6 +2180,30 @@ mod tests {
         (root, text)
     }
 
+    // 文本 M8.3b:指定初始内容的可编辑叶子。
+    fn text_with(engine: &mut FrameEngine, content: &str) -> NodeId {
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(20.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(text, content, 14.0, 400, Some(20.0));
+        engine.ax.register(text, Role::TextInput, "输入").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        text
+    }
+
     #[test]
     fn text_edit_arrow_keys_move_caret_by_char_boundaries() {
         let mut engine = FrameEngine::new(viewport());
@@ -2130,6 +2262,83 @@ mod tests {
         assert!(engine.backspace(text));
         assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "abc");
         assert_eq!(engine.caret.get(&text).copied(), Some(2));
+    }
+
+    #[test]
+    fn redo_restores_undone_edit() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 50.0,
+        });
+        let node = text_with(&mut engine, "abc");
+        engine.set_text_caret(node, 3);
+        assert!(engine.insert_text(node, "d"));
+        assert!(engine.undo_text(node), "撤销应成功");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abc");
+        assert!(engine.redo_text(node), "重做应成功");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abcd");
+    }
+
+    #[test]
+    fn consecutive_insert_edits_form_single_undo_step() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 50.0,
+        });
+        let node = text_with(&mut engine, "");
+        assert!(engine.insert_text(node, "a"));
+        assert!(engine.insert_text(node, "b"));
+        assert!(engine.insert_text(node, "c"));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abc");
+        assert!(engine.undo_text(node), "一次撤销应回到空白");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "");
+        assert!(!engine.can_undo_text(node), "合并后不应再有第二层撤销");
+    }
+
+    #[test]
+    fn consecutive_backspaces_merge_into_single_undo_step() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 50.0,
+        });
+        let node = text_with(&mut engine, "abc");
+        engine.set_text_caret(node, 3);
+        assert!(engine.backspace(node));
+        assert!(engine.backspace(node));
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "a");
+        assert!(engine.undo_text(node), "连续退格应合并为一步");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "abc");
+    }
+
+    #[test]
+    fn new_edit_clears_redo_stack() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 50.0,
+        });
+        let node = text_with(&mut engine, "a");
+        engine.set_text_caret(node, 1);
+        assert!(engine.insert_text(node, "b"));
+        assert!(engine.undo_text(node));
+        assert!(engine.can_redo_text(node));
+        assert!(engine.insert_text(node, "c"), "新编辑应清空重做栈");
+        assert!(!engine.can_redo_text(node));
+    }
+
+    #[test]
+    fn caret_move_splits_edit_history() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 50.0,
+        });
+        let node = text_with(&mut engine, "a");
+        engine.set_text_caret(node, 1);
+        assert!(engine.insert_text(node, "b"), "首步: a→ab");
+        engine.set_text_caret(node, 0);
+        assert!(engine.insert_text(node, "c"), "第二步: 在开头插入 c");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "cab");
+        assert!(engine.undo_text(node), "第一次撤销回到 ab");
+        assert_eq!(engine.leaf_texts.get(&node).unwrap().content, "ab");
     }
 
     #[test]
