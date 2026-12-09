@@ -39,6 +39,93 @@ pub trait PresentTarget {
     }
 }
 
+/// 一次呈现的决策。
+#[derive(Debug, Clone, PartialEq)]
+pub enum PresentDecision {
+    /// 无变化(脏区为空且此前已呈现):不必上屏。
+    Skip,
+    /// 整帧上屏(首帧/尺寸变化/脏区过大)。
+    Full,
+    /// 只提交这些脏区。
+    Partial(Vec<Rect>),
+}
+
+/// 呈现调度统计(遥测/测试)。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresentStats {
+    /// 实际上屏次数(整帧 + 局部)。
+    pub frames: u64,
+    /// 整帧次数。
+    pub full: u64,
+    /// 局部次数。
+    pub partial: u64,
+    /// 被跳过次数(静态帧)。
+    pub skipped: u64,
+}
+
+/// 局部提交的脏块上限;超过即整帧(平台局部贴图成本不再划算)。
+pub const MAX_PARTIAL_RECTS: usize = 8;
+/// 脏区面积占视口比例达到该值即整帧。
+const FULL_FRAME_RATIO: f64 = 0.6;
+
+/// 呈现规划器(R-M6):把「是否上屏、整帧还是脏区」收敛为一条可测策略。
+///
+/// 规则:
+/// - 首帧或视口尺寸变化 → 整帧(目标尚无历史像素);
+/// - 脏区为空 → 跳过(静态帧不重复上传);
+/// - 脏区面积 ≥ 视口 60% 或块数 > [`MAX_PARTIAL_RECTS`] → 整帧;
+/// - 其余 → 局部提交原始脏区。
+#[derive(Debug, Default)]
+pub struct PresentPlanner {
+    viewport: Option<(u32, u32)>,
+    stats: PresentStats,
+}
+
+impl PresentPlanner {
+    /// 构造尚未呈现过任何帧的规划器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 根据视口与脏区决定本次上屏方式,并更新统计。
+    ///
+    /// `damage` 为上一帧 `TickReport::damage`(可能为空)。
+    pub fn decide(&mut self, viewport: (u32, u32), damage: &[Rect]) -> PresentDecision {
+        let viewport_changed = self.viewport != Some(viewport);
+        self.viewport = Some(viewport);
+        if viewport_changed {
+            self.stats.frames += 1;
+            self.stats.full += 1;
+            return PresentDecision::Full;
+        }
+        if damage.is_empty() {
+            self.stats.skipped += 1;
+            return PresentDecision::Skip;
+        }
+        let viewport_area = f64::from(viewport.0) * f64::from(viewport.1);
+        let damaged: f64 = damage
+            .iter()
+            .map(|rect| f64::from(rect.width) * f64::from(rect.height))
+            .sum();
+        if damage.len() > MAX_PARTIAL_RECTS || damaged >= viewport_area * FULL_FRAME_RATIO {
+            self.stats.frames += 1;
+            self.stats.full += 1;
+            PresentDecision::Full
+        } else {
+            self.stats.frames += 1;
+            self.stats.partial += 1;
+            PresentDecision::Partial(damage.to_vec())
+        }
+    }
+
+    /// 当前统计。
+    #[must_use]
+    pub fn stats(&self) -> PresentStats {
+        self.stats
+    }
+}
+
 /// 内存呈现目标(CI 断言/截图;保存最近一帧与提交计数)。
 #[derive(Debug, Default)]
 pub struct MemoryTarget {
@@ -146,6 +233,76 @@ pub struct PresentReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn planner_first_decide_is_full() {
+        let mut planner = PresentPlanner::new();
+        assert_eq!(
+            planner.decide((100, 100), &[rect(0.0, 0.0, 10.0, 10.0)]),
+            PresentDecision::Full
+        );
+        assert_eq!(planner.stats().full, 1);
+    }
+
+    #[test]
+    fn planner_skips_when_damage_is_empty_after_first_frame() {
+        let mut planner = PresentPlanner::new();
+        let _ = planner.decide((100, 100), &[]);
+        assert_eq!(planner.decide((100, 100), &[]), PresentDecision::Skip);
+        assert_eq!(planner.stats().skipped, 1);
+    }
+
+    #[test]
+    fn planner_small_change_is_partial_and_keeps_rects() {
+        let mut planner = PresentPlanner::new();
+        let _ = planner.decide((100, 100), &[]);
+        let damage = [rect(10.0, 10.0, 20.0, 20.0)];
+        assert_eq!(
+            planner.decide((100, 100), &damage),
+            PresentDecision::Partial(damage.to_vec())
+        );
+        assert_eq!(planner.stats().partial, 1);
+    }
+
+    #[test]
+    fn planner_large_area_is_full() {
+        let mut planner = PresentPlanner::new();
+        let _ = planner.decide((100, 100), &[]);
+        // 80x80 = 64% 视口 ≥ 60%。
+        assert_eq!(
+            planner.decide((100, 100), &[rect(0.0, 0.0, 80.0, 80.0)]),
+            PresentDecision::Full
+        );
+    }
+
+    #[test]
+    fn planner_too_many_rects_is_full() {
+        let mut planner = PresentPlanner::new();
+        let _ = planner.decide((1000, 1000), &[]);
+        let damage: Vec<Rect> = (0..=MAX_PARTIAL_RECTS)
+            .map(|i| rect(i as f32, 0.0, 1.0, 1.0))
+            .collect();
+        assert_eq!(planner.decide((1000, 1000), &damage), PresentDecision::Full);
+    }
+
+    #[test]
+    fn planner_viewport_change_forces_full() {
+        let mut planner = PresentPlanner::new();
+        let _ = planner.decide((100, 100), &[]);
+        assert_eq!(
+            planner.decide((200, 100), &[rect(0.0, 0.0, 1.0, 1.0)]),
+            PresentDecision::Full
+        );
+    }
 
     /// R-M5:脏区提交只覆盖脏区,其余像素保持上一帧。
     #[test]

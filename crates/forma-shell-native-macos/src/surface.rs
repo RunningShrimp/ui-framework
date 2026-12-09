@@ -256,6 +256,19 @@ impl PresentTarget for MacSurface {
         })?;
         self.blit(id, frame)
     }
+
+    /// NSImageView 只能整图替换,无法按子矩形贴图;空脏区(规划器判定无需上屏)直接跳过,
+    /// 非空时退回整帧 blit——语义正确,平台侧无增量拷贝收益。
+    fn present_damaged(
+        &mut self,
+        frame: &PixelBuffer,
+        damage: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        if damage.is_empty() {
+            return Ok(());
+        }
+        self.present(frame)
+    }
 }
 
 /// NSEvent → 内核键位。

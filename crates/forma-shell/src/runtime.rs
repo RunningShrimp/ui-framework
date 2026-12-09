@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use forma_engine::{FrameEngine, TickReport};
 use forma_kernel::{FormaError, NodeId, ReactiveGraph};
 
-use crate::present::{PresentReport, PresentTarget};
+use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
 /// 单次 `pump` 的编排结果(供宿主统计与退出判断)。
@@ -39,6 +39,8 @@ struct WindowRuntime {
 pub struct ShellRuntime<S: Surface> {
     shell: S,
     windows: BTreeMap<WindowId, WindowRuntime>,
+    // R-M6:呈现规划器只属于运行时(不是平台契约),平台后端保持无状态。
+    planner: PresentPlanner,
 }
 
 impl<S: Surface> ShellRuntime<S> {
@@ -48,6 +50,7 @@ impl<S: Surface> ShellRuntime<S> {
         Self {
             shell,
             windows: BTreeMap::new(),
+            planner: PresentPlanner::new(),
         }
     }
 
@@ -199,13 +202,25 @@ impl<S: Surface> ShellRuntime<S> {
             });
         }
         // R-M5:把最近一次 tick 的脏矩形交给呈现目标做局部贴图。
+        // R-M6:规划器先决定「跳过/整帧/局部」,静态帧不重复上传。
         let damage = window
             .engine
             .last_report
             .as_ref()
             .map(|report| report.damage.clone())
             .unwrap_or_default();
-        <S as PresentTarget>::present_damaged(&mut self.shell, &frame, &damage)?;
+        match self
+            .planner
+            .decide((u32::from(width), u32::from(height)), &damage)
+        {
+            PresentDecision::Skip => {}
+            PresentDecision::Full => {
+                <S as PresentTarget>::present(&mut self.shell, &frame)?;
+            }
+            PresentDecision::Partial(rects) => {
+                <S as PresentTarget>::present_damaged(&mut self.shell, &frame, &rects)?;
+            }
+        }
         Ok(PresentReport {
             window: id,
             width,
@@ -248,12 +263,26 @@ impl<S: Surface> ShellRuntime<S> {
             .as_ref()
             .map(|report| report.damage.clone())
             .unwrap_or_default();
-        target.present_damaged(&frame, &damage)?;
+        // R-M6:静态帧跳过上屏;首帧/尺寸变化/大脏区整帧;其余局部。
+        match self
+            .planner
+            .decide((u32::from(width), u32::from(height)), &damage)
+        {
+            PresentDecision::Skip => {}
+            PresentDecision::Full => target.present(&frame)?,
+            PresentDecision::Partial(rects) => target.present_damaged(&frame, &rects)?,
+        }
         Ok(PresentReport {
             window: id,
             width,
             height,
         })
+    }
+
+    /// 呈现规划统计(整帧/局部/跳过计数;R-M6 遥测)。
+    #[must_use]
+    pub fn present_stats(&self) -> PresentStats {
+        self.planner.stats()
     }
 
     /// 最近一次 tick 报告(供遥测与测试断言)。
@@ -606,19 +635,22 @@ mod tests {
         );
     }
 
-    /// R-M5:present 把最近一次 tick 的脏矩形交给目标;干净帧传空脏区。
+    /// R-M5/R-M6:首帧整帧、静态帧跳过、可视变化按脏区局部提交。
     #[test]
-    fn present_passes_tick_damage_to_target() {
+    fn present_planner_skips_static_frames_and_passes_damage_on_change() {
         use std::sync::{Arc, Mutex};
 
+        #[derive(Default)]
         struct DamageTarget {
-            calls: Arc<Mutex<Vec<Vec<Rect>>>>,
+            full: Arc<Mutex<u32>>,
+            damaged: Arc<Mutex<Vec<Vec<Rect>>>>,
         }
         impl crate::PresentTarget for DamageTarget {
             fn size(&self) -> (u16, u16) {
                 (480, 320)
             }
             fn present(&mut self, _frame: &PixelBuffer) -> Result<(), FormaError> {
+                *self.full.lock().unwrap() += 1;
                 Ok(())
             }
             fn present_damaged(
@@ -626,17 +658,15 @@ mod tests {
                 _frame: &PixelBuffer,
                 damage: &[Rect],
             ) -> Result<(), FormaError> {
-                self.calls.lock().unwrap().push(damage.to_vec());
+                self.damaged.lock().unwrap().push(damage.to_vec());
                 Ok(())
             }
         }
 
-        let calls = Arc::new(Mutex::new(Vec::new()));
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
         let (engine, root) = engine_with_filled_backend();
         runtime.attach(id, engine, root).unwrap();
-        // 给根节点一个填充色,首帧才有场景项与脏区(空场景不产生脏区)。
         runtime
             .engine_mut(id)
             .unwrap()
@@ -647,24 +677,37 @@ mod tests {
             .shell_mut()
             .push_event(ShellEvent::RedrawRequested { id });
         runtime.pump(&graph()).unwrap();
-        let mut target = DamageTarget {
-            calls: calls.clone(),
-        };
-        runtime.present(id, &mut target).unwrap();
-        {
-            let recorded = calls.lock().unwrap();
-            assert_eq!(recorded.len(), 1);
-            assert!(!recorded[0].is_empty(), "首帧必须带脏区");
-        }
 
+        let mut target = DamageTarget::default();
+        runtime.present(id, &mut target).unwrap();
+        assert_eq!(*target.full.lock().unwrap(), 1, "首帧必须整帧上屏");
+        assert!(target.damaged.lock().unwrap().is_empty());
+
+        // 无任何变化:规划器跳过,不再触发任何平台拷贝。
         runtime
             .shell_mut()
             .push_event(ShellEvent::RedrawRequested { id });
         runtime.pump(&graph()).unwrap();
         runtime.present(id, &mut target).unwrap();
-        let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 2);
-        assert!(recorded[1].is_empty(), "干净帧无脏区");
+        assert_eq!(*target.full.lock().unwrap(), 1);
+        assert!(target.damaged.lock().unwrap().is_empty(), "静态帧不应上屏");
+
+        // 改色产生可视变化:走局部提交且脏区非空。
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .colors
+            .insert(root, [0, 0, 255, 255]);
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime.present(id, &mut target).unwrap();
+        let damaged = target.damaged.lock().unwrap();
+        assert_eq!(damaged.len(), 1);
+        assert!(!damaged[0].is_empty(), "可视变化必须带脏区");
+        let stats = runtime.present_stats();
+        assert_eq!((stats.full, stats.partial, stats.skipped), (1, 1, 1));
     }
 
     #[test]
