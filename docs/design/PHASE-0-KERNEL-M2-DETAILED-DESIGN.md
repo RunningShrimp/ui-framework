@@ -73,6 +73,6 @@ macOS 本地 + `podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:
 ## 8. M2 未做与 Phase 1 接线点
 
 - 消费侧 `forma-ax`(L1 内嵌 MCP Server)尚不存在:render_compact/render_diff/take_tree_update/redeem 的实际接线属 Phase 1;
-- hit_rect 等布局派生字段投影:依赖 forma-layout(M2 后半);
+- hit_rect 等布局派生字段投影:依赖 forma-layout(M2 后半)→ 已由 AX-M11 落地:内核只提供 `render_compact_with(tree, rect_of)`(矩形由上层以闭包注入,内核仍不知布局),引擎在帧末注入取整布局,见 `PHASE-3-AX-M11-HIT-RECT-PROJECTION.md`;
 - 事件守卫拦截、焦点栈语义:前端接入时收口;
 - checkpoint 回放 / TransactionLog:M2+ 独立里程碑。

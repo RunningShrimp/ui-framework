@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use forma_kernel::compact::{render_compact, render_diff};
+use forma_kernel::compact::{CompactSnapshot, render_compact_with, render_diff};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AxStates, DirtyFlags, EventBus, EventType, FormaError,
     FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId,
@@ -1728,6 +1728,31 @@ impl FrameEngine {
         Ok(())
     }
 
+    /// 节点的命中矩形 `[x, y, w, h]`(逻辑像素取整,相对根节点;core-engine §7.3 L773)。
+    ///
+    /// 取帧末取整布局盒;节点尚未布局(或已移除)时为 `None`。这是纯几何查询,
+    /// 是否进入快照由 [`render_compact_with`] 的角色策略决定。
+    #[must_use]
+    pub fn hit_rect(&self, node: NodeId) -> Option<[i32; 4]> {
+        self.cache.final_layout(node).map(|layout| {
+            [
+                layout.location.x.round() as i32,
+                layout.location.y.round() as i32,
+                layout.size.width.round() as i32,
+                layout.size.height.round() as i32,
+            ]
+        })
+    }
+
+    /// 当前 `@eN` 紧凑快照(交互锚点带 `hit_rect`;core-engine §7.3)。
+    ///
+    /// 唯一的投影函数:P7 发布与 MCP 的 `@eN` 反查共用,保证帧末快照与
+    /// 随后的 `@eN` 解析指向同一节点(矩形会改变 token 截断点)。
+    #[must_use]
+    pub fn compact_snapshot(&self) -> CompactSnapshot {
+        render_compact_with(&self.ax, |node| self.hit_rect(node))
+    }
+
     /// 回读最近一帧像素(全帧);后端不支持时返回 `CapabilityDenied`。
     pub fn capture_rgba(&mut self) -> Result<PixelBuffer, FormaError> {
         self.backend.readback_rgba(None)
@@ -1902,7 +1927,7 @@ impl FrameEngine {
             .advance_to(FramePhase::SemanticSyncTelemetry)?;
         // P7:意图表发布为语义树镜像(单写者),@eN 快照随后只读镜像。
         self.ax.sync_action_intents(&self.action_intents);
-        let snapshot = render_compact(&self.ax);
+        let snapshot = self.compact_snapshot();
         let diff = self
             .prev_snapshot
             .as_ref()
@@ -2372,6 +2397,76 @@ mod tests {
         assert_eq!(
             r2.compact_rendered, r1.compact_rendered,
             "树未变快照逐位一致"
+        );
+    }
+
+    // AX-M11 §4:帧末快照的 hit_rect 等于取整后布局盒,且 P7 发布与投影函数同源。
+    #[test]
+    fn p7_hit_rect_matches_final_layout() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _ = graph.owner();
+        let report = engine.tick(&graph, root).unwrap();
+        let layout = engine.cache.final_layout(buttons[0]).unwrap();
+        let expected = [
+            layout.location.x.round() as i32,
+            layout.location.y.round() as i32,
+            layout.size.width.round() as i32,
+            layout.size.height.round() as i32,
+        ];
+        assert_eq!(expected, [0, 0, 50, 30]);
+        assert_eq!(engine.hit_rect(buttons[0]), Some(expected));
+        assert_eq!(engine.hit_rect(root), Some([0, 0, 160, 120]));
+        let line = report
+            .compact_rendered
+            .lines()
+            .find(|line| line.contains("按钮1"))
+            .expect("按钮1 入快照");
+        assert!(line.contains("hit_rect: [0, 0, 50, 30]"), "{line}");
+        let snapshot = engine.compact_snapshot();
+        assert_eq!(snapshot.render(), report.compact_rendered);
+        let entry = snapshot
+            .nodes
+            .iter()
+            .find(|e| e.node == buttons[2])
+            .unwrap();
+        assert_eq!(entry.hit_rect, Some([100, 0, 50, 30]));
+        let orphan = engine.tree.create_node();
+        assert_eq!(engine.hit_rect(orphan), None, "未布局节点无矩形");
+    }
+
+    // AX-M11 §4:锚点位移(行首插入占位块)后,矩形随布局更新并进 Diff 的 changed。
+    #[test]
+    fn layout_shift_marks_anchor_changed() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _ = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(engine.hit_rect(buttons[2]), Some([100, 0, 50, 30]));
+
+        let spacer = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, spacer, InsertPos::At(0))
+            .unwrap();
+        engine.styles.insert(
+            spacer,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: Dimension::length(10.0),
+                    height: Dimension::length(30.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        let report = engine.tick(&graph, root).unwrap();
+        assert_eq!(engine.hit_rect(buttons[2]), Some([110, 0, 50, 30]));
+        let diff = report.compact_diff.expect("次帧携带 Diff");
+        assert!(
+            diff.contains("~ \"@e3\": { role: button, name: \"按钮3\", hit_rect: [110, 0, 50, 30], focusable: true }"),
+            "{diff}"
         );
     }
 

@@ -6,7 +6,8 @@
 //! 双重熔断,截断时附带按 `NodeId` 钻取的精确提示;[`CompactProjector`]
 //! 维护上一快照以产出相对增量 [`CompactDiff`](L516:后续轮次默认仅增量 Diff)。
 //!
-//! 布局派生字段(hit_rect 等)属 L1/L2 数据,内核镜像不含,由上层投影层补齐。
+//! 布局派生字段 `hit_rect` 属 L1/L2 数据,内核镜像不含:投影时由上层经
+//! [`render_compact_with`] 的矩形提供者注入(策略留在内核——仅交互角色取矩形)。
 
 use crate::accesskit::{AccessibilityTree, AxStates, Role};
 use crate::events::ActionIntent;
@@ -40,6 +41,9 @@ pub struct CompactEntry {
     pub states: AxStates,
     /// 动作意图(§7.3 L773:非默认值渲染为 `intent:` 键)。
     pub intent: ActionIntent,
+    /// 命中矩形 `[x, y, w, h]`(逻辑像素取整,相对根节点;§7.3 L773)。
+    /// 仅交互角色携带;无布局或非交互角色为 `None`。
+    pub hit_rect: Option<[i32; 4]>,
     /// 是否可聚焦:交互角色且未禁用。
     pub focusable: bool,
 }
@@ -116,6 +120,9 @@ fn format_entry_body(entry: &CompactEntry) -> String {
         ActionIntent::Secondary => line.push_str(", intent: secondary"),
         ActionIntent::Destructive => line.push_str(", intent: destructive"),
     }
+    if let Some([x, y, w, h]) = entry.hit_rect {
+        line.push_str(&alloc::format!(", hit_rect: [{x}, {y}, {w}, {h}]"));
+    }
     if entry.focusable {
         line.push_str(", focusable: true");
     }
@@ -152,14 +159,22 @@ fn estimate_tokens(text: &str) -> u32 {
     chars.div_ceil(CHARS_PER_TOKEN as u32)
 }
 
+/// 表头行(`共 sel/total 节点`):渲染与 token 预算共用同一份文本。
+fn header_line(selected: u32, total_registered: u32) -> String {
+    alloc::format!(
+        "nodes: # 仅输出交互与语义锚点(共 {selected}/{total_registered} 节点;如需展开请按 NodeId 查询)\n"
+    )
+}
+
+/// 截断时追加的钻取提示行(含 `# ` 前缀与换行)。
+fn drill_hint_line(next_node: NodeId) -> String {
+    alloc::format!("# {}\n", drill_hint(next_node))
+}
+
 impl CompactSnapshot {
     /// 渲染为 §7.3 YAML 形制文本(表头含 `共 sel/total 节点` 与钻取提示)。
     pub fn render(&self) -> String {
-        let mut out = alloc::format!(
-            "nodes: # 仅输出交互与语义锚点(共 {}/{} 节点;如需展开请按 NodeId 查询)\n",
-            self.selected,
-            self.total_registered
-        );
+        let mut out = header_line(self.selected, self.total_registered);
         for entry in &self.nodes {
             out.push_str(&format_entry(entry));
             out.push('\n');
@@ -178,11 +193,22 @@ impl CompactSnapshot {
     }
 }
 
-/// 从语义树投影一次紧凑快照(无状态,供 [`CompactProjector`] 复用)。
+/// 从语义树投影一次紧凑快照(不带布局矩形)。
 ///
+/// 等价于 [`render_compact_with`] 传入恒 `None` 的矩形提供者。
+pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
+    render_compact_with(tree, |_| None)
+}
+
+/// 从语义树投影一次紧凑快照,交互锚点的 `hit_rect` 取自 `rect_of`。
+///
+/// 矩形策略留在内核:仅交互角色向 `rect_of` 取值,`Heading` 永不携带。
 /// 双重熔断:节点数超过 [`MAX_COMPACT_NODES`] 或累计 token 超过
 /// [`MAX_COMPACT_TOKENS`] 即截断并记录首个落选节点作为钻取提示。
-pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
+pub fn render_compact_with(
+    tree: &AccessibilityTree,
+    mut rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+) -> CompactSnapshot {
     let mut snapshot = CompactSnapshot {
         total_registered: tree.len() as u32,
         ..CompactSnapshot::default()
@@ -198,6 +224,7 @@ pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
             snapshot.drill_hint = Some(drill_hint(node));
             break;
         }
+        let interactive = entry.role.is_interactive();
         let candidate = CompactEntry {
             eid,
             node,
@@ -205,12 +232,16 @@ pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
             name: entry.name,
             states: entry.states,
             intent: entry.intent,
-            focusable: entry.role.is_interactive() && !entry.states.intersects(AxStates::DISABLED),
+            hit_rect: if interactive { rect_of(node) } else { None },
+            focusable: interactive && !entry.states.intersects(AxStates::DISABLED),
         };
         let line = format_entry(&candidate);
         rendered.push_str(&line);
         rendered.push('\n');
-        if estimate_tokens(&rendered) > MAX_COMPACT_TOKENS {
+        // 预算按发布文本计:条目正文 + 表头 + (截断时的)钻取提示行。
+        let overhead = estimate_tokens(&header_line(eid, snapshot.total_registered))
+            + estimate_tokens(&drill_hint_line(node));
+        if estimate_tokens(&rendered) + overhead > MAX_COMPACT_TOKENS {
             snapshot.truncated = true;
             snapshot.drill_hint = Some(drill_hint(node));
             break;
@@ -231,9 +262,18 @@ fn drill_hint(next_node: NodeId) -> String {
 }
 
 impl CompactProjector {
-    /// 投影一轮:首轮返回全量快照;后续返回相对上一轮的增量 Diff。
+    /// 投影一轮(不带布局矩形):首轮返回全量快照;后续返回相对上一轮的增量 Diff。
     pub fn snapshot(&mut self, tree: &AccessibilityTree) -> Projection {
-        let current = render_compact(tree);
+        self.snapshot_with(tree, |_| None)
+    }
+
+    /// 投影一轮,交互锚点矩形取自 `rect_of`(规则同 [`render_compact_with`])。
+    pub fn snapshot_with(
+        &mut self,
+        tree: &AccessibilityTree,
+        rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+    ) -> Projection {
+        let current = render_compact_with(tree, rect_of);
         let diff = self.last.as_ref().map(|last| render_diff(last, &current));
         self.last = Some(current.clone());
         Projection {
@@ -425,6 +465,80 @@ mod tests {
         assert!(diff.render().contains(
             "~ \"@e1\": { role: button, name: \"删除\", intent: destructive, focusable: true }"
         ));
+    }
+
+    #[test]
+    fn hit_rect_rendered_after_intent_for_interactive_roles() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "归档项目".to_string())
+            .unwrap();
+        publish_intents(&mut tree, &[(node(1), ActionIntent::Destructive)]);
+        let rendered = render_compact_with(&tree, |_| Some([340, 128, 168, 36])).render();
+        assert!(rendered.contains(
+            "\"@e1\": { role: button, name: \"归档项目\", intent: destructive, hit_rect: [340, 128, 168, 36], focusable: true }"
+        ));
+    }
+
+    #[test]
+    fn heading_never_carries_hit_rect() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Heading, "工作区项目".to_string())
+            .unwrap();
+        tree.register(node(2), Role::Button, "确定".to_string())
+            .unwrap();
+        let mut asked = Vec::new();
+        let snapshot = render_compact_with(&tree, |n| {
+            asked.push(n);
+            Some([0, 0, 1, 1])
+        });
+        // 矩形策略在内核:只有交互角色向提供者取值。
+        assert_eq!(asked, vec![node(2)]);
+        assert_eq!(snapshot.nodes[0].hit_rect, None);
+        assert_eq!(snapshot.nodes[1].hit_rect, Some([0, 0, 1, 1]));
+    }
+
+    #[test]
+    fn hit_rect_change_appears_in_diff() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "删除".to_string())
+            .unwrap();
+        let prev = render_compact_with(&tree, |_| Some([0, 0, 10, 10]));
+        let next = render_compact_with(&tree, |_| Some([0, 20, 10, 10]));
+        let diff = render_diff(&prev, &next);
+        assert_eq!(diff.changed.len(), 1);
+        assert!(diff.added.is_empty() && diff.removed.is_empty());
+        assert!(diff.render().contains(
+            "~ \"@e1\": { role: button, name: \"删除\", hit_rect: [0, 20, 10, 10], focusable: true }"
+        ));
+    }
+
+    #[test]
+    fn rects_count_against_token_budget() {
+        let mut tree = AccessibilityTree::default();
+        for i in 0..MAX_COMPACT_NODES {
+            tree.register(node(i), Role::Button, alloc::format!("按钮{i}"))
+                .unwrap();
+        }
+        // 不带矩形:150 条装得下;带矩形后每条约多 7 个估算 token,预算先于节点上限熔断。
+        assert_eq!(render_compact(&tree).selected, MAX_COMPACT_NODES);
+        let snapshot = render_compact_with(&tree, |_| Some([12, 34, 100, 40]));
+        assert!(snapshot.truncated);
+        assert!(snapshot.selected < MAX_COMPACT_NODES);
+        assert!(snapshot.token_estimate() <= MAX_COMPACT_TOKENS);
+        assert!(snapshot.nodes.iter().all(|e| e.hit_rect.is_some()));
+    }
+
+    #[test]
+    fn projector_snapshot_with_tracks_rect_changes() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "删除".to_string())
+            .unwrap();
+        let mut projector = CompactProjector::default();
+        let first = projector.snapshot_with(&tree, |_| Some([0, 0, 10, 10]));
+        assert!(first.diff.is_none());
+        let second = projector.snapshot_with(&tree, |_| Some([0, 20, 10, 10]));
+        let diff = second.diff.expect("次轮携带 Diff 槽位");
+        assert_eq!(diff.changed.len(), 1);
     }
 
     #[test]

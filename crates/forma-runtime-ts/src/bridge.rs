@@ -524,6 +524,8 @@ impl BridgeState {
             style.justify_content = Some(parse_justify(justify));
         }
         self.engine.styles.insert(id, style);
+        // 样式表由本层直写:必须显式失效布局(R-M3),否则下一帧沿用旧几何。
+        self.engine.invalidate_layout();
         if let Some(bg) = props.background {
             self.engine.colors.insert(id, self.palette(bg));
         }
@@ -999,6 +1001,22 @@ mod tests {
         let node = state.resolve(text).unwrap();
         assert_eq!(state.engine.ax.name(node).unwrap(), "新的文本");
         assert_eq!(state.roles.get(&node).copied(), Some(TextRole::Caption));
+    }
+
+    // 样式表直写后未失效布局会让 updateNode 的几何属性静默不生效(AX-M11 对拍 M7 暴露)。
+    #[test]
+    fn update_node_style_change_relayouts() {
+        let mut state = BridgeState::new(120, 90);
+        let root = state.create_node("view", r#"{"width":120,"height":80,"padding":10}"#);
+        let child = state.create_node("button", r#"{"width":60,"height":30}"#);
+        assert_eq!(state.append_child(root, child), 0.0);
+        assert_eq!(state.finish(root), 0.0);
+        assert!(state.tick() >= 0.0);
+        let node = state.resolve(child).unwrap();
+        assert_eq!(state.engine.hit_rect(node), Some([10, 10, 60, 30]));
+        assert_eq!(state.update_node(root, r#"{"padding":24}"#), 0.0);
+        assert!(state.tick() >= 0.0);
+        assert_eq!(state.engine.hit_rect(node), Some([24, 24, 60, 30]));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use forma_engine::EngineInput;
-use forma_kernel::compact::{CompactDiff, CompactProjector, render_compact};
+use forma_kernel::compact::{CompactDiff, CompactProjector};
 use forma_kernel::{
     AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource,
     NodeArena, NodeId, PayloadValue, RenderBackend, RiskTier,
@@ -316,8 +316,12 @@ fn state_bit(name: &str) -> Option<(AxStates, bool)> {
 }
 
 /// `@eN` 短引用 → NodeId(取当前紧凑投影的稳定锚点)。
+///
+/// 与帧末发布共用同一投影函数(AX-M11):矩形会改变 token 截断点,
+/// 两处必须同源,否则同一个 `@eN` 可能指向不同节点。
 fn node_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<NodeId, FormaError> {
-    render_compact(&ctx.engine.ax)
+    ctx.engine
+        .compact_snapshot()
         .nodes
         .iter()
         .find(|entry| entry.eid == eid)
@@ -389,7 +393,7 @@ fn parse_point(value: &PayloadValue) -> Result<Point<f32>, FormaError> {
 }
 
 fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaError> {
-    let snapshot = render_compact(&ctx.engine.ax);
+    let snapshot = ctx.engine.compact_snapshot();
     let entry = snapshot
         .nodes
         .iter()
@@ -458,7 +462,9 @@ fn inspect_tree(
     }
     let diff = param_bool(map, "diff");
     let interactive_only = param_bool(map, "interactive_only");
-    let projection = server.projector.snapshot(&ctx.engine.ax);
+    let projection = server
+        .projector
+        .snapshot_with(&ctx.engine.ax, |node| ctx.engine.hit_rect(node));
     let mut snapshot = projection.snapshot.clone();
     if interactive_only {
         snapshot.nodes.retain(|e| e.role.is_interactive());
@@ -505,7 +511,7 @@ fn inspect_node(
 }
 
 fn node_center(ctx: &AxContext<'_>, eid: u32) -> Result<Point<f32>, FormaError> {
-    let snapshot = render_compact(&ctx.engine.ax);
+    let snapshot = ctx.engine.compact_snapshot();
     let entry = snapshot
         .nodes
         .iter()
@@ -882,7 +888,8 @@ mod tests {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
         engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
-        let eid = render_compact(&engine.ax)
+        let eid = engine
+            .compact_snapshot()
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -926,7 +933,8 @@ mod tests {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
         engine.ax.register(b, Role::Tab, "第一项").unwrap();
-        let eid = render_compact(&engine.ax)
+        let eid = engine
+            .compact_snapshot()
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -976,7 +984,8 @@ mod tests {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
         engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
-        let eid = render_compact(&engine.ax)
+        let eid = engine
+            .compact_snapshot()
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -1014,6 +1023,73 @@ mod tests {
             "整批拒绝,首条不得半生效"
         );
         assert!(ctx.engine.ax.states(b).unwrap().is_empty());
+    }
+
+    // AX-M11 §4:帧末布局后,MCP 树查询文本带交互锚点的命中矩形。
+    #[test]
+    fn inspect_tree_renders_hit_rect() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[])).unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        match m.get("untrusted_text") {
+            // 根 100×100,行内两个 50×50 盒:b 位于 (50, 0)。
+            Some(PayloadValue::Str(s)) => assert!(
+                s.contains("\"@e1\": { role: button, name: \"OK\", hit_rect: [50, 0, 50, 50], focusable: true }"),
+                "{s}"
+            ),
+            other => panic!("untrusted_text missing: {other:?}"),
+        }
+    }
+
+    // AX-M11 §4:@eN 反查与帧末发布共用同一投影(矩形改变截断点时编号空间一致)。
+    #[test]
+    fn eid_lookup_shares_frame_projection() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let report = engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let snapshot = engine.compact_snapshot();
+        assert_eq!(
+            snapshot.render(),
+            report.compact_rendered,
+            "MCP 投影与帧末发布同源"
+        );
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        assert_eq!(snapshot.nodes.len(), 1, "仅交互锚点入快照");
+        for entry in &snapshot.nodes {
+            assert_eq!(node_for_eid(&ctx, entry.eid), Ok(entry.node));
+            assert_eq!(entry.hit_rect, Some([50, 0, 50, 50]));
+        }
+        assert!(node_for_eid(&ctx, snapshot.selected + 1).is_err());
+        let _ = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[]));
     }
 
     #[test]

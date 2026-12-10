@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_engine::FrameEngine;
-use forma_kernel::compact::{render_compact, render_diff};
+use forma_kernel::compact::render_diff;
 use forma_kernel::{FormaError, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::Size;
 use forma_render::{CpuBackend, encode_png};
@@ -50,7 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sync_semantics(&mut engine, &mounted.semantics)?;
     engine.tick(&graph, mounted.root)?;
 
-    let snapshot_before = render_compact(&engine.ax);
+    // 与帧末发布同一投影(AX-M11):快照自带每个交互锚点的 hit_rect。
+    let snapshot_before = engine.compact_snapshot();
     let rows_before = row_nodes(&mounted);
     write_png(&out_dir.join("list-before.png"), &engine.capture_rgba()?)?;
 
@@ -61,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     sync_semantics(&mut engine, &mounted.semantics)?;
     engine.tick(&graph, mounted.root)?;
 
-    let snapshot_after = render_compact(&engine.ax);
+    let snapshot_after = engine.compact_snapshot();
     let rows_after = row_nodes(&mounted);
     let diff = render_diff(&snapshot_before, &snapshot_after);
     write_png(&out_dir.join("list-after.png"), &engine.capture_rgba()?)?;

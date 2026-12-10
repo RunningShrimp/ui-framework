@@ -11,7 +11,6 @@
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
-use forma_kernel::compact::render_compact;
 use forma_kernel::{
     ActionIntent, AxStates, EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer,
     ReactiveGraph, Role,
@@ -753,6 +752,8 @@ struct DestructiveForm {
     rust_root: NodeId,
     rust_save: NodeId,
     rust_delete: NodeId,
+    /// Rust 侧挂载句柄(增量更新入口,对拍 M7)。
+    rust_mounted: Mounted,
 }
 
 /// 两侧点击命中数(按节点分列)。
@@ -761,6 +762,14 @@ struct FormHits {
     ts_delete: std::rc::Rc<std::cell::Cell<u32>>,
     rust_save: std::rc::Rc<std::cell::Cell<u32>>,
     rust_delete: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+/// 与 TS 侧 `button` 节点同构的定宽按钮(100×40,标签单独成叶)。
+fn form_button(name: &str) -> Element {
+    Element::new(Role::Button, name)
+        .width(100.0)
+        .height(40.0)
+        .push(Text::new(name))
 }
 
 fn destructive_form() -> DestructiveForm {
@@ -796,12 +805,13 @@ fn destructive_form() -> DestructiveForm {
         width: 200.0,
         height: 120.0,
     });
+    // 与 TS 侧同构:定宽按钮(100×40)+ 独立标签叶,几何不依赖内容测量。
     let view = Element::column(8.0)
         .padding(10.0)
         .width(200.0)
         .height(120.0)
-        .push(Button::new("保存"))
-        .push(Button::new("删除"));
+        .push(form_button("保存"))
+        .push(form_button("删除"));
     let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
@@ -813,14 +823,18 @@ fn destructive_form() -> DestructiveForm {
             .expect("rust semantics")
             .node
     };
+    let rust_root = mounted.root;
+    let rust_save = rust_node("保存");
+    let rust_delete = rust_node("删除");
     DestructiveForm {
         ts,
         ts_save,
         ts_delete,
         engine,
-        rust_root: mounted.root,
-        rust_save: rust_node("保存"),
-        rust_delete: rust_node("删除"),
+        rust_root,
+        rust_save,
+        rust_delete,
+        rust_mounted: mounted,
     }
 }
 
@@ -1013,9 +1027,9 @@ fn compact_snapshot_exposes_destructive_intent_on_both_frontends() {
         .tick(&ReactiveGraph::new(), form.rust_root)
         .unwrap();
     let ts_engine = form.ts.engine();
-    let ts = render_compact(&ts_engine.ax).render();
+    let ts = ts_engine.compact_snapshot().render();
     drop(ts_engine);
-    let rust = render_compact(&form.engine.ax).render();
+    let rust = form.engine.compact_snapshot().render();
     for (side, rendered) in [("TS", &ts), ("Rust", &rust)] {
         assert!(
             rendered.contains("name: \"删除\", intent: destructive"),
@@ -1031,7 +1045,8 @@ fn compact_snapshot_exposes_destructive_intent_on_both_frontends() {
         );
     }
     let anchors = |engine: &FrameEngine| {
-        let mut anchors: Vec<(String, String, ActionIntent)> = render_compact(&engine.ax)
+        let mut anchors: Vec<(String, String, ActionIntent)> = engine
+            .compact_snapshot()
             .nodes
             .iter()
             .map(|e| (format!("{:?}", e.role), e.name.clone(), e.intent))
@@ -1043,5 +1058,108 @@ fn compact_snapshot_exposes_destructive_intent_on_both_frontends() {
         anchors(&form.ts.engine()),
         anchors(&form.engine),
         "两侧 @eN 锚点的角色/名称/意图一致"
+    );
+}
+
+/// 紧凑快照文本的条目行(去掉表头)。
+fn entry_lines(rendered: &str) -> Vec<&str> {
+    rendered.lines().skip(1).collect()
+}
+
+/// 两侧表单锚点的 `(名称, hit_rect)` 列表(文档序)。
+fn anchor_rects(engine: &FrameEngine) -> Vec<(String, Option<[i32; 4]>)> {
+    engine
+        .compact_snapshot()
+        .nodes
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.hit_rect))
+        .collect()
+}
+
+/// 对拍 M7(AX-M11 §5):同一棵表两侧 `hit_rect` 逐项相等,且等于已知几何。
+#[test]
+fn hit_rect_identical_on_both_frontends() {
+    let mut form = destructive_form();
+    let _hits = form.declare();
+    form.ts.tick_with_inputs(&[]).unwrap();
+    form.engine
+        .tick(&ReactiveGraph::new(), form.rust_root)
+        .unwrap();
+    let ts_engine = form.ts.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = form.engine.compact_snapshot().render();
+    // 条目行逐字一致。表头分母是注册节点数:TS 宿主为 view 容器注册 Generic,
+    // DSL 不注册匿名容器,属既有注册面差异,不属 hit_rect 范围。
+    assert_eq!(
+        entry_lines(&ts),
+        entry_lines(&rust),
+        "两侧紧凑快照条目逐字一致"
+    );
+    // 列布局:padding 10、按钮 100×40、间距 8 → 保存 (10,10),删除 (10,58)。
+    let expected = vec![
+        ("保存".to_string(), Some([10, 10, 100, 40])),
+        ("删除".to_string(), Some([10, 58, 100, 40])),
+    ];
+    assert_eq!(anchor_rects(&form.ts.engine()), expected, "TS 侧命中矩形");
+    assert_eq!(
+        anchor_rects(&form.engine),
+        expected,
+        "Rust 侧命中矩形:\n{rust}"
+    );
+    assert_eq!(ts.matches("hit_rect: [").count(), 2, "仅交互锚点带矩形");
+}
+
+/// 对拍 M7(AX-M11 §5):两侧改根内边距后,`hit_rect` 跟随重排且逐项相等。
+#[test]
+fn hit_rect_follows_relayout_on_both_frontends() {
+    let mut form = destructive_form();
+    let _hits = form.declare();
+    // TS 侧:updateNode 合并样式(根是脚本里首个创建的节点 → 句柄 1)。
+    form.ts
+        .eval(r#"forma.updateNode(1, '{"padding":16}')"#)
+        .unwrap();
+    // Rust 侧:DSL 增量更新就地改写节点。视图是唯一真相,更新视图须带上
+    // 意图声明(对应 TS 侧 updateNode 的 intent 属性;否则按 Primary 复位)。
+    let view = Element::column(8.0)
+        .padding(16.0)
+        .width(200.0)
+        .height(120.0)
+        .push(form_button("保存"))
+        .push(form_button("删除").intent(ActionIntent::Destructive));
+    forma_rust_dsl::update(
+        &mut form.engine,
+        &mut form.rust_mounted,
+        &View::Element(view),
+    )
+    .unwrap();
+    form.ts.tick_with_inputs(&[]).unwrap();
+    form.engine
+        .tick(&ReactiveGraph::new(), form.rust_root)
+        .unwrap();
+    // padding 16:内容高恰为 120-32=88=40+8+40,不触发 flex 收缩。
+    let expected = vec![
+        ("保存".to_string(), Some([16, 16, 100, 40])),
+        ("删除".to_string(), Some([16, 64, 100, 40])),
+    ];
+    let ts_engine = form.ts.engine();
+    assert_eq!(anchor_rects(&ts_engine), expected, "TS 侧重排后的命中矩形");
+    assert_eq!(ts_engine.hit_rect(form.ts_save), Some([16, 16, 100, 40]));
+    drop(ts_engine);
+    assert_eq!(
+        anchor_rects(&form.engine),
+        expected,
+        "Rust 侧重排后的命中矩形"
+    );
+    assert_eq!(
+        form.engine.hit_rect(form.rust_delete),
+        Some([16, 64, 100, 40])
+    );
+    assert!(
+        form.engine
+            .compact_snapshot()
+            .render()
+            .contains("intent: destructive"),
+        "视图内声明的意图经增量更新仍在"
     );
 }
