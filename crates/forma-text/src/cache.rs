@@ -38,10 +38,12 @@ struct CacheEntry {
 pub struct CacheStats {
     /// L1(键级)命中次数。
     pub shape_hits: u64,
-    /// L1 键未命中次数。
+    /// L1 键未命中次数(不限宽测量)。
     pub shape_misses: u64,
     /// L2(定宽行级)命中次数。
     pub break_hits: u64,
+    /// L2 行未中次数(该键下此宽度尚未折行过)。
+    pub break_misses: u64,
 }
 
 /// 两级确定性文本缓存。
@@ -94,7 +96,7 @@ impl ShapeCache {
         }
     }
 
-    /// 查询定宽折行;命中则提位并计 L2 命中,行未中计塑形未中。
+    /// 查询定宽折行;命中则提位并计 L2 命中,行未中计 L2 未中(不计入 L1)。
     pub(crate) fn constrained(&mut self, key: ShapeKey, width: f32) -> Option<TextMeasurement> {
         let hit = self.promote(key).and_then(|slot| {
             (0..usize::from(slot.1.filled))
@@ -107,7 +109,7 @@ impl ShapeCache {
                 Some(m)
             }
             None => {
-                self.stats.shape_misses += 1;
+                self.stats.break_misses += 1;
                 None
             }
         }
@@ -254,6 +256,31 @@ mod tests {
                 shape_hits: 1,
                 shape_misses: 1,
                 break_hits: 1,
+                break_misses: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn constrained_miss_counts_in_break_layer() {
+        let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
+        let k = key(11);
+        let _ = cache.unconstrained(k); // L1 miss
+        cache.store_unconstrained(k, measurement(5.0));
+        assert!(cache.constrained(k, 7.0).is_none()); // L2 miss
+        let after_miss = cache.stats();
+        assert_eq!(after_miss.shape_misses, 1, "L2 未中不计入 L1");
+        assert_eq!(after_miss.break_misses, 1);
+        cache.store_constrained(k, 7.0, measurement(7.0));
+        assert!(cache.constrained(k, 7.0).is_some()); // L2 hit
+        let s = cache.stats();
+        assert_eq!(
+            s,
+            CacheStats {
+                shape_hits: 0,
+                shape_misses: 1,
+                break_hits: 1,
+                break_misses: 1,
             }
         );
     }

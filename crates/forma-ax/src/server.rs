@@ -7,10 +7,14 @@ use forma_design::environment::{
 };
 use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
+use forma_kernel::telemetry::{
+    CacheRate, FRAME_BUCKET_BOUNDS_NS, PHASE_BUCKET_BOUNDS_NS, TELEMETRY_BUCKET_COUNT,
+};
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, AgentToolSpec, AxStates, CheckpointId, ContrastMode,
-    EventType, FormaError, HitlApprovalProof, InputSource, Key, NodeArena, NodeId, PayloadValue,
-    PixelBuffer, PointerPrecision, Rect, RenderBackend, RiskTier, Role,
+    ActionIntent, AdaptiveEnvironment, AgentToolSpec, AxStates, BackendKind, CheckpointId,
+    ContrastMode, EventType, FormaError, FramePhase, HitlApprovalProof, InputSource, Key,
+    NodeArena, NodeId, PayloadValue, PixelBuffer, PointerPrecision, Rect, RenderBackend, RiskTier,
+    Role,
 };
 use forma_layout::{Point, Size};
 
@@ -116,7 +120,9 @@ step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (ca
             ),
             tool_spec(
                 TOOL_QUERY_TELEMETRY,
-                "Read frame telemetry: frame number, layout passes, compact sizes, clock, viewport.",
+                "Read frame telemetry: frame number, layout passes, compact sizes, clock, \
+viewport, P0-P7 phase timing histogram, frame P99, text cache hit rates, memory \
+watermark.",
                 r#"{"type":"object","properties":{}}"#,
                 RiskTier::ReadOnly,
             ),
@@ -863,6 +869,55 @@ fn advance_clock(
     Ok(PayloadValue::Map(out))
 }
 
+/// 耗时摘要(ns):`last` / `mean` / `max`,`p99` 仅在有样本时输出。
+fn ns_summary(last: u64, mean: u64, max: u64, p99: Option<u64>) -> PayloadValue {
+    let mut out = BTreeMap::new();
+    out.insert("last".into(), PayloadValue::Num(last as f64));
+    out.insert("mean".into(), PayloadValue::Num(mean as f64));
+    out.insert("max".into(), PayloadValue::Num(max as f64));
+    if let Some(p99) = p99 {
+        out.insert("p99".into(), PayloadValue::Num(p99 as f64));
+    }
+    PayloadValue::Map(out)
+}
+
+/// 直方图桶上界列表(最后一个为开放桶的下界)。
+fn bucket_bounds(bounds: &[u64; 7]) -> PayloadValue {
+    PayloadValue::List(
+        bounds
+            .iter()
+            .map(|bound| PayloadValue::Num(*bound as f64))
+            .collect(),
+    )
+}
+
+/// 直方图各桶帧数列表。
+fn bucket_counts(counts: &[u32; TELEMETRY_BUCKET_COUNT]) -> PayloadValue {
+    PayloadValue::List(
+        counts
+            .iter()
+            .map(|count| PayloadValue::Num(f64::from(*count)))
+            .collect(),
+    )
+}
+
+/// 一级文本缓存的命中/未中与命中率(无查询时省略命中率)。
+fn cache_rate(hits: u64, misses: u64) -> PayloadValue {
+    let rate = CacheRate::new(hits, misses);
+    let mut out = BTreeMap::new();
+    out.insert("hits".into(), PayloadValue::Num(hits as f64));
+    out.insert("misses".into(), PayloadValue::Num(misses as f64));
+    if let Some(hit_rate) = rate.hit_rate() {
+        out.insert("hit_rate".into(), PayloadValue::Num(f64::from(hit_rate)));
+    }
+    PayloadValue::Map(out)
+}
+
+/// `forma/query_telemetry`:帧遥测(只读;AX-M18)。
+///
+/// 既有帧/树/视口信息保持不变,另回:P0–P7 相位耗时(末帧/均值/峰值)与
+/// 直方图、整帧耗时与 P99、L1/L2 文本缓存命中率、内存水位。
+/// 耗时来自引擎注入的观测时钟,与确定性时钟无关;显存水位待 GPU 后端,恒为 `null`。
 fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> {
     let mut out = BTreeMap::new();
     let report = ctx.engine.last_report.as_ref();
@@ -904,7 +959,91 @@ fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> 
         PayloadValue::Num(f64::from(ctx.engine.viewport.height)),
     );
     out.insert("viewport".into(), PayloadValue::Map(viewport));
+
+    let stats = ctx.engine.telemetry();
+    let frames = stats.frames();
+    out.insert("frames".into(), PayloadValue::Num(frames as f64));
+    out.insert(
+        "frame_ns".into(),
+        ns_summary(
+            stats.frame_last_ns(),
+            stats.frame_mean_ns(),
+            stats.frame_max_ns(),
+            (frames > 0).then_some(stats.frame_p99_ns()),
+        ),
+    );
+    out.insert(
+        "frame_buckets_ns".into(),
+        bucket_bounds(&FRAME_BUCKET_BOUNDS_NS),
+    );
+    out.insert(
+        "frame_histogram".into(),
+        bucket_counts(&stats.frame_bucket_counts()),
+    );
+    let mut phase_ns = BTreeMap::new();
+    let mut phase_histogram = BTreeMap::new();
+    let mut phase_names = Vec::new();
+    for phase in FramePhase::all() {
+        let key = format!("P{}", phase.index());
+        phase_ns.insert(
+            key.clone(),
+            ns_summary(
+                stats.last_ns(phase),
+                stats.mean_ns(phase),
+                stats.max_ns(phase),
+                None,
+            ),
+        );
+        phase_histogram.insert(key, bucket_counts(&stats.bucket_counts(phase)));
+        phase_names.push(PayloadValue::Str(phase.name().to_owned()));
+    }
+    out.insert("phase_ns".into(), PayloadValue::Map(phase_ns));
+    out.insert(
+        "phase_buckets_ns".into(),
+        bucket_bounds(&PHASE_BUCKET_BOUNDS_NS),
+    );
+    out.insert("phase_histogram".into(), PayloadValue::Map(phase_histogram));
+    out.insert("phase_names".into(), PayloadValue::List(phase_names));
+
+    let cache = ctx.engine.text.cache_stats();
+    let mut text_cache = BTreeMap::new();
+    text_cache.insert(
+        "shape".into(),
+        cache_rate(cache.shape_hits, cache.shape_misses),
+    );
+    text_cache.insert(
+        "line_break".into(),
+        cache_rate(cache.break_hits, cache.break_misses),
+    );
+    out.insert("text_cache".into(), PayloadValue::Map(text_cache));
+
+    let memory = ctx.engine.memory_watermark();
+    let mut watermark = BTreeMap::new();
+    watermark.insert(
+        "backend".into(),
+        PayloadValue::Str(backend_name(memory.backend).to_owned()),
+    );
+    watermark.insert(
+        "pixel_buffer_bytes".into(),
+        PayloadValue::Num(memory.pixel_buffer_bytes as f64),
+    );
+    watermark.insert(
+        "retained_scene_bytes".into(),
+        PayloadValue::Num(memory.retained_scene_bytes as f64),
+    );
+    // 显存水位依赖 GPU 后端(ADR-003 现状为 CPU 离屏),以 null 明示缺测。
+    watermark.insert("gpu_bytes".into(), PayloadValue::Null);
+    out.insert("memory".into(), PayloadValue::Map(watermark));
     Ok(PayloadValue::Map(out))
+}
+
+/// 后端类别的小写标识(与 `BackendKind` 的 Debug 名一一对应,便于 Agent 比较)。
+fn backend_name(kind: BackendKind) -> &'static str {
+    match kind {
+        BackendKind::WgpuGpu => "wgpu_gpu",
+        BackendKind::VelloCpuHeadless => "vello_cpu_headless",
+        BackendKind::Custom => "custom",
+    }
 }
 
 /// `forma/audit_ergonomics`:人体工学体检(EI-01/02/03/04/08,只读)。
@@ -4375,5 +4514,140 @@ mod tests {
             )
             .unwrap();
         assert!(out.checkpoint.is_some(), "可逆变更应落检查点");
+    }
+
+    // ---- AX-M18:query_telemetry 相位直方图、文本缓存命中率与内存水位 ----
+
+    static TELEMETRY_STEP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// 观测时钟:每次读取前进 1ms(九次读取 = 一帧 8ms)。
+    fn stepped_clock() -> u64 {
+        std::sync::atomic::AtomicU64::fetch_add(
+            &TELEMETRY_STEP_NS,
+            1_000_000,
+            std::sync::atomic::Ordering::Relaxed,
+        ) + 1_000_000
+    }
+
+    /// 一个带文本叶子的根:`(root, leaf)`。
+    fn telemetry_text_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        let leaf = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, leaf, InsertPos::Append)
+            .unwrap();
+        engine.set_leaf_text(leaf, "遥测文本", 14.0, 400, Some(20.0));
+        (root, leaf)
+    }
+
+    fn index(out: &PayloadValue, index: usize) -> &PayloadValue {
+        let PayloadValue::List(items) = out else {
+            panic!("array expected");
+        };
+        &items[index]
+    }
+
+    #[test]
+    fn query_telemetry_reports_phase_histogram_and_cache_rates() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _leaf) = telemetry_text_tree(&mut engine);
+        engine.set_telemetry_clock(stepped_clock);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine.tick(&graph, root).unwrap();
+        let out = call_tool(&graph, &mut engine, root, TOOL_QUERY_TELEMETRY, &map(&[])).unwrap();
+
+        assert_eq!(field(&out, "frames"), &PayloadValue::Num(2.0));
+        let p0 = field(field(&out, "phase_ns"), "P0");
+        assert_eq!(field(p0, "last"), &PayloadValue::Num(1_000_000.0));
+        assert_eq!(field(p0, "mean"), &PayloadValue::Num(1_000_000.0));
+        assert!(
+            matches!(p0, PayloadValue::Map(values) if !values.contains_key("p99")),
+            "相位摘要不输出 p99"
+        );
+        let frame = field(&out, "frame_ns");
+        assert_eq!(field(frame, "last"), &PayloadValue::Num(8_000_000.0));
+        // 8ms 落在 (4ms, 8ms] 桶,P99 取该桶上界。
+        assert_eq!(field(frame, "p99"), &PayloadValue::Num(8_000_000.0));
+        assert_eq!(
+            index(field(&out, "frame_histogram"), 1),
+            &PayloadValue::Num(2.0)
+        );
+        let layout = field(field(&out, "phase_histogram"), "P3");
+        let total: f64 = (0..8).map(|bucket| num_bucket(index(layout, bucket))).sum();
+        assert_eq!(total, 2.0, "每帧各相位直方图各计一次");
+        let names = field(&out, "phase_names");
+        assert!(matches!(names, PayloadValue::List(items) if items.len() == 8));
+        assert_eq!(
+            index(names, 0),
+            &PayloadValue::Str(FramePhase::InputEnvIngestion.name().to_owned())
+        );
+
+        let cache = field(&out, "text_cache");
+        let shape = field(cache, "shape");
+        assert_eq!(
+            field(shape, "misses"),
+            &PayloadValue::Num(1.0),
+            "首帧键未中一次"
+        );
+        assert!(matches!(field(shape, "hit_rate"), PayloadValue::Num(rate) if *rate > 0.0));
+        let line_break = field(cache, "line_break");
+        // L2 按(键,宽度)精确匹配:首帧依次在最小内容宽、上限宽(量宽 ceil + 0.5)、
+        // 最终取整宽各折行一次,所以行级未中多于键级未中。
+        assert!(
+            matches!(field(line_break, "misses"), PayloadValue::Num(misses) if *misses >= 2.0),
+            "首帧按多个测量宽度各未中一次"
+        );
+    }
+
+    fn num_bucket(bucket: &PayloadValue) -> f64 {
+        let PayloadValue::Num(count) = bucket else {
+            panic!("number expected");
+        };
+        *count
+    }
+
+    #[test]
+    fn query_telemetry_stays_within_token_budget() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let out = call_tool(&graph, &mut engine, root, TOOL_QUERY_TELEMETRY, &map(&[])).unwrap();
+
+        let encoded = serde_json::to_string(&crate::governance::payload_to_json(&out)).unwrap();
+        let tokens = encoded.chars().count().div_ceil(4);
+        assert!(tokens <= 600, "遥测输出超出规范 600 token 预算:{tokens}");
+    }
+
+    #[test]
+    fn query_telemetry_reports_structural_memory_watermark() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let out = call_tool(&graph, &mut engine, root, TOOL_QUERY_TELEMETRY, &map(&[])).unwrap();
+
+        let memory = field(&out, "memory");
+        // 200×200 RGBA8。
+        assert_eq!(
+            field(memory, "pixel_buffer_bytes"),
+            &PayloadValue::Num(160_000.0)
+        );
+        assert_eq!(
+            field(memory, "backend"),
+            &PayloadValue::Str("custom".to_owned()),
+            "默认占位后端如实上报 custom"
+        );
+        assert!(matches!(
+            field(memory, "retained_scene_bytes"),
+            PayloadValue::Num(_)
+        ));
+        assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Null);
     }
 }

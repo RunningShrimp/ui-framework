@@ -4,13 +4,16 @@
 //! [`forma_kernel::run_layout_passes`],本模块只做组装与判定,不复制守卫逻辑。
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use forma_kernel::compact::{CompactSnapshot, render_compact_from, render_diff};
+use forma_kernel::telemetry::PhaseHistogram;
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, DirtyFlags, EventBus,
-    EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP,
-    NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect,
-    RenderBackend, Role, SceneItem, VirtualClock, run_layout_passes,
+    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, DirtyFlags,
+    EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
+    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, Role, SceneItem, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -261,6 +264,26 @@ fn damage_between(prev: &[SceneItem], next: &[SceneItem], viewport: Rect) -> Vec
         .collect()
 }
 
+/// 观测时钟:回纳秒(AX-M18 详设 §2.1;与仿真时钟 [`VirtualClock`] 无关)。
+pub type TelemetryClock = fn() -> u64;
+
+/// 默认观测时钟:进程内首次调用以来的墙钟纳秒。
+fn wall_clock_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// 结构性内存水位(AX-M18 详设 §2.5;不是进程常驻内存)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryWatermark {
+    /// 像素缓冲字节数(视口宽 × 高 × 4,RGBA8)。
+    pub pixel_buffer_bytes: u64,
+    /// 保留的上一帧场景项字节数。
+    pub retained_scene_bytes: u64,
+    /// 当前后端类别。
+    pub backend: BackendKind,
+}
+
 /// 帧循环总编(详设 §2):聚合应用树与各子系统,`tick` 驱动 P1→P7 主链。
 ///
 /// P0 输入派发留组合根(M1 事件经 [`FrameEngine::bus`] 直调,M2 接入 tick)。
@@ -340,6 +363,10 @@ pub struct FrameEngine {
     last_layout_inputs: Option<LayoutInputs>,
     /// 上一帧场景项(帧间增量重绘比较基准,R-M3)。
     prev_scene: Vec<SceneItem>,
+    /// 跨帧相位耗时直方图(AX-M18;只写不读,不影响帧结果)。
+    telemetry: PhaseHistogram,
+    /// 观测时钟(AX-M18;默认墙钟,测试可注入)。
+    telemetry_clock: TelemetryClock,
 }
 
 /// 点是否落在矩形内(半开区间,RustDoc 不导出)。
@@ -480,6 +507,8 @@ impl FrameEngine {
             layout_dirty: true,
             last_layout_inputs: None,
             prev_scene: Vec::new(),
+            telemetry: PhaseHistogram::default(),
+            telemetry_clock: wall_clock_ns,
         }
     }
 
@@ -1804,6 +1833,29 @@ impl FrameEngine {
         self.backend.readback_rgba(None)
     }
 
+    /// 注入观测时钟(AX-M18 详设 §2.1);回纳秒,只用于帧遥测。
+    pub fn set_telemetry_clock(&mut self, clock: TelemetryClock) {
+        self.telemetry_clock = clock;
+    }
+
+    /// 跨帧相位耗时直方图的副本(AX-M18 详设 §2.3)。
+    #[must_use]
+    pub fn telemetry(&self) -> PhaseHistogram {
+        self.telemetry.clone()
+    }
+
+    /// 结构性内存水位(AX-M18 详设 §2.5)。
+    #[must_use]
+    pub fn memory_watermark(&self) -> MemoryWatermark {
+        let width = self.viewport.width.max(0.0);
+        let height = self.viewport.height.max(0.0);
+        MemoryWatermark {
+            pixel_buffer_bytes: (width * height * 4.0).ceil() as u64,
+            retained_scene_bytes: std::mem::size_of_val(self.prev_scene.as_slice()) as u64,
+            backend: self.backend.backend_kind(),
+        }
+    }
+
     /// 驱动一帧:P0 输入派发 → P1 flush → P2 → P3 布局迟滞 → P4 → P5 渲染
     /// → P6 → P7 快照/Diff(详设 §3;相位机严格 +1,逐相位 advance)。
     ///
@@ -1824,6 +1876,9 @@ impl FrameEngine {
     ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
         self.blocked_actions = 0;
+        // AX-M18:9 个观测时间戳界定 8 个相位;帧逻辑不读这些值。
+        let mut stamps = [0u64; 9];
+        stamps[0] = (self.telemetry_clock)();
 
         // P0:输入派发(守卫未置,监听器可写业务 Signal,由 P1 收敛)。
         for input in inputs {
@@ -1867,14 +1922,17 @@ impl FrameEngine {
             }
         }
 
+        stamps[1] = (self.telemetry_clock)();
         // P1:Push-Pull 收敛;熔断错误原样上抛终止本帧(§4.2)。
         self.scheduler.advance_to(FramePhase::ReactiveFlush)?;
         graph.flush()?;
 
+        stamps[2] = (self.telemetry_clock)();
         // P2:树与自适应解析——注册校验已由 AccessibilityTree::register 强制
         // (P2 入口,内核侧);引擎无附加动作,推进相位(§4.1)。
         self.scheduler.advance_to(FramePhase::TreeAdaptiveResolve)?;
 
+        stamps[3] = (self.telemetry_clock)();
         // P3:布局迟滞循环;起守卫禁写业务 Signal(§4.1)。
         self.scheduler.advance_to(FramePhase::LayoutTextCoPass)?;
         graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
@@ -1939,10 +1997,12 @@ impl FrameEngine {
         }
         self.refresh_glyphs(root);
 
+        stamps[4] = (self.telemetry_clock)();
         // P4:人体工学几何守卫(M1 占位,管线不跳相)。
         self.scheduler
             .advance_to(FramePhase::ErgonomicGeometryGuard)?;
 
+        stamps[5] = (self.telemetry_clock)();
         // P5:增量绘制——录制场景帧(颜色表 + 布局矩形)并交后端(P5/P6 契约)。
         self.scheduler
             .advance_to(FramePhase::IncrementalPaintScene)?;
@@ -1958,17 +2018,19 @@ impl FrameEngine {
         let damage = damage_between(&self.prev_scene, &scene.items, viewport_rect);
         // R-M5:首帧永远是整帧(后端像素缓冲此时为透明底,局部绘制会留下空洞);
         // 其余帧把脏矩形交给后端,无状态后端走默认整帧,CPU 后端按区局部重绘。
+        let scene_items = scene.items.len() as u32;
+
+        stamps[6] = (self.telemetry_clock)();
+        // P6:GPU 提交 / Headless——后端提交(CPU 后端在此离屏光栅;AX-M18 §2.3)。
+        self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
         if self.frame == 0 {
             self.backend.submit_frame(&scene)?;
         } else if scene_changed > 0 {
             self.backend.submit_frame_damaged(&scene, &damage)?;
         }
-        let scene_items = scene.items.len() as u32;
         self.prev_scene = scene.items;
 
-        // P6:GPU 提交 / Headless(M1 NullBackend 零运行时着色器编译,穿过)。
-        self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
-
+        stamps[7] = (self.telemetry_clock)();
         // P7:语义同步与遥测——@eN 快照与增量 Diff(§7.3);首帧无基准无 Diff。
         self.scheduler
             .advance_to(FramePhase::SemanticSyncTelemetry)?;
@@ -1985,6 +2047,12 @@ impl FrameEngine {
         // 帧末解除写守卫:§4.1 禁写窗口为 P3..=帧末。
         graph.set_write_guard(None);
         self.scheduler.end_frame();
+        stamps[8] = (self.telemetry_clock)();
+        let mut phase_ns = [0u64; 8];
+        for (slot, pair) in phase_ns.iter_mut().zip(stamps.windows(2)) {
+            *slot = pair[1].saturating_sub(pair[0]);
+        }
+        self.telemetry.record_frame(phase_ns);
         let frame = self.frame;
         self.frame += 1;
         let report = TickReport {
@@ -4652,6 +4720,114 @@ mod tests {
         assert_eq!(
             engine.adaptive_environment(),
             AdaptiveEnvironment::default()
+        );
+    }
+
+    fn stepped_clock() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        NOW.fetch_add(250_000, Ordering::Relaxed)
+    }
+
+    /// AX-M18:注入时钟下 8 个相位各记一个步长,整帧为 8 段之和。
+    #[test]
+    fn telemetry_records_eight_phases_with_injected_clock() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _buttons) = three_button_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.set_telemetry_clock(stepped_clock);
+        engine.tick(&graph, root).unwrap();
+        let telemetry = engine.telemetry();
+        assert_eq!(telemetry.frames(), 1);
+        for phase in FramePhase::all() {
+            assert_eq!(telemetry.last_ns(phase), 250_000, "{phase:?}");
+        }
+        assert_eq!(telemetry.frame_last_ns(), 2_000_000);
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(engine.telemetry().frames(), 2);
+    }
+
+    /// AX-M18:观测时钟回退时该段记 0,不 panic、不回绕。
+    #[test]
+    fn telemetry_ignores_clock_that_goes_backwards() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        fn backwards() -> u64 {
+            static NOW: AtomicU64 = AtomicU64::new(1_000_000);
+            NOW.fetch_sub(1, Ordering::Relaxed)
+        }
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.set_telemetry_clock(backwards);
+        engine.tick(&graph, root).unwrap();
+        let telemetry = engine.telemetry();
+        assert_eq!(telemetry.frames(), 1);
+        assert_eq!(telemetry.last_ns(FramePhase::InputEnvIngestion), 0);
+        assert_eq!(telemetry.frame_last_ns(), 0);
+    }
+
+    /// AX-M18:后端提交(离屏光栅)的耗时记在 P6,不记在 P5。
+    #[test]
+    fn raster_cost_lands_in_p6_not_p5() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static WALL: AtomicU64 = AtomicU64::new(0);
+        struct CostlyBackend;
+        impl forma_kernel::RenderBackend for CostlyBackend {
+            fn backend_kind(&self) -> forma_kernel::BackendKind {
+                forma_kernel::BackendKind::Custom
+            }
+            fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+                forma_kernel::RenderCapabilities {
+                    supports_readback: false,
+                    max_layers: 0,
+                }
+            }
+            fn submit_frame(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+            ) -> Result<forma_kernel::FrameStats, FormaError> {
+                WALL.fetch_add(5_000_000, Ordering::Relaxed);
+                Ok(forma_kernel::FrameStats {
+                    raster_time_ns: 5_000_000,
+                    draw_calls: 1,
+                })
+            }
+            fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+                Err(FormaError::CapabilityDenied {
+                    extension: "render".into(),
+                    reason: "test backend".into(),
+                })
+            }
+            fn sample_luminance_stats(
+                &self,
+                _region: Rect,
+            ) -> Option<forma_kernel::LuminanceStats> {
+                None
+            }
+        }
+        let mut engine = FrameEngine::new(viewport());
+        engine.backend = Box::new(CostlyBackend);
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.set_telemetry_clock(|| WALL.load(Ordering::Relaxed));
+        engine.tick(&graph, root).unwrap();
+        let telemetry = engine.telemetry();
+        assert_eq!(
+            telemetry.last_ns(FramePhase::IncrementalPaintScene),
+            0,
+            "P5 只做录制与增量比较"
+        );
+        assert_eq!(
+            telemetry.last_ns(FramePhase::GpuSubmitHeadless),
+            5_000_000,
+            "P6 含后端提交"
+        );
+        assert_eq!(
+            engine.memory_watermark().backend,
+            forma_kernel::BackendKind::Custom
         );
     }
 }

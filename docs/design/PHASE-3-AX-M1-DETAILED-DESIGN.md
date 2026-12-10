@@ -126,6 +126,6 @@ PayloadValue::Map {
 ## 9. 未做与接线点
 
 1. AX-M2：引入 `serde_json` 实现 `tools/list` 与 `tools/call` JSON-RPC（登记后落 `transport.rs`）；`AgentToolSpec.input_schema` 从手写字符串升级为结构化 schema。
-2. `capture_frame`：待 `forma-render` 的 `readback_rgba`；`query_telemetry`：待遥测事件流。
+2. `capture_frame`：待 `forma-render` 的 `readback_rgba`；`query_telemetry`：待遥测事件流。（更正,2026-12-10:两者其后均已落地,本条只保留为当时的登记——`capture_frame` 现含 AX-M14 的 `region`/`overlay`,`query_telemetry` 的直方图、缓存命中率与内存水位见 `PHASE-3-AX-M18-FRAME-TELEMETRY.md`。）
 3. `dispatch_input` 的 `drag/key` 序列在 M1 只做单步；多点手势留给 `gesture arena` 接线。
 4. A2UI/AG-UI：`GenUiCatalog` 白名单校验属 AX-M3。
