@@ -10,6 +10,7 @@ pub mod audit;
 pub mod bench;
 pub mod dev;
 pub mod docs;
+pub mod fix;
 pub mod inspect;
 pub mod mcp_serve;
 
@@ -88,6 +89,8 @@ pub enum Command {
     McpServe(mcp_serve::McpServeConfig),
     /// 架构红线校验(`forma arch-lint`,AGENTS.md 红线 1/2/2b)。
     ArchLint,
+    /// ai-native L262:按废弃规则执行确定性迁移(详设 PHASE-7-CLI-FIX-M1.md)。
+    Fix(fix::FixConfig),
 }
 
 /// 解析后的完整调用。
@@ -211,9 +214,46 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::McpServe(config),
             })
         }
+        Some("fix") => {
+            let config = parse_fix(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Fix(config),
+            })
+        }
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
         None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_fix<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<fix::FixConfig, CliError> {
+    let mut config = fix::FixConfig {
+        edition: 2026,
+        apply: false,
+        rules_file: None,
+    };
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--edition" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--edition needs a value"));
+                };
+                config.edition = raw
+                    .parse()
+                    .map_err(|_| CliError::usage(&format!("invalid edition: {raw}")))?;
+            }
+            "--apply" => config.apply = true,
+            "--dry-run" => config.apply = false,
+            "--rules" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--rules needs a path"));
+                };
+                config.rules_file = Some(PathBuf::from(raw));
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok(config)
 }
 
 fn parse_inspect<'a>(
@@ -403,6 +443,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let text = output.render();
             let code = output.exit_code();
             Ok((text, code))
+        }
+        Command::Fix(config) => {
+            let rules = config.load_rules()?;
+            let report = fix::run_fix(&invocation.repo, config.edition, &rules, config.apply);
+            let text = fix::render(&report, config.edition, config.apply);
+            Ok((text, EXIT_OK))
         }
         Command::McpServe(config) => {
             let _ = &config;
