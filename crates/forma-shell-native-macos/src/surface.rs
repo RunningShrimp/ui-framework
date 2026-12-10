@@ -21,6 +21,7 @@ use objc2_app_kit::{
     NSAccessibilityElement, NSApplication, NSEventType, NSImageView, NSVisualEffectMaterial,
     NSVisualEffectView, NSWindow, NSWindowOrderingMode,
 };
+use objc2_quartz_core::CAMetalLayer;
 use std::ops::Deref as _;
 
 use crate::ffi;
@@ -36,6 +37,8 @@ pub struct MacWindow {
     pub view: Retained<NSImageView>,
     /// 合成器背景视图(E-M12j;`None` 表示未挂接)。
     pub effect: Option<Retained<NSVisualEffectView>>,
+    /// GPU 金属层(M5b §5;`FORMA_GPU=1` 时挂接,呈现代理待位图上传切片)。
+    pub gpu_layer: Option<Retained<CAMetalLayer>>,
     /// 逻辑宽。
     pub width: f32,
     /// 逻辑高。
@@ -720,6 +723,15 @@ impl Surface for MacSurface {
             ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
         let id = self.next_id;
         self.next_id += 1;
+        // GPU 分派(M5b §5):显式 `FORMA_GPU=1` 时为窗口挂金属层;
+        // 呈现代理(GpuWindowBackend 接管上屏)待位图上传切片落地。
+        let gpu_layer = if forma_render::gpu_env_requested() {
+            let layer = ffi::make_metal_layer(f64::from(spec.width), f64::from(spec.height));
+            ffi::attach_layer(&view, &layer);
+            Some(layer)
+        } else {
+            None
+        };
         self.windows.insert(
             id,
             MacWindow {
@@ -727,6 +739,7 @@ impl Surface for MacSurface {
                 container,
                 view,
                 effect: None,
+                gpu_layer,
                 width: spec.width as f32,
                 height: spec.height as f32,
                 scale: spec.scale_factor,
