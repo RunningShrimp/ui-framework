@@ -1263,6 +1263,85 @@ fn named_containers_register_identically_on_both_frontends() {
     );
 }
 
+// 对拍 M10:列表容器的条目数与选中项引用在两侧同构(AX-M13,core-engine §7.3)。
+#[test]
+fn list_selection_renders_identically_on_both_frontends() {
+    let ts = TsRuntime::new(160, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":160,"height":120}');
+        const list = forma.createNode(
+            "view",
+            '{"name":"项目列表","role":"list","width":120,"height":104,"padding":8,"gap":4}',
+        );
+        const a = forma.createNode(
+            "view",
+            '{"name":"FormaUI Core","role":"listitem","width":104,"height":24}',
+        );
+        const b = forma.createNode(
+            "view",
+            '{"name":"FormaUI Harness","role":"listitem","selected":true,"width":104,"height":24}',
+        );
+        const c = forma.createNode(
+            "view",
+            '{"name":"FormaUI Shell","role":"listitem","width":104,"height":24}',
+        );
+        forma.appendChild(list, a);
+        forma.appendChild(list, b);
+        forma.appendChild(list, c);
+        forma.appendChild(root, list);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 120.0,
+    });
+    let list = Element::new(Role::List, "项目列表")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(8.0)
+        .width(120.0)
+        .height(104.0)
+        .push(
+            Element::new(Role::ListItem, "FormaUI Core")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Harness")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Shell")
+                .width(104.0)
+                .height(24.0),
+        );
+    let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let ts_engine = ts.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: \"@e3\" }"),
+        "{rust}"
+    );
+    // 选中子项自身仍带 selected: true(规范样例 L771),引用只是容器侧的定位捷径。
+    assert!(
+        rust.contains("\"@e3\": { role: list_item, name: \"FormaUI Harness\", selected: true }"),
+        "{rust}"
+    );
+    assert!(rust.contains("共 4/4 节点"), "{rust}");
+}
+
 // 对拍 M9:语义容器(列表与子项)两侧都进紧凑锚点,渲染全文一致(规范 §7.3 样例的 listbox 条目)。
 #[test]
 fn semantic_containers_render_identically_on_both_frontends() {
@@ -1314,7 +1393,7 @@ fn semantic_containers_render_identically_on_both_frontends() {
     let rust = engine.compact_snapshot().render();
     assert_eq!(ts, rust, "两侧紧凑快照全文一致");
     assert!(
-        rust.contains("\"@e1\": { role: list, name: \"项目列表\" }"),
+        rust.contains("\"@e1\": { role: list, name: \"项目列表\", count: 2 }"),
         "{rust}"
     );
     assert!(

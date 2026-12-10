@@ -8,11 +8,17 @@
 //!
 //! 布局派生字段 `hit_rect` 属 L1/L2 数据,内核镜像不含:投影时由上层经
 //! [`render_compact_with`] 的矩形提供者注入(策略留在内核——仅交互角色取矩形)。
+//!
+//! 结构派生字段(`count` / `selected: "@eN"` 引用与 `root` 下钻视图)取自内核
+//! 节点树:经 [`render_compact_from`] 传入 [`NodeArena`];没有结构的投影不输出它们。
 
-use crate::accesskit::{AccessibilityTree, AxStates, Role};
+use crate::accesskit::{AccessibilityTree, AxEntry, AxStates, Role};
 use crate::events::ActionIntent;
 use crate::id::NodeId;
+use crate::tree::NodeArena;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// 单快照默认节点上限(L516:默认 `150` 节点)。
@@ -26,10 +32,11 @@ pub const CHARS_PER_TOKEN: usize = 4;
 
 /// 快照中的单个锚点条目。
 ///
-/// `eid` 为本次快照内的短引用编号(1 起);`node` 是反查真相源(SSOT)。
+/// `eid` 为锚点在全部锚点中的短引用编号(1 起,不随视图重排);
+/// `node` 是反查真相源(SSOT)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompactEntry {
-    /// 本快照内短引用编号 `@eN`(从 1 递增)。
+    /// 短引用编号 `@eN`:全部锚点按 `NodeId` 全序的序号(下钻视图沿用同一编号)。
     pub eid: u32,
     /// 对应语义树节点(SSOT 反查键)。
     pub node: NodeId,
@@ -41,6 +48,14 @@ pub struct CompactEntry {
     pub states: AxStates,
     /// 动作意图(§7.3 L773:非默认值渲染为 `intent:` 键)。
     pub intent: ActionIntent,
+    /// 列表容器的条目数(§7.3 L770 的 `count`)。
+    ///
+    /// 仅 `Role::List`:语义子项个数,含因截断未发布的子项;无结构或为 0 时 `None`。
+    pub count: Option<u32>,
+    /// 列表容器唯一选中子项的 `@eK` 引用(§7.3 L770 的 `selected`)。
+    ///
+    /// 无选中、多选或目标未发布时为 `None`(多选由子项自身的 `selected: true` 表达)。
+    pub selected_eid: Option<u32>,
     /// 命中矩形 `[x, y, w, h]`(逻辑像素取整,相对根节点;§7.3 L773)。
     /// 仅交互角色携带;无布局或非交互角色为 `None`。
     pub hit_rect: Option<[i32; 4]>,
@@ -60,12 +75,14 @@ pub struct Projection {
 /// 紧凑快照(§7.3 形制)。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompactSnapshot {
-    /// 入选锚点(按 `NodeId` 全序,eid 连续)。
+    /// 入选锚点(按 `NodeId` 全序;全量视图 eid 连续,下钻视图保留全局 eid)。
     pub nodes: Vec<CompactEntry>,
     /// 语义树全部注册节点数(表头 `共 sel/total 节点` 的分母)。
     pub total_registered: u32,
     /// 实际入选节点数(分母见 [`CompactSnapshot::total_registered`])。
     pub selected: u32,
+    /// 下钻视图的根锚点 eid(表头回显 `root="@eN"`);全量视图为 `None`。
+    pub scope: Option<u32>,
     /// 是否因节点上限或 token 预算截断。
     pub truncated: bool,
     /// 截断时的按 `NodeId` 定向钻取提示。
@@ -127,12 +144,23 @@ fn format_entry_body(entry: &CompactEntry) -> String {
         entry.role,
         escape_name(&entry.name)
     );
-    // 非默认意图紧跟 name(§7.3 L773 的键序:role → name → intent → hit_rect)。
+    // 非默认意图紧跟 name(§7.3 L773 的键序:role → name → intent)。
     match entry.intent {
         ActionIntent::Primary => {}
         ActionIntent::Secondary => line.push_str(", intent: secondary"),
         ActionIntent::Destructive => line.push_str(", intent: destructive"),
     }
+    // 列表容器的结构事实紧跟 intent(§7.3 L770:count → selected)。
+    if let Some(count) = entry.count {
+        line.push_str(&alloc::format!(", count: {count}"));
+    }
+    // 引用存在时容器行不再重复输出 `selected: true`(同一行不能有两个 selected 键)。
+    let selected_is_reference = if let Some(target) = entry.selected_eid {
+        line.push_str(&alloc::format!(", selected: \"@e{target}\""));
+        true
+    } else {
+        false
+    };
     if let Some([x, y, w, h]) = entry.hit_rect {
         line.push_str(&alloc::format!(", hit_rect: [{x}, {y}, {w}, {h}]"));
     }
@@ -151,6 +179,9 @@ fn format_entry_body(entry: &CompactEntry) -> String {
         (AxStates::MULTISELECTABLE, "multiselectable"),
     ];
     for (bit, label) in ORDERED {
+        if selected_is_reference && label == "selected" {
+            continue;
+        }
         if entry.states.intersects(bit) {
             line.push_str(", ");
             line.push_str(label);
@@ -173,10 +204,17 @@ fn estimate_tokens(text: &str) -> u32 {
 }
 
 /// 表头行(`共 sel/total 节点`):渲染与 token 预算共用同一份文本。
-fn header_line(selected: u32, total_registered: u32) -> String {
-    alloc::format!(
-        "nodes: # 仅输出交互与语义锚点(共 {selected}/{total_registered} 节点;如需展开请按 NodeId 查询)\n"
-    )
+///
+/// 全量视图按 §7.3 L767 提示用 `root="@eN"` 下钻;下钻视图回显 `root`。
+fn header_line(selected: u32, total_registered: u32, scope: Option<u32>) -> String {
+    match scope {
+        Some(root) => alloc::format!(
+            "nodes: # 仅输出交互与语义锚点(共 {selected}/{total_registered} 节点;root=\"@e{root}\")\n"
+        ),
+        None => alloc::format!(
+            "nodes: # 仅输出交互与语义锚点(共 {selected}/{total_registered} 节点;如需展开某容器请传 root=\"@eN\")\n"
+        ),
+    }
 }
 
 /// 截断时追加的钻取提示行(含 `# ` 前缀与换行)。
@@ -187,7 +225,7 @@ fn drill_hint_line(next_node: NodeId) -> String {
 impl CompactSnapshot {
     /// 渲染为 §7.3 YAML 形制文本(表头含 `共 sel/total 节点` 与钻取提示)。
     pub fn render(&self) -> String {
-        let mut out = header_line(self.selected, self.total_registered);
+        let mut out = header_line(self.selected, self.total_registered, self.scope);
         for entry in &self.nodes {
             out.push_str(&format_entry(entry));
             out.push('\n');
@@ -206,63 +244,205 @@ impl CompactSnapshot {
     }
 }
 
-/// 从语义树投影一次紧凑快照(不带布局矩形)。
-///
-/// 等价于 [`render_compact_with`] 传入恒 `None` 的矩形提供者。
-pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
-    render_compact_with(tree, |_| None)
+/// 投影所需的结构事实:内核节点树的只读视图(无结构时退化为平铺)。
+enum Structure<'a> {
+    Flat,
+    Arena {
+        arena: &'a NodeArena,
+        root: Option<NodeId>,
+    },
 }
 
-/// 从语义树投影一次紧凑快照,交互锚点的 `hit_rect` 取自 `rect_of`。
+impl Structure<'_> {
+    /// 节点是否落在发布作用域内(下钻视图 = 根的子树,含根本身)。
+    fn in_scope(&self, node: NodeId) -> bool {
+        match self {
+            Structure::Flat => true,
+            Structure::Arena { arena, root } => {
+                root.is_none_or(|root| arena.is_ancestor(root, node))
+            }
+        }
+    }
+
+    /// 下钻视图根锚点的 eid(根不是锚点或为全量视图时 `None`)。
+    fn scope_eid(&self, eid_of: &BTreeMap<NodeId, u32>) -> Option<u32> {
+        match self {
+            Structure::Flat => None,
+            Structure::Arena { root, .. } => root.and_then(|root| eid_of.get(&root).copied()),
+        }
+    }
+}
+
+/// 锚点槽位:一遍扫描的产物;`entry` 仅对节点上限内的作用域条目保留完整内容。
+struct Slot {
+    node: NodeId,
+    eid: u32,
+    role: Role,
+    states: AxStates,
+    in_scope: bool,
+    entry: Option<AxEntry>,
+}
+
+/// 列表容器的结构事实。
+#[derive(Clone, Copy, Default)]
+struct ListFacts {
+    count: Option<u32>,
+    selected_eid: Option<u32>,
+}
+
+/// 遍历容器的语义子项:已登记锚点的直接子节点,以及未登记包装层下最近的锚点后代。
 ///
-/// 矩形策略留在内核:仅交互角色向 `rect_of` 取值,`Heading` 与语义容器永不携带。
-/// 双重熔断:节点数超过 [`MAX_COMPACT_NODES`] 或累计 token 超过
-/// [`MAX_COMPACT_TOKENS`] 即截断并记录首个落选节点作为钻取提示。
-pub fn render_compact_with(
-    tree: &AccessibilityTree,
-    mut rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
-) -> CompactSnapshot {
-    let mut snapshot = CompactSnapshot {
-        total_registered: tree.len() as u32,
-        ..CompactSnapshot::default()
+/// 未登记节点不在语义树里(AX-M8 起匿名 `view` 不注册),不阻断父子关系;
+/// 节点树无环,每个节点至多访问一次;逆序入栈以保持左右顺序。
+fn for_each_semantic_child(
+    structure: &Structure<'_>,
+    eid_of: &BTreeMap<NodeId, u32>,
+    parent: NodeId,
+    mut visit: impl FnMut(u32),
+) {
+    let Structure::Arena { arena, .. } = structure else {
+        return;
     };
-    let mut rendered = String::new();
-    for (node, entry) in tree.entries() {
-        if !is_anchor(entry.role) {
+    let mut stack = arena.children(parent).unwrap_or_default();
+    while let Some(child) = stack.pop() {
+        if let Some(&eid) = eid_of.get(&child) {
+            visit(eid);
             continue;
         }
-        let eid = snapshot.selected + 1;
-        if eid > MAX_COMPACT_NODES {
-            snapshot.truncated = true;
-            snapshot.drill_hint = Some(drill_hint(node));
-            break;
+        let mut wrapped = arena.children(child).unwrap_or_default();
+        while let Some(grandchild) = wrapped.pop() {
+            stack.push(grandchild);
         }
-        let interactive = entry.role.is_interactive();
-        let candidate = CompactEntry {
-            eid,
-            node,
-            role: entry.role,
-            name: entry.name,
-            states: entry.states,
-            intent: entry.intent,
-            hit_rect: if interactive { rect_of(node) } else { None },
-            focusable: interactive && !entry.states.intersects(AxStates::DISABLED),
-        };
-        let line = format_entry(&candidate);
-        rendered.push_str(&line);
-        rendered.push('\n');
-        // 预算按发布文本计:条目正文 + 表头 + (截断时的)钻取提示行。
-        let overhead = estimate_tokens(&header_line(eid, snapshot.total_registered))
-            + estimate_tokens(&drill_hint_line(node));
-        if estimate_tokens(&rendered) + overhead > MAX_COMPACT_TOKENS {
-            snapshot.truncated = true;
-            snapshot.drill_hint = Some(drill_hint(node));
-            break;
-        }
-        snapshot.selected = eid;
-        snapshot.nodes.push(candidate);
     }
-    snapshot
+}
+
+/// 投影主体:定锚点与作用域 → 列表容器结构事实 → 按预算发布。
+fn project(
+    tree: &AccessibilityTree,
+    structure: Structure<'_>,
+    mut rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+) -> CompactSnapshot {
+    let total_registered = tree.len() as u32;
+    let mut slots: Vec<Slot> = Vec::new();
+    let mut eid_of: BTreeMap<NodeId, u32> = BTreeMap::new();
+    let mut kept = 0u32;
+    // ① 一遍扫描:eid 取全局序(不截断、不分视图),只保留上限内作用域条目的完整内容。
+    tree.each_entry(|node, entry| {
+        if !is_anchor(entry.role) {
+            return true;
+        }
+        let eid = slots.len() as u32 + 1;
+        let in_scope = structure.in_scope(node);
+        let keep = in_scope && kept < MAX_COMPACT_NODES;
+        if keep {
+            kept += 1;
+        }
+        if in_scope {
+            eid_of.insert(node, eid);
+        }
+        slots.push(Slot {
+            node,
+            eid,
+            role: entry.role,
+            states: entry.states,
+            in_scope,
+            entry: keep.then_some(entry.clone()),
+        });
+        true
+    });
+    // ② 列表容器:条目数含未发布子项;引用仅在恰有一个选中子项时成立。
+    let mut facts = vec![ListFacts::default(); slots.len()];
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.role != Role::List || !slot.in_scope {
+            continue;
+        }
+        let mut count = 0u32;
+        let mut selected: Option<u32> = None;
+        let mut multiple = false;
+        for_each_semantic_child(&structure, &eid_of, slot.node, |child_eid| {
+            count += 1;
+            if let Some(child) = slots.get(child_eid as usize - 1)
+                && child.states.intersects(AxStates::SELECTED)
+                && !multiple
+            {
+                match selected {
+                    Some(_) => multiple = true,
+                    None => selected = Some(child_eid),
+                }
+            }
+        });
+        facts[index] = ListFacts {
+            count: (count > 0).then_some(count),
+            selected_eid: if multiple { None } else { selected },
+        };
+    }
+    let scope = structure.scope_eid(&eid_of);
+    // 矩形只对保留完整内容的交互条目取一次,两遍发布共用。
+    let rects: Vec<Option<[i32; 4]>> = slots
+        .iter()
+        .map(|slot| {
+            if slot.entry.is_some() && slot.role.is_interactive() {
+                rect_of(slot.node)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let publish = |valid_ref: &dyn Fn(u32) -> bool| {
+        let mut snapshot = CompactSnapshot {
+            total_registered,
+            scope,
+            ..CompactSnapshot::default()
+        };
+        let mut rendered = String::new();
+        for (index, slot) in slots.iter().enumerate() {
+            if !slot.in_scope {
+                continue;
+            }
+            let Some(src) = slot.entry.as_ref() else {
+                snapshot.truncated = true;
+                snapshot.drill_hint = Some(drill_hint(slot.node));
+                break;
+            };
+            let candidate = CompactEntry {
+                eid: slot.eid,
+                node: slot.node,
+                role: slot.role,
+                name: src.name.clone(),
+                states: slot.states,
+                intent: src.intent,
+                count: facts[index].count,
+                selected_eid: facts[index]
+                    .selected_eid
+                    .filter(|target| valid_ref(*target)),
+                hit_rect: rects[index],
+                focusable: slot.role.is_interactive()
+                    && !slot.states.intersects(AxStates::DISABLED),
+            };
+            let ordinal = snapshot.selected + 1;
+            rendered.push_str(&format_entry(&candidate));
+            rendered.push('\n');
+            // 预算按发布文本计:条目正文 + 表头 + (截断时的)钻取提示行。
+            let overhead = estimate_tokens(&header_line(ordinal, total_registered, scope))
+                + estimate_tokens(&drill_hint_line(slot.node));
+            if estimate_tokens(&rendered) + overhead > MAX_COMPACT_TOKENS {
+                snapshot.truncated = true;
+                snapshot.drill_hint = Some(drill_hint(slot.node));
+                break;
+            }
+            snapshot.selected = ordinal;
+            snapshot.nodes.push(candidate);
+        }
+        snapshot
+    };
+    let snapshot = publish(&|_target| true);
+    if !snapshot.truncated {
+        return snapshot;
+    }
+    // ③ 截断后的第二遍:引用目标必须落在第一遍的发布集合内——去掉引用只会让
+    // 文本变短,截断点只会后移,两遍即一致(不输出悬空引用)。
+    let published: Vec<u32> = snapshot.nodes.iter().map(|entry| entry.eid).collect();
+    publish(&|target| published.contains(&target))
 }
 
 /// 截断钻取提示(L516:按子树 `NodeId` 的精确查询提示)。
@@ -272,6 +452,40 @@ fn drill_hint(next_node: NodeId) -> String {
         next_node.index,
         next_node.generation
     )
+}
+
+/// 从语义树投影一次紧凑快照(不带布局矩形)。
+///
+/// 等价于 [`render_compact_with`] 传入恒 `None` 的矩形提供者。
+pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
+    render_compact_with(tree, |_| None)
+}
+
+/// 从语义树投影一次紧凑快照,交互锚点的 `hit_rect` 取自 `rect_of`。
+///
+/// 无节点树结构:容器条目不带 `count` / `selected` 引用(需要结构时用
+/// [`render_compact_from`])。矩形策略留在内核:仅交互角色向 `rect_of` 取值,
+/// `Heading` 与语义容器永不携带。双重熔断:节点数超过 [`MAX_COMPACT_NODES`]
+/// 或累计 token 超过 [`MAX_COMPACT_TOKENS`] 即截断并记录首个落选节点作为钻取提示。
+pub fn render_compact_with(
+    tree: &AccessibilityTree,
+    rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+) -> CompactSnapshot {
+    project(tree, Structure::Flat, rect_of)
+}
+
+/// 带节点树结构投影紧凑快照:`Role::List` 容器携带 `count` 与选中项引用。
+///
+/// `root` 为 `Some` 时只发布该节点子树内的锚点(含根本身),表头回显
+/// `root="@eN"`;eid 沿用全局编号,全量视图、下钻视图与 `selected: "@eK"`
+/// 引用指向同一节点。节点上限与 token 预算在发布范围内计算。
+pub fn render_compact_from(
+    arena: &NodeArena,
+    tree: &AccessibilityTree,
+    root: Option<NodeId>,
+    rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+) -> CompactSnapshot {
+    project(tree, Structure::Arena { arena, root }, rect_of)
 }
 
 impl CompactProjector {
@@ -286,7 +500,22 @@ impl CompactProjector {
         tree: &AccessibilityTree,
         rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
     ) -> Projection {
-        let current = render_compact_with(tree, rect_of);
+        self.finish(render_compact_with(tree, rect_of))
+    }
+
+    /// 带节点树结构投影一轮(规则同 [`render_compact_from`];`root` 传 `None` 即全量)。
+    pub fn snapshot_from(
+        &mut self,
+        arena: &NodeArena,
+        tree: &AccessibilityTree,
+        root: Option<NodeId>,
+        rect_of: impl FnMut(NodeId) -> Option<[i32; 4]>,
+    ) -> Projection {
+        self.finish(render_compact_from(arena, tree, root, rect_of))
+    }
+
+    /// 记录本轮快照并产出相对上一轮的增量。
+    fn finish(&mut self, current: CompactSnapshot) -> Projection {
         let diff = self.last.as_ref().map(|last| render_diff(last, &current));
         self.last = Some(current.clone());
         Projection {
@@ -364,6 +593,7 @@ impl CompactDiff {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::InsertPos;
 
     fn node(index: u32) -> NodeId {
         NodeId {
@@ -703,5 +933,231 @@ mod tests {
         let diff = second.diff.expect("second projection carries diff");
         assert_eq!(diff.added.len(), 1);
         assert_eq!(second.snapshot.selected, second.snapshot.nodes.len() as u32);
+    }
+
+    /// 节点树 + 语义树夹具:节点按创建序挂到父节点下,可选登记语义。
+    struct Fixture {
+        arena: NodeArena,
+        tree: AccessibilityTree,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                arena: NodeArena::new(),
+                tree: AccessibilityTree::default(),
+            }
+        }
+
+        fn node(&mut self, parent: Option<NodeId>, role: Option<(Role, &str)>) -> NodeId {
+            let node = self.arena.create_node();
+            if let Some(parent) = parent {
+                self.arena
+                    .insert_child(parent, node, InsertPos::Append)
+                    .unwrap();
+            }
+            if let Some((role, name)) = role {
+                self.tree.register(node, role, name.to_string()).unwrap();
+            }
+            node
+        }
+
+        fn render(&self, root: Option<NodeId>) -> String {
+            render_compact_from(&self.arena, &self.tree, root, |_| None).render()
+        }
+    }
+
+    #[test]
+    fn list_container_renders_count_and_selected_reference() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        fx.node(Some(list), Some((Role::ListItem, "FormaUI Core")));
+        let second = fx.node(Some(list), Some((Role::ListItem, "FormaUI DSL")));
+        fx.node(Some(list), Some((Role::ListItem, "FormaUI AX")));
+        fx.tree.update_states(second, AxStates::SELECTED).unwrap();
+
+        let text = fx.render(None);
+
+        assert!(
+            text.contains(
+                "\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: \"@e3\" }"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"@e3\": { role: list_item, name: \"FormaUI DSL\", selected: true }"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn count_skips_unregistered_wrappers() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "收件箱")));
+        for name in ["第一封", "第二封"] {
+            // 匿名行容器:未登记,不在语义树里,不应阻断计数。
+            let row = fx.node(Some(list), None);
+            fx.node(Some(row), Some((Role::ListItem, name)));
+        }
+
+        let text = fx.render(None);
+
+        assert!(
+            text.contains("\"@e1\": { role: list, name: \"收件箱\", count: 2 }"),
+            "{text}"
+        );
+        assert!(!text.contains("selected"), "{text}");
+    }
+
+    #[test]
+    fn multi_selection_omits_selected_reference() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        let first = fx.node(Some(list), Some((Role::ListItem, "甲")));
+        let second = fx.node(Some(list), Some((Role::ListItem, "乙")));
+        fx.tree.update_states(first, AxStates::SELECTED).unwrap();
+        fx.tree.update_states(second, AxStates::SELECTED).unwrap();
+
+        let text = fx.render(None);
+
+        assert!(
+            text.contains("\"@e1\": { role: list, name: \"项目列表\", count: 2 }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"@e2\": { role: list_item, name: \"甲\", selected: true }"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"@e3\": { role: list_item, name: \"乙\", selected: true }"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn count_counts_items_beyond_node_cap() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "长列表")));
+        let mut items = Vec::new();
+        for index in 0..200 {
+            let name = alloc::format!("条目{index}");
+            items.push(fx.node(Some(list), Some((Role::ListItem, &name))));
+        }
+        fx.tree
+            .update_states(items[199], AxStates::SELECTED)
+            .unwrap();
+
+        // 选中项在节点上限之外:条目数仍完整,引用不得悬空。
+        let snapshot = render_compact_from(&fx.arena, &fx.tree, None, |_| None);
+        assert!(snapshot.truncated);
+        let list_line = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.node == list)
+            .unwrap();
+        assert_eq!(list_line.count, Some(200));
+        assert_eq!(list_line.selected_eid, None);
+
+        // 选中项在上限之内:引用保留,指向全局 eid(先清掉上限外那项的选中位)。
+        fx.tree
+            .update_states(items[199], AxStates::default())
+            .unwrap();
+        fx.tree.update_states(items[3], AxStates::SELECTED).unwrap();
+        let text = fx.render(None);
+        assert!(
+            text.contains(
+                "\"@e1\": { role: list, name: \"长列表\", count: 200, selected: \"@e5\" }"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn scoped_view_keeps_global_eids() {
+        let mut fx = Fixture::new();
+        fx.node(None, Some((Role::Heading, "收件箱")));
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        let first = fx.node(Some(list), Some((Role::ListItem, "FormaUI Core")));
+        let second = fx.node(Some(list), Some((Role::ListItem, "FormaUI DSL")));
+        fx.node(None, Some((Role::Button, "归档")));
+
+        let full = render_compact_from(&fx.arena, &fx.tree, None, |_| None);
+        let scoped = render_compact_from(&fx.arena, &fx.tree, Some(list), |_| None);
+        let text = scoped.render();
+
+        assert_eq!(full.selected, 5);
+        assert_eq!(scoped.total_registered, 5);
+        assert_eq!(scoped.scope, Some(2));
+        assert_eq!(
+            scoped
+                .nodes
+                .iter()
+                .map(|entry| entry.eid)
+                .collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert_eq!(
+            scoped
+                .nodes
+                .iter()
+                .map(|entry| entry.node)
+                .collect::<Vec<_>>(),
+            vec![list, first, second]
+        );
+        assert!(
+            text.starts_with("nodes: # 仅输出交互与语义锚点(共 3/5 节点;root=\"@e2\")"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"@e2\": { role: list, name: \"项目列表\", count: 2 }"),
+            "{text}"
+        );
+        assert!(!text.contains("归档"), "{text}");
+        assert!(!text.contains("收件箱"), "{text}");
+    }
+
+    #[test]
+    fn without_structure_count_is_omitted() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        let item = fx.node(Some(list), Some((Role::ListItem, "FormaUI Core")));
+        fx.tree.update_states(item, AxStates::SELECTED).unwrap();
+
+        let text = render_compact_with(&fx.tree, |_| None).render();
+
+        assert!(
+            text.contains("\"@e1\": { role: list, name: \"项目列表\" }"),
+            "{text}"
+        );
+        assert!(!text.contains("count:"), "{text}");
+        assert!(!text.contains("selected: \""), "{text}");
+    }
+
+    #[test]
+    fn selection_move_appears_in_diff() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        let first = fx.node(Some(list), Some((Role::ListItem, "甲")));
+        let second = fx.node(Some(list), Some((Role::ListItem, "乙")));
+        let mut projector = CompactProjector::default();
+        projector.snapshot_from(&fx.arena, &fx.tree, None, |_| None);
+
+        fx.tree.update_states(first, AxStates::SELECTED).unwrap();
+        let selected = projector.snapshot_from(&fx.arena, &fx.tree, None, |_| None);
+        let mut changed = changed_nodes(selected.diff.as_ref().unwrap());
+        changed.sort();
+        assert_eq!(changed, vec![list, first]);
+
+        fx.tree.update_states(first, AxStates::default()).unwrap();
+        fx.tree.update_states(second, AxStates::SELECTED).unwrap();
+        let moved = projector.snapshot_from(&fx.arena, &fx.tree, None, |_| None);
+        let mut changed = changed_nodes(moved.diff.as_ref().unwrap());
+        changed.sort();
+        assert_eq!(changed, vec![list, first, second]);
+    }
+
+    /// 增量里内容变更的节点集合(未排序)。
+    fn changed_nodes(diff: &CompactDiff) -> Vec<NodeId> {
+        diff.changed.iter().map(|entry| entry.node).collect()
     }
 }

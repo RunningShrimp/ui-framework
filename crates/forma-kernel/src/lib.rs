@@ -43,7 +43,8 @@ pub use tree::{InsertPos, NodeArena};
 pub use accesskit::{AccessibilityTree, AxEntry, AxStates, Role, TreeUpdate};
 pub use compact::{
     CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
-    MAX_COMPACT_TOKENS, Projection, render_compact, render_compact_with, render_diff,
+    MAX_COMPACT_TOKENS, Projection, render_compact, render_compact_from, render_compact_with,
+    render_diff,
 };
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{

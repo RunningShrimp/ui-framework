@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use forma_kernel::compact::{CompactSnapshot, render_compact_with, render_diff};
+use forma_kernel::compact::{CompactSnapshot, render_compact_from, render_diff};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AxStates, DirtyFlags, EventBus, EventType, FormaError,
     FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId,
@@ -1731,7 +1731,7 @@ impl FrameEngine {
     /// 节点的命中矩形 `[x, y, w, h]`(逻辑像素取整,相对根节点;core-engine §7.3 L773)。
     ///
     /// 取帧末取整布局盒;节点尚未布局(或已移除)时为 `None`。这是纯几何查询,
-    /// 是否进入快照由 [`render_compact_with`] 的角色策略决定。
+    /// 是否进入快照由紧凑投影(`forma_kernel::compact`)的角色策略决定。
     #[must_use]
     pub fn hit_rect(&self, node: NodeId) -> Option<[i32; 4]> {
         self.cache.final_layout(node).map(|layout| {
@@ -1744,13 +1744,15 @@ impl FrameEngine {
         })
     }
 
-    /// 当前 `@eN` 紧凑快照(交互锚点带 `hit_rect`;core-engine §7.3)。
+    /// 当前 `@eN` 紧凑快照(交互锚点带 `hit_rect`,列表容器带 `count` 与
+    /// 选中项引用;core-engine §7.3 L770–773)。
     ///
     /// 唯一的投影函数:P7 发布与 MCP 的 `@eN` 反查共用,保证帧末快照与
-    /// 随后的 `@eN` 解析指向同一节点(矩形会改变 token 截断点)。
+    /// 随后的 `@eN` 解析指向同一节点(矩形会改变 token 截断点)。结构事实取自
+    /// 节点树 `self.tree`。
     #[must_use]
     pub fn compact_snapshot(&self) -> CompactSnapshot {
-        render_compact_with(&self.ax, |node| self.hit_rect(node))
+        render_compact_from(&self.tree, &self.ax, None, |node| self.hit_rect(node))
     }
 
     /// 回读最近一帧像素(全帧);后端不支持时返回 `CapabilityDenied`。
@@ -2418,7 +2420,8 @@ mod tests {
         assert!(!list.focusable, "语义容器不可聚焦");
         let rendered = snapshot.render();
         assert!(
-            rendered.contains("\"@e1\": { role: list, name: \"按钮列表\" }"),
+            // AX-M13 起列表容器另带条目数(本例三个按钮即三个语义子项)。
+            rendered.contains("\"@e1\": { role: list, name: \"按钮列表\", count: 3 }"),
             "{rendered}"
         );
         let button = snapshot
@@ -2464,6 +2467,40 @@ mod tests {
         assert_eq!(entry.hit_rect, Some([100, 0, 50, 30]));
         let orphan = engine.tree.create_node();
         assert_eq!(engine.hit_rect(orphan), None, "未布局节点无矩形");
+    }
+
+    #[test]
+    fn p7_publishes_container_count_and_selection() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        engine.ax.register(root, Role::List, "按钮列表").unwrap();
+        engine
+            .ax
+            .update_states(buttons[1], forma_kernel::AxStates::SELECTED)
+            .unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _ = graph.owner();
+        let report = engine.tick(&graph, root).unwrap();
+        assert!(
+            report.compact_rendered.contains(
+                "\"@e1\": { role: list, name: \"按钮列表\", count: 3, selected: \"@e3\" }"
+            ),
+            "{}",
+            report.compact_rendered
+        );
+        // 下钻视图与全量视图共用全局 eid 与同一个投影函数。
+        let scoped = forma_kernel::compact::render_compact_from(
+            &engine.tree,
+            &engine.ax,
+            Some(root),
+            |_| None,
+        );
+        let scoped = scoped.render();
+        assert!(
+            scoped.starts_with("nodes: # 仅输出交互与语义锚点(共 4/4 节点;root=\"@e1\")"),
+            "{scoped}"
+        );
+        assert!(scoped.contains("count: 3, selected: \"@e3\""), "{scoped}");
     }
 
     // AX-M11 §4:锚点位移(行首插入占位块)后,矩形随布局更新并进 Diff 的 changed。

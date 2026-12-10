@@ -71,6 +71,6 @@
 
 ## 6. 未做(登记)
 
-- **AX-M13 · 容器的 `count` 与 `selected` 引用**:样例的 `listbox … count: 12, selected: "@e4"` 需要语义树知道父子结构与选中项;`AccessibilityTree` 目前只有平铺条目与节点级状态位(`AxStates::SELECTED` 已能表达 `option` 的 `selected: true`)。需先定结构发布口径(由帧循环在 P7 发布父子关系),再做引用渲染。
+- **AX-M13 · 容器的 `count` 与 `selected` 引用**:样例的 `listbox … count: 12, selected: "@e4"` 需要语义树知道父子结构与选中项;`AccessibilityTree` 目前只有平铺条目与节点级状态位(`AxStates::SELECTED` 已能表达 `option` 的 `selected: true`)。需先定结构发布口径(由帧循环在 P7 发布父子关系),再做引用渲染。**已由 AX-M13 关闭**(结构直接取内核节点树,语义树保持平铺;`count`、`selected: "@eN"` 引用与 `inspect_tree` 的 `root` 下钻均已落地),见 `PHASE-3-AX-M13-CONTAINER-STRUCTURE.md`。
 - `Image` 进不进锚点:样例未覆盖;按 §6.3.1 的 token 约束暂不纳入,等出现带可访问名的图片语义需求时再定。
 - role 名沿用内核 `Display`(`list`/`list_item`/`tab_panel`),与样例的 ARIA 名(`listbox`/`option`)不同——快照是自有形制,键名以 `Role` 的显示名为准,不做别名层。

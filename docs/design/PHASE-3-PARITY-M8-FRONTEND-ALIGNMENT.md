@@ -76,4 +76,4 @@
 - 规范样例(core-engine §7.3 L770–772)把 `role: listbox, name: "项目列表"` 与 `role: option` 作为条目输出,下钻提示里的 `root="@e3"` 指向的正是列表容器。按现行规则该容器没有条目,Agent 无从得知可下钻的容器 `@eN`。
 - 两侧行为一致(差距在内核规则,不在某个前端),不影响对拍结论。
 - 处理:不在本轮范围(本轮只动 TS 注册时机与对拍测试,不改内核)。列为下一里程碑 AX-M12:扩展锚点规则,补预算与增量 Diff 回归,设计文档先行。
-- 后续:**已由 AX-M12 关闭**(锚点 = 交互角色 ∪ `Heading` ∪ `List`/`ListItem`/`Navigation`/`TabPanel`/`Dialog`,对拍 M9 两侧全文相等),见 `PHASE-3-AX-M12-SEMANTIC-CONTAINER-ANCHORS.md`;容器的 `count` 与 `selected: "@eN"` 引用仍登记为 AX-M13。
+- 后续:**已由 AX-M12 关闭**(锚点 = 交互角色 ∪ `Heading` ∪ `List`/`ListItem`/`Navigation`/`TabPanel`/`Dialog`,对拍 M9 两侧全文相等),见 `PHASE-3-AX-M12-SEMANTIC-CONTAINER-ANCHORS.md`;容器的 `count` 与 `selected: "@eN"` 引用登记为 AX-M13,现已关闭,见 `PHASE-3-AX-M13-CONTAINER-STRUCTURE.md`。

@@ -74,8 +74,8 @@ impl AxServer {
         vec![
             tool_spec(
                 TOOL_INSPECT_TREE,
-                "Inspect the @eN compact semantic tree (interactive anchors + headings).",
-                r#"{"type":"object","properties":{"diff":{"type":"boolean"},"interactive_only":{"type":"boolean"}}}"#,
+                "Inspect the @eN compact semantic tree (interactive anchors + semantic containers). Pass root=\"@eN\" to publish one subtree.",
+                r#"{"type":"object","properties":{"diff":{"type":"boolean"},"interactive_only":{"type":"boolean"},"root":{"type":"string"}}}"#,
                 RiskTier::ReadOnly,
             ),
             tool_spec(
@@ -457,43 +457,68 @@ fn inspect_tree(
     payload: &PayloadValue,
 ) -> Result<PayloadValue, FormaError> {
     let map = as_map(payload)?;
-    if map.contains_key("root") {
-        return Err(denied("root drill-down is AX-M2"));
-    }
-    let diff = param_bool(map, "diff");
+    let diff_wanted = param_bool(map, "diff");
     let interactive_only = param_bool(map, "interactive_only");
-    let projection = server
-        .projector
-        .snapshot_with(&ctx.engine.ax, |node| ctx.engine.hit_rect(node));
-    let mut snapshot = projection.snapshot.clone();
+    // 下钻(AX-M13,core-engine §7.3):先按全量投影反查节点(与 `@eN` 反查同源),
+    // 再只发布该子树;预算在视图内重算,eid 仍是全局序。下钻不触碰增量状态——
+    // 投影器记录的上一帧必须是全量视图,否则下一帧全量 Diff 会拿子树来比。
+    let scoped = match map.get("root") {
+        Some(PayloadValue::Str(target)) => {
+            let node = node_for_eid(ctx, parse_eid(target)?)?;
+            if ctx.engine.tree.children(node).is_err() {
+                return Err(denied(format!(
+                    "compact anchor `{target}` is detached from the node tree"
+                )));
+            }
+            Some((target.clone(), node))
+        }
+        Some(_) => return Err(denied("`root` must be \"@eN\"")),
+        None => None,
+    };
+    // 增量 Diff 只对全量视图有意义:与 `root` 同现时忽略 `diff`。
+    let diff = diff_wanted && scoped.is_none();
+    let (mut snapshot, diff_text) = match scoped {
+        Some((_, node)) => (
+            forma_kernel::compact::render_compact_from(
+                &ctx.engine.tree,
+                &ctx.engine.ax,
+                Some(node),
+                |node| ctx.engine.hit_rect(node),
+            ),
+            None,
+        ),
+        None => {
+            let projection =
+                server
+                    .projector
+                    .snapshot_from(&ctx.engine.tree, &ctx.engine.ax, None, |node| {
+                        ctx.engine.hit_rect(node)
+                    });
+            let diff_text = match projection.diff.as_ref() {
+                Some(d) if diff && !is_empty(d) => Some(d.render()),
+                _ => None,
+            };
+            (projection.snapshot, diff_text)
+        }
+    };
     if interactive_only {
         snapshot.nodes.retain(|e| e.role.is_interactive());
     }
-    let text = if diff {
-        match projection.diff.as_ref() {
-            Some(d) if !is_empty(d) => d.render(),
-            _ => snapshot.render(),
-        }
-    } else {
-        snapshot.render()
-    };
+    let text = diff_text.clone().unwrap_or_else(|| snapshot.render());
     let mut out = untrusted(text);
     out.insert(
         "node_count".into(),
         PayloadValue::Num(snapshot.nodes.len() as f64),
     );
-    out.insert(
-        "truncated".into(),
-        PayloadValue::Bool(projection.snapshot.truncated),
-    );
+    out.insert("truncated".into(), PayloadValue::Bool(snapshot.truncated));
     out.insert(
         "token_estimate".into(),
-        PayloadValue::Num(f64::from(projection.snapshot.token_estimate())),
+        PayloadValue::Num(f64::from(snapshot.token_estimate())),
     );
-    out.insert(
-        "diff".into(),
-        PayloadValue::Bool(diff && projection.diff.is_some()),
-    );
+    out.insert("diff".into(), PayloadValue::Bool(diff_text.is_some()));
+    if let Some((target, _)) = scoped {
+        out.insert("root".into(), PayloadValue::Str(target));
+    }
     Ok(PayloadValue::Map(out))
 }
 
@@ -1306,8 +1331,9 @@ mod tests {
         };
         match tree.get("untrusted_text") {
             Some(PayloadValue::Str(text)) => {
+                // AX-M13 起列表容器另带语义子项数。
                 assert!(
-                    text.contains("\"@e1\": { role: list, name: \"卡片列表\" }"),
+                    text.contains("\"@e1\": { role: list, name: \"卡片列表\", count: 1 }"),
                     "{text}"
                 );
                 assert!(
@@ -1336,6 +1362,122 @@ mod tests {
         };
         assert!(matches!(bounds.get("width"), Some(PayloadValue::Num(w)) if *w == 100.0));
         assert!(matches!(bounds.get("height"), Some(PayloadValue::Num(h)) if *h == 100.0));
+    }
+
+    // AX-M13:`root="@eN"` 只发布该子树,eid 保持全局序,且不改动增量基线。
+    #[test]
+    fn inspect_tree_root_drills_into_container() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::List, "卡片列表").unwrap();
+        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("root", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(tree) = out else {
+            panic!("object expected");
+        };
+        assert_eq!(
+            tree.get("root"),
+            Some(&PayloadValue::Str("@e1".into())),
+            "输出回显下钻根"
+        );
+        assert!(
+            matches!(tree.get("diff"), Some(PayloadValue::Bool(false))),
+            "下钻视图不产生增量: {tree:?}"
+        );
+        match tree.get("untrusted_text") {
+            Some(PayloadValue::Str(text)) => {
+                assert!(text.contains("root=\"@e1\""), "{text}");
+                assert!(
+                    text.contains("\"@e1\": { role: list, name: \"卡片列表\", count: 1 }"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("\"@e2\": { role: list_item, name: \"卡片 B\" }"),
+                    "{text}"
+                );
+            }
+            other => panic!("untrusted_text missing: {other:?}"),
+        }
+        // 下钻不改变增量基线:随后的全量查询没有 Diff,也不回显 root。
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("diff", PayloadValue::Bool(true))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(full) = out else {
+            panic!("object expected");
+        };
+        assert!(!full.contains_key("root"), "{full:?}");
+        assert!(
+            matches!(full.get("diff"), Some(PayloadValue::Bool(false))),
+            "{full:?}"
+        );
+    }
+
+    // AX-M13:未知或格式非法的 root 被拒,不回退成全量视图。
+    #[test]
+    fn inspect_tree_rejects_unknown_root() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::List, "卡片列表").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        for bad in ["@e9", "e1", "1"] {
+            let err = server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_TREE,
+                    &map(&[("root", PayloadValue::Str(bad.into()))]),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, FormaError::CapabilityDenied { .. }),
+                "{bad}: {err:?}"
+            );
+        }
+        let err = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_TREE,
+                &map(&[("root", PayloadValue::Num(1.0))]),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
     }
 
     // AX-M10:inspect_node 带出意图镜像,破坏性节点对 Agent 可见。

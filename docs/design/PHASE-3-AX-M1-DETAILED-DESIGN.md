@@ -67,11 +67,13 @@ impl AxServer {
 
 | 工具 | RiskTier | 参数 | 输出（Map 键） | 错误 |
 | --- | --- | --- | --- | --- |
-| `forma/inspect_tree` | ReadOnly | `diff: Bool`、`root: Str`（M1 仅接受根）、`interactive_only: Bool` | `untrusted_text`、`node_count`、`truncated`、`token_estimate`、`boundary` | 参数错 → `CapabilityDenied` |
+| `forma/inspect_tree` | ReadOnly | `diff: Bool`、`root: Str`（`@eN`；原「M1 仅接受根」口径已作废，见表下留痕）、`interactive_only: Bool` | `untrusted_text`、`node_count`、`truncated`、`token_estimate`、`boundary`、下钻时 `root` | 参数错 → `CapabilityDenied` |
 | `forma/inspect_node` | ReadOnly | `target: Str`（`@eN` 或裸 NodeId 数字） | `untrusted_text`、`role`、`name`、`states`、`bounds{left,top,width,height}`、`focusable`、`interactive`、`boundary` | 未命中/非法 → `CapabilityDenied` |
 | `forma/dispatch_input` | ReversibleMutation | `kind`（click/type/key/hover）、`target`、`text`、`at[x,y]` | `frame`、`passes`、`hits` | 审批盾拦截 → `SyntheticInputBlocked`；参数错 → `CapabilityDenied` |
 | `forma/invoke_agent_action` | Destructive（由动作声明） | `action`、`payload` | 挂起时 `approval_required`、`request_id`、`action`；执行时透传动作结果 | 未注册 → `CapabilityDenied`；队列满 → `ApprovalQueueFull` |
 | `forma/escalate_to_human` | ReadOnly | `question`、`options[List]` | `question`、`options`、`status="pending_human"`、`boundary` | 参数错 → `CapabilityDenied` |
+
+> 作废留痕(2026-10 → 2026-12-10,AX-M13):本表 `root: Str`(M1 仅接受根)与实现里的 `root drill-down is AX-M2` 占位均已作废,原因是规范 core-engine §7.3 L767 与治理规范 L216 要求 `root="@e3"` 直接发布该容器的子树,而不是只接受根或一律拒绝;现由 AX-M13 实现,见 `PHASE-3-AX-M13-CONTAINER-STRUCTURE.md`。
 
 **`inspect_tree` 细节**：`render_compact(self.engine.ax())`（engine 的 ax 语义树在 tick 内已同步）→ `CompactSnapshot`；`diff=true` 时用 server 侧 `last_compact` 调 `render_diff` 并把 `+/-` 行作为 `untrusted_text` 返回，随后更新缓存。`interactive_only=true` 时在渲染前过滤为交互节点子集（复用 `Role::is_interactive`）。
 

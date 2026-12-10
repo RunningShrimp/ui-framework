@@ -55,11 +55,14 @@ struct Props {
     value: Option<String>,
     /// 选中态(M8;复选/单选)。
     checked: Option<bool>,
+    /// 选中位(AX-M13;列表子项等语义节点,落为 `selected: true`)。
+    selected: Option<bool>,
     /// 禁用态(M8)。
     disabled: Option<bool>,
     /// 无障碍名(M8;交互节点必填)。
     name: Option<String>,
-    /// 文本语义角色(`title`/`body`/`caption`)。
+    /// 语义角色:文本节点取 `title`/`body`/`caption`;`view` 取无障碍角色
+    /// (如 `list`/`listitem`,AX-M13),与 DSL 的 `Element::new(role, name)` 同构。
     role: Option<String>,
     /// 主轴对齐(`start`/`center`/`end`/`space_between`)。
     justify: Option<String>,
@@ -300,6 +303,9 @@ impl BridgeState {
             if props.disabled == Some(true) {
                 states = states.union(AxStates::DISABLED);
             }
+            if props.selected == Some(true) {
+                states = states.union(AxStates::SELECTED);
+            }
             if let Err(err) = self.engine.ax.register(node, role, &label) {
                 return self.fail_err(&err);
             }
@@ -333,6 +339,19 @@ impl BridgeState {
             // 按钮的 AccessibleName 由 JS 侧 setAccessible/setText 补齐;
             // 此处注册交互角色会触发 P2 校验,故先按 Generic 占位。
             if let Err(err) = self.engine.ax.register(node, Role::Generic, "") {
+                return self.fail_err(&err);
+            }
+        } else if let Some(role) = props.role.as_deref().and_then(parse_role) {
+            // 带语义角色的 view:角色、名与选中位同一次声明。内核 `register`
+            // 会重置状态位,后到的 `setAccessible` 留不住 `selected`,故不走
+            // 「先建后设」;DSL 侧对应 `Element::new(role, name)`。
+            let name = props.name.clone().unwrap_or_default();
+            if let Err(err) = self.engine.ax.register(node, role, &name) {
+                return self.fail_err(&err);
+            }
+            if props.selected == Some(true)
+                && let Err(err) = self.engine.ax.update_states(node, AxStates::SELECTED)
+            {
                 return self.fail_err(&err);
             }
         } else if let Some(name) = props.name.filter(|name| !name.is_empty()) {
@@ -984,6 +1003,43 @@ mod tests {
         let h = state.create_node("view", "{bad json");
         assert!((h + 1.0).abs() < f64::EPSILON);
         assert!(state.last_error.is_some());
+    }
+
+    #[test]
+    fn create_node_accepts_selected_prop() {
+        let mut state = BridgeState::new(160, 120);
+        let item = state.create_node(
+            "view",
+            r#"{"name":"FormaUI Core","role":"listitem","selected":true,"width":104}"#,
+        );
+        assert!(item > 0.0, "{:?}", state.last_error);
+        let node = state.handles.get(&1).copied().unwrap();
+        assert_eq!(state.engine.ax.role(node).unwrap(), Role::ListItem);
+        assert_eq!(state.engine.ax.name(node).unwrap(), "FormaUI Core");
+        assert!(
+            state
+                .engine
+                .ax
+                .states(node)
+                .unwrap()
+                .intersects(AxStates::SELECTED),
+            "selected prop 落为 SELECTED 状态位"
+        );
+        // 未声明 selected 的同角色节点不带选中位。
+        let other = state.create_node(
+            "view",
+            r#"{"name":"FormaUI Harness","role":"listitem","width":104}"#,
+        );
+        assert!(other > 0.0, "{:?}", state.last_error);
+        let other = state.handles.get(&2).copied().unwrap();
+        assert!(
+            !state
+                .engine
+                .ax
+                .states(other)
+                .unwrap()
+                .intersects(AxStates::SELECTED)
+        );
     }
 
     #[test]

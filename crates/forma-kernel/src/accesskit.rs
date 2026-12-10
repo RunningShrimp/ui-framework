@@ -402,6 +402,18 @@ impl AccessibilityTree {
             .map(|(node, entry)| (*node, entry.clone()))
     }
 
+    /// 按注册序回调全部条目的引用形态(仅供 crate 内的只读投影使用)。
+    ///
+    /// 回调返回 `false` 提前终止遍历;引用不得外逃到回调之外——
+    /// 公共面仍只提供 owned 的 [`Self::entries`](Flat Rust for Agents)。
+    pub(crate) fn each_entry(&self, mut visit: impl FnMut(NodeId, &AxEntry) -> bool) {
+        for (node, entry) in &self.entries {
+            if !visit(*node, entry) {
+                break;
+            }
+        }
+    }
+
     /// 取走并清空 P7 增量更新包(`changed` 剔除已注销节点;无变更返回 `None`)。
     ///
     /// 焦点仅在窗口内变更过才随包投递,取走后焦点位复位(持久状态不重报)。
