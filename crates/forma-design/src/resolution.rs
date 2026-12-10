@@ -154,15 +154,30 @@ pub fn backdrop_for_material(
 /// 遮罩再浓也不能掩埋被保护的内容本身。
 pub const SCRIM_ALPHA_CEILING: f32 = 0.8;
 
-/// EI-02 自适应 Scrim 决策函数(platform-design-languages L333/L352):
-/// 实测 APCA 对比度 `measured_lc` 跌破目标 `target_lc` 时,按差额比例抬升
-/// 背板遮罩不透明度,直至实测拉回目标(L320 样例:`Lc 48` → 目标 75)。
+/// 采样桥接(EI02-LOOP-M1):把内核 `RenderBackend::sample_luminance_stats`
+/// 的实测对比度直接接入 scrim 决策,语义与 [`scrim_alpha_for`] 逐位一致
+/// (取 `stats.contrast` 为 measured Lc)。
+///
+/// # 参数
+/// - `stats`:渲染后端回读的区域亮度统计(EI-02 护栏数据源);
+/// - `target_lc` / `base_alpha`:语义同 [`scrim_alpha_for`]。
+#[must_use]
+pub fn scrim_alpha_from_stats(
+    stats: forma_kernel::LuminanceStats,
+    target_lc: f32,
+    base_alpha: f32,
+) -> f32 {
+    scrim_alpha_for(stats.contrast, target_lc, base_alpha)
+}
+
+/// 自适应 Scrim 决策(EI-02,platform §4 L352「按差额注入」):
 ///
 /// - 达标 → 原样返回 `base_alpha`,不加雾;
 /// - 未达标 → `base + (上限 - base) × deficit_ratio`,clamp 到 `[0, 上限]`;
 /// - 对比度不可测(`measured_lc <= 0` 或 `target_lc <= 0`)→ 返回上限:
 ///   EI-02 是可读性红线,不可测时宁可过保护;
-/// - `base_alpha < 0` 按 0 处理。纯函数、确定性;实测值与绘制由渲染管线接线(M2)。
+/// - `base_alpha < 0` 按 0 处理。纯函数、确定性;实测值采样见
+///   `RenderBackend::sample_luminance_stats`,桥接见 [`scrim_alpha_from_stats`]。
 #[must_use]
 pub fn scrim_alpha_for(measured_lc: f32, target_lc: f32, base_alpha: f32) -> f32 {
     if measured_lc <= 0.0 || target_lc <= 0.0 {
@@ -571,7 +586,7 @@ mod tests {
 #[cfg(test)]
 mod scrim_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{SCRIM_ALPHA_CEILING, scrim_alpha_for};
+    use super::{SCRIM_ALPHA_CEILING, scrim_alpha_for, scrim_alpha_from_stats};
 
     #[test]
     fn meets_target_keeps_base_alpha() {
@@ -598,6 +613,18 @@ mod scrim_tests {
             assert!(a <= SCRIM_ALPHA_CEILING);
             prev = a;
         }
+    }
+
+    #[test]
+    fn stats_bridge_matches_direct_decision() {
+        // 桥接必须与直接决策逐位一致(同一纯函数的不同入口)。
+        let s = forma_kernel::LuminanceStats {
+            mean: 0.5,
+            contrast: 48.0,
+        };
+        assert!(
+            (scrim_alpha_from_stats(s, 75.0, 0.2) - scrim_alpha_for(48.0, 75.0, 0.2)).abs() < 1e-6
+        );
     }
 
     #[test]

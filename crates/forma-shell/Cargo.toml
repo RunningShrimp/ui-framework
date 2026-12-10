@@ -11,10 +11,10 @@ cjk-segmentation = ["forma-engine/cjk-segmentation"]
 
 [dependencies]
 forma-engine = { path = "../forma-engine", default-features = false }
+forma-design = { path = "../forma-design" }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 
 [dev-dependencies]
-forma-design = { path = "../forma-design" }
 forma-render = { path = "../forma-render" }
 forma-text = { path = "../forma-text" }

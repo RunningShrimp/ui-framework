@@ -18,6 +18,7 @@ pub mod surface;
 pub use headless::HeadlessShell;
 pub use present::{
     MemoryTarget, PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
+    ScrimDecision, decide_scrim,
 };
 pub use runtime::{PumpReport, ShellRuntime};
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};

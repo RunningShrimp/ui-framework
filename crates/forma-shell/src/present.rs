@@ -71,6 +71,36 @@ const FULL_FRAME_RATIO: f64 = 0.6;
 /// 呈现规划器(R-M6):把「是否上屏、整帧还是脏区」收敛为一条可测策略。
 ///
 /// 规则:
+/// Scrim 决策(EI02-LOOP-M1):是否需要给文本底衬注入遮罩及强度。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ScrimDecision {
+    /// `alpha > 0` 即需要遮罩。
+    pub apply: bool,
+    /// 遮罩不透明度(经 `forma_design::scrim_alpha_from_stats` 决策)。
+    pub alpha: f32,
+}
+
+/// EI-02 闭环:渲染后端区域亮度统计 → scrim 决策(平台 §4 L352 按差额注入)。
+///
+/// 决策层只做裁决;遮罩的绘制命令注入属 present M2(需 present→scene 通路)。
+#[must_use]
+pub fn decide_scrim(
+    stats: forma_kernel::LuminanceStats,
+    target_lc: f32,
+    base_alpha: f32,
+) -> ScrimDecision {
+    let alpha = forma_design::scrim_alpha_from_stats(stats, target_lc, base_alpha);
+    // 对比度达标时决策与 base 相同(不加雾),只有「需要抬升」才算 apply:
+    // 遮罩注入是增量动作,维持原状不算。
+    ScrimDecision {
+        apply: alpha > base_alpha.max(0.0),
+        alpha,
+    }
+}
+
+/// 呈现规划器(R-M6):把「是否上屏、整帧还是脏区」收敛为一条可测策略。
+///
+/// 规则:
 /// - 首帧或视口尺寸变化 → 整帧(目标尚无历史像素);
 /// - 脏区为空 → 跳过(静态帧不重复上传);
 /// - 脏区面积 ≥ 视口 60% 或块数 > [`MAX_PARTIAL_RECTS`] → 整帧;
@@ -350,5 +380,31 @@ mod tests {
         }];
         target.present_damaged(&frame, &damage).unwrap();
         assert_eq!(target.last_frame().unwrap().rgba, frame.rgba);
+    }
+
+    #[test]
+    fn scrim_decision_applies_only_on_deficit() {
+        // 达标:不注入。
+        let ok = forma_kernel::LuminanceStats {
+            mean: 0.5,
+            contrast: 75.0,
+        };
+        assert!(!decide_scrim(ok, 75.0, 0.15).apply);
+        // 差额:按比例注入。
+        let weak = forma_kernel::LuminanceStats {
+            mean: 0.5,
+            contrast: 48.0,
+        };
+        let d = decide_scrim(weak, 75.0, 0.15);
+        assert!(d.apply);
+        assert!((d.alpha - forma_design::scrim_alpha_from_stats(weak, 75.0, 0.15)).abs() < 1e-6);
+        // 不可测:回上限且必须注入(过保护红线)。
+        let dark = forma_kernel::LuminanceStats {
+            mean: 0.0,
+            contrast: 0.0,
+        };
+        let u = decide_scrim(dark, 75.0, 0.0);
+        assert!(u.apply);
+        assert!((u.alpha - forma_design::SCRIM_ALPHA_CEILING).abs() < 1e-6);
     }
 }
