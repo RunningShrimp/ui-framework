@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, CommandTree, EnvSignalSink, FilePickerRequest, NativeBackdrop,
-    OsShellBridge, PickerFuture, Rect, WindowChromeSpec,
+    AccessKitTreeUpdate, CommandTree, ContrastMode, EnvSignalSink, EnvironmentSignal,
+    FilePickerRequest, NativeBackdrop, OsShellBridge, PickerFuture, Rect, WindowChromeSpec,
 };
 
 use crate::surface::MacSurface;
@@ -25,6 +25,69 @@ pub struct MacShellBridge {
     picker_counter: Mutex<u64>,
     /// 已完成的选择结果(按 request_id 索引,一次性取走)。
     picker_results: Mutex<PickerResultMap>,
+    /// 上次无障碍偏好快照(None=尚未轮询过;E-M12l diff 基准)。
+    signal_cache: Mutex<Option<SignalSnapshot>>,
+    /// 平台侧累积的环境信号(take_environment_signals 一次性取走)。
+    pending_signals: Mutex<Vec<EnvironmentSignal>>,
+}
+
+/// AppKit 无障碍偏好快照(E-M12l §2.1 三开关)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SignalSnapshot {
+    /// 「增强对比度」开关。
+    pub contrast: bool,
+    /// 「减弱动态效果」开关。
+    pub reduce_motion: bool,
+    /// 「降低透明度」开关。
+    pub reduce_transparency: bool,
+}
+
+/// 快照 diff 语义(纯函数,E-M12l §2.3):首拍也产出(订阅即对齐系统现状),
+/// 之后仅产变化的轴;对照 E-M12i 的四变体映射,GLASS_RESTORED 与内核
+/// `AdaptiveEnvironment` 默认 0.6 一致。
+pub(crate) const GLASS_RESTORED: f32 = 0.6;
+
+pub(crate) fn diff_snapshot(
+    cache: Option<SignalSnapshot>,
+    snap: SignalSnapshot,
+) -> Vec<EnvironmentSignal> {
+    let mut signals = Vec::new();
+    let Some(prev) = cache else {
+        signals.push(EnvironmentSignal::ContrastModeChanged(if snap.contrast {
+            ContrastMode::ForcedColors
+        } else {
+            ContrastMode::Standard
+        }));
+        signals.push(EnvironmentSignal::ReducedMotionChanged(snap.reduce_motion));
+        signals.push(EnvironmentSignal::GlassOpacityChanged(
+            if snap.reduce_transparency {
+                0.0
+            } else {
+                GLASS_RESTORED
+            },
+        ));
+        return signals;
+    };
+    if prev.contrast != snap.contrast {
+        signals.push(EnvironmentSignal::ContrastModeChanged(if snap.contrast {
+            ContrastMode::ForcedColors
+        } else {
+            ContrastMode::Standard
+        }));
+    }
+    if prev.reduce_motion != snap.reduce_motion {
+        signals.push(EnvironmentSignal::ReducedMotionChanged(snap.reduce_motion));
+    }
+    if prev.reduce_transparency != snap.reduce_transparency {
+        signals.push(EnvironmentSignal::GlassOpacityChanged(
+            if snap.reduce_transparency {
+                0.0
+            } else {
+                GLASS_RESTORED
+            },
+        ));
+    }
+    signals
 }
 
 /// 待处理的文件选择器请求队列。
@@ -43,6 +106,26 @@ impl MacShellBridge {
             let _applied = surface.apply_backdrop(region, radius, material);
         }
         self.drain_pickers_if_main();
+        self.drain_environment_signals_if_main();
+    }
+
+    /// 轮询 NSWorkspace 无障碍偏好并 diff 入队(主线程调用);非主线程跳过,
+    /// 快照留待下次泵循环(E-M12l §2.3)。
+    fn drain_environment_signals_if_main(&self) {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let snap = crate::ffi::read_accessibility_snapshot(mtm);
+        let Ok(mut cache) = self.signal_cache.lock() else {
+            return;
+        };
+        let signals = diff_snapshot(cache.take(), snap);
+        *cache = Some(snap);
+        drop(cache);
+        // 空表 extend 是 no-op,无需分支。
+        if let Ok(mut m) = self.pending_signals.lock() {
+            m.extend(signals);
+        }
     }
 
     /// 处理挂起文件选择请求;非主线程(NSOpenPanel 前提不成立)保留请求返回 false。
@@ -119,6 +202,14 @@ impl OsShellBridge for MacShellBridge {
     fn push_accesskit_update(&self, _update: &AccessKitTreeUpdate) {}
 
     fn subscribe_environment_signals(&self, _sink: EnvSignalSink) {}
+
+    /// 取走平台累积环境信号(内核 trait 覆写,E-M12l §2.3)。
+    fn take_environment_signals(&self) -> Vec<EnvironmentSignal> {
+        match self.pending_signals.lock() {
+            Ok(mut m) => std::mem::take(&mut *m),
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +219,79 @@ mod tests {
 
     fn req(allow_multiple: bool) -> FilePickerRequest {
         FilePickerRequest { allow_multiple }
+    }
+
+    #[test]
+    fn first_snapshot_emits_all_three_axes() {
+        let snap = SignalSnapshot {
+            contrast: true,
+            reduce_motion: true,
+            reduce_transparency: true,
+        };
+        let signals = diff_snapshot(None, snap);
+        assert_eq!(signals.len(), 3);
+        assert!(matches!(
+            signals[0],
+            EnvironmentSignal::ContrastModeChanged(ContrastMode::ForcedColors)
+        ));
+        assert!(matches!(
+            signals[1],
+            EnvironmentSignal::ReducedMotionChanged(true)
+        ));
+        assert!(matches!(
+            signals[2],
+            EnvironmentSignal::GlassOpacityChanged(0.0)
+        ));
+    }
+
+    #[test]
+    fn unchanged_snapshot_emits_nothing() {
+        let snap = SignalSnapshot {
+            contrast: false,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        assert!(diff_snapshot(Some(snap), snap).is_empty());
+    }
+
+    #[test]
+    fn single_axis_change_emits_only_that_axis() {
+        let prev = SignalSnapshot {
+            contrast: false,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let next = SignalSnapshot {
+            contrast: false,
+            reduce_motion: true,
+            reduce_transparency: false,
+        };
+        let signals = diff_snapshot(Some(prev), next);
+        assert_eq!(signals.len(), 1);
+        assert!(matches!(
+            signals[0],
+            EnvironmentSignal::ReducedMotionChanged(true)
+        ));
+    }
+
+    #[test]
+    fn transparency_restore_maps_to_default_glass_opacity() {
+        let reduced = SignalSnapshot {
+            contrast: false,
+            reduce_motion: false,
+            reduce_transparency: true,
+        };
+        let restored = SignalSnapshot {
+            contrast: false,
+            reduce_motion: false,
+            reduce_transparency: false,
+        };
+        let signals = diff_snapshot(Some(reduced), restored);
+        assert_eq!(signals.len(), 1);
+        assert!(matches!(
+            signals[0],
+            EnvironmentSignal::GlassOpacityChanged(0.6)
+        ));
     }
 
     #[test]

@@ -203,3 +203,16 @@ pub(crate) fn window_close(window: &NSWindow) {
 pub(crate) fn window_set_title(window: &NSWindow, title: &str) {
     window.setTitle(&NSString::from_str(title));
 }
+
+/// 读取 NSWorkspace 无障碍偏好快照(E-M12l §2.1):三开关同步读取,主线程调用。
+pub(crate) fn read_accessibility_snapshot(
+    _mtm: objc2::MainThreadMarker,
+) -> crate::bridge::SignalSnapshot {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = NSWorkspace::sharedWorkspace();
+    crate::bridge::SignalSnapshot {
+        contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
+        reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
+        reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+    }
+}

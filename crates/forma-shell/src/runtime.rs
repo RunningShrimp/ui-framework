@@ -130,6 +130,24 @@ impl<S: Surface> ShellRuntime<S> {
         }
     }
 
+    /// 泵平台环境信号(E-M12l,platform §5.2 上行通道):取走桥接累积信号逐条
+    /// 走 [`ShellRuntime::deliver_environment_signal`](预校验+广播全部窗口引擎),
+    /// 返回条数;无桥接为 0。
+    pub fn pump_environment_signals(&mut self) -> usize {
+        let Some(bridge) = self.bridge.clone() else {
+            return 0;
+        };
+        let signals = bridge.take_environment_signals();
+        let count = signals.len();
+        for signal in signals {
+            if let Err(err) = self.deliver_environment_signal(signal) {
+                // 预校验已在桥侧 diff 产出时保证合法;防御性忽略仍继续余下信号。
+                let _ = err;
+            }
+        }
+        count
+    }
+
     /// 打开原生文件选择器(E-M12h,§7 平台桥):桥接在位即透传请求并返回
     /// `PickerFuture`;无桥接时拒绝(系统能力无平台后端不可用,不 mock)。
     pub fn open_native_file_picker(
@@ -681,6 +699,7 @@ mod tests {
         backdrops: std::sync::Mutex<Vec<(forma_kernel::Rect, f32, forma_kernel::NativeBackdrop)>>,
         env_sinks: std::sync::Mutex<Vec<forma_kernel::EnvSignalSink>>,
         picker_requests: std::sync::Mutex<Vec<bool>>,
+        signals: std::sync::Mutex<Vec<forma_kernel::EnvironmentSignal>>,
     }
     impl OsShellBridge for RecordingBridge {
         fn attach_compositor_backdrop(
@@ -720,6 +739,28 @@ mod tests {
         fn subscribe_environment_signals(&self, sink: forma_kernel::EnvSignalSink) {
             self.env_sinks.lock().unwrap().push(sink);
         }
+
+        fn take_environment_signals(&self) -> Vec<forma_kernel::EnvironmentSignal> {
+            std::mem::take(&mut *self.signals.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn pumped_environment_signals_are_drained_once_and_delivered() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let bridge = Arc::new(RecordingBridge::default());
+        bridge
+            .signals
+            .lock()
+            .unwrap()
+            .push(forma_kernel::EnvironmentSignal::TextScaleChanged(1.5));
+        runtime.set_bridge(bridge.clone());
+        // 泵返回条数,信号队列清空(第二次为 0)。
+        assert_eq!(runtime.pump_environment_signals(), 1);
+        assert_eq!(runtime.pump_environment_signals(), 0);
+        // 无桥接:泵为 0。
+        let mut bare = ShellRuntime::new(crate::HeadlessShell::new());
+        assert_eq!(bare.pump_environment_signals(), 0);
     }
 
     #[test]
@@ -1372,6 +1413,7 @@ mod tests {
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1392,6 +1434,7 @@ mod tests {
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.open(&window_spec()).unwrap();
@@ -1413,6 +1456,7 @@ mod tests {
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1435,6 +1479,7 @@ mod tests {
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
@@ -1456,6 +1501,7 @@ mod tests {
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
         })
     }
 

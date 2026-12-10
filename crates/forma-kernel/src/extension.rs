@@ -318,6 +318,11 @@ pub trait OsShellBridge: Send + Sync {
     fn push_accesskit_update(&self, update: &AccessKitTreeUpdate);
     /// 订阅环境信号。
     fn subscribe_environment_signals(&self, sink: EnvSignalSink);
+    /// 取走平台侧累积的环境信号(E-M12l,platform §5.2 上行通道);无平台源的
+    /// 实现返回空表。带默认实现以免既有实现破坏。
+    fn take_environment_signals(&self) -> Vec<EnvironmentSignal> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------------------
