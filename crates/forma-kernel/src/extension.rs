@@ -243,6 +243,10 @@ pub struct CommandItem {
 /// 菜单嵌套深度护栏(E-M12m §2.1):超过由平台侧截断,不 panic。
 pub const MAX_MENU_DEPTH: u32 = 8;
 
+/// 桥接 AccessKit 挂起更新容量(E-M12n,规范 §5.2 桥接背压段):队满丢最旧并计遥测,
+/// 帧线程永不因无障碍背压停摆。
+pub const MAX_PENDING_ACCESSKIT_UPDATES: usize = 4;
+
 impl CommandItem {
     /// 叶子命令便捷构造(id/label/enabled,无快捷键无子菜单)。
     pub fn leaf(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> Self {

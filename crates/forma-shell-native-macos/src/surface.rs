@@ -124,6 +124,10 @@ impl MacSurface {
         self.app.setMainMenu(Some(&menu));
     }
 
+    /// 应用一条 AccessKit 语义更新(E-M12n §2.2):本里程碑落主线程生效序;
+    /// NSAccessibility 元素映射在 E-M12o 于本挂点追加。
+    pub fn apply_accesskit(&mut self, _update: &forma_kernel::AccessKitTreeUpdate) {}
+
     /// 窗口内部状态(测试与诊断只读入口)。
     pub fn window_state(&self, id: WindowId) -> Option<&MacWindow> {
         self.windows.get(&id.0)

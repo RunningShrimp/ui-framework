@@ -31,6 +31,10 @@ pub struct MacShellBridge {
     signal_cache: Mutex<Option<SignalSnapshot>>,
     /// 平台侧累积的环境信号(take_environment_signals 一次性取走)。
     pending_signals: Mutex<Vec<EnvironmentSignal>>,
+    /// 挂起的 AccessKit 更新(有界 FIFO,队满丢最旧;E-M12n §2.1)。
+    accesskit_updates: Mutex<Vec<AccessKitTreeUpdate>>,
+    /// 累计丢弃的 AccessKit 更新数(遥测,一次性取走)。
+    dropped_accesskit_updates: std::sync::atomic::AtomicU64,
 }
 
 /// AppKit 无障碍偏好快照(E-M12l §2.1 三开关)。
@@ -112,6 +116,25 @@ impl MacShellBridge {
         }
         self.drain_pickers_if_main();
         self.drain_environment_signals_if_main();
+        // AccessKit 更新按 FIFO 主线程生效(E-M12n §2.2);本里程碑消费点
+        // 先落生效序语义,NSAccessibility 元素映射在 E-M12o 挂点追加。
+        for update in self.take_accesskit_updates() {
+            surface.apply_accesskit(&update);
+        }
+    }
+
+    /// 一次性取走全部挂起 AccessKit 更新(FIFO)。
+    pub fn take_accesskit_updates(&self) -> Vec<AccessKitTreeUpdate> {
+        self.accesskit_updates
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    /// 一次性取走累计丢弃的 AccessKit 更新数(E-M12n §2.3)。
+    pub fn take_accesskit_dropped(&self) -> u64 {
+        self.dropped_accesskit_updates
+            .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 轮询 NSWorkspace 无障碍偏好并 diff 入队(主线程调用);非主线程跳过,
@@ -216,7 +239,18 @@ impl OsShellBridge for MacShellBridge {
 
     fn update_ime_caret_rect(&self, _rect: Rect) {}
 
-    fn push_accesskit_update(&self, _update: &AccessKitTreeUpdate) {}
+    fn push_accesskit_update(&self, update: &AccessKitTreeUpdate) {
+        // 背压策略(E-M12n §2.1):队满丢最旧 + 计数,推送线程永不阻塞。
+        let Ok(mut q) = self.accesskit_updates.lock() else {
+            return;
+        };
+        if q.len() >= forma_kernel::MAX_PENDING_ACCESSKIT_UPDATES {
+            q.remove(0);
+            self.dropped_accesskit_updates
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        q.push(update.clone());
+    }
 
     fn subscribe_environment_signals(&self, _sink: EnvSignalSink) {}
 
@@ -369,5 +403,53 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].0, future.request_id);
         assert_eq!(bridge.take_picker_result(future.request_id), None);
+    }
+
+    #[test]
+    fn accesskit_queue_drops_oldest_when_full() {
+        let bridge = MacShellBridge::default();
+        for i in 0..6u8 {
+            bridge.push_accesskit_update(&AccessKitTreeUpdate {
+                serialized: vec![i],
+            });
+        }
+        let updates = bridge.take_accesskit_updates();
+        assert_eq!(updates.len(), 4, "容量护栏 4 条");
+        assert_eq!(
+            updates.iter().map(|u| u.serialized[0]).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5],
+            "队满丢最旧,保留最新 4 条"
+        );
+        assert_eq!(bridge.take_accesskit_dropped(), 2, "丢弃计数 = 2");
+    }
+
+    #[test]
+    fn accesskit_updates_apply_in_fifo_order_on_drain() {
+        let bridge = MacShellBridge::default();
+        for i in 0..3u8 {
+            bridge.push_accesskit_update(&AccessKitTreeUpdate {
+                serialized: vec![i],
+            });
+        }
+        assert_eq!(bridge.take_accesskit_dropped(), 0, "未超容量无丢弃");
+        let updates = bridge.take_accesskit_updates();
+        assert_eq!(
+            updates.iter().map(|u| u.serialized[0]).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "FIFO 生效序"
+        );
+        assert!(bridge.take_accesskit_updates().is_empty(), "取走后队列清空");
+    }
+
+    #[test]
+    fn accesskit_dropped_telemetry_taken_once() {
+        let bridge = MacShellBridge::default();
+        for _ in 0..6u8 {
+            bridge.push_accesskit_update(&AccessKitTreeUpdate {
+                serialized: vec![1],
+            });
+        }
+        assert_eq!(bridge.take_accesskit_dropped(), 2);
+        assert_eq!(bridge.take_accesskit_dropped(), 0, "计数一次性取走");
     }
 }
