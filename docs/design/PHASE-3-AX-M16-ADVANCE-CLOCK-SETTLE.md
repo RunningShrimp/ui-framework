@@ -93,5 +93,5 @@ AX-M15 交付后逐工具核对规范参数,`advance_clock` 有三处与规范�
 
 | 项 | 规范要求 | 现状 | 需要先定的事 |
 | --- | --- | --- | --- |
-| `forma/set_adaptive_env` | ReversibleMutation,≤ 600 tok;dlp / window_size / pointer / text_scale / contrast_mode / glass_opacity / reduced_motion | **已落地(AX-M17,`PHASE-3-AX-M17-ADAPTIVE-ENV.md`)**:内核持有四轴子集,引擎消费 `window_size` / `text_scale` / `reduced_motion`,审计下限跟随 `pointer`;`contrast_mode` / `glass_opacity` / `dlp` 只入环境与裁决,不改像素 | 未做部分见 AX-M17 §5:令牌与材质的重解析路径(换环境后已挂载的树如何重解析) |
+| `forma/set_adaptive_env` | ReversibleMutation,≤ 600 tok;dlp / window_size / pointer / text_scale / contrast_mode / glass_opacity / reduced_motion | **已落地(AX-M17,`PHASE-3-AX-M17-ADAPTIVE-ENV.md`)**:内核持有四轴子集,引擎消费 `window_size` / `text_scale` / `reduced_motion`,审计下限跟随 `pointer`;`contrast_mode` / `dlp` 自 E-M8 起重解析令牌并改像素,`glass_opacity` 只入环境与裁决 | 未做部分见 AX-M17 §5 与 E-M8 §5(`glass_opacity` 的像素后果等)。更正留痕:原「三者只入环境与裁决,不改像素」「令牌与材质的重解析路径未做」已作废 |
 | `forma/query_telemetry` | ≤ 600 tok;8 阶段 P0–P7 耗时直方图、L1/L2 文本缓存命中率、内存/显存水位 | 已落地(`PHASE-3-AX-M18-FRAME-TELEMETRY.md`):相位与整帧直方图、L1/L2 命中率、结构化内存水位 | 本行原先登记的缺口已关闭;显存水位仍待 GPU 后端(回 `null`) |

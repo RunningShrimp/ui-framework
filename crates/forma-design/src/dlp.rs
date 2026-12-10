@@ -243,7 +243,10 @@ pub trait DesignLanguagePack {
     }
 
     /// 按降级档位解析表面颜色(§3.3 四级强制降级):
-    /// `Full/Balanced` 用材质色,`Solid` 退纯色,`HighContrast` 黑/白实色。
+    /// `Full/Balanced` 用材质色,`Solid` 退纯色,`HighContrast` 落到系统高对比
+    /// 调色板(`HighContrastPack` 的令牌;作废留痕见 E-M8 详设 §1.3:原「浮层白、
+    /// 其余黑」的黑白二值规则与令牌表并存,会让同一个「高对比」在不同调用点
+    /// 得到不同颜色)。
     fn material_color(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> [u8; 4] {
         match tier {
             crate::primitives::MaterialTier::Full | crate::primitives::MaterialTier::Balanced => {
@@ -256,10 +259,16 @@ pub trait DesignLanguagePack {
                     _ => t.colors.surface,
                 }
             }
-            crate::primitives::MaterialTier::HighContrast => match role {
-                SurfaceRole::Elevated => [255, 255, 255, 255],
-                _ => [0, 0, 0, 255],
-            },
+            crate::primitives::MaterialTier::HighContrast => {
+                let hc = HighContrastPack.tokens();
+                match role {
+                    SurfaceRole::Canvas => hc.colors.background,
+                    SurfaceRole::Elevated => hc.colors.elevated,
+                    SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => {
+                        hc.colors.surface
+                    }
+                }
+            }
         }
     }
 }
@@ -654,26 +663,13 @@ pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
     }
 }
 
-/// WCAG 2.x 相对亮度。
-fn relative_luminance(color: [u8; 4]) -> f32 {
-    fn channel(value: u8) -> f32 {
-        let s = f32::from(value) / 255.0;
-        if s <= 0.039_28 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
-}
-
 /// 两色对比度(1.0..=21.0;高对比皮肤按 WCAG AA 校验用)。
+///
+/// 唯一实现在内核 [`forma_kernel::contrast_ratio`],这里只是转发:
+/// 审计侧(EI-02 / EI-04)与设计层共用同一份,阈值不会各写一份后漂移。
 #[must_use]
 pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
-    let (high, low) = if la >= lb { (la, lb) } else { (lb, la) };
-    (high + 0.05) / (low + 0.05)
+    forma_kernel::contrast_ratio(a, b)
 }
 
 /// 禁用态颜色压暗(75%)。
@@ -805,7 +801,9 @@ mod m2_tests {
         let hc = p.material_color(SurfaceRole::Canvas, MaterialTier::HighContrast);
         assert_eq!(hc, [0, 0, 0, 255]);
         let hc_elevated = p.material_color(SurfaceRole::Elevated, MaterialTier::HighContrast);
-        assert_eq!(hc_elevated, [255, 255, 255, 255]);
+        assert_eq!(hc_elevated, [32, 32, 32, 255]);
+        let hc_chrome = p.material_color(SurfaceRole::Chrome, MaterialTier::HighContrast);
+        assert_eq!(hc_chrome, [0, 0, 0, 255]);
     }
 
     #[test]

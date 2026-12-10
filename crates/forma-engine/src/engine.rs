@@ -10,10 +10,11 @@ use std::time::Instant;
 use forma_kernel::compact::{CompactSnapshot, render_compact_from, render_diff};
 use forma_kernel::telemetry::PhaseHistogram;
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, DirtyFlags,
-    EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
+    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, ColorRole,
+    DirtyFlags, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
     LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, Role, SceneItem, VirtualClock, run_layout_passes,
+    RecordedSceneFrame, Rect, RenderBackend, ResolvedTokenSet, Role, SceneItem, VirtualClock,
+    run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -342,7 +343,15 @@ pub struct FrameEngine {
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
     pub last_report: Option<TickReport>,
     /// 背景色表(节点 → 非预乘 RGBA8;P5 场景录制源,R-M1)。
+    ///
+    /// 这是字面色表:节点绑定了语义角色且引擎持有解析令牌集时,录制期改按
+    /// 令牌取色,本表的值不动(解绑后的回退值,见 [`FrameEngine::node_color`])。
     pub colors: BTreeMap<NodeId, [u8; 4]>,
+    /// 语义角色绑定表(节点 → 颜色角色;E-M8 详设 §2.3)。
+    pub color_roles: BTreeMap<NodeId, ColorRole>,
+    /// 当前解析令牌集(组合根与 `set_adaptive_env` 注入;`None` = 尚未注入,
+    /// 此时一律按字面色与硬编码默认三色绘制)。
+    resolved: Option<ResolvedTokenSet>,
     /// 文本节点字形轮廓缓存(节点 → 绝对坐标路径;P3 后刷新,P5 消费)。
     pub glyphs: BTreeMap<NodeId, Vec<forma_kernel::Path>>,
     /// 滚动偏移表(节点 → 垂直偏移 px;P5 绘制与命中平移,ADR-007)。
@@ -455,6 +464,67 @@ fn with_alpha(rgba: [u8; 4], alpha: f32) -> [u8; 4] {
     [rgba[0], rgba[1], rgba[2], a]
 }
 
+/// 把不透明令牌色预乘到 0..=255 的目标不透明度(选区覆盖色:强调色 @120)。
+fn with_alpha_bytes(rgba: [u8; 4], alpha: u8) -> [u8; 4] {
+    let alpha = u32::from(alpha);
+    [
+        ((u32::from(rgba[0]) * alpha + 127) / 255) as u8,
+        ((u32::from(rgba[1]) * alpha + 127) / 255) as u8,
+        ((u32::from(rgba[2]) * alpha + 127) / 255) as u8,
+        alpha as u8,
+    ]
+}
+
+/// 沿矩形四边画等宽实线条(聚焦环 M6 与高对比描边 E-M8 共用)。
+fn push_edge_bars(
+    items: &mut Vec<SceneItem>,
+    rect: Rect,
+    thickness: f32,
+    rgba: [u8; 4],
+    alpha: f32,
+    clip: Option<Rect>,
+) {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = rect;
+    let bars = [
+        Rect {
+            x,
+            y,
+            width,
+            height: thickness,
+        },
+        Rect {
+            x,
+            y: y + height - thickness,
+            width,
+            height: thickness,
+        },
+        Rect {
+            x,
+            y,
+            width: thickness,
+            height,
+        },
+        Rect {
+            x: x + width - thickness,
+            y,
+            width: thickness,
+            height,
+        },
+    ];
+    for bar in bars {
+        items.push(SceneItem::Rect {
+            rect: bar,
+            rgba: with_alpha(rgba, alpha),
+            clip,
+        });
+    }
+}
+
 fn rect_contains(rect: Rect, point: Point<f32>) -> bool {
     point.x >= rect.x
         && point.y >= rect.y
@@ -497,6 +567,8 @@ impl FrameEngine {
             clock: VirtualClock::new(0),
             last_report: None,
             colors: BTreeMap::new(),
+            color_roles: BTreeMap::new(),
+            resolved: None,
             glyphs: BTreeMap::new(),
             scroll: BTreeMap::new(),
             scroll_inertia: BTreeMap::new(),
@@ -522,6 +594,89 @@ impl FrameEngine {
     #[must_use]
     pub fn adaptive_environment(&self) -> AdaptiveEnvironment {
         self.adaptive_env.clone()
+    }
+
+    /// 注入解析后的令牌集(E-M8 详设 §2.3;core-engine §5.2 `resolve_tokens` 的消费侧)。
+    ///
+    /// 已绑定角色的节点此后在录制期按新令牌取色,字面色不动;引擎级三色
+    /// (焦点环、光标、选区)同步跟随。不改几何:下一帧只重录场景,不重排布局。
+    /// 应在帧间调用(环境在帧内冻结于 P0)。
+    pub fn set_resolved_tokens(&mut self, tokens: ResolvedTokenSet) {
+        self.focus_ring_color = tokens.get(ColorRole::FocusRing);
+        self.caret_color = tokens.get(ColorRole::Text);
+        self.selection_color = with_alpha_bytes(tokens.get(ColorRole::Accent), 120);
+        self.resolved = Some(tokens);
+    }
+
+    /// 当前解析令牌集(红线 4:公共 API 不返回借用);尚未注入时为 `None`。
+    #[must_use]
+    pub fn resolved_tokens(&self) -> Option<ResolvedTokenSet> {
+        self.resolved
+    }
+
+    /// 绑定节点的颜色角色;`None` 解绑(此后回到字面色)。
+    pub fn bind_color_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        match role {
+            Some(role) => {
+                self.color_roles.insert(node, role);
+            }
+            None => {
+                self.color_roles.remove(&node);
+            }
+        }
+    }
+
+    /// 节点绑定的颜色角色(未绑定为 `None`)。
+    #[must_use]
+    pub fn color_role(&self, node: NodeId) -> Option<ColorRole> {
+        self.color_roles.get(&node).copied()
+    }
+
+    /// 节点当前生效的颜色:已绑角色且持有令牌集 → 令牌色;否则 → `colors` 里的字面色。
+    #[must_use]
+    pub fn node_color(&self, node: NodeId) -> Option<[u8; 4]> {
+        if let (Some(tokens), Some(role)) = (self.resolved, self.color_roles.get(&node)) {
+            return Some(tokens.get(*role));
+        }
+        self.colors.get(&node).copied()
+    }
+
+    /// 焦点环的背景取色(EI-04 口径):节点自身有颜色取自身,否则取最近的有色祖先。
+    ///
+    /// 环画在节点自己的边缘上,所以有底色的节点以自身底色为准;
+    /// 透明容器上的环落在祖先的底色上。规范出处:ai-native §5.2 EI-04。
+    #[must_use]
+    pub fn focus_backdrop(&self, node: NodeId) -> Option<[u8; 4]> {
+        if let Some(own) = self.node_color(node) {
+            return Some(own);
+        }
+        let mut current = self.tree.parent(node).ok().flatten();
+        while let Some(parent) = current {
+            if let Some(color) = self.node_color(parent) {
+                return Some(color);
+            }
+            current = self.tree.parent(parent).ok().flatten();
+        }
+        None
+    }
+
+    /// 当前帧该节点实际使用的焦点环颜色。
+    ///
+    /// 有解析令牌集时按 EI-04 取色(`focus_ring` 令牌与 [`Self::focus_backdrop`]
+    /// 对比度不足则回退);没有令牌集时即 [`Self::focus_ring_color`]。
+    #[must_use]
+    pub fn focus_ring_color_for(&self, node: NodeId) -> [u8; 4] {
+        match self.resolved {
+            Some(tokens) => tokens.focus_ring_color_for(self.focus_backdrop(node)),
+            None => self.focus_ring_color,
+        }
+    }
+
+    /// 墨色:节点色 → 令牌集正文色 → 黑(注入令牌集之前的既有行为)。
+    fn ink_color(&self, node: NodeId) -> [u8; 4] {
+        self.node_color(node)
+            .or_else(|| self.resolved.map(|tokens| tokens.get(ColorRole::Text)))
+            .unwrap_or([0, 0, 0, 255])
     }
 
     /// 切换自适应环境(platform-dlp §4.1 四轴;AX-M17 详设 §2.2)。
@@ -1691,14 +1846,33 @@ impl FrameEngine {
         if glyph_paths.is_none()
             && width > 0.0
             && height > 0.0
-            && let Some(rgba) = self.colors.get(&node)
+            && let Some(rgba) = self.node_color(node)
             && rgba[3] > 0
         {
             items.push(SceneItem::Rect {
                 rect: node_rect,
-                rgba: with_alpha(*rgba, node_alpha),
+                rgba: with_alpha(rgba, node_alpha),
                 clip,
             });
+        }
+        // 高对比描边(E-M8):绑定浮层角色的节点在令牌集要求描边时沿四边画实线
+        // (platform-design-languages §6.2 Elevated「纯色 + 2px 高对比实边框」)。
+        if let Some(tokens) = self.resolved
+            && self.color_roles.get(&node) == Some(&ColorRole::Elevated)
+            && tokens.surface_border_width > 0
+        {
+            let border = f32::from(tokens.surface_border_width);
+            let thickness = border.min(width / 2.0).min(height / 2.0);
+            if thickness > 0.0 {
+                push_edge_bars(
+                    items,
+                    node_rect,
+                    thickness,
+                    tokens.get(ColorRole::Border),
+                    node_alpha,
+                    clip,
+                );
+            }
         }
         // 聚焦环(M6):焦点交互节点四边 2px 环(§2.2-4 可见焦点契约)。
         if self.ax.focus() == Some(node)
@@ -1711,43 +1885,11 @@ impl FrameEngine {
                 .unwrap_or(false)
         {
             let t = 2.0_f32.min(width / 2.0).min(height / 2.0);
-            let rgba = self.focus_ring_color;
-            let bars = [
-                Rect {
-                    x,
-                    y,
-                    width,
-                    height: t,
-                },
-                Rect {
-                    x,
-                    y: y + height - t,
-                    width,
-                    height: t,
-                },
-                Rect {
-                    x,
-                    y,
-                    width: t,
-                    height,
-                },
-                Rect {
-                    x: x + width - t,
-                    y,
-                    width: t,
-                    height,
-                },
-            ];
-            for bar in bars {
-                items.push(SceneItem::Rect {
-                    rect: bar,
-                    rgba: with_alpha(rgba, node_alpha),
-                    clip,
-                });
-            }
+            let ring = self.focus_ring_color_for(node);
+            push_edge_bars(items, node_rect, t, ring, node_alpha, clip);
         }
         if let Some(paths) = glyph_paths {
-            let rgba = self.colors.get(&node).copied().unwrap_or([0, 0, 0, 255]);
+            let rgba = self.ink_color(node);
             if rgba[3] > 0 {
                 for path in paths {
                     items.push(SceneItem::Path {
@@ -2074,7 +2216,9 @@ impl FrameEngine {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-    use forma_kernel::{InsertPos, Role};
+    use forma_kernel::{
+        COLOR_ROLE_COUNT, FOCUS_RING_MIN_CONTRAST, InsertPos, Role, contrast_ratio,
+    };
     use forma_layout::Dimension;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -4829,5 +4973,223 @@ mod tests {
             engine.memory_watermark().backend,
             forma_kernel::BackendKind::Custom
         );
+    }
+
+    // E-M8:语义角色绑定 + 解析令牌集(PHASE-2-ENGINE-M8-ENV-TOKEN-RESOLUTION §3)。
+    fn box_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        let child = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, child, InsertPos::Append)
+            .unwrap();
+        for (id, w, h) in [(root, 100.0, 100.0), (child, 50.0, 50.0)] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        (root, child)
+    }
+
+    fn hc_tokens() -> ResolvedTokenSet {
+        ResolvedTokenSet::from_colors([
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [32, 32, 32, 255],
+            [255, 255, 255, 255],
+            [200, 200, 200, 255],
+            [255, 212, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 255, 255, 255],
+            [0, 255, 255, 255],
+        ])
+    }
+
+    fn scene_rects(scene: &RecordedSceneFrame, rgba: [u8; 4]) -> Vec<Rect> {
+        scene
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SceneItem::Rect { rect, rgba: r, .. } if *r == rgba => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bound_role_follows_tokens_without_restyle() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = engine.tree.create_node();
+        engine.colors.insert(node, [200, 0, 0, 255]);
+        engine.bind_color_role(node, Some(ColorRole::Text));
+        // 尚未注入令牌集:仍取字面色。
+        assert_eq!(engine.node_color(node), Some([200, 0, 0, 255]));
+        assert_eq!(engine.color_role(node), Some(ColorRole::Text));
+        let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
+        colors[ColorRole::Text.index()] = [9, 9, 9, 255];
+        let tokens = ResolvedTokenSet::from_colors(colors);
+        engine.set_resolved_tokens(tokens);
+        assert_eq!(engine.node_color(node), Some([9, 9, 9, 255]));
+        // 字面色从未被改写。
+        assert_eq!(engine.colors.get(&node), Some(&[200, 0, 0, 255]));
+    }
+
+    #[test]
+    fn literal_color_ignores_token_changes() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = engine.tree.create_node();
+        engine.colors.insert(node, [200, 0, 0, 255]);
+        engine.set_resolved_tokens(hc_tokens());
+        assert_eq!(engine.node_color(node), Some([200, 0, 0, 255]));
+        assert_eq!(engine.color_role(node), None);
+    }
+
+    #[test]
+    fn unbinding_role_falls_back_to_literal() {
+        let mut engine = FrameEngine::new(viewport());
+        let node = engine.tree.create_node();
+        engine.colors.insert(node, [200, 0, 0, 255]);
+        engine.bind_color_role(node, Some(ColorRole::Text));
+        let tokens = hc_tokens();
+        engine.set_resolved_tokens(tokens);
+        assert_eq!(engine.node_color(node), Some(tokens.get(ColorRole::Text)));
+        engine.bind_color_role(node, None);
+        assert_eq!(engine.color_role(node), None);
+        assert_eq!(engine.node_color(node), Some([200, 0, 0, 255]));
+    }
+
+    #[test]
+    fn resolved_tokens_drive_ring_caret_and_selection() {
+        let mut engine = FrameEngine::new(viewport());
+        assert_eq!(engine.resolved_tokens(), None);
+        // 硬编码默认选区色 = 强调色预乘 @120(与注入后的规则同一结果)。
+        assert_eq!(engine.selection_color, [28, 61, 116, 120]);
+        let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
+        colors[ColorRole::Text.index()] = [4, 5, 6, 255];
+        colors[ColorRole::Accent.index()] = [59, 130, 246, 255];
+        colors[ColorRole::FocusRing.index()] = [1, 2, 3, 255];
+        let tokens = ResolvedTokenSet::from_colors(colors);
+        engine.set_resolved_tokens(tokens);
+        assert_eq!(engine.resolved_tokens(), Some(tokens));
+        assert_eq!(engine.focus_ring_color, [1, 2, 3, 255]);
+        assert_eq!(engine.caret_color, [4, 5, 6, 255]);
+        assert_eq!(engine.selection_color, [28, 61, 116, 120]);
+    }
+
+    #[test]
+    fn high_contrast_tokens_draw_border_on_elevated_role() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, card) = box_tree(&mut engine);
+        engine.colors.insert(card, [255, 255, 255, 255]);
+        engine.bind_color_role(card, Some(ColorRole::Elevated));
+        let mut tokens = hc_tokens();
+        tokens.surface_border_width = 2;
+        engine.set_resolved_tokens(tokens);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let scene = engine.record_scene(root).unwrap();
+        let white = scene_rects(&scene, [255, 255, 255, 255]);
+        assert_eq!(white.len(), 4, "浮层四边各一条白色描边");
+        for bar in &white {
+            assert!(
+                (bar.width - 2.0).abs() < f32::EPSILON || (bar.height - 2.0).abs() < f32::EPSILON,
+                "描边 2px: {bar:?}"
+            );
+        }
+        // 底色改取令牌的浮层色:字面纯白填充不再出现。
+        let elevated = scene_rects(&scene, tokens.get(ColorRole::Elevated));
+        assert_eq!(elevated.len(), 1, "浮层底色一块");
+        assert_eq!(elevated[0].width, 50.0);
+        assert_eq!(elevated[0].height, 50.0);
+        assert_eq!(engine.colors.get(&card), Some(&[255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn token_change_repaints_without_relayout() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, card) = box_tree(&mut engine);
+        engine.colors.insert(card, [255, 255, 255, 255]);
+        engine.bind_color_role(card, Some(ColorRole::Elevated));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.set_resolved_tokens(ResolvedTokenSet::from_colors(
+            [[255, 255, 255, 255]; COLOR_ROLE_COUNT],
+        ));
+        // 首帧建立比较基准;随后的稳定帧必须无变化。
+        engine.tick(&graph, root).unwrap();
+        engine.tick(&graph, root).unwrap();
+        let warm_changes = engine.last_report.as_ref().map_or(0, |r| r.scene_changed);
+        assert_eq!(warm_changes, 0, "稳定帧无变化");
+        let warm_frame = engine.last_report.as_ref().map_or(0, |r| r.frame);
+        engine.set_resolved_tokens(hc_tokens());
+        engine.tick(&graph, root).unwrap();
+        let report = engine.last_report.as_ref().unwrap();
+        assert_eq!(report.frame, warm_frame + 1);
+        assert_eq!(report.layout_passes, 0, "换令牌集不触发布局");
+        assert!(report.scene_changed > 0, "场景按新令牌重录");
+    }
+
+    // E-M8:注入令牌集后焦点环按 EI-04 取色(规范 ai-native §5.2)。
+    #[test]
+    fn focus_ring_contrasts_with_accent_fill() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, button) = box_tree(&mut engine);
+        engine.ax.register(button, Role::Button, "运行").unwrap();
+        let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
+        colors[ColorRole::Background.index()] = [250, 250, 250, 255];
+        colors[ColorRole::Text.index()] = [24, 24, 27, 255];
+        colors[ColorRole::Accent.index()] = [59, 130, 246, 255];
+        colors[ColorRole::OnAccent.index()] = [255, 255, 255, 255];
+        colors[ColorRole::FocusRing.index()] = [59, 130, 246, 255];
+        let tokens = ResolvedTokenSet::from_colors(colors);
+        engine.bind_color_role(button, Some(ColorRole::Accent));
+        engine.ax.set_focus(Some(button)).unwrap();
+        // 没有令牌集:保持引擎默认环色。
+        assert_eq!(engine.focus_ring_color_for(button), engine.focus_ring_color);
+        engine.set_resolved_tokens(tokens);
+        // 环令牌与按钮底色同为强调色:回退到 on_accent,且对比度达标。
+        assert_eq!(
+            engine.focus_ring_color_for(button),
+            tokens.get(ColorRole::OnAccent)
+        );
+        let ratio = contrast_ratio(
+            engine.focus_ring_color_for(button),
+            tokens.get(ColorRole::Accent),
+        );
+        assert!(ratio >= FOCUS_RING_MIN_CONTRAST, "{ratio}");
+        // 透明节点:背景取自身字面色(没有则取最近的有色祖先)。
+        assert_eq!(
+            engine.focus_backdrop(button),
+            Some(tokens.get(ColorRole::Accent))
+        );
+        engine
+            .colors
+            .insert(root, tokens.get(ColorRole::Background));
+        assert_eq!(
+            engine.focus_backdrop(root),
+            Some(tokens.get(ColorRole::Background))
+        );
+        assert_eq!(
+            engine.focus_ring_color_for(root),
+            tokens.get(ColorRole::FocusRing)
+        );
+        // 场景里画出的就是回退后的环色,而不是与底色同色的环令牌。
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let scene = engine.record_scene(root).unwrap();
+        assert!(!scene_rects(&scene, tokens.get(ColorRole::OnAccent)).is_empty());
+        let mut ring_like_fills = scene_rects(&scene, tokens.get(ColorRole::FocusRing)).into_iter();
+        // 按钮底色块与环令牌同色,只应出现底色这一块,不再有四条环。
+        assert!(ring_like_fills.all(|rect| rect.width == 50.0 && rect.height == 50.0));
     }
 }

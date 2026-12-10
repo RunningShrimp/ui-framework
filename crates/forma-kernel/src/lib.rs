@@ -55,13 +55,14 @@ pub use events::{
 };
 pub use extension::{
     AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec,
-    AvailableSpace, BackendKind, CapabilityToken, CommandTree, ContrastMode, CustomElement,
-    DesignLanguagePack, EnvSignalSink, ExtensionManifest, FilePickerRequest, FrameStats,
-    HitlApprovalProof, LuminanceStats, MotionPhysicsTable, NativeBackdrop, OsShellBridge,
-    PaintContext, PayloadValue, PickerFuture, PixelBuffer, PlatformIdioms, PluginRegisterContext,
-    PointerPrecision, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities,
-    ResolvedMaterial, ResolvedTokenSet, RiskTier, SceneItem, SemanticsBuilder, ServicePlugin, Size,
-    SurfaceRole, WindowChromeSpec, require_hitl_approval,
+    AvailableSpace, BackendKind, COLOR_ROLE_COUNT, CapabilityToken, ColorRole, CommandTree,
+    ContrastMode, CustomElement, DesignLanguagePack, EnvSignalSink, ExtensionManifest,
+    FOCUS_RING_MIN_CONTRAST, FilePickerRequest, FrameStats, HitlApprovalProof, LuminanceStats,
+    MotionPhysicsTable, NativeBackdrop, OsShellBridge, PaintContext, PayloadValue, PickerFuture,
+    PixelBuffer, PlatformIdioms, PluginRegisterContext, PointerPrecision, RecordedSceneFrame, Rect,
+    RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, SceneItem,
+    SemanticsBuilder, ServicePlugin, Size, SurfaceRole, WindowChromeSpec, contrast_ratio,
+    require_hitl_approval,
 };
 pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};
 pub use registry::{ExtensionRegistry, KERNEL_ABI, Version};

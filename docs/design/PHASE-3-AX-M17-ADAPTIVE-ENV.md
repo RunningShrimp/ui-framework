@@ -47,7 +47,8 @@ impl AdaptiveEnvironment {
 - **轴 4 `text_scale`**:字号、行高、span 字号同比缩放,且只经 E-M7 的唯一出口——出口改名为 `text_style_at_scale(leaf, text_scale)` / `text_spans_at_scale(leaf, text_scale)`(无倍率的 `text_style` / `text_spans` 包装随之删除,调用点一律显式传倍率);`TextBridgeAdapter` 增 `with_text_scale`。`LayoutInputs` 指纹加入倍率位模式,只改倍率也会重排。字形、选区、光标走同一出口,行距必然一致。
 - **轴 4 `reduced_motion`**:`begin_enter_transition` 与 `begin_scroll_fling` 在减少动效时不登记任何动效(EI-05「Reduced Motion 下空间位移归零」);`begin_scroll_fling` 此时的调用一律视为取消(移除该节点已有的惯性)。`set_adaptive_environment` 切到减少动效时,**在途**的入场过渡与滚动惯性立即清空——否则切换前登记的动效会在新环境下继续位移。此前 M4 详设把这条降级约定在宿主侧(宿主读环境后不调);现在引擎侧强制,宿主约定保留但不再是唯一防线。
 - 指纹只收倍率:指针、对比度、减少动效、平台与语言包不影响排版,写入环境不触发重排(实现过程中曾把这几轴也打进指纹,导致「只切减少动效也重排」,被用例 `environment_without_text_scale_change_keeps_layout_fingerprint` 拦下后改回)。
-- 轴 2 `pointer`、轴 3 `dlp`、轴 4 `contrast_mode` / `glass_opacity`:引擎**只持有不消费**——令牌与材质解析在前端/DLP 层,引擎的样式是明值。工具如实回报,见 §3。
+- 轴 2 `pointer` 由审计消费(热区下限);轴 4 `contrast_mode` 与轴 3 `dlp` 自 E-M8 起重解析令牌集(`PHASE-2-ENGINE-M8-ENV-TOKEN-RESOLUTION.md`);`glass_opacity` 引擎**只持有不消费**(平面色管线没有对应输出)。工具如实回报,见 §3。
+  更正留痕(2026-12-10,E-M8):原文「轴 2 / 轴 3 / 轴 4 引擎只持有不消费——令牌与材质解析在前端/DLP 层,引擎的样式是明值」已作废,原因见 E-M8 §1.3。
 
 ### 2.3 工具面(`crates/forma-ax/src/server.rs`)
 
@@ -61,7 +62,7 @@ impl AdaptiveEnvironment {
 
 `resolution` 由 `forma_design::environment::resolve` 计算:窗口宽度类、命中热区下限、动效时长、材质档位、导航形态、建议皮肤。这五项裁决此前没有任何调用方,现在成为工具的回报面。
 
-**工具描述如实声明后果范围**:`window_size` / `text_scale` 触发重排,`reduced_motion` 关闭入场过渡与滚动惯性,`pointer` 决定审计的热区下限;`contrast_mode` / `glass_opacity` / `dlp` 只入环境与裁决,本里程碑不改变帧像素(材质与令牌重解析需先定前端/DLP 的重挂载路径,见 §5)。
+**工具描述如实声明后果范围**:`window_size` / `text_scale` 触发重排,`reduced_motion` 关闭入场过渡与滚动惯性,`pointer` 决定审计的热区下限;`contrast_mode` / `dlp` 自 E-M8 起重解析令牌与材质并改变帧像素;`glass_opacity` 只入环境与裁决。更正留痕:原文「三者只入环境与裁决,本里程碑不改变帧像素」已作废,见 E-M8 §1.3。
 
 ### 2.4 审计跟随指针(`audit_ergonomics`)
 
@@ -108,7 +109,8 @@ impl AdaptiveEnvironment {
 
 | 项 | 现状 | 需要先定的事 |
 | --- | --- | --- |
-| `contrast_mode` / `glass_opacity` / `dlp` 的像素后果 | 引擎样式是明值,换环境后已挂载的树没有重解析路径 | 令牌重解析归前端还是引擎重写样式表;换肤是否等价于重挂载 |
+| `glass_opacity` 的像素后果 | 平面色管线没有模糊/折射输出 | GPU/合成后端里程碑(E-M8 §5) |
+| ~~`contrast_mode` / `dlp` 的像素后果~~ | 已落地(E-M8,`PHASE-2-ENGINE-M8-ENV-TOKEN-RESOLUTION.md`):节点绑语义角色,引擎持有一份解析后的令牌集,换环境只换这一份,不重挂载、不重排。更正留痕:原行「换环境后已挂载的树没有重解析路径」已作废 | — |
 | 其余四轴字段(`safe_insets`、`fold_hinge`、`screen_reader_active`、`gpu_tier` 等) | 规范 §6.1 有定义,无消费者 | 逐轴等消费者出现再入内核,不预先占位 |
 | EI-01 HitSlop | 仍只有审计,没有命中期热区扩展 | 与命中测试的 Voronoi 归属一起设计 |
 

@@ -15,7 +15,7 @@
 | `FocusKind` | `Ring` / `DoubleRing` / `Glow` / `Dashed` 四种焦点指示器 |
 | `FocusStyle` | kind + width + offset + color,由平台适配器绘制 |
 | `Anatomy` | `button_order`(主行动首/尾)、`primary_modifier`(Cmd/Ctrl)、`scroll_physics`(RubberBand/EdgeGlow/Clamp) |
-| `DesignLanguagePack::material_color(role, tier)` | 材质四级降级:`Full/Balanced` 用材质色,`Solid` 退纯色,`HighContrast` 黑底/白面实色 |
+| `DesignLanguagePack::material_color(role, tier)` | 材质四级降级:`Full/Balanced` 用材质色,`Solid` 退纯色,`HighContrast` 黑底/白面实色。更正留痕(2026-12-10,E-M8):`HighContrast` 分支原为「Elevated 白、其余黑」的二值规则,已改为统一映射到 `HighContrastPack` 令牌(Canvas → 背景,Elevated → 浮层,其余 → 表面),浮层层级改由 2px 描边表达,见 `PHASE-2-ENGINE-M8-ENV-TOKEN-RESOLUTION.md` §1.3 |
 | `pack(id)` | 内置包查表(`dlp-default`/`dlp-cjk`/`dlp-android-m3e`/`dlp-high-contrast`),未知返回 `None` |
 | `contrast_ratio(a,b)` | WCAG 2.x 相对亮度对比度(1..=21),供高对比与 CI 审计复用 |
 

@@ -65,8 +65,11 @@ platform event → NativeEvent → shell_event/input_event → (队列 | tick_wi
   `input_event` 原样带入 `EngineInput.shift` → `EngineInput` 已在 M6 支持
   `Tab`/`Shift+Tab` 焦点遍历。
 - **焦点可见性**：`forma-engine` 的 `collect_scene` 已为焦点节点绘制 2px 聚焦环
-  （`focus_ring_color`，默认 ink）；原生示例在语义登记后合成一次 `Tab`，快照
-  `target/native-window-frame.png` 可见按钮四周墨色聚焦环，证明
+  （`focus_ring_color`）；原生示例在语义登记后合成一次 `Tab`，快照
+  `target/native-window-frame.png` 可见按钮四周墨色聚焦环（更正留痕：墨色环是 E-M8
+  之前的产物；原生示例经 DSL `mount` 挂载，自 E-M8 起挂载时注入基线令牌集，焦点环
+  按 EI-04 取色，强调色按钮上为 `on_accent` 即白色，见
+  `PHASE-2-ENGINE-M8-ENV-TOKEN-RESOLUTION.md` §2.3），证明
   「原生键事件 → 焦点遍历 → 聚焦环绘制」全链路成立。
 - **语义登记**：`mount` 不自动登记无障碍语义；宿主（示例/演示）必须在 attach 前
   逐条 `engine.ax.register(node, role, name)`，否则 Tab 无可遍历节点。

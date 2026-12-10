@@ -4,7 +4,7 @@
 //! §4.1 P4;ai-native §2.3(工具族 1)。只读 `FrameEngine` 既有状态,不改帧循环。
 
 use forma_engine::FrameEngine;
-use forma_kernel::{AxStates, NodeId, Role};
+use forma_kernel::{AxStates, NodeId, Role, contrast_ratio};
 
 /// 精密指针(EI-01 Fine)默认目标下限(CSS px)。
 ///
@@ -161,7 +161,7 @@ pub fn text_contrast_against(
     background: [u8; 4],
 ) -> Option<TextContrast> {
     let leaf = engine.leaf_texts.get(&node)?;
-    let text_color = engine.colors.get(&node).copied()?;
+    let text_color = engine.node_color(node)?;
     let large = leaf.font_size >= LARGE_TEXT_PX;
     let (min_ratio, min_lc) = if large {
         (MIN_LARGE_TEXT_CONTRAST, MIN_LARGE_TEXT_APCA_LC)
@@ -289,9 +289,9 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
 
     // EI-04:焦点环对比度。
     if let Some(focus) = engine.ax.focus()
-        && let Some(fill) = nearest_fill(engine, focus)
+        && let Some(fill) = engine.focus_backdrop(focus)
     {
-        let ratio = contrast_ratio(engine.focus_ring_color, fill);
+        let ratio = contrast_ratio(engine.focus_ring_color_for(focus), fill);
         if ratio < MIN_FOCUS_RING_CONTRAST {
             report.violations.push(ErgonomicsViolation {
                 invariant: "EI-04",
@@ -319,35 +319,12 @@ struct Rect {
 fn nearest_fill(engine: &FrameEngine, node: NodeId) -> Option<[u8; 4]> {
     let mut current = engine.tree.parent(node).ok().flatten();
     while let Some(parent) = current {
-        if let Some(color) = engine.colors.get(&parent).copied() {
+        if let Some(color) = engine.node_color(parent) {
             return Some(color);
         }
         current = engine.tree.parent(parent).ok().flatten();
     }
     None
-}
-
-/// sRGB 通道 → 线性光。
-fn channel_linear(v: u8) -> f32 {
-    let c = f32::from(v) / 255.0;
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// WCAG 相对亮度。
-fn luminance(rgba: [u8; 4]) -> f32 {
-    0.212_6 * channel_linear(rgba[0])
-        + 0.715_2 * channel_linear(rgba[1])
-        + 0.072_2 * channel_linear(rgba[2])
-}
-
-/// WCAG 对比度(2.2 AA 口径)。
-fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// EI-01 判定所需的角色集合恒为 `Role::is_interactive`;导出以便测试与宿主复用。

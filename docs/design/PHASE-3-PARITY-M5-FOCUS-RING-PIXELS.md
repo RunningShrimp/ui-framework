@@ -8,8 +8,11 @@ Forma-TS(QuickJS)与 Forma-Rust(DSL)的 P5 场景输出逐字节相等,
 
 ## 口径
 
-- 引擎 `focus_ring_color`(默认 ink `[24,24,27,255]`)是唯一来源,两端共用同一
-  `collect_scene` 生成器,不各自实现;
+- 引擎 `focus_ring_color` 是唯一来源,两端共用同一
+  `collect_scene` 生成器,不各自实现。更正留痕(2026-12-10,E-M8):原文
+  「默认 ink `[24,24,27,255]`」只在没有注入令牌集时成立;两个前端挂载时都注入
+  `DefaultPack` 基线令牌集,此后焦点环按 EI-04 取色(与节点底色对比度达标的候选里优先
+  `focus_ring` 令牌,强调色按钮上回退为 `on_accent` 即白色),两张证据图已随之重新生成;
 - 测试固定 120×40 按钮 + 顶部左对齐标签,焦点设为按钮,`render`/`tick` 后比对:
   1. 两端 `focus_ring_color` 像素数相等且 > 0;
   2. 两端像素缓冲 `first_diff == None`(逐字节一致);

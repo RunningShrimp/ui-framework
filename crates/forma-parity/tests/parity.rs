@@ -11,11 +11,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+use forma_design::primitives::MaterialTier;
+use forma_design::resolve_tokens;
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, AxStates, EventPhase, EventType, InputSource, Key, NodeId,
-    PixelBuffer, ReactiveGraph, Role,
+    ActionIntent, AdaptiveEnvironment, AxStates, ColorRole, ContrastMode, EventPhase, EventType,
+    InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
@@ -1606,4 +1608,105 @@ fn text_scale_reflows_both_frontends_identically() {
         "切换倍率后两端像素应逐字节相等"
     );
     assert_ne!(ts_before, ts_after, "倍率切换必须真的触发了重排");
+}
+
+/// 对拍 M13(E-M8):环境切换驱动令牌重解析。两端切高对比后像素逐字节一致,
+/// 且与切换前不同:绑了角色的底色与墨色随令牌集变化,字面色表不被改写。
+#[test]
+fn environment_switch_recolors_both_frontends_identically() {
+    let ts = TsRuntime::new(120, 80);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":120,"height":80,"padding":10,"background":0}');
+        const btn = forma.createNode("button", '{"width":100,"height":40,"background":5}');
+        const label = forma.createNode("text", '{"role":"body","color":6}');
+        forma.setText(label, "确认");
+        forma.appendChild(btn, label);
+        forma.setAccessible(btn, "button", "确认");
+        forma.appendChild(root, btn);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    let ts_before = ts.render().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 120.0,
+        height: 80.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(120, 80));
+    let view = Element::column(0.0)
+        .padding(10.0)
+        .width(120.0)
+        .height(80.0)
+        .fill(tokens.colors.background)
+        .push(Button::new("确认").to_element().width(100.0).height(40.0));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs_before = engine.capture_rgba().unwrap();
+
+    assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Background));
+    assert!(
+        ts_before.rgba == rs_before.rgba,
+        "切换前两端像素应逐字节相等:{:?}",
+        first_diff(&ts_before, &rs_before)
+    );
+    assert!(
+        count_pixels(&rs_before, tokens.colors.background) > 0,
+        "切换前根节点是默认底色"
+    );
+
+    let high = AdaptiveEnvironment {
+        contrast_mode: ContrastMode::High,
+        ..AdaptiveEnvironment::default()
+    };
+    let ts_root = ts.root_node().unwrap();
+    // 令牌重解析属于组合根(引擎不依赖设计层;ax 的 `set_adaptive_env` 是参考实现)。
+    let high_tokens = resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+    ts.engine_mut()
+        .set_adaptive_environment(high.clone())
+        .unwrap();
+    ts.engine_mut().set_resolved_tokens(high_tokens);
+    ts.engine_mut()
+        .tick(&ReactiveGraph::new(), ts_root)
+        .unwrap();
+    engine.set_adaptive_environment(high).unwrap();
+    engine.set_resolved_tokens(high_tokens);
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+
+    let ts_after = ts.engine_mut().capture_rgba().unwrap();
+    let rs_after = engine.capture_rgba().unwrap();
+    let high_background = high_tokens.get(ColorRole::Background);
+    assert_ne!(
+        high_background, tokens.colors.background,
+        "高对比底色应不同于默认"
+    );
+    assert!(
+        count_pixels(&ts_after, high_background) > 0,
+        "TS 侧根节点应取到高对比底色"
+    );
+    assert!(
+        count_pixels(&rs_after, high_background) > 0,
+        "Rust 侧根节点应取到高对比底色"
+    );
+    assert!(
+        first_diff(&ts_before, &ts_after).is_some(),
+        "切换必须真的改变 TS 侧像素"
+    );
+    assert!(
+        first_diff(&rs_before, &rs_after).is_some(),
+        "切换必须真的改变 Rust 侧像素"
+    );
+    assert!(
+        first_diff(&ts_after, &rs_after).is_none(),
+        "切换后两端像素应逐字节一致:{:?}",
+        first_diff(&ts_after, &rs_after)
+    );
+    assert_eq!(
+        engine.colors.get(&mounted.root),
+        Some(&tokens.colors.background),
+        "字面色表不被改写(切回标准对比即还原)"
+    );
 }

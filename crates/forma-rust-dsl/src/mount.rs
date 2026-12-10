@@ -4,7 +4,10 @@
 //! 事件绑定),前端不直接依赖 L6(与 `forma-runtime-ts` 同一分层)。
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
+use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
+use forma_design::{FillBinding, fill_role_of_literal, ink_role_of_literal, tokens_to_resolved};
 use forma_engine::FrameEngine;
 use forma_kernel::{
     ActionIntent, AxStates, EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId,
@@ -74,6 +77,10 @@ pub fn mount(
 ) -> Result<Mounted, FormaError> {
     // 样式表由本层直写:显式标记布局失效(R-M3)。
     engine.invalidate_layout();
+    // 组合根注入基线(E-M8 §2.4):引擎尚无令牌集时按默认包注入,字面色才绑得到令牌角色。
+    if engine.resolved_tokens().is_none() {
+        engine.set_resolved_tokens(tokens_to_resolved(&tokens()));
+    }
     let mut semantics = Vec::new();
     let mut actions = Vec::new();
     let mut agent_actions = Vec::new();
@@ -232,8 +239,12 @@ fn update_text(engine: &mut FrameEngine, node: NodeId, text: &Text, semantics: &
     engine.set_leaf_text(node, text.content.clone(), size, weight, Some(line_height));
     if let Some(color) = text.color {
         engine.colors.insert(node, color);
+        // 墨色绑定要结合父节点的底色:强调底上的白是 OnAccent,普通底上的白不算令牌色(E-M8 §2.2)。
+        let on_fill = backdrop_binding(engine, node);
+        engine.bind_color_role(node, ink_role_of_literal(&tokens(), color, on_fill));
     } else {
         engine.colors.remove(&node);
+        engine.bind_color_role(node, None);
     }
     semantics.push(Semantic {
         node,
@@ -292,12 +303,38 @@ fn pin_children_against_shrink(engine: &mut FrameEngine, node: NodeId) {
     }
 }
 
+/// 字面色推断所用的令牌表(默认包,与挂载时注入引擎的基线一致)。
+fn tokens() -> Tokens {
+    static TOKENS: OnceLock<Tokens> = OnceLock::new();
+    *TOKENS.get_or_init(|| DefaultPack.tokens())
+}
+
+/// 文本的有效背景:沿祖先上溯到最近一个有底色的节点(E-M8 §2.4)。
+///
+/// 透明容器不改变背景,所以只看直接父节点会把「强调容器 → 透明行 → 白字」
+/// 误判为无背景;上溯保证墨色随真正衬在它后面的底色解析。
+fn backdrop_binding(engine: &FrameEngine, node: NodeId) -> FillBinding {
+    let mut cursor = engine.tree.parent(node).ok().flatten();
+    while let Some(current) = cursor {
+        if let Some(role) = engine.color_role(current) {
+            return FillBinding::Role(role);
+        }
+        if engine.colors.contains_key(&current) {
+            return FillBinding::Custom;
+        }
+        cursor = engine.tree.parent(current).ok().flatten();
+    }
+    FillBinding::None
+}
+
 fn apply_element_style(engine: &mut FrameEngine, node: NodeId, element: &Element) {
     engine.styles.insert(node, element_style(element));
     if let Some(fill) = element.fill {
         engine.colors.insert(node, fill);
+        engine.bind_color_role(node, fill_role_of_literal(&tokens(), fill));
     } else {
         engine.colors.remove(&node);
+        engine.bind_color_role(node, None);
     }
     // EI-07:意图表随样式同步(挂载与键控差量复用同一入口,增量更新不漂移)。
     if element.intent == ActionIntent::Primary {
@@ -650,8 +687,9 @@ mod tests {
 
     use super::*;
     use crate::view::{AgentActionTool, Button, Input, ScrollView, Text};
+    use forma_design::primitives::MaterialTier;
     use forma_engine::EngineInput;
-    use forma_kernel::{InputSource, ReactiveGraph};
+    use forma_kernel::{ColorRole, InputSource, ReactiveGraph};
     use forma_layout::Point;
 
     fn engine() -> FrameEngine {
@@ -695,6 +733,84 @@ mod tests {
         assert_eq!(style.gap.width, LengthPercentage::length(6.0));
         assert_eq!(style.size.width, Dimension::length(200.0));
         assert_eq!(engine.colors.get(&mounted.root), Some(&[1, 2, 3, 255]));
+    }
+
+    #[test]
+    fn mount_injects_default_tokens_and_binds_button_palette() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mounted = mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        assert!(engine.resolved_tokens().is_some(), "挂载应注入基线令牌集");
+        assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Accent));
+        let label = engine.tree.children(mounted.root).unwrap()[0];
+        assert_eq!(engine.color_role(label), Some(ColorRole::OnAccent));
+    }
+
+    #[test]
+    fn token_change_recolors_dsl_button_without_restyle() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mounted = mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        let before = engine.node_color(mounted.root).unwrap();
+        engine.set_resolved_tokens(forma_design::resolve_tokens(
+            &DefaultPack,
+            MaterialTier::HighContrast,
+        ));
+        assert_ne!(engine.node_color(mounted.root), Some(before));
+        assert_eq!(
+            engine.colors.get(&mounted.root),
+            Some(&Button::ACCENT),
+            "字面色不变"
+        );
+    }
+
+    #[test]
+    fn update_rebinds_fill_between_token_and_custom() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(Element::row(4.0).fill(Button::ACCENT));
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Accent));
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Element(Element::row(4.0).fill([9, 9, 9, 255])),
+        )
+        .unwrap();
+        assert_eq!(engine.color_role(mounted.root), None, "自定义底色不绑定");
+        update(&mut engine, &mut mounted, &view).unwrap();
+        assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Accent));
+    }
+
+    #[test]
+    fn same_white_binds_differently_by_parent_fill() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(4.0)
+                .fill(Button::ACCENT)
+                .push(Element::row(4.0).push(Text::new("甲").color(Button::ON_ACCENT))),
+        );
+        let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let inner = engine.tree.children(mounted.root).unwrap()[0];
+        let on_accent = engine.tree.children(inner).unwrap()[0];
+        assert_eq!(engine.color_role(on_accent), Some(ColorRole::OnAccent));
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Element(
+                Element::column(4.0)
+                    .fill([9, 9, 9, 255])
+                    .push(Element::row(4.0).push(Text::new("甲").color(Button::ON_ACCENT))),
+            ),
+        )
+        .unwrap();
+        assert_eq!(engine.color_role(mounted.root), None);
+        assert_eq!(
+            engine.color_role(on_accent),
+            None,
+            "自定义底色上的白字不再视为 OnAccent"
+        );
     }
 
     #[test]

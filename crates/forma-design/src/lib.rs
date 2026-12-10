@@ -17,6 +17,7 @@ pub mod dlp;
 pub mod environment;
 pub mod motion;
 pub mod primitives;
+pub mod resolution;
 pub mod scroll;
 pub mod state;
 pub mod typography;
@@ -34,6 +35,10 @@ pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
 pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,
+};
+pub use resolution::{
+    FillBinding, fill_role_of_literal, ink_role_of_literal, material_tier, resolve_material,
+    resolve_tokens, resolve_tokens_from, tokens_to_resolved,
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{

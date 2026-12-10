@@ -14,8 +14,8 @@ use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
-    ActionIntent, ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos,
-    NodeId, PixelBuffer, ReactiveGraph, Role,
+    ActionIntent, ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
+    InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
@@ -109,6 +109,9 @@ impl BridgeState {
             height: f32::from(height),
         });
         engine.backend = Box::new(forma_render::CpuBackend::new(width, height));
+        // 组合根注入基线令牌集(E-M8):宿主新建的引擎还没有令牌集,
+        // 默认包的令牌就是本宿主解析字面色所用的那一份。
+        engine.set_resolved_tokens(forma_design::tokens_to_resolved(&DefaultPack.tokens()));
         Self {
             engine,
             graph: ReactiveGraph::new(),
@@ -140,6 +143,30 @@ impl BridgeState {
     fn fail_err(&mut self, err: &FormaError) -> f64 {
         self.last_error = Some(err.to_string());
         -1.0
+    }
+
+    /// 调色板索引 → 语义颜色角色(与 [`BridgeState::palette`] 同一枚举顺序)。
+    ///
+    /// 宿主的颜色只有调色板索引,索引即角色,不需要字面色推断(E-M8 详设 §2.4)。
+    fn palette_role(idx: u8) -> ColorRole {
+        match usize::from(idx) % PALETTE_LEN {
+            0 => ColorRole::Background,
+            1 => ColorRole::Surface,
+            2 => ColorRole::Elevated,
+            3 => ColorRole::Text,
+            4 => ColorRole::TextMuted,
+            5 => ColorRole::Accent,
+            6 => ColorRole::OnAccent,
+            _ => ColorRole::Danger,
+        }
+    }
+
+    /// 写入调色板色并同步绑定语义角色;字面色照旧留在 `colors` 里作解绑后的回退值。
+    fn set_palette_color(&mut self, node: NodeId, idx: u8) {
+        let rgba = self.palette(idx);
+        self.engine.colors.insert(node, rgba);
+        self.engine
+            .bind_color_role(node, Some(Self::palette_role(idx)));
     }
 
     /// 调色板索引 → RGBA8(越界取模,JS 侧无需越界检查)。
@@ -264,10 +291,10 @@ impl BridgeState {
         }
         self.engine.styles.insert(node, style);
         if let Some(bg) = props.background {
-            self.engine.colors.insert(node, self.palette(bg));
+            self.set_palette_color(node, bg);
         }
         if let Some(color) = props.color {
-            self.engine.colors.insert(node, self.palette(color));
+            self.set_palette_color(node, color);
         }
         if kind == "text" {
             let role = match props.role.as_deref() {
@@ -339,6 +366,14 @@ impl BridgeState {
                         props.disabled == Some(true),
                     ),
                 );
+                // 标记的两个令牌色同步绑定角色;禁用标记色不是令牌色,不绑。
+                let marker_role = match (props.checked == Some(true), props.disabled == Some(true))
+                {
+                    (true, false) => Some(ColorRole::Accent),
+                    (false, false) => Some(ColorRole::Surface),
+                    _ => None,
+                };
+                self.engine.bind_color_role(marker, marker_role);
             }
             let child = self.engine.tree.create_node();
             if let Err(err) = self
@@ -366,6 +401,13 @@ impl BridgeState {
                 self.palette(3)
             };
             self.engine.colors.insert(child, text_color);
+            // 墨色角色与取色规则同一条:选择控件禁用取次要文字,其余(含输入框的值)取正文。
+            let ink_role = if matches!(kind, "checkbox" | "radio") && props.disabled == Some(true) {
+                ColorRole::TextMuted
+            } else {
+                ColorRole::Text
+            };
+            self.engine.bind_color_role(child, Some(ink_role));
             if let Err(err) = self.engine.ax.register(child, Role::Text, &display) {
                 return self.fail_err(&err);
             }
@@ -568,10 +610,10 @@ impl BridgeState {
         // 样式表由本层直写:必须显式失效布局(R-M3),否则下一帧沿用旧几何。
         self.engine.invalidate_layout();
         if let Some(bg) = props.background {
-            self.engine.colors.insert(id, self.palette(bg));
+            self.set_palette_color(id, bg);
         }
         if let Some(color) = props.color {
-            self.engine.colors.insert(id, self.palette(color));
+            self.set_palette_color(id, color);
         }
         if let Some(role) = props.role.as_deref() {
             let role = match role {
@@ -1197,6 +1239,49 @@ mod tests {
         assert_eq!(
             state.engine.colors.get(&children[0]),
             Some(&[200, 200, 200, 255])
+        );
+    }
+
+    // E-M8:调色板索引写色同步绑定语义角色,换令牌集后节点随之换色。
+    #[test]
+    fn palette_colors_follow_resolved_tokens() {
+        use forma_design::primitives::MaterialTier;
+
+        let mut state = BridgeState::new(100, 80);
+        assert!(
+            state.engine.resolved_tokens().is_some(),
+            "组合根在建立时注入基线令牌集"
+        );
+        assert_eq!(
+            state.engine.focus_ring_color,
+            state.tokens.colors.focus_ring
+        );
+        let card = state.create_node("view", r#"{"width":40,"height":40,"background":2}"#);
+        let card = state.handles.get(&(card as u64)).copied().unwrap();
+        assert_eq!(state.engine.color_role(card), Some(ColorRole::Elevated));
+        let label = state.create_node("text", r#"{"color":6}"#);
+        let label = state.handles.get(&(label as u64)).copied().unwrap();
+        assert_eq!(state.engine.color_role(label), Some(ColorRole::OnAccent));
+
+        let high = forma_design::resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+        assert_ne!(high.get(ColorRole::OnAccent), state.tokens.colors.on_accent);
+        state.engine.set_resolved_tokens(high);
+        assert_eq!(
+            state.engine.node_color(card),
+            Some(high.get(ColorRole::Elevated))
+        );
+        assert_eq!(
+            state.engine.node_color(label),
+            Some(high.get(ColorRole::OnAccent))
+        );
+        // 字面色未被改写。
+        assert_eq!(
+            state.engine.colors.get(&card),
+            Some(&state.tokens.colors.elevated)
+        );
+        assert_eq!(
+            state.engine.colors.get(&label),
+            Some(&state.tokens.colors.on_accent)
         );
     }
 }

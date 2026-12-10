@@ -404,29 +404,217 @@ impl AdaptiveEnvironment {
     }
 }
 
-/// 表面角色(材质解析输入)。
+/// 表面角色(材质解析输入;规范 platform-design-languages §6.1 的五类语义表面)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SurfaceRole {
-    /// 底层背景。
+    /// 主内容底层画布。
+    Canvas,
+    /// 抬升内容容器(卡片、分组列表)。
+    Elevated,
+    /// 持久化导航/工具壳层(侧边栏、顶栏、底栏)。
+    Chrome,
+    /// 瞬态浮层(右键菜单、气泡、提示)。
+    Transient,
+    /// 模态遮罩隔离层。
+    Scrim,
+}
+
+/// 语义颜色角色(规范 core-engine §5.2 `resolve_tokens` 的输出维度,
+/// 与设计层令牌表的十个颜色字段一一对应)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ColorRole {
+    /// 画布底色。
     Background,
     /// 常规表面。
     Surface,
-    /// 浮层。
+    /// 浮层表面。
     Elevated,
+    /// 正文墨色。
+    Text,
+    /// 次要文字。
+    TextMuted,
+    /// 强调色。
+    Accent,
+    /// 强调色上的前景。
+    OnAccent,
+    /// 危险/错误。
+    Danger,
+    /// 边框。
+    Border,
+    /// 焦点环。
+    FocusRing,
 }
 
-/// 解析后的 Token 集(M1 占位:仅承载计数供测试,M2 落 DTCG 2025.10 类型)。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 语义颜色角色数量。
+pub const COLOR_ROLE_COUNT: usize = 10;
+
+impl ColorRole {
+    /// 全部角色,按 [`index`](Self::index) 升序。
+    pub const ALL: [ColorRole; COLOR_ROLE_COUNT] = [
+        Self::Background,
+        Self::Surface,
+        Self::Elevated,
+        Self::Text,
+        Self::TextMuted,
+        Self::Accent,
+        Self::OnAccent,
+        Self::Danger,
+        Self::Border,
+        Self::FocusRing,
+    ];
+
+    /// 稳定序号(`0..COLOR_ROLE_COUNT`),即 [`ResolvedTokenSet`] 的存储下标。
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Background => 0,
+            Self::Surface => 1,
+            Self::Elevated => 2,
+            Self::Text => 3,
+            Self::TextMuted => 4,
+            Self::Accent => 5,
+            Self::OnAccent => 6,
+            Self::Danger => 7,
+            Self::Border => 8,
+            Self::FocusRing => 9,
+        }
+    }
+
+    /// 规范用名(调试与工具输出)。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Background => "Background",
+            Self::Surface => "Surface",
+            Self::Elevated => "Elevated",
+            Self::Text => "Text",
+            Self::TextMuted => "TextMuted",
+            Self::Accent => "Accent",
+            Self::OnAccent => "OnAccent",
+            Self::Danger => "Danger",
+            Self::Border => "Border",
+            Self::FocusRing => "FocusRing",
+        }
+    }
+}
+
+/// 解析后的 Token 集:按 [`ColorRole`] 索引的实色 + 浮层描边宽度
+/// (规范 platform-design-languages §6.2 降级阶梯在平面色管线上的投影)。
+///
+/// 内核只规定解析结果的形状,不认识任何具体的包、也不做降级判断;
+/// 包与降级阶梯的真源在设计层。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ResolvedTokenSet {
-    /// 解析出的 Token 数量。
-    pub token_count: u32,
+    /// 各角色实色,非预乘 RGBA8,下标 = `ColorRole::index()`。
+    colors: [[u8; 4]; COLOR_ROLE_COUNT],
+    /// 浮层表面描边宽度(逻辑像素);高对比安全态下为 2,其余为 0。
+    pub surface_border_width: u16,
 }
 
-/// 解析后的材质。
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl ResolvedTokenSet {
+    /// 由按角色序号排列的实色构造,描边宽度为 0。
+    pub const fn from_colors(colors: [[u8; 4]; COLOR_ROLE_COUNT]) -> Self {
+        Self {
+            colors,
+            surface_border_width: 0,
+        }
+    }
+
+    /// 取某个角色的实色。
+    pub const fn get(self, role: ColorRole) -> [u8; 4] {
+        self.colors[role.index()]
+    }
+
+    /// 焦点环取色(EI-04):环画在被聚焦节点自己的边缘上,必须与 `background` 形成
+    /// ≥ [`FOCUS_RING_MIN_CONTRAST`] 的对比度。
+    ///
+    /// 候选顺序 `FocusRing` → `OnAccent` → `Text` → `Background`,取第一个达标的;
+    /// 没有背景或全不达标时保持 `FocusRing`
+    /// (规范 platform-design-languages §5.2 EI-04)。
+    #[must_use]
+    pub fn focus_ring_color_for(self, background: Option<[u8; 4]>) -> [u8; 4] {
+        let preferred = self.get(ColorRole::FocusRing);
+        let Some(background) = background else {
+            return preferred;
+        };
+        [
+            ColorRole::FocusRing,
+            ColorRole::OnAccent,
+            ColorRole::Text,
+            ColorRole::Background,
+        ]
+        .into_iter()
+        .map(|role| self.get(role))
+        .find(|color| contrast_ratio(*color, background) >= FOCUS_RING_MIN_CONTRAST)
+        .unwrap_or(preferred)
+    }
+}
+
+/// EI-04 要求的焦点环最小对比度(规范 platform-design-languages §5.2:≥ 3:1)。
+pub const FOCUS_RING_MIN_CONTRAST: f32 = 3.0;
+
+/// sRGB 通道 → 线性光(WCAG 2.1 的线性化阈值 `0.04045`)。
+fn channel_linear(value: u8) -> f32 {
+    let s = f32::from(value) / 255.0;
+    if s <= 0.040_45 {
+        s / 12.92
+    } else {
+        pow_2_4((s + 0.055) / 1.055)
+    }
+}
+
+/// `value` 的平方根(`value >= 0`),牛顿迭代。
+///
+/// 为什么自己写:`f32::sqrt` 与 `f32::powf` 一样不在 `core` 里,
+/// 内核 no_std 线用不了。指数减半作初值,再迭代 5 次达到 f32 精度。
+fn sqrt(value: f32) -> f32 {
+    if value <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits((value.to_bits() >> 1) + 0x1fc0_0000);
+    for _ in 0..5 {
+        y = 0.5 * (y + value / y);
+    }
+    y
+}
+
+/// `base` 的 2.4 次幂(sRGB 线性化指数),`base >= 0`。
+///
+/// 为什么不用 `powf`:`f32::powf` 不在 `core` 里,内核 no_std 线用不了。
+/// 2.4 的二进制展开是 `10.0110 0110 …`(小数部分 `0110` 循环),
+/// 逐位开方相乘 24 位即达到 f32 精度;对照测试见 `pow_2_4_matches_std_powf`。
+fn pow_2_4(base: f32) -> f32 {
+    let mut result = base * base;
+    let mut root = base;
+    for k in 1..=24 {
+        root = sqrt(root);
+        if k % 4 == 2 || k % 4 == 3 {
+            result *= root;
+        }
+    }
+    result
+}
+
+/// WCAG 2.x 相对亮度对比度(1..=21),忽略 alpha;与参数顺序无关。
+///
+/// 规范出处:ai-native §5.2 的 EI-02 / EI-04 判定口径。全仓唯一实现,
+/// 设计层与审计侧都委托到这里,避免阈值各写一份后漂移。
+#[must_use]
+pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
+    let la = 0.212_6 * channel_linear(a[0])
+        + 0.715_2 * channel_linear(a[1])
+        + 0.072_2 * channel_linear(a[2]);
+    let lb = 0.212_6 * channel_linear(b[0])
+        + 0.715_2 * channel_linear(b[1])
+        + 0.072_2 * channel_linear(b[2]);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// 解析后的材质:表面实色;高对比安全态下浮层另带一圈实色描边(规范 §6.2)。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedMaterial {
-    /// 材质 Token 名。
-    pub material_token: String,
+    /// 表面实色,非预乘 RGBA8。
+    pub color: [u8; 4],
+    /// 描边色;仅 `SurfaceRole::Elevated` / `Transient` 在高对比档下为 `Some`。
+    pub border: Option<[u8; 4]>,
 }
 
 /// 动效物理表(M1 占位)。
@@ -702,5 +890,119 @@ mod tests {
             };
             env.validate().unwrap();
         }
+    }
+
+    fn sample_tokens() -> ResolvedTokenSet {
+        let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
+        for (index, color) in colors.iter_mut().enumerate() {
+            *color = [index as u8, 1, 2, 255];
+        }
+        ResolvedTokenSet::from_colors(colors)
+    }
+
+    #[test]
+    fn color_role_index_roundtrips_through_resolved_tokens() {
+        let tokens = sample_tokens();
+        for role in ColorRole::ALL {
+            assert_eq!(tokens.get(role), [role.index() as u8, 1, 2, 255]);
+        }
+        let mut names = [""; COLOR_ROLE_COUNT];
+        for (slot, role) in names.iter_mut().zip(ColorRole::ALL) {
+            *slot = role.name();
+        }
+        names.sort_unstable();
+        assert!(
+            names.windows(2).all(|pair| pair[0] != pair[1]),
+            "角色名必须互不相同: {names:?}"
+        );
+    }
+
+    #[test]
+    fn resolved_material_border_is_optional() {
+        let plain = ResolvedMaterial {
+            color: [1, 2, 3, 255],
+            border: None,
+        };
+        let bordered = ResolvedMaterial {
+            color: [1, 2, 3, 255],
+            border: Some([255, 255, 255, 255]),
+        };
+        assert_eq!(plain.border, None);
+        assert_eq!(bordered.border, Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn focus_ring_color_falls_back_until_contrast_passes() {
+        let tokens = ResolvedTokenSet::from_colors([
+            [250, 250, 250, 255],
+            [255, 255, 255, 255],
+            [255, 255, 255, 255],
+            [24, 24, 27, 255],
+            [107, 114, 128, 255],
+            [59, 130, 246, 255],
+            [255, 255, 255, 255],
+            [220, 38, 38, 255],
+            [229, 231, 235, 255],
+            [59, 130, 246, 255],
+        ]);
+        let focus_ring = tokens.get(ColorRole::FocusRing);
+        let on_accent = tokens.get(ColorRole::OnAccent);
+        // 环与底色同为强调色:回退到 on_accent,且对比度达标。
+        let accent = tokens.get(ColorRole::Accent);
+        assert_eq!(tokens.focus_ring_color_for(Some(accent)), on_accent);
+        assert!(contrast_ratio(on_accent, accent) >= FOCUS_RING_MIN_CONTRAST);
+        // 危险色底色上环令牌不达标:同样回退。
+        assert_eq!(
+            tokens.focus_ring_color_for(Some(tokens.get(ColorRole::Danger))),
+            on_accent
+        );
+        // 浅色背景上环令牌自己达标:保持不变。
+        let background = tokens.get(ColorRole::Background);
+        assert_eq!(tokens.focus_ring_color_for(Some(background)), focus_ring);
+        assert!(contrast_ratio(focus_ring, background) >= FOCUS_RING_MIN_CONTRAST);
+        // 没有背景:保持环令牌。
+        assert_eq!(tokens.focus_ring_color_for(None), focus_ring);
+    }
+
+    // `pow_2_4` 是 `powf` 的 no_std 替身:std 线上逐点对照,防止展开位数不够。
+    #[cfg(feature = "std")]
+    #[test]
+    fn pow_2_4_matches_std_powf() {
+        for base in [
+            0.040_46_f32,
+            0.04,
+            0.1,
+            0.25,
+            0.5,
+            0.75,
+            0.9,
+            1.0,
+            1.054_0,
+            255.0,
+            1e-4,
+            65_536.0,
+        ] {
+            assert!((sqrt(base) - base.sqrt()).abs() <= base.sqrt() * 1e-6);
+        }
+        for base in [0.04_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            let expected = base.powf(2.4);
+            assert!(
+                (pow_2_4(base) - expected).abs() <= expected * 1e-5,
+                "base={base}: {} vs {expected}",
+                pow_2_4(base)
+            );
+        }
+        assert_eq!(pow_2_4(0.0), 0.0);
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference_pairs() {
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        assert!((contrast_ratio(black, white) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(white, white) - 1.0).abs() < f32::EPSILON);
+        // 与参数顺序无关。
+        let gray = [119, 119, 119, 255];
+        assert!((contrast_ratio(gray, white) - contrast_ratio(white, gray)).abs() < f32::EPSILON);
     }
 }

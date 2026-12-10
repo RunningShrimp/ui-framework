@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use forma_design::dlp::{self, DefaultPack};
 use forma_design::environment::{
     COARSE_MIN_HIT_DP, EnvironmentInput, FINE_MIN_HIT_DP, resolve as resolve_environment,
 };
+use forma_design::{material_tier, resolve_tokens};
 use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
 use forma_kernel::telemetry::{
@@ -150,8 +152,10 @@ watermark.",
 pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), \
 glass_opacity(0..1), reduced_motion, dlp. window_size/text_scale trigger relayout; \
 reduced_motion disables enter transitions and flings; pointer sets the audit hit-target \
-floor. contrast_mode/glass_opacity/dlp are recorded and resolved only (no pixel change \
-yet). Returns `previous` for reversal; ReversibleMutation.",
+floor. contrast_mode re-resolves the design tokens (material_tier, surface_border_width, \
+changed): nodes bound to a token color follow the new palette, literal colors do not; \
+glass_opacity is recorded and resolved only (no pixel change yet). Returns `previous` \
+for reversal; ReversibleMutation.",
                 r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"}}}"#,
                 RiskTier::ReversibleMutation,
             ),
@@ -1216,6 +1220,9 @@ fn environment_input(env: &AdaptiveEnvironment, window_width: f32) -> Environmen
 
 /// `forma/set_adaptive_env`(AX-M17 详设 §2.3):偏更新自适应环境并发布一帧。
 ///
+/// 同时按新环境重解析设计令牌集(E-M8 详设 §2.5):绑定角色的节点随令牌集取色,
+/// 字面色不动;`tokens.changed` 报告令牌集是否与此前不同。
+///
 /// 逐字段校验,**任一非法整条拒绝且引擎不变**;全部通过才写视口与环境,
 /// 再 `tick` 一帧让重排与重新塑形立即发生。返回 `previous` 供调用方按原值还原。
 fn set_adaptive_env(
@@ -1290,6 +1297,11 @@ fn set_adaptive_env(
         ctx.engine.set_viewport(window)?;
     }
     ctx.engine.set_adaptive_environment(next.clone())?;
+    let tier = material_tier(&next);
+    let tokens = resolve_tokens(dlp::pack(next.dlp.as_str()).unwrap_or(&DefaultPack), tier);
+    // 首次注入(此前为空)也算变化:已绑角色的节点会从字面色切到令牌色。
+    let tokens_changed = ctx.engine.resolved_tokens() != Some(tokens);
+    ctx.engine.set_resolved_tokens(tokens);
     let report = ctx.engine.tick(ctx.graph, ctx.root)?;
     let viewport = ctx.engine.viewport;
     let resolution = resolve_environment(&environment_input(&next, viewport.width));
@@ -1317,6 +1329,24 @@ navigation_mode={:?}, dlp_id={}",
     ));
     out.insert("environment".to_string(), environment_payload(&next));
     out.insert("previous".to_string(), environment_payload(&previous));
+    out.insert(
+        "tokens".to_string(),
+        PayloadValue::Map(BTreeMap::from([
+            (
+                "material_tier".to_string(),
+                PayloadValue::Str(format!("{tier:?}")),
+            ),
+            (
+                "surface_border_width".to_string(),
+                PayloadValue::Num(f64::from(
+                    ctx.engine
+                        .resolved_tokens()
+                        .map_or(0, |tokens| tokens.surface_border_width),
+                )),
+            ),
+            ("changed".to_string(), PayloadValue::Bool(tokens_changed)),
+        ])),
+    );
     out.insert(
         "resolution".to_string(),
         PayloadValue::Map(BTreeMap::from([
@@ -1521,7 +1551,7 @@ fn apca_candidates(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaCandi
         if leaf.content.is_empty() {
             continue;
         }
-        let Some(text_color) = ctx.engine.colors.get(&node).copied() else {
+        let Some(text_color) = ctx.engine.node_color(node) else {
             continue;
         };
         let Some(rect) = ctx.engine.hit_rect(node) else {
@@ -1797,9 +1827,11 @@ mod tests {
     use super::*;
     use crate::governance::{AuditVerdict, GovernanceGate};
     use crate::{AgentActionDispatcher, AgentActionSpec, AxContext};
+    use forma_design::dlp::DesignLanguagePack;
+    use forma_design::tokens_to_resolved;
     use forma_engine::FrameEngine;
     use forma_kernel::{
-        ActionIntent, EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role,
+        ActionIntent, ColorRole, EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role,
     };
     use std::cell::Cell;
     use std::rc::Rc;
@@ -4479,6 +4511,72 @@ mod tests {
     }
 
     #[test]
+    fn set_adaptive_env_contrast_re_resolves_tokens() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let tokens = tokens_to_resolved(&DefaultPack.tokens());
+        let literal = tokens.get(ColorRole::Text);
+        engine.colors.insert(root, literal);
+        engine.bind_color_role(root, Some(ColorRole::Text));
+        engine.set_resolved_tokens(tokens);
+        let graph = ReactiveGraph::new();
+        let payload = map(&[("contrast_mode", PayloadValue::Str("high".into()))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(
+            nested(&out, "tokens", "material_tier"),
+            &PayloadValue::Str("HighContrast".into())
+        );
+        assert_eq!(
+            nested(&out, "tokens", "surface_border_width"),
+            &PayloadValue::Num(2.0)
+        );
+        assert_eq!(
+            nested(&out, "tokens", "changed"),
+            &PayloadValue::Bool(true),
+            "高对比令牌集与默认不同"
+        );
+        let high = resolve_tokens(
+            &DefaultPack,
+            forma_design::primitives::MaterialTier::HighContrast,
+        );
+        assert_eq!(
+            engine.node_color(root),
+            Some(high.get(ColorRole::Text)),
+            "绑了角色的节点取到高对比文字色"
+        );
+        assert_eq!(engine.colors.get(&root), Some(&literal), "字面色表不被改写");
+        let payload = map(&[("reduced_motion", PayloadValue::Bool(true))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(
+            nested(&out, "tokens", "changed"),
+            &PayloadValue::Bool(false),
+            "材质档不变则令牌集不变"
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_unknown_dlp_falls_back_to_default_pack() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let payload = map(&[("dlp", PayloadValue::Str("dlp-no-such-pack".into()))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(nested(&out, "tokens", "changed"), &PayloadValue::Bool(true));
+        assert_eq!(
+            engine.resolved_tokens(),
+            Some(tokens_to_resolved(&DefaultPack.tokens())),
+            "未知 dlp 回退默认包,不报错"
+        );
+        let payload = map(&[("dlp", PayloadValue::Str("dlp-cjk".into()))]);
+        call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(
+            engine.resolved_tokens(),
+            Some(tokens_to_resolved(&forma_design::dlp::CjkPack.tokens())),
+            "已知 dlp 按该包解析"
+        );
+    }
+
+    #[test]
     fn set_adaptive_env_is_reversible_mutation_per_spec() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
@@ -4649,5 +4747,34 @@ mod tests {
             PayloadValue::Num(_)
         ));
         assert_eq!(field(memory, "gpu_bytes"), &PayloadValue::Null);
+    }
+
+    // E-M8:默认令牌集下强调色按钮的焦点环按 EI-04 回退取色,审计保持合格。
+    #[test]
+    fn ei04_passes_on_accent_button_under_default_tokens() {
+        let mut engine = FrameEngine::new(viewport());
+        let tokens = tokens_to_resolved(&DefaultPack.tokens());
+        engine.set_resolved_tokens(tokens);
+        let (root, button) = sample_tree(&mut engine);
+        engine.colors.insert(button, tokens.get(ColorRole::Accent));
+        engine.bind_color_role(button, Some(ColorRole::Accent));
+        engine.ax.register(button, Role::Button, "运行").unwrap();
+        engine.ax.set_focus(Some(button)).unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // 环令牌与按钮底色同为强调色:引擎回退到 on_accent。
+        assert_eq!(engine.focus_ring_color, tokens.get(ColorRole::FocusRing));
+        assert_eq!(
+            engine.focus_ring_color_for(button),
+            tokens.get(ColorRole::OnAccent)
+        );
+        let report = crate::audit::audit_with(&engine, crate::audit::DEFAULT_MIN_TARGET_PX);
+        let ei04: Vec<_> = report
+            .violations
+            .iter()
+            .filter(|v| v.invariant == "EI-04")
+            .collect();
+        assert!(ei04.is_empty(), "{ei04:?}");
     }
 }

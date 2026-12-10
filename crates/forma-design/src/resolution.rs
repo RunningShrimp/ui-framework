@@ -1,0 +1,385 @@
+//! 环境裁决 → 令牌/材质解析(core-engine §5.2 `resolve_tokens` / `resolve_material`
+//! 与 platform-design-languages §6.2 降级阶梯的落点)。
+//!
+//! 字面色绑定([`fill_role_of_literal`] / [`ink_role_of_literal`])是把既有字面色用法
+//! 接到语义角色上的迁移入口:前端写入字面色时顺带登记它对应的角色,引擎此后按
+//! 角色从当前令牌集取色(E-M8 详设 §2.2)。
+//!
+//! 规范契约的 `env` 形参在这里拆成两步:环境 → 材质档位 → 令牌集。档位有两条
+//! 阶梯——内核环境只承载对比度这一根轴 4 输入([`material_tier`]),设计层环境
+//! 输入承载完整四轴(`crate::environment::resolve`)——两条阶梯产出同一个
+//! [`MaterialTier`],解析函数只吃档位,所以两条路径得到同一份令牌。
+
+use crate::dlp::{DesignLanguagePack, HighContrastPack, Tokens};
+use crate::primitives::{MaterialTier, SurfaceRole};
+use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
+use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet};
+
+/// 把令牌表的十个颜色字段投影成内核的解析令牌集(描边宽度为 0)。
+#[must_use]
+pub fn tokens_to_resolved(tokens: &Tokens) -> ResolvedTokenSet {
+    let c = tokens.colors;
+    ResolvedTokenSet::from_colors([
+        c.background,
+        c.surface,
+        c.elevated,
+        c.text,
+        c.text_muted,
+        c.accent,
+        c.on_accent,
+        c.danger,
+        c.border,
+        c.focus_ring,
+    ])
+}
+
+/// 内核环境的材质档位:内核环境只承载对比度这一根轴 4 输入,
+/// `High` / `ForcedColors` 落到高对比安全态,其余为 `Full`。
+#[must_use]
+pub fn material_tier(env: &AdaptiveEnvironment) -> MaterialTier {
+    match env.contrast_mode {
+        ContrastMode::High | ContrastMode::ForcedColors => MaterialTier::HighContrast,
+        ContrastMode::Standard => MaterialTier::Full,
+    }
+}
+
+/// 按材质档位解析包的令牌集(规范 §6.2 降级底线)。
+#[must_use]
+pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> ResolvedTokenSet {
+    resolve_tokens_from(&pack.tokens(), tier)
+}
+
+/// [`resolve_tokens`] 的令牌表入参版:`base` 是包在满档下的令牌表。
+///
+/// - `HighContrast`:任何包都落到系统高对比调色板(`HighContrastPack` 的令牌),
+///   并带上它的描边宽度。
+/// - `Solid`:包自身令牌,但三个表面角色强制不透明。
+/// - `Full` / `Balanced`:包自身令牌(平面色管线里两档同色)。
+#[must_use]
+pub fn resolve_tokens_from(base: &Tokens, tier: MaterialTier) -> ResolvedTokenSet {
+    match tier {
+        MaterialTier::HighContrast => {
+            let system = HighContrastPack.tokens();
+            let mut resolved = tokens_to_resolved(&system);
+            resolved.surface_border_width = system.border_width;
+            resolved
+        }
+        MaterialTier::Solid => {
+            let plain = tokens_to_resolved(base);
+            let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
+            for role in ColorRole::ALL {
+                let mut rgba = plain.get(role);
+                if matches!(
+                    role,
+                    ColorRole::Background | ColorRole::Surface | ColorRole::Elevated
+                ) {
+                    rgba[3] = 255;
+                }
+                colors[role.index()] = rgba;
+            }
+            ResolvedTokenSet::from_colors(colors)
+        }
+        MaterialTier::Full | MaterialTier::Balanced => tokens_to_resolved(base),
+    }
+}
+
+/// 按表面角色与材质档位解析材质。描边只在高对比档下出现在浮层类表面
+/// (规范 §6.2:Elevated「纯色 + 2px 高对比实边框」、Transient「不透明高对比
+/// 浮层 + 明显外描边」);Chrome 的高对比「分割线」是分隔件,不在这里出。
+#[must_use]
+pub fn resolve_material(
+    pack: &dyn DesignLanguagePack,
+    role: SurfaceRole,
+    tier: MaterialTier,
+) -> ResolvedMaterial {
+    let border = match (tier, role) {
+        (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
+            Some(HighContrastPack.tokens().colors.border)
+        }
+        _ => None,
+    };
+    ResolvedMaterial {
+        color: pack.material_color(role, tier),
+        border,
+    }
+}
+
+/// 字面色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
+/// 自定义字面色不等于任何令牌色,于是不会被绑定,也就不随环境切换而变。
+///
+/// 底色与墨色必须分开推断。同一个字节值可以同时等于两个令牌:默认包的
+/// `on_accent`、`surface`、`elevated` 同为纯白,纯白作底色时应绑表面、
+/// 作强调底上的墨色时应绑 `OnAccent`——单一顺序无法区分这两种用法。
+#[must_use]
+pub fn fill_role_of_literal(tokens: &Tokens, rgba: [u8; 4]) -> Option<ColorRole> {
+    const FILL_ORDER: [ColorRole; 8] = [
+        ColorRole::Background,
+        ColorRole::Surface,
+        ColorRole::Elevated,
+        ColorRole::Accent,
+        ColorRole::Danger,
+        ColorRole::Border,
+        ColorRole::FocusRing,
+        ColorRole::Text,
+    ];
+    let resolved = tokens_to_resolved(tokens);
+    FILL_ORDER
+        .into_iter()
+        .find(|role| resolved.get(*role) == rgba)
+}
+
+/// 墨色推断所在的底色上下文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FillBinding {
+    /// 底色未绘制(透明或未设)。
+    None,
+    /// 底色已绑定到某个语义角色。
+    Role(ColorRole),
+    /// 底色是自定义字面色:墨色不做推断。
+    Custom,
+}
+
+/// 字面墨色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
+///
+/// 落在强调/危险底上的墨色先与 `on_accent` 比对(落在别的底上时纯白不推断,
+/// 因为无法判断它是不是「底色上的反色」);其余情况按正文 → 次要文字 … 的
+/// 顺序取首个匹配。底色是自定义字面色时不推断。
+#[must_use]
+pub fn ink_role_of_literal(
+    tokens: &Tokens,
+    rgba: [u8; 4],
+    on_fill: FillBinding,
+) -> Option<ColorRole> {
+    if on_fill == FillBinding::Custom {
+        return None;
+    }
+    let resolved = tokens_to_resolved(tokens);
+    if matches!(
+        on_fill,
+        FillBinding::Role(ColorRole::Accent | ColorRole::Danger)
+    ) && resolved.get(ColorRole::OnAccent) == rgba
+    {
+        return Some(ColorRole::OnAccent);
+    }
+    // 表面三角色是底色,墨色永不绑到它们:底色未知时的纯白保持字面值。
+    const INK_ORDER: [ColorRole; 6] = [
+        ColorRole::Text,
+        ColorRole::TextMuted,
+        ColorRole::Accent,
+        ColorRole::Danger,
+        ColorRole::Border,
+        ColorRole::FocusRing,
+    ];
+    INK_ORDER
+        .into_iter()
+        .find(|role| resolved.get(*role) == rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use crate::dlp::{CjkPack, DefaultPack, M3ExpressivePack, pack};
+    use crate::environment::{EnvironmentInput, resolve};
+    use crate::primitives::{MaterialTier, SurfaceRole};
+    use forma_kernel::extension::{AdaptiveEnvironment, ContrastMode};
+    use forma_kernel::{ColorRole, ResolvedTokenSet};
+
+    use super::*;
+
+    #[test]
+    fn tokens_to_resolved_carries_every_role() {
+        let c = DefaultPack.tokens().colors;
+        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        assert_eq!(resolved.get(ColorRole::Background), c.background);
+        assert_eq!(resolved.get(ColorRole::Surface), c.surface);
+        assert_eq!(resolved.get(ColorRole::Elevated), c.elevated);
+        assert_eq!(resolved.get(ColorRole::Text), c.text);
+        assert_eq!(resolved.get(ColorRole::TextMuted), c.text_muted);
+        assert_eq!(resolved.get(ColorRole::Accent), c.accent);
+        assert_eq!(resolved.get(ColorRole::OnAccent), c.on_accent);
+        assert_eq!(resolved.get(ColorRole::Danger), c.danger);
+        assert_eq!(resolved.get(ColorRole::Border), c.border);
+        assert_eq!(resolved.get(ColorRole::FocusRing), c.focus_ring);
+        assert_eq!(resolved.surface_border_width, 0);
+    }
+
+    #[test]
+    fn high_contrast_tier_yields_system_palette_for_every_pack() {
+        let system = tokens_to_resolved(&HighContrastPack.tokens());
+        for id in [
+            "dlp-default",
+            "dlp-cjk",
+            "dlp-android-m3e",
+            "dlp-high-contrast",
+        ] {
+            let p = pack(id).expect("内置包 id 必须可解析");
+            let resolved = resolve_tokens(p, MaterialTier::HighContrast);
+            for role in ColorRole::ALL {
+                assert_eq!(resolved.get(role), system.get(role), "{id} {}", role.name());
+            }
+            assert_eq!(resolved.surface_border_width, 2, "{id}");
+        }
+        assert_ne!(
+            resolve_tokens(&DefaultPack, MaterialTier::Full),
+            resolve_tokens(&DefaultPack, MaterialTier::HighContrast)
+        );
+    }
+
+    #[test]
+    fn solid_tier_forces_opaque_surfaces() {
+        let base = Tokens {
+            colors: crate::dlp::Colors {
+                background: [250, 250, 250, 120],
+                surface: [255, 255, 255, 0],
+                elevated: [255, 255, 255, 200],
+                ..DefaultPack.tokens().colors
+            },
+            ..DefaultPack.tokens()
+        };
+        let solid = resolve_tokens_from(&base, MaterialTier::Solid);
+        assert_eq!(solid.get(ColorRole::Background), [250, 250, 250, 255]);
+        assert_eq!(solid.get(ColorRole::Surface), [255, 255, 255, 255]);
+        assert_eq!(solid.get(ColorRole::Elevated), [255, 255, 255, 255]);
+        assert_eq!(solid.surface_border_width, 0);
+        let full = resolve_tokens_from(&base, MaterialTier::Full);
+        assert_eq!(full.get(ColorRole::Surface), [255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn high_contrast_material_borders_elevated_and_transient_only() {
+        for (role, bordered) in [
+            (SurfaceRole::Canvas, false),
+            (SurfaceRole::Elevated, true),
+            (SurfaceRole::Chrome, false),
+            (SurfaceRole::Transient, true),
+            (SurfaceRole::Scrim, false),
+        ] {
+            let hc = resolve_material(&DefaultPack, role, MaterialTier::HighContrast);
+            assert_eq!(hc.border.is_some(), bordered, "{role:?}");
+            assert_eq!(hc.border, bordered.then_some([255, 255, 255, 255]));
+            assert_eq!(
+                resolve_material(&DefaultPack, role, MaterialTier::Full).border,
+                None
+            );
+            assert_eq!(
+                resolve_material(&DefaultPack, role, MaterialTier::Solid).border,
+                None
+            );
+        }
+        assert_eq!(
+            resolve_material(
+                &DefaultPack,
+                SurfaceRole::Elevated,
+                MaterialTier::HighContrast
+            )
+            .color,
+            [32, 32, 32, 255]
+        );
+    }
+
+    #[test]
+    fn fill_role_binds_surfaces_and_fills_before_inks() {
+        let t = DefaultPack.tokens();
+        assert_eq!(
+            fill_role_of_literal(&t, t.colors.accent),
+            Some(ColorRole::Accent)
+        );
+        assert_eq!(
+            fill_role_of_literal(&t, t.colors.danger),
+            Some(ColorRole::Danger)
+        );
+        assert_eq!(
+            fill_role_of_literal(&t, t.colors.background),
+            Some(ColorRole::Background)
+        );
+        // 表面与浮层同为纯白:取填充顺序里的首个。
+        assert_eq!(t.colors.surface, t.colors.elevated);
+        assert_eq!(
+            fill_role_of_literal(&t, [255, 255, 255, 255]),
+            Some(ColorRole::Surface)
+        );
+        assert_eq!(fill_role_of_literal(&t, [1, 2, 3, 255]), None);
+        assert_eq!(fill_role_of_literal(&t, [59, 130, 246, 254]), None);
+    }
+
+    #[test]
+    fn ink_role_separates_on_accent_from_surface_white() {
+        let t = DefaultPack.tokens();
+        // 同一个纯白:作底色是表面,作强调底上的墨色是 OnAccent。
+        assert_eq!(t.colors.on_accent, [255, 255, 255, 255]);
+        assert_eq!(
+            ink_role_of_literal(&t, t.colors.on_accent, FillBinding::Role(ColorRole::Accent)),
+            Some(ColorRole::OnAccent)
+        );
+        assert_eq!(
+            ink_role_of_literal(&t, t.colors.text, FillBinding::None),
+            Some(ColorRole::Text)
+        );
+        assert_eq!(
+            ink_role_of_literal(
+                &t,
+                t.colors.text_muted,
+                FillBinding::Role(ColorRole::Surface)
+            ),
+            Some(ColorRole::TextMuted)
+        );
+    }
+
+    #[test]
+    fn ink_role_is_not_inferred_without_a_known_fill() {
+        let t = DefaultPack.tokens();
+        // 自定义底色上的墨色不推断;底色未知时纯白也不推断。
+        assert_eq!(
+            ink_role_of_literal(&t, t.colors.text, FillBinding::Custom),
+            None
+        );
+        assert_eq!(
+            ink_role_of_literal(&t, [255, 255, 255, 255], FillBinding::None),
+            None
+        );
+        assert_eq!(
+            ink_role_of_literal(
+                &t,
+                [255, 255, 255, 255],
+                FillBinding::Role(ColorRole::Surface)
+            ),
+            None
+        );
+        assert_eq!(
+            ink_role_of_literal(&t, [1, 2, 3, 255], FillBinding::None),
+            None
+        );
+    }
+
+    #[test]
+    fn kernel_and_design_ladders_agree_on_the_contrast_axis() {
+        for (mode, expected) in [
+            (ContrastMode::Standard, MaterialTier::Full),
+            (ContrastMode::High, MaterialTier::HighContrast),
+            (ContrastMode::ForcedColors, MaterialTier::HighContrast),
+        ] {
+            let kernel_tier = material_tier(&AdaptiveEnvironment {
+                contrast_mode: mode,
+                ..AdaptiveEnvironment::default()
+            });
+            let design_tier = resolve(&EnvironmentInput {
+                contrast: mode,
+                ..EnvironmentInput::default()
+            })
+            .material_tier;
+            assert_eq!(kernel_tier, expected);
+            assert_eq!(design_tier, expected);
+        }
+    }
+
+    #[test]
+    fn full_tier_keeps_each_pack_identity() {
+        let by_fn: ResolvedTokenSet = resolve_tokens(&CjkPack, MaterialTier::Full);
+        assert_eq!(by_fn, tokens_to_resolved(&CjkPack.tokens()));
+        assert_eq!(
+            resolve_tokens(&M3ExpressivePack, MaterialTier::Balanced).get(ColorRole::Accent),
+            [103, 80, 164, 255]
+        );
+    }
+}
