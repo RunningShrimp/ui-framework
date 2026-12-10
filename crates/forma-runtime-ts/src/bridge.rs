@@ -13,6 +13,7 @@ use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
 use forma_engine::{EngineInput, FrameEngine, TickReport};
+use forma_kernel::SurfaceRole;
 use forma_kernel::{
     ActionIntent, ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
     InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role,
@@ -79,6 +80,9 @@ struct Props {
     shrink: Option<bool>,
     /// 动作意图(`primary`/`secondary`/`destructive`;EI-07 默认提交拦截)。
     intent: Option<String>,
+    /// 表面角色(`canvas`/`elevated`/`chrome`/`transient`/`scrim`,仅 `view`;
+    /// E-M9:宿主按当前环境解析材质后绑定,底色吃材质、描边吃高对比档)。
+    surface: Option<String>,
 }
 
 /// 桥接状态:引擎 + 反应式图 + 句柄表(RefCell 供 JS 闭包共享)。
@@ -292,6 +296,16 @@ impl BridgeState {
             other => return self.fail(&format!("unknown node kind '{other}'")),
         }
         self.engine.styles.insert(node, style);
+        if let Some(raw) = props.surface.as_deref() {
+            let Some(role) = surface_role_from_str(raw) else {
+                return self.fail(&format!("unknown surface '{raw}'"));
+            };
+            let env = self.engine.adaptive_environment();
+            let tier = forma_design::material_tier(&env);
+            let material = forma_design::resolve_material(&DefaultPack, role, tier);
+            self.engine.bind_surface_role(node, Some(kernel_role(role)));
+            self.engine.bind_surface_material(node, Some(material));
+        }
         if let Some(bg) = props.background {
             self.set_palette_color(node, bg);
         }
@@ -725,6 +739,30 @@ impl BridgeState {
 }
 
 /// 动作意图名 → 枚举(EI-07;未知值返回 `None` 由调用方报错)。
+/// E-M9:`surface` 属性字面量 → 设计层表面角色(材质解析用,仅 `view` 合法)。
+fn surface_role_from_str(s: &str) -> Option<forma_design::SurfaceRole> {
+    use forma_design::SurfaceRole as Role;
+    match s {
+        "canvas" => Some(Role::Canvas),
+        "elevated" => Some(Role::Elevated),
+        "chrome" => Some(Role::Chrome),
+        "transient" => Some(Role::Transient),
+        "scrim" => Some(Role::Scrim),
+        _ => None,
+    }
+}
+
+// 设计层与内核层表面角色是同形异构的枚举,引擎表只收内核形态。
+fn kernel_role(role: forma_design::SurfaceRole) -> SurfaceRole {
+    match role {
+        forma_design::SurfaceRole::Canvas => SurfaceRole::Canvas,
+        forma_design::SurfaceRole::Elevated => SurfaceRole::Elevated,
+        forma_design::SurfaceRole::Chrome => SurfaceRole::Chrome,
+        forma_design::SurfaceRole::Transient => SurfaceRole::Transient,
+        forma_design::SurfaceRole::Scrim => SurfaceRole::Scrim,
+    }
+}
+
 fn parse_intent(s: &str) -> Option<ActionIntent> {
     match s {
         "primary" => Some(ActionIntent::Primary),
@@ -1080,6 +1118,26 @@ mod tests {
                 .unwrap(),
             "卡片"
         );
+    }
+
+    #[test]
+    fn surface_prop_binds_material_and_rejects_unknown_role() {
+        let mut state = BridgeState::new(100, 80);
+        let card = state.create_node("view", r#"{"surface":"chrome"}"#);
+        let node = state.handles.get(&1).copied().unwrap();
+        assert_eq!(state.engine.surface_role(node), Some(SurfaceRole::Chrome));
+        // 材质底色应为 chrome 玻璃档:填充 alpha 跟随 glass_opacity(非零)。
+        let alpha = state.engine.surface_fill_alpha(node);
+        let glass = state.engine.adaptive_environment().glass_opacity;
+        assert!(
+            (alpha - glass).abs() < 1e-4,
+            "chrome alpha 应等于 glass_opacity"
+        );
+        let _ = card;
+
+        let bad = state.create_node("view", r#"{"surface":"frosted"}"#);
+        assert!((bad + 1.0).abs() < f64::EPSILON);
+        assert!(state.last_error.is_some());
     }
 
     #[test]

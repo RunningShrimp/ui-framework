@@ -13,8 +13,8 @@ use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, ColorRole,
     DirtyFlags, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
     LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, ResolvedTokenSet, Role, SceneItem, VirtualClock,
-    is_anchor, run_layout_passes,
+    RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA,
+    SceneItem, SurfaceRole, VirtualClock, is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -349,6 +349,11 @@ pub struct FrameEngine {
     pub colors: BTreeMap<NodeId, [u8; 4]>,
     /// 语义角色绑定表(节点 → 颜色角色;E-M8 详设 §2.3)。
     pub color_roles: BTreeMap<NodeId, ColorRole>,
+    /// 显式表面声明(规范 §6.2 Surface 原语;E-M9)。
+    pub surface_roles: BTreeMap<NodeId, SurfaceRole>,
+    /// 组合根按当前环境解析出的表面材质,与 [`FrameEngine::bind_surface_role`]
+    /// 成对出现(引擎不依赖设计层,只消费内核 [`ResolvedMaterial`])。
+    pub surface_materials: BTreeMap<NodeId, ResolvedMaterial>,
     /// 当前解析令牌集(组合根与 `set_adaptive_env` 注入;`None` = 尚未注入,
     /// 此时一律按字面色与硬编码默认三色绘制)。
     resolved: Option<ResolvedTokenSet>,
@@ -568,6 +573,8 @@ impl FrameEngine {
             last_report: None,
             colors: BTreeMap::new(),
             color_roles: BTreeMap::new(),
+            surface_roles: BTreeMap::new(),
+            surface_materials: BTreeMap::new(),
             resolved: None,
             glyphs: BTreeMap::new(),
             scroll: BTreeMap::new(),
@@ -630,6 +637,54 @@ impl FrameEngine {
     #[must_use]
     pub fn color_role(&self, node: NodeId) -> Option<ColorRole> {
         self.color_roles.get(&node).copied()
+    }
+
+    /// 绑定节点的表面角色(规范 §6.2 Surface 原语;E-M9);`None` 解绑。
+    /// 与 [`Self::bind_surface_material`] 成对使用:组合根按当前环境解析材质。
+    pub fn bind_surface_role(&mut self, node: NodeId, role: Option<SurfaceRole>) {
+        match role {
+            Some(role) => {
+                self.surface_roles.insert(node, role);
+            }
+            None => {
+                self.surface_roles.remove(&node);
+            }
+        }
+    }
+
+    /// 节点绑定的表面角色(未绑定为 `None`)。
+    #[must_use]
+    pub fn surface_role(&self, node: NodeId) -> Option<SurfaceRole> {
+        self.surface_roles.get(&node).copied()
+    }
+
+    /// 绑定节点按环境解析出的表面材质(E-M9);`None` 解绑,底色回到色角色。
+    pub fn bind_surface_material(&mut self, node: NodeId, material: Option<ResolvedMaterial>) {
+        match material {
+            Some(material) => {
+                self.surface_materials.insert(node, material);
+            }
+            None => {
+                self.surface_materials.remove(&node);
+            }
+        }
+    }
+
+    /// 表面材质的填充透明度(规范 §6.2 跨平台降级总表 + §6.1 EI-02):
+    /// Chrome/Transient 随玻璃透明度滑块(E-M9),Scrim 固定 [`SCRIM_ALPHA`],
+    /// 实色语义(Canvas/Elevated)不透明。
+    #[must_use]
+    pub fn surface_fill_alpha(&self, node: NodeId) -> f32 {
+        match self.surface_roles.get(&node) {
+            Some(SurfaceRole::Scrim) => SCRIM_ALPHA,
+            Some(SurfaceRole::Chrome | SurfaceRole::Transient) => {
+                // glass_opacity == 0 即 ultraclear(用户关透明,材质阶梯落
+                // Solid):填充不再衰减,保持不透明(§6.2 降级总表)。
+                let glass = self.adaptive_environment().glass_opacity;
+                if glass <= 0.0 { 1.0 } else { glass }
+            }
+            _ => 1.0,
+        }
     }
 
     /// 节点当前生效的颜色:已绑角色且持有令牌集 → 令牌色;否则 → `colors` 里的字面色。
@@ -1842,18 +1897,35 @@ impl FrameEngine {
             width,
             height,
         };
+        // 表面材质(E-M9):显式 Surface 声明的节点底色取组合根解析的
+        // `ResolvedMaterial.color`,填充透明度按角色吃玻璃滑块/遮罩常量
+        // (platform-design-languages §6.2);未声明节点保持令牌角色推断。
+        let fill_alpha = node_alpha * self.surface_fill_alpha(node);
         let glyph_paths = self.glyphs.get(&node);
+        let material = self.surface_materials.get(&node);
         if glyph_paths.is_none()
             && width > 0.0
             && height > 0.0
-            && let Some(rgba) = self.node_color(node)
+            && let Some(rgba) = material.map(|m| m.color).or_else(|| self.node_color(node))
             && rgba[3] > 0
         {
             items.push(SceneItem::Rect {
                 rect: node_rect,
-                rgba: with_alpha(rgba, node_alpha),
+                rgba: with_alpha(rgba, fill_alpha),
                 clip,
             });
+        }
+        // 材质描边(E-M9):解析材质携带描边色(高对比档浮层)时沿四边实线,
+        // 与 E-M8 的字面色 Elevated 特判并存(后者服务令牌角色推断用法)。
+        if let Some(tokens) = self.resolved
+            && let Some(border) = material.and_then(|m| m.border)
+            && tokens.surface_border_width > 0
+        {
+            let border_w = f32::from(tokens.surface_border_width);
+            let thickness = border_w.min(width / 2.0).min(height / 2.0);
+            if thickness > 0.0 {
+                push_edge_bars(items, node_rect, thickness, border, node_alpha, clip);
+            }
         }
         // 高对比描边(E-M8):绑定浮层角色的节点在令牌集要求描边时沿四边画实线
         // (platform-design-languages §6.2 Elevated「纯色 + 2px 高对比实边框」)。
@@ -4597,6 +4669,167 @@ mod tests {
             width: l.size.width,
             height: l.size.height,
         }
+    }
+
+    /// 表面材质夹具:200×100 view 节点,可选绑定角色与材质。
+    fn surface_fixture(
+        role: Option<SurfaceRole>,
+        material: Option<ResolvedMaterial>,
+    ) -> (FrameEngine, NodeId, NodeId) {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let view = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, view, InsertPos::Append)
+            .unwrap();
+        for node in [root, view] {
+            engine.styles.insert(
+                node,
+                forma_layout::Style {
+                    size: Size {
+                        width: Dimension::length(200.0),
+                        height: Dimension::length(100.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        engine.bind_surface_role(view, role);
+        engine.bind_surface_material(view, material);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        (engine, root, view)
+    }
+
+    /// 期望底色的场景项(0.5px 容差命中节点中心)。
+    fn rect_at(frame: &RecordedSceneFrame, x: f32, y: f32) -> Option<[u8; 4]> {
+        frame.items.iter().find_map(|item| match item {
+            SceneItem::Rect { rect, rgba, .. }
+                if x >= rect.x
+                    && x < rect.x + rect.width
+                    && y >= rect.y
+                    && y < rect.y + rect.height =>
+            {
+                Some(*rgba)
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn scrim_material_uses_fixed_mask_alpha() {
+        let env = AdaptiveEnvironment {
+            glass_opacity: 1.0,
+            ..AdaptiveEnvironment::default()
+        };
+        let (mut engine, root, _view) = surface_fixture(
+            Some(SurfaceRole::Scrim),
+            Some(ResolvedMaterial {
+                color: [255, 255, 255, 255],
+                border: None,
+            }),
+        );
+        engine.set_adaptive_environment(env).unwrap();
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let frame = engine.record_scene(root).unwrap();
+        let rgba = rect_at(&frame, 100.0, 50.0).expect("Scrim 表面应有底色矩形");
+        let expect = (255.0_f32 * SCRIM_ALPHA).round() as u8;
+        assert_eq!(rgba[3], expect, "Scrim 遮罩恒为 32% 不透明,不随玻璃滑块走");
+    }
+
+    #[test]
+    fn chrome_material_alpha_follows_glass_opacity() {
+        let (mut engine, root, _view) = surface_fixture(
+            Some(SurfaceRole::Chrome),
+            Some(ResolvedMaterial {
+                color: [10, 20, 30, 255],
+                border: None,
+            }),
+        );
+        let full = AdaptiveEnvironment {
+            glass_opacity: 1.0,
+            ..AdaptiveEnvironment::default()
+        };
+        engine.set_adaptive_environment(full).unwrap();
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let frame = engine.record_scene(root).unwrap();
+        let rgba = rect_at(&frame, 100.0, 50.0).expect("Chrome 表面应有底色矩形");
+        assert_eq!(rgba, [10, 20, 30, 255], "glass_opacity=1 时全不透明染色");
+        let half = AdaptiveEnvironment {
+            glass_opacity: 0.5,
+            ..AdaptiveEnvironment::default()
+        };
+        engine.set_adaptive_environment(half).unwrap();
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let frame = engine.record_scene(root).unwrap();
+        let rgba = rect_at(&frame, 100.0, 50.0).unwrap();
+        assert_eq!(
+            rgba[3],
+            (255.0_f32 * 0.5).round() as u8,
+            "Chrome 染色随玻璃滑块减半"
+        );
+    }
+
+    #[test]
+    fn material_border_paints_edge_bars_on_high_contrast() {
+        let env = AdaptiveEnvironment {
+            contrast_mode: forma_kernel::ContrastMode::High,
+            ..AdaptiveEnvironment::default()
+        };
+        let (mut engine, root, _view) = surface_fixture(
+            Some(SurfaceRole::Elevated),
+            Some(ResolvedMaterial {
+                color: [255, 255, 255, 255],
+                border: Some([0, 0, 0, 255]),
+            }),
+        );
+        engine.set_adaptive_environment(env).unwrap();
+        let mut tokens = hc_tokens();
+        tokens.surface_border_width = 2;
+        engine.set_resolved_tokens(tokens);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let frame = engine.record_scene(root).unwrap();
+        let border_items = frame
+            .items
+            .iter()
+            .filter(|item| match item {
+                SceneItem::Rect { rgba, rect, .. } => {
+                    *rgba == [0, 0, 0, 255] && rect.width.min(rect.height) <= 2.0
+                }
+                _ => false,
+            })
+            .count();
+        assert!(
+            border_items >= 4,
+            "高对比材质描边应沿四边出实线条目,实际 {border_items} 条"
+        );
+        // 材质底色替代令牌角色推断:中心仍是材质色。
+        let rgba = rect_at(&frame, 100.0, 50.0).unwrap();
+        assert_eq!(rgba, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn nodes_without_surface_binding_keep_token_fill() {
+        let (engine, root, _view) = surface_fixture(None, None);
+        let frame = engine.record_scene(root).unwrap();
+        let before = engine.node_color(root);
+        let rgba = rect_at(&frame, 100.0, 50.0);
+        assert_eq!(
+            rgba.map(|r| r[3]),
+            before.map(|c| c[3]),
+            "未声明 Surface 的节点填充行为不变"
+        );
+    }
+
+    #[test]
+    fn surface_role_reports_bound_binding() {
+        let (engine, _root, view) = surface_fixture(Some(SurfaceRole::Transient), None);
+        assert_eq!(engine.surface_role(view), Some(SurfaceRole::Transient));
+        // 默认环境 glass_opacity = 0.6:Transient 染色即 0.6。
+        assert!((engine.surface_fill_alpha(view) - 0.6).abs() < 1e-6);
     }
 
     /// 脏矩形是否完整覆盖目标矩形(0.5px 容差)。

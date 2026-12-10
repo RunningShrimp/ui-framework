@@ -12,7 +12,7 @@
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_design::primitives::MaterialTier;
-use forma_design::resolve_tokens;
+use forma_design::{material_tier, resolve_material, resolve_tokens};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
 use forma_kernel::{
@@ -1904,4 +1904,127 @@ fn environment_switch_recolors_both_frontends_identically() {
         Some(&tokens.colors.background),
         "字面色表不被改写(切回标准对比即还原)"
     );
+}
+
+/// 对拍 M14(E-M9):表面材质两端同构。TS `surface` 属性与 DSL `.surface(...)`
+/// 解析出同一份材质;默认档两侧像素逐字节一致,Scrim 遮罩 alpha 恒为内核常量,
+/// 环境档变化后按新档重绑,两端仍逐字节一致。
+#[test]
+fn surface_materials_render_identically_on_both_frontends() {
+    let ts = TsRuntime::new(120, 80);
+    ts.eval(
+        r#"
+        const scrim = forma.createNode("view", '{"width":60,"height":80,"surface":"scrim"}');
+        const card = forma.createNode("view", '{"width":60,"height":80,"surface":"elevated"}');
+        const root = forma.createNode("view", '{"width":120,"height":80,"direction":"row"}');
+        forma.appendChild(root, scrim);
+        forma.appendChild(root, card);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    // TS 宿主只在创建时绑定;对拍里环境切换后与 DSL 侧做同样的手动重绑。
+    let ts_root = ts.root_node().unwrap();
+    let tier = material_tier(&ts.engine_mut().adaptive_environment());
+    let ts_children: Vec<forma_kernel::NodeId> = ts.engine_mut().tree.children(ts_root).unwrap();
+    rebind_materials(&mut ts.engine_mut(), &ts_children, tier);
+    ts.engine_mut()
+        .tick(&ReactiveGraph::new(), ts_root)
+        .unwrap();
+    let ts_before = ts.engine_mut().capture_rgba().unwrap();
+
+    let mut engine = FrameEngine::new(Size {
+        width: 120.0,
+        height: 80.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(120, 80));
+    let view = Element::row(0.0)
+        .width(120.0)
+        .height(80.0)
+        .push(
+            Element::row(0.0)
+                .width(60.0)
+                .height(80.0)
+                .surface(forma_design::SurfaceRole::Scrim),
+        )
+        .push(
+            Element::row(0.0)
+                .width(60.0)
+                .height(80.0)
+                .surface(forma_design::SurfaceRole::Elevated),
+        );
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs_before = engine.capture_rgba().unwrap();
+
+    let rs_children: Vec<forma_kernel::NodeId> = engine.tree.children(mounted.root).unwrap();
+
+    assert!(
+        first_diff(&ts_before, &rs_before).is_none(),
+        "默认档两端像素应逐字节一致:{:?}",
+        first_diff(&ts_before, &rs_before)
+    );
+    // Scrim 遮罩 alpha 是内核常量,不随环境滑块变化(两侧同值)。
+    assert_eq!(
+        ts.engine_mut().surface_fill_alpha(ts_children[0]),
+        forma_kernel::SCRIM_ALPHA
+    );
+    assert_eq!(
+        engine.surface_fill_alpha(rs_children[0]),
+        forma_kernel::SCRIM_ALPHA
+    );
+    // Elevated 无遮罩:整片不透明。
+    assert_eq!(ts.engine_mut().surface_fill_alpha(ts_children[1]), 1.0);
+
+    // 档位变化(切高对比)后重绑,两端仍一致;Elevated 底色随档解析出 hc.elevated。
+    let env = AdaptiveEnvironment {
+        contrast_mode: ContrastMode::High,
+        ..AdaptiveEnvironment::default()
+    };
+    let high_tokens = resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+    ts.engine_mut()
+        .set_adaptive_environment(env.clone())
+        .unwrap();
+    ts.engine_mut().set_resolved_tokens(high_tokens);
+    engine.set_adaptive_environment(env.clone()).unwrap();
+    engine.set_resolved_tokens(high_tokens);
+    let new_tier = material_tier(&env);
+    rebind_materials(&mut ts.engine_mut(), &ts_children, new_tier);
+    rebind_materials(&mut engine, &rs_children, new_tier);
+    ts.engine_mut()
+        .tick(&ReactiveGraph::new(), ts_root)
+        .unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+
+    let ts_after = ts.engine_mut().capture_rgba().unwrap();
+    let rs_after = engine.capture_rgba().unwrap();
+    assert!(
+        first_diff(&ts_before, &ts_after).is_some(),
+        "档位变化必须真的改变 TS 侧像素(Elevated 底色随档解析)"
+    );
+    assert!(
+        first_diff(&ts_after, &rs_after).is_none(),
+        "重绑后两端像素应逐字节一致:{:?}",
+        first_diff(&ts_after, &rs_after)
+    );
+}
+
+/// 把一批节点的表面材质按当前档位重解析(E-M9:宿主只在创建时绑定,
+/// 环境切换后的重绑是组合根职责,两端用同一份设计层结果)。
+fn rebind_materials(engine: &mut FrameEngine, nodes: &[forma_kernel::NodeId], tier: MaterialTier) {
+    for node in nodes {
+        let Some(role) = engine.surface_role(*node) else {
+            continue;
+        };
+        let design_role = match role {
+            forma_kernel::SurfaceRole::Canvas => forma_design::SurfaceRole::Canvas,
+            forma_kernel::SurfaceRole::Elevated => forma_design::SurfaceRole::Elevated,
+            forma_kernel::SurfaceRole::Chrome => forma_design::SurfaceRole::Chrome,
+            forma_kernel::SurfaceRole::Transient => forma_design::SurfaceRole::Transient,
+            forma_kernel::SurfaceRole::Scrim => forma_design::SurfaceRole::Scrim,
+        };
+        let material = resolve_material(&DefaultPack, design_role, tier);
+        engine.bind_surface_material(*node, Some(material));
+    }
 }

@@ -608,6 +608,10 @@ pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// Scrim 遮罩的固定不透明度(规范 §6.2 "scrim 32% 不透明黑";不随玻璃
+/// 透明度滑块走——遮罩必须保持视觉隔离)。
+pub const SCRIM_ALPHA: f32 = 0.32;
+
 /// 解析后的材质:表面实色;高对比安全态下浮层另带一圈实色描边(规范 §6.2)。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResolvedMaterial {

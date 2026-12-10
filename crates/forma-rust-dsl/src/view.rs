@@ -154,6 +154,8 @@ pub struct Element {
     pub height: Option<f32>,
     /// 是否裁剪溢出内容(滚动容器与浮层用;ADR-007)。
     pub overflow_hidden: bool,
+    /// 表面角色(E-M9:声明后按当前环境解析材质绑定,像素上优先于 `fill`)。
+    pub surface: Option<forma_design::SurfaceRole>,
     /// 子视图。
     pub children: Vec<View>,
 }
@@ -177,8 +179,16 @@ impl Element {
             width: None,
             height: None,
             overflow_hidden: false,
+            surface: None,
             children: Vec::new(),
         }
+    }
+
+    /// 声明表面角色(E-M9;材质档位随 `AdaptiveEnvironment` 解析)。
+    #[must_use]
+    pub fn surface(mut self, role: forma_design::SurfaceRole) -> Self {
+        self.surface = Some(role);
+        self
     }
 
     /// 声明动作意图(EI-07;默认 [`ActionIntent::Primary`])。

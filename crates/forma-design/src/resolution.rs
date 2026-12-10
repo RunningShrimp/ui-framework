@@ -33,14 +33,23 @@ pub fn tokens_to_resolved(tokens: &Tokens) -> ResolvedTokenSet {
     ])
 }
 
-/// 内核环境的材质档位:内核环境只承载对比度这一根轴 4 输入,
-/// `High` / `ForcedColors` 落到高对比安全态,其余为 `Full`。
+/// 内核环境的材质档位(规范 §6.2 轴 4 降级阶梯的 CPU 管线子集):
+/// 1. `High` / `ForcedColors` → 高对比安全态;
+/// 2. `glass_opacity == 0.0`(ultraclear = 用户关透明,等价 reduced
+///    transparency)→ `Solid`,表面强制不透明;
+/// 3. 其余 → `Full`。
 #[must_use]
 pub fn material_tier(env: &AdaptiveEnvironment) -> MaterialTier {
-    match env.contrast_mode {
-        ContrastMode::High | ContrastMode::ForcedColors => MaterialTier::HighContrast,
-        ContrastMode::Standard => MaterialTier::Full,
+    if matches!(
+        env.contrast_mode,
+        ContrastMode::High | ContrastMode::ForcedColors
+    ) {
+        return MaterialTier::HighContrast;
     }
+    if env.glass_opacity == 0.0 {
+        return MaterialTier::Solid;
+    }
+    MaterialTier::Full
 }
 
 /// 按材质档位解析包的令牌集(规范 §6.2 降级底线)。
@@ -350,6 +359,27 @@ mod tests {
             ink_role_of_literal(&t, [1, 2, 3, 255], FillBinding::None),
             None
         );
+    }
+
+    #[test]
+    fn ultraclear_glass_opacity_falls_to_solid_tier() {
+        let env = AdaptiveEnvironment {
+            glass_opacity: 0.0,
+            ..AdaptiveEnvironment::default()
+        };
+        assert_eq!(material_tier(&env), MaterialTier::Solid);
+        let tinted = AdaptiveEnvironment {
+            glass_opacity: 0.35,
+            ..AdaptiveEnvironment::default()
+        };
+        assert_eq!(material_tier(&tinted), MaterialTier::Full);
+        // 高对比优先于玻璃滑块:两条轴同时走极端仍落安全态。
+        let forced = AdaptiveEnvironment {
+            glass_opacity: 0.0,
+            contrast_mode: ContrastMode::High,
+            ..AdaptiveEnvironment::default()
+        };
+        assert_eq!(material_tier(&forced), MaterialTier::HighContrast);
     }
 
     #[test]

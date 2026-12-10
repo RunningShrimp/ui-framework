@@ -348,6 +348,21 @@ fn backdrop_binding(engine: &FrameEngine, node: NodeId) -> FillBinding {
 
 fn apply_element_style(engine: &mut FrameEngine, node: NodeId, element: &Element) {
     engine.styles.insert(node, element_style(element));
+    // E-M9:表面角色 → 材质绑定(角色与材质都收内核/设计层解析结果;
+    // 不进布局指纹,环境切换后由组合根重解析)。
+    if let Some(role) = element.surface {
+        let env = engine.adaptive_environment();
+        let material = forma_design::resolve_material(
+            &forma_design::dlp::DefaultPack,
+            role,
+            forma_design::material_tier(&env),
+        );
+        engine.bind_surface_role(node, Some(kernel_surface_role(role)));
+        engine.bind_surface_material(node, Some(material));
+    } else {
+        engine.bind_surface_role(node, None);
+        engine.bind_surface_material(node, None);
+    }
     if let Some(fill) = element.fill {
         engine.colors.insert(node, fill);
         engine.bind_color_role(node, fill_role_of_literal(&tokens(), fill));
@@ -700,6 +715,18 @@ fn diff_element_keyed(
     Ok(())
 }
 
+// 设计层与内核层表面角色同形异构;引擎表只收内核形态。
+fn kernel_surface_role(role: forma_design::SurfaceRole) -> forma_kernel::SurfaceRole {
+    use forma_design::SurfaceRole as R;
+    match role {
+        R::Canvas => forma_kernel::SurfaceRole::Canvas,
+        R::Elevated => forma_kernel::SurfaceRole::Elevated,
+        R::Chrome => forma_kernel::SurfaceRole::Chrome,
+        R::Transient => forma_kernel::SurfaceRole::Transient,
+        R::Scrim => forma_kernel::SurfaceRole::Scrim,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -733,6 +760,25 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert!(engine.leaf_texts.contains_key(&children[0]));
         assert!(engine.leaf_texts.contains_key(&children[1]));
+    }
+
+    #[test]
+    fn surface_declaration_binds_role_and_material() {
+        use forma_design::SurfaceRole;
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(Element::row(0.0).surface(SurfaceRole::Scrim));
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        assert_eq!(
+            engine.surface_role(mounted.root),
+            Some(forma_kernel::SurfaceRole::Scrim)
+        );
+        // Scrim 填充 alpha 是固定遮罩值,不随环境滑块。
+        assert!((engine.surface_fill_alpha(mounted.root) - forma_kernel::SCRIM_ALPHA).abs() < 1e-4);
+
+        // 无 surface 声明的容器保持无绑定(回归)。
+        let plain = mount(&mut engine, None, &View::Element(Element::row(0.0))).unwrap();
+        assert_eq!(engine.surface_role(plain.root), None);
     }
 
     #[test]

@@ -6,7 +6,7 @@ use forma_design::dlp::{self, DefaultPack};
 use forma_design::environment::{
     COARSE_MIN_HIT_DP, EnvironmentInput, FINE_MIN_HIT_DP, resolve as resolve_environment,
 };
-use forma_design::{material_tier, resolve_tokens};
+use forma_design::{material_tier, resolve_material, resolve_tokens};
 use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
 use forma_kernel::telemetry::{
@@ -1447,6 +1447,31 @@ fn set_adaptive_env(
         ctx.engine.set_viewport(window)?;
     }
     ctx.engine.set_adaptive_environment(next.clone())?;
+    // E-M9:档位可能随环境变化,已绑表面按新档位重解析材质(角色不变)。
+    {
+        let new_tier = material_tier(&next);
+        let roles: Vec<(forma_kernel::NodeId, forma_kernel::SurfaceRole)> = ctx
+            .engine
+            .surface_roles
+            .iter()
+            .map(|(node, role)| (*node, *role))
+            .collect();
+        for (node, role) in roles {
+            let design_role = match role {
+                forma_kernel::SurfaceRole::Canvas => forma_design::SurfaceRole::Canvas,
+                forma_kernel::SurfaceRole::Elevated => forma_design::SurfaceRole::Elevated,
+                forma_kernel::SurfaceRole::Chrome => forma_design::SurfaceRole::Chrome,
+                forma_kernel::SurfaceRole::Transient => forma_design::SurfaceRole::Transient,
+                forma_kernel::SurfaceRole::Scrim => forma_design::SurfaceRole::Scrim,
+            };
+            let material = resolve_material(
+                dlp::pack(next.dlp.as_str()).unwrap_or(&DefaultPack),
+                design_role,
+                new_tier,
+            );
+            ctx.engine.bind_surface_material(node, Some(material));
+        }
+    }
     let tier = material_tier(&next);
     let tokens = resolve_tokens(dlp::pack(next.dlp.as_str()).unwrap_or(&DefaultPack), tier);
     // 首次注入(此前为空)也算变化:已绑角色的节点会从字面色切到令牌色。
@@ -4701,6 +4726,40 @@ mod tests {
             nested(&out, "tokens", "changed"),
             &PayloadValue::Bool(false),
             "材质档不变则令牌集不变"
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_rebinds_surface_materials_to_new_tier() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.bind_surface_role(root, Some(forma_kernel::SurfaceRole::Elevated));
+        let graph = ReactiveGraph::new();
+        // High/ForcedColors 档:Elevated 出高对比描边,底色切 hc.elevated。
+        let payload = map(&[("contrast_mode", PayloadValue::Str("high".into()))]);
+        let _ = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        let high = resolve_tokens(
+            &DefaultPack,
+            forma_design::primitives::MaterialTier::HighContrast,
+        );
+        let material = engine.surface_materials.get(&root).copied();
+        assert_eq!(
+            material.map(|m| m.border),
+            Some(Some(high.get(ColorRole::Border)))
+        );
+        assert_eq!(
+            material.map(|m| m.color),
+            Some(high.get(ColorRole::Elevated)),
+            "Elevated 材质底色随高对比档重解析"
+        );
+        // 回到标准档:描边消失,底色回 Full 档材质色。
+        let payload = map(&[("contrast_mode", PayloadValue::Str("standard".into()))]);
+        let _ = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        let material = engine.surface_materials.get(&root).copied();
+        assert_eq!(
+            material.map(|m| m.border),
+            Some(None),
+            "标准档无描边(材质仍在,只是 border=None)"
         );
     }
 
