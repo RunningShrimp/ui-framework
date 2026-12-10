@@ -8,6 +8,7 @@
 pub mod audit;
 pub mod bench;
 pub mod dev;
+pub mod docs;
 pub mod inspect;
 
 use std::path::PathBuf;
@@ -79,6 +80,8 @@ pub enum Command {
     Dev(dev::DevConfig),
     /// EI 人体工学静态审计(`forma audit`,core-engine §6.1)。
     Audit(audit::AuditConfig),
+    /// 规范速查打印(`forma docs`,core-engine L146)。
+    Docs(docs::DocsConfig),
 }
 
 /// 解析后的完整调用。
@@ -149,6 +152,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Inspect(config),
+            })
+        }
+        Some("docs") => {
+            let mut config = docs::DocsConfig { topic: None };
+            for flag in iter.by_ref() {
+                config.topic = Some(match flag.as_str() {
+                    "commands" => docs::DocTopic::Commands,
+                    "errors" => docs::DocTopic::ErrorCodes,
+                    "constants" => docs::DocTopic::Constants,
+                    other => return Err(CliError::usage(&format!("unknown docs topic: {other}"))),
+                });
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Docs(config),
             })
         }
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
@@ -336,6 +354,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Audit(config) => {
             let output = audit::run_audit(&config)?;
+            Ok((output, EXIT_OK))
+        }
+        Command::Docs(config) => {
+            let output = docs::run_docs(&config)?;
             Ok((output, EXIT_OK))
         }
         Command::Dev(config) => {
