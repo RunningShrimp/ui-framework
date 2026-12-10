@@ -35,18 +35,20 @@ impl AgentActionDispatcher for NoActions {
     }
 }
 
-/// 读取一条完整请求(不足则继续读;解析交给 `forma_ax::http`)。
-fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+/// 读取一条完整请求(不足则继续读;解析错误以字符串返回,由宿主动回 400)。
+fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
     let mut pending = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
-        if let Some((request, used)) = parse_request(&pending)
-            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?
-        {
-            pending.drain(..used);
-            return Ok(Some(request));
+        match parse_request(&pending) {
+            Ok(Some((request, used))) => {
+                pending.drain(..used);
+                return Ok(Some(request));
+            }
+            Ok(None) => {}
+            Err(reason) => return Err(reason.to_owned()),
         }
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(&mut chunk).map_err(|err| err.to_string())?;
         if n == 0 {
             return Ok(None);
         }
@@ -115,8 +117,14 @@ fn main() -> std::io::Result<()> {
             Ok(stream) => stream,
             Err(_) => continue,
         };
-        let Some(request) = read_request(&mut stream)? else {
-            continue;
+        let request = match read_request(&mut stream) {
+            Ok(Some(request)) => request,
+            Ok(None) => break,
+            Err(reason) => {
+                let body = format!(r#"{{"error":"{reason}"}}"#);
+                stream.write_all(&response("400 Bad Request", body.as_bytes()))?;
+                break;
+            }
         };
         if request.method == "GET" && request.path.starts_with("/health") {
             stream.write_all(&response("200 OK", br#"{"status":"ok"}"#))?;

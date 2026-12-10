@@ -5,6 +5,11 @@
 //!
 //! 规范锚点:AI-native §2.2(MCP 传输可替换)、ADR-006(协议层与传输解耦)。
 
+/// 请求头上限(含请求行;防止无界缓冲)。
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// 请求体上限(与 `ws::MAX_MESSAGE_BYTES` 同量级;超出返回 `Err`)。
+pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// 解析后的请求(method/path/body)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -23,8 +28,14 @@ pub struct HttpRequest {
 /// - 请求行非法或 `Content-Length` 非法返回 `Err`。
 pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'static str> {
     let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err("请求头超限(> 16 KiB)");
+        }
         return Ok(None);
     };
+    if head_end > MAX_HEADER_BYTES {
+        return Err("请求头超限(> 16 KiB)");
+    }
     let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "请求头不是 UTF-8")?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next().ok_or("缺少请求行")?;
@@ -37,8 +48,15 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
             continue;
         };
         if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse().map_err(|_| "Content-Length 非法")?;
+            let parsed: usize = value.trim().parse().map_err(|_| "Content-Length 非法")?;
+            if length != 0 && length != parsed {
+                return Err("Content-Length 冲突(重复头不一致)");
+            }
+            length = parsed;
         }
+    }
+    if length > MAX_BODY_BYTES {
+        return Err("请求体超限(> 1 MiB)");
     }
     let body_start = head_end + 4;
     let consumed = body_start + length;
@@ -112,6 +130,28 @@ mod tests {
         let (request, _) = parse_request(raw).unwrap().unwrap();
         assert_eq!(request.path, "/health");
         assert!(request.body.is_empty());
+    }
+
+    #[test]
+    fn oversized_headers_are_rejected_without_waiting_for_terminator() {
+        let mut raw = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        raw.resize(MAX_HEADER_BYTES + 8, b'a');
+        assert_eq!(parse_request(&raw), Err("请求头超限(> 16 KiB)"));
+    }
+
+    #[test]
+    fn oversized_body_length_is_rejected_before_buffering() {
+        let raw = format!(
+            "POST /mcp HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        assert_eq!(parse_request(raw.as_bytes()), Err("请求体超限(> 1 MiB)"));
+    }
+
+    #[test]
+    fn conflicting_content_length_headers_are_rejected() {
+        let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
+        assert_eq!(parse_request(raw), Err("Content-Length 冲突(重复头不一致)"));
     }
 
     #[test]

@@ -106,6 +106,20 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 - 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`);
 - 并发冒烟:同一宿主同时跑两个 `ws_client_demo` 实例,均完成 initialize/tools-list/破坏性拒绝,宿主日志两条 accepted/closed(2026-12-10 实测)。
 
+### HTTP 负向用例(M8e 补强,2026-12-10)
+
+`http::parse_request` 增加上限并覆盖错误路径;宿主对解析错误回 `400` 后关闭连接,对解析成功的畸形 JSON 回 JSON-RPC `-32700`:
+
+| 用例 | 行为 | 单元/冒烟 |
+| --- | --- | --- |
+| 请求头 > 16 KiB | `Err("请求头超限")` → 400 | `oversized_headers_are_rejected_without_waiting_for_terminator` |
+| `Content-Length` 非数字 | `Err` → 400 | `invalid_content_length_is_rejected` |
+| 重复 `Content-Length` 不一致 | `Err` → 400 | `conflicting_content_length_headers_are_rejected` |
+| `Content-Length` > 1 MiB | `Err` → 400 | `oversized_body_length_is_rejected_before_buffering` |
+| 缺 `Content-Length` | 体按 0 计 → 空体 → `-32700` | 本地冒烟 |
+| 非 JSON 体 | `-32700 parse error` | 本地冒烟 |
+| 半包(头/体未齐) | `Ok(None)` 继续读 | `incomplete_headers_return_none` |
+
 ### 实测(2026-12-10)
 
 macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
