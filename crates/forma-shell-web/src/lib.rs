@@ -14,6 +14,8 @@
 pub mod layout;
 pub mod mapping;
 
+pub mod backdrop;
+
 #[cfg(target_arch = "wasm32")]
 pub mod canvas;
 
