@@ -245,6 +245,46 @@ impl TreeUpdate {
         }
         out
     }
+
+    /// 编码为 v2 线格式(ADR-009;v1 的超集):v2 = 版本字节 2 +
+    /// 与 v1 同构的头部,但每个 changed 节点对后追加语义载荷——
+    /// role u8 + name len u16 + utf8 字节 + states u16 + intent u8。
+    /// removed/focus 仍为纯节点对(注销与焦点无语义载荷)。同输入
+    /// 恒同字节。
+    pub fn encode_v2(&self, tree: &AccessibilityTree) -> alloc::vec::Vec<u8> {
+        let payloads = &tree.entries;
+        let mut out = alloc::vec::Vec::new();
+        out.push(2);
+        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
+        for node in &self.changed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+            // 载荷缺省视为调用侧违例:跳过该节点会导致消费侧计数失配,
+            // 因此编码端必须拿到完整镜像;这里按契约只写存在条目。
+            if let Some(entry) = payloads.get(node) {
+                out.push(entry.role as u8);
+                let name = entry.name.as_bytes();
+                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                out.extend_from_slice(name);
+                out.extend_from_slice(&entry.states.bits().to_le_bytes());
+                out.push(entry.intent as u8);
+            }
+        }
+        out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
+        for node in &self.removed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+        }
+        match self.focus {
+            None => out.push(0),
+            Some(node) => {
+                out.push(1);
+                out.extend_from_slice(&node.index.to_le_bytes());
+                out.extend_from_slice(&node.generation.to_le_bytes());
+            }
+        }
+        out
+    }
 }
 
 /// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
@@ -740,5 +780,49 @@ mod tests {
         i += 1;
         assert_eq!(node_at(&mut i), b);
         assert_eq!(i, bytes.len());
+    }
+
+    #[test]
+    fn encode_v2_embeds_role_name_states_intent_payload() {
+        let mut tree = AccessibilityTree::default();
+        let a = nid(4, 1);
+        tree.register(a, Role::Button, "保存").unwrap();
+        let update = tree.take_tree_update().unwrap();
+        let bytes = update.encode_v2(&tree);
+        assert_eq!(bytes[0], 2);
+        // changed 计数后紧跟节点对与载荷:role u8 + name len u16 + utf8
+        // + states u16 + intent u8。
+        let mut i = 1usize;
+        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        assert_eq!(changed_n, 1);
+        let index = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let generation = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap());
+        assert_eq!(nid(u64::from(index), generation), a);
+        i += 8;
+        assert_eq!(bytes[i], Role::Button as u8);
+        i += 1;
+        let name_len = u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) as usize;
+        i += 2;
+        assert_eq!(&bytes[i..i + name_len], "保存".as_bytes());
+        i += name_len;
+        let states = u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap());
+        assert_eq!(states, 0);
+        i += 2;
+        assert_eq!(bytes[i], ActionIntent::default() as u8);
+        i += 1;
+        // removed 0 + focus 字节 0。
+        assert_eq!(u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()), 0);
+        i += 4;
+        assert_eq!(bytes[i], 0);
+        assert_eq!(i + 1, bytes.len());
+    }
+
+    #[test]
+    fn encode_v2_is_deterministic_for_same_input() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(5, 1), Role::Checkbox, "勾选").unwrap();
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.encode_v2(&tree), update.encode_v2(&tree));
     }
 }

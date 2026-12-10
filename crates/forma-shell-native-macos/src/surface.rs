@@ -54,6 +54,8 @@ pub struct MacSurface {
     active: Option<WindowId>,
     /// 最近一次成功解码的语义更新(E-M12o §2;测试与后续 VoiceCursor 用)。
     last_tree_update: Option<DecodedTreeUpdate>,
+    /// v2 载荷通路是否已被成功解码过(ADR-009)。
+    accesskit_v2: bool,
 }
 
 /// 解码后的 v1 语义更新(E-M12o §2):u64 = `index<<32 | generation`,
@@ -108,6 +110,83 @@ pub fn decode_tree_update_v1(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
     })
 }
 
+/// 解码后的 v2 语义更新(ADR-009):节点带语义载荷。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedNodeV2 {
+    /// 节点 id(`index<<32 | generation`)。
+    pub id: u64,
+    /// 角色(`forma_kernel::Role as u8`)。
+    pub role: u8,
+    /// 无障碍名称(utf8)。
+    pub name: String,
+    /// 状态位(`forma_kernel::AxStates bits`)。
+    pub states: u16,
+    /// 行动意图(`forma_kernel::ActionIntent as u8`)。
+    pub intent: u8,
+}
+
+/// 解码后的 v2 语义更新(ADR-009;E-M12p §2)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTreeUpdateV2 {
+    /// 窗口内语义变更的存活节点(带载荷)。
+    pub changed: Vec<DecodedNodeV2>,
+    /// 已注销节点(纯 id)。
+    pub removed: Vec<u64>,
+    /// 变更后的焦点;未变更为 `None`。
+    pub focus: Option<u64>,
+}
+
+/// 解码 ADR-009 v2 线格式(E-M12p §2):桥接载荷不可信,版本不符、
+/// 任一字段截断、name 长度越界、utf8 非法、尾部多余字节都整体拒绝。
+#[must_use]
+pub fn decode_tree_update_v2(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
+    let mut cur = Cursor::new(bytes);
+    if cur.remaining() < 1 || cur.bytes[cur.pos] != 2 {
+        return None;
+    }
+    cur.pos += 1;
+    let changed_n = cur.next_u32()?;
+    let mut changed = Vec::new();
+    for _ in 0..changed_n {
+        let id = cur.next_node()?;
+        let role = cur.next_u8()?;
+        let name_len = usize::from(cur.next_u16()?);
+        let name_bytes = cur.take(name_len)?;
+        let name = String::from_utf8(name_bytes.to_vec()).ok()?;
+        let states = cur.next_u16()?;
+        let intent = cur.next_u8()?;
+        changed.push(DecodedNodeV2 {
+            id,
+            role,
+            name,
+            states,
+            intent,
+        });
+    }
+    let removed_n = cur.next_u32()?;
+    let mut removed = Vec::new();
+    for _ in 0..removed_n {
+        removed.push(cur.next_node()?);
+    }
+    let focus_byte = cur.next_u8()?;
+    if focus_byte > 1 {
+        return None;
+    }
+    let focus = if focus_byte == 1 {
+        Some(cur.next_node()?)
+    } else {
+        None
+    };
+    if cur.pos != bytes.len() {
+        return None;
+    }
+    Some(DecodedTreeUpdateV2 {
+        changed,
+        removed,
+        focus,
+    })
+}
+
 struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -137,6 +216,30 @@ impl<'a> Cursor<'a> {
         Some(u32::from_le_bytes(buf))
     }
 
+    fn next_u8(&mut self) -> Option<u8> {
+        if self.remaining() < 1 {
+            return None;
+        }
+        let b = self.bytes[self.pos];
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn next_u16(&mut self) -> Option<u16> {
+        let mut buf = [0u8; 2];
+        self.read_exact(&mut buf).ok()?;
+        Some(u16::from_le_bytes(buf))
+    }
+
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        if self.remaining() < len {
+            return None;
+        }
+        let slice = &self.bytes[self.pos..self.pos + len];
+        self.pos += len;
+        Some(slice)
+    }
+
     fn next_node(&mut self) -> Option<u64> {
         let idx = self.next_u32()?;
         let generation = self.next_u32()?;
@@ -160,6 +263,7 @@ impl MacSurface {
             pending_native: Vec::new(),
             active: None,
             last_tree_update: None,
+            accesskit_v2: false,
         }
     }
 
@@ -219,9 +323,26 @@ impl MacSurface {
     /// 坏载荷静默丢弃并保留上一次的好状态。完整 NSAccessibility 元素映射
     /// 需要带 role/name/rect 的 v2 载荷,留待 ADR。
     pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
-        if let Some(decoded) = decode_tree_update_v1(&update.serialized) {
-            self.last_tree_update = Some(decoded);
+        // 版本字节决定解码分支:2 → v2(ADR-009),1 → v1;其余保旧。
+        match update.serialized.first() {
+            Some(2) => {
+                if decode_tree_update_v2(&update.serialized).is_some() {
+                    self.accesskit_v2 = true;
+                }
+            }
+            Some(1) => {
+                if let Some(decoded) = decode_tree_update_v1(&update.serialized) {
+                    self.last_tree_update = Some(decoded);
+                }
+            }
+            _ => {}
         }
+    }
+
+    /// 最近一次 v2 载荷是否成功通过解码(ADR-009 通路状态探针)。
+    #[must_use]
+    pub fn accesskit_v2_live(&self) -> bool {
+        self.accesskit_v2
     }
 
     /// 最近一次成功解码的语义更新(E-M12o;只读诊断入口)。
@@ -492,8 +613,8 @@ fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::decode_tree_update_v1;
-    use forma_kernel::{NodeId, TreeUpdate};
+    use super::{DecodedNodeV2, decode_tree_update_v1, decode_tree_update_v2};
+    use forma_kernel::{AccessibilityTree, ActionIntent, NodeId, Role, TreeUpdate};
 
     fn node(index: u32) -> NodeId {
         NodeId {
@@ -565,5 +686,69 @@ mod tests {
 
     fn pack(node: &NodeId) -> u64 {
         (u64::from(node.index) << 32) | u64::from(node.generation)
+    }
+    #[test]
+    fn decode_v2_roundtrips_kernel_encoding() {
+        let mut tree = AccessibilityTree::default();
+        let save = NodeId {
+            index: 4,
+            generation: 2,
+        };
+        tree.register(save, Role::Button, "保存").unwrap();
+        let update = tree.take_tree_update().unwrap();
+        let bytes = update.encode_v2(&tree);
+        let decoded = decode_tree_update_v2(&bytes).expect("valid v2 payload");
+        assert_eq!(decoded.changed.len(), 1);
+        let payload = &decoded.changed[0];
+        assert_eq!(payload.id, (4u64 << 32) | 2);
+        assert_eq!(payload.role, Role::Button as u8);
+        assert_eq!(payload.name, "保存");
+        assert_eq!(payload.states, 0);
+        assert_eq!(payload.intent, ActionIntent::default() as u8);
+        assert_eq!(decoded.removed, Vec::<u64>::new());
+        assert_eq!(decoded.focus, None);
+        // v1/v2 双版本共存:v1 字节流仍可解。
+        assert!(decode_tree_update_v1(&update.encode()).is_some());
+    }
+
+    #[test]
+    fn decode_v2_rejects_malformed_payloads() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Checkbox, "勾选").unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v2(&tree);
+        let name_len_pos = 1 + 4 + 8 + 1;
+        // 版本字节非 2。
+        let mut bad_version = bytes.clone();
+        bad_version[0] = 3;
+        assert!(decode_tree_update_v2(&bad_version).is_none());
+        // name len 越界。
+        let mut bad_len = bytes.clone();
+        bad_len[name_len_pos] = 0xFF;
+        bad_len[name_len_pos + 1] = 0xFF;
+        assert!(decode_tree_update_v2(&bad_len).is_none());
+        // 坏 utf8 名称。
+        let mut bad_utf8 = bytes.clone();
+        bad_utf8[name_len_pos + 2] = 0xFF;
+        assert!(decode_tree_update_v2(&bad_utf8).is_none());
+        // 截断与尾部多余字节。
+        assert!(decode_tree_update_v2(&bytes[..bytes.len() - 1]).is_none());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_tree_update_v2(&trailing).is_none());
+        // 结构性空载荷(无 changed)也能解。
+        let empty = TreeUpdate {
+            changed: Vec::new(),
+            removed: Vec::new(),
+            focus: None,
+        }
+        .encode_v2(&AccessibilityTree::default());
+        assert_eq!(
+            decode_tree_update_v2(&empty),
+            Some(super::DecodedTreeUpdateV2 {
+                changed: Vec::<DecodedNodeV2>::new(),
+                removed: Vec::new(),
+                focus: None,
+            })
+        );
     }
 }
