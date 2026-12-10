@@ -6,25 +6,16 @@
 
 use crate::arch_lint::{self, Violation};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// `forma check` 配置。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CheckConfig {
     /// 对比基线 ref(`--base`,缺省 HEAD)。
     pub base: Option<String>,
     /// 结构化输出(`--json`)。
     pub json: bool,
-}
-
-impl Default for CheckConfig {
-    fn default() -> Self {
-        Self {
-            base: None,
-            json: false,
-        }
-    }
 }
 
 /// 快检结果。
@@ -69,10 +60,10 @@ pub fn changed_crates(repo: &Path, base: Option<&str>) -> Vec<String> {
     let mut names = BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut segs = Path::new(line).iter();
-        if segs.next().is_some_and(|s| s == "crates") {
-            if let Some(name) = segs.next() {
-                names.insert(name.to_string_lossy().into_owned());
-            }
+        if segs.next().is_some_and(|s| s == "crates")
+            && let Some(name) = segs.next()
+        {
+            names.insert(name.to_string_lossy().into_owned());
         }
     }
     names.into_iter().collect()
@@ -113,7 +104,7 @@ pub fn run_check(
         }
         violations.extend(arch_lint::lint_crate(&name, &dir.join("Cargo.toml")));
     }
-    violations.sort_by(|a, b| violation_key(a).cmp(&violation_key(b)));
+    violations.sort_by_key(violation_key);
 
     let baseline_path = workspace_root.join(".forma/check-baseline.json");
     let baseline: BTreeSet<String> = if baseline_path.is_file() {
@@ -151,9 +142,7 @@ pub fn run_check(
 /// 人类可读渲染。
 pub fn render(report: &CheckReport) -> String {
     let mut out = String::new();
-    out.push_str(&format!(
-        "lint: delegated (forma audit)\ntier1: delegated (cargo test in CI)\n"
-    ));
+    out.push_str("lint: delegated (forma audit)\ntier1: delegated (cargo test in CI)\n");
     out.push_str(&format!("scanned {} crate(s)\n", report.crates_scanned));
     if report.new_violations.is_empty() {
         out.push_str(&format!(
@@ -207,7 +196,7 @@ mod tests {
     use super::*;
 
     /// 测试用独占临时目录(与 fix.rs 同策略)。
-    fn temp_dir(prefix: &str) -> PathBuf {
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         loop {
             let nanos = std::time::SystemTime::now()
@@ -225,7 +214,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> PathBuf {
+    fn fixture() -> std::path::PathBuf {
         let dir = temp_dir("forma-check");
         std::fs::create_dir_all(dir.join(".forma")).unwrap();
         std::fs::write(
