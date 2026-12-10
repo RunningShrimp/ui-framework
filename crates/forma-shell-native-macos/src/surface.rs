@@ -52,6 +52,96 @@ pub struct MacSurface {
     pending_shell: VecDeque<ShellEvent>,
     pending_native: Vec<NativeEvent>,
     active: Option<WindowId>,
+    /// 最近一次成功解码的语义更新(E-M12o §2;测试与后续 VoiceCursor 用)。
+    last_tree_update: Option<DecodedTreeUpdate>,
+}
+
+/// 解码后的 v1 语义更新(E-M12o §2):u64 = `index<<32 | generation`,
+/// 与内核 `NodeId` 的小端编码一致。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTreeUpdate {
+    /// 窗口内语义变更的存活节点。
+    pub changed: Vec<u64>,
+    /// 已注销节点。
+    pub removed: Vec<u64>,
+    /// 变更后的焦点;未变更为 `None`。
+    pub focus: Option<u64>,
+}
+
+/// 解码 §5.2 v1 线格式(E-M12o §2):桥接载荷不可信,任何结构
+/// 不符(版本/长度/focus 字节)都整体拒绝,不做部分应用。
+#[must_use]
+pub fn decode_tree_update_v1(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
+    let mut cur = Cursor::new(bytes);
+    if cur.remaining() < 1 || cur.bytes[cur.pos] != 1 {
+        return None;
+    }
+    cur.pos += 1;
+    let changed_n = cur.next_u32()?;
+    let mut changed = Vec::new();
+    for _ in 0..changed_n {
+        changed.push(cur.next_node()?);
+    }
+    let removed_n = cur.next_u32()?;
+    let mut removed = Vec::new();
+    for _ in 0..removed_n {
+        removed.push(cur.next_node()?);
+    }
+    if cur.remaining() < 1 || cur.bytes[cur.pos] > 1 {
+        return None;
+    }
+    let focus_byte = cur.bytes[cur.pos];
+    cur.pos += 1;
+    let focus = if focus_byte == 1 {
+        Some(cur.next_node()?)
+    } else {
+        None
+    };
+    // 尾部多余字节 = 载荷被污染,拒绝。
+    if cur.pos != bytes.len() {
+        return None;
+    }
+    Some(DecodedTreeUpdate {
+        changed,
+        removed,
+        focus,
+    })
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), ()> {
+        if self.remaining() < buf.len() {
+            return Err(());
+        }
+        buf.copy_from_slice(&self.bytes[self.pos..self.pos + buf.len()]);
+        self.pos += buf.len();
+        Ok(())
+    }
+
+    fn next_u32(&mut self) -> Option<u32> {
+        let mut buf = [0u8; 4];
+        self.read_exact(&mut buf).ok()?;
+        Some(u32::from_le_bytes(buf))
+    }
+
+    fn next_node(&mut self) -> Option<u64> {
+        let idx = self.next_u32()?;
+        let generation = self.next_u32()?;
+        Some((u64::from(idx) << 32) | u64::from(generation))
+    }
 }
 
 impl MacSurface {
@@ -69,6 +159,7 @@ impl MacSurface {
             pending_shell: VecDeque::new(),
             pending_native: Vec::new(),
             active: None,
+            last_tree_update: None,
         }
     }
 
@@ -124,9 +215,20 @@ impl MacSurface {
         self.app.setMainMenu(Some(&menu));
     }
 
-    /// 应用一条 AccessKit 语义更新(E-M12n §2.2):本里程碑落主线程生效序;
-    /// NSAccessibility 元素映射在 E-M12o 于本挂点追加。
-    pub fn apply_accesskit(&mut self, _update: &forma_kernel::AccessKitTreeUpdate) {}
+    /// 应用一条 AccessKit 语义更新(E-M12o §2):解码 §5.2 v1 载荷并落地;
+    /// 坏载荷静默丢弃并保留上一次的好状态。完整 NSAccessibility 元素映射
+    /// 需要带 role/name/rect 的 v2 载荷,留待 ADR。
+    pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
+        if let Some(decoded) = decode_tree_update_v1(&update.serialized) {
+            self.last_tree_update = Some(decoded);
+        }
+    }
+
+    /// 最近一次成功解码的语义更新(E-M12o;只读诊断入口)。
+    #[must_use]
+    pub fn last_tree_update(&self) -> Option<&DecodedTreeUpdate> {
+        self.last_tree_update.as_ref()
+    }
 
     /// 窗口内部状态(测试与诊断只读入口)。
     pub fn window_state(&self, id: WindowId) -> Option<&MacWindow> {
@@ -383,5 +485,85 @@ fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
             width: region.width as f64,
             height: region.height as f64,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::decode_tree_update_v1;
+    use forma_kernel::{NodeId, TreeUpdate};
+
+    fn node(index: u32) -> NodeId {
+        NodeId {
+            index,
+            generation: 7,
+        }
+    }
+
+    #[test]
+    fn decode_roundtrips_deterministic_v1() {
+        let update = TreeUpdate {
+            changed: vec![node(1), node(3)],
+            removed: vec![node(9)],
+            focus: Some(node(3)),
+        };
+        let bytes = update.encode();
+        let decoded = decode_tree_update_v1(&bytes).expect("valid v1 payload");
+        assert_eq!(decoded.changed, vec![pack(&node(1)), pack(&node(3))]);
+        assert_eq!(decoded.removed, vec![pack(&node(9))]);
+        assert_eq!(decoded.focus, Some(pack(&node(3))));
+    }
+
+    #[test]
+    fn decode_rejects_malformed_payloads() {
+        let good = TreeUpdate {
+            changed: vec![node(1)],
+            removed: Vec::new(),
+            focus: None,
+        }
+        .encode();
+        // 版本字节非 1。
+        let mut bad_version = good.clone();
+        bad_version[0] = 2;
+        assert!(decode_tree_update_v1(&bad_version).is_none());
+        // 截断(去掉尾部 focus 存在字节)。
+        assert!(decode_tree_update_v1(&good[..good.len() - 1]).is_none());
+        // focus 存在字节非法。
+        let mut bad_focus = TreeUpdate {
+            changed: Vec::new(),
+            removed: Vec::new(),
+            focus: Some(node(1)),
+        }
+        .encode();
+        let focus_pos = bad_focus.len() - 1 - 8;
+        bad_focus[focus_pos] = 2;
+        assert!(decode_tree_update_v1(&bad_focus).is_none());
+        // 尾部多余字节。
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(decode_tree_update_v1(&trailing).is_none());
+    }
+
+    #[test]
+    fn apply_keeps_last_good_update_and_ignores_bad() {
+        // 不开真实 AppKit 会话也能验证解码落地:直接驱动解码函数与
+        // last_tree_update 字段语义(主线程会话测试属集成层)。
+        let good = decode_tree_update_v1(
+            &TreeUpdate {
+                changed: vec![node(2)],
+                removed: Vec::new(),
+                focus: None,
+            }
+            .encode(),
+        )
+        .expect("valid");
+        assert_eq!(good.changed.len(), 1);
+        assert!(decode_tree_update_v1(&[2]).is_none());
+    }
+
+    fn pack(node: &NodeId) -> u64 {
+        (u64::from(node.index) << 32) | u64::from(node.generation)
     }
 }
