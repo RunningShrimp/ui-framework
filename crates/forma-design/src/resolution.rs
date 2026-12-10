@@ -58,10 +58,28 @@ pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> Reso
     resolve_tokens_from(&pack.tokens(), tier)
 }
 
+/// L3 高对比安全态强制(core-engine §6.2 `HighContrastSafe`)。
+///
+/// 所有角色 alpha 置 255(零透明),描边宽度只抬不降(下限 2,「强制 2px
+/// 描边」)。这是 [`resolve_tokens_from`] HighContrast 档的单一出口,系统包
+/// 与第三方包同路。
+#[must_use]
+pub fn enforce_level3(tokens: ResolvedTokenSet) -> ResolvedTokenSet {
+    let mut colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
+    for role in ColorRole::ALL {
+        let mut rgba = tokens.get(role);
+        rgba[3] = 255;
+        colors[role.index()] = rgba;
+    }
+    let mut resolved = ResolvedTokenSet::from_colors(colors);
+    resolved.surface_border_width = tokens.surface_border_width.max(2);
+    resolved
+}
+
 /// [`resolve_tokens`] 的令牌表入参版:`base` 是包在满档下的令牌表。
 ///
 /// - `HighContrast`:任何包都落到系统高对比调色板(`HighContrastPack` 的令牌),
-///   并带上它的描边宽度。
+///   并带上它的描边宽度;经 [`enforce_level3`] 收口(零透明 + 描边下限 2)。
 /// - `Solid`:包自身令牌,但三个表面角色强制不透明。
 /// - `Full` / `Balanced`:包自身令牌(平面色管线里两档同色)。
 #[must_use]
@@ -71,7 +89,7 @@ pub fn resolve_tokens_from(base: &Tokens, tier: MaterialTier) -> ResolvedTokenSe
             let system = HighContrastPack.tokens();
             let mut resolved = tokens_to_resolved(&system);
             resolved.surface_border_width = system.border_width;
-            resolved
+            enforce_level3(resolved)
         }
         MaterialTier::Solid => {
             let plain = tokens_to_resolved(base);
@@ -103,14 +121,18 @@ pub fn resolve_material(
 ) -> ResolvedMaterial {
     let border = match (tier, role) {
         (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
-            Some(HighContrastPack.tokens().colors.border)
+            let mut border = HighContrastPack.tokens().colors.border;
+            border[3] = 255;
+            Some(border)
         }
         _ => None,
     };
-    ResolvedMaterial {
-        color: pack.material_color(role, tier),
-        border,
+    let mut color = pack.material_color(role, tier);
+    // L3 零透明:高对比档下材质实色不透明(规范 §6.2 HighContrastSafe)。
+    if tier == MaterialTier::HighContrast {
+        color[3] = 255;
     }
+    ResolvedMaterial { color, border }
 }
 
 /// 材质档位 → 系统合成器背景映射(平台规范 L246「OS 挂钩 + 引擎回退」、
@@ -465,5 +487,57 @@ mod tests {
             resolve_tokens(&M3ExpressivePack, MaterialTier::Balanced).get(ColorRole::Accent),
             [103, 80, 164, 255]
         );
+    }
+
+    #[test]
+    fn level3_forces_opaque_on_every_role() {
+        let mut colors = [[10, 20, 30, 128]; COLOR_ROLE_COUNT];
+        // 背景给一个已不透明的值,确认不会被改坏。
+        colors[ColorRole::Background.index()] = [1, 2, 3, 255];
+        let enforced = enforce_level3(ResolvedTokenSet::from_colors(colors));
+        for role in ColorRole::ALL {
+            assert_eq!(enforced.get(role)[3], 255, "{role:?}");
+        }
+        // RGB 通道保留。
+        assert_eq!(enforced.get(ColorRole::Text)[0], 10);
+    }
+
+    #[test]
+    fn level3_border_at_least_two_only_raises() {
+        let colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
+        let raised = enforce_level3(ResolvedTokenSet::from_colors(colors));
+        assert_eq!(raised.surface_border_width, 2);
+        let mut wider = ResolvedTokenSet::from_colors(colors);
+        wider.surface_border_width = 3;
+        assert_eq!(enforce_level3(wider).surface_border_width, 3);
+    }
+
+    #[test]
+    fn high_contrast_resolution_is_opaque_for_every_pack() {
+        let packs: [&dyn crate::dlp::DesignLanguagePack; 4] =
+            [&DefaultPack, &CjkPack, &M3ExpressivePack, &HighContrastPack];
+        for pack in packs {
+            let resolved = resolve_tokens(pack, MaterialTier::HighContrast);
+            for role in ColorRole::ALL {
+                assert_eq!(resolved.get(role)[3], 255, "{:?} {role:?}", pack.id());
+            }
+            assert!(resolved.surface_border_width >= 2);
+            for role in SurfaceRole::ALL {
+                let m = resolve_material(pack, role, MaterialTier::HighContrast);
+                assert_eq!(m.color[3], 255, "{:?} {role:?}", pack.id());
+                if let Some(border) = m.border {
+                    assert_eq!(border[3], 255, "{:?} {role:?} border", pack.id());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_keeps_non_surface_alpha() {
+        let mut tokens = DefaultPack.tokens();
+        tokens.colors.text = [9, 9, 9, 128];
+        let resolved = resolve_tokens_from(&tokens, MaterialTier::Solid);
+        assert_eq!(resolved.get(ColorRole::Text)[3], 128);
+        assert_eq!(resolved.get(ColorRole::Background)[3], 255);
     }
 }
