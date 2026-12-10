@@ -142,13 +142,30 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    /// 独占创建临时目录(时间戳 + 进程号 + 进程内序号,已存在则换名重试)。
+    ///
+    /// 只用纳秒时间戳命名时,并行测试在同一微秒起步会共用同一仓库,
+    /// 两次 `git init` 竞争后随机失败;与 `forma-harness` 的 `testsupport` 同理。
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+            match fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create {}: {err}", root.display()),
+            }
+        }
+    }
+
     fn temp_repo() -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forma-cli-{unique}"));
-        fs::create_dir_all(&root).unwrap();
+        let root = unique_temp_dir("forma-cli");
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .args(args)

@@ -27,6 +27,8 @@ pub mod git;
 pub mod lease;
 pub mod observations;
 pub mod session;
+#[cfg(test)]
+mod testsupport;
 pub mod worktree;
 pub mod worktree_tools;
 

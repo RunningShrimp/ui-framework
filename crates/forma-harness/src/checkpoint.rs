@@ -276,12 +276,7 @@ mod tests {
     use std::process::Command;
 
     fn temp_repo() -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forma-cp-tool-{unique}"));
-        fs::create_dir_all(&root).unwrap();
+        let root = crate::testsupport::unique_temp_dir("forma-cp-tool");
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .args(args)

@@ -9,6 +9,7 @@
 //! 布局派生字段(hit_rect 等)属 L1/L2 数据,内核镜像不含,由上层投影层补齐。
 
 use crate::accesskit::{AccessibilityTree, AxStates, Role};
+use crate::events::ActionIntent;
 use crate::id::NodeId;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -37,6 +38,8 @@ pub struct CompactEntry {
     pub name: String,
     /// 状态位掩码。
     pub states: AxStates,
+    /// 动作意图(§7.3 L773:非默认值渲染为 `intent:` 键)。
+    pub intent: ActionIntent,
     /// 是否可聚焦:交互角色且未禁用。
     pub focusable: bool,
 }
@@ -107,6 +110,12 @@ fn format_entry_body(entry: &CompactEntry) -> String {
         entry.role,
         escape_name(&entry.name)
     );
+    // 非默认意图紧跟 name(§7.3 L773 的键序:role → name → intent → hit_rect)。
+    match entry.intent {
+        ActionIntent::Primary => {}
+        ActionIntent::Secondary => line.push_str(", intent: secondary"),
+        ActionIntent::Destructive => line.push_str(", intent: destructive"),
+    }
     if entry.focusable {
         line.push_str(", focusable: true");
     }
@@ -195,6 +204,7 @@ pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
             role: entry.role,
             name: entry.name,
             states: entry.states,
+            intent: entry.intent,
             focusable: entry.role.is_interactive() && !entry.states.intersects(AxStates::DISABLED),
         };
         let line = format_entry(&candidate);
@@ -368,6 +378,53 @@ mod tests {
         assert!(rendered.contains("\"@e1\": { role: heading, name: \"工作区项目\" }"));
         assert!(rendered.contains("focusable: true"));
         assert!(rendered.contains("共 2/2 节点"));
+    }
+
+    /// 经唯一写入口(帧末批量发布)声明意图。
+    fn publish_intents(tree: &mut AccessibilityTree, intents: &[(NodeId, ActionIntent)]) {
+        let map: alloc::collections::BTreeMap<NodeId, ActionIntent> =
+            intents.iter().copied().collect();
+        tree.sync_action_intents(&map);
+    }
+
+    #[test]
+    fn non_default_intent_is_rendered_after_name() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "归档项目".to_string())
+            .unwrap();
+        tree.register(node(2), Role::Button, "取消".to_string())
+            .unwrap();
+        tree.register(node(3), Role::Button, "保存".to_string())
+            .unwrap();
+        publish_intents(
+            &mut tree,
+            &[
+                (node(1), ActionIntent::Destructive),
+                (node(2), ActionIntent::Secondary),
+            ],
+        );
+        let rendered = render_compact(&tree).render();
+        assert!(rendered.contains(
+            "\"@e1\": { role: button, name: \"归档项目\", intent: destructive, focusable: true }"
+        ));
+        assert!(rendered.contains("name: \"取消\", intent: secondary, focusable: true"));
+        assert!(rendered.contains("\"@e3\": { role: button, name: \"保存\", focusable: true }"));
+    }
+
+    #[test]
+    fn intent_change_appears_in_diff() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "删除".to_string())
+            .unwrap();
+        let prev = render_compact(&tree);
+        publish_intents(&mut tree, &[(node(1), ActionIntent::Destructive)]);
+        let next = render_compact(&tree);
+        let diff = render_diff(&prev, &next);
+        assert_eq!(diff.changed.len(), 1);
+        assert!(diff.added.is_empty() && diff.removed.is_empty());
+        assert!(diff.render().contains(
+            "~ \"@e1\": { role: button, name: \"删除\", intent: destructive, focusable: true }"
+        ));
     }
 
     #[test]

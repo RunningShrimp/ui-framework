@@ -201,12 +201,7 @@ mod tests {
     use super::*;
 
     fn temp_repo() -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forma-worktree-{unique}"));
-        fs::create_dir_all(&root).unwrap();
+        let root = crate::testsupport::unique_temp_dir("forma-worktree");
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .args(args)

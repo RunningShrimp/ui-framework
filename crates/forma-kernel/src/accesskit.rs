@@ -16,6 +16,7 @@
 //!   借用、不暴露 `<'a>` 迭代器)。
 
 use crate::error::FormaError;
+use crate::events::ActionIntent;
 use crate::id::NodeId;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -194,6 +195,11 @@ pub struct AxEntry {
     pub name: String,
     /// 状态位掩码。
     pub states: AxStates,
+    /// 动作意图镜像(core-engine §7.3 L773 `intent:` 键)。
+    ///
+    /// 只读镜像:行为真相源是帧循环的意图表,帧末由
+    /// [`AccessibilityTree::sync_action_intents`] 单向发布。
+    pub intent: ActionIntent,
 }
 
 /// P7 增量语义更新包(core-engine §4.1 P7 L272)。
@@ -248,6 +254,7 @@ impl AccessibilityTree {
                     role,
                     name,
                     states: AxStates::default(),
+                    intent: ActionIntent::default(),
                 },
             )
             .is_some();
@@ -293,6 +300,34 @@ impl AccessibilityTree {
             self.changed.insert(node);
         }
         Ok(())
+    }
+
+    /// 读取动作意图镜像。
+    pub fn action_intent(&self, node: NodeId) -> Result<ActionIntent, FormaError> {
+        self.entries
+            .get(&node)
+            .map(|entry| entry.intent)
+            .ok_or(FormaError::StaleNode)
+    }
+
+    /// 帧末把意图表发布为语义树镜像(P7,单写者)。
+    ///
+    /// 期望值 = 表中值,不在表中的节点复位为默认;只写入差异并登记变更,
+    /// 返回变更条数。表中尚未登记的节点静默跳过(登记后下一帧补齐)。
+    pub fn sync_action_intents(
+        &mut self,
+        intents: &alloc::collections::BTreeMap<NodeId, ActionIntent>,
+    ) -> usize {
+        let mut changed = 0;
+        for (node, entry) in self.entries.iter_mut() {
+            let expected = intents.get(node).copied().unwrap_or_default();
+            if entry.intent != expected {
+                entry.intent = expected;
+                self.changed.insert(*node);
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// 设置焦点节点;未注册句柄拒绝(`StaleNode`)。`None` 表示清除焦点。
@@ -590,5 +625,40 @@ mod tests {
         let update = tree.take_tree_update().unwrap();
         assert_eq!(update.changed, vec![node]);
         assert!(update.removed.is_empty());
+    }
+
+    #[test]
+    fn action_intent_rejects_unregistered_node() {
+        let tree = AccessibilityTree::default();
+        assert_eq!(tree.action_intent(nid(7, 0)), Err(FormaError::StaleNode));
+    }
+
+    #[test]
+    fn sync_action_intents_writes_only_differences() {
+        let mut tree = AccessibilityTree::default();
+        let delete = nid(1, 0);
+        let save = nid(2, 0);
+        tree.register(delete, Role::Button, "删除".to_string())
+            .unwrap();
+        tree.register(save, Role::Button, "保存".to_string())
+            .unwrap();
+        let mut intents = alloc::collections::BTreeMap::new();
+        intents.insert(save, ActionIntent::Secondary);
+        assert_eq!(tree.sync_action_intents(&intents), 1);
+        tree.take_tree_update();
+        intents.insert(delete, ActionIntent::Destructive);
+        intents.insert(save, ActionIntent::Secondary);
+        // 未登记节点静默跳过。
+        intents.insert(nid(9, 0), ActionIntent::Destructive);
+        assert_eq!(tree.sync_action_intents(&intents), 1);
+        assert_eq!(tree.action_intent(delete), Ok(ActionIntent::Destructive));
+        assert_eq!(tree.action_intent(save), Ok(ActionIntent::Secondary));
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed, vec![delete]);
+        // 不在表中的节点复位为默认,并登记变更进入 P7 增量包。
+        let mut empty = alloc::collections::BTreeMap::new();
+        empty.insert(delete, ActionIntent::Destructive);
+        assert_eq!(tree.sync_action_intents(&empty), 1);
+        assert_eq!(tree.action_intent(save), Ok(ActionIntent::Primary));
     }
 }

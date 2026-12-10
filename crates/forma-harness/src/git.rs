@@ -169,12 +169,7 @@ mod tests {
     use std::fs;
 
     fn temp_repo() -> PathBuf {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("forma-shadow-{unique}"));
-        fs::create_dir_all(&root).unwrap();
+        let root = crate::testsupport::unique_temp_dir("forma-shadow");
         let git = |args: &[&str]| {
             let status = Command::new("git")
                 .args(args)

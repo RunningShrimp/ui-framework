@@ -9,8 +9,8 @@ use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AxStates, DirtyFlags, EventBus, EventType, FormaError,
     FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId,
-    PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
-    VirtualClock, run_layout_passes,
+    PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, Role,
+    SceneItem, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -1253,11 +1253,18 @@ impl FrameEngine {
         self.text_redo.get(&node).is_some_and(|s| !s.is_empty())
     }
 
-    /// 焦点节点的编辑目标:焦点若是交互容器(如 `input`),下沉到其文本叶子。
+    /// 焦点节点的编辑目标:焦点若是文本输入容器(如 `input`),下沉到其文本叶子。
     ///
     /// 宿主把焦点放在容器上(无障碍名/角色在容器),文本编辑却发生在叶子上;
     /// 组合输入与直接键入都必须按此解析,否则容器焦点下编辑静默无效。
+    ///
+    /// 仅当焦点节点自身的角色是 `TextInput` 才有编辑目标(core-engine §2.2-4:
+    /// Enter/Space 对焦点节点派发 Click)。按钮等交互节点的内联标签叶不是编辑
+    /// 目标,否则空格会改写按钮标签、且绕过破坏性默认提交拦截(EI-07)。
     fn text_edit_target(&self, node: NodeId) -> Option<NodeId> {
+        if self.ax.role(node) != Ok(Role::TextInput) {
+            return None;
+        }
         if self.leaf_texts.contains_key(&node) {
             return Some(node);
         }
@@ -1893,6 +1900,8 @@ impl FrameEngine {
         // P7:语义同步与遥测——@eN 快照与增量 Diff(§7.3);首帧无基准无 Diff。
         self.scheduler
             .advance_to(FramePhase::SemanticSyncTelemetry)?;
+        // P7:意图表发布为语义树镜像(单写者),@eN 快照随后只读镜像。
+        self.ax.sync_action_intents(&self.action_intents);
         let snapshot = render_compact(&self.ax);
         let diff = self
             .prev_snapshot
@@ -2478,6 +2487,117 @@ mod tests {
             .unwrap();
         assert_eq!(*hits.borrow(), 0);
         assert_eq!(report.blocked_actions, 1);
+    }
+
+    // 带内联文本标签的按钮树:标签叶挂在第一个按钮下(对拍 M6 的真实表单形态)。
+    fn tree_with_labeled_button(engine: &mut FrameEngine) -> (NodeId, NodeId, NodeId) {
+        let (root, buttons) = three_button_tree(engine);
+        let label = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(buttons[0], label, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            label,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(40.0),
+                    height: forma_layout::Dimension::length(20.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(label, "删除", 14.0, 400, Some(20.0));
+        (root, buttons[0], label)
+    }
+
+    // 对拍 M6 暴露的缺陷:带内联标签的按钮上,空格是激活而非往标签里输入。
+    #[test]
+    fn space_on_labeled_button_activates_and_keeps_label() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, button, label) = tree_with_labeled_button(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine.ax.set_focus(Some(button)).unwrap();
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                button,
+                EventType::Click,
+                forma_kernel::EventPhase::Bubble,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let report = engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Space, false)])
+            .unwrap();
+        assert_eq!(*hits.borrow(), 1, "空格激活带内联标签的按钮");
+        assert_eq!(report.blocked_actions, 0);
+        assert_eq!(
+            engine.leaf_texts.get(&label).unwrap().content,
+            "删除",
+            "按钮标签不是编辑目标"
+        );
+    }
+
+    // EI-07 在带内联标签的按钮上同样生效:空格被拦,标签保持原样。
+    #[test]
+    fn destructive_intent_blocks_space_on_labeled_button() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, button, label) = tree_with_labeled_button(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine.ax.set_focus(Some(button)).unwrap();
+        engine
+            .action_intents
+            .insert(button, ActionIntent::Destructive);
+        let report = engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Space, false)])
+            .unwrap();
+        assert_eq!(report.blocked_actions, 1, "破坏性意图禁止默认 Space 提交");
+        assert_eq!(engine.leaf_texts.get(&label).unwrap().content, "删除");
+    }
+
+    // P7 意图镜像:帧末与引擎意图表一致,非默认值进入 @eN 快照,缺省复位为 Primary。
+    #[test]
+    fn p7_publishes_intent_mirror_and_resets_default() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            engine.ax.action_intent(buttons[0]),
+            Ok(ActionIntent::Primary),
+            "未声明意图时镜像为默认"
+        );
+        engine
+            .action_intents
+            .insert(buttons[0], ActionIntent::Destructive);
+        let report = engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            engine.ax.action_intent(buttons[0]),
+            Ok(ActionIntent::Destructive)
+        );
+        let line = report
+            .compact_rendered
+            .lines()
+            .find(|line| line.contains("按钮1"))
+            .expect("按钮1 入快照");
+        assert!(line.contains("intent: destructive"), "{line}");
+        engine.action_intents.clear();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            engine.ax.action_intent(buttons[0]),
+            Ok(ActionIntent::Primary),
+            "意图表清空后镜像复位默认"
+        );
     }
 
     // EI-07 对照:Primary 意图的默认 Enter 激活不受影响。

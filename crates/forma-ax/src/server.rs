@@ -409,6 +409,17 @@ fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaErr
     out.insert("role".into(), PayloadValue::Str(entry.role.to_string()));
     out.insert("name".into(), PayloadValue::Str(entry.name.clone()));
     out.insert(
+        "intent".into(),
+        PayloadValue::Str(
+            match entry.intent {
+                forma_kernel::ActionIntent::Primary => "primary",
+                forma_kernel::ActionIntent::Secondary => "secondary",
+                forma_kernel::ActionIntent::Destructive => "destructive",
+            }
+            .to_string(),
+        ),
+    );
+    out.insert(
         "states".into(),
         PayloadValue::Str(format!("{:?}", entry.states)),
     );
@@ -763,7 +774,9 @@ mod tests {
     use crate::governance::{AuditVerdict, GovernanceGate};
     use crate::{AgentActionDispatcher, AgentActionSpec, AxContext};
     use forma_engine::FrameEngine;
-    use forma_kernel::{EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
+    use forma_kernel::{
+        ActionIntent, EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role,
+    };
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -1121,6 +1134,88 @@ mod tests {
         };
         assert!(matches!(bounds.get("width"), Some(PayloadValue::Num(w)) if *w == 100.0));
         assert!(matches!(bounds.get("height"), Some(PayloadValue::Num(h)) if *h == 100.0));
+    }
+
+    // AX-M10:inspect_node 带出意图镜像,破坏性节点对 Agent 可见。
+    #[test]
+    fn inspect_node_reports_destructive_intent() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine
+            .action_intents
+            .insert(root, ActionIntent::Destructive);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_NODE,
+                &map(&[("target", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        assert!(matches!(m.get("intent"), Some(PayloadValue::Str(s)) if s == "destructive"));
+    }
+
+    // AX-M10 边界:语义树意图是 P7 发布的镜像——声明之后、首帧之前读到的是上一帧的值。
+    #[test]
+    fn inspect_node_intent_waits_for_frame_publish() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine
+            .action_intents
+            .insert(root, ActionIntent::Destructive);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let intent_of = |engine: &mut FrameEngine| {
+            let mut hitl = HitlLedger::new();
+            let mut actions = NullActions;
+            let mut server = AxServer::new();
+            let mut ctx = AxContext {
+                graph: &graph,
+                engine,
+                root,
+                hitl: &mut hitl,
+                actions: &mut actions,
+            };
+            let out = server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_NODE,
+                    &map(&[("target", PayloadValue::Str("@e1".into()))]),
+                )
+                .unwrap();
+            let PayloadValue::Map(m) = out else {
+                panic!("object expected");
+            };
+            m.get("intent").cloned()
+        };
+        assert_eq!(
+            intent_of(&mut engine),
+            Some(PayloadValue::Str("primary".into())),
+            "声明后首帧之前仍是上一帧的镜像"
+        );
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            intent_of(&mut engine),
+            Some(PayloadValue::Str("destructive".into())),
+            "P7 发布后对 Agent 可见"
+        );
     }
 
     #[test]

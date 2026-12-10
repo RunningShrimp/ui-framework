@@ -11,8 +11,10 @@
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
+use forma_kernel::compact::render_compact;
 use forma_kernel::{
-    AxStates, EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
+    ActionIntent, AxStates, EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer,
+    ReactiveGraph, Role,
 };
 use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
@@ -738,4 +740,308 @@ fn focus_ring_pixels_match_on_both_frontends() {
         "两端焦点环像素数应一致"
     );
     assert_eq!(first_diff(&ts, &rs), None, "焦点状态下两端光栅应逐字节一致");
+}
+
+// ---- 对拍 M6(AX-M10):破坏性意图的行为面与语义面 ----
+
+/// 同一张「保存(主操作)/ 删除(破坏性)」表单,两侧节点句柄。
+struct DestructiveForm {
+    ts: TsRuntime,
+    ts_save: NodeId,
+    ts_delete: NodeId,
+    engine: FrameEngine,
+    rust_root: NodeId,
+    rust_save: NodeId,
+    rust_delete: NodeId,
+}
+
+/// 两侧点击命中数(按节点分列)。
+struct FormHits {
+    ts_save: std::rc::Rc<std::cell::Cell<u32>>,
+    ts_delete: std::rc::Rc<std::cell::Cell<u32>>,
+    rust_save: std::rc::Rc<std::cell::Cell<u32>>,
+    rust_delete: std::rc::Rc<std::cell::Cell<u32>>,
+}
+
+fn destructive_form() -> DestructiveForm {
+    let ts = TsRuntime::new(200, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":200,"height":120,"padding":10,"gap":8}');
+        for (const name of ["保存", "删除"]) {
+            const btn = forma.createNode("button", '{"width":100,"height":40}');
+            const label = forma.createNode("text", '{"role":"body","color":6}');
+            forma.setText(label, name);
+            forma.appendChild(btn, label);
+            forma.setAccessible(btn, "button", name);
+            forma.appendChild(root, btn);
+        }
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.render().unwrap();
+    let ts_node = |name: &str| {
+        ts.engine()
+            .ax
+            .entries()
+            .find(|(_, entry)| entry.name == name)
+            .expect("ts entry")
+            .0
+    };
+    let ts_save = ts_node("保存");
+    let ts_delete = ts_node("删除");
+
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 120.0,
+    });
+    let view = Element::column(8.0)
+        .padding(10.0)
+        .width(200.0)
+        .height(120.0)
+        .push(Button::new("保存"))
+        .push(Button::new("删除"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rust_node = |name: &str| {
+        mounted
+            .semantics
+            .iter()
+            .find(|s| s.name == name)
+            .expect("rust semantics")
+            .node
+    };
+    DestructiveForm {
+        ts,
+        ts_save,
+        ts_delete,
+        engine,
+        rust_root: mounted.root,
+        rust_save: rust_node("保存"),
+        rust_delete: rust_node("删除"),
+    }
+}
+
+fn key_input(key: Key, shift: bool) -> EngineInput {
+    EngineInput {
+        event_type: EventType::KeyDown,
+        source: InputSource::Human,
+        at: Point { x: 0.0, y: 0.0 },
+        delta: 0.0,
+        key: Some(key),
+        shift,
+    }
+}
+
+fn click_at(at: Point<f32>) -> EngineInput {
+    EngineInput {
+        event_type: EventType::Click,
+        source: InputSource::Human,
+        at,
+        delta: 0.0,
+        key: None,
+        shift: false,
+    }
+}
+
+/// 节点在自身引擎布局中的中心点。
+fn node_center(engine: &FrameEngine, node: NodeId) -> Point<f32> {
+    let layout = engine.cache.final_layout(node).expect("node laid out");
+    Point {
+        x: layout.location.x + layout.size.width / 2.0,
+        y: layout.location.y + layout.size.height / 2.0,
+    }
+}
+
+impl DestructiveForm {
+    /// 两侧同样声明「删除」为破坏性意图,并在两个按钮上挂点击计数。
+    fn declare(&mut self) -> FormHits {
+        self.ts
+            .engine_mut()
+            .action_intents
+            .insert(self.ts_delete, ActionIntent::Destructive);
+        self.engine
+            .action_intents
+            .insert(self.rust_delete, ActionIntent::Destructive);
+        let hits = FormHits {
+            ts_save: std::rc::Rc::new(std::cell::Cell::new(0)),
+            ts_delete: std::rc::Rc::new(std::cell::Cell::new(0)),
+            rust_save: std::rc::Rc::new(std::cell::Cell::new(0)),
+            rust_delete: std::rc::Rc::new(std::cell::Cell::new(0)),
+        };
+        let sink = hits.ts_save.clone();
+        self.ts
+            .engine_mut()
+            .bus
+            .add_listener(
+                self.ts_save,
+                EventType::Click,
+                EventPhase::Bubble,
+                move |_| sink.set(sink.get() + 1),
+            )
+            .unwrap();
+        let sink = hits.ts_delete.clone();
+        self.ts
+            .engine_mut()
+            .bus
+            .add_listener(
+                self.ts_delete,
+                EventType::Click,
+                EventPhase::Bubble,
+                move |_| sink.set(sink.get() + 1),
+            )
+            .unwrap();
+        let sink = hits.rust_save.clone();
+        self.engine
+            .bus
+            .add_listener(
+                self.rust_save,
+                EventType::Click,
+                EventPhase::Bubble,
+                move |_| sink.set(sink.get() + 1),
+            )
+            .unwrap();
+        let sink = hits.rust_delete.clone();
+        self.engine
+            .bus
+            .add_listener(
+                self.rust_delete,
+                EventType::Click,
+                EventPhase::Bubble,
+                move |_| sink.set(sink.get() + 1),
+            )
+            .unwrap();
+        hits
+    }
+
+    fn focus(&mut self, delete: bool) {
+        let ts_node = if delete { self.ts_delete } else { self.ts_save };
+        let rust_node = if delete {
+            self.rust_delete
+        } else {
+            self.rust_save
+        };
+        self.ts.engine_mut().ax.set_focus(Some(ts_node)).unwrap();
+        self.engine.ax.set_focus(Some(rust_node)).unwrap();
+    }
+
+    /// 两侧以同一输入各驱动一帧,返回被拦截的默认提交计数。
+    fn blocked_on_both(&mut self, input: EngineInput) -> (u32, u32) {
+        self.blocked_by(input, input)
+    }
+
+    /// 两侧各以自己的输入驱动一帧(指针坐标逐侧换算),返回被拦截的默认提交计数。
+    fn blocked_by(&mut self, ts_input: EngineInput, rust_input: EngineInput) -> (u32, u32) {
+        let ts = self
+            .ts
+            .tick_with_inputs(&[ts_input])
+            .unwrap()
+            .blocked_actions;
+        let rust = self
+            .engine
+            .tick_with_inputs(&ReactiveGraph::new(), self.rust_root, &[rust_input])
+            .unwrap()
+            .blocked_actions;
+        (ts, rust)
+    }
+}
+
+/// 键盘对拍(M6):破坏性意图节点的默认 Enter/Space 提交在两侧同样被拦截;
+/// 主操作节点的默认提交照常激活——空格是激活,不是对按钮内联标签的文本输入。
+#[test]
+fn destructive_intent_blocks_default_commit_on_both_frontends() {
+    let mut form = destructive_form();
+    let hits = form.declare();
+    form.focus(true);
+    for key in [Key::Enter, Key::Space] {
+        assert_eq!(
+            form.blocked_on_both(key_input(key, false)),
+            (1, 1),
+            "默认提交在两侧都应被拦截"
+        );
+    }
+    assert_eq!(
+        (hits.ts_delete.get(), hits.rust_delete.get()),
+        (0, 0),
+        "被拦截的提交不派发点击"
+    );
+    form.focus(false);
+    for key in [Key::Enter, Key::Space] {
+        assert_eq!(
+            form.blocked_on_both(key_input(key, false)),
+            (0, 0),
+            "主操作的默认提交不拦截"
+        );
+    }
+    assert_eq!(
+        (hits.ts_save.get(), hits.rust_save.get()),
+        (2, 2),
+        "主操作的 Enter 与 Space 在两侧各派发一次点击"
+    );
+}
+
+/// 指针对拍(M6):显式指针点击破坏性按钮在两侧同样放行(EI-07 只拦默认提交)。
+#[test]
+fn pointer_click_reaches_destructive_button_on_both_frontends() {
+    let mut form = destructive_form();
+    let hits = form.declare();
+    let ts_at = node_center(&form.ts.engine(), form.ts_delete);
+    let rust_at = node_center(&form.engine, form.rust_delete);
+    assert_eq!(
+        form.blocked_by(click_at(ts_at), click_at(rust_at)),
+        (0, 0),
+        "指针点击不计入默认提交拦截"
+    );
+    assert_eq!(
+        (hits.ts_delete.get(), hits.rust_delete.get()),
+        (1, 1),
+        "指针点击在两侧各到达一次"
+    );
+}
+
+/// 语义面对拍(M6):帧末 @eN 快照在两侧同样带出 `intent: destructive`,
+/// 主操作节点不带 `intent` 键。
+#[test]
+fn compact_snapshot_exposes_destructive_intent_on_both_frontends() {
+    let mut form = destructive_form();
+    let _hits = form.declare();
+    // 触发一次帧循环:P7 把意图表发布为语义树镜像。
+    form.ts.tick_with_inputs(&[]).unwrap();
+    form.engine
+        .tick(&ReactiveGraph::new(), form.rust_root)
+        .unwrap();
+    let ts_engine = form.ts.engine();
+    let ts = render_compact(&ts_engine.ax).render();
+    drop(ts_engine);
+    let rust = render_compact(&form.engine.ax).render();
+    for (side, rendered) in [("TS", &ts), ("Rust", &rust)] {
+        assert!(
+            rendered.contains("name: \"删除\", intent: destructive"),
+            "{side} 侧删除按钮应带 intent: destructive:\n{rendered}"
+        );
+        let save_line = rendered
+            .lines()
+            .find(|line| line.contains("保存"))
+            .expect("保存按钮入快照");
+        assert!(
+            !save_line.contains("intent"),
+            "{side} 侧主操作不带 intent 键:{save_line}"
+        );
+    }
+    let anchors = |engine: &FrameEngine| {
+        let mut anchors: Vec<(String, String, ActionIntent)> = render_compact(&engine.ax)
+            .nodes
+            .iter()
+            .map(|e| (format!("{:?}", e.role), e.name.clone(), e.intent))
+            .collect();
+        anchors.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        anchors
+    };
+    assert_eq!(
+        anchors(&form.ts.engine()),
+        anchors(&form.engine),
+        "两侧 @eN 锚点的角色/名称/意图一致"
+    );
 }
