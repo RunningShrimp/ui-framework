@@ -25,7 +25,7 @@ fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
         "forma-layout" => Some(&["taffy"]),
         "forma-text" => Some(&["parley", "ttf-parser"]),
         "forma-design" => Some(&[]),
-        "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello"]),
+        "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
         "forma-engine" => Some(&[]),
         _ => None,
     }

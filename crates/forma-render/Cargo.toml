@@ -10,11 +10,12 @@ forma-kernel = { path = "../forma-kernel" }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
 png = "0.17"
 # ADR-011:GPU 后端(Level 0/1 执行体),可选依赖统一挂 gpu 特性,默认零感知。
+pollster = { version = "0.4", optional = true }
 wgpu = { version = "25", optional = true, default-features = false, features = ["metal", "vulkan", "gles"] }
 vello = { version = "0.9", optional = true, default-features = false }
 
 [features]
-gpu = ["dep:wgpu", "dep:vello"]
+gpu = ["dep:wgpu", "dep:vello", "dep:pollster"]
 
 [lints]
 workspace = true

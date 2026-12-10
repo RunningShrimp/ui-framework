@@ -50,11 +50,37 @@ pub fn gpu_adapter_summary() -> Option<String> {
         })
 }
 
+/// GPU 设备摘要(M2b):同步入口经 `pollster::block_on` 完成
+/// `request_adapter` + `request_device`,成功时返回「adapter / device?」
+/// 串;无 GPU 或请求失败返回 `None`(不 panic)。设备创建是 vello
+/// 渲染器(M2c)的前置条件。
+#[must_use]
+pub fn gpu_device_summary() -> Option<String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok()?;
+    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("forma-gpu-probe"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::downlevel_defaults(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .ok()?;
+    drop(device);
+    let info = adapter.get_info();
+    Some(format!("{} / {:?}", info.name, info.backend))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{backend_kind_for_level, gpu_adapter_summary, gpu_available};
+    use super::{backend_kind_for_level, gpu_adapter_summary, gpu_available, gpu_device_summary};
     use forma_kernel::{BackendKind, FormaError};
 
     #[test]
@@ -84,6 +110,22 @@ mod tests {
         assert!(ready, "macOS gate machine must expose a Metal adapter");
         #[cfg(not(target_os = "macos"))]
         let _ = ready;
+    }
+
+    #[test]
+    fn m2b_device_summary_matches_adapter_summary() {
+        // 设备摘要与适配器摘要同真同假:能选适配器就应能开设备
+        // (mac Metal 门禁机两端都必真)。
+        let adapter = gpu_adapter_summary();
+        let device = gpu_device_summary();
+        assert_eq!(adapter.is_some(), device.is_some());
+        #[cfg(target_os = "macos")]
+        {
+            let d = device.expect("macOS must open a device");
+            assert!(d.contains("Metal"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = device;
     }
 
     #[test]
