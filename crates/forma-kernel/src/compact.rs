@@ -314,6 +314,14 @@ struct Slot {
 }
 
 /// 列表容器的结构事实(`selected*` 是语义子项 eid,发布时再按「已发布」过滤)。
+/// AX-M20b:产 `count` 的容器 = 语义容器闭集(§7.3 锚点角色)。
+fn is_countable_container(role: Role) -> bool {
+    matches!(
+        role,
+        Role::List | Role::ListItem | Role::Navigation | Role::TabPanel | Role::Dialog
+    )
+}
+
 #[derive(Clone, Default)]
 struct ListFacts {
     count: Option<u32>,
@@ -378,17 +386,22 @@ fn project(
     //    选中子项时出单引用(AX-M19)。
     let mut facts = vec![ListFacts::default(); slots.len()];
     for (index, slot) in slots.iter().enumerate() {
-        if slot.role != Role::List || !slot.in_scope {
+        // AX-M20b:全部语义容器产 count(防下钻前无法预估子项规模),
+        // selected 引用仍是列表专属(AX-M19 选择联动口径不动)。
+        if !slot.in_scope || !is_countable_container(slot.role) {
             continue;
         }
-        let multiselectable = slot.states.intersects(AxStates::MULTISELECTABLE);
+        let is_list = slot.role == Role::List;
+        let multiselectable = is_list && slot.states.intersects(AxStates::MULTISELECTABLE);
         let mut count = 0u32;
         let mut selected: Vec<u32> = Vec::new();
         for child_eid in semantic_child_eids(&structure, &eid_of, slot.node) {
             count += 1;
-            if slots[child_eid as usize - 1]
-                .states
-                .intersects(AxStates::SELECTED)
+            // selected 引用是列表专属(AX-M19):非列表容器只数条目。
+            if is_list
+                && slots[child_eid as usize - 1]
+                    .states
+                    .intersects(AxStates::SELECTED)
             {
                 selected.push(child_eid);
             }
@@ -1257,5 +1270,54 @@ mod tests {
     /// 增量里内容变更的节点集合(未排序)。
     fn changed_nodes(diff: &CompactDiff) -> Vec<NodeId> {
         diff.changed.iter().map(|entry| entry.node).collect()
+    }
+
+    #[test]
+    fn navigation_tabpanel_dialog_report_semantic_counts() {
+        let mut fx = Fixture::new();
+        let nav = fx.node(None, Some((Role::Navigation, "导航")));
+        let _ = fx.node(Some(nav), Some((Role::Button, "首页")));
+        let _ = fx.node(Some(nav), Some((Role::Button, "设置")));
+        let panel = fx.node(None, Some((Role::TabPanel, "面板")));
+        let _ = fx.node(Some(panel), Some((Role::Tab, "一")));
+        let _ = fx.node(Some(panel), Some((Role::Tab, "二")));
+        let _ = fx.node(Some(panel), Some((Role::Tab, "三")));
+        let dialog = fx.node(None, Some((Role::Dialog, "对话框")));
+        let _ = fx.node(Some(dialog), Some((Role::Button, "确定")));
+        let _empty = fx.node(None, Some((Role::Dialog, "空对话框")));
+
+        // count 走 Arena 结构边(Flat 投影无结构,语义子项不可知)。
+        let text = render_compact_from(&fx.arena, &fx.tree, None, |_| None).render();
+
+        let navl = text.lines().find(|l| l.contains("导航")).expect("nav line");
+        let panel_l = text
+            .lines()
+            .find(|l| l.contains("面板"))
+            .expect("panel line");
+        let dialog_l = text
+            .lines()
+            .find(|l| l.contains("对话框"))
+            .expect("dialog line");
+        let empty_l = text
+            .lines()
+            .find(|l| l.contains("空对话框"))
+            .expect("empty line");
+        assert!(navl.contains("count: 2"), "nav: {navl}");
+        assert!(panel_l.contains("count: 3"), "panel: {panel_l}");
+        assert!(dialog_l.contains("count: 1"), "dialog: {dialog_l}");
+        assert!(!empty_l.contains("count:"), "empty: {empty_l}");
+    }
+
+    #[test]
+    fn non_list_containers_do_not_emit_selected_refs() {
+        let mut fx = Fixture::new();
+        let panel = fx.node(None, Some((Role::TabPanel, "面板")));
+        let tab = fx.node(Some(panel), Some((Role::Tab, "一")));
+        fx.tree.update_states(tab, AxStates::SELECTED).unwrap();
+
+        let text = render_compact_from(&fx.arena, &fx.tree, None, |_| None).render();
+
+        assert!(text.contains("count: 1"), "{text}");
+        assert!(!text.contains("selected: \""), "{text}");
     }
 }
