@@ -3,16 +3,33 @@
 //! 本模块只做「创建/查询/提交」三类薄封装,不含任何布局或业务逻辑;
 //! 安全层(surface)只以安全函数调用这里。
 
-use forma_kernel::FormaError;
+use forma_kernel::{FilePickerRequest, FormaError};
 use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-    NSEventType, NSImage, NSImageScaling, NSImageView, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSEventType, NSImage, NSImageScaling, NSImageView, NSModalResponseOK, NSOpenPanel, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+
+/// 弹一次原生打开面板并返回选中的文件路径(取消/失败返回空表)。
+pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> Vec<String> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(req.allow_multiple);
+    let response = panel.runModal();
+    if response != NSModalResponseOK {
+        return Vec::new();
+    }
+    let urls = panel.URLs();
+    urls.iter()
+        .filter_map(|url| url.path().map(|path| path.to_string()))
+        .collect()
+}
 
 /// 取共享应用实例:常规激活策略 + 完成启动。
 pub(crate) fn make_app(mtm: MainThreadMarker) -> Retained<NSApplication> {
