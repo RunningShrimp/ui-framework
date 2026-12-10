@@ -460,6 +460,39 @@ pub fn encode_png(pixels: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
     Ok(out)
 }
 
+/// 环境变量 opt-in 通道:`FORMA_GPU=1`(或 `true`,大小写不敏感)请求 GPU 后端。
+/// 其余值与未设置均返回 `false`(ADR-011 M4:默认恒 CPU,保产物逐字节确定性)。
+#[must_use]
+pub fn gpu_env_requested() -> bool {
+    match std::env::var("FORMA_GPU") {
+        Ok(v) => parse_gpu_flag(&v),
+        Err(_) => false,
+    }
+}
+
+/// `FORMA_GPU` 值解析(纯函数):`1`/`true`(大小写不敏感)为真,其余为假。
+#[must_use]
+pub fn parse_gpu_flag(value: &str) -> bool {
+    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
+}
+
+/// 后端工厂(ADR-011 M4):`prefer_gpu` 且探针可用时尝试 GPU 后端,
+/// 无 `gpu` 特性、无适配器或构造失败一律回退 CPU(§6.2 阶梯:尽力上升,失败落 CPU)。
+#[must_use]
+pub fn make_backend(
+    width: u16,
+    height: u16,
+    prefer_gpu: bool,
+) -> Box<dyn forma_kernel::RenderBackend> {
+    if cfg!(feature = "gpu") && prefer_gpu {
+        #[cfg(feature = "gpu")]
+        if let Ok(gpu) = gpu::GpuBackend::new(width, height) {
+            return Box::new(gpu);
+        }
+    }
+    Box::new(CpuBackend::new(width, height))
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

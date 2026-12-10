@@ -114,7 +114,9 @@ impl BridgeState {
             width: f32::from(width),
             height: f32::from(height),
         });
-        engine.backend = Box::new(forma_render::CpuBackend::new(width, height));
+        // ADR-011 M4:默认恒 CPU(产物逐字节确定性);FORMA_GPU=1 显式 opt-in GPU。
+        engine.backend =
+            forma_render::make_backend(width, height, forma_render::gpu_env_requested());
         // 组合根注入基线令牌集(E-M8):宿主新建的引擎还没有令牌集,
         // 默认包的令牌就是本宿主解析字面色所用的那一份。
         engine.set_resolved_tokens(forma_design::tokens_to_resolved(&DefaultPack.tokens()));

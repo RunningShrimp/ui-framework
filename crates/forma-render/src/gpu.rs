@@ -840,6 +840,25 @@ mod tests {
     }
 
     #[test]
+    fn m4_make_backend_false_prefers_cpu() {
+        let b = crate::make_backend(8, 8, false);
+        assert_eq!(
+            b.backend_kind(),
+            forma_kernel::BackendKind::VelloCpuHeadless
+        );
+    }
+
+    #[test]
+    fn m4_env_parse_is_pure() {
+        // 解析语义:1/true 请求,0/其他不请求。
+        assert!(crate::parse_gpu_flag("1"));
+        assert!(crate::parse_gpu_flag("TRUE"));
+        assert!(!crate::parse_gpu_flag("0"));
+        assert!(!crate::parse_gpu_flag("off"));
+        assert!(!crate::parse_gpu_flag(""));
+    }
+
+    #[test]
     fn m2a_adapter_summary_consistent_with_probe() {
         // 摘要与探针必须同真同假:有适配器就有摘要,反之亦然(mac 必有)。
         let ready = gpu_available();
