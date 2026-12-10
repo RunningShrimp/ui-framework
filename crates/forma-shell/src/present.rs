@@ -80,6 +80,11 @@ pub struct ScrimDecision {
     pub alpha: f32,
 }
 
+/// EI-02 目标背景亮度(运行时策略常量,非规范护栏):按 WCAG 正文 4.5:1
+/// 与白字(L≈1.0)反推 `(1.05/4.5) − 0.05 ≈ 0.183`;真实前景亮度参与目标
+/// 推导属采样里程碑(M2)。
+pub const SCRIM_TARGET_LUMINANCE: f32 = 1.05 / 4.5 - 0.05;
+
 /// EI-02 闭环:渲染后端区域亮度统计 → scrim 决策(平台 §4 L352 按差额注入)。
 ///
 /// 决策层只做裁决;遮罩的绘制命令注入属 present M2(需 present→scene 通路)。
@@ -380,6 +385,12 @@ mod tests {
         }];
         target.present_damaged(&frame, &damage).unwrap();
         assert_eq!(target.last_frame().unwrap().rgba, frame.rgba);
+    }
+
+    #[test]
+    fn scrim_target_luminance_matches_wcag_derivation() {
+        // 白字(L≈1.0)× 4.5:1 → 背景亮度上限 (1.05/4.5) − 0.05。
+        assert!((SCRIM_TARGET_LUMINANCE - (1.05_f32 / 4.5 - 0.05)).abs() < 1e-6);
     }
 
     #[test]

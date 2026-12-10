@@ -16,7 +16,10 @@ use forma_kernel::{
     Rect, WindowChromeSpec,
 };
 
-use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
+use crate::present::{
+    PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
+    SCRIM_TARGET_LUMINANCE, ScrimDecision, decide_scrim,
+};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
 /// 单次 `pump` 的编排结果(供宿主统计与退出判断)。
@@ -39,6 +42,8 @@ struct WindowRuntime {
     last_report: Option<TickReport>,
     // IME 桥接去重:上一次推送给 bridge 的光标矩形(None=从未推过)。
     last_ime: Option<Rect>,
+    // EI-02 呈现期遮罩决策(present 采样→decide_scrim);采样 None 时保持旧值。
+    last_scrim: Option<ScrimDecision>,
 }
 
 /// 事件泵运行时:`Surface` + 窗口 → 引擎 的映射与驱动。
@@ -230,6 +235,7 @@ impl<S: Surface> ShellRuntime<S> {
                 root,
                 last_report: None,
                 last_ime: None,
+                last_scrim: None,
             },
         );
         Ok(())
@@ -460,6 +466,20 @@ impl<S: Surface> ShellRuntime<S> {
             .as_ref()
             .map(|report| report.damage.clone())
             .unwrap_or_default();
+        // EI-02:呈现期全帧亮度采样 → 遮罩决策;采样失败保持上一次决策。
+        let frame_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: f32::from(width),
+            height: f32::from(height),
+        };
+        if let Some(stats) = window.engine.backend.sample_luminance_stats(frame_rect) {
+            window.last_scrim = Some(decide_scrim(
+                stats,
+                SCRIM_TARGET_LUMINANCE,
+                forma_kernel::SCRIM_ALPHA,
+            ));
+        }
         // R-M6:静态帧跳过上屏;首帧/尺寸变化/大脏区整帧;其余局部。
         match self
             .planner
@@ -480,6 +500,12 @@ impl<S: Surface> ShellRuntime<S> {
     #[must_use]
     pub fn present_stats(&self) -> PresentStats {
         self.planner.stats()
+    }
+
+    /// 最近一次呈现期遮罩决策(EI-02;None=从未采样成功)。
+    #[must_use]
+    pub fn last_scrim(&self, id: WindowId) -> Option<ScrimDecision> {
+        self.windows.get(&id)?.last_scrim
     }
 
     /// 最近一次 tick 报告(供遥测与测试断言)。
@@ -576,6 +602,51 @@ mod tests {
         fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
             None
         }
+    }
+
+    /// 采样假件:亮度统计可配置,验证呈现期决策接线(EI-02)。
+    struct SampledBackend {
+        frame: PixelBuffer,
+        stats: Option<LuminanceStats>,
+    }
+
+    impl RenderBackend for SampledBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::Custom
+        }
+
+        fn capabilities(&self) -> RenderCapabilities {
+            RenderCapabilities {
+                supports_readback: true,
+                max_layers: 1,
+            }
+        }
+
+        fn submit_frame(&mut self, _frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            Ok(FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+            })
+        }
+
+        fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+            Ok(self.frame.clone())
+        }
+
+        fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+            self.stats
+        }
+    }
+
+    fn engine_with_sampled_backend(stats: Option<LuminanceStats>) -> (FrameEngine, NodeId) {
+        let (mut engine, root) = engine_with_tree();
+        let frame = PixelBuffer {
+            width: 480,
+            height: 320,
+            rgba: vec![0; 480 * 320 * 4],
+        };
+        engine.backend = Box::new(SampledBackend { frame, stats });
+        (engine, root)
     }
 
     fn engine_with_filled_backend() -> (FrameEngine, NodeId) {
@@ -1210,6 +1281,36 @@ mod tests {
             &[255, 0, 0, 255],
             "blit preserves pixels"
         );
+    }
+
+    #[test]
+    fn present_records_scrim_decision_from_luminance_sampling() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_sampled_backend(Some(LuminanceStats {
+            mean: 0.0,
+            contrast: 1.0,
+        }));
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let mut target = crate::MemoryTarget::new(480, 320);
+        runtime.present(id, &mut target).unwrap();
+        let decision = runtime.last_scrim(id).expect("采样成功必留决策");
+        // 填充后端全黑帧:mean=0,触上限回退 alpha=SCRIM_ALPHA_CEILING。
+        let expected = crate::present::decide_scrim(
+            forma_kernel::LuminanceStats {
+                mean: 0.0,
+                contrast: 1.0,
+            },
+            crate::present::SCRIM_TARGET_LUMINANCE,
+            forma_kernel::SCRIM_ALPHA,
+        );
+        assert_eq!(decision.apply, expected.apply);
+        assert!((decision.alpha - expected.alpha).abs() < 1e-6);
     }
 
     /// R-M5/R-M6:首帧整帧、静态帧跳过、可视变化按脏区局部提交。
