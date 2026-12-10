@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         content,
         14.0,
         400,
+        None,
         vec![LeafSpan {
             start,
             end: start + needle.len() as u32,

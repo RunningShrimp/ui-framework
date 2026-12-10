@@ -93,7 +93,13 @@ span 映射现有四份逐字相同的副本(`bridge.rs:47–52`、`engine.rs:87
 ### 2.5 影响面
 
 - DLP 行高首次真正生效:`forma-ax::typography::text_style(tokens, role)` 给出的行高(字号 × 百分比)进入所有 demo 与示例。默认 DLP 的 `line_height_pct` 是 140:正文 14px → 19.6px(字体度量默认约 20px),标题 20px → 28px,说明文字 12px → 16.8px;块高会随之变化,布局矩形是取整后的值。
-- `set_leaf_rich_text`(富文本)没有行高入参,其行高仍为 `None`;登记为已知边界(§4)。
+- 富文本叶子同源:`set_leaf_rich_text` 也带 `line_height_px` 入参(§2.6),span 只覆盖字重与字号,行高是整叶一个声明值。
+
+### 2.6 富文本叶子
+
+`FrameEngine::set_leaf_rich_text(node, text, font_size, weight, line_height_px, spans)` 与 `set_leaf_text` 同序:行高是整叶一个声明值,span 只覆盖字重与字号。`None` 沿用字体度量;span 字号大于叶字号时,自然行盒按最大字号撑开,声明行高小于它时字形可能越出行盒,由调用方(设计语言适配层)保证。
+
+本节为提交 `9198df4` 之后同里程碑补做:首版详设把它登记为「本里程碑不做」的边界,复核时判定该 API 全仓只有两处调用(引擎测试与 `crates/forma-rust-dsl/examples/rich_text_demo.rs`),没有外部调用方,补做不需要迁移成本,当场补齐。
 
 ## 3. 测试
 
@@ -106,6 +112,9 @@ span 映射现有四份逐字相同的副本(`bridge.rs:47–52`、`engine.rs:87
 | `declared_line_height_spaces_caret_lines` | 光标跨一行下移 30 |
 | `default_line_height_is_kept_when_none_is_declared` | 未声明行高时保持字体度量默认(3 行高 60) |
 | `line_height_only_change_triggers_relayout` | 文本、字号不变,仅行高从 30 改为 40,布局高从 90 变为 120 |
+| `declared_line_height_applies_to_rich_text_leaf` | 富文本叶子声明行高 30:4 行布局高 120,字形行顶依次相距 30 |
+| `rich_text_line_height_change_triggers_relayout` | 富文本叶子仅行高从 30 改为 40,布局高从 120 变为 160 |
+| `rich_text_default_line_height_is_kept_when_none_is_declared` | 富文本叶子未声明行高时保持字体度量默认(4 行约 80) |
 | `bridge.rs` `invalid_line_height_falls_back_to_default` | 0、负数、NaN、无穷的行高在出口处退回 `None` |
 | `forma-text` spec `different_line_height_yields_different_key` | 行高不同则布局缓存键不同 |
 | `forma-text` engine `line_height_change_is_not_hidden_by_layout_cache` | 同一引擎内同文本先默认行高、再行高 30,第二次度量高 = 30 × 行数 |
@@ -113,7 +122,7 @@ span 映射现有四份逐字相同的副本(`bridge.rs:47–52`、`engine.rs:87
 ## 4. 边界与登记
 
 - 不改 `LeafText`、不改文本层 API、不改内核。
-- 富文本行高:`set_leaf_rich_text` 的签名没有行高入参,富文本叶子一律用默认行高。要支持需扩展该 API,属文本层里程碑,本里程碑不做。
+- 富文本行高(作废留痕):首版此处写「`set_leaf_rich_text` 的签名没有行高入参……属文本层里程碑,本里程碑不做」,该口径作废——原因:该 API 没有外部调用方,补做只是加一个入参,不需要另立里程碑;已由 §2.6 落地。
 - 行高是「声明值」而不是夹取值:引擎不限制行高上限,过大的行高由调用方(设计语言适配层)负责。
 
 ## 5. 门禁

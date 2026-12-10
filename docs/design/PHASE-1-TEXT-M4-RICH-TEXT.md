@@ -9,7 +9,7 @@
 | span 模型 | 字节偏移闭开区间 + 局部覆盖（字重/字号），不引入 per-span 颜色（颜色属绘制层，仍按节点单色） |
 | 形与测 | `TextEngine::build_layout_spans`：基础样式 `push_default` + 每个 span `builder.push(StyleProperty::FontWeight/FontSize, start..end)`；`measure_rich`/`outline_rich` 与普通路径共用同一布局函数 |
 | 布局层 | `forma_layout::LeafText` 增 `spans: Vec<LeafSpan>`；`LeafSpan{start,end,weight,size}` 为纯数据（layout 仅依 kernel）。`LeafTextBridge::measure(&LeafText, available)` 改为整叶子入参，避免参数字段膨胀 |
-| 引擎层 | `FrameEngine::set_leaf_rich_text(node, text, size, weight, spans)`；字形收集（`refresh_glyphs`）按 span 走 `outline_rich`，run 级字号取自 `Run::font_size()` |
+| 引擎层 | `FrameEngine::set_leaf_rich_text(node, text, size, weight, line_height_px, spans)`(行高入参由 [E-M7 §2.6](PHASE-2-ENGINE-M7-DECLARED-LINE-HEIGHT.md) 补入)；字形收集（`refresh_glyphs`）按 span 走 `outline_rich`，run 级字号取自 `Run::font_size()` |
 | 边界 | span 起点/终点非 UTF-8 边界或越界 → 跳过该 span（不 panic）；空文本短路 |
 | 缓存 | 富文本不进 L1 形态缓存（span 组合维度独立，先保正确性；后续可按 span 指纹扩展键） |
 

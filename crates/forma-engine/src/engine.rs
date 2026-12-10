@@ -759,12 +759,15 @@ impl FrameEngine {
     /// 设置富文本叶子(文本 M4):span 按字节偏移覆盖字重/字号。
     ///
     /// `spans` 为空等价于 [`FrameEngine::set_leaf_text`] 的基础样式路径。
+    /// `line_height_px` 是声明行高(E-M7 §2.6):与 [`FrameEngine::set_leaf_text`]
+    /// 同义,`None` 表示沿用字体度量;它是声明值,引擎不夹取。
     pub fn set_leaf_rich_text(
         &mut self,
         node: NodeId,
         text: impl Into<String>,
         font_size: f32,
         weight: u16,
+        line_height_px: Option<f32>,
         spans: Vec<forma_layout::LeafSpan>,
     ) {
         self.leaf_texts.insert(
@@ -773,7 +776,7 @@ impl FrameEngine {
                 content: text.into(),
                 font_size,
                 weight,
-                line_height_px: None,
+                line_height_px,
                 spans,
                 multiline: false,
             },
@@ -3557,7 +3560,7 @@ mod tests {
                 ..forma_layout::Style::default()
             },
         );
-        engine.set_leaf_rich_text(text, content, 14.0, 400, spans);
+        engine.set_leaf_rich_text(text, content, 14.0, 400, None, spans);
         engine.ax.register(text, Role::TextInput, "样式").unwrap();
         engine.ax.set_focus(Some(text)).unwrap();
         text
@@ -4294,5 +4297,109 @@ mod tests {
         let after = engine.cache.final_layout(text).unwrap().size.height;
         assert!((before - 90.0).abs() < 1.0, "声明行高 30 时高 {before}");
         assert!((after - 120.0).abs() < 1.0, "行高改 40 后高 {after}");
+    }
+
+    // ---- 富文本叶子的声明行高(E-M7 §2.6):与普通叶子同一条路径 ----
+
+    /// 首组 `HHHH` 的粗体 span(字节区间 [0, 4))。
+    fn rich_span() -> forma_layout::LeafSpan {
+        forma_layout::LeafSpan {
+            start: 0,
+            end: 4,
+            weight: 700,
+            size: 14.0,
+        }
+    }
+
+    /// 60px 宽的富文本叶子:`HHHH HHHH HHHH HHHH` 折成 4 行,首组为粗体 span。
+    fn rich_leaf_fixture(line_height: Option<f32>) -> (FrameEngine, NodeId, NodeId) {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(60.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_rich_text(
+            text,
+            "HHHH HHHH HHHH HHHH",
+            14.0,
+            400,
+            line_height,
+            vec![rich_span()],
+        );
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        (engine, root, text)
+    }
+
+    #[test]
+    fn declared_line_height_applies_to_rich_text_leaf() {
+        let (engine, _root, text) = rich_leaf_fixture(Some(30.0));
+        let height = engine.cache.final_layout(text).unwrap().size.height;
+        assert!(
+            (height - 120.0).abs() < 1.0,
+            "4 行 × 声明行高 30 应为 120,实际 {height}"
+        );
+        let lines = glyph_line_tops(&engine, text);
+        assert_eq!(lines.len(), 4, "应折成 4 行,行顶 {lines:?}");
+        for pair in lines.windows(2) {
+            assert!(
+                ((pair[1] - pair[0]) - 30.0).abs() < 0.6,
+                "字形行距应为声明行高 30,行顶 {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rich_text_line_height_change_triggers_relayout() {
+        let (mut engine, root, text) = rich_leaf_fixture(Some(30.0));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let before = engine.cache.final_layout(text).unwrap().size.height;
+        engine.set_leaf_rich_text(
+            text,
+            "HHHH HHHH HHHH HHHH",
+            14.0,
+            400,
+            Some(40.0),
+            vec![rich_span()],
+        );
+        engine.tick(&graph, root).unwrap();
+        let after = engine.cache.final_layout(text).unwrap().size.height;
+        assert!((before - 120.0).abs() < 1.0, "声明行高 30 时高 {before}");
+        assert!((after - 160.0).abs() < 1.0, "行高改 40 后高 {after}");
+    }
+
+    #[test]
+    fn rich_text_default_line_height_is_kept_when_none_is_declared() {
+        let (engine, _root, text) = rich_leaf_fixture(None);
+        let height = engine.cache.final_layout(text).unwrap().size.height;
+        assert!(
+            height > 60.0 && height < 120.0,
+            "未声明行高时应保持字体度量默认(4 行约 80),实际 {height}"
+        );
     }
 }
