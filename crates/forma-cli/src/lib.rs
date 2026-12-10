@@ -5,6 +5,7 @@
 //! 性能判定在 [`bench`],都与 MCP 工具面共用同一 Rust 函数,避免两套行为漂移。
 //! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
 
+pub mod audit;
 pub mod bench;
 pub mod dev;
 pub mod inspect;
@@ -30,7 +31,7 @@ pub const EXIT_SECURITY: i32 = 5;
 pub const EXIT_ESCALATION: i32 = 6;
 
 /// CLI 错误(带退出码)。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CliError {
     /// 进程退出码。
     pub code: i32,
@@ -66,7 +67,7 @@ impl From<bench::BenchError> for CliError {
 }
 
 /// 子命令。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// 检查点操作(与 MCP 工具共用 [`forma_harness::execute`])。
     Checkpoint(CheckpointCommand),
@@ -76,10 +77,12 @@ pub enum Command {
     Inspect(inspect::InspectConfig),
     /// 无头 MCP stdio 会话(`forma dev --headless --mcp-stdio`,ai-native §7.4)。
     Dev(dev::DevConfig),
+    /// EI 人体工学静态审计(`forma audit`,core-engine §6.1)。
+    Audit(audit::AuditConfig),
 }
 
 /// 解析后的完整调用。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Invocation {
     /// 仓库根(缺省为当前目录)。
     pub repo: PathBuf,
@@ -104,6 +107,27 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Bench(config, baseline),
+            })
+        }
+        Some("audit") => {
+            let mut config = audit::AuditConfig::default();
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--min-target-px" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--min-target-px needs a value"));
+                        };
+                        config.min_target_px = raw
+                            .parse::<f32>()
+                            .map_err(|_| CliError::usage("--min-target-px must be a number"))?;
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            audit::validate(&config).map_err(|message| CliError::usage(&message))?;
+            Ok(Invocation {
+                repo,
+                command: Command::Audit(config),
             })
         }
         Some("dev") => {
@@ -308,6 +332,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Inspect(config) => {
             let output = inspect::run_inspect(&config)?;
+            Ok((output, EXIT_OK))
+        }
+        Command::Audit(config) => {
+            let output = audit::run_audit(&config)?;
             Ok((output, EXIT_OK))
         }
         Command::Dev(config) => {
