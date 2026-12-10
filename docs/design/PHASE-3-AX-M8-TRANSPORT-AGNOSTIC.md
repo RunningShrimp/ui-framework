@@ -106,6 +106,12 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 - 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`);
 - 并发冒烟:同一宿主同时跑两个 `ws_client_demo` 实例,均完成 initialize/tools-list/破坏性拒绝,宿主日志两条 accepted/closed(2026-12-10 实测)。
 
+### WS 并发冒烟脚本(M8g)
+
+`scripts/ws-concurrency-smoke.sh [N]`(默认 3):构建示例 → 起宿主(端口 `FORMA_WS_PORT`,默认 18097,就绪以日志 `listening on` 判定,避免探测连接计入 accepted)→ 并发跑 N 个客户端 → 逐个断言「握手 101 / tools/list 9 / 破坏性调用 -32000」→ 校验宿主 accepted 数。任一项失败以非零退出。
+
+本机实测(2026-12-10):`bash scripts/ws-concurrency-smoke.sh 4` → 4 客户端全 PASS,宿主 accepted 4。
+
 ### WS 背压(M8f)
 
 `Connection::push` 现在返回 `Result`:未消费缓冲超过 `MAX_BUFFERED_BYTES`(4 MiB)即拒绝,由宿主发 `Close(1009)` 并断开;`poll` 消费后空间释放可继续接收。目的是让「宿主读得慢」不会变成无界内存增长,而不是静默丢字节。
