@@ -329,6 +329,25 @@ pub enum PointerPrecision {
     None,
 }
 
+impl PointerPrecision {
+    /// 命中热区物理下限(px;platform-dlp §5 EI-01:触控 48dp / 指针 24px)。
+    ///
+    /// 护栏非配置:改值须先改规范。无指针模态返回指针下限(热区仍按可指
+    /// 点目标守护,便于辅助技术模拟点击)。
+    #[must_use]
+    pub fn min_hit_px(self) -> f32 {
+        match self {
+            Self::Coarse => COARSE_MIN_HIT_DP,
+            Self::Fine | Self::None => FINE_MIN_HIT_DP,
+        }
+    }
+}
+
+/// 粗指针(触控)命中热区下限(px;EI-01)。
+pub const COARSE_MIN_HIT_DP: f32 = 48.0;
+/// 精密指针命中热区下限(px;EI-01)。
+pub const FINE_MIN_HIT_DP: f32 = 24.0;
+
 /// 对比度模式(轴 4)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ContrastMode {
@@ -865,6 +884,11 @@ mod tests {
         assert!((env.text_scale - 1.0).abs() < f32::EPSILON);
         assert!((env.glass_opacity - 0.6).abs() < f32::EPSILON);
         assert_eq!(env.primary_pointer, PointerPrecision::Fine);
+
+        // E-M10:命中热区下限档位(EI-01)。
+        assert_eq!(PointerPrecision::Coarse.min_hit_px(), COARSE_MIN_HIT_DP);
+        assert_eq!(PointerPrecision::Fine.min_hit_px(), FINE_MIN_HIT_DP);
+        assert_eq!(PointerPrecision::None.min_hit_px(), FINE_MIN_HIT_DP);
         assert_eq!(env.contrast_mode, ContrastMode::Standard);
         assert!(!env.reduced_motion);
         assert!(env.platform.is_empty() && env.dlp.is_empty());

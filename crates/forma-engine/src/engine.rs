@@ -871,11 +871,93 @@ impl FrameEngine {
                 return Ok(Some(hit));
             }
         }
-        if rect_contains(rect, point) {
+        if rect_contains(rect, point) || self.slop_contains(node, &rect, point) {
             Ok(Some(node))
         } else {
             Ok(None)
         }
+    }
+
+    /// 交互节点的 HitSlop 命中判定(core-engine §4.1 P4 + EI-01)。
+    ///
+    /// 交互节点视觉盒小于当前指针模态的物理下限时,以中心对齐的不可见热区
+    /// 扩展参与命中;非交互节点或已达标节点恒 `false`。clip 已在上游用视觉
+    /// 盒拦截,热区不越出裁剪盒。
+    fn slop_contains(&self, node: NodeId, rect: &Rect, point: Point<f32>) -> bool {
+        let interactive = self.ax.role(node).is_ok_and(|role| role.is_interactive());
+        if !interactive {
+            return false;
+        }
+        let min = self.adaptive_env.primary_pointer.min_hit_px();
+        let dx = ((min - rect.width) / 2.0).max(0.0);
+        let dy = ((min - rect.height) / 2.0).max(0.0);
+        let slop = Rect {
+            x: rect.x - dx,
+            y: rect.y - dy,
+            width: rect.width + 2.0 * dx,
+            height: rect.height + 2.0 * dy,
+        };
+        rect_contains(slop, point)
+    }
+
+    /// 交互节点的 HitSlop 热区矩形(EI-01;根相对坐标,查询期派生)。
+    ///
+    /// 视觉盒中心对齐扩展到当前指针模态最小目标;非交互或未布局为 `None`。
+    /// 纯几何查询,不参与布局与渲染。
+    #[must_use]
+    pub fn slop_rect(&self, node: NodeId) -> Option<Rect> {
+        let layout = self.cache.final_layout(node)?;
+        let min = self.adaptive_env.primary_pointer.min_hit_px();
+        let dx = ((min - layout.size.width) / 2.0).max(0.0);
+        let dy = ((min - layout.size.height) / 2.0).max(0.0);
+        self.ax.role(node).ok().filter(|r| r.is_interactive())?;
+        Some(Rect {
+            x: layout.location.x - dx,
+            y: layout.location.y - dy,
+            width: layout.size.width + 2.0 * dx,
+            height: layout.size.height + 2.0 * dy,
+        })
+    }
+
+    /// 同父兄弟间 HitSlop 热区重叠对(EI-01 Layout Lint 输入)。
+    ///
+    /// 只在同父兄弟内两两判定(跨父重叠由祖先布局裁决,不在此告警);结果
+    /// 按节点 id 升序去重。与 `audit_ergonomics` 的间距违例互补:间距告警
+    /// 看视觉盒,这里看扩展后的热区。
+    pub fn hit_slop_overlaps(&self, root: NodeId) -> Result<Vec<[NodeId; 2]>, FormaError> {
+        let mut pairs = Vec::new();
+        self.collect_slop_overlaps(root, &mut pairs)?;
+        pairs.sort();
+        pairs.dedup();
+        Ok(pairs)
+    }
+
+    fn collect_slop_overlaps(
+        &self,
+        node: NodeId,
+        pairs: &mut Vec<[NodeId; 2]>,
+    ) -> Result<(), FormaError> {
+        let mut rects: Vec<(NodeId, Rect)> = Vec::new();
+        for child in self.tree.children(node)? {
+            if let Some(rect) = self.slop_rect(child) {
+                rects.push((child, rect));
+            }
+            self.collect_slop_overlaps(child, pairs)?;
+        }
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, ra) = rects[i];
+                let (b, rb) = rects[j];
+                let overlaps = ra.x < rb.x + rb.width
+                    && rb.x < ra.x + ra.width
+                    && ra.y < rb.y + rb.height
+                    && rb.y < ra.y + ra.height;
+                if overlaps {
+                    pairs.push([a.min(b), a.max(b)]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Wheel 滚动(ADR-007):命中节点的最近可滚动祖先累加偏移并钳制。
@@ -2569,6 +2651,226 @@ mod tests {
             *button = b;
         }
         (root, buttons)
+    }
+
+    // E-M10:100×100 根 + 单个 20×20 按钮(Fine 阈值 24,热区外扩 2px)。
+    fn small_button_tree(engine: &mut FrameEngine, register: bool) -> (NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        let b = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, b, InsertPos::Append)
+            .unwrap();
+        for (id, w, h) in [(root, 100.0, 100.0), (b, 20.0, 20.0)] {
+            engine.styles.insert(
+                id,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(w),
+                        height: forma_layout::Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+        }
+        if register {
+            engine.ax.register(b, Role::Button, "小按钮").unwrap();
+        }
+        (root, b)
+    }
+
+    // E-M10:HitSlop 让视觉盒外 2px 内的点击仍命中 20×20 交互按钮。
+    #[test]
+    fn slop_extends_hit_for_small_interactive_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = small_button_tree(&mut engine, true);
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                b,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::Click,
+                    source: InputSource::Human,
+                    // 视觉盒 0..20;x=21 落在 2px 热区内(Fine,扩到 24)。
+                    at: Point { x: 21.0, y: 10.0 },
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(*hits.borrow(), 1, "热区外 1px 的点击应命中按钮");
+    }
+
+    // E-M10:非交互节点没有热区,视觉盒外的点击落回父容器。
+    #[test]
+    fn non_interactive_node_has_no_slop() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = small_button_tree(&mut engine, false);
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                b,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[EngineInput {
+                    event_type: EventType::Click,
+                    source: InputSource::Human,
+                    at: Point { x: 21.0, y: 10.0 },
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(*hits.borrow(), 0, "非交互节点不享受热区扩展");
+    }
+
+    // E-M10:Coarse(48)下热区矩形扩到 48×48,非交互为 None。
+    #[test]
+    fn slop_rect_matches_pointer_precision() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = small_button_tree(&mut engine, true);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // Fine 默认:20×20 扩到 24×24。
+        let fine = engine.slop_rect(b).unwrap();
+        assert_eq!((fine.width, fine.height), (24.0, 24.0));
+        assert_eq!(engine.slop_rect(root), None, "非交互根无热区");
+        let env = forma_kernel::AdaptiveEnvironment {
+            primary_pointer: forma_kernel::PointerPrecision::Coarse,
+            ..forma_kernel::AdaptiveEnvironment::default()
+        };
+        engine.set_adaptive_environment(env).unwrap();
+        let coarse = engine.slop_rect(b).unwrap();
+        assert_eq!((coarse.width, coarse.height), (48.0, 48.0));
+        assert_eq!((coarse.x, coarse.y), (-14.0, -14.0), "中心对齐外扩 14px");
+    }
+
+    // E-M10:20×20 相邻兄弟热区重叠被检出;达标尺寸(30×30)不报。
+    #[test]
+    fn slop_overlaps_reports_colliding_brother_pair() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = {
+            let r = engine.tree.create_node();
+            engine.styles.insert(
+                r,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(60.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+            let mut bs = Vec::new();
+            for (index, (w, h)) in [(20.0, 20.0), (20.0, 20.0)].into_iter().enumerate() {
+                let b = engine.tree.create_node();
+                engine.tree.insert_child(r, b, InsertPos::Append).unwrap();
+                engine.styles.insert(
+                    b,
+                    forma_layout::Style {
+                        size: forma_layout::Size {
+                            width: forma_layout::Dimension::length(w),
+                            height: forma_layout::Dimension::length(h),
+                        },
+                        ..forma_layout::Style::default()
+                    },
+                );
+                engine
+                    .ax
+                    .register(b, Role::Button, format!("按钮{}", index + 1))
+                    .unwrap();
+                bs.push(b);
+            }
+            (r, bs)
+        };
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            engine.hit_slop_overlaps(root).unwrap(),
+            vec![[buttons[0], buttons[1]]],
+            "相邻 20×20 按钮热区应重叠"
+        );
+    }
+
+    #[test]
+    fn slop_overlaps_empty_when_targets_meet_threshold() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = {
+            let r = engine.tree.create_node();
+            engine.styles.insert(
+                r,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(200.0),
+                        height: forma_layout::Dimension::length(60.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+            let mut bs = Vec::new();
+            for (index, (w, h)) in [(30.0, 30.0), (30.0, 30.0)].into_iter().enumerate() {
+                let b = engine.tree.create_node();
+                engine.tree.insert_child(r, b, InsertPos::Append).unwrap();
+                engine.styles.insert(
+                    b,
+                    forma_layout::Style {
+                        size: forma_layout::Size {
+                            width: forma_layout::Dimension::length(w),
+                            height: forma_layout::Dimension::length(h),
+                        },
+                        ..forma_layout::Style::default()
+                    },
+                );
+                engine
+                    .ax
+                    .register(b, Role::Button, format!("按钮{}", index + 1))
+                    .unwrap();
+                bs.push(b);
+            }
+            (r, bs)
+        };
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let _ = buttons;
+        assert!(
+            engine.hit_slop_overlaps(root).unwrap().is_empty(),
+            "达标热区紧邻但不相交,不报重叠"
+        );
     }
 
     fn key_input(key: Key, shift: bool) -> EngineInput {

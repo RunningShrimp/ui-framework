@@ -152,9 +152,11 @@ pub struct AdaptiveResolution {
 }
 
 /// 最小触控热区(platform-dlp EI-01:Coarse ≥48dp,Fine ≥24px)。
-pub const COARSE_MIN_HIT_DP: u16 = 48;
+///
+/// 数值真源在内核(`forma_kernel::COARSE_MIN_HIT_DP`),此处为 dp 侧对齐视图。
+pub const COARSE_MIN_HIT_DP: u16 = forma_kernel::COARSE_MIN_HIT_DP as u16;
 /// 精密指针最小热区。
-pub const FINE_MIN_HIT_DP: u16 = 24;
+pub const FINE_MIN_HIT_DP: u16 = forma_kernel::FINE_MIN_HIT_DP as u16;
 /// 相邻热区最小间距(EI-01)。
 pub const MIN_HIT_GAP_DP: u16 = 8;
 

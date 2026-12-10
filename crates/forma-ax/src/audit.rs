@@ -287,6 +287,37 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
         }
     }
 
+    // E-M10:HitSlop 热区重叠(EI-01):视觉盒之外,扩展后的热区是否互相碰撞。
+    // 用审计传入的 min_target_px(而非环境档位),与上方间距告警同基线。
+    for siblings in by_parent.values() {
+        let sloped: Vec<(NodeId, (f32, f32, f32, f32))> = siblings
+            .iter()
+            .map(|(node, r)| {
+                let dx = ((min_target_px - r.w) / 2.0).max(0.0);
+                let dy = ((min_target_px - r.h) / 2.0).max(0.0);
+                let rect = (r.x - dx, r.y - dy, r.w + 2.0 * dx, r.h + 2.0 * dy);
+                (*node, rect)
+            })
+            .collect();
+        for i in 0..sloped.len() {
+            for j in i + 1..sloped.len() {
+                let (a, (ax, ay, aw, ah)) = sloped[i];
+                let (b, (bx, by, bw, bh)) = sloped[j];
+                let _ = b;
+                let overlaps = ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+                if overlaps {
+                    report.violations.push(ErgonomicsViolation {
+                        invariant: "EI-01",
+                        node: a,
+                        message: format!(
+                            "hit_slop 热区与相邻按钮重叠(目标 {min_target_px:.0}px),需拉开间距"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     // EI-04:焦点环对比度。
     if let Some(focus) = engine.ax.focus()
         && let Some(fill) = engine.focus_backdrop(focus)
@@ -390,6 +421,84 @@ mod tests {
                 .iter()
                 .any(|v| v.invariant == "EI-01" && v.node == button),
             "10×10 按钮必须报 EI-01: {report:?}"
+        );
+    }
+
+    // E-M10:相邻 20×20 按钮热区(扩到 24)重叠必须报 EI-01;达标 30×30 不报。
+    #[test]
+    fn slop_overlap_violates_ei01_but_healthy_targets_pass() {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.tree.create_node();
+        engine.styles.insert(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(300.0),
+                },
+                ..Style::default()
+            },
+        );
+        engine.ax.register(root, Role::Generic, "画板").unwrap();
+        let mut buttons = Vec::new();
+        for (index, (w, h)) in [(20.0_f32, 20.0_f32), (20.0, 20.0)].into_iter().enumerate() {
+            let b = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(root, b, forma_kernel::InsertPos::Append)
+                .unwrap();
+            engine.styles.insert(
+                b,
+                Style {
+                    size: Size {
+                        width: Dimension::length(w),
+                        height: Dimension::length(h),
+                    },
+                    ..Style::default()
+                },
+            );
+            engine
+                .ax
+                .register(b, Role::Button, format!("按钮{}", index + 1))
+                .unwrap();
+            buttons.push(b);
+        }
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+        let report = audit(&engine);
+        assert!(
+            report.violations.iter().any(|v| v.invariant == "EI-01"
+                && v.message.contains("hit_slop")
+                && v.node == buttons[0]),
+            "相邻 20×20 热区重叠应报 hit_slop: {report:?}"
+        );
+
+        // 达标:30×30 无热区扩展,紧邻不相交。
+        for (index, b) in buttons.iter().enumerate() {
+            engine.styles.insert(
+                *b,
+                Style {
+                    size: Size {
+                        width: Dimension::length(30.0),
+                        height: Dimension::length(30.0),
+                    },
+                    ..Style::default()
+                },
+            );
+            let _ = index;
+        }
+        engine.invalidate_layout();
+        engine.tick(&graph, root).unwrap();
+        let healthy = audit(&engine);
+        assert!(
+            healthy
+                .violations
+                .iter()
+                .all(|v| !v.message.contains("hit_slop")),
+            "30×30 紧邻不报 hit_slop: {healthy:?}"
         );
     }
 
