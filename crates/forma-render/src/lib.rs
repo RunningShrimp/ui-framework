@@ -6,6 +6,10 @@
 
 pub mod ladder;
 
+// ADR-011:GPU 后端(Level 0/1 执行体),仅 `gpu` 特性编译。
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 use forma_kernel::{
     BackendKind, FormaError, FrameStats, LuminanceStats, PathCommand, PixelBuffer,
     RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,

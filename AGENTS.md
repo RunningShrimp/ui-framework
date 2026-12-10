@@ -11,6 +11,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 - 内核 no_std 线:`cargo build -p forma-kernel --no-default-features`
 - LOC 预算(内核 ≤15000):`find crates/forma-kernel -name '*.rs' | xargs wc -l`
 - Linux 交叉验证(Phase 1 门禁):`podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`
+- GPU 后端编译线(ADR-011):`cargo check -p forma-render --features gpu`(mac + podman 各一次,无 GPU 环境只验编译)
 - Web 平台构建(wasm32,壳层 M4):`rustup target add wasm32-unknown-unknown && cargo build -p forma-shell-web --target wasm32-unknown-unknown`
 
 ## 架构红线(违反即打回)
@@ -40,6 +41,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 | --- | --- | --- |
 | `parley` | forma-text | 文本塑形/断行(core-engine §4.4 文本栈 + §6.1 字形预算);`complex-scripts`(CJ 词典分词)为可选特性 `cjk-segmentation`,宿主默认开、wasm 关(省 3.08MB,见 PHASE-6-WASM-FEATURE-SPLIT) |
 | `ttf-parser` | forma-text | core-engine §4.4 文本栈:TrueType 字形轮廓提取(outline.rs 的 `Face::parse`/`OutlineBuilder`,无 std 依赖面),纯 Rust 无 FFI |
+| `wgpu` / `vello` | forma-render | core-engine §6.2 降级阶梯 Level 0/1 执行体 + ADR-011:GPU 2D 后端(vello 与 vello_cpu 同场景图语义,双后端行为对拍成本最低);均为可选依赖统一挂 `gpu` 特性,默认特性零感知 |
 | `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
