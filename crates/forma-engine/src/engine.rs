@@ -1931,6 +1931,16 @@ impl FrameEngine {
         self.backspace(node)
     }
 
+    /// 焦点文本域的精确 `CaretRect`(core-engine §4.4:每帧上报
+    /// `OsShellBridge::update_ime_caret_rect` 对齐系统输入法候选窗)。
+    /// 无焦点、焦点非文本域(`Role::TextInput` 解析失败)或本帧未产出光标矩形
+    /// 时返回 `None`。返回值类型无借用生命周期(红线 4)。
+    pub fn focused_caret_rect(&self) -> Option<(NodeId, Rect)> {
+        let node = self.ax.focus().and_then(|n| self.text_edit_target(n))?;
+        let rect = self.caret_rects.get(&node).copied()?;
+        Some((node, rect))
+    }
+
     /// 撤销焦点文本节点的最近编辑(宿主调用;文本 M8.3)。
     pub fn undo_text_to_focus(&mut self) -> bool {
         let Some(node) = self.ax.focus() else {
@@ -5477,6 +5487,52 @@ mod tests {
                 "字形行距应为声明行高 30,行顶 {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn focused_caret_rect_returns_focused_text_caret() {
+        let (mut engine, root, text) = line_height_fixture(Some(30.0));
+        engine.ax.register(text, Role::TextInput, "输入").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        engine.set_text_caret(text, 0);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let expected = engine.caret_rects.get(&text).unwrap();
+        let (node, rect) = engine.focused_caret_rect().unwrap();
+        assert_eq!(node, text);
+        assert_eq!(rect, *expected);
+    }
+
+    #[test]
+    fn focused_caret_rect_is_none_without_text_focus() {
+        let (mut engine, root, text) = line_height_fixture(Some(30.0));
+        engine.ax.register(text, Role::TextInput, "输入").unwrap();
+        // 不设焦点。
+        engine.set_text_caret(text, 0);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        assert!(engine.caret_rects.contains_key(&text));
+        assert!(engine.focused_caret_rect().is_none());
+
+        // 焦点落在非文本域节点上同样返回 None。
+        let button = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, button, InsertPos::Append)
+            .unwrap();
+        engine.ax.register(button, Role::Button, "按钮").unwrap();
+        engine.ax.set_focus(Some(button)).unwrap();
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        assert!(engine.focused_caret_rect().is_none());
+    }
+
+    #[test]
+    fn focused_caret_rect_is_none_when_role_is_not_text_input() {
+        let (mut engine, root, text) = line_height_fixture(Some(30.0));
+        // 文本叶子但语义角色是 Text(标签),不应被当作输入法目标。
+        engine.ax.register(text, Role::Text, "标签").unwrap();
+        engine.ax.set_focus(Some(text)).unwrap();
+        engine.set_text_caret(text, 0);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        assert!(engine.focused_caret_rect().is_none());
     }
 
     #[test]
