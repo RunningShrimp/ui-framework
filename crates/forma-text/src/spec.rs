@@ -54,10 +54,14 @@ impl FontStack {
     }
 }
 
-/// L1 形缓存键:`(TextHash, FontStackHash, FontSize, Weight)` 的
+/// 文本布局缓存键:`(TextHash, FontStackHash, FontSize, Weight, LineHeight)` 的
 /// FNV-1a 64 组合(core-engine §4.4 键面;scale 固定 1.0、quantize 固定
 /// true,故 FontSizeQ16/TextScaleQ16 两个分量在当前实现面退化为常量,
 /// 不参与区分)。
+///
+/// 行高是布局参数而非塑形参数,但同一份已排版布局同时服务于度量与
+/// 字形轮廓,故键里必须带行高(E-M7):否则同字号同字重、只改行高的
+/// 文本会命中旧行高的缓存布局。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ShapeKey(u64);
 
@@ -85,6 +89,8 @@ impl ShapeKey {
         h.write_u64(spec.stack.fingerprint());
         h.write_u32(spec.font_size.to_bits());
         h.write_u32(u32::from(spec.weight));
+        // 行高位模式;`None` 记 0(正有限浮点数的位模式不会是 0,无碰撞)。
+        h.write_u32(spec.line_height_px.map_or(0, f32::to_bits));
         Self(h.finish())
     }
 }
@@ -158,5 +164,16 @@ mod tests {
     fn different_text_yields_different_key() {
         let spec = TextStyleSpec::body();
         assert_ne!(ShapeKey::of("hello", &spec), ShapeKey::of("hellp", &spec));
+    }
+
+    // E-M7:只改行高也必须换键,否则命中旧行高的缓存布局。
+    #[test]
+    fn different_line_height_yields_different_key() {
+        let none = TextStyleSpec::body();
+        let some = TextStyleSpec {
+            line_height_px: Some(30.0),
+            ..TextStyleSpec::body()
+        };
+        assert_ne!(ShapeKey::of("hello", &none), ShapeKey::of("hello", &some));
     }
 }

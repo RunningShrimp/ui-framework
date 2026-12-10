@@ -40,4 +40,4 @@ pub use state::{
     ActionPhase, ActionTriggerState, OverlayState, SegmentedSelectionState, SelectionControlState,
     SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
 };
-pub use typography::TextRole;
+pub use typography::{TextRole, role_weight, text_metrics};

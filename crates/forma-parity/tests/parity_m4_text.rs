@@ -140,9 +140,9 @@ fn text_editing_state_matches_on_both_frontends() {
     assert_eq!(ts.0, "aZ", "选区(第 2 个字符)应被 Z 替换,got {:?}", ts.0);
     assert_eq!(ts, rs, "两侧内容/光标/锚点必须一致");
 
-    // 光标几何:横向必须逐亚像素一致;纵向允许 1px 行盒差异
-    // (TS input 子文本与 Rust 文本叶在 32 高容器内的垂直落位差 1px,
-    //  属已知布局差异,记录在 PHASE-3-PARITY-M4 设计文档的限制节)。
+    // 光标几何:四个分量都逐亚像素一致。此前的「纵向允许 1px 行盒差异」
+    // 口径已作废(对拍 M11):那 1px 来自 Forma-Rust 的 Input 容器缺少交叉轴
+    // 居中对齐,值文本被拉伸填满;对齐同源后两侧值文本矩形相同。
     let ts_caret = runtime.engine().caret_rects.get(&ts_leaf).copied();
     let rs_caret = engine.caret_rects.get(&rs_leaf).copied();
     let (ts_caret, rs_caret) = match (ts_caret, rs_caret) {
@@ -158,8 +158,5 @@ fn text_editing_state_matches_on_both_frontends() {
         (ts_caret.height - rs_caret.height).abs() < 0.01,
         "光标高度必须一致"
     );
-    assert!(
-        (ts_caret.y - rs_caret.y).abs() <= 1.0,
-        "光标 y 允许 1px 行盒差异"
-    );
+    assert!((ts_caret.y - rs_caret.y).abs() < 0.01, "光标 y 必须一致");
 }

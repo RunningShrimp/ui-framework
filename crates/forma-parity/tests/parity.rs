@@ -4,8 +4,9 @@
 //! 对拍口径:
 //! - 语义面:无障碍树里「有名字的节点」序列 `(Role, Name)`,按 NodeId 升序;
 //! - 渲染面:同一树在同一调色板/字体下,CPU 光栅输出**逐字节相等**;
-//! - 差异只在两端排版常量(TS 走 `Tokens.type_scale` 的 140% 行高,Rust DSL 走
-//!   `TextKind::style()` 的整数行高),因此像素对拍限定在矩形与 Title 文本。
+//! - 排版常量两端同源:都取默认 DLP 的排版令牌
+//!   (`forma_design::typography::text_metrics`,对拍 M11);此前「TS 走 140%
+//!   行高、Rust DSL 走整数行高」的差异已消除,像素对拍范围是否放宽另行验证。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
@@ -1188,11 +1189,12 @@ fn overflow_shrinks_identically_on_both_frontends() {
     let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
-    // 内容高 40+8+40=88 > 内容区 60-20=40:两个按钮等分剩余高度(各 20),
-    // 起点仍是 padding 10 与 10+20+8。
+    // 内容高 40+8+40=88 > 内容区 60-20=40:两个按钮收缩到各自的最小内容高
+    // (一行 Body 文本的行高 19.6,对拍 M11 起两侧同源),合计 19.6+8+19.6=47.2 仍超出。
+    // 矩形取整后:第一个 10..29.6 → 高 20;第二个 37.6..57.2 → (10, 38) 高 19。
     let expected = vec![
         ("保存".to_string(), Some([10, 10, 100, 20])),
-        ("删除".to_string(), Some([10, 38, 100, 20])),
+        ("删除".to_string(), Some([10, 38, 100, 19])),
     ];
     let buttons = |engine: &FrameEngine| -> Vec<(String, Option<[i32; 4]>)> {
         anchor_rects(engine)
@@ -1202,6 +1204,11 @@ fn overflow_shrinks_identically_on_both_frontends() {
     };
     assert_eq!(buttons(&ts.engine()), expected, "TS 侧收缩后的按钮矩形");
     assert_eq!(buttons(&engine), expected, "Rust 侧收缩后的按钮矩形");
+    assert_eq!(
+        buttons(&ts.engine()),
+        buttons(&engine),
+        "收缩后的按钮矩形两侧逐值相等"
+    );
 }
 
 /// 对拍 M8(§3):具名容器在两侧注册面一致——TS `createNode("view", '{"name":…}')`

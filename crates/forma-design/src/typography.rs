@@ -37,6 +37,28 @@ impl TypeScale {
     }
 }
 
+/// 语义角色的字重(platform-dlp §3.3:标题取 semibold 600,正文与说明取 regular 400)。
+#[must_use]
+pub const fn role_weight(role: TextRole) -> u16 {
+    match role {
+        TextRole::Title => 600,
+        TextRole::Body | TextRole::Caption => 400,
+    }
+}
+
+/// 语义角色的完整排版三元组 `(字号 px, 字重, 行高 px)`(对拍 M11 §2.1)。
+///
+/// 这是「语义角色 → 排版数值」的唯一算法定义:Forma-TS 宿主、Forma-Rust
+/// DSL 与 L6 适配层都从这里取值,保证双前端同一棵树的排版逐值相等。
+#[must_use]
+pub fn text_metrics(scale: TypeScale, role: TextRole) -> (f32, u16, f32) {
+    (
+        f32::from(scale.font_size(role)),
+        role_weight(role),
+        scale.line_height_px(role),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,5 +96,34 @@ mod tests {
             line_height_pct: 100,
         };
         assert!((s.line_height_px(TextRole::Caption) - 8.0).abs() < f32::EPSILON);
+    }
+
+    // 对拍 M11:三元组与字号表同源,标题 semibold、其余 regular。
+    #[test]
+    fn text_metrics_follows_type_scale() {
+        let s = scale();
+        for (role, size) in [
+            (TextRole::Title, 28u16),
+            (TextRole::Body, 16),
+            (TextRole::Caption, 12),
+        ] {
+            let (font_size, weight, line_height) = text_metrics(s, role);
+            assert_eq!(font_size, f32::from(size));
+            assert_eq!(weight, if role == TextRole::Title { 600 } else { 400 });
+            assert!((line_height - s.line_height_px(role)).abs() < f32::EPSILON);
+        }
+    }
+
+    #[test]
+    fn text_metrics_changes_with_scale() {
+        let bigger = TypeScale {
+            body: 20,
+            title: 32,
+            caption: 14,
+            line_height_pct: 150,
+        };
+        let body = text_metrics(bigger, TextRole::Body);
+        assert!(body.0 > text_metrics(scale(), TextRole::Body).0);
+        assert!((body.2 - 30.0).abs() < f32::EPSILON);
     }
 }

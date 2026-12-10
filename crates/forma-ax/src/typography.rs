@@ -5,11 +5,8 @@
 //! text),业务/演示代码据此避免硬编码字号与行高。
 
 use forma_design::dlp::Tokens;
-use forma_design::typography::TextRole;
+use forma_design::typography::{TextRole, text_metrics};
 use forma_text::{FontStack, TextStyleSpec};
-
-/// 标题字重:强调变体交给可变字体轴,这里取 semibold 作为默认档。
-const TITLE_WEIGHT: u16 = 600;
 
 /// 把 DLP Token 的语义字号折算为文本引擎样式(字号/字重/行高)。
 ///
@@ -17,14 +14,13 @@ const TITLE_WEIGHT: u16 = 600;
 /// Noto Sans(跨平台确定性,见 `forma-text` spec 注释)。
 #[must_use]
 pub fn text_style(tokens: &Tokens, role: TextRole) -> TextStyleSpec {
+    // 对拍 M11:字号、字重、行高只从设计层唯一出口取(与双前端同源)。
+    let (font_size, weight, line_height) = text_metrics(tokens.type_scale, role);
     TextStyleSpec {
-        font_size: f32::from(tokens.type_scale.font_size(role)),
-        weight: match role {
-            TextRole::Title => TITLE_WEIGHT,
-            TextRole::Body | TextRole::Caption => 400,
-        },
+        font_size,
+        weight,
         stack: FontStack::EmbeddedNotoSans,
-        line_height_px: Some(tokens.type_scale.line_height_px(role)),
+        line_height_px: Some(line_height),
     }
 }
 

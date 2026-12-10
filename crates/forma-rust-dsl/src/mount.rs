@@ -11,10 +11,11 @@ use forma_kernel::{
     RiskTier, Role,
 };
 use forma_layout::{
-    Dimension, Display, FlexDirection, LengthPercentage, Overflow, Point, Rect, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
+    Point, Rect, Size, Style,
 };
 
-use crate::view::{Direction, Element, Text, View};
+use crate::view::{Align, Direction, Element, Justify, Text, View};
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -313,6 +314,18 @@ fn element_style(element: &Element) -> Style {
         flex_direction: match element.direction {
             Direction::Row => FlexDirection::Row,
             Direction::Column => FlexDirection::Column,
+        },
+        // 对拍 M11:拉伸与起点是布局默认值,显式写成 None,避免与 taffy 默认值并存。
+        align_items: match element.align {
+            Align::Stretch => None,
+            Align::Start => Some(AlignItems::Start),
+            Align::Center => Some(AlignItems::Center),
+            Align::End => Some(AlignItems::End),
+        },
+        justify_content: match element.justify {
+            Justify::Start => None,
+            Justify::Center => Some(JustifyContent::Center),
+            Justify::End => Some(JustifyContent::End),
         },
         gap: Size {
             width: LengthPercentage::length(element.gap),
@@ -636,7 +649,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::view::{AgentActionTool, Button, ScrollView, Text};
+    use crate::view::{AgentActionTool, Button, Input, ScrollView, Text};
     use forma_engine::EngineInput;
     use forma_kernel::{InputSource, ReactiveGraph};
     use forma_layout::Point;
@@ -694,7 +707,10 @@ mod tests {
         assert_eq!(leaf.content, "说明");
         assert_eq!(leaf.font_size, 12.0);
         assert_eq!(leaf.weight, 400);
-        assert_eq!(leaf.line_height_px, Some(18.0));
+        assert_eq!(
+            leaf.line_height_px,
+            Some(crate::TextKind::Caption.style().2)
+        );
     }
 
     #[test]
@@ -1067,5 +1083,26 @@ mod tests {
         assert_eq!(after, before, "混入无 key 子项时整体退索引语义");
         assert_eq!(engine.leaf_texts.get(&before[0]).unwrap().content, "a2");
         assert_eq!(engine.leaf_texts.get(&before[1]).unwrap().content, "b2");
+    }
+
+    /// 对拍 M11(§2.4):挂载后对齐落到布局样式——输入框与按钮交叉轴居中,
+    /// 只有按钮主轴居中;值文本不再被拉伸填满输入框。
+    #[test]
+    fn mounted_controls_carry_alignment_into_layout_styles() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Element(
+            Element::column(8.0)
+                .push(Input::new("姓名", "张三"))
+                .push(Button::new("保存")),
+        );
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        let nodes = engine.tree.children(mounted.root).unwrap();
+        let input = engine.styles.get(&nodes[0]).unwrap();
+        assert_eq!(input.align_items, Some(AlignItems::Center));
+        assert_eq!(input.justify_content, None);
+        let button = engine.styles.get(&nodes[1]).unwrap();
+        assert_eq!(button.align_items, Some(AlignItems::Center));
+        assert_eq!(button.justify_content, Some(JustifyContent::Center));
     }
 }

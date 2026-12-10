@@ -3,8 +3,36 @@
 //! 视图形状是纯数据(无回调、无借用生命周期):构建期零 IO,挂载期一次性
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
+use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{ScrollOrientation, ScrollViewProps};
 use forma_kernel::{ActionIntent, AxStates, RiskTier, Role};
+
+/// 交叉轴对齐(子项在容器交叉轴上的落位;对拍 M11)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum Align {
+    /// 拉伸填满交叉轴(布局默认)。
+    #[default]
+    Stretch,
+    /// 对齐交叉轴起点。
+    Start,
+    /// 在交叉轴上居中(控件内标签的落位)。
+    Center,
+    /// 对齐交叉轴终点。
+    End,
+}
+
+/// 主轴对齐(子项沿容器主轴的分布;对拍 M11)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum Justify {
+    /// 从主轴起点依次排布(布局默认)。
+    #[default]
+    Start,
+    /// 在主轴上居中。
+    Center,
+    /// 靠主轴终点。
+    End,
+}
 
 /// 主轴方向(容器子项排列)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -107,6 +135,10 @@ pub struct Element {
     pub intent: ActionIntent,
     /// 主轴方向。
     pub direction: Direction,
+    /// 交叉轴对齐(默认 [`Align::Stretch`])。
+    pub align: Align,
+    /// 主轴对齐(默认 [`Justify::Start`])。
+    pub justify: Justify,
     /// 子项间距(px)。
     pub gap: f32,
     /// 内边距(px,四边等值)。
@@ -134,6 +166,8 @@ impl Element {
             states: AxStates::default(),
             intent: ActionIntent::Primary,
             direction: Direction::Column,
+            align: Align::Stretch,
+            justify: Justify::Start,
             gap: 0.0,
             padding: 0.0,
             fill: None,
@@ -179,6 +213,20 @@ impl Element {
     #[must_use]
     pub fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
+        self
+    }
+
+    /// 设置交叉轴对齐(对拍 M11:控件内标签与 Forma-TS 同源居中)。
+    #[must_use]
+    pub fn align(mut self, align: Align) -> Self {
+        self.align = align;
+        self
+    }
+
+    /// 设置主轴对齐。
+    #[must_use]
+    pub fn justify(mut self, justify: Justify) -> Self {
+        self.justify = justify;
         self
     }
 
@@ -246,26 +294,32 @@ impl Element {
     }
 }
 
-/// 文本语义档(§3.3 字号阶梯的 M1 固化档;M2 接 DLP `TypeScale`)。
+/// 文本语义档(platform-dlp §3.3 字号阶梯;数值取默认 DLP 的排版令牌)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum TextKind {
-    /// 标题:20px / 600 / 行高 28。
+    /// 标题:字号表 title 档,semibold。
     Title,
-    /// 正文:14px / 400 / 行高 20。
+    /// 正文:字号表 body 档,regular。
     Body,
-    /// 说明:12px / 400 / 行高 18。
+    /// 说明:字号表 caption 档,regular。
     Caption,
 }
 
 impl TextKind {
-    /// 字号、字重与行高(px)。
+    /// 对应的排版语义角色。
     #[must_use]
-    pub const fn style(self) -> (f32, u16, f32) {
+    pub const fn role(self) -> TextRole {
         match self {
-            TextKind::Title => (20.0, 600, 28.0),
-            TextKind::Body => (14.0, 400, 20.0),
-            TextKind::Caption => (12.0, 400, 18.0),
+            TextKind::Title => TextRole::Title,
+            TextKind::Body => TextRole::Body,
+            TextKind::Caption => TextRole::Caption,
         }
+    }
+
+    /// 字号、字重与行高(px):取默认 DLP 的排版令牌,与 Forma-TS 同源(对拍 M11)。
+    #[must_use]
+    pub fn style(self) -> (f32, u16, f32) {
+        text_metrics(DefaultPack.tokens().type_scale, self.role())
     }
 }
 
@@ -438,6 +492,8 @@ impl Button {
     pub fn to_element(&self) -> Element {
         Element::new(Role::Button, self.label.clone())
             .intent(self.intent)
+            .align(Align::Center)
+            .justify(Justify::Center)
             .padding(10.0)
             .fill(self.fill)
             .push(Text::new(self.label.clone()).color(self.label_color))
@@ -476,11 +532,54 @@ mod tests {
         assert_eq!(text.color, Some(Button::ON_ACCENT));
     }
 
+    // 对拍 M11:三档的字号/字重/行高等于 DLP 令牌折算值(与 Forma-TS 同源)。
     #[test]
     fn text_kinds_carry_distinct_type_scale() {
-        assert_eq!(TextKind::Title.style(), (20.0, 600, 28.0));
-        assert_eq!(TextKind::Body.style(), (14.0, 400, 20.0));
-        assert_eq!(TextKind::Caption.style(), (12.0, 400, 18.0));
+        let scale = DefaultPack.tokens().type_scale;
+        assert_eq!(
+            TextKind::Title.style(),
+            text_metrics(scale, TextRole::Title)
+        );
+        assert_eq!(TextKind::Body.style(), text_metrics(scale, TextRole::Body));
+        assert_eq!(
+            TextKind::Caption.style(),
+            text_metrics(scale, TextRole::Caption)
+        );
+        assert_eq!(TextKind::Body.style().0, f32::from(scale.body));
+        assert_eq!(TextKind::Title.style().1, 600);
+    }
+
+    /// 对拍 M11(§2.4):控件展开后的标签对齐与 Forma-TS 桥同源——
+    /// 按钮主轴 + 交叉轴都居中,输入框/复选/单选只有交叉轴居中。
+    #[test]
+    fn controls_center_their_label_like_forma_ts() {
+        let button = Button::new("保存").to_element();
+        assert_eq!(button.align, Align::Center);
+        assert_eq!(button.justify, Justify::Center);
+
+        let input = Input::new("姓名", "张三").to_element();
+        assert_eq!(input.align, Align::Center);
+        assert_eq!(input.justify, Justify::Start);
+
+        let checkbox = Checkbox::new("接收通知").to_element();
+        assert_eq!(checkbox.align, Align::Center);
+        assert_eq!(checkbox.justify, Justify::Start);
+
+        let radio = Radio::new("标准版").to_element();
+        assert_eq!(radio.align, Align::Center);
+        assert_eq!(radio.justify, Justify::Start);
+    }
+
+    /// 对拍 M11(§2.4):普通容器默认不对齐(交叉轴拉伸、主轴起点),
+    /// 构建器可以显式改写。
+    #[test]
+    fn plain_containers_default_to_stretch_and_start() {
+        let plain = Element::column(8.0);
+        assert_eq!(plain.align, Align::Stretch);
+        assert_eq!(plain.justify, Justify::Start);
+        let aligned = Element::column(8.0).align(Align::End).justify(Justify::End);
+        assert_eq!(aligned.align, Align::End);
+        assert_eq!(aligned.justify, Justify::End);
     }
 }
 
@@ -599,6 +698,7 @@ impl Input {
         };
         let mut element = Element::new(Role::TextInput, self.name.clone())
             .direction(Direction::Row)
+            .align(Align::Center)
             .with_gap(6.0)
             .padding(8.0)
             .width(200.0)
@@ -686,6 +786,7 @@ impl Checkbox {
             .fill(self.marker_color());
         Element::new(Role::Checkbox, self.label.clone())
             .direction(Direction::Row)
+            .align(Align::Center)
             .with_gap(8.0)
             .height(24.0)
             .states(states)
@@ -771,6 +872,7 @@ impl Radio {
             .fill(self.marker_color());
         Element::new(Role::Radio, self.label.clone())
             .direction(Direction::Row)
+            .align(Align::Center)
             .with_gap(8.0)
             .height(24.0)
             .states(states)

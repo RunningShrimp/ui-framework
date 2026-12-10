@@ -390,6 +390,28 @@ mod tests {
         assert!(a.height > 0.0);
     }
 
+    // E-M7:同一引擎内同文本同字号、只改行高,不得命中旧行高的缓存布局。
+    #[test]
+    fn line_height_change_is_not_hidden_by_layout_cache() {
+        let mut e = engine();
+        let plain = TextStyleSpec::body();
+        let text = "FormaUI line height must be part of the layout cache key";
+        let a = e.measure(text, &plain, Some(160.0));
+        let spaced = TextStyleSpec {
+            line_height_px: Some(30.0),
+            ..TextStyleSpec::body()
+        };
+        let b = e.measure(text, &spaced, Some(160.0));
+        assert!(a.line_count > 1, "夹具应折成多行,实际 {}", a.line_count);
+        assert_ne!(a.height, b.height, "行高 30 的布局不得复用默认行高的缓存");
+        assert!(
+            (b.height - 30.0 * a.line_count as f32).abs() < 1.0,
+            "行高 30 时高 {}(行数 {})",
+            b.height,
+            a.line_count
+        );
+    }
+
     // 文本 M4b:选区矩形覆盖选中字符;空选区/越界不产生矩形。
     #[test]
     fn selection_rects_cover_selected_portion() {

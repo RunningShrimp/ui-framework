@@ -15,9 +15,9 @@ use forma_kernel::{
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
 };
-use forma_text::{FontStack, TextEngine, TextStyleSpec};
+use forma_text::TextEngine;
 
-use crate::bridge::TextBridgeAdapter;
+use crate::bridge::{TextBridgeAdapter, text_spans, text_style};
 use crate::motion::{EnterFade, ScrollInertia};
 use crate::render::NullBackend;
 
@@ -506,6 +506,8 @@ impl FrameEngine {
                 mix(u64::from(span.size.to_bits()));
             }
             mix(u64::from(leaf.multiline));
+            // 行高参与指纹(E-M7 §2.3):只改行高也必须触发重排。
+            mix(u64::from(leaf.line_height_px.map_or(0, f32::to_bits)));
         }
         LayoutInputs {
             tree_revision: self.tree.revision(),
@@ -807,12 +809,7 @@ impl FrameEngine {
             if available <= 0.0 {
                 continue;
             }
-            let spec = TextStyleSpec {
-                font_size: leaf.font_size,
-                weight: leaf.weight,
-                stack: FontStack::EmbeddedNotoSans,
-                line_height_px: None,
-            };
+            let spec = text_style(leaf);
             let measured = self.text.measure(&leaf.content, &spec, Some(available));
             if (measured.height - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
                 return true;
@@ -855,12 +852,9 @@ impl FrameEngine {
                     - l.padding.left
                     - l.padding.right)
                     .max(0.0);
-                let spec = TextStyleSpec {
-                    font_size: leaf.font_size,
-                    weight: leaf.weight,
-                    stack: FontStack::EmbeddedNotoSans,
-                    line_height_px: None,
-                };
+                // 字形、选区、光标共用同一份样式与 span(E-M7 §2.4),行距必然一致。
+                let spec = text_style(leaf);
+                let span_specs = text_spans(leaf);
                 let paths = if leaf.spans.is_empty() {
                     self.text.outline(
                         &leaf.content,
@@ -869,16 +863,7 @@ impl FrameEngine {
                         (x + inset_x, y + inset_y),
                     )
                 } else {
-                    let spans: Vec<forma_text::TextSpanSpec> = leaf
-                        .spans
-                        .iter()
-                        .map(|s| forma_text::TextSpanSpec {
-                            start: s.start,
-                            end: s.end,
-                            weight: s.weight,
-                            size: s.size,
-                        })
-                        .collect();
+                    let spans = span_specs.clone();
                     self.text.outline_rich(
                         &leaf.content,
                         &spec,
@@ -892,16 +877,6 @@ impl FrameEngine {
                 }
                 // 选区矩形(文本 M4b):与字形同源布局,绝对坐标平移后存档。
                 if let Some(&(sel_start, sel_end)) = self.selection.get(&node) {
-                    let span_specs: Vec<forma_text::TextSpanSpec> = leaf
-                        .spans
-                        .iter()
-                        .map(|sp| forma_text::TextSpanSpec {
-                            start: sp.start,
-                            end: sp.end,
-                            weight: sp.weight,
-                            size: sp.size,
-                        })
-                        .collect();
                     let rects = self.text.selection_rects(
                         &leaf.content,
                         &spec,
@@ -924,34 +899,24 @@ impl FrameEngine {
                     }
                 }
                 // 光标矩形(文本 M4c):与字形/选区同源布局,绝对坐标平移后存档。
-                if let Some(&index) = self.caret.get(&node) {
-                    let span_specs: Vec<forma_text::TextSpanSpec> = leaf
-                        .spans
-                        .iter()
-                        .map(|sp| forma_text::TextSpanSpec {
-                            start: sp.start,
-                            end: sp.end,
-                            weight: sp.weight,
-                            size: sp.size,
-                        })
-                        .collect();
-                    if let Some(r) = self.text.caret_rect(
+                if let Some(&index) = self.caret.get(&node)
+                    && let Some(r) = self.text.caret_rect(
                         &leaf.content,
                         &spec,
                         &span_specs,
                         Some(available),
                         index,
-                    ) {
-                        self.caret_rects.insert(
-                            node,
-                            Rect {
-                                x: x + inset_x + r.x,
-                                y: y + inset_y + r.y,
-                                width: r.width,
-                                height: r.height,
-                            },
-                        );
-                    }
+                    )
+                {
+                    self.caret_rects.insert(
+                        node,
+                        Rect {
+                            x: x + inset_x + r.x,
+                            y: y + inset_y + r.y,
+                            width: r.width,
+                            height: r.height,
+                        },
+                    );
                 }
             }
             // 滚动偏移只平移子树(与 collect_scene/hit_test 同规则,ADR-007):
@@ -4157,5 +4122,177 @@ mod tests {
                 && d.x + d.width >= target.x + target.width - 0.5
                 && d.y + d.height >= target.y + target.height - 0.5
         })
+    }
+    // ---- 声明行高(L-M4 `line_height_px`)必须在布局、字形、光标三处同时生效 ----
+
+    /// 定宽 200 列 + 35 个 14px 汉字(折成 3 行)的夹具。
+    fn line_height_fixture(line_height: Option<f32>) -> (FrameEngine, NodeId, NodeId) {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                flex_direction: forma_layout::FlexDirection::Column,
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(
+            text,
+            "这是一段很长的中文说明文字用来验证定宽列内文本按折行高度占位而不是按单行高度",
+            14.0,
+            400,
+            line_height,
+        );
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        (engine, root, text)
+    }
+
+    /// 每个字形轮廓的最高点,按行聚类(同一行内字形顶点差 < 0.5px)后的行顶序列。
+    fn glyph_line_tops(engine: &FrameEngine, text: NodeId) -> Vec<f32> {
+        let mut tops: Vec<f32> = Vec::new();
+        if let Some(paths) = engine.glyphs.get(&text) {
+            for path in paths {
+                let mut min_y = f32::MAX;
+                for command in &path.commands {
+                    let ys: Vec<f32> = match command {
+                        forma_kernel::PathCommand::MoveTo(_, y)
+                        | forma_kernel::PathCommand::LineTo(_, y) => vec![*y],
+                        forma_kernel::PathCommand::QuadTo(_, y1, _, y2) => vec![*y1, *y2],
+                        forma_kernel::PathCommand::CubicTo(_, y1, _, y2, _, y3) => {
+                            vec![*y1, *y2, *y3]
+                        }
+                        forma_kernel::PathCommand::Close => Vec::new(),
+                    };
+                    for y in ys {
+                        min_y = min_y.min(y);
+                    }
+                }
+                if min_y < f32::MAX {
+                    tops.push(min_y);
+                }
+            }
+        }
+        tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut lines: Vec<f32> = Vec::new();
+        for top in tops {
+            if lines.last().is_none_or(|last| top - *last >= 0.5) {
+                lines.push(top);
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn declared_line_height_sets_wrapped_layout_height() {
+        let (engine, _root, text) = line_height_fixture(Some(30.0));
+        let height = engine.cache.final_layout(text).unwrap().size.height;
+        assert!(
+            (height - 90.0).abs() < 1.0,
+            "3 行 × 声明行高 30 应为 90,实际 {height}"
+        );
+    }
+
+    #[test]
+    fn declared_line_height_spaces_glyph_lines() {
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.styles.insert(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(60.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        // 60px 宽放不下两组 HHHH(约 90px):折成 4 行,每行 4 个同高字形。
+        engine.set_leaf_text(text, "HHHH HHHH HHHH HHHH", 14.0, 400, Some(30.0));
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let lines = glyph_line_tops(&engine, text);
+        assert_eq!(lines.len(), 4, "应折成 4 行,行顶 {lines:?}");
+        for pair in lines.windows(2) {
+            assert!(
+                ((pair[1] - pair[0]) - 30.0).abs() < 0.6,
+                "字形行距应为声明行高 30,行顶 {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_line_height_spaces_caret_lines() {
+        let (mut engine, root, text) = line_height_fixture(Some(30.0));
+        engine.set_text_caret(text, 0);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let first = engine.caret_rects.get(&text).unwrap().y;
+        // 第 2 行行首:14 个汉字 × 3 字节。
+        engine.set_text_caret(text, 42);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let second = engine.caret_rects.get(&text).unwrap().y;
+        assert!(
+            ((second - first) - 30.0).abs() < 0.6,
+            "光标换行应下移声明行高 30,实际 {}",
+            second - first
+        );
+    }
+
+    #[test]
+    fn default_line_height_is_kept_when_none_is_declared() {
+        let (engine, _root, text) = line_height_fixture(None);
+        let height = engine.cache.final_layout(text).unwrap().size.height;
+        assert!(
+            height > 40.0 && height < 90.0,
+            "默认行高应保持原行为,实际 {height}"
+        );
+    }
+
+    // E-M7 §2.3:文本与字号不变、只改行高,也必须重排。
+    #[test]
+    fn line_height_only_change_triggers_relayout() {
+        let (mut engine, root, text) = line_height_fixture(Some(30.0));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let before = engine.cache.final_layout(text).unwrap().size.height;
+        engine.set_leaf_text(
+            text,
+            "这是一段很长的中文说明文字用来验证定宽列内文本按折行高度占位而不是按单行高度",
+            14.0,
+            400,
+            Some(40.0),
+        );
+        engine.tick(&graph, root).unwrap();
+        let after = engine.cache.final_layout(text).unwrap().size.height;
+        assert!((before - 90.0).abs() < 1.0, "声明行高 30 时高 {before}");
+        assert!((after - 120.0).abs() < 1.0, "行高改 40 后高 {after}");
     }
 }

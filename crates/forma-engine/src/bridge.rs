@@ -31,26 +31,12 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     }
 
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
-        // 跨平台确定性首选内嵌 Noto Sans(forma-text spec 注释);字号即布局单位 px。
-        let spec = TextStyleSpec {
-            font_size: leaf.font_size,
-            weight: leaf.weight,
-            stack: FontStack::EmbeddedNotoSans,
-            line_height_px: None,
-        };
+        // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高同源)。
+        let spec = text_style(leaf);
         let m = if leaf.spans.is_empty() {
             self.text.measure(&leaf.content, &spec, available)
         } else {
-            let spans: Vec<TextSpanSpec> = leaf
-                .spans
-                .iter()
-                .map(|s| TextSpanSpec {
-                    start: s.start,
-                    end: s.end,
-                    weight: s.weight,
-                    size: s.size,
-                })
-                .collect();
+            let spans = text_spans(leaf);
             self.text
                 .measure_rich(&leaf.content, &spec, &spans, available)
         };
@@ -64,22 +50,8 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
     /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
-        let spec = TextStyleSpec {
-            font_size: leaf.font_size,
-            weight: leaf.weight,
-            stack: FontStack::EmbeddedNotoSans,
-            line_height_px: None,
-        };
-        let spans: Vec<TextSpanSpec> = leaf
-            .spans
-            .iter()
-            .map(|s| TextSpanSpec {
-                start: s.start,
-                end: s.end,
-                weight: s.weight,
-                size: s.size,
-            })
-            .collect();
+        let spec = text_style(leaf);
+        let spans = text_spans(leaf);
         let natural = if spans.is_empty() {
             self.text.measure(&leaf.content, &spec, None)
         } else {
@@ -94,6 +66,32 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
         };
         (min_width, wrapped.height)
     }
+}
+
+/// 叶子文本 → 文本层样式规格的唯一出口(E-M7 详设 §2.1)。
+///
+/// 字号、字重、行高都取自叶子载荷:行高必须有限且 > 0,否则按 `None`
+/// (字体度量默认)处理——非法行高在这里统一兜底,调用点不再各自判断。
+pub(crate) fn text_style(leaf: &LeafText) -> TextStyleSpec {
+    TextStyleSpec {
+        font_size: leaf.font_size,
+        weight: leaf.weight,
+        stack: FontStack::EmbeddedNotoSans,
+        line_height_px: leaf.line_height_px.filter(|px| px.is_finite() && *px > 0.0),
+    }
+}
+
+/// 叶子文本 → 文本层 span 覆盖的唯一出口(E-M7 详设 §2.2;字节偏移原样传递)。
+pub(crate) fn text_spans(leaf: &LeafText) -> Vec<TextSpanSpec> {
+    leaf.spans
+        .iter()
+        .map(|s| TextSpanSpec {
+            start: s.start,
+            end: s.end,
+            weight: s.weight,
+            size: s.size,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -217,5 +215,18 @@ mod tests {
         assert!(w >= direct.0 && w - direct.0 < 1.0);
         assert_eq!(h, direct.1);
         assert!(w > 0.0 && h > 0.0);
+    }
+
+    // E-M7 §2.1:非法行高(0、负数、NaN、无穷)在出口处退回字体度量默认。
+    #[test]
+    fn invalid_line_height_falls_back_to_default() {
+        for bad in [0.0, -4.0, f32::NAN, f32::INFINITY] {
+            let mut item = leaf("x", 14.0, 400);
+            item.line_height_px = Some(bad);
+            assert_eq!(text_style(&item).line_height_px, None, "line height {bad}");
+        }
+        let mut item = leaf("x", 14.0, 400);
+        item.line_height_px = Some(30.0);
+        assert_eq!(text_style(&item).line_height_px, Some(30.0));
     }
 }

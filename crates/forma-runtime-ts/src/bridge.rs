@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
-use forma_design::typography::TextRole;
+use forma_design::typography::{TextRole, text_metrics};
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
     ActionIntent, ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos,
@@ -329,8 +329,10 @@ impl BridgeState {
             } else {
                 label.clone()
             };
+            let (font_size, weight, line_height) =
+                text_metrics(self.tokens.type_scale, TextRole::Body);
             self.engine
-                .set_leaf_text(child, display.clone(), 14.0, 400, Some(20.0));
+                .set_leaf_text(child, display.clone(), font_size, weight, Some(line_height));
             self.engine.colors.insert(child, self.palette(3));
             if let Err(err) = self.engine.ax.register(child, Role::Text, &display) {
                 return self.fail_err(&err);
@@ -451,18 +453,9 @@ impl BridgeState {
             return self.fail("invalid node handle");
         };
         let role = self.roles.get(&node).copied().unwrap_or(TextRole::Body);
-        let scale = self.tokens.type_scale;
-        let weight = match role {
-            TextRole::Title => 600,
-            _ => 400,
-        };
-        self.engine.set_leaf_text(
-            node,
-            text,
-            f32::from(scale.font_size(role)),
-            weight,
-            Some(scale.line_height_px(role)),
-        );
+        let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, role);
+        self.engine
+            .set_leaf_text(node, text, font_size, weight, Some(line_height));
         if let Err(err) = self.engine.ax.register(node, Role::Text, text) {
             return self.fail_err(&err);
         }
@@ -558,18 +551,9 @@ impl BridgeState {
         }
         if let Some(text) = props.text.as_deref() {
             let role = self.roles.get(&id).copied().unwrap_or(TextRole::Body);
-            let scale = self.tokens.type_scale;
-            let weight = match role {
-                TextRole::Title => 600,
-                _ => 400,
-            };
-            self.engine.set_leaf_text(
-                id,
-                text,
-                f32::from(scale.font_size(role)),
-                weight,
-                Some(scale.line_height_px(role)),
-            );
+            let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, role);
+            self.engine
+                .set_leaf_text(id, text, font_size, weight, Some(line_height));
             if let Err(err) = self.engine.ax.register(id, Role::Text, text) {
                 return self.fail_err(&err);
             }
