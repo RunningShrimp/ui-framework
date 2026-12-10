@@ -69,6 +69,53 @@ pub fn signals_from(mq: &MediaQueries) -> Vec<EnvironmentSignal> {
     out
 }
 
+/// 环境信号监听器(E-M12y):对拍间去重,只上报变化轴。
+///
+/// 与 macOS 实装(E-M12l `diff_snapshot`)同口径:首拍对齐现状(非标准态
+/// 才产信号),之后仅变化的轴进入上行通道。纯数据,无 wasm 门控,宿主可测。
+#[derive(Debug, Default)]
+pub struct EnvSignalMonitor {
+    last: Option<MediaQueries>,
+}
+
+/// 对比轴的有效裁决(E-M12x 口径):forced 强裁决吞掉 high 弱轴。
+fn effective_contrast(mq: &MediaQueries) -> ContrastMode {
+    if mq.forced_colors {
+        ContrastMode::ForcedColors
+    } else if mq.high_contrast {
+        ContrastMode::High
+    } else {
+        ContrastMode::Standard
+    }
+}
+
+impl EnvSignalMonitor {
+    /// 喂入当前媒体查询快照,返回相对上一拍的增量信号。
+    pub fn poll(&mut self, current: MediaQueries) -> Vec<EnvironmentSignal> {
+        let Some(last) = self.last else {
+            self.last = Some(current);
+            // 首拍 = 对齐系统现状:标准态空表,不占带宽。
+            return signals_from(&current);
+        };
+        let mut out = Vec::new();
+        if current.reduced_motion != last.reduced_motion {
+            out.push(EnvironmentSignal::ReducedMotionChanged(
+                current.reduced_motion,
+            ));
+        }
+        if effective_contrast(&current) != effective_contrast(&last) {
+            out.push(EnvironmentSignal::ContrastModeChanged(effective_contrast(
+                &current,
+            )));
+        }
+        if (current.text_scale - last.text_scale).abs() > f32::EPSILON {
+            out.push(EnvironmentSignal::TextScaleChanged(current.text_scale));
+        }
+        self.last = Some(current);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +166,55 @@ mod tests {
         assert_eq!(signals[0], EnvironmentSignal::TextScaleChanged(1.25));
         // 缺省 1.0 不发。
         assert!(signals_from(&MediaQueries::new(false, false, false)).is_empty());
+    }
+    #[test]
+    fn first_poll_reports_non_standard_axes() {
+        let mut monitor = EnvSignalMonitor::default();
+        assert!(
+            monitor
+                .poll(MediaQueries::new(false, false, false))
+                .is_empty()
+        );
+        let mut monitor = EnvSignalMonitor::default();
+        let first = monitor.poll(MediaQueries::new(true, true, false).with_text_scale(1.5));
+        assert_eq!(first.len(), 3);
+    }
+
+    #[test]
+    fn unchanged_poll_emits_nothing() {
+        let mut monitor = EnvSignalMonitor::default();
+        let mq = MediaQueries::new(true, false, true);
+        let _ = monitor.poll(mq);
+        assert!(monitor.poll(mq).is_empty());
+        assert!(monitor.poll(mq).is_empty());
+    }
+
+    #[test]
+    fn forced_active_swallows_high_contrast_flip() {
+        let mut monitor = EnvSignalMonitor::default();
+        let forced = MediaQueries::new(false, true, false);
+        let _ = monitor.poll(forced);
+        // forced 恒真时 high 抖动不产信号(有效对比未变)。
+        assert!(
+            monitor
+                .poll(MediaQueries::new(false, true, true))
+                .is_empty()
+        );
+        // forced 撤销回落 Standard:产一条裁决变化。
+        let back = monitor.poll(MediaQueries::new(false, false, false));
+        assert_eq!(
+            back,
+            vec![EnvironmentSignal::ContrastModeChanged(
+                ContrastMode::Standard
+            )]
+        );
+    }
+
+    #[test]
+    fn text_scale_change_reports_only_that_axis() {
+        let mut monitor = EnvSignalMonitor::default();
+        let _ = monitor.poll(MediaQueries::new(false, false, false));
+        let only = monitor.poll(MediaQueries::new(false, false, false).with_text_scale(1.25));
+        assert_eq!(only, vec![EnvironmentSignal::TextScaleChanged(1.25)]);
     }
 }
