@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_engine::{FrameEngine, TickReport};
-use forma_kernel::{FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect};
+use forma_kernel::{CommandTree, FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect};
 
 use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
@@ -46,6 +46,8 @@ pub struct ShellRuntime<S: Surface> {
     planner: PresentPlanner,
     // §5.2 平台桥接(可选):已连接时,每帧焦点文本域 CaretRect 增量推送。
     bridge: Option<Arc<dyn OsShellBridge>>,
+    // §5.2 全局菜单栏根标签(窗口标题;E-M12d,attach 时随桥接推送一次)。
+    menu_root_label: Option<String>,
 }
 
 impl<S: Surface> ShellRuntime<S> {
@@ -57,6 +59,7 @@ impl<S: Surface> ShellRuntime<S> {
             windows: BTreeMap::new(),
             planner: PresentPlanner::new(),
             bridge: None,
+            menu_root_label: None,
         }
     }
 
@@ -68,6 +71,8 @@ impl<S: Surface> ShellRuntime<S> {
 
     /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
     pub fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        // E-M12d:窗口标题即当前菜单栏根标签(macOS 全局菜单首项);此后 attach 推给桥接。
+        self.menu_root_label = Some(spec.title.clone());
         self.shell.open(spec)
     }
 
@@ -97,6 +102,9 @@ impl<S: Surface> ShellRuntime<S> {
         engine
             .backend
             .on_resize(size.width as u16, size.height as u16);
+        if let (Some(bridge), Some(label)) = (&self.bridge, self.menu_root_label.clone()) {
+            bridge.sync_global_menu_bar(&CommandTree { root_label: label });
+        }
         self.windows.insert(
             id,
             WindowRuntime {
@@ -585,6 +593,7 @@ mod tests {
     struct RecordingBridge {
         rects: std::sync::Mutex<Vec<forma_kernel::Rect>>,
         updates: std::sync::Mutex<Vec<Vec<u8>>>,
+        menus: std::sync::Mutex<Vec<String>>,
     }
     impl OsShellBridge for RecordingBridge {
         fn sync_window_chrome(&self, _spec: &forma_kernel::WindowChromeSpec) {}
@@ -596,7 +605,9 @@ mod tests {
         ) -> bool {
             false
         }
-        fn sync_global_menu_bar(&self, _commands: &forma_kernel::CommandTree) {}
+        fn sync_global_menu_bar(&self, commands: &forma_kernel::CommandTree) {
+            self.menus.lock().unwrap().push(commands.root_label.clone());
+        }
         fn open_native_file_picker(
             &self,
             _req: forma_kernel::FilePickerRequest,
@@ -1172,5 +1183,42 @@ mod tests {
             .attach(id, engine, root)
             .expect_err("重复附着应失败");
         assert!(matches!(err, FormaError::InvalidOperation { .. }));
+    }
+
+    /// E-M12d:attach 时桥接在位 → 菜单栏根标签(窗口标题)恰好推送一次。
+    #[test]
+    fn menu_bar_synced_to_bridge_on_attach() {
+        let bridge = Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.set_bridge(bridge.clone());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        let menus = bridge.menus.lock().unwrap();
+        assert_eq!(menus.len(), 1, "菜单栏应恰推送一次");
+        assert_eq!(menus[0], "主窗", "根标签应取窗口标题");
+    }
+
+    /// E-M12d:桥接后置(attach 之后才 set_bridge)→ 不追溯推送菜单栏。
+    #[test]
+    fn menu_bar_not_synced_without_bridge_at_attach() {
+        let bridge = Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        runtime.set_bridge(bridge.clone());
+        assert!(
+            bridge.menus.lock().unwrap().is_empty(),
+            "attach 时无桥接则不应有菜单栏推送"
+        );
     }
 }
