@@ -113,6 +113,21 @@ pub fn resolve_material(
     }
 }
 
+/// 材质档位 → 系统合成器背景映射(平台规范 L246「OS 挂钩 + 引擎回退」、
+/// L487「失焦/节能→中性纯色;高对比→实色」)。Full/Balanced 走常驻底板
+/// `Mica`;Solid/HighContrast 回退实色即 `None`。`solid_supported == false`
+/// 表示宿主连实色回退都不可用(过渡帧),此时宁可无背景不可错背景。
+#[must_use]
+pub fn backdrop_for_material(
+    tier: MaterialTier,
+    solid_supported: bool,
+) -> forma_kernel::NativeBackdrop {
+    match (tier, solid_supported) {
+        (MaterialTier::Full | MaterialTier::Balanced, true) => forma_kernel::NativeBackdrop::Mica,
+        _ => forma_kernel::NativeBackdrop::None,
+    }
+}
+
 /// 字面色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
 /// 自定义字面色不等于任何令牌色,于是不会被绑定,也就不随环境切换而变。
 ///
@@ -211,6 +226,45 @@ mod tests {
         assert_eq!(resolved.get(ColorRole::Border), c.border);
         assert_eq!(resolved.get(ColorRole::FocusRing), c.focus_ring);
         assert_eq!(resolved.surface_border_width, 0);
+    }
+
+    #[test]
+    fn full_and_balanced_tiers_map_to_mica_backdrop() {
+        use forma_kernel::NativeBackdrop;
+        assert_eq!(
+            backdrop_for_material(MaterialTier::Full, true),
+            NativeBackdrop::Mica
+        );
+        assert_eq!(
+            backdrop_for_material(MaterialTier::Balanced, true),
+            NativeBackdrop::Mica
+        );
+    }
+
+    #[test]
+    fn solid_and_high_contrast_tiers_fall_back_to_none() {
+        use forma_kernel::NativeBackdrop;
+        assert_eq!(
+            backdrop_for_material(MaterialTier::Solid, true),
+            NativeBackdrop::None
+        );
+        assert_eq!(
+            backdrop_for_material(MaterialTier::HighContrast, true),
+            NativeBackdrop::None
+        );
+    }
+
+    #[test]
+    fn missing_solid_fallback_suppresses_every_backdrop() {
+        use forma_kernel::NativeBackdrop;
+        assert_eq!(
+            backdrop_for_material(MaterialTier::Full, false),
+            NativeBackdrop::None
+        );
+        assert_eq!(
+            backdrop_for_material(MaterialTier::Balanced, false),
+            NativeBackdrop::None
+        );
     }
 
     #[test]

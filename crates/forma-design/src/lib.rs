@@ -37,8 +37,8 @@ pub use primitives::{
     TriggerIntent,
 };
 pub use resolution::{
-    FillBinding, fill_role_of_literal, ink_role_of_literal, material_tier, resolve_material,
-    resolve_tokens, resolve_tokens_from, tokens_to_resolved,
+    FillBinding, backdrop_for_material, fill_role_of_literal, ink_role_of_literal, material_tier,
+    resolve_material, resolve_tokens, resolve_tokens_from, tokens_to_resolved,
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
