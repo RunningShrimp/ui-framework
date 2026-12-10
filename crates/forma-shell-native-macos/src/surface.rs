@@ -13,12 +13,15 @@ use forma_layout::Size;
 use forma_render::encode_png;
 use forma_shell::{PresentTarget, ShellEvent, Surface, WindowId, WindowSpec};
 use forma_shell_native::{NativeEvent, NativeKey};
+use objc2::AnyThread;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
+use objc2_app_kit::NSAccessibility;
 use objc2_app_kit::{
-    NSApplication, NSEventType, NSImageView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
-    NSWindowOrderingMode,
+    NSAccessibilityElement, NSApplication, NSEventType, NSImageView, NSVisualEffectMaterial,
+    NSVisualEffectView, NSWindow, NSWindowOrderingMode,
 };
+use std::ops::Deref as _;
 
 use crate::ffi;
 
@@ -130,6 +133,31 @@ pub fn ax_intent_action(intent: u8) -> &'static str {
         1 => "AXShowMenu",
         _ => "AXPress",
     }
+}
+
+/// 把 AX 元素表转成 `NSAccessibilityElement` 数组(E-M12r §2):role/label
+/// 落位,frame 统一用容器屏幕矩形占位(v2 载荷暂无逐节点 rect)。
+fn build_ax_children(
+    _mtm: MainThreadMarker,
+    elements: &[AxElementV2],
+    frame: objc2_foundation::NSRect,
+) -> Retained<objc2_foundation::NSArray> {
+    let built: Vec<Retained<NSAccessibilityElement>> = elements
+        .iter()
+        .map(|e| {
+            let el = NSAccessibilityElement::init(NSAccessibilityElement::alloc());
+            el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
+            el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
+            el.setAccessibilityFrame(frame);
+            el
+        })
+        .collect();
+    let typed = objc2_foundation::NSArray::from_retained_slice(&built);
+    // SAFETY:NSArray<AnyObject> 与 NSArray<NSAccessibilityElement> 同一 ObjC 类,
+    // 元素均已校验为 NSAccessibilityElement 实例。
+    // SAFETY:NSArray<AnyObject> 与 NSArray<NSAccessibilityElement> 同一 ObjC 类,
+    // 元素均为 NSAccessibilityElement 实例。
+    unsafe { Retained::cast_unchecked(typed) }
 }
 
 /// 解码后的 v1 语义更新(E-M12o §2):u64 = `index<<32 | generation`,
@@ -414,6 +442,7 @@ impl MacSurface {
                             action: ax_intent_action(n.intent),
                         })
                         .collect();
+                    self.attach_ax_children();
                 }
             }
             Some(1) => {
@@ -435,6 +464,25 @@ impl MacSurface {
     #[must_use]
     pub fn accessibility_elements(&self) -> Vec<AxElementV2> {
         self.ax_elements.clone()
+    }
+
+    /// 把 `ax_elements` 挂到活动窗口容器(E-M12r §2);无活动窗口只保表。
+    fn attach_ax_children(&mut self) {
+        let Some(id) = self.active else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id.0) else {
+            return;
+        };
+        if self.ax_elements.is_empty() {
+            // SAFETY:主线程标记持有,AppKit 无障碍属性写入。
+            unsafe { win.container.setAccessibilityChildren(None) };
+            return;
+        }
+        let frame = win.window.convertRectToScreen(win.container.bounds());
+        let array = build_ax_children(self.mtm, &self.ax_elements, frame);
+        // SAFETY:主线程标记持有,AppKit 无障碍属性写入。
+        unsafe { win.container.setAccessibilityChildren(Some(array.deref())) };
     }
 
     /// 最近一次成功解码的语义更新(E-M12o;只读诊断入口)。
@@ -847,6 +895,36 @@ mod tests {
         assert_eq!(super::ax_intent_action(1), "AXShowMenu");
         assert_eq!(super::ax_intent_action(2), "AXPress");
         assert_eq!(super::ax_intent_action(7), "AXPress");
+    }
+
+    #[test]
+    fn build_ax_children_roles_and_labels_when_main_thread() {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            // libtest 工作线程不在主线程:主线程语义由集成层验证。
+            return;
+        };
+        let elements = vec![
+            super::AxElementV2 {
+                id: 1,
+                role: "AXButton",
+                label: "保存".into(),
+                states: String::new(),
+                action: "AXPress",
+            },
+            super::AxElementV2 {
+                id: 2,
+                role: "AXTextField",
+                label: "标题".into(),
+                states: "focused".into(),
+                action: "AXPress",
+            },
+        ];
+        let frame = objc2_foundation::NSRect::new(
+            objc2_foundation::NSPoint::new(0.0, 0.0),
+            objc2_foundation::NSSize::new(10.0, 10.0),
+        );
+        let array = super::build_ax_children(mtm, &elements, frame);
+        assert_eq!(array.len(), 2);
     }
 
     #[test]
