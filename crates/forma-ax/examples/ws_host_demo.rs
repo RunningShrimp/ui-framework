@@ -142,7 +142,13 @@ fn serve_connection(mut stream: TcpStream) -> Result<(), String> {
         if n == 0 {
             break;
         }
-        conn.push(&buf[..n]);
+        if let Err(reason) = conn.push(&buf[..n]) {
+            eprintln!("{reason};关闭连接");
+            let mut payload = 1009u16.to_be_bytes().to_vec();
+            payload.extend_from_slice(&reason.as_bytes()[..reason.len().min(30)]);
+            let _ = stream.write_all(&encode_frame(Opcode::Close, &payload));
+            return Ok(());
+        }
         loop {
             match conn.poll() {
                 Ok(Some(Event::Text(text))) => {

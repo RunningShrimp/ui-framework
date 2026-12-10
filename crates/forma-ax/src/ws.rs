@@ -323,6 +323,9 @@ pub struct Connection {
     closed: bool,
 }
 
+/// 未消费字节上限:宿主若不及时 `poll`,继续喂数据会让内存无界增长。
+pub const MAX_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+
 impl Connection {
     /// 空连接(尚无收到字节)。
     #[must_use]
@@ -331,8 +334,15 @@ impl Connection {
     }
 
     /// 追加到达字节;可重复调用(半包/粘包由内部缓冲处理)。
-    pub fn push(&mut self, bytes: &[u8]) {
+    ///
+    /// 背压:未消费缓冲超过 [`MAX_BUFFERED_BYTES`] 时拒绝并返回错误,
+    /// 由宿主决定关闭连接(本层不静默丢字节)。
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        if self.buf.len().saturating_add(bytes.len()) > MAX_BUFFERED_BYTES {
+            return Err("未消费缓冲超过 MAX_BUFFERED_BYTES");
+        }
         self.buf.extend_from_slice(bytes);
+        Ok(())
     }
 
     /// 取下一个完整事件;数据不足返回 `Ok(None)`,保持缓冲与分片状态。
@@ -741,7 +751,7 @@ mod tests {
         second_fragment[0] = 0x80; // Continuation + FIN=1
         let mut conn = Connection::new();
         for byte in first_fragment.iter().chain(second_fragment.iter()) {
-            conn.push(std::slice::from_ref(byte));
+            conn.push(std::slice::from_ref(byte)).unwrap();
         }
         assert_eq!(conn.poll().unwrap(), Some(Event::Text("hello".to_owned())));
         assert_eq!(conn.poll().unwrap(), None);
@@ -755,9 +765,9 @@ mod tests {
         let mut last = encode_masked_frame(Opcode::Continuation, b"b", [5, 6, 7, 8]);
         last[0] = 0x80;
         let mut conn = Connection::new();
-        conn.push(&first);
-        conn.push(&ping);
-        conn.push(&last);
+        conn.push(&first).unwrap();
+        conn.push(&ping).unwrap();
+        conn.push(&last).unwrap();
         assert_eq!(conn.poll().unwrap(), Some(Event::Ping(b"p".to_vec())));
         assert_eq!(conn.poll().unwrap(), Some(Event::Text("ab".to_owned())));
     }
@@ -766,7 +776,7 @@ mod tests {
     fn binary_message_emits_binary_event() {
         let bytes = encode_masked_frame(Opcode::Binary, &[0, 1, 2], [1, 2, 3, 4]);
         let mut conn = Connection::new();
-        conn.push(&bytes);
+        conn.push(&bytes).unwrap();
         assert_eq!(conn.poll().unwrap(), Some(Event::Binary(vec![0, 1, 2])));
     }
 
@@ -774,7 +784,7 @@ mod tests {
     fn close_frame_marks_connection_closed() {
         let bytes = encode_masked_frame(Opcode::Close, &[], [1, 2, 3, 4]);
         let mut conn = Connection::new();
-        conn.push(&bytes);
+        conn.push(&bytes).unwrap();
         assert_eq!(conn.poll().unwrap(), Some(Event::Close));
         assert!(conn.is_closed());
     }
@@ -784,8 +794,24 @@ mod tests {
         let mut bytes = encode_masked_frame(Opcode::Continuation, b"x", [1, 2, 3, 4]);
         bytes[0] = 0x80;
         let mut conn = Connection::new();
-        conn.push(&bytes);
+        conn.push(&bytes).unwrap();
         assert!(conn.poll().is_err());
+    }
+
+    #[test]
+    fn push_is_rejected_when_unconsumed_buffer_exceeds_cap() {
+        let payload = vec![b'a'; 900 * 1024];
+        let frame = encode_masked_frame(Opcode::Text, &payload, [1, 2, 3, 4]);
+        let mut conn = Connection::new();
+        for _ in 0..4 {
+            assert!(conn.push(&frame).is_ok());
+        }
+        // 4 × 900 KiB > 4 MiB? 不,4×900KiB=3.6MiB;再推一帧才超。
+        assert!(conn.push(&frame).is_err());
+        // 消费一帧后腾出空间,可继续接收。
+        let event = conn.poll().expect("poll").expect("event");
+        assert!(matches!(event, Event::Text(_)));
+        assert!(conn.push(&frame).is_ok());
     }
 
     #[test]
@@ -799,11 +825,11 @@ mod tests {
 
         let mut a = Connection::new();
         let mut b = Connection::new();
-        b.push(&frame_b);
-        a.push(&first_a);
+        b.push(&frame_b).unwrap();
+        a.push(&first_a).unwrap();
         assert_eq!(b.poll().unwrap(), Some(Event::Text("other".to_owned())));
         assert_eq!(a.poll().unwrap(), None, "A 尚未收到续帧,不应产出事件");
-        a.push(&cont_a);
+        a.push(&cont_a).unwrap();
         assert_eq!(
             a.poll().unwrap(),
             Some(Event::Text("hello world".to_owned()))
