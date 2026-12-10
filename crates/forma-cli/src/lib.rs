@@ -10,6 +10,7 @@ pub mod bench;
 pub mod dev;
 pub mod docs;
 pub mod inspect;
+pub mod mcp_serve;
 
 use std::path::PathBuf;
 
@@ -82,6 +83,8 @@ pub enum Command {
     Audit(audit::AuditConfig),
     /// 规范速查打印(`forma docs`,core-engine L146)。
     Docs(docs::DocsConfig),
+    /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
+    McpServe(mcp_serve::McpServeConfig),
 }
 
 /// 解析后的完整调用。
@@ -167,6 +170,38 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Docs(config),
+            })
+        }
+        Some("mcp") => {
+            let Some(sub) = iter.by_ref().next() else {
+                return Err(CliError::usage("mcp needs a subcommand (serve)"));
+            };
+            if sub != "serve" {
+                return Err(CliError::usage(&format!("unknown mcp subcommand: {sub}")));
+            }
+            let mut config = mcp_serve::McpServeConfig::default();
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--transport" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--transport needs a value"));
+                        };
+                        if raw != "stdio" {
+                            return Err(CliError::usage(&format!("unsupported transport: {raw}")));
+                        }
+                    }
+                    "--profile" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--profile needs a value"));
+                        };
+                        config.profile = Some(mcp_serve::parse_profile(raw)?);
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::McpServe(config),
             })
         }
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
@@ -355,6 +390,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         Command::Audit(config) => {
             let output = audit::run_audit(&config)?;
             Ok((output.clone(), audit::exit_code(&output)))
+        }
+        Command::McpServe(config) => {
+            let _ = &config;
+            let code = mcp_serve::run(std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok((String::new(), code))
         }
         Command::Docs(config) => {
             let output = docs::run_docs(&config)?;
