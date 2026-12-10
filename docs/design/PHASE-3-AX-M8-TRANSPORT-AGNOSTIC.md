@@ -68,6 +68,18 @@ call:   {"error":{"code":-32000,"data":{"forma_error":"HitlApprovalRequired"},..
 ```
 
 - 通知(无 `id`)回 `204 No Content`;非法报文回 200 + `-32600` 错误包(协议层不崩连接)。
+
+### HTTP 解析模块(`forma_ax::http`,M8e)
+
+请求解析从示例搬入库并由单元测试覆盖(示例只留 socket 读写):
+
+- `parse_request(&[u8]) -> Result<Option<(HttpRequest, usize)>, &'static str>`:
+  数据不足返回 `Ok(None)`(调用方保缓冲继续读),完成返回 `Ok(Some((req, consumed)))`,
+  `consumed` 支持管道化;header 名大小写不敏感,`Content-Length` 非法返回 `Err`;
+- `response(status, body) -> Vec<u8>`:固定 `Content-Type: application/json` 与
+  `Connection: close`,长度按字节计;
+- 6 个单测:完整 POST、半头、半体、大小写、非法长度、响应形状。
+- 边界不变:不做 chunked/keep-alive/TLS。
 - 示例只解析 `Content-Length` + `Connection: close`,不做 TLS/chunked/keep-alive——生产宿主可换成 hyper/axum,只需把请求体交给 `handle_request`。
 - 破坏性工具经 HTTP 仍无 HITL 证明可用,必被拒并落审计:传输改变,治理语义不变。
 

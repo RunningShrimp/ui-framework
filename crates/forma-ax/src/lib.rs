@@ -11,6 +11,7 @@
 pub mod actions;
 pub mod audit;
 pub mod governance;
+pub mod http;
 pub mod server;
 pub mod transport;
 pub mod typography;

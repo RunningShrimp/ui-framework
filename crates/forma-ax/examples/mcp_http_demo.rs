@@ -18,6 +18,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use forma_ax::http::{HttpRequest, parse_request, response};
 use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession};
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
@@ -34,62 +35,23 @@ impl AgentActionDispatcher for NoActions {
     }
 }
 
-/// 读取 HTTP 请求头与 `Content-Length` 指定的请求体。
-fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String)> {
-    let mut buf = Vec::new();
+/// 读取一条完整请求(不足则继续读;解析交给 `forma_ax::http`)。
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<HttpRequest>> {
+    let mut pending = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
+        if let Some((request, used)) = parse_request(&pending)
+            .map_err(|reason| std::io::Error::new(std::io::ErrorKind::InvalidData, reason))?
+        {
+            pending.drain(..used);
+            return Ok(Some(request));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            break;
+            return Ok(None);
         }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_headers_end(&buf) {
-            let head = String::from_utf8_lossy(&buf[..pos]).to_string();
-            let length = content_length(&head);
-            let body_start = pos + 4;
-            while buf.len() < body_start + length {
-                let n = stream.read(&mut chunk)?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let body = String::from_utf8_lossy(&buf[body_start.min(buf.len())..]).to_string();
-            return Ok((head, body));
-        }
+        pending.extend_from_slice(&chunk[..n]);
     }
-    Ok((String::new(), String::new()))
-}
-
-fn find_headers_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn content_length(head: &str) -> usize {
-    head.lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if name.eq_ignore_ascii_case("content-length") {
-                value.trim().parse().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(0)
-}
-
-fn request_line(head: &str) -> &str {
-    head.lines().next().unwrap_or("")
-}
-
-fn respond(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()
 }
 
 fn main() -> std::io::Result<()> {
@@ -153,19 +115,21 @@ fn main() -> std::io::Result<()> {
             Ok(stream) => stream,
             Err(_) => continue,
         };
-        let (head, body) = read_request(&mut stream)?;
-        let line = request_line(&head);
-        if line.starts_with("GET /health") {
-            respond(&mut stream, "200 OK", r#"{"status":"ok"}"#)?;
+        let Some(request) = read_request(&mut stream)? else {
+            continue;
+        };
+        if request.method == "GET" && request.path.starts_with("/health") {
+            stream.write_all(&response("200 OK", br#"{"status":"ok"}"#))?;
             continue;
         }
-        if !line.starts_with("POST /mcp") {
-            respond(&mut stream, "404 Not Found", r#"{"error":"not found"}"#)?;
+        if request.method != "POST" || !request.path.starts_with("/mcp") {
+            stream.write_all(&response("404 Not Found", br#"{"error":"not found"}"#))?;
             continue;
         }
+        let body = String::from_utf8_lossy(&request.body).into_owned();
         match session.handle_request(&mut ctx, &body) {
-            Some(response) => respond(&mut stream, "200 OK", &response)?,
-            None => respond(&mut stream, "204 No Content", "")?,
+            Some(reply) => stream.write_all(&response("200 OK", reply.as_bytes()))?,
+            None => stream.write_all(&response("204 No Content", b""))?,
         }
     }
     Ok(())

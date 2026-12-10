@@ -1,0 +1,132 @@
+//! 极简 HTTP/1.1 请求解析与响应序列化(仅宿主示例使用,不引入依赖)。
+//!
+//! 覆盖 MCP over HTTP 需要的子集:`Content-Length` 定长体、header 名大小写不敏感、
+//! 一次调用解析一条请求;不做 chunked/keep-alive/TLS。
+//!
+//! 规范锚点:AI-native §2.2(MCP 传输可替换)、ADR-006(协议层与传输解耦)。
+
+/// 解析后的请求(method/path/body)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRequest {
+    /// 请求方法(原样,大写比较由调用方决定)。
+    pub method: String,
+    /// 请求路径(含 query,未解码)。
+    pub path: String,
+    /// 请求体(按 `Content-Length` 截取)。
+    pub body: Vec<u8>,
+}
+
+/// 从缓冲区解析一条完整请求。
+///
+/// - 数据不足(头或体未到齐)返回 `Ok(None)`,调用方保留缓冲继续读;
+/// - 返回 `Ok(Some((request, consumed)))`,`consumed` 为本次消费字节数(支持管道化);
+/// - 请求行非法或 `Content-Length` 非法返回 `Err`。
+pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'static str> {
+    let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "请求头不是 UTF-8")?;
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or("缺少请求行")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("缺少方法")?;
+    let path = parts.next().ok_or("缺少路径")?;
+    let mut length = 0usize;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse().map_err(|_| "Content-Length 非法")?;
+        }
+    }
+    let body_start = head_end + 4;
+    let consumed = body_start + length;
+    if buf.len() < consumed {
+        return Ok(None);
+    }
+    Ok(Some((
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body: buf[body_start..consumed].to_vec(),
+        },
+        consumed,
+    )))
+}
+
+/// 序列化一条 `Connection: close` 的 JSON 响应。
+#[must_use]
+pub fn response(status: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn parses_post_with_body_and_consumes_exactly() {
+        let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}EXTRA";
+        let (request, consumed) = parse_request(raw).unwrap().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/mcp");
+        assert_eq!(request.body, b"{}");
+        assert_eq!(consumed, raw.len() - "EXTRA".len());
+    }
+
+    #[test]
+    fn incomplete_headers_return_none() {
+        assert!(
+            parse_request(b"POST /mcp HTTP/1.1\r\nContent-Len")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn incomplete_body_returns_none_until_all_bytes_arrive() {
+        let head = b"POST /mcp HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+        let mut raw = head.to_vec();
+        raw.extend_from_slice(b"{\"a");
+        assert!(parse_request(&raw).unwrap().is_none());
+        raw.push(b'}');
+        let (request, _) = parse_request(&raw).unwrap().unwrap();
+        assert_eq!(request.body, b"{\"a}");
+    }
+
+    #[test]
+    fn content_length_header_is_case_insensitive() {
+        let raw = b"GET /health HTTP/1.1\r\ncontent-length: 0\r\n\r\n";
+        let (request, _) = parse_request(raw).unwrap().unwrap();
+        assert_eq!(request.path, "/health");
+        assert!(request.body.is_empty());
+    }
+
+    #[test]
+    fn invalid_content_length_is_rejected() {
+        let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
+        assert!(parse_request(raw).is_err());
+    }
+
+    #[test]
+    fn response_has_length_and_close_header() {
+        let bytes = response("200 OK", b"{\"ok\":true}");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Length: 11\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(text.ends_with("{\"ok\":true}"));
+    }
+}
