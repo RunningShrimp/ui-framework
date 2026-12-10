@@ -47,10 +47,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(18097);
     let listener = TcpListener::bind(("127.0.0.1", port))?;
-    eprintln!("ws-host: listening on ws://127.0.0.1:{port}");
-    let (mut stream, _) = listener.accept()?;
+    eprintln!("ws-host: listening on ws://127.0.0.1:{port} (每连接一线程)");
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(stream) => {
+                let peer = stream
+                    .peer_addr()
+                    .map(|addr| addr.to_string())
+                    .unwrap_or_else(|_| "?".to_owned());
+                eprintln!("ws-host: accepted {peer}");
+                std::thread::spawn(move || {
+                    if let Err(reason) = serve_connection(stream) {
+                        eprintln!("ws-host: connection ended: {reason}");
+                    }
+                });
+            }
+            Err(err) => eprintln!("ws-host: accept error: {err}"),
+        }
+    }
+    Ok(())
+}
 
-    let request = read_handshake(&mut stream)?;
+/// 单连接:握手 + 逐帧处理;每个连接持有独立 `GovernedSession`(不跨连接共享状态)。
+fn serve_connection(mut stream: TcpStream) -> Result<(), String> {
+    let request = read_handshake(&mut stream).map_err(|err| err.to_string())?;
     let key = request
         .lines()
         .find_map(|line| {
@@ -58,13 +78,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             name.eq_ignore_ascii_case("sec-websocket-key")
                 .then(|| value.trim())
         })
-        .ok_or("missing Sec-WebSocket-Key")?;
+        .ok_or_else(|| "missing Sec-WebSocket-Key".to_owned())?;
     let accept = accept_key(key);
     let response = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    stream.write_all(response.as_bytes())?;
-    stream.flush()?;
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|err| err.to_string())?;
+    stream.flush().map_err(|err| err.to_string())?;
 
     let mut engine = FrameEngine::new(forma_layout::Size {
         width: 320.0,
@@ -116,7 +138,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = Connection::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = stream.read(&mut buf)?;
+        let n = stream.read(&mut buf).map_err(|err| err.to_string())?;
         if n == 0 {
             break;
         }
@@ -128,11 +150,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match session.handle_request(&mut ctx, &text) {
                         Some(reply) => {
                             eprintln!("ws-host: -> {reply}");
-                            stream.write_all(&encode_message(
-                                false,
-                                reply.as_bytes(),
-                                16 * 1024,
-                            ))?;
+                            stream
+                                .write_all(&encode_message(false, reply.as_bytes(), 16 * 1024))
+                                .map_err(|err| err.to_string())?;
                         }
                         None => eprintln!("ws-host: (notification, no reply)"),
                     }
@@ -142,20 +162,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("ws-host: <- {text}");
                     if let Some(reply) = session.handle_request(&mut ctx, &text) {
                         eprintln!("ws-host: -> {reply}");
-                        stream.write_all(&encode_message(false, reply.as_bytes(), 16 * 1024))?;
+                        stream
+                            .write_all(&encode_message(false, reply.as_bytes(), 16 * 1024))
+                            .map_err(|err| err.to_string())?;
                     }
                 }
                 Ok(Some(Event::Ping(payload))) => {
-                    stream.write_all(&encode_frame(Opcode::Pong, &payload))?;
+                    stream
+                        .write_all(&encode_frame(Opcode::Pong, &payload))
+                        .map_err(|err| err.to_string())?;
                 }
                 Ok(Some(Event::Pong(_))) => {}
                 Ok(Some(Event::Close)) => {
-                    stream.write_all(&encode_frame(Opcode::Close, &[]))?;
+                    stream
+                        .write_all(&encode_frame(Opcode::Close, &[]))
+                        .map_err(|err| err.to_string())?;
                     eprintln!("ws-host: closed");
                     return Ok(());
                 }
                 Ok(None) => break,
-                Err(reason) => return Err(reason.into()),
+                Err(reason) => return Err(reason.to_owned()),
             }
         }
     }

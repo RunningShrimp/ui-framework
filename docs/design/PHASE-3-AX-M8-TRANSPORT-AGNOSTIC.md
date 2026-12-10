@@ -103,7 +103,8 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 - 数据帧分片按 RFC 6455 §5.4 重组(`decode_message` / `decode_server_message`):`Text`/`Binary` 起始 + 若干 `Continuation`,`FIN=1` 收尾;单条消息上限 `MAX_MESSAGE_BYTES = 1 MiB`,超限、无起始续帧、消息内夹控制帧均报协议错误;控制帧由宿主在消息层之前逐帧处理;
 - `Text` → `GovernedSession::handle_request`,有响应经 `encode_message(false, …, 16 KiB)` 分片回 `Text`,通知不回;
 - `Ping` 回同载荷 `Pong`;`Close` 回 `Close` 后断开;
-- 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`)。
+- 冒烟客户端 `examples/ws_client_demo.rs`:initialize → tools/list → 破坏性调用(断言 `-32000`/`HitlApprovalRequired`);
+- 并发冒烟:同一宿主同时跑两个 `ws_client_demo` 实例,均完成 initialize/tools-list/破坏性拒绝,宿主日志两条 accepted/closed(2026-12-10 实测)。
 
 ### 实测(2026-12-10)
 
@@ -121,7 +122,7 @@ macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
 ### 边界
 
 - 不做 `permessage-deflate`;不做扩展协商;
-- 示例宿主单线程串行;解码器本身是**每连接一个 `Connection`**,实例间状态完全独立、可交错 push/poll(`two_connections_decode_interleaved_frames_independently`),产品宿主只需按连接分配线程/异步任务,无需改解码器;不内置线程池与 epoll;
+- 示例宿主已改为**accept 循环 + 每连接一线程**(`ws_host_demo`),每连接持有独立 `GovernedSession`(无跨连接共享状态);解码器是**每连接一个 `Connection`**、实例间状态完全独立、可交错 push/poll(`two_connections_decode_interleaved_frames_independently`);跨连接共享业务状态需要另行设计(`GovernedSession` 不实现 `Send`),不内置线程池与 epoll;
 - 与 HTTP 示例共享同一 `handle_request`,治理语义零差异。
 
 ### 连接级解码器(`Connection`,M8d)
