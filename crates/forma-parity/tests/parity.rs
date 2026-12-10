@@ -59,17 +59,6 @@ fn first_diff(a: &PixelBuffer, b: &PixelBuffer) -> Option<usize> {
     a.rgba.iter().zip(&b.rgba).position(|(x, y)| x != y)
 }
 
-/// 把 `mount`/`update` 收集的语义注册进无障碍树(P7 之前的宿主侧接线面)。
-fn sync_semantics(engine: &mut FrameEngine, semantics: &[Semantic]) -> Result<(), FormaError> {
-    for s in semantics {
-        engine.ax.register(s.node, s.role, &s.name)?;
-        if !s.states.is_empty() {
-            engine.ax.update_states(s.node, s.states)?;
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn declare_produces_same_named_semantics_on_both_frontends() {
     let runtime = TsRuntime::new(480, 320);
@@ -1474,6 +1463,212 @@ fn list_selection_renders_identically_on_both_frontends() {
         "{rust}"
     );
     assert!(rust.contains("共 4/4 节点"), "{rust}");
+}
+
+// 对拍 M14:多选容器的引用数组在两侧同构(AX-M19,规范 §7.3 多选样例)。
+#[test]
+fn multi_select_list_publishes_identical_references() {
+    let ts = TsRuntime::new(160, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":160,"height":120}');
+        const list = forma.createNode(
+            "view",
+            '{"name":"项目列表","role":"list","multiselectable":true,"width":120,"height":104,"padding":8,"gap":4}',
+        );
+        const a = forma.createNode(
+            "view",
+            '{"name":"FormaUI Core","role":"listitem","selected":true,"width":104,"height":24}',
+        );
+        const b = forma.createNode(
+            "view",
+            '{"name":"FormaUI Harness","role":"listitem","width":104,"height":24}',
+        );
+        const c = forma.createNode(
+            "view",
+            '{"name":"FormaUI Shell","role":"listitem","selected":true,"width":104,"height":24}',
+        );
+        forma.appendChild(list, a);
+        forma.appendChild(list, b);
+        forma.appendChild(list, c);
+        forma.appendChild(root, list);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 120.0,
+    });
+    let list = Element::new(Role::List, "项目列表")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(8.0)
+        .width(120.0)
+        .height(104.0)
+        .states(AxStates::MULTISELECTABLE)
+        .push(
+            Element::new(Role::ListItem, "FormaUI Core")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Harness")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Shell")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        );
+    let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let ts_engine = ts.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("count: 3, selected: [\"@e2\", \"@e4\"], multiselectable: true }"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("\"@e4\": { role: list_item, name: \"FormaUI Shell\", selected: true }"),
+        "{rust}"
+    );
+    assert!(
+        !rust.contains("\"@e3\": { role: list_item, name: \"FormaUI Harness\", selected"),
+        "未选中的子项不带选中位:\n{rust}"
+    );
+}
+
+// 对拍 M14:选择联动两侧同构——单选列表里后选的顶掉先选的,切到多选后选择累加(AX-M19)。
+#[test]
+fn selection_linkage_matches_between_frontends() {
+    let runtime = TsRuntime::new(160, 120);
+    runtime
+        .eval(
+            r#"
+        const root = forma.createNode("view", '{"width":160,"height":120}');
+        const list = forma.createNode(
+            "view",
+            '{"name":"项目列表","role":"list","width":120,"height":104,"padding":8,"gap":4}',
+        );
+        const a = forma.createNode(
+            "view",
+            '{"name":"FormaUI Core","role":"listitem","width":104,"height":24}',
+        );
+        const harness = forma.createNode(
+            "view",
+            '{"name":"FormaUI Harness","role":"listitem","selected":true,"width":104,"height":24}',
+        );
+        const c = forma.createNode(
+            "view",
+            '{"name":"FormaUI Shell","role":"listitem","width":104,"height":24}',
+        );
+        forma.appendChild(list, a);
+        forma.appendChild(list, harness);
+        forma.appendChild(list, c);
+        forma.appendChild(root, list);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        if (forma.updateNode(c, '{"selected":true}') < 0) throw new Error(forma.lastError());
+    "#,
+        )
+        .unwrap();
+    runtime.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 120.0,
+    });
+    let list = Element::new(Role::List, "项目列表")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(8.0)
+        .width(120.0)
+        .height(104.0)
+        .push(
+            Element::new(Role::ListItem, "FormaUI Core")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Harness")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Shell")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        );
+    let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+    let mut mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let ts_engine = runtime.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "单选联动:两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("count: 3, selected: \"@e4\" }"),
+        "后选的顶掉先选的:\n{rust}"
+    );
+
+    // 切到多选:TS 走 updateNode,DSL 走声明更新,两侧选择集一致。
+    runtime
+        .eval(
+            r#"
+        if (forma.updateNode(2, '{"multiselectable":true}') < 0) throw new Error(forma.lastError());
+        if (forma.updateNode(3, '{"selected":true}') < 0) throw new Error(forma.lastError());
+    "#,
+        )
+        .unwrap();
+    runtime.tick_with_inputs(&[]).unwrap();
+    let list = Element::new(Role::List, "项目列表")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(8.0)
+        .width(120.0)
+        .height(104.0)
+        .states(AxStates::MULTISELECTABLE)
+        .push(
+            Element::new(Role::ListItem, "FormaUI Core")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Harness")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "FormaUI Shell")
+                .width(104.0)
+                .height(24.0)
+                .states(AxStates::SELECTED),
+        );
+    let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+    update(&mut engine, &mut mounted, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let ts_engine = runtime.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "多选联动:两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("selected: [\"@e2\", \"@e4\"], multiselectable: true }"),
+        "{rust}"
+    );
 }
 
 // 对拍 M9:语义容器(列表与子项)两侧都进紧凑锚点,渲染全文一致(规范 §7.3 样例的 listbox 条目)。

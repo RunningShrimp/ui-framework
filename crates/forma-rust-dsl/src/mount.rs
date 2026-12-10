@@ -33,6 +33,25 @@ pub struct Semantic {
     pub states: AxStates,
 }
 
+/// 把 `mount`/`update` 收集的语义登记进无障碍树并收口选择联动(宿主侧接线面,
+/// core-engine §4.1 P7 之前;AX-M19 详设 §2.5)。
+///
+/// 列表容器声明了 `MULTISELECTABLE` 时子项选中位累加,否则每个列表只保留
+/// 文档序第一个带选中位的子项——声明面与工具面(`patch_nodes`)共用引擎的
+/// 同一条不变量,不在列表内的节点保持原始状态位语义。
+pub fn sync_semantics(engine: &mut FrameEngine, semantics: &[Semantic]) -> Result<(), FormaError> {
+    for semantic in semantics {
+        engine
+            .ax
+            .register(semantic.node, semantic.role, &semantic.name)?;
+        if !semantic.states.is_empty() {
+            engine.ax.update_states(semantic.node, semantic.states)?;
+        }
+    }
+    engine.normalize_selections()?;
+    Ok(())
+}
+
 /// 行动绑定(名字 → 节点;宿主用 [`bind`] 挂点击闭包)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ActionRef {
@@ -1220,5 +1239,90 @@ mod tests {
         let button = engine.styles.get(&nodes[1]).unwrap();
         assert_eq!(button.align_items, Some(AlignItems::Center));
         assert_eq!(button.justify_content, Some(JustifyContent::Center));
+    }
+
+    // AX-M19:语义接线面收口选择联动——单选列表只留文档序第一项。
+    #[test]
+    fn sync_semantics_keeps_one_selected_item_in_single_select_lists() {
+        let mut engine = engine();
+        let list = Element::new(Role::List, "项目列表")
+            .direction(Direction::Column)
+            .width(120.0)
+            .height(80.0)
+            .push(
+                Element::new(Role::ListItem, "甲")
+                    .width(104.0)
+                    .height(24.0)
+                    .states(AxStates::SELECTED),
+            )
+            .push(
+                Element::new(Role::ListItem, "乙")
+                    .width(104.0)
+                    .height(24.0)
+                    .states(AxStates::SELECTED),
+            );
+        let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+        let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+
+        let node = |name: &str| {
+            mounted
+                .semantics
+                .iter()
+                .find(|semantic| semantic.name == name)
+                .map(|semantic| semantic.node)
+                .unwrap()
+        };
+        assert_eq!(
+            engine.selection(node("项目列表")).unwrap(),
+            vec![node("甲")]
+        );
+        assert!(
+            !engine
+                .ax
+                .states(node("乙"))
+                .unwrap()
+                .intersects(AxStates::SELECTED)
+        );
+    }
+
+    // AX-M19:多选容器声明后,子项选中位全部保留并按文档序回传。
+    #[test]
+    fn sync_semantics_accumulates_in_multiselectable_lists() {
+        let mut engine = engine();
+        let list = Element::new(Role::List, "项目列表")
+            .direction(Direction::Column)
+            .width(120.0)
+            .height(80.0)
+            .states(AxStates::MULTISELECTABLE)
+            .push(
+                Element::new(Role::ListItem, "甲")
+                    .width(104.0)
+                    .height(24.0)
+                    .states(AxStates::SELECTED),
+            )
+            .push(
+                Element::new(Role::ListItem, "乙")
+                    .width(104.0)
+                    .height(24.0)
+                    .states(AxStates::SELECTED),
+            );
+        let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+        let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+
+        let node = |name: &str| {
+            mounted
+                .semantics
+                .iter()
+                .find(|semantic| semantic.name == name)
+                .map(|semantic| semantic.node)
+                .unwrap()
+        };
+        assert!(engine.is_multiselectable(node("项目列表")).unwrap());
+        assert_eq!(
+            engine.selection(node("项目列表")).unwrap(),
+            vec![node("甲"), node("乙")]
+        );
     }
 }

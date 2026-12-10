@@ -21,7 +21,9 @@ pub mod mount;
 pub mod scope;
 pub mod view;
 
-pub use mount::{ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, update};
+pub use mount::{
+    ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, sync_semantics, update,
+};
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{
     AgentActionTool, Align, Button, Checkbox, Direction, Element, Input, Justify, Radio, Text,
@@ -33,7 +35,7 @@ pub mod prelude {
     pub use super::{
         ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction, Element,
         Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind, View, bind, mount,
-        update,
+        sync_semantics, update,
     };
     pub use forma_engine::FrameEngine;
     pub use forma_kernel::{FormaError, RiskTier, Role};

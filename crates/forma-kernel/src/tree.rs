@@ -130,6 +130,35 @@ impl NodeArena {
         Ok(self.children_raw(id))
     }
 
+    /// 语义子项(core-engine §7.3;AX-M12/AX-M19):`parent` 下按文档序的最近语义后代。
+    ///
+    /// `is_semantic` 由调用方按自己的登记表回答「这个节点算不算语义边界」。
+    /// 算语义边界的**直接**子节点即语义子项;不算的子节点(匿名包装层)透明,
+    /// 取它下面最近的语义后代;`parent` 自身不计。节点树无环,每个节点至多访问一次。
+    ///
+    /// 语义接口返回 owned `Vec`(Flat Rust:公共 API 禁借用生命周期)。
+    pub fn semantic_children(
+        &self,
+        parent: NodeId,
+        mut is_semantic: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<NodeId>, FormaError> {
+        let _ = self.row(parent)?;
+        let mut out = Vec::new();
+        // 逆序入栈再弹栈 = 左右顺序;与紧凑投影此前的遍历一致。
+        let mut stack = self.children_raw(parent);
+        stack.reverse();
+        while let Some(child) = stack.pop() {
+            if is_semantic(child) {
+                out.push(child);
+                continue;
+            }
+            let mut wrapped = self.children_raw(child);
+            wrapped.reverse();
+            stack.extend(wrapped);
+        }
+        Ok(out)
+    }
+
     /// `maybe_ancestor` 是否为 `node` 的祖先(或同一节点)。
     ///
     /// 句柄失效按"否"处理(与 [`Self::row`] 的严格校验互补,供成环检测短路)。
@@ -521,5 +550,28 @@ mod tests {
         let flags = arena.flags(node).unwrap();
         assert!(!flags.needs_repaint());
         assert!(flags.needs_text_shaping());
+    }
+
+    #[test]
+    fn semantic_children_skips_unregistered_wrappers() {
+        // root → [a, wrap → (w1, w2), b];wrap 自身不算语义边界。
+        let mut arena = NodeArena::new();
+        let root = arena.create_node();
+        let a = arena.create_node();
+        let wrap = arena.create_node();
+        let w1 = arena.create_node();
+        let w2 = arena.create_node();
+        let b = arena.create_node();
+        for node in [a, wrap, b] {
+            arena.insert_child(root, node, InsertPos::Append).unwrap();
+        }
+        for node in [w1, w2] {
+            arena.insert_child(wrap, node, InsertPos::Append).unwrap();
+        }
+        let semantic = [a, w1, w2, b];
+        let children = arena
+            .semantic_children(root, |node| semantic.contains(&node))
+            .unwrap();
+        assert_eq!(children, vec![a, w1, w2, b]);
     }
 }

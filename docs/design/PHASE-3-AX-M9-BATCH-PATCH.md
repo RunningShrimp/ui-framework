@@ -43,6 +43,11 @@
 | `readonly` / `writable` | `READONLY` | ✅ |
 | `multiselectable` / `single-select` | `MULTISELECTABLE` | ✅ |
 
+> **补充(AX-M19,2026-12-10)**:目标在列表容器内时 `selected` 不再是纯位运算——单选列表里
+> 选中一个子项会清掉兄弟子项的 `SELECTED`;`multiselectable` / `single-select` 只接受
+> `list` 角色目标;容器另接受 `selected: "@eN" | ["@eN"] | null` 整体读写选择集合。
+> 详见 `PHASE-3-AX-M19-SELECTION-LINKAGE.md` §2.4。
+
 > ~~`@eN` 锚点只覆盖交互角色与 `Heading`（`compact::is_anchor`），所以 `patch_nodes` 的目标
 > 只能是这类节点；非锚点节点（如纯 `ListItem`）不可作 `target`，这是紧凑投影的既有边界。~~
 >

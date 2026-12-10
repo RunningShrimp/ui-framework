@@ -46,7 +46,7 @@
 | 工具 | 语义容器作为目标时的行为 |
 | --- | --- |
 | `inspect_node` | 正常返回角色、名字与 `bounds`(几何取自 `cache.final_layout`,与是否带 `hit_rect` 无关) |
-| `patch_nodes` 状态补丁 | 可写条目状态位(`selected`/`disabled`/…),两阶段校验与整批原子性不变 |
+| `patch_nodes` 状态补丁 | 可写条目状态位(`selected`/`disabled`/…),两阶段校验与整批原子性不变;AX-M19 起列表的选择走联动,容器另接受 `selected` 引用补丁 |
 | `patch_nodes` 文本补丁 | 写在目标节点**自身**的叶文本上,不递归改子节点——与交互节点的既有行为一致;容器带子文本节点时,改子节点文本应寻址子节点或走前端数据更新 |
 | `dispatch_input` | `at` 缺省取节点中心(`node_center` 经 `final_layout`),容器有布局盒即可派发 |
 

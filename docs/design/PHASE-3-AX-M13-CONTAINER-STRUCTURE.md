@@ -44,6 +44,7 @@
 
 - 语义子项中**恰有一个**带 `SELECTED` 状态位时输出,K 是该子项的 eid。
 - 0 个或 ≥2 个(多选)时省略;多选信息由各子项自身的 `selected: true` 表达(规范只有 `multiselectable` 状态位,没有多引用样例)。
+  - **更正(AX-M19,2026-12-10)**:容器声明了 `MULTISELECTABLE` 时现输出数组引用 `selected: ["@e2", "@e4"]`(最多 8 个,其余以 `selected_more` 计数),单引用仍只在未声明多选且恰有一个选中子项时输出。上句「≥2 个时省略」只对未声明多选的容器成立。详见 `PHASE-3-AX-M19-SELECTION-LINKAGE.md` §2.2。
 - 引用目标必须在本快照内已发布:截断导致目标未发布时不输出悬空引用。
 - 容器条目自身若同时带 `SELECTED` 状态位,引用存在时不再重复输出 `selected: true`(同一行不能出现两个 `selected` 键)。
 
@@ -114,6 +115,6 @@ eid 仍是「全部锚点按 `NodeId` 顺序」的序号(不截断、不分视�
 
 ## 6. 未做(登记)
 
-- 多选容器的引用表达:规范只有 `multiselectable` 状态位,没有多引用样例;当前靠子项自身的 `selected: true`。
+- ~~多选容器的引用表达:规范只有 `multiselectable` 状态位,没有多引用样例;当前靠子项自身的 `selected: true`。~~ **更正(AX-M19,2026-12-10)**:已由 `PHASE-3-AX-M19-SELECTION-LINKAGE.md` 落地——数组引用、`selected_more` 与选择联动;本条不再是未做项。
 - `Navigation` / `TabPanel` / `Dialog` 的条目计数:规范样例未给,暂不输出。
 - `forma inspect --compact --max-nodes 80`(CLI 的 `--max-nodes`):属 PHASE-7 CLI 里程碑,尚未开始。

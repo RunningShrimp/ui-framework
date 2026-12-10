@@ -1,6 +1,6 @@
 //! 工具目录与确定性分发(Phase 3 详设 §3/§4/§6):五工具 + `untrusted_text` 封装。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use forma_design::dlp::{self, DefaultPack};
 use forma_design::environment::{
@@ -142,8 +142,8 @@ watermark.",
             ),
             tool_spec(
                 TOOL_PATCH_NODES,
-                "Apply a batch of text/state/intent patches by @eN; validates all items before applying; destructive intent cannot be downgraded.",
-                r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"},"intent":{"type":"string"}},"required":["target"]}}},"required":["patches"]}"#,
+                "Apply a batch of text/state/intent patches by @eN; validates all items before applying; destructive intent cannot be downgraded. In a list container `state: selected` moves (single-select) or accumulates (multiselectable) the selection, and a list's own `selected` takes \"@eN\", [\"@eN\"] or null; returns `applied` plus `selection` per touched list.",
+                r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"},"intent":{"type":"string"},"selected":{}},"required":["target"]}}},"required":["patches"]}"#,
                 RiskTier::ReversibleMutation,
             ),
             tool_spec(
@@ -238,6 +238,8 @@ fn tool_spec(name: &str, description: &str, schema: &str, risk: RiskTier) -> Age
 /// `patch_nodes` 实现(两阶段):先全量校验目标与参数,再统一应用;任何一条非法
 /// 整批拒绝,不产生半批生效。文本补丁保留既有叶子的字号/字重/行高(无则 Body 档
 /// 默认 14/400/20);状态补丁按 checked/unchecked/disabled/enabled 增删位。
+/// 选择位与多选位走引擎联动(AX-M19 §2.4):列表容器内子项的 `selected` 在单选容器里
+/// 互斥、多选容器里累加;容器的 `selected` 引用补丁整体替换选择集合。
 fn patch_nodes(
     ctx: &mut AxContext<'_>,
     payload: &PayloadValue,
@@ -269,13 +271,32 @@ fn patch_nodes(
             node: NodeId,
             intent: ActionIntent,
         },
+        /// 子项选择(AX-M19):最近锚点祖先是列表容器时走 `set_selection`。
+        Selection {
+            node: NodeId,
+            selected: bool,
+        },
+        /// 容器引用补丁(AX-M19):整体替换容器的选择集合。
+        ContainerSelection {
+            container: NodeId,
+            items: Vec<NodeId>,
+        },
+        /// 容器模式切换(AX-M19):多选位走 `set_multiselectable`。
+        Multiselectable {
+            container: NodeId,
+            on: bool,
+        },
     }
 
+    // 本批触及的选择容器(AX-M19:`selection` 回传用)与单选容器的批内打点计数。
+    let mut touched_containers: BTreeSet<NodeId> = BTreeSet::new();
+    let mut single_select_picks: BTreeMap<NodeId, usize> = BTreeMap::new();
     let mut steps: Vec<Step> = Vec::with_capacity(patches.len() * 3);
     for item in patches {
         let item = as_map(item)?;
         let eid = parse_eid(require_str(item, "target")?)?;
         let node = node_for_eid(ctx, eid)?;
+        let role = ctx.engine.ax.role(node)?;
         let mut touched = false;
         if let Some(text) = param_str(item, "text") {
             steps.push(Step::Text {
@@ -287,14 +308,68 @@ fn patch_nodes(
         if let Some(state) = param_str(item, "state") {
             let (bit, set) =
                 state_bit(state).ok_or_else(|| denied(format!("unknown state `{state}`")))?;
-            steps.push(Step::State { node, bit, set });
+            if role == Role::List && bit == AxStates::SELECTED {
+                // AX-M19 §2.4 规则 3:容器自身的选中位没有语义,选择集合由子项表达。
+                return Err(denied(format!(
+                    "`@e{eid}` is a list container; patch it with `selected`, not a state bit"
+                )));
+            }
+            if role == Role::List && bit == AxStates::MULTISELECTABLE {
+                if !set {
+                    let selected = ctx.engine.selection(node)?.len();
+                    if selected > 1 {
+                        return Err(denied(format!(
+                            "`@e{eid}` has {selected} selected items; clear them before `single-select`"
+                        )));
+                    }
+                }
+                touched_containers.insert(node);
+                steps.push(Step::Multiselectable {
+                    container: node,
+                    on: set,
+                });
+            } else if let Some(container) = ctx.engine.selection_container(node)?
+                && bit == AxStates::SELECTED
+            {
+                if set && !ctx.engine.is_multiselectable(container)? {
+                    let picks = single_select_picks.entry(container).or_insert(0);
+                    *picks += 1;
+                    if *picks > 1 {
+                        return Err(denied(format!(
+                            "`@e{}` is single-select; select one item per batch",
+                            eid_label(ctx, container).trim_start_matches("@e")
+                        )));
+                    }
+                }
+                touched_containers.insert(container);
+                steps.push(Step::Selection {
+                    node,
+                    selected: set,
+                });
+            } else {
+                steps.push(Step::State { node, bit, set });
+            }
+            touched = true;
+        }
+        if let Some(value) = item.get("selected") {
+            if role != Role::List {
+                return Err(denied(format!(
+                    "`@e{eid}` is not a list container; `selected` references patch the container"
+                )));
+            }
+            let items = parse_selection_refs(ctx, node, value, eid)?;
+            touched_containers.insert(node);
+            steps.push(Step::ContainerSelection {
+                container: node,
+                items,
+            });
             touched = true;
         }
         if let Some(raw) = param_str(item, "intent") {
             let intent =
                 parse_intent(raw).ok_or_else(|| denied(format!("unknown intent `{raw}`")))?;
             // AX-M15 §3.2:意图只对能承载动作的角色有意义。
-            if !carries_action_intent(ctx.engine.ax.role(node)?) {
+            if !carries_action_intent(role) {
                 return Err(denied(format!(
                     "`@e{eid}` cannot carry an action intent (role is not an action node)"
                 )));
@@ -341,6 +416,13 @@ fn patch_nodes(
                 };
                 ctx.engine.ax.update_states(node, next)?;
             }
+            Step::Selection { node, selected } => ctx.engine.set_selection(node, selected)?,
+            Step::ContainerSelection { container, items } => {
+                ctx.engine.replace_selection(container, &items)?;
+            }
+            Step::Multiselectable { container, on } => {
+                ctx.engine.set_multiselectable(container, on)?;
+            }
             Step::Intent { node, intent } => {
                 // 与 TS 宿主、Rust DSL 同一不变量:Primary 等价于「表中无条目」。
                 if intent == ActionIntent::Primary {
@@ -352,10 +434,78 @@ fn patch_nodes(
         }
     }
     ctx.engine.invalidate_layout();
-    Ok(PayloadValue::Map(BTreeMap::from([(
-        "applied".to_owned(),
-        PayloadValue::Num(f64::from(applied)),
-    )])))
+    // AX-M19 §2.4:`selection` 回传本批触及的每个选择容器应用后仍选中的子项引用。
+    let mut selection = BTreeMap::new();
+    for container in touched_containers {
+        let refs = ctx
+            .engine
+            .selection(container)?
+            .into_iter()
+            .filter_map(|item| eid_ref(ctx, item))
+            .map(PayloadValue::Str)
+            .collect();
+        selection.insert(eid_label(ctx, container), PayloadValue::List(refs));
+    }
+    Ok(PayloadValue::Map(BTreeMap::from([
+        ("applied".to_owned(), PayloadValue::Num(f64::from(applied))),
+        ("selection".to_owned(), PayloadValue::Map(selection)),
+    ])))
+}
+
+/// 节点在当前紧凑投影里的 `@eN`(AX-M19:拒绝文案与 `selection` 回传用;未发布的
+/// 节点没有引用,回退为内部 id,文案里已带「不是容器」之类的上下文)。
+fn eid_label(ctx: &AxContext<'_>, node: NodeId) -> String {
+    eid_ref(ctx, node).unwrap_or_else(|| format!("node ({}, {})", node.index, node.generation))
+}
+
+/// 已发布节点的 `@eN` 引用;未发布的节点没有引用(与紧凑投影同源,AX-M19)。
+fn eid_ref(ctx: &AxContext<'_>, node: NodeId) -> Option<String> {
+    ctx.engine
+        .compact_snapshot()
+        .nodes
+        .iter()
+        .find(|entry| entry.node == node)
+        .map(|entry| format!("@e{}", entry.eid))
+}
+
+/// `selected` 引用补丁的取值(AX-M19 §2.4):`"@e5"`、`["@e5", "@e7"]` 或 `null`。
+/// 引用必须指向该容器的语义子项;单选容器一次只能选一项。
+fn parse_selection_refs(
+    ctx: &AxContext<'_>,
+    container: NodeId,
+    value: &PayloadValue,
+    eid: u32,
+) -> Result<Vec<NodeId>, FormaError> {
+    let invalid = || denied("`selected` takes \"@eN\", an array of \"@eN\", or null");
+    let raw: Vec<&str> = match value {
+        PayloadValue::Null => Vec::new(),
+        PayloadValue::Str(text) => vec![text.as_str()],
+        PayloadValue::List(items) => items
+            .iter()
+            .map(|item| match item {
+                PayloadValue::Str(text) => Ok(text.as_str()),
+                _ => Err(invalid()),
+            })
+            .collect::<Result<_, _>>()?,
+        _ => return Err(invalid()),
+    };
+    let mut items = Vec::with_capacity(raw.len());
+    for text in raw {
+        let item_eid = parse_eid(text)?;
+        let item = node_for_eid(ctx, item_eid)?;
+        if !ctx.engine.selection_items(container)?.contains(&item) {
+            return Err(denied(format!(
+                "`@e{item_eid}` is not an item of `@e{eid}`"
+            )));
+        }
+        items.push(item);
+    }
+    if items.len() > 1 && !ctx.engine.is_multiselectable(container)? {
+        return Err(denied(format!(
+            "`@e{eid}` is single-select; patch `state: \"multiselectable\"` first or select one item"
+        )));
+    }
+    Ok(items)
 }
 
 /// 补丁可写的状态名 → (位, 置位/清位)。覆盖语义树里可安全批量切换的共识位;
@@ -4776,5 +4926,352 @@ mod tests {
             .filter(|v| v.invariant == "EI-04")
             .collect();
         assert!(ei04.is_empty(), "{ei04:?}");
+    }
+
+    // AX-M19:根为列表容器 @e1,三个列表项 @e2/@e3/@e4;根下第一个匿名盒子不占引用。
+    fn list_tree(engine: &mut FrameEngine, multiselectable: bool) -> NodeId {
+        let (root, b) = sample_tree(engine);
+        let mut items = vec![b];
+        for _ in 0..2 {
+            let item = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(root, item, InsertPos::Append)
+                .unwrap();
+            engine.styles.insert(
+                item,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(50.0),
+                        height: forma_layout::Dimension::length(50.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+            items.push(item);
+        }
+        engine.ax.register(root, Role::List, "选项").unwrap();
+        for (item, name) in items.iter().zip(["甲", "乙", "丙"]) {
+            engine.ax.register(*item, Role::ListItem, name).unwrap();
+        }
+        if multiselectable {
+            engine
+                .ax
+                .update_states(root, AxStates::MULTISELECTABLE)
+                .unwrap();
+        }
+        root
+    }
+
+    fn item(pairs: &[(&str, PayloadValue)]) -> PayloadValue {
+        map(pairs)
+    }
+
+    fn state_patch(target: &str, state: &str) -> PayloadValue {
+        item(&[
+            ("target", PayloadValue::Str(target.into())),
+            ("state", PayloadValue::Str(state.into())),
+        ])
+    }
+
+    fn refs_patch(target: &str, selected: PayloadValue) -> PayloadValue {
+        item(&[
+            ("target", PayloadValue::Str(target.into())),
+            ("selected", selected),
+        ])
+    }
+
+    fn call_list_patch(
+        graph: &ReactiveGraph,
+        engine: &mut FrameEngine,
+        root: NodeId,
+        patches: Vec<PayloadValue>,
+    ) -> Result<PayloadValue, FormaError> {
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server.call(
+            &mut ctx,
+            TOOL_PATCH_NODES,
+            &map(&[("patches", PayloadValue::List(patches))]),
+        )
+    }
+
+    /// `patch_nodes` 回传里某个容器的选择集合(`selection["@eN"]`)。
+    fn selection_of(out: &PayloadValue, container: &str) -> Vec<String> {
+        let PayloadValue::Map(values) = out else {
+            panic!("object expected, got {out:?}");
+        };
+        let Some(PayloadValue::Map(selection)) = values.get("selection") else {
+            panic!("`selection` object expected, got {out:?}");
+        };
+        match selection.get(container) {
+            Some(PayloadValue::List(refs)) => refs
+                .iter()
+                .map(|r| match r {
+                    PayloadValue::Str(text) => text.clone(),
+                    other => panic!("string reference expected, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("`selection[{container}]` expected, got {other:?}"),
+        }
+    }
+
+    fn list_line(engine: &mut FrameEngine, graph: &ReactiveGraph, root: NodeId) -> String {
+        engine.tick(graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[])).unwrap();
+        let PayloadValue::Map(values) = out else {
+            panic!("object expected");
+        };
+        let Some(PayloadValue::Str(text)) = values.get("untrusted_text") else {
+            panic!("untrusted_text expected");
+        };
+        text.lines()
+            .find(|line| line.contains("role: list"))
+            .unwrap_or_else(|| panic!("list line missing in {text}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn patch_nodes_item_selection_moves_inside_a_single_select_list() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = list_tree(&mut engine, false);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let first = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e2", "selected")],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&first, "@e1"), vec!["@e2"]);
+        let second = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e3", "selected")],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&second, "@e1"), vec!["@e3"]);
+        let line = list_line(&mut engine, &graph, root);
+        assert!(line.contains("count: 3, selected: \"@e3\""), "{line}");
+    }
+
+    #[test]
+    fn patch_nodes_container_references_replace_the_selection_set() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = list_tree(&mut engine, true);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let picked = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![
+                state_patch("@e2", "selected"),
+                state_patch("@e4", "selected"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&picked, "@e1"), vec!["@e2", "@e4"]);
+        let line = list_line(&mut engine, &graph, root);
+        assert!(
+            line.contains("selected: [\"@e2\", \"@e4\"], multiselectable: true"),
+            "{line}"
+        );
+        let replaced = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![refs_patch("@e1", PayloadValue::Str("@e3".into()))],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&replaced, "@e1"), vec!["@e3"]);
+        let cleared = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![refs_patch("@e1", PayloadValue::Null)],
+        )
+        .unwrap();
+        assert!(selection_of(&cleared, "@e1").is_empty());
+        let line = list_line(&mut engine, &graph, root);
+        assert!(!line.contains("selected:"), "{line}");
+    }
+
+    #[test]
+    fn patch_nodes_multiselectable_state_switches_the_list_mode() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = list_tree(&mut engine, false);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e2", "selected")],
+        )
+        .unwrap();
+        let switched = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e1", "multiselectable")],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&switched, "@e1"), vec!["@e2"]);
+        call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e3", "selected")],
+        )
+        .unwrap();
+        let line = list_line(&mut engine, &graph, root);
+        assert!(
+            line.contains("selected: [\"@e2\", \"@e3\"], multiselectable: true"),
+            "{line}"
+        );
+        // 已有两项选中时切回单选:整批拒绝,选择集合不变。
+        let err = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![
+                state_patch("@e1", "single-select"),
+                state_patch("@e2", "unselected"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            denied_reason(Err(err)),
+            "`@e1` has 2 selected items; clear them before `single-select`"
+        );
+        call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e2", "unselected")],
+        )
+        .unwrap();
+        let back = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e1", "single-select")],
+        )
+        .unwrap();
+        assert_eq!(selection_of(&back, "@e1"), vec!["@e3"]);
+        let line = list_line(&mut engine, &graph, root);
+        assert!(line.contains("selected: \"@e3\""), "{line}");
+        assert!(!line.contains("multiselectable"), "{line}");
+    }
+
+    #[test]
+    fn patch_nodes_rejects_invalid_selection_patches_for_the_whole_batch() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = list_tree(&mut engine, true);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![
+                state_patch("@e2", "selected"),
+                state_patch("@e3", "selected"),
+            ],
+        )
+        .unwrap();
+        let cases: Vec<(Vec<PayloadValue>, &str)> = vec![
+            (
+                vec![refs_patch("@e2", PayloadValue::Str("@e3".into()))],
+                "`@e2` is not a list container; `selected` references patch the container",
+            ),
+            (
+                vec![refs_patch("@e1", PayloadValue::Str("@e1".into()))],
+                "`@e1` is not an item of `@e1`",
+            ),
+            (
+                vec![refs_patch("@e1", PayloadValue::Num(1.0))],
+                "`selected` takes \"@eN\", an array of \"@eN\", or null",
+            ),
+            (
+                vec![
+                    state_patch("@e1", "selected"),
+                    state_patch("@e4", "selected"),
+                ],
+                "`@e1` is a list container; patch it with `selected`, not a state bit",
+            ),
+        ];
+        for (patches, want) in cases {
+            let err = call_list_patch(&graph, &mut engine, root, patches).unwrap_err();
+            assert_eq!(denied_reason(Err(err)), want);
+            // 整批拒绝:已选集合不变,同批里合法的子项补丁也不生效。
+            assert_eq!(engine.selection(root).unwrap().len(), 2);
+            assert!(
+                !engine
+                    .ax
+                    .states(engine.selection_items(root).unwrap()[2])
+                    .unwrap()
+                    .intersects(AxStates::SELECTED)
+            );
+        }
+        // 单选容器:一次选多项、同批两次打点都拒绝。
+        call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![state_patch("@e3", "unselected")],
+        )
+        .unwrap();
+        engine.set_multiselectable(root, false).unwrap();
+
+        let many = PayloadValue::List(vec![
+            PayloadValue::Str("@e2".into()),
+            PayloadValue::Str("@e3".into()),
+        ]);
+        let err =
+            call_list_patch(&graph, &mut engine, root, vec![refs_patch("@e1", many)]).unwrap_err();
+        assert_eq!(
+            denied_reason(Err(err)),
+            "`@e1` is single-select; patch `state: \"multiselectable\"` first or select one item"
+        );
+        let err = call_list_patch(
+            &graph,
+            &mut engine,
+            root,
+            vec![
+                state_patch("@e2", "selected"),
+                state_patch("@e3", "selected"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            denied_reason(Err(err)),
+            "`@e1` is single-select; select one item per batch"
+        );
     }
 }

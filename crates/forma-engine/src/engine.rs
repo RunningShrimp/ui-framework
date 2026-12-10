@@ -14,7 +14,7 @@ use forma_kernel::{
     DirtyFlags, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
     LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
     RecordedSceneFrame, Rect, RenderBackend, ResolvedTokenSet, Role, SceneItem, VirtualClock,
-    run_layout_passes,
+    is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -1968,6 +1968,208 @@ impl FrameEngine {
     #[must_use]
     pub fn compact_snapshot(&self) -> CompactSnapshot {
         render_compact_from(&self.tree, &self.ax, None, |node| self.hit_rect(node))
+    }
+
+    /// 节点的选择容器(AX-M19 详设 §2.3):最近的锚点祖先恰为 `Role::List` 时返回它。
+    ///
+    /// 未登记的节点与已登记但不是锚点的节点(`generic`/`text`)透明;先遇到其他
+    /// 锚点角色即不属于列表选择,返回 `None`。
+    pub fn selection_container(&self, node: NodeId) -> Result<Option<NodeId>, FormaError> {
+        let mut cursor = self.tree.parent(node)?;
+        while let Some(ancestor) = cursor {
+            if let Ok(role) = self.ax.role(ancestor)
+                && is_anchor(role)
+            {
+                return Ok((role == Role::List).then_some(ancestor));
+            }
+            cursor = self.tree.parent(ancestor)?;
+        }
+        Ok(None)
+    }
+
+    /// 选择容器的语义子项(文档序;与紧凑投影同一口径,见
+    /// [`NodeArena::semantic_children`])。容器不是 `list` 角色时 `InvalidOperation`。
+    pub fn selection_items(&self, container: NodeId) -> Result<Vec<NodeId>, FormaError> {
+        self.require_list(container)?;
+        self.tree.semantic_children(container, |node| {
+            self.ax.is_registered(node) && self.ax.role(node).is_ok_and(is_anchor)
+        })
+    }
+
+    /// 选择容器当前选中的语义子项(文档序)。
+    pub fn selection(&self, container: NodeId) -> Result<Vec<NodeId>, FormaError> {
+        Ok(self
+            .selection_items(container)?
+            .into_iter()
+            .filter(|item| {
+                self.ax
+                    .states(*item)
+                    .is_ok_and(|states| states.intersects(AxStates::SELECTED))
+            })
+            .collect())
+    }
+
+    /// 选择容器是否多选(`multiselectable` 状态位)。
+    pub fn is_multiselectable(&self, container: NodeId) -> Result<bool, FormaError> {
+        self.require_list(container)?;
+        Ok(self
+            .ax
+            .states(container)?
+            .intersects(AxStates::MULTISELECTABLE))
+    }
+
+    /// 切换选择容器的单选/多选模式。
+    ///
+    /// 单选化时已有多个选中子项则拒绝(`InvalidOperation`):不替应用决定保留哪一个,
+    /// 只加保护不减保护(与 AX-M15 同一取向)。
+    pub fn set_multiselectable(
+        &mut self,
+        container: NodeId,
+        multiselectable: bool,
+    ) -> Result<(), FormaError> {
+        self.require_list(container)?;
+        if !multiselectable {
+            let selected = self.selection(container)?.len();
+            if selected > 1 {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "list ({}, {}) has {selected} selected items; clear them before making it single-select",
+                        container.index, container.generation
+                    ),
+                });
+            }
+        }
+        let current = self.ax.states(container)?;
+        let next = if multiselectable {
+            current.union(AxStates::MULTISELECTABLE)
+        } else {
+            current.minus(AxStates::MULTISELECTABLE)
+        };
+        self.ax.update_states(container, next)
+    }
+
+    /// 选中或取消选中一个节点(选择联动的唯一写入口)。
+    ///
+    /// 节点属于单选列表且 `selected` 时,先清掉兄弟语义子项的选中位——选择是
+    /// **移动**而不是叠加;多选列表只改自身;没有列表祖先时只写自身状态位。
+    pub fn set_selection(&mut self, node: NodeId, selected: bool) -> Result<(), FormaError> {
+        if selected
+            && let Some(container) = self.selection_container(node)?
+            && !self.is_multiselectable(container)?
+        {
+            for item in self.selection(container)? {
+                if item == node {
+                    continue;
+                }
+                let current = self.ax.states(item)?;
+                self.ax
+                    .update_states(item, current.minus(AxStates::SELECTED))?;
+            }
+        }
+        let current = self.ax.states(node)?;
+        let next = if selected {
+            current.union(AxStates::SELECTED)
+        } else {
+            current.minus(AxStates::SELECTED)
+        };
+        self.ax.update_states(node, next)
+    }
+
+    /// 整体替换选择容器的选中集合(文档序落位,未列出的子项取消选中)。
+    ///
+    /// `items` 必须都是该容器的语义子项;单选容器至多一项。违者 `InvalidOperation`,
+    /// 且不写入任何位。
+    pub fn replace_selection(
+        &mut self,
+        container: NodeId,
+        items: &[NodeId],
+    ) -> Result<(), FormaError> {
+        self.require_list(container)?;
+        if items.len() > 1 && !self.is_multiselectable(container)? {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "list ({}, {}) is single-select; make it multiselectable first",
+                    container.index, container.generation
+                ),
+            });
+        }
+        let children = self.selection_items(container)?;
+        if let Some(outsider) = items.iter().find(|item| !children.contains(item)) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "node ({}, {}) is not an item of list ({}, {})",
+                    outsider.index, outsider.generation, container.index, container.generation
+                ),
+            });
+        }
+        for item in children {
+            let selected = items.contains(&item);
+            let current = self.ax.states(item)?;
+            let next = if selected {
+                current.union(AxStates::SELECTED)
+            } else {
+                current.minus(AxStates::SELECTED)
+            };
+            if next != current {
+                self.ax.update_states(item, next)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 声明式同步后的归一:单选列表有多个选中子项时按文档序保留第一个。
+    ///
+    /// 返回清除掉的选中位个数;多选列表不动。前端可以在创建节点时看不到容器
+    /// (先建后挂),归一放在声明完成的同步点,不做逐帧扫描(AX-M19 详设 §2.3)。
+    pub fn normalize_selection(&mut self, container: NodeId) -> Result<usize, FormaError> {
+        self.require_list(container)?;
+        if self.is_multiselectable(container)? {
+            return Ok(0);
+        }
+        let mut cleared = 0usize;
+        let mut kept = false;
+        for item in self.selection_items(container)? {
+            let states = self.ax.states(item)?;
+            if !states.intersects(AxStates::SELECTED) {
+                continue;
+            }
+            if !kept {
+                kept = true;
+                continue;
+            }
+            self.ax
+                .update_states(item, states.minus(AxStates::SELECTED))?;
+            cleared += 1;
+        }
+        Ok(cleared)
+    }
+
+    /// 对全部已登记的 `list` 容器执行 [`Self::normalize_selection`],返回清除总数。
+    pub fn normalize_selections(&mut self) -> Result<usize, FormaError> {
+        let lists: Vec<NodeId> = self
+            .ax
+            .entries()
+            .filter(|(_, entry)| entry.role == Role::List)
+            .map(|(node, _)| node)
+            .collect();
+        let mut cleared = 0usize;
+        for list in lists {
+            cleared += self.normalize_selection(list)?;
+        }
+        Ok(cleared)
+    }
+
+    /// 选择容器参数校验:不是 `list` 角色即 `InvalidOperation`。
+    fn require_list(&self, container: NodeId) -> Result<(), FormaError> {
+        if self.ax.role(container) == Ok(Role::List) {
+            return Ok(());
+        }
+        Err(FormaError::InvalidOperation {
+            reason: format!(
+                "node ({}, {}) is not a list container",
+                container.index, container.generation
+            ),
+        })
     }
 
     /// 回读最近一帧像素(全帧);后端不支持时返回 `CapabilityDenied`。
@@ -5191,5 +5393,134 @@ mod tests {
         let mut ring_like_fills = scene_rects(&scene, tokens.get(ColorRole::FocusRing)).into_iter();
         // 按钮底色块与环令牌同色,只应出现底色这一块,不再有四条环。
         assert!(ring_like_fills.all(|rect| rect.width == 50.0 && rect.height == 50.0));
+    }
+
+    // AX-M19:列表容器下三个列表项,项外套一层匿名包装(未登记,对语义透明)。
+    fn list_tree(engine: &mut FrameEngine, multiselectable: bool) -> (NodeId, NodeId, Vec<NodeId>) {
+        let root = engine.tree.create_node();
+        let list = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, list, InsertPos::Append)
+            .unwrap();
+        engine.ax.register(list, Role::List, "项目列表").unwrap();
+        if multiselectable {
+            engine
+                .ax
+                .update_states(list, AxStates::MULTISELECTABLE)
+                .unwrap();
+        }
+        let mut items = Vec::new();
+        for name in ["甲", "乙", "丙"] {
+            let wrap = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(list, wrap, InsertPos::Append)
+                .unwrap();
+            let item = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(wrap, item, InsertPos::Append)
+                .unwrap();
+            engine.ax.register(item, Role::ListItem, name).unwrap();
+            items.push(item);
+        }
+        (root, list, items)
+    }
+
+    #[test]
+    fn set_selection_is_exclusive_in_single_select_lists() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, list, items) = list_tree(&mut engine, false);
+        engine.set_selection(items[0], true).unwrap();
+        engine.set_selection(items[1], true).unwrap();
+        assert_eq!(engine.selection(list).unwrap(), vec![items[1]]);
+    }
+
+    #[test]
+    fn set_selection_accumulates_in_multiselectable_lists() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, list, items) = list_tree(&mut engine, true);
+        assert_eq!(engine.selection_container(items[0]).unwrap(), Some(list));
+        engine.set_selection(items[0], true).unwrap();
+        engine.set_selection(items[2], true).unwrap();
+        assert_eq!(engine.selection(list).unwrap(), vec![items[0], items[2]]);
+    }
+
+    #[test]
+    fn set_selection_without_list_ancestor_writes_the_raw_bit() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let a = engine.tree.create_node();
+        let b = engine.tree.create_node();
+        for node in [a, b] {
+            engine
+                .tree
+                .insert_child(root, node, InsertPos::Append)
+                .unwrap();
+        }
+        engine.ax.register(a, Role::Tab, "甲").unwrap();
+        engine.ax.register(b, Role::Tab, "乙").unwrap();
+        assert_eq!(engine.selection_container(a).unwrap(), None);
+        engine.set_selection(a, true).unwrap();
+        engine.set_selection(b, true).unwrap();
+        assert!(engine.ax.states(a).unwrap().intersects(AxStates::SELECTED));
+        assert!(engine.ax.states(b).unwrap().intersects(AxStates::SELECTED));
+    }
+
+    #[test]
+    fn replace_selection_validates_items_and_mode() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, list, items) = list_tree(&mut engine, false);
+        let err = engine
+            .replace_selection(list, &[items[0], items[1]])
+            .unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }), "{err}");
+        assert!(
+            engine.replace_selection(list, &[root]).is_err(),
+            "容器外节点必须拒绝"
+        );
+        engine.replace_selection(list, &[items[2]]).unwrap();
+        assert_eq!(engine.selection(list).unwrap(), vec![items[2]]);
+    }
+
+    #[test]
+    fn set_multiselectable_refuses_while_multiple_items_are_selected() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, list, items) = list_tree(&mut engine, true);
+        engine.set_selection(items[0], true).unwrap();
+        engine.set_selection(items[1], true).unwrap();
+        assert!(matches!(
+            engine.set_multiselectable(list, false),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(engine.is_multiselectable(list).unwrap());
+        engine.set_selection(items[0], false).unwrap();
+        engine.set_multiselectable(list, false).unwrap();
+        assert!(!engine.is_multiselectable(list).unwrap());
+        assert_eq!(engine.selection(list).unwrap(), vec![items[1]]);
+    }
+
+    #[test]
+    fn selection_lists_items_in_document_order() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, list, items) = list_tree(&mut engine, true);
+        engine
+            .replace_selection(list, &[items[2], items[0]])
+            .unwrap();
+        assert_eq!(engine.selection_items(list).unwrap(), items);
+        assert_eq!(engine.selection(list).unwrap(), vec![items[0], items[2]]);
+    }
+
+    #[test]
+    fn normalize_selection_keeps_the_first_item() {
+        let mut engine = FrameEngine::new(viewport());
+        let (_root, list, items) = list_tree(&mut engine, false);
+        for item in &items {
+            engine.ax.update_states(*item, AxStates::SELECTED).unwrap();
+        }
+        assert_eq!(engine.normalize_selections().unwrap(), 2);
+        assert_eq!(engine.selection(list).unwrap(), vec![items[0]]);
+        assert_eq!(engine.normalize_selection(list).unwrap(), 0);
     }
 }

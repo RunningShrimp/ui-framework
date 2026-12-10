@@ -30,6 +30,11 @@ pub const MAX_COMPACT_TOKENS: u32 = 2500;
 /// 确定性 token 估算:每 [`CHARS_PER_TOKEN`] 字符折 1 token(上取整)。
 pub const CHARS_PER_TOKEN: usize = 4;
 
+/// 多选容器单条目最多发布的选中引用个数(AX-M19;护栏,不是配置)。
+///
+/// 超出部分只计数(`selected_more`),避免长选择集合挤占 §6.3.1 的 token 预算。
+pub const MAX_SELECTED_REFS: usize = 8;
+
 /// 快照中的单个锚点条目。
 ///
 /// `eid` 为锚点在全部锚点中的短引用编号(1 起,不随视图重排);
@@ -54,8 +59,16 @@ pub struct CompactEntry {
     pub count: Option<u32>,
     /// 列表容器唯一选中子项的 `@eK` 引用(§7.3 L770 的 `selected`)。
     ///
-    /// 无选中、多选或目标未发布时为 `None`(多选由子项自身的 `selected: true` 表达)。
+    /// 非多选容器恰有一个**已发布**的选中子项时为 `Some`;无选中、多于一个、
+    /// 容器带 `multiselectable` 或目标未发布时为 `None`。
     pub selected_eid: Option<u32>,
+    /// 多选容器的选中子项引用(AX-M19;容器带 `multiselectable` 时生效)。
+    ///
+    /// 按文档序、最多 [`MAX_SELECTED_REFS`] 个、只含本快照内已发布的子项;
+    /// 非多选容器恒为空。
+    pub selected_eids: Vec<u32>,
+    /// 多选容器已发布但未进入 [`Self::selected_eids`] 的选中子项个数。
+    pub selected_more: u32,
     /// 命中矩形 `[x, y, w, h]`(逻辑像素取整,相对根节点;§7.3 L773)。
     /// 仅交互角色携带;无布局或非交互角色为 `None`。
     pub hit_rect: Option<[i32; 4]>,
@@ -118,9 +131,10 @@ fn is_semantic_container(role: Role) -> bool {
     )
 }
 
-/// 语义锚点过滤(L516:仅输出交互节点、语义标题与关键状态文本;
+/// 语义锚点过滤(L516:仅输出交互节点、语义标题与关键状态文本;紧凑投影与
+/// 引擎的选择联动共用这一口径,AX-M19;
 /// §7.3 样例另含 `listbox` / `option` 语义容器条目)。
-fn is_anchor(role: Role) -> bool {
+pub fn is_anchor(role: Role) -> bool {
     role.is_interactive() || role == Role::Heading || is_semantic_container(role)
 }
 
@@ -154,9 +168,25 @@ fn format_entry_body(entry: &CompactEntry) -> String {
     if let Some(count) = entry.count {
         line.push_str(&alloc::format!(", count: {count}"));
     }
+    // 引用的类型即模式(AX-M19):字符串 = 单选容器的唯一选中项,数组 = 多选容器。
     // 引用存在时容器行不再重复输出 `selected: true`(同一行不能有两个 selected 键)。
     let selected_is_reference = if let Some(target) = entry.selected_eid {
         line.push_str(&alloc::format!(", selected: \"@e{target}\""));
+        true
+    } else if !entry.selected_eids.is_empty() {
+        line.push_str(", selected: [");
+        let mut first = true;
+        for target in &entry.selected_eids {
+            if !first {
+                line.push_str(", ");
+            }
+            first = false;
+            line.push_str(&alloc::format!("\"@e{target}\""));
+        }
+        line.push(']');
+        if entry.selected_more > 0 {
+            line.push_str(&alloc::format!(", selected_more: {}", entry.selected_more));
+        }
         true
     } else {
         false
@@ -283,37 +313,31 @@ struct Slot {
     entry: Option<AxEntry>,
 }
 
-/// 列表容器的结构事实。
-#[derive(Clone, Copy, Default)]
+/// 列表容器的结构事实(`selected*` 是语义子项 eid,发布时再按「已发布」过滤)。
+#[derive(Clone, Default)]
 struct ListFacts {
     count: Option<u32>,
     selected_eid: Option<u32>,
+    selected_eids: Vec<u32>,
 }
 
-/// 遍历容器的语义子项:已登记锚点的直接子节点,以及未登记包装层下最近的锚点后代。
+/// 容器的语义子项 eid(文档序);口径见 [`NodeArena::semantic_children`]。
 ///
-/// 未登记节点不在语义树里(AX-M8 起匿名 `view` 不注册),不阻断父子关系;
-/// 节点树无环,每个节点至多访问一次;逆序入栈以保持左右顺序。
-fn for_each_semantic_child(
+/// 无节点树结构(扁平投影)时为空:没有结构就没有 `count` 与选择引用。
+fn semantic_child_eids(
     structure: &Structure<'_>,
     eid_of: &BTreeMap<NodeId, u32>,
     parent: NodeId,
-    mut visit: impl FnMut(u32),
-) {
+) -> Vec<u32> {
     let Structure::Arena { arena, .. } = structure else {
-        return;
+        return Vec::new();
     };
-    let mut stack = arena.children(parent).unwrap_or_default();
-    while let Some(child) = stack.pop() {
-        if let Some(&eid) = eid_of.get(&child) {
-            visit(eid);
-            continue;
-        }
-        let mut wrapped = arena.children(child).unwrap_or_default();
-        while let Some(grandchild) = wrapped.pop() {
-            stack.push(grandchild);
-        }
-    }
+    arena
+        .semantic_children(parent, |node| eid_of.contains_key(&node))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|node| eid_of.get(&node).copied())
+        .collect()
 }
 
 /// 投影主体:定锚点与作用域 → 列表容器结构事实 → 按预算发布。
@@ -350,30 +374,33 @@ fn project(
         });
         true
     });
-    // ② 列表容器:条目数含未发布子项;引用仅在恰有一个选中子项时成立。
+    // ② 列表容器:条目数含未发布子项;多选容器出引用数组,单选容器恰有一个
+    //    选中子项时出单引用(AX-M19)。
     let mut facts = vec![ListFacts::default(); slots.len()];
     for (index, slot) in slots.iter().enumerate() {
         if slot.role != Role::List || !slot.in_scope {
             continue;
         }
+        let multiselectable = slot.states.intersects(AxStates::MULTISELECTABLE);
         let mut count = 0u32;
-        let mut selected: Option<u32> = None;
-        let mut multiple = false;
-        for_each_semantic_child(&structure, &eid_of, slot.node, |child_eid| {
+        let mut selected: Vec<u32> = Vec::new();
+        for child_eid in semantic_child_eids(&structure, &eid_of, slot.node) {
             count += 1;
-            if let Some(child) = slots.get(child_eid as usize - 1)
-                && child.states.intersects(AxStates::SELECTED)
-                && !multiple
+            if slots[child_eid as usize - 1]
+                .states
+                .intersects(AxStates::SELECTED)
             {
-                match selected {
-                    Some(_) => multiple = true,
-                    None => selected = Some(child_eid),
-                }
+                selected.push(child_eid);
             }
-        });
+        }
         facts[index] = ListFacts {
             count: (count > 0).then_some(count),
-            selected_eid: if multiple { None } else { selected },
+            selected_eid: (!multiselectable && selected.len() == 1).then(|| selected[0]),
+            selected_eids: if multiselectable {
+                selected
+            } else {
+                Vec::new()
+            },
         };
     }
     let scope = structure.scope_eid(&eid_of);
@@ -404,6 +431,14 @@ fn project(
                 snapshot.drill_hint = Some(drill_hint(slot.node));
                 break;
             };
+            // 数组引用沿用单引用的两遍发布保证:只指向本快照内已发布的子项。
+            let kept: Vec<u32> = facts[index]
+                .selected_eids
+                .iter()
+                .copied()
+                .filter(|target| valid_ref(*target))
+                .collect();
+            let selected_more = kept.len().saturating_sub(MAX_SELECTED_REFS) as u32;
             let candidate = CompactEntry {
                 eid: slot.eid,
                 node: slot.node,
@@ -415,6 +450,8 @@ fn project(
                 selected_eid: facts[index]
                     .selected_eid
                     .filter(|target| valid_ref(*target)),
+                selected_eids: kept.into_iter().take(MAX_SELECTED_REFS).collect(),
+                selected_more,
                 hit_rect: rects[index],
                 focusable: slot.role.is_interactive()
                     && !slot.states.intersects(AxStates::DISABLED),
@@ -1030,6 +1067,67 @@ mod tests {
         );
         assert!(
             text.contains("\"@e3\": { role: list_item, name: \"乙\", selected: true }"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn multi_selection_lists_published_selected_references() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "项目列表")));
+        let first = fx.node(Some(list), Some((Role::ListItem, "甲")));
+        fx.node(Some(list), Some((Role::ListItem, "乙")));
+        let third = fx.node(Some(list), Some((Role::ListItem, "丙")));
+        fx.tree
+            .update_states(list, AxStates::MULTISELECTABLE)
+            .unwrap();
+        fx.tree.update_states(first, AxStates::SELECTED).unwrap();
+        fx.tree.update_states(third, AxStates::SELECTED).unwrap();
+
+        let text = fx.render(None);
+
+        assert!(
+            text.contains(
+                "\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: [\"@e2\", \"@e4\"], multiselectable: true }"
+            ),
+            "{text}"
+        );
+        let snapshot = render_compact_from(&fx.arena, &fx.tree, None, |_| None);
+        let list_line = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.node == list)
+            .unwrap();
+        assert_eq!(list_line.selected_eid, None);
+        assert_eq!(list_line.selected_eids, vec![2, 4]);
+        assert_eq!(list_line.selected_more, 0);
+    }
+
+    #[test]
+    fn multi_selection_caps_references_and_reports_the_rest() {
+        let mut fx = Fixture::new();
+        let list = fx.node(None, Some((Role::List, "标签")));
+        for _ in 0..10 {
+            let item = fx.node(Some(list), Some((Role::ListItem, "项")));
+            fx.tree.update_states(item, AxStates::SELECTED).unwrap();
+        }
+        fx.tree
+            .update_states(list, AxStates::MULTISELECTABLE)
+            .unwrap();
+
+        let snapshot = render_compact_from(&fx.arena, &fx.tree, None, |_| None);
+        let list_line = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.node == list)
+            .unwrap();
+        assert_eq!(list_line.selected_eids.len(), MAX_SELECTED_REFS);
+        assert_eq!(list_line.selected_more, 2);
+        let text = snapshot.render();
+        assert!(
+            text.contains(
+                "selected: [\"@e2\", \"@e3\", \"@e4\", \"@e5\", \"@e6\", \"@e7\", \"@e8\", \"@e9\"], selected_more: 2, multiselectable: true }"
+            ),
             "{text}"
         );
     }

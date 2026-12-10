@@ -58,6 +58,8 @@ struct Props {
     checked: Option<bool>,
     /// 选中位(AX-M13;列表子项等语义节点,落为 `selected: true`)。
     selected: Option<bool>,
+    /// 多选开关(AX-M19;仅 `list` 角色有效,落为 `MULTISELECTABLE` 状态位)。
+    multiselectable: Option<bool>,
     /// 禁用态(M8)。
     disabled: Option<bool>,
     /// 无障碍名(M8;交互节点必填)。
@@ -425,8 +427,18 @@ impl BridgeState {
             if let Err(err) = self.engine.ax.register(node, role, &name) {
                 return self.fail_err(&err);
             }
-            if props.selected == Some(true)
-                && let Err(err) = self.engine.ax.update_states(node, AxStates::SELECTED)
+            let mut states = AxStates::default();
+            if props.selected == Some(true) {
+                states = states.union(AxStates::SELECTED);
+            }
+            if props.multiselectable == Some(true) {
+                if role != Role::List {
+                    return self.fail("`multiselectable` requires role \"list\"");
+                }
+                states = states.union(AxStates::MULTISELECTABLE);
+            }
+            if !states.is_empty()
+                && let Err(err) = self.engine.ax.update_states(node, states)
             {
                 return self.fail_err(&err);
             }
@@ -570,6 +582,17 @@ impl BridgeState {
                 None => return self.fail(&format!("unknown intent '{raw}'")),
             }
         }
+        // 选择联动(AX-M19):列表子项经引擎入口写入,单选容器内自动互斥。
+        if let Some(selected) = props.selected
+            && let Err(err) = self.engine.set_selection(id, selected)
+        {
+            return self.fail_err(&err);
+        }
+        if let Some(multiselectable) = props.multiselectable
+            && let Err(err) = self.engine.set_multiselectable(id, multiselectable)
+        {
+            return self.fail_err(&err);
+        }
         let mut style = self.engine.styles.get(&id).cloned().unwrap_or_default();
         if let Some(width) = props.width {
             style.size.width = Dimension::length(width as f32);
@@ -684,6 +707,10 @@ impl BridgeState {
             return self.fail("invalid root handle");
         };
         self.root = Some(node);
+        // 声明面收口:单选列表内多于一项带选中位时只留文档序第一项(AX-M19)。
+        if let Err(err) = self.engine.normalize_selections() {
+            return self.fail_err(&err);
+        }
         0.0
     }
 
@@ -1282,6 +1309,97 @@ mod tests {
         assert_eq!(
             state.engine.colors.get(&label),
             Some(&state.tokens.colors.on_accent)
+        );
+    }
+
+    // AX-M19:`multiselectable` 只属于列表容器。
+    #[test]
+    fn multiselectable_requires_list_role() {
+        let mut state = BridgeState::new(100, 80);
+        let item = state.create_node(
+            "view",
+            r#"{"name":"FormaUI Harness","role":"listitem","multiselectable":true}"#,
+        );
+        assert!(item < 0.0);
+        assert_eq!(
+            state.last_error.as_deref(),
+            Some("`multiselectable` requires role \"list\"")
+        );
+    }
+
+    // AX-M19:声明面收口——单选列表里两项都声明 selected 时只留文档序第一项。
+    #[test]
+    fn finish_keeps_first_selected_item_in_single_select_lists() {
+        let mut state = BridgeState::new(200, 120);
+        let list = state.create_node("view", r#"{"name":"项目列表","role":"list"}"#);
+        let first = state.create_node(
+            "view",
+            r#"{"name":"甲","role":"listitem","selected":true,"width":80,"height":20}"#,
+        );
+        let second = state.create_node(
+            "view",
+            r#"{"name":"乙","role":"listitem","selected":true,"width":80,"height":20}"#,
+        );
+        for item in [first, second] {
+            assert!(
+                state.append_child(list, item) >= 0.0,
+                "{:?}",
+                state.last_error
+            );
+        }
+        assert!(state.finish(list) >= 0.0, "{:?}", state.last_error);
+        let list = state.handles.get(&(list as u64)).copied().unwrap();
+        let first = state.handles.get(&(first as u64)).copied().unwrap();
+        let second = state.handles.get(&(second as u64)).copied().unwrap();
+        assert_eq!(state.engine.selection(list).unwrap(), vec![first]);
+        assert!(
+            !state
+                .engine
+                .ax
+                .states(second)
+                .unwrap()
+                .intersects(AxStates::SELECTED)
+        );
+    }
+
+    // AX-M19:`updateNode` 的选择写入走引擎联动——单选互斥,切到多选后可累加。
+    #[test]
+    fn update_node_selection_follows_list_mode() {
+        let mut state = BridgeState::new(200, 120);
+        let list = state.create_node("view", r#"{"name":"项目列表","role":"list"}"#);
+        let first = state.create_node(
+            "view",
+            r#"{"name":"甲","role":"listitem","selected":true,"width":80,"height":20}"#,
+        );
+        let second = state.create_node(
+            "view",
+            r#"{"name":"乙","role":"listitem","width":80,"height":20}"#,
+        );
+        for item in [first, second] {
+            assert!(
+                state.append_child(list, item) >= 0.0,
+                "{:?}",
+                state.last_error
+            );
+        }
+        assert!(state.finish(list) >= 0.0, "{:?}", state.last_error);
+        let list_node = state.handles.get(&(list as u64)).copied().unwrap();
+        let first_node = state.handles.get(&(first as u64)).copied().unwrap();
+        let second_node = state.handles.get(&(second as u64)).copied().unwrap();
+
+        assert!(state.update_node(second, r#"{"selected":true}"#) >= 0.0);
+        assert_eq!(
+            state.engine.selection(list_node).unwrap(),
+            vec![second_node],
+            "单选:后选的顶掉先选的"
+        );
+
+        assert!(state.update_node(list, r#"{"multiselectable":true}"#) >= 0.0);
+        assert!(state.update_node(first, r#"{"selected":true}"#) >= 0.0);
+        assert_eq!(
+            state.engine.selection(list_node).unwrap(),
+            vec![first_node, second_node],
+            "多选:选择累加并按文档序回传"
         );
     }
 }
