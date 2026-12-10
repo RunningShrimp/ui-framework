@@ -28,7 +28,7 @@ pub use dlp::{
 };
 pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
-    PointerKind, WindowSizeClass, resolve,
+    PointerPrecision, WindowSizeClass, resolve,
 };
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
 pub use primitives::{

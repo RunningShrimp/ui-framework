@@ -7,7 +7,10 @@ use forma_engine::FrameEngine;
 use forma_kernel::{AxStates, NodeId, Role};
 
 /// 精密指针(EI-01 Fine)默认目标下限(CSS px)。
-pub const DEFAULT_MIN_TARGET_PX: f32 = 24.0;
+///
+/// 与设计层 [`forma_design::environment::FINE_MIN_HIT_DP`] 同源;`audit_ergonomics` 工具
+/// 未传参时的下限另按环境主指针取值(AX-M17)。
+pub const DEFAULT_MIN_TARGET_PX: f32 = forma_design::environment::FINE_MIN_HIT_DP as f32;
 /// 相邻交互热区最小间距(EI-01,dp)。
 pub const MIN_TARGET_GAP_PX: f32 = 8.0;
 /// 正文字号阈值(EI-02 大文本判定,px)。

@@ -16,12 +16,25 @@ pub struct TextBridgeAdapter<'a> {
     text: &'a mut TextEngine,
     /// 引擎侧叶子文本载荷表(全 owned,详设 §4)。
     texts: &'a BTreeMap<NodeId, LeafText>,
+    /// 动态字体倍率(platform-dlp §4.1 轴 4;AX-M17 详设 §2.3),默认 1.0。
+    text_scale: f32,
 }
 
 impl<'a> TextBridgeAdapter<'a> {
-    /// 组装桥:引擎 + 载荷表只读引用。
+    /// 组装桥:引擎 + 载荷表只读引用,倍率 1.0。
     pub fn new(text: &'a mut TextEngine, texts: &'a BTreeMap<NodeId, LeafText>) -> Self {
-        Self { text, texts }
+        Self {
+            text,
+            texts,
+            text_scale: 1.0,
+        }
+    }
+
+    /// 带动态字体倍率组装(AX-M17 详设 §2.3):测量与字形必须用同一倍率。
+    #[must_use]
+    pub fn with_text_scale(mut self, text_scale: f32) -> Self {
+        self.text_scale = text_scale;
+        self
     }
 }
 
@@ -31,12 +44,13 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     }
 
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
-        // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高同源)。
-        let spec = text_style(leaf);
+        // 样式与 span 只经 E-M7 唯一出口进入文本层(字号、字重、行高同源),
+        // 并带上环境倍率(AX-M17)。
+        let spec = text_style_at_scale(leaf, self.text_scale);
         let m = if leaf.spans.is_empty() {
             self.text.measure(&leaf.content, &spec, available)
         } else {
-            let spans = text_spans(leaf);
+            let spans = text_spans_at_scale(leaf, self.text_scale);
             self.text
                 .measure_rich(&leaf.content, &spec, &spans, available)
         };
@@ -50,8 +64,8 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
     /// 最小内容宽:自然测量取 `min_content_width`(断行点最窄宽),再按该宽折行取高。
     /// row/flex 收缩以它为 flex base,避免文本把容器撑破(§4.4 两遍测量)。
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
-        let spec = text_style(leaf);
-        let spans = text_spans(leaf);
+        let spec = text_style_at_scale(leaf, self.text_scale);
+        let spans = text_spans_at_scale(leaf, self.text_scale);
         let natural = if spans.is_empty() {
             self.text.measure(&leaf.content, &spec, None)
         } else {
@@ -72,24 +86,43 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
 ///
 /// 字号、字重、行高都取自叶子载荷:行高必须有限且 > 0,否则按 `None`
 /// (字体度量默认)处理——非法行高在这里统一兜底,调用点不再各自判断。
-pub(crate) fn text_style(leaf: &LeafText) -> TextStyleSpec {
+/// 生效倍率:有限且 > 0 才采用,否则按 1.0(非法环境值不应把文本量成 0)。
+fn effective_scale(text_scale: f32) -> f32 {
+    if text_scale.is_finite() && text_scale > 0.0 {
+        text_scale
+    } else {
+        1.0
+    }
+}
+
+/// [`text_style`] 的带倍率版本:字号与行高同乘 `text_scale`(AX-M17 详设 §2.3)。
+///
+/// 叶子字号是「已含角色字号的最终字号」,环境倍率直接在其上相乘;
+/// 行高缩放后仍须有限且 > 0,否则退回字体度量默认。
+pub(crate) fn text_style_at_scale(leaf: &LeafText, text_scale: f32) -> TextStyleSpec {
+    let scale = effective_scale(text_scale);
     TextStyleSpec {
-        font_size: leaf.font_size,
+        font_size: leaf.font_size * scale,
         weight: leaf.weight,
         stack: FontStack::EmbeddedNotoSans,
-        line_height_px: leaf.line_height_px.filter(|px| px.is_finite() && *px > 0.0),
+        line_height_px: leaf
+            .line_height_px
+            .map(|px| px * scale)
+            .filter(|px| px.is_finite() && *px > 0.0),
     }
 }
 
 /// 叶子文本 → 文本层 span 覆盖的唯一出口(E-M7 详设 §2.2;字节偏移原样传递)。
-pub(crate) fn text_spans(leaf: &LeafText) -> Vec<TextSpanSpec> {
+/// [`text_spans`] 的带倍率版本:span 字号同乘 `text_scale`,偏移与字重不变。
+pub(crate) fn text_spans_at_scale(leaf: &LeafText, text_scale: f32) -> Vec<TextSpanSpec> {
+    let scale = effective_scale(text_scale);
     leaf.spans
         .iter()
         .map(|s| TextSpanSpec {
             start: s.start,
             end: s.end,
             weight: s.weight,
-            size: s.size,
+            size: s.size * scale,
         })
         .collect()
 }
@@ -223,10 +256,59 @@ mod tests {
         for bad in [0.0, -4.0, f32::NAN, f32::INFINITY] {
             let mut item = leaf("x", 14.0, 400);
             item.line_height_px = Some(bad);
-            assert_eq!(text_style(&item).line_height_px, None, "line height {bad}");
+            assert_eq!(
+                text_style_at_scale(&item, 1.0).line_height_px,
+                None,
+                "line height {bad}"
+            );
         }
         let mut item = leaf("x", 14.0, 400);
         item.line_height_px = Some(30.0);
-        assert_eq!(text_style(&item).line_height_px, Some(30.0));
+        assert_eq!(text_style_at_scale(&item, 1.0).line_height_px, Some(30.0));
+    }
+
+    // AX-M17 §2.3:倍率同时作用于字号、行高与 span 字号;偏移与字重不变。
+    #[test]
+    fn text_scale_scales_font_line_height_and_spans_together() {
+        let mut item = leaf("x", 14.0, 400);
+        item.line_height_px = Some(20.0);
+        item.spans.push(forma_layout::LeafSpan {
+            start: 0,
+            end: 1,
+            weight: 700,
+            size: 28.0,
+        });
+        let spec = text_style_at_scale(&item, 1.5);
+        assert_eq!(spec.font_size, 21.0);
+        assert_eq!(spec.line_height_px, Some(30.0));
+        let spans = text_spans_at_scale(&item, 1.5);
+        assert_eq!(spans[0].size, 42.0);
+        assert_eq!((spans[0].start, spans[0].end, spans[0].weight), (0, 1, 700));
+    }
+
+    // AX-M17 §2.3:非法倍率按 1.0 处理,不得把文本量成 0。
+    #[test]
+    fn invalid_text_scale_falls_back_to_one() {
+        let item = leaf("x", 14.0, 400);
+        for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(text_style_at_scale(&item, bad).font_size, 14.0);
+        }
+    }
+
+    // AX-M17 §2.3:带倍率的桥测出的行高与字号同步放大。
+    #[test]
+    fn adapter_measure_follows_text_scale() {
+        let mut engine = TextEngine::new();
+        engine.register_embedded_noto_sans();
+        let mut item = leaf("hello", 16.0, 400);
+        item.line_height_px = Some(20.0);
+        let texts = BTreeMap::new();
+        let (_, base_height) =
+            TextBridgeAdapter::new(&mut engine, &texts).measure(&item, Some(400.0));
+        let (width, height) = TextBridgeAdapter::new(&mut engine, &texts)
+            .with_text_scale(2.0)
+            .measure(&item, Some(400.0));
+        assert_eq!(height, base_height * 2.0);
+        assert!(width > 60.0, "倍率放大后量宽应同步变宽,实际 {width}");
     }
 }

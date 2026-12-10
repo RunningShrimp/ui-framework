@@ -14,7 +14,7 @@ Agent 在无头 CI 中一键体检当前 UI 的人体工学违例，输出精确
 
 | 不变量 | M1 落地 | 说明 |
 | --- | --- | --- |
-| EI-01 | ✅ 目标尺寸 + 相邻间距 | 精密指针下限 24×24；`Coarse`（44）由参数 `min_target_px` 传入 |
+| EI-01 | ✅ 目标尺寸 + 相邻间距 | 精密指针下限 24×24；粗指针下限 48dp。**更正(2026-12-10,AX-M17)**:原文「`Coarse`(44)由参数 `min_target_px` 传入」作废——44 是 iOS HIG 的数,规范 EI-01 定的是 Coarse ≥ 48dp;且工具未传参时下限默认跟随环境主指针(Coarse 48 / 其余 24),传参仍优先 |
 | EI-02 | ✅ WCAG 2.2 对比度（文本/大文本） | APCA `Lc` 与玻璃采样列后续 |
 | EI-03 | ✅ 行高比 ≥ 1.4 | 行宽钳制已由 `forma-layout::ContentClamp` 承担（EI-03 另一半） |
 | EI-04 | ✅ 焦点环 2px 固定 + 环对比 ≥ 3:1 | 键盘可达性由 `focus_step` 覆盖 |
@@ -47,7 +47,7 @@ Agent 在无头 CI 中一键体检当前 UI 的人体工学违例，输出精确
 ErgonomicsReport { checked: u32, violations: Vec<ErgonomicsViolation> }
 ErgonomicsViolation { invariant: &'static str, node: NodeId, message: String }
 pub fn audit(engine: &FrameEngine) -> ErgonomicsReport            // 默认 24/8
-pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> …   // Coarse 传 44
+pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> …   // Coarse 传 48(EI-01)
 ```
 
 MCP 工具：`forma/audit_ergonomics`，参数 `{ "min_target_px": 24 }`（可选），

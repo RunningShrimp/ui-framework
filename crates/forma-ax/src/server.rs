@@ -2,21 +2,25 @@
 
 use std::collections::BTreeMap;
 
+use forma_design::environment::{
+    COARSE_MIN_HIT_DP, EnvironmentInput, FINE_MIN_HIT_DP, resolve as resolve_environment,
+};
 use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
 use forma_kernel::{
-    ActionIntent, AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof,
-    InputSource, Key, NodeArena, NodeId, PayloadValue, PixelBuffer, Rect, RenderBackend, RiskTier,
-    Role,
+    ActionIntent, AdaptiveEnvironment, AgentToolSpec, AxStates, CheckpointId, ContrastMode,
+    EventType, FormaError, HitlApprovalProof, InputSource, Key, NodeArena, NodeId, PayloadValue,
+    PixelBuffer, PointerPrecision, Rect, RenderBackend, RiskTier, Role,
 };
-use forma_layout::Point;
+use forma_layout::{Point, Size};
 
 use forma_render::CpuBackend;
 
 use crate::{
     AxContext, MAX_BATCH_PATCHES, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME,
     TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE,
-    TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, governance::GovernanceGate,
+    TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
+    governance::GovernanceGate,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -134,6 +138,17 @@ step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (ca
                 r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"},"intent":{"type":"string"}},"required":["target"]}}},"required":["patches"]}"#,
                 RiskTier::ReversibleMutation,
             ),
+            tool_spec(
+                TOOL_SET_ADAPTIVE_ENV,
+                "Switch the adaptive environment (partial update): window_size{width,height}, \
+pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), \
+glass_opacity(0..1), reduced_motion, dlp. window_size/text_scale trigger relayout; \
+reduced_motion disables enter transitions and flings; pointer sets the audit hit-target \
+floor. contrast_mode/glass_opacity/dlp are recorded and resolved only (no pixel change \
+yet). Returns `previous` for reversal; ReversibleMutation.",
+                r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"}}}"#,
+                RiskTier::ReversibleMutation,
+            ),
         ]
     }
 
@@ -159,6 +174,7 @@ step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (ca
             TOOL_CAPTURE_FRAME => capture_frame(ctx, payload),
             TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
             TOOL_PATCH_NODES => patch_nodes(ctx, payload),
+            TOOL_SET_ADAPTIVE_ENV => set_adaptive_env(ctx, payload),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
     }
@@ -905,7 +921,7 @@ fn audit_ergonomics(
                     reason: "min_target_px 必须是正数".into(),
                 });
             }
-            None => crate::audit::DEFAULT_MIN_TARGET_PX,
+            None => default_min_target(ctx.engine),
         },
         _ => {
             return Err(FormaError::CapabilityDenied {
@@ -924,6 +940,295 @@ fn audit_ergonomics(
         "violations".into(),
         PayloadValue::Str(report.violations_json()),
     );
+    Ok(PayloadValue::Map(out))
+}
+
+/// 未显式传 `min_target_px` 时的热区下限(AX-M17 详设 §2.4):跟随环境主指针。
+///
+/// Coarse → 48dp(EI-01 触控下限),其余 → 24px;唯一来源是设计层常量。
+fn default_min_target(engine: &FrameEngine) -> f32 {
+    let floor_dp = match engine.adaptive_environment().primary_pointer {
+        PointerPrecision::Coarse => COARSE_MIN_HIT_DP,
+        PointerPrecision::Fine | PointerPrecision::None => FINE_MIN_HIT_DP,
+    };
+    f32::from(floor_dp)
+}
+
+/// `set_adaptive_env` 接受的字段(AX-M17 详设 §2.3);此外一律拒绝,防静默空操作。
+const ENV_FIELDS: [&str; 7] = [
+    "window_size",
+    "pointer",
+    "text_scale",
+    "contrast_mode",
+    "glass_opacity",
+    "reduced_motion",
+    "dlp",
+];
+
+fn env_fields_hint() -> &'static str {
+    "window_size, pointer, text_scale, contrast_mode, glass_opacity, reduced_motion, dlp"
+}
+
+/// 取有限数值入参;缺失或非数值、非有限 → CapabilityDenied(「错误即 Prompt」)。
+fn env_number(value: Option<&PayloadValue>, field: &str) -> Result<f32, FormaError> {
+    match value {
+        Some(PayloadValue::Num(v)) if v.is_finite() => Ok(*v as f32),
+        Some(_) => Err(denied(format!(
+            "`{field}` must be a finite number (got {})",
+            env_fields_hint()
+        ))),
+        None => Err(denied(format!("missing `{field}`"))),
+    }
+}
+
+/// 指针精度的入参名。
+fn parse_pointer(value: &PayloadValue) -> Result<PointerPrecision, FormaError> {
+    match value {
+        PayloadValue::Str(name) => match name.as_str() {
+            "fine" => Ok(PointerPrecision::Fine),
+            "coarse" => Ok(PointerPrecision::Coarse),
+            "none" => Ok(PointerPrecision::None),
+            other => Err(denied(format!(
+                "unknown pointer `{other}` (expected fine|coarse|none)"
+            ))),
+        },
+        _ => Err(denied("`pointer` must be a string: fine|coarse|none")),
+    }
+}
+
+/// 对比度模式的入参名。
+fn parse_contrast_mode(value: &PayloadValue) -> Result<ContrastMode, FormaError> {
+    match value {
+        PayloadValue::Str(name) => match name.as_str() {
+            "standard" => Ok(ContrastMode::Standard),
+            "high" => Ok(ContrastMode::High),
+            "forced_colors" => Ok(ContrastMode::ForcedColors),
+            other => Err(denied(format!(
+                "unknown contrast_mode `{other}` (expected standard|high|forced_colors)"
+            ))),
+        },
+        _ => Err(denied(
+            "`contrast_mode` must be a string: standard|high|forced_colors",
+        )),
+    }
+}
+
+/// 指针精度的回报名(与入参同名)。
+fn pointer_name(pointer: PointerPrecision) -> &'static str {
+    match pointer {
+        PointerPrecision::Fine => "fine",
+        PointerPrecision::Coarse => "coarse",
+        PointerPrecision::None => "none",
+    }
+}
+
+/// 对比度模式的回报名(与入参同名)。
+fn contrast_mode_name(mode: ContrastMode) -> &'static str {
+    match mode {
+        ContrastMode::Standard => "standard",
+        ContrastMode::High => "high",
+        ContrastMode::ForcedColors => "forced_colors",
+    }
+}
+
+/// 环境 → 回报对象(字段名与入参同名,原样可回传还原)。
+fn environment_payload(env: &AdaptiveEnvironment) -> PayloadValue {
+    PayloadValue::Map(BTreeMap::from([
+        (
+            "platform".to_string(),
+            PayloadValue::Str(env.platform.clone()),
+        ),
+        ("dlp".to_string(), PayloadValue::Str(env.dlp.clone())),
+        (
+            "pointer".to_string(),
+            PayloadValue::Str(pointer_name(env.primary_pointer).to_string()),
+        ),
+        (
+            "text_scale".to_string(),
+            PayloadValue::Num(f64::from(env.text_scale)),
+        ),
+        (
+            "contrast_mode".to_string(),
+            PayloadValue::Str(contrast_mode_name(env.contrast_mode).to_string()),
+        ),
+        (
+            "reduced_motion".to_string(),
+            PayloadValue::Bool(env.reduced_motion),
+        ),
+        (
+            "glass_opacity".to_string(),
+            PayloadValue::Num(f64::from(env.glass_opacity)),
+        ),
+    ]))
+}
+
+/// 用环境与当前窗口宽度拼出设计层 `resolve` 的输入(其余轴取设计层默认)。
+fn environment_input(env: &AdaptiveEnvironment, window_width: f32) -> EnvironmentInput {
+    EnvironmentInput {
+        window_width_dp: window_width.max(0.0) as u32,
+        pointer: env.primary_pointer,
+        text_scale: env.text_scale,
+        contrast: env.contrast_mode,
+        reduced_motion: env.reduced_motion,
+        glass_opacity: env.glass_opacity,
+        ..EnvironmentInput::default()
+    }
+}
+
+/// `forma/set_adaptive_env`(AX-M17 详设 §2.3):偏更新自适应环境并发布一帧。
+///
+/// 逐字段校验,**任一非法整条拒绝且引擎不变**;全部通过才写视口与环境,
+/// 再 `tick` 一帧让重排与重新塑形立即发生。返回 `previous` 供调用方按原值还原。
+fn set_adaptive_env(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let map = as_map(payload)?;
+    for key in map.keys() {
+        if !ENV_FIELDS.contains(&key.as_str()) {
+            return Err(denied(format!(
+                "unknown field `{key}` (expected one of {})",
+                env_fields_hint()
+            )));
+        }
+    }
+    if map.is_empty() {
+        return Err(denied(format!(
+            "pass at least one of {}",
+            env_fields_hint()
+        )));
+    }
+    let previous = ctx.engine.adaptive_environment();
+    let mut next = previous.clone();
+    let mut window = None;
+    if let Some(value) = map.get("window_size") {
+        let PayloadValue::Map(size) = value else {
+            return Err(denied(
+                "`window_size` must be an object with numeric `width` and `height`",
+            ));
+        };
+        let width = env_number(size.get("width"), "window_size.width")?;
+        let height = env_number(size.get("height"), "window_size.height")?;
+        if width <= 0.0 || height <= 0.0 {
+            return Err(denied("`window_size` must be positive"));
+        }
+        window = Some(Size { width, height });
+    }
+    if let Some(value) = map.get("pointer") {
+        next.primary_pointer = parse_pointer(value)?;
+    }
+    if let Some(value) = map.get("text_scale") {
+        next.text_scale = env_number(Some(value), "text_scale")?;
+    }
+    if let Some(value) = map.get("contrast_mode") {
+        next.contrast_mode = parse_contrast_mode(value)?;
+    }
+    if let Some(value) = map.get("glass_opacity") {
+        next.glass_opacity = env_number(Some(value), "glass_opacity")?;
+    }
+    if let Some(value) = map.get("reduced_motion") {
+        let PayloadValue::Bool(flag) = value else {
+            return Err(denied("`reduced_motion` must be a boolean"));
+        };
+        next.reduced_motion = *flag;
+    }
+    if let Some(value) = map.get("dlp") {
+        let PayloadValue::Str(dlp) = value else {
+            return Err(denied("`dlp` must be a non-empty string"));
+        };
+        if dlp.trim().is_empty() {
+            return Err(denied("`dlp` must be a non-empty string"));
+        }
+        next.dlp = dlp.clone();
+    }
+    // 校验到此全部通过:下面才开始写引擎(任一失败都不会走到这里)。
+    if let Err(err) = next.validate() {
+        return Err(denied(format!(
+            "invalid adaptive environment ({err}); nothing was applied"
+        )));
+    }
+    if let Some(window) = window {
+        ctx.engine.set_viewport(window)?;
+    }
+    ctx.engine.set_adaptive_environment(next.clone())?;
+    let report = ctx.engine.tick(ctx.graph, ctx.root)?;
+    let viewport = ctx.engine.viewport;
+    let resolution = resolve_environment(&environment_input(&next, viewport.width));
+    let relayout = report.layout_passes > 0;
+    let mut out = untrusted(format!(
+        "adaptive env applied: pointer={}, text_scale={:.2}, contrast_mode={}, glass_opacity={:.2}, \
+reduced_motion={}, dlp={:?}; window={}x{}; relayout={relayout}; resolved: size_class={:?}, \
+min_hit_target_dp={}, min_hit_gap_dp={}, motion_ms={}, material_tier={:?}, \
+navigation_mode={:?}, dlp_id={}",
+        pointer_name(next.primary_pointer),
+        next.text_scale,
+        contrast_mode_name(next.contrast_mode),
+        next.glass_opacity,
+        next.reduced_motion,
+        next.dlp,
+        viewport.width,
+        viewport.height,
+        resolution.size_class,
+        resolution.min_hit_target_dp,
+        resolution.min_hit_gap_dp,
+        resolution.motion_ms,
+        resolution.material_tier,
+        resolution.navigation_mode,
+        resolution.dlp_id,
+    ));
+    out.insert("environment".to_string(), environment_payload(&next));
+    out.insert("previous".to_string(), environment_payload(&previous));
+    out.insert(
+        "resolution".to_string(),
+        PayloadValue::Map(BTreeMap::from([
+            (
+                "size_class".to_string(),
+                PayloadValue::Str(format!("{:?}", resolution.size_class)),
+            ),
+            (
+                "min_hit_target_dp".to_string(),
+                PayloadValue::Num(f64::from(resolution.min_hit_target_dp)),
+            ),
+            (
+                "min_hit_gap_dp".to_string(),
+                PayloadValue::Num(f64::from(resolution.min_hit_gap_dp)),
+            ),
+            (
+                "motion_ms".to_string(),
+                PayloadValue::Num(f64::from(resolution.motion_ms)),
+            ),
+            (
+                "material_tier".to_string(),
+                PayloadValue::Str(format!("{:?}", resolution.material_tier)),
+            ),
+            (
+                "navigation_mode".to_string(),
+                PayloadValue::Str(format!("{:?}", resolution.navigation_mode)),
+            ),
+            (
+                "content_clamp".to_string(),
+                PayloadValue::Bool(resolution.content_clamp),
+            ),
+            (
+                "dlp_id".to_string(),
+                PayloadValue::Str(resolution.dlp_id.to_string()),
+            ),
+        ])),
+    );
+    out.insert(
+        "viewport".to_string(),
+        PayloadValue::Map(BTreeMap::from([
+            (
+                "width".to_string(),
+                PayloadValue::Num(f64::from(viewport.width)),
+            ),
+            (
+                "height".to_string(),
+                PayloadValue::Num(f64::from(viewport.height)),
+            ),
+        ])),
+    );
+    out.insert("relayout".to_string(), PayloadValue::Bool(relayout));
     Ok(PayloadValue::Map(out))
 }
 
@@ -1437,7 +1742,7 @@ mod tests {
     fn tools_returns_static_catalog_with_ten_entries() {
         let server = AxServer::new();
         let tools = server.tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             TOOL_INSPECT_TREE,
@@ -1450,6 +1755,7 @@ mod tests {
             TOOL_CAPTURE_FRAME,
             TOOL_AUDIT_ERGONOMICS,
             TOOL_PATCH_NODES,
+            TOOL_SET_ADAPTIVE_ENV,
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
@@ -3764,5 +4070,310 @@ mod tests {
             matches!(err, FormaError::CapabilityDenied { .. }),
             "{err:?}"
         );
+    }
+
+    // ---- AX-M17:set_adaptive_env ----
+
+    fn style_of(width: f32, height: f32) -> forma_layout::Style {
+        forma_layout::Style {
+            size: forma_layout::Size {
+                width: forma_layout::Dimension::length(width),
+                height: forma_layout::Dimension::length(height),
+            },
+            ..forma_layout::Style::default()
+        }
+    }
+
+    fn size_payload(width: f64, height: f64) -> PayloadValue {
+        PayloadValue::Map(BTreeMap::from([
+            ("width".to_string(), PayloadValue::Num(width)),
+            ("height".to_string(), PayloadValue::Num(height)),
+        ]))
+    }
+
+    fn field<'a>(out: &'a PayloadValue, key: &str) -> &'a PayloadValue {
+        match out {
+            PayloadValue::Map(values) => {
+                values.get(key).unwrap_or_else(|| panic!("missing `{key}`"))
+            }
+            other => panic!("object expected, got {other:?}"),
+        }
+    }
+
+    fn nested<'a>(out: &'a PayloadValue, object: &str, key: &str) -> &'a PayloadValue {
+        match field(out, object) {
+            PayloadValue::Map(values) => values
+                .get(key)
+                .unwrap_or_else(|| panic!("missing `{object}.{key}`")),
+            other => panic!("object expected for `{object}`, got {other:?}"),
+        }
+    }
+
+    fn scaled_text_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
+        let root = engine.tree.create_node();
+        // 列方向:叶子高度由文本内容决定(行方向下 stretch 会把它拉到容器高)。
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                flex_direction: forma_layout::FlexDirection::Column,
+                ..style_of(100.0, 100.0)
+            },
+        );
+        let leaf = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, leaf, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            leaf,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(60.0),
+                    height: forma_layout::Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        engine.set_leaf_text(
+            leaf,
+            "这是一段用于验证倍率重排的中文说明文字",
+            14.0,
+            400,
+            Some(20.0),
+        );
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        (root, leaf)
+    }
+
+    fn leaf_height(engine: &FrameEngine, leaf: NodeId) -> f32 {
+        engine
+            .cache
+            .final_layout(leaf)
+            .map(|layout| layout.size.height)
+            .unwrap()
+    }
+
+    #[test]
+    fn set_adaptive_env_resizes_window_and_relayouts() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let payload = map(&[("window_size", size_payload(120.0, 90.0))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(
+            (engine.viewport.width, engine.viewport.height),
+            (120.0, 90.0)
+        );
+        assert_eq!(field(&out, "relayout"), &PayloadValue::Bool(true));
+        assert_eq!(nested(&out, "viewport", "width"), &PayloadValue::Num(120.0));
+        assert_eq!(nested(&out, "viewport", "height"), &PayloadValue::Num(90.0));
+    }
+
+    #[test]
+    fn set_adaptive_env_text_scale_relayouts_text() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, leaf) = scaled_text_tree(&mut engine);
+        let before = leaf_height(&engine, leaf);
+        let graph = ReactiveGraph::new();
+        let payload = map(&[("text_scale", PayloadValue::Num(2.0))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert_eq!(field(&out, "relayout"), &PayloadValue::Bool(true));
+        assert!(
+            leaf_height(&engine, leaf) > before * 1.5,
+            "倍率 2.0 应放大字号并重新折行:{before} → {}",
+            leaf_height(&engine, leaf)
+        );
+        assert_eq!(
+            nested(&out, "environment", "text_scale"),
+            &PayloadValue::Num(2.0)
+        );
+        assert_eq!(
+            nested(&out, "previous", "text_scale"),
+            &PayloadValue::Num(1.0)
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_reduced_motion_retires_transitions() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(b, 600.0);
+        assert!(engine.motion_active());
+        let graph = ReactiveGraph::new();
+        let payload = map(&[("reduced_motion", PayloadValue::Bool(true))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
+        assert!(!engine.motion_active(), "开启减少动效应清空在途过渡与惯性");
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(b, 600.0);
+        assert!(!engine.motion_active(), "减少动效下新的过渡与惯性不应登记");
+        assert_eq!(
+            nested(&out, "resolution", "motion_ms"),
+            &PayloadValue::Num(0.0)
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_pointer_sets_audit_hit_target_floor() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        engine.styles.insert(root, style_of(100.0, 100.0));
+        let small = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, small, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(small, style_of(30.0, 30.0));
+        engine.ax.register(small, Role::Button, "小按钮").unwrap();
+        let graph = ReactiveGraph::new();
+        call_tool(&graph, &mut engine, root, TOOL_AUDIT_ERGONOMICS, &map(&[])).unwrap();
+        let coarse = map(&[("pointer", PayloadValue::Str("coarse".into()))]);
+        call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &coarse).unwrap();
+        let out = call_tool(&graph, &mut engine, root, TOOL_AUDIT_ERGONOMICS, &map(&[])).unwrap();
+        assert!(
+            matches!(field(&out, "violations"), PayloadValue::Str(text) if text.contains("EI-01")),
+            "粗指针下 30px 热区应违例:{out:?}"
+        );
+        let explicit = map(&[("min_target_px", PayloadValue::Num(24.0))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_AUDIT_ERGONOMICS, &explicit).unwrap();
+        assert!(
+            matches!(field(&out, "violations"), PayloadValue::Str(text) if !text.contains("EI-01")),
+            "显式 min_target_px 应优先于环境:{out:?}"
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_rejects_bad_request_without_applying() {
+        let cases: Vec<PayloadValue> = vec![
+            map(&[("colours", PayloadValue::Str("dark".into()))]),
+            map(&[]),
+            map(&[("text_scale", PayloadValue::Num(5.0))]),
+            map(&[("text_scale", PayloadValue::Str("big".into()))]),
+            map(&[("pointer", PayloadValue::Str("huge".into()))]),
+            map(&[("contrast_mode", PayloadValue::Str("dark".into()))]),
+            map(&[("glass_opacity", PayloadValue::Num(1.5))]),
+            map(&[("reduced_motion", PayloadValue::Str("yes".into()))]),
+            map(&[("dlp", PayloadValue::Str("  ".into()))]),
+            map(&[("window_size", size_payload(0.0, 100.0))]),
+            PayloadValue::Map(BTreeMap::from([(
+                "window_size".to_string(),
+                PayloadValue::Map(BTreeMap::from([(
+                    "width".to_string(),
+                    PayloadValue::Num(120.0),
+                )])),
+            )])),
+        ];
+        for payload in &cases {
+            let mut engine = FrameEngine::new(viewport());
+            let (root, _b) = sample_tree(&mut engine);
+            let graph = ReactiveGraph::new();
+            let before = engine.adaptive_environment();
+            let err = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, payload)
+                .expect_err("非法入参应被拒绝");
+            assert!(
+                matches!(err, FormaError::CapabilityDenied { .. }),
+                "{payload:?} → {err:?}"
+            );
+            assert_eq!(
+                engine.adaptive_environment(),
+                before,
+                "{payload:?} 被拒绝后环境不应改变"
+            );
+            assert_eq!(
+                (engine.viewport.width, engine.viewport.height),
+                (200.0, 200.0)
+            );
+        }
+    }
+
+    #[test]
+    fn set_adaptive_env_reports_previous_and_resolution() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let first = map(&[
+            ("pointer", PayloadValue::Str("coarse".into())),
+            ("window_size", size_payload(360.0, 640.0)),
+        ]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &first).unwrap();
+        assert_eq!(
+            nested(&out, "previous", "pointer"),
+            &PayloadValue::Str("fine".into())
+        );
+        assert_eq!(
+            nested(&out, "environment", "pointer"),
+            &PayloadValue::Str("coarse".into())
+        );
+        assert_eq!(
+            nested(&out, "resolution", "min_hit_target_dp"),
+            &PayloadValue::Num(48.0)
+        );
+        assert_eq!(
+            nested(&out, "resolution", "motion_ms"),
+            &PayloadValue::Num(160.0)
+        );
+        assert_eq!(
+            nested(&out, "resolution", "size_class"),
+            &PayloadValue::Str("Compact".into())
+        );
+        let second = map(&[("reduced_motion", PayloadValue::Bool(true))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &second).unwrap();
+        assert_eq!(
+            nested(&out, "previous", "pointer"),
+            &PayloadValue::Str("coarse".into()),
+            "previous 应是上一次调用之后的值"
+        );
+        assert_eq!(
+            nested(&out, "environment", "pointer"),
+            &PayloadValue::Str("coarse".into()),
+            "未传的字段应保持"
+        );
+        assert_eq!(
+            nested(&out, "resolution", "motion_ms"),
+            &PayloadValue::Num(0.0)
+        );
+        assert_eq!(
+            nested(&out, "viewport", "width"),
+            &PayloadValue::Num(360.0),
+            "未传 window_size 时视口应保持"
+        );
+    }
+
+    #[test]
+    fn set_adaptive_env_is_reversible_mutation_per_spec() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let tools = server.tools();
+        let spec = tools
+            .iter()
+            .find(|spec| spec.name == TOOL_SET_ADAPTIVE_ENV)
+            .expect("目录应含 set_adaptive_env");
+        assert_eq!(spec.risk_tier, RiskTier::ReversibleMutation);
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&tools);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let payload = map(&[("reduced_motion", PayloadValue::Bool(true))]);
+        let out = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_SET_ADAPTIVE_ENV,
+                &payload,
+                None,
+                9,
+            )
+            .unwrap();
+        assert!(out.checkpoint.is_some(), "可逆变更应落检查点");
     }
 }

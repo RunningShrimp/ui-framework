@@ -35,16 +35,9 @@ impl WindowSizeClass {
     }
 }
 
-/// 主指针模态(§4.1 轴 2)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum PointerKind {
-    /// 精密指针(鼠标/触控板)。
-    Fine,
-    /// 粗指针(手指)。
-    Coarse,
-    /// 无指针(纯键盘/辅助技术)。
-    None,
-}
+// 主指针精度与对比度模式的定义在内核(AX-M17 详设 §2.1:单一真源),本层再导出。
+pub use forma_kernel::ContrastMode;
+pub use forma_kernel::PointerPrecision;
 
 /// 最近一次真实交互来源(轴 2)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -57,17 +50,6 @@ pub enum ActiveInputMode {
     Keyboard,
     /// 手柄。
     Gamepad,
-}
-
-/// 对比度模式(轴 4)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum ContrastMode {
-    /// 标准。
-    Standard,
-    /// 高对比。
-    High,
-    /// 强制颜色(系统接管配色)。
-    Forced,
 }
 
 /// 算力档位(轴 4 GPU 等级)。
@@ -87,7 +69,7 @@ pub struct EnvironmentInput {
     /// 窗口宽度(dp)。
     pub window_width_dp: u32,
     /// 主指针。
-    pub pointer: PointerKind,
+    pub pointer: PointerPrecision,
     /// 是否支持悬停。
     pub hover_capable: bool,
     /// 是否连接键盘。
@@ -118,7 +100,7 @@ impl Default for EnvironmentInput {
     fn default() -> Self {
         Self {
             window_width_dp: 1280,
-            pointer: PointerKind::Fine,
+            pointer: PointerPrecision::Fine,
             hover_capable: true,
             keyboard_attached: true,
             input_mode: ActiveInputMode::Pointer,
@@ -186,7 +168,10 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
     let text_scale = env.text_scale.clamp(0.8, 3.0);
 
     // P1:无障碍/生理安全优先于一切视觉提案。
-    let a11y_high = matches!(env.contrast, ContrastMode::High | ContrastMode::Forced);
+    let a11y_high = matches!(
+        env.contrast,
+        ContrastMode::High | ContrastMode::ForcedColors
+    );
     let material_tier = if a11y_high {
         MaterialTier::HighContrast
     } else if env.reduced_transparency || !env.window_focused {
@@ -200,7 +185,7 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
 
     // P2:输入模态决定命中热区底线。
     let coarse =
-        matches!(env.pointer, PointerKind::Coarse) || env.input_mode == ActiveInputMode::Touch;
+        matches!(env.pointer, PointerPrecision::Coarse) || env.input_mode == ActiveInputMode::Touch;
     let min_hit_target_dp = if coarse {
         COARSE_MIN_HIT_DP
     } else {
@@ -260,7 +245,7 @@ mod tests {
     #[test]
     fn forced_contrast_overrides_material_and_motion() {
         let env = EnvironmentInput {
-            contrast: ContrastMode::Forced,
+            contrast: ContrastMode::ForcedColors,
             reduced_motion: true,
             ..EnvironmentInput::default()
         };
@@ -272,7 +257,7 @@ mod tests {
     #[test]
     fn coarse_pointer_raises_hit_target() {
         let env = EnvironmentInput {
-            pointer: PointerKind::Coarse,
+            pointer: PointerPrecision::Coarse,
             ..EnvironmentInput::default()
         };
         let r = resolve(&env);

@@ -55,6 +55,8 @@ pub const TOOL_CAPTURE_FRAME: &str = "forma/capture_frame";
 pub const TOOL_AUDIT_ERGONOMICS: &str = "forma/audit_ergonomics";
 /// `patch_nodes` 工具名(工具族 3:批量文本/状态补丁)。
 pub const TOOL_PATCH_NODES: &str = "forma/patch_nodes";
+/// `set_adaptive_env` 工具名(§2.3 工具族 3:运行时环境切换,AX-M17)。
+pub const TOOL_SET_ADAPTIVE_ENV: &str = "forma/set_adaptive_env";
 /// 单次批补丁条数上限(护栏,不随配置变化)。
 pub const MAX_BATCH_PATCHES: usize = 64;
 

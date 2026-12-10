@@ -7,17 +7,17 @@ use std::collections::BTreeMap;
 
 use forma_kernel::compact::{CompactSnapshot, render_compact_from, render_diff};
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, AxStates, DirtyFlags, EventBus, EventType, FormaError,
-    FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId,
-    PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, Role,
-    SceneItem, VirtualClock, run_layout_passes,
+    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, DirtyFlags, EventBus,
+    EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP,
+    NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect,
+    RenderBackend, Role, SceneItem, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
 };
 use forma_text::TextEngine;
 
-use crate::bridge::{TextBridgeAdapter, text_spans, text_style};
+use crate::bridge::{TextBridgeAdapter, text_spans_at_scale, text_style_at_scale};
 use crate::motion::{EnterFade, ScrollInertia};
 use crate::render::NullBackend;
 
@@ -99,7 +99,7 @@ pub struct TickReport {
     pub blocked_actions: u32,
 }
 
-/// 布局输入指纹(R-M3):树修订、视口、叶子文本与样式表规模。
+/// 布局输入指纹(R-M3):树修订、视口、叶子文本、样式表规模与字体倍率(AX-M17)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct LayoutInputs {
     tree_revision: u64,
@@ -107,6 +107,8 @@ struct LayoutInputs {
     viewport_h: u32,
     leaf_fingerprint: u64,
     styles_len: u32,
+    /// 字体倍率位模式:倍率变化必须触发重排与重新塑形。
+    text_scale_bits: u32,
 }
 
 /// 场景项差异计数(R-M3 增量重绘判定:索引对齐比较 + 长度差)。
@@ -281,6 +283,9 @@ pub struct FrameEngine {
     pub backend: Box<dyn RenderBackend>,
     /// 视口尺寸(P3 布局约束,布局单位 px)。
     pub viewport: Size<f32>,
+    /// 自适应环境快照(platform-dlp §4.1;AX-M17 详设 §2.2):帧内冻结于 P0,
+    /// 宿主只在帧间经 [`Self::set_adaptive_environment`] 切换。
+    adaptive_env: AdaptiveEnvironment,
     /// 引擎侧叶子文本载荷表(详设 §4)。
     pub leaf_texts: BTreeMap<NodeId, LeafText>,
     /// 文本选区(节点 → `[start, end)` 字节区间;文本 M4b 选中高亮)。
@@ -447,6 +452,7 @@ impl FrameEngine {
             ax: AccessibilityTree::default(),
             backend: Box::new(NullBackend::default()),
             viewport,
+            adaptive_env: AdaptiveEnvironment::default(),
             leaf_texts: BTreeMap::new(),
             selection: BTreeMap::new(),
             selection_rects: BTreeMap::new(),
@@ -483,6 +489,54 @@ impl FrameEngine {
         self.layout_dirty = true;
     }
 
+    /// 当前自适应环境的 owned 副本(红线 4:公共 API 不返回借用)。
+    #[must_use]
+    pub fn adaptive_environment(&self) -> AdaptiveEnvironment {
+        self.adaptive_env.clone()
+    }
+
+    /// 切换自适应环境(platform-dlp §4.1 四轴;AX-M17 详设 §2.2)。
+    ///
+    /// 倍率进入布局指纹:下一帧重排并重新塑形,字形、选区、光标同步放大。
+    /// 应在帧间调用:环境在帧内冻结于 P0。校验先于写入——入参非法时引擎保持原状。
+    /// 切到「减少动效」时在途的入场过渡与滚动惯性立即清空(EI-05:空间位移归零),
+    /// 否则已登记的动效会在新环境下继续位移。
+    ///
+    /// # Errors
+    ///
+    /// 环境越界(见 [`AdaptiveEnvironment::validate`])时返回
+    /// [`FormaError::InvalidOperation`],引擎保持原状。
+    pub fn set_adaptive_environment(&mut self, env: AdaptiveEnvironment) -> Result<(), FormaError> {
+        env.validate()?;
+        if env.reduced_motion {
+            self.fades.clear();
+            self.scroll_inertia.clear();
+        }
+        self.adaptive_env = env;
+        Ok(())
+    }
+
+    /// 改写视口(P3 布局约束;AX-M17 详设 §2.2)。
+    ///
+    /// 视口本来就在布局指纹里,写入即触发下一帧重排;有限且 > 0 才接受。
+    ///
+    /// # Errors
+    ///
+    /// 宽或高非有限、非正时返回 [`FormaError::InvalidOperation`],视口不变。
+    pub fn set_viewport(&mut self, viewport: Size<f32>) -> Result<(), FormaError> {
+        let valid = viewport.width.is_finite()
+            && viewport.height.is_finite()
+            && viewport.width > 0.0
+            && viewport.height > 0.0;
+        if !valid {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("viewport must be finite and positive"),
+            });
+        }
+        self.viewport = viewport;
+        Ok(())
+    }
+
     /// 布局输入指纹(R-M3):指纹不变且非显式失效时,帧间跳过 P3 重排。
     fn layout_inputs(&self) -> LayoutInputs {
         let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
@@ -515,6 +569,7 @@ impl FrameEngine {
             viewport_h: self.viewport.height.to_bits(),
             leaf_fingerprint: fp,
             styles_len: self.styles.len() as u32,
+            text_scale_bits: self.adaptive_env.text_scale.to_bits(),
         }
     }
 
@@ -625,8 +680,15 @@ impl FrameEngine {
     ///
     /// 动效运行时(platform-dlp §3.3):宿主在滚轮事件后调用,随后每帧在
     /// [`Self::tick`] 前调 [`Self::step_motion`]。不新增帧相位。
+    ///
+    /// EI-05:环境开启「减少动效」时不登记惯性(空间位移归零);此时的调用一律
+    /// 视为取消——已登记的惯性(切换环境前的残留)立即移除。
     pub fn begin_scroll_fling(&mut self, node: NodeId, velocity: f32) {
         if self.tree.children(node).is_err() || !velocity.is_finite() {
+            return;
+        }
+        if self.adaptive_env.reduced_motion {
+            self.scroll_inertia.remove(&node);
             return;
         }
         let mut inertia = ScrollInertia::default();
@@ -686,8 +748,11 @@ impl FrameEngine {
     ///
     /// 每帧在 [`Self::tick`] 前调 [`Self::step_motion`] 推进;子树继承透明度与位移,
     /// 静止后自动清理。已存在的过渡会被替换(可中断)。
+    ///
+    /// EI-05:环境开启「减少动效」时整体不登记(空间位移归零),而不是登记后
+    /// 不推进——登记会让 [`Self::motion_active`] 恒真。
     pub fn begin_enter_transition(&mut self, node: NodeId) {
-        if self.tree.children(node).is_err() {
+        if self.adaptive_env.reduced_motion || self.tree.children(node).is_err() {
             return;
         }
         self.fades.insert(node, EnterFade::default());
@@ -812,7 +877,7 @@ impl FrameEngine {
             if available <= 0.0 {
                 continue;
             }
-            let spec = text_style(leaf);
+            let spec = text_style_at_scale(leaf, self.adaptive_env.text_scale);
             let measured = self.text.measure(&leaf.content, &spec, Some(available));
             if (measured.height - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
                 return true;
@@ -828,6 +893,7 @@ impl FrameEngine {
     /// 非文本节点与空轮廓不产生条目。
     fn refresh_glyphs(&mut self, root: NodeId) {
         self.glyphs.clear();
+        let text_scale = self.adaptive_env.text_scale;
         self.selection_rects.clear();
         self.caret_rects.clear();
         let mut stack: Vec<(NodeId, f32, f32)> = vec![(root, 0.0, 0.0)];
@@ -855,9 +921,10 @@ impl FrameEngine {
                     - l.padding.left
                     - l.padding.right)
                     .max(0.0);
-                // 字形、选区、光标共用同一份样式与 span(E-M7 §2.4),行距必然一致。
-                let spec = text_style(leaf);
-                let span_specs = text_spans(leaf);
+                // 字形、选区、光标共用同一份样式与 span(E-M7 §2.4),行距必然一致;
+                // 三者带同一环境倍率(AX-M17 §2.3)。
+                let spec = text_style_at_scale(leaf, text_scale);
+                let span_specs = text_spans_at_scale(leaf, text_scale);
                 let paths = if leaf.spans.is_empty() {
                     self.text.outline(
                         &leaf.content,
@@ -1820,7 +1887,8 @@ impl FrameEngine {
             loop {
                 let mut prev_size: Option<(f32, f32)> = None;
                 layout_passes += run_layout_passes(|_round| {
-                    let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts);
+                    let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.leaf_texts)
+                        .with_text_scale(self.adaptive_env.text_scale);
                     if let Err(e) = run_layout_with_text(
                         &self.tree,
                         root,
@@ -4400,6 +4468,190 @@ mod tests {
         assert!(
             height > 60.0 && height < 120.0,
             "未声明行高时应保持字体度量默认(4 行约 80),实际 {height}"
+        );
+    }
+
+    // ---- 自适应环境(AX-M17):倍率进布局与字形、越界拒绝、减少动效 ----
+
+    /// 光标逐字符位置的首两个不同行顶(跨行步进 = 两者之差)。
+    fn first_caret_line_tops(engine: &mut FrameEngine, root: NodeId, text: NodeId) -> Vec<f32> {
+        let content = engine.leaf_texts.get(&text).unwrap().content.clone();
+        let mut tops: Vec<f32> = Vec::new();
+        for (index, ch) in content.char_indices() {
+            engine.caret.insert(text, index + ch.len_utf8());
+            engine.tick(&ReactiveGraph::new(), root).unwrap();
+            if let Some(r) = engine.caret_rects.get(&text)
+                && !tops.iter().any(|t| (t - r.y).abs() < 0.5)
+            {
+                tops.push(r.y);
+            }
+            if tops.len() == 2 {
+                break;
+            }
+        }
+        tops
+    }
+
+    #[test]
+    fn text_scale_relayouts_wrapped_text() {
+        let (mut engine, root, text) = line_height_fixture(Some(20.0));
+        let inputs = engine.layout_inputs();
+        let base = glyph_line_tops(&engine, text);
+        assert!(base.len() >= 2, "夹具应至少折成两行,实际行顶 {base:?}");
+        let base_height = engine.cache.final_layout(text).unwrap().size.height;
+        engine
+            .set_adaptive_environment(AdaptiveEnvironment {
+                text_scale: 2.0,
+                ..AdaptiveEnvironment::default()
+            })
+            .unwrap();
+        assert_eq!(engine.adaptive_environment().text_scale, 2.0);
+        assert_ne!(engine.layout_inputs(), inputs, "倍率变化必须让布局指纹失效");
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        let scaled = glyph_line_tops(&engine, text);
+        let scaled_height = engine.cache.final_layout(text).unwrap().size.height;
+        assert!(
+            scaled.len() > base.len() && scaled_height > base_height,
+            "倍率放大后同宽列应折出更多行、叶子更高:{} 行 {base_height}px → {} 行 {scaled_height}px",
+            base.len(),
+            scaled.len()
+        );
+        let base_gap = base[1] - base[0];
+        let scaled_gap = scaled[1] - scaled[0];
+        assert!(
+            (scaled_gap - 2.0 * base_gap).abs() < 0.5,
+            "行距应随倍率翻倍:{base_gap} → {scaled_gap}"
+        );
+    }
+
+    #[test]
+    fn text_scale_scales_caret_line_step() {
+        let (mut engine, root, text) = line_height_fixture(Some(20.0));
+        let base = first_caret_line_tops(&mut engine, root, text);
+        assert_eq!(base.len(), 2, "光标应跨到第二行,实际行顶 {base:?}");
+        engine
+            .set_adaptive_environment(AdaptiveEnvironment {
+                text_scale: 2.0,
+                ..AdaptiveEnvironment::default()
+            })
+            .unwrap();
+        let scaled = first_caret_line_tops(&mut engine, root, text);
+        assert_eq!(
+            scaled.len(),
+            2,
+            "放大后光标仍应跨到第二行,实际行顶 {scaled:?}"
+        );
+        let (base_step, scaled_step) = (base[1] - base[0], scaled[1] - scaled[0]);
+        assert!(
+            (scaled_step - 2.0 * base_step).abs() < 0.5,
+            "光标跨行步进应随倍率翻倍:{base_step} → {scaled_step}"
+        );
+    }
+
+    #[test]
+    fn environment_without_text_scale_change_keeps_layout_fingerprint() {
+        let (mut engine, _root, _text) = line_height_fixture(None);
+        let inputs = engine.layout_inputs();
+        engine
+            .set_adaptive_environment(AdaptiveEnvironment {
+                reduced_motion: true,
+                ..AdaptiveEnvironment::default()
+            })
+            .unwrap();
+        assert_eq!(engine.layout_inputs(), inputs, "与排版无关的轴不应触发重排");
+    }
+
+    #[test]
+    fn reduced_motion_skips_enter_and_fling() {
+        let (mut engine, root, text) = line_height_fixture(None);
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(text, 600.0);
+        assert!(engine.motion_active(), "默认环境下两个动效都应登记");
+        engine
+            .set_adaptive_environment(AdaptiveEnvironment {
+                reduced_motion: true,
+                ..AdaptiveEnvironment::default()
+            })
+            .unwrap();
+        assert!(
+            !engine.motion_active(),
+            "切到减少动效时在途动效应立即清空(EI-05 空间位移归零)"
+        );
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(text, 600.0);
+        assert!(!engine.motion_active(), "减少动效下两个动效入口都不登记");
+        engine
+            .set_adaptive_environment(AdaptiveEnvironment::default())
+            .unwrap();
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(text, 600.0);
+        assert!(engine.motion_active(), "恢复默认环境后应重新登记");
+    }
+
+    #[test]
+    fn set_viewport_rejects_non_positive() {
+        let (mut engine, _root, _text) = line_height_fixture(None);
+        let (width, height) = (engine.viewport.width, engine.viewport.height);
+        for bad in [
+            Size {
+                width: 0.0,
+                height: 100.0,
+            },
+            Size {
+                width: -1.0,
+                height: 100.0,
+            },
+            Size {
+                width: f32::NAN,
+                height: 100.0,
+            },
+            Size {
+                width: 100.0,
+                height: f32::INFINITY,
+            },
+        ] {
+            assert!(engine.set_viewport(bad).is_err(), "{bad:?} 必须被拒");
+        }
+        assert_eq!(
+            (engine.viewport.width, engine.viewport.height),
+            (width, height)
+        );
+        let window = Size {
+            width: 120.0,
+            height: 320.0,
+        };
+        let inputs = engine.layout_inputs();
+        engine.set_viewport(window).unwrap();
+        assert_eq!(engine.viewport.width, 120.0);
+        assert_ne!(engine.layout_inputs(), inputs, "视口变化必须让布局指纹失效");
+    }
+
+    #[test]
+    fn set_adaptive_environment_rejects_invalid_values() {
+        let (mut engine, _root, _text) = line_height_fixture(None);
+        for env in [
+            AdaptiveEnvironment {
+                text_scale: 5.0,
+                ..AdaptiveEnvironment::default()
+            },
+            AdaptiveEnvironment {
+                text_scale: f32::NAN,
+                ..AdaptiveEnvironment::default()
+            },
+            AdaptiveEnvironment {
+                glass_opacity: -0.1,
+                ..AdaptiveEnvironment::default()
+            },
+            AdaptiveEnvironment {
+                glass_opacity: 1.1,
+                ..AdaptiveEnvironment::default()
+            },
+        ] {
+            assert!(engine.set_adaptive_environment(env).is_err());
+        }
+        assert_eq!(
+            engine.adaptive_environment(),
+            AdaptiveEnvironment::default()
         );
     }
 }

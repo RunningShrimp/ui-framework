@@ -12,6 +12,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::FormaError;
+
 // ---------------------------------------------------------------------------
 // 基础几何占位(M2 接入 layout 子系统后由统一几何类型替换)
 // ---------------------------------------------------------------------------
@@ -310,11 +312,96 @@ pub trait CustomElement: Send + Sync {
 // 4. DesignLanguagePack
 // ---------------------------------------------------------------------------
 
-/// 自适应环境快照(四轴仲裁输入,M1 占位)。
-#[derive(Clone, Debug, Default, PartialEq)]
+/// 动态字体倍率合法区间下界(platform-dlp §4.1 轴 4:0.8× ~ 3.0×)。
+pub const MIN_TEXT_SCALE: f32 = 0.8;
+/// 动态字体倍率合法区间上界。
+pub const MAX_TEXT_SCALE: f32 = 3.0;
+
+/// 主指针精度(轴 2:决定命中热区下限,EI-01)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PointerPrecision {
+    /// 精密指针(鼠标 / 触控板)。
+    #[default]
+    Fine,
+    /// 粗指针(手指)。
+    Coarse,
+    /// 无指针(纯键盘 / 辅助技术)。
+    None,
+}
+
+/// 对比度模式(轴 4)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ContrastMode {
+    /// 标准。
+    #[default]
+    Standard,
+    /// 高对比。
+    High,
+    /// 强制颜色(系统接管配色)。
+    ForcedColors,
+}
+
+/// 自适应环境快照(platform-dlp §4.1 四轴;AX-M17 起承载运行时可切的七项)。
+///
+/// 规范 §6.1 的完整字段集里只收「工具面能切、引擎或审计能消费」的子集;
+/// 其余各轴等消费者出现再入内核,不预先占位。
+#[derive(Clone, Debug, PartialEq)]
 pub struct AdaptiveEnvironment {
-    /// 平台标识(macos / windows / harmonyos / …)。
+    /// 轴 3:平台标识(macos / windows / harmonyos / …)。
     pub platform: String,
+    /// 轴 3:激活的设计语言包 id;空串表示由平台自动选择。
+    pub dlp: String,
+    /// 轴 2:主指针精度。
+    pub primary_pointer: PointerPrecision,
+    /// 轴 4:动态字体倍率,合法区间 [`MIN_TEXT_SCALE`]..=[`MAX_TEXT_SCALE`]。
+    pub text_scale: f32,
+    /// 轴 4:对比度模式。
+    pub contrast_mode: ContrastMode,
+    /// 轴 4:是否减少动效(EI-05:减少动效下空间位移归零)。
+    pub reduced_motion: bool,
+    /// 轴 4:玻璃透明度 0.0..=1.0,越大越实。
+    pub glass_opacity: f32,
+}
+
+impl Default for AdaptiveEnvironment {
+    /// 默认环境:倍率 1.0、透明度 0.6(设计层既有默认)、精密指针、标准对比度。
+    fn default() -> Self {
+        Self {
+            platform: String::new(),
+            dlp: String::new(),
+            primary_pointer: PointerPrecision::Fine,
+            text_scale: 1.0,
+            contrast_mode: ContrastMode::Standard,
+            reduced_motion: false,
+            glass_opacity: 0.6,
+        }
+    }
+}
+
+impl AdaptiveEnvironment {
+    /// 校验各轴取值(AX-M17 详设 §2.1):越界**拒绝**而不夹取。
+    ///
+    /// 夹取是给宿主上报的 OS 原始值用的(设计层 `resolve`);工具入参越界
+    /// 按「错误即 Prompt」回报合法区间。
+    ///
+    /// # Errors
+    ///
+    /// 倍率或透明度非有限、越界时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if !self.text_scale.is_finite()
+            || !(MIN_TEXT_SCALE..=MAX_TEXT_SCALE).contains(&self.text_scale)
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("text_scale must be finite and within 0.8..=3.0"),
+            });
+        }
+        if !self.glass_opacity.is_finite() || !(0.0..=1.0).contains(&self.glass_opacity) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("glass_opacity must be finite and within 0.0..=1.0"),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// 表面角色(材质解析输入)。
@@ -576,5 +663,44 @@ mod tests {
     #[test]
     fn read_only_tier_needs_no_proof() {
         require_hitl_approval(RiskTier::ReadOnly, "read_scene", None).unwrap();
+    }
+
+    // AX-M17 详设 §3:默认值与越界拒绝。
+
+    #[test]
+    fn adaptive_environment_defaults_match_spec_matrix() {
+        let env = AdaptiveEnvironment::default();
+        assert!((env.text_scale - 1.0).abs() < f32::EPSILON);
+        assert!((env.glass_opacity - 0.6).abs() < f32::EPSILON);
+        assert_eq!(env.primary_pointer, PointerPrecision::Fine);
+        assert_eq!(env.contrast_mode, ContrastMode::Standard);
+        assert!(!env.reduced_motion);
+        assert!(env.platform.is_empty() && env.dlp.is_empty());
+        env.validate().unwrap();
+    }
+
+    #[test]
+    fn adaptive_environment_rejects_out_of_range_axes() {
+        for scale in [0.5, 3.5, f32::NAN, f32::INFINITY] {
+            let env = AdaptiveEnvironment {
+                text_scale: scale,
+                ..AdaptiveEnvironment::default()
+            };
+            assert!(env.validate().is_err(), "text_scale {scale} 必须被拒");
+        }
+        for opacity in [-0.1, 1.1, f32::NEG_INFINITY] {
+            let env = AdaptiveEnvironment {
+                glass_opacity: opacity,
+                ..AdaptiveEnvironment::default()
+            };
+            assert!(env.validate().is_err(), "glass_opacity {opacity} 必须被拒");
+        }
+        for scale in [MIN_TEXT_SCALE, 2.0, MAX_TEXT_SCALE] {
+            let env = AdaptiveEnvironment {
+                text_scale: scale,
+                ..AdaptiveEnvironment::default()
+            };
+            env.validate().unwrap();
+        }
     }
 }

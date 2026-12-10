@@ -51,6 +51,8 @@
 ```rust
 pub(crate) fn text_style(leaf: &LeafText) -> TextStyleSpec;
 pub(crate) fn text_spans(leaf: &LeafText) -> Vec<TextSpanSpec>;
+// AX-M17 起改名为 text_style_at_scale(leaf, text_scale) / text_spans_at_scale(leaf, text_scale):
+// 出口多带一个环境倍率入参,见 PHASE-3-AX-M17-ADAPTIVE-ENV.md §2.3。
 ```
 
 `text_style` 的取值规则:
@@ -131,4 +133,4 @@ span 映射现有四份逐字相同的副本(`bridge.rs:47–52`、`engine.rs:87
 
 ## 6. 与后续里程碑的关系
 
-AX-M17(`set_adaptive_env`,系统字号倍率)会在本出口上扩展:字号、行高、span 字号同比缩放后仍只经 `text_style` 一处进入文本层。
+AX-M17(`set_adaptive_env`,系统字号倍率)已在本出口上落地(原计划「仍只经 `text_style` 一处」作废:span 字号需要单独缩放,出口是成对的两个):`text_style_at_scale(leaf, text_scale)` 与 `text_spans_at_scale(leaf, text_scale)`,字号、行高、span 字号同比缩放;无倍率的 `text_style` / `text_spans` 已删除,调用点一律显式传倍率。详见 `PHASE-3-AX-M17-ADAPTIVE-ENV.md` §2.2。

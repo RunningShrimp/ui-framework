@@ -14,8 +14,8 @@ use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_engine::EngineInput;
 use forma_engine::FrameEngine;
 use forma_kernel::{
-    ActionIntent, AxStates, EventPhase, EventType, InputSource, Key, NodeId, PixelBuffer,
-    ReactiveGraph, Role,
+    ActionIntent, AdaptiveEnvironment, AxStates, EventPhase, EventType, InputSource, Key, NodeId,
+    PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{Overflow, Point, Size};
 use forma_render::CpuBackend;
@@ -1533,4 +1533,77 @@ fn semantic_containers_render_identically_on_both_frontends() {
         "{rust}"
     );
     assert!(rust.contains("共 3/3 节点"), "{rust}");
+}
+
+/// 对拍 M12(AX-M17 详设 §3):同一棵带折行文本的树,两端切换
+/// `text_scale: 1.5` 后叶子矩形逐值相等、像素逐字节相等,且确实发生了重排。
+#[test]
+fn text_scale_reflows_both_frontends_identically() {
+    const TEXT: &str = "倍率重排验证文字";
+    let ts = TsRuntime::new(100, 160);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":100,"height":160}');
+        const body = forma.createNode("text", '{"role":"body","color":3,"width":60}');
+        forma.setText(body, "倍率重排验证文字");
+        forma.appendChild(root, body);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    let ts_body = ts.node_of_handle(2.0).unwrap();
+    let ts_first = ts.render().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 100.0,
+        height: 160.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(100, 160));
+    // DSL 的 Text 没有尺寸入参:用 60 宽的匿名容器约束折行宽度。
+    let view = Element::column(0.0).width(100.0).height(160.0).push(
+        Element::column(0.0)
+            .width(60.0)
+            .push(Text::new(TEXT).color(tokens.colors.text)),
+    );
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs_body = *engine.leaf_texts.keys().next().expect("DSL 文本叶子应存在");
+
+    let ts_before = ts.engine().hit_rect(ts_body).unwrap();
+    let rs_before = engine.hit_rect(rs_body).unwrap();
+    assert_eq!(ts_before, rs_before, "切换倍率前两端文本矩形应一致");
+    assert!(
+        ts_first.rgba == engine.capture_rgba().unwrap().rgba,
+        "切换倍率前两端像素应逐字节相等"
+    );
+
+    let scaled = AdaptiveEnvironment {
+        text_scale: 1.5,
+        ..AdaptiveEnvironment::default()
+    };
+    let ts_root = ts.root_node().unwrap();
+    ts.engine_mut()
+        .set_adaptive_environment(scaled.clone())
+        .unwrap();
+    ts.engine_mut()
+        .tick(&ReactiveGraph::new(), ts_root)
+        .unwrap();
+    engine.set_adaptive_environment(scaled).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+
+    let ts_after = ts.engine().hit_rect(ts_body).unwrap();
+    let rs_after = engine.hit_rect(rs_body).unwrap();
+    assert_eq!(ts_after, rs_after, "切换倍率后两端文本矩形应一致");
+    assert_eq!(ts_after[2], ts_before[2], "定宽叶子的宽度不应随倍率变化");
+    assert!(
+        ts_after[3] > ts_before[3],
+        "倍率 1.5 应放大字号并增加折行:{ts_before:?} → {ts_after:?}"
+    );
+    assert!(
+        ts.engine_mut().capture_rgba().unwrap().rgba == engine.capture_rgba().unwrap().rgba,
+        "切换倍率后两端像素应逐字节相等"
+    );
+    assert_ne!(ts_before, ts_after, "倍率切换必须真的触发了重排");
 }

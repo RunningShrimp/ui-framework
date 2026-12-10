@@ -46,3 +46,7 @@ pub struct ScrollInertia { /* velocity */ }
 - 手势速度估计与 fling 触发策略(平台速度阈值)由后端(L1)负责;
 - 可访问性 Reduced Motion 的运行时降级由宿主读 `environment.reduced_motion` 后
   直接不调 `begin_scroll_fling`(契约层 `effective` 已给语义)。
+  **作废说明(2026-12-10,AX-M17)**:上面这条「宿主侧约定」不再是唯一防线——引擎现在
+  持有环境,减少动效时 `begin_enter_transition` 与 `begin_scroll_fling` 一律不登记
+  (后者视为取消),切换时在途动效立即清空。宿主约定保留。见
+  `PHASE-3-AX-M17-ADAPTIVE-ENV.md` §2.2。
