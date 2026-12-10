@@ -112,6 +112,12 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 
 本机实测(2026-12-10):`bash scripts/ws-concurrency-smoke.sh 4` → 4 客户端全 PASS,宿主 accepted 4。
 
+### WS 背压冒烟(M8h)
+
+`scripts/ws-backpressure-smoke.sh`:构建示例 → 起宿主(`FORMA_WS_PORT`,默认 18114,就绪以日志 `listening on` 判定)→ 运行 `ws_backpressure_client` 示例:完成握手后发送一条 **5 MiB 的掩码文本帧且不读取响应**,断言宿主回 `Close(1009)`(原因含 `MAX_BUFFERED_BYTES`)并在其后断开。断连判定接受 FIN 或 RST(宿主写 Close 后立即关闭,内核可能回 RST)。失败非零退出。
+
+本机实测(2026-12-10):`PASS`,收到 `Close(1009): 未消费缓冲超过 MAX_BUFF...`,宿主日志含 `未消费缓冲超过 MAX_BUFFERED_BYTES;关闭连接`。
+
 ### WS 背压(M8f)
 
 `Connection::push` 现在返回 `Result`:未消费缓冲超过 `MAX_BUFFERED_BYTES`(4 MiB)即拒绝,由宿主发 `Close(1009)` 并断开;`poll` 消费后空间释放可继续接收。目的是让「宿主读得慢」不会变成无界内存增长,而不是静默丢字节。
