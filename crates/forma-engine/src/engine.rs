@@ -2672,6 +2672,19 @@ impl FrameEngine {
             .advance_to(FramePhase::SemanticSyncTelemetry)?;
         // P7:意图表发布为语义树镜像(单写者),@eN 快照随后只读镜像。
         self.ax.sync_action_intents(&self.action_intents);
+        // P7:布局矩形自动发布(E-M12u;ADR-010)——闭包仅捕获布局缓存,
+        // 与 hit_rect 同源取整(AX-M11 §4),未变节点跳过不标 changed。
+        {
+            let cache = &self.cache;
+            self.ax.sync_layout_rects(|node| {
+                cache.final_layout(node).map(|layout| forma_kernel::Rect {
+                    x: layout.location.x.round(),
+                    y: layout.location.y.round(),
+                    width: layout.size.width.round(),
+                    height: layout.size.height.round(),
+                })
+            })?;
+        }
         let snapshot = self.compact_snapshot();
         let diff = self
             .prev_snapshot
@@ -3508,6 +3521,47 @@ mod tests {
             .unwrap();
         assert_eq!(button.hit_rect, Some([0, 0, 50, 30]));
         assert_eq!(rendered, report.compact_rendered);
+    }
+
+    // E-M12u:P7 布局矩形自动发布——语义条目携带与 hit_rect 同源的取整矩形。
+    #[test]
+    fn p7_publishes_layout_rect_to_semantic_entry() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _ = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let entry = engine
+            .ax
+            .entries()
+            .find(|(node, _)| *node == buttons[0])
+            .unwrap()
+            .1;
+        let layout = engine.cache.final_layout(buttons[0]).unwrap();
+        let expected = forma_kernel::Rect {
+            x: layout.location.x.round(),
+            y: layout.location.y.round(),
+            width: layout.size.width.round(),
+            height: layout.size.height.round(),
+        };
+        assert_eq!(entry.rect, Some(expected));
+    }
+
+    // E-M12u:布局稳定的下一帧不产生几何增量(不洪泛 AccessKit 重推)。
+    #[test]
+    fn p7_stable_geometry_produces_no_increment() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _ = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // 首帧几何发布后清空增量;第二帧布局未变,不应再产生变更。
+        let _ = engine.ax.take_tree_update();
+        engine.tick(&graph, root).unwrap();
+        assert!(
+            engine.ax.take_tree_update().is_none(),
+            "布局未变不应产生语义增量"
+        );
     }
 
     // AX-M11 §4:帧末快照的 hit_rect 等于取整后布局盒,且 P7 发布与投影函数同源。

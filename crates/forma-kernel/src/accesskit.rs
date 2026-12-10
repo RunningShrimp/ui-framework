@@ -544,6 +544,38 @@ impl AccessibilityTree {
     ///
     /// 回调返回 `false` 提前终止遍历;引用不得外逃到回调之外——
     /// 公共面仍只提供 owned 的 [`Self::entries`](Flat Rust for Agents)。
+    /// P7 布局矩形自动发布(E-M12u;ADR-010 §2 决策 1:几何 = 布局真相源单向镜像)。
+    /// 对每个已注册节点调用 `rect_of` 取布局矩形;与现有值逐字段相等则跳过,
+    /// 否则经 [`Self::update_rect`] 发布(即标 changed)。返回实际变更数。
+    /// 未知节点(闭包期间注销)按 `StaleNode` 短路并停止同步。
+    pub fn sync_layout_rects(
+        &mut self,
+        mut rect_of: impl FnMut(NodeId) -> Option<crate::extension::Rect>,
+    ) -> Result<usize, FormaError> {
+        let mut changed = 0;
+        for node in self.entries.keys().copied().collect::<alloc::vec::Vec<_>>() {
+            let Some(rect) = rect_of(node) else {
+                continue;
+            };
+            let same = self
+                .entries
+                .get(&node)
+                .and_then(|entry| entry.rect)
+                .is_some_and(|current| {
+                    current.x == rect.x
+                        && current.y == rect.y
+                        && current.width == rect.width
+                        && current.height == rect.height
+                });
+            if same {
+                continue;
+            }
+            self.update_rect(node, rect)?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
+
     pub(crate) fn each_entry(&self, mut visit: impl FnMut(NodeId, &AxEntry) -> bool) {
         for (node, entry) in &self.entries {
             if !visit(*node, entry) {
@@ -892,6 +924,41 @@ mod tests {
         tree.register(nid(5, 1), Role::Checkbox, "勾选").unwrap();
         let update = tree.take_tree_update().unwrap();
         assert_eq!(update.encode_v2(&tree), update.encode_v2(&tree));
+    }
+
+    #[test]
+    fn sync_layout_rects_publishes_and_skips_unchanged() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(1, 0), Role::Button, "按钮").unwrap();
+        let node = nid(1, 0);
+        let rect = crate::extension::Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 50.0,
+            height: 30.0,
+        };
+        assert_eq!(tree.sync_layout_rects(|_| Some(rect)).unwrap(), 1);
+        assert_eq!(tree.entries().next().unwrap().1.rect, Some(rect));
+        assert_eq!(
+            tree.take_tree_update().unwrap().changed.as_slice(),
+            &[node][..]
+        );
+        // 同值重发:逐字段相等跳过,不标 changed。
+        assert_eq!(tree.sync_layout_rects(|_| Some(rect)).unwrap(), 0);
+        assert!(tree.take_tree_update().is_none());
+        // 变值:重新发布并标 changed。
+        let moved = crate::extension::Rect { x: 40.0, ..rect };
+        assert_eq!(tree.sync_layout_rects(|_| Some(moved)).unwrap(), 1);
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed.as_slice(), &[node][..]);
+    }
+
+    #[test]
+    fn sync_layout_rects_without_layout_keeps_none() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(1, 0), Role::Button, "按钮").unwrap();
+        assert_eq!(tree.sync_layout_rects(|_| None).unwrap(), 0);
+        assert_eq!(tree.entries().next().unwrap().1.rect, None);
     }
 
     #[test]
