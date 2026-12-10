@@ -238,8 +238,13 @@ dependencies = [
 name = "forma-cli"
 version = "0.1.0"
 dependencies = [
+ "forma-engine",
  "forma-harness",
  "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

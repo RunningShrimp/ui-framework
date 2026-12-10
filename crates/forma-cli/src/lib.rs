@@ -1,19 +1,31 @@
-//! `forma` CLI 的 checkpoint 子命令(ai-native §5.2 Level A 的命令行投影)。
+//! `forma` CLI 的子命令:`checkpoint`(ai-native §5.2 Level A 的命令行投影)
+//! 与 `bench`(§2.4 性能棘轮门禁)。
 //!
-//! 只做参数解析与输出编排;真正的 git 语义在 [`forma_harness::GitRepo`],
-//! 与 MCP 工具共用同一 Rust 函数,避免两套行为漂移。
+//! 只做参数解析、输出编排与退出码映射;git 语义在 [`forma_harness::GitRepo`],
+//! 性能判定在 [`bench`],都与 MCP 工具面共用同一 Rust 函数,避免两套行为漂移。
+//! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
+
+pub mod bench;
 
 use std::path::PathBuf;
 
 use forma_harness::{CheckpointCommand, execute_checkpoint};
 use forma_kernel::FormaError;
 
-/// 成功退出码。
+/// 成功。
 pub const EXIT_OK: i32 = 0;
-/// 用法错误退出码。
-pub const EXIT_USAGE: i32 = 2;
-/// 运行时失败退出码(git/内核错误)。
-pub const EXIT_FAILURE: i32 = 3;
+/// 运行时或环境错误(构建工具缺失、I/O 故障、超时;用法错误也归此码,规范表无单独用法码)。
+pub const EXIT_RUNTIME: i32 = 1;
+/// 静态 Lint、切片跨界、棘轮基线退化。
+pub const EXIT_ARCH_OR_LINT: i32 = 2;
+/// 人体工学不变量失败。
+pub const EXIT_ERGONOMIC: i32 = 3;
+/// 性能或预算红线。
+pub const EXIT_PERF: i32 = 4;
+/// 安全或 HITL 阻断。
+pub const EXIT_SECURITY: i32 = 5;
+/// 需人工裁决。
+pub const EXIT_ESCALATION: i32 = 6;
 
 /// CLI 错误(带退出码)。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,7 +39,7 @@ pub struct CliError {
 impl CliError {
     fn usage(message: &str) -> Self {
         Self {
-            code: EXIT_USAGE,
+            code: EXIT_RUNTIME,
             message: message.to_owned(),
         }
     }
@@ -36,10 +48,28 @@ impl CliError {
 impl From<FormaError> for CliError {
     fn from(error: FormaError) -> Self {
         Self {
-            code: EXIT_FAILURE,
+            code: EXIT_RUNTIME,
             message: error.to_string(),
         }
     }
+}
+
+impl From<bench::BenchError> for CliError {
+    fn from(error: bench::BenchError) -> Self {
+        Self {
+            code: EXIT_RUNTIME,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// 子命令。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// 检查点操作(与 MCP 工具共用 [`forma_harness::execute`])。
+    Checkpoint(CheckpointCommand),
+    /// 性能门禁;第二个分量是 `--baseline` 文件。
+    Bench(bench::BenchConfig, Option<PathBuf>),
 }
 
 /// 解析后的完整调用。
@@ -47,18 +77,37 @@ impl From<FormaError> for CliError {
 pub struct Invocation {
     /// 仓库根(缺省为当前目录)。
     pub repo: PathBuf,
-    /// 子命令(与 MCP 工具共用 [`forma_harness::execute`])。
-    pub command: CheckpointCommand,
+    /// 子命令。
+    pub command: Command,
 }
 
 /// 解析 `forma` 参数(`args` 不含 argv[0])。
 pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
     let mut iter = args.iter();
+    let repo = PathBuf::from(".");
     match iter.next().map(String::as_str) {
-        Some("checkpoint") => {}
-        Some(other) => return Err(CliError::usage(&format!("unknown command: {other}"))),
-        None => return Err(CliError::usage("missing command")),
+        Some("checkpoint") => {
+            let command = parse_checkpoint(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Checkpoint(command),
+            })
+        }
+        Some("bench") => {
+            let (config, baseline) = parse_bench(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Bench(config, baseline),
+            })
+        }
+        Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
+        None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_checkpoint<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<CheckpointCommand, CliError> {
     let action = iter
         .next()
         .map(String::as_str)
@@ -96,24 +145,20 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
     }
 
     let session = session.ok_or_else(|| CliError::usage("missing --session"))?;
-    let repo_root = repo.clone();
     let command = match action {
         "create" => CheckpointCommand::Create {
-            repo: repo_root,
+            repo,
             session,
             step: step.ok_or_else(|| CliError::usage("create needs --step"))?,
         },
-        "list" => CheckpointCommand::List {
-            repo: repo_root,
-            session,
-        },
+        "list" => CheckpointCommand::List { repo, session },
         "restore" => CheckpointCommand::Restore {
-            repo: repo_root,
+            repo,
             session,
             step: step.ok_or_else(|| CliError::usage("restore needs --step"))?,
         },
         "diff" => CheckpointCommand::Diff {
-            repo: repo_root,
+            repo,
             session,
             step: step.ok_or_else(|| CliError::usage("diff needs --step"))?,
         },
@@ -123,15 +168,95 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             )));
         }
     };
-    Ok(Invocation { repo, command })
+    Ok(command)
+}
+
+fn parse_bench<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<(bench::BenchConfig, Option<PathBuf>), CliError> {
+    let mut config = bench::BenchConfig::default();
+    let mut baseline: Option<PathBuf> = None;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--gate" => config.gate = true,
+            "--json" => config.json = true,
+            "--baseline" => {
+                baseline =
+                    Some(PathBuf::from(iter.next().ok_or_else(|| {
+                        CliError::usage("--baseline needs a value")
+                    })?));
+            }
+            "--items" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--items needs a value"))?;
+                config.items = raw
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage("--items must be a positive integer"))?;
+            }
+            "--scroll-frames" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--scroll-frames needs a value"))?;
+                config.scroll_frames = raw.parse::<u32>().map_err(|_| {
+                    CliError::usage("--scroll-frames must be a non-negative integer")
+                })?;
+            }
+            "--resize-frames" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--resize-frames needs a value"))?;
+                config.resize_frames = raw.parse::<u32>().map_err(|_| {
+                    CliError::usage("--resize-frames must be a non-negative integer")
+                })?;
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok((config, baseline))
 }
 
 /// 执行一次调用,返回要打印到 stdout 的文本。
 ///
-/// 与 MCP 工具面共用 [`forma_harness::execute`]:CLI 只做参数解析与退出码映射。
+/// 门禁退出码在这里被丢弃(失败报告照样是 stdout);需要退出码的调用方用
+/// [`run_with_status`]。
 pub fn run(args: &[String]) -> Result<String, CliError> {
+    run_with_status(args).map(|(output, _)| output)
+}
+
+/// 执行一次调用,返回(stdout 文本, 进程退出码)。
+///
+/// `checkpoint` 与 `bench` 的运行期错误都走 [`CliError`](退出码 1);
+/// `bench --gate` 越线不是运行期错误——报告照常输出,退出码为 4。
+pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
     let invocation = parse(args)?;
-    execute_checkpoint(&invocation.command).map_err(CliError::from)
+    match invocation.command {
+        Command::Checkpoint(command) => execute_checkpoint(&command)
+            .map(|output| (output, EXIT_OK))
+            .map_err(CliError::from),
+        Command::Bench(config, baseline) => {
+            let baseline = baseline
+                .as_deref()
+                .map(bench::load_baseline)
+                .transpose()?
+                .map(|envelope| bench::finalize(&envelope));
+            let envelope =
+                bench::run_bench(&config, &mut bench::WallStopwatch::new(), baseline.as_ref())?;
+            let envelope = bench::finalize(&envelope);
+            let output = if config.json {
+                envelope.to_json()
+            } else {
+                bench::render_markdown(&envelope)
+            };
+            // 只报告模式恒为 0;门禁模式才把判定变成退出码。
+            let code = if config.gate {
+                envelope.exit_code()
+            } else {
+                EXIT_OK
+            };
+            Ok((output, code))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -140,7 +265,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::Command as GitCommand;
 
     /// 独占创建临时目录(时间戳 + 进程号 + 进程内序号,已存在则换名重试)。
     ///
@@ -167,7 +292,7 @@ mod tests {
     fn temp_repo() -> PathBuf {
         let root = unique_temp_dir("forma-cli");
         let git = |args: &[&str]| {
-            let status = Command::new("git")
+            let status = GitCommand::new("git")
                 .args(args)
                 .current_dir(&root)
                 .status()
@@ -183,7 +308,7 @@ mod tests {
     fn commit_file(root: &Path, content: &str) {
         fs::write(root.join("a.txt"), content).unwrap();
         for args in [&["add", "."][..], &["commit", "-q", "-m", "c"][..]] {
-            let status = Command::new("git")
+            let status = GitCommand::new("git")
                 .args(args)
                 .current_dir(root)
                 .status()
@@ -204,22 +329,37 @@ mod tests {
         out
     }
 
+    fn words(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
     #[test]
-    fn missing_session_is_usage_error() {
+    fn missing_session_is_runtime_error() {
         let error = parse(&args(Path::new("."), &["list"])).unwrap_err();
-        assert_eq!(error.code, EXIT_USAGE);
+        assert_eq!(error.code, EXIT_RUNTIME);
         assert!(error.message.contains("--session"));
     }
 
     #[test]
-    fn unknown_flag_is_usage_error() {
+    fn unknown_flag_is_runtime_error() {
         let error = parse(&args(
             Path::new("."),
             &["create", "--session", "s", "--step", "1", "--wat"],
         ))
         .unwrap_err();
-        assert_eq!(error.code, EXIT_USAGE);
+        assert_eq!(error.code, EXIT_RUNTIME);
         assert!(error.message.contains("--wat"));
+    }
+
+    #[test]
+    fn exit_codes_follow_the_spec_enum() {
+        // 规范退出码表:用法/运行时错误归 1;2、3、5、6 另有含义,不得被占用。
+        assert_eq!(EXIT_RUNTIME, 1);
+        assert_eq!(EXIT_ARCH_OR_LINT, 2);
+        assert_eq!(EXIT_ERGONOMIC, 3);
+        assert_eq!(EXIT_PERF, 4);
+        assert_eq!(EXIT_SECURITY, 5);
+        assert_eq!(EXIT_ESCALATION, 6);
     }
 
     #[test]
@@ -248,7 +388,93 @@ mod tests {
         let root = temp_repo();
         commit_file(&root, "one");
         let error = run(&args(&root, &["restore", "--session", "s1", "--step", "9"])).unwrap_err();
-        assert_eq!(error.code, EXIT_FAILURE);
+        assert_eq!(error.code, EXIT_RUNTIME);
         assert!(error.message.contains("checkpoint not found"));
+    }
+
+    #[test]
+    fn parse_bench_defaults_and_flags() {
+        let Invocation {
+            command: Command::Bench(config, baseline),
+            ..
+        } = parse(&words(&["bench"])).unwrap()
+        else {
+            panic!("expected bench");
+        };
+        assert!(!config.gate);
+        assert_eq!(config.items, bench::BENCH_ITEMS);
+        assert!(baseline.is_none());
+
+        let Invocation {
+            command: Command::Bench(config, baseline),
+            ..
+        } = parse(&words(&[
+            "bench",
+            "--gate",
+            "--json",
+            "--baseline",
+            "base.json",
+            "--items",
+            "80",
+            "--scroll-frames",
+            "4",
+            "--resize-frames",
+            "2",
+        ]))
+        .unwrap()
+        else {
+            panic!("expected bench");
+        };
+        assert!(config.gate && config.json);
+        assert_eq!(config.items, 80);
+        assert_eq!(config.scroll_frames, 4);
+        assert_eq!(config.resize_frames, 2);
+        assert_eq!(baseline, Some(PathBuf::from("base.json")));
+    }
+
+    #[test]
+    fn parse_rejects_unknown_bench_flag() {
+        let error = parse(&words(&["bench", "--wat"])).unwrap_err();
+        assert_eq!(error.code, EXIT_RUNTIME);
+        assert!(error.message.contains("--wat"));
+    }
+
+    #[test]
+    fn run_bench_emits_consistent_status_and_exit_code() {
+        let (output, code) = run_with_status(&words(&[
+            "bench",
+            "--gate",
+            "--json",
+            "--items",
+            "60",
+            "--scroll-frames",
+            "4",
+            "--resize-frames",
+            "2",
+        ]))
+        .unwrap();
+        let envelope: bench::Envelope = serde_json::from_str(&output).unwrap();
+        assert_eq!(envelope.mode(), "gate");
+        assert_eq!(envelope.tool(), bench::TOOL_NAME);
+        assert_eq!(code, envelope.exit_code());
+        let failed = envelope.status() == "fail";
+        assert_eq!(code, if failed { EXIT_PERF } else { EXIT_OK });
+        assert!(envelope.token_estimate() > 0);
+    }
+
+    #[test]
+    fn bench_report_mode_always_exits_zero() {
+        let (output, code) = run_with_status(&words(&[
+            "bench",
+            "--items",
+            "60",
+            "--scroll-frames",
+            "2",
+            "--resize-frames",
+            "1",
+        ]))
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        assert!(output.contains("## forma bench"));
     }
 }

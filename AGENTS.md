@@ -47,6 +47,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 | `windows-sys` | forma-shell-native-win32 | ADR-008:Win32 原生窗口后端(仅 `cfg(windows)` 编译;非 Windows 目标空壳),与 native-macos 同级受控 `unsafe` 破例 |
 | `serde` / `serde_json` | forma-harness | ai-native §5.2 Level C:任务租约与状态机持久化(`.forma/harness-state.json`,原子写),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `serde` | forma-runtime-ts | ADR-004 + ai-native §2.3:`createNode` 的 JSON props 解码与工具参数序列化(derive,纯 Rust) |
+| `serde` / `serde_json` | forma-cli | ai-native §2.4 `forma bench --gate --json` + §2.5 `FormaDiagnosticEnvelope` 诊断信封的编解码(基线棘轮读上一轮输出),纯 Rust 无 FFI;仅 L6 CLI 层引入,kernel 红线不动(H-M4) |
 
 ## 目录速览
 
