@@ -641,6 +641,19 @@ fn parse_point(value: &PayloadValue) -> Result<Point<f32>, FormaError> {
     }
 }
 
+/// `ColorRole` 的 snake_case 名(AX-M20;inspect 工具面 JSON 口径)。
+fn role_name(role: forma_kernel::ColorRole) -> String {
+    let debug = format!("{role:?}");
+    let mut out = String::with_capacity(debug.len() + 4);
+    for (index, ch) in debug.chars().enumerate() {
+        if ch.is_ascii_uppercase() && index > 0 {
+            out.push('_');
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
 fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaError> {
     let snapshot = ctx.engine.compact_snapshot();
     let entry = snapshot
@@ -677,6 +690,25 @@ fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaErr
         PayloadValue::Str(format!("{:?}", entry.states)),
     );
     out.insert("focusable".into(), PayloadValue::Bool(entry.focusable));
+    // 按节点 DLP 令牌透出(AX-M20):绑定角色 + 生效色 + 令牌/字面来源。
+    if let Some(info) = ctx.engine.node_token_info(entry.node) {
+        let source = if info.color_role.is_some() && ctx.engine.resolved_tokens().is_some() {
+            "token"
+        } else {
+            "literal"
+        };
+        let [r, g, b, a] = info.color_rgba;
+        let mut color = BTreeMap::new();
+        if let Some(role) = info.color_role {
+            color.insert("role".into(), PayloadValue::Str(role_name(role)));
+        }
+        color.insert(
+            "rgba".into(),
+            PayloadValue::Str(format!("#{r:02X}{g:02X}{b:02X}{a:02X}")),
+        );
+        color.insert("source".into(), PayloadValue::Str(source.into()));
+        out.insert("color".into(), PayloadValue::Map(color));
+    }
     // 文本节点附带对比度实测(规范 L217「APCA 对比度」;AX-M14 单一出口)。
     if let Some(contrast) = crate::audit::text_contrast(ctx.engine, entry.node) {
         let mut values = BTreeMap::new();
@@ -2396,6 +2428,144 @@ mod tests {
             other => panic!("untrusted_text missing: {other:?}"),
         };
         assert!(text.contains('~'), "changed diff row expected: {text}");
+    }
+
+    #[test]
+    fn inspect_node_reports_token_role_and_resolved_rgba() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.set_resolved_tokens(forma_kernel::ResolvedTokenSet::from_colors([
+            [0, 0, 0, 255],
+            [10, 10, 10, 255],
+            [32, 32, 32, 255],
+            [255, 255, 255, 255],
+            [200, 200, 200, 255],
+            [255, 212, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 255, 255, 255],
+            [0, 255, 255, 255],
+        ]));
+        engine.bind_color_role(root, Some(forma_kernel::ColorRole::Text));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_NODE,
+                &map(&[("target", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected")
+        };
+        let PayloadValue::Map(color) = m.get("color").expect("color section") else {
+            panic!("color must be an object");
+        };
+        assert!(matches!(
+            color.get("role"), Some(PayloadValue::Str(r)) if r == "text"
+        ));
+        assert!(matches!(
+            color.get("source"), Some(PayloadValue::Str(s)) if s == "token"
+        ));
+        let PayloadValue::Str(rgba) = color.get("rgba").expect("rgba") else {
+            panic!("rgba string expected");
+        };
+        assert_eq!(
+            rgba, "#FFFFFFFF",
+            "Text 角色应解析为令牌表第 4 色前须与 node_color 一致: {rgba}"
+        );
+        let expected = ctx.engine.node_color(root);
+        assert_eq!(expected, Some([255, 255, 255, 255]));
+        let [r, g, b, a] = expected.unwrap();
+        assert_eq!(&rgba[..], format!("#{r:02X}{g:02X}{b:02X}{a:02X}"));
+    }
+
+    #[test]
+    fn inspect_node_marks_literal_color_without_role() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.colors.insert(root, [12, 34, 56, 255]);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_NODE,
+                &map(&[("target", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected")
+        };
+        let PayloadValue::Map(color) = m.get("color").expect("color section") else {
+            panic!("color must be an object");
+        };
+        assert!(!color.contains_key("role"), "literal color has no role");
+        assert!(matches!(
+            color.get("source"), Some(PayloadValue::Str(s)) if s == "literal"
+        ));
+        assert!(matches!(
+            color.get("rgba"), Some(PayloadValue::Str(s)) if s == "#0C2238FF"
+        ));
+    }
+
+    #[test]
+    fn inspect_node_omits_color_for_uncolored_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_NODE,
+                &map(&[("target", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected")
+        };
+        assert!(
+            !m.contains_key("color"),
+            "uncolored node omits color: {m:?}"
+        );
     }
 
     #[test]

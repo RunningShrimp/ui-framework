@@ -285,6 +285,15 @@ pub struct MemoryWatermark {
     pub backend: BackendKind,
 }
 
+/// 按节点令牌解析事实(AX-M20)。
+#[derive(Clone, Copy, Debug)]
+pub struct NodeTokenInfo {
+    /// 绑定的颜色角色;`None` = 字面色。
+    pub color_role: Option<forma_kernel::ColorRole>,
+    /// 当前生效色(RGBA,预乘 8bit)。
+    pub color_rgba: [u8; 4],
+}
+
 /// 帧循环总编(详设 §2):聚合应用树与各子系统,`tick` 驱动 P1→P7 主链。
 ///
 /// P0 输入派发留组合根(M1 事件经 [`FrameEngine::bus`] 直调,M2 接入 tick)。
@@ -694,6 +703,19 @@ impl FrameEngine {
             return Some(tokens.get(*role));
         }
         self.colors.get(&node).copied()
+    }
+
+    /// 节点级令牌解析事实(AX-M20):绑定的 `ColorRole` 与当前生效色。
+    ///
+    /// `color_role` 为 `None` 表示节点用字面色而非 DLP 令牌;`color_rgba`
+    /// 沿用 [`Self::node_color`] 口径(角色+令牌集 → 令牌色,否则字面色)。
+    #[must_use]
+    pub fn node_token_info(&self, node: NodeId) -> Option<NodeTokenInfo> {
+        let color_rgba = self.node_color(node)?;
+        Some(NodeTokenInfo {
+            color_role: self.color_roles.get(&node).copied(),
+            color_rgba,
+        })
     }
 
     /// 焦点环的背景取色(EI-04 口径):节点自身有颜色取自身,否则取最近的有色祖先。
