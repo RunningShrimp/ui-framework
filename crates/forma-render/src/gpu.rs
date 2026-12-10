@@ -24,11 +24,15 @@ pub fn backend_kind_for_level(level: u8) -> Result<BackendKind, FormaError> {
     }
 }
 
-/// GPU 后端就绪探针(M0 占位):恒为 false,显式声明「未就绪」而非误报可用。
-/// M1 落设备创建后改为真实探测(实例枚举适配器)。
+/// GPU 后端就绪探针(M1):枚举主后端(Metal/Vulkan/GL)适配器,
+/// 有可用适配器才报告就绪——CI 无 GPU 环境如实返回 false,
+/// 阶梯决策(`ladder::decide`)据此落 Level 2,不 panic、不误报。
 #[must_use]
 pub fn gpu_available() -> bool {
-    false
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    !instance
+        .enumerate_adapters(wgpu::Backends::PRIMARY)
+        .is_empty()
 }
 
 #[cfg(test)]
@@ -57,7 +61,13 @@ mod tests {
     }
 
     #[test]
-    fn m0_probe_reports_not_ready() {
-        assert!(!gpu_available());
+    fn m1_probe_reports_truth_per_environment() {
+        // 探测必须不 panic 且结果即真相:mac 门禁机必有 Metal(必 true);
+        // Linux CI 容器可能无 GPU(false 合法),不做双向断言。
+        let ready = gpu_available();
+        #[cfg(target_os = "macos")]
+        assert!(ready, "macOS gate machine must expose a Metal adapter");
+        #[cfg(not(target_os = "macos"))]
+        let _ = ready;
     }
 }
