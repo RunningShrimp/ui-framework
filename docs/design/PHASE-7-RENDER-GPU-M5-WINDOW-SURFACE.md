@@ -44,3 +44,13 @@ impl GpuWindowBackend {
 - **M5a**:`gpu_window.rs` + `attach/present_frame/resize` + 单测(本轮起手);
 - **M5b**:macOS ffi 句柄→Surface + `MacSurface` 分派接线;
 - **M5c**:真窗口人工验证清单(对照 M7.3 模板)。
+
+## 5. M5b 切片:macOS 侧 CAMetalLayer 供给(M5a 消费方)
+
+- 依赖:objc2-quartz-core 0.3.2 开 `CAMetalLayer` 特性(已在 AGENTS.md 外部依赖登记内,仅 macOS 目标)。
+- `ffi.rs` 新增:
+  - `make_metal_layer(width, height) -> Retained<CAMetalLayer>`:`CAMetalLayer::new()` + `setDrawableSize`,像素格式交给 wgpu 协商;
+  - `attach_layer(view, &layer)`:view.setLayer + setWantsLayer(true)(与 set_rounded 同型);
+  - `layer_ptr(&layer) -> u64`:Retained 内部指针转地址,仅供 `GpuSurfaceSource` 一次性取用。
+- 生命周期:Retained<CAMetalLayer> 由 MacSurface 持有保活;窗口关闭随视图树释放,`GpuWindowBackend` 先 drop(surface 引用 layer,不拥有)。
+- 测试切片:创建层返回非零 drawable 尺寸(主线程测试,无需 NSApplication);attach 后 view.layer() 即该层。真窗口上屏验证留 M5c 人工清单。

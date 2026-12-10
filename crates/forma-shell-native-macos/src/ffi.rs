@@ -15,7 +15,9 @@ use objc2_app_kit::{
     NSModalResponseOK, NSOpenPanel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
+use objc2_core_foundation::CGSize;
 use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+use objc2_quartz_core::CAMetalLayer;
 
 /// 弹一次原生打开面板并返回选中的文件路径(取消/失败返回空表)。
 pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> Vec<String> {
@@ -176,6 +178,30 @@ pub(crate) fn set_rounded(view: &NSView, radius: f32) {
         layer.setCornerRadius(radius as f64);
         layer.setMasksToBounds(true);
     }
+}
+
+// M5b 集成前仅测试消费(MacSurface 分派在 M5b 下一切片接线),dead_code 在此显式留痕。
+#[allow(dead_code)]
+/// 造 CAMetalLayer(GPU M5b §5):像素格式交 wgpu 协商,这里只定 drawable 尺寸。
+pub(crate) fn make_metal_layer(width: f64, height: f64) -> Retained<CAMetalLayer> {
+    let layer = CAMetalLayer::new();
+    layer.setDrawableSize(CGSize::new(width, height));
+    layer
+}
+
+#[allow(dead_code)]
+/// 把金属层挂到视图(与 [`set_rounded`] 同型:setLayer + wantsLayer)。
+pub(crate) fn attach_layer(view: &NSView, layer: &CAMetalLayer) {
+    view.setLayer(Some(layer));
+    view.setWantsLayer(true);
+}
+
+#[allow(dead_code)]
+/// 取层内部指针地址(仅供 `GpuSurfaceSource` 一次性取用;生命周期由持有方保活)。
+pub(crate) fn layer_ptr(layer: &CAMetalLayer) -> u64 {
+    // SAFETY: 只读借用转裸指针取地址,不 deref。
+    let ptr: *const CAMetalLayer = layer as *const CAMetalLayer;
+    ptr.cast::<core::ffi::c_void>() as u64
 }
 
 /// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。

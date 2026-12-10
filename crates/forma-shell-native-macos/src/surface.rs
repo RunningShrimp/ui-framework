@@ -859,9 +859,35 @@ fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
 
 #[cfg(test)]
 mod tests {
+
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{DecodedNodeV2, decode_tree_update_v1, decode_tree_update_v2};
+    use crate::ffi;
+    use objc2::MainThreadMarker;
+
+    #[test]
+    fn metal_layer_reports_requested_drawable_size() {
+        let layer = ffi::make_metal_layer(320.0, 240.0);
+        let size = layer.drawableSize();
+        assert!((size.width - 320.0).abs() < f64::EPSILON);
+        assert!((size.height - 240.0).abs() < f64::EPSILON);
+        assert!(ffi::layer_ptr(&layer) != 0);
+    }
+
+    #[test]
+    fn attach_layer_becomes_view_layer() {
+        // libtest 工作线程不在主线程:主线程语义由集成层验证。
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let layer = ffi::make_metal_layer(64.0, 48.0);
+        let view = objc2_app_kit::NSView::new(mtm);
+        ffi::attach_layer(&view, &layer);
+        assert!(view.wantsLayer());
+        assert!(view.layer().is_some());
+    }
+
     use forma_kernel::{AccessibilityTree, ActionIntent, NodeId, Role, TreeUpdate};
 
     fn node(index: u32) -> NodeId {
