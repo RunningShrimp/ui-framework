@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 
-use forma_kernel::{FormaError, PayloadValue};
+use forma_kernel::{FormaError, PayloadValue, RiskTier};
 use serde_json::{Value, json};
 
 use crate::governance::GovernanceGate;
@@ -249,16 +249,28 @@ impl AxServer {
     }
 }
 
+/// 会话 profile(§2.4 `forma mcp serve --profile`)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionProfile {
+    /// 只读:仅暴露/放行 `RiskTier::ReadOnly` 工具。
+    ReadOnly,
+    /// 沙箱:全部工具(语义与 `None` 等价,显式声明用)。
+    Sandbox,
+}
+
 /// 治理会话(AX-M7):把 MCP 的 `tools/call` 统一路由到 [`GovernanceGate`]。
 ///
 /// 非工具方法原样委托 [`AxServer::handle_line`];工具调用先过治理门
 /// (风险登记 → 审计 → 可逆事务 → 破坏性 HITL 证明)。`HitlApprovalProof`
 /// 只能由宿主侧人类入口注入,JSON-RPC 报文中不携带,也无法伪造——
 /// 破坏性工具经 MCP 调用一律被拒并落审计。
+///
+/// `--profile readonly`(§2.4)经 [`SessionProfile::ReadOnly`] 过滤工具目录并拦截越级调用。
 pub struct GovernedSession {
     server: AxServer,
     gate: GovernanceGate,
     tick_ns: u64,
+    profile: Option<SessionProfile>,
 }
 
 impl GovernedSession {
@@ -271,7 +283,31 @@ impl GovernedSession {
             server,
             gate,
             tick_ns: start_tick_ns,
+            profile: None,
         }
+    }
+
+    /// 设置会话 profile(§2.4):`ReadOnly` 过滤工具目录并拦截越级调用。
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// 会话 profile(只读)。
+    #[must_use]
+    pub fn profile(&self) -> Option<SessionProfile> {
+        self.profile
+    }
+
+    /// ReadOnly 档放行的工具名集合。
+    fn readonly_allowed_names(&self) -> Vec<String> {
+        self.server
+            .tools()
+            .into_iter()
+            .filter(|spec| spec.risk_tier == RiskTier::ReadOnly)
+            .map(|spec| spec.name)
+            .collect()
     }
 
     /// 底层服务器(只读)。
@@ -322,6 +358,50 @@ impl GovernedSession {
             Ok(value) => value,
             Err(_) => return self.server.handle_line(ctx, line),
         };
+        let method = parsed
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match method.as_deref() {
+            Some("tools/list") if self.profile == Some(SessionProfile::ReadOnly) => {
+                let allowed = self.readonly_allowed_names();
+                let filtered = self.server.handle_line(ctx, line).map(|mut response| {
+                    if let Some(tools) = response
+                        .get_mut("result")
+                        .and_then(|result| result.get_mut("tools"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        tools.retain(|tool| {
+                            tool.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|name| allowed.iter().any(|a| a == name))
+                        });
+                    }
+                    response
+                });
+                return filtered.or_else(|| self.server.handle_line(ctx, line));
+            }
+            Some("tools/call") if self.profile == Some(SessionProfile::ReadOnly) => {
+                let name = parsed
+                    .get("params")
+                    .and_then(|params| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(name) = name {
+                    let allowed = self.readonly_allowed_names();
+                    if !allowed.iter().any(|a| a == &name) {
+                        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+                        return Some(error_envelope(
+                            id,
+                            -32604,
+                            format!("tool blocked by session profile (readonly): {name}"),
+                            None,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
         if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
             return self.server.handle_line(ctx, line);
         }

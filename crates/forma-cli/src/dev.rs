@@ -19,6 +19,15 @@ pub struct DevConfig;
 ///
 /// 读写端由调用方注入(生产走 stdin/stdout,测试注入内存缓冲)。
 pub fn run_dev<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
+    run_dev_with(reader, writer, None)
+}
+
+/// 带会话 profile 的变体(`forma mcp serve --profile readonly` 走治理会话)。
+pub fn run_dev_with<R: BufRead, W: Write>(
+    reader: R,
+    writer: W,
+    profile: Option<forma_ax::SessionProfile>,
+) -> Result<i32, CliError> {
     let graph = ReactiveGraph::new();
     let mut engine = FrameEngine::new(forma_layout::Size {
         width: 320.0,
@@ -38,11 +47,22 @@ pub fn run_dev<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliErr
         hitl: &mut hitl,
         actions: &mut actions,
     };
-    let mut server = AxServer::default();
     let mut transport = StdioTransport::new(reader, writer);
-    server
-        .serve(&mut ctx, &mut transport)
-        .map_err(|error| CliError::usage(&error.to_string()))?;
+    match profile {
+        Some(forma_ax::SessionProfile::ReadOnly) => {
+            let mut session = forma_ax::GovernedSession::new(AxServer::default(), 0)
+                .with_profile(forma_ax::SessionProfile::ReadOnly);
+            session
+                .serve(&mut ctx, &mut transport)
+                .map_err(|error| CliError::usage(&error.to_string()))?;
+        }
+        _ => {
+            let mut server = AxServer::default();
+            server
+                .serve(&mut ctx, &mut transport)
+                .map_err(|error| CliError::usage(&error.to_string()))?;
+        }
+    }
     Ok(EXIT_OK)
 }
 

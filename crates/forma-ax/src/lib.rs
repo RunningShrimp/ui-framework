@@ -27,7 +27,7 @@ pub use governance::{
     params_digest,
 };
 pub use server::AxServer;
-pub use transport::{AxTransport, GovernedSession, StdioTransport};
+pub use transport::{AxTransport, GovernedSession, SessionProfile, StdioTransport};
 pub use typography::text_style;
 
 use forma_engine::FrameEngine;

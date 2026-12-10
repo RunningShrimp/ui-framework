@@ -393,7 +393,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::McpServe(config) => {
             let _ = &config;
-            let code = mcp_serve::run(std::io::stdin().lock(), std::io::stdout().lock())?;
+            let code = mcp_serve::run(&config, std::io::stdin().lock(), std::io::stdout().lock())?;
             Ok((String::new(), code))
         }
         Command::Docs(config) => {

@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, Write};
 
-use crate::dev::run_dev;
+use crate::dev::run_dev_with;
 use crate::{CliError, EXIT_OK};
 
 /// MCP 服务 profile(§2.4)。M1 仅解析校验,过滤语义留 M2。
@@ -33,9 +33,17 @@ pub fn parse_profile(raw: &str) -> Result<McpProfile, CliError> {
     }
 }
 
-/// 启动 stdio MCP 会话(与 dev --headless --mcp-stdio 同一场景口径)。
-pub fn run<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
-    let code = run_dev(reader, writer)?;
+/// 启动 stdio MCP 会话;`--profile readonly` 走治理会话(工具目录过滤 + 越级拦截)。
+pub fn run<R: BufRead, W: Write>(
+    config: &McpServeConfig,
+    reader: R,
+    writer: W,
+) -> Result<i32, CliError> {
+    let profile = config.profile.map(|p| match p {
+        McpProfile::ReadOnly => forma_ax::SessionProfile::ReadOnly,
+        McpProfile::Sandbox => forma_ax::SessionProfile::Sandbox,
+    });
+    let code = run_dev_with(reader, writer, profile)?;
     Ok(code.max(EXIT_OK))
 }
 
@@ -55,15 +63,68 @@ mod tests {
     fn serve_roundtrip_answers_initialize() {
         let requests = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
         let mut out: Vec<u8> = Vec::new();
-        run(std::io::Cursor::new(requests), &mut out).expect("serve");
+        run(
+            &McpServeConfig::default(),
+            std::io::Cursor::new(requests),
+            &mut out,
+        )
+        .expect("serve");
         let text = String::from_utf8(out).expect("utf8");
         assert!(text.contains("\"id\":1"), "response: {text}");
     }
 
     #[test]
+    fn readonly_profile_filters_tools_and_blocks_call() {
+        let init = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+        let list = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        let call =
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_input\"}}\n";
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(init);
+        input.extend_from_slice(list);
+        input.extend_from_slice(call);
+        let config = McpServeConfig {
+            profile: Some(McpProfile::ReadOnly),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        run(&config, std::io::Cursor::new(input), &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("forma/inspect_tree"), "tools/list: {text}");
+        assert!(
+            !text.contains("\"dispatch_input\",\"description\""),
+            "leaked mutation tool: {text}"
+        );
+        assert!(
+            text.contains("blocked by session profile"),
+            "call not blocked: {text}"
+        );
+    }
+
+    #[test]
+    fn sandbox_profile_keeps_full_catalog() {
+        let init = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
+        let list = b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(init);
+        input.extend_from_slice(list);
+        let config = McpServeConfig {
+            profile: Some(McpProfile::Sandbox),
+        };
+        let mut out: Vec<u8> = Vec::new();
+        run(&config, std::io::Cursor::new(input), &mut out).expect("serve");
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("dispatch_input"), "catalog: {text}");
+    }
+
+    #[test]
     fn empty_stream_exits_cleanly() {
         let mut out: Vec<u8> = Vec::new();
-        let code = run(std::io::Cursor::new(b""), &mut out).expect("serve");
+        let code = run(
+            &McpServeConfig::default(),
+            std::io::Cursor::new(b""),
+            &mut out,
+        )
+        .expect("serve");
         assert_eq!(code, 0);
     }
 }
