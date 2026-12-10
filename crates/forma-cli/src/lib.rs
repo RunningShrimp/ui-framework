@@ -152,11 +152,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             })
         }
         Some("dev") => {
-            let config = dev::DevConfig;
+            let mut config = dev::DevConfig::default();
             for flag in iter.by_ref() {
                 match flag.as_str() {
                     "--headless" => {}
                     "--mcp-stdio" => {}
+                    "--gpu" => config.gpu = true,
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
             }
@@ -628,9 +629,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((output, EXIT_OK))
         }
         Command::Dev(config) => {
-            let _ = &config;
             // 响应经 transport 直写 stdout;进程输出为空,EOF 后干净退出。
-            let code = dev::run_dev(std::io::stdin().lock(), std::io::stdout().lock())?;
+            let code = if config.gpu {
+                dev::run_dev_gpu(std::io::stdin().lock(), std::io::stdout().lock())?
+            } else {
+                dev::run_dev(std::io::stdin().lock(), std::io::stdout().lock())?
+            };
             Ok((String::new(), code))
         }
     }
@@ -767,6 +771,36 @@ mod tests {
         let error = run(&args(&root, &["restore", "--session", "s1", "--step", "9"])).unwrap_err();
         assert_eq!(error.code, EXIT_RUNTIME);
         assert!(error.message.contains("checkpoint not found"));
+    }
+
+    #[test]
+    fn dev_gpu_flag_is_parsed() {
+        // parse 的首元是命令名(dev),不含程序名。
+        let args = [
+            "dev".to_string(),
+            "--headless".to_string(),
+            "--mcp-stdio".to_string(),
+            "--gpu".to_string(),
+        ];
+        let invocation = parse(&args).expect("parse --gpu");
+        match invocation.command {
+            Command::Dev(config) => assert!(config.gpu, "--gpu must set gpu=true"),
+            other => panic!("expected Dev, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dev_without_gpu_flag_defaults_to_cpu() {
+        let args = [
+            "dev".to_string(),
+            "--headless".to_string(),
+            "--mcp-stdio".to_string(),
+        ];
+        let invocation = parse(&args).expect("parse dev");
+        match invocation.command {
+            Command::Dev(config) => assert!(!config.gpu, "default must stay CPU"),
+            other => panic!("expected Dev, got {other:?}"),
+        }
     }
 
     #[test]

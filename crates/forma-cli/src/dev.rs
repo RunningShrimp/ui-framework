@@ -11,15 +11,23 @@ use forma_ax::{AxContext, AxServer, StdioTransport};
 use forma_engine::FrameEngine;
 use forma_kernel::{HitlLedger, ReactiveGraph};
 
-/// dev 会话配置(M1 无参数)。
+/// dev 会话配置(M2:`--gpu` 请求 GPU 后端,经 `FORMA_GPU` 通道透传)。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DevConfig;
+pub struct DevConfig {
+    /// `--gpu`:FORMA_GPU=1(ADR-011 M4/M4b;无 GPU 环境自动回退 CPU)。
+    pub gpu: bool,
+}
 
 /// 启动无头 MCP stdio 会话:构造示例场景,推一帧,然后阻塞服务到流结束。
 ///
 /// 读写端由调用方注入(生产走 stdin/stdout,测试注入内存缓冲)。
 pub fn run_dev<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
-    run_dev_with(reader, writer, None)
+    run_dev_with(reader, writer, None, false)
+}
+
+/// 带 `--gpu` 的变体:进程内设置 `FORMA_GPU=1` 后进入无头会话。
+pub fn run_dev_gpu<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
+    run_dev_with(reader, writer, None, true)
 }
 
 /// 带会话 profile 的变体(`forma mcp serve --profile readonly` 走治理会话)。
@@ -27,6 +35,7 @@ pub fn run_dev_with<R: BufRead, W: Write>(
     reader: R,
     writer: W,
     profile: Option<forma_ax::SessionProfile>,
+    gpu: bool,
 ) -> Result<i32, CliError> {
     let graph = ReactiveGraph::new();
     let mut engine = FrameEngine::new(forma_layout::Size {
@@ -34,6 +43,11 @@ pub fn run_dev_with<R: BufRead, W: Write>(
         height: 240.0,
     });
     let scene = build_scene(&mut engine, 4).map_err(|error| CliError::usage(&error.to_string()))?;
+    // 后端按 opt-in 选择(默认 CPU 产物确定性;--gpu 且有适配器则 GPU)。
+    // 直接走工厂实参而非 FORMA_GPU env:workspace unsafe_code=deny,edition 2024 的
+    // set_var 是 unsafe;FORMA_GPU 通道只留给 shell 宿主。
+    engine.backend = forma_render::make_backend(320, 240, gpu);
+
     engine
         .tick(&graph, scene.root)
         .map_err(|error| CliError::usage(&error.to_string()))?;

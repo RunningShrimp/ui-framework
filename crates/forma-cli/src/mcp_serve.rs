@@ -43,7 +43,7 @@ pub fn run<R: BufRead, W: Write>(
         McpProfile::ReadOnly => forma_ax::SessionProfile::ReadOnly,
         McpProfile::Sandbox => forma_ax::SessionProfile::Sandbox,
     });
-    let code = run_dev_with(reader, writer, profile)?;
+    let code = run_dev_with(reader, writer, profile, false)?;
     Ok(code.max(EXIT_OK))
 }
 
