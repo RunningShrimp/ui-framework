@@ -6,6 +6,7 @@
 //! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
 
 pub mod bench;
+pub mod inspect;
 
 use std::path::PathBuf;
 
@@ -70,6 +71,8 @@ pub enum Command {
     Checkpoint(CheckpointCommand),
     /// 性能门禁;第二个分量是 `--baseline` 文件。
     Bench(bench::BenchConfig, Option<PathBuf>),
+    /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
+    Inspect(inspect::InspectConfig),
 }
 
 /// 解析后的完整调用。
@@ -100,9 +103,39 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::Bench(config, baseline),
             })
         }
+        Some("inspect") => {
+            let config = parse_inspect(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Inspect(config),
+            })
+        }
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
         None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_inspect<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<inspect::InspectConfig, CliError> {
+    let mut config = inspect::InspectConfig::default();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--compact" => {}
+            "--diff" => config.diff = true,
+            "--max-nodes" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--max-nodes needs a value"))?;
+                config.max_nodes = raw
+                    .parse::<usize>()
+                    .map_err(|_| CliError::usage("--max-nodes must be a positive integer"))?;
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    inspect::validate(&config).map_err(|message| CliError::usage(&message))?;
+    Ok(config)
 }
 
 fn parse_checkpoint<'a>(
@@ -255,6 +288,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 EXIT_OK
             };
             Ok((output, code))
+        }
+        Command::Inspect(config) => {
+            let output = inspect::run_inspect(&config)?;
+            Ok((output, EXIT_OK))
         }
     }
 }
