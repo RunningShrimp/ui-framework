@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use forma_engine::FrameEngine;
 use forma_kernel::{
-    AxStates, EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId, RiskTier, Role,
+    ActionIntent, AxStates, EventPhase, EventType, FormaError, InsertPos, ListenerId, NodeId,
+    RiskTier, Role,
 };
 use forma_layout::{
     Dimension, Display, FlexDirection, LengthPercentage, Overflow, Point, Rect, Size, Style,
@@ -296,6 +297,12 @@ fn apply_element_style(engine: &mut FrameEngine, node: NodeId, element: &Element
         engine.colors.insert(node, fill);
     } else {
         engine.colors.remove(&node);
+    }
+    // EI-07:意图表随样式同步(挂载与键控差量复用同一入口,增量更新不漂移)。
+    if element.intent == ActionIntent::Primary {
+        engine.action_intents.remove(&node);
+    } else {
+        engine.action_intents.insert(node, element.intent);
     }
 }
 
@@ -702,6 +709,50 @@ mod tests {
         // 按钮子文本也被登记(先父后子)。
         assert_eq!(mounted.semantics.len(), 2);
         assert_eq!(mounted.semantics[1].role, Role::Text);
+    }
+
+    #[test]
+    fn destructive_button_registers_intent_on_mount() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let view = View::Button(Button::new("删除").destructive());
+        let mounted = mount(&mut engine, Some(root), &view).unwrap();
+        assert_eq!(
+            engine.action_intents.get(&mounted.root),
+            Some(&ActionIntent::Destructive)
+        );
+        // 子文本是独立叶子:意图不沿子树扩散。
+        assert_eq!(engine.action_intents.len(), 1);
+    }
+
+    #[test]
+    fn update_syncs_intent_when_button_flips() {
+        let mut engine = engine();
+        let root = engine.tree.create_node();
+        let mut mounted =
+            mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        let node = mounted.root;
+        assert!(!engine.action_intents.contains_key(&node));
+
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Button(Button::new("运行").destructive()),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.action_intents.get(&node),
+            Some(&ActionIntent::Destructive)
+        );
+
+        // 复位为普通按钮:意图表必须同步移除,否则残留的拦截会误伤。
+        update(
+            &mut engine,
+            &mut mounted,
+            &View::Button(Button::new("运行")),
+        )
+        .unwrap();
+        assert!(!engine.action_intents.contains_key(&node));
     }
 
     #[test]

@@ -258,6 +258,97 @@ mod tests {
     }
 
     #[test]
+    fn js_destructive_prop_registers_intent_and_update_clears_it() {
+        let runtime = TsRuntime::new(160, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ danger: true }),
+                  render: (vm) => FormaTS.h(
+                    "view",
+                    { width: 160, height: 90, background: 0 },
+                    vm.state.danger.get()
+                      ? FormaTS.h("button", { intent: "destructive", label: "删除" })
+                      : FormaTS.h("button", { label: "保存" })
+                  ),
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        let destructive_node = {
+            let engine = runtime.engine();
+            assert_eq!(engine.action_intents.len(), 1);
+            let (node, intent) = engine.action_intents.iter().next().unwrap();
+            assert_eq!(*intent, forma_kernel::ActionIntent::Destructive);
+            *node
+        };
+        // 同 kind 同位置 patch:属性不再声明 intent → 意图条目必须消失。
+        runtime.eval("app.state.danger.set(false);").unwrap();
+        let _ = runtime.render().unwrap();
+        let engine = runtime.engine();
+        assert!(
+            !engine.action_intents.contains_key(&destructive_node),
+            "dropping the intent prop must clear the keyboard guard"
+        );
+    }
+
+    #[test]
+    fn js_destructive_button_blocks_default_enter_but_not_pointer() {
+        let runtime = TsRuntime::new(160, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({}),
+                  render: () => FormaTS.h(
+                    "view",
+                    { width: 160, height: 90, background: 0 },
+                    FormaTS.h("button", { intent: "destructive", label: "删除" })
+                  ),
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
+                "#,
+            )
+            .unwrap();
+        runtime.render().unwrap();
+        let node = *runtime.engine().action_intents.keys().next().unwrap();
+        runtime.set_focus(Some(node)).unwrap();
+
+        let enter = forma_engine::EngineInput {
+            event_type: forma_kernel::EventType::KeyDown,
+            source: forma_kernel::InputSource::Human,
+            at: forma_layout::Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(forma_kernel::Key::Enter),
+            shift: false,
+        };
+        let report = runtime.tick_with_inputs(&[enter]).unwrap();
+        assert_eq!(
+            report.blocked_actions, 1,
+            "default Enter on a destructive button must be intercepted"
+        );
+
+        // 显式指针点击不受默认提交拦截影响(EI-07:只拦键盘默认提交)。
+        let pointer = |event_type| forma_engine::EngineInput {
+            event_type,
+            source: forma_kernel::InputSource::Human,
+            at: forma_layout::Point { x: 60.0, y: 45.0 },
+            delta: 0.0,
+            key: None,
+            shift: false,
+        };
+        let report = runtime
+            .tick_with_inputs(&[
+                pointer(forma_kernel::EventType::PointerDown),
+                pointer(forma_kernel::EventType::PointerUp),
+            ])
+            .unwrap();
+        assert_eq!(report.blocked_actions, 0, "pointer path is not gated");
+    }
+
+    #[test]
     fn js_keyed_reorder_reuses_identity_and_swaps_pixels() {
         let runtime = TsRuntime::new(200, 120);
         runtime

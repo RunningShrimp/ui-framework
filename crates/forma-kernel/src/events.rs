@@ -66,6 +66,29 @@ pub enum EventType {
     Wheel,
 }
 
+/// 交互动作意图(platform-dlp §5.1 EI-07 / core-engine §5.2 语义原语)。
+///
+/// 破坏性意图节点**禁止绑定默认 Enter/Space 提交**:内核 P0 直接拦截键盘激活,
+/// 只允许显式指针点击进入宿主确认/撤销流程;这对应 `ActionTrigger(intent)` 的
+/// 内核级默认提交拦截。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+pub enum ActionIntent {
+    /// 主操作(默认 Enter 可激活)。
+    #[default]
+    Primary,
+    /// 次操作(默认 Enter 可激活)。
+    Secondary,
+    /// 破坏性操作(内核拦截默认 Enter/Space,需显式确认)。
+    Destructive,
+}
+
+impl ActionIntent {
+    /// 是否破坏性(内核默认提交拦截判定)。
+    pub const fn is_destructive(self) -> bool {
+        matches!(self, ActionIntent::Destructive)
+    }
+}
+
 /// 键盘键位(P0 焦点遍历与激活的最小集合,core-engine §2.2-4)。
 ///
 /// 平台后端把原生键值映射到本枚举;文本输入走 [`EventType::Input`],不在此列。

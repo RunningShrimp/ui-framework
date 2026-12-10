@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 
 use forma_kernel::compact::{render_compact, render_diff};
 use forma_kernel::{
-    AccessibilityTree, AxStates, DirtyFlags, EventBus, EventType, FormaError, FramePhase,
-    FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome,
-    PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem, VirtualClock,
-    run_layout_passes,
+    AccessibilityTree, ActionIntent, AxStates, DirtyFlags, EventBus, EventType, FormaError,
+    FramePhase, FrameScheduler, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId,
+    PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SceneItem,
+    VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -95,6 +95,8 @@ pub struct TickReport {
     /// 本帧脏矩形(设备像素,R-M4):变化场景项的旧/新包围盒并集,
     /// 已合并重叠并按视口裁剪;空数组表示无需局部重绘。
     pub damage: Vec<Rect>,
+    /// 本帧被 EI-07 拦截的默认键盘激活次数(破坏性意图节点上的 Enter/Space)。
+    pub blocked_actions: u32,
 }
 
 /// 布局输入指纹(R-M3):树修订、视口、叶子文本与样式表规模。
@@ -287,6 +289,10 @@ pub struct FrameEngine {
     pub selection_rects: BTreeMap<NodeId, Vec<Rect>>,
     /// 选区高亮色(预乘 RGBA;默认 accent #3B82F6 @ alpha 120)。
     pub selection_color: [u8; 4],
+    /// 节点动作意图表(EI-07):破坏性意图禁止默认 Enter/Space 提交。
+    pub action_intents: BTreeMap<NodeId, ActionIntent>,
+    /// 本帧被拦截的默认激活次数(随 tick 重置,出 TickReport)。
+    pub blocked_actions: u32,
     /// 文本光标请求(文本 M4c):节点 → 字节索引。
     pub caret: BTreeMap<NodeId, usize>,
     /// 光标矩形缓存(节点 → 绝对坐标;refresh_glyphs 预计算,P5 只读)。
@@ -445,6 +451,8 @@ impl FrameEngine {
             selection: BTreeMap::new(),
             selection_rects: BTreeMap::new(),
             selection_color: [28, 61, 116, 120],
+            action_intents: BTreeMap::new(),
+            blocked_actions: 0,
             caret: BTreeMap::new(),
             caret_rects: BTreeMap::new(),
             caret_color: [24, 24, 27, 255],
@@ -1519,6 +1527,15 @@ impl FrameEngine {
                         self.insert_text(leaf, "\n");
                         return Ok(());
                     }
+                    if self
+                        .action_intents
+                        .get(&focused)
+                        .is_some_and(|intent| intent.is_destructive())
+                    {
+                        // EI-07:破坏性动作禁止默认 Enter 提交,留给显式确认流程。
+                        self.blocked_actions += 1;
+                        return Ok(());
+                    }
                     self.bus
                         .dispatch(&self.tree, EventType::Click, input.source, focused)?;
                 }
@@ -1529,6 +1546,14 @@ impl FrameEngine {
                     // 文本编辑:空格是输入字符而非激活(文本 M8.4)。
                     if let Some(leaf) = self.text_edit_target(focused) {
                         self.insert_text(leaf, " ");
+                        return Ok(());
+                    }
+                    if self
+                        .action_intents
+                        .get(&focused)
+                        .is_some_and(|intent| intent.is_destructive())
+                    {
+                        self.blocked_actions += 1;
                         return Ok(());
                     }
                     self.bus
@@ -1720,6 +1745,7 @@ impl FrameEngine {
         inputs: &[EngineInput],
     ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
+        self.blocked_actions = 0;
 
         // P0:输入派发(守卫未置,监听器可写业务 Signal,由 P1 收敛)。
         for input in inputs {
@@ -1888,6 +1914,7 @@ impl FrameEngine {
             scene_items,
             scene_changed,
             damage,
+            blocked_actions: self.blocked_actions,
         };
         self.last_report = Some(report.clone());
         Ok(report)
@@ -2413,6 +2440,129 @@ mod tests {
         // R-M3:输入帧不改布局输入,重排被跳过(命中用上一帧布局缓存)。
         assert_eq!(report.layout_passes, 0);
         assert_eq!(*hits.borrow(), 1, "P0 派发恰触发一次目标段监听器");
+    }
+
+    // EI-07:破坏性意图节点上默认 Enter 被内核拦截,不计点击、计数出报告。
+    #[test]
+    fn destructive_intent_blocks_default_enter_and_counts() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine.ax.set_focus(Some(buttons[0])).unwrap();
+        engine
+            .action_intents
+            .insert(buttons[0], ActionIntent::Destructive);
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                buttons[0],
+                EventType::Click,
+                forma_kernel::EventPhase::Bubble,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let report = engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Enter, false)])
+            .unwrap();
+        assert_eq!(*hits.borrow(), 0, "破坏性意图禁止默认 Enter 提交");
+        assert_eq!(report.blocked_actions, 1, "拦截计数入报告");
+        // Space 同样被拦。
+        let report = engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Space, false)])
+            .unwrap();
+        assert_eq!(*hits.borrow(), 0);
+        assert_eq!(report.blocked_actions, 1);
+    }
+
+    // EI-07 对照:Primary 意图的默认 Enter 激活不受影响。
+    #[test]
+    fn primary_intent_keeps_default_enter_activation() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine.ax.set_focus(Some(buttons[1])).unwrap();
+        engine
+            .action_intents
+            .insert(buttons[1], ActionIntent::Primary);
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                buttons[1],
+                EventType::Click,
+                forma_kernel::EventPhase::Bubble,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let report = engine
+            .tick_with_inputs(&graph, root, &[key_input(Key::Enter, false)])
+            .unwrap();
+        assert_eq!(*hits.borrow(), 1, "主操作 Enter 正常激活");
+        assert_eq!(report.blocked_actions, 0);
+    }
+
+    // EI-07:拦截只针对默认键盘提交;显式指针点击仍可到达监听器(进入确认流程)。
+    #[test]
+    fn pointer_click_on_destructive_intent_still_reaches_listener() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .action_intents
+            .insert(buttons[0], ActionIntent::Destructive);
+        let hits = Rc::new(RefCell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(
+                buttons[0],
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_ev| {
+                    *sink.borrow_mut() += 1;
+                },
+            )
+            .unwrap();
+        let at = forma_layout::Point { x: 25.0, y: 15.0 };
+        let report = engine
+            .tick_with_inputs(
+                &graph,
+                root,
+                &[
+                    EngineInput {
+                        event_type: EventType::PointerDown,
+                        source: InputSource::Human,
+                        at,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                    EngineInput {
+                        event_type: EventType::PointerUp,
+                        source: InputSource::Human,
+                        at,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(*hits.borrow(), 1, "显式点击不受默认提交拦截");
+        assert_eq!(report.blocked_actions, 0);
     }
 
     // 平台惯例:pointerup 后引擎补派 click(浏览器同目标 click 语义)。

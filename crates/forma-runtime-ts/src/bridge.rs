@@ -13,8 +13,8 @@ use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::TextRole;
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
-    ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos, NodeId,
-    PixelBuffer, ReactiveGraph, Role,
+    ActionIntent, ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos,
+    NodeId, PixelBuffer, ReactiveGraph, Role,
 };
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
@@ -71,6 +71,8 @@ struct Props {
     overflow: Option<String>,
     /// flex 收缩开关(`false` 时不做布局收缩,滚动内容必需;ADR-007)。
     shrink: Option<bool>,
+    /// 动作意图(`primary`/`secondary`/`destructive`;EI-07 默认提交拦截)。
+    intent: Option<String>,
 }
 
 /// 桥接状态:引擎 + 反应式图 + 句柄表(RefCell 供 JS 闭包共享)。
@@ -159,6 +161,13 @@ impl BridgeState {
         let props: Props = match serde_json::from_str(props_json) {
             Ok(props) => props,
             Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
+        };
+        let intent = match props.intent.as_deref() {
+            Some(raw) => match parse_intent(raw) {
+                Some(intent) => Some(intent),
+                None => return self.fail(&format!("unknown intent '{raw}'")),
+            },
+            None => None,
         };
         let node = self.engine.tree.create_node();
         let mut style = Style::default();
@@ -337,6 +346,14 @@ impl BridgeState {
                 return self.fail_err(&err);
             }
         }
+        // EI-07:意图表只存非默认项(Primary 等价于「无条目」)。
+        if let Some(intent) = intent {
+            if intent == ActionIntent::Primary {
+                self.engine.action_intents.remove(&node);
+            } else {
+                self.engine.action_intents.insert(node, intent);
+            }
+        }
         self.next_handle += 1;
         #[allow(clippy::cast_precision_loss)]
         let handle = self.next_handle as f64;
@@ -381,6 +398,7 @@ impl BridgeState {
         match self.engine.tree.remove_subtree(node) {
             Ok(_) => {
                 for id in ids {
+                    self.engine.action_intents.remove(&id);
                     self.handles.retain(|_, mapped| *mapped != id);
                     self.roles.remove(&id);
                     let _ = self.engine.ax.unregister(id);
@@ -458,6 +476,17 @@ impl BridgeState {
             Ok(props) => props,
             Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
         };
+        if let Some(raw) = props.intent.as_deref() {
+            match parse_intent(raw) {
+                Some(ActionIntent::Primary) => {
+                    self.engine.action_intents.remove(&id);
+                }
+                Some(intent) => {
+                    self.engine.action_intents.insert(id, intent);
+                }
+                None => return self.fail(&format!("unknown intent '{raw}'")),
+            }
+        }
         let mut style = self.engine.styles.get(&id).cloned().unwrap_or_default();
         if let Some(width) = props.width {
             style.size.width = Dimension::length(width as f32);
@@ -589,6 +618,16 @@ impl BridgeState {
         })?;
         self.engine.tick(&self.graph, root)?;
         self.engine.backend.readback_rgba(None)
+    }
+}
+
+/// 动作意图名 → 枚举(EI-07;未知值返回 `None` 由调用方报错)。
+fn parse_intent(s: &str) -> Option<ActionIntent> {
+    match s {
+        "primary" => Some(ActionIntent::Primary),
+        "secondary" => Some(ActionIntent::Secondary),
+        "destructive" => Some(ActionIntent::Destructive),
+        _ => None,
     }
 }
 

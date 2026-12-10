@@ -4,7 +4,7 @@
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
 use forma_design::{ScrollOrientation, ScrollViewProps};
-use forma_kernel::{AxStates, RiskTier, Role};
+use forma_kernel::{ActionIntent, AxStates, RiskTier, Role};
 
 /// 主轴方向(容器子项排列)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -103,6 +103,8 @@ pub struct Element {
     pub name: String,
     /// 无障碍状态位掩码(选中/禁用等;M8 表单元数据)。
     pub states: AxStates,
+    /// 动作意图(EI-07:`Destructive` 的默认 Enter/Space 提交被内核拦截)。
+    pub intent: ActionIntent,
     /// 主轴方向。
     pub direction: Direction,
     /// 子项间距(px)。
@@ -130,6 +132,7 @@ impl Element {
             role,
             name: name.into(),
             states: AxStates::default(),
+            intent: ActionIntent::Primary,
             direction: Direction::Column,
             gap: 0.0,
             padding: 0.0,
@@ -139,6 +142,19 @@ impl Element {
             overflow_hidden: false,
             children: Vec::new(),
         }
+    }
+
+    /// 声明动作意图(EI-07;默认 [`ActionIntent::Primary`])。
+    #[must_use]
+    pub fn intent(mut self, intent: ActionIntent) -> Self {
+        self.intent = intent;
+        self
+    }
+
+    /// 标记为破坏性操作:内核拦截默认 Enter/Space 提交,仅显式点击可达(EI-07)。
+    #[must_use]
+    pub fn destructive(self) -> Self {
+        self.intent(ActionIntent::Destructive)
     }
 
     /// 纵排容器(纯布局,无语义名)。
@@ -359,6 +375,8 @@ pub struct Button {
     pub action: Option<String>,
     /// UI-as-API 声明(可同时暴露给 AI Agent;`None` 表示仅人类可点)。
     pub agent: Option<AgentActionTool>,
+    /// 动作意图(EI-07;`Destructive` 拦截默认键盘提交)。
+    pub intent: ActionIntent,
 }
 
 impl Button {
@@ -377,6 +395,7 @@ impl Button {
             label_color: Self::ON_ACCENT,
             action: None,
             agent: None,
+            intent: ActionIntent::Primary,
         }
     }
 
@@ -408,9 +427,17 @@ impl Button {
         self
     }
 
+    /// 标记为破坏性操作(删除/清空等):内核拦截默认 Enter/Space 提交(EI-07)。
+    #[must_use]
+    pub fn destructive(mut self) -> Self {
+        self.intent = ActionIntent::Destructive;
+        self
+    }
+
     /// 展开为容器元素(容器角色为 `Button`,标签文本单独成叶)。
     pub fn to_element(&self) -> Element {
         Element::new(Role::Button, self.label.clone())
+            .intent(self.intent)
             .padding(10.0)
             .fill(self.fill)
             .push(Text::new(self.label.clone()).color(self.label_color))

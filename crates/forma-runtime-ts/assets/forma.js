@@ -242,11 +242,19 @@
     return next;
   }
 
+  // 更新走「props 是完整真相」语义:未声明 intent 等价于回到 primary(EI-07),
+  // 否则破坏性按钮在属性被移除后会残留键盘拦截。
+  function updatePropsJson(vnode) {
+    var props = JSON.parse(propsJson(vnode));
+    if (props.intent == null) props.intent = "primary";
+    return JSON.stringify(props);
+  }
+
   function patchNode(tree, vnode) {
     if (tree.vnode.kind !== vnode.kind) {
       throw new Error("cannot change node kind at runtime (M3)");
     }
-    if (forma.updateNode(tree.handle, propsJson(vnode)) < 0) {
+    if (forma.updateNode(tree.handle, updatePropsJson(vnode)) < 0) {
       throw new Error(forma.lastError());
     }
     if (vnode.kind === "text") {
