@@ -657,7 +657,8 @@ mod tests {
         assert!(!snapshot.truncated);
     }
 
-    // AX-M12:语义容器角色进锚点(§7.3 样例的 listbox/option),静态文本与图片不进。
+    // AX-M12:语义容器角色进锚点(§7.3 样例的 listbox/option),静态文本与图片不进;
+    // AX-M20a 起 `List`/`ListItem` 的投影串对齐样例(listbox/option)。
     #[test]
     fn semantic_containers_are_anchors() {
         let mut tree = AccessibilityTree::default();
@@ -709,10 +710,9 @@ mod tests {
         .render();
         // 矩形策略不变:只有交互角色向提供者取值。
         assert_eq!(asked, vec![node(3)]);
-        assert!(rendered.contains("\"@e1\": { role: list, name: \"项目列表\" }"));
+        assert!(rendered.contains("\"@e1\": { role: listbox, name: \"项目列表\" }"));
         assert!(
-            rendered
-                .contains("\"@e2\": { role: list_item, name: \"FormaUI Core\", selected: true }")
+            rendered.contains("\"@e2\": { role: option, name: \"FormaUI Core\", selected: true }")
         );
     }
 
@@ -1017,12 +1017,12 @@ mod tests {
 
         assert!(
             text.contains(
-                "\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: \"@e3\" }"
+                "\"@e1\": { role: listbox, name: \"项目列表\", count: 3, selected: \"@e3\" }"
             ),
             "{text}"
         );
         assert!(
-            text.contains("\"@e3\": { role: list_item, name: \"FormaUI DSL\", selected: true }"),
+            text.contains("\"@e3\": { role: option, name: \"FormaUI DSL\", selected: true }"),
             "{text}"
         );
     }
@@ -1040,7 +1040,7 @@ mod tests {
         let text = fx.render(None);
 
         assert!(
-            text.contains("\"@e1\": { role: list, name: \"收件箱\", count: 2 }"),
+            text.contains("\"@e1\": { role: listbox, name: \"收件箱\", count: 2 }"),
             "{text}"
         );
         assert!(!text.contains("selected"), "{text}");
@@ -1058,15 +1058,15 @@ mod tests {
         let text = fx.render(None);
 
         assert!(
-            text.contains("\"@e1\": { role: list, name: \"项目列表\", count: 2 }"),
+            text.contains("\"@e1\": { role: listbox, name: \"项目列表\", count: 2 }"),
             "{text}"
         );
         assert!(
-            text.contains("\"@e2\": { role: list_item, name: \"甲\", selected: true }"),
+            text.contains("\"@e2\": { role: option, name: \"甲\", selected: true }"),
             "{text}"
         );
         assert!(
-            text.contains("\"@e3\": { role: list_item, name: \"乙\", selected: true }"),
+            text.contains("\"@e3\": { role: option, name: \"乙\", selected: true }"),
             "{text}"
         );
     }
@@ -1088,7 +1088,7 @@ mod tests {
 
         assert!(
             text.contains(
-                "\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: [\"@e2\", \"@e4\"], multiselectable: true }"
+                "\"@e1\": { role: listbox, name: \"项目列表\", count: 3, selected: [\"@e2\", \"@e4\"], multiselectable: true }"
             ),
             "{text}"
         );
@@ -1164,7 +1164,7 @@ mod tests {
         let text = fx.render(None);
         assert!(
             text.contains(
-                "\"@e1\": { role: list, name: \"长列表\", count: 200, selected: \"@e5\" }"
+                "\"@e1\": { role: listbox, name: \"长列表\", count: 200, selected: \"@e5\" }"
             ),
             "{text}"
         );
@@ -1207,7 +1207,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("\"@e2\": { role: list, name: \"项目列表\", count: 2 }"),
+            text.contains("\"@e2\": { role: listbox, name: \"项目列表\", count: 2 }"),
             "{text}"
         );
         assert!(!text.contains("归档"), "{text}");
@@ -1224,7 +1224,7 @@ mod tests {
         let text = render_compact_with(&fx.tree, |_| None).render();
 
         assert!(
-            text.contains("\"@e1\": { role: list, name: \"项目列表\" }"),
+            text.contains("\"@e1\": { role: listbox, name: \"项目列表\" }"),
             "{text}"
         );
         assert!(!text.contains("count:"), "{text}");

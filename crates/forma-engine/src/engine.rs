@@ -3511,7 +3511,7 @@ mod tests {
         let rendered = snapshot.render();
         assert!(
             // AX-M13 起列表容器另带条目数(本例三个按钮即三个语义子项)。
-            rendered.contains("\"@e1\": { role: list, name: \"按钮列表\", count: 3 }"),
+            rendered.contains("\"@e1\": { role: listbox, name: \"按钮列表\", count: 3 }"),
             "{rendered}"
         );
         let button = snapshot
@@ -3614,7 +3614,7 @@ mod tests {
         let report = engine.tick(&graph, root).unwrap();
         assert!(
             report.compact_rendered.contains(
-                "\"@e1\": { role: list, name: \"按钮列表\", count: 3, selected: \"@e3\" }"
+                "\"@e1\": { role: listbox, name: \"按钮列表\", count: 3, selected: \"@e3\" }"
             ),
             "{}",
             report.compact_rendered

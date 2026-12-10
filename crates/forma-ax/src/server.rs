@@ -2733,13 +2733,13 @@ mod tests {
         };
         match tree.get("untrusted_text") {
             Some(PayloadValue::Str(text)) => {
-                // AX-M13 起列表容器另带语义子项数。
+                // AX-M13 起列表容器另带语义子项数;AX-M20a 角色串对齐 §7.3 样例(listbox/option)。
                 assert!(
-                    text.contains("\"@e1\": { role: list, name: \"卡片列表\", count: 1 }"),
+                    text.contains("\"@e1\": { role: listbox, name: \"卡片列表\", count: 1 }"),
                     "{text}"
                 );
                 assert!(
-                    text.contains("\"@e2\": { role: list_item, name: \"卡片 B\" }"),
+                    text.contains("\"@e2\": { role: option, name: \"卡片 B\" }"),
                     "{text}"
                 );
                 assert!(text.contains("共 2/2 节点"), "{text}");
@@ -2809,11 +2809,11 @@ mod tests {
             Some(PayloadValue::Str(text)) => {
                 assert!(text.contains("root=\"@e1\""), "{text}");
                 assert!(
-                    text.contains("\"@e1\": { role: list, name: \"卡片列表\", count: 1 }"),
+                    text.contains("\"@e1\": { role: listbox, name: \"卡片列表\", count: 1 }"),
                     "{text}"
                 );
                 assert!(
-                    text.contains("\"@e2\": { role: list_item, name: \"卡片 B\" }"),
+                    text.contains("\"@e2\": { role: option, name: \"卡片 B\" }"),
                     "{text}"
                 );
             }

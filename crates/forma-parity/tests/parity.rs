@@ -1454,12 +1454,14 @@ fn list_selection_renders_identically_on_both_frontends() {
     let rust = engine.compact_snapshot().render();
     assert_eq!(ts, rust, "两侧紧凑快照全文一致");
     assert!(
-        rust.contains("\"@e1\": { role: list, name: \"项目列表\", count: 3, selected: \"@e3\" }"),
+        rust.contains(
+            "\"@e1\": { role: listbox, name: \"项目列表\", count: 3, selected: \"@e3\" }"
+        ),
         "{rust}"
     );
     // 选中子项自身仍带 selected: true(规范样例 L771),引用只是容器侧的定位捷径。
     assert!(
-        rust.contains("\"@e3\": { role: list_item, name: \"FormaUI Harness\", selected: true }"),
+        rust.contains("\"@e3\": { role: option, name: \"FormaUI Harness\", selected: true }"),
         "{rust}"
     );
     assert!(rust.contains("共 4/4 节点"), "{rust}");
@@ -1539,11 +1541,11 @@ fn multi_select_list_publishes_identical_references() {
         "{rust}"
     );
     assert!(
-        rust.contains("\"@e4\": { role: list_item, name: \"FormaUI Shell\", selected: true }"),
+        rust.contains("\"@e4\": { role: option, name: \"FormaUI Shell\", selected: true }"),
         "{rust}"
     );
     assert!(
-        !rust.contains("\"@e3\": { role: list_item, name: \"FormaUI Harness\", selected"),
+        !rust.contains("\"@e3\": { role: option, name: \"FormaUI Harness\", selected"),
         "未选中的子项不带选中位:\n{rust}"
     );
 }
@@ -1722,11 +1724,11 @@ fn semantic_containers_render_identically_on_both_frontends() {
     let rust = engine.compact_snapshot().render();
     assert_eq!(ts, rust, "两侧紧凑快照全文一致");
     assert!(
-        rust.contains("\"@e1\": { role: list, name: \"项目列表\", count: 2 }"),
+        rust.contains("\"@e1\": { role: listbox, name: \"项目列表\", count: 2 }"),
         "{rust}"
     );
     assert!(
-        rust.contains("role: list_item, name: \"FormaUI Core\""),
+        rust.contains("role: option, name: \"FormaUI Core\""),
         "{rust}"
     );
     assert!(rust.contains("共 3/3 节点"), "{rust}");

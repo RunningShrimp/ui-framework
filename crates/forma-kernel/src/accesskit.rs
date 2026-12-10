@@ -99,8 +99,8 @@ impl fmt::Display for Role {
             Role::Image => "image",
             Role::Text => "text",
             Role::Heading => "heading",
-            Role::List => "list",
-            Role::ListItem => "list_item",
+            Role::List => "listbox",
+            Role::ListItem => "option",
             Role::Navigation => "navigation",
             Role::Generic => "generic",
         };
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn role_display_uses_snake_case_names() {
         assert_eq!(format!("{}", Role::TextInput), "text_input");
-        assert_eq!(format!("{}", Role::ListItem), "list_item");
+        assert_eq!(format!("{}", Role::ListItem), "option");
         assert_eq!(format!("{}", Role::Button), "button");
     }
 
