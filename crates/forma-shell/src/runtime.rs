@@ -111,6 +111,21 @@ impl<S: Surface> ShellRuntime<S> {
         }
     }
 
+    /// 打开原生文件选择器(E-M12h,§7 平台桥):桥接在位即透传请求并返回
+    /// `PickerFuture`;无桥接时拒绝(系统能力无平台后端不可用,不 mock)。
+    pub fn open_native_file_picker(
+        &mut self,
+        req: forma_kernel::FilePickerRequest,
+    ) -> Result<forma_kernel::PickerFuture, forma_kernel::FormaError> {
+        match &self.bridge {
+            Some(bridge) => Ok(bridge.open_native_file_picker(req)),
+            None => Err(forma_kernel::FormaError::CapabilityDenied {
+                extension: String::from("shell.native_file_picker"),
+                reason: String::from("no platform bridge attached"),
+            }),
+        }
+    }
+
     /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
     pub fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         // E-M12d:窗口标题即当前菜单栏根标签(macOS 全局菜单首项);此后 attach 推给桥接。
@@ -646,6 +661,7 @@ mod tests {
         chromes: std::sync::Mutex<Vec<String>>,
         backdrops: std::sync::Mutex<Vec<(forma_kernel::Rect, f32, forma_kernel::NativeBackdrop)>>,
         env_sinks: std::sync::Mutex<Vec<forma_kernel::EnvSignalSink>>,
+        picker_requests: std::sync::Mutex<Vec<bool>>,
     }
     impl OsShellBridge for RecordingBridge {
         fn attach_compositor_backdrop(
@@ -668,9 +684,13 @@ mod tests {
         }
         fn open_native_file_picker(
             &self,
-            _req: forma_kernel::FilePickerRequest,
+            req: forma_kernel::FilePickerRequest,
         ) -> forma_kernel::PickerFuture {
-            unimplemented!("IME 测试不触发文件选择");
+            let mut q = self.picker_requests.lock().unwrap();
+            q.push(req.allow_multiple);
+            forma_kernel::PickerFuture {
+                request_id: q.len() as u64,
+            }
         }
         fn update_ime_caret_rect(&self, rect: forma_kernel::Rect) {
             self.rects.lock().unwrap().push(rect);
@@ -709,6 +729,55 @@ mod tests {
         runtime.set_bridge(bridge.clone());
         assert_eq!(bridge.env_sinks.lock().unwrap().len(), 1);
         assert!(bridge.env_sinks.lock().unwrap()[0].attached);
+    }
+
+    #[test]
+    fn file_picker_future_returned_with_bridge_present() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        let future = runtime
+            .open_native_file_picker(forma_kernel::FilePickerRequest {
+                allow_multiple: true,
+            })
+            .expect("桥接在位时应返回 PickerFuture");
+        assert_eq!(future.request_id, 1);
+        assert_eq!(*bridge.picker_requests.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn file_picker_denied_without_bridge() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let err = runtime
+            .open_native_file_picker(forma_kernel::FilePickerRequest {
+                allow_multiple: false,
+            })
+            .expect_err("无桥接时应拒绝");
+        match err {
+            forma_kernel::FormaError::CapabilityDenied { extension, .. } => {
+                assert_eq!(extension, "shell.native_file_picker");
+            }
+            other => panic!("应为 CapabilityDenied,得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn file_picker_requests_forwarded_verbatim() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .open_native_file_picker(forma_kernel::FilePickerRequest {
+                allow_multiple: false,
+            })
+            .unwrap();
+        let future = runtime
+            .open_native_file_picker(forma_kernel::FilePickerRequest {
+                allow_multiple: true,
+            })
+            .unwrap();
+        assert_eq!(future.request_id, 2);
+        assert_eq!(*bridge.picker_requests.lock().unwrap(), [false, true]);
     }
 
     fn ime_runtime_with_focused_text() -> (ShellRuntime<crate::HeadlessShell>, WindowId, NodeId) {
@@ -1283,6 +1352,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1302,6 +1372,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.open(&window_spec()).unwrap();
@@ -1322,6 +1393,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1343,6 +1415,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
@@ -1363,6 +1436,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
         })
     }
 
