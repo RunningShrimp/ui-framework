@@ -9,7 +9,8 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-    NSEventType, NSImage, NSImageScaling, NSImageView, NSWindow, NSWindowStyleMask,
+    NSEventType, NSImage, NSImageScaling, NSImageView, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -22,13 +23,16 @@ pub(crate) fn make_app(mtm: MainThreadMarker) -> Retained<NSApplication> {
     app
 }
 
+/// `make_window` 的三件套返回(窗口 + 容器视图 + CPU 帧视图)。
+pub(crate) type NativeWindowParts = (Retained<NSWindow>, Retained<NSView>, Retained<NSImageView>);
+
 /// 建窗口:逻辑尺寸即内容尺寸,内容视图为 `NSImageView`(CPU 帧承载)。
 pub(crate) fn make_window(
     mtm: MainThreadMarker,
     title: &str,
     width: f32,
     height: f32,
-) -> Result<(Retained<NSWindow>, Retained<NSImageView>), FormaError> {
+) -> Result<NativeWindowParts, FormaError> {
     if width < 1.0 || height < 1.0 {
         return Err(FormaError::InvalidOperation {
             reason: "窗口尺寸必须为正".to_owned(),
@@ -56,6 +60,15 @@ pub(crate) fn make_window(
         )
     };
     window.setTitle(&NSString::from_str(title));
+    // 内容容器:合成器背景(NSVisualEffectView)插在下层,图像视图在上层。
+    let container = NSView::new(mtm);
+    container.setFrame(NSRect {
+        origin: NSPoint { x: 0.0, y: 0.0 },
+        size: NSSize {
+            width: width as f64,
+            height: height as f64,
+        },
+    });
     let view = NSImageView::new(mtm);
     view.setImageScaling(NSImageScaling::ScaleNone);
     view.setFrame(NSRect {
@@ -65,9 +78,31 @@ pub(crate) fn make_window(
             height: height as f64,
         },
     });
-    window.setContentView(Some(&view));
+    container.addSubview(&view);
+    window.setContentView(Some(&container));
     window.makeKeyAndOrderFront(None);
-    Ok((window, view))
+    Ok((window, container, view))
+}
+
+/// 建合成器背景视图:behindWindow 混合 + 常驻激活态(E-M12j §2.2)。
+pub(crate) fn make_effect_view(
+    mtm: MainThreadMarker,
+    material: NSVisualEffectMaterial,
+) -> Retained<NSVisualEffectView> {
+    let view = NSVisualEffectView::new(mtm);
+    view.setMaterial(material);
+    view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    view.setState(NSVisualEffectState::Active);
+    view
+}
+
+/// 给视图加圆角(wantsLayer + CALayer.cornerRadius,E-M12j §2.2)。
+pub(crate) fn set_rounded(view: &NSView, radius: f32) {
+    view.setWantsLayer(true);
+    if let Some(layer) = view.layer() {
+        layer.setCornerRadius(radius as f64);
+        layer.setMasksToBounds(true);
+    }
 }
 
 /// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。

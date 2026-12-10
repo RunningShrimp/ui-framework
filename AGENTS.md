@@ -44,6 +44,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
 | `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 复用 render::encode_png) |
 | `wasm-bindgen` / `web-sys` / `js-sys` | forma-shell-web | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
+| `objc2-quartz-core` | forma-shell-native-macos | E-M12j:背景视图圆角(CALayer.cornerRadius),仅 macOS 目标编译;ADR-008 受控 `unsafe` 破例区 |
 | `windows-sys` | forma-shell-native-win32 | ADR-008:Win32 原生窗口后端(仅 `cfg(windows)` 编译;非 Windows 目标空壳),与 native-macos 同级受控 `unsafe` 破例 |
 | `serde` / `serde_json` | forma-harness | ai-native §5.2 Level C:任务租约与状态机持久化(`.forma/harness-state.json`,原子写),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `serde` | forma-runtime-ts | ADR-004 + ai-native §2.3:`createNode` 的 JSON props 解码与工具参数序列化(derive,纯 Rust) |

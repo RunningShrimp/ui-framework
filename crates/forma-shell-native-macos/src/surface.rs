@@ -8,25 +8,39 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, PixelBuffer};
+use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
 use forma_layout::Size;
 use forma_render::encode_png;
 use forma_shell::{PresentTarget, ShellEvent, Surface, WindowId, WindowSpec};
 use forma_shell_native::{NativeEvent, NativeKey};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEventType, NSImageView, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSEventType, NSImageView, NSVisualEffectMaterial, NSVisualEffectView, NSWindow,
+    NSWindowOrderingMode,
+};
 
 use crate::ffi;
 
 /// 一个 Cocoa 窗口。
-struct MacWindow {
-    window: Retained<NSWindow>,
-    view: Retained<NSImageView>,
-    width: f32,
-    height: f32,
-    scale: f32,
-    open: bool,
+/// 一个 Cocoa 窗口的内部状态(测试与诊断可读;字段修改仍走安全方法)。
+pub struct MacWindow {
+    /// 原生窗口。
+    pub window: Retained<NSWindow>,
+    /// 内容容器(效果视图与图像视图的父视图)。
+    pub container: Retained<objc2_app_kit::NSView>,
+    /// CPU 帧承载视图。
+    pub view: Retained<NSImageView>,
+    /// 合成器背景视图(E-M12j;`None` 表示未挂接)。
+    pub effect: Option<Retained<NSVisualEffectView>>,
+    /// 逻辑宽。
+    pub width: f32,
+    /// 逻辑高。
+    pub height: f32,
+    /// 缩放系数。
+    pub scale: f32,
+    /// 是否打开。
+    pub open: bool,
 }
 
 /// macOS 表面:单进程多窗口,主线程驱动。
@@ -60,6 +74,53 @@ impl MacSurface {
 
     /// 取走自上次调用以来翻译出的输入事件(指针/滚轮/键盘)。
     #[must_use]
+    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
+    ///
+    /// 材质映射:Acrylic→UnderWindowBackground、Mica→Sidebar(单向降级,
+    /// 详设 §2.1);`None` 撤除效果视图。恒返回 true(macOS 三种意图均可表达)。
+    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
+        let material = match material {
+            NativeBackdrop::None => {
+                for w in self.windows.values_mut() {
+                    if let Some(effect) = w.effect.take() {
+                        effect.removeFromSuperview();
+                    }
+                }
+                return true;
+            }
+            NativeBackdrop::Acrylic => NSVisualEffectMaterial::UnderWindowBackground,
+            NativeBackdrop::Mica => NSVisualEffectMaterial::Sidebar,
+        };
+        for w in self.windows.values_mut() {
+            let effect = match &w.effect {
+                Some(effect) => effect.clone(),
+                None => {
+                    let effect = ffi::make_effect_view(self.mtm, material);
+                    w.container.addSubview_positioned_relativeTo(
+                        &effect,
+                        NSWindowOrderingMode::Below,
+                        Some(&w.view),
+                    );
+                    w.effect = Some(effect.clone());
+                    effect
+                }
+            };
+            effect.setMaterial(material);
+            // AppKit 左下原点;y 翻转(模块头部坐标约定)。
+            effect.setFrame(appkit_rect(region, w.height));
+            if radius > 0.0 {
+                ffi::set_rounded(&effect, radius);
+            }
+        }
+        true
+    }
+
+    /// 窗口内部状态(测试与诊断只读入口)。
+    pub fn window_state(&self, id: WindowId) -> Option<&MacWindow> {
+        self.windows.get(&id.0)
+    }
+
+    /// 取走累积的 [`NativeEvent`] 输入事件(翻译自 AppKit 事件)。
     pub fn take_native(&mut self) -> Vec<NativeEvent> {
         core::mem::take(&mut self.pending_native)
     }
@@ -171,7 +232,7 @@ impl MacSurface {
 
 impl Surface for MacSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let (window, view) =
+        let (window, container, view) =
             ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
         let id = self.next_id;
         self.next_id += 1;
@@ -179,7 +240,9 @@ impl Surface for MacSurface {
             id,
             MacWindow {
                 window,
+                container,
                 view,
+                effect: None,
                 width: spec.width as f32,
                 height: spec.height as f32,
                 scale: spec.scale_factor,
@@ -295,3 +358,17 @@ fn map_key(event: &objc2_app_kit::NSEvent) -> Option<NativeKey> {
 
 /// 轮询间隔(秒):无事件时的等待上限。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// 内核左上原点 `Rect` → AppKit 左下原点 `NSRect`(y 翻转,模块头部坐标约定)。
+fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
+    objc2_foundation::NSRect {
+        origin: objc2_foundation::NSPoint {
+            x: region.x as f64,
+            y: (window_height - region.y - region.height) as f64,
+        },
+        size: objc2_foundation::NSSize {
+            width: region.width as f64,
+            height: region.height as f64,
+        },
+    }
+}

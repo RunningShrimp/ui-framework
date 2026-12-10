@@ -1,6 +1,7 @@
 //! FormaUI macOS(Cocoa)平台后端(ADR-008)。
 //!
 //! 分层:
+//! - [`bridge`]:内核 `OsShellBridge` 的 macOS 实现意图队列(E-M12j);
 //! - [`ffi`]:AppKit 绑定的全部 `unsafe`(本 crate 是 workspace 内唯一允许破例处);
 //! - [`surface`]:安全逻辑——`Surface` 事件泵、`PresentTarget` 帧提交、NSEvent 翻译。
 //!
@@ -11,10 +12,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 #[cfg(target_os = "macos")]
+mod bridge;
+#[cfg(target_os = "macos")]
 mod ffi;
 #[cfg(target_os = "macos")]
 mod surface;
 
+#[cfg(target_os = "macos")]
+pub use bridge::MacShellBridge;
 #[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};
 
