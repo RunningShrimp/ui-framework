@@ -818,7 +818,8 @@ impl FrameEngine {
         root: NodeId,
         point: Point<f32>,
     ) -> Result<Option<NodeId>, FormaError> {
-        self.hit_test_node(root, point, 0.0, 0.0, None)
+        let pushes = self.slop_push_offsets(root)?;
+        self.hit_test_node(root, point, 0.0, 0.0, None, &pushes)
     }
 
     fn hit_test_node(
@@ -828,6 +829,7 @@ impl FrameEngine {
         origin_x: f32,
         origin_y: f32,
         clip: Option<Rect>,
+        pushes: &BTreeMap<NodeId, [f32; 2]>,
     ) -> Result<Option<NodeId>, FormaError> {
         let (x, y, width, height) = match self.cache.final_layout(node) {
             Some(l) => (
@@ -867,11 +869,13 @@ impl FrameEngine {
             clip
         };
         for child in self.tree.children(node)? {
-            if let Some(hit) = self.hit_test_node(child, point, x, y - scroll, child_clip)? {
+            if let Some(hit) =
+                self.hit_test_node(child, point, x, y - scroll, child_clip, pushes)?
+            {
                 return Ok(Some(hit));
             }
         }
-        if rect_contains(rect, point) || self.slop_contains(node, &rect, point) {
+        if rect_contains(rect, point) || self.slop_contains(node, &rect, point, pushes) {
             Ok(Some(node))
         } else {
             Ok(None)
@@ -883,20 +887,29 @@ impl FrameEngine {
     /// 交互节点视觉盒小于当前指针模态的物理下限时,以中心对齐的不可见热区
     /// 扩展参与命中;非交互节点或已达标节点恒 `false`。clip 已在上游用视觉
     /// 盒拦截,热区不越出裁剪盒。
-    fn slop_contains(&self, node: NodeId, rect: &Rect, point: Point<f32>) -> bool {
-        let interactive = self.ax.role(node).is_ok_and(|role| role.is_interactive());
-        if !interactive {
+    fn slop_contains(
+        &self,
+        node: NodeId,
+        rect: &Rect,
+        point: Point<f32>,
+        pushes: &BTreeMap<NodeId, [f32; 2]>,
+    ) -> bool {
+        if !self.ax.role(node).is_ok_and(|role| role.is_interactive()) {
             return false;
         }
         let min = self.adaptive_env.primary_pointer.min_hit_px();
         let dx = ((min - rect.width) / 2.0).max(0.0);
         let dy = ((min - rect.height) / 2.0).max(0.0);
-        let slop = Rect {
+        let mut slop = Rect {
             x: rect.x - dx,
             y: rect.y - dy,
             width: rect.width + 2.0 * dx,
             height: rect.height + 2.0 * dy,
         };
+        // 推挤偏移在兄弟组内按同原点矩形求解,方向与量在滚动平移下不变。
+        let [px, py] = pushes.get(&node).copied().unwrap_or([0.0, 0.0]);
+        slop.x += px;
+        slop.y += py;
         rect_contains(slop, point)
     }
 
@@ -958,6 +971,75 @@ impl FrameEngine {
             }
         }
         Ok(())
+    }
+
+    /// 同父兄弟热区碰撞的查询期推挤偏移(EI-01「碰撞则自动补足间距」)。
+    ///
+    /// 每对重叠热区沿重叠量较小的轴各推开一半:该轴坐标较小(左/上)者负向、
+    /// 较大者正向,同节点多对偏移累加。只派生命中几何,不改布局与渲染;布局
+    /// 违例仍由 `hit_slop_overlaps` 与 `audit_ergonomics` 告警。单遍两两处理,
+    /// 不迭代到不动点(多对重叠近似可接受)。
+    pub fn slop_push_offsets(
+        &self,
+        root: NodeId,
+    ) -> Result<BTreeMap<NodeId, [f32; 2]>, FormaError> {
+        let mut pushes = BTreeMap::new();
+        self.collect_slop_pushes(root, &mut pushes)?;
+        Ok(pushes)
+    }
+
+    fn collect_slop_pushes(
+        &self,
+        node: NodeId,
+        pushes: &mut BTreeMap<NodeId, [f32; 2]>,
+    ) -> Result<(), FormaError> {
+        let mut rects: Vec<(NodeId, Rect)> = Vec::new();
+        for child in self.tree.children(node)? {
+            if let Some(rect) = self.slop_rect(child) {
+                rects.push((child, rect));
+            }
+            self.collect_slop_pushes(child, pushes)?;
+        }
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, ra) = rects[i];
+                let (b, rb) = rects[j];
+                let ox = (ra.x + ra.width).min(rb.x + rb.width) - ra.x.max(rb.x);
+                let oy = (ra.y + ra.height).min(rb.y + rb.height) - ra.y.max(rb.y);
+                if ox <= 0.0 || oy <= 0.0 {
+                    continue;
+                }
+                let (axis, overlap) = if ox <= oy { (0usize, ox) } else { (1usize, oy) };
+                let (left, right) = if axis == 0 {
+                    if ra.x <= rb.x { (a, b) } else { (b, a) }
+                } else if ra.y <= rb.y {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                let half = overlap / 2.0;
+                pushes.entry(left).or_insert([0.0, 0.0])[axis] -= half;
+                pushes.entry(right).or_insert([0.0, 0.0])[axis] += half;
+            }
+        }
+        Ok(())
+    }
+
+    /// 含推挤偏移的热区矩形(EI-01;`root` 用于解算全树推挤表)。
+    pub fn slop_rect_pushed(&self, node: NodeId, root: NodeId) -> Option<Rect> {
+        let rect = self.slop_rect(node)?;
+        let [dx, dy] = self
+            .slop_push_offsets(root)
+            .ok()?
+            .get(&node)
+            .copied()
+            .unwrap_or([0.0, 0.0]);
+        Some(Rect {
+            x: rect.x + dx,
+            y: rect.y + dy,
+            width: rect.width,
+            height: rect.height,
+        })
     }
 
     /// Wheel 滚动(ADR-007):命中节点的最近可滚动祖先累加偏移并钳制。
@@ -2654,6 +2736,42 @@ mod tests {
     }
 
     // E-M10:100×100 根 + 单个 20×20 按钮(Fine 阈值 24,热区外扩 2px)。
+    // E-M10b:根(200×60,row)+两个定宽高、已注册 Button 角色的兄弟。
+    fn two_buttons_tree(engine: &mut FrameEngine, sizes: [(f32, f32); 2]) -> (NodeId, [NodeId; 2]) {
+        let r = engine.tree.create_node();
+        engine.styles.insert(
+            r,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(200.0),
+                    height: forma_layout::Dimension::length(60.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        );
+        let mut bs = Vec::new();
+        for (index, (w, h)) in sizes.into_iter().enumerate() {
+            let b = engine.tree.create_node();
+            engine.tree.insert_child(r, b, InsertPos::Append).unwrap();
+            engine.styles.insert(
+                b,
+                forma_layout::Style {
+                    size: forma_layout::Size {
+                        width: forma_layout::Dimension::length(w),
+                        height: forma_layout::Dimension::length(h),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            );
+            engine
+                .ax
+                .register(b, Role::Button, format!("按钮{}", index + 1))
+                .unwrap();
+            bs.push(b);
+        }
+        (r, [bs[0], bs[1]])
+    }
+
     fn small_button_tree(engine: &mut FrameEngine, register: bool) -> (NodeId, NodeId) {
         let root = engine.tree.create_node();
         let b = engine.tree.create_node();
@@ -2823,6 +2941,76 @@ mod tests {
             engine.hit_slop_overlaps(root).unwrap(),
             vec![[buttons[0], buttons[1]]],
             "相邻 20×20 按钮热区应重叠"
+        );
+    }
+
+    // E-M10b:竖排两 20×20 按钮(Fine,热区 24×24)行距 10 → oy=14、ox=24,
+    // 沿较薄轴(y)各推 ±7;根目录方向默认 row,这里改用两按钮不同宽制造 x 轴
+    // 薄重叠(40+20 相邻:ox=2),左者 -1、右者 +1。
+    #[test]
+    fn slop_collision_pushes_brothers_apart_on_thinner_axis() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = two_buttons_tree(&mut engine, [(40.0, 20.0), (20.0, 20.0)]);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let pushes = engine.slop_push_offsets(root).unwrap();
+        assert_eq!(
+            pushes.get(&buttons[0]),
+            Some(&[-1.0, 0.0]),
+            "左侧热区负向推 1px"
+        );
+        assert_eq!(
+            pushes.get(&buttons[1]),
+            Some(&[1.0, 0.0]),
+            "右侧热区正向推 1px"
+        );
+    }
+
+    // E-M10b:推挤后两热区不再相交。
+    #[test]
+    fn pushed_slop_zones_no_longer_overlap() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = two_buttons_tree(&mut engine, [(20.0, 20.0), (20.0, 20.0)]);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let ra = engine.slop_rect_pushed(buttons[0], root).unwrap();
+        let rb = engine.slop_rect_pushed(buttons[1], root).unwrap();
+        let overlaps = ra.x < rb.x + rb.width
+            && rb.x < ra.x + ra.width
+            && ra.y < rb.y + rb.height
+            && rb.y < ra.y + ra.height;
+        assert!(!overlaps, "推挤后热区应分离:ra={ra:?} rb={rb:?}");
+    }
+
+    // E-M10b:原重叠区内的点位,推挤后改归属被推开的另一按钮。
+    #[test]
+    fn hit_in_pushed_zone_routes_to_pushed_node() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = two_buttons_tree(&mut engine, [(40.0, 20.0), (20.0, 20.0)]);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // x=40.5:未推挤时落在按钮 A 的热区(右缘 42);推挤后 A 右缘 39、
+        // B 左缘 39,该点只属于 B。
+        let hit = engine
+            .hit_test_scrolled(root, Point { x: 40.5, y: 10.0 })
+            .unwrap();
+        assert_eq!(hit, Some(buttons[1]), "推挤后应命中 B 而非先序 A");
+    }
+
+    // E-M10b:达标尺寸(30×30)兄弟无碰撞,推挤表为空。
+    #[test]
+    fn healthy_spacing_yields_zero_offsets() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _) = two_buttons_tree(&mut engine, [(30.0, 30.0), (30.0, 30.0)]);
+        let graph = forma_kernel::ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert!(
+            engine.slop_push_offsets(root).unwrap().is_empty(),
+            "无碰撞不应产生推挤偏移"
         );
     }
 
