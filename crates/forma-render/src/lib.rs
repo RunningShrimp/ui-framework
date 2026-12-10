@@ -4,6 +4,8 @@
 //! 只做「已录制场景帧 → 像素」一件事:不依赖窗口、GPU 或平台 API,满足
 //! 总纲 §4.5「无 GPU 环境下的确定性渲染」与 ADR-005 的依赖收口。
 
+pub mod ladder;
+
 use forma_kernel::{
     BackendKind, FormaError, FrameStats, LuminanceStats, PathCommand, PixelBuffer,
     RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
