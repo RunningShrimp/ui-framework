@@ -5,6 +5,7 @@
 //! 性能判定在 [`bench`],都与 MCP 工具面共用同一 Rust 函数,避免两套行为漂移。
 //! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
 
+pub mod arch_lint;
 pub mod audit;
 pub mod bench;
 pub mod dev;
@@ -85,6 +86,8 @@ pub enum Command {
     Docs(docs::DocsConfig),
     /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
     McpServe(mcp_serve::McpServeConfig),
+    /// 架构红线校验(`forma arch-lint`,AGENTS.md 红线 1/2/2b)。
+    ArchLint,
 }
 
 /// 解析后的完整调用。
@@ -172,6 +175,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::Docs(config),
             })
         }
+        Some("arch-lint") => Ok(Invocation {
+            repo,
+            command: Command::ArchLint,
+        }),
         Some("mcp") => {
             let Some(sub) = iter.by_ref().next() else {
                 return Err(CliError::usage("mcp needs a subcommand (serve)"));
@@ -390,6 +397,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         Command::Audit(config) => {
             let output = audit::run_audit(&config)?;
             Ok((output.clone(), audit::exit_code(&output)))
+        }
+        Command::ArchLint => {
+            let output = arch_lint::run_arch_lint(&invocation.repo)?;
+            let text = output.render();
+            let code = output.exit_code();
+            Ok((text, code))
         }
         Command::McpServe(config) => {
             let _ = &config;
