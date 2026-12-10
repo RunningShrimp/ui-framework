@@ -18,7 +18,7 @@ use forma_kernel::{
 
 use crate::present::{
     PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
-    SCRIM_TARGET_LUMINANCE, ScrimDecision, decide_scrim,
+    SCRIM_TARGET_LUMINANCE, ScrimDecision, apply_scrim_overlay, decide_scrim,
 };
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 
@@ -449,7 +449,7 @@ impl<S: Surface> ShellRuntime<S> {
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: "窗口未附着运行时".to_owned(),
             })?;
-        let frame = window.engine.capture_rgba()?;
+        let mut frame = window.engine.capture_rgba()?;
         let (width, height) = target.size();
         if frame.width != u32::from(width) || frame.height != u32::from(height) {
             return Err(FormaError::CapabilityDenied {
@@ -474,11 +474,12 @@ impl<S: Surface> ShellRuntime<S> {
             height: f32::from(height),
         };
         if let Some(stats) = window.engine.backend.sample_luminance_stats(frame_rect) {
-            window.last_scrim = Some(decide_scrim(
-                stats,
-                SCRIM_TARGET_LUMINANCE,
-                forma_kernel::SCRIM_ALPHA,
-            ));
+            let decision = decide_scrim(stats, SCRIM_TARGET_LUMINANCE, forma_kernel::SCRIM_ALPHA);
+            // EI-02 M2:apply 时把黑遮罩合成进上屏帧(下帧采样即合成后亮度)。
+            if decision.apply {
+                apply_scrim_overlay(&mut frame, decision.alpha);
+            }
+            window.last_scrim = Some(decision);
         }
         // R-M6:静态帧跳过上屏;首帧/尺寸变化/大脏区整帧;其余局部。
         match self

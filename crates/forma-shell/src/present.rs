@@ -85,6 +85,27 @@ pub struct ScrimDecision {
 /// 推导属采样里程碑(M2)。
 pub const SCRIM_TARGET_LUMINANCE: f32 = 1.05 / 4.5 - 0.05;
 
+/// EI-02 遮罩合成:把 `alpha` 不透明度的纯黑遮罩按 alpha 混合叠到帧上
+/// (规范 §6.2 "scrim 32% 不透明黑";out = src × (1 − alpha))。alpha ≤ 0
+/// 或 ≥ 1 分别按不变/全黑处理,不 panic。
+pub fn apply_scrim_overlay(frame: &mut forma_kernel::PixelBuffer, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let keep = 1.0 - alpha.min(1.0);
+    if keep <= 0.0 {
+        for px in frame.rgba.as_chunks_mut::<4>().0 {
+            *px = [0, 0, 0, px[3]];
+        }
+        return;
+    }
+    for px in frame.rgba.as_chunks_mut::<4>().0 {
+        px[0] = (f32::from(px[0]) * keep).round() as u8;
+        px[1] = (f32::from(px[1]) * keep).round() as u8;
+        px[2] = (f32::from(px[2]) * keep).round() as u8;
+    }
+}
+
 /// EI-02 闭环:渲染后端区域亮度统计 → scrim 决策(平台 §4 L352 按差额注入)。
 ///
 /// 决策层只做裁决;遮罩的绘制命令注入属 present M2(需 present→scene 通路)。
@@ -385,6 +406,28 @@ mod tests {
         }];
         target.present_damaged(&frame, &damage).unwrap();
         assert_eq!(target.last_frame().unwrap().rgba, frame.rgba);
+    }
+
+    #[test]
+    fn scrim_overlay_darkens_by_alpha_and_preserves_alpha_channel() {
+        let mut frame = forma_kernel::PixelBuffer {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 50, 255],
+        };
+        apply_scrim_overlay(&mut frame, 0.5);
+        assert_eq!(frame.rgba, [100, 50, 25, 255]);
+        // alpha=0 不动帧。
+        let mut same = forma_kernel::PixelBuffer {
+            width: 1,
+            height: 1,
+            rgba: vec![200, 100, 50, 255],
+        };
+        apply_scrim_overlay(&mut same, 0.0);
+        assert_eq!(same.rgba, [200, 100, 50, 255]);
+        // alpha=1 全黑,保留 alpha 通道。
+        apply_scrim_overlay(&mut frame, 1.0);
+        assert_eq!(frame.rgba, [0, 0, 0, 255]);
     }
 
     #[test]
