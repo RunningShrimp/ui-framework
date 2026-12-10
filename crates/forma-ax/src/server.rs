@@ -1104,6 +1104,21 @@ fn cache_rate(hits: u64, misses: u64) -> PayloadValue {
 /// 既有帧/树/视口信息保持不变,另回:P0–P7 相位耗时(末帧/均值/峰值)与
 /// 直方图、整帧耗时与 P99、L1/L2 文本缓存命中率、内存水位。
 /// 耗时来自引擎注入的观测时钟,与确定性时钟无关;显存水位待 GPU 后端,恒为 `null`。
+/// 进程常驻内存(字节);`None` = 平台不支持。
+///
+/// 与 `forma-cli` bench 红线的 `resident_bytes()` 同口径(Linux
+/// `/proc/self/smaps_rollup` 的 `Rss:` 行,已含页大小);其他平台没有 std
+/// 接口且红线禁 `unsafe`,返回 `None`(AX-M21)。
+fn resident_bytes() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
+    let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
+
 fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> {
     let mut out = BTreeMap::new();
     let report = ctx.engine.last_report.as_ref();
@@ -1145,6 +1160,16 @@ fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> 
         PayloadValue::Num(f64::from(ctx.engine.viewport.height)),
     );
     out.insert("viewport".into(), PayloadValue::Map(viewport));
+
+    // 进程常驻内存(AX-M21):与 bench 红线的 forma_cli::resident_bytes 同口径
+    // (Linux /proc/self/smaps_rollup;两处注释互指)。None = 平台不支持 std 读法。
+    let rss = resident_bytes();
+    out.insert(
+        "rss_bytes".into(),
+        rss.map(|b| PayloadValue::Num(b as f64))
+            .unwrap_or(PayloadValue::Null),
+    );
+    out.insert("rss_supported".into(), PayloadValue::Bool(rss.is_some()));
 
     let stats = ctx.engine.telemetry();
     let frames = stats.frames();
@@ -3270,6 +3295,60 @@ mod tests {
         assert_eq!(m.get("ax_entries"), Some(&PayloadValue::Num(1.0)));
         assert!(matches!(m.get("layout_passes"), Some(PayloadValue::Num(n)) if *n >= 1.0));
         assert!(matches!(m.get("viewport"), Some(PayloadValue::Map(v)) if v.contains_key("width")));
+    }
+
+    #[test]
+    fn query_telemetry_reports_rss_when_supported() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_QUERY_TELEMETRY,
+                &PayloadValue::Map(BTreeMap::new()),
+            )
+            .unwrap();
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected");
+        };
+        // 平台差异内聚在一个断言分支:Linux 真读 /proc,其他平台明确不支持。
+        if cfg!(target_os = "linux") {
+            assert_eq!(m.get("rss_supported"), Some(&PayloadValue::Bool(true)));
+            assert!(
+                matches!(m.get("rss_bytes"), Some(PayloadValue::Num(n)) if *n > 0.0),
+                "linux must report resident bytes, got {:?}",
+                m.get("rss_bytes")
+            );
+        } else {
+            assert_eq!(m.get("rss_supported"), Some(&PayloadValue::Bool(false)));
+            assert_eq!(m.get("rss_bytes"), Some(&PayloadValue::Null));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn resident_bytes_matches_proc_rss_line() {
+        let Some(bytes) = super::resident_bytes() else {
+            panic!("linux smaps_rollup must be readable");
+        };
+        let text = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
+        let line = text.lines().find(|l| l.starts_with("Rss:")).unwrap();
+        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(bytes, kib * 1024);
     }
 
     #[test]
