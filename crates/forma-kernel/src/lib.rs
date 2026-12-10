@@ -56,14 +56,14 @@ pub use events::{
 pub use extension::{
     AccessKitTreeUpdate, AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolResult,
     AgentToolSpec, AvailableSpace, BackendKind, COARSE_MIN_HIT_DP, COLOR_ROLE_COUNT,
-    CapabilityToken, ColorRole, CommandTree, ContrastMode, CustomElement, DesignLanguagePack,
-    EnvSignalSink, EnvironmentSignal, ExtensionManifest, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST,
-    FilePickerRequest, FrameStats, HitlApprovalProof, LuminanceStats, MotionPhysicsTable,
-    NativeBackdrop, OsShellBridge, PaintContext, PayloadValue, PickerFuture, PixelBuffer,
-    PlatformIdioms, PluginRegisterContext, PointerPrecision, RecordedSceneFrame, Rect,
-    RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, SCRIM_ALPHA,
-    SceneItem, SemanticsBuilder, ServicePlugin, Size, SurfaceRole, WindowChromeSpec,
-    contrast_ratio, require_hitl_approval,
+    CapabilityToken, ColorRole, CommandItem, CommandTree, ContrastMode, CustomElement,
+    DesignLanguagePack, EnvSignalSink, EnvironmentSignal, ExtensionManifest, FINE_MIN_HIT_DP,
+    FOCUS_RING_MIN_CONTRAST, FilePickerRequest, FrameStats, HitlApprovalProof, LuminanceStats,
+    MAX_MENU_DEPTH, MotionPhysicsTable, NativeBackdrop, OsShellBridge, PaintContext, PayloadValue,
+    PickerFuture, PixelBuffer, PlatformIdioms, PluginRegisterContext, PointerPrecision,
+    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, ResolvedMaterial,
+    ResolvedTokenSet, RiskTier, SCRIM_ALPHA, SceneItem, SemanticsBuilder, ServicePlugin, Size,
+    SurfaceRole, WindowChromeSpec, contrast_ratio, require_hitl_approval,
 };
 pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};
 pub use registry::{ExtensionRegistry, KERNEL_ABI, Version};

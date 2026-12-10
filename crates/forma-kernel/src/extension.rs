@@ -215,11 +215,57 @@ pub enum NativeBackdrop {
     Mica,
 }
 
-/// 菜单命令树(M1 占位:仅根标签,M2 落完整 CommandTree)。
-#[derive(Clone, Debug)]
+/// 菜单命令树(M2,E-M12m):规范 platform-design-languages §3.4「全局菜单栏委托 OS 壳层」
+/// 的数据面;macOS 映射 NSMenu,Windows/Linux 映射对应菜单模型。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandTree {
     /// 根标签(macOS 全局菜单栏首项)。
     pub root_label: String,
+    /// 顶层菜单项(按声明顺序)。
+    pub items: Vec<CommandItem>,
+}
+
+/// 单条菜单命令(E-M12m §2.1):纯数据、无借用生命周期(红线 4)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandItem {
+    /// 稳定动作 id(回调分发用,平台侧透传)。
+    pub id: String,
+    /// 显示标签。
+    pub label: String,
+    /// 灰置与否。
+    pub enabled: bool,
+    /// 快捷键声明("Cmd+Q" 形式,平台侧解析);None = 无。
+    pub shortcut: Option<String>,
+    /// 子菜单(空 = 叶子命令)。
+    pub children: Vec<CommandItem>,
+}
+
+/// 菜单嵌套深度护栏(E-M12m §2.1):超过由平台侧截断,不 panic。
+pub const MAX_MENU_DEPTH: u32 = 8;
+
+impl CommandItem {
+    /// 叶子命令便捷构造(id/label/enabled,无快捷键无子菜单)。
+    pub fn leaf(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            enabled,
+            shortcut: None,
+            children: Vec::new(),
+        }
+    }
+
+    /// 子菜单便捷构造(label + 子项,id 复用 label)。
+    pub fn submenu(label: impl Into<String>, children: Vec<CommandItem>) -> Self {
+        let label = label.into();
+        Self {
+            id: label.clone(),
+            label,
+            enabled: true,
+            shortcut: None,
+            children,
+        }
+    }
 }
 
 /// 文件选择器请求。

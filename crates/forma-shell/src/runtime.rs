@@ -49,8 +49,8 @@ pub struct ShellRuntime<S: Surface> {
     planner: PresentPlanner,
     // §5.2 平台桥接(可选):已连接时,每帧焦点文本域 CaretRect 增量推送。
     bridge: Option<Arc<dyn OsShellBridge>>,
-    // §5.2 全局菜单栏根标签(窗口标题;E-M12d,attach 时随桥接推送一次)。
-    menu_root_label: Option<String>,
+    // §5.2 全局菜单命令树(E-M12d 根标签 + E-M12m 完整 items;attach 时随桥接推送)。
+    menu_tree: Option<CommandTree>,
     // §5.2 合成器背景意图(E-M12f);无桥接时挂起,set_bridge 补推一次。
     pending_backdrop: Option<(Rect, f32, NativeBackdrop)>,
     // §5.2 环境信号订阅意图(E-M12g);无桥接时置位待 set_bridge 补订阅(幂等)。
@@ -66,7 +66,7 @@ impl<S: Surface> ShellRuntime<S> {
             windows: BTreeMap::new(),
             planner: PresentPlanner::new(),
             bridge: None,
-            menu_root_label: None,
+            menu_tree: None,
             pending_backdrop: None,
             env_signals_subscribed: false,
         }
@@ -163,10 +163,27 @@ impl<S: Surface> ShellRuntime<S> {
         }
     }
 
+    /// 设置全局菜单命令树(E-M12m §2.2):覆盖式更新;窗口打开后调用且桥接
+    /// 在位时立即推送一次,否则在 open/attach 时点随既有路径推送。
+    pub fn set_menu_tree(&mut self, tree: CommandTree) {
+        let attached_now = self.bridge.is_some() && self.menu_tree.is_some();
+        self.menu_tree = Some(tree);
+        // 已 attach 且此前已有树:即时重推;首次 attach 推送由既有 attach 路径负责。
+        // 空表推送是 no-op,无需分支。
+        if attached_now && let (Some(bridge), Some(tree)) = (&self.bridge, self.menu_tree.clone()) {
+            bridge.sync_global_menu_bar(&tree);
+        }
+    }
+
     /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
     pub fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         // E-M12d:窗口标题即当前菜单栏根标签(macOS 全局菜单首项);此后 attach 推给桥接。
-        self.menu_root_label = Some(spec.title.clone());
+        if self.menu_tree.is_none() {
+            self.menu_tree = Some(CommandTree {
+                root_label: spec.title.clone(),
+                items: Vec::new(),
+            });
+        }
         let id = self.shell.open(spec)?;
         // E-M12e:chrome 属于窗口本身,归属 open 时点(菜单栏是应用级,随 attach 推)。
         if let Some(bridge) = &self.bridge {
@@ -203,8 +220,8 @@ impl<S: Surface> ShellRuntime<S> {
         engine
             .backend
             .on_resize(size.width as u16, size.height as u16);
-        if let (Some(bridge), Some(label)) = (&self.bridge, self.menu_root_label.clone()) {
-            bridge.sync_global_menu_bar(&CommandTree { root_label: label });
+        if let (Some(bridge), Some(tree)) = (&self.bridge, self.menu_tree.clone()) {
+            bridge.sync_global_menu_bar(&tree);
         }
         self.windows.insert(
             id,
@@ -698,6 +715,7 @@ mod tests {
         chromes: std::sync::Mutex<Vec<String>>,
         backdrops: std::sync::Mutex<Vec<(forma_kernel::Rect, f32, forma_kernel::NativeBackdrop)>>,
         env_sinks: std::sync::Mutex<Vec<forma_kernel::EnvSignalSink>>,
+        menu_trees: std::sync::Mutex<Vec<forma_kernel::CommandTree>>,
         picker_requests: std::sync::Mutex<Vec<bool>>,
         signals: std::sync::Mutex<Vec<forma_kernel::EnvironmentSignal>>,
     }
@@ -719,6 +737,7 @@ mod tests {
         }
         fn sync_global_menu_bar(&self, commands: &forma_kernel::CommandTree) {
             self.menus.lock().unwrap().push(commands.root_label.clone());
+            self.menu_trees.lock().unwrap().push(commands.clone());
         }
         fn open_native_file_picker(
             &self,
@@ -1402,6 +1421,50 @@ mod tests {
         assert!(matches!(err, FormaError::InvalidOperation { .. }));
     }
 
+    /// E-M12m:set_menu_tree 后 attach → 桥接收到的树携带完整 items。
+    #[test]
+    fn menu_tree_items_reach_bridge() {
+        let bridge = Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
+            picker_requests: std::sync::Mutex::new(Vec::new()),
+            signals: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.set_menu_tree(forma_kernel::CommandTree {
+            root_label: "App".to_owned(),
+            items: vec![
+                forma_kernel::CommandItem::leaf("about", "About", true),
+                forma_kernel::CommandItem::submenu(
+                    "File",
+                    vec![forma_kernel::CommandItem::leaf(
+                        "close",
+                        "Close Window",
+                        false,
+                    )],
+                ),
+            ],
+        });
+        runtime.set_bridge(bridge.clone());
+        let id = runtime.open(&window_spec()).unwrap();
+        let (engine, root) = engine_with_tree();
+        runtime.attach(id, engine, root).unwrap();
+        let trees = bridge.menu_trees.lock().unwrap();
+        assert_eq!(trees.len(), 1, "attach 应推送一次完整树");
+        assert_eq!(trees[0].items.len(), 2);
+        assert!(
+            trees[0].items[1]
+                .children
+                .iter()
+                .any(|c| c.id == "close" && !c.enabled)
+        );
+    }
+
     /// E-M12e:open 时桥接在位 → 窗口 chrome(标题)恰好推送一次。
     #[test]
     fn window_chrome_synced_to_bridge_on_open() {
@@ -1412,6 +1475,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
             signals: std::sync::Mutex::new(Vec::new()),
         });
@@ -1433,6 +1497,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
             signals: std::sync::Mutex::new(Vec::new()),
         });
@@ -1455,6 +1520,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
             signals: std::sync::Mutex::new(Vec::new()),
         });
@@ -1478,6 +1544,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
             signals: std::sync::Mutex::new(Vec::new()),
         });
@@ -1500,6 +1567,7 @@ mod tests {
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
             env_sinks: std::sync::Mutex::new(Vec::new()),
+            menu_trees: std::sync::Mutex::new(Vec::new()),
             picker_requests: std::sync::Mutex::new(Vec::new()),
             signals: std::sync::Mutex::new(Vec::new()),
         })

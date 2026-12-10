@@ -3,15 +3,17 @@
 //! 本模块只做「创建/查询/提交」三类薄封装,不含任何布局或业务逻辑;
 //! 安全层(surface)只以安全函数调用这里。
 
-use forma_kernel::{FilePickerRequest, FormaError};
+use forma_kernel::{CommandItem, CommandTree, FilePickerRequest, FormaError};
 use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
+use objc2::MainThreadOnly;
 use objc2::rc::Retained;
+use objc2::sel;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSEvent, NSEventMask,
-    NSEventType, NSImage, NSImageScaling, NSImageView, NSModalResponseOK, NSOpenPanel, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowStyleMask,
+    NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSData, NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -29,6 +31,60 @@ pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> 
     urls.iter()
         .filter_map(|url| url.path().map(|path| path.to_string()))
         .collect()
+}
+
+/// 解析 "Cmd+X" 形式快捷键:(键等价字符,Command 修饰);其他前缀暂不支持
+/// 返回 None(E-M12m §2.3 仅 Cmd;Ctrl 等平台差异映射属后续里程碑)。
+fn parse_shortcut(shortcut: &str) -> Option<(String, bool)> {
+    let (prefix, key) = shortcut.split_once('+')?;
+    if prefix != "Cmd" || key.is_empty() || key.len() > 1 {
+        return None;
+    }
+    Some((key.to_uppercase(), true))
+}
+
+/// 递归构造菜单项;depth 超过 [`forma_kernel::MAX_MENU_DEPTH`] 截断
+/// (E-M12m §2.1 守护)。selector `formaCommand:` 经响应链上抛,E-M12n 落自定义
+/// target 类前是无害 no-op。
+fn build_items_into(mtm: MainThreadMarker, menu: &NSMenu, items: &[CommandItem], depth: u32) {
+    if depth >= forma_kernel::MAX_MENU_DEPTH {
+        return;
+    }
+    for item in items {
+        // # Safety:sel!(formaCommand:) 是编译期常量选择器,满足契约。
+        let mi = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(&item.label),
+                Some(sel!(formaCommand:)),
+                &NSString::from_str(""),
+            )
+        };
+        mi.setEnabled(item.enabled);
+        if let Some(shortcut) = &item.shortcut
+            && let Some((key, _)) = parse_shortcut(shortcut)
+        {
+            mi.setKeyEquivalent(&NSString::from_str(&key));
+            mi.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        }
+        if !item.children.is_empty() {
+            let submenu =
+                NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&item.label));
+            submenu.setAutoenablesItems(false);
+            build_items_into(mtm, &submenu, &item.children, depth + 1);
+            mi.setSubmenu(Some(&submenu));
+        }
+        menu.addItem(&mi);
+    }
+}
+
+/// 构造应用主菜单(E-M12m §2.3):结构/标签/可用态/快捷键真实同步;
+/// 动作分发(自定义 target 类)属 E-M12n。
+pub(crate) fn build_menu(mtm: MainThreadMarker, tree: &CommandTree) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&tree.root_label));
+    menu.setAutoenablesItems(false);
+    build_items_into(mtm, &menu, &tree.items, 0);
+    menu
 }
 
 /// 取共享应用实例:常规激活策略 + 完成启动。

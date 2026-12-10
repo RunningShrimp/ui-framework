@@ -115,6 +115,15 @@ impl MacSurface {
         true
     }
 
+    /// 应用全局菜单树(E-M12m):委托 ffi 构造 NSMenu 并设为应用主菜单。
+    ///
+    /// 动作分发不在 E-M12m(见详设 §2.3):本步只真实同步结构/标签/
+    /// 可用态/快捷键;命令回调上行队列属 E-M12n。
+    pub fn apply_menu(&mut self, tree: &forma_kernel::CommandTree) {
+        let menu = ffi::build_menu(self.mtm, tree);
+        self.app.setMainMenu(Some(&menu));
+    }
+
     /// 窗口内部状态(测试与诊断只读入口)。
     pub fn window_state(&self, id: WindowId) -> Option<&MacWindow> {
         self.windows.get(&id.0)

@@ -25,6 +25,8 @@ pub struct MacShellBridge {
     picker_counter: Mutex<u64>,
     /// 已完成的选择结果(按 request_id 索引,一次性取走)。
     picker_results: Mutex<PickerResultMap>,
+    /// 挂起的菜单同步请求(覆盖式:每次消费取走最后一条)。
+    menu_requests: Mutex<Vec<CommandTree>>,
     /// 上次无障碍偏好快照(None=尚未轮询过;E-M12l diff 基准)。
     signal_cache: Mutex<Option<SignalSnapshot>>,
     /// 平台侧累积的环境信号(take_environment_signals 一次性取走)。
@@ -105,6 +107,9 @@ impl MacShellBridge {
         for (region, radius, material) in self.take_backdrops() {
             let _applied = surface.apply_backdrop(region, radius, material);
         }
+        if let Some(tree) = self.take_last_menu() {
+            surface.apply_menu(&tree);
+        }
         self.drain_pickers_if_main();
         self.drain_environment_signals_if_main();
     }
@@ -161,6 +166,12 @@ impl MacShellBridge {
             Err(_) => Vec::new(),
         }
     }
+
+    /// 取走最后一条菜单请求(菜单是覆盖式状态,连续同步只保留最新)。
+    pub fn take_last_menu(&self) -> Option<CommandTree> {
+        let mut q = self.menu_requests.lock().ok()?;
+        q.pop()
+    }
 }
 
 impl OsShellBridge for MacShellBridge {
@@ -180,7 +191,13 @@ impl OsShellBridge for MacShellBridge {
         true
     }
 
-    fn sync_global_menu_bar(&self, _commands: &CommandTree) {}
+    fn sync_global_menu_bar(&self, commands: &CommandTree) {
+        // 菜单是应用级覆盖式状态:同帧多次同步只需保留最后一条(E-M12m §2.3)。
+        if let Ok(mut q) = self.menu_requests.lock() {
+            q.clear();
+            q.push(commands.clone());
+        }
+    }
 
     fn open_native_file_picker(&self, req: FilePickerRequest) -> PickerFuture {
         let id = self
@@ -216,6 +233,7 @@ impl OsShellBridge for MacShellBridge {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use forma_kernel::CommandItem;
 
     fn req(allow_multiple: bool) -> FilePickerRequest {
         FilePickerRequest { allow_multiple }
@@ -319,6 +337,26 @@ mod tests {
         );
         assert_eq!(bridge.take_picker_result(7), None);
         assert_eq!(bridge.take_picker_result(9), None);
+    }
+
+    #[test]
+    fn menu_requests_keep_only_last_on_drain() {
+        let bridge = MacShellBridge::default();
+        bridge.sync_global_menu_bar(&CommandTree {
+            root_label: "App".to_owned(),
+            items: vec![CommandItem::leaf("q", "Quit", true)],
+        });
+        bridge.sync_global_menu_bar(&CommandTree {
+            root_label: "App".to_owned(),
+            items: vec![
+                CommandItem::leaf("q", "Quit", true),
+                CommandItem::submenu("File", vec![CommandItem::leaf("open", "Open…", true)]),
+            ],
+        });
+        let tree = bridge.take_last_menu().expect("menu queued");
+        assert_eq!(tree.items.len(), 2);
+        assert!(tree.items[1].children.iter().any(|c| c.id == "open"));
+        assert_eq!(bridge.take_last_menu(), None);
     }
 
     #[test]
