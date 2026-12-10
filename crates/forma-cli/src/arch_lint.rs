@@ -74,7 +74,7 @@ fn manifest_crate_name(manifest: &Path) -> Option<String> {
 }
 
 /// 抽取 `[dependencies]` 段的依赖名(path 或普通声明;跳过 target/dev 段)。
-fn dependency_names(manifest: &Path) -> Vec<String> {
+pub fn dependency_names(manifest: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(manifest) else {
         return Vec::new();
     };

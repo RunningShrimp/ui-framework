@@ -8,6 +8,7 @@
 pub mod arch_lint;
 pub mod audit;
 pub mod bench;
+pub mod check;
 pub mod dev;
 pub mod docs;
 pub mod fix;
@@ -91,6 +92,8 @@ pub enum Command {
     ArchLint,
     /// ai-native L262:按废弃规则执行确定性迁移(详设 PHASE-7-CLI-FIX-M1.md)。
     Fix(fix::FixConfig),
+    /// ai-native L253:编辑后内环快检(详设 PHASE-7-CLI-CHECK-M1.md)。
+    Check(check::CheckConfig),
 }
 
 /// 解析后的完整调用。
@@ -214,6 +217,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::McpServe(config),
             })
         }
+        Some("check") => {
+            let config = parse_check(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Check(config),
+            })
+        }
         Some("fix") => {
             let config = parse_fix(iter)?;
             Ok(Invocation {
@@ -224,6 +234,33 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
         None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_check<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<check::CheckConfig, CliError> {
+    let mut config = check::CheckConfig::default();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--base" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--base needs a ref"));
+                };
+                config.base = Some(raw.to_owned());
+            }
+            "--json" => config.json = true,
+            "--fast" | "--mode" => {
+                // 形参旗标:M1 只有 fast/diff 一档,出现即接受。
+                if flag == "--mode" {
+                    let Some(_) = iter.next() else {
+                        return Err(CliError::usage("--mode needs a value"));
+                    };
+                }
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok(config)
 }
 
 fn parse_fix<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<fix::FixConfig, CliError> {
@@ -443,6 +480,15 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let text = output.render();
             let code = output.exit_code();
             Ok((text, code))
+        }
+        Command::Check(config) => {
+            let report = check::run_check(&invocation.repo, &config)?;
+            let text = if config.json {
+                check::render_json(&report)
+            } else {
+                check::render(&report)
+            };
+            Ok((text, report.exit_code()))
         }
         Command::Fix(config) => {
             let rules = config.load_rules()?;
