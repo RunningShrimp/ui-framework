@@ -284,7 +284,7 @@ pub struct GpuBackend {
 }
 
 /// 场景项闭集 → vello 场景(§5.2 最小确定性面)。
-fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
+pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
     use forma_kernel::{PathCommand, Rect, SceneItem};
     use vello::kurbo::Point as KurboPoint;
     use vello::peniko::kurbo::{Affine, BezPath, Rect as KRect};

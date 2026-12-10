@@ -10,6 +10,13 @@ pub mod ladder;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
+// ADR-011 M5:窗口呈现后端(vello offscreen→copy→present)。
+#[cfg(feature = "gpu")]
+pub mod gpu_window;
+
+#[cfg(feature = "gpu")]
+pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
+
 use forma_kernel::{
     BackendKind, FormaError, FrameStats, LuminanceStats, PathCommand, PixelBuffer,
     RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,

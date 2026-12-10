@@ -24,3 +24,8 @@ core-engine §6.2 定义四级渲染阶梯:Level 0(wgpu + vello_gpu,合成器背
 - AGENTS.md 外部依赖登记新增 `wgpu` / `vello`(宿主 forma-render,`gpu` 特性)。
 - 门禁不变:默认特性全套照旧;`cargo check -p forma-render --features gpu` 作为 GPU 线编译门禁(mac + podman 各跑一次;无 GPU 环境只验编译)。
 - Level 0/1 执行体按里程碑推进:M0(本 ADR + 依赖 + 骨架)→ M1(设备创建 + surface)→ M2(scene 接线)→ M3(EI-02 采样闭环 + Scrim 绘制)。
+
+## M5 补充(窗口呈现,2026-12-11)
+
+- **unsafe 单点扩展**:wgpu 从原生句柄建 `Surface`(`Instance::create_surface_unsafe` + `SurfaceTargetUnsafe::CoreAnimationLayer`)本身是 unsafe。为不让壳层 crate 引入 wgpu 依赖,该 unsafe 收敛在 `forma-render/src/gpu_window.rs` 的 `attach` 单个调用点——输入是平台 ffi(macOS `forma-shell-native-macos/src/ffi.rs`,ADR-008 破例区)校验过的 CAMetalLayer 指针(经 `GpuSurfaceSource{calayer_ptr: u64}` 纯数据传入)。这是 ADR-008「unsafe 仅限平台 ffi」的受控扩展:范围=一个文件一个调用点,理由=避免渲染栈依赖反注壳层,语义不变(仍只在平台层产生原始句柄)。
+- **呈现路径**:vello 0.9 无 `render_to_surface`——窗口呈现 = offscreen `render_to_texture`(Rgba8Unorm)→ `queue.copy_texture_to_texture` 到 surface 当前帧 → `present()`。此往返是 vello 上游 API 面决定的,记录为已知成本。

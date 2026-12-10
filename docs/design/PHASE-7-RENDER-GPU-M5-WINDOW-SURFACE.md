@@ -1,0 +1,46 @@
+# Phase 7 · 渲染 GPU M5 窗口呈现(详细设计)
+
+依据:`docs/adr/ADR-011-gpu-backend-wgpu-vello.md`(M5 行)、ADR-008(unsafe 边界)、core-engine §6.2(Level 0/1)。
+前置:M3 `GpuBackend` readback 通路(04beca7)、M4 工厂(3bb9cda)、M4b `forma dev --gpu`(209f5b0)均已入库。
+
+## 1. 目标与非目标
+
+- **目标**:真窗口(先 macOS)把 vello 场景直接呈现到 Metal/CAMetalLayer,消除「GPU 渲染 → CPU 回读 → PNG → NSImage blit」的往返;阶梯 Level 0/1 在真窗口可执行。
+- **非目标**:vsync/三重缓冲策略(规范 §6.2 未定,不做);damage 增量提交(M6);wasm WebGL 呈现(M8);Windows DXGI(M7)。
+
+## 2. unsafe 边界(关键决策)
+
+wgpu 从原生句柄创建 `Surface` 需 `unsafe`(raw-window-handle 转换)。ADR-008 已声明:平台后端 crate 的 unsafe **仅限 `ffi` 模块**。因此:
+
+- **更正(实现调研后)**:unsafe 单点放 `forma-render/src/gpu_window.rs::attach`(wgpu 29 `Instance::create_surface_unsafe` 是 unsafe fn,签名无法在外层包 safe);输入为平台 ffi 校验过的 CAMetalLayer 指针(`GpuSurfaceSource{calayer_ptr: u64}` 纯数据跨层传递),已作为受控扩展记入 ADR-011「M5 补充」段。ADR-008 ffi 破例区不变,macOS crate 不新增 wgpu 依赖。
+- **呈现路径修正**:vello 0.9 无 `render_to_surface`——offscreen `render_to_texture` → `copy_texture_to_texture` 到 surface 当前帧 → `present()`。
+
+## 3. 接口草案
+
+```rust
+// forma-render/src/gpu_window.rs(gpu 特性)
+pub struct GpuWindowBackend {
+    device: Device, queue: Queue, renderer: Mutex<Renderer>,
+    surface: Surface<'static>, config: SurfaceConfiguration,
+}
+impl GpuWindowBackend {
+    /// `surface` 由平台 ffi 用 unsafe 从原生句柄构造;本函数安全。
+    pub fn attach(surface: Surface<'static>, width: u16, height: u16) -> Result<Self, FormaError>;
+    /// vello render_to_surface;交换帧策略 M5 固定双缓冲 AutoVsync→ Fifo 回退。
+    pub fn present_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError>;
+    pub fn resize(&mut self, width: u16, height: u16);
+}
+```
+
+`ShellRuntime` 接线(M5b):`MacSurface::blit` 按 `MacWindow` 是否挂了 GPU 呈现器分派——挂了走 `present_frame`,否则维持 PNG blit(CPU 阶梯路径不变,满足 §6.2 降级可回退)。
+
+## 4. 测试策略
+
+- 纯逻辑(resize 配置重建、present 错误映射)单测;真窗口像素验证属 M7.3 型人工步骤,记录步骤清单不做 CI 断言。
+- headless CI 门禁:GPU 编译线 mac + podman;无 GPU 环境不新建窗口。
+
+## 5. 里程碑切分
+
+- **M5a**:`gpu_window.rs` + `attach/present_frame/resize` + 单测(本轮起手);
+- **M5b**:macOS ffi 句柄→Surface + `MacSurface` 分派接线;
+- **M5c**:真窗口人工验证清单(对照 M7.3 模板)。
