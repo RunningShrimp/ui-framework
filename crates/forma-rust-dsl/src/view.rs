@@ -5,7 +5,10 @@
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
 use forma_design::typography::{TextRole, text_metrics};
-use forma_design::{ScrollOrientation, ScrollViewProps};
+use forma_design::{
+    SELECTION_MARKER_PX, ScrollOrientation, ScrollViewProps, selection_label_rgba,
+    selection_marker_rgba,
+};
 use forma_kernel::{ActionIntent, AxStates, RiskTier, Role};
 
 /// 交叉轴对齐(子项在容器交叉轴上的落位;对拍 M11)。
@@ -507,6 +510,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selection_markers_follow_the_design_rule() {
+        fn marker(element: &Element) -> (Option<[u8; 4]>, Option<f32>, Option<f32>) {
+            let View::Element(marker) = element.children.first().unwrap() else {
+                panic!("首子项应为标记元素")
+            };
+            (marker.fill, marker.width, marker.height)
+        }
+        let tokens = DefaultPack.tokens();
+        let size = Some(SELECTION_MARKER_PX);
+        assert_eq!(
+            marker(&Checkbox::new("a").to_element()),
+            (Some(tokens.colors.surface), size, size)
+        );
+        assert_eq!(
+            marker(&Checkbox::new("a").checked(true).to_element()).0,
+            Some(tokens.colors.accent)
+        );
+        assert_eq!(
+            marker(&Checkbox::new("a").disabled(true).to_element()).0,
+            Some([200, 200, 200, 255])
+        );
+        assert_eq!(
+            marker(&Radio::new("r").checked(true).to_element()).0,
+            Some(tokens.colors.accent)
+        );
+    }
+
+    #[test]
+    fn selection_label_uses_design_rule() {
+        let tokens = DefaultPack.tokens();
+        let label = |element: &Element| match element.children.last() {
+            Some(View::Text(text)) => text.color,
+            _ => panic!("末子项应为标签文本"),
+        };
+        assert_eq!(
+            label(&Checkbox::new("a").to_element()),
+            Some(tokens.colors.text)
+        );
+        assert_eq!(
+            label(&Checkbox::new("a").disabled(true).to_element()),
+            Some(tokens.colors.text_muted)
+        );
+        assert_eq!(
+            label(&Radio::new("r").disabled(true).to_element()),
+            Some(tokens.colors.text_muted)
+        );
+    }
+
+    #[test]
     fn column_builder_keeps_order_and_gap() {
         let element = Element::column(8.0)
             .padding(12.0)
@@ -760,13 +812,8 @@ impl Checkbox {
 
     /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
     fn marker_color(&self) -> [u8; 4] {
-        if self.disabled {
-            [200, 200, 200, 255]
-        } else if self.checked {
-            [59, 130, 246, 255]
-        } else {
-            [255, 255, 255, 255]
-        }
+        let tokens = DefaultPack.tokens();
+        selection_marker_rgba(&tokens, self.checked, self.disabled)
     }
 
     /// 展开为容器元素。
@@ -781,8 +828,8 @@ impl Checkbox {
         }
         // 视觉标记:16×16 方块(选中=accent,未选=surface;禁用=muted)。
         let marker = Element::new(Role::Generic, "")
-            .width(16.0)
-            .height(16.0)
+            .width(SELECTION_MARKER_PX)
+            .height(SELECTION_MARKER_PX)
             .fill(self.marker_color());
         Element::new(Role::Checkbox, self.label.clone())
             .direction(Direction::Row)
@@ -791,10 +838,9 @@ impl Checkbox {
             .height(24.0)
             .states(states)
             .push(marker)
-            .push(Text::new(self.label.clone()).color(if self.disabled {
-                [150, 150, 150, 255]
-            } else {
-                Input::TEXT
+            .push(Text::new(self.label.clone()).color({
+                let tokens = DefaultPack.tokens();
+                selection_label_rgba(&tokens, self.disabled)
             }))
     }
 }
@@ -847,13 +893,8 @@ impl Radio {
 
     /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
     fn marker_color(&self) -> [u8; 4] {
-        if self.disabled {
-            [200, 200, 200, 255]
-        } else if self.checked {
-            [59, 130, 246, 255]
-        } else {
-            [255, 255, 255, 255]
-        }
+        let tokens = DefaultPack.tokens();
+        selection_marker_rgba(&tokens, self.checked, self.disabled)
     }
 
     /// 展开为容器元素。
@@ -867,8 +908,8 @@ impl Radio {
             states = states.union(AxStates::DISABLED);
         }
         let marker = Element::new(Role::Generic, "")
-            .width(16.0)
-            .height(16.0)
+            .width(SELECTION_MARKER_PX)
+            .height(SELECTION_MARKER_PX)
             .fill(self.marker_color());
         Element::new(Role::Radio, self.label.clone())
             .direction(Direction::Row)
@@ -877,10 +918,9 @@ impl Radio {
             .height(24.0)
             .states(states)
             .push(marker)
-            .push(Text::new(self.label.clone()).color(if self.disabled {
-                [150, 150, 150, 255]
-            } else {
-                Input::TEXT
+            .push(Text::new(self.label.clone()).color({
+                let tokens = DefaultPack.tokens();
+                selection_label_rgba(&tokens, self.disabled)
             }))
     }
 }

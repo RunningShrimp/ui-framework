@@ -3,6 +3,7 @@
 //! 状态机不触碰渲染与布局,只把输入事件转换为可观察状态变化与 AX 状态位;
 //! 宿主(引擎/测试)负责把 `StateChange` 写回节点并触发重绘。
 
+use crate::dlp::Tokens;
 use crate::primitives::{SelectionMode, TriggerIntent};
 use forma_kernel::{AxStates, EventType};
 
@@ -110,6 +111,36 @@ impl ActionTriggerState {
         } else {
             AxStates::DISABLED
         }
+    }
+}
+
+/// 选择控件(Checkbox / Radio)视觉标记的边长(px)——两个前端展开选择控件时共用。
+pub const SELECTION_MARKER_PX: f32 = 16.0;
+
+/// 选择控件禁用态标记色;设计令牌里没有对应的弱化色,故为固定值。
+const DISABLED_MARKER: [u8; 4] = [200, 200, 200, 255];
+
+/// 选择控件(Checkbox / Radio)视觉标记的取色规则——两个前端展开选择控件时的
+/// 唯一定义:禁用最优先,其次已选取强调色,否则取表面色。
+#[must_use]
+pub fn selection_marker_rgba(tokens: &Tokens, checked: bool, disabled: bool) -> [u8; 4] {
+    if disabled {
+        DISABLED_MARKER
+    } else if checked {
+        tokens.colors.accent
+    } else {
+        tokens.colors.surface
+    }
+}
+
+/// 选择控件(Checkbox / Radio)标签的取色规则——两个前端展开选择控件时的
+/// 唯一定义:禁用取次要文字色,否则取正文色。
+#[must_use]
+pub fn selection_label_rgba(tokens: &Tokens, disabled: bool) -> [u8; 4] {
+    if disabled {
+        tokens.colors.text_muted
+    } else {
+        tokens.colors.text
     }
 }
 
@@ -534,6 +565,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::dlp::{DefaultPack, DesignLanguagePack};
 
     #[test]
     fn enabled_action_fires_once_from_press_to_release() {
@@ -643,5 +675,32 @@ mod tests {
         assert!(!s.show(true));
         assert!(s.dismiss());
         assert!(!s.has_undo());
+    }
+
+    #[test]
+    fn selection_marker_prefers_disabled_then_checked() {
+        let tokens = DefaultPack.tokens();
+        assert_eq!(
+            selection_marker_rgba(&tokens, false, false),
+            tokens.colors.surface
+        );
+        assert_eq!(
+            selection_marker_rgba(&tokens, true, false),
+            tokens.colors.accent
+        );
+        assert_eq!(
+            selection_marker_rgba(&tokens, true, true),
+            [200, 200, 200, 255]
+        );
+        assert_eq!(
+            selection_marker_rgba(&tokens, false, true),
+            [200, 200, 200, 255]
+        );
+        assert_eq!(SELECTION_MARKER_PX, 16.0);
+        assert_eq!(selection_label_rgba(&tokens, false), tokens.colors.text);
+        assert_eq!(
+            selection_label_rgba(&tokens, true),
+            tokens.colors.text_muted
+        );
     }
 }

@@ -40,4 +40,5 @@ pub use state::{
     ActionPhase, ActionTriggerState, OverlayState, SegmentedSelectionState, SelectionControlState,
     SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
 };
+pub use state::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
 pub use typography::{TextRole, role_weight, text_metrics};

@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
 use forma_design::typography::{TextRole, text_metrics};
+use forma_design::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::{
     ActionIntent, ApprovalRequestId, AxStates, FormaError, HitlLedger, InputSource, InsertPos,
@@ -279,8 +280,9 @@ impl BridgeState {
                 return self.fail_err(&err);
             }
         } else if matches!(kind, "input" | "checkbox" | "radio") {
-            // 表单控件(M8):角色 + 状态位 + 非空名(P2 校验);值以文本子节点承载,
-            // 与 Forma-Rust DSL 的 Input/Checkbox/Radio 展开结构保持一致。
+            // 表单控件(M8):角色 + 状态位 + 非空名(P2 校验);值/标签以文本子节点承载,
+            // 选择控件另带视觉标记子节点——与 Forma-Rust DSL 的 Input/Checkbox/Radio
+            // 展开结构同构(对拍 M11 §2.5)。
             let (role, label) = match kind {
                 "input" => (
                     Role::TextInput,
@@ -314,6 +316,30 @@ impl BridgeState {
             {
                 return self.fail_err(&err);
             }
+            if matches!(kind, "checkbox" | "radio") {
+                // 选择控件的视觉标记:16×16 方块先于标签占位,与 Forma-Rust DSL 的
+                // Checkbox/Radio 展开结构同构(标记占位决定标签的横向位置)。
+                let marker = self.engine.tree.create_node();
+                if let Err(err) = self
+                    .engine
+                    .tree
+                    .insert_child(node, marker, InsertPos::Append)
+                {
+                    return self.fail_err(&err);
+                }
+                let mut marker_style = Style::default();
+                marker_style.size.width = Dimension::length(SELECTION_MARKER_PX);
+                marker_style.size.height = Dimension::length(SELECTION_MARKER_PX);
+                self.engine.styles.insert(marker, marker_style);
+                self.engine.colors.insert(
+                    marker,
+                    selection_marker_rgba(
+                        &self.tokens,
+                        props.checked == Some(true),
+                        props.disabled == Some(true),
+                    ),
+                );
+            }
             let child = self.engine.tree.create_node();
             if let Err(err) = self
                 .engine
@@ -333,7 +359,13 @@ impl BridgeState {
                 text_metrics(self.tokens.type_scale, TextRole::Body);
             self.engine
                 .set_leaf_text(child, display.clone(), font_size, weight, Some(line_height));
-            self.engine.colors.insert(child, self.palette(3));
+            let text_color = if matches!(kind, "checkbox" | "radio") {
+                // 选择控件标签:禁用取次要文字色(与 DSL 同一规则)。
+                selection_label_rgba(&self.tokens, props.disabled == Some(true))
+            } else {
+                self.palette(3)
+            };
+            self.engine.colors.insert(child, text_color);
             if let Err(err) = self.engine.ax.register(child, Role::Text, &display) {
                 return self.fail_err(&err);
             }
@@ -1135,5 +1167,36 @@ mod tests {
         let mut state = BridgeState::new(100, 80);
         let err = state.render().unwrap_err();
         assert!(err.to_string().contains("finish(root)"));
+    }
+
+    #[test]
+    fn selection_controls_carry_a_marker_before_the_label() {
+        let mut state = BridgeState::new(100, 80);
+        let first = state.create_node("checkbox", r#"{"name":"接收通知","checked":true}"#);
+        assert_eq!(first, 1.0);
+        let control = state.handles.get(&1).copied().unwrap();
+        let children = state.engine.tree.children(control).unwrap();
+        assert_eq!(children.len(), 2, "选择控件 = 标记 + 标签");
+        let (marker, label) = (children[0], children[1]);
+        let style = state.engine.styles.get(&marker).unwrap();
+        assert_eq!(style.size.width, Dimension::length(SELECTION_MARKER_PX));
+        assert_eq!(style.size.height, Dimension::length(SELECTION_MARKER_PX));
+        assert_eq!(
+            state.engine.colors.get(&marker),
+            Some(&state.tokens.colors.accent)
+        );
+        assert!(
+            !state.engine.ax.is_registered(marker),
+            "标记是匿名装饰,不进语义树"
+        );
+        assert!(state.engine.leaf_texts.contains_key(&label));
+
+        let second = state.create_node("radio", r#"{"name":"标准版","disabled":true}"#);
+        let control = state.handles.get(&(second as u64)).copied().unwrap();
+        let children = state.engine.tree.children(control).unwrap();
+        assert_eq!(
+            state.engine.colors.get(&children[0]),
+            Some(&[200, 200, 200, 255])
+        );
     }
 }

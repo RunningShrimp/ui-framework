@@ -6,7 +6,8 @@
 //! - 渲染面:同一树在同一调色板/字体下,CPU 光栅输出**逐字节相等**;
 //! - 排版常量两端同源:都取默认 DLP 的排版令牌
 //!   (`forma_design::typography::text_metrics`,对拍 M11);此前「TS 走 140%
-//!   行高、Rust DSL 走整数行高」的差异已消除,像素对拍范围是否放宽另行验证。
+//!   行高、Rust DSL 走整数行高」的差异已消除;像素对拍已覆盖按钮面与
+//!   表单控件面(对拍 M11 §4)。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack};
@@ -339,6 +340,64 @@ fn labeled_buttons_pixels_match_byte_for_byte() {
         first_diff(&ts, &rs).is_none(),
         "像素应在首差异位置处一致,got {:?}",
         first_diff(&ts, &rs)
+    );
+}
+
+/// 表单控件面像素对拍:输入框(值文本)、未选/已选/禁用三种复选框与单选。
+/// 选择控件的 16×16 视觉标记两侧同构——标记占位决定标签的横向位置。
+#[test]
+fn form_controls_pixels_match_byte_for_byte() {
+    let ts = TsRuntime::new(200, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":200,"height":120,"padding":8,"gap":8}');
+        const field = forma.createNode("input", '{"width":160,"height":32,"value":"张三","name":"姓名"}');
+        const plain = forma.createNode("checkbox", '{"name":"接收通知"}');
+        const picked = forma.createNode("checkbox", '{"name":"已选","checked":true}');
+        const radio = forma.createNode("radio", '{"name":"标准版","disabled":true}');
+        for (const node of [field, plain, picked, radio]) {
+            if (forma.appendChild(root, node) < 0) throw new Error(forma.lastError());
+        }
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    let ts = ts.render().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 120.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(200, 120));
+    let field = Input::new("姓名", "张三")
+        .to_element()
+        .width(160.0)
+        .height(32.0);
+    let view = Element::column(8.0)
+        .padding(8.0)
+        .width(200.0)
+        .height(120.0)
+        .push(field)
+        .push(Checkbox::new("接收通知"))
+        .push(Checkbox::new("已选").checked(true))
+        .push(Radio::new("标准版").disabled(true));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs = engine.capture_rgba().unwrap();
+
+    assert_eq!(ts.rgba.len(), rs.rgba.len(), "像素缓冲尺寸应一致");
+    let diff = first_diff(&ts, &rs);
+    assert!(diff.is_none(), "像素应在首差异位置处一致,got {:?}", diff);
+    // 已选标记确有参与比较(非空比较):两侧都画了强调色方块。
+    assert!(
+        count_pixels(&ts, tokens.colors.accent) > 0,
+        "TS 侧已选标记应被绘制"
+    );
+    assert!(
+        count_pixels(&rs, tokens.colors.accent) > 0,
+        "Rust 侧已选标记应被绘制"
     );
 }
 
