@@ -4,6 +4,8 @@
 //! APCA 数值热区)。标注只画在工具面回读出的像素副本上:不进场景帧、
 //! 不参与脏矩形与黄金图,因此不依赖渲染层,也不需要字体光栅。
 
+use std::collections::BTreeMap;
+
 use forma_kernel::PixelBuffer;
 
 /// 命中盒描边色(规范 L587:红色 HitRect)。
@@ -128,6 +130,59 @@ pub(crate) fn draw_tag(buffer: &mut PixelBuffer, x: i32, y: i32, text: &str) {
     }
 }
 
+/// 采样可信的最小底色覆盖率:矩形内「不透明且不等于文字颜色」的像素占比低于它时,
+/// 视为几乎没有底色(文字悬空,或字形占满了矩形),返回 `None` 交调用方回退。
+pub(crate) const MIN_BACKGROUND_COVER: f32 = 0.25;
+
+/// 采样矩形内合成后的真实像素,返回出现最多的不透明底色。
+///
+/// 规范锚点:治理规范 EI-02「采样背景高频底图合成后的真实像素」。只统计
+/// alpha == 255 且 RGB 不等于 `text_rgb` 的像素——文字内部像素不是底色。
+/// `rect` 先按缓冲区夹取;夹取后无面积,或这类像素占夹取后面积不足
+/// `MIN_BACKGROUND_COVER` 时返回 `None`。并列时取 RGBA 字节序最小者。
+pub(crate) fn sampled_background(
+    buffer: &PixelBuffer,
+    rect: [i32; 4],
+    text_rgb: [u8; 3],
+) -> Option<[u8; 4]> {
+    let width = i32::try_from(buffer.width).unwrap_or(i32::MAX);
+    let height = i32::try_from(buffer.height).unwrap_or(i32::MAX);
+    let [x, y, w, h] = rect;
+    let left = x.max(0);
+    let top = y.max(0);
+    let right = x.saturating_add(w).min(width);
+    let bottom = y.saturating_add(h).min(height);
+    let area = u64::try_from(right - left).ok()? * u64::try_from(bottom - top).ok()?;
+    if area == 0 {
+        return None;
+    }
+    let mut counts: BTreeMap<[u8; 4], u32> = BTreeMap::new();
+    for row in top..bottom {
+        for column in left..right {
+            let index = (row as usize * buffer.width as usize + column as usize) * 4;
+            let Some(pixel) = buffer.rgba.get(index..index + 4) else {
+                continue;
+            };
+            let rgba = [pixel[0], pixel[1], pixel[2], pixel[3]];
+            if rgba[3] != 255 || [rgba[0], rgba[1], rgba[2]] == text_rgb {
+                continue;
+            }
+            let count = counts.entry(rgba).or_insert(0);
+            *count += 1;
+        }
+    }
+    // BTreeMap 按键升序遍历,只在计数严格更大时替换:并列时留下字节序最小的颜色。
+    let mut best: Option<([u8; 4], u32)> = None;
+    for (rgba, count) in &counts {
+        if best.is_none_or(|(_, best_count)| *count > best_count) {
+            best = Some((*rgba, *count));
+        }
+    }
+    let (rgba, count) = best?;
+    let cover = count as f32 / area as f32;
+    (cover >= MIN_BACKGROUND_COVER).then_some(rgba)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -206,5 +261,73 @@ mod tests {
         // 标签之外不变。
         assert_eq!(px(&buffer, 5, 0), [9, 9, 9, 9]);
         assert_eq!(px(&buffer, 0, 7), [9, 9, 9, 9]);
+    }
+    #[test]
+    fn sampled_background_returns_dominant_opaque_color() {
+        let white = [255, 255, 255, 255];
+        let mut buffer = blank(4, 2);
+        fill_rect(&mut buffer, 0, 0, 4, 2, white);
+        put(&mut buffer, 0, 0, [0, 0, 0, 255]);
+        put(&mut buffer, 3, 1, [255, 255, 255, 128]);
+
+        assert_eq!(
+            sampled_background(&buffer, [0, 0, 4, 2], [0, 0, 0]),
+            Some(white)
+        );
+    }
+    #[test]
+    fn sampled_background_takes_smallest_rgba_on_tie() {
+        let mut buffer = blank(2, 1);
+        put(&mut buffer, 0, 0, [200, 0, 0, 255]);
+        put(&mut buffer, 1, 0, [100, 0, 0, 255]);
+
+        assert_eq!(
+            sampled_background(&buffer, [0, 0, 2, 1], [0, 0, 0]),
+            Some([100, 0, 0, 255])
+        );
+    }
+    #[test]
+    fn sampled_background_requires_minimum_cover() {
+        let white = [255, 255, 255, 255];
+        let mut buffer = blank(10, 10);
+        for index in 0..20 {
+            put(&mut buffer, index % 10, index / 10, white);
+        }
+        assert_eq!(sampled_background(&buffer, [0, 0, 10, 10], [0, 0, 0]), None);
+
+        for index in 20..26 {
+            put(&mut buffer, index % 10, index / 10, white);
+        }
+        assert_eq!(
+            sampled_background(&buffer, [0, 0, 10, 10], [0, 0, 0]),
+            Some(white)
+        );
+    }
+    #[test]
+    fn sampled_background_ignores_text_colored_pixels() {
+        let text_rgb = [10, 20, 30];
+        let mut buffer = blank(6, 6);
+        fill_rect(
+            &mut buffer,
+            0,
+            0,
+            6,
+            6,
+            [text_rgb[0], text_rgb[1], text_rgb[2], 255],
+        );
+
+        assert_eq!(sampled_background(&buffer, [0, 0, 6, 6], text_rgb), None);
+    }
+    #[test]
+    fn sampled_background_clips_rect_to_buffer() {
+        let white = [255, 255, 255, 255];
+        let mut buffer = blank(4, 4);
+        fill_rect(&mut buffer, 0, 0, 4, 4, white);
+
+        assert_eq!(
+            sampled_background(&buffer, [-2, -2, 4, 4], [0, 0, 0]),
+            Some(white)
+        );
+        assert_eq!(sampled_background(&buffer, [10, 10, 4, 4], [0, 0, 0]), None);
     }
 }

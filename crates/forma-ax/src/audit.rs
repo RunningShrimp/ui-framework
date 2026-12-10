@@ -141,12 +141,24 @@ fn apca_y(rgba: [u8; 4]) -> f32 {
     y
 }
 
-/// 文本节点的对比度实测;节点无叶文本、无文字色或找不到带色祖先时返回 `None`。
+/// 文本节点以最近带色祖先为底色的对比度实测(便捷形式);节点无叶文本、无文字色
+/// 或找不到带色祖先时返回 `None`。
 #[must_use]
 pub fn text_contrast(engine: &FrameEngine, node: NodeId) -> Option<TextContrast> {
+    text_contrast_against(engine, node, nearest_fill(engine, node)?)
+}
+
+/// 文本节点在给定底色上的对比度实测(WCAG 2.2 比值与 APCA Lc 双算法,规范 EI-02)。
+/// 底色由调用方决定:可以是采样到的合成后真实像素,也可以是带色祖先;节点无叶文本
+/// 或无文字色时返回 `None`。
+#[must_use]
+pub fn text_contrast_against(
+    engine: &FrameEngine,
+    node: NodeId,
+    background: [u8; 4],
+) -> Option<TextContrast> {
     let leaf = engine.leaf_texts.get(&node)?;
     let text_color = engine.colors.get(&node).copied()?;
-    let bg = nearest_fill(engine, node)?;
     let large = leaf.font_size >= LARGE_TEXT_PX;
     let (min_ratio, min_lc) = if large {
         (MIN_LARGE_TEXT_CONTRAST, MIN_LARGE_TEXT_APCA_LC)
@@ -154,9 +166,9 @@ pub fn text_contrast(engine: &FrameEngine, node: NodeId) -> Option<TextContrast>
         (MIN_TEXT_CONTRAST, MIN_TEXT_APCA_LC)
     };
     Some(TextContrast {
-        ratio: contrast_ratio(text_color, bg),
+        ratio: contrast_ratio(text_color, background),
         min_ratio,
-        lc: apca_lc(text_color, bg),
+        lc: apca_lc(text_color, background),
         min_lc,
     })
 }

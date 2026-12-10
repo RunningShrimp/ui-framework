@@ -883,15 +883,29 @@ fn nearest_anchor(snapshot: &CompactSnapshot, tree: &NodeArena, node: NodeId) ->
     None
 }
 
-/// 裁剪区内可算对比度的文本叶子标注;失败项排前,组内按节点序(详设 §3.5)。
-fn apca_marks(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaMark> {
+/// 光栅化前就能确定的文本叶子候选(矩形为视口坐标,已按裁剪区过滤)。
+struct ApcaCandidate {
+    /// 文本叶子。
+    node: NodeId,
+    /// 叶子矩形。
+    rect: [i32; 4],
+    /// 最近的已发布祖先锚点。
+    anchor: Option<u32>,
+    /// 叶子文本的前 12 个字符。
+    text: String,
+    /// 叶子文字色。
+    text_color: [u8; 4],
+}
+
+/// 裁剪区内带文字色的文本叶子候选(详设 §3.7:候选在光栅化前收集)。
+fn apca_candidates(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaCandidate> {
     let snapshot = ctx.engine.compact_snapshot();
-    let mut marks: Vec<ApcaMark> = Vec::new();
+    let mut candidates: Vec<ApcaCandidate> = Vec::new();
     for (&node, leaf) in ctx.engine.leaf_texts.iter() {
         if leaf.content.is_empty() {
             continue;
         }
-        let Some(contrast) = crate::audit::text_contrast(ctx.engine, node) else {
+        let Some(text_color) = ctx.engine.colors.get(&node).copied() else {
             continue;
         };
         let Some(rect) = ctx.engine.hit_rect(node) else {
@@ -900,12 +914,53 @@ fn apca_marks(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaMark> {
         if crop.is_some_and(|crop| !crop.intersects(rect)) {
             continue;
         }
-        let origin = crop.map_or([0; 2], |crop| [crop.x, crop.y]);
-        marks.push(ApcaMark {
+        candidates.push(ApcaCandidate {
             node,
-            rect: [rect[0] - origin[0], rect[1] - origin[1], rect[2], rect[3]],
+            rect,
             anchor: nearest_anchor(&snapshot, &ctx.engine.tree, node),
             text: leaf.content.chars().take(12).collect(),
+            text_color,
+        });
+    }
+    candidates
+}
+
+/// 回读后逐候选定底色并算对比度(详设 §3.7):先采样叶子矩形内合成后的真实像素;
+/// 采样不足时回退到最近带色祖先;两者都取不到底色(文字悬空)则不出标注。
+/// 失败项排前,组内按节点序。
+fn resolve_apca_marks(
+    engine: &FrameEngine,
+    buffer: &PixelBuffer,
+    crop: Option<CropRect>,
+    candidates: Vec<ApcaCandidate>,
+) -> Vec<ApcaMark> {
+    let origin = crop.map_or([0; 2], |crop| [crop.x, crop.y]);
+    let mut marks: Vec<ApcaMark> = Vec::new();
+    for candidate in candidates {
+        let local = [
+            candidate.rect[0] - origin[0],
+            candidate.rect[1] - origin[1],
+            candidate.rect[2],
+            candidate.rect[3],
+        ];
+        let text_rgb = [
+            candidate.text_color[0],
+            candidate.text_color[1],
+            candidate.text_color[2],
+        ];
+        let sampled = crate::overlay::sampled_background(buffer, local, text_rgb)
+            .and_then(|background| {
+                crate::audit::text_contrast_against(engine, candidate.node, background)
+            })
+            .or_else(|| crate::audit::text_contrast(engine, candidate.node));
+        let Some(contrast) = sampled else {
+            continue;
+        };
+        marks.push(ApcaMark {
+            node: candidate.node,
+            rect: local,
+            anchor: candidate.anchor,
+            text: candidate.text,
             contrast,
         });
     }
@@ -988,8 +1043,8 @@ fn capture_pixels(
     } else {
         Vec::new()
     };
-    let marks = if request.apca {
-        apca_marks(ctx, crop)
+    let apca_candidates = if request.apca {
+        apca_candidates(ctx, crop)
     } else {
         Vec::new()
     };
@@ -1004,6 +1059,7 @@ fn capture_pixels(
         height: crop.height as f32,
     });
     let mut buffer = backend.readback_rgba(region)?;
+    let marks = resolve_apca_marks(ctx.engine, &buffer, crop, apca_candidates);
     paint_overlay(&mut buffer, crop, &hit_rects, &marks);
     Ok(CapturedPixels {
         buffer,
@@ -2574,6 +2630,127 @@ mod tests {
             serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
         assert_eq!(items.as_array().unwrap().len(), CAPTURE_SUMMARY_MAX_ITEMS);
         assert_eq!(num(&out, "apca_truncated"), 1.0);
+    }
+
+    /// 文字叶子压在同尺寸色块上(负左边距让两者重叠);根不上色。
+    fn text_over_sibling_block(text_color: [u8; 4]) -> (FrameEngine, NodeId, NodeId) {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        let block = engine.tree.create_node();
+        let leaf = engine.tree.create_node();
+        for child in [block, leaf] {
+            engine
+                .tree
+                .insert_child(root, child, InsertPos::Append)
+                .unwrap();
+        }
+        engine.styles.insert(root, sized(root, 100.0, 20.0).1);
+        engine.styles.insert(block, sized(block, 50.0, 20.0).1);
+        let leaf_style = forma_layout::Style {
+            margin: forma_layout::Rect {
+                left: forma_layout::LengthPercentage::length(-50.0).into(),
+                top: forma_layout::LengthPercentage::length(0.0).into(),
+                right: forma_layout::LengthPercentage::length(0.0).into(),
+                bottom: forma_layout::LengthPercentage::length(0.0).into(),
+            },
+            ..sized(leaf, 50.0, 20.0).1
+        };
+        engine.styles.insert(leaf, leaf_style);
+        engine.colors.insert(block, [255, 0, 0, 255]);
+        engine.colors.insert(leaf, text_color);
+        engine.ax.register(root, Role::Button, "面板").unwrap();
+        engine.set_leaf_text(leaf, "压字", 14.0, 400, Some(21.0));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(engine.hit_rect(block), Some([0, 0, 50, 20]));
+        assert_eq!(engine.hit_rect(leaf), Some([0, 0, 50, 20]));
+        (engine, root, leaf)
+    }
+
+    #[test]
+    fn capture_frame_apca_samples_pixels_under_text() {
+        // 白字压在兄弟色块上、祖先无底色:带色祖先法取不到底色,采样真实像素得到红底。
+        let (mut engine, root, leaf) = text_over_sibling_block([255, 255, 255, 255]);
+        assert!(crate::audit::text_contrast(&engine, leaf).is_none());
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        let items: serde_json::Value =
+            serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
+        assert_eq!(
+            items,
+            serde_json::json!([{ "anchor": "@e1", "text": "压字", "lc": -69.7, "min": 75.0, "pass": false }])
+        );
+    }
+
+    #[test]
+    fn capture_frame_apca_skips_text_without_background() {
+        // 祖先与像素都给不出底色(文字悬空):不出标注,而不是报 1:1。
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        let leaf = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, leaf, InsertPos::Append)
+            .unwrap();
+        for (id, style) in [sized(root, 100.0, 40.0), sized(leaf, 80.0, 20.0)] {
+            engine.styles.insert(id, style);
+        }
+        engine.colors.insert(leaf, [118, 118, 118, 255]);
+        engine.ax.register(root, Role::Button, "面板").unwrap();
+        engine.set_leaf_text(leaf, "悬空文字", 14.0, 400, Some(21.0));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(engine.hit_rect(leaf), Some([0, 0, 80, 20]));
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        assert_eq!(str(&out, "apca"), "[]");
+    }
+
+    #[test]
+    fn capture_frame_apca_flags_text_invisible_on_ancestor() {
+        // 文字色等于底色:采样像素全是文字色而不足信,回退到带色祖先,得比值 1.0。
+        let (mut engine, root, _leaf) = text_tree([255, 255, 255, 255], 14.0);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        let items: serde_json::Value =
+            serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
+        assert_eq!(
+            items,
+            serde_json::json!([{ "anchor": "@e1", "text": "警告标签", "lc": 0.0, "min": 75.0, "pass": false }])
+        );
     }
 
     #[test]
