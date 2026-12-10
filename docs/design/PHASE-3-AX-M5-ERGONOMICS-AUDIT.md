@@ -20,7 +20,7 @@ Agent 在无头 CI 中一键体检当前 UI 的人体工学违例，输出精确
 | EI-04 | ✅ 焦点环 2px 固定 + 环对比 ≥ 3:1 | 键盘可达性由 `focus_step` 覆盖 |
 | EI-05 | ⏳ | 动效弹簧求解器未实现 |
 | EI-06 | ⏳ | 同心圆角/safe-area 未接 |
-| EI-07 | ⏳ | `ActionTrigger(intent)` 未实现（HITL 台账已有） |
+| EI-07 | ⏳（仅静态审计） | 更正（2026-12-10，原文「`ActionTrigger(intent)` 未实现」已作废）：意图模型与运行时守卫已落地——E-M6 内核级 Enter/Space 拦截、AX-M10 意图镜像、AX-M15 补丁面。本工具的静态审计仍不做：引擎没有「表单默认提交按钮」的概念，`FORMA_EI07_DESTRUCTIVE_DEFAULT_ENTER` 无从判定 |
 | EI-08 | ✅ 非空名回归检查 | 注册期已强制，审计兜底 |
 
 ## 2. 数据来源

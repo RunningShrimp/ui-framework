@@ -87,4 +87,4 @@
 - 不做结构补丁（增删/移动节点）：结构变更继续走 `patchNodes` 前端 diff 或 `dispatch_input`，
   避免工具面出现两套树编辑语义。
 - 不做样式补丁：样式属于 DLP/Tokens 域，绕过设计语言直接改色会破坏 EI-02 对比度红线。
-- 后续：把「文本+状态」扩展为「文本+状态+`ActionTrigger`」，与 EI-07 一起设计。
+- 后续「把『文本+状态』扩展为『文本+状态+`ActionTrigger`』」已于 AX-M15 落地：补丁项新增 `intent`（`primary|secondary|destructive`），与 EI-07 的运行时守卫同批设计，见 [PHASE-3-AX-M15](PHASE-3-AX-M15-PATCH-INTENT-AND-KEYBOARD-INPUT.md)。

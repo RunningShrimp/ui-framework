@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
 use forma_kernel::{
-    AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource,
-    NodeArena, NodeId, PayloadValue, PixelBuffer, Rect, RenderBackend, RiskTier,
+    ActionIntent, AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof,
+    InputSource, Key, NodeArena, NodeId, PayloadValue, PixelBuffer, Rect, RenderBackend, RiskTier,
+    Role,
 };
 use forma_layout::Point;
 
@@ -86,8 +87,8 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_DISPATCH_INPUT,
-                "Inject one synthetic input (click/key/type/hover) as an Agent source.",
-                r#"{"type":"object","properties":{"kind":{"type":"string"},"target":{"type":"string"},"at":{"type":"array"},"text":{"type":"string"}},"required":["kind"]}"#,
+                "Inject one synthetic input (click/key/type/hover) as an Agent source; key_down/key_up take `key` (+`shift`), input takes `text`.",
+                r#"{"type":"object","properties":{"kind":{"type":"string"},"target":{"type":"string"},"at":{"type":"array"},"text":{"type":"string"},"key":{"type":"string"},"shift":{"type":"boolean"}},"required":["kind"]}"#,
                 RiskTier::ReversibleMutation,
             ),
             tool_spec(
@@ -128,8 +129,8 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_PATCH_NODES,
-                "Apply a batch of text/state patches by @eN; validates all items before applying.",
-                r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"}},"required":["target"]}}},"required":["patches"]}"#,
+                "Apply a batch of text/state/intent patches by @eN; validates all items before applying; destructive intent cannot be downgraded.",
+                r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"},"intent":{"type":"string"}},"required":["target"]}}},"required":["patches"]}"#,
                 RiskTier::ReversibleMutation,
             ),
         ]
@@ -236,9 +237,14 @@ fn patch_nodes(
             bit: AxStates,
             set: bool,
         },
+        /// 动作意图(AX-M15):`Primary` 表示从意图表移除该节点。
+        Intent {
+            node: NodeId,
+            intent: ActionIntent,
+        },
     }
 
-    let mut steps: Vec<Step> = Vec::with_capacity(patches.len() * 2);
+    let mut steps: Vec<Step> = Vec::with_capacity(patches.len() * 3);
     for item in patches {
         let item = as_map(item)?;
         let eid = parse_eid(require_str(item, "target")?)?;
@@ -257,8 +263,32 @@ fn patch_nodes(
             steps.push(Step::State { node, bit, set });
             touched = true;
         }
+        if let Some(raw) = param_str(item, "intent") {
+            let intent =
+                parse_intent(raw).ok_or_else(|| denied(format!("unknown intent `{raw}`")))?;
+            // AX-M15 §3.2:意图只对能承载动作的角色有意义。
+            if !carries_action_intent(ctx.engine.ax.role(node)?) {
+                return Err(denied(format!(
+                    "`@e{eid}` cannot carry an action intent (role is not an action node)"
+                )));
+            }
+            // AX-M15 §3.3:EI-07 是 Error 级不变量——补丁面只加保护,不减保护。
+            if ctx
+                .engine
+                .action_intents
+                .get(&node)
+                .is_some_and(|intent| intent.is_destructive())
+                && !intent.is_destructive()
+            {
+                return Err(denied(format!(
+                    "cannot downgrade destructive intent on `@e{eid}` via patch_nodes"
+                )));
+            }
+            steps.push(Step::Intent { node, intent });
+            touched = true;
+        }
         if !touched {
-            return Err(denied("patch item needs `text` or `state`"));
+            return Err(denied("patch item needs `text`, `state` or `intent`"));
         }
     }
 
@@ -283,6 +313,14 @@ fn patch_nodes(
                     current.minus(bit)
                 };
                 ctx.engine.ax.update_states(node, next)?;
+            }
+            Step::Intent { node, intent } => {
+                // 与 TS 宿主、Rust DSL 同一不变量:Primary 等价于「表中无条目」。
+                if intent == ActionIntent::Primary {
+                    ctx.engine.action_intents.remove(&node);
+                } else {
+                    ctx.engine.action_intents.insert(node, intent);
+                }
             }
         }
     }
@@ -311,6 +349,40 @@ fn state_bit(name: &str) -> Option<(AxStates, bool)> {
         "writable" => (AxStates::READONLY, false),
         "multiselectable" => (AxStates::MULTISELECTABLE, true),
         "single-select" => (AxStates::MULTISELECTABLE, false),
+        _ => return None,
+    })
+}
+
+/// 补丁可写的动作意图名 → 内核枚举(AX-M15;取值与 TS 宿主 `parse_intent`、
+/// `ActionTrigger(intent)` 声明面一致)。
+fn parse_intent(name: &str) -> Option<ActionIntent> {
+    Some(match name {
+        "primary" => ActionIntent::Primary,
+        "secondary" => ActionIntent::Secondary,
+        "destructive" => ActionIntent::Destructive,
+        _ => return None,
+    })
+}
+
+/// 角色能否承载动作意图(AX-M15 §3.2):交互角色里排除文本输入——它的
+/// Enter/Space 是编辑行为,引擎的编辑目标判定先于意图判定,写意图是无效写入。
+fn carries_action_intent(role: Role) -> bool {
+    role.is_interactive() && role != Role::TextInput
+}
+
+/// `dispatch_input` 的键名 → 内核 `Key`(AX-M15;空格是 `Space`,不沿用 DOM 的 `" "`)。
+fn parse_key(name: &str) -> Option<Key> {
+    Some(match name {
+        "Tab" => Key::Tab,
+        "Enter" => Key::Enter,
+        "Space" => Key::Space,
+        "Escape" => Key::Escape,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "Home" => Key::Home,
+        "End" => Key::End,
         _ => return None,
     })
 }
@@ -610,13 +682,32 @@ fn dispatch_input(
         // 键盘/输入类由引擎落焦点,坐标不参与命中(详设 §4)。
         Point { x: 0.0, y: 0.0 }
     };
+    let is_key = matches!(event_type, EventType::KeyDown | EventType::KeyUp);
+    // AX-M15:键位透传——`key_down`/`key_up` 必须带 `key`,其余 kind 忽略键位参数。
+    let key = if is_key {
+        let name = require_str(map, "key")?;
+        Some(parse_key(name).ok_or_else(|| denied(format!("unknown key `{name}`")))?)
+    } else {
+        None
+    };
+    let shift = is_key && param_bool(map, "shift");
+    // AX-M15:`input` 把文本送进焦点文本节点,与 `forma-shell` 的 `ShellEvent::TextInput`
+    // 同一个引擎入口;没有焦点文本节点时不是错误,只是没有落字。
+    let mut applied = false;
+    if event_type == EventType::Input {
+        let text = require_str(map, "text")?;
+        if text.is_empty() {
+            return Err(denied("`text` must be a non-empty string for input"));
+        }
+        applied = ctx.engine.insert_text_to_focus(text);
+    }
     let input = EngineInput {
         event_type,
         source: InputSource::Agent,
         at,
         delta: 0.0,
-        key: None,
-        shift: false,
+        key,
+        shift,
     };
     let report = ctx.engine.tick_with_inputs(ctx.graph, ctx.root, &[input])?;
     let mut out = BTreeMap::new();
@@ -626,6 +717,14 @@ fn dispatch_input(
         PayloadValue::Num(f64::from(report.layout_passes)),
     );
     out.insert("executed".into(), PayloadValue::Bool(true));
+    // EI-07 在 P0 拦截的默认键盘激活次数:没有它,Agent 分不清「Enter 被吞」与「没挂监听器」。
+    out.insert(
+        "blocked_actions".into(),
+        PayloadValue::Num(f64::from(report.blocked_actions)),
+    );
+    if event_type == EventType::Input {
+        out.insert("applied".into(), PayloadValue::Bool(applied));
+    }
     Ok(PayloadValue::Map(out))
 }
 
@@ -3034,5 +3133,436 @@ mod tests {
         assert!(matches!(err, FormaError::InvalidOperation { .. }));
         assert_eq!(gate.audit().count(AuditVerdict::Blocked), 1);
         assert_eq!(gate.audit().records()[0].verdict, AuditVerdict::Blocked);
+    }
+
+    // ---- AX-M15:补丁面接 ActionTrigger 意图、dispatch_input 键位与文本 ----
+
+    /// 单次工具调用:每次自建上下文,测试可在两次调用之间直接读写引擎。
+    fn call_tool(
+        graph: &ReactiveGraph,
+        engine: &mut FrameEngine,
+        root: NodeId,
+        tool: &str,
+        payload: &PayloadValue,
+    ) -> Result<PayloadValue, FormaError> {
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server.call(&mut ctx, tool, payload)
+    }
+
+    /// 两个已注册为按钮的兄弟节点:`(root, 第一个, 第二个)`。
+    fn two_buttons(engine: &mut FrameEngine) -> (NodeId, NodeId, NodeId) {
+        let (root, b) = sample_tree(engine);
+        let first = engine.tree.children(root).unwrap()[0];
+        engine.ax.register(first, Role::Button, "保存").unwrap();
+        engine.ax.register(b, Role::Button, "删除").unwrap();
+        (root, first, b)
+    }
+
+    /// 节点在当前紧凑快照里的 `@eN`(不假定编号顺序)。
+    fn eid_of(engine: &FrameEngine, node: NodeId) -> String {
+        let eid = engine
+            .compact_snapshot()
+            .nodes
+            .iter()
+            .find(|entry| entry.node == node)
+            .unwrap()
+            .eid;
+        format!("@e{eid}")
+    }
+
+    fn str_field<'a>(out: &'a PayloadValue, key: &str) -> &'a str {
+        match out {
+            PayloadValue::Map(values) => match values.get(key) {
+                Some(PayloadValue::Str(text)) => text,
+                other => panic!("`{key}` is not a string: {other:?}"),
+            },
+            other => panic!("object expected, got {other:?}"),
+        }
+    }
+
+    fn num_of(out: &PayloadValue, key: &str) -> f64 {
+        match out {
+            PayloadValue::Map(values) => match values.get(key) {
+                Some(PayloadValue::Num(n)) => *n,
+                other => panic!("`{key}` is not a number: {other:?}"),
+            },
+            other => panic!("object expected, got {other:?}"),
+        }
+    }
+
+    fn intent_patch(target: &str, intent: &str) -> PayloadValue {
+        let item = map(&[
+            ("target", PayloadValue::Str(target.into())),
+            ("intent", PayloadValue::Str(intent.into())),
+        ]);
+        map(&[("patches", PayloadValue::List(vec![item]))])
+    }
+
+    fn key_event(kind: &str, key: &str, shift: bool) -> PayloadValue {
+        map(&[
+            ("kind", PayloadValue::Str(kind.into())),
+            ("key", PayloadValue::Str(key.into())),
+            ("shift", PayloadValue::Bool(shift)),
+        ])
+    }
+
+    fn inspect_intent(
+        graph: &ReactiveGraph,
+        engine: &mut FrameEngine,
+        root: NodeId,
+        target: &str,
+    ) -> String {
+        let payload = map(&[("target", PayloadValue::Str(target.into()))]);
+        let out = call_tool(graph, engine, root, TOOL_INSPECT_NODE, &payload).unwrap();
+        str_field(&out, "intent").to_string()
+    }
+
+    // AX-M15:意图补丁写入意图表,随后的 Enter 激活被 EI-07 拦截并如实回报。
+    #[test]
+    fn patch_nodes_sets_destructive_intent_and_enter_is_blocked() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, b) = two_buttons(&mut engine);
+        let hits = Rc::new(Cell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
+                sink.set(sink.get() + 1);
+            })
+            .unwrap();
+        engine.ax.set_focus(Some(b)).unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let target = eid_of(&engine, b);
+        call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "destructive"),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.action_intents.get(&b),
+            Some(&ActionIntent::Destructive)
+        );
+        let out = call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_DISPATCH_INPUT,
+            &key_event("key_down", "Enter", false),
+        )
+        .unwrap();
+        assert_eq!(hits.get(), 0);
+        assert_eq!(num_of(&out, "blocked_actions"), 1.0);
+    }
+
+    // AX-M15 §3.1:Primary 等价于「表中无条目」,与两个前端的写法一致。
+    #[test]
+    fn patch_nodes_secondary_then_primary_removes_the_entry() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, first, _b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let target = eid_of(&engine, first);
+        call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "secondary"),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.action_intents.get(&first),
+            Some(&ActionIntent::Secondary)
+        );
+        call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "primary"),
+        )
+        .unwrap();
+        assert!(!engine.action_intents.contains_key(&first));
+    }
+
+    // AX-M15 §3.3:破坏性意图不能经补丁面降级;同批里的合法写入也不生效。
+    #[test]
+    fn patch_nodes_refuses_to_downgrade_destructive_intent() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let target = eid_of(&engine, b);
+        call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "destructive"),
+        )
+        .unwrap();
+        let item = map(&[
+            ("target", PayloadValue::Str(target.clone())),
+            ("text", PayloadValue::Str("无害".into())),
+            ("intent", PayloadValue::Str("primary".into())),
+        ]);
+        let payload = map(&[("patches", PayloadValue::List(vec![item]))]);
+        let err = call_tool(&graph, &mut engine, root, TOOL_PATCH_NODES, &payload).unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            engine.action_intents.get(&b),
+            Some(&ActionIntent::Destructive)
+        );
+        assert!(!engine.leaf_texts.contains_key(&b));
+    }
+
+    // AX-M15 §3.5:未知意图整批拒绝,排在前面的合法补丁也不落盘。
+    #[test]
+    fn patch_nodes_rejects_unknown_intent_for_whole_batch() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, first, b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let items = vec![
+            map(&[
+                ("target", PayloadValue::Str(eid_of(&engine, first))),
+                ("intent", PayloadValue::Str("secondary".into())),
+            ]),
+            map(&[
+                ("target", PayloadValue::Str(eid_of(&engine, b))),
+                ("intent", PayloadValue::Str("subtle".into())),
+            ]),
+        ];
+        let payload = map(&[("patches", PayloadValue::List(items))]);
+        let err = call_tool(&graph, &mut engine, root, TOOL_PATCH_NODES, &payload).unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+        assert!(engine.action_intents.is_empty());
+    }
+
+    // AX-M15 §3.2:文本输入的 Enter/Space 是编辑行为,不接受动作意图。
+    #[test]
+    fn patch_nodes_rejects_intent_on_text_input() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::TextInput, "搜索").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let target = eid_of(&engine, b);
+        let err = call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "destructive"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+        assert!(engine.action_intents.is_empty());
+    }
+
+    // AX-M15 §3.4:意图镜像是 P7 发布的——补丁之后、下一帧之前读到的是上一帧的值。
+    #[test]
+    fn patch_nodes_intent_publishes_on_next_frame() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let target = eid_of(&engine, b);
+        call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_PATCH_NODES,
+            &intent_patch(&target, "destructive"),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_intent(&graph, &mut engine, root, &target),
+            "primary"
+        );
+        engine.tick(&graph, root).unwrap();
+        assert_eq!(
+            inspect_intent(&graph, &mut engine, root, &target),
+            "destructive"
+        );
+    }
+
+    // AX-M15 §2.1:同一条补丁可以同时写文本、状态与意图,各计一步。
+    #[test]
+    fn patch_nodes_mixes_text_state_and_intent() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let item = map(&[
+            ("target", PayloadValue::Str(eid_of(&engine, b))),
+            ("text", PayloadValue::Str("存为草稿".into())),
+            ("state", PayloadValue::Str("disabled".into())),
+            ("intent", PayloadValue::Str("secondary".into())),
+        ]);
+        let payload = map(&[("patches", PayloadValue::List(vec![item]))]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_PATCH_NODES, &payload).unwrap();
+        assert_eq!(num_of(&out, "applied"), 3.0);
+        assert_eq!(engine.leaf_texts.get(&b).unwrap().content, "存为草稿");
+        assert!(engine.ax.states(b).unwrap().intersects(AxStates::DISABLED));
+        assert_eq!(
+            engine.action_intents.get(&b),
+            Some(&ActionIntent::Secondary)
+        );
+    }
+
+    // AX-M15 §3.6:`key` 透传后,Tab 在已注册的按钮之间推进焦点。
+    #[test]
+    fn dispatch_input_tab_moves_focus() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, first, b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let tab = key_event("key_down", "Tab", false);
+        call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &tab).unwrap();
+        assert_eq!(engine.ax.focus(), Some(first));
+        call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &tab).unwrap();
+        assert_eq!(engine.ax.focus(), Some(b));
+    }
+
+    // AX-M15 §3.6:Shift+Tab 反向遍历。
+    #[test]
+    fn dispatch_input_shift_tab_moves_focus_backwards() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, first, b) = two_buttons(&mut engine);
+        engine.ax.set_focus(Some(b)).unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let back = key_event("key_down", "Tab", true);
+        call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &back).unwrap();
+        assert_eq!(engine.ax.focus(), Some(first));
+    }
+
+    // AX-M15 §3.6:非破坏性按钮上的 Enter 正常激活,`blocked_actions` 如实为 0。
+    #[test]
+    fn dispatch_input_enter_activates_focused_button() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, b) = two_buttons(&mut engine);
+        let hits = Rc::new(Cell::new(0u32));
+        let sink = hits.clone();
+        engine
+            .bus
+            .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
+                sink.set(sink.get() + 1);
+            })
+            .unwrap();
+        engine.ax.set_focus(Some(b)).unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let enter = key_event("key_down", "Enter", false);
+        let out = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &enter).unwrap();
+        assert_eq!(hits.get(), 1);
+        assert_eq!(num_of(&out, "blocked_actions"), 0.0);
+    }
+
+    // AX-M15 §2.2:`key_down` 缺 `key` 或键名未知都是参数错误,不再是静默空操作。
+    #[test]
+    fn dispatch_input_rejects_missing_or_unknown_key() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _first, _b) = two_buttons(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let missing = map(&[("kind", PayloadValue::Str("key_down".into()))]);
+        let err = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &missing).unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+        let unknown = key_event("key_down", "Return", false);
+        let err = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &unknown).unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+    }
+
+    // AX-M15 §3.7:`kind: "input"` 把文本送进焦点文本节点。
+    #[test]
+    fn dispatch_input_text_inserts_into_focused_text_input() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::TextInput, "搜索").unwrap();
+        engine.set_leaf_text(b, "", 14.0, 400, Some(20.0));
+        engine.ax.set_focus(Some(b)).unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let payload = map(&[
+            ("kind", PayloadValue::Str("input".into())),
+            ("text", PayloadValue::Str(" Forma".into())),
+        ]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &payload).unwrap();
+        match &out {
+            PayloadValue::Map(values) => {
+                assert_eq!(values.get("applied"), Some(&PayloadValue::Bool(true)));
+            }
+            other => panic!("object expected, got {other:?}"),
+        }
+        assert_eq!(engine.leaf_texts.get(&b).unwrap().content, " Forma");
+    }
+
+    // AX-M15 §3.7:没有焦点文本节点时是「无目标」而非错误;缺 `text` 才是参数错误。
+    #[test]
+    fn dispatch_input_text_without_text_target_reports_unapplied() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let payload = map(&[
+            ("kind", PayloadValue::Str("input".into())),
+            ("text", PayloadValue::Str("x".into())),
+        ]);
+        let out = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &payload).unwrap();
+        match &out {
+            PayloadValue::Map(values) => {
+                assert_eq!(values.get("applied"), Some(&PayloadValue::Bool(false)));
+            }
+            other => panic!("object expected, got {other:?}"),
+        }
+        let no_text = map(&[("kind", PayloadValue::Str("input".into()))]);
+        let err = call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &no_text).unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
     }
 }

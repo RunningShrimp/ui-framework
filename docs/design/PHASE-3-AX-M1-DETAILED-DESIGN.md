@@ -81,6 +81,8 @@ impl AxServer {
 
 **`dispatch_input` 细节**：`at` 缺省时用 `target` 节点中心（经布局矩形）；构造 `EngineInput { event_type, source: InputSource::Agent, at }`，`source` 一律 Agent（合成点击无法伪装 Human，审批盾据此熔断）。返回 `TickReport` 的 `frame/passes/hits`。
 
+**更正（2026-12-10）**：上表的 `text` 与「`key` 序列」在 M1 实现里从未透传——`EngineInput.key` 恒为 `None`，经本工具发 `key_down` 是静默空操作。AX-M15 起落地：`key_down`/`key_up` 必须带 `key`（内核 `Key` 变体名，空格为 `Space`），可选 `shift`；`kind: "input"` 把 `text` 送进焦点文本节点。返回值新增 `blocked_actions`（所有 kind）与 `applied`（仅 `input`）。见 [PHASE-3-AX-M15](PHASE-3-AX-M15-PATCH-INTENT-AND-KEYBOARD-INPUT.md)。
+
 **`invoke_agent_action` 细节**：`describe(action)` → `RiskTier`：ReadOnly/ReversibleMutation 直接 `invoke`；`Destructive` 调 `hitl.request_approval(action, reason)` 返回 `Map{approval_required:true,...}`，**不执行**（人工 `redeem` 后由宿主再次调用）。
 
 ## 5. 不可信输出封装
