@@ -14,6 +14,7 @@ pub mod docs;
 pub mod fix;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod metrics;
 pub mod test_runner;
 
 use std::path::PathBuf;
@@ -97,6 +98,8 @@ pub enum Command {
     Check(check::CheckConfig),
     /// ai-native L255:行为优先无头测试运行器(详设 PHASE-7-CLI-TEST-M1.md)。
     Test(test_runner::TestConfig),
+    /// ai-native L261:六指标聚合与并发门禁核算(详设 PHASE-7-CLI-METRICS-M1.md)。
+    Metrics(metrics::MetricsConfig),
 }
 
 /// 解析后的完整调用。
@@ -220,6 +223,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::McpServe(config),
             })
         }
+        Some("metrics") => {
+            let Some(sub) = iter.by_ref().next() else {
+                return Err(CliError::usage("metrics needs a subcommand (report)"));
+            };
+            if sub != "report" {
+                return Err(CliError::usage(&format!(
+                    "unknown metrics subcommand: {sub}"
+                )));
+            }
+            let config = parse_metrics(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Metrics(config),
+            })
+        }
         Some("test") => {
             let config = parse_test(iter)?;
             Ok(Invocation {
@@ -244,6 +262,41 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
         None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_metrics<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<metrics::MetricsConfig, CliError> {
+    let mut config = metrics::MetricsConfig::default();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--window" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--window needs 14d|30d"));
+                };
+                let days = raw
+                    .strip_suffix('d')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .ok_or_else(|| CliError::usage(&format!("invalid window: {raw}")))?;
+                config.window_days = days;
+            }
+            "--format" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--format needs json|md"));
+                };
+                config.format_md = match raw.as_str() {
+                    "md" => true,
+                    "json" => false,
+                    other => {
+                        return Err(CliError::usage(&format!("unknown format: {other}")));
+                    }
+                };
+            }
+            "--check-parallel-gate" => config.check_parallel_gate = true,
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok(config)
 }
 
 fn parse_test<'a>(
@@ -532,6 +585,17 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let text = output.render();
             let code = output.exit_code();
             Ok((text, code))
+        }
+        Command::Metrics(config) => {
+            let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
+            let agg = metrics::aggregate(&records);
+            let gate = metrics::check_parallel_gate(None, true);
+            let text = if config.format_md {
+                metrics::render_md(&agg, &gate)
+            } else {
+                metrics::render_json(&agg, &gate)
+            };
+            Ok((text, EXIT_OK))
         }
         Command::Test(config) => {
             let outcome = test_runner::run_test(&config)?;

@@ -1,0 +1,262 @@
+//! `forma metrics report` —— 六指标聚合与并发门禁核算(ai-native §6.1/§6.4)。
+//!
+//! M1 范围裁决(详设 PHASE-7-CLI-METRICS-M1.md §1):只真算仓库内可得数据
+//! (Git Trailer 遥测 + check/audit 计时);TRR/Pass@1/VT/HCE/Churn/DER 无
+//! CI 或 tracker 数据源,输出 null + 目标值,不造假数字。门禁是编排器职责,
+//! 本命令永不输出解锁结论,只输出证据与差距。
+
+use std::collections::BTreeSet;
+use std::process::Command;
+
+/// `forma metrics report` 配置。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetricsConfig {
+    /// 聚合窗口天数(`--window 14d|30d`,缺省 14)。
+    pub window_days: u32,
+    /// `--format md`(缺省 json)。
+    pub format_md: bool,
+    /// `--check-parallel-gate`(§6.4 核算)。
+    pub check_parallel_gate: bool,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            window_days: 14,
+            format_md: false,
+            check_parallel_gate: false,
+        }
+    }
+}
+
+/// 单条 trailer 遥测记录(§6.1 契约字段子集)。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TelemetryRecord {
+    /// `Forma-Agent-Session`。
+    pub session: Option<String>,
+    /// 是否 `Agent-Authored: true`。
+    pub agent_authored: bool,
+    /// `Harness-Steps`。
+    pub steps: Option<u64>,
+    /// `Harness-Tokens`。
+    pub tokens: Option<u64>,
+    /// `Harness-Self-Heals`。
+    pub self_heals: Option<u64>,
+    /// `Harness-Audit-Matrix: ci-N-passed` 的 N。
+    pub audit_passed: Option<u64>,
+}
+
+/// 从一条 commit message body 解析 trailer 记录。
+pub fn parse_trailers(body: &str) -> TelemetryRecord {
+    let mut rec = TelemetryRecord::default();
+    for line in body.lines() {
+        let line = line.trim();
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        match key {
+            "Forma-Agent-Session" => rec.session = Some(value.to_owned()),
+            "Agent-Authored" => rec.agent_authored = value == "true",
+            "Harness-Steps" => rec.steps = value.parse().ok(),
+            "Harness-Tokens" => rec.tokens = value.parse().ok(),
+            "Harness-Self-Heals" => rec.self_heals = value.parse().ok(),
+            "Harness-Audit-Matrix" => {
+                // 形如 ci-40-passed:取首段数字段。
+                rec.audit_passed = value.split('-').find_map(|seg| seg.parse::<u64>().ok());
+            }
+            _ => {}
+        }
+    }
+    rec
+}
+
+/// 聚合遥测(§6.1 六指标中仓库可得的子集)。
+#[derive(Debug, Default, PartialEq)]
+pub struct TelemetryAggregate {
+    /// 窗口内 commit 总数。
+    pub commits: usize,
+    /// `Agent-Authored: true` 的 commit 数。
+    pub agent_authored: usize,
+    /// 去重 session 数。
+    pub sessions: usize,
+    /// `Harness-Steps` 求和。
+    pub steps_total: u64,
+    /// `Harness-Tokens` 求和。
+    pub tokens_total: u64,
+    /// `Harness-Self-Heals` 求和。
+    pub self_heals_total: u64,
+    /// `Harness-Audit-Matrix` 累计通过项。
+    pub audit_passed_total: u64,
+}
+
+/// 纯聚合:记录列表 → 汇总。
+pub fn aggregate(records: &[TelemetryRecord]) -> TelemetryAggregate {
+    let mut agg = TelemetryAggregate {
+        commits: records.len(),
+        ..TelemetryAggregate::default()
+    };
+    let mut sessions = BTreeSet::new();
+    for rec in records {
+        if rec.agent_authored {
+            agg.agent_authored += 1;
+        }
+        if let Some(s) = &rec.session {
+            sessions.insert(s.clone());
+        }
+        agg.steps_total += rec.steps.unwrap_or(0);
+        agg.tokens_total += rec.tokens.unwrap_or(0);
+        agg.self_heals_total += rec.self_heals.unwrap_or(0);
+        agg.audit_passed_total += rec.audit_passed.unwrap_or(0);
+    }
+    agg.sessions = sessions.len();
+    agg
+}
+
+/// 从仓库 git log 收集窗口内 trailer 记录。
+pub fn collect_telemetry(repo: &std::path::Path, window_days: u32) -> Vec<TelemetryRecord> {
+    let since = format!("{window_days}.days");
+    let out = Command::new("git")
+        .args(["log", "--format=%B\x1e", "--since", &since])
+        .current_dir(repo)
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split('\x1e')
+        .filter_map(|body| {
+            let body = body.trim();
+            (!body.is_empty()).then(|| parse_trailers(body))
+        })
+        .collect()
+}
+
+/// 并发门禁核算结果(§6.4)。M1 永不解锁:输出证据与差距。
+#[derive(Debug, PartialEq)]
+pub struct GateReport {
+    /// 当前自治等级(M1 恒 L0)。
+    pub level: &'static str,
+    /// `forma check --fast` 耗时(毫秒;测不到为 None)。
+    pub check_fast_ms: Option<u128>,
+    /// arch-lint 是否 clean。
+    pub audit_clean: bool,
+    /// 无数据源而无法核算的门禁项。
+    pub unknown: Vec<&'static str>,
+}
+
+/// 核算 L1 前置(`forma check --fast < 2s` ∧ audit clean);其余项 unknown。
+pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> GateReport {
+    let unknown = vec![
+        "checkpoint_rollback_drill",
+        "TRR",
+        "Pass@1",
+        "Churn14d",
+        "DER",
+        "HCE",
+        "VT",
+    ];
+    GateReport {
+        level: "L0",
+        check_fast_ms,
+        audit_clean,
+        unknown,
+    }
+}
+
+/// json 渲染(§6.1 六指标:无源项 null + 目标)。
+pub fn render_json(agg: &TelemetryAggregate, gate: &GateReport) -> String {
+    format!(
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":null,\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"check_fast_ms\":{},\"audit_clean\":{},\"unknown\":[{}]}}}}",
+        agg.commits,
+        agg.agent_authored,
+        agg.sessions,
+        agg.steps_total,
+        agg.tokens_total,
+        agg.self_heals_total,
+        agg.audit_passed_total,
+        gate.level,
+        gate.check_fast_ms
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "null".into()),
+        gate.audit_clean,
+        gate.unknown
+            .iter()
+            .map(|u| format!("\"{u}\""))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
+/// markdown 渲染。
+pub fn render_md(agg: &TelemetryAggregate, gate: &GateReport) -> String {
+    format!(
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | n/a(需 FormaBench) | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- check_fast_ms: {}\n- audit_clean: {}\n- unknown: {}\n",
+        agg.commits,
+        agg.agent_authored,
+        agg.sessions,
+        agg.steps_total,
+        agg.tokens_total,
+        agg.self_heals_total,
+        agg.audit_passed_total,
+        gate.level,
+        gate.check_fast_ms
+            .map(|ms| ms.to_string())
+            .unwrap_or_else(|| "n/a".into()),
+        gate.audit_clean,
+        gate.unknown.join(", "),
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "feat(demo): add guard\n\nForma-Agent-Session: sess-20261209-9a4f\nAgent-Authored: true\nAgent-Model: test-model\nHarness-Version: forma-harness@0.4.2\nHarness-Steps: 9\nHarness-Tokens: 31400\nHarness-Self-Heals: 1\nHarness-Audit-Matrix: ci-40-passed\nReviewer-Agent: passed-1st-round\n";
+
+    #[test]
+    fn parses_trailer_contract() {
+        let rec = parse_trailers(SAMPLE);
+        assert_eq!(rec.session.as_deref(), Some("sess-20261209-9a4f"));
+        assert!(rec.agent_authored);
+        assert_eq!(rec.steps, Some(9));
+        assert_eq!(rec.tokens, Some(31400));
+        assert_eq!(rec.self_heals, Some(1));
+        assert_eq!(rec.audit_passed, Some(40));
+    }
+
+    #[test]
+    fn window_aggregates_and_dedupes_sessions() {
+        let mut rec2 = parse_trailers(SAMPLE);
+        rec2.steps = Some(3);
+        let agg = aggregate(&[parse_trailers(SAMPLE), rec2]);
+        assert_eq!(agg.commits, 2);
+        assert_eq!(agg.agent_authored, 2);
+        assert_eq!(agg.sessions, 1);
+        assert_eq!(agg.steps_total, 12);
+        assert_eq!(agg.audit_passed_total, 80);
+    }
+
+    #[test]
+    fn json_and_md_render_metrics() {
+        let agg = aggregate(&[parse_trailers(SAMPLE)]);
+        let gate = check_parallel_gate(Some(1800), true);
+        let json = render_json(&agg, &gate);
+        assert!(json.contains("\"trr\":null"));
+        assert!(json.contains("\"level\":\"L0\""));
+        assert!(json.contains("\"check_fast_ms\":1800"));
+        let md = render_md(&agg, &gate);
+        assert!(md.contains("| TRR | n/a"));
+        assert!(md.contains("level: L0"));
+    }
+
+    #[test]
+    fn gate_holds_at_l0_when_unknown() {
+        let gate = check_parallel_gate(None, false);
+        assert_eq!(gate.level, "L0");
+        assert!(!gate.unknown.is_empty());
+        // L1 数据全达标也只到证据层:level 仍 L0,M1 不解锁。
+        let gate_ok = check_parallel_gate(Some(100), true);
+        assert_eq!(gate_ok.level, "L0");
+    }
+}
