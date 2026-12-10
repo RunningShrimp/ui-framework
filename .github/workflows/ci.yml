@@ -69,6 +69,14 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+      # 内核 LOC 预算(AGENTS.md:≤15000,常量是护栏不是配置)。
+      - name: kernel LOC budget
+        if: runner.os == 'Linux'
+        run: |
+          total=$(find crates/forma-kernel -name '*.rs' | xargs wc -l | tail -1 | awk '{print $1}')
+          echo "forma-kernel LOC: $total / 15000"
+          [ "$total" -le 15000 ]
+
       # Linux/macOS 额外跑 no_std 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'

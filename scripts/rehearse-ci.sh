@@ -42,6 +42,11 @@ ruby -ryaml -e "
 step "fmt --all --check" cargo fmt --all --check
 step "clippy -D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
 step "test workspace" cargo test --workspace
+step "kernel LOC budget (<=15000)" bash -c '
+  total=$(find crates/forma-kernel -name "*.rs" | xargs wc -l | tail -1 | awk "{print \$1}")
+  echo "forma-kernel LOC: $total / 15000"
+  [ "$total" -le 15000 ]
+'
 step "no_std build (kernel)" cargo build -p forma-kernel --no-default-features
 step "wasm32 build (shell-web)" cargo build -p forma-shell-web --target wasm32-unknown-unknown
 
