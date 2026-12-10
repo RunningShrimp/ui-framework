@@ -116,12 +116,12 @@ macOS 与 `podman run rust:1.99-trixie` 容器内均通过:
 | tools/list 工具数 | 9 |
 | 破坏性调用被治理门拒绝 | `-32000` + `HitlApprovalRequired` |
 
-单元测试:`ws` 模块 22 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64、分片重组/二进制标志/无起始续帧/控制帧混入/超限/半包、连接级事件流)。
+单元测试:`ws` 模块 23 个(accept-key 已知向量、掩码往返、服务端帧解析、ping/pong 形状、SHA-1/base64、分片重组/二进制标志/无起始续帧/控制帧混入/超限/半包、连接级事件流、多连接交错独立)。
 
 ### 边界
 
 - 不做 `permessage-deflate`;不做扩展协商;
-- 单连接串行处理(非并发服务器;生产可换 tokio-tungstenite);
+- 示例宿主单线程串行;解码器本身是**每连接一个 `Connection`**,实例间状态完全独立、可交错 push/poll(`two_connections_decode_interleaved_frames_independently`),产品宿主只需按连接分配线程/异步任务,无需改解码器;不内置线程池与 epoll;
 - 与 HTTP 示例共享同一 `handle_request`,治理语义零差异。
 
 ### 连接级解码器(`Connection`,M8d)

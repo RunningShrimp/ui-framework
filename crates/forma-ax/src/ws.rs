@@ -787,4 +787,27 @@ mod tests {
         conn.push(&bytes);
         assert!(conn.poll().is_err());
     }
+
+    #[test]
+    fn two_connections_decode_interleaved_frames_independently() {
+        let mask = [9u8, 8, 7, 6];
+        // A 的首片(清 FIN)与 B 的完整帧交错 push:B 不受 A 的半包影响。
+        let mut first_a = encode_masked_frame(Opcode::Text, b"hello ", mask);
+        first_a[0] &= 0x7F;
+        let frame_b = encode_masked_frame(Opcode::Text, b"other", [1, 2, 3, 4]);
+        let cont_a = encode_masked_frame(Opcode::Continuation, b"world", mask);
+
+        let mut a = Connection::new();
+        let mut b = Connection::new();
+        b.push(&frame_b);
+        a.push(&first_a);
+        assert_eq!(b.poll().unwrap(), Some(Event::Text("other".to_owned())));
+        assert_eq!(a.poll().unwrap(), None, "A 尚未收到续帧,不应产出事件");
+        a.push(&cont_a);
+        assert_eq!(
+            a.poll().unwrap(),
+            Some(Event::Text("hello world".to_owned()))
+        );
+        assert_eq!(b.poll().unwrap(), None);
+    }
 }
