@@ -1114,6 +1114,12 @@ fn resident_bytes() -> Option<u64> {
         return None;
     }
     let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    parse_rss_bytes(&text)
+}
+
+// 纯解析器独立成函数:两次读 smaps_rollup 之间 RSS 会漂移
+// (容器内实测出现过 0.5% 级抖动),等值断言天然竞态,只能测解析本身。
+fn parse_rss_bytes(text: &str) -> Option<u64> {
     let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
     let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
     kib.checked_mul(1024)
@@ -3341,14 +3347,15 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn resident_bytes_matches_proc_rss_line() {
-        let Some(bytes) = super::resident_bytes() else {
-            panic!("linux smaps_rollup must be readable");
-        };
-        let text = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
-        let line = text.lines().find(|l| l.starts_with("Rss:")).unwrap();
-        let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        assert_eq!(bytes, kib * 1024);
+    fn parse_rss_bytes_reads_rollup_format() {
+        let text = "Rss:  18920 kB\nPss:  12000 kB\n";
+        assert_eq!(super::parse_rss_bytes(text), Some(18920 * 1024));
+        assert_eq!(super::parse_rss_bytes("no rss line"), None);
+        assert_eq!(super::parse_rss_bytes("Rss: abc kB"), None);
+        // 真实文件可读且能解析(Linux 冒烟;数值不再做跨读断言)。
+        if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            assert!(super::parse_rss_bytes(&text).is_some());
+        }
     }
 
     #[test]
