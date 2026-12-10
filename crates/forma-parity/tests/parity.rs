@@ -276,6 +276,72 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
     );
 }
 
+/// 带内联标签的按钮面像素对拍:TS 侧 `button` 以 `background`/`color` 声明外观,
+/// Rust 侧用 `Button` 快捷件(强调色底 + 反色标签)。排版与对齐同源(对拍 M11)
+/// 后,文本叶子参与逐字节比较——此前像素对拍只覆盖定宽色块与单行标题。
+#[test]
+fn labeled_buttons_pixels_match_byte_for_byte() {
+    let ts = TsRuntime::new(200, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":200,"height":120,"padding":10,"gap":8}');
+        for (const name of ["保存", "删除"]) {
+            const btn = forma.createNode("button", '{"width":100,"height":40,"background":5}');
+            const label = forma.createNode("text", '{"role":"body","color":6}');
+            forma.setText(label, name);
+            forma.appendChild(btn, label);
+            forma.setAccessible(btn, "button", name);
+            forma.appendChild(root, btn);
+        }
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    let ts = ts.render().unwrap();
+
+    let tokens = DefaultPack.tokens();
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 120.0,
+    });
+    engine.backend = Box::new(CpuBackend::new(200, 120));
+    let button = |name: &str| Button::new(name).to_element().width(100.0).height(40.0);
+    let view = Element::column(8.0)
+        .padding(10.0)
+        .width(200.0)
+        .height(120.0)
+        .push(button("保存"))
+        .push(button("删除"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let rs = engine.capture_rgba().unwrap();
+
+    assert_eq!(ts.rgba.len(), rs.rgba.len(), "像素缓冲尺寸应一致");
+    assert!(
+        count_pixels(&ts, tokens.colors.accent) > 0,
+        "TS 侧按钮面应被绘制"
+    );
+    assert!(
+        count_pixels(&rs, tokens.colors.accent) > 0,
+        "Rust 侧按钮面应被绘制"
+    );
+    // 标签字形确有参与比较:反色文字像素落在按钮面之上。
+    assert!(
+        count_pixels(&ts, tokens.colors.on_accent) > 0,
+        "TS 侧按钮标签应被绘制"
+    );
+    assert!(
+        count_pixels(&rs, tokens.colors.on_accent) > 0,
+        "Rust 侧按钮标签应被绘制"
+    );
+    assert!(
+        first_diff(&ts, &rs).is_none(),
+        "像素应在首差异位置处一致,got {:?}",
+        first_diff(&ts, &rs)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // M2 对拍:滚动偏移 / 焦点 / 审批盾(EI-07)——三个「行为面」在同一契约下一致。
 // ---------------------------------------------------------------------------

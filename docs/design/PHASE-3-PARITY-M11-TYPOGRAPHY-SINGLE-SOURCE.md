@@ -100,12 +100,13 @@ pub enum Justify { #[default] Start, Center, End }             // justify_conten
 | `forma-rust-dsl` `mounted_controls_carry_alignment_into_layout_styles` | 挂载后输入框 `align_items = Center`,按钮另带 `justify_content = Center` |
 | 对拍 `overflow_shrinks_identically_on_both_frontends` | 收缩后两侧按钮矩形逐值相等;期望改为 `[10,10,100,20]` 与 `[10,38,100,19]`(行高 19.6,取整所致) |
 | 对拍 `text_editing_state_matches_on_both_frontends` | 光标四个分量逐亚像素一致;原先的 1px 纵向容差收紧为 0.01 |
+| 对拍 `labeled_buttons_pixels_match_byte_for_byte` | 带内联标签的按钮面逐字节相等:TS 侧 `button` 以 `background:5` 声明强调色底、标签 `color:6`,Rust 侧用 `Button` 快捷件;两侧另断言强调色底与反色标签像素确有绘制(排除空比较) |
 
 ## 4. 边界与登记
 
 - 默认 DLP 的正文行高是 19.6px,不是整数。字形基线落在小数像素上,光栅化结果由两端、两平台共同承担,对拍与跨平台门禁会兜住不一致;是否把行高取整到整像素属于排版规范决定,本里程碑不自行发明规则。
 - **作废留痕**:「光标纵向 1px 既有差异属已知布局差异、暂不处理」的口径——见 [对拍 M4 §4](PHASE-3-PARITY-M4-TEXT-EDITING.md) 与 `parity_m4_text.rs` 的原注释——自本里程碑起作废。作废原因:那 1px 不是行盒差异,而是 Forma-Rust `Input` 容器缺交叉轴居中对齐(§2.4);对齐同源后两侧值文本矩形相同,断言已收紧为逐亚像素一致。
-- 像素对拍范围是否可放宽:未验证,登记为后续项。
+- **像素对拍范围已放宽(原「是否可放宽:未验证,登记为后续项」的口径作废)**:排版与对齐同源后,带内联标签的按钮面参与逐字节比较并通过。此前像素对拍只覆盖定宽色块与单行标题;相等的前提是外层容器的 `padding` / `gap` 与按钮尺寸两侧同构,且 TS 侧以 `background` / `color` 显式声明外观(TS 的 `button` 默认无底色,`Button` 快捷件默认强调色底 + 反色标签)。
 
 ## 5. 门禁
 
