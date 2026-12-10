@@ -354,7 +354,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Audit(config) => {
             let output = audit::run_audit(&config)?;
-            Ok((output, EXIT_OK))
+            Ok((output.clone(), audit::exit_code(&output)))
         }
         Command::Docs(config) => {
             let output = docs::run_docs(&config)?;

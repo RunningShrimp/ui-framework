@@ -21,6 +21,10 @@
 
 - All 含三节标题;单一主题只含该节;未知主题拒绝;缺省即 All。
 
+## 3b. 更正留痕(M2 前哨,2026-12-11)
+
+M1 静态表把退出码写成 0/1/2/4 自造口径,与 ai-native §2.4 的 0–6 枚举(OK/RUNTIME_OR_ENV_ERROR/ARCH_OR_LINT_VIOLATION/ERGONOMIC_INVARIANT_FAIL/PERF_OR_BUDGET_REGRESSION/SECURITY_OR_HITL_BLOCKED/ESCALATION_REQUIRED)冲突;已按规范改写并同步 audit 违例退出码 1→3(见 PHASE-7-CLI-AUDIT-M1.md)。
+
 ## 4. 门禁
 
 fmt/clippy `-D warnings`/`cargo test --workspace` + podman Linux + kernel no_std。

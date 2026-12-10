@@ -19,6 +19,10 @@
 
 - 默认场景必触发 1 条 EI-01(小目标按钮);`min_target_px` 收紧到 8.0 时同一场景转 clean;`min_target_px=0` 被 validate 拒绝。
 
+## 3b. 更正留痕(2026-12-11)
+
+M1 曾将违例退出码设为 0(不区分)且 docs 速查表自造 1 usage 口径;规范 ai-native §2.4 明确 `3 = ERGONOMIC_INVARIANT_FAIL`。已改为:违例输出退出码 3(`audit::exit_code`),零违例 0。
+
 ## 4. 门禁
 
 fmt/clippy `-D warnings`/`cargo test --workspace` + podman Linux + kernel no_std。

@@ -77,6 +77,15 @@ pub fn run_audit(config: &AuditConfig) -> Result<String, FormaError> {
     Ok(out)
 }
 
+/// 违例时按 ai-native §2.4 返回退出码 3(`ERGONOMIC_INVARIANT_FAIL`),零违例 0。
+pub fn exit_code(output: &str) -> i32 {
+    if output.contains(" violations") {
+        crate::EXIT_ERGONOMIC
+    } else {
+        crate::EXIT_OK
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -101,5 +110,11 @@ mod tests {
     fn non_positive_floor_is_rejected() {
         let error = validate(&AuditConfig { min_target_px: 0.0 }).expect_err("must reject");
         assert!(error.contains("positive"));
+    }
+
+    #[test]
+    fn violation_output_maps_to_exit_three() {
+        assert_eq!(exit_code("audit: 5 checked, 1 violations\n"), 3);
+        assert_eq!(exit_code("audit: clean (5 checked)\n"), 0);
     }
 }

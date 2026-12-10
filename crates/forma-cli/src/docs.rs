@@ -49,8 +49,10 @@ pub fn run_docs(config: &DocsConfig) -> Result<String, FormaError> {
         out.push_str("  docs         本速查;docs [topic]\n");
     }
     if print_errors {
-        out.push_str("exit codes\n");
-        out.push_str("  0  ok\n  1  usage / audit violations\n  2  runtime\n  4  gate\n");
+        out.push_str("exit codes (ai-native §2.4)\n");
+        out.push_str("  0  OK\n  1  RUNTIME_OR_ENV_ERROR\n  2  ARCH_OR_LINT_VIOLATION\n");
+        out.push_str("  3  ERGONOMIC_INVARIANT_FAIL\n  4  PERF_OR_BUDGET_REGRESSION\n");
+        out.push_str("  5  SECURITY_OR_HITL_BLOCKED\n  6  ESCALATION_REQUIRED\n");
     }
     if print_constants {
         out.push_str("guardrail constants\n");
