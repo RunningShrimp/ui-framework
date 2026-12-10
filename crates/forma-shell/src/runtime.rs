@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use forma_engine::{FrameEngine, TickReport};
 use forma_kernel::{
-    CommandTree, FormaError, NativeBackdrop, NodeId, OsShellBridge, ReactiveGraph, Rect,
-    WindowChromeSpec,
+    CommandTree, EnvSignalSink, FormaError, NativeBackdrop, NodeId, OsShellBridge, ReactiveGraph,
+    Rect, WindowChromeSpec,
 };
 
 use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
@@ -53,6 +53,8 @@ pub struct ShellRuntime<S: Surface> {
     menu_root_label: Option<String>,
     // §5.2 合成器背景意图(E-M12f);无桥接时挂起,set_bridge 补推一次。
     pending_backdrop: Option<(Rect, f32, NativeBackdrop)>,
+    // §5.2 环境信号订阅意图(E-M12g);无桥接时置位待 set_bridge 补订阅(幂等)。
+    env_signals_subscribed: bool,
 }
 
 impl<S: Surface> ShellRuntime<S> {
@@ -66,6 +68,7 @@ impl<S: Surface> ShellRuntime<S> {
             bridge: None,
             menu_root_label: None,
             pending_backdrop: None,
+            env_signals_subscribed: false,
         }
     }
 
@@ -77,6 +80,19 @@ impl<S: Surface> ShellRuntime<S> {
         self.bridge = Some(bridge.clone());
         if let Some((region, radius, material)) = pending {
             bridge.attach_compositor_backdrop(region, radius, material);
+        }
+        // E-M12g:此前无桥接时记录的环境信号订阅意图,补订阅一次(幂等)。
+        if self.env_signals_subscribed {
+            bridge.subscribe_environment_signals(EnvSignalSink { attached: true });
+        }
+    }
+
+    /// 订阅环境信号(E-M12g,§5.2 / 自适应 §6.1):桥接在位即推送 `attached: true` 的
+    /// 接收槽;无桥接时仅记录订阅意图,待 `set_bridge` 补订阅。订阅成败回调在 M2 落地。
+    pub fn subscribe_environment_signals(&mut self) {
+        self.env_signals_subscribed = true;
+        if let Some(bridge) = &self.bridge {
+            bridge.subscribe_environment_signals(EnvSignalSink { attached: true });
         }
     }
 
@@ -629,6 +645,7 @@ mod tests {
         menus: std::sync::Mutex<Vec<String>>,
         chromes: std::sync::Mutex<Vec<String>>,
         backdrops: std::sync::Mutex<Vec<(forma_kernel::Rect, f32, forma_kernel::NativeBackdrop)>>,
+        env_sinks: std::sync::Mutex<Vec<forma_kernel::EnvSignalSink>>,
     }
     impl OsShellBridge for RecordingBridge {
         fn attach_compositor_backdrop(
@@ -661,7 +678,37 @@ mod tests {
         fn push_accesskit_update(&self, update: &forma_kernel::AccessKitTreeUpdate) {
             self.updates.lock().unwrap().push(update.serialized.clone());
         }
-        fn subscribe_environment_signals(&self, _sink: forma_kernel::EnvSignalSink) {}
+        fn subscribe_environment_signals(&self, sink: forma_kernel::EnvSignalSink) {
+            self.env_sinks.lock().unwrap().push(sink);
+        }
+    }
+
+    #[test]
+    fn environment_signals_subscribed_with_attached_sink_when_bridge_present() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime.subscribe_environment_signals();
+        assert_eq!(bridge.env_sinks.lock().unwrap().len(), 1);
+        assert!(bridge.env_sinks.lock().unwrap()[0].attached);
+    }
+
+    #[test]
+    fn environment_signals_intent_recorded_without_bridge() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.subscribe_environment_signals();
+        assert!(runtime.env_signals_subscribed);
+        assert!(runtime.bridge.is_none());
+    }
+
+    #[test]
+    fn environment_signals_subscribed_on_late_bridge() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.subscribe_environment_signals();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        assert_eq!(bridge.env_sinks.lock().unwrap().len(), 1);
+        assert!(bridge.env_sinks.lock().unwrap()[0].attached);
     }
 
     fn ime_runtime_with_focused_text() -> (ShellRuntime<crate::HeadlessShell>, WindowId, NodeId) {
@@ -1235,6 +1282,7 @@ mod tests {
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1253,6 +1301,7 @@ mod tests {
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.open(&window_spec()).unwrap();
@@ -1272,6 +1321,7 @@ mod tests {
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1292,6 +1342,7 @@ mod tests {
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
@@ -1311,6 +1362,7 @@ mod tests {
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
             backdrops: std::sync::Mutex::new(Vec::new()),
+            env_sinks: std::sync::Mutex::new(Vec::new()),
         })
     }
 
