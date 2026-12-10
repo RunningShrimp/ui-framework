@@ -132,6 +132,7 @@ impl<S: Surface> ShellRuntime<S> {
         let tick = window.engine.tick_with_inputs(graph, window.root, inputs)?;
         window.last_report = Some(tick.clone());
         Self::push_ime_caret_rect(self.bridge.as_ref(), &mut window.last_ime, &window.engine);
+        Self::push_accesskit_update(self.bridge.as_ref(), &mut window.engine.ax);
         Ok(tick)
     }
 
@@ -162,6 +163,23 @@ impl<S: Surface> ShellRuntime<S> {
                 *last_ime = None;
             }
             _ => {}
+        }
+    }
+
+    /// 把 P7 语义树增量(core-engine §4.1 P7)经桥接推给平台读屏(§5.2):
+    /// `take_tree_update` 无增量即跳过,有增量则按确定性 v1 线格式
+    /// (`TreeUpdate::encode`)打包;无桥接时零开销跳过。
+    fn push_accesskit_update(
+        bridge: Option<&Arc<dyn OsShellBridge>>,
+        ax: &mut forma_kernel::AccessibilityTree,
+    ) {
+        let Some(bridge) = bridge else {
+            return;
+        };
+        if let Some(update) = ax.take_tree_update() {
+            bridge.push_accesskit_update(&forma_kernel::AccessKitTreeUpdate {
+                serialized: update.encode(),
+            });
         }
     }
 
@@ -201,6 +219,7 @@ impl<S: Surface> ShellRuntime<S> {
                             &mut window.last_ime,
                             &window.engine,
                         );
+                        Self::push_accesskit_update(bridge.as_ref(), &mut window.engine.ax);
                     }
                     exit
                 }
@@ -565,6 +584,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingBridge {
         rects: std::sync::Mutex<Vec<forma_kernel::Rect>>,
+        updates: std::sync::Mutex<Vec<Vec<u8>>>,
     }
     impl OsShellBridge for RecordingBridge {
         fn sync_window_chrome(&self, _spec: &forma_kernel::WindowChromeSpec) {}
@@ -586,7 +606,9 @@ mod tests {
         fn update_ime_caret_rect(&self, rect: forma_kernel::Rect) {
             self.rects.lock().unwrap().push(rect);
         }
-        fn push_accesskit_update(&self, _update: &forma_kernel::AccessKitTreeUpdate) {}
+        fn push_accesskit_update(&self, update: &forma_kernel::AccessKitTreeUpdate) {
+            self.updates.lock().unwrap().push(update.serialized.clone());
+        }
         fn subscribe_environment_signals(&self, _sink: forma_kernel::EnvSignalSink) {}
     }
 
@@ -703,6 +725,106 @@ mod tests {
                 height: 0.0
             }
         );
+    }
+
+    // E-M12c:tick 后 P7 语义树增量经桥接推送(§4.1 P7 + §5.2)。
+    fn decode_v1_node(bytes: &[u8], i: &mut usize) -> forma_kernel::NodeId {
+        let index = u32::from_le_bytes(bytes[*i..*i + 4].try_into().unwrap());
+        let generation = u32::from_le_bytes(bytes[*i + 4..*i + 8].try_into().unwrap());
+        *i += 8;
+        forma_kernel::NodeId { index, generation }
+    }
+
+    fn decode_v1_focus(bytes: &[u8]) -> Option<forma_kernel::NodeId> {
+        let mut i = 1usize;
+        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4 + changed_n * 8;
+        let removed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4 + removed_n * 8;
+        assert_eq!(bytes[i], 1, "本测试均带焦点变更");
+        i += 1;
+        Some(decode_v1_node(bytes, &mut i))
+    }
+
+    #[test]
+    fn accesskit_update_pushed_with_changed_and_focus_after_tick() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let updates = bridge.updates.lock().unwrap();
+        assert_eq!(updates.len(), 1, "登记+焦点变更应合并为一个增量包");
+        let bytes = &updates[0];
+        assert_eq!(bytes[0], 1, "v1 线格式");
+        assert_eq!(decode_v1_focus(bytes), Some(text));
+    }
+
+    #[test]
+    fn accesskit_update_skipped_when_semantics_unchanged() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        assert_eq!(
+            bridge.updates.lock().unwrap().len(),
+            1,
+            "无语义变更的第二个 tick 不应再推"
+        );
+    }
+
+    #[test]
+    fn accesskit_update_reports_removed_nodes() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime.engine_mut(id).unwrap().ax.unregister(text).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let updates = bridge.updates.lock().unwrap();
+        assert_eq!(updates.len(), 2);
+        // 第二包:changed 0 + removed 1 + 无焦点变更。
+        let bytes = &updates[1];
+        let mut i = 1usize;
+        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4 + changed_n * 8;
+        let removed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        assert_eq!(removed_n, 1, "注销应进入 removed");
+        i += 4;
+        assert_eq!(decode_v1_node(bytes, &mut i), text);
     }
 
     /// 记录 resize 通知的后端桩(验证 §5.2 尺寸同步)。

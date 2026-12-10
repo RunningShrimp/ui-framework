@@ -217,6 +217,36 @@ pub struct TreeUpdate {
     pub focus: Option<NodeId>,
 }
 
+impl TreeUpdate {
+    /// 编码为确定性小端线格式(§5.2 桥接契约载荷;同输入恒同字节,
+    /// 无平台差异):v1 布局 = 版本字节 1 + changed 计数 u32 + 节点对
+    /// (index u32 + generation u32)* + removed 计数 u32 + 节点对* +
+    /// focus 存在字节 u8 + (存在时)节点对。
+    pub fn encode(&self) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        out.push(1);
+        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
+        for node in &self.changed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
+        for node in &self.removed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+        }
+        match self.focus {
+            None => out.push(0),
+            Some(node) => {
+                out.push(1);
+                out.extend_from_slice(&node.index.to_le_bytes());
+                out.extend_from_slice(&node.generation.to_le_bytes());
+            }
+        }
+        out
+    }
+}
+
 /// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
 ///
 /// 焦点不变量:焦点必须指向已注册节点;注销焦点节点时焦点自动清空。
@@ -672,5 +702,43 @@ mod tests {
         empty.insert(delete, ActionIntent::Destructive);
         assert_eq!(tree.sync_action_intents(&empty), 1);
         assert_eq!(tree.action_intent(save), Ok(ActionIntent::Primary));
+    }
+
+    #[test]
+    fn encode_is_deterministic_and_roundtrips() {
+        let mut tree = AccessibilityTree::default();
+        let a = nid(3, 7);
+        let b = nid(9, 2);
+        tree.register(a, Role::Button, "按钮").unwrap();
+        tree.register(b, Role::TextInput, "输入").unwrap();
+        tree.set_focus(Some(b)).unwrap();
+        let update = tree.take_tree_update().unwrap();
+        // 同输入恒同字节(确定性线格式)。
+        assert_eq!(update.encode(), update.encode());
+        // 测试本地按 v1 布局解码,验证载荷对称。
+        let bytes = update.encode();
+        assert_eq!(bytes[0], 1);
+        let mut i = 1usize;
+        let node_at = |i: &mut usize| {
+            let index = u32::from_le_bytes(bytes[*i..*i + 4].try_into().unwrap());
+            let generation = u32::from_le_bytes(bytes[*i + 4..*i + 8].try_into().unwrap());
+            *i += 8;
+            nid(u64::from(index), generation)
+        };
+        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
+        i += 4;
+        assert_eq!(changed_n, 2);
+        let mut seen = alloc::vec::Vec::new();
+        for _ in 0..changed_n {
+            seen.push(node_at(&mut i));
+        }
+        assert_eq!(seen, vec![a, b]);
+        let removed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        assert_eq!(removed_n, 0);
+        i += 4;
+        assert_eq!(bytes[i], 1);
+        i += 1;
+        assert_eq!(node_at(&mut i), b);
+        assert_eq!(i, bytes.len());
     }
 }
