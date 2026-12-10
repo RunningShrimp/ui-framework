@@ -150,6 +150,32 @@ pub fn backdrop_for_material(
     }
 }
 
+/// EI-02 自适应 Scrim 遮罩不透明度上限(实现护栏,非规范常量):
+/// 遮罩再浓也不能掩埋被保护的内容本身。
+pub const SCRIM_ALPHA_CEILING: f32 = 0.8;
+
+/// EI-02 自适应 Scrim 决策函数(platform-design-languages L333/L352):
+/// 实测 APCA 对比度 `measured_lc` 跌破目标 `target_lc` 时,按差额比例抬升
+/// 背板遮罩不透明度,直至实测拉回目标(L320 样例:`Lc 48` → 目标 75)。
+///
+/// - 达标 → 原样返回 `base_alpha`,不加雾;
+/// - 未达标 → `base + (上限 - base) × deficit_ratio`,clamp 到 `[0, 上限]`;
+/// - 对比度不可测(`measured_lc <= 0` 或 `target_lc <= 0`)→ 返回上限:
+///   EI-02 是可读性红线,不可测时宁可过保护;
+/// - `base_alpha < 0` 按 0 处理。纯函数、确定性;实测值与绘制由渲染管线接线(M2)。
+#[must_use]
+pub fn scrim_alpha_for(measured_lc: f32, target_lc: f32, base_alpha: f32) -> f32 {
+    if measured_lc <= 0.0 || target_lc <= 0.0 {
+        return SCRIM_ALPHA_CEILING;
+    }
+    if measured_lc >= target_lc {
+        return base_alpha.max(0.0);
+    }
+    let deficit_ratio = (target_lc - measured_lc) / target_lc;
+    let base = base_alpha.max(0.0);
+    (base + (SCRIM_ALPHA_CEILING - base) * deficit_ratio).clamp(0.0, SCRIM_ALPHA_CEILING)
+}
+
 /// 字面色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
 /// 自定义字面色不等于任何令牌色,于是不会被绑定,也就不随环境切换而变。
 ///
@@ -539,5 +565,46 @@ mod tests {
         let resolved = resolve_tokens_from(&tokens, MaterialTier::Solid);
         assert_eq!(resolved.get(ColorRole::Text)[3], 128);
         assert_eq!(resolved.get(ColorRole::Background)[3], 255);
+    }
+}
+
+#[cfg(test)]
+mod scrim_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{SCRIM_ALPHA_CEILING, scrim_alpha_for};
+
+    #[test]
+    fn meets_target_keeps_base_alpha() {
+        assert!((scrim_alpha_for(75.0, 75.0, 0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((scrim_alpha_for(80.0, 75.0, 0.2) - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn deficit_proportional_gain_l048_to_target075() {
+        // 样例(L320):实测 48、目标 75 → 明显加雾;60 的缺口小,雾更少。
+        let at48 = scrim_alpha_for(48.0, 75.0, 0.0);
+        let at60 = scrim_alpha_for(60.0, 75.0, 0.0);
+        assert!(at48 > at60, "larger deficit must gain more scrim");
+        // 差额比例 27/75 → alpha ≈ 0.36(0.8 × deficit),并留精确值护栏。
+        assert!((at48 - 0.8 * 27.0 / 75.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gain_monotonic_in_deficit_and_capped() {
+        let mut prev = -1.0;
+        for measured in [70.0, 60.0, 48.0, 20.0, 1.0] {
+            let a = scrim_alpha_for(measured, 75.0, 0.1);
+            assert!(a > prev, "monotonic in deficit at {measured}");
+            assert!(a <= SCRIM_ALPHA_CEILING);
+            prev = a;
+        }
+    }
+
+    #[test]
+    fn unmeasurable_backdrop_falls_to_ceiling() {
+        assert!((scrim_alpha_for(0.0, 75.0, 0.0) - SCRIM_ALPHA_CEILING).abs() < f32::EPSILON);
+        assert!((scrim_alpha_for(48.0, 0.0, 0.0) - SCRIM_ALPHA_CEILING).abs() < f32::EPSILON);
+        // 负 base 按零处理:达标时返回 0 而不是负值。
+        assert!((scrim_alpha_for(90.0, 75.0, -0.3).abs()) < f32::EPSILON);
     }
 }
