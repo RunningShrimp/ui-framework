@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_engine::{FrameEngine, TickReport};
-use forma_kernel::{CommandTree, FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect};
+use forma_kernel::{
+    CommandTree, FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect, WindowChromeSpec,
+};
 
 use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
@@ -73,7 +75,14 @@ impl<S: Surface> ShellRuntime<S> {
     pub fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         // E-M12d:窗口标题即当前菜单栏根标签(macOS 全局菜单首项);此后 attach 推给桥接。
         self.menu_root_label = Some(spec.title.clone());
-        self.shell.open(spec)
+        let id = self.shell.open(spec)?;
+        // E-M12e:chrome 属于窗口本身,归属 open 时点(菜单栏是应用级,随 attach 推)。
+        if let Some(bridge) = &self.bridge {
+            bridge.sync_window_chrome(&WindowChromeSpec {
+                title: spec.title.clone(),
+            });
+        }
+        Ok(id)
     }
 
     /// 附着引擎与根节点到已打开窗口;视口取自窗口当前尺寸(size × scale 亦不混用,
@@ -594,9 +603,12 @@ mod tests {
         rects: std::sync::Mutex<Vec<forma_kernel::Rect>>,
         updates: std::sync::Mutex<Vec<Vec<u8>>>,
         menus: std::sync::Mutex<Vec<String>>,
+        chromes: std::sync::Mutex<Vec<String>>,
     }
     impl OsShellBridge for RecordingBridge {
-        fn sync_window_chrome(&self, _spec: &forma_kernel::WindowChromeSpec) {}
+        fn sync_window_chrome(&self, spec: &forma_kernel::WindowChromeSpec) {
+            self.chromes.lock().unwrap().push(spec.title.clone());
+        }
         fn attach_compositor_backdrop(
             &self,
             _region: forma_kernel::Rect,
@@ -1185,6 +1197,41 @@ mod tests {
         assert!(matches!(err, FormaError::InvalidOperation { .. }));
     }
 
+    /// E-M12e:open 时桥接在位 → 窗口 chrome(标题)恰好推送一次。
+    #[test]
+    fn window_chrome_synced_to_bridge_on_open() {
+        let bridge = Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.set_bridge(bridge.clone());
+        runtime.open(&window_spec()).unwrap();
+        let chromes = bridge.chromes.lock().unwrap();
+        assert_eq!(chromes.len(), 1, "窗口 chrome 应恰推送一次");
+        assert_eq!(chromes[0], "主窗", "chrome 标题应取窗口标题");
+    }
+
+    /// E-M12e:桥接后置(open 之后才 set_bridge)→ 不追溯推送窗口 chrome。
+    #[test]
+    fn window_chrome_not_synced_without_bridge_at_open() {
+        let bridge = Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.open(&window_spec()).unwrap();
+        runtime.set_bridge(bridge.clone());
+        assert!(
+            bridge.chromes.lock().unwrap().is_empty(),
+            "open 时无桥接则不应有 chrome 推送"
+        );
+    }
+
     /// E-M12d:attach 时桥接在位 → 菜单栏根标签(窗口标题)恰好推送一次。
     #[test]
     fn menu_bar_synced_to_bridge_on_attach() {
@@ -1192,6 +1239,7 @@ mod tests {
             rects: std::sync::Mutex::new(Vec::new()),
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1210,6 +1258,7 @@ mod tests {
             rects: std::sync::Mutex::new(Vec::new()),
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
