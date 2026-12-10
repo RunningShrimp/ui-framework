@@ -22,6 +22,10 @@ pub const MIN_FOCUS_RING_CONTRAST: f32 = 3.0;
 pub const MIN_LINE_HEIGHT_RATIO: f32 = 1.4;
 /// 焦点环宽度(px,规范 ≥2)。
 pub const FOCUS_RING_WIDTH_PX: f32 = 2.0;
+/// 正文 APCA Lc 下限(规范 L573:正文 `Lc ≥ 75`)。
+pub const MIN_TEXT_APCA_LC: f32 = 75.0;
+/// 大文本 APCA Lc 下限(规范 L573:大字 `Lc ≥ 60`)。
+pub const MIN_LARGE_TEXT_APCA_LC: f32 = 60.0;
 
 /// 一条人体工学违例(精确到节点,供「错误即 Prompt」自愈)。
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +83,84 @@ impl ErgonomicsReport {
     }
 }
 
+/// 单个文本节点的对比度实测(EI-02 双算法;AX-M14)。
+///
+/// 取色口径与审计一致:文字色取节点自身颜色,背景色取最近的带色祖先。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextContrast {
+    /// WCAG 2.2 对比度比值。
+    pub ratio: f32,
+    /// WCAG 下限(按字号取正文或大文本)。
+    pub min_ratio: f32,
+    /// APCA Lc(带符号:正值为深色字浅色底;判定取绝对值)。
+    pub lc: f32,
+    /// APCA Lc 下限。
+    pub min_lc: f32,
+}
+
+impl TextContrast {
+    /// WCAG 与 APCA 是否同时达标(规范 L573:双算法都要过)。
+    #[must_use]
+    pub fn passes(&self) -> bool {
+        self.ratio >= self.min_ratio && self.lc.abs() >= self.min_lc
+    }
+}
+
+/// APCA 对比度 `L_c`(0.0.98G-4g 常量;规范 L573 的 Lc 口径)。
+///
+/// 校验值:黑字白底 `≈ 106`,白字黑底 `≈ -108`,同色为 `0`。
+#[must_use]
+pub fn apca_lc(text: [u8; 4], bg: [u8; 4]) -> f32 {
+    let (y_text, y_bg) = (apca_y(text), apca_y(bg));
+    if y_bg > y_text {
+        // 深色字浅色底。
+        let sapc = (y_bg.powf(0.56) - y_text.powf(0.57)) * 1.14;
+        if sapc < 0.027 {
+            return 0.0;
+        }
+        (sapc - 0.027) * 100.0
+    } else if y_text > y_bg {
+        // 浅色字深色底(结果为负)。
+        let sapc = (y_bg.powf(0.65) - y_text.powf(0.62)) * 1.14;
+        if sapc > -0.026 {
+            return 0.0;
+        }
+        (sapc + 0.026) * 100.0
+    } else {
+        0.0
+    }
+}
+
+/// APCA 感知亮度 Y(通道指数 2.4 + 暗端软钳位)。
+fn apca_y(rgba: [u8; 4]) -> f32 {
+    let lin = |c: u8| (f32::from(c) / 255.0).powf(2.4);
+    let mut y = 0.212_672_9 * lin(rgba[0]) + 0.715_152_2 * lin(rgba[1]) + 0.072_175 * lin(rgba[2]);
+    if y < 0.022 {
+        y += (0.022 - y).powf(1.414);
+    }
+    y
+}
+
+/// 文本节点的对比度实测;节点无叶文本、无文字色或找不到带色祖先时返回 `None`。
+#[must_use]
+pub fn text_contrast(engine: &FrameEngine, node: NodeId) -> Option<TextContrast> {
+    let leaf = engine.leaf_texts.get(&node)?;
+    let text_color = engine.colors.get(&node).copied()?;
+    let bg = nearest_fill(engine, node)?;
+    let large = leaf.font_size >= LARGE_TEXT_PX;
+    let (min_ratio, min_lc) = if large {
+        (MIN_LARGE_TEXT_CONTRAST, MIN_LARGE_TEXT_APCA_LC)
+    } else {
+        (MIN_TEXT_CONTRAST, MIN_TEXT_APCA_LC)
+    };
+    Some(TextContrast {
+        ratio: contrast_ratio(text_color, bg),
+        min_ratio,
+        lc: apca_lc(text_color, bg),
+        min_lc,
+    })
+}
+
 /// 以精密指针下限(24px)审计。
 #[must_use]
 pub fn audit(engine: &FrameEngine) -> ErgonomicsReport {
@@ -126,26 +208,18 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
                 });
             }
         }
-        // EI-02:文本对比度。
-        if let Some(leaf) = engine.leaf_texts.get(&node)
-            && let Some(text_color) = engine.colors.get(&node).copied()
-            && let Some(bg) = nearest_fill(engine, node)
+        // EI-02:文本对比度(WCAG 2.2 与 APCA Lc 双算法,任一不达标即违例)。
+        if let Some(contrast) = text_contrast(engine, node)
+            && !contrast.passes()
         {
-            let ratio = contrast_ratio(text_color, bg);
-            let threshold = if leaf.font_size >= LARGE_TEXT_PX {
-                MIN_LARGE_TEXT_CONTRAST
-            } else {
-                MIN_TEXT_CONTRAST
-            };
-            if ratio < threshold {
-                report.violations.push(ErgonomicsViolation {
-                    invariant: "EI-02",
-                    node,
-                    message: format!(
-                        "文本对比度 {ratio:.2}:1 低于 {threshold:.1}:1(正文 {MIN_TEXT_CONTRAST}:1 / 大文本 {MIN_LARGE_TEXT_CONTRAST}:1)"
-                    ),
-                });
-            }
+            report.violations.push(ErgonomicsViolation {
+                invariant: "EI-02",
+                node,
+                message: format!(
+                    "文本对比度 WCAG {:.2}:1(需 ≥{:.1}:1)/ APCA Lc {:.0}(需 ≥{:.0})",
+                    contrast.ratio, contrast.min_ratio, contrast.lc, contrast.min_lc
+                ),
+            });
         }
         // EI-03:行高比。
         if let Some(leaf) = engine.leaf_texts.get(&node)
@@ -415,5 +489,107 @@ mod tests {
         let json = audit(&engine).to_json();
         assert!(json.contains("\"EI-01\""), "JSON 必须含不变量编号: {json}");
         assert!(json.contains("\"checked\""), "JSON 必须含 checked: {json}");
+    }
+
+    /// 白底上一段指定字号与颜色的文本;返回 `(engine, text)`。
+    fn engine_with_text(font_size: f32, text_color: [u8; 4]) -> (FrameEngine, NodeId) {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.colors.insert(root, [255, 255, 255, 255]);
+        engine.colors.insert(text, text_color);
+        engine.ax.register(root, Role::Generic, "Card").unwrap();
+        engine.ax.register(text, Role::Text, "body").unwrap();
+        engine.leaf_texts.insert(
+            text,
+            LeafText {
+                spans: Vec::new(),
+                content: "body".to_owned(),
+                font_size,
+                weight: 400,
+                line_height_px: Some(font_size * 1.5),
+                multiline: false,
+            },
+        );
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+        (engine, text)
+    }
+
+    #[test]
+    fn apca_black_on_white_is_about_106() {
+        let lc = apca_lc([0, 0, 0, 255], [255, 255, 255, 255]);
+        assert!((lc - 106.0).abs() < 0.5, "黑字白底 Lc 应约 106,实测 {lc}");
+    }
+
+    #[test]
+    fn apca_white_on_black_is_about_minus_108() {
+        let lc = apca_lc([255, 255, 255, 255], [0, 0, 0, 255]);
+        assert!((lc + 108.0).abs() < 0.5, "白字黑底 Lc 应约 -108,实测 {lc}");
+    }
+
+    #[test]
+    fn apca_same_color_is_zero() {
+        let gray = [90, 90, 90, 255];
+        assert_eq!(apca_lc(gray, gray), 0.0);
+    }
+
+    #[test]
+    fn ei02_flags_text_that_passes_wcag_but_fails_apca() {
+        // #767676 是 WCAG AA(4.54:1)刚好达标的浅灰,但 APCA Lc 约 71.6,低于正文红线 75。
+        let (engine, text) = engine_with_text(14.0, [118, 118, 118, 255]);
+        let contrast = text_contrast(&engine, text).unwrap();
+        assert!(contrast.ratio > 4.5 && contrast.ratio < 4.6);
+        assert!(!contrast.passes());
+        let report = audit(&engine);
+        let violation = match report
+            .violations
+            .iter()
+            .find(|v| v.invariant == "EI-02" && v.node == text)
+        {
+            Some(violation) => violation,
+            None => panic!("必须报 EI-02: {report:?}"),
+        };
+        assert_eq!(
+            violation.message,
+            "文本对比度 WCAG 4.54:1(需 ≥4.5:1)/ APCA Lc 72(需 ≥75)"
+        );
+    }
+
+    #[test]
+    fn large_text_uses_lower_apca_threshold() {
+        // #808080:WCAG 3.95:1、Lc 约 66.6;24px 大字双项达标,14px 正文双项不足。
+        let gray = [128, 128, 128, 255];
+        let (large_engine, large) = engine_with_text(24.0, gray);
+        let large_contrast = text_contrast(&large_engine, large).unwrap();
+        assert_eq!(
+            (large_contrast.min_ratio, large_contrast.min_lc),
+            (3.0, 60.0)
+        );
+        assert!(large_contrast.passes());
+        let (body_engine, body) = engine_with_text(14.0, gray);
+        let body_contrast = text_contrast(&body_engine, body).unwrap();
+        assert_eq!((body_contrast.min_ratio, body_contrast.min_lc), (4.5, 75.0));
+        assert!(!body_contrast.passes());
+    }
+
+    #[test]
+    fn text_contrast_is_none_without_text_or_fill() {
+        let (mut engine, text) = engine_with_text(14.0, [0, 0, 0, 255]);
+        // 祖先失去带色:背景不可知,不参与对比度判定。
+        engine.colors.clear();
+        engine.colors.insert(text, [0, 0, 0, 255]);
+        assert!(text_contrast(&engine, text).is_none());
+        // 节点没有叶文本:同样不可算。
+        let (mut plain_engine, _text) = engine_with_text(14.0, [0, 0, 0, 255]);
+        let fresh = plain_engine.tree.create_node();
+        assert!(text_contrast(&plain_engine, fresh).is_none());
     }
 }

@@ -12,13 +12,16 @@ pub mod actions;
 pub mod audit;
 pub mod governance;
 pub mod http;
+mod overlay;
 pub mod server;
 pub mod transport;
 pub mod typography;
 pub mod ws;
 
 pub use actions::{ActionHandler, UiActionRegistry};
-pub use audit::{ErgonomicsReport, ErgonomicsViolation, audit, audit_with};
+pub use audit::{
+    ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
+};
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
     params_digest,

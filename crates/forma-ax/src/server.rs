@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use forma_engine::EngineInput;
-use forma_kernel::compact::{CompactDiff, CompactProjector};
+use forma_engine::{EngineInput, FrameEngine};
+use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
 use forma_kernel::{
     AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource,
-    NodeArena, NodeId, PayloadValue, RenderBackend, RiskTier,
+    NodeArena, NodeId, PayloadValue, PixelBuffer, Rect, RenderBackend, RiskTier,
 };
 use forma_layout::Point;
 
@@ -116,8 +116,8 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_CAPTURE_FRAME,
-                "Capture the current frame as a PNG (base64) for visual verification; ReadOnly.",
-                r#"{"type":"object","properties":{"format":{"type":"string"}}}"#,
+                "Capture the current frame as a PNG (base64) for visual verification; optional region=\"@eN\" crop and overlay=\"hit_rects,apca\" diagnostics; ReadOnly.",
+                r#"{"type":"object","properties":{"region":{"type":"string"},"overlay":{"type":"string"},"format":{"type":"string"}}}"#,
                 RiskTier::ReadOnly,
             ),
             tool_spec(
@@ -428,6 +428,28 @@ fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaErr
         PayloadValue::Str(format!("{:?}", entry.states)),
     );
     out.insert("focusable".into(), PayloadValue::Bool(entry.focusable));
+    // 文本节点附带对比度实测(规范 L217「APCA 对比度」;AX-M14 单一出口)。
+    if let Some(contrast) = crate::audit::text_contrast(ctx.engine, entry.node) {
+        let mut values = BTreeMap::new();
+        values.insert(
+            "lc".into(),
+            PayloadValue::Num(round_to(f64::from(contrast.lc), 10.0)),
+        );
+        values.insert(
+            "min_lc".into(),
+            PayloadValue::Num(f64::from(contrast.min_lc)),
+        );
+        values.insert(
+            "ratio".into(),
+            PayloadValue::Num(round_to(f64::from(contrast.ratio), 100.0)),
+        );
+        values.insert(
+            "min_ratio".into(),
+            PayloadValue::Num(f64::from(contrast.min_ratio)),
+        );
+        values.insert("pass".into(), PayloadValue::Bool(contrast.passes()));
+        out.insert("contrast".into(), PayloadValue::Map(values));
+    }
     if let Some(layout) = ctx.engine.cache.final_layout(entry.node) {
         let mut bounds = BTreeMap::new();
         bounds.insert(
@@ -733,19 +755,273 @@ fn audit_ergonomics(
     Ok(PayloadValue::Map(out))
 }
 
-fn capture_frame(
+/// `capture_frame` 的请求参数(AX-M14 详设 §3.1)。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CaptureRequest {
+    /// `region="@eN"`:只裁剪该锚点的命中盒及其四周。
+    region: Option<u32>,
+    /// 请求了 `overlay=hit_rects`。
+    hit_rects: bool,
+    /// 请求了 `overlay=apca`。
+    apca: bool,
+}
+
+impl CaptureRequest {
+    /// 解析并校验参数;错误消息即修复提示(详设 §3.6)。
+    fn parse(map: &BTreeMap<String, PayloadValue>) -> Result<Self, FormaError> {
+        let mut request = Self::default();
+        match map.get("region") {
+            None => {}
+            Some(PayloadValue::Str(region)) => {
+                request.region = Some(
+                    region
+                        .strip_prefix("@e")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .ok_or_else(|| {
+                            denied(format!("invalid `region` `{region}` (expected `@eN`)"))
+                        })?,
+                );
+            }
+            Some(_) => return Err(denied("`region` must be \"@eN\"")),
+        }
+        match map.get("overlay") {
+            None => {}
+            Some(PayloadValue::Str(overlay)) => {
+                for token in overlay.split(',').map(str::trim) {
+                    match token {
+                        "" => {}
+                        "hit_rects" => request.hit_rects = true,
+                        "apca" => request.apca = true,
+                        other => {
+                            return Err(denied(format!(
+                                "unknown overlay `{other}` (expected hit_rects, apca)"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(_) => return Err(denied("`overlay` must be a string")),
+        }
+        match map.get("format") {
+            None => {}
+            Some(PayloadValue::Str(format)) if format == "png" => {}
+            Some(_) => return Err(denied("`format` supports png only")),
+        }
+        Ok(request)
+    }
+}
+
+/// 局部裁剪四周的外扩像素(详设 §3.2;与 EI-01 最小间距 8dp 同量级)。
+const CAPTURE_REGION_PADDING_PX: i32 = 8;
+/// 摘要里 `apca` 的条数上限(详设 §3.5)。
+const CAPTURE_SUMMARY_MAX_ITEMS: usize = 8;
+
+/// 局部裁剪区(视口坐标)。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CropRect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+impl CropRect {
+    /// 视口坐标矩形是否与裁剪区相交。
+    fn intersects(&self, rect: [i32; 4]) -> bool {
+        let [x, y, w, h] = rect;
+        x < self.x + self.width && x + w > self.x && y < self.y + self.height && y + h > self.y
+    }
+}
+
+/// 一条文本对比度标注(矩形为视口坐标)。
+#[derive(Debug, Clone, PartialEq)]
+struct ApcaMark {
+    /// 文本叶子。
+    node: NodeId,
+    /// 叶子矩形的裁剪区局部坐标。
+    rect: [i32; 4],
+    /// 最近的已发布祖先锚点。
+    anchor: Option<u32>,
+    /// 叶子文本的前 12 个字符。
+    text: String,
+    /// 对比度实测。
+    contrast: crate::audit::TextContrast,
+}
+
+/// `region="@eN"` 的裁剪区:命中盒四周外扩后与视口求交;交集为空即拒绝,
+/// 不回退成整帧(回退会让调用方误以为拿到的是局部图)。
+fn crop_rect(engine: &FrameEngine, node: NodeId, eid: u32) -> Result<CropRect, FormaError> {
+    let viewport_width = i32::from(engine.viewport.width.max(1.0) as u16);
+    let viewport_height = i32::from(engine.viewport.height.max(1.0) as u16);
+    engine
+        .hit_rect(node)
+        .map(|[x, y, w, h]| {
+            let left = (x - CAPTURE_REGION_PADDING_PX).clamp(0, viewport_width);
+            let top = (y - CAPTURE_REGION_PADDING_PX).clamp(0, viewport_height);
+            let right = (x + w + CAPTURE_REGION_PADDING_PX).clamp(0, viewport_width);
+            let bottom = (y + h + CAPTURE_REGION_PADDING_PX).clamp(0, viewport_height);
+            CropRect {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+            }
+        })
+        .filter(|crop| crop.width > 0 && crop.height > 0)
+        .ok_or_else(|| denied(format!("`region` `@e{eid}` is outside the viewport")))
+}
+
+/// 文本叶子最近的已发布锚点(逐级向上找)。
+fn nearest_anchor(snapshot: &CompactSnapshot, tree: &NodeArena, node: NodeId) -> Option<u32> {
+    let mut current = tree.parent(node).ok().flatten();
+    while let Some(parent) = current {
+        if let Some(entry) = snapshot.nodes.iter().find(|entry| entry.node == parent) {
+            return Some(entry.eid);
+        }
+        current = tree.parent(parent).ok().flatten();
+    }
+    None
+}
+
+/// 裁剪区内可算对比度的文本叶子标注;失败项排前,组内按节点序(详设 §3.5)。
+fn apca_marks(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaMark> {
+    let snapshot = ctx.engine.compact_snapshot();
+    let mut marks: Vec<ApcaMark> = Vec::new();
+    for (&node, leaf) in ctx.engine.leaf_texts.iter() {
+        if leaf.content.is_empty() {
+            continue;
+        }
+        let Some(contrast) = crate::audit::text_contrast(ctx.engine, node) else {
+            continue;
+        };
+        let Some(rect) = ctx.engine.hit_rect(node) else {
+            continue;
+        };
+        if crop.is_some_and(|crop| !crop.intersects(rect)) {
+            continue;
+        }
+        let origin = crop.map_or([0; 2], |crop| [crop.x, crop.y]);
+        marks.push(ApcaMark {
+            node,
+            rect: [rect[0] - origin[0], rect[1] - origin[1], rect[2], rect[3]],
+            anchor: nearest_anchor(&snapshot, &ctx.engine.tree, node),
+            text: leaf.content.chars().take(12).collect(),
+            contrast,
+        });
+    }
+    // 叶子表按节点序遍历,稳定排序后失败项在前、组内保持节点序。
+    marks.sort_by_key(|mark| mark.contrast.passes());
+    marks
+}
+
+/// 把诊断标注画在回读出的像素副本上(不进场景帧;详设 §3.3)。
+fn paint_overlay(
+    buffer: &mut PixelBuffer,
+    crop: Option<CropRect>,
+    hit_rects: &[[i32; 4]],
+    marks: &[ApcaMark],
+) {
+    let (origin_x, origin_y) = crop.map_or((0, 0), |crop| (crop.x, crop.y));
+    for [x, y, w, h] in hit_rects {
+        crate::overlay::stroke_rect(
+            buffer,
+            x - origin_x,
+            y - origin_y,
+            *w,
+            *h,
+            crate::overlay::HIT_RECT_RGBA,
+        );
+    }
+    for mark in marks {
+        let lc = mark.contrast.lc.abs();
+        let color = if !mark.contrast.passes() {
+            crate::overlay::APCA_FAIL_RGBA
+        } else if lc < crate::audit::MIN_TEXT_APCA_LC {
+            crate::overlay::APCA_LARGE_ONLY_RGBA
+        } else {
+            crate::overlay::APCA_PASS_RGBA
+        };
+        let [x, y, w, h] = mark.rect;
+        crate::overlay::stroke_rect(buffer, x, y, w, h, color);
+        crate::overlay::draw_tag(
+            buffer,
+            x + 1,
+            y + 1,
+            &format!("{}", mark.contrast.lc.round() as i32),
+        );
+    }
+}
+
+/// 保留 `factor` 位小数(10 = 一位,100 = 两位);在 f64 上舍入,
+/// 避免 `f32` 的表示误差经序列化变成一长串尾数。
+fn round_to(value: f64, factor: f64) -> f64 {
+    (value * factor).round() / factor
+}
+
+/// 一次截图光栅化的中间结果(像素 + 叠加层数据);`capture_frame` 负责编码与摘要。
+struct CapturedPixels {
+    buffer: PixelBuffer,
+    hit_rects: Vec<[i32; 4]>,
+    marks: Vec<ApcaMark>,
+}
+
+/// 光栅化整帧或局部裁剪区,并把诊断叠加层画在回读出的像素副本上。
+fn capture_pixels(
     ctx: &mut AxContext<'_>,
-    _payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
+    request: &CaptureRequest,
+) -> Result<CapturedPixels, FormaError> {
     let width = ctx.engine.viewport.width.max(1.0) as u16;
     let height = ctx.engine.viewport.height.max(1.0) as u16;
+    let crop = match request.region {
+        Some(eid) => Some(crop_rect(ctx.engine, node_for_eid(ctx, eid)?, eid)?),
+        None => None,
+    };
+    let hit_rects: Vec<[i32; 4]> = if request.hit_rects {
+        ctx.engine
+            .compact_snapshot()
+            .nodes
+            .iter()
+            .filter(|entry| entry.role.is_interactive())
+            .filter_map(|entry| entry.hit_rect)
+            .filter(|rect| crop.is_none_or(|crop| crop.intersects(*rect)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let marks = if request.apca {
+        apca_marks(ctx, crop)
+    } else {
+        Vec::new()
+    };
+
     let mut backend = CpuBackend::new(width, height);
     let scene = ctx.engine.record_scene(ctx.root)?;
     backend.submit_frame(&scene)?;
-    let buffer = backend.readback_rgba(None)?;
-    let png = crate::encode_png(&buffer)?;
+    let region = crop.map(|crop| Rect {
+        x: crop.x as f32,
+        y: crop.y as f32,
+        width: crop.width as f32,
+        height: crop.height as f32,
+    });
+    let mut buffer = backend.readback_rgba(region)?;
+    paint_overlay(&mut buffer, crop, &hit_rects, &marks);
+    Ok(CapturedPixels {
+        buffer,
+        hit_rects,
+        marks,
+    })
+}
+
+/// 取整帧或 `region="@eN"` 局部裁剪的 PNG;可选诊断叠加层与摘要(AX-M14)。
+fn capture_frame(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let request = CaptureRequest::parse(as_map(payload)?)?;
+    let captured = capture_pixels(ctx, &request)?;
+    let png = crate::encode_png(&captured.buffer)?;
     let data = crate::base64_encode(&png);
-    Ok(PayloadValue::Map(BTreeMap::from([
+    let mut out: BTreeMap<String, PayloadValue> = BTreeMap::from([
         ("type".to_string(), PayloadValue::Str("image".into())),
         (
             "mimeType".to_string(),
@@ -754,13 +1030,58 @@ fn capture_frame(
         ("data".to_string(), PayloadValue::Str(data)),
         (
             "width".to_string(),
-            PayloadValue::Num(f64::from(buffer.width)),
+            PayloadValue::Num(f64::from(captured.buffer.width)),
         ),
         (
             "height".to_string(),
-            PayloadValue::Num(f64::from(buffer.height)),
+            PayloadValue::Num(f64::from(captured.buffer.height)),
         ),
-    ])))
+    ]);
+    if let Some(eid) = request.region {
+        out.insert("region".into(), PayloadValue::Str(format!("@e{eid}")));
+    }
+    if request.hit_rects || request.apca {
+        let names: Vec<&str> = [
+            request.hit_rects.then_some("hit_rects"),
+            request.apca.then_some("apca"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.insert("overlay".into(), PayloadValue::Str(names.join(",")));
+    }
+    if request.hit_rects {
+        out.insert(
+            "hit_rects".into(),
+            PayloadValue::Num(captured.hit_rects.len() as f64),
+        );
+    }
+    if request.apca {
+        let shown = captured.marks.len().min(CAPTURE_SUMMARY_MAX_ITEMS);
+        let items: Vec<serde_json::Value> = captured.marks[..shown]
+            .iter()
+            .map(|mark| {
+                serde_json::json!({
+                    "anchor": mark.anchor.map(|eid| format!("@e{eid}")),
+                    "text": mark.text,
+                    "lc": round_to(f64::from(mark.contrast.lc), 10.0),
+                    "min": f64::from(mark.contrast.min_lc),
+                    "pass": mark.contrast.passes(),
+                })
+            })
+            .collect();
+        out.insert(
+            "apca".into(),
+            PayloadValue::Str(serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_owned())),
+        );
+        if captured.marks.len() > shown {
+            out.insert(
+                "apca_truncated".into(),
+                PayloadValue::Num((captured.marks.len() - shown) as f64),
+            );
+        }
+    }
+    Ok(PayloadValue::Map(out))
 }
 
 fn count_nodes(tree: &NodeArena, root: NodeId) -> u32 {
@@ -1869,6 +2190,481 @@ mod tests {
         // 视口右下角未被任何节点覆盖:Pixmap 初始为零(全透明)。
         let corner = (199 * 200 + 199) as usize * 4;
         assert_eq!(buffer.rgba[corner + 3], 0);
+    }
+
+    // ---- AX-M14:capture_frame 的 region 裁剪、overlay 诊断层与摘要 ----
+
+    fn sized(id: NodeId, w: f32, h: f32) -> (NodeId, forma_layout::Style) {
+        (
+            id,
+            forma_layout::Style {
+                size: forma_layout::Size {
+                    width: forma_layout::Dimension::length(w),
+                    height: forma_layout::Dimension::length(h),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+    }
+
+    /// 带一个文本叶子的夹具:`(engine, root, leaf)`;根为白底并注册为按钮锚点,
+    /// 叶子 `80×20` 位于 `(0,0)`、文字色 `text_color`。
+    fn text_tree(text_color: [u8; 4], font_size: f32) -> (FrameEngine, NodeId, NodeId) {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        let leaf = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, leaf, InsertPos::Append)
+            .unwrap();
+        for (id, style) in [sized(root, 100.0, 40.0), sized(leaf, 80.0, 20.0)] {
+            engine.styles.insert(id, style);
+        }
+        engine.colors.insert(root, [255, 255, 255, 255]);
+        engine.colors.insert(leaf, text_color);
+        engine.ax.register(root, Role::Button, "面板").unwrap();
+        engine.set_leaf_text(leaf, "警告标签", font_size, 400, Some(font_size * 1.5));
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        (engine, root, leaf)
+    }
+
+    fn call_capture(
+        server: &mut AxServer,
+        engine: &mut FrameEngine,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        pairs: &[(&str, PayloadValue)],
+    ) -> Result<PayloadValue, FormaError> {
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut ctx = AxContext {
+            graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        server.call(&mut ctx, TOOL_CAPTURE_FRAME, &map(pairs))
+    }
+
+    /// 直接取叠加后的像素(不经 PNG 编码),供像素断言。
+    fn capture_buffer(
+        engine: &mut FrameEngine,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        pairs: &[(&str, PayloadValue)],
+    ) -> CapturedPixels {
+        let payload = map(pairs);
+        let PayloadValue::Map(request) = &payload else {
+            panic!("object expected");
+        };
+        let request = CaptureRequest::parse(request).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut ctx = AxContext {
+            graph,
+            engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        capture_pixels(&mut ctx, &request).unwrap()
+    }
+
+    fn px(buffer: &PixelBuffer, x: i32, y: i32) -> [u8; 4] {
+        let index = (y as usize * buffer.width as usize + x as usize) * 4;
+        buffer.rgba[index..index + 4].try_into().unwrap()
+    }
+
+    fn denied_reason(result: Result<PayloadValue, FormaError>) -> String {
+        match result {
+            Err(FormaError::CapabilityDenied { reason, .. }) => reason,
+            other => panic!("CapabilityDenied expected, got {other:?}"),
+        }
+    }
+
+    fn num(map: &BTreeMap<String, PayloadValue>, key: &str) -> f64 {
+        match map.get(key) {
+            Some(PayloadValue::Num(n)) => *n,
+            other => panic!("`{key}` should be a number, got {other:?}"),
+        }
+    }
+
+    fn str<'a>(map: &'a BTreeMap<String, PayloadValue>, key: &str) -> &'a str {
+        match map.get(key) {
+            Some(PayloadValue::Str(s)) => s,
+            other => panic!("`{key}` should be a string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capture_frame_region_crops_with_padding() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        let a = engine.tree.children(root).unwrap()[0];
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.ax.register(a, Role::Button, "A").unwrap();
+        engine.ax.register(b, Role::Button, "B").unwrap();
+        engine.colors.insert(b, [0, 0, 255, 255]);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        // b 位于 [50,0,50,50]:四周外扩 8 得 [42,-8,66,66],上边被视口夹住。
+        let pixels = capture_buffer(
+            &mut engine,
+            &graph,
+            root,
+            &[("region", PayloadValue::Str("@e3".into()))],
+        );
+        assert_eq!((pixels.buffer.width, pixels.buffer.height), (66, 58));
+        assert_eq!(pixels.buffer.rgba.len(), 66 * 58 * 4);
+        // 裁剪区原点是视口 (42,0):a 与 b 的交界(b 左缘 x=50)落在裁剪坐标 x=8,
+        // 左侧仍是未上色的 a;右下角 (107,57) 已出 b。
+        assert_eq!(px(&pixels.buffer, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(px(&pixels.buffer, 8, 0), [0, 0, 255, 255]);
+        assert_eq!(px(&pixels.buffer, 65, 57)[3], 0);
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("region", PayloadValue::Str("@e3".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        assert_eq!(str(&out, "region"), "@e3");
+        assert_eq!(num(&out, "width"), 66.0);
+        assert_eq!(num(&out, "height"), 58.0);
+        // 根节点贴视口左上:外扩后被视口夹住,取 [0,0,108,108]。
+        let pixels = capture_buffer(
+            &mut engine,
+            &graph,
+            root,
+            &[("region", PayloadValue::Str("@e1".into()))],
+        );
+        assert_eq!((pixels.buffer.width, pixels.buffer.height), (108, 108));
+        // 四周都不贴边时外扩不被裁:根放大到 140 并加 20 内边距后 a 位于 [20,20,50,50]。
+        engine.styles.insert(
+            root,
+            forma_layout::Style {
+                padding: forma_layout::Rect {
+                    left: forma_layout::LengthPercentage::length(20.0),
+                    right: forma_layout::LengthPercentage::length(20.0),
+                    top: forma_layout::LengthPercentage::length(20.0),
+                    bottom: forma_layout::LengthPercentage::length(20.0),
+                },
+                ..sized(root, 140.0, 140.0).1
+            },
+        );
+        engine.invalidate_layout();
+        engine.tick(&graph, root).unwrap();
+        let pixels = capture_buffer(
+            &mut engine,
+            &graph,
+            root,
+            &[("region", PayloadValue::Str("@e2".into()))],
+        );
+        // 50×50 四周各外扩 8:50 + 16 = 66,四个方向都没被视口夹住。
+        assert_eq!((pixels.buffer.width, pixels.buffer.height), (66, 66));
+        assert_eq!(
+            num(
+                &match call_capture(
+                    &mut server,
+                    &mut engine,
+                    &graph,
+                    root,
+                    &[("region", PayloadValue::Str("@e2".into()))],
+                )
+                .unwrap()
+                {
+                    PayloadValue::Map(out) => out,
+                    other => panic!("object expected, got {other:?}"),
+                },
+                "width"
+            ),
+            66.0
+        );
+    }
+
+    #[test]
+    fn capture_frame_region_rejects_bad_targets() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut server = AxServer::new();
+        assert_eq!(
+            denied_reason(call_capture(
+                &mut server,
+                &mut engine,
+                &graph,
+                root,
+                &[("region", PayloadValue::Str("@e99".into()))]
+            )),
+            "compact anchor `@e99` not found"
+        );
+        assert_eq!(
+            denied_reason(call_capture(
+                &mut server,
+                &mut engine,
+                &graph,
+                root,
+                &[("region", PayloadValue::Str("e1".into()))]
+            )),
+            "invalid `region` `e1` (expected `@eN`)"
+        );
+        assert_eq!(
+            denied_reason(call_capture(
+                &mut server,
+                &mut engine,
+                &graph,
+                root,
+                &[("region", PayloadValue::Num(1.0))]
+            )),
+            "`region` must be \"@eN\""
+        );
+        // 视口外的节点:10×10 视口里 b 仍位于 [50,0,50,50],外扩后与视口没有交集。
+        let mut tiny = FrameEngine::new(forma_layout::Size {
+            width: 10.0,
+            height: 10.0,
+        });
+        let (tiny_root, tiny_b) = sample_tree(&mut tiny);
+        tiny.ax.register(tiny_b, Role::Button, "B").unwrap();
+        tiny.tick(&graph, tiny_root).unwrap();
+        assert_eq!(
+            denied_reason(call_capture(
+                &mut server,
+                &mut tiny,
+                &graph,
+                tiny_root,
+                &[("region", PayloadValue::Str("@e1".into()))]
+            )),
+            "`region` `@e1` is outside the viewport"
+        );
+        // payload 本身不是对象。
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        assert_eq!(
+            denied_reason(server.call(&mut ctx, TOOL_CAPTURE_FRAME, &PayloadValue::Num(1.0))),
+            "payload must be an object"
+        );
+    }
+
+    #[test]
+    fn capture_frame_overlay_hit_rects_paints_red_outline() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::Button, "OK").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let plain = capture_buffer(&mut engine, &graph, root, &[]);
+        let marked = capture_buffer(
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("hit_rects".into()))],
+        );
+        // 命中盒 [0,0,100,100] 的四角与边为红色;盒内像素不变。
+        for (x, y) in [(0, 0), (99, 0), (0, 99), (99, 99), (50, 0), (0, 50)] {
+            assert_eq!(px(&marked.buffer, x, y), [255, 0, 0, 255], "edge ({x},{y})");
+        }
+        assert_eq!(px(&marked.buffer, 50, 50), px(&plain.buffer, 50, 50));
+        assert_ne!(marked.buffer.rgba, plain.buffer.rgba);
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("hit_rects".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        assert_eq!(str(&out, "overlay"), "hit_rects");
+        assert_eq!(num(&out, "hit_rects"), 1.0);
+        assert!(!out.contains_key("apca") && !out.contains_key("apca_truncated"));
+    }
+
+    #[test]
+    fn capture_frame_overlay_apca_marks_text_and_summarizes() {
+        // #767676 于白底:WCAG 4.54 达标、Lc 约 71.6 不足 → 品红描边 + Lc 标签。
+        let (mut engine, root, _leaf) = text_tree([118, 118, 118, 255], 14.0);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let plain = capture_buffer(&mut engine, &graph, root, &[]);
+        let marked = capture_buffer(
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        );
+        // 叶子 [0,0,80,20]:失败档品红描边;左上角内侧的标签画出黑色数字笔画。
+        assert_eq!(px(&marked.buffer, 0, 0), [255, 0, 255, 255]);
+        assert_eq!(px(&marked.buffer, 79, 19), [255, 0, 255, 255]);
+        assert_eq!(px(&marked.buffer, 2, 2), [0, 0, 0, 255]);
+        assert_ne!(px(&plain.buffer, 2, 2), [0, 0, 0, 255]);
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        let items: serde_json::Value =
+            serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
+        assert_eq!(
+            items,
+            serde_json::json!([{ "anchor": "@e1", "text": "警告标签", "lc": 71.6, "min": 75.0, "pass": false }])
+        );
+        assert!(!out.contains_key("apca_truncated"));
+        assert_eq!(num(&out, "width"), 200.0);
+    }
+
+    #[test]
+    fn capture_frame_summary_caps_apca_entries() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = engine.tree.create_node();
+        engine.styles.insert(root, sized(root, 100.0, 100.0).1);
+        engine.colors.insert(root, [255, 255, 255, 255]);
+        engine.ax.register(root, Role::Button, "列表").unwrap();
+        for n in 0..9 {
+            let leaf = engine.tree.create_node();
+            engine
+                .tree
+                .insert_child(root, leaf, InsertPos::Append)
+                .unwrap();
+            let style = sized(leaf, 10.0, 10.0).1;
+            engine.styles.insert(leaf, style);
+            engine.colors.insert(leaf, [118, 118, 118, 255]);
+            engine.set_leaf_text(leaf, format!("项{n}"), 14.0, 400, Some(20.0));
+        }
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut server = AxServer::new();
+        let PayloadValue::Map(out) = call_capture(
+            &mut server,
+            &mut engine,
+            &graph,
+            root,
+            &[("overlay", PayloadValue::Str("apca".into()))],
+        )
+        .unwrap() else {
+            panic!("object expected");
+        };
+        let items: serde_json::Value =
+            serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
+        assert_eq!(items.as_array().unwrap().len(), CAPTURE_SUMMARY_MAX_ITEMS);
+        assert_eq!(num(&out, "apca_truncated"), 1.0);
+    }
+
+    #[test]
+    fn capture_frame_rejects_unknown_overlay_and_format() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut server = AxServer::new();
+        let mut call = |server: &mut AxServer, pairs: &[(&str, PayloadValue)]| {
+            call_capture(server, &mut engine, &graph, root, pairs)
+        };
+        assert_eq!(
+            denied_reason(call(
+                &mut server,
+                &[("overlay", PayloadValue::Str("hit_rects,foo".into()))]
+            )),
+            "unknown overlay `foo` (expected hit_rects, apca)"
+        );
+        assert_eq!(
+            denied_reason(call(&mut server, &[("overlay", PayloadValue::Num(1.0))])),
+            "`overlay` must be a string"
+        );
+        assert_eq!(
+            denied_reason(call(
+                &mut server,
+                &[("format", PayloadValue::Str("jpeg".into()))]
+            )),
+            "`format` supports png only"
+        );
+        // 重复项去重;空串等价于不传;png 显式传入可用。
+        for overlay in ["hit_rects,hit_rects", ""] {
+            let PayloadValue::Map(out) = call(
+                &mut server,
+                &[("overlay", PayloadValue::Str(overlay.into()))],
+            )
+            .unwrap() else {
+                panic!("object expected");
+            };
+            match out.get("overlay") {
+                Some(PayloadValue::Str(names)) => assert_eq!(names, "hit_rects"),
+                None => assert_eq!(overlay, ""),
+                other => panic!("unexpected overlay field: {other:?}"),
+            }
+        }
+        assert!(call(&mut server, &[("format", PayloadValue::Str("png".into()))]).is_ok());
+    }
+
+    // AX-M14:inspect_node 对文本节点带出对比度实测(规范 L217),非文本节点没有该键。
+    #[test]
+    fn inspect_node_reports_contrast_for_text() {
+        let (mut engine, root, leaf) = text_tree([118, 118, 118, 255], 14.0);
+        engine.ax.register(leaf, Role::Heading, "标题").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let mut inspect = |server: &mut AxServer, target: &str| {
+            server
+                .call(
+                    &mut ctx,
+                    TOOL_INSPECT_NODE,
+                    &map(&[("target", PayloadValue::Str(target.into()))]),
+                )
+                .unwrap()
+        };
+        let PayloadValue::Map(text_out) = inspect(&mut server, "@e2") else {
+            panic!("object expected");
+        };
+        let Some(PayloadValue::Map(contrast)) = text_out.get("contrast") else {
+            panic!("文本节点应带 contrast 键: {text_out:?}");
+        };
+        assert_eq!(num(contrast, "lc"), 71.6);
+        assert_eq!(num(contrast, "min_lc"), 75.0);
+        assert_eq!(num(contrast, "ratio"), 4.54);
+        assert_eq!(num(contrast, "min_ratio"), 4.5);
+        assert_eq!(contrast.get("pass"), Some(&PayloadValue::Bool(false)));
+        let PayloadValue::Map(button_out) = inspect(&mut server, "@e1") else {
+            panic!("object expected");
+        };
+        assert!(!button_out.contains_key("contrast"));
     }
 
     #[test]

@@ -69,7 +69,7 @@ AX-M10 之后 `@eN` 快照已有 `role / name / intent / focusable / 状态位`,
 
 ## 5. 边界
 
-- `capture_frame` 的 `region="@e6"` 局部裁剪与 `overlay="hit_rects"` 诊断叠加(治理规范 §2.3)不在本轮,另立里程碑;本轮的投影函数即其数据源。
+- `capture_frame` 的 `region="@e6"` 局部裁剪与 `overlay="hit_rects"` 诊断叠加(治理规范 §2.3)不在本轮;后续已由 AX-M14 落地(`PHASE-3-AX-M14-CAPTURE-REGION-OVERLAY.md`),其数据源即本轮的投影函数。
 - 矩形是布局盒:不扣除滚动容器裁剪、不表示遮挡;视口外的节点照常输出。
 - 动画位移会让 Diff 每帧报告该节点(如实反映变化),高频动画场景应由调用方按需取 Diff。
 - 对拍 M7 顺带记录的三处**既有**双前端差异(条目矩形一致,不属本轮)。**2026-12-10 更正**(对拍 M8 复核,详见 `PHASE-3-PARITY-M8-FRONTEND-ALIGNMENT.md`):
