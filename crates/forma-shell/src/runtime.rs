@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use forma_engine::{FrameEngine, TickReport};
 use forma_kernel::{
-    CommandTree, FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect, WindowChromeSpec,
+    CommandTree, FormaError, NativeBackdrop, NodeId, OsShellBridge, ReactiveGraph, Rect,
+    WindowChromeSpec,
 };
 
 use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
@@ -50,6 +51,8 @@ pub struct ShellRuntime<S: Surface> {
     bridge: Option<Arc<dyn OsShellBridge>>,
     // §5.2 全局菜单栏根标签(窗口标题;E-M12d,attach 时随桥接推送一次)。
     menu_root_label: Option<String>,
+    // §5.2 合成器背景意图(E-M12f);无桥接时挂起,set_bridge 补推一次。
+    pending_backdrop: Option<(Rect, f32, NativeBackdrop)>,
 }
 
 impl<S: Surface> ShellRuntime<S> {
@@ -62,13 +65,34 @@ impl<S: Surface> ShellRuntime<S> {
             planner: PresentPlanner::new(),
             bridge: None,
             menu_root_label: None,
+            pending_backdrop: None,
         }
     }
 
     /// 连接平台桥接(§5.2):此后每个引擎 tick 后,焦点文本域 CaretRect
     /// 增量推送 `update_ime_caret_rect`(变化才推;core-engine §4.4)。
     pub fn set_bridge(&mut self, bridge: Arc<dyn OsShellBridge>) {
-        self.bridge = Some(bridge);
+        // E-M12f:此前无桥接时挂起的合成器背景意图,补推一次(幂等)。
+        let pending = self.pending_backdrop.take();
+        self.bridge = Some(bridge.clone());
+        if let Some((region, radius, material)) = pending {
+            bridge.attach_compositor_backdrop(region, radius, material);
+        }
+    }
+
+    /// 挂接合成器背景(E-M12f,§5.2):桥接在位即透传平台结果;无桥接时挂起意图并
+    /// 返回 `false`(当前未挂接,自适应降级语义)。
+    pub fn set_compositor_backdrop(
+        &mut self,
+        region: Rect,
+        radius: f32,
+        material: NativeBackdrop,
+    ) -> bool {
+        self.pending_backdrop = Some((region, radius, material));
+        match &self.bridge {
+            Some(bridge) => bridge.attach_compositor_backdrop(region, radius, material),
+            None => false,
+        }
     }
 
     /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
@@ -604,18 +628,23 @@ mod tests {
         updates: std::sync::Mutex<Vec<Vec<u8>>>,
         menus: std::sync::Mutex<Vec<String>>,
         chromes: std::sync::Mutex<Vec<String>>,
+        backdrops: std::sync::Mutex<Vec<(forma_kernel::Rect, f32, forma_kernel::NativeBackdrop)>>,
     }
     impl OsShellBridge for RecordingBridge {
-        fn sync_window_chrome(&self, spec: &forma_kernel::WindowChromeSpec) {
-            self.chromes.lock().unwrap().push(spec.title.clone());
-        }
         fn attach_compositor_backdrop(
             &self,
-            _region: forma_kernel::Rect,
-            _radius: f32,
-            _material: forma_kernel::NativeBackdrop,
+            region: forma_kernel::Rect,
+            radius: f32,
+            material: forma_kernel::NativeBackdrop,
         ) -> bool {
-            false
+            self.backdrops
+                .lock()
+                .unwrap()
+                .push((region, radius, material));
+            true
+        }
+        fn sync_window_chrome(&self, spec: &forma_kernel::WindowChromeSpec) {
+            self.chromes.lock().unwrap().push(spec.title.clone());
         }
         fn sync_global_menu_bar(&self, commands: &forma_kernel::CommandTree) {
             self.menus.lock().unwrap().push(commands.root_label.clone());
@@ -1205,6 +1234,7 @@ mod tests {
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1222,6 +1252,7 @@ mod tests {
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.open(&window_spec()).unwrap();
@@ -1240,6 +1271,7 @@ mod tests {
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         runtime.set_bridge(bridge.clone());
@@ -1259,6 +1291,7 @@ mod tests {
             updates: std::sync::Mutex::new(Vec::new()),
             menus: std::sync::Mutex::new(Vec::new()),
             chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
         });
         let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
         let id = runtime.open(&window_spec()).unwrap();
@@ -1269,5 +1302,77 @@ mod tests {
             bridge.menus.lock().unwrap().is_empty(),
             "attach 时无桥接则不应有菜单栏推送"
         );
+    }
+
+    fn recording_bridge() -> Arc<RecordingBridge> {
+        Arc::new(RecordingBridge {
+            rects: std::sync::Mutex::new(Vec::new()),
+            updates: std::sync::Mutex::new(Vec::new()),
+            menus: std::sync::Mutex::new(Vec::new()),
+            chromes: std::sync::Mutex::new(Vec::new()),
+            backdrops: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// E-M12f:桥接在位 → 背景意图以 (region, radius, material) 恰推送一次并透传 `true`。
+    #[test]
+    fn compositor_backdrop_attached_with_args_when_bridge_present() {
+        let bridge = recording_bridge();
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        runtime.set_bridge(bridge.clone());
+        let region = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let ok = runtime.set_compositor_backdrop(region, 12.0, NativeBackdrop::Acrylic);
+        assert!(ok, "平台支持时应返回 true");
+        let backdrops = bridge.backdrops.lock().unwrap();
+        assert_eq!(backdrops.len(), 1, "背景意图应恰推送一次");
+        assert_eq!(
+            backdrops[0],
+            (region, 12.0, NativeBackdrop::Acrylic),
+            "推送参数应原样透传"
+        );
+    }
+
+    /// E-M12f:无桥接 → 挂起意图,返回 `false`(当前未挂接)。
+    #[test]
+    fn compositor_backdrop_returns_false_without_bridge() {
+        let bridge = recording_bridge();
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let region = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        assert!(
+            !runtime.set_compositor_backdrop(region, 8.0, NativeBackdrop::Mica),
+            "无桥接时应返回 false"
+        );
+        assert!(
+            bridge.backdrops.lock().unwrap().is_empty(),
+            "无桥接不应有平台调用"
+        );
+    }
+
+    /// E-M12f:桥接后置(set_bridge 在 set_compositor_backdrop 之后)→ 挂起意图补推恰一次。
+    #[test]
+    fn compositor_backdrop_flushed_on_late_bridge() {
+        let bridge = recording_bridge();
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let region = Rect {
+            x: 4.0,
+            y: 4.0,
+            width: 100.0,
+            height: 40.0,
+        };
+        assert!(!runtime.set_compositor_backdrop(region, 6.0, NativeBackdrop::None));
+        runtime.set_bridge(bridge.clone());
+        let backdrops = bridge.backdrops.lock().unwrap();
+        assert_eq!(backdrops.len(), 1, "挂起背景应补推恰一次");
+        assert_eq!(backdrops[0], (region, 6.0, NativeBackdrop::None));
     }
 }
