@@ -63,8 +63,9 @@ pub struct MacSurface {
     ax_elements: Vec<AxElementV2>,
 }
 
-/// 映射后的 macOS 无障碍元素属性(E-M12q §2)。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现
+/// `PartialEq`)。
+#[derive(Clone, Debug, PartialEq)]
 pub struct AxElementV2 {
     /// 节点 id(`index<<32 | generation`)。
     pub id: u64,
@@ -76,6 +77,9 @@ pub struct AxElementV2 {
     pub states: String,
     /// 默认动作。
     pub action: &'static str,
+    /// 节点布局矩形镜像(ADR-010):`[x, y, width, height]`,窗口内容
+    /// 左上原点逻辑像素;`None` = 容器矩形占位。
+    pub rect: Option<[f32; 4]>,
 }
 
 /// 内核 `Role as u8` → AX 角色串(E-M12q §2;越界回退 `AXGroup`)。
@@ -135,20 +139,46 @@ pub fn ax_intent_action(intent: u8) -> &'static str {
     }
 }
 
-/// 把 AX 元素表转成 `NSAccessibilityElement` 数组(E-M12r §2):role/label
-/// 落位,frame 统一用容器屏幕矩形占位(v2 载荷暂无逐节点 rect)。
+/// 节点矩形 → 容器屏幕矩形(ADR-010):`rect` 为窗口内容左上原点逻辑
+/// 像素,`container` 为容器屏幕矩形(macOS 左下原点);y 翻转落位。
+/// `rect` 为 `None` 时退回容器矩形(E-M12r 占位语义)。
+fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
+    match rect {
+        None => container,
+        // AppKit 左下原点;y 翻转落位(模块头部坐标约定)。
+        Some([x, y, w, h]) => [
+            container[0] + f64::from(x),
+            container[1] + container[3] - f64::from(y + h),
+            f64::from(w),
+            f64::from(h),
+        ],
+    }
+}
+
+/// 把 AX 元素表转成 `NSAccessibilityElement` 数组(E-M12r §2 / ADR-010):
+/// role/label 落位;frame 优先逐节点矩形,`None` 用容器矩形占位。
 fn build_ax_children(
     _mtm: MainThreadMarker,
     elements: &[AxElementV2],
     frame: objc2_foundation::NSRect,
 ) -> Retained<objc2_foundation::NSArray> {
+    let container = [
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    ];
     let built: Vec<Retained<NSAccessibilityElement>> = elements
         .iter()
         .map(|e| {
+            let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
             let el = NSAccessibilityElement::init(NSAccessibilityElement::alloc());
             el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
             el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
-            el.setAccessibilityFrame(frame);
+            el.setAccessibilityFrame(objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(fx, fy),
+                objc2_foundation::NSSize::new(fw, fh),
+            ));
             el
         })
         .collect();
@@ -212,8 +242,9 @@ pub fn decode_tree_update_v1(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
     })
 }
 
-/// 解码后的 v2 语义更新(ADR-009):节点带语义载荷。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 解码后的 v2/v3 语义更新(ADR-009/ADR-010):节点带语义载荷;rect 为
+/// f32 故只实现 `PartialEq`。
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodedNodeV2 {
     /// 节点 id(`index<<32 | generation`)。
     pub id: u64,
@@ -225,10 +256,13 @@ pub struct DecodedNodeV2 {
     pub states: u16,
     /// 行动意图(`forma_kernel::ActionIntent as u8`)。
     pub intent: u8,
+    /// 布局矩形镜像(v3,ADR-010):`[x, y, width, height]`,左上原点
+    /// 逻辑像素;v2 载荷恒为 `None`。
+    pub rect: Option<[f32; 4]>,
 }
 
-/// 解码后的 v2 语义更新(ADR-009;E-M12p §2)。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 解码后的 v2/v3 语义更新(E-M12p §2 / ADR-010)。
+#[derive(Clone, Debug, PartialEq)]
 pub struct DecodedTreeUpdateV2 {
     /// 窗口内语义变更的存活节点(带载荷)。
     pub changed: Vec<DecodedNodeV2>,
@@ -263,6 +297,73 @@ pub fn decode_tree_update_v2(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
             name,
             states,
             intent,
+            rect: None,
+        });
+    }
+    let removed_n = cur.next_u32()?;
+    let mut removed = Vec::new();
+    for _ in 0..removed_n {
+        removed.push(cur.next_node()?);
+    }
+    let focus_byte = cur.next_u8()?;
+    if focus_byte > 1 {
+        return None;
+    }
+    let focus = if focus_byte == 1 {
+        Some(cur.next_node()?)
+    } else {
+        None
+    };
+    if cur.pos != bytes.len() {
+        return None;
+    }
+    Some(DecodedTreeUpdateV2 {
+        changed,
+        removed,
+        focus,
+    })
+}
+
+/// 解码 ADR-010 v3 线格式:布局与 v2 全同,changed 载荷尾部追加几何
+/// 尾块——存在字节 u8 + (存在时)4×f32。消费端纪律同 v2:存在字节越界、
+/// 截断、utf8 非法、尾部多余字节整体拒绝。
+#[must_use]
+pub fn decode_tree_update_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
+    let mut cur = Cursor::new(bytes);
+    if cur.remaining() < 1 || cur.bytes[cur.pos] != 3 {
+        return None;
+    }
+    cur.pos += 1;
+    let changed_n = cur.next_u32()?;
+    let mut changed = Vec::new();
+    for _ in 0..changed_n {
+        let id = cur.next_node()?;
+        let role = cur.next_u8()?;
+        let name_len = usize::from(cur.next_u16()?);
+        let name_bytes = cur.take(name_len)?;
+        let name = String::from_utf8(name_bytes.to_vec()).ok()?;
+        let states = cur.next_u16()?;
+        let intent = cur.next_u8()?;
+        let present = cur.next_u8()?;
+        if present > 1 {
+            return None;
+        }
+        let rect = if present == 1 {
+            let x = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let y = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let width = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let height = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            Some([x, y, width, height])
+        } else {
+            None
+        };
+        changed.push(DecodedNodeV2 {
+            id,
+            role,
+            name,
+            states,
+            intent,
+            rect,
         });
     }
     let removed_n = cur.next_u32()?;
@@ -426,10 +527,16 @@ impl MacSurface {
     /// 坏载荷静默丢弃并保留上一次的好状态。完整 NSAccessibility 元素映射
     /// 需要带 role/name/rect 的 v2 载荷,留待 ADR。
     pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
-        // 版本字节决定解码分支:2 → v2(ADR-009),1 → v1;其余保旧。
+        // 版本字节决定解码分支:3 → v3(ADR-010),2 → v2(ADR-009),
+        // 1 → v1;其余保旧。
         match update.serialized.first() {
-            Some(2) => {
-                if let Some(decoded) = decode_tree_update_v2(&update.serialized) {
+            Some(3) | Some(2) => {
+                let decoded = if update.serialized.first() == Some(&3) {
+                    decode_tree_update_v3(&update.serialized)
+                } else {
+                    decode_tree_update_v2(&update.serialized)
+                };
+                if let Some(decoded) = decoded {
                     self.accesskit_v2 = true;
                     self.ax_elements = decoded
                         .changed
@@ -440,6 +547,7 @@ impl MacSurface {
                             label: n.name.clone(),
                             states: ax_states_summary(n.states),
                             action: ax_intent_action(n.intent),
+                            rect: n.rect,
                         })
                         .collect();
                     self.attach_ax_children();
@@ -910,6 +1018,7 @@ mod tests {
                 label: "保存".into(),
                 states: String::new(),
                 action: "AXPress",
+                rect: None,
             },
             super::AxElementV2 {
                 id: 2,
@@ -917,6 +1026,7 @@ mod tests {
                 label: "标题".into(),
                 states: "focused".into(),
                 action: "AXPress",
+                rect: None,
             },
         ];
         let frame = objc2_foundation::NSRect::new(
@@ -943,6 +1053,7 @@ mod tests {
                 label: n.name.clone(),
                 states: super::ax_states_summary(n.states),
                 action: super::ax_intent_action(n.intent),
+                rect: n.rect,
             })
             .collect();
         assert_eq!(elements.len(), 1);
@@ -992,5 +1103,60 @@ mod tests {
                 focus: None,
             })
         );
+    }
+
+    #[test]
+    fn decode_v3_roundtrips_rect_payload() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "保存").unwrap();
+        tree.update_rect(
+            node(1),
+            forma_kernel::Rect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+        )
+        .unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        let decoded = super::decode_tree_update_v3(&bytes).expect("valid");
+        assert_eq!(decoded.changed.len(), 1);
+        assert_eq!(decoded.changed[0].rect, Some([1.0, 2.0, 3.0, 4.0]));
+    }
+
+    #[test]
+    fn decode_v3_rejects_malformed_payloads() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "保存").unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        // 版本字节非 3(v2 字节被 v3 拒绝,反向亦然)。
+        let mut bad_version = bytes.clone();
+        bad_version[0] = 2;
+        assert!(super::decode_tree_update_v3(&bad_version).is_none());
+        assert!(super::decode_tree_update_v2(&bytes).is_none());
+        // 几何存在字节越界:payload = 1 + 4 + 8 + 1 + 2 + 6 + 2 + 1。
+        let present_pos = 1 + 4 + 8 + 1 + 2 + 6 + 2 + 1;
+        let mut bad_present = bytes.clone();
+        bad_present[present_pos] = 2;
+        assert!(super::decode_tree_update_v3(&bad_present).is_none());
+        // 截断与尾部多余字节。
+        assert!(super::decode_tree_update_v3(&bytes[..bytes.len() - 1]).is_none());
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(super::decode_tree_update_v3(&trailing).is_none());
+    }
+
+    #[test]
+    fn node_screen_frame_flips_y_and_falls_back_to_container() {
+        // 容器屏幕矩形:原点 (0, 0),高 100(AppKit 左下原点)。
+        let container = [0.0, 0.0, 200.0, 100.0];
+        // 节点窗口矩形 (10, 20, 30, 40) → 屏幕 y = 100 - (20+40) = 40。
+        assert_eq!(
+            super::node_screen_frame(container, Some([10.0, 20.0, 30.0, 40.0])),
+            [10.0, 40.0, 30.0, 40.0]
+        );
+        // 无几何 → 容器矩形占位。
+        assert_eq!(super::node_screen_frame(container, None), container);
     }
 }

@@ -17,6 +17,7 @@
 
 use crate::error::FormaError;
 use crate::events::ActionIntent;
+use crate::extension::Rect;
 use crate::id::NodeId;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -186,8 +187,9 @@ impl fmt::Display for AxStates {
     }
 }
 
-/// 单节点语义条目(内核侧镜像,不含几何与绘制信息)。
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 单节点语义条目(内核侧镜像,不含绘制信息;rect 为 f32 故只实现
+/// `PartialEq`,ADR-010)。
+#[derive(Clone, Debug, PartialEq)]
 pub struct AxEntry {
     /// 语义角色。
     pub role: Role,
@@ -200,6 +202,10 @@ pub struct AxEntry {
     /// 只读镜像:行为真相源是帧循环的意图表,帧末由
     /// [`AccessibilityTree::sync_action_intents`] 单向发布。
     pub intent: ActionIntent,
+    /// 布局矩形镜像(ADR-010;左上原点逻辑像素,`None` = 未上报几何)。
+    ///
+    /// 只读镜像:真相源是布局树,v3 编码前由消费侧 `update_rect` 发布。
+    pub rect: Option<Rect>,
 }
 
 /// P7 增量语义更新包(core-engine §4.1 P7 L272)。
@@ -285,6 +291,57 @@ impl TreeUpdate {
         }
         out
     }
+
+    /// 编码为 v3 线格式(ADR-010;v2 的超集):v3 = 版本字节 3 +
+    /// 与 v2 同构的头部与语义载荷,但每个 changed 载荷尾部追加几何
+    /// 尾块——存在字节 u8 + (存在时)x/y/width/height 4×f32(左上
+    /// 原点逻辑像素,§5.2 坐标约定)。removed/focus 仍为纯节点对。
+    /// 同输入恒同字节。
+    pub fn encode_v3(&self, tree: &AccessibilityTree) -> alloc::vec::Vec<u8> {
+        let payloads = &tree.entries;
+        let mut out = alloc::vec::Vec::new();
+        out.push(3);
+        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
+        for node in &self.changed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+            let entry = payloads.get(node);
+            let Some(entry) = entry else {
+                // 载荷缺省视为调用侧违例(同 encode_v2 契约)。
+                continue;
+            };
+            out.push(entry.role as u8);
+            let name = entry.name.as_bytes();
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&entry.states.bits().to_le_bytes());
+            out.push(entry.intent as u8);
+            match entry.rect {
+                None => out.push(0),
+                Some(rect) => {
+                    out.push(1);
+                    out.extend_from_slice(&rect.x.to_le_bytes());
+                    out.extend_from_slice(&rect.y.to_le_bytes());
+                    out.extend_from_slice(&rect.width.to_le_bytes());
+                    out.extend_from_slice(&rect.height.to_le_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
+        for node in &self.removed {
+            out.extend_from_slice(&node.index.to_le_bytes());
+            out.extend_from_slice(&node.generation.to_le_bytes());
+        }
+        match self.focus {
+            None => out.push(0),
+            Some(node) => {
+                out.push(1);
+                out.extend_from_slice(&node.index.to_le_bytes());
+                out.extend_from_slice(&node.generation.to_le_bytes());
+            }
+        }
+        out
+    }
 }
 
 /// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
@@ -321,6 +378,7 @@ impl AccessibilityTree {
             .insert(
                 node,
                 AxEntry {
+                    rect: None,
                     role,
                     name,
                     states: AxStates::default(),
@@ -347,6 +405,16 @@ impl AccessibilityTree {
             self.focus = None;
             self.focus_dirty = true;
         }
+        Ok(())
+    }
+
+    /// 发布节点布局矩形镜像(ADR-010):未注册节点报
+    /// [`FormaError::StaleNode`](FormaError::StaleNode);发布即标记
+    /// changed,下一帧 P7 会携带几何重推。
+    pub fn update_rect(&mut self, node: NodeId, rect: Rect) -> Result<(), FormaError> {
+        let entry = self.entries.get_mut(&node).ok_or(FormaError::StaleNode)?;
+        entry.rect = Some(rect);
+        self.changed.insert(node);
         Ok(())
     }
 
@@ -824,5 +892,74 @@ mod tests {
         tree.register(nid(5, 1), Role::Checkbox, "勾选").unwrap();
         let update = tree.take_tree_update().unwrap();
         assert_eq!(update.encode_v2(&tree), update.encode_v2(&tree));
+    }
+
+    #[test]
+    fn update_rect_marks_node_changed_and_rejects_stale() {
+        let mut tree = AccessibilityTree::default();
+        let a = nid(6, 1);
+        tree.register(a, Role::Button, "保存").unwrap();
+        let _ = tree.take_tree_update().unwrap();
+        tree.update_rect(
+            a,
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 30.0,
+                height: 40.0,
+            },
+        )
+        .unwrap();
+        let update = tree.take_tree_update().unwrap();
+        assert_eq!(update.changed, vec![a]);
+        // 未注册节点报 StaleNode。
+        assert!(
+            tree.update_rect(
+                nid(7, 1),
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1.0,
+                    height: 1.0
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn encode_v3_embeds_rect_payload_after_semantics() {
+        let mut tree = AccessibilityTree::default();
+        let a = nid(8, 1);
+        tree.register(a, Role::Button, "保存").unwrap();
+        tree.update_rect(
+            a,
+            Rect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            },
+        )
+        .unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        assert_eq!(bytes[0], 3);
+        // 载荷尾部:存在字节 1 + 4×f32(x,y,width,height);其后是
+        // removed 计数 u32 + focus 字节(本用例均空,共 5 字节)。
+        let tail = &bytes[bytes.len() - 22..bytes.len() - 5];
+        assert_eq!(tail[0], 1);
+        assert_eq!(f32::from_le_bytes(tail[1..5].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(tail[5..9].try_into().unwrap()), 2.0);
+        assert_eq!(f32::from_le_bytes(tail[9..13].try_into().unwrap()), 3.0);
+        assert_eq!(f32::from_le_bytes(tail[13..17].try_into().unwrap()), 4.0);
+    }
+
+    #[test]
+    fn encode_v3_writes_absent_rect_marker_without_geometry() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(9, 1), Role::Button, "保存").unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        // 无几何:存在字节 0,其后直接进 removed 计数。
+        assert_eq!(bytes[bytes.len() - 6], 0);
     }
 }
