@@ -268,6 +268,402 @@ pub fn gpu_scene_smoke() -> Result<(), FormaError> {
     Ok(())
 }
 
+/// Level 0/1 执行体(ADR-011 M3):`RenderBackend` 的 GPU 适配器。
+///
+/// 帧通路与 M2c 冒烟一致:vello `render_to_texture`(Rgba8Unorm)→
+/// `copy_texture_to_buffer`(行 256 对齐)→ `poll(Wait)`+`map_async` →
+/// 去行填充存 `latest`。damage 路径整帧重绘(GPU 增量属后续里程碑)。
+pub struct GpuBackend {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    renderer: std::sync::Mutex<vello::Renderer>,
+    width: u16,
+    height: u16,
+    latest: Option<forma_kernel::PixelBuffer>,
+    last_draw_calls: u32,
+}
+
+/// 场景项闭集 → vello 场景(§5.2 最小确定性面)。
+fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
+    use forma_kernel::{PathCommand, Rect, SceneItem};
+    use vello::kurbo::Point as KurboPoint;
+    use vello::peniko::kurbo::{Affine, BezPath, Rect as KRect};
+    use vello::peniko::{Color, Fill, Mix};
+
+    let color = |rgba: [u8; 4]| Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    let krect = |r: &Rect| {
+        KRect::new(
+            f64::from(r.x),
+            f64::from(r.y),
+            f64::from(r.x + r.width),
+            f64::from(r.y + r.height),
+        )
+    };
+    let mut draw_calls = 0u32;
+    for item in items {
+        match item {
+            SceneItem::Rect { rect, rgba, clip } => {
+                if let Some(c) = clip {
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &krect(c));
+                }
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    color(*rgba),
+                    None,
+                    &krect(rect),
+                );
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            SceneItem::Path { path, rgba, clip } => {
+                if path.is_empty() {
+                    continue;
+                }
+                let mut bez = BezPath::new();
+                for cmd in &path.commands {
+                    match cmd {
+                        PathCommand::MoveTo(x, y) => {
+                            bez.move_to(KurboPoint::new(f64::from(*x), f64::from(*y)));
+                        }
+                        PathCommand::LineTo(x, y) => {
+                            bez.line_to(KurboPoint::new(f64::from(*x), f64::from(*y)));
+                        }
+                        PathCommand::QuadTo(cx, cy, x, y) => {
+                            bez.quad_to(
+                                KurboPoint::new(f64::from(*cx), f64::from(*cy)),
+                                KurboPoint::new(f64::from(*x), f64::from(*y)),
+                            );
+                        }
+                        PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                            bez.curve_to(
+                                KurboPoint::new(f64::from(*c1x), f64::from(*c1y)),
+                                KurboPoint::new(f64::from(*c2x), f64::from(*c2y)),
+                                KurboPoint::new(f64::from(*x), f64::from(*y)),
+                            );
+                        }
+                        PathCommand::Close => bez.close_path(),
+                    }
+                }
+                if bez.is_empty() {
+                    continue;
+                }
+                if let Some(c) = clip {
+                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &krect(c));
+                }
+                scene.fill(Fill::NonZero, Affine::IDENTITY, color(*rgba), None, &bez);
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+        }
+    }
+    draw_calls
+}
+
+impl GpuBackend {
+    /// 构造 Level 0/1 执行体(构造期一次 `block_on`:adapter+device+Renderer)。
+    ///
+    /// # Errors
+    /// 无 GPU 适配器 / 设备或渲染器创建失败时返回 `FormaError`。
+    pub fn new(width: u16, height: u16) -> Result<Self, FormaError> {
+        use vello::{AaSupport, Renderer, RendererOptions};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            display: None,
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from("render-gpu"),
+            reason: format!("adapter request failed: {e}"),
+        })?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("forma-gpu-backend"),
+            required_features: wgpu::Features::empty(),
+            // vello 计算管线需要每着色阶段 ≥5 个 storage buffer(见 M2c)。
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from("render-gpu"),
+            reason: format!("device request failed: {e}"),
+        })?;
+        let renderer = std::sync::Mutex::new(
+            Renderer::new(
+                &device,
+                RendererOptions {
+                    antialiasing_support: AaSupport {
+                        area: true,
+                        msaa8: false,
+                        msaa16: false,
+                    },
+                    ..RendererOptions::default()
+                },
+            )
+            .map_err(|e| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: format!("renderer init failed: {e}"),
+            })?,
+        );
+        Ok(Self {
+            device,
+            queue,
+            renderer,
+            width,
+            height,
+            latest: None,
+            last_draw_calls: 0,
+        })
+    }
+
+    /// 渲染一帧并回读到 `latest`(行去 256 对齐填充)。
+    fn render_and_readback(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+    ) -> Result<(), FormaError> {
+        use std::sync::mpsc;
+
+        use vello::peniko::Color;
+
+        use vello::{AaConfig, RenderParams};
+
+        let width = u32::from(self.width);
+        let height = u32::from(self.height);
+        let bytes_per_row = (width * 4).next_multiple_of(256);
+        let mut scene = vello::Scene::new();
+        let draw_calls = encode_items(&mut scene, &frame.items);
+        self.last_draw_calls = draw_calls;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("forma-gpu-frame-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut renderer = self
+            .renderer
+            .lock()
+            .map_err(|_| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "renderer mutex poisoned".to_string(),
+            })?;
+        renderer
+            .render_to_texture(
+                &self.device,
+                &self.queue,
+                &scene,
+                &view,
+                &RenderParams {
+                    base_color: Color::from_rgb8(0, 0, 0),
+                    width,
+                    height,
+                    antialiasing_method: AaConfig::Area,
+                },
+            )
+            .map_err(|e| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: format!("render failed: {e}"),
+            })?;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forma-gpu-frame-readback"),
+            size: u64::from(bytes_per_row * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("forma-gpu-frame-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|e| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: format!("map channel closed: {e}"),
+            })?
+            .map_err(|e| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: format!("map failed: {e}"),
+            })?;
+        // MappedRange 作用域内取样,drop 后再 unmap(wgpu 29 约束,见 M2c)。
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        {
+            let data = readback.slice(..).get_mapped_range();
+            for y in 0..height {
+                let row = (y * bytes_per_row) as usize;
+                rgba.extend_from_slice(&data[row..row + (width * 4) as usize]);
+            }
+        }
+        readback.unmap();
+        self.latest = Some(forma_kernel::PixelBuffer {
+            width,
+            height,
+            rgba,
+        });
+        self.last_draw_calls = draw_calls;
+        Ok(())
+    }
+}
+
+impl forma_kernel::RenderBackend for GpuBackend {
+    fn backend_kind(&self) -> forma_kernel::BackendKind {
+        forma_kernel::BackendKind::WgpuGpu
+    }
+
+    fn capabilities(&self) -> forma_kernel::RenderCapabilities {
+        forma_kernel::RenderCapabilities {
+            supports_readback: true,
+            max_layers: 1,
+        }
+    }
+
+    fn submit_frame(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        self.render_and_readback(frame)?;
+        Ok(forma_kernel::FrameStats {
+            raster_time_ns: 0,
+            draw_calls: self.last_draw_calls,
+        })
+    }
+
+    fn submit_frame_damaged(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+        _damage: &[forma_kernel::Rect],
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        // GPU 增量提交属后续里程碑;damage 语义退化为整帧重绘(与 readback 一致)。
+        self.submit_frame(frame)
+    }
+
+    fn readback_rgba(
+        &mut self,
+        region: Option<forma_kernel::Rect>,
+    ) -> Result<forma_kernel::PixelBuffer, FormaError> {
+        let buf = self
+            .latest
+            .clone()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "no frame submitted".to_string(),
+            })?;
+        let Some(r) = region else { return Ok(buf) };
+        let x0 = r.x.max(0.0) as u32;
+        let y0 = r.y.max(0.0) as u32;
+        let x1 = ((r.x + r.width).max(0.0) as u32).min(buf.width);
+        let y1 = ((r.y + r.height).max(0.0) as u32).min(buf.height);
+        if x1 <= x0 || y1 <= y0 {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "empty readback region".to_string(),
+            });
+        }
+        let mut rgba = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+        for y in y0..y1 {
+            let row = ((y * buf.width + x0) * 4) as usize;
+            let take = ((x1 - x0) * 4) as usize;
+            rgba.extend_from_slice(&buf.rgba[row..row + take]);
+        }
+        Ok(forma_kernel::PixelBuffer {
+            width: x1 - x0,
+            height: y1 - y0,
+            rgba,
+        })
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        self.latest = None;
+    }
+
+    fn sample_luminance_stats(
+        &self,
+        region: forma_kernel::Rect,
+    ) -> Option<forma_kernel::LuminanceStats> {
+        let buf = self.latest.as_ref()?;
+        let x0 = region.x.max(0.0) as u32;
+        let y0 = region.y.max(0.0) as u32;
+        let x1 = ((region.x + region.width).max(0.0) as u32).min(buf.width);
+        let y1 = ((region.y + region.height).max(0.0) as u32).min(buf.height);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        let mut min = f32::INFINITY;
+        let mut max = f32::NEG_INFINITY;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = ((y * buf.width + x) * 4) as usize;
+                let b = &buf.rgba[off..off + 4];
+                let (r, g, bl) = crate::unpremultiply(b[0], b[1], b[2], b[3]);
+                let lum = crate::luminance(r, g, bl);
+                sum += lum;
+                count += 1;
+                min = min.min(lum);
+                max = max.max(lum);
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let mean = sum / count as f32;
+        let contrast = if max > min {
+            (max + 0.05) / (min + 0.05)
+        } else {
+            1.0
+        };
+        Some(forma_kernel::LuminanceStats { mean, contrast })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -276,7 +672,7 @@ mod tests {
         backend_kind_for_level, gpu_adapter_summary, gpu_available, gpu_device_summary,
         gpu_scene_smoke,
     };
-    use forma_kernel::{BackendKind, FormaError};
+    use forma_kernel::{BackendKind, FormaError, RenderBackend};
 
     #[test]
     fn level_zero_and_one_map_to_wgpu_backend() {
@@ -330,6 +726,117 @@ mod tests {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = device;
+    }
+
+    #[test]
+    fn m3_gpu_backend_roundtrips_rect() {
+        use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
+
+        if !super::gpu_available() {
+            return;
+        }
+        let mut backend = super::GpuBackend::new(64, 64).expect("device");
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 16.0,
+                    y: 16.0,
+                    width: 32.0,
+                    height: 32.0,
+                },
+                rgba: [255, 0, 0, 255],
+                clip: None,
+            }],
+        };
+        let stats = backend.submit_frame(&frame).expect("submit");
+        assert_eq!(stats.draw_calls, 1);
+        assert_eq!(backend.backend_kind(), BackendKind::WgpuGpu);
+        let px = backend
+            .readback_rgba(Some(Rect {
+                x: 31.0,
+                y: 31.0,
+                width: 1.0,
+                height: 1.0,
+            }))
+            .expect("readback");
+        assert!(
+            px.rgba[0] > 200,
+            "rect centre must be red, got {:?}",
+            px.rgba
+        );
+        let corner = backend
+            .readback_rgba(Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }))
+            .expect("readback");
+        assert!(
+            corner.rgba[0] < 50,
+            "corner must stay dark, got {:?}",
+            corner.rgba
+        );
+    }
+
+    #[test]
+    fn m3_gpu_luminance_matches_cpu_within_tolerance() {
+        use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
+
+        if !super::gpu_available() {
+            return;
+        }
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 64.0,
+                },
+                rgba: [200, 200, 200, 255],
+                clip: None,
+            }],
+        };
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.submit_frame(&frame).expect("submit");
+        let region = Rect {
+            x: 8.0,
+            y: 8.0,
+            width: 48.0,
+            height: 48.0,
+        };
+        let g = gpu.sample_luminance_stats(region).expect("gpu stats");
+        // CPU 对照:同一帧 vello_cpu 渲染后同区域采样(灰度实色,滤波边界外应几乎一致)。
+        let mut cpu = crate::CpuBackend::new(64, 64);
+        cpu.submit_frame(&frame).expect("cpu submit");
+        let c = cpu.sample_luminance_stats(region).expect("cpu stats");
+        assert!(
+            (g.mean - c.mean).abs() < 0.02,
+            "mean gpu={:?} cpu={:?}",
+            g,
+            c
+        );
+        assert!(
+            (g.contrast - c.contrast).abs() < 0.02,
+            "contrast gpu={:?} cpu={:?}",
+            g,
+            c
+        );
+    }
+
+    #[test]
+    fn m3_gpu_backend_requires_submitted_frame_for_readback() {
+        if !super::gpu_available() {
+            return;
+        }
+        let mut backend = super::GpuBackend::new(16, 16).expect("device");
+        match backend.readback_rgba(None) {
+            Err(FormaError::CapabilityDenied { .. }) => {}
+            other => panic!("empty readback must be denied, got {other:?}"),
+        }
     }
 
     #[test]
