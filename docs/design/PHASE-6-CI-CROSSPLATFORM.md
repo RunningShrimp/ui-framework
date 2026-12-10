@@ -17,6 +17,17 @@ macOS、Windows 跑同一组命令,任何平台失败即红。
 
 Shell 统一用 `bash`(Windows 上由 Git Bash 提供),保证三条命令与 AGENTS.md 逐字一致。
 
+## WS 冒烟 job(ubuntu)
+
+真实 socket 上的传输行为单列一个 job,不与三平台矩阵混跑(只在 Linux 上有意义):
+
+| 步骤 | 说明 |
+| --- | --- |
+| `bash scripts/ws-concurrency-smoke.sh 2` | 2 个并发客户端,断言握手 / 9 工具 / `-32000` / accepted 数 |
+| `bash scripts/ws-backpressure-smoke.sh` | 5 MiB 慢读帧,断言 `Close(1009)` 与断开 |
+
+两个脚本已在 `podman run rust:1.99-trixie` 容器内实测通过(2026-12-10),job 超时 15 分钟。
+
 ## 平台门控前提
 
 - `forma-shell-native-macos` 的 objc2 依赖挂在 `[target.'cfg(target_os = "macos")'.dependencies]`,非 macOS 目标编译为空壳(`PLATFORM_SUPPORTED=false`),因此 Windows/Linux 可直接 `--workspace`;

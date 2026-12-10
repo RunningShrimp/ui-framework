@@ -17,6 +17,29 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  ws-smoke:
+    name: ws-smoke (ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+
+      - uses: Swatinem/rust-cache@v2
+
+      # 真实 socket 上的 WS 行为:并发客户端 + 慢读背压(Close 1009)。
+      - name: ws concurrency smoke
+        run: bash scripts/ws-concurrency-smoke.sh 2
+
+      - name: ws backpressure smoke
+        run: bash scripts/ws-backpressure-smoke.sh
+
   gates:
     name: gates (${{ matrix.os }})
     strategy:
