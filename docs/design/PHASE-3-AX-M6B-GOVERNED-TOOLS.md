@@ -26,9 +26,12 @@ AxServer::call_governed(
 
 | 工具（目录） | RiskTier | call_governed 行为 |
 | --- | --- | --- |
-| inspect_tree / inspect_node / query_telemetry / capture_frame / audit_ergonomics / escalate_to_human / advance_clock | ReadOnly | 直通 + 审计 Allowed，无检查点 |
+| inspect_tree / inspect_node / query_telemetry / capture_frame / audit_ergonomics / escalate_to_human | ReadOnly | 直通 + 审计 Allowed，无检查点 |
 | dispatch_input | ReversibleMutation | 自动 begin → commit/rollback；成功返回 `Some(CheckpointId)` |
+| advance_clock | ReversibleMutation | 自动 begin → commit/rollback；成功返回 `Some(CheckpointId)` |
 | invoke_agent_action | Destructive | 必须人类证明；`redeem` 一次性核销；无证明被拒并落 Blocked |
+
+> 2026-12-10 更正（AX-M16）：`advance_clock` 原列在 ReadOnly 行且无理由。规范 ai-native §2.3 把它定为 ReversibleMutation，且该工具现在会跑帧、改滚动偏移，已移到本行。详见 PHASE-3-AX-M16-ADVANCE-CLOCK-SETTLE.md。
 
 ## 3. 数据面
 

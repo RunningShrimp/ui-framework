@@ -105,9 +105,10 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_ADVANCE_CLOCK,
-                "Advance the deterministic virtual clock by `ns` nanoseconds (replay/synthetic).",
-                r#"{"type":"object","properties":{"ns":{"type":"number"}},"required":["ns"]}"#,
-                RiskTier::ReadOnly,
+                "Advance the deterministic virtual clock and run frames: `ms` (or `ns`) for one \
+step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (capped).",
+                r#"{"type":"object","properties":{"ms":{"type":"number"},"ns":{"type":"number"},"until":{"type":"string","enum":["springs_settled"]}}}"#,
+                RiskTier::ReversibleMutation,
             ),
             tool_spec(
                 TOOL_QUERY_TELEMETRY,
@@ -758,19 +759,91 @@ fn invoke_agent_action(
     Ok(PayloadValue::Map(out))
 }
 
+/// `until="springs_settled"` 的单步步长(规范示例 `ms=16`)。
+const SETTLE_STEP_NS: u64 = 16_000_000;
+
+/// `until="springs_settled"` 的步数上限(16 ms × 1024 ≈ 16.4 s):到上限仍未静止时
+/// 停步并如实返回 `truncated: true`,不报错。
+const MAX_SETTLE_STEPS: u32 = 1024;
+
+/// 把 `ms`/`ns` 参数读成非负有限的纳秒数。
+fn duration_ns(value: Option<&PayloadValue>, name: &str) -> Result<Option<u64>, FormaError> {
+    match value {
+        None => Ok(None),
+        Some(PayloadValue::Num(n)) if *n >= 0.0 && n.is_finite() => {
+            let ns = if name == "ms" { n * 1_000_000.0 } else { *n };
+            Ok(Some(ns as u64))
+        }
+        Some(_) => Err(denied(format!(
+            "`{name}` must be a non-negative finite number"
+        ))),
+    }
+}
+
+/// `advance_clock` 实现:每步 = 拨虚拟时钟 + 推进动效 + 跑一帧。
+///
+/// 只拨时钟不推动效时弹簧纹丝不动(动效只经 `FrameEngine::step_motion` 推进),
+/// 等于静默空操作——所以三者必须同步(AX-M16 §3.2)。
 fn advance_clock(
     ctx: &mut AxContext<'_>,
     payload: &PayloadValue,
 ) -> Result<PayloadValue, FormaError> {
     let map = as_map(payload)?;
-    let ns = match map.get("ns") {
-        Some(PayloadValue::Num(n)) if *n >= 0.0 => *n as u64,
-        _ => return Err(denied("missing or invalid `ns` (non-negative number)")),
+    let single_ns = match (
+        duration_ns(map.get("ms"), "ms")?,
+        duration_ns(map.get("ns"), "ns")?,
+    ) {
+        (Some(_), Some(_)) => return Err(denied("pass either `ms` or `ns`, not both")),
+        (ms, ns) => ms.or(ns),
     };
-    let now = ctx.engine.clock.advance_ns(ns);
+    let until = match param_str(map, "until") {
+        None => None,
+        Some("springs_settled") => Some(()),
+        Some(other) => {
+            return Err(denied(format!(
+                "unknown `until` `{other}` (expected `springs_settled`)"
+            )));
+        }
+    };
+    let (step_ns, max_steps) = match (single_ns, until) {
+        (Some(ns), None) => (ns, 1),
+        (None, Some(())) => (SETTLE_STEP_NS, MAX_SETTLE_STEPS),
+        (Some(_), Some(_)) => {
+            return Err(denied("pass either `ms`/`ns` or `until`, not both"));
+        }
+        (None, None) => {
+            return Err(denied(
+                "missing `ms` (non-negative number) or `until: \"springs_settled\"`",
+            ));
+        }
+    };
+    let mut frames = 0_u32;
+    let mut settled = false;
+    while frames < max_steps {
+        ctx.engine.clock.advance_ns(step_ns);
+        ctx.engine.step_motion(step_ns as f32 / 1_000_000_000.0);
+        ctx.engine.tick(ctx.graph, ctx.root)?;
+        frames += 1;
+        if !ctx.engine.motion_active() {
+            settled = true;
+            break;
+        }
+    }
+    let now = ctx.engine.clock.now_ns();
     let mut out = BTreeMap::new();
     out.insert("now_ns".into(), PayloadValue::Num(now as f64));
-    out.insert("advanced_ns".into(), PayloadValue::Num(ns as f64));
+    let advanced_ns = u64::from(frames) * step_ns;
+    out.insert("advanced_ns".into(), PayloadValue::Num(advanced_ns as f64));
+    out.insert(
+        "advanced_ms".into(),
+        PayloadValue::Num(advanced_ns as f64 / 1_000_000.0),
+    );
+    out.insert("frames".into(), PayloadValue::Num(f64::from(frames)));
+    out.insert("settled".into(), PayloadValue::Bool(settled));
+    out.insert(
+        "truncated".into(),
+        PayloadValue::Bool(until.is_some() && !settled),
+    );
     Ok(PayloadValue::Map(out))
 }
 
@@ -2213,6 +2286,133 @@ mod tests {
             panic!("object expected");
         };
         assert_eq!(m.get("now_ns"), Some(&PayloadValue::Num(2000.0)));
+    }
+
+    /// 读 `advance_clock` 返回里的一个数字键。
+    fn clock_num(out: &PayloadValue, key: &str) -> f64 {
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected, got {out:?}");
+        };
+        match m.get(key) {
+            Some(PayloadValue::Num(n)) => *n,
+            other => panic!("`{key}` is not a number: {other:?}"),
+        }
+    }
+
+    /// 读 `advance_clock` 返回里的一个布尔键。
+    fn clock_flag(out: &PayloadValue, key: &str) -> bool {
+        let PayloadValue::Map(m) = out else {
+            panic!("object expected, got {out:?}");
+        };
+        match m.get(key) {
+            Some(PayloadValue::Bool(flag)) => *flag,
+            other => panic!("`{key}` is not a boolean: {other:?}"),
+        }
+    }
+
+    // AX-M16 §3.1:规范里的参数名是 `ms`;一步同时拨时钟、推动效、跑一帧。
+    #[test]
+    fn advance_clock_accepts_ms_and_runs_a_frame() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let before = engine.last_report.as_ref().unwrap().frame;
+        let out = call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_ADVANCE_CLOCK,
+            &map(&[("ms", PayloadValue::Num(16.0))]),
+        )
+        .unwrap();
+        assert_eq!(clock_num(&out, "now_ns"), 16_000_000.0);
+        assert_eq!(clock_num(&out, "advanced_ms"), 16.0);
+        assert_eq!(clock_num(&out, "frames"), 1.0);
+        assert!(clock_flag(&out, "settled"));
+        assert!(!clock_flag(&out, "truncated"));
+        assert_eq!(
+            engine.last_report.as_ref().unwrap().frame,
+            before + 1,
+            "一步必须跑一帧"
+        );
+    }
+
+    // AX-M16 §3.2:`until` 步进到入场过渡与滚动惯性都静止为止,不会跑满上限。
+    #[test]
+    fn advance_clock_until_springs_settled_stops_when_motion_rests() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.tick(&ReactiveGraph::new(), root).unwrap();
+        engine.begin_enter_transition(root);
+        engine.begin_scroll_fling(b, 600.0);
+        assert!(engine.motion_active());
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let out = call_tool(
+            &graph,
+            &mut engine,
+            root,
+            TOOL_ADVANCE_CLOCK,
+            &map(&[("until", PayloadValue::Str("springs_settled".into()))]),
+        )
+        .unwrap();
+        assert!(clock_flag(&out, "settled"));
+        assert!(!clock_flag(&out, "truncated"));
+        let frames = clock_num(&out, "frames");
+        assert!(frames > 1.0 && frames < 1024.0, "frames = {frames}");
+        assert_eq!(clock_num(&out, "now_ns"), frames * 16_000_000.0);
+        assert!(!engine.motion_active());
+    }
+
+    // AX-M16 §3.1:歧义与非法参数整条拒绝,时钟不动。
+    #[test]
+    fn advance_clock_rejects_conflicting_or_unknown_params() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _b) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let both = map(&[
+            ("ms", PayloadValue::Num(1.0)),
+            ("ns", PayloadValue::Num(1.0)),
+        ]);
+        let ms_and_until = map(&[
+            ("ms", PayloadValue::Num(1.0)),
+            ("until", PayloadValue::Str("springs_settled".into())),
+        ]);
+        let none = map(&[]);
+        let negative = map(&[("ms", PayloadValue::Num(-1.0))]);
+        let wrong_type = map(&[("ms", PayloadValue::Str("16".into()))]);
+        let unknown = map(&[("until", PayloadValue::Str("idle".into()))]);
+        for payload in [
+            &both,
+            &ms_and_until,
+            &none,
+            &negative,
+            &wrong_type,
+            &unknown,
+        ] {
+            let err =
+                call_tool(&graph, &mut engine, root, TOOL_ADVANCE_CLOCK, payload).unwrap_err();
+            assert!(
+                matches!(err, FormaError::CapabilityDenied { .. }),
+                "{payload:?} -> {err:?}"
+            );
+        }
+        assert_eq!(engine.clock.now_ns(), 0);
+    }
+
+    // AX-M16 §3.4:规范把 advance_clock 列为 ReversibleMutation。
+    #[test]
+    fn advance_clock_is_reversible_mutation_per_spec() {
+        let tool = AxServer::new()
+            .tools()
+            .into_iter()
+            .find(|tool| tool.name == TOOL_ADVANCE_CLOCK)
+            .unwrap();
+        assert_eq!(tool.risk_tier, RiskTier::ReversibleMutation);
     }
 
     #[test]

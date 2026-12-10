@@ -636,6 +636,15 @@ impl FrameEngine {
         self.scroll_inertia.insert(node, inertia);
     }
 
+    /// 是否有未静止的动效(入场过渡或滚动惯性)。
+    ///
+    /// `forma/advance_clock` 的 `until="springs_settled"` 据此停步;
+    /// 两张表都由 [`Self::step_motion`] 在静止后清理(platform-dlp §3.3)。
+    #[must_use]
+    pub fn motion_active(&self) -> bool {
+        !self.fades.is_empty() || !self.scroll_inertia.is_empty()
+    }
+
     /// 推进所有滚动惯性 `dt_seconds`,返回本帧发生位移的节点数。
     ///
     /// 位移经 [`Self::max_scroll`] 钳制并在边界停止;惯性耗尽后自动清理。
@@ -3683,6 +3692,37 @@ mod tests {
         assert_eq!(engine.caret.get(&text).copied(), Some(1));
     }
     // MOTION-M5:入场过渡淡入 + 上移,静止后自动清理,子项继承透明度。
+    // motion_active 跟随两张动效表:起过渡/起惯性后为真,步进到静止后为假。
+    #[test]
+    fn motion_active_reflects_fades_and_inertia() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        engine.tick(&graph, root).unwrap();
+        let child = engine.tree.children(root).unwrap()[0];
+        assert!(!engine.motion_active());
+
+        engine.begin_enter_transition(child);
+        assert!(engine.motion_active());
+        for _ in 0..600 {
+            engine.step_motion(1.0 / 60.0);
+            if !engine.motion_active() {
+                break;
+            }
+        }
+        assert!(!engine.motion_active());
+
+        engine.begin_scroll_fling(child, 600.0);
+        assert!(engine.motion_active());
+        for _ in 0..600 {
+            engine.step_motion(1.0 / 60.0);
+            if !engine.motion_active() {
+                break;
+            }
+        }
+        assert!(!engine.motion_active());
+    }
+
     #[test]
     fn enter_transition_fades_in_and_settles() {
         let graph = ReactiveGraph::new();
