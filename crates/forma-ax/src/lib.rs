@@ -50,6 +50,10 @@ pub const TOOL_QUERY_TELEMETRY: &str = "forma/query_telemetry";
 pub const TOOL_CAPTURE_FRAME: &str = "forma/capture_frame";
 /// `audit_ergonomics` 工具名(工具族 1:EI-01/02/03/04/08 体检)。
 pub const TOOL_AUDIT_ERGONOMICS: &str = "forma/audit_ergonomics";
+/// `patch_nodes` 工具名(工具族 3:批量文本/状态补丁)。
+pub const TOOL_PATCH_NODES: &str = "forma/patch_nodes";
+/// 单次批补丁条数上限(护栏,不随配置变化)。
+pub const MAX_BATCH_PATCHES: usize = 64;
 
 /// 一次工具调用的宿主上下文:借用收口,工具面不持有运行态。
 pub struct AxContext<'a> {

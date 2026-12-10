@@ -1,0 +1,68 @@
+# AX-M9 · 批量补丁 `patch_nodes`（M1）
+
+> 规范锚点：`ai-native-harness-and-governance.md` §2.3（工具族 3 状态写入面）、§6.2（一次 Agent 回合的原子性）；
+> `core-engine-and-ergonomic-api.md` §5.2（扩展写入经治理门）；`platform-design-languages-and-adaptive-architecture.md` §5.1（EI-08 非空名不因补丁破坏）。
+
+## 1. 目标与边界
+
+单节点工具（`dispatch_input`/`invoke_agent_action`）之后，Agent 仍需要「一次改一片」：
+例如列表项文本批量更新、勾选态批量切换。逐个调用工具既慢又无法保证原子性——
+中途失败会留下半批状态。
+
+**M1 提供一个两阶段批补丁**：先校验**全部**条目，再统一应用；任何一条非法则整批拒绝，
+不产生半批生效。补丁只覆盖**文本内容**与**四个状态位**，不触碰结构（增删节点）与样式。
+
+## 2. 契约
+
+工具名：`forma/patch_nodes`（`TOOL_PATCH_NODES`），`RiskTier::ReversibleMutation`。
+
+```json
+{
+  "patches": [
+    { "target": "@e3", "text": "已勾选", "state": "checked" },
+    { "target": "@e7", "state": "disabled" }
+  ]
+}
+```
+
+| 字段 | 必填 | 语义 |
+| --- | --- | --- |
+| `target` | ✅ | `@eN` 短引用（当前帧紧凑投影锚点，与 `inspect_node` 同源） |
+| `text` | ⬜ | 改写叶子文本；保留既有 `font_size`/`weight`/`line_height_px`（无则 Body 档 14/400/20） |
+| `state` | ⬜ | `checked` / `unchecked` / `disabled` / `enabled`（对 `AxStates` 位做 union/minus） |
+
+- `patches` 长度上限 `MAX_BATCH_PATCHES = 64`（常量护栏，不随配置变化）。
+- 每条至少给 `text` 或 `state` 之一；同一条可同时给两者（先文本、后状态）。
+- 返回 `{ "applied": <u32> }`（已应用步数；文本+状态同条计 2）。
+- 全部应用后调用 `FrameEngine::invalidate_layout()`，下一帧按既有内容指纹重排。
+
+## 3. 错误语义
+
+| 场景 | 结果 |
+| --- | --- |
+| `patches` 缺失/非数组 | `CapabilityDenied{reason:"`patches` must be an array"}` |
+| 条目数 > 64 | `CapabilityDenied`（附实际条数） |
+| 条目非对象 | `CapabilityDenied` |
+| `target` 非 `@eN` 格式 | `CapabilityDenied`（`parse_eid`） |
+| `@eN` 不存在于当前投影 | `CapabilityDenied`（`node_for_eid`） |
+| 条目既无 `text` 也无 `state` | `CapabilityDenied` |
+| `state` 取值未知 | `CapabilityDenied`（回显原值） |
+
+**原子性**：上述错误都发生在应用循环之前，因此失败时布局与语义树均未改动；
+状态补丁的 `states()` 读失败（节点未注册）同样在应用前整批拒绝。
+
+## 4. 验证
+
+- `patch_nodes_applies_text_and_state_in_one_call`：同一条目文本+状态、两条目批处理；
+  断言叶子 `content` 更新、`AxStates::CHECKED` 置位。
+- `patch_nodes_rejects_whole_batch_when_any_item_invalid`：首条合法 + 次条 `@e9999` 非法 →
+  整批 Ok 变 Err，且首条文本**未**写入（无半批生效）、状态保持空。
+- 工具目录数量断言 9 → 10（`server.rs`、`transport.rs` 三处）。
+- 全量：workspace **504** 测试 macOS+podman 双绿；fmt/clippy 0。
+
+## 5. 边界与后续
+
+- 不做结构补丁（增删/移动节点）：结构变更继续走 `patchNodes` 前端 diff 或 `dispatch_input`，
+  避免工具面出现两套树编辑语义。
+- 不做样式补丁：样式属于 DLP/Tokens 域，绕过设计语言直接改色会破坏 EI-02 对比度红线。
+- 后续：把「文本+状态」扩展为「文本+状态+`ActionTrigger`」，与 EI-07 一起设计。

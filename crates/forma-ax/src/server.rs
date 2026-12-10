@@ -5,17 +5,17 @@ use std::collections::BTreeMap;
 use forma_engine::EngineInput;
 use forma_kernel::compact::{CompactDiff, CompactProjector, render_compact};
 use forma_kernel::{
-    AgentToolSpec, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource, NodeArena,
-    NodeId, PayloadValue, RenderBackend, RiskTier,
+    AgentToolSpec, AxStates, CheckpointId, EventType, FormaError, HitlApprovalProof, InputSource,
+    NodeArena, NodeId, PayloadValue, RenderBackend, RiskTier,
 };
 use forma_layout::Point;
 
 use forma_render::CpuBackend;
 
 use crate::{
-    AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT,
-    TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION,
-    TOOL_QUERY_TELEMETRY, governance::GovernanceGate,
+    AxContext, MAX_BATCH_PATCHES, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME,
+    TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE,
+    TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, governance::GovernanceGate,
 };
 
 /// 不可信输出边界声明(治理规范 §2.2)。
@@ -126,6 +126,12 @@ impl AxServer {
                 r#"{"type":"object","properties":{"min_target_px":{"type":"number"}}}"#,
                 RiskTier::ReadOnly,
             ),
+            tool_spec(
+                TOOL_PATCH_NODES,
+                "Apply a batch of text/state patches by @eN; validates all items before applying.",
+                r#"{"type":"object","properties":{"patches":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"},"state":{"type":"string"}},"required":["target"]}}},"required":["patches"]}"#,
+                RiskTier::ReversibleMutation,
+            ),
         ]
     }
 
@@ -150,6 +156,7 @@ impl AxServer {
             TOOL_QUERY_TELEMETRY => query_telemetry(ctx),
             TOOL_CAPTURE_FRAME => capture_frame(ctx, payload),
             TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
+            TOOL_PATCH_NODES => patch_nodes(ctx, payload),
             other => Err(denied(format!("unknown tool `{other}`"))),
         }
     }
@@ -198,6 +205,107 @@ fn tool_spec(name: &str, description: &str, schema: &str, risk: RiskTier) -> Age
         input_schema: schema.into(),
         risk_tier: risk,
     }
+}
+
+/// `patch_nodes` 实现(两阶段):先全量校验目标与参数,再统一应用;任何一条非法
+/// 整批拒绝,不产生半批生效。文本补丁保留既有叶子的字号/字重/行高(无则 Body 档
+/// 默认 14/400/20);状态补丁按 checked/unchecked/disabled/enabled 增删位。
+fn patch_nodes(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let map = as_map(payload)?;
+    let patches = match map.get("patches") {
+        Some(PayloadValue::List(items)) => items,
+        _ => return Err(denied("`patches` must be an array")),
+    };
+    if patches.len() > MAX_BATCH_PATCHES {
+        return Err(denied(format!(
+            "too many patches: {} > {MAX_BATCH_PATCHES}",
+            patches.len()
+        )));
+    }
+
+    enum Step {
+        Text {
+            node: NodeId,
+            text: String,
+        },
+        State {
+            node: NodeId,
+            bit: AxStates,
+            set: bool,
+        },
+    }
+
+    let mut steps: Vec<Step> = Vec::with_capacity(patches.len() * 2);
+    for item in patches {
+        let item = as_map(item)?;
+        let eid = parse_eid(require_str(item, "target")?)?;
+        let node = node_for_eid(ctx, eid)?;
+        let mut touched = false;
+        if let Some(text) = param_str(item, "text") {
+            steps.push(Step::Text {
+                node,
+                text: text.to_owned(),
+            });
+            touched = true;
+        }
+        if let Some(state) = param_str(item, "state") {
+            let (bit, set) = match state {
+                "checked" => (AxStates::CHECKED, true),
+                "unchecked" => (AxStates::CHECKED, false),
+                "disabled" => (AxStates::DISABLED, true),
+                "enabled" => (AxStates::DISABLED, false),
+                other => return Err(denied(format!("unknown state `{other}`"))),
+            };
+            steps.push(Step::State { node, bit, set });
+            touched = true;
+        }
+        if !touched {
+            return Err(denied("patch item needs `text` or `state`"));
+        }
+    }
+
+    let applied = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+    for step in steps {
+        match step {
+            Step::Text { node, text } => {
+                let (font_size, weight, line_height) = ctx
+                    .engine
+                    .leaf_texts
+                    .get(&node)
+                    .map(|leaf| (leaf.font_size, leaf.weight, leaf.line_height_px))
+                    .unwrap_or((14.0, 400, Some(20.0)));
+                ctx.engine
+                    .set_leaf_text(node, text, font_size, weight, line_height);
+            }
+            Step::State { node, bit, set } => {
+                let current = ctx.engine.ax.states(node)?;
+                let next = if set {
+                    current.union(bit)
+                } else {
+                    current.minus(bit)
+                };
+                ctx.engine.ax.update_states(node, next)?;
+            }
+        }
+    }
+    ctx.engine.invalidate_layout();
+    Ok(PayloadValue::Map(BTreeMap::from([(
+        "applied".to_owned(),
+        PayloadValue::Num(f64::from(applied)),
+    )])))
+}
+
+/// `@eN` 短引用 → NodeId(取当前紧凑投影的稳定锚点)。
+fn node_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<NodeId, FormaError> {
+    render_compact(&ctx.engine.ax)
+        .nodes
+        .iter()
+        .find(|entry| entry.eid == eid)
+        .map(|entry| entry.node)
+        .ok_or_else(|| denied(format!("compact anchor `@e{eid}` not found")))
 }
 
 fn denied(reason: impl Into<String>) -> FormaError {
@@ -716,10 +824,10 @@ mod tests {
     }
 
     #[test]
-    fn tools_returns_static_catalog_with_nine_entries() {
+    fn tools_returns_static_catalog_with_ten_entries() {
         let server = AxServer::new();
         let tools = server.tools();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         for want in [
             TOOL_INSPECT_TREE,
@@ -731,11 +839,101 @@ mod tests {
             TOOL_QUERY_TELEMETRY,
             TOOL_CAPTURE_FRAME,
             TOOL_AUDIT_ERGONOMICS,
+            TOOL_PATCH_NODES,
         ] {
             assert!(names.contains(&want), "missing {want}");
         }
         // 静态目录:名称/描述/RiskTier 只来自常量。
         assert!(tools.iter().all(|t| !t.description.is_empty()));
+    }
+
+    #[test]
+    fn patch_nodes_applies_text_and_state_in_one_call() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
+        let eid = render_compact(&engine.ax)
+            .nodes
+            .iter()
+            .find(|e| e.node == b)
+            .map(|e| e.eid)
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let item = |pairs: &[(&str, PayloadValue)]| map(pairs);
+        let payload = map(&[(
+            "patches",
+            PayloadValue::List(vec![
+                item(&[
+                    ("target", PayloadValue::Str(format!("@e{eid}"))),
+                    ("text", PayloadValue::Str("已勾选".into())),
+                ]),
+                item(&[
+                    ("target", PayloadValue::Str(format!("@e{eid}"))),
+                    ("state", PayloadValue::Str("checked".into())),
+                ]),
+            ]),
+        )]);
+        let out = server.call(&mut ctx, TOOL_PATCH_NODES, &payload).unwrap();
+        assert!(matches!(out, PayloadValue::Map(_)));
+        let leaf = ctx.engine.leaf_texts.get(&b).unwrap();
+        assert_eq!(leaf.content, "已勾选");
+        assert_eq!(ctx.engine.ax.states(b).unwrap(), AxStates::CHECKED);
+    }
+
+    #[test]
+    fn patch_nodes_rejects_whole_batch_when_any_item_invalid() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
+        let eid = render_compact(&engine.ax)
+            .nodes
+            .iter()
+            .find(|e| e.node == b)
+            .map(|e| e.eid)
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let item = |pairs: &[(&str, PayloadValue)]| map(pairs);
+        let payload = map(&[(
+            "patches",
+            PayloadValue::List(vec![
+                item(&[
+                    ("target", PayloadValue::Str(format!("@e{eid}"))),
+                    ("text", PayloadValue::Str("不应生效".into())),
+                ]),
+                item(&[
+                    ("target", PayloadValue::Str("@e9999".into())),
+                    ("state", PayloadValue::Str("checked".into())),
+                ]),
+            ]),
+        )]);
+        assert!(server.call(&mut ctx, TOOL_PATCH_NODES, &payload).is_err());
+        assert!(
+            !ctx.engine.leaf_texts.contains_key(&b),
+            "整批拒绝,首条不得半生效"
+        );
+        assert!(ctx.engine.ax.states(b).unwrap().is_empty());
     }
 
     #[test]

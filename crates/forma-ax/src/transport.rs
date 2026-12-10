@@ -594,7 +594,7 @@ mod tests {
             )
             .unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         assert!(tools.iter().any(|t| t["name"] == TOOL_INSPECT_TREE));
         assert!(tools.iter().all(|t| t["inputSchema"].is_object()));
     }
@@ -965,7 +965,7 @@ mod tests {
         let init: Value = serde_json::from_str(&out[0]).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         let list: Value = serde_json::from_str(&out[1]).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
     }
 
     #[test]
