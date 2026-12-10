@@ -35,11 +35,26 @@ pub fn gpu_available() -> bool {
         .is_empty()
 }
 
+/// 适配器摘要(M2a 冒烟):主后端首个适配器的「name / backend」串;
+/// 无 GPU 返回 `None`。供诊断信封与阶梯决策日志使用,不承担任何绘制职责。
+#[must_use]
+pub fn gpu_adapter_summary() -> Option<String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    instance
+        .enumerate_adapters(wgpu::Backends::PRIMARY)
+        .into_iter()
+        .next()
+        .map(|adapter| {
+            let info = adapter.get_info();
+            format!("{} / {:?}", info.name, info.backend)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{backend_kind_for_level, gpu_available};
+    use super::{backend_kind_for_level, gpu_adapter_summary, gpu_available};
     use forma_kernel::{BackendKind, FormaError};
 
     #[test]
@@ -69,5 +84,15 @@ mod tests {
         assert!(ready, "macOS gate machine must expose a Metal adapter");
         #[cfg(not(target_os = "macos"))]
         let _ = ready;
+    }
+
+    #[test]
+    fn m2a_adapter_summary_consistent_with_probe() {
+        // 摘要与探针必须同真同假:有适配器就有摘要,反之亦然(mac 必有)。
+        let ready = gpu_available();
+        let summary = gpu_adapter_summary();
+        assert_eq!(ready, summary.is_some());
+        #[cfg(target_os = "macos")]
+        assert!(summary.is_some_and(|s| s.contains("Metal")));
     }
 }
