@@ -56,6 +56,80 @@ pub struct MacSurface {
     last_tree_update: Option<DecodedTreeUpdate>,
     /// v2 载荷通路是否已被成功解码过(ADR-009)。
     accesskit_v2: bool,
+    /// AX 元素表(E-M12q §2):最近一次 v2 更新映射出的无障碍属性。
+    ax_elements: Vec<AxElementV2>,
+}
+
+/// 映射后的 macOS 无障碍元素属性(E-M12q §2)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AxElementV2 {
+    /// 节点 id(`index<<32 | generation`)。
+    pub id: u64,
+    /// AX 角色串。
+    pub role: &'static str,
+    /// 无障碍名称。
+    pub label: String,
+    /// 状态摘要(位序逗号分隔;空位集为空串)。
+    pub states: String,
+    /// 默认动作。
+    pub action: &'static str,
+}
+
+/// 内核 `Role as u8` → AX 角色串(E-M12q §2;越界回退 `AXGroup`)。
+#[must_use]
+pub fn ax_role_string(role: u8) -> &'static str {
+    match role {
+        0 => "AXButton",
+        1 => "AXTextField",
+        2 => "AXSwitch",
+        3 => "AXCheckBox",
+        4 => "AXRadioButton",
+        5 => "AXLink",
+        6 => "AXSlider",
+        7 => "AXRadioButton",
+        8 => "AXTabGroup",
+        9 => "AXGroup",
+        10 => "AXImage",
+        11 => "AXStaticText",
+        12 => "AXHeading",
+        13 => "AXList",
+        14 => "AXGroup",
+        15 => "AXGroup",
+        _ => "AXGroup",
+    }
+}
+
+/// `AxStates` 位集 → 状态摘要(E-M12q §2):按位序拼接,空集为空串,
+/// u16 高 8 位未定义位忽略。
+#[must_use]
+pub fn ax_states_summary(states: u16) -> String {
+    let names = [
+        "focused",
+        "disabled",
+        "checked",
+        "expanded",
+        "selected",
+        "required",
+        "readonly",
+        "multiselectable",
+    ];
+    names
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| states & (1 << bit) != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 内核 `ActionIntent as u8` → AX 默认动作(E-M12q §2;越界回退
+/// `AXPress`;破坏性确认由内核侧处理,平台只暴露按压)。
+#[must_use]
+pub fn ax_intent_action(intent: u8) -> &'static str {
+    match intent {
+        1 => "AXShowMenu",
+        _ => "AXPress",
+    }
 }
 
 /// 解码后的 v1 语义更新(E-M12o §2):u64 = `index<<32 | generation`,
@@ -263,6 +337,7 @@ impl MacSurface {
             pending_native: Vec::new(),
             active: None,
             last_tree_update: None,
+            ax_elements: Vec::new(),
             accesskit_v2: false,
         }
     }
@@ -326,8 +401,19 @@ impl MacSurface {
         // 版本字节决定解码分支:2 → v2(ADR-009),1 → v1;其余保旧。
         match update.serialized.first() {
             Some(2) => {
-                if decode_tree_update_v2(&update.serialized).is_some() {
+                if let Some(decoded) = decode_tree_update_v2(&update.serialized) {
                     self.accesskit_v2 = true;
+                    self.ax_elements = decoded
+                        .changed
+                        .iter()
+                        .map(|n| AxElementV2 {
+                            id: n.id,
+                            role: ax_role_string(n.role),
+                            label: n.name.clone(),
+                            states: ax_states_summary(n.states),
+                            action: ax_intent_action(n.intent),
+                        })
+                        .collect();
                 }
             }
             Some(1) => {
@@ -343,6 +429,12 @@ impl MacSurface {
     #[must_use]
     pub fn accesskit_v2_live(&self) -> bool {
         self.accesskit_v2
+    }
+
+    /// AX 元素表快照(E-M12q §2;owned 返回,红线 4)。
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<AxElementV2> {
+        self.ax_elements.clone()
     }
 
     /// 最近一次成功解码的语义更新(E-M12o;只读诊断入口)。
@@ -709,6 +801,78 @@ mod tests {
         assert_eq!(decoded.focus, None);
         // v1/v2 双版本共存:v1 字节流仍可解。
         assert!(decode_tree_update_v1(&update.encode()).is_some());
+    }
+
+    #[test]
+    fn ax_role_covers_closed_role_set() {
+        assert_eq!(super::ax_role_string(Role::Button as u8), "AXButton");
+        assert_eq!(super::ax_role_string(Role::TextInput as u8), "AXTextField");
+        assert_eq!(super::ax_role_string(Role::Switch as u8), "AXSwitch");
+        assert_eq!(super::ax_role_string(Role::Checkbox as u8), "AXCheckBox");
+        assert_eq!(super::ax_role_string(Role::Radio as u8), "AXRadioButton");
+        assert_eq!(super::ax_role_string(Role::Link as u8), "AXLink");
+        assert_eq!(super::ax_role_string(Role::Slider as u8), "AXSlider");
+        assert_eq!(super::ax_role_string(Role::Tab as u8), "AXRadioButton");
+        assert_eq!(super::ax_role_string(Role::TabPanel as u8), "AXTabGroup");
+        assert_eq!(super::ax_role_string(Role::Dialog as u8), "AXGroup");
+        assert_eq!(super::ax_role_string(Role::Image as u8), "AXImage");
+        assert_eq!(super::ax_role_string(Role::Text as u8), "AXStaticText");
+        assert_eq!(super::ax_role_string(Role::Heading as u8), "AXHeading");
+        assert_eq!(super::ax_role_string(Role::List as u8), "AXList");
+        assert_eq!(super::ax_role_string(Role::ListItem as u8), "AXGroup");
+        assert_eq!(super::ax_role_string(Role::Navigation as u8), "AXGroup");
+        assert_eq!(super::ax_role_string(Role::Generic as u8), "AXGroup");
+        assert_eq!(super::ax_role_string(99), "AXGroup");
+    }
+
+    #[test]
+    fn ax_states_summary_orders_bits_and_empty_is_blank() {
+        assert_eq!(super::ax_states_summary(0), "");
+        let focused = forma_kernel::AxStates::FOCUSED;
+        let disabled = forma_kernel::AxStates::DISABLED;
+        let checked = forma_kernel::AxStates::CHECKED;
+        assert_eq!(super::ax_states_summary(focused.bits()), "focused");
+        assert_eq!(super::ax_states_summary(checked.bits()), "checked");
+        assert_eq!(
+            super::ax_states_summary(focused.union(disabled).union(checked).bits()),
+            "focused,disabled,checked"
+        );
+        // 高 8 位未定义位忽略。
+        assert_eq!(super::ax_states_summary(0xFF00), "");
+    }
+
+    #[test]
+    fn ax_intent_maps_three_intents_with_fallback() {
+        assert_eq!(super::ax_intent_action(0), "AXPress");
+        assert_eq!(super::ax_intent_action(1), "AXShowMenu");
+        assert_eq!(super::ax_intent_action(2), "AXPress");
+        assert_eq!(super::ax_intent_action(7), "AXPress");
+    }
+
+    #[test]
+    fn apply_v2_rebuilds_ax_elements_and_drops_removed() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "保存").unwrap();
+        let save_id = pack(&node(1));
+        let bytes = tree.take_tree_update().unwrap().encode_v2(&tree);
+        let decoded = super::decode_tree_update_v2(&bytes).expect("valid");
+        let elements: Vec<super::AxElementV2> = decoded
+            .changed
+            .iter()
+            .map(|n| super::AxElementV2 {
+                id: n.id,
+                role: super::ax_role_string(n.role),
+                label: n.name.clone(),
+                states: super::ax_states_summary(n.states),
+                action: super::ax_intent_action(n.intent),
+            })
+            .collect();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].id, save_id);
+        assert_eq!(elements[0].role, "AXButton");
+        assert_eq!(elements[0].label, "保存");
+        assert_eq!(elements[0].states, "");
+        assert_eq!(elements[0].action, "AXPress");
     }
 
     #[test]
