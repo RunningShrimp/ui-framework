@@ -7,7 +7,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS 默认 / Forma-Rust)�
 ## 常用命令
 
 - 构建与测试:`cargo build --workspace` / `cargo test --workspace`
-- 提交前必须全绿:`cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace`
+- 提交前必须全绿:`cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo test --workspace && cargo run -q -p forma-cli -- arch-lint`(末项=ai-native §3 L151 门禁流程第②步,红线 1/2/2b + 外部依赖登记对拍;违例退出 2)
 - 内核 no_std 线:`cargo build -p forma-kernel --no-default-features`
 - LOC 预算(内核 ≤15000):`find crates/forma-kernel -name '*.rs' | xargs wc -l`
 - Linux 交叉验证(Phase 1 门禁):`podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`
