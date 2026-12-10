@@ -252,13 +252,8 @@ fn patch_nodes(
             touched = true;
         }
         if let Some(state) = param_str(item, "state") {
-            let (bit, set) = match state {
-                "checked" => (AxStates::CHECKED, true),
-                "unchecked" => (AxStates::CHECKED, false),
-                "disabled" => (AxStates::DISABLED, true),
-                "enabled" => (AxStates::DISABLED, false),
-                other => return Err(denied(format!("unknown state `{other}`"))),
-            };
+            let (bit, set) =
+                state_bit(state).ok_or_else(|| denied(format!("unknown state `{state}`")))?;
             steps.push(Step::State { node, bit, set });
             touched = true;
         }
@@ -296,6 +291,28 @@ fn patch_nodes(
         "applied".to_owned(),
         PayloadValue::Num(f64::from(applied)),
     )])))
+}
+
+/// 补丁可写的状态名 → (位, 置位/清位)。覆盖语义树里可安全批量切换的共识位;
+/// 未知名字返回 `None`(整批拒绝,不猜)。
+fn state_bit(name: &str) -> Option<(AxStates, bool)> {
+    Some(match name {
+        "checked" => (AxStates::CHECKED, true),
+        "unchecked" => (AxStates::CHECKED, false),
+        "disabled" => (AxStates::DISABLED, true),
+        "enabled" => (AxStates::DISABLED, false),
+        "selected" => (AxStates::SELECTED, true),
+        "unselected" => (AxStates::SELECTED, false),
+        "expanded" => (AxStates::EXPANDED, true),
+        "collapsed" => (AxStates::EXPANDED, false),
+        "required" => (AxStates::REQUIRED, true),
+        "optional" => (AxStates::REQUIRED, false),
+        "readonly" => (AxStates::READONLY, true),
+        "writable" => (AxStates::READONLY, false),
+        "multiselectable" => (AxStates::MULTISELECTABLE, true),
+        "single-select" => (AxStates::MULTISELECTABLE, false),
+        _ => return None,
+    })
 }
 
 /// `@eN` 短引用 → NodeId(取当前紧凑投影的稳定锚点)。
@@ -889,6 +906,56 @@ mod tests {
         let leaf = ctx.engine.leaf_texts.get(&b).unwrap();
         assert_eq!(leaf.content, "已勾选");
         assert_eq!(ctx.engine.ax.states(b).unwrap(), AxStates::CHECKED);
+    }
+
+    #[test]
+    fn patch_nodes_sets_and_clears_selection_and_expansion_bits() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::Tab, "第一项").unwrap();
+        let eid = render_compact(&engine.ax)
+            .nodes
+            .iter()
+            .find(|e| e.node == b)
+            .map(|e| e.eid)
+            .unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let state_patch = |state: &str| {
+            map(&[(
+                "patches",
+                PayloadValue::List(vec![map(&[
+                    ("target", PayloadValue::Str(format!("@e{eid}"))),
+                    ("state", PayloadValue::Str(state.into())),
+                ])]),
+            )])
+        };
+        server
+            .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("selected"))
+            .unwrap();
+        server
+            .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("expanded"))
+            .unwrap();
+        let states = ctx.engine.ax.states(b).unwrap();
+        assert!(states.intersects(AxStates::SELECTED));
+        assert!(states.intersects(AxStates::EXPANDED));
+        server
+            .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("unselected"))
+            .unwrap();
+        server
+            .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("collapsed"))
+            .unwrap();
+        assert!(ctx.engine.ax.states(b).unwrap().is_empty());
     }
 
     #[test]

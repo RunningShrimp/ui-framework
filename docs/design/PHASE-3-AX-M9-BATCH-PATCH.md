@@ -29,7 +29,22 @@
 | --- | --- | --- |
 | `target` | ✅ | `@eN` 短引用（当前帧紧凑投影锚点，与 `inspect_node` 同源） |
 | `text` | ⬜ | 改写叶子文本；保留既有 `font_size`/`weight`/`line_height_px`（无则 Body 档 14/400/20） |
-| `state` | ⬜ | `checked` / `unchecked` / `disabled` / `enabled`（对 `AxStates` 位做 union/minus） |
+| `state` | ⬜ | 见 §2.1 状态名表（对 `AxStates` 位做 union/minus） |
+
+### 2.1 状态名表
+
+| 状态名 | 位置位 | 清位 |
+| --- | --- | --- |
+| `checked` / `unchecked` | `CHECKED` | ✅ |
+| `disabled` / `enabled` | `DISABLED` | ✅ |
+| `selected` / `unselected` | `SELECTED` | ✅ |
+| `expanded` / `collapsed` | `EXPANDED` | ✅ |
+| `required` / `optional` | `REQUIRED` | ✅ |
+| `readonly` / `writable` | `READONLY` | ✅ |
+| `multiselectable` / `single-select` | `MULTISELECTABLE` | ✅ |
+
+> `@eN` 锚点只覆盖交互角色与 `Heading`（`compact::is_anchor`），所以 `patch_nodes` 的目标
+> 只能是这类节点；非锚点节点（如纯 `ListItem`）不可作 `target`，这是紧凑投影的既有边界。
 
 - `patches` 长度上限 `MAX_BATCH_PATCHES = 64`（常量护栏，不随配置变化）。
 - 每条至少给 `text` 或 `state` 之一；同一条可同时给两者（先文本、后状态）。
@@ -47,6 +62,7 @@
 | `@eN` 不存在于当前投影 | `CapabilityDenied`（`node_for_eid`） |
 | 条目既无 `text` 也无 `state` | `CapabilityDenied` |
 | `state` 取值未知 | `CapabilityDenied`（回显原值） |
+| `target` 非交互角色（非锚点） | `CapabilityDenied`（`@eN not found`） |
 
 **原子性**：上述错误都发生在应用循环之前，因此失败时布局与语义树均未改动；
 状态补丁的 `states()` 读失败（节点未注册）同样在应用前整批拒绝。
@@ -57,6 +73,8 @@
   断言叶子 `content` 更新、`AxStates::CHECKED` 置位。
 - `patch_nodes_rejects_whole_batch_when_any_item_invalid`：首条合法 + 次条 `@e9999` 非法 →
   整批 Ok 变 Err，且首条文本**未**写入（无半批生效）、状态保持空。
+- `patch_nodes_sets_and_clears_selection_and_expansion_bits`：`Tab` 角色节点上
+  `selected`/`expanded` 置位、`unselected`/`collapsed` 清位（状态名表全量覆盖的回归样例）。
 - 工具目录数量断言 9 → 10（`server.rs`、`transport.rs` 三处）。
 - 全量：workspace **504** 测试 macOS+podman 双绿；fmt/clippy 0。
 
