@@ -126,6 +126,7 @@ ws://127.0.0.1:18097   ← ws_host_demo(默认端口,FORMA_WS_PORT 覆盖)
 | `Content-Length` 非数字 | `Err` → 400 | `invalid_content_length_is_rejected` |
 | 重复 `Content-Length` 不一致 | `Err` → 400 | `conflicting_content_length_headers_are_rejected` |
 | `Content-Length` > 1 MiB | `Err` → 400 | `oversized_body_length_is_rejected_before_buffering` |
+| `Transfer-Encoding: chunked` | `Err("不支持 Transfer-Encoding: chunked")` → 400(不静默当空体) | `transfer_encoding_chunked_is_rejected_with_clear_error` / `transfer_encoding_chunked_is_case_insensitive` |
 | 缺 `Content-Length` | 体按 0 计 → 空体 → `-32700` | 本地冒烟 |
 | 非 JSON 体 | `-32700 parse error` | 本地冒烟 |
 | 半包(头/体未齐) | `Ok(None)` 继续读 | `incomplete_headers_return_none` |

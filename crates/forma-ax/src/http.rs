@@ -1,7 +1,8 @@
 //! 极简 HTTP/1.1 请求解析与响应序列化(仅宿主示例使用,不引入依赖)。
 //!
 //! 覆盖 MCP over HTTP 需要的子集:`Content-Length` 定长体、header 名大小写不敏感、
-//! 一次调用解析一条请求;不做 chunked/keep-alive/TLS。
+//! 一次调用解析一条请求;明确拒绝 `Transfer-Encoding: chunked`(MCP 报文均为定长体),
+//! 不做 keep-alive/TLS。
 //!
 //! 规范锚点:AI-native §2.2(MCP 传输可替换)、ADR-006(协议层与传输解耦)。
 
@@ -47,6 +48,12 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
+        // 明确拒绝 chunked:解析器只支持定长体,静默忽略会让调用方等不到完整报文体。
+        if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            return Err("不支持 Transfer-Encoding: chunked");
+        }
         if name.eq_ignore_ascii_case("content-length") {
             let parsed: usize = value.trim().parse().map_err(|_| "Content-Length 非法")?;
             if length != 0 && length != parsed {
@@ -158,6 +165,18 @@ mod tests {
     fn invalid_content_length_is_rejected() {
         let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
         assert!(parse_request(raw).is_err());
+    }
+
+    #[test]
+    fn transfer_encoding_chunked_is_rejected_with_clear_error() {
+        let raw = b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{}";
+        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding: chunked"));
+    }
+
+    #[test]
+    fn transfer_encoding_chunked_is_case_insensitive() {
+        let raw = b"POST /mcp HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n";
+        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding: chunked"));
     }
 
     #[test]
