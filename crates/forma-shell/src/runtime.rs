@@ -96,6 +96,25 @@ impl<S: Surface> ShellRuntime<S> {
         }
     }
 
+    /// 递送环境信号(E-M12i,自适应 §6.1 平台→运行时方向):平台后端收到系统级
+    /// 偏好变化(深色模式、系统字号、减少动效)后调用,直通引擎单轴应用;与
+    /// E-M12e–h 的运行时→平台推送方向互补,无桥接参与、无挂起语义。
+    ///
+    /// # Errors
+    ///
+    /// 信号携带越界值时原样透传 [`forma_kernel::FormaError::InvalidOperation`]。
+    pub fn deliver_environment_signal(
+        &mut self,
+        signal: forma_kernel::EnvironmentSignal,
+    ) -> Result<(), forma_kernel::FormaError> {
+        // 预校验一次(临时环境),越界即整体拒绝、任何窗口不动;通过后广播全部窗口。
+        signal.apply_to(&mut forma_kernel::AdaptiveEnvironment::default())?;
+        for window in self.windows.values_mut() {
+            window.engine.apply_environment_signal(signal)?;
+        }
+        Ok(())
+    }
+
     /// 挂接合成器背景(E-M12f,§5.2):桥接在位即透传平台结果;无桥接时挂起意图并
     /// 返回 `false`(当前未挂接,自适应降级语义)。
     pub fn set_compositor_backdrop(
@@ -1500,5 +1519,47 @@ mod tests {
         let backdrops = bridge.backdrops.lock().unwrap();
         assert_eq!(backdrops.len(), 1, "挂起背景应补推恰一次");
         assert_eq!(backdrops[0], (region, 6.0, NativeBackdrop::None));
+    }
+    #[test]
+    fn delivered_environment_signal_reaches_engine() {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        // 无窗口时信号应用成功(无处广播,预校验通过即成功)。
+        runtime
+            .deliver_environment_signal(forma_kernel::EnvironmentSignal::TextScaleChanged(1.5))
+            .unwrap();
+        let id = runtime.open(&window_spec()).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        runtime.attach(id, engine, root).unwrap();
+        runtime
+            .deliver_environment_signal(forma_kernel::EnvironmentSignal::TextScaleChanged(2.0))
+            .unwrap();
+        assert_eq!(
+            runtime
+                .engine(id)
+                .unwrap()
+                .adaptive_environment()
+                .text_scale,
+            2.0
+        );
+        // 越界信号整体拒绝,任何窗口不动。
+        assert!(
+            runtime
+                .deliver_environment_signal(forma_kernel::EnvironmentSignal::GlassOpacityChanged(
+                    2.0
+                ))
+                .is_err()
+        );
+        assert_eq!(
+            runtime
+                .engine(id)
+                .unwrap()
+                .adaptive_environment()
+                .glass_opacity,
+            0.6
+        );
     }
 }

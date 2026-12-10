@@ -11,10 +11,10 @@ use forma_kernel::compact::{CompactSnapshot, render_compact_from, render_diff};
 use forma_kernel::telemetry::PhaseHistogram;
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, ColorRole,
-    DirtyFlags, EventBus, EventType, FormaError, FramePhase, FrameScheduler, InputSource, Key,
-    LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA,
-    SceneItem, SurfaceRole, VirtualClock, is_anchor, run_layout_passes,
+    DirtyFlags, EnvironmentSignal, EventBus, EventType, FormaError, FramePhase, FrameScheduler,
+    InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet,
+    Role, SCRIM_ALPHA, SceneItem, SurfaceRole, VirtualClock, is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -769,6 +769,30 @@ impl FrameEngine {
     /// [`FormaError::InvalidOperation`],引擎保持原状。
     pub fn set_adaptive_environment(&mut self, env: AdaptiveEnvironment) -> Result<(), FormaError> {
         env.validate()?;
+        if env.reduced_motion {
+            self.fades.clear();
+            self.scroll_inertia.clear();
+        }
+        self.adaptive_env = env;
+        Ok(())
+    }
+
+    /// 应用单条环境信号(E-M12i;规范 platform-design-languages §6.1 的平台→运行时方向)。
+    ///
+    /// 与 [`Self::set_adaptive_environment`] 同口径:校验先于写入、越界保持原状;
+    /// 信号把「减少动效」从关切到开时同样立即清空在途入场过渡与滚动惯性(EI-05)。
+    /// 文本缩放进入布局指纹,下一帧自然重排,无需额外失效。
+    ///
+    /// # Errors
+    ///
+    /// 信号携带越界值(见 [`AdaptiveEnvironment::validate`])时返回
+    /// [`FormaError::InvalidOperation`],环境保持原状。
+    pub fn apply_environment_signal(
+        &mut self,
+        signal: EnvironmentSignal,
+    ) -> Result<(), FormaError> {
+        let mut env = self.adaptive_env.clone();
+        signal.apply_to(&mut env)?;
         if env.reduced_motion {
             self.fades.clear();
             self.scroll_inertia.clear();
@@ -2687,7 +2711,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use forma_kernel::{
-        COLOR_ROLE_COUNT, FOCUS_RING_MIN_CONTRAST, InsertPos, Role, contrast_ratio,
+        COLOR_ROLE_COUNT, ContrastMode, FOCUS_RING_MIN_CONTRAST, InsertPos, Role, contrast_ratio,
     };
     use forma_layout::Dimension;
     use std::cell::RefCell;
@@ -6323,5 +6347,32 @@ mod tests {
         assert_eq!(engine.normalize_selections().unwrap(), 2);
         assert_eq!(engine.selection(list).unwrap(), vec![items[0]]);
         assert_eq!(engine.normalize_selection(list).unwrap(), 0);
+    }
+    #[test]
+    fn environment_signal_updates_adaptive_environment() {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        engine
+            .apply_environment_signal(EnvironmentSignal::TextScaleChanged(1.5))
+            .unwrap();
+        assert_eq!(engine.adaptive_environment().text_scale, 1.5);
+        engine
+            .apply_environment_signal(EnvironmentSignal::ContrastModeChanged(
+                ContrastMode::ForcedColors,
+            ))
+            .unwrap();
+        assert_eq!(
+            engine.adaptive_environment().contrast_mode,
+            ContrastMode::ForcedColors
+        );
+        // 越界信号保持原状。
+        assert!(
+            engine
+                .apply_environment_signal(EnvironmentSignal::GlassOpacityChanged(2.0))
+                .is_err()
+        );
+        assert_eq!(engine.adaptive_environment().glass_opacity, 0.6);
     }
 }

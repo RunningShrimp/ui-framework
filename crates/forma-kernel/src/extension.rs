@@ -250,6 +250,53 @@ pub struct EnvSignalSink {
     pub attached: bool,
 }
 
+/// 环境信号载荷(E-M12i,规范 platform-design-languages §6.1):只覆盖轴 4
+/// 用户偏好轴;轴 1/2/3 属宿主装配期决策,不来自运行中 OS 信号。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum EnvironmentSignal {
+    /// 系统字号缩放变化,值为原始倍率(合法区间见 [`MIN_TEXT_SCALE`]..=[`MAX_TEXT_SCALE`])。
+    TextScaleChanged(f32),
+    /// 系统对比度/高对比度模式变化。
+    ContrastModeChanged(ContrastMode),
+    /// 系统减少动效开关变化(EI-05:减少动效下空间位移归零)。
+    ReducedMotionChanged(bool),
+    /// 合成器材质透明度策略变化(0.0..=1.0,越大越实)。
+    GlassOpacityChanged(f32),
+}
+
+impl EnvironmentSignal {
+    /// 单轴写入后整体校验:越界**拒绝且不产生半写入**(与 [`AdaptiveEnvironment::validate`]
+    /// 的"拒绝不夹取"口径一致;先校验待写值,再写轴)。
+    ///
+    /// # Errors
+    ///
+    /// [`Self::TextScaleChanged`] / [`Self::GlassOpacityChanged`] 携带越界值时返回
+    /// [`FormaError::InvalidOperation`],其余轴不改动。
+    pub fn apply_to(self, env: &mut AdaptiveEnvironment) -> Result<(), FormaError> {
+        match self {
+            Self::TextScaleChanged(scale) => {
+                if !scale.is_finite() || !(MIN_TEXT_SCALE..=MAX_TEXT_SCALE).contains(&scale) {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("text_scale must be finite and within 0.8..=3.0"),
+                    });
+                }
+                env.text_scale = scale;
+            }
+            Self::ContrastModeChanged(mode) => env.contrast_mode = mode,
+            Self::ReducedMotionChanged(reduced) => env.reduced_motion = reduced,
+            Self::GlassOpacityChanged(opacity) => {
+                if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("glass_opacity must be finite and within 0.0..=1.0"),
+                    });
+                }
+                env.glass_opacity = opacity;
+            }
+        }
+        env.validate()
+    }
+}
+
 /// 2. 平台壳层桥接契约(规范 §5.2,与自适应架构规范 §6.1 完全同源)。
 pub trait OsShellBridge: Send + Sync {
     /// 同步窗口装饰。
@@ -1032,5 +1079,44 @@ mod tests {
         // 与参数顺序无关。
         let gray = [119, 119, 119, 255];
         assert!((contrast_ratio(gray, white) - contrast_ratio(white, gray)).abs() < f32::EPSILON);
+    }
+    #[test]
+    fn apply_to_patches_requested_axis_and_keeps_others() {
+        let variants = [
+            EnvironmentSignal::TextScaleChanged(1.5),
+            EnvironmentSignal::ContrastModeChanged(ContrastMode::High),
+            EnvironmentSignal::ReducedMotionChanged(true),
+            EnvironmentSignal::GlassOpacityChanged(0.2),
+        ];
+        for signal in variants {
+            let mut env = AdaptiveEnvironment {
+                platform: String::from("macos"),
+                ..AdaptiveEnvironment::default()
+            };
+            signal.apply_to(&mut env).unwrap();
+            assert_eq!(env.platform, "macos");
+            match signal {
+                EnvironmentSignal::TextScaleChanged(v) => assert_eq!(env.text_scale, v),
+                EnvironmentSignal::ContrastModeChanged(v) => assert_eq!(env.contrast_mode, v),
+                EnvironmentSignal::ReducedMotionChanged(v) => assert_eq!(env.reduced_motion, v),
+                EnvironmentSignal::GlassOpacityChanged(v) => assert_eq!(env.glass_opacity, v),
+            }
+        }
+    }
+
+    #[test]
+    fn apply_to_rejects_out_of_range_values_without_partial_write() {
+        let mut env = AdaptiveEnvironment::default();
+        let rejected = [
+            EnvironmentSignal::TextScaleChanged(9.0),
+            EnvironmentSignal::TextScaleChanged(f32::NAN),
+            EnvironmentSignal::GlassOpacityChanged(1.5),
+            EnvironmentSignal::GlassOpacityChanged(-0.1),
+        ];
+        for signal in rejected {
+            assert!(signal.apply_to(&mut env).is_err());
+        }
+        assert_eq!(env.text_scale, 1.0);
+        assert_eq!(env.glass_opacity, 0.6);
     }
 }
