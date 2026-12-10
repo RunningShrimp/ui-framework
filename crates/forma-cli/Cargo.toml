@@ -8,6 +8,7 @@ name = "forma"
 path = "src/main.rs"
 
 [dependencies]
+forma-ax = { path = "../forma-ax" }
 forma-engine = { path = "../forma-engine" }
 forma-harness = { path = "../forma-harness" }
 forma-kernel = { path = "../forma-kernel", default-features = false }

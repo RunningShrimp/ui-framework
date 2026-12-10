@@ -1,0 +1,99 @@
+//! `forma dev --headless --mcp-stdio`:无头引擎 + 内嵌 MCP stdio 服务。
+//!
+//! 规范锚点:ai-native §7.4(复现优先工作流)与 core-engine L146;
+//! 详设 `docs/design/PHASE-7-CLI-DEV-HEADLESS-M1.md`。
+
+use std::io::{BufRead, Write};
+
+use crate::inspect::build_scene;
+use crate::{CliError, EXIT_OK};
+use forma_ax::{AxContext, AxServer, StdioTransport};
+use forma_engine::FrameEngine;
+use forma_kernel::{HitlLedger, ReactiveGraph};
+
+/// dev 会话配置(M1 无参数)。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevConfig;
+
+/// 启动无头 MCP stdio 会话:构造示例场景,推一帧,然后阻塞服务到流结束。
+///
+/// 读写端由调用方注入(生产走 stdin/stdout,测试注入内存缓冲)。
+pub fn run_dev<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(forma_layout::Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let scene = build_scene(&mut engine, 4).map_err(|error| CliError::usage(&error.to_string()))?;
+    engine
+        .tick(&graph, scene.root)
+        .map_err(|error| CliError::usage(&error.to_string()))?;
+
+    let mut hitl = HitlLedger::default();
+    let mut actions = forma_ax::UiActionRegistry::new();
+    let mut ctx = AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root: scene.root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+    let mut server = AxServer::default();
+    let mut transport = StdioTransport::new(reader, writer);
+    server
+        .serve(&mut ctx, &mut transport)
+        .map_err(|error| CliError::usage(&error.to_string()))?;
+    Ok(EXIT_OK)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use forma_kernel::Role;
+    use std::io::Cursor;
+
+    fn dev_lines() -> String {
+        [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn stdio_session_answers_initialize_tools_and_inspect() {
+        let reader = Cursor::new(dev_lines().into_bytes());
+        let mut writer = Vec::new();
+        let code = run_dev(reader, &mut writer).expect("dev session");
+        assert_eq!(code, EXIT_OK);
+        let out = String::from_utf8(writer).expect("utf8");
+        assert!(out.contains("\"id\":1"), "initialize answered: {out}");
+        assert!(out.contains("forma/inspect_tree"), "tools listed: {out}");
+        assert!(out.contains("role: option"), "semantic snapshot: {out}");
+        assert!(out.contains("第 1 项"), "first item anchored: {out}");
+    }
+
+    #[test]
+    fn empty_stream_exits_cleanly() {
+        let reader = Cursor::new(Vec::new());
+        let mut writer = Vec::new();
+        let code = run_dev(reader, &mut writer).expect("dev session");
+        assert_eq!(code, EXIT_OK);
+        assert!(writer.is_empty());
+    }
+
+    #[test]
+    fn scene_registers_list_items_with_roles() {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(forma_layout::Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let scene = build_scene(&mut engine, 3).expect("scene");
+        engine.tick(&graph, scene.root).expect("tick");
+        let anchor = scene.first_item.expect("first item");
+        assert_eq!(engine.ax.role(anchor).ok(), Some(Role::ListItem));
+    }
+}

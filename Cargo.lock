@@ -238,6 +238,7 @@ dependencies = [
 name = "forma-cli"
 version = "0.1.0"
 dependencies = [
+ "forma-ax",
  "forma-engine",
  "forma-harness",
  "forma-kernel",

@@ -6,6 +6,7 @@
 //! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
 
 pub mod bench;
+pub mod dev;
 pub mod inspect;
 
 use std::path::PathBuf;
@@ -73,6 +74,8 @@ pub enum Command {
     Bench(bench::BenchConfig, Option<PathBuf>),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
     Inspect(inspect::InspectConfig),
+    /// 无头 MCP stdio 会话(`forma dev --headless --mcp-stdio`,ai-native §7.4)。
+    Dev(dev::DevConfig),
 }
 
 /// 解析后的完整调用。
@@ -101,6 +104,20 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Bench(config, baseline),
+            })
+        }
+        Some("dev") => {
+            let config = dev::DevConfig;
+            for flag in iter.by_ref() {
+                match flag.as_str() {
+                    "--headless" => {}
+                    "--mcp-stdio" => {}
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Dev(config),
             })
         }
         Some("inspect") => {
@@ -292,6 +309,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         Command::Inspect(config) => {
             let output = inspect::run_inspect(&config)?;
             Ok((output, EXIT_OK))
+        }
+        Command::Dev(config) => {
+            let _ = &config;
+            // 响应经 transport 直写 stdout;进程输出为空,EOF 后干净退出。
+            let code = dev::run_dev(std::io::stdin().lock(), std::io::stdout().lock())?;
+            Ok((String::new(), code))
         }
     }
 }

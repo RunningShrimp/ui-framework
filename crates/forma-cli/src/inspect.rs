@@ -31,7 +31,7 @@ impl Default for InspectConfig {
 }
 
 /// 构建示例场景并跑一帧:根列 + List 容器 + items 个 ListItem。
-fn build_scene(engine: &mut FrameEngine, items: usize) -> Result<NodeIds, FormaError> {
+pub(crate) fn build_scene(engine: &mut FrameEngine, items: usize) -> Result<NodeIds, FormaError> {
     let root = engine.tree.create_node();
     let list = engine.tree.create_node();
     engine.tree.insert_child(root, list, InsertPos::Append)?;
@@ -53,10 +53,10 @@ fn build_scene(engine: &mut FrameEngine, items: usize) -> Result<NodeIds, FormaE
 }
 
 /// 场景里的关键节点。
-struct NodeIds {
-    root: forma_kernel::NodeId,
-    list: forma_kernel::NodeId,
-    first_item: Option<forma_kernel::NodeId>,
+pub(crate) struct NodeIds {
+    pub(crate) root: forma_kernel::NodeId,
+    pub(crate) list: forma_kernel::NodeId,
+    pub(crate) first_item: Option<forma_kernel::NodeId>,
 }
 
 /// 执行一次 inspect,返回要打印的紧凑快照或增量 Diff 文本。
