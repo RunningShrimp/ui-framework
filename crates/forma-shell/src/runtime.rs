@@ -8,9 +8,10 @@
 //! 后即可替换 `HeadlessShell` 获得真实窗口行为。
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use forma_engine::{FrameEngine, TickReport};
-use forma_kernel::{FormaError, NodeId, ReactiveGraph};
+use forma_kernel::{FormaError, NodeId, OsShellBridge, ReactiveGraph, Rect};
 
 use crate::present::{PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
@@ -33,6 +34,8 @@ struct WindowRuntime {
     engine: FrameEngine,
     root: NodeId,
     last_report: Option<TickReport>,
+    // IME 桥接去重:上一次推送给 bridge 的光标矩形(None=从未推过)。
+    last_ime: Option<Rect>,
 }
 
 /// 事件泵运行时:`Surface` + 窗口 → 引擎 的映射与驱动。
@@ -41,6 +44,8 @@ pub struct ShellRuntime<S: Surface> {
     windows: BTreeMap<WindowId, WindowRuntime>,
     // R-M6:呈现规划器只属于运行时(不是平台契约),平台后端保持无状态。
     planner: PresentPlanner,
+    // §5.2 平台桥接(可选):已连接时,每帧焦点文本域 CaretRect 增量推送。
+    bridge: Option<Arc<dyn OsShellBridge>>,
 }
 
 impl<S: Surface> ShellRuntime<S> {
@@ -51,7 +56,14 @@ impl<S: Surface> ShellRuntime<S> {
             shell,
             windows: BTreeMap::new(),
             planner: PresentPlanner::new(),
+            bridge: None,
         }
+    }
+
+    /// 连接平台桥接(§5.2):此后每个引擎 tick 后,焦点文本域 CaretRect
+    /// 增量推送 `update_ime_caret_rect`(变化才推;core-engine §4.4)。
+    pub fn set_bridge(&mut self, bridge: Arc<dyn OsShellBridge>) {
+        self.bridge = Some(bridge);
     }
 
     /// 打开窗口(委托平台表面;失败透传 [`FormaError::InvalidOperation`])。
@@ -91,6 +103,7 @@ impl<S: Surface> ShellRuntime<S> {
                 engine,
                 root,
                 last_report: None,
+                last_ime: None,
             },
         );
         Ok(())
@@ -118,7 +131,38 @@ impl<S: Surface> ShellRuntime<S> {
             })?;
         let tick = window.engine.tick_with_inputs(graph, window.root, inputs)?;
         window.last_report = Some(tick.clone());
+        Self::push_ime_caret_rect(self.bridge.as_ref(), &mut window.last_ime, &window.engine);
         Ok(tick)
+    }
+
+    /// 把焦点文本域 CaretRect 推给平台桥接(core-engine §4.4):
+    /// 矩形变化才推;焦点移出后推零矩形(平台侧按零矩形隐藏候选窗)。
+    /// 无桥接时整条管线零开销跳过。
+    fn push_ime_caret_rect(
+        bridge: Option<&Arc<dyn OsShellBridge>>,
+        last_ime: &mut Option<Rect>,
+        engine: &FrameEngine,
+    ) {
+        let Some(bridge) = bridge else {
+            return;
+        };
+        let next = engine.focused_caret_rect().map(|(_, rect)| rect);
+        match next {
+            Some(rect) if last_ime != &Some(rect) => {
+                bridge.update_ime_caret_rect(rect);
+                *last_ime = Some(rect);
+            }
+            None if last_ime.is_some() => {
+                bridge.update_ime_caret_rect(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                });
+                *last_ime = None;
+            }
+            _ => {}
+        }
     }
 
     /// 排空一次壳层事件并编排:尺寸事件进引擎视口,重绘事件驱动 `tick`,
@@ -128,6 +172,8 @@ impl<S: Surface> ShellRuntime<S> {
     /// 引擎 tick 的错误(相位守卫、布局失败等)原样透传。
     pub fn pump(&mut self, graph: &ReactiveGraph) -> Result<PumpReport, FormaError> {
         let events = self.shell.poll();
+        // Arc 克隆一次,避免事件循环内 self 双重借用(§5.2 推送管线)。
+        let bridge = self.bridge.clone();
         let mut report = PumpReport {
             events: events.len(),
             ..PumpReport::default()
@@ -150,6 +196,11 @@ impl<S: Surface> ShellRuntime<S> {
                         let tick = window.engine.tick(graph, window.root)?;
                         window.last_report = Some(tick);
                         report.redraws += 1;
+                        Self::push_ime_caret_rect(
+                            bridge.as_ref(),
+                            &mut window.last_ime,
+                            &window.engine,
+                        );
                     }
                     exit
                 }
@@ -508,6 +559,150 @@ mod tests {
         let engine = runtime.engine(id).unwrap();
         assert_eq!(engine.leaf_texts.get(&text).unwrap().content, "你好");
         assert!(engine.can_undo_text(text), "组合提交应可整体撤销");
+    }
+
+    // IME 桥接桩(§5.2):记录 update_ime_caret_rect 收到的矩形序列。
+    #[derive(Default)]
+    struct RecordingBridge {
+        rects: std::sync::Mutex<Vec<forma_kernel::Rect>>,
+    }
+    impl OsShellBridge for RecordingBridge {
+        fn sync_window_chrome(&self, _spec: &forma_kernel::WindowChromeSpec) {}
+        fn attach_compositor_backdrop(
+            &self,
+            _region: forma_kernel::Rect,
+            _radius: f32,
+            _material: forma_kernel::NativeBackdrop,
+        ) -> bool {
+            false
+        }
+        fn sync_global_menu_bar(&self, _commands: &forma_kernel::CommandTree) {}
+        fn open_native_file_picker(
+            &self,
+            _req: forma_kernel::FilePickerRequest,
+        ) -> forma_kernel::PickerFuture {
+            unimplemented!("IME 测试不触发文件选择");
+        }
+        fn update_ime_caret_rect(&self, rect: forma_kernel::Rect) {
+            self.rects.lock().unwrap().push(rect);
+        }
+        fn push_accesskit_update(&self, _update: &forma_kernel::AccessKitTreeUpdate) {}
+        fn subscribe_environment_signals(&self, _sink: forma_kernel::EnvSignalSink) {}
+    }
+
+    fn ime_runtime_with_focused_text() -> (ShellRuntime<crate::HeadlessShell>, WindowId, NodeId) {
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        let root = engine.tree.create_node();
+        let text = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(root, text, InsertPos::Append)
+            .unwrap();
+        engine.styles.insert(
+            text,
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(60.0),
+                },
+                ..Style::default()
+            },
+        );
+        engine.set_leaf_text(text, "你好", 14.0, 400, Some(20.0));
+        engine
+            .ax
+            .register(text, forma_kernel::Role::TextInput, "留言")
+            .unwrap();
+        engine.set_text_caret(text, 0);
+        runtime.attach(id, engine, root).unwrap();
+        let _ = runtime.shell_mut().poll();
+        (runtime, id, text)
+    }
+
+    // E-M12b:tick 后焦点文本域 CaretRect 推送到桥接(§4.4)。
+    #[test]
+    fn ime_caret_rect_pushed_to_bridge_on_tick() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let rects = bridge.rects.lock().unwrap();
+        assert_eq!(rects.len(), 1, "首个 tick 应推送一次光标矩形");
+        assert!(rects[0].width > 0.0 && rects[0].height > 0.0);
+    }
+
+    // E-M12b:矩形未变化时不重复推送(增量语义)。
+    #[test]
+    fn ime_caret_rect_not_repushed_when_unchanged() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        assert_eq!(
+            bridge.rects.lock().unwrap().len(),
+            1,
+            "同一矩形第二次 tick 不应再推"
+        );
+    }
+
+    // E-M12b:焦点移出文本域后推零矩形(平台据此隐藏候选窗)。
+    #[test]
+    fn ime_caret_rect_zero_pushed_when_focus_lost() {
+        let (mut runtime, id, text) = ime_runtime_with_focused_text();
+        let bridge = Arc::new(RecordingBridge::default());
+        runtime.set_bridge(bridge.clone());
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .ax
+            .set_focus(Some(text))
+            .unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime.engine_mut(id).unwrap().ax.set_focus(None).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        let rects = bridge.rects.lock().unwrap();
+        assert_eq!(rects.len(), 2, "失焦后应再推一次零矩形");
+        assert_eq!(
+            rects[1],
+            forma_kernel::Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0
+            }
+        );
     }
 
     /// 记录 resize 通知的后端桩(验证 §5.2 尺寸同步)。
