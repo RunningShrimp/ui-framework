@@ -14,6 +14,7 @@ pub mod docs;
 pub mod fix;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod test_runner;
 
 use std::path::PathBuf;
 
@@ -94,6 +95,8 @@ pub enum Command {
     Fix(fix::FixConfig),
     /// ai-native L253:编辑后内环快检(详设 PHASE-7-CLI-CHECK-M1.md)。
     Check(check::CheckConfig),
+    /// ai-native L255:行为优先无头测试运行器(详设 PHASE-7-CLI-TEST-M1.md)。
+    Test(test_runner::TestConfig),
 }
 
 /// 解析后的完整调用。
@@ -217,6 +220,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::McpServe(config),
             })
         }
+        Some("test") => {
+            let config = parse_test(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Test(config),
+            })
+        }
         Some("check") => {
             let config = parse_check(iter)?;
             Ok(Invocation {
@@ -234,6 +244,48 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some(other) => Err(CliError::usage(&format!("unknown command: {other}"))),
         None => Err(CliError::usage("missing command")),
     }
+}
+
+fn parse_test<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<test_runner::TestConfig, CliError> {
+    let mut config = test_runner::TestConfig::default();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--slice" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--slice needs a name"));
+                };
+                config.slice = Some(raw.to_owned());
+            }
+            "--tier" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--tier needs 1|2|3"));
+                };
+                config.tier = raw
+                    .parse()
+                    .map_err(|_| CliError::usage(&format!("invalid tier: {raw}")))?;
+            }
+            "--seed" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--seed needs a number"));
+                };
+                config.seed = Some(
+                    raw.parse()
+                        .map_err(|_| CliError::usage(&format!("invalid seed: {raw}")))?,
+                );
+            }
+            "--artifact-dir" => {
+                let Some(raw) = iter.next() else {
+                    return Err(CliError::usage("--artifact-dir needs a path"));
+                };
+                config.artifact_dir = Some(PathBuf::from(raw));
+            }
+            "--json" => config.json = true,
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok(config)
 }
 
 fn parse_check<'a>(
@@ -479,6 +531,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
             let text = output.render();
             let code = output.exit_code();
+            Ok((text, code))
+        }
+        Command::Test(config) => {
+            let outcome = test_runner::run_test(&config)?;
+            let code = test_runner::exit_code(&outcome);
+            let text = test_runner::render(&config, &outcome);
             Ok((text, code))
         }
         Command::Check(config) => {
