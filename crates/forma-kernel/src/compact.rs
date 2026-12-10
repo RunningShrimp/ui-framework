@@ -1,7 +1,7 @@
 //! @eN 紧凑快照渲染器(core-engine §6.3.1 L516 / §7.3 L760)。
 //!
 //! 内核级 P7 消费基元:从 [`AccessibilityTree`] 投影出强制紧凑的语义快照——
-//! 仅输出交互节点与语义标题锚点,`NodeId` 压缩为 `@e1..@eN` 短引用,
+//! 仅输出交互节点、语义标题与语义容器锚点,`NodeId` 压缩为 `@e1..@eN` 短引用,
 //! 默认受节点上限 [`MAX_COMPACT_NODES`] 与 token 预算 [`MAX_COMPACT_TOKENS`]
 //! 双重熔断,截断时附带按 `NodeId` 钻取的精确提示;[`CompactProjector`]
 //! 维护上一快照以产出相对增量 [`CompactDiff`](L516:后续轮次默认仅增量 Diff)。
@@ -89,9 +89,22 @@ pub struct CompactProjector {
     last: Option<CompactSnapshot>,
 }
 
-/// 语义锚点过滤(L516:仅输出交互节点、语义标题与关键状态文本)。
+/// 语义容器角色:自带结构语义,是 `@eN` 下钻与 landmark 的落点
+/// (core-engine §7.3 L770–772 样例的 `listbox` / `option` 条目)。
+///
+/// `Generic` / `Text` / `Image` 不属于此列:样例的 `共 6/38 节点` 不含静态文本
+/// 与图片,`Generic` 没有结构语义(放进来等于全量倾倒,违背 §6.3.1)。
+fn is_semantic_container(role: Role) -> bool {
+    matches!(
+        role,
+        Role::List | Role::ListItem | Role::Navigation | Role::TabPanel | Role::Dialog
+    )
+}
+
+/// 语义锚点过滤(L516:仅输出交互节点、语义标题与关键状态文本;
+/// §7.3 样例另含 `listbox` / `option` 语义容器条目)。
 fn is_anchor(role: Role) -> bool {
-    role.is_interactive() || role == Role::Heading
+    role.is_interactive() || role == Role::Heading || is_semantic_container(role)
 }
 
 /// YAML 形制中的名称转义(引号与反斜杠)。
@@ -202,7 +215,7 @@ pub fn render_compact(tree: &AccessibilityTree) -> CompactSnapshot {
 
 /// 从语义树投影一次紧凑快照,交互锚点的 `hit_rect` 取自 `rect_of`。
 ///
-/// 矩形策略留在内核:仅交互角色向 `rect_of` 取值,`Heading` 永不携带。
+/// 矩形策略留在内核:仅交互角色向 `rect_of` 取值,`Heading` 与语义容器永不携带。
 /// 双重熔断:节点数超过 [`MAX_COMPACT_NODES`] 或累计 token 超过
 /// [`MAX_COMPACT_TOKENS`] 即截断并记录首个落选节点作为钻取提示。
 pub fn render_compact_with(
@@ -375,6 +388,65 @@ mod tests {
         assert_eq!(snapshot.selected, 2);
         assert!(snapshot.nodes.iter().all(|e| is_anchor(e.role)));
         assert!(!snapshot.truncated);
+    }
+
+    // AX-M12:语义容器角色进锚点(§7.3 样例的 listbox/option),静态文本与图片不进。
+    #[test]
+    fn semantic_containers_are_anchors() {
+        let mut tree = AccessibilityTree::default();
+        for (index, role, name) in [
+            (1, Role::List, "项目列表"),
+            (2, Role::ListItem, "FormaUI Core"),
+            (3, Role::Navigation, "主导航"),
+            (4, Role::TabPanel, "详情页"),
+            (5, Role::Dialog, "确认删除"),
+            (6, Role::Generic, "容器"),
+            (7, Role::Text, "说明文字"),
+            (8, Role::Image, "封面"),
+        ] {
+            tree.register(node(index), role, name.to_string()).unwrap();
+        }
+        let snapshot = render_compact(&tree);
+        assert_eq!(snapshot.total_registered, 8);
+        assert_eq!(snapshot.selected, 5, "Generic/Text/Image 不进锚点");
+        let roles: Vec<Role> = snapshot.nodes.iter().map(|entry| entry.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::List,
+                Role::ListItem,
+                Role::Navigation,
+                Role::TabPanel,
+                Role::Dialog,
+            ]
+        );
+        assert!(snapshot.nodes.iter().all(|entry| !entry.focusable));
+    }
+
+    // AX-M12 §3.1:矩形与可聚焦仍只属于交互角色;列表项的 selected 位随条目输出。
+    #[test]
+    fn semantic_containers_never_carry_hit_rect() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::List, "项目列表".to_string())
+            .unwrap();
+        tree.register(node(2), Role::ListItem, "FormaUI Core".to_string())
+            .unwrap();
+        tree.register(node(3), Role::Button, "归档".to_string())
+            .unwrap();
+        tree.update_states(node(2), AxStates::SELECTED).unwrap();
+        let mut asked = Vec::new();
+        let rendered = render_compact_with(&tree, |n| {
+            asked.push(n);
+            Some([0, 0, 1, 1])
+        })
+        .render();
+        // 矩形策略不变:只有交互角色向提供者取值。
+        assert_eq!(asked, vec![node(3)]);
+        assert!(rendered.contains("\"@e1\": { role: list, name: \"项目列表\" }"));
+        assert!(
+            rendered
+                .contains("\"@e2\": { role: list_item, name: \"FormaUI Core\", selected: true }")
+        );
     }
 
     #[test]

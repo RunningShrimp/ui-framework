@@ -1212,6 +1212,132 @@ mod tests {
         assert!(matches!(bounds.get("height"), Some(PayloadValue::Num(h)) if *h == 100.0));
     }
 
+    // AX-M12:语义容器成为可寻址目标后,批量补丁可写其状态位;未注册节点仍整批拒绝且不产生半批生效。
+    #[test]
+    fn patch_nodes_accepts_semantic_containers_and_still_denies_anonymous() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let item = |pairs: &[(&str, PayloadValue)]| map(pairs);
+        let payload = map(&[(
+            "patches",
+            PayloadValue::List(vec![item(&[
+                ("target", PayloadValue::Str("@e1".into())),
+                ("state", PayloadValue::Str("selected".into())),
+            ])]),
+        )]);
+        let out = server.call(&mut ctx, TOOL_PATCH_NODES, &payload).unwrap();
+        assert!(
+            matches!(out, PayloadValue::Map(ref m) if m.get("applied") == Some(&PayloadValue::Num(1.0))),
+            "{out:?}"
+        );
+        assert!(
+            ctx.engine
+                .ax
+                .states(b)
+                .unwrap()
+                .intersects(AxStates::SELECTED)
+        );
+        // 匿名容器不是锚点:同批里混入未注册节点 → 整批拒绝,已写状态不被回滚也不前进。
+        let payload = map(&[(
+            "patches",
+            PayloadValue::List(vec![
+                item(&[
+                    ("target", PayloadValue::Str("@e1".into())),
+                    ("state", PayloadValue::Str("disabled".into())),
+                ]),
+                item(&[
+                    ("target", PayloadValue::Str("@e2".into())),
+                    ("state", PayloadValue::Str("selected".into())),
+                ]),
+            ]),
+        )]);
+        let err = server
+            .call(&mut ctx, TOOL_PATCH_NODES, &payload)
+            .unwrap_err();
+        assert!(
+            matches!(err, FormaError::CapabilityDenied { .. }),
+            "{err:?}"
+        );
+        let states = ctx.engine.ax.states(b).unwrap();
+        assert!(states.intersects(AxStates::SELECTED), "已写状态保留");
+        assert!(
+            !states.intersects(AxStates::DISABLED),
+            "整批拒绝不产生半批生效"
+        );
+    }
+
+    // AX-M12:语义容器进快照后 @eN 可解析到容器本身(供 `root="@eN"` 下钻),几何走 inspect_node 的 bounds。
+    #[test]
+    fn inspect_tree_includes_semantic_containers() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, b) = sample_tree(&mut engine);
+        engine.ax.register(root, Role::List, "卡片列表").unwrap();
+        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let out = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[])).unwrap();
+        let PayloadValue::Map(tree) = out else {
+            panic!("object expected");
+        };
+        match tree.get("untrusted_text") {
+            Some(PayloadValue::Str(text)) => {
+                assert!(
+                    text.contains("\"@e1\": { role: list, name: \"卡片列表\" }"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("\"@e2\": { role: list_item, name: \"卡片 B\" }"),
+                    "{text}"
+                );
+                assert!(text.contains("共 2/2 节点"), "{text}");
+            }
+            other => panic!("untrusted_text missing: {other:?}"),
+        }
+        assert_eq!(node_for_eid(&ctx, 1), Ok(root));
+        assert_eq!(node_for_eid(&ctx, 2), Ok(b));
+        assert!(node_for_eid(&ctx, 3).is_err(), "未注册节点不是锚点");
+        let out = server
+            .call(
+                &mut ctx,
+                TOOL_INSPECT_NODE,
+                &map(&[("target", PayloadValue::Str("@e1".into()))]),
+            )
+            .unwrap();
+        let PayloadValue::Map(node) = out else {
+            panic!("object expected");
+        };
+        let Some(PayloadValue::Map(bounds)) = node.get("bounds") else {
+            panic!("bounds missing: {node:?}");
+        };
+        assert!(matches!(bounds.get("width"), Some(PayloadValue::Num(w)) if *w == 100.0));
+        assert!(matches!(bounds.get("height"), Some(PayloadValue::Num(h)) if *h == 100.0));
+    }
+
     // AX-M10:inspect_node 带出意图镜像,破坏性节点对 Agent 可见。
     #[test]
     fn inspect_node_reports_destructive_intent() {

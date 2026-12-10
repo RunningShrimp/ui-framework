@@ -46,7 +46,7 @@
 ## 5. `compact.rs` — @eN 紧凑快照渲染器(§6.3.1)
 
 - `render_compact(tree, root) -> CompactSnapshot`:
-  - **投影过滤**:仅交互节点(`is_interactive`)+ Heading 锚点进入快照(强制紧凑,非"可选压缩");
+  - **投影过滤**:仅交互节点(`is_interactive`)+ Heading 锚点进入快照(强制紧凑,非"可选压缩");**AX-M12 起扩到语义容器**(`List`/`ListItem`/`Navigation`/`TabPanel`/`Dialog`),矩形仍只属于交互角色,见 `PHASE-3-AX-M12-SEMANTIC-CONTAINER-ANCHORS.md`;
   - **@eN 短引用**:按 NodeId 全序连续编号 `@e1..@eN`,行形制 `"@e1": { role: heading, name: "工作区项目" }`(§7.3 L760 逐字对齐;交互角色追加 `focusable: true`);
   - **双熔断**:`MAX_COMPACT_NODES = 150`、`MAX_COMPACT_TOKENS = 2500`(估算:每 4 字符折 1 token);超限截断并在尾部附 `drill_hint`:"已截断…请按 NodeId(index=…,generation=…)定向钻取"。
 - `render_diff(before, after) -> CompactDiff`:按 NodeId 键三分量 added/removed/changed;文本渲染 `+`(增)/`-`(删)/`~`(改)前缀,行体与快照共用 `format_entry_body`(无缩进无项目符)。
@@ -74,5 +74,6 @@ macOS 本地 + `podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:
 
 - 消费侧 `forma-ax`(L1 内嵌 MCP Server)尚不存在:render_compact/render_diff/take_tree_update/redeem 的实际接线属 Phase 1;
 - hit_rect 等布局派生字段投影:依赖 forma-layout(M2 后半)→ 已由 AX-M11 落地:内核只提供 `render_compact_with(tree, rect_of)`(矩形由上层以闭包注入,内核仍不知布局),引擎在帧末注入取整布局,见 `PHASE-3-AX-M11-HIT-RECT-PROJECTION.md`;
+- 锚点规则扩到语义容器(`List`/`ListItem`/`Navigation`/`TabPanel`/`Dialog`,矩形策略不变)→ 已由 AX-M12 落地,见 `PHASE-3-AX-M12-SEMANTIC-CONTAINER-ANCHORS.md`;
 - 事件守卫拦截、焦点栈语义:前端接入时收口;
 - checkpoint 回放 / TransactionLog:M2+ 独立里程碑。

@@ -1262,3 +1262,64 @@ fn named_containers_register_identically_on_both_frontends() {
         "两侧同为 2 个注册节点:\n{rust}"
     );
 }
+
+// 对拍 M9:语义容器(列表与子项)两侧都进紧凑锚点,渲染全文一致(规范 §7.3 样例的 listbox 条目)。
+#[test]
+fn semantic_containers_render_identically_on_both_frontends() {
+    let ts = TsRuntime::new(160, 120);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":160,"height":120}');
+        const list = forma.createNode("view", '{"name":"项目列表","width":120,"height":80,"padding":8,"gap":4}');
+        forma.setAccessible(list, "list", "项目列表");
+        const a = forma.createNode("view", '{"name":"FormaUI Core","width":104,"height":24}');
+        forma.setAccessible(a, "listitem", "FormaUI Core");
+        const b = forma.createNode("view", '{"name":"Forma Harness","width":104,"height":24}');
+        forma.setAccessible(b, "listitem", "Forma Harness");
+        forma.appendChild(list, a);
+        forma.appendChild(list, b);
+        forma.appendChild(root, list);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 120.0,
+    });
+    let list = Element::new(Role::List, "项目列表")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(8.0)
+        .width(120.0)
+        .height(80.0)
+        .push(
+            Element::new(Role::ListItem, "FormaUI Core")
+                .width(104.0)
+                .height(24.0),
+        )
+        .push(
+            Element::new(Role::ListItem, "Forma Harness")
+                .width(104.0)
+                .height(24.0),
+        );
+    let view = Element::column(0.0).width(160.0).height(120.0).push(list);
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    let ts_engine = ts.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("\"@e1\": { role: list, name: \"项目列表\" }"),
+        "{rust}"
+    );
+    assert!(
+        rust.contains("role: list_item, name: \"FormaUI Core\""),
+        "{rust}"
+    );
+    assert!(rust.contains("共 3/3 节点"), "{rust}");
+}

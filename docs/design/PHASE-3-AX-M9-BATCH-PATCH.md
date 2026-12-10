@@ -43,8 +43,12 @@
 | `readonly` / `writable` | `READONLY` | ✅ |
 | `multiselectable` / `single-select` | `MULTISELECTABLE` | ✅ |
 
-> `@eN` 锚点只覆盖交互角色与 `Heading`（`compact::is_anchor`），所以 `patch_nodes` 的目标
-> 只能是这类节点；非锚点节点（如纯 `ListItem`）不可作 `target`，这是紧凑投影的既有边界。
+> ~~`@eN` 锚点只覆盖交互角色与 `Heading`（`compact::is_anchor`），所以 `patch_nodes` 的目标
+> 只能是这类节点；非锚点节点（如纯 `ListItem`）不可作 `target`，这是紧凑投影的既有边界。~~
+>
+> **作废（AX-M12）**：上面两行不再成立——锚点规则已扩到语义容器（`List`/`ListItem`/`Navigation`/`TabPanel`/`Dialog`），
+> `ListItem` 现在可作 `target`。作废原因：内核锚点规则漏了规范 §7.3 样例的列表条目（见对拍 M8 文档 §9 的登记）。
+> 现行边界：未注册节点、匿名 `Generic`、静态 `Text` 仍不可作 `target`。详见 `PHASE-3-AX-M12-SEMANTIC-CONTAINER-ANCHORS.md` §3.3。
 
 - `patches` 长度上限 `MAX_BATCH_PATCHES = 64`（常量护栏，不随配置变化）。
 - 每条至少给 `text` 或 `state` 之一；同一条可同时给两者（先文本、后状态）。
@@ -62,7 +66,7 @@
 | `@eN` 不存在于当前投影 | `CapabilityDenied`（`node_for_eid`） |
 | 条目既无 `text` 也无 `state` | `CapabilityDenied` |
 | `state` 取值未知 | `CapabilityDenied`（回显原值） |
-| `target` 非交互角色（非锚点） | `CapabilityDenied`（`@eN not found`） |
+| `target` 不是锚点（未注册节点、匿名 `Generic`、静态 `Text`） | `CapabilityDenied`（`@eN not found`） |
 
 **原子性**：上述错误都发生在应用循环之前，因此失败时布局与语义树均未改动；
 状态补丁的 `states()` 读失败（节点未注册）同样在应用前整批拒绝。

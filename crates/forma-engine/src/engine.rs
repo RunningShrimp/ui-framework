@@ -2400,6 +2400,36 @@ mod tests {
         );
     }
 
+    // AX-M12:语义容器进紧凑锚点(规范 §7.3 样例的列表条目),矩形仍只属于交互角色。
+    #[test]
+    fn p7_publishes_semantic_container_anchor_without_rect() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, buttons) = three_button_tree(&mut engine);
+        engine.ax.register(root, Role::List, "按钮列表").unwrap();
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let report = engine.tick(&graph, root).unwrap();
+        let snapshot = engine.compact_snapshot();
+        assert_eq!(snapshot.selected, 4, "容器 + 三个按钮");
+        let list = &snapshot.nodes[0];
+        assert_eq!(list.node, root);
+        assert_eq!(list.role, Role::List);
+        assert_eq!(list.hit_rect, None, "语义容器不带矩形");
+        assert!(!list.focusable, "语义容器不可聚焦");
+        let rendered = snapshot.render();
+        assert!(
+            rendered.contains("\"@e1\": { role: list, name: \"按钮列表\" }"),
+            "{rendered}"
+        );
+        let button = snapshot
+            .nodes
+            .iter()
+            .find(|entry| entry.node == buttons[0])
+            .unwrap();
+        assert_eq!(button.hit_rect, Some([0, 0, 50, 30]));
+        assert_eq!(rendered, report.compact_rendered);
+    }
+
     // AX-M11 §4:帧末快照的 hit_rect 等于取整后布局盒,且 P7 发布与投影函数同源。
     #[test]
     fn p7_hit_rect_matches_final_layout() {
