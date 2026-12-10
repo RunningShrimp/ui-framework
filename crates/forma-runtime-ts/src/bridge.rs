@@ -329,20 +329,17 @@ impl BridgeState {
             if let Err(err) = self.engine.ax.register(child, Role::Text, &display) {
                 return self.fail_err(&err);
             }
-        } else {
-            let role = if kind == "button" {
-                Role::Button
-            } else {
-                Role::Generic
-            };
+        } else if kind == "button" {
             // 按钮的 AccessibleName 由 JS 侧 setAccessible/setText 补齐;
             // 此处注册交互角色会触发 P2 校验,故先按 Generic 占位。
-            let register_role = if kind == "button" {
-                Role::Generic
-            } else {
-                role
-            };
-            if let Err(err) = self.engine.ax.register(node, register_role, "") {
+            if let Err(err) = self.engine.ax.register(node, Role::Generic, "") {
+                return self.fail_err(&err);
+            }
+        } else if let Some(name) = props.name.filter(|name| !name.is_empty()) {
+            // 匿名容器不进语义树(core-engine §4.1 只强制交互节点注册,
+            // §7.3 紧凑模式仅输出交互与语义锚点),与 Forma-Rust DSL
+            // 「有名才注册」一致;带 name 的 view 是具名语义节点。
+            if let Err(err) = self.engine.ax.register(node, Role::Generic, name) {
                 return self.fail_err(&err);
             }
         }
@@ -944,6 +941,41 @@ mod tests {
         assert!((a - 1.0).abs() < f64::EPSILON);
         assert!((b - 2.0).abs() < f64::EPSILON);
         assert_eq!(state.handles.len(), 2);
+    }
+
+    #[test]
+    fn anonymous_view_is_not_registered() {
+        let mut state = BridgeState::new(100, 80);
+        state.create_node("view", "{}");
+        state.create_node("view", r#"{"name":"侧栏"}"#);
+        let (anonymous, named) = (
+            state.handles.get(&1).copied().unwrap(),
+            state.handles.get(&2).copied().unwrap(),
+        );
+        assert!(!state.engine.ax.is_registered(anonymous));
+        assert_eq!(state.engine.ax.role(named), Ok(Role::Generic));
+        assert_eq!(state.engine.ax.name(named).unwrap(), "侧栏");
+    }
+
+    #[test]
+    fn set_accessible_turns_anonymous_view_into_anchor() {
+        let mut state = BridgeState::new(100, 80);
+        let view = state.create_node("view", "{}");
+        assert!(
+            !state
+                .engine
+                .ax
+                .is_registered(state.handles.get(&1).copied().unwrap())
+        );
+        assert_eq!(state.set_accessible(view, "generic", "卡片"), 0.0);
+        assert_eq!(
+            state
+                .engine
+                .ax
+                .name(state.handles.get(&1).copied().unwrap())
+                .unwrap(),
+            "卡片"
+        );
     }
 
     #[test]

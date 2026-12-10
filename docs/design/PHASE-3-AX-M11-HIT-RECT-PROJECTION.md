@@ -72,10 +72,10 @@ AX-M10 之后 `@eN` 快照已有 `role / name / intent / focusable / 状态位`,
 - `capture_frame` 的 `region="@e6"` 局部裁剪与 `overlay="hit_rects"` 诊断叠加(治理规范 §2.3)不在本轮,另立里程碑;本轮的投影函数即其数据源。
 - 矩形是布局盒:不扣除滚动容器裁剪、不表示遮挡;视口外的节点照常输出。
 - 动画位移会让 Diff 每帧报告该节点(如实反映变化),高频动画场景应由调用方按需取 Diff。
-- 对拍 M7 顺带记录的三处**既有**双前端差异(条目矩形一致,不属本轮,各立里程碑裁决):
-  - 注册面分母:TS 宿主为 `view` 容器注册 `Role::Generic`(空名),DSL 不注册匿名容器 → 同一棵表快照表头 `共 2/5` 与 `共 2/4` 不同;
-  - flex 收缩默认:DSL 内容子项 `flex_shrink = 0`,TS 子项默认收缩 → 内容超高时两侧高度不同(M7 取 padding 16 避开);
-  - 意图声明模型:DSL 以视图为唯一真相(`mount.rs` 每次挂载 / 更新按 `element.intent` 复位),TS 的 `updateNode(intent)` 是持久属性;两侧声明同构(`{"intent":"destructive"}` ↔ `.intent(..)`)。
+- 对拍 M7 顺带记录的三处**既有**双前端差异(条目矩形一致,不属本轮)。**2026-12-10 更正**(对拍 M8 复核,详见 `PHASE-3-PARITY-M8-FRONTEND-ALIGNMENT.md`):
+  - 注册面分母:TS 宿主为 `view` 容器注册 `Role::Generic`(空名),DSL 不注册匿名容器 → 同一棵表快照表头 `共 2/5` 与 `共 2/4` 不同。**已由对拍 M8 对齐**(TS 匿名容器不再注册),现在两侧表头同为 `共 2/4`;
+  - ~~flex 收缩默认:DSL 内容子项 `flex_shrink = 0`,TS 子项默认收缩 → 内容超高时两侧高度不同~~ **此条作废**:把 ScrollView 专用的反压缩规则(`pin_children_against_shrink`)误当成 DSL 通用默认。实测内容超高时两侧按钮同为 `[10, 10, 100, 20]` / `[10, 38, 100, 20]`(对拍 `overflow_shrinks_identically_on_both_frontends`)。M7 首版高度不同的真实原因是两侧声明不同构(DSL `Button::new` 无定宽、交叉轴拉伸);
+  - 意图声明模型:DSL 以视图为唯一真相(`mount.rs` 每次挂载 / 更新按 `element.intent` 复位),TS 的 `updateNode(intent)` 是持久属性;两侧声明同构(`{"intent":"destructive"}` ↔ `.intent(..)`)。**复核为两侧声明模型的契约差异,保持不改**。
 - 不新增外部依赖,AGENTS.md 依赖登记不变;内核 LOC 仍远低于 15000。
 
 ## 6. 门禁

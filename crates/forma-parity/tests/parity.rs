@@ -1061,11 +1061,6 @@ fn compact_snapshot_exposes_destructive_intent_on_both_frontends() {
     );
 }
 
-/// 紧凑快照文本的条目行(去掉表头)。
-fn entry_lines(rendered: &str) -> Vec<&str> {
-    rendered.lines().skip(1).collect()
-}
-
 /// 两侧表单锚点的 `(名称, hit_rect)` 列表(文档序)。
 fn anchor_rects(engine: &FrameEngine) -> Vec<(String, Option<[i32; 4]>)> {
     engine
@@ -1089,13 +1084,8 @@ fn hit_rect_identical_on_both_frontends() {
     let ts = ts_engine.compact_snapshot().render();
     drop(ts_engine);
     let rust = form.engine.compact_snapshot().render();
-    // 条目行逐字一致。表头分母是注册节点数:TS 宿主为 view 容器注册 Generic,
-    // DSL 不注册匿名容器,属既有注册面差异,不属 hit_rect 范围。
-    assert_eq!(
-        entry_lines(&ts),
-        entry_lines(&rust),
-        "两侧紧凑快照条目逐字一致"
-    );
+    // 全文逐字一致:匿名根容器在两侧都不进语义树(对拍 M8),表头分母相等。
+    assert_eq!(ts, rust, "两侧紧凑快照全文一致");
     // 列布局:padding 10、按钮 100×40、间距 8 → 保存 (10,10),删除 (10,58)。
     let expected = vec![
         ("保存".to_string(), Some([10, 10, 100, 40])),
@@ -1161,5 +1151,114 @@ fn hit_rect_follows_relayout_on_both_frontends() {
             .render()
             .contains("intent: destructive"),
         "视图内声明的意图经增量更新仍在"
+    );
+}
+
+/// 对拍 M8(§4 更正):内容超高时两侧 flex 收缩逐项相等。
+/// 原记录「DSL 子项 flex_shrink = 0」不成立:反压缩只用于 ScrollView 内容。
+#[test]
+fn overflow_shrinks_identically_on_both_frontends() {
+    let ts = TsRuntime::new(200, 60);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":200,"height":60,"padding":10,"gap":8}');
+        for (const name of ["保存", "删除"]) {
+            const btn = forma.createNode("button", '{"width":100,"height":40}');
+            const label = forma.createNode("text", '{"role":"body","color":6}');
+            forma.setText(label, name);
+            forma.appendChild(btn, label);
+            forma.setAccessible(btn, "button", name);
+            forma.appendChild(root, btn);
+        }
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 60.0,
+    });
+    let view = Element::column(8.0)
+        .padding(10.0)
+        .width(200.0)
+        .height(60.0)
+        .push(form_button("保存"))
+        .push(form_button("删除"));
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    // 内容高 40+8+40=88 > 内容区 60-20=40:两个按钮等分剩余高度(各 20),
+    // 起点仍是 padding 10 与 10+20+8。
+    let expected = vec![
+        ("保存".to_string(), Some([10, 10, 100, 20])),
+        ("删除".to_string(), Some([10, 38, 100, 20])),
+    ];
+    let buttons = |engine: &FrameEngine| -> Vec<(String, Option<[i32; 4]>)> {
+        anchor_rects(engine)
+            .into_iter()
+            .filter(|(name, _)| name == "保存" || name == "删除")
+            .collect()
+    };
+    assert_eq!(buttons(&ts.engine()), expected, "TS 侧收缩后的按钮矩形");
+    assert_eq!(buttons(&engine), expected, "Rust 侧收缩后的按钮矩形");
+}
+
+/// 对拍 M8(§3):具名容器在两侧注册面一致——TS `createNode("view", '{"name":…}')`
+/// 对应 DSL `Element::new(Generic, 名)`:带名节点的文档序 `(Role, Name)` 相等,
+/// 匿名根两侧都不计,紧凑快照全文一致。
+#[test]
+fn named_containers_register_identically_on_both_frontends() {
+    let ts = TsRuntime::new(160, 100);
+    ts.eval(
+        r#"
+        const root = forma.createNode("view", '{"width":160,"height":100}');
+        const card = forma.createNode("view", '{"name":"卡片","width":100,"height":60,"padding":8,"gap":8}');
+        const title = forma.createNode("text", '{"role":"body","color":6}');
+        forma.setText(title, "标题");
+        forma.appendChild(card, title);
+        forma.appendChild(root, card);
+        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+    "#,
+    )
+    .unwrap();
+    ts.tick_with_inputs(&[]).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 160.0,
+        height: 100.0,
+    });
+    let view = Element::column(0.0).width(160.0).height(100.0).push(
+        Element::new(Role::Generic, "卡片")
+            .direction(Direction::Column)
+            .with_gap(8.0)
+            .padding(8.0)
+            .width(100.0)
+            .height(60.0)
+            .push(Text::new("标题")),
+    );
+    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+    engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
+    // 语义面:带名节点的文档序 (Role, Name) 两侧一致(匿名根不计)。
+    let expected = vec![
+        (Role::Generic, "卡片".to_string()),
+        (Role::Text, "标题".to_string()),
+    ];
+    let ts_root = ts.node_of_handle(1.0).unwrap();
+    assert_eq!(ts_named(&ts, ts_root), expected, "TS 侧带名节点");
+    assert_eq!(
+        rust_named(&engine, mounted.root),
+        expected,
+        "Rust 侧带名节点"
+    );
+    // 紧凑面:两侧快照全文一致(注册面相等 → 表头分母相等)。
+    let ts_engine = ts.engine();
+    let ts = ts_engine.compact_snapshot().render();
+    drop(ts_engine);
+    let rust = engine.compact_snapshot().render();
+    assert_eq!(ts, rust, "两侧紧凑快照全文一致");
+    assert!(
+        rust.contains("共 0/2 节点"),
+        "两侧同为 2 个注册节点:\n{rust}"
     );
 }
