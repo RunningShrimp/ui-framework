@@ -293,8 +293,9 @@ impl<S: Surface> ShellRuntime<S> {
     }
 
     /// 把 P7 语义树增量(core-engine §4.1 P7)经桥接推给平台读屏(§5.2):
-    /// `take_tree_update` 无增量即跳过,有增量则按确定性 v1 线格式
-    /// (`TreeUpdate::encode`)打包;无桥接时零开销跳过。
+    /// `take_tree_update` 无增量即跳过,有增量则按确定性 v3 线格式
+    /// (ADR-010:`TreeUpdate::encode_v3`,含逐节点几何尾块)打包;
+    /// 无桥接时零开销跳过。
     fn push_accesskit_update(
         bridge: Option<&Arc<dyn OsShellBridge>>,
         ax: &mut forma_kernel::AccessibilityTree,
@@ -304,7 +305,7 @@ impl<S: Surface> ShellRuntime<S> {
         };
         if let Some(update) = ax.take_tree_update() {
             bridge.push_accesskit_update(&forma_kernel::AccessKitTreeUpdate {
-                serialized: update.encode(),
+                serialized: update.encode_v3(ax),
             });
         }
     }
@@ -982,10 +983,22 @@ mod tests {
         forma_kernel::NodeId { index, generation }
     }
 
-    fn decode_v1_focus(bytes: &[u8]) -> Option<forma_kernel::NodeId> {
+    fn decode_v3_focus(bytes: &[u8]) -> Option<forma_kernel::NodeId> {
         let mut i = 1usize;
         let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        i += 4 + changed_n * 8;
+        i += 4;
+        // v3 changed 段:每节点 8 字节标识 + 语义载荷(role+label+rect)+ 几何
+        // 尾块(presence u8 + rect)。本测试只关心焦点段,故整段跳跃。
+        for _ in 0..changed_n {
+            i += 8 + 1;
+            let label_len = u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) as usize;
+            i += 2 + label_len + 2 + 1;
+            let presence = bytes[i];
+            i += 1;
+            if presence == 1 {
+                i += 16;
+            }
+        }
         let removed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
         i += 4 + removed_n * 8;
         assert_eq!(bytes[i], 1, "本测试均带焦点变更");
@@ -1011,8 +1024,8 @@ mod tests {
         let updates = bridge.updates.lock().unwrap();
         assert_eq!(updates.len(), 1, "登记+焦点变更应合并为一个增量包");
         let bytes = &updates[0];
-        assert_eq!(bytes[0], 1, "v1 线格式");
-        assert_eq!(decode_v1_focus(bytes), Some(text));
+        assert_eq!(bytes[0], 3, "v3 线格式(ADR-010)");
+        assert_eq!(decode_v3_focus(bytes), Some(text));
     }
 
     #[test]
