@@ -202,7 +202,7 @@ impl RunFilter {
 pub const DEFAULT_SNAPSHOT_PATH: &str = ".forma/metrics/bench-run-latest.json";
 
 /// RFC3339 UTC 时间戳(仅 std:SystemTime → civil 算法,禁外部依赖)。
-fn rfc3339_utc_now() -> String {
+pub(crate) fn rfc3339_utc_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

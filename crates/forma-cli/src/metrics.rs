@@ -23,6 +23,10 @@ pub struct MetricsConfig {
     pub triage_signal: Option<crate::triage::TriageSignal>,
     /// bench-run 快照显式路径;`None` = [`DEFAULT_BENCH_SNAPSHOT`]。
     pub bench_run: Option<std::path::PathBuf>,
+    /// `promote` 模式的 GateInputs 路径(PHASE-8-GATE-PROMOTE-M1;非 None 即 promote)。
+    pub promote_gate_input: Option<std::path::PathBuf>,
+    /// 持久等级文件显式路径;`None` = [`DEFAULT_LEVEL_PATH`]。
+    pub level_file: Option<std::path::PathBuf>,
 }
 
 impl Default for MetricsConfig {
@@ -34,6 +38,8 @@ impl Default for MetricsConfig {
             gate_input: None,
             triage_signal: None,
             bench_run: None,
+            promote_gate_input: None,
+            level_file: None,
         }
     }
 }
@@ -163,6 +169,81 @@ pub fn load_bench_snapshot(path: &std::path::Path) -> Option<BenchRunSnapshot> {
 
 /// `metrics report` 配置扩展字段之外的快照缺省路径(相对仓库根)。
 pub const DEFAULT_BENCH_SNAPSHOT: &str = ".forma/metrics/bench-run-latest.json";
+
+/// 持久门禁等级文件缺省路径(PHASE-8-GATE-PROMOTE-M1.md;相对仓库根)。
+pub const DEFAULT_LEVEL_PATH: &str = ".forma/metrics/parallel-gate-level.json";
+
+/// 等级枚举顺序索引(棘轮与逐级判定用)。
+fn level_index(level: &str) -> Option<usize> {
+    ["L0", "L1", "L2", "L3"].iter().position(|l| *l == level)
+}
+
+/// 读取持久门禁等级;缺失/损坏/非法枚举一律 `None`(调用方按 L0 起步)。
+pub fn load_gate_level(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let level = value.get("level")?.as_str()?.to_string();
+    level_index(&level).map(|_| level)
+}
+
+/// 棘轮后的新等级(纯函数;详设 §3):P0 降级回 L1,升级一步一位,其余保持。
+fn ratchet(current: &str, judged: &str, p0_escapes: Option<u64>) -> String {
+    let cur = level_index(current).unwrap_or(0);
+    if p0_escapes.unwrap_or(0) > 0 {
+        // §6.4:P0 逃逸强制降级回 L1;已在 L0 则保持。
+        return ["L0", "L1"][cur.min(1)].to_string();
+    }
+    let jud = level_index(judged).unwrap_or(cur);
+    if jud > cur {
+        ["L0", "L1", "L2", "L3"][cur + 1].to_string()
+    } else {
+        current.to_string()
+    }
+}
+
+/// 持久等级落盘记录(写盘侧,与 load 对应)。
+#[derive(serde::Serialize)]
+struct GateLevelRecord<'a> {
+    level: &'a str,
+    judged: &'a str,
+    promoted_at: String,
+    passed: &'a [&'a str],
+    failed: &'a [&'a str],
+    unknown: &'a [&'a str],
+}
+
+/// `forma metrics promote` 核心棘轮:判定 → 棘轮 → 仅变化时落盘。
+/// 返回 `(new_level, judged_level, changed)`。
+pub fn promote_gate(
+    level_path: &std::path::Path,
+    inputs: &GateInputs,
+) -> Result<(String, &'static str, bool), crate::CliError> {
+    let report = judge_parallel_gate(inputs);
+    let current = load_gate_level(level_path).unwrap_or_else(|| "L0".to_string());
+    let new_level = ratchet(&current, report.level, inputs.p0_escapes);
+    let changed = new_level != current;
+    if changed {
+        if let Some(parent) = level_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                crate::CliError::runtime(format!("cannot create {}: {e}", parent.display()))
+            })?;
+        }
+        let record = GateLevelRecord {
+            level: &new_level,
+            judged: report.level,
+            promoted_at: crate::suite::rfc3339_utc_now(),
+            passed: &report.passed,
+            failed: &report.failed,
+            unknown: &report.unknown,
+        };
+        let raw = serde_json::to_string_pretty(&record)
+            .map_err(|e| crate::CliError::runtime(format!("cannot encode level file: {e}")))?;
+        std::fs::write(level_path, raw).map_err(|e| {
+            crate::CliError::runtime(format!("cannot write {}: {e}", level_path.display()))
+        })?;
+    }
+    Ok((new_level, report.level, changed))
+}
 
 /// 并发门禁判定输入(ai-native §6.4;编排器/CI 产物注入,全字段可选)。
 ///
@@ -301,6 +382,7 @@ pub fn render_json(
     agg: &TelemetryAggregate,
     gate: &GateReport,
     bench: Option<&BenchRunSnapshot>,
+    gate_level: Option<&str>,
 ) -> String {
     let (pass1, pass1_source) = match bench {
         Some(b) => match b.pass1 {
@@ -313,8 +395,12 @@ pub fn render_json(
         Some(s) => format!("\"{s}\""),
         None => "null".to_string(),
     };
+    let level_json = match gate_level {
+        Some(l) => format!("\"{l}\""),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}},\"gate_level\":{level_json}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -343,6 +429,7 @@ pub fn render_md(
     agg: &TelemetryAggregate,
     gate: &GateReport,
     bench: Option<&BenchRunSnapshot>,
+    gate_level: Option<&str>,
 ) -> String {
     let pass1_line = match bench.and_then(|b| b.pass1) {
         Some(v) => {
@@ -352,7 +439,7 @@ pub fn render_md(
         None => "n/a(需 FormaBench)".to_string(),
     };
     format!(
-        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n",
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -365,6 +452,7 @@ pub fn render_md(
         gate.passed.join(", "),
         gate.failed.join(", "),
         gate.unknown.join(", "),
+        gate_level.unwrap_or("null"),
     )
 }
 
@@ -402,13 +490,13 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None);
+        let json = render_json(&agg, &gate, None, None);
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate, None);
+        let md = render_md(&agg, &gate, None, None);
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -424,6 +512,13 @@ mod tests {
     }
 
     /// L1 达标基线:内环三前置全绿、六 AX 指标全空。
+    fn tempdir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("forma-metrics-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn l1_inputs() -> GateInputs {
         GateInputs {
             check_fast_ms: Some(1500),
@@ -546,6 +641,7 @@ mod tests {
                 unknown: vec![],
             },
             Some(&bench),
+            None,
         );
         assert!(json.contains(r#""pass1":0.75,"#));
         assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
@@ -562,9 +658,69 @@ mod tests {
                 unknown: vec![],
             },
             None,
+            None,
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
+    }
+
+    #[test]
+    fn promote_steps_one_level_per_run() {
+        let dir = tempdir("promote-step");
+        let path = dir.join("level.json");
+        let (first, judged, changed) = promote_gate(&path, &l1_inputs()).unwrap();
+        assert_eq!((first.as_str(), judged, changed), ("L1", "L1", true));
+        let (second, _, changed2) = promote_gate(&path, &l1_inputs()).unwrap();
+        assert_eq!(second, "L1");
+        assert!(!changed2);
+        assert_eq!(load_gate_level(&path).as_deref(), Some("L1"));
+    }
+
+    #[test]
+    fn promote_holds_level_when_evidence_drops() {
+        let dir = tempdir("promote-hold");
+        let path = dir.join("level.json");
+        promote_gate(&path, &l1_inputs()).unwrap();
+        let (level, judged, changed) = promote_gate(&path, &GateInputs::default()).unwrap();
+        assert_eq!((level.as_str(), judged, changed), ("L1", "L0", false));
+        assert_eq!(load_gate_level(&path).as_deref(), Some("L1"));
+    }
+
+    #[test]
+    fn p0_escape_downgrades_persisted_level_to_l1() {
+        let dir = tempdir("promote-p0");
+        let path = dir.join("level.json");
+        std::fs::write(&path, r#"{"level":"L2"}"#).unwrap();
+        let inputs = GateInputs {
+            p0_escapes: Some(1),
+            ..GateInputs::default()
+        };
+        let (level, _, changed) = promote_gate(&path, &inputs).unwrap();
+        assert_eq!(level, "L1");
+        assert!(changed);
+    }
+
+    #[test]
+    fn corrupt_level_file_starts_at_l0() {
+        let dir = tempdir("promote-corrupt");
+        let path = dir.join("level.json");
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_gate_level(&path), None);
+        let (level, _, changed) = promote_gate(&path, &l1_inputs()).unwrap();
+        assert_eq!(level, "L1");
+        assert!(changed);
+    }
+
+    #[test]
+    fn report_json_emits_persisted_gate_level() {
+        let agg = aggregate(&[parse_trailers(SAMPLE)]);
+        let gate = check_parallel_gate(Some(1800), true);
+        let json = render_json(&agg, &gate, None, Some("L1"));
+        assert!(json.contains(r#""gate_level":"L1""#));
+        let none = render_json(&agg, &gate, None, None);
+        assert!(none.contains(r#""gate_level":null"#));
+        let md = render_md(&agg, &gate, None, Some("L2"));
+        assert!(md.contains("gate_level: L2"));
     }
 
     #[test]
@@ -583,6 +739,7 @@ mod tests {
                 unknown: vec![],
             },
             Some(&bench),
+            None,
         );
         assert!(md.contains(
             "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"

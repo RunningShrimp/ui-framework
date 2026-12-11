@@ -618,12 +618,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some("metrics") => {
             let Some(sub) = iter.by_ref().next() else {
                 return Err(CliError::usage(
-                    "metrics needs a subcommand (report|triage)",
+                    "metrics needs a subcommand (report|promote|triage)",
                 ));
             };
             let config = match sub.as_str() {
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
+                "promote" => parse_promote(iter)?,
                 other => {
                     return Err(CliError::usage(&format!(
                         "unknown metrics subcommand: {other}"
@@ -708,6 +709,35 @@ fn parse_metrics<'a>(
             }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
+    }
+    Ok(config)
+}
+
+/// 解析 `metrics promote` 旗标(PHASE-8-GATE-PROMOTE-M1:--gate-input 必填)。
+fn parse_promote<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<metrics::MetricsConfig, CliError> {
+    let mut config = metrics::MetricsConfig::default();
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
+        match flag.as_str() {
+            "--gate-input" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--gate-input needs a JSON file path"));
+                };
+                config.promote_gate_input = Some(std::path::PathBuf::from(raw));
+            }
+            "--level-file" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--level-file needs a JSON file path"));
+                };
+                config.level_file = Some(std::path::PathBuf::from(raw));
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    if config.promote_gate_input.is_none() {
+        return Err(CliError::usage("metrics promote requires --gate-input"));
     }
     Ok(config)
 }
@@ -1081,6 +1111,23 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 };
                 return triage::run_triage(&triage_config);
             }
+            if let Some(gate_input) = &config.promote_gate_input {
+                let raw = std::fs::read_to_string(gate_input)
+                    .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
+                let inputs: metrics::GateInputs = serde_json::from_str(&raw)
+                    .map_err(|e| CliError::usage(&format!("gate-input invalid: {e}")))?;
+                let level_path = invocation.repo.join(
+                    config
+                        .level_file
+                        .clone()
+                        .unwrap_or_else(|| std::path::PathBuf::from(metrics::DEFAULT_LEVEL_PATH)),
+                );
+                let (new_level, judged, changed) = metrics::promote_gate(&level_path, &inputs)?;
+                let text = format!(
+                    "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed}}}"
+                );
+                return Ok((text, if changed { EXIT_OK } else { 2 }));
+            }
             let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
             let agg = metrics::aggregate(&records);
             let bench_snapshot = config
@@ -1099,9 +1146,21 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 None => metrics::check_parallel_gate(None, true),
             };
             let text = if config.format_md {
-                metrics::render_md(&agg, &gate, bench.as_ref())
+                metrics::render_md(
+                    &agg,
+                    &gate,
+                    bench.as_ref(),
+                    metrics::load_gate_level(&invocation.repo.join(metrics::DEFAULT_LEVEL_PATH))
+                        .as_deref(),
+                )
             } else {
-                metrics::render_json(&agg, &gate, bench.as_ref())
+                metrics::render_json(
+                    &agg,
+                    &gate,
+                    bench.as_ref(),
+                    metrics::load_gate_level(&invocation.repo.join(metrics::DEFAULT_LEVEL_PATH))
+                        .as_deref(),
+                )
             };
             Ok((text, EXIT_OK))
         }
