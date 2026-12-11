@@ -22,6 +22,7 @@ extern crate alloc;
 
 pub mod checkpoint;
 pub mod checkpoints;
+pub mod code_view;
 pub mod docs_tools;
 pub mod escalation;
 pub mod git;
@@ -38,6 +39,9 @@ pub use checkpoint::{
     TOOL_CHECKPOINT_LIST, TOOL_CHECKPOINT_RESTORE, execute as execute_checkpoint,
 };
 pub use checkpoints::{Checkpoint, CheckpointRegistry};
+pub use code_view::{
+    CodeViewProvider, ReadCodeCommand, TOOL_CODE_VIEW, execute as execute_code_view,
+};
 pub use docs_tools::{
     DocsProvider, ReadDocsCommand, TOOL_READ_DOCS_LOCAL, execute as execute_read_docs,
 };
