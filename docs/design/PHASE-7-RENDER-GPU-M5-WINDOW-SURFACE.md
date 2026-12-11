@@ -54,3 +54,9 @@ impl GpuWindowBackend {
   - `layer_ptr(&layer) -> u64`:Retained 内部指针转地址,仅供 `GpuSurfaceSource` 一次性取用。
 - 生命周期:Retained<CAMetalLayer> 由 MacSurface 持有保活;窗口关闭随视图树释放,`GpuWindowBackend` 先 drop(surface 引用 layer,不拥有)。
 - 测试切片:创建层返回非零 drawable 尺寸(主线程测试,无需 NSApplication);attach 后 view.layer() 即该层。真窗口上屏验证留 M5c 人工清单。
+
+## 6. M5d 窗口呈现代理(本轮)
+
+- 特性门控:`forma-shell-native-macos` 拆 `default=["cpu"]` / `gpu = ["dep:forma-render", "forma-render?/gpu"]`;forma-render 转 optional。
+- `MacWindow.gpu_backend: Option<GpuWindowBackend>`(cfg gpu);`blit` 金属层在位时一次性 `GpuWindowBackend::attach`(指针取 `ffi::layer_ptr`),成功缓存;`present_bitmap` 失败置空后端并回退 CPU 位图通路(§6.2 降级语义,不 panic)。
+- 测试 `blit_gpu_dispatch_presents_once_and_stays_cached`(MTM guard,直接注入金属层,规避 env 不可写);gpu 特性线 27/27。

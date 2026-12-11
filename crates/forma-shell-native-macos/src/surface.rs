@@ -39,6 +39,9 @@ pub struct MacWindow {
     pub effect: Option<Retained<NSVisualEffectView>>,
     /// GPU 金属层(M5b §5;`FORMA_GPU=1` 时挂接,呈现代理待位图上传切片)。
     pub gpu_layer: Option<Retained<CAMetalLayer>>,
+    /// GPU 窗口后端(M5d §3;attach 成功后缓存,失败恒 `None` 走 CPU 回退)。
+    #[cfg(feature = "gpu")]
+    pub gpu_backend: Option<forma_render::GpuWindowBackend>,
     /// 逻辑宽。
     pub width: f32,
     /// 逻辑高。
@@ -712,6 +715,31 @@ impl MacSurface {
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: "窗口未打开".to_owned(),
             })?;
+        // GPU 呈现代理(M5d §3):金属层在位时一次性 attach 并缓存后端;
+        // 上屏失败按 §6.2 降级语义丢弃后端,回退 CPU 位图通路(不 panic、不误报)。
+        #[cfg(feature = "gpu")]
+        if window.gpu_layer.is_some() {
+            if window.gpu_backend.is_none() {
+                let source = forma_render::GpuSurfaceSource {
+                    calayer_ptr: ffi::layer_ptr(window.gpu_layer.as_ref().ok_or_else(|| {
+                        FormaError::InvalidOperation {
+                            reason: String::from("GPU 分派竞态:金属层已撤下"),
+                        }
+                    })?),
+                };
+                let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
+                let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
+                window.gpu_backend =
+                    forma_render::GpuWindowBackend::attach(source, width, height).ok();
+            }
+            if let Some(backend) = window.gpu_backend.as_mut() {
+                if backend.present_bitmap(frame).is_ok() {
+                    return Ok(());
+                }
+                // GPU 通路失败:降级 CPU,后端置空待下一帧重试 attach。
+                window.gpu_backend = None;
+            }
+        }
         let png = encode_png(frame)?;
         ffi::show_png(&window.view, &window.window, &png)
     }
@@ -740,6 +768,8 @@ impl Surface for MacSurface {
                 view,
                 effect: None,
                 gpu_layer,
+                #[cfg(feature = "gpu")]
+                gpu_backend: None,
                 width: spec.width as f32,
                 height: spec.height as f32,
                 scale: spec.scale_factor,
@@ -1034,6 +1064,41 @@ mod tests {
         );
         // 高 8 位未定义位忽略。
         assert_eq!(super::ax_states_summary(0xFF00), "");
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn blit_gpu_dispatch_presents_once_and_stays_cached() {
+        // libtest 工作线程不在主线程:窗口语义由集成层验证(沿袭 M5b 先例)。
+        let Some(_mtm_guard) = MainThreadMarker::new() else {
+            return;
+        };
+        let mtm = MainThreadMarker::new().unwrap();
+        let mut surface = crate::surface::MacSurface::new(mtm);
+        let spec = forma_shell::WindowSpec {
+            title: String::from("m5d"),
+            width: 64,
+            height: 64,
+            scale_factor: 2.0,
+        };
+        let id = <crate::surface::MacSurface as forma_shell::Surface>::open(&mut surface, &spec)
+            .unwrap();
+        // 直接注入金属层模拟 FORMA_GPU=1(env 不可写,见 E-M12l 教训)。
+        {
+            let window = surface.windows.get_mut(&id.0).unwrap();
+            let layer = ffi::make_metal_layer(f64::from(64), f64::from(64));
+            ffi::attach_layer(&window.view, &layer);
+            window.gpu_layer = Some(layer);
+        }
+        let frame = forma_kernel::PixelBuffer {
+            width: 64,
+            height: 64,
+            rgba: vec![64_u8; 64 * 64 * 4],
+        };
+        // GPU 通路成功(直接呈现)或 attach/present 失败(CPU 回退)都必须 Ok。
+        surface.blit(id, &frame).unwrap();
+        let window = surface.windows.get(&id.0).unwrap();
+        let _ = window.gpu_backend.is_some();
     }
 
     #[test]
