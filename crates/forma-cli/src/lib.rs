@@ -119,9 +119,10 @@ pub enum Command {
     Test(test_runner::TestConfig),
     /// ai-native L261:六指标聚合与并发门禁核算(详设 PHASE-7-CLI-METRICS-M1.md)。
     Metrics(metrics::MetricsConfig),
-    /// FormaBench-50 回归用例集校验(`forma bench-suite --validate`,
-    /// ai-native §6.2/§8.3 Phase 4,详设 PHASE-8-FORMABENCH-SUITE-M1.md)。
-    BenchSuite(std::path::PathBuf),
+    /// FormaBench-50 回归用例集校验/执行(`forma bench-suite --validate|--run`,
+    /// ai-native §6.2/§8.3 Phase 4,详设 PHASE-8-FORMABENCH-SUITE-M1.md 与
+    /// PHASE-8-FORMA-BENCH-RUN-M2.md)。
+    BenchSuite(suite::BenchSuiteConfig),
     /// ai-native §4.5③:GenUI 白名单沙箱文档校验
     /// (`forma genui --check <file>`,详设 PHASE-8-GENUI-CATALOG-M1.md)。
     Genui(genui::GenuiConfig),
@@ -168,23 +169,49 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             })
         }
         Some("bench-suite") => {
-            let mut path: Option<std::path::PathBuf> = None;
+            let mut config = suite::BenchSuiteConfig::default();
             while let Some(flag) = iter.by_ref().next() {
                 match flag.as_str() {
-                    "--validate" => {}
+                    "--validate" => config.validate = true,
+                    "--run" => config.run = true,
                     "--suite" => {
                         let value = iter
                             .next()
                             .ok_or_else(|| CliError::usage("--suite needs a value"))?;
-                        path = Some(PathBuf::from(value));
+                        config.path = Some(PathBuf::from(value));
+                    }
+                    "--filter" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--filter needs a case id"))?;
+                        config.filter.id = Some(value.to_string());
+                    }
+                    "--slice" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--slice needs a value"))?;
+                        config.filter.slice = Some(value.to_string());
+                    }
+                    "--tier" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--tier needs a value"))?;
+                        let tier: u8 = value
+                            .parse()
+                            .map_err(|_| CliError::usage("--tier must be 1, 2 or 3"))?;
+                        config.filter.tier = Some(tier);
                     }
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
             }
-            let path = path.unwrap_or_else(|| PathBuf::from(suite::DEFAULT_SUITE_PATH));
+            if config.validate && config.run {
+                return Err(CliError::usage(
+                    "--validate and --run are mutually exclusive",
+                ));
+            }
             Ok(Invocation {
                 repo,
-                command: Command::BenchSuite(path),
+                command: Command::BenchSuite(config),
             })
         }
         Some("audit") => {
@@ -982,8 +1009,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             };
             Ok((output, code))
         }
-        Command::BenchSuite(path) => {
-            let (summary, code) = suite::run_suite_validate(&path)?;
+        Command::BenchSuite(config) => {
+            let path = config
+                .path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(suite::DEFAULT_SUITE_PATH));
+            let (summary, code) = if config.run {
+                suite::run_suite_run(&path, &config.filter)?
+            } else {
+                suite::run_suite_validate(&path)?
+            };
             Ok((summary, code))
         }
         Command::Inspect(config) => {
