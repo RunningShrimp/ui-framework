@@ -16,6 +16,7 @@ pub mod fix;
 pub mod inspect;
 pub mod mcp_serve;
 pub mod metrics;
+pub mod ratchet;
 pub mod test_runner;
 
 use std::path::PathBuf;
@@ -91,8 +92,9 @@ pub enum Command {
     Docs(docs::DocsConfig),
     /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
     McpServe(mcp_serve::McpServeConfig),
-    /// 架构红线校验(`forma arch-lint`,AGENTS.md 红线 1/2/2b)。
-    ArchLint,
+    /// 架构红线校验(`forma arch-lint`,AGENTS.md 红线 1/2/2b);
+    /// `--baseline` 启用棘轮水位线对拍(ai-native §3.4 M1)。
+    ArchLint(Option<std::path::PathBuf>),
     /// ai-native L262:按废弃规则执行确定性迁移(详设 PHASE-7-CLI-FIX-M1.md)。
     Fix(fix::FixConfig),
     /// ai-native L253:编辑后内环快检(详设 PHASE-7-CLI-CHECK-M1.md)。
@@ -195,10 +197,24 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 command: Command::Docs(config),
             })
         }
-        Some("arch-lint") => Ok(Invocation {
-            repo,
-            command: Command::ArchLint,
-        }),
+        Some("arch-lint") => {
+            let mut baseline: Option<std::path::PathBuf> = None;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--baseline" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--baseline needs a value"));
+                        };
+                        baseline = Some(std::path::PathBuf::from(raw));
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::ArchLint(baseline),
+            })
+        }
         Some("mcp") => {
             let Some(sub) = iter.by_ref().next() else {
                 return Err(CliError::usage("mcp needs a subcommand (serve)"));
@@ -598,8 +614,15 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             };
             Ok((output.clone(), audit::exit_code(&output)))
         }
-        Command::ArchLint => {
+        Command::ArchLint(baseline) => {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
+            if let Some(path) = baseline {
+                let baseline = ratchet::load_baseline(&path)?;
+                let verdict = ratchet::check(&output, &baseline);
+                let mut text = arch_lint::render(&output);
+                text.push_str(&ratchet::render(&verdict));
+                return Ok((text, ratchet::exit_code(&verdict)));
+            }
             let text = arch_lint::render(&output);
             let code = arch_lint::exit_code(&output);
             Ok((text, code))
