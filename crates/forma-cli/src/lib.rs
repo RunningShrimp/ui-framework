@@ -213,6 +213,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             let mut config = docs::DocsConfig {
                 topic: None,
                 llms_txt: None,
+                skills_index: None,
             };
             let flags: Vec<String> = iter.by_ref().cloned().collect();
             // 注意:flags 已收集,路径参数从 flags 自身按下标取,iter 已耗尽。
@@ -231,6 +232,31 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                             site: None,
                             verify_sync: false,
                         });
+                    }
+                    "--skills-index" => {
+                        config.skills_index = Some(docs::SkillsIndexConfig {
+                            workspace_root: repo.clone(),
+                            check: false,
+                            out: None,
+                        });
+                    }
+                    "--check" if config.skills_index.is_some() => {
+                        let skills = config
+                            .skills_index
+                            .as_mut()
+                            .ok_or_else(|| CliError::usage("--check requires --skills-index"))?;
+                        skills.check = true;
+                    }
+                    "--out" if config.skills_index.is_some() => {
+                        let path = flags
+                            .get(idx)
+                            .ok_or_else(|| CliError::usage("--out requires a path argument"))?;
+                        idx += 1;
+                        let skills = config
+                            .skills_index
+                            .as_mut()
+                            .ok_or_else(|| CliError::usage("--out requires --skills-index"))?;
+                        skills.out = Some(std::path::PathBuf::from(path));
                     }
                     "--verify-sync" => {
                         let llms = config

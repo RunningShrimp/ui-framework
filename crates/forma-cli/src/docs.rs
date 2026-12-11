@@ -49,24 +49,168 @@ pub struct DocsConfig {
     pub topic: Option<DocTopic>,
     /// `--llms-txt` 模式;`None` 走速查打印。
     pub llms_txt: Option<LlmsTxtConfig>,
+    /// `--skills-index` 模式(§7.1/§7.2);`None` 走速查/llms-txt。
+    pub skills_index: Option<SkillsIndexConfig>,
+}
+
+/// `forma docs --skills-index` 配置(ai-native §7.1/§7.2,PHASE-8-SKILLS-INDEX-M1)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillsIndexConfig {
+    /// workspace 根(扫描 crates/*/SKILL.md 与 features/*/SKILL.md)。
+    pub workspace_root: PathBuf,
+    /// `--check`:只校验预算不写盘;任一超限 exit 3。
+    pub check: bool,
+    /// 输出路径;缺省 `<root>/.well-known/skills/index.json`。
+    pub out: Option<PathBuf>,
+}
+
+/// 切片 SKILL.md 字符预算(§7.2:严格 ≤ 2,000 字符)。
+pub const SKILL_BUDGET_CHARS: usize = 2000;
+
+/// 扫描到的单条技能卡索引项。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillEntry {
+    /// 技能 id(SKILL.md 所在目录名)。
+    pub id: String,
+    /// 相对 workspace 根的路径。
+    pub path: String,
+    /// 一句话触发摘要:首个 `## ` 标题行;无则首个非空行。
+    pub summary: String,
+    /// 字符数(预算门依据)。
+    pub chars: usize,
 }
 
 impl DocsConfig {
-    /// 按主题渲染速查文本,或执行 `--llms-txt` 生成/校验。
+    /// 按主题渲染速查文本,或执行 `--llms-txt`/`--skills-index`。
     pub fn run(&self) -> Result<String, FormaError> {
         run_docs(self).map(|out| out.text)
     }
 }
 
-/// 入口(供集成测试复用):速查打印返回 exit 0;`--llms-txt` 返回 [`LlmsTxtOutcome`]。
+/// 入口(供集成测试复用):速查打印返回 exit 0;`--llms-txt`/`--skills-index` 返回 [`LlmsTxtOutcome`]。
 pub fn run_docs(config: &DocsConfig) -> Result<LlmsTxtOutcome, FormaError> {
     if let Some(llms) = &config.llms_txt {
         return run_llms_txt(llms);
+    }
+    if let Some(skills) = &config.skills_index {
+        return run_skills_index(skills);
     }
     Ok(LlmsTxtOutcome {
         text: render_quickref(config),
         exit: 0,
     })
+}
+
+/// 扫描 crates/*/SKILL.md 与 features/*/SKILL.md(目录缺失视为空集,不伪造条目)。
+fn scan_skill_files(root: &Path) -> Vec<SkillEntry> {
+    let mut entries = Vec::new();
+    for section in ["crates", "features"] {
+        let base = root.join(section);
+        let Ok(dirs) = fs::read_dir(&base) else {
+            continue;
+        };
+        let mut names: Vec<String> = dirs
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        for name in &names {
+            let path = base.join(name).join("SKILL.md");
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let summary = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| l.starts_with("## "))
+                .map(|l| l.trim_start_matches('#').trim().to_owned())
+                .or_else(|| {
+                    raw.lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            entries.push(SkillEntry {
+                id: name.clone(),
+                path: format!("{section}/{name}/SKILL.md"),
+                summary,
+                chars: raw.chars().count(),
+            });
+        }
+    }
+    entries
+}
+
+/// `forma docs --skills-index`(§7.1/§7.2):生成 index.json 或 --check 预算校验。
+/// 零文件 exit 0 空数组;任一超 2,000 字符逐条 WARN + exit 3;不伪造空节。
+pub fn run_skills_index(config: &SkillsIndexConfig) -> Result<LlmsTxtOutcome, FormaError> {
+    let entries = scan_skill_files(&config.workspace_root);
+    let over: Vec<&SkillEntry> = entries
+        .iter()
+        .filter(|e| e.chars > SKILL_BUDGET_CHARS)
+        .collect();
+    let mut text = String::new();
+    if entries.is_empty() {
+        text.push_str("no SKILL.md found\n");
+    } else {
+        for e in &over {
+            text.push_str(&format!(
+                "WARN {} {} chars > budget {}\n",
+                e.path, e.chars, SKILL_BUDGET_CHARS
+            ));
+        }
+    }
+    let exit = if over.is_empty() { 0 } else { 3 };
+    if config.check {
+        return Ok(LlmsTxtOutcome { text, exit });
+    }
+    let json = render_skills_json(&entries);
+    let out = config.out.clone().unwrap_or_else(|| {
+        config
+            .workspace_root
+            .join(".well-known")
+            .join("skills")
+            .join("index.json")
+    });
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
+            reason: format!("skills-index: mkdir {}: {e}", parent.display()),
+        })?;
+    }
+    fs::write(&out, &json).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("skills-index: write {}: {e}", out.display()),
+    })?;
+    text.push_str(&format!(
+        "wrote {} ({} skills)\n",
+        out.display(),
+        entries.len()
+    ));
+    Ok(LlmsTxtOutcome { text, exit })
+}
+
+/// index.json 渲染(手工拼接,与 metrics.rs 惯例一致)。
+fn render_skills_json(entries: &[SkillEntry]) -> String {
+    let items = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"id\":\"{}\",\"path\":\"{}\",\"summary\":\"{}\",\"chars\":{}}}",
+                escape_json(&e.id),
+                escape_json(&e.path),
+                escape_json(&e.summary),
+                e.chars
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{{\"version\":1,\"budget_chars\":{SKILL_BUDGET_CHARS},\"skills\":[{items}]}}")
+}
+
+/// JSON 字符串转义(引号与反斜杠;SKILL.md 摘要可控但仍防御)。
+fn escape_json(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// 速查文本渲染(M1 静态口径,规范为真相源)。
@@ -502,6 +646,7 @@ mod tests {
         let out = run_docs(&DocsConfig {
             topic: None,
             llms_txt: None,
+            skills_index: None,
         })
         .unwrap()
         .text;
@@ -728,6 +873,7 @@ mod tests {
         let out = run_docs(&DocsConfig {
             topic: Some(DocTopic::Constants),
             llms_txt: None,
+            skills_index: None,
         })
         .unwrap()
         .text;
@@ -741,6 +887,7 @@ mod tests {
         let out = run_docs(&DocsConfig {
             topic: Some(DocTopic::Constants),
             llms_txt: None,
+            skills_index: None,
         })
         .unwrap()
         .text;
@@ -754,5 +901,100 @@ mod tests {
         ] {
             assert!(out.contains(line), "missing {line}");
         }
+    }
+
+    // ---- skills-index(PHASE-8-SKILLS-INDEX-M1)----
+
+    #[test]
+    fn skills_index_writes_json_with_summary_and_chars() {
+        let root = tempfile_dir("skills-idx");
+        std::fs::create_dir_all(root.join("crates/forma-demo")).unwrap();
+        std::fs::write(
+            root.join("crates/forma-demo/SKILL.md"),
+            "# forma-demo\n\n## 何时使用\n内核冻结语义速查。\n",
+        )
+        .unwrap();
+        let cfg = SkillsIndexConfig {
+            workspace_root: root.clone(),
+            check: false,
+            out: None,
+        };
+        let out = run_skills_index(&cfg).unwrap();
+        assert_eq!(out.exit, 0);
+        let json = std::fs::read_to_string(root.join(".well-known/skills/index.json")).unwrap();
+        assert!(json.contains("\"budget_chars\":2000"));
+        assert!(json.contains("\"id\":\"forma-demo\""));
+        assert!(json.contains("\"summary\":\"何时使用\""));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn skills_index_check_passes_under_budget() {
+        let root = tempfile_dir("skills-ok");
+        std::fs::create_dir_all(root.join("features/demo")).unwrap();
+        std::fs::write(root.join("features/demo/SKILL.md"), "x".repeat(1_999)).unwrap();
+        let cfg = SkillsIndexConfig {
+            workspace_root: root,
+            check: true,
+            out: None,
+        };
+        let out = run_skills_index(&cfg).unwrap();
+        assert_eq!(out.exit, 0);
+    }
+
+    #[test]
+    fn skills_index_check_fails_over_budget_with_exit_3() {
+        let root = tempfile_dir("skills-over");
+        std::fs::create_dir_all(root.join("crates/forma-demo")).unwrap();
+        std::fs::write(root.join("crates/forma-demo/SKILL.md"), "x".repeat(2_001)).unwrap();
+        let cfg = SkillsIndexConfig {
+            workspace_root: root,
+            check: true,
+            out: None,
+        };
+        let out = run_skills_index(&cfg).unwrap();
+        assert_eq!(out.exit, 3);
+        assert!(out.text.contains("WARN"));
+        assert!(out.text.contains("2001 chars > budget 2000"));
+    }
+
+    #[test]
+    fn skills_index_empty_workspace_is_exit_0_no_entries() {
+        let root = tempfile_dir("skills-empty");
+        let cfg = SkillsIndexConfig {
+            workspace_root: root.clone(),
+            check: true,
+            out: None,
+        };
+        let out = run_skills_index(&cfg).unwrap();
+        assert_eq!(out.exit, 0);
+        assert!(out.text.contains("no SKILL.md found"));
+        // 生成模式:空数组照写,不伪造条目。
+        let cfg2 = SkillsIndexConfig {
+            workspace_root: root.clone(),
+            check: false,
+            out: None,
+        };
+        let out2 = run_skills_index(&cfg2).unwrap();
+        assert_eq!(out2.exit, 0);
+        let json = std::fs::read_to_string(root.join(".well-known/skills/index.json")).unwrap();
+        assert_eq!(json, "{\"version\":1,\"budget_chars\":2000,\"skills\":[]}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn skills_index_summary_takes_first_h2_heading() {
+        let root = tempfile_dir("skills-h2");
+        std::fs::create_dir_all(root.join("crates/forma-demo")).unwrap();
+        std::fs::write(
+            root.join("crates/forma-demo/SKILL.md"),
+            "# title\nbody line\n## Real Summary\nmore\n",
+        )
+        .unwrap();
+        let entries = scan_skill_files(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].summary, "Real Summary");
+        assert_eq!(entries[0].path, "crates/forma-demo/SKILL.md");
+        std::fs::remove_dir_all(&root).ok();
     }
 }
