@@ -226,6 +226,23 @@ pub struct Metrics {
     /// 滚动 P99 的无量纲相对帧时(`frame_p99_ms / ref_load_ms`;旧基线缺省 0)。
     #[serde(default)]
     pub frame_p99_norm: f64,
+    /// ttff 的无量纲相对值(`ttff_ms / ref_load_ms`;旧基线缺省 0;1.2 起出现)。
+    #[serde(default)]
+    pub ttff_norm: f64,
+    /// 滚动 P95 的无量纲相对值;旧基线缺省 0。
+    #[serde(default)]
+    pub frame_p95_norm: f64,
+    /// 缩放 P99 的无量纲相对值;旧基线缺省 0。
+    #[serde(default)]
+    pub resize_p99_norm: f64,
+}
+
+/// 逐指标标尺归一(`value_ms / ref_ms_per_frame`;参考无效时退化 0)。
+fn normalize_all(metrics: &mut Metrics, ref_ms_per_frame: f64) {
+    metrics.frame_p99_norm = normalize_ratio(metrics.frame_p99_ms, ref_ms_per_frame);
+    metrics.ttff_norm = normalize_ratio(metrics.ttff_ms, ref_ms_per_frame);
+    metrics.frame_p95_norm = normalize_ratio(metrics.frame_p95_ms, ref_ms_per_frame);
+    metrics.resize_p99_norm = normalize_ratio(metrics.resize_p99_ms, ref_ms_per_frame);
 }
 
 /// 负载描述。
@@ -904,6 +921,9 @@ fn measure_once(config: &BenchConfig, stopwatch: &mut dyn Stopwatch) -> Result<R
     let metrics = Metrics {
         ref_load_us: 0.0,
         frame_p99_norm: 0.0,
+        ttff_norm: 0.0,
+        frame_p95_norm: 0.0,
+        resize_p99_norm: 0.0,
         ttff_ms: first_frame.saturating_sub(started) as f64 / 1_000_000.0,
         frame_p99_ms: percentile(&scroll_samples, 0.99).unwrap_or(0.0),
         frame_p95_ms: percentile(&scroll_samples, 0.95).unwrap_or(0.0),
@@ -991,7 +1011,7 @@ pub fn run_bench(
     let finished = stopwatch.now_ns();
     let (mut metrics, profile) = merge_runs(runs, finished.saturating_sub(started));
     metrics.ref_load_us = ref_load_us;
-    metrics.frame_p99_norm = normalize_ratio(metrics.frame_p99_ms, ref_ms_per_frame);
+    normalize_all(&mut metrics, ref_ms_per_frame);
     let _ = ref_run;
     let (diagnostics, ratchet) = evaluate(&metrics, baseline);
     let errors = diagnostics
@@ -1133,6 +1153,24 @@ pub fn render_markdown(envelope: &Envelope) -> String {
         String::from("n/a")
     };
     let _ = writeln!(out, "| frame_p99_norm | {norm_cell} | 标尺归一(相对负载) |");
+    let norm_row = |name: &str, value: f64| -> String {
+        if metrics.ref_load_us > 0.0 {
+            format!("| {name} | {value:.3} | 标尺归一(相对负载) |")
+        } else {
+            format!("| {name} | n/a | 标尺归一(相对负载) |")
+        }
+    };
+    let _ = writeln!(out, "{}", norm_row("ttff_norm", metrics.ttff_norm));
+    let _ = writeln!(
+        out,
+        "{}",
+        norm_row("frame_p95_norm", metrics.frame_p95_norm)
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        norm_row("resize_p99_norm", metrics.resize_p99_norm)
+    );
     let _ = writeln!(
         out,
         "| frame_p95_ms | {:.2} | < {} |",
@@ -1249,6 +1287,9 @@ mod tests {
             duration_ms: 4_000.0,
             ref_load_us: 0.0,
             frame_p99_norm: 0.0,
+            ttff_norm: 0.0,
+            frame_p95_norm: 0.0,
+            resize_p99_norm: 0.0,
         }
     }
 
@@ -1412,6 +1453,42 @@ mod tests {
         // 滚动阶段跨行必然换文案:有未中,命中率低于 1。
         let scroll = metrics.scroll_l1_hit_rate.unwrap();
         assert!(scroll < 1.0, "scroll hit rate {scroll}");
+    }
+
+    #[test]
+    fn calibrates_all_norm_metrics_from_reference() {
+        let mut metrics = passing_metrics();
+        metrics.ttff_ms = 50.0;
+        metrics.frame_p95_ms = 1.0;
+        metrics.resize_p99_ms = 5.0;
+        normalize_all(&mut metrics, 10.0);
+        assert_eq!(metrics.frame_p99_norm, 0.3);
+        assert_eq!(metrics.ttff_norm, 5.0);
+        assert_eq!(metrics.frame_p95_norm, 0.1);
+        assert_eq!(metrics.resize_p99_norm, 0.5);
+    }
+
+    #[test]
+    fn markdown_reports_all_norm_rows_with_calibrated_reference() {
+        let mut metrics = passing_metrics();
+        metrics.ref_load_us = 250.0;
+        metrics.ttff_norm = 5.0;
+        metrics.frame_p95_norm = 0.1;
+        metrics.resize_p99_norm = 0.5;
+        let md = render_markdown(&envelope_of(metrics));
+        assert!(md.contains("ttff_norm | 5.000"));
+        assert!(md.contains("frame_p95_norm | 0.100"));
+        assert!(md.contains("resize_p99_norm | 0.500"));
+    }
+
+    #[test]
+    fn markdown_hides_new_norm_rows_without_calibration() {
+        let mut metrics = passing_metrics();
+        metrics.ref_load_us = 0.0;
+        let md = render_markdown(&envelope_of(metrics));
+        assert!(md.contains("ttff_norm | n/a"));
+        assert!(md.contains("frame_p95_norm | n/a"));
+        assert!(md.contains("resize_p99_norm | n/a"));
     }
 
     #[test]
