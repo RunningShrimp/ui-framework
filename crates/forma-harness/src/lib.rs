@@ -30,6 +30,7 @@ pub mod git;
 pub mod lease;
 pub mod observations;
 pub mod session;
+pub mod symbol_graph;
 #[cfg(test)]
 mod testsupport;
 pub mod worktree;
@@ -59,6 +60,9 @@ pub use observations::{
 pub use session::{
     BUDGET_WARN_RATIO, EscalationReason, MAX_BUDGET_TOKENS, MAX_SELF_HEAL_RETRIES, MAX_STEPS,
     REPEAT_FINGERPRINT_LIMIT, ReviewVerdict, Session, SessionSnapshot, SessionState, StepOutcome,
+};
+pub use symbol_graph::{
+    SymbolGraphCommand, SymbolGraphProvider, TOOL_SYMBOL_GRAPH, execute as execute_symbol_graph,
 };
 pub use worktree::{MAX_CONCURRENT_WORKTREES, WORKTREE_ROOT, WorktreeEntry, WorktreePool};
 pub use worktree_tools::{
