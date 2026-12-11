@@ -69,6 +69,18 @@ jobs:
       - name: test
         run: cargo test --workspace
 
+      # 架构红线机器化对拍(AGENTS.md §1 全绿门禁,PHASE-8-CI-GATE-M1)。
+      - name: arch-lint
+        run: cargo run -q -p forma-cli -- arch-lint
+
+      # AGENTS.md 预算门(ai-native §7.2):超 3000 字符 exit 3。
+      - name: agents budget
+        run: cargo run -q -p forma-cli -- agents --check
+
+      # 信息性证据面(ai-native §6.4):CI 无 bench 快照,恒 exit 0,不得挂 PR。
+      - name: metrics report
+        run: cargo run -q -p forma-cli -- metrics report
+
       # 内核 LOC 预算(AGENTS.md:≤15000,常量是护栏不是配置)。
       - name: kernel LOC budget
         if: runner.os == 'Linux'

@@ -50,6 +50,11 @@ step "kernel LOC budget (<=15000)" bash -c '
 step "no_std build (kernel)" cargo build -p forma-kernel --no-default-features
 step "wasm32 build (shell-web)" cargo build -p forma-shell-web --target wasm32-unknown-unknown
 
+# 与 ci.yml gates job 同步的三条 CLI 门禁(PHASE-8-CI-GATE-M1)。
+step "arch-lint" cargo run -q -p forma-cli -- arch-lint
+step "agents budget" cargo run -q -p forma-cli -- agents --check
+step "metrics report (informational)" cargo run -q -p forma-cli -- metrics report
+
 if [ "$WITH_CROSS" -eq 1 ]; then
     step "cross-check (windows-gnu + android)" bash scripts/cross-check.sh
 fi
