@@ -1112,6 +1112,12 @@ pub fn render_markdown(envelope: &Envelope) -> String {
         "| frame_p99_ms | {:.2} | < {} |",
         metrics.frame_p99_ms, FRAME_P99_LIMIT_MS
     );
+    let norm_cell = if metrics.ref_load_us > 0.0 {
+        format!("{:.3}", metrics.frame_p99_norm)
+    } else {
+        String::from("n/a")
+    };
+    let _ = writeln!(out, "| frame_p99_norm | {norm_cell} | 标尺归一(相对负载) |");
     let _ = writeln!(
         out,
         "| frame_p95_ms | {:.2} | < {} |",
@@ -1382,6 +1388,22 @@ mod tests {
         // 滚动阶段跨行必然换文案:有未中,命中率低于 1。
         let scroll = metrics.scroll_l1_hit_rate.unwrap();
         assert!(scroll < 1.0, "scroll hit rate {scroll}");
+    }
+
+    #[test]
+    fn markdown_reports_norm_row_with_calibrated_reference() {
+        let mut metrics = passing_metrics();
+        metrics.ref_load_us = 250.0;
+        metrics.frame_p99_norm = 0.05;
+        let md = render_markdown(&envelope_of(metrics));
+        assert!(md.contains("frame_p99_norm | 0.050"));
+    }
+
+    #[test]
+    fn markdown_hides_norm_without_calibration() {
+        let mut metrics = passing_metrics();
+        metrics.ref_load_us = 0.0;
+        assert!(render_markdown(&envelope_of(metrics)).contains("frame_p99_norm | n/a"));
     }
 
     #[test]
