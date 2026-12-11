@@ -34,6 +34,32 @@ pub struct GpuWindowBackend {
     config: wgpu::SurfaceConfiguration,
 }
 
+/// 脏区裁剪:取与帧相交的部分并四舍五入到像素边界(M6a)。
+///
+/// 返回按纹理坐标的整数矩形;空脏区返回空表(调用方跳过拷贝,直接
+/// present 保留上一帧内容)。多脏区不去重不合并——合并策略属规划器
+/// (R-M4),后端只做安全裁剪。
+#[must_use]
+pub(crate) fn clipped_damage(
+    damage: &[forma_kernel::Rect],
+    width: u32,
+    height: u32,
+) -> Vec<(u32, u32, u32, u32)> {
+    damage
+        .iter()
+        .filter_map(|r| {
+            let x0 = r.x.max(0.0).round() as i64;
+            let y0 = r.y.max(0.0).round() as i64;
+            let x1 = (r.x + r.width).round().min(width as f32) as i64;
+            let y1 = (r.y + r.height).round().min(height as f32) as i64;
+            if x1 <= x0 || y1 <= y0 {
+                return None;
+            }
+            Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
+        })
+        .collect()
+}
+
 impl GpuWindowBackend {
     /// 从平台层指针构造 surface 并完成一次 configure。
     ///
@@ -172,15 +198,63 @@ impl GpuWindowBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-bitmap"),
             });
-        encoder.copy_texture_to_texture(
-            upload.as_image_copy(),
-            surface_tex.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        copy_regions(&mut encoder, &upload, &surface_tex.texture, &[(0, 0, w, h)]);
+        self.queue.submit(Some(encoder.finish()));
+        surface_tex.present();
+        Ok(forma_kernel::FrameStats {
+            raster_time_ns: 0,
+            draw_calls: 0,
+        })
+    }
+
+    /// 脏区增量上屏(M6a):只把脏矩形从上传播贝到窗口纹理;空脏区
+    /// 跳过拷贝直接 present(保留上一帧内容)。非空时逐矩形拷贝,
+    /// 不合并(合并属规划器 R-M4)。
+    ///
+    /// # Errors
+    /// 同 [`Self::present_bitmap`]。
+    pub fn present_bitmap_damaged(
+        &mut self,
+        frame: &forma_kernel::PixelBuffer,
+        damage: &[forma_kernel::Rect],
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        let (w, h) = (self.config.width, self.config.height);
+        let regions = clipped_damage(damage, w, h);
+        if regions.is_empty() {
+            // 无变化:仍需取帧并 present 以满足交换链节奏,不拷贝任何像素。
+            let surface_tex = match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                other => {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: String::from("render-gpu-window"),
+                        reason: format!("acquire failed: {other:?}"),
+                    });
+                }
+            };
+            surface_tex.present();
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+            });
+        }
+        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            other => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("acquire failed: {other:?}"),
+                });
+            }
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("forma-gpu-window-bitmap-damaged"),
+            });
+        copy_regions(&mut encoder, &upload, &surface_tex.texture, &regions);
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -285,6 +359,32 @@ impl GpuWindowBackend {
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
 /// `InvalidOperation`)。
+/// 把若干矩形区域从上传播贝到窗口纹理(M6a)。
+pub(crate) fn copy_regions(
+    encoder: &mut wgpu::CommandEncoder,
+    upload: &wgpu::Texture,
+    target: &wgpu::Texture,
+    regions: &[(u32, u32, u32, u32)],
+) {
+    for &(x, y, rw, rh) in regions {
+        let texel = |texture, origin| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin,
+            aspect: wgpu::TextureAspect::All,
+        };
+        encoder.copy_texture_to_texture(
+            texel(upload, wgpu::Origin3d::ZERO),
+            texel(target, wgpu::Origin3d { x, y, z: 0 }),
+            wgpu::Extent3d {
+                width: rw,
+                height: rh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
 pub(crate) fn upload_bitmap(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -352,6 +452,8 @@ pub(crate) fn upload_bitmap(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::clipped_damage;
+
     #[test]
     fn bitmap_upload_rejects_dimension_mismatch_without_device() {
         let frame = forma_kernel::PixelBuffer {
@@ -403,6 +505,36 @@ mod tests {
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
     }
     /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
+    #[test]
+    fn clipped_damage_rounds_and_clamps_to_frame() {
+        let r = |x: f32, y: f32, w: f32, h: f32| forma_kernel::Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
+        // 空脏区 → 空表。
+        assert!(clipped_damage(&[], 100, 60).is_empty());
+        // 常规矩形原样取整。
+        assert_eq!(
+            clipped_damage(&[r(10.4, 0.0, 20.6, 8.0)], 100, 60),
+            vec![(10, 0, 21, 8)]
+        );
+        // 越界部分被裁到帧内;完全出帧的矩形被丢弃。
+        assert_eq!(
+            clipped_damage(
+                &[r(-5.0, 55.0, 200.0, 100.0), r(50.0, 70.0, 10.0, 5.0)],
+                100,
+                60
+            ),
+            vec![(0, 55, 100, 5)]
+        );
+        // 零宽 / 负尺寸矩形丢弃。
+        assert!(
+            clipped_damage(&[r(5.0, 5.0, 0.0, 4.0), r(5.0, 5.0, -3.0, 4.0)], 100, 60).is_empty()
+        );
+    }
+
     fn upload_bitmap_stub_probe(
         frame: &forma_kernel::PixelBuffer,
         width: u32,

@@ -50,6 +50,9 @@ pub struct MacWindow {
     pub scale: f32,
     /// 是否打开。
     pub open: bool,
+    /// 待消费脏区(M6a §7):`present_damaged` 写入、`blit` 取走一次;
+    /// `None` = 整帧上屏。
+    pub pending_damage: Option<Vec<forma_kernel::Rect>>,
 }
 
 /// macOS 表面:单进程多窗口,主线程驱动。
@@ -742,8 +745,13 @@ impl MacSurface {
                 window.gpu_backend =
                     forma_render::GpuWindowBackend::attach(source, width, height).ok();
             }
+            let damage = window.pending_damage.take();
             if let Some(backend) = window.gpu_backend.as_mut() {
-                if backend.present_bitmap(frame).is_ok() {
+                let ok = match damage.as_deref() {
+                    Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
+                    None => backend.present_bitmap(frame).is_ok(),
+                };
+                if ok {
                     return Ok(());
                 }
                 // GPU 通路失败:降级 CPU,后端置空待下一帧重试 attach。
@@ -784,6 +792,7 @@ impl Surface for MacSurface {
                 height: spec.height as f32,
                 scale: spec.scale_factor,
                 open: true,
+                pending_damage: None,
             },
         );
         let window_id = WindowId(id);
@@ -866,6 +875,14 @@ impl PresentTarget for MacSurface {
     ) -> Result<(), FormaError> {
         if damage.is_empty() {
             return Ok(());
+        }
+        // M6a §7:脏区随帧带入 blit,GPU 通路做增量拷贝;CPU 位图通路
+        // (NSImageView 整图替换)拿不到增量收益,行为不变。
+        let id = self.active.ok_or_else(|| FormaError::InvalidOperation {
+            reason: "无活动窗口".to_owned(),
+        })?;
+        if let Some(window) = self.windows.get_mut(&id.0) {
+            window.pending_damage = Some(damage.to_vec());
         }
         self.present(frame)
     }
