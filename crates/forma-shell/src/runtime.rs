@@ -593,6 +593,7 @@ mod tests {
             Ok(FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
+                gpu_time_ns: 0,
             })
         }
 
@@ -627,6 +628,7 @@ mod tests {
             Ok(FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
+                gpu_time_ns: 0,
             })
         }
 
@@ -1180,6 +1182,7 @@ mod tests {
             Ok(FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
+                gpu_time_ns: 0,
             })
         }
 

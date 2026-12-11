@@ -312,6 +312,7 @@ impl RenderBackend for CpuBackend {
         Ok(FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
+            gpu_time_ns: 0,
         })
     }
 
@@ -330,6 +331,7 @@ impl RenderBackend for CpuBackend {
         Ok(FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
+            gpu_time_ns: 0,
         })
     }
 

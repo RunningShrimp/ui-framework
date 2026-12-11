@@ -288,6 +288,7 @@ impl GpuWindowBackend {
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls: 0,
+            gpu_time_ns: 0,
         })
     }
 
@@ -311,6 +312,7 @@ impl GpuWindowBackend {
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
+                gpu_time_ns: 0,
             });
         }
         let start = std::time::Instant::now();
@@ -327,6 +329,7 @@ impl GpuWindowBackend {
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls: 0,
+            gpu_time_ns: 0,
         })
     }
 
@@ -409,6 +412,7 @@ impl GpuWindowBackend {
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
+            gpu_time_ns: 0,
         })
     }
 
@@ -437,6 +441,7 @@ impl GpuWindowBackend {
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
+                gpu_time_ns: 0,
             });
         };
         let start = std::time::Instant::now();
@@ -516,6 +521,7 @@ impl GpuWindowBackend {
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
+            gpu_time_ns: 0,
         })
     }
 

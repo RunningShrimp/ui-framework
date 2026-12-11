@@ -4933,6 +4933,7 @@ mod tests {
                 Ok(forma_kernel::FrameStats {
                     raster_time_ns: 0,
                     draw_calls: 0,
+                    gpu_time_ns: 0,
                 })
             }
             fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
@@ -4996,6 +4997,7 @@ mod tests {
                 Ok(forma_kernel::FrameStats {
                     raster_time_ns: 0,
                     draw_calls: 0,
+                    gpu_time_ns: 0,
                 })
             }
             fn submit_frame_damaged(
@@ -5007,6 +5009,7 @@ mod tests {
                 Ok(forma_kernel::FrameStats {
                     raster_time_ns: 0,
                     draw_calls: 0,
+                    gpu_time_ns: 0,
                 })
             }
             fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
@@ -6017,6 +6020,7 @@ mod tests {
                 Ok(forma_kernel::FrameStats {
                     raster_time_ns: 5_000_000,
                     draw_calls: 1,
+                    gpu_time_ns: 0,
                 })
             }
             fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {

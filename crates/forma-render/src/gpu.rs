@@ -570,6 +570,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
         Ok(forma_kernel::FrameStats {
             raster_time_ns: 0,
             draw_calls: self.last_draw_calls,
+            gpu_time_ns: 0,
         })
     }
 

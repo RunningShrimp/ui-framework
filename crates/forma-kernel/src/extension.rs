@@ -136,6 +136,9 @@ pub struct FrameStats {
     pub raster_time_ns: u64,
     /// 绘制调用次数。
     pub draw_calls: u32,
+    /// GPU 侧栅格化耗时(纳秒;0 = 不可用:CPU 阶梯/特性未启/查询失败,
+    /// 非 0 为 timestamp query 换算的真实耗时,ADR-011 M8)。
+    pub gpu_time_ns: u64,
 }
 
 /// 像素回读缓冲。
@@ -1173,5 +1176,17 @@ mod tests {
         }
         assert_eq!(env.text_scale, 1.0);
         assert_eq!(env.glass_opacity, 0.6);
+    }
+
+    #[test]
+    fn frame_stats_zero_gpu_time_means_unavailable() {
+        // M8a:0 是「GPU 耗时不可用」哨兵值,与 raster_time_ns 正交。
+        let stats = FrameStats {
+            raster_time_ns: 1,
+            draw_calls: 2,
+            gpu_time_ns: 0,
+        };
+        assert_eq!(stats.gpu_time_ns, 0);
+        assert_ne!(stats.raster_time_ns, stats.gpu_time_ns);
     }
 }
