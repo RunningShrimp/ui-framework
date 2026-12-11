@@ -212,9 +212,50 @@ struct GateLevelRecord<'a> {
     unknown: &'a [&'a str],
 }
 
-/// bench-run 快照仅回填缺省的 pass1;显式输入优先,缺失/损坏不造假数字(M1 裁决延续)。
-pub fn merge_bench_snapshot(mut inputs: GateInputs, snapshot: &BenchRunSnapshot) -> GateInputs {
-    if inputs.pass1.is_none() && snapshot.pass1.is_some() {
+/// 快照新鲜度上限:超过 48h 的 bench 证据不作数(PHASE-8-GATE-PROMOTE-M3)。
+pub const BENCH_SNAPSHOT_MAX_AGE_H: f64 = 48.0;
+
+/// 解析 rfc3339_utc_now 产出的 `YYYY-MM-DDTHH:MM:SSZ` → epoch 秒;非法/非 UTC → None。
+pub fn parse_rfc3339_utc(ts: &str) -> Option<f64> {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| ts[r].parse::<u32>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    // days-from-civil(Howard Hinnant 算法)。
+    let y = i64::from(if m <= 2 { y - 1 } else { y });
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy);
+    let days = era * 146_097 + i64::from(doe) - 719_468;
+    Some((days * 86_400 + i64::from(hh * 3600 + mm * 60 + ss)) as f64)
+}
+
+/// bench-run 快照仅回填缺省的 pass1;显式输入优先,缺失/损坏/过期不造假数字(M1/M3 裁决延续)。
+pub fn merge_bench_snapshot(
+    mut inputs: GateInputs,
+    snapshot: &BenchRunSnapshot,
+    now_unix: f64,
+) -> GateInputs {
+    let fresh = match parse_rfc3339_utc(&snapshot.saved_at) {
+        Some(ts) => ts <= now_unix + 300.0 && now_unix - ts <= BENCH_SNAPSHOT_MAX_AGE_H * 3600.0,
+        None => false,
+    };
+    if fresh && inputs.pass1.is_none() && snapshot.pass1.is_some() {
         inputs.pass1 = snapshot.pass1;
     }
     inputs
@@ -672,6 +713,22 @@ mod tests {
         assert!(json.contains(r#""pass1_source":null"#));
     }
 
+    /// 测试锚点:2026-12-12T00:00:00Z = 1797033600 epoch 秒。
+    const NOW: f64 = 1_797_033_600.0;
+
+    #[test]
+    fn parse_rfc3339_utc_parses_known_anchor() {
+        assert_eq!(parse_rfc3339_utc("2026-12-12T00:00:00Z"), Some(NOW));
+        assert_eq!(parse_rfc3339_utc("2026-12-11T23:59:59Z"), Some(NOW - 1.0));
+    }
+
+    #[test]
+    fn parse_rfc3339_utc_rejects_non_utc() {
+        assert_eq!(parse_rfc3339_utc("2026-12-12T00:00:00+08:00"), None);
+        assert_eq!(parse_rfc3339_utc("not a timestamp"), None);
+        assert_eq!(parse_rfc3339_utc("2026-13-12T00:00:00Z"), None);
+    }
+
     #[test]
     fn merge_bench_snapshot_fills_missing_pass1_only() {
         let snapshot = BenchRunSnapshot {
@@ -679,13 +736,16 @@ mod tests {
             ran: 10,
             saved_at: "2026-12-11T00:00:00Z".into(),
         };
-        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot);
+        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot, NOW);
         assert_eq!(merged.pass1, Some(0.8));
         let explicit = GateInputs {
             pass1: Some(0.5),
             ..GateInputs::default()
         };
-        assert_eq!(merge_bench_snapshot(explicit, &snapshot).pass1, Some(0.5));
+        assert_eq!(
+            merge_bench_snapshot(explicit, &snapshot, NOW).pass1,
+            Some(0.5)
+        );
     }
 
     #[test]
@@ -696,9 +756,41 @@ mod tests {
             saved_at: "2026-12-11T00:00:00Z".into(),
         };
         assert_eq!(
-            merge_bench_snapshot(GateInputs::default(), &snapshot).pass1,
+            merge_bench_snapshot(GateInputs::default(), &snapshot, NOW).pass1,
             None
         );
+    }
+
+    #[test]
+    fn merge_bench_snapshot_rejects_stale_snapshot() {
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "2026-12-09T23:59:59Z".into(); // 48h+1s 前
+        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot, NOW);
+        assert_eq!(merged.pass1, None);
+    }
+
+    #[test]
+    fn merge_bench_snapshot_accepts_fresh_snapshot() {
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "2026-12-11T22:00:00Z".into(); // 2h 前
+        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot, NOW);
+        assert_eq!(merged.pass1, Some(0.8));
+    }
+
+    #[test]
+    fn merge_bench_snapshot_rejects_future_timestamp() {
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "2026-12-13T00:00:00Z".into(); // 明天
+        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot, NOW);
+        assert_eq!(merged.pass1, None);
+    }
+
+    fn fresh_snapshot() -> BenchRunSnapshot {
+        BenchRunSnapshot {
+            pass1: Some(0.8),
+            ran: 10,
+            saved_at: "2026-12-11T18:00:00Z".into(),
+        }
     }
 
     #[test]

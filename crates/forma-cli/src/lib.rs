@@ -1127,8 +1127,13 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_BENCH_SNAPSHOT));
                 let bench = metrics::load_bench_snapshot(&invocation.repo.join(&bench_snapshot));
+                let pre_pass1 = inputs.pass1;
                 if let Some(snapshot) = &bench {
-                    inputs = metrics::merge_bench_snapshot(inputs, snapshot);
+                    inputs = metrics::merge_bench_snapshot(
+                        inputs,
+                        snapshot,
+                        crate::suite::unix_utc_now(),
+                    );
                 }
                 let level_path = invocation.repo.join(
                     config
@@ -1137,7 +1142,8 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         .unwrap_or_else(|| std::path::PathBuf::from(metrics::DEFAULT_LEVEL_PATH)),
                 );
                 let (new_level, judged, changed) = metrics::promote_gate(&level_path, &inputs)?;
-                let source = if bench.and_then(|b| b.pass1).is_some() {
+                let from_snapshot = pre_pass1.is_none() && inputs.pass1.is_some();
+                let source = if from_snapshot {
                     bench_snapshot.display().to_string()
                 } else {
                     "null".to_string()

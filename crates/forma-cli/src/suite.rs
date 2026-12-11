@@ -201,6 +201,14 @@ impl RunFilter {
 /// 缺省快照落盘路径(`.forma/metrics/bench-run-latest.json`,相对仓库根)。
 pub const DEFAULT_SNAPSHOT_PATH: &str = ".forma/metrics/bench-run-latest.json";
 
+/// 当前 UTC epoch 秒(f64,供 metrics 新鲜度算术)。
+pub(crate) fn unix_utc_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 /// RFC3339 UTC 时间戳(仅 std:SystemTime → civil 算法,禁外部依赖)。
 pub(crate) fn rfc3339_utc_now() -> String {
     let secs = std::time::SystemTime::now()
