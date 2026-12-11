@@ -22,6 +22,7 @@ extern crate alloc;
 
 pub mod checkpoint;
 pub mod checkpoints;
+pub mod docs_tools;
 pub mod escalation;
 pub mod git;
 pub mod lease;
@@ -37,6 +38,9 @@ pub use checkpoint::{
     TOOL_CHECKPOINT_LIST, TOOL_CHECKPOINT_RESTORE, execute as execute_checkpoint,
 };
 pub use checkpoints::{Checkpoint, CheckpointRegistry};
+pub use docs_tools::{
+    DocsProvider, ReadDocsCommand, TOOL_READ_DOCS_LOCAL, execute as execute_read_docs,
+};
 pub use escalation::{EscalationBrief, MAX_BRIEF_TOKENS, brief_from_session};
 pub use git::{GitRepo, SHADOW_REF_PREFIX, ShadowRef, shadow_ref_name};
 pub use lease::{DEFAULT_LEASE_TTL_MS, Lease, LeaseBook, LeaseManager, LeaseStore};
