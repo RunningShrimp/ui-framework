@@ -181,6 +181,7 @@ impl GpuWindowBackend {
         &mut self,
         frame: &forma_kernel::PixelBuffer,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
+        let start = std::time::Instant::now();
         let (w, h) = (self.config.width, self.config.height);
         let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
         let surface_tex = match self.surface.get_current_texture() {
@@ -202,7 +203,7 @@ impl GpuWindowBackend {
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
-            raster_time_ns: 0,
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls: 0,
         })
     }
@@ -238,6 +239,7 @@ impl GpuWindowBackend {
                 draw_calls: 0,
             });
         }
+        let start = std::time::Instant::now();
         let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
         let surface_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -258,7 +260,7 @@ impl GpuWindowBackend {
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
-            raster_time_ns: 0,
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls: 0,
         })
     }
@@ -273,6 +275,7 @@ impl GpuWindowBackend {
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         use vello::peniko::Color;
 
+        let start = std::time::Instant::now();
         let mut scene = vello::Scene::new();
         let draw_calls = super::gpu::encode_items(&mut scene, &frame.items);
 
@@ -344,7 +347,7 @@ impl GpuWindowBackend {
         self.queue.submit([encoder.finish()]);
         frame_tex.present();
         Ok(forma_kernel::FrameStats {
-            raster_time_ns: 0,
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
         })
     }

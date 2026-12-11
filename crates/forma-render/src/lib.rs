@@ -306,10 +306,11 @@ impl RenderBackend for CpuBackend {
     }
 
     fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+        let start = std::time::Instant::now();
         let draw_calls = self.draw(frame);
         self.frames += 1;
         Ok(FrameStats {
-            raster_time_ns: 0,
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
         })
     }
@@ -319,6 +320,7 @@ impl RenderBackend for CpuBackend {
         frame: &RecordedSceneFrame,
         damage: &[Rect],
     ) -> Result<FrameStats, FormaError> {
+        let start = std::time::Instant::now();
         let draw_calls = if damage.is_empty() {
             self.draw(frame)
         } else {
@@ -326,7 +328,7 @@ impl RenderBackend for CpuBackend {
         };
         self.frames += 1;
         Ok(FrameStats {
-            raster_time_ns: 0,
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
         })
     }
@@ -504,6 +506,17 @@ pub fn make_backend(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    #[test]
+    fn submit_frame_reports_positive_cpu_raster_time() {
+        let mut backend = super::CpuBackend::new(8, 8);
+        let frame = super::RecordedSceneFrame {
+            items: Vec::new(),
+            frame_index: 0,
+        };
+        let stats = super::RenderBackend::submit_frame(&mut backend, &frame).unwrap();
+        assert!(stats.raster_time_ns > 0, "CPU 光栅计时应为正(墙钟)");
+        assert_eq!(stats.draw_calls, 0);
+    }
 
     // 详设 §7-7:提交一帧红块,回读命中像素为纯红、未绘制区域透明。
     #[test]
