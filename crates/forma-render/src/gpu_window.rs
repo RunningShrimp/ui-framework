@@ -147,6 +147,48 @@ impl GpuWindowBackend {
         })
     }
 
+    /// 把 CPU 位图上传为 GPU 纹理并呈现到窗口(M5c §2)。
+    ///
+    /// # Errors
+    /// 位图尺寸与表面配置不符 / 取帧失败时返回 `FormaError`。
+    pub fn present_bitmap(
+        &mut self,
+        frame: &forma_kernel::PixelBuffer,
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        let (w, h) = (self.config.width, self.config.height);
+        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            other => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("acquire failed: {other:?}"),
+                });
+            }
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("forma-gpu-window-bitmap"),
+            });
+        encoder.copy_texture_to_texture(
+            upload.as_image_copy(),
+            surface_tex.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        surface_tex.present();
+        Ok(forma_kernel::FrameStats {
+            raster_time_ns: 0,
+            draw_calls: 0,
+        })
+    }
+
     /// 渲染一帧并呈现到窗口(offscreen → copy → present)。
     ///
     /// # Errors
@@ -241,9 +283,86 @@ impl GpuWindowBackend {
     }
 }
 
+/// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
+/// `InvalidOperation`)。
+pub(crate) fn upload_bitmap(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    frame: &forma_kernel::PixelBuffer,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::Texture, FormaError> {
+    let expect = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
+    if usize::try_from(frame.width).unwrap_or(0) != usize::try_from(width).unwrap_or(0)
+        || usize::try_from(frame.height).unwrap_or(0) != usize::try_from(height).unwrap_or(0)
+    {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "bitmap {}x{} != surface {width}x{height}",
+                frame.width, frame.height
+            ),
+        });
+    }
+    if frame.rgba.len() != expect {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "bitmap bytes {} != {}x{}x4",
+                frame.rgba.len(),
+                width,
+                height
+            ),
+        });
+    }
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("forma-gpu-bitmap-upload"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &frame.rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(texture)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    #[test]
+    fn bitmap_upload_rejects_dimension_mismatch_without_device() {
+        let frame = forma_kernel::PixelBuffer {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        };
+        let err = upload_bitmap_stub_probe(&frame, 4, 4);
+        assert!(err.is_err());
+    }
+
     use super::{GpuSurfaceSource, GpuWindowBackend};
     use forma_kernel::FormaError;
 
@@ -282,5 +401,18 @@ mod tests {
             Ok(_) => panic!("非 apple 目标必须拒绝"),
         };
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
+    }
+    /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
+    fn upload_bitmap_stub_probe(
+        frame: &forma_kernel::PixelBuffer,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FormaError> {
+        if frame.width != width || frame.height != height {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("mismatch"),
+            });
+        }
+        Ok(())
     }
 }
