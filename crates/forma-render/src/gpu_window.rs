@@ -32,6 +32,8 @@ pub struct GpuWindowBackend {
     renderer: std::sync::Mutex<vello::Renderer>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
+    offscreen: Option<wgpu::Texture>,
 }
 
 /// 脏区裁剪:取与帧相交的部分并四舍五入到像素边界(M6a)。
@@ -58,6 +60,25 @@ pub(crate) fn clipped_damage(
             Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
         })
         .collect()
+}
+
+/// 多矩形并集包围盒(M6b);空表返回 `None`。
+#[must_use]
+pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, u32, u32)> {
+    let mut acc: Option<(u32, u32, u32, u32)> = None;
+    for &(x, y, w, h) in regions {
+        acc = Some(match acc {
+            None => (x, y, w, h),
+            Some((ax, ay, aw, ah)) => {
+                let x0 = ax.min(x);
+                let y0 = ay.min(y);
+                let x1 = (ax + aw).max(x + w);
+                let y1 = (ay + ah).max(y + h);
+                (x0, y0, x1 - x0, y1 - y0)
+            }
+        });
+    }
+    acc
 }
 
 impl GpuWindowBackend {
@@ -170,6 +191,7 @@ impl GpuWindowBackend {
             renderer,
             surface,
             config,
+            offscreen: None,
         })
     }
 
@@ -280,20 +302,14 @@ impl GpuWindowBackend {
         let draw_calls = super::gpu::encode_items(&mut scene, &frame.items);
 
         let (w, h) = (self.config.width, self.config.height);
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("forma-gpu-window-offscreen"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = match self.offscreen.as_ref() {
+            Some(t) if t.width() == w && t.height() == h => t.clone(),
+            _ => {
+                let t = create_offscreen(&self.device, w, h);
+                self.offscreen = Some(t.clone());
+                t
+            }
+        };
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.renderer
             .lock()
@@ -353,15 +369,198 @@ impl GpuWindowBackend {
     }
 
     /// 窗口尺寸变化时重建 surface 配置。
+    /// 场景帧增量渲染(M6b):并集包围盒内重绘,持久离屏只更新脏区。
+    ///
+    /// 离屏缺失(首帧即增量)退化为整帧 [`Self::present_frame`];空脏区
+    /// 只 present 不重绘。
+    ///
+    /// # Errors
+    /// 同 [`Self::present_frame`]。
+    pub fn present_frame_damaged(
+        &mut self,
+        frame: &forma_kernel::RecordedSceneFrame,
+        damage: &[forma_kernel::Rect],
+    ) -> Result<forma_kernel::FrameStats, FormaError> {
+        if self.offscreen.is_none() {
+            return self.present_frame(frame);
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        let regions = clipped_damage(damage, w, h);
+        let Some(bbox) = union_bbox(&regions) else {
+            // 无变化:present 保节奏,不渲染。
+            let surface_tex = match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                other => {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: String::from("render-gpu-window"),
+                        reason: format!("acquire failed: {other:?}"),
+                    });
+                }
+            };
+            surface_tex.present();
+            return Ok(forma_kernel::FrameStats {
+                raster_time_ns: 0,
+                draw_calls: 0,
+            });
+        };
+        let start = std::time::Instant::now();
+        let (bx, by, bw, bh) = bbox;
+
+        // 包围盒大小的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
+        let temp = create_offscreen(&self.device, bw, bh);
+        let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut scene = vello::Scene::new();
+        {
+            use vello::kurbo::Affine;
+            use vello::peniko::{BlendMode, Compose, Fill, Mix, kurbo::Rect as KRect};
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::new(Mix::Normal, Compose::SrcOver),
+                1.0,
+                Affine::translate((-f64::from(bx), -f64::from(by))),
+                &KRect::new(0.0, 0.0, f64::from(bw), f64::from(bh)),
+            );
+        }
+        let draw_calls = super::gpu::encode_items(&mut scene, &frame.items);
+        scene.pop_layer();
+        {
+            use vello::peniko::Color;
+            self.renderer
+                .lock()
+                .map_err(|_| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: String::from("renderer 锁中毒"),
+                })?
+                .render_to_texture(
+                    &self.device,
+                    &self.queue,
+                    &scene,
+                    &view,
+                    &vello::RenderParams {
+                        base_color: Color::from_rgb8(0, 0, 0),
+                        width: bw,
+                        height: bh,
+                        antialiasing_method: vello::AaConfig::Area,
+                    },
+                )
+                .map_err(|e| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("render failed: {e}"),
+                })?;
+        }
+        // 离屏此刻必在(开头已兜底),取回安全。
+        let offscreen = self
+            .offscreen
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("离屏纹理缺失"),
+            })?;
+
+        // wgpu 29:get_current_texture 返回枚举;Lost/Outdated 对应
+        // §6.2 RebuildDevice/reconfigure 自愈,此处先错误上抛。
+        let surface_tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            other => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("acquire failed: {other:?}"),
+                });
+            }
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("forma-gpu-window-frame-damaged"),
+            });
+        copy_region_at(&mut encoder, &temp, (0, 0), offscreen, (bx, by), (bw, bh));
+        copy_region_at(
+            &mut encoder,
+            offscreen,
+            (0, 0),
+            &surface_tex.texture,
+            (0, 0),
+            (w, h),
+        );
+        self.queue.submit(Some(encoder.finish()));
+        surface_tex.present();
+        Ok(forma_kernel::FrameStats {
+            raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            draw_calls,
+        })
+    }
+
+    /// 重配置交换链尺寸并失效持久离屏(M6b)。
     pub fn resize(&mut self, width: u16, height: u16) {
         self.config.width = u32::from(width);
         self.config.height = u32::from(height);
         self.surface.configure(&self.device, &self.config);
+        self.offscreen = None;
     }
 }
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
 /// `InvalidOperation`)。
+/// 单区域拷贝:源/目的偏移独立(M6b 增量路径用)。
+pub(crate) fn copy_region_at(
+    encoder: &mut wgpu::CommandEncoder,
+    src: &wgpu::Texture,
+    src_origin: (u32, u32),
+    dst: &wgpu::Texture,
+    dst_origin: (u32, u32),
+    size: (u32, u32),
+) {
+    let texel = |texture, origin| wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin,
+        aspect: wgpu::TextureAspect::All,
+    };
+    encoder.copy_texture_to_texture(
+        texel(
+            src,
+            wgpu::Origin3d {
+                x: src_origin.0,
+                y: src_origin.1,
+                z: 0,
+            },
+        ),
+        texel(
+            dst,
+            wgpu::Origin3d {
+                x: dst_origin.0,
+                y: dst_origin.1,
+                z: 0,
+            },
+        ),
+        wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// 创建持久离屏纹理(Rgba8Unorm,STORAGE+COPY_SRC)。
+pub(crate) fn create_offscreen(device: &wgpu::Device, w: u32, h: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("forma-gpu-window-offscreen"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
 /// 把若干矩形区域从上传播贝到窗口纹理(M6a)。
 pub(crate) fn copy_regions(
     encoder: &mut wgpu::CommandEncoder,
@@ -507,6 +706,18 @@ mod tests {
         };
         assert!(matches!(err, FormaError::CapabilityDenied { .. }));
     }
+    /// 多矩形并集包围盒:离散矩形取外接框,空表返回 None。
+    #[test]
+    fn union_bbox_merges_to_outer_rect_or_none() {
+        use super::union_bbox;
+        assert_eq!(union_bbox(&[]), None);
+        assert_eq!(union_bbox(&[(2, 3, 4, 5)]), Some((2, 3, 4, 5)));
+        assert_eq!(
+            union_bbox(&[(2, 3, 4, 5), (8, 1, 2, 2), (1, 6, 3, 3)]),
+            Some((1, 1, 9, 8))
+        );
+    }
+
     /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
     #[test]
     fn clipped_damage_rounds_and_clamps_to_frame() {

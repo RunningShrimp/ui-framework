@@ -16,3 +16,10 @@
 ## 3. 测试
 - `clipped_damage_rounds_and_clamps_to_frame`(空表/取整/越界裁剪/出帧丢弃/零负尺寸丢弃)。
 - 门禁:gpu 特性线、双平台 workspace 全量、no_std、arch-lint。
+
+## §3 M6b 场景帧增量渲染(2026-12-11)
+
+- **持久离屏**:`GpuWindowBackend.offscreen: Option<Texture>`;整帧 `present_frame` 尺寸不符即重建,`resize` 失效。
+- **增量路径 `present_frame_damaged(frame, damage)`**:离屏缺失退化整帧;`clipped_damage` 空表只 present 不渲染;否则取 `union_bbox`(外接框)建临时纹理,`Scene::push_layer(Fill::NonZero, BlendMode::new(Mix::Normal, Compose::SrcOver), 1.0, Affine::translate((-bx,-by)), &bbox_rect)` 包住 `encode_items` 后 `pop_layer`,vevello 在包围盒尺寸的临时纹理上只光栅脏区;`copy_region_at` 把临时纹理拷进持久离屏偏移处,再整幅离屏拷上屏。
+- **口径**:swapchain 缓冲不保证保留上帧内容,故增量只落在持久离屏,上屏仍整幅拷贝(后续可换 dirty-region present 扩展)。
+- 测试:`union_bbox_merges_to_outer_rect_or_none`;设备级行为仍归 M5E 真窗口清单。
