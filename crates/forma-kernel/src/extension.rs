@@ -194,6 +194,13 @@ pub trait RenderBackend: Send + Sync {
     fn on_resize(&mut self, width: u16, height: u16) {
         let _ = (width, height);
     }
+    /// 显存水位(GPU 后端:持久纹理 + 交换链估算;§6.2 诊断面)。
+    ///
+    /// CPU 后端无 GPU 分配,默认 `None`;数值为估算口径时由实现方在
+    /// 文档标注(诊断信封按 `estimate` 语义透出,不承诺精确分配)。
+    fn gpu_memory_bytes(&self) -> Option<u64> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,5 +1195,38 @@ mod tests {
         };
         assert_eq!(stats.gpu_time_ns, 0);
         assert_ne!(stats.raster_time_ns, stats.gpu_time_ns);
+    }
+
+    /// §6.2 显存水位:CPU 后端默认 `None`(GPU 后端才上报)。
+    #[test]
+    fn gpu_memory_defaults_to_none_for_cpu_backend() {
+        struct CpuLike;
+        impl RenderBackend for CpuLike {
+            fn backend_kind(&self) -> BackendKind {
+                BackendKind::VelloCpuHeadless
+            }
+            fn capabilities(&self) -> RenderCapabilities {
+                RenderCapabilities {
+                    supports_readback: true,
+                    max_layers: 1,
+                }
+            }
+            fn submit_frame(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+            ) -> Result<FrameStats, crate::FormaError> {
+                unimplemented!()
+            }
+            fn readback_rgba(
+                &mut self,
+                _region: Option<Rect>,
+            ) -> Result<PixelBuffer, crate::FormaError> {
+                unimplemented!()
+            }
+            fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+                None
+            }
+        }
+        assert!(CpuLike.gpu_memory_bytes().is_none());
     }
 }

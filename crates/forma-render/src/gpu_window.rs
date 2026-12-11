@@ -729,6 +729,12 @@ impl GpuWindowBackend {
 
     /// GPU 显存总水位(M7c)= 持久离屏 + 交换链估算(M7a 口径扩展)。
     #[must_use]
+    pub fn gpu_memory_bytes(&self) -> Option<u64> {
+        Some(self.approx_total_gpu_bytes())
+    }
+
+    /// 估算总计(M7a/M7c):持久离屏 + 交换链(estimate 口径,诊断透出标注)。
+    #[must_use]
     pub fn approx_total_gpu_bytes(&self) -> u64 {
         self.approx_texture_bytes()
             .saturating_add(self.approx_swapchain_bytes())
