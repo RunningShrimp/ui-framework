@@ -31,6 +31,8 @@ pub struct BenchSuiteConfig {
     pub run: bool,
     /// `--run` 执行子集过滤。
     pub filter: RunFilter,
+    /// `--no-save`:跳过快照落盘(缺省写 `.forma/metrics/bench-run-latest.json`)。
+    pub no_save: bool,
 }
 
 /// 单条用例。
@@ -175,6 +177,114 @@ impl RunFilter {
             && self.slice.as_ref().is_none_or(|v| v == &case.slice)
             && self.tier.is_none_or(|v| v == case.tier)
     }
+
+    /// 快照里的 `filter` 字段:交集语义的旗标描述(固定顺序拼接)。
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(id) = &self.id {
+            parts.push(format!("id:{id}"));
+        }
+        if let Some(slice) = &self.slice {
+            parts.push(format!("slice:{slice}"));
+        }
+        if let Some(tier) = self.tier {
+            parts.push(format!("tier:{tier}"));
+        }
+        if parts.is_empty() {
+            "all".to_string()
+        } else {
+            parts.join("+")
+        }
+    }
+}
+
+/// 缺省快照落盘路径(`.forma/metrics/bench-run-latest.json`,相对仓库根)。
+pub const DEFAULT_SNAPSHOT_PATH: &str = ".forma/metrics/bench-run-latest.json";
+
+/// RFC3339 UTC 时间戳(仅 std:SystemTime → civil 算法,禁外部依赖)。
+fn rfc3339_utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // civil-from-days(Howard Hinnant 算法)。
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// `--run` 快照(供 `forma metrics` 读取 Pass@1 证据链)。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BenchRunSnapshot {
+    /// 套件名。
+    pub suite: String,
+    /// 实际执行用例数。
+    pub ran: usize,
+    /// 通过数。
+    pub passed: usize,
+    /// 违例数。
+    pub failed: usize,
+    /// `passed/ran`(ran==0 时为 [`Option::None`],不造 0/0)。
+    pub pass1: Option<f64>,
+    /// 过滤描述([`RunFilter::describe`])。
+    pub filter: String,
+    /// RFC3339 UTC 落盘时刻。
+    pub saved_at: String,
+}
+
+/// 把一次 `--run` 结果落盘为快照;I/O 失败是运行期错误(exit 1)。
+///
+/// 失败运行(exit 3)同样落盘:Pass@1 证据链必须记录失败,这是 §6.3 元环的输入。
+pub fn save_snapshot(
+    repo: &Path,
+    manifest_name: &str,
+    ran: usize,
+    passed: usize,
+    filter: &RunFilter,
+) -> Result<std::path::PathBuf, CliError> {
+    let snapshot = BenchRunSnapshot {
+        suite: manifest_name.to_string(),
+        ran,
+        passed,
+        failed: ran - passed,
+        pass1: if ran == 0 {
+            None
+        } else {
+            Some(passed as f64 / ran as f64)
+        },
+        filter: filter.describe(),
+        saved_at: rfc3339_utc_now(),
+    };
+    let path = repo.join(DEFAULT_SNAPSHOT_PATH);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CliError::runtime(format!(
+                "cannot create snapshot dir {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|error| CliError::runtime(format!("cannot serialize snapshot: {error}")))?;
+    std::fs::write(&path, json).map_err(|error| {
+        CliError::runtime(format!("cannot write snapshot {}: {error}", path.display()))
+    })?;
+    Ok(path)
 }
 
 /// 单条用例的执行结果。
@@ -505,5 +615,67 @@ mod tests {
         ])
         .unwrap_err();
         assert!(error.message.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn snapshot_records_pass1_and_filter() {
+        let dir = tempdir("snapshot");
+        let path = save_snapshot(&dir, "formabench-50", 50, 50, &RunFilter::default()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["pass1"], json!(1.0));
+        assert_eq!(value["filter"], json!("all"));
+        assert!(!value["saved_at"].as_str().unwrap().is_empty());
+        assert_eq!(value["ran"], json!(50));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_records_failure_pass_below_one() {
+        let dir = tempdir("snapshot-fail");
+        let path = save_snapshot(&dir, "formabench-50", 4, 3, &RunFilter::default()).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["pass1"], json!(0.75));
+        assert_eq!(value["failed"], json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_filter_describe_joins_flags_in_order() {
+        let filter = RunFilter {
+            id: Some("FB-07".to_string()),
+            slice: Some("kernel".to_string()),
+            tier: Some(2),
+        };
+        assert_eq!(filter.describe(), "id:FB-07+slice:kernel+tier:2");
+        assert_eq!(RunFilter::default().describe(), "all");
+    }
+
+    #[test]
+    fn rfc3339_utc_formats_known_epoch() {
+        // 2026-12-12T00:00:00Z = 1797033600。
+        let secs: u64 = 1_797_033_600;
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        assert_eq!(
+            format!(
+                "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+                rem / 3600,
+                (rem % 3600) / 60,
+                rem % 60
+            ),
+            "2026-12-12T00:00:00Z"
+        );
     }
 }

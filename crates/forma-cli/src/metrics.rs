@@ -21,6 +21,8 @@ pub struct MetricsConfig {
     pub gate_input: Option<std::path::PathBuf>,
     /// `triage` 二级命令的分诊信号(§6.3;非 None 时执行 triage 而非 report)。
     pub triage_signal: Option<crate::triage::TriageSignal>,
+    /// bench-run 快照显式路径;`None` = [`DEFAULT_BENCH_SNAPSHOT`]。
+    pub bench_run: Option<std::path::PathBuf>,
 }
 
 impl Default for MetricsConfig {
@@ -31,6 +33,7 @@ impl Default for MetricsConfig {
             check_parallel_gate: false,
             gate_input: None,
             triage_signal: None,
+            bench_run: None,
         }
     }
 }
@@ -136,6 +139,30 @@ pub fn collect_telemetry(repo: &std::path::Path, window_days: u32) -> Vec<Teleme
         })
         .collect()
 }
+
+/// `bench-suite --run` 快照子集(`.forma/metrics/bench-run-latest.json`;详设
+/// `docs/design/PHASE-8-BENCH-METRICS-M1.md` §2.3)。缺字段/文件缺失 = 无数据源。
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+pub struct BenchRunSnapshot {
+    /// `passed/ran`(快照里省略 = 无数据)。
+    #[serde(default)]
+    pub pass1: Option<f64>,
+    /// 执行用例数。
+    #[serde(default)]
+    pub ran: usize,
+    /// 落盘时刻(RFC3339)。
+    #[serde(default)]
+    pub saved_at: String,
+}
+
+/// 读取 bench-run 快照;缺失/损坏一律 `None`,不造假数字(M1 裁决延续)。
+pub fn load_bench_snapshot(path: &std::path::Path) -> Option<BenchRunSnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// `metrics report` 配置扩展字段之外的快照缺省路径(相对仓库根)。
+pub const DEFAULT_BENCH_SNAPSHOT: &str = ".forma/metrics/bench-run-latest.json";
 
 /// 并发门禁判定输入(ai-native §6.4;编排器/CI 产物注入,全字段可选)。
 ///
@@ -270,9 +297,24 @@ pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> Ga
 }
 
 /// json 渲染(§6.1 六指标:无源项 null + 目标)。
-pub fn render_json(agg: &TelemetryAggregate, gate: &GateReport) -> String {
+pub fn render_json(
+    agg: &TelemetryAggregate,
+    gate: &GateReport,
+    bench: Option<&BenchRunSnapshot>,
+) -> String {
+    let (pass1, pass1_source) = match bench {
+        Some(b) => match b.pass1 {
+            Some(v) => (format!("{v}"), Some("bench-run-latest.json")),
+            None => ("null".to_string(), None),
+        },
+        None => ("null".to_string(), None),
+    };
+    let source_json = match pass1_source {
+        Some(s) => format!("\"{s}\""),
+        None => "null".to_string(),
+    };
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":null,\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -297,9 +339,20 @@ fn render_list(items: &[&str]) -> String {
 }
 
 /// markdown 渲染。
-pub fn render_md(agg: &TelemetryAggregate, gate: &GateReport) -> String {
+pub fn render_md(
+    agg: &TelemetryAggregate,
+    gate: &GateReport,
+    bench: Option<&BenchRunSnapshot>,
+) -> String {
+    let pass1_line = match bench.and_then(|b| b.pass1) {
+        Some(v) => {
+            let at = bench.map(|b| b.saved_at.as_str()).unwrap_or("");
+            format!("{v:.4}(from bench-run-latest.json @ {at})")
+        }
+        None => "n/a(需 FormaBench)".to_string(),
+    };
     format!(
-        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | n/a(需 FormaBench) | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n",
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -307,6 +360,7 @@ pub fn render_md(agg: &TelemetryAggregate, gate: &GateReport) -> String {
         agg.tokens_total,
         agg.self_heals_total,
         agg.audit_passed_total,
+        pass1_line,
         gate.level,
         gate.passed.join(", "),
         gate.failed.join(", "),
@@ -348,13 +402,13 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate);
+        let json = render_json(&agg, &gate, None);
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate);
+        let md = render_md(&agg, &gate, None);
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -469,5 +523,69 @@ mod tests {
         let raw = serde_json::to_string(&l2_inputs()).expect("serialize");
         let parsed: GateInputs = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(parsed, l2_inputs());
+    }
+
+    #[test]
+    fn bench_snapshot_missing_is_none() {
+        assert!(load_bench_snapshot(std::path::Path::new("/nonexistent/bench.json")).is_none());
+    }
+
+    #[test]
+    fn render_json_emits_pass1_from_snapshot() {
+        let bench = BenchRunSnapshot {
+            pass1: Some(0.75),
+            ran: 4,
+            saved_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+        let json = render_json(
+            &TelemetryAggregate::default(),
+            &GateReport {
+                level: "L0",
+                passed: vec![],
+                failed: vec![],
+                unknown: vec![],
+            },
+            Some(&bench),
+        );
+        assert!(json.contains(r#""pass1":0.75,"#));
+        assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
+    }
+
+    #[test]
+    fn render_json_without_snapshot_keeps_pass1_null() {
+        let json = render_json(
+            &TelemetryAggregate::default(),
+            &GateReport {
+                level: "L0",
+                passed: vec![],
+                failed: vec![],
+                unknown: vec![],
+            },
+            None,
+        );
+        assert!(json.contains(r#""pass1":null,"#));
+        assert!(json.contains(r#""pass1_source":null"#));
+    }
+
+    #[test]
+    fn render_md_emits_pass1_line_from_snapshot() {
+        let bench = BenchRunSnapshot {
+            pass1: Some(1.0),
+            ran: 50,
+            saved_at: "2026-12-12T00:00:00Z".to_string(),
+        };
+        let md = render_md(
+            &TelemetryAggregate::default(),
+            &GateReport {
+                level: "L0",
+                passed: vec![],
+                failed: vec![],
+                unknown: vec![],
+            },
+            Some(&bench),
+        );
+        assert!(md.contains(
+            "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"
+        ));
     }
 }

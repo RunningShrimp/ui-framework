@@ -174,6 +174,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 match flag.as_str() {
                     "--validate" => config.validate = true,
                     "--run" => config.run = true,
+                    "--no-save" => config.no_save = true,
                     "--suite" => {
                         let value = iter
                             .next()
@@ -699,6 +700,12 @@ fn parse_metrics<'a>(
                 };
                 config.gate_input = Some(std::path::PathBuf::from(raw));
             }
+            "--bench-run" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--bench-run needs a JSON file path"));
+                };
+                config.bench_run = Some(std::path::PathBuf::from(raw));
+            }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
     }
@@ -1014,12 +1021,29 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 .path
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(suite::DEFAULT_SUITE_PATH));
-            let (summary, code) = if config.run {
-                suite::run_suite_run(&path, &config.filter)?
+            if config.run {
+                let (summary, code) = suite::run_suite_run(&path, &config.filter)?;
+                if !config.no_save && code != 2 {
+                    // exit 2(套件校验违例)不落盘:非法套件不构成遥测(详设 §2.2)。
+                    // exit 3(有用例违例)同样落盘:失败也是 Pass@1 证据链(§6.3 元环输入)。
+                    let parsed: serde_json::Value = serde_json::from_str(&summary)
+                        .map_err(|error| CliError::runtime(format!("bad run summary: {error}")))?;
+                    let ran = parsed["ran"].as_u64().unwrap_or(0) as usize;
+                    let passed = parsed["passed"].as_u64().unwrap_or(0) as usize;
+                    let manifest = suite::load_suite(&path)?;
+                    suite::save_snapshot(
+                        &invocation.repo,
+                        &manifest.name,
+                        ran,
+                        passed,
+                        &config.filter,
+                    )?;
+                }
+                Ok((summary, code))
             } else {
-                suite::run_suite_validate(&path)?
-            };
-            Ok((summary, code))
+                let (summary, code) = suite::run_suite_validate(&path)?;
+                Ok((summary, code))
+            }
         }
         Command::Inspect(config) => {
             let output = inspect::run_inspect(&config)?;
@@ -1059,6 +1083,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             }
             let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
             let agg = metrics::aggregate(&records);
+            let bench_snapshot = config
+                .bench_run
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_BENCH_SNAPSHOT));
+            let bench = metrics::load_bench_snapshot(&invocation.repo.join(&bench_snapshot));
             let gate = match &config.gate_input {
                 Some(path) => {
                     let raw = std::fs::read_to_string(path)
@@ -1070,9 +1099,9 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 None => metrics::check_parallel_gate(None, true),
             };
             let text = if config.format_md {
-                metrics::render_md(&agg, &gate)
+                metrics::render_md(&agg, &gate, bench.as_ref())
             } else {
-                metrics::render_json(&agg, &gate)
+                metrics::render_json(&agg, &gate, bench.as_ref())
             };
             Ok((text, EXIT_OK))
         }
