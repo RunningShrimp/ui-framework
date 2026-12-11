@@ -368,18 +368,8 @@ mod tests {
 
     /// 唯一临时仓库夹具(pid+纳秒避免并行冲突)。
     fn write_repo() -> (PathBuf, PathBuf) {
-        // 进程内计数器消歧:macOS 时钟粒度下纯纳秒命名可能同名,并发测试会互删 fixture。
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "forma-symbol-graph-{}-{}-{seq}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // testsupport::unique_temp_dir 独占创建:纯纳秒命名在 macOS 粗时钟下并行测试会撞名互删。
+        let dir = crate::testsupport::unique_temp_dir("forma-symbol-graph");
         fs::create_dir_all(dir.join("src")).unwrap();
         let repo = dir.clone();
         fs::write(

@@ -236,16 +236,8 @@ mod tests {
 
     // 不引 tempfile 依赖:std temp_dir + 唯一子目录,测试尾随删除留重试容忍。
     fn write_repo() -> (PathBuf, PathBuf) {
-        let unique = format!(
-            "forma-docs-tool-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        );
-        let repo = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&repo).expect("mkdir");
+        // testsupport::unique_temp_dir 独占创建:纯纳秒命名在 macOS 粗时钟下并行测试会撞名互删。
+        let repo = crate::testsupport::unique_temp_dir("forma-docs-tool");
         std::fs::write(
             repo.join("GUIDE.md"),
             "# Guide\nintro\n## Alpha\nalpha body L3\nalpha body L4\n## Beta\nbeta body\n",
