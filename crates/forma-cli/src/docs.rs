@@ -186,16 +186,39 @@ fn expected_llms_content(root: &Path) -> Result<String, FormaError> {
     }
     members.sort();
     let mut out = String::from("# FormaUI llms-local (lockfile-bound flat API)\n");
-    for (name, dir) in members {
+    for (name, dir) in &members {
         let version = lock
             .iter()
-            .find(|(n, _)| n == &name)
+            .find(|(n, _)| n == name)
             .map(|(_, v)| v.clone())
             .unwrap_or_else(|| String::from("unknown"));
         out.push_str(&format!("\n## {name} {version}\n"));
-        append_crate_api(&mut out, &name, &dir)?;
+        append_crate_api(&mut out, name, dir)?;
     }
+    append_skill_summary(&mut out, &members)?;
     Ok(out)
+}
+
+/// 汇总各 crate 的 SKILL.md 技能卡(§7.3「SKILL.md 汇总」);无 SKILL.md 的 crate 不出现,不伪造空节。
+fn append_skill_summary(out: &mut String, members: &[(String, PathBuf)]) -> Result<(), FormaError> {
+    let have_skill: Vec<&(String, PathBuf)> = members
+        .iter()
+        .filter(|(_, dir)| dir.join("SKILL.md").is_file())
+        .collect();
+    if have_skill.is_empty() {
+        return Ok(());
+    }
+    out.push_str("\n## SKILL.md 汇总\n");
+    for (name, dir) in have_skill {
+        let path = dir.join("SKILL.md");
+        let text = fs::read_to_string(&path).map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: read {}: {e}", path.display()),
+        })?;
+        out.push_str(&format!("\n### {name}  (SKILL.md)\n"));
+        out.push_str(text.trim_end());
+        out.push('\n');
+    }
+    Ok(())
 }
 
 /// 提取单个 crate 的公共 API 签名(扁平首行,跳过 `#[cfg(test)]` 起的测试段与 `pub(crate)`)。
@@ -454,6 +477,57 @@ mod tests {
         assert!(!doc.contains("not_api"));
         let sha = std::fs::read_to_string(root.join(".forma/llms-local.sha256")).unwrap();
         assert_eq!(sha.trim(), sha256_hex(doc.as_bytes()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skill_md_is_aggregated_and_drifts_on_edit() {
+        let root = tempfile_dir("forma-llms-skill");
+        llms_fixture(&root);
+        std::fs::write(
+            root.join("crates/forma-demo/SKILL.md"),
+            "---\nname: forma-demo-skill\n---\n\n用 `forma-demo` 时:先 alpha 再 Beta。\n",
+        )
+        .unwrap();
+        let cfg = LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: true,
+        };
+        run_llms_txt(&LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: false,
+        })
+        .unwrap();
+        let doc = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
+        assert!(doc.contains("## SKILL.md 汇总"));
+        assert!(doc.contains("### forma-demo  (SKILL.md)"));
+        assert!(doc.contains("先 alpha 再 Beta。"));
+        // 同步态。
+        assert_eq!(run_llms_txt(&cfg).unwrap().exit, 0);
+        // 改 SKILL.md → 漂移。
+        std::fs::write(
+            root.join("crates/forma-demo/SKILL.md"),
+            "---\nname: forma-demo-skill\n---\n\n新用法。\n",
+        )
+        .unwrap();
+        assert_eq!(run_llms_txt(&cfg).unwrap().exit, EXIT_DRIFT);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_skill_md_omits_summary_section() {
+        let root = tempfile_dir("forma-llms-noskill");
+        llms_fixture(&root);
+        run_llms_txt(&LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: false,
+        })
+        .unwrap();
+        let doc = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
+        assert!(!doc.contains("SKILL.md 汇总"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
