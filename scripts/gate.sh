@@ -37,7 +37,12 @@ if [ "$WITH_WASM" -eq 1 ]; then
 fi
 if [ "$WITH_LINUX" -eq 1 ]; then
     step "podman linux cross-check" bash -c '
-      podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace'
+      podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie bash -c "
+        rustup component add rustfmt clippy >/dev/null 2>&1
+        cargo fmt --all --check
+        cargo clippy --workspace --all-targets --all-features -- -D warnings
+        cargo test --workspace
+      "'
 fi
 
 echo "RESULT: PASS"
