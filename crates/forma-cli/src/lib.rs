@@ -21,6 +21,7 @@ pub mod inspect;
 pub mod mcp_serve;
 pub mod metrics;
 pub mod ratchet;
+pub mod review;
 pub mod test_runner;
 pub mod triage;
 
@@ -121,6 +122,9 @@ pub enum Command {
     /// ai-native §5.4 有界人工升级简报
     /// (`forma escalate`,详设 PHASE-8-ESCALATION-BRIEF-M1.md)。
     Escalate(Box<escalate::EscalationConfig>),
+    /// ai-native §5.3 Doer/Reviewer 职责分离的确定性裁决面
+    /// (`forma review`,详设 PHASE-8-REVIEW-PACK-M1.md)。
+    Review(review::ReviewConfig),
 }
 
 /// 解析后的完整调用。
@@ -390,6 +394,72 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Escalate(Box::new(config)),
+            })
+        }
+        Some("review") => {
+            let mut config = review::ReviewConfig::default();
+            let mut verdict_flag: Option<String> = None;
+            // 注意:旗标收集进 VecDeque(避免 iterator 耗尽 bug,见 Round 228)。
+            let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+            while let Some(flag) = flags.pop_front() {
+                match flag.as_str() {
+                    "--task-id" => {
+                        config.task_id = flags
+                            .pop_front()
+                            .map_or_else(String::new, |v| v.to_string());
+                    }
+                    "--round" => config.round = flags.pop_front().and_then(|v| v.parse().ok()),
+                    "--verdict" => verdict_flag = flags.pop_front(),
+                    "--spec" => {
+                        config.evidence.spec = flags.pop_front().map(std::path::PathBuf::from);
+                    }
+                    "--diff" => {
+                        config.evidence.diff = flags.pop_front().map(std::path::PathBuf::from);
+                    }
+                    "--arch-lint" => {
+                        config.evidence.arch_lint = flags.pop_front().map(std::path::PathBuf::from);
+                    }
+                    "--audit" => {
+                        config.evidence.audit = flags.pop_front().map(std::path::PathBuf::from);
+                    }
+                    "--changed-tests" => {
+                        if let Some(v) = flags.pop_front() {
+                            config.changed_tests = v
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(std::string::ToString::to_string)
+                                .collect();
+                        }
+                    }
+                    "--finding" => {
+                        match flags.pop_front().as_deref().and_then(review::parse_finding) {
+                            Some(finding) => config.findings.push(finding),
+                            None => {
+                                return Err(CliError::usage(
+                                    "--finding expects \"<path>:<line> <gap>\"",
+                                ));
+                            }
+                        }
+                    }
+                    "--json" => config.json = true,
+                    "--artifact-dir" => {
+                        config.artifact_dir = flags.pop_front().map(std::path::PathBuf::from);
+                    }
+                    other => {
+                        return Err(CliError::usage(&format!("unknown review flag: {other}")));
+                    }
+                }
+            }
+            config.verdict = verdict_flag.as_deref().and_then(review::Verdict::from_flag);
+            if verdict_flag.is_some() && config.verdict.is_none() {
+                return Err(CliError::usage(
+                    "unknown review --verdict value (see PHASE-8-REVIEW-PACK-M1)",
+                ));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Review(config),
             })
         }
         Some("arch-lint") => {
@@ -942,6 +1012,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Escalate(config) => {
             let (text, code) = escalate::run_escalate(&config)?;
+            Ok((text, code))
+        }
+        Command::Review(config) => {
+            let (text, code) = review::run_review(&config)?;
             Ok((text, code))
         }
         Command::Dev(config) => {
