@@ -69,7 +69,9 @@ pub(crate) fn clipped_damage(
 /// 单张 RGBA8 纹理的字节数(u64 饱和运算,M7a 显存水位口径)。
 #[must_use]
 pub fn texture_bytes(width: u32, height: u32) -> u64 {
-    u64::from(width) * u64::from(height) * 4
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
 }
 
 /// 取帧结果的 §6.2 恢复分类(M7b,wgpu 29 `CurrentSurfaceTexture` 口径):
@@ -523,6 +525,24 @@ impl GpuWindowBackend {
         self.persistent_texture_bytes
     }
 
+    /// 交换链显存估算(M7c):RGBA8 × 当前尺寸 × `desired_maximum_frame_latency`
+    /// 张在途帧(wgpu 侧真实分配不暴露,此为诊断口径,标注 estimate)。
+    #[must_use]
+    pub fn approx_swapchain_bytes(&self) -> u64 {
+        swapchain_bytes(
+            self.config.width,
+            self.config.height,
+            u64::from(self.config.desired_maximum_frame_latency),
+        )
+    }
+
+    /// GPU 显存总水位(M7c)= 持久离屏 + 交换链估算(M7a 口径扩展)。
+    #[must_use]
+    pub fn approx_total_gpu_bytes(&self) -> u64 {
+        self.approx_texture_bytes()
+            .saturating_add(self.approx_swapchain_bytes())
+    }
+
     /// 重配置交换链尺寸并失效持久离屏(M6b)。
     pub fn resize(&mut self, width: u16, height: u16) {
         self.config.width = u32::from(width);
@@ -531,6 +551,12 @@ impl GpuWindowBackend {
         self.offscreen = None;
         self.persistent_texture_bytes = 0;
     }
+}
+
+/// 交换链显存估算(M7c):单帧 RGBA8 位深 × 在途帧数,饱和运算。
+#[must_use]
+pub fn swapchain_bytes(width: u32, height: u32, frames: u64) -> u64 {
+    texture_bytes(width, height).saturating_mul(frames)
 }
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
@@ -686,7 +712,7 @@ pub(crate) fn upload_bitmap(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::clipped_damage;
+    use super::{clipped_damage, swapchain_bytes, texture_bytes};
 
     #[test]
     fn bitmap_upload_rejects_dimension_mismatch_without_device() {
@@ -751,6 +777,13 @@ mod tests {
     }
 
     /// §6.2 决策表:Outdated 重配置,瞬态跳帧,Lost 重建(降级)。
+    #[test]
+    fn swapchain_estimate_scales_with_frame_latency() {
+        // M7c:交换链估算 = 单帧 × 在途帧数,且饱和不溢出。
+        assert_eq!(swapchain_bytes(800, 600, 2), texture_bytes(800, 600) * 2);
+        assert_eq!(swapchain_bytes(u32::MAX, u32::MAX, u64::MAX), u64::MAX);
+    }
+
     #[test]
     fn surface_recovery_follows_ladder_table() {
         use wgpu::CurrentSurfaceTexture;
