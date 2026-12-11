@@ -368,8 +368,12 @@ mod tests {
 
     /// 唯一临时仓库夹具(pid+纳秒避免并行冲突)。
     fn write_repo() -> (PathBuf, PathBuf) {
+        // 进程内计数器消歧:macOS 时钟粒度下纯纳秒命名可能同名,并发测试会互删 fixture。
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "forma-symbol-graph-{}-{}",
+            "forma-symbol-graph-{}-{}-{seq}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

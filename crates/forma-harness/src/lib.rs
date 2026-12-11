@@ -30,6 +30,11 @@ pub mod escalation;
 pub mod git;
 pub mod lease;
 pub mod observations;
+pub mod run_tests;
+pub use run_tests::{
+    ProcessRunner, RunTestsCommand, RunTestsProvider, TOOL_RUN_TESTS, TestRunOutput, TestRunRaw,
+    TestRunner, default_run_id, execute as execute_run_tests, run_slice_tests, test_command_args,
+};
 pub mod session;
 pub mod symbol_graph;
 #[cfg(test)]
