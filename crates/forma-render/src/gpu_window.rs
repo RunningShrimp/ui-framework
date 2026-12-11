@@ -34,6 +34,8 @@ pub struct GpuWindowBackend {
     config: wgpu::SurfaceConfiguration,
     /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
     offscreen: Option<wgpu::Texture>,
+    /// 持久纹理显存水位(M7a):当前仅持久离屏一张。
+    persistent_texture_bytes: u64,
 }
 
 /// 脏区裁剪:取与帧相交的部分并四舍五入到像素边界(M6a)。
@@ -60,6 +62,12 @@ pub(crate) fn clipped_damage(
             Some((x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32))
         })
         .collect()
+}
+
+/// 单张 RGBA8 纹理的字节数(u64 饱和运算,M7a 显存水位口径)。
+#[must_use]
+pub fn texture_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width) * u64::from(height) * 4
 }
 
 /// 多矩形并集包围盒(M6b);空表返回 `None`。
@@ -192,6 +200,7 @@ impl GpuWindowBackend {
             surface,
             config,
             offscreen: None,
+            persistent_texture_bytes: 0,
         })
     }
 
@@ -306,6 +315,7 @@ impl GpuWindowBackend {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
             _ => {
                 let t = create_offscreen(&self.device, w, h);
+                self.persistent_texture_bytes = texture_bytes(w, h);
                 self.offscreen = Some(t.clone());
                 t
             }
@@ -492,12 +502,19 @@ impl GpuWindowBackend {
         })
     }
 
+    /// 持久纹理显存水位(M7a;当前口径 = 持久离屏一张,RGBA8)。
+    #[must_use]
+    pub fn approx_texture_bytes(&self) -> u64 {
+        self.persistent_texture_bytes
+    }
+
     /// 重配置交换链尺寸并失效持久离屏(M6b)。
     pub fn resize(&mut self, width: u16, height: u16) {
         self.config.width = u32::from(width);
         self.config.height = u32::from(height);
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
+        self.persistent_texture_bytes = 0;
     }
 }
 
@@ -716,6 +733,14 @@ mod tests {
             union_bbox(&[(2, 3, 4, 5), (8, 1, 2, 2), (1, 6, 3, 3)]),
             Some((1, 1, 9, 8))
         );
+    }
+
+    /// 显存水位口径:宽高乘 4 字节,零尺寸为零。
+    #[test]
+    fn texture_bytes_matches_rgba8_stride() {
+        assert_eq!(super::texture_bytes(0, 0), 0);
+        assert_eq!(super::texture_bytes(4, 4), 64);
+        assert_eq!(super::texture_bytes(1_024, 768), 1_024 * 768 * 4);
     }
 
     /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
