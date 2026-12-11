@@ -119,6 +119,15 @@ fn main() -> Result<(), forma_kernel::FormaError> {
                 "gpu_attach_windows={}",
                 runtime.shell_mut().gpu_attached_windows()
             );
+            // §5 追加项 7/8:GPU present 计时与显存水位(仅 GPU 后端在位时输出)。
+            if let Some(engine) = runtime.engine_mut(id) {
+                if let Some(stats) = &engine.last_frame_stats {
+                    println!("gpu_present_ns={}", stats.gpu_time_ns);
+                }
+                if let Some(bytes) = engine.backend.gpu_memory_bytes() {
+                    println!("gpu_mem_bytes={bytes}");
+                }
+            }
             gpu_attach_logged = true;
         }
         if started.elapsed() > Duration::from_secs(30) {

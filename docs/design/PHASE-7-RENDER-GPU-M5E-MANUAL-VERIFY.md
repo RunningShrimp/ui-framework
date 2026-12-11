@@ -29,6 +29,14 @@ cargo run -p forma-shell-native-macos --example window -- --gpu
 - 验证人/日期:____
 - 结果:____(附截图或 trace 文件路径)
 
-## 5. 非目标
+## 5. M7d/M8b 追加验证项(2026-12-11 增)
+| # | 项 | 操作 | 通过标准 |
+|---|---|---|---|
+| 7 | timestamp 真值 | `--gpu` 启动,日志含 `gpu_present_ns=` | 数值 > 0 且量级合理(0.1–10 ms);CPU 回退时不出现该字段 |
+| 8 | 显存水位 | `--gpu` 启动,日志含 `gpu_mem_bytes=` | 数值 ≈ w×h×4×(1+latency) 的量级,标 estimate |
+| 9 | Device Lost 注入 | 外部强制断开设备(如强制结束 Metal 设备的调试手段)后继续运行窗口 | 下一次 present 触发 `RebuildDevice` 自愈,后续帧正常;失败则按 ladder 落 CPU,不 panic |
+| 10 | VoiceOver 冒烟 | VoiceOver 开启后聚焦窗口内按钮 | 读出角色与标签(v2/v3 载荷链路) |
+
+## 6. 非目标
 GPU damage 增量(vello 场景按脏区裁剪)与显存水位统计留 M6;Win32/DX12 后端不在
 本清单范围。

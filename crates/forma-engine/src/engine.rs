@@ -12,9 +12,10 @@ use forma_kernel::telemetry::PhaseHistogram;
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, ColorRole,
     DirtyFlags, EnvironmentSignal, EventBus, EventType, FormaError, FramePhase, FrameScheduler,
-    InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome, PixelBuffer,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet,
-    Role, SCRIM_ALPHA, SceneItem, SurfaceRole, VirtualClock, is_anchor, run_layout_passes,
+    FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome,
+    PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial,
+    ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, SurfaceRole, VirtualClock, is_anchor,
+    run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -351,6 +352,8 @@ pub struct FrameEngine {
     pub clock: VirtualClock,
     /// 最近一次 tick 报告(遥测查询面,AX-M2)。
     pub last_report: Option<TickReport>,
+    /// 最近一次 P6 后端提交返回的帧统计(M8b;GPU present 计时经诊断面透出)。
+    pub last_frame_stats: Option<FrameStats>,
     /// 背景色表(节点 → 非预乘 RGBA8;P5 场景录制源,R-M1)。
     ///
     /// 这是字面色表:节点绑定了语义角色且引擎持有解析令牌集时,录制期改按
@@ -580,6 +583,7 @@ impl FrameEngine {
             composition: BTreeMap::new(),
             clock: VirtualClock::new(0),
             last_report: None,
+            last_frame_stats: None,
             colors: BTreeMap::new(),
             color_roles: BTreeMap::new(),
             surface_roles: BTreeMap::new(),
@@ -2659,11 +2663,14 @@ impl FrameEngine {
         stamps[6] = (self.telemetry_clock)();
         // P6:GPU 提交 / Headless——后端提交(CPU 后端在此离屏光栅;AX-M18 §2.3)。
         self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
-        if self.frame == 0 {
-            self.backend.submit_frame(&scene)?;
+        let frame_stats = if self.frame == 0 {
+            Some(self.backend.submit_frame(&scene)?)
         } else if scene_changed > 0 {
-            self.backend.submit_frame_damaged(&scene, &damage)?;
-        }
+            Some(self.backend.submit_frame_damaged(&scene, &damage)?)
+        } else {
+            None
+        };
+        self.last_frame_stats = frame_stats;
         self.prev_scene = scene.items;
 
         stamps[7] = (self.telemetry_clock)();
