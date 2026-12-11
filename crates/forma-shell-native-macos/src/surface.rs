@@ -707,6 +707,16 @@ impl MacSurface {
         }
     }
 
+    /// 已挂金属层的窗口数(人工验证清单 M5E §3 打点;GPU 呈现接管后与
+    /// 缓存后端数一致,本方法只数金属层,两种特性编译都可用)。
+    #[must_use]
+    pub fn gpu_attached_windows(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|w| w.gpu_layer.is_some())
+            .count()
+    }
+
     /// 把一帧提交到当前活动窗口(内部 `present` 的实体)。
     fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
         let window = self

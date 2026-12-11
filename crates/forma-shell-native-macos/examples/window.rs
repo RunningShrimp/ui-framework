@@ -3,6 +3,8 @@
 //! 运行(macOS):`cargo run -p forma-shell-native-macos --example window`
 //! 30 秒后自动退出,或点窗口关闭按钮退出;`FORMA_SNAPSHOT=1` 时首帧落盘
 //! `target/native-window-frame.png`(无屏幕录制权限的 CI 用)。
+//! `--gpu`(或 `FORMA_GPU=1`,ADR-011 M5b/M5d):窗口挂 CAMetalLayer 并经
+//! `GpuWindowBackend` 上屏,attach 结果打印到 stdout(人工验证清单 M5E §3)。
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), forma_kernel::FormaError> {
@@ -12,7 +14,7 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     use forma_kernel::events::EventType;
     use forma_kernel::{InputSource, Key, ReactiveGraph};
     use forma_layout::{Point, Size};
-    use forma_render::{CpuBackend, encode_png};
+    use forma_render::encode_png;
     use forma_rust_dsl::mount;
     use forma_rust_dsl::view::{Button, Element, Text, View};
     use forma_shell::{ShellRuntime, WindowSpec};
@@ -40,17 +42,31 @@ fn main() -> Result<(), forma_kernel::FormaError> {
         MainThreadMarker::new().ok_or_else(|| forma_kernel::FormaError::InvalidOperation {
             reason: "必须在主线程运行".to_owned(),
         })?;
+    // --gpu 与 FORMA_GPU=1 等价(M4 通道):旗标存在时统一写回环境变量,
+    // 让 MacSurface::open 的金属层分派走同一判定(edition 2024 set_var 是
+    // unsafe,仅示例可执行体使用;库代码禁 env 状态,红线不动)。
+    if std::env::args().any(|a| a == "--gpu") && !forma_render::gpu_env_requested() {
+        // SAFETY:单线程 main 启动早期,无并发读环境。
+        unsafe { std::env::set_var("FORMA_GPU", "1") };
+    }
+
     let surface = MacSurface::new(mtm);
     let mut runtime = ShellRuntime::new(surface);
     let id = runtime.open(&WindowSpec::new("FormaUI 原生窗口", WIDTH, HEIGHT))?;
 
+    // --gpu / FORMA_GPU=1(ADR-011 M4 工厂):prefer_gpu 且有适配器才真走 GPU,
+    // 否则静默回退 CPU(§6.2),示例不打差异包。
+    let prefer_gpu = forma_render::gpu_env_requested();
     let graph = ReactiveGraph::new();
     let view = build_view();
     let mut engine = FrameEngine::new(Size {
         width: WIDTH as f32,
         height: HEIGHT as f32,
     });
-    engine.backend = Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16));
+    engine.backend = forma_render::make_backend(WIDTH as u16, HEIGHT as u16, prefer_gpu);
+    if forma_render::gpu_env_requested() {
+        println!("FORMA_GPU=1:窗口将挂 CAMetalLayer,GPU attach 结果见下行");
+    }
     let mounted = mount(&mut engine, None, &view)?;
     // 语义登记(与 web demo 同口径):交互节点必须入无障碍树,Tab 才能遍历到。
     for sem in &mounted.semantics {
@@ -59,6 +75,7 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     runtime.attach(id, engine, mounted.root)?;
 
     let started = Instant::now();
+    let mut gpu_attach_logged = false;
     let mut snapshot_saved = false;
     loop {
         let pump = runtime.pump(&graph)?;
@@ -96,6 +113,14 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             snapshot_saved = true;
         }
         runtime.present_in_shell(id)?;
+        if !gpu_attach_logged {
+            // 人工验证清单 §3:GPU 通路接管时只打一行,不刷屏。
+            println!(
+                "gpu_attach_windows={}",
+                runtime.shell_mut().gpu_attached_windows()
+            );
+            gpu_attach_logged = true;
+        }
         if started.elapsed() > Duration::from_secs(30) {
             break;
         }
