@@ -27,3 +27,12 @@
 - `GpuWindowBackend` 增存 `adapter`;`request_device_pair` / `timestamp_resources` 抽成文件级 helper,attach 与重建共用(时间戳协商口径单一来源)。
 - `rebuild_device()`:重请求设备 → 换 vello Renderer(旧设备绑定整只替换)→ 重配置表面 → 重建时间戳资源 → 弃离屏纹理并清零水位 → 复位 degraded;失败保持 degraded 并返回 `CapabilityDenied`(调用方按 ladder `RebuildDevice` 分支回 CPU 阶梯)。
 - 真实丢失演练需能注入错误设备,headless 单测不可达——验证途径:M5F 真窗口手测 + `forma dev --gpu` 冒烟;`is_degraded` 置位路径(M7b)已有测试。
+
+## 6. M8c 栅格侧计时调研结论(2026-12-11,作废留痕)
+调研对象:vello 0.9(`~/.cargo/registry` 源码核对)。`Renderer::render_to_texture`
+公开签名只收 `device/queue/scene/texture_view/params`,内部走
+`render_full` → `engine.run_recording`(自建 encoder 并提交)——**没有外部
+CommandEncoder 钩子**,栅格期(render pass 时间戳)在 vello 0.9 公共 API 下不可达。
+M8b 已落地的「present copy 侧计时」是当前唯一可测段,保持不变。
+后续路径(留档,不排期):vello 升级或启用其 `wgpu-profiler` 特性后再评估;
+在此之前 `FrameStats.gpu_time_ns` 语义固定为 present copy 段,文档已标注。
