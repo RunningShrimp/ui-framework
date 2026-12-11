@@ -733,6 +733,12 @@ fn parse_promote<'a>(
                 };
                 config.level_file = Some(std::path::PathBuf::from(raw));
             }
+            "--bench-run" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--bench-run needs a JSON file path"));
+                };
+                config.bench_run = Some(std::path::PathBuf::from(raw));
+            }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
     }
@@ -1114,8 +1120,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             if let Some(gate_input) = &config.promote_gate_input {
                 let raw = std::fs::read_to_string(gate_input)
                     .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
-                let inputs: metrics::GateInputs = serde_json::from_str(&raw)
+                let mut inputs: metrics::GateInputs = serde_json::from_str(&raw)
                     .map_err(|e| CliError::usage(&format!("gate-input invalid: {e}")))?;
+                let bench_snapshot = config
+                    .bench_run
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_BENCH_SNAPSHOT));
+                let bench = metrics::load_bench_snapshot(&invocation.repo.join(&bench_snapshot));
+                if let Some(snapshot) = &bench {
+                    inputs = metrics::merge_bench_snapshot(inputs, snapshot);
+                }
                 let level_path = invocation.repo.join(
                     config
                         .level_file
@@ -1123,8 +1137,13 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         .unwrap_or_else(|| std::path::PathBuf::from(metrics::DEFAULT_LEVEL_PATH)),
                 );
                 let (new_level, judged, changed) = metrics::promote_gate(&level_path, &inputs)?;
+                let source = if bench.and_then(|b| b.pass1).is_some() {
+                    bench_snapshot.display().to_string()
+                } else {
+                    "null".to_string()
+                };
                 let text = format!(
-                    "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed}}}"
+                    "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed},\"pass1_source\":\"{source}\"}}"
                 );
                 return Ok((text, if changed { EXIT_OK } else { 2 }));
             }

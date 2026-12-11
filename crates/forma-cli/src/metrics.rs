@@ -212,6 +212,14 @@ struct GateLevelRecord<'a> {
     unknown: &'a [&'a str],
 }
 
+/// bench-run 快照仅回填缺省的 pass1;显式输入优先,缺失/损坏不造假数字(M1 裁决延续)。
+pub fn merge_bench_snapshot(mut inputs: GateInputs, snapshot: &BenchRunSnapshot) -> GateInputs {
+    if inputs.pass1.is_none() && snapshot.pass1.is_some() {
+        inputs.pass1 = snapshot.pass1;
+    }
+    inputs
+}
+
 /// `forma metrics promote` 核心棘轮:判定 → 棘轮 → 仅变化时落盘。
 /// 返回 `(new_level, judged_level, changed)`。
 pub fn promote_gate(
@@ -662,6 +670,35 @@ mod tests {
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
+    }
+
+    #[test]
+    fn merge_bench_snapshot_fills_missing_pass1_only() {
+        let snapshot = BenchRunSnapshot {
+            pass1: Some(0.8),
+            ran: 10,
+            saved_at: "2026-12-11T00:00:00Z".into(),
+        };
+        let merged = merge_bench_snapshot(GateInputs::default(), &snapshot);
+        assert_eq!(merged.pass1, Some(0.8));
+        let explicit = GateInputs {
+            pass1: Some(0.5),
+            ..GateInputs::default()
+        };
+        assert_eq!(merge_bench_snapshot(explicit, &snapshot).pass1, Some(0.5));
+    }
+
+    #[test]
+    fn merge_bench_snapshot_missing_value_keeps_none() {
+        let snapshot = BenchRunSnapshot {
+            pass1: None,
+            ran: 10,
+            saved_at: "2026-12-11T00:00:00Z".into(),
+        };
+        assert_eq!(
+            merge_bench_snapshot(GateInputs::default(), &snapshot).pass1,
+            None
+        );
     }
 
     #[test]
