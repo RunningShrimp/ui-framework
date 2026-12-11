@@ -575,17 +575,18 @@ fn parse_test<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<test_runner::TestConfig, CliError> {
     let mut config = test_runner::TestConfig::default();
-    let flags: Vec<String> = iter.by_ref().cloned().collect();
-    for flag in flags {
+    // 注意:flags 用 VecDeque 收集;iter 在 collect 后已耗尽,带值旗标必须从队列取。
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
         match flag.as_str() {
             "--slice" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--slice needs a name"));
                 };
                 config.slice = Some(raw.to_owned());
             }
             "--tier" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--tier needs 1|2|3"));
                 };
                 config.tier = raw
@@ -593,7 +594,7 @@ fn parse_test<'a>(
                     .map_err(|_| CliError::usage(&format!("invalid tier: {raw}")))?;
             }
             "--seed" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--seed needs a number"));
                 };
                 config.seed = Some(
@@ -602,7 +603,7 @@ fn parse_test<'a>(
                 );
             }
             "--artifact-dir" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--artifact-dir needs a path"));
                 };
                 config.artifact_dir = Some(PathBuf::from(raw));
@@ -618,11 +619,11 @@ fn parse_check<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<check::CheckConfig, CliError> {
     let mut config = check::CheckConfig::default();
-    let flags: Vec<String> = iter.by_ref().cloned().collect();
-    for flag in flags {
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
         match flag.as_str() {
             "--base" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--base needs a ref"));
                 };
                 config.base = Some(raw.to_owned());
@@ -631,7 +632,7 @@ fn parse_check<'a>(
             "--fast" | "--mode" => {
                 // 形参旗标:M1 只有 fast/diff 一档,出现即接受。
                 if flag == "--mode" {
-                    let Some(_) = iter.next() else {
+                    let Some(_) = flags.pop_front() else {
                         return Err(CliError::usage("--mode needs a value"));
                     };
                 }
@@ -648,11 +649,11 @@ fn parse_fix<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<fix::FixC
         apply: false,
         rules_file: None,
     };
-    let flags: Vec<String> = iter.by_ref().cloned().collect();
-    for flag in flags {
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
         match flag.as_str() {
             "--edition" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--edition needs a value"));
                 };
                 config.edition = raw
@@ -662,7 +663,7 @@ fn parse_fix<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<fix::FixC
             "--apply" => config.apply = true,
             "--dry-run" => config.apply = false,
             "--rules" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--rules needs a path"));
                 };
                 config.rules_file = Some(PathBuf::from(raw));
@@ -1116,6 +1117,60 @@ mod tests {
             Command::Dev(config) => assert!(!config.gpu, "default must stay CPU"),
             other => panic!("expected Dev, got {other:?}"),
         }
+    }
+
+    // 回归:parse_test 曾在 collect() 耗尽 iter 后仍 iter.next() 取带值旗标,
+    // 导致 --slice/--tier/--seed/--artifact-dir 恒报 needs-a-X。锁定修复行为。
+    #[test]
+    fn parse_test_takes_valued_flags_after_flag_collection() {
+        let Invocation {
+            command: Command::Test(config),
+            ..
+        } = parse(&words(&[
+            "test", "--slice", "kernel", "--tier", "2", "--seed", "7", "--json",
+        ]))
+        .expect("parse test")
+        else {
+            panic!("expected Test");
+        };
+        assert_eq!(config.slice.as_deref(), Some("kernel"));
+        assert_eq!(config.tier, 2);
+        assert_eq!(config.seed, Some(7));
+        assert!(config.json);
+    }
+
+    #[test]
+    fn parse_check_takes_base_ref_after_flag_collection() {
+        let Invocation {
+            command: Command::Check(config),
+            ..
+        } = parse(&words(&["check", "--base", "main", "--fast"])).expect("parse check")
+        else {
+            panic!("expected Check");
+        };
+        assert_eq!(config.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn parse_fix_takes_edition_and_rules_after_flag_collection() {
+        let Invocation {
+            command: Command::Fix(config),
+            ..
+        } = parse(&words(&[
+            "fix",
+            "--edition",
+            "2026",
+            "--rules",
+            "rules.yaml",
+            "--dry-run",
+        ]))
+        .expect("parse fix")
+        else {
+            panic!("expected Fix");
+        };
+        assert_eq!(config.edition, 2026);
+        assert!(config.rules_file.is_some());
+        assert!(!config.apply);
     }
 
     #[test]
