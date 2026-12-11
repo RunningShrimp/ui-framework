@@ -4,6 +4,28 @@
 //! M1 口径:内置静态速查文本,规范为真相源;不从 `docs/` 动态解析。
 
 use forma_kernel::FormaError;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// `forma docs --llms-txt` 配置(ai-native §7.3 M1,PHASE-8-DOCS-LLMS-TXT-M1)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlmsTxtConfig {
+    /// workspace 根(锁文件与 crates/ 所在目录)。
+    pub workspace_root: PathBuf,
+    /// 输出路径;缺省 `<root>/.forma/llms-local.txt`。
+    pub out: Option<PathBuf>,
+    /// `--verify-sync`:重算期望内容与哈希并对拍盘上文件,漂移退出 2。
+    pub verify_sync: bool,
+}
+
+/// `--llms-txt` 执行结果:人类可读输出 + 退出码(§2.4)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlmsTxtOutcome {
+    /// 打印给用户的输出。
+    pub text: String,
+    /// 0 = 生成/同步;2 = verify-sync 漂移。
+    pub exit: i32,
+}
 
 /// 文档主题:缺省 [`DocTopic::All`] 打印全部三节。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,17 +45,30 @@ pub enum DocTopic {
 pub struct DocsConfig {
     /// 打印的主题;`None` 等价 [`DocTopic::All`]。
     pub topic: Option<DocTopic>,
+    /// `--llms-txt` 模式;`None` 走速查打印。
+    pub llms_txt: Option<LlmsTxtConfig>,
 }
 
 impl DocsConfig {
-    /// 按主题渲染速查文本。
+    /// 按主题渲染速查文本,或执行 `--llms-txt` 生成/校验。
     pub fn run(&self) -> Result<String, FormaError> {
-        run_docs(self)
+        run_docs(self).map(|out| out.text)
     }
 }
 
-/// 主题渲染入口(供集成测试复用)。
-pub fn run_docs(config: &DocsConfig) -> Result<String, FormaError> {
+/// 入口(供集成测试复用):速查打印返回 exit 0;`--llms-txt` 返回 [`LlmsTxtOutcome`]。
+pub fn run_docs(config: &DocsConfig) -> Result<LlmsTxtOutcome, FormaError> {
+    if let Some(llms) = &config.llms_txt {
+        return run_llms_txt(llms);
+    }
+    Ok(LlmsTxtOutcome {
+        text: render_quickref(config),
+        exit: 0,
+    })
+}
+
+/// 速查文本渲染(M1 静态口径,规范为真相源)。
+fn render_quickref(config: &DocsConfig) -> String {
     let topic = config.topic.unwrap_or(DocTopic::All);
     let mut out = String::new();
     let print_commands = matches!(topic, DocTopic::Commands | DocTopic::All);
@@ -60,7 +95,293 @@ pub fn run_docs(config: &DocsConfig) -> Result<String, FormaError> {
         out.push_str("  LAYOUT_HYSTERESIS_DP=4.0\n  MAX_PENDING_APPROVALS=64\n");
         out.push_str("  MAX_COMPACT_NODES=150\n  MAX_COMPACT_TOKENS=2500\n");
     }
+    out
+}
+
+/// `forma docs --llms-txt`(§7.3):锁文件精确版本 + 扁平公共 API + sha256。
+/// 生成写盘并打印摘要;`verify_sync` 对拍漂移(退出 2)。
+fn run_llms_txt(config: &LlmsTxtConfig) -> Result<LlmsTxtOutcome, FormaError> {
+    let content = expected_llms_content(&config.workspace_root)?;
+    let hash = sha256_hex(content.as_bytes());
+    let out_path = config
+        .out
+        .clone()
+        .unwrap_or_else(|| config.workspace_root.join(".forma/llms-local.txt"));
+    let sha_path = out_path.with_extension("sha256");
+    if config.verify_sync {
+        // 缺文件或内容不符都是漂移(§7.3 CI 阻断语义),不作为运行时错误。
+        let Ok(on_disk) = fs::read_to_string(&out_path) else {
+            return Ok(drift_outcome(&out_path));
+        };
+        let Ok(on_disk_sha) = fs::read_to_string(&sha_path) else {
+            return Ok(drift_outcome(&out_path));
+        };
+        if on_disk != content || on_disk_sha.trim() != hash {
+            return Ok(drift_outcome(&out_path));
+        }
+        return Ok(LlmsTxtOutcome {
+            text: "llms-sync: in sync\n".to_string(),
+            exit: 0,
+        });
+    }
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: mkdir {}: {e}", parent.display()),
+        })?;
+    }
+    fs::write(&out_path, &content).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: write {}: {e}", out_path.display()),
+    })?;
+    fs::write(&sha_path, format!("{hash}\n")).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: write {}: {e}", sha_path.display()),
+    })?;
+    let crates = content.matches("\n## ").count();
+    Ok(LlmsTxtOutcome {
+        text: format!(
+            "llms-local.txt written: {crates} crates, sha256 {hash} -> {}\n",
+            sha_path.display()
+        ),
+        exit: 0,
+    })
+}
+
+/// verify-sync 漂移退出码(§2.4 ARCH_OR_LINT_VIOLATION)。
+const EXIT_DRIFT: i32 = 2;
+
+/// 漂移输出:给出再生成命令,退出 2。
+fn drift_outcome(out_path: &Path) -> LlmsTxtOutcome {
+    LlmsTxtOutcome {
+        text: format!(
+            "llms-sync drift: regenerate via `forma docs --llms-txt --out {}`\n",
+            out_path.display()
+        ),
+        exit: EXIT_DRIFT,
+    }
+}
+
+/// 重算期望内容:逐成员 crate 提取扁平公共 API,版本取根 Cargo.lock(§7.3 锁文件绑定)。
+fn expected_llms_content(root: &Path) -> Result<String, FormaError> {
+    let lock = lockfile_versions(root)?;
+    let crates_dir = root.join("crates");
+    let mut members: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&crates_dir).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: read {}: {e}", crates_dir.display()),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: entry: {e}"),
+        })?;
+        let manifest = entry.path().join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&manifest).map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: read {}: {e}", manifest.display()),
+        })?;
+        if let Some(name) = manifest_field(&text, "name")
+            && name.starts_with("forma-")
+        {
+            members.push((name, entry.path()));
+        }
+    }
+    members.sort();
+    let mut out = String::from("# FormaUI llms-local (lockfile-bound flat API)\n");
+    for (name, dir) in members {
+        let version = lock
+            .iter()
+            .find(|(n, _)| n == &name)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| String::from("unknown"));
+        out.push_str(&format!("\n## {name} {version}\n"));
+        append_crate_api(&mut out, &name, &dir)?;
+    }
     Ok(out)
+}
+
+/// 提取单个 crate 的公共 API 签名(扁平首行,跳过 `#[cfg(test)]` 起的测试段与 `pub(crate)`)。
+fn append_crate_api(out: &mut String, crate_name: &str, dir: &Path) -> Result<(), FormaError> {
+    let src = dir.join("src");
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs(&src, &mut files)?;
+    files.sort();
+    for file in files {
+        let text = fs::read_to_string(&file).map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: read {}: {e}", file.display()),
+        })?;
+        let rel = file
+            .strip_prefix(dir)
+            .unwrap_or(&file)
+            .display()
+            .to_string();
+        let mut in_tests = false;
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            // `#[cfg(test)] mod tests` 段整体跳过;段末顶层 `}` 复位(测试后仍可有公共 API)。
+            if trimmed.starts_with("#[cfg(test)]") {
+                in_tests = true;
+            } else if in_tests && line.starts_with('}') {
+                in_tests = false;
+            }
+            if in_tests || !is_pub_item(trimmed) {
+                continue;
+            }
+            out.push_str(&format!("{trimmed}  ({crate_name}/{rel}:{})\n", idx + 1));
+        }
+    }
+    Ok(())
+}
+
+/// 判定首行是否为要收录的公共项签名。
+fn is_pub_item(trimmed: &str) -> bool {
+    if trimmed.contains("pub(crate)") {
+        return false;
+    }
+    [
+        "pub fn ",
+        "pub struct ",
+        "pub enum ",
+        "pub trait ",
+        "pub const ",
+        "pub type ",
+    ]
+    .iter()
+    .any(|kw| trimmed.starts_with(kw))
+}
+
+/// 递归收集 `src/**/*.rs`(忽略 target)。
+fn collect_rs(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), FormaError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: read {}: {e}", dir.display()),
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| FormaError::InvalidOperation {
+            reason: format!("llms-txt: entry: {e}"),
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs(&path, files)?;
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// 解析根 Cargo.toml 的字段值(`key = "value"` 首个匹配)。
+fn manifest_field(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(key)
+            && rest.trim_start().starts_with('=')
+        {
+            let value = rest.trim_start()[1..].trim().trim_matches('"');
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// 解析 Cargo.lock:`[[package]]` 段的 name/version 对(仅 workspace 内精度所需)。
+fn lockfile_versions(root: &Path) -> Result<Vec<(String, String)>, FormaError> {
+    let path = root.join("Cargo.lock");
+    let text = fs::read_to_string(&path).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: read {}: {e}", path.display()),
+    })?;
+    let mut pairs = Vec::new();
+    let mut name: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[[package]]" {
+            if let Some(n) = name.take() {
+                pairs.push((n, String::from("unknown")));
+            }
+            name = None;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("name = ") {
+            name = Some(v.trim_matches('"').to_string());
+        } else if let Some(v) = line.strip_prefix("version = ")
+            && let Some(n) = name.take()
+        {
+            pairs.push((n, v.trim_matches('"').to_string()));
+        }
+    }
+    Ok(pairs)
+}
+
+/// 纯 Rust SHA-256(零新外部依赖;仅用于内容指纹)。
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
 }
 
 #[cfg(test)]
@@ -70,18 +391,130 @@ mod tests {
 
     #[test]
     fn all_topic_prints_three_sections() {
-        let out = run_docs(&DocsConfig { topic: None }).unwrap();
+        let out = run_docs(&DocsConfig {
+            topic: None,
+            llms_txt: None,
+        })
+        .unwrap()
+        .text;
         assert!(out.contains("forma commands"));
         assert!(out.contains("exit codes"));
         assert!(out.contains("guardrail constants"));
     }
 
     #[test]
+    fn sha256_matches_known_vector() {
+        // FIPS 180-4 "abc" 向量。
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    fn llms_fixture(root: &std::path::Path) {
+        std::fs::create_dir_all(root.join("crates/forma-demo/src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\nname = \"forma-demo\"\nversion = \"0.7.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/forma-demo/Cargo.toml"),
+            "[package]\nname = \"forma-demo\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("crates/forma-demo/src/lib.rs"),
+            "pub fn alpha(x: u8) -> u8 { x }\npub(crate) fn hidden() {}\npub struct Beta;\n#[cfg(test)]\nmod tests {\n    pub fn not_api() {}\n}\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn llms_txt_writes_lockfile_bound_doc_and_hash() {
+        let root = tempfile_dir("forma-llms-gen");
+        llms_fixture(&root);
+        let cfg = LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: false,
+        };
+        let out = run_llms_txt(&cfg).unwrap();
+        assert_eq!(out.exit, 0);
+        let doc = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
+        assert!(doc.contains("## forma-demo 0.7.0"));
+        assert!(doc.contains("pub fn alpha(x: u8) -> u8"));
+        assert!(doc.contains("pub struct Beta;"));
+        assert!(doc.contains("lib.rs:1"));
+        assert!(!doc.contains("hidden"));
+        assert!(!doc.contains("not_api"));
+        let sha = std::fs::read_to_string(root.join(".forma/llms-local.sha256")).unwrap();
+        assert_eq!(sha.trim(), sha256_hex(doc.as_bytes()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_sync_passes_when_fresh_and_drifts_after_edit() {
+        let root = tempfile_dir("forma-llms-verify");
+        llms_fixture(&root);
+        let cfg = LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: true,
+        };
+        // 未生成时漂移。
+        assert_eq!(run_llms_txt(&cfg).unwrap().exit, EXIT_DRIFT);
+        // 生成后同步。
+        run_llms_txt(&LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            verify_sync: false,
+        })
+        .unwrap();
+        assert_eq!(run_llms_txt(&cfg).unwrap().exit, 0);
+        // 源码加一个 pub fn → 漂移。
+        let lib = root.join("crates/forma-demo/src/lib.rs");
+        std::fs::write(
+            &lib,
+            std::fs::read_to_string(&lib).unwrap() + "pub fn gamma() {}\n",
+        )
+        .unwrap();
+        let verdict = run_llms_txt(&cfg).unwrap();
+        assert_eq!(verdict.exit, EXIT_DRIFT);
+        assert!(verdict.text.contains("drift"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 独占临时目录(纳秒时间戳 + 进程号 + 进程内序号)。
+    fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("{prefix}-{nanos}-{}-{seq}", std::process::id()));
+            if std::fs::create_dir(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+
+    #[test]
     fn single_topic_prints_only_its_section() {
         let out = run_docs(&DocsConfig {
             topic: Some(DocTopic::Constants),
+            llms_txt: None,
         })
-        .unwrap();
+        .unwrap()
+        .text;
         assert!(out.contains("guardrail constants"));
         assert!(!out.contains("forma commands"));
         assert!(!out.contains("exit codes"));
@@ -91,8 +524,10 @@ mod tests {
     fn constants_section_carries_spec_values() {
         let out = run_docs(&DocsConfig {
             topic: Some(DocTopic::Constants),
+            llms_txt: None,
         })
-        .unwrap();
+        .unwrap()
+        .text;
         for line in [
             "MAX_REACTIVE_DEPTH=64",
             "MAX_LAYOUT_PASSES=4",

@@ -163,7 +163,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         }
         Some("dev") => {
             let mut config = dev::DevConfig::default();
-            for flag in iter.by_ref() {
+            let flags: Vec<String> = iter.by_ref().cloned().collect();
+            for flag in flags {
                 match flag.as_str() {
                     "--headless" => {}
                     "--mcp-stdio" => {}
@@ -184,14 +185,42 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             })
         }
         Some("docs") => {
-            let mut config = docs::DocsConfig { topic: None };
-            for flag in iter.by_ref() {
-                config.topic = Some(match flag.as_str() {
-                    "commands" => docs::DocTopic::Commands,
-                    "errors" => docs::DocTopic::ErrorCodes,
-                    "constants" => docs::DocTopic::Constants,
+            let mut config = docs::DocsConfig {
+                topic: None,
+                llms_txt: None,
+            };
+            let flags: Vec<String> = iter.by_ref().cloned().collect();
+            for flag in flags {
+                match flag.as_str() {
+                    "commands" => config.topic = Some(docs::DocTopic::Commands),
+                    "errors" => config.topic = Some(docs::DocTopic::ErrorCodes),
+                    "constants" => config.topic = Some(docs::DocTopic::Constants),
+                    "--llms-txt" => {
+                        config.llms_txt = Some(docs::LlmsTxtConfig {
+                            workspace_root: repo.clone(),
+                            out: None,
+                            verify_sync: false,
+                        });
+                    }
+                    "--verify-sync" => {
+                        let llms = config
+                            .llms_txt
+                            .as_mut()
+                            .ok_or_else(|| CliError::usage("--verify-sync requires --llms-txt"))?;
+                        llms.verify_sync = true;
+                    }
+                    "--out" => {
+                        let llms = config
+                            .llms_txt
+                            .as_mut()
+                            .ok_or_else(|| CliError::usage("--out requires --llms-txt"))?;
+                        let path = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--out requires a path argument"))?;
+                        llms.out = Some(std::path::PathBuf::from(path));
+                    }
                     other => return Err(CliError::usage(&format!("unknown docs topic: {other}"))),
-                });
+                }
             }
             Ok(Invocation {
                 repo,
@@ -310,7 +339,8 @@ fn parse_metrics<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<metrics::MetricsConfig, CliError> {
     let mut config = metrics::MetricsConfig::default();
-    while let Some(flag) = iter.next() {
+    let flags: Vec<String> = iter.by_ref().cloned().collect();
+    for flag in flags {
         match flag.as_str() {
             "--window" => {
                 let Some(raw) = iter.next() else {
@@ -345,7 +375,8 @@ fn parse_test<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<test_runner::TestConfig, CliError> {
     let mut config = test_runner::TestConfig::default();
-    while let Some(flag) = iter.next() {
+    let flags: Vec<String> = iter.by_ref().cloned().collect();
+    for flag in flags {
         match flag.as_str() {
             "--slice" => {
                 let Some(raw) = iter.next() else {
@@ -387,7 +418,8 @@ fn parse_check<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<check::CheckConfig, CliError> {
     let mut config = check::CheckConfig::default();
-    while let Some(flag) = iter.next() {
+    let flags: Vec<String> = iter.by_ref().cloned().collect();
+    for flag in flags {
         match flag.as_str() {
             "--base" => {
                 let Some(raw) = iter.next() else {
@@ -416,7 +448,8 @@ fn parse_fix<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<fix::FixC
         apply: false,
         rules_file: None,
     };
-    while let Some(flag) = iter.next() {
+    let flags: Vec<String> = iter.by_ref().cloned().collect();
+    for flag in flags {
         match flag.as_str() {
             "--edition" => {
                 let Some(raw) = iter.next() else {
@@ -684,8 +717,8 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((String::new(), code))
         }
         Command::Docs(config) => {
-            let output = docs::run_docs(&config)?;
-            Ok((output, EXIT_OK))
+            let outcome = docs::run_docs(&config)?;
+            Ok((outcome.text, outcome.exit))
         }
         Command::Dev(config) => {
             // 响应经 transport 直写 stdout;进程输出为空,EOF 后干净退出。
