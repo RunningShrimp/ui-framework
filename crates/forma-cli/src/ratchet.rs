@@ -59,6 +59,8 @@ pub struct RatchetVerdict {
     pub tighten: Vec<(String, usize, usize)>,
     /// 逾期豁免:(rule_id, expires_at)(机制 3,逾期即阻断)。
     pub expired_exemptions: Vec<(String, String)>,
+    /// 本轮被有效豁免扣除的违例 (rule, fingerprint)(M3 §2.2,详设 PHASE-8-ARCH-LINT-RATCHET-M3)。
+    pub exempted: Vec<(String, String)>,
 }
 
 /// 读取基线文件(不存在/非法 JSON 均走 usage 通道)。
@@ -146,8 +148,34 @@ fn counts_by_rule(violations: &[Violation]) -> BTreeMap<String, usize> {
 /// 对拍扫描结果与基线水位线(§3.4 机制 2)。
 #[must_use]
 pub fn check(output: &ArchLintOutput, baseline: &RatchetBaseline) -> RatchetVerdict {
-    let counts = counts_by_rule(&output.violations);
     let mut verdict = RatchetVerdict::default();
+    // M3 指纹对拍:未逾期豁免的指纹命中违例 → 扣除计数(机制 3 语义落地)。
+    let today = today_iso();
+    let mut exempt = std::collections::BTreeSet::new();
+    for exemption in &baseline.exemptions {
+        if exemption.expires_at.as_str() < today.as_str() {
+            verdict
+                .expired_exemptions
+                .push((exemption.rule_id.clone(), exemption.expires_at.clone()));
+        } else {
+            exempt.insert(exemption.fingerprint.as_str());
+        }
+    }
+    let active: Vec<Violation> = output
+        .violations
+        .iter()
+        .filter(|violation| {
+            let matched = exempt.contains(violation.fingerprint.as_str());
+            if matched {
+                verdict
+                    .exempted
+                    .push((violation.rule.to_string(), violation.fingerprint.clone()));
+            }
+            !matched
+        })
+        .cloned()
+        .collect();
+    let counts = counts_by_rule(&active);
     for (rule, watermark) in &baseline.rule_watermarks {
         let current = counts.get(rule).copied().unwrap_or(0);
         if current > *watermark {
@@ -160,15 +188,6 @@ pub fn check(output: &ArchLintOutput, baseline: &RatchetBaseline) -> RatchetVerd
     for (rule, current) in &counts {
         if !baseline.rule_watermarks.contains_key(rule) {
             verdict.blocked.push((rule.clone(), *current, 0));
-        }
-    }
-    // 逾期豁免升级为阻断(机制 3);ISO 日期字典序即时间序。
-    let today = today_iso();
-    for exemption in &baseline.exemptions {
-        if exemption.expires_at.as_str() < today.as_str() {
-            verdict
-                .expired_exemptions
-                .push((exemption.rule_id.clone(), exemption.expires_at.clone()));
         }
     }
     verdict
@@ -192,6 +211,9 @@ pub fn render(verdict: &RatchetVerdict) -> String {
         text.push_str(&format!(
             "- expired exemption: {rule} (until {expires_at})\n"
         ));
+    }
+    for (rule, fingerprint) in &verdict.exempted {
+        text.push_str(&format!("- exempted: {rule} {fingerprint}\n"));
     }
     if verdict.blocked.is_empty() && verdict.tighten.is_empty() {
         text.push_str("baseline: clean (all rules at watermark)\n");
@@ -262,11 +284,49 @@ pub fn tighten_apply(
 mod tests {
     use super::*;
 
+    fn exemption_baseline(fp: &str, expires_at: &str, watermark: usize) -> RatchetBaseline {
+        let mut baseline = baseline(&[("RULE_A", watermark)]);
+        baseline.exemptions.push(RatchetExemption {
+            fingerprint: fp.to_string(),
+            rule_id: String::from("RULE_A"),
+            expires_at: expires_at.to_string(),
+        });
+        baseline
+    }
+
+    #[test]
+    fn fingerprint_exempt_deducts_count_and_expired_blocks() {
+        let v = violation("RULE_A");
+        let verdict = check(
+            &output_with(vec![v]),
+            &exemption_baseline("fnv1a64:none", "2999-12-31", 1),
+        );
+        assert!(verdict.blocked.is_empty());
+        assert_eq!(verdict.exempted.len(), 1);
+        assert!(render(&verdict).contains("exempted: RULE_A fnv1a64:none"));
+        // 逾期豁免:同指纹不豁免,照旧阻断 + 逾期上报。
+        let verdict = check(
+            &output_with(vec![violation("RULE_A")]),
+            &exemption_baseline("fnv1a64:none", "2000-01-01", 0),
+        );
+        assert_eq!(verdict.blocked.len(), 1);
+        assert_eq!(verdict.expired_exemptions.len(), 1);
+        assert!(verdict.exempted.is_empty());
+        // 指纹不符:违例照常计数。
+        let verdict = check(
+            &output_with(vec![violation("RULE_A")]),
+            &exemption_baseline("fnv1a64:other", "2999-12-31", 0),
+        );
+        assert_eq!(verdict.blocked.len(), 1);
+        assert!(verdict.exempted.is_empty());
+    }
+
     fn violation(rule: &'static str) -> Violation {
         Violation {
             crate_name: "forma-x".to_string(),
             dep: "forma-y".to_string(),
             rule,
+            fingerprint: String::from("fnv1a64:none"),
         }
     }
 
@@ -398,6 +458,7 @@ mod tests {
             blocked: vec![("RULE_C".to_string(), 2, 1)],
             tighten: vec![("RULE_A".to_string(), 0, 1)],
             expired_exemptions: vec![],
+            exempted: vec![],
         };
         assert!(tighten_apply(&baseline, &blocked, &path).is_err());
 

@@ -32,6 +32,28 @@ pub struct Violation {
     pub dep: String,
     /// 规则代号(红线 1/2/2b)。
     pub rule: &'static str,
+    /// 抗漂移语义指纹 `fnv1a64:<hex>`(ai-native §2.5;输入 rule\0crate\0dep,
+    /// 详设 `PHASE-8-ARCH-LINT-RATCHET-M3.md`)。
+    pub fingerprint: String,
+}
+
+/// FNV-1a 64 位(与 bench.rs 指纹同算法同前缀;arch_gate 与 CLI 不互通,就地手写)。
+#[must_use]
+pub fn violation_fingerprint(rule: &str, crate_name: &str, dep: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in [
+        rule.as_bytes(),
+        &[0],
+        crate_name.as_bytes(),
+        &[0],
+        dep.as_bytes(),
+    ]
+    .concat()
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a64:{hash:016x}")
 }
 
 /// 红线 1/2 三层的允许外部依赖(AGENTS.md 外部依赖登记表)。
@@ -129,10 +151,12 @@ pub fn lint_crate(crate_name: &str, manifest: &Path) -> Vec<Violation> {
         };
         let allowed = if is_path { path_allow } else { external_allow };
         if !allowed.contains(&dep.as_str()) {
+            let fingerprint = violation_fingerprint(rule, crate_name, &dep);
             violations.push(Violation {
                 crate_name: crate_name.to_owned(),
                 dep,
                 rule,
+                fingerprint,
             });
         }
     }
@@ -403,6 +427,7 @@ mod tests {
                 crate_name: format!("forma-kernel-{i}"),
                 dep: "serde".to_owned(),
                 rule: "external-registry",
+                fingerprint: String::from("fnv1a64:test"),
             })
             .collect();
         let output = ArchLintOutput {
