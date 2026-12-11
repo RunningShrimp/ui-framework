@@ -206,9 +206,15 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                         let Some(raw) = iter.by_ref().next() else {
                             return Err(CliError::usage("--transport needs a value"));
                         };
-                        if raw != "stdio" {
-                            return Err(CliError::usage(&format!("unsupported transport: {raw}")));
-                        }
+                        config.transport = mcp_serve::parse_transport(raw)?;
+                    }
+                    "--port" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--port needs a value"));
+                        };
+                        config.port = raw
+                            .parse()
+                            .map_err(|_| CliError::usage(&format!("invalid port: {raw}")))?;
                     }
                     "--profile" => {
                         let Some(raw) = iter.by_ref().next() else {
@@ -620,8 +626,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((text, EXIT_OK))
         }
         Command::McpServe(config) => {
-            let _ = &config;
-            let code = mcp_serve::run(&config, std::io::stdin().lock(), std::io::stdout().lock())?;
+            let code = match config.transport {
+                mcp_serve::McpTransportKind::Stdio => {
+                    mcp_serve::run(&config, std::io::stdin().lock(), std::io::stdout().lock())?
+                }
+                mcp_serve::McpTransportKind::Http => mcp_serve::run_http(&config)?,
+            };
             Ok((String::new(), code))
         }
         Command::Docs(config) => {
