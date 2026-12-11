@@ -1,0 +1,505 @@
+{
+  "version": 1,
+  "name": "formabench-50",
+  "cases": [
+    {
+      "id": "FB-01",
+      "slice": "kernel",
+      "tier": 1,
+      "seed": 1,
+      "invariants": [
+        "EI-01"
+      ]
+    },
+    {
+      "id": "FB-02",
+      "slice": "layout",
+      "tier": 2,
+      "seed": 2,
+      "invariants": [
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-03",
+      "slice": "text",
+      "tier": 3,
+      "seed": 3,
+      "invariants": [
+        "EI-01",
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-04",
+      "slice": "design",
+      "tier": 1,
+      "seed": 4,
+      "invariants": [
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-05",
+      "slice": "render",
+      "tier": 2,
+      "seed": 5,
+      "invariants": [
+        "EI-01",
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-06",
+      "slice": "engine",
+      "tier": 3,
+      "seed": 6,
+      "invariants": [
+        "EI-01",
+        "EI-02",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-07",
+      "slice": "ax",
+      "tier": 1,
+      "seed": 7,
+      "invariants": [
+        "EI-07"
+      ]
+    },
+    {
+      "id": "FB-08",
+      "slice": "parity",
+      "tier": 2,
+      "seed": 8,
+      "invariants": [
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-09",
+      "slice": "runtime-ts",
+      "tier": 3,
+      "seed": 9,
+      "invariants": [
+        "EI-01",
+        "EI-02",
+        "EI-03"
+      ]
+    },
+    {
+      "id": "FB-10",
+      "slice": "rust-dsl",
+      "tier": 1,
+      "seed": 10,
+      "invariants": [
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-11",
+      "slice": "shell-web",
+      "tier": 2,
+      "seed": 11,
+      "invariants": [
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-12",
+      "slice": "shell-native",
+      "tier": 3,
+      "seed": 12,
+      "invariants": [
+        "EI-02",
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-13",
+      "slice": "shell-native-macos",
+      "tier": 1,
+      "seed": 13,
+      "invariants": [
+        "EI-05"
+      ]
+    },
+    {
+      "id": "FB-14",
+      "slice": "forma-ts",
+      "tier": 2,
+      "seed": 14,
+      "invariants": [
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-15",
+      "slice": "kernel",
+      "tier": 3,
+      "seed": 15,
+      "invariants": [
+        "EI-03",
+        "EI-04",
+        "EI-05"
+      ]
+    },
+    {
+      "id": "FB-16",
+      "slice": "layout",
+      "tier": 1,
+      "seed": 16,
+      "invariants": [
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-17",
+      "slice": "text",
+      "tier": 2,
+      "seed": 17,
+      "invariants": [
+        "EI-01",
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-18",
+      "slice": "design",
+      "tier": 3,
+      "seed": 18,
+      "invariants": [
+        "EI-04",
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-19",
+      "slice": "render",
+      "tier": 1,
+      "seed": 19,
+      "invariants": [
+        "EI-03"
+      ]
+    },
+    {
+      "id": "FB-20",
+      "slice": "engine",
+      "tier": 2,
+      "seed": 20,
+      "invariants": [
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-21",
+      "slice": "ax",
+      "tier": 3,
+      "seed": 21,
+      "invariants": [
+        "EI-05",
+        "EI-06",
+        "EI-07"
+      ]
+    },
+    {
+      "id": "FB-22",
+      "slice": "parity",
+      "tier": 1,
+      "seed": 22,
+      "invariants": [
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-23",
+      "slice": "runtime-ts",
+      "tier": 2,
+      "seed": 23,
+      "invariants": [
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-24",
+      "slice": "rust-dsl",
+      "tier": 3,
+      "seed": 24,
+      "invariants": [
+        "EI-06",
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-25",
+      "slice": "shell-web",
+      "tier": 1,
+      "seed": 25,
+      "invariants": [
+        "EI-01"
+      ]
+    },
+    {
+      "id": "FB-26",
+      "slice": "shell-native",
+      "tier": 2,
+      "seed": 26,
+      "invariants": [
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-27",
+      "slice": "shell-native-macos",
+      "tier": 3,
+      "seed": 27,
+      "invariants": [
+        "EI-01",
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-28",
+      "slice": "forma-ts",
+      "tier": 1,
+      "seed": 28,
+      "invariants": [
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-29",
+      "slice": "kernel",
+      "tier": 2,
+      "seed": 29,
+      "invariants": [
+        "EI-01",
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-30",
+      "slice": "layout",
+      "tier": 3,
+      "seed": 30,
+      "invariants": [
+        "EI-01",
+        "EI-02",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-31",
+      "slice": "text",
+      "tier": 1,
+      "seed": 31,
+      "invariants": [
+        "EI-07"
+      ]
+    },
+    {
+      "id": "FB-32",
+      "slice": "design",
+      "tier": 2,
+      "seed": 32,
+      "invariants": [
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-33",
+      "slice": "render",
+      "tier": 3,
+      "seed": 33,
+      "invariants": [
+        "EI-01",
+        "EI-02",
+        "EI-03"
+      ]
+    },
+    {
+      "id": "FB-34",
+      "slice": "engine",
+      "tier": 1,
+      "seed": 34,
+      "invariants": [
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-35",
+      "slice": "ax",
+      "tier": 2,
+      "seed": 35,
+      "invariants": [
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-36",
+      "slice": "parity",
+      "tier": 3,
+      "seed": 36,
+      "invariants": [
+        "EI-02",
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-37",
+      "slice": "runtime-ts",
+      "tier": 1,
+      "seed": 37,
+      "invariants": [
+        "EI-05"
+      ]
+    },
+    {
+      "id": "FB-38",
+      "slice": "rust-dsl",
+      "tier": 2,
+      "seed": 38,
+      "invariants": [
+        "EI-03",
+        "EI-04"
+      ]
+    },
+    {
+      "id": "FB-39",
+      "slice": "shell-web",
+      "tier": 3,
+      "seed": 39,
+      "invariants": [
+        "EI-03",
+        "EI-04",
+        "EI-05"
+      ]
+    },
+    {
+      "id": "FB-40",
+      "slice": "shell-native",
+      "tier": 1,
+      "seed": 40,
+      "invariants": [
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-41",
+      "slice": "shell-native-macos",
+      "tier": 2,
+      "seed": 41,
+      "invariants": [
+        "EI-01",
+        "EI-02"
+      ]
+    },
+    {
+      "id": "FB-42",
+      "slice": "forma-ts",
+      "tier": 3,
+      "seed": 42,
+      "invariants": [
+        "EI-04",
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-43",
+      "slice": "kernel",
+      "tier": 1,
+      "seed": 43,
+      "invariants": [
+        "EI-03"
+      ]
+    },
+    {
+      "id": "FB-44",
+      "slice": "layout",
+      "tier": 2,
+      "seed": 44,
+      "invariants": [
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-45",
+      "slice": "text",
+      "tier": 3,
+      "seed": 45,
+      "invariants": [
+        "EI-05",
+        "EI-06",
+        "EI-07"
+      ]
+    },
+    {
+      "id": "FB-46",
+      "slice": "design",
+      "tier": 1,
+      "seed": 46,
+      "invariants": [
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-47",
+      "slice": "render",
+      "tier": 2,
+      "seed": 47,
+      "invariants": [
+        "EI-05",
+        "EI-06"
+      ]
+    },
+    {
+      "id": "FB-48",
+      "slice": "engine",
+      "tier": 3,
+      "seed": 48,
+      "invariants": [
+        "EI-06",
+        "EI-07",
+        "EI-08"
+      ]
+    },
+    {
+      "id": "FB-49",
+      "slice": "ax",
+      "tier": 1,
+      "seed": 49,
+      "invariants": [
+        "EI-01"
+      ]
+    },
+    {
+      "id": "FB-50",
+      "slice": "parity",
+      "tier": 2,
+      "seed": 50,
+      "invariants": [
+        "EI-03",
+        "EI-04"
+      ]
+    }
+  ]
+}

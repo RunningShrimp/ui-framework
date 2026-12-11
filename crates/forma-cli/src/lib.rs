@@ -22,6 +22,7 @@ pub mod mcp_serve;
 pub mod metrics;
 pub mod ratchet;
 pub mod review;
+pub mod suite;
 pub mod test_runner;
 pub mod triage;
 
@@ -59,6 +60,14 @@ impl CliError {
         Self {
             code: EXIT_RUNTIME,
             message: message.to_owned(),
+        }
+    }
+
+    /// 运行期或环境错误(数据损坏、I/O 失败;exit 1)。
+    pub(crate) fn runtime(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_RUNTIME,
+            message: message.into(),
         }
     }
 }
@@ -110,6 +119,9 @@ pub enum Command {
     Test(test_runner::TestConfig),
     /// ai-native L261:六指标聚合与并发门禁核算(详设 PHASE-7-CLI-METRICS-M1.md)。
     Metrics(metrics::MetricsConfig),
+    /// FormaBench-50 回归用例集校验(`forma bench-suite --validate`,
+    /// ai-native §6.2/§8.3 Phase 4,详设 PHASE-8-FORMABENCH-SUITE-M1.md)。
+    BenchSuite(std::path::PathBuf),
     /// ai-native §4.5③:GenUI 白名单沙箱文档校验
     /// (`forma genui --check <file>`,详设 PHASE-8-GENUI-CATALOG-M1.md)。
     Genui(genui::GenuiConfig),
@@ -153,6 +165,26 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Bench(config, baseline),
+            })
+        }
+        Some("bench-suite") => {
+            let mut path: Option<std::path::PathBuf> = None;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--validate" => {}
+                    "--suite" => {
+                        let value = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--suite needs a value"))?;
+                        path = Some(PathBuf::from(value));
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            let path = path.unwrap_or_else(|| PathBuf::from(suite::DEFAULT_SUITE_PATH));
+            Ok(Invocation {
+                repo,
+                command: Command::BenchSuite(path),
             })
         }
         Some("audit") => {
@@ -949,6 +981,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 EXIT_OK
             };
             Ok((output, code))
+        }
+        Command::BenchSuite(path) => {
+            let (summary, code) = suite::run_suite_validate(&path)?;
+            Ok((summary, code))
         }
         Command::Inspect(config) => {
             let output = inspect::run_inspect(&config)?;
