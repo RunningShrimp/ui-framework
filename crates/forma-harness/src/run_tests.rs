@@ -148,23 +148,6 @@ fn invalid(message: &str) -> FormaError {
     }
 }
 
-/// JSON 字符串转义(M1 手写编码:harness 无 serde 依赖面)。
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// 按 2,000 字符硬顶整行截断(同 arch_gate render_capped)。
 fn cap_chars(text: String) -> String {
     if text.chars().count() <= MAX_OUTPUT_CHARS {
@@ -270,7 +253,9 @@ pub fn run_slice_tests(
     })
 }
 
-/// 落盘 Failure Artifact Bundle M1 子集(summary.json + raw.log)。
+/// 落盘 Failure Artifact Bundle:summary.json 为 §2.5 FormaDiagnosticEnvelope
+/// 形制(详设 `docs/design/PHASE-8-ARTIFACT-ENVELOPE-M1.md`;event_trace/
+/// snapshot/visual_diff 需帧循环 trace 面,defer M2,名字留在 deferred)。
 fn write_bundle(
     dir: &Path,
     command: &RunTestsCommand,
@@ -283,26 +268,52 @@ fn write_bundle(
             dir.display()
         ))
     })?;
-    let deferred = DEFERRED_ARTIFACTS
-        .iter()
-        .map(|name| format!("\"{name}\""))
-        .collect::<Vec<_>>()
-        .join(",");
-    let snippet = json_escape(&tail_chars(&raw.text, MAX_SNIPPET_CHARS));
-    let exit = raw.exit;
-    let summary_json = format!(
-        "{{\"schema_version\":\"1.0\",\"tool\":\"forma/run_tests\",\"status\":\"fail\",\
-         \"exit_code\":{exit},\"slice\":\"{slice}\",\"tier\":{tier},\"run_id\":\"{run_id}\",\
-         \"diagnostics\":[{{\"code\":\"FORMA_TEST_FAILURE\",\"slice\":\"{slice}\",\
-         \"severity\":\"error\",\"category\":\"behavior_test\",\
-         \"reason\":\"Tier {tier} 无头行为测试失败(cargo exit {exit})\",\
-         \"context_snippet\":\"{snippet}\",\
-         \"suggested_patch\":\"forma test --slice {slice} --tier {tier} 本地复现后修复\"}}],\
-         \"deferred\":[{deferred}]}}",
-        slice = command.slice,
-        tier = command.tier,
-    );
-    std::fs::write(dir.join("summary.json"), summary_json)
+    let slice = command.slice.as_str();
+    let tier = command.tier;
+    let snippet = tail_chars(&raw.text, MAX_SNIPPET_CHARS);
+    let truncated = snippet.chars().count() == MAX_SNIPPET_CHARS;
+    let seed_note = match command.seed {
+        Some(seed) => format!("--seed {seed}(通道已注入 FORMA_TEST_SEED={seed})"),
+        None => String::from("未指定 --seed;复现时先固定 FORMA_TEST_SEED=<n> 再重跑"),
+    };
+    let summary = serde_json::json!({
+        "schema_version": "1.0",
+        "tool": "forma/run_tests",
+        "mode": format!("headless-tier{tier}"),
+        "status": "fail",
+        "exit_code": raw.exit,
+        "truncated": truncated,
+        "slice": slice,
+        "tier": tier,
+        "run_id": run_id,
+        "diagnostics": [{
+            "code": "FORMA_TEST_FAILURE",
+            "fingerprint": serde_json::Value::Null,
+            "severity": "error",
+            "category": "behavior_test",
+            "invariant": serde_json::Value::Null,
+            "slice": slice,
+            "location": serde_json::Value::Null,
+            "node_id": serde_json::Value::Null,
+            "reason": format!("Tier {tier} 无头行为测试失败(cargo exit {})", raw.exit),
+            "context_snippet": snippet,
+            "suggested_patch": format!(
+                "FORMA_TEST_SEED 复现:{seed_note}。命令:cargo test -p forma-{slice} \
+                 && forma test --slice {slice} --tier {tier};修复后重跑至 exit 0。"
+            ),
+            "doc_ref": "docs/architecture/ai-native-harness-and-governance.md#45-失败自愈诊断包",
+            "fixable": true,
+        }],
+        "deferred": DEFERRED_ARTIFACTS,
+    });
+    // §2.1 token_estimate:信封全文字符数 / 4 的粗估。
+    let compact = serde_json::to_string(&summary)
+        .map_err(|error| invalid(&format!("cannot serialize summary.json: {error}")))?;
+    let mut envelope = summary;
+    envelope["token_estimate"] = serde_json::Value::from((compact.chars().count() / 4) as u64);
+    let text = serde_json::to_string_pretty(&envelope)
+        .map_err(|error| invalid(&format!("cannot serialize summary.json: {error}")))?;
+    std::fs::write(dir.join("summary.json"), text)
         .map_err(|error| invalid(&format!("cannot write summary.json: {error}")))?;
     std::fs::write(dir.join("raw.log"), &raw.text)
         .map_err(|error| invalid(&format!("cannot write raw.log: {error}")))?;
@@ -492,10 +503,27 @@ mod tests {
         let dir = output.artifact_dir.expect("artifact dir on failure");
         let summary =
             std::fs::read_to_string(dir.join("summary.json")).expect("summary.json exists");
-        assert!(summary.contains("\"status\":\"fail\""));
-        assert!(summary.contains("\"code\":\"FORMA_TEST_FAILURE\""));
-        assert!(summary.contains("\"slice\":\"kernel\""));
-        assert!(summary.contains("\"event_trace.jsonl\""));
+        // §2.5 FormaDiagnosticEnvelope 形制(详设 PHASE-8-ARTIFACT-ENVELOPE-M1)。
+        let envelope: serde_json::Value = serde_json::from_str(&summary).expect("valid json");
+        assert_eq!(envelope["status"], "fail");
+        assert_eq!(envelope["mode"], "headless-tier1");
+        assert_eq!(envelope["truncated"], false);
+        assert!(envelope["token_estimate"].is_null() || envelope["token_estimate"].is_number());
+        let diagnostic = &envelope["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "FORMA_TEST_FAILURE");
+        assert_eq!(diagnostic["slice"], "kernel");
+        assert!(diagnostic["fingerprint"].is_null());
+        assert!(diagnostic["location"].is_null());
+        assert!(diagnostic["node_id"].is_null());
+        assert_eq!(diagnostic["fixable"], true);
+        assert!(
+            diagnostic["doc_ref"]
+                .as_str()
+                .unwrap()
+                .contains("ai-native-harness")
+        );
+        let deferred = envelope["deferred"].as_array().expect("deferred array");
+        assert!(deferred.iter().any(|name| name == "event_trace.jsonl"));
         assert!(std::fs::read_to_string(dir.join("raw.log")).is_ok());
         assert!(output.summary.contains("artifacts:"));
     }
