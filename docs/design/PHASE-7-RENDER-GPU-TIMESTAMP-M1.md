@@ -15,3 +15,10 @@
 1. `cargo build --workspace` 全绿;kernel no_std 线绿。
 2. 既有全部测试不改断言即通过(字段增量向后兼容)。
 3. `FrameStats { gpu_time_ns: 0 }` 在 CPU 路径下成立(单元测试:cpu_path_reports_zero_gpu_time)。
+
+## 4. M8b 实现留痕(2026-12-11)
+- `GpuWindowBackend` 请求设备前先查 `adapter.features().contains(TIMESTAMP_QUERY)`,支持才请求该特性;不支持如实降级(`gpu_time_ns = 0`)。查询集(2 点)+ 8 字节解析回读缓冲随 `Self` 构造建立。
+- 计时夹取点:**present 拷贝**(blit encoder)——vello `render_to_texture` 内建 encoder 不暴露 pass 钩子,栅格侧计时留 M8c。WebGPU 要求 `write_timestamp` 在 pass 内,故用两个空 pass(`forma-gpu-ts-open/close`,Load/Store 不清屏)夹 encoder 级 `copy_texture_to_texture`,delta 经 `resolve_query_set` 落回读缓冲。
+- 回读:`map_async + channel` + `device.poll(PollType::wait_indefinitely())`(wgpu 29 无 `Maintain`;`PollType<T>` 是带泛型 struct 变体的 enum,用 `wait_indefinitely()` 构造);`delta × queue.get_timestamp_period()` 换算纳秒,失败如实落 0。
+- 验收:单元测试无法无窗口调 `present_frame`(真窗口验证属 M5F 人工清单);`cargo check/test -p forma-render --features gpu` 全绿,真实数值在 `forma dev --gpu` 冒烟与 M5F 手测中确认。
+- `RenderPassDescriptor` wgpu 29 必填五字段(label/color_attachments/depth_stencil_attachment/timestamp_writes/occlusion_query_set/multiview_mask=NonZeroU32);`color_attachments` 类型是 `&[Option<RenderPassColorAttachment>]`(裸切片引用,元素包 Some)。

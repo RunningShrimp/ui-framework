@@ -36,6 +36,10 @@ pub struct GpuWindowBackend {
     offscreen: Option<wgpu::Texture>,
     /// 持久纹理显存水位(M7a):当前仅持久离屏一张。
     persistent_texture_bytes: u64,
+    /// M8b:时间戳查询集(支持时 Some,2 个查询点:帧前后)。
+    timestamp_set: Option<wgpu::QuerySet>,
+    /// M8b:解析结果暂存缓冲(COPY_DST|MAP_READ,8 字节 = u64 周期计数差)。
+    timestamp_readback: Option<wgpu::Buffer>,
     /// §6.2 自愈降级标记(M7b):Lost/OutOfMemory 后置位,调用方回 CPU 阶梯。
     degraded: bool,
 }
@@ -174,9 +178,15 @@ impl GpuWindowBackend {
             extension: String::from("render-gpu-window"),
             reason: format!("adapter request failed: {e}"),
         })?;
+        // M8b:适配器支持时才请求时间戳查询,不支持如实降级(gpu_time_ns = 0)。
+        let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("forma-gpu-window"),
-            required_features: wgpu::Features::empty(),
+            required_features: if timestamp_supported {
+                wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::default(),
@@ -224,6 +234,23 @@ impl GpuWindowBackend {
                 reason: format!("renderer init failed: {e}"),
             })?,
         );
+        let timestamp_set = timestamp_supported.then(|| {
+            device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("forma-gpu-frame-ts"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            })
+        });
+        let timestamp_readback = timestamp_supported.then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("forma-gpu-frame-ts-readback"),
+                size: 8,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         Ok(Self {
             device,
             queue,
@@ -233,6 +260,8 @@ impl GpuWindowBackend {
             offscreen: None,
             persistent_texture_bytes: 0,
             degraded: false,
+            timestamp_set,
+            timestamp_readback,
         })
     }
 
@@ -398,22 +427,118 @@ impl GpuWindowBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-blit"),
             });
-        encoder.copy_texture_to_texture(
-            texture.as_image_copy(),
-            frame_tex.texture.as_image_copy(),
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+        // M8b:时间戳夹住 present 拷贝(vello render_to_texture 内建 encoder
+        // 不暴露 pass 钩子,栅格侧计时留 M8c;此处测得的是上屏拷贝耗时)。
+        // 两个空 pass 各写一个时间戳(WebGPU 要求 write_timestamp 在 pass 内),
+        // 中间夹 encoder 级 copy,delta 即拷贝 GPU 耗时。
+        let ts_pair = match (
+            self.timestamp_set.as_ref(),
+            self.timestamp_readback.as_ref(),
+        ) {
+            (Some(set), Some(rb)) => Some((set.clone(), rb.clone())),
+            _ => None,
+        };
+        if let Some((set, rb)) = ts_pair {
+            let view0 = frame_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass0 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("forma-gpu-ts-open"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view0,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: std::num::NonZeroU32::new(1),
+            });
+            pass0.write_timestamp(&set, 0);
+            drop(pass0);
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                frame_tex.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view1 = frame_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut pass1 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("forma-gpu-ts-close"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view1,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: std::num::NonZeroU32::new(1),
+            });
+            pass1.write_timestamp(&set, 1);
+            drop(pass1);
+            encoder.resolve_query_set(&set, 0..2, &rb, 0);
+        } else {
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                frame_tex.texture.as_image_copy(),
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.queue.submit([encoder.finish()]);
         frame_tex.present();
+        let gpu_time_ns = match (
+            self.timestamp_set.as_ref(),
+            self.timestamp_readback.as_ref(),
+        ) {
+            (Some(_), Some(rb)) => self.read_timestamp_ns(rb),
+            _ => 0,
+        };
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
-            gpu_time_ns: 0,
+            gpu_time_ns,
         })
+    }
+
+    /// 读取最近一次解析的时间戳 delta 并换算纳秒(M8b;失败如实落 0)。
+    fn read_timestamp_ns(&self, rb: &wgpu::Buffer) -> u64 {
+        let period = f64::from(self.queue.get_timestamp_period());
+        let (tx, rx) = std::sync::mpsc::channel::<Result<(), wgpu::BufferAsyncError>>();
+        rb.slice(..8).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        // 轮询返回值只表达清理状态;映射回调已在 Wait 内触发,失败走下方 recv 分支。
+        let _poll_status = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if rx.recv().is_err() {
+            rb.unmap();
+            return 0;
+        }
+        let data = rb.get_mapped_range(..8);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&data[..8]);
+        drop(data);
+        rb.unmap();
+        let raw = u64::from_le_bytes(bytes);
+        let delta = raw.saturating_mul(1);
+        ((delta as f64) * period) as u64
     }
 
     /// 窗口尺寸变化时重建 surface 配置。
