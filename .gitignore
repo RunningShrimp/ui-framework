@@ -6,3 +6,4 @@ tests/e2e/out/
 
 # Harness 运行时状态(租约/工作树)
 .forma/
+.well-known/
