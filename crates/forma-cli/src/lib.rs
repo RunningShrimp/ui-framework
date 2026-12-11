@@ -589,8 +589,8 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::ArchLint => {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
-            let text = output.render();
-            let code = output.exit_code();
+            let text = arch_lint::render(&output);
+            let code = arch_lint::exit_code(&output);
             Ok((text, code))
         }
         Command::Metrics(config) => {

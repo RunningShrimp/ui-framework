@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+pub mod arch_gate;
 pub mod checkpoint;
 pub mod checkpoints;
 pub mod code_edit;
@@ -36,6 +37,10 @@ mod testsupport;
 pub mod worktree;
 pub mod worktree_tools;
 
+pub use arch_gate::{
+    ArchGateProvider, CheckArchCommand, CheckArchMode, TOOL_CHECK_ARCH,
+    execute as execute_check_arch,
+};
 pub use checkpoint::{
     CheckpointCommand, CheckpointProvider, TOOL_CHECKPOINT_CREATE, TOOL_CHECKPOINT_DIFF,
     TOOL_CHECKPOINT_LIST, TOOL_CHECKPOINT_RESTORE, execute as execute_checkpoint,

@@ -1,0 +1,429 @@
+//! `forma/check_arch` + arch-lint 规则核心(单源同构,ai-native §2.1)。
+//!
+//! 规范锚点:ai-native §2.3 族 4(check_arch 行)、AGENTS.md 红线 1/2/2b +
+//! 外部依赖登记表;详设 `docs/design/PHASE-8-HARNESS-CHECK-ARCH-M1.md`。
+//! 规则核心自 forma-cli/src/arch_lint.rs 下沉,CLI 变薄绑定复用同一实现。
+
+use std::path::{Path, PathBuf};
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use forma_kernel::extension::{
+    AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec, HitlApprovalProof, RiskTier,
+    require_hitl_approval,
+};
+use forma_kernel::{FormaError, PayloadValue};
+
+/// 违例上限(ai-native §2.3 族 4:≤ 50 项)。
+const MAX_VIOLATIONS: usize = 50;
+/// 输出字符硬顶(≤ 2,000 tok 量级护栏)。
+const MAX_OUTPUT_CHARS: usize = 2_000;
+
+/// `forma/check_arch` MCP 工具名。
+pub const TOOL_CHECK_ARCH: &str = "forma/check_arch";
+
+/// 依赖违例。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    /// 违例 crate。
+    pub crate_name: String,
+    /// 违例依赖名。
+    pub dep: String,
+    /// 规则代号(红线 1/2/2b)。
+    pub rule: &'static str,
+}
+
+/// 红线 1/2 三层的允许外部依赖(AGENTS.md 外部依赖登记表)。
+pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
+    match crate_name {
+        "forma-kernel" => Some(&[]),
+        "forma-layout" => Some(&["taffy"]),
+        "forma-text" => Some(&["parley", "ttf-parser"]),
+        "forma-design" => Some(&[]),
+        "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
+        "forma-engine" => Some(&[]),
+        _ => None,
+    }
+}
+
+/// 红线 1/2/2b 的允许 path 依赖。
+pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
+    match crate_name {
+        "forma-kernel" => Some(&[]),
+        "forma-layout" | "forma-text" | "forma-design" | "forma-render" => Some(&["forma-kernel"]),
+        "forma-engine" => Some(&["forma-kernel", "forma-layout", "forma-text"]),
+        _ => None,
+    }
+}
+
+/// 列出 workspace 的 crate 目录(含 Cargo.toml 者)。
+pub fn discover_crates(workspace_root: &Path) -> Vec<(String, PathBuf)> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(workspace_root.join("crates")) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let manifest = entry.path().join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        if let Some(name) = manifest_crate_name(&manifest) {
+            found.push((name, entry.path()));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// 读 `[package] name = "…"`。
+fn manifest_crate_name(manifest: &Path) -> Option<String> {
+    for line in std::fs::read_to_string(manifest).ok()?.lines() {
+        if let Some(name) = line
+            .strip_prefix("name = \"")
+            .and_then(|rest| rest.split('"').next())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// 抽取 `[dependencies]` 段的依赖名(path 或普通声明;跳过 target/dev 段)。
+pub fn dependency_names(manifest: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(manifest) else {
+        return Vec::new();
+    };
+    let mut deps = Vec::new();
+    let mut in_section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_section = line == "[dependencies]";
+            continue;
+        }
+        if !in_section || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, _)) = line.split_once('=') else {
+            continue;
+        };
+        deps.push(name.trim().to_owned());
+    }
+    deps
+}
+
+/// 校验单个 crate;`None` 白名单 = L6,M1 不校验。
+pub fn lint_crate(crate_name: &str, manifest: &Path) -> Vec<Violation> {
+    let Some(path_allow) = allowed_path_deps(crate_name) else {
+        return Vec::new();
+    };
+    let external_allow = allowed_externals(crate_name).unwrap_or(&[]);
+    let mut violations = Vec::new();
+    for dep in dependency_names(manifest) {
+        let is_path = dep.starts_with("forma-");
+        let rule = if is_path {
+            "red-1/2/2b"
+        } else {
+            "external-registry"
+        };
+        let allowed = if is_path { path_allow } else { external_allow };
+        if !allowed.contains(&dep.as_str()) {
+            violations.push(Violation {
+                crate_name: crate_name.to_owned(),
+                dep,
+                rule,
+            });
+        }
+    }
+    violations
+}
+
+/// 全 workspace 校验结果。
+pub struct ArchLintOutput {
+    /// 检查的 crate 数。
+    pub crates_checked: usize,
+    /// 违例(已按 crate 排序)。
+    pub violations: Vec<Violation>,
+}
+
+impl ArchLintOutput {
+    /// 渲染为人类可读输出(M1:上限 50 条 + 缩窄提示)。
+    #[must_use]
+    pub fn render(&self) -> String {
+        if self.violations.is_empty() {
+            return format!(
+                "arch-gate: clean ({} crates checked)\n",
+                self.crates_checked
+            );
+        }
+        let total = self.violations.len();
+        let shown = total.min(MAX_VIOLATIONS);
+        let mut text = String::new();
+        for v in &self.violations[..shown] {
+            text.push_str(&format!(
+                "- {}: dep `{}` violates {}\n",
+                v.crate_name, v.dep, v.rule
+            ));
+        }
+        if total > shown {
+            text.push_str(&format!(
+                "truncated: {total} -> {shown}; narrow_hint: \"传 path 收紧单 crate 或先修前 50 条\"\n"
+            ));
+        }
+        text.push_str(&format!("arch-gate: {total} violations\n"));
+        text
+    }
+
+    /// 按 2,000 字符硬顶整行截断。
+    #[must_use]
+    pub fn render_capped(&self) -> String {
+        let mut text = self.render();
+        if text.chars().count() > MAX_OUTPUT_CHARS {
+            let cut: String = text.chars().take(MAX_OUTPUT_CHARS).collect();
+            let boundary = cut.rfind('\n').unwrap_or(cut.len());
+            text = format!(
+                "{}…(truncated at {} chars)\n",
+                &cut[..boundary],
+                MAX_OUTPUT_CHARS
+            );
+        }
+        text
+    }
+}
+
+/// 扫描 workspace 并校验(核心;CLI 与 MCP 共用)。
+///
+/// # Errors
+/// workspace 根无 `crates/` 时报 invalid(usage 语义)。
+pub fn run_arch_scan(workspace_root: &Path) -> Result<ArchLintOutput, FormaError> {
+    let crates = discover_crates(workspace_root);
+    if crates.is_empty() {
+        return Err(invalid("no crates found under crates/"));
+    }
+    let mut violations = Vec::new();
+    for (name, dir) in &crates {
+        violations.extend(lint_crate(name, &dir.join("Cargo.toml")));
+    }
+    Ok(ArchLintOutput {
+        crates_checked: crates.len(),
+        violations,
+    })
+}
+
+fn invalid(message: &str) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: message.to_owned(),
+    }
+}
+
+/// `forma/check_arch` 命令(ai-native §2.3 族 4)。
+#[derive(Clone, Debug)]
+pub struct CheckArchCommand {
+    /// 仓库根(绝对路径)。
+    pub repo: String,
+    /// "diff"(默认)或 "audit";M1 两态同一扫描,diff 范围收紧延后 M2。
+    pub mode: CheckArchMode,
+}
+
+/// 门禁模式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckArchMode {
+    /// 默认:对比式门禁(M1 与 audit 同口径)。
+    Diff,
+    /// 全量审计。
+    Audit,
+}
+
+fn command_from_call(call: &AgentToolCall) -> Result<CheckArchCommand, FormaError> {
+    let PayloadValue::Map(map) = &call.payload else {
+        return Err(invalid("check_arch expects an object payload"));
+    };
+    let repo = match map.get("repo") {
+        Some(PayloadValue::Str(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+        _ => return Err(invalid("repo must be a non-empty absolute path")),
+    };
+    let mode = match map.get("mode") {
+        None => CheckArchMode::Diff,
+        Some(PayloadValue::Str(s)) if s == "diff" => CheckArchMode::Diff,
+        Some(PayloadValue::Str(s)) if s == "audit" => CheckArchMode::Audit,
+        Some(other) => {
+            return Err(invalid(&format!(
+                "mode must be \"diff\" or \"audit\", got {other:?}"
+            )));
+        }
+    };
+    Ok(CheckArchCommand { repo, mode })
+}
+
+/// 执行 `forma/check_arch`。
+///
+/// # Errors
+/// repo 不存在、无 `crates/` 目录或 mode 非法时报 invalid。
+pub fn execute(command: &CheckArchCommand) -> Result<String, FormaError> {
+    let root = Path::new(command.repo.as_str());
+    if !root.is_dir() {
+        return Err(invalid("repo must be an existing directory"));
+    }
+    let output = run_arch_scan(root)?;
+    Ok(output.render_capped())
+}
+
+/// `forma/check_arch` 工具提供者(ReadOnly)。
+#[derive(Clone, Copy, Debug)]
+pub struct ArchGateProvider;
+
+impl AgentToolProvider for ArchGateProvider {
+    fn list_tools(&self) -> Vec<AgentToolSpec> {
+        vec![AgentToolSpec {
+            name: TOOL_CHECK_ARCH.to_string(),
+            description: String::from(
+                "执行垂直切片边界门禁(红线 1/2/2b + 外部依赖登记对拍);mode=diff(默认)或 audit,输出违例清单与缩窄提示",
+            ),
+            input_schema: String::from(
+                "{\"type\":\"object\",\"properties\":{\
+                 \"repo\":{\"type\":\"string\",\"description\":\"仓库根绝对路径\"},\
+                 \"mode\":{\"type\":\"string\",\"enum\":[\"diff\",\"audit\"]}},\
+                 \"required\":[\"repo\"]}",
+            ),
+            risk_tier: RiskTier::ReadOnly,
+        }]
+    }
+
+    fn execute_tool(
+        &self,
+        call: &AgentToolCall,
+        approval: Option<HitlApprovalProof>,
+    ) -> Result<AgentToolResult, FormaError> {
+        let command = command_from_call(call)?;
+        require_hitl_approval(RiskTier::ReadOnly, &call.tool, approval.as_ref())?;
+        let text = execute(&command)?;
+        Ok(AgentToolResult {
+            output: PayloadValue::Str(text),
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn write_manifest(dir: &Path, text: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(&manifest, text).unwrap();
+        manifest
+    }
+
+    #[test]
+    fn clean_workspace_passes() {
+        let output = run_arch_scan(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .as_path(),
+        )
+        .expect("workspace");
+        assert!(
+            output.violations.is_empty(),
+            "real workspace must be clean: {:?}",
+            output.violations
+        );
+    }
+
+    #[test]
+    fn kernel_external_dependency_is_a_violation() {
+        let dir = std::env::temp_dir().join("forma-arch-gate-kernel");
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-kernel\"\n\n[dependencies]\nserde = \"1\"\n",
+        );
+        let violations = lint_crate("forma-kernel", &manifest);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].dep, "serde");
+        assert_eq!(violations[0].rule, "external-registry");
+    }
+
+    #[test]
+    fn engine_dependency_on_render_is_a_violation() {
+        let dir = std::env::temp_dir().join("forma-arch-gate-engine");
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-engine\"\n\n[dependencies]\nforma-render = { path = \"../forma-render\" }\n",
+        );
+        let violations = lint_crate("forma-engine", &manifest);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].rule, "red-1/2/2b");
+    }
+
+    #[test]
+    fn execute_clean_repo_reports_crate_count() {
+        let root = std::env::temp_dir().join("forma-arch-gate-clean");
+        std::fs::create_dir_all(root.join("crates/demo")).unwrap();
+        write_manifest(
+            &root.join("crates/demo"),
+            "[package]\nname = \"demo-app\"\n\n[dependencies]\nanyhow = \"1\"\n",
+        );
+        let command = CheckArchCommand {
+            repo: root.to_string_lossy().into_owned(),
+            mode: CheckArchMode::Diff,
+        };
+        let text = execute(&command).unwrap();
+        assert!(
+            text.contains("arch-gate: clean (1 crates checked)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn execute_rejects_bad_mode() {
+        let payload = PayloadValue::Map(
+            [
+                (
+                    "repo".to_owned(),
+                    PayloadValue::Str(env!("CARGO_MANIFEST_DIR").to_owned()),
+                ),
+                ("mode".to_owned(), PayloadValue::Str("patch".to_owned())),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let call = AgentToolCall {
+            tool: TOOL_CHECK_ARCH.to_owned(),
+            payload,
+        };
+        let error = command_from_call(&call).unwrap_err();
+        assert!(error.to_string().contains("diff"), "{error}");
+    }
+
+    #[test]
+    fn render_truncates_over_cap() {
+        let violations: Vec<Violation> = (0..60)
+            .map(|i| Violation {
+                crate_name: format!("forma-kernel-{i}"),
+                dep: "serde".to_owned(),
+                rule: "external-registry",
+            })
+            .collect();
+        let output = ArchLintOutput {
+            crates_checked: 60,
+            violations,
+        };
+        let text = output.render_capped();
+        // 50 行渲染已超 2000 字符硬顶,字符截断优先于条数截断行(ai-native §2.3 ≤2000 tok 语义)。
+        assert!(text.contains("truncated at 2000 chars"), "{text}");
+        assert!(text.chars().count() <= MAX_OUTPUT_CHARS + 64);
+    }
+
+    #[test]
+    fn usage_error_when_no_crates_dir() {
+        let root = std::env::temp_dir().join("forma-arch-gate-empty");
+        std::fs::create_dir_all(&root).unwrap();
+        let command = CheckArchCommand {
+            repo: root.to_string_lossy().into_owned(),
+            mode: CheckArchMode::Audit,
+        };
+        let error = execute(&command).unwrap_err();
+        assert!(error.to_string().contains("no crates"), "{error}");
+    }
+}
