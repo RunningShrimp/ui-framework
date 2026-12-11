@@ -5,6 +5,7 @@
 //! 性能判定在 [`bench`],都与 MCP 工具面共用同一 Rust 函数,避免两套行为漂移。
 //! 退出码对齐 ai-native §2.4 确定性退出码表(规范禁止子命令自创冲突状态码)。
 
+pub mod agents;
 pub mod arch_lint;
 pub mod audit;
 pub mod audit_matrix;
@@ -112,6 +113,9 @@ pub enum Command {
     /// AI-native §4.5 对抗性回归套件(Tier 3 门禁;
     /// `forma injection --check`,详设 PHASE-8-INJECTION-SUITE-M1.md)。
     Injection(injection::InjectionConfig),
+    /// ai-native §7.2 `AGENTS.md` 字符预算告警门
+    /// (`forma agents --check [--strict]`,详设 PHASE-8-AGENTS-CONTRACT-M1.md)。
+    Agents(agents::AgentsConfig),
 }
 
 /// 解析后的完整调用。
@@ -296,6 +300,26 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Injection(injection::InjectionConfig),
+            })
+        }
+        Some("agents") => {
+            let mut check = false;
+            let mut strict = false;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--check" => check = true,
+                    "--strict" => strict = true,
+                    other => {
+                        return Err(CliError::usage(&format!("unknown agents flag: {other}")));
+                    }
+                }
+            }
+            if !check {
+                return Err(CliError::usage("agents requires --check"));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Agents(agents::AgentsConfig { strict }),
             })
         }
         Some("arch-lint") => {
@@ -797,6 +821,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Injection(config) => {
             let (text, code) = injection::run_injection(&config)?;
+            Ok((text, code))
+        }
+        Command::Agents(config) => {
+            let (text, code) = agents::run_agents(&config)?;
             Ok((text, code))
         }
         Command::Dev(config) => {
