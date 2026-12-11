@@ -10,6 +10,7 @@
 
 pub mod actions;
 pub mod audit;
+pub mod genui;
 pub mod governance;
 pub mod http;
 mod overlay;
@@ -21,6 +22,10 @@ pub mod ws;
 pub use actions::{ActionHandler, UiActionRegistry};
 pub use audit::{
     ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
+};
+pub use genui::{
+    GENUI_SCHEMA, GenUiCatalog, MAX_GENUI_DEPTH, MAX_GENUI_NODES, payload_from_json,
+    validate_document,
 };
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,

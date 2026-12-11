@@ -13,6 +13,7 @@ pub mod check;
 pub mod dev;
 pub mod docs;
 pub mod fix;
+pub mod genui;
 pub mod inspect;
 pub mod mcp_serve;
 pub mod metrics;
@@ -104,6 +105,9 @@ pub enum Command {
     Test(test_runner::TestConfig),
     /// ai-native L261:六指标聚合与并发门禁核算(详设 PHASE-7-CLI-METRICS-M1.md)。
     Metrics(metrics::MetricsConfig),
+    /// ai-native §4.5③:GenUI 白名单沙箱文档校验
+    /// (`forma genui --check <file>`,详设 PHASE-8-GENUI-CATALOG-M1.md)。
+    Genui(genui::GenuiConfig),
 }
 
 /// 解析后的完整调用。
@@ -246,6 +250,30 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Docs(config),
+            })
+        }
+        Some("genui") => {
+            let mut config = genui::GenuiConfig { path: None };
+            let flags: Vec<String> = iter.by_ref().cloned().collect();
+            // flags 已收集,按下标遍历取路径参数(iter 已耗尽)。
+            let mut idx = 0;
+            while idx < flags.len() {
+                let flag = flags[idx].clone();
+                idx += 1;
+                match flag.as_str() {
+                    "--check" => {
+                        let path = flags
+                            .get(idx)
+                            .ok_or_else(|| CliError::usage("--check requires a path argument"))?;
+                        idx += 1;
+                        config.path = Some(std::path::PathBuf::from(path));
+                    }
+                    other => return Err(CliError::usage(&format!("unknown genui flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Genui(config),
             })
         }
         Some("arch-lint") => {
@@ -740,6 +768,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         Command::Docs(config) => {
             let outcome = docs::run_docs(&config)?;
             Ok((outcome.text, outcome.exit))
+        }
+        Command::Genui(config) => {
+            let (text, code) = genui::run_genui(&config)?;
+            Ok((text, code))
         }
         Command::Dev(config) => {
             // 响应经 transport 直写 stdout;进程输出为空,EOF 后干净退出。
