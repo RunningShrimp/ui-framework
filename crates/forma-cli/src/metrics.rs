@@ -17,6 +17,8 @@ pub struct MetricsConfig {
     pub format_md: bool,
     /// `--check-parallel-gate`(§6.4 核算)。
     pub check_parallel_gate: bool,
+    /// `triage` 二级命令的分诊信号(§6.3;非 None 时执行 triage 而非 report)。
+    pub triage_signal: Option<crate::triage::TriageSignal>,
 }
 
 impl Default for MetricsConfig {
@@ -25,6 +27,7 @@ impl Default for MetricsConfig {
             window_days: 14,
             format_md: false,
             check_parallel_gate: false,
+            triage_signal: None,
         }
     }
 }

@@ -22,6 +22,7 @@ pub mod mcp_serve;
 pub mod metrics;
 pub mod ratchet;
 pub mod test_runner;
+pub mod triage;
 
 use std::path::PathBuf;
 
@@ -460,14 +461,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         }
         Some("metrics") => {
             let Some(sub) = iter.by_ref().next() else {
-                return Err(CliError::usage("metrics needs a subcommand (report)"));
+                return Err(CliError::usage(
+                    "metrics needs a subcommand (report|triage)",
+                ));
             };
-            if sub != "report" {
-                return Err(CliError::usage(&format!(
-                    "unknown metrics subcommand: {sub}"
-                )));
+            let config = match sub.as_str() {
+                "report" => parse_metrics(iter)?,
+                "triage" => parse_triage(iter)?,
+                other => {
+                    return Err(CliError::usage(&format!(
+                        "unknown metrics subcommand: {other}"
+                    )));
+                }
+            };
+            if sub == "triage" && config.triage_signal.is_none() {
+                return Err(CliError::usage("metrics triage requires --signal"));
             }
-            let config = parse_metrics(iter)?;
             Ok(Invocation {
                 repo,
                 command: Command::Metrics(config),
@@ -503,11 +512,11 @@ fn parse_metrics<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<metrics::MetricsConfig, CliError> {
     let mut config = metrics::MetricsConfig::default();
-    let flags: Vec<String> = iter.by_ref().cloned().collect();
-    for flag in flags {
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
         match flag.as_str() {
             "--window" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--window needs 14d|30d"));
                 };
                 let days = raw
@@ -517,7 +526,7 @@ fn parse_metrics<'a>(
                 config.window_days = days;
             }
             "--format" => {
-                let Some(raw) = iter.next() else {
+                let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--format needs json|md"));
                 };
                 config.format_md = match raw.as_str() {
@@ -529,6 +538,33 @@ fn parse_metrics<'a>(
                 };
             }
             "--check-parallel-gate" => config.check_parallel_gate = true,
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    Ok(config)
+}
+
+/// 解析 `metrics triage` 旗标(`--signal`/`--json`)。
+fn parse_triage<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<metrics::MetricsConfig, CliError> {
+    // triage 缺省 Markdown;--json 才切 JSON(report 与此相反,互不影响)。
+    let mut config = metrics::MetricsConfig {
+        format_md: true,
+        ..metrics::MetricsConfig::default()
+    };
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
+        match flag.as_str() {
+            "--signal" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--signal needs a triage signal"));
+                };
+                let signal = triage::TriageSignal::from_flag(&raw)
+                    .ok_or_else(|| CliError::usage(&format!("unknown triage signal: {raw}")))?;
+                config.triage_signal = Some(signal);
+            }
+            "--json" => config.format_md = false,
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
     }
@@ -840,6 +876,13 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((text, code))
         }
         Command::Metrics(config) => {
+            if let Some(signal) = config.triage_signal {
+                let triage_config = triage::TriageConfig {
+                    signal: Some(signal),
+                    json: !config.format_md,
+                };
+                return triage::run_triage(&triage_config);
+            }
             let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
             let agg = metrics::aggregate(&records);
             let gate = metrics::check_parallel_gate(None, true);
