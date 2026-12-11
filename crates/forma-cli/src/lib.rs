@@ -93,8 +93,9 @@ pub enum Command {
     /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
     McpServe(mcp_serve::McpServeConfig),
     /// 架构红线校验(`forma arch-lint`,AGENTS.md 红线 1/2/2b);
-    /// `--baseline` 启用棘轮水位线对拍(ai-native §3.4 M1)。
-    ArchLint(Option<std::path::PathBuf>),
+    /// `--baseline` 启用棘轮水位线对拍;`--ratchet-tighten` 配合 `--apply`
+    /// 自动收紧写回(ai-native §3.4 M1/M2)。
+    ArchLint(Option<std::path::PathBuf>, bool, bool),
     /// ai-native L262:按废弃规则执行确定性迁移(详设 PHASE-7-CLI-FIX-M1.md)。
     Fix(fix::FixConfig),
     /// ai-native L253:编辑后内环快检(详设 PHASE-7-CLI-CHECK-M1.md)。
@@ -199,6 +200,8 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         }
         Some("arch-lint") => {
             let mut baseline: Option<std::path::PathBuf> = None;
+            let mut tighten = false;
+            let mut apply = false;
             while let Some(flag) = iter.by_ref().next() {
                 match flag.as_str() {
                     "--baseline" => {
@@ -207,12 +210,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                         };
                         baseline = Some(std::path::PathBuf::from(raw));
                     }
+                    "--ratchet-tighten" => tighten = true,
+                    "--apply" => apply = true,
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
             }
+            if tighten && !apply {
+                // §3.4 机制 2:收紧只经 --apply 落盘,预演旗标暂不提供。
+                return Err(CliError::usage("--ratchet-tighten requires --apply"));
+            }
+            if apply && baseline.is_none() {
+                return Err(CliError::usage("--apply requires --baseline"));
+            }
             Ok(Invocation {
                 repo,
-                command: Command::ArchLint(baseline),
+                command: Command::ArchLint(baseline, tighten, apply),
             })
         }
         Some("mcp") => {
@@ -614,13 +626,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             };
             Ok((output.clone(), audit::exit_code(&output)))
         }
-        Command::ArchLint(baseline) => {
+        Command::ArchLint(baseline, tighten, apply) => {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
             if let Some(path) = baseline {
                 let baseline = ratchet::load_baseline(&path)?;
                 let verdict = ratchet::check(&output, &baseline);
                 let mut text = arch_lint::render(&output);
                 text.push_str(&ratchet::render(&verdict));
+                if tighten && apply {
+                    text.push_str(&ratchet::tighten_apply(&baseline, &verdict, &path)?);
+                }
                 return Ok((text, ratchet::exit_code(&verdict)));
             }
             let text = arch_lint::render(&output);
