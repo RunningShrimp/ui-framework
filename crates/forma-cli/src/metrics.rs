@@ -286,6 +286,115 @@ pub fn snapshot_warnings(bench: Option<&BenchRunSnapshot>, now_unix: f64) -> Vec
     }
 }
 
+/// 元环分诊阈值:单任务步数中位数上限(ai-native §5.3 max_steps=25)。
+pub const TRIAGE_MAX_STEPS_MEDIAN: u64 = 25;
+/// 元环分诊阈值:单任务 token 中位数上限(ai-native §5.3 预算 120k)。
+pub const TRIAGE_MAX_TOKENS_MEDIAN: u64 = 120_000;
+/// 元环分诊阈值:自愈均值上限(ai-native §5.3 自愈熔断 3 次;均值 2 = 熔断前预警)。
+pub const TRIAGE_MAX_MEAN_SELF_HEALS: f64 = 2.0;
+/// 元环分诊最小样本:有效记录低于此数一律判 insufficient,防小样本误报(§6.3 防过约束)。
+pub const TRIAGE_MIN_SAMPLE: usize = 3;
+
+/// 一条 §6.3 分诊行:异常信号 → 根因假设 → 确定性修正动作。
+/// 根因/动作文案取自 `crate::triage::triage` 的同一张矩阵表(PHASE-8-META-TRIAGE-M1),
+/// 本模块只做遥测自动检测,不另设第二套口径。
+#[derive(Debug, PartialEq)]
+pub struct TriageRow {
+    /// 信号名(kebab-case):step_spike / token_spike / self_heal_storm。
+    pub signal: &'static str,
+    /// 优先根因假设(§6.3 第二列;取自手工查表矩阵)。
+    pub hypothesis: String,
+    /// 确定性修正动作(§6.3 第三列;多动作用 "; " 连接)。
+    pub action: String,
+}
+
+fn matrix_row(signal: crate::triage::TriageSignal) -> (String, String) {
+    let entry = crate::triage::triage(signal);
+    (entry.hypothesis.to_owned(), entry.actions.join("; "))
+}
+
+/// 元环分诊结果(PHASE-8-METRICS-TRIAGE-M1)。`insufficient` 列出仓库内
+/// 不可判定的 §6.3 矩阵行(零幻觉:无数据源不猜不报)。
+#[derive(Debug, Default, PartialEq)]
+pub struct TriageReport {
+    /// 触发的分诊告警行(仓库内可判定信号)。
+    pub alerts: Vec<TriageRow>,
+    /// 仓库内不可判定的 §6.3 矩阵行(零幻觉:无数据源不猜不报)。
+    pub insufficient: Vec<&'static str>,
+}
+
+fn median(values: &mut [u64]) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    Some(values[values.len() / 2])
+}
+
+/// §6.3 元环分诊矩阵的仓库内可判定子集:步数/token 中位数与自愈均值,
+/// 全部来自 commit trailer 遥测(§6.1 契约),纯函数、确定性。
+pub fn triage(records: &[TelemetryRecord]) -> TriageReport {
+    let mut steps = Vec::new();
+    let mut tokens = Vec::new();
+    let mut heals = Vec::new();
+    for rec in records {
+        if !rec.agent_authored {
+            continue;
+        }
+        if let Some(v) = rec.steps {
+            steps.push(v);
+        }
+        if let Some(v) = rec.tokens {
+            tokens.push(v);
+        }
+        if let Some(v) = rec.self_heals {
+            heals.push(v);
+        }
+    }
+    if steps.len() < TRIAGE_MIN_SAMPLE {
+        return TriageReport {
+            alerts: Vec::new(),
+            insufficient: vec![
+                "DER (需 issue tracker)",
+                "HCE (需对照评测)",
+                "VT (需 PR 时间线)",
+                "Churn14d (需 git blame)",
+                "Pass@1 (需 FormaBench)",
+            ],
+        };
+    }
+    let mut alerts = Vec::new();
+    if median(steps.as_mut_slice()).is_some_and(|m| m > TRIAGE_MAX_STEPS_MEDIAN) {
+        let (hypothesis, action) = matrix_row(crate::triage::TriageSignal::OverConstraint);
+        alerts.push(TriageRow {
+            signal: "step_spike",
+            hypothesis,
+            action,
+        });
+    }
+    if median(tokens.as_mut_slice()).is_some_and(|m| m > TRIAGE_MAX_TOKENS_MEDIAN) {
+        let (hypothesis, action) = matrix_row(crate::triage::TriageSignal::Pass1DownTrrStable);
+        alerts.push(TriageRow {
+            signal: "token_spike",
+            hypothesis,
+            action,
+        });
+    }
+    let mean_heals = heals.iter().sum::<u64>() as f64 / heals.len() as f64;
+    if mean_heals >= TRIAGE_MAX_MEAN_SELF_HEALS {
+        alerts.push(TriageRow {
+            signal: "self_heal_storm",
+            hypothesis: "Doer 反复触碰同错误指纹,接近自愈熔断".to_owned(),
+            action: "同指纹 x2 触发 Escalation Brief(§5.4);Reviewer 清单补契约一致性核验"
+                .to_owned(),
+        });
+    }
+    TriageReport {
+        alerts,
+        insufficient: Vec::new(),
+    }
+}
+
 /// `forma metrics promote` 核心棘轮:判定 → 棘轮 → 仅变化时落盘。
 /// 返回 `(new_level, judged_level, changed)`。
 pub fn promote_gate(
@@ -458,6 +567,7 @@ pub fn render_json(
     bench: Option<&BenchRunSnapshot>,
     gate_level: Option<&str>,
     warnings: &[String],
+    triage_report: &TriageReport,
 ) -> String {
     let (pass1, pass1_source) = match bench {
         Some(b) => match b.pass1 {
@@ -479,8 +589,9 @@ pub fn render_json(
         .map(|w| format!("\"{w}\""))
         .collect::<Vec<_>>()
         .join(",");
+    let triage_json = render_triage_json(triage_report);
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}]}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -504,6 +615,30 @@ fn render_list(items: &[&str]) -> String {
         .join(",")
 }
 
+/// 分诊段 JSON(PHASE-8-METRICS-TRIAGE-M1)。
+fn render_triage_json(report: &TriageReport) -> String {
+    let alerts = report
+        .alerts
+        .iter()
+        .map(|row| {
+            format!(
+                "{{\"signal\":\"{}\",\"hypothesis\":\"{}\",\"action\":\"{}\"}}",
+                row.signal, row.hypothesis, row.action
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let insufficient = report
+        .insufficient
+        .iter()
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"alerts\":[{alerts}],\"insufficient\":[{insufficient}],\"thresholds\":{{\"max_steps_median\":{TRIAGE_MAX_STEPS_MEDIAN},\"max_tokens_median\":{TRIAGE_MAX_TOKENS_MEDIAN},\"max_mean_self_heals\":{TRIAGE_MAX_MEAN_SELF_HEALS},\"min_sample\":{TRIAGE_MIN_SAMPLE}}}}}"
+    )
+}
+
 /// markdown 渲染。
 pub fn render_md(
     agg: &TelemetryAggregate,
@@ -511,6 +646,7 @@ pub fn render_md(
     bench: Option<&BenchRunSnapshot>,
     gate_level: Option<&str>,
     warnings: &[String],
+    triage_report: &TriageReport,
 ) -> String {
     let pass1_line = match bench.and_then(|b| b.pass1) {
         Some(v) => {
@@ -541,6 +677,22 @@ pub fn render_md(
         for w in warnings {
             out.push_str(&format!("- WARN: {w}\n"));
         }
+    }
+    // 元环分诊段(PHASE-8-METRICS-TRIAGE-M1):有告警才展开;insufficient 恒列,
+    // 声明仓库内不可判定的 §6.3 矩阵行(零幻觉)。
+    if !triage_report.alerts.is_empty() {
+        out.push_str("\n## 元环分诊(§6.3)\n\n");
+        for row in &triage_report.alerts {
+            out.push_str(&format!(
+                "- {}:\n  - 根因假设: {}\n  - 修正动作: {}\n",
+                row.signal, row.hypothesis, row.action
+            ));
+        }
+    }
+    if !triage_report.insufficient.is_empty() {
+        out.push_str("- INSUFFICIENT: ");
+        out.push_str(&triage_report.insufficient.join("; "));
+        out.push('\n');
     }
     out
 }
@@ -579,13 +731,13 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, None, &[]);
+        let json = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate, None, None, &[]);
+        let md = render_md(&agg, &gate, None, None, &[], &TriageReport::default());
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -732,6 +884,7 @@ mod tests {
             Some(&bench),
             None,
             &[],
+            &TriageReport::default(),
         );
         assert!(json.contains(r#""pass1":0.75,"#));
         assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
@@ -750,6 +903,7 @@ mod tests {
             None,
             None,
             &[],
+            &TriageReport::default(),
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
@@ -924,11 +1078,11 @@ mod tests {
     fn report_json_emits_persisted_gate_level() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, Some("L1"), &[]);
+        let json = render_json(&agg, &gate, None, Some("L1"), &[], &TriageReport::default());
         assert!(json.contains(r#""gate_level":"L1""#));
-        let none = render_json(&agg, &gate, None, None, &[]);
+        let none = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
         assert!(none.contains(r#""gate_level":null"#));
-        let md = render_md(&agg, &gate, None, Some("L2"), &[]);
+        let md = render_md(&agg, &gate, None, Some("L2"), &[], &TriageReport::default());
         assert!(md.contains("gate_level: L2"));
     }
 
@@ -950,6 +1104,7 @@ mod tests {
             Some(&bench),
             None,
             &[],
+            &TriageReport::default(),
         );
         assert!(md.contains(
             "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"
@@ -966,15 +1121,95 @@ mod tests {
             failed: vec![],
             unknown: vec![],
         };
-        let json = render_json(&agg, &gate, None, None, &warns);
+        let json = render_json(&agg, &gate, None, None, &warns, &TriageReport::default());
         assert!(json.contains("\"warnings\":[\"snapshot stale"));
-        let md = render_md(&agg, &gate, None, None, &warns);
+        let md = render_md(&agg, &gate, None, None, &warns, &TriageReport::default());
         assert!(md.contains("## 证据诊断"));
         assert!(md.contains("- WARN: snapshot stale"));
         // 无警告时干净输出
-        let md_clean = render_md(&agg, &gate, None, None, &[]);
+        let md_clean = render_md(&agg, &gate, None, None, &[], &TriageReport::default());
         assert!(!md_clean.contains("证据诊断"));
-        let json_clean = render_json(&agg, &gate, None, None, &[]);
+        let json_clean = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
         assert!(json_clean.contains("\"warnings\":[]"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod triage_tests {
+    use super::*;
+
+    fn rec(steps: u64, tokens: u64, heals: u64) -> TelemetryRecord {
+        TelemetryRecord {
+            session: Some(format!("sess-{steps}-{tokens}-{heals}")),
+            agent_authored: true,
+            steps: Some(steps),
+            tokens: Some(tokens),
+            self_heals: Some(heals),
+            audit_passed: None,
+        }
+    }
+
+    #[test]
+    fn triage_quiet_when_budgets_respected() {
+        let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 0)).collect();
+        let report = triage(&records);
+        assert!(report.alerts.is_empty());
+        assert!(report.insufficient.is_empty());
+    }
+
+    #[test]
+    fn triage_flags_step_and_token_spikes_from_matrix_table() {
+        let mut records: Vec<_> = (0..3).map(|_| rec(50, 200_000, 0)).collect();
+        records.push(rec(10, 30_000, 0));
+        let report = triage(&records);
+        let signals: Vec<_> = report.alerts.iter().map(|a| a.signal).collect();
+        assert_eq!(signals, ["step_spike", "token_spike"]);
+        // 文案必须来自手工查表模块的同一张矩阵(PHASE-8-META-TRIAGE-M1)。
+        assert_eq!(
+            report.alerts[0].hypothesis,
+            crate::triage::triage(crate::triage::TriageSignal::OverConstraint).hypothesis
+        );
+        assert_eq!(
+            report.alerts[1].hypothesis,
+            crate::triage::triage(crate::triage::TriageSignal::Pass1DownTrrStable).hypothesis
+        );
+    }
+
+    #[test]
+    fn triage_flags_self_heal_storm() {
+        let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 2)).collect();
+        let report = triage(&records);
+        assert_eq!(report.alerts.len(), 1);
+        assert_eq!(report.alerts[0].signal, "self_heal_storm");
+    }
+
+    #[test]
+    fn triage_insufficient_below_min_sample() {
+        let records: Vec<_> = (0..2).map(|_| rec(90, 300_000, 3)).collect();
+        let report = triage(&records);
+        assert!(report.alerts.is_empty());
+        assert_eq!(report.insufficient.len(), 5);
+    }
+
+    #[test]
+    fn render_outputs_embed_triage() {
+        let records: Vec<_> = (0..4).map(|_| rec(50, 30_000, 0)).collect();
+        let report = triage(&records);
+        let agg = aggregate(&records);
+        let gate = check_parallel_gate(None, true);
+        let json = render_json(&agg, &gate, None, None, &[], &report);
+        assert!(json.contains(r#""triage":{"alerts":[{"signal":"step_spike""#));
+        assert!(json.contains(r#""thresholds":{"max_steps_median":25"#));
+        let md = render_md(&agg, &gate, None, None, &[], &report);
+        assert!(md.contains("## 元环分诊(§6.3)"));
+        assert!(md.contains("- step_spike:"));
+        // insufficient 恒列(零幻觉)。
+        let clean = TriageReport {
+            alerts: Vec::new(),
+            insufficient: vec!["DER (需 issue tracker)"],
+        };
+        let md_ins = render_md(&agg, &gate, None, None, &[], &clean);
+        assert!(md_ins.contains("- INSUFFICIENT: DER"));
     }
 }

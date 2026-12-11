@@ -182,6 +182,24 @@ impl GpuWindowBackend {
     /// 非 metal 目标指针无效 / adapter 或 device 请求失败 / renderer
     /// 创建失败 / surface 能力不支持 Rgba8Unorm 时返回 `FormaError`。
     pub fn attach(source: GpuSurfaceSource, width: u16, height: u16) -> Result<Self, FormaError> {
+        // 非 metal 目标:窗口呈现未支持,如实 Err。提前分派,避免不可达分支
+        // (Linux clippy 曾报 unreachable + unused,见 PHASE-7-RENDER-LADDER)。
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (source, width, height);
+            Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("窗口呈现当前仅支持 metal 目标"),
+            })
+        }
+
+        #[cfg(target_vendor = "apple")]
+        Self::attach_apple(source, width, height)
+    }
+
+    /// apple(metal)目标的真实装配路径(见 `attach` 的平台分派)。
+    #[cfg(target_vendor = "apple")]
+    fn attach_apple(source: GpuSurfaceSource, width: u16, height: u16) -> Result<Self, FormaError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             flags: wgpu::InstanceFlags::default(),
@@ -191,8 +209,7 @@ impl GpuWindowBackend {
         });
 
         // ADR-011「M5 补充」受控 unsafe:指针由平台 ffi 产生并保证有效。
-        // 非 metal 目标编译为占位 Err 分支(see cfg below)。
-        #[cfg(target_vendor = "apple")]
+        // 非 metal 目标已在 `attach` 提前返回,不再走此路径。
         let surface = {
             if source.calayer_ptr == 0 {
                 return Err(FormaError::CapabilityDenied {
@@ -210,14 +227,6 @@ impl GpuWindowBackend {
                     reason: format!("surface 创建失败: {e}"),
                 }
             })?
-        };
-        #[cfg(not(target_vendor = "apple"))]
-        let surface = {
-            let _ = source;
-            return Err(FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: String::from("窗口呈现当前仅支持 metal 目标"),
-            });
         };
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
