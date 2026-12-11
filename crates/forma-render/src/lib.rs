@@ -495,13 +495,27 @@ pub fn make_backend(
     height: u16,
     prefer_gpu: bool,
 ) -> Box<dyn forma_kernel::RenderBackend> {
+    make_backend_named(width, height, prefer_gpu).0
+}
+
+/// `make_backend` 的命名化版本:连同实际使用的后端名一起返回,
+/// 供诊断信封如实上报(适配器不可用即落 CPU 名,不谎报 GPU)。
+#[must_use]
+pub fn make_backend_named(
+    width: u16,
+    height: u16,
+    prefer_gpu: bool,
+) -> (Box<dyn forma_kernel::RenderBackend>, &'static str) {
     if cfg!(feature = "gpu") && prefer_gpu {
         #[cfg(feature = "gpu")]
         if let Ok(gpu) = gpu::GpuBackend::new(width, height) {
-            return Box::new(gpu);
+            return (Box::new(gpu), "vello_gpu_headless");
         }
     }
-    Box::new(CpuBackend::new(width, height))
+    (
+        Box::new(CpuBackend::new(width, height)),
+        "vello_cpu_headless",
+    )
 }
 
 #[cfg(test)]

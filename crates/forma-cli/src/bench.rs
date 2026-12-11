@@ -20,7 +20,6 @@ use std::time::Instant;
 use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, FramePhase, InsertPos, NodeId, ReactiveGraph};
 use forma_layout::{Dimension, FlexDirection, Overflow, Point, Size, Style};
-use forma_render::CpuBackend;
 use serde::{Deserialize, Serialize};
 
 use crate::{EXIT_OK, EXIT_PERF};
@@ -159,6 +158,8 @@ pub struct BenchConfig {
     pub scroll_frames: u32,
     /// 缩放阶段帧数。
     pub resize_frames: u32,
+    /// 请求 GPU 后端(ADR-011;等义 `FORMA_GPU=1`,适配器不可用自动落 CPU)。
+    pub gpu: bool,
 }
 
 impl Default for BenchConfig {
@@ -169,6 +170,7 @@ impl Default for BenchConfig {
             items: BENCH_ITEMS,
             scroll_frames: BENCH_SCROLL_FRAMES,
             resize_frames: BENCH_RESIZE_FRAMES,
+            gpu: false,
         }
     }
 }
@@ -840,6 +842,11 @@ fn l1_counters(engine: &FrameEngine) -> (u64, u64) {
     (stats.shape_hits, stats.shape_misses)
 }
 
+/// GPU 请求通道合并:CLI flag 或 `FORMA_GPU=1` 环境变量任一为真即请求(详设 §2)。
+fn prefer_gpu(config: &BenchConfig) -> bool {
+    config.gpu || forma_render::gpu_env_requested()
+}
+
 /// 一遍负载的度量。
 struct Run {
     metrics: Metrics,
@@ -855,7 +862,8 @@ fn measure_once(config: &BenchConfig, stopwatch: &mut dyn Stopwatch) -> Result<R
         width: VIEWPORT_W,
         height: VIEWPORT_H,
     });
-    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W as u16, VIEWPORT_H as u16));
+    engine.backend =
+        forma_render::make_backend(VIEWPORT_W as u16, VIEWPORT_H as u16, prefer_gpu(config));
     let mut list = VirtualList::new(&mut engine, config.items)?;
     let graph = ReactiveGraph::new();
     let _owner = graph.owner();
@@ -955,10 +963,12 @@ pub fn run_bench(
 
     // 校准参考负载(H4-BENCH-GATE §5):同进程先跑固定小负载,得机器速度标尺;
     // 时间类指标仍不进棘轮,`_norm` 列供人工对比两份 JSON 时抵消机器漂移。
+    // 标尺负载与主负载同后端,否则 GPU/CPU 混跑会扭曲归一化比率。
     let ref_config = BenchConfig {
         items: CAL_ITEMS,
         scroll_frames: CAL_SCROLL_FRAMES,
         resize_frames: CAL_RESIZE_FRAMES,
+        gpu: config.gpu,
         ..BenchConfig::default()
     };
     let ref_started = stopwatch.now_ns();
@@ -967,6 +977,11 @@ pub fn run_bench(
     let ref_frames = f64::from(CAL_SCROLL_FRAMES + CAL_RESIZE_FRAMES);
     let ref_ms_per_frame = ref_ns as f64 / 1_000.0 / ref_frames;
     let ref_load_us = ref_ms_per_frame * 1_000.0;
+
+    // 后端与名字只解析一次,信封如实上报实际后端(详设 §2;适配器不可用落 CPU 名)。
+    let backend_name =
+        forma_render::make_backend_named(VIEWPORT_W as u16, VIEWPORT_H as u16, prefer_gpu(config))
+            .1;
 
     let started = stopwatch.now_ns();
     let mut runs = Vec::with_capacity(BENCH_REPETITIONS as usize);
@@ -1020,7 +1035,7 @@ pub fn run_bench(
             resize_frames: config.resize_frames,
             scroll_px: BENCH_SCROLL_PX,
             viewport: String::from("800x600"),
-            backend: String::from("vello_cpu_headless"),
+            backend: String::from(backend_name),
             repetitions: BENCH_REPETITIONS,
         },
         metrics,
@@ -1216,6 +1231,7 @@ mod tests {
             items: 60,
             scroll_frames: 3,
             resize_frames: 2,
+            gpu: false,
         }
     }
 
@@ -1262,6 +1278,14 @@ mod tests {
             metrics,
             profile: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn gpu_flag_defaults_off_and_names_cpu_backend() {
+        let config = BenchConfig::default();
+        assert!(!config.gpu);
+        let (_, name) = forma_render::make_backend_named(8, 8, false);
+        assert_eq!(name, "vello_cpu_headless");
     }
 
     #[test]

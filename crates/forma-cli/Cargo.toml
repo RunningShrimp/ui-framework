@@ -17,5 +17,9 @@ forma-render = { path = "../forma-render" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[features]
+# ADR-011:`forma bench --gpu` 透传 GPU 后端;默认关,产物确定性不受影响。
+gpu = ["forma-render/gpu"]
+
 [lints]
 workspace = true
