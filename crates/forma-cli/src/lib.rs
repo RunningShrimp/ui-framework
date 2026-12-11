@@ -13,6 +13,7 @@ pub mod bench;
 pub mod check;
 pub mod dev;
 pub mod docs;
+pub mod escalate;
 pub mod fix;
 pub mod genui;
 pub mod injection;
@@ -116,6 +117,9 @@ pub enum Command {
     /// ai-native §7.2 `AGENTS.md` 字符预算告警门
     /// (`forma agents --check [--strict]`,详设 PHASE-8-AGENTS-CONTRACT-M1.md)。
     Agents(agents::AgentsConfig),
+    /// ai-native §5.4 有界人工升级简报
+    /// (`forma escalate`,详设 PHASE-8-ESCALATION-BRIEF-M1.md)。
+    Escalate(Box<escalate::EscalationConfig>),
 }
 
 /// 解析后的完整调用。
@@ -320,6 +324,71 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Agents(agents::AgentsConfig { strict }),
+            })
+        }
+        Some("escalate") => {
+            let mut config = escalate::EscalationConfig::default();
+            let mut reason_flag: Option<String> = None;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--task-id" => {
+                        config.task_id = iter
+                            .next()
+                            .map_or_else(String::new, std::string::ToString::to_string);
+                    }
+                    "--reason" => reason_flag = iter.next().map(std::string::ToString::to_string),
+                    "--fingerprint" => {
+                        config.fingerprint = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--checkpoint" => {
+                        config.checkpoint = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--steps" => config.steps = iter.next().and_then(|v| v.parse().ok()),
+                    "--tokens" => config.tokens = iter.next().and_then(|v| v.parse().ok()),
+                    "--elapsed" => config.elapsed_secs = iter.next().and_then(|v| v.parse().ok()),
+                    "--passed" => {
+                        if let Some(v) = iter.next() {
+                            config.passed.push(v.to_string());
+                        }
+                    }
+                    "--blocking" => {
+                        config.blocking = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--hypothesis" => {
+                        config.hypothesis = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--diff-stat" => {
+                        config.diff_stat = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--evidence" => {
+                        config.evidence = iter.next().map(std::string::ToString::to_string);
+                    }
+                    "--option" => {
+                        if let Some(v) = iter.next() {
+                            config.options.push(v.to_string());
+                        }
+                    }
+                    "--json" => config.json = true,
+                    "--artifact-dir" => {
+                        config.artifact_dir = iter.next().map(std::path::PathBuf::from);
+                    }
+                    other => {
+                        return Err(CliError::usage(&format!("unknown escalate flag: {other}")));
+                    }
+                }
+            }
+            config.reason = reason_flag
+                .as_deref()
+                .and_then(escalate::EscalationReason::from_flag);
+            // 旗标给了但值非法 ⇒ 参数错(exit 1),不是升级语义。
+            if reason_flag.is_some() && config.reason.is_none() {
+                return Err(CliError::usage(
+                    "unknown escalate --reason value (see PHASE-8-ESCALATION-BRIEF-M1)",
+                ));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Escalate(Box::new(config)),
             })
         }
         Some("arch-lint") => {
@@ -825,6 +894,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Agents(config) => {
             let (text, code) = agents::run_agents(&config)?;
+            Ok((text, code))
+        }
+        Command::Escalate(config) => {
+            let (text, code) = escalate::run_escalate(&config)?;
             Ok((text, code))
         }
         Command::Dev(config) => {
