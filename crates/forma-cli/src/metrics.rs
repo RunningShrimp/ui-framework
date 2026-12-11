@@ -261,6 +261,31 @@ pub fn merge_bench_snapshot(
     inputs
 }
 
+/// bench-run 快照诊断警告(仅信息面,不改数值回填语义;PHASE-8-METRICS-WARN-M1)。
+/// 缺失/损坏/时间不可信各给一条可操作提示;新鲜健康返回空表。
+pub fn snapshot_warnings(bench: Option<&BenchRunSnapshot>, now_unix: f64) -> Vec<String> {
+    let Some(snapshot) = bench else {
+        return vec![format!(
+            "bench snapshot missing or unreadable: {DEFAULT_BENCH_SNAPSHOT} (run bench-suite --run)"
+        )];
+    };
+    match parse_rfc3339_utc(&snapshot.saved_at) {
+        None => vec![format!(
+            "snapshot saved_at unparseable: {}",
+            snapshot.saved_at
+        )],
+        Some(ts) if ts > now_unix + 300.0 => vec![format!(
+            "snapshot in the future: saved_at {}",
+            snapshot.saved_at
+        )],
+        Some(ts) if now_unix - ts > BENCH_SNAPSHOT_MAX_AGE_H * 3600.0 => vec![format!(
+            "snapshot stale: saved_at {} exceeds {}h",
+            snapshot.saved_at, BENCH_SNAPSHOT_MAX_AGE_H
+        )],
+        Some(_) => Vec::new(),
+    }
+}
+
 /// `forma metrics promote` 核心棘轮:判定 → 棘轮 → 仅变化时落盘。
 /// 返回 `(new_level, judged_level, changed)`。
 pub fn promote_gate(
@@ -432,6 +457,7 @@ pub fn render_json(
     gate: &GateReport,
     bench: Option<&BenchRunSnapshot>,
     gate_level: Option<&str>,
+    warnings: &[String],
 ) -> String {
     let (pass1, pass1_source) = match bench {
         Some(b) => match b.pass1 {
@@ -448,8 +474,13 @@ pub fn render_json(
         Some(l) => format!("\"{l}\""),
         None => "null".to_string(),
     };
+    let warnings_json = warnings
+        .iter()
+        .map(|w| format!("\"{w}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}},\"gate_level\":{level_json}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}]}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -479,6 +510,7 @@ pub fn render_md(
     gate: &GateReport,
     bench: Option<&BenchRunSnapshot>,
     gate_level: Option<&str>,
+    warnings: &[String],
 ) -> String {
     let pass1_line = match bench.and_then(|b| b.pass1) {
         Some(v) => {
@@ -487,7 +519,7 @@ pub fn render_md(
         }
         None => "n/a(需 FormaBench)".to_string(),
     };
-    format!(
+    let mut out = format!(
         "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
         agg.commits,
         agg.agent_authored,
@@ -502,7 +534,15 @@ pub fn render_md(
         gate.failed.join(", "),
         gate.unknown.join(", "),
         gate_level.unwrap_or("null"),
-    )
+    );
+    // WARN 段只在有警告时输出,保持新鲜快照下报告干净(PHASE-8-METRICS-WARN-M1)。
+    if !warnings.is_empty() {
+        out.push_str("\n## 证据诊断\n\n");
+        for w in warnings {
+            out.push_str(&format!("- WARN: {w}\n"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -539,13 +579,13 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, None);
+        let json = render_json(&agg, &gate, None, None, &[]);
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate, None, None);
+        let md = render_md(&agg, &gate, None, None, &[]);
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -691,6 +731,7 @@ mod tests {
             },
             Some(&bench),
             None,
+            &[],
         );
         assert!(json.contains(r#""pass1":0.75,"#));
         assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
@@ -708,6 +749,7 @@ mod tests {
             },
             None,
             None,
+            &[],
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
@@ -778,6 +820,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_warnings_reports_missing_snapshot() {
+        let warns = snapshot_warnings(None, NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("bench snapshot missing"));
+    }
+
+    #[test]
+    fn snapshot_warnings_reports_unparseable_saved_at() {
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "not-a-timestamp".into();
+        let warns = snapshot_warnings(Some(&snapshot), NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("saved_at unparseable"));
+    }
+
+    #[test]
+    fn snapshot_warnings_reports_stale_snapshot() {
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "2026-12-09T19:59:59Z".into(); // 48h+1s 前
+        let warns = snapshot_warnings(Some(&snapshot), NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("snapshot stale"));
+    }
+
+    #[test]
+    fn snapshot_warnings_fresh_and_future_boundaries() {
+        // 2h 前:健康,无警告
+        let mut snapshot = fresh_snapshot();
+        snapshot.saved_at = "2026-12-11T22:00:00Z".into();
+        assert!(snapshot_warnings(Some(&snapshot), NOW).is_empty());
+        // 明天:仅 +300s 容差内不算 future,超过即报
+        snapshot.saved_at = "2026-12-13T00:00:00Z".into();
+        let warns = snapshot_warnings(Some(&snapshot), NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("snapshot in the future"));
+    }
+
+    #[test]
     fn merge_bench_snapshot_rejects_future_timestamp() {
         let mut snapshot = fresh_snapshot();
         snapshot.saved_at = "2026-12-13T00:00:00Z".into(); // 明天
@@ -844,11 +924,11 @@ mod tests {
     fn report_json_emits_persisted_gate_level() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, Some("L1"));
+        let json = render_json(&agg, &gate, None, Some("L1"), &[]);
         assert!(json.contains(r#""gate_level":"L1""#));
-        let none = render_json(&agg, &gate, None, None);
+        let none = render_json(&agg, &gate, None, None, &[]);
         assert!(none.contains(r#""gate_level":null"#));
-        let md = render_md(&agg, &gate, None, Some("L2"));
+        let md = render_md(&agg, &gate, None, Some("L2"), &[]);
         assert!(md.contains("gate_level: L2"));
     }
 
@@ -869,9 +949,32 @@ mod tests {
             },
             Some(&bench),
             None,
+            &[],
         );
         assert!(md.contains(
             "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"
         ));
+    }
+
+    #[test]
+    fn render_outputs_embed_snapshot_warnings() {
+        let warns = vec!["snapshot stale: saved_at x exceeds 48h".to_string()];
+        let agg = TelemetryAggregate::default();
+        let gate = GateReport {
+            level: "L0",
+            passed: vec![],
+            failed: vec![],
+            unknown: vec![],
+        };
+        let json = render_json(&agg, &gate, None, None, &warns);
+        assert!(json.contains("\"warnings\":[\"snapshot stale"));
+        let md = render_md(&agg, &gate, None, None, &warns);
+        assert!(md.contains("## 证据诊断"));
+        assert!(md.contains("- WARN: snapshot stale"));
+        // 无警告时干净输出
+        let md_clean = render_md(&agg, &gate, None, None, &[]);
+        assert!(!md_clean.contains("证据诊断"));
+        let json_clean = render_json(&agg, &gate, None, None, &[]);
+        assert!(json_clean.contains("\"warnings\":[]"));
     }
 }

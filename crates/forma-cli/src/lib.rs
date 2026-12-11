@@ -1170,6 +1170,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 }
                 None => metrics::check_parallel_gate(None, true),
             };
+            let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
             let text = if config.format_md {
                 metrics::render_md(
                     &agg,
@@ -1177,6 +1178,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     bench.as_ref(),
                     metrics::load_gate_level(&invocation.repo.join(metrics::DEFAULT_LEVEL_PATH))
                         .as_deref(),
+                    &warnings,
                 )
             } else {
                 metrics::render_json(
@@ -1185,6 +1187,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     bench.as_ref(),
                     metrics::load_gate_level(&invocation.repo.join(metrics::DEFAULT_LEVEL_PATH))
                         .as_deref(),
+                    &warnings,
                 )
             };
             Ok((text, EXIT_OK))
