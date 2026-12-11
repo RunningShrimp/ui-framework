@@ -10,17 +10,21 @@ use forma_layout::{Dimension, Size, Style};
 
 use crate::inspect::build_scene;
 
-/// 审计配置:目标尺寸下限(规范默认 24px,Coarse 指针档由工具面另行抬高)。
+/// 审计配置:目标尺寸下限(规范默认 24px,Coarse 指针档由工具面另行抬高);
+/// `matrix = Some("fast")` 走矩阵仿真(ai-native §4.4)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditConfig {
     /// EI-01 目标尺寸下限(px)。
     pub min_target_px: f32,
+    /// 矩阵策略;`Some("fast")` = Pairwise 代表组合,M1 仅接受 `fast`。
+    pub matrix: Option<String>,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
             min_target_px: 24.0,
+            matrix: None,
         }
     }
 }
@@ -29,6 +33,11 @@ impl Default for AuditConfig {
 pub fn validate(config: &AuditConfig) -> Result<(), String> {
     if config.min_target_px <= 0.0 {
         return Err("--min-target-px must be positive".to_string());
+    }
+    if let Some(strategy) = &config.matrix
+        && strategy != "fast"
+    {
+        return Err("--matrix only supports fast (ci/full defer M2)".to_string());
     }
     Ok(())
 }
@@ -101,15 +110,43 @@ mod tests {
 
     #[test]
     fn relaxed_floor_passes_the_scene() {
-        let config = AuditConfig { min_target_px: 8.0 };
+        let config = AuditConfig {
+            min_target_px: 8.0,
+            matrix: None,
+        };
         let output = run_audit(&config).expect("audit");
         assert!(output.contains("clean"), "report: {output}");
     }
 
     #[test]
     fn non_positive_floor_is_rejected() {
-        let error = validate(&AuditConfig { min_target_px: 0.0 }).expect_err("must reject");
+        let error = validate(&AuditConfig {
+            min_target_px: 0.0,
+            matrix: None,
+        })
+        .expect_err("must reject");
         assert!(error.contains("positive"));
+    }
+
+    #[test]
+    fn matrix_rejects_unknown_strategy() {
+        let error = validate(&AuditConfig {
+            min_target_px: 24.0,
+            matrix: Some("full".to_string()),
+        })
+        .expect_err("must reject");
+        assert!(error.contains("--matrix"), "error: {error}");
+    }
+
+    #[test]
+    fn matrix_accepts_fast() {
+        assert!(
+            validate(&AuditConfig {
+                min_target_px: 24.0,
+                matrix: Some("fast".to_string()),
+            })
+            .is_ok()
+        );
     }
 
     #[test]

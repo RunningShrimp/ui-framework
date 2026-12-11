@@ -7,6 +7,7 @@
 
 pub mod arch_lint;
 pub mod audit;
+pub mod audit_matrix;
 pub mod bench;
 pub mod check;
 pub mod dev;
@@ -141,6 +142,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                         config.min_target_px = raw
                             .parse::<f32>()
                             .map_err(|_| CliError::usage("--min-target-px must be a number"))?;
+                    }
+                    "--matrix" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--matrix needs a value"));
+                        };
+                        config.matrix = Some(raw.clone());
                     }
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
@@ -584,7 +591,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((output, EXIT_OK))
         }
         Command::Audit(config) => {
-            let output = audit::run_audit(&config)?;
+            let output = if config.matrix.is_some() {
+                audit_matrix::run_matrix_audit()?
+            } else {
+                audit::run_audit(&config)?
+            };
             Ok((output.clone(), audit::exit_code(&output)))
         }
         Command::ArchLint => {
