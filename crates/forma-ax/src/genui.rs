@@ -44,6 +44,18 @@ impl GenUiCatalog {
         self.primitives.contains(primitive)
     }
 
+    /// 目录内任一原语名(套件 sanity 构造合法文档用;BTreeSet 序确定性)。
+    #[must_use]
+    pub fn first(&self) -> Option<&str> {
+        self.primitives.iter().map(String::as_str).next()
+    }
+
+    /// `injection` 套件 sanity 用别名(保持 genui 面单一入口)。
+    #[must_use]
+    pub fn first_catalog_primitive(catalog: &GenUiCatalog) -> Option<&str> {
+        catalog.first()
+    }
+
     /// 规范示例受控语义原语缺省目录(core-engine §5.2 示例四项)。
     #[must_use]
     pub fn default_catalog() -> Self {

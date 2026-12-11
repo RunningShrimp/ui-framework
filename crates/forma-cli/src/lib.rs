@@ -14,6 +14,7 @@ pub mod dev;
 pub mod docs;
 pub mod fix;
 pub mod genui;
+pub mod injection;
 pub mod inspect;
 pub mod mcp_serve;
 pub mod metrics;
@@ -108,6 +109,9 @@ pub enum Command {
     /// ai-native §4.5③:GenUI 白名单沙箱文档校验
     /// (`forma genui --check <file>`,详设 PHASE-8-GENUI-CATALOG-M1.md)。
     Genui(genui::GenuiConfig),
+    /// AI-native §4.5 对抗性回归套件(Tier 3 门禁;
+    /// `forma injection --check`,详设 PHASE-8-INJECTION-SUITE-M1.md)。
+    Injection(injection::InjectionConfig),
 }
 
 /// 解析后的完整调用。
@@ -274,6 +278,24 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Genui(config),
+            })
+        }
+        Some("injection") => {
+            let mut check = false;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--check" => check = true,
+                    other => {
+                        return Err(CliError::usage(&format!("unknown injection flag: {other}")));
+                    }
+                }
+            }
+            if !check {
+                return Err(CliError::usage("injection requires --check"));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Injection(injection::InjectionConfig),
             })
         }
         Some("arch-lint") => {
@@ -771,6 +793,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Genui(config) => {
             let (text, code) = genui::run_genui(&config)?;
+            Ok((text, code))
+        }
+        Command::Injection(config) => {
+            let (text, code) = injection::run_injection(&config)?;
             Ok((text, code))
         }
         Command::Dev(config) => {

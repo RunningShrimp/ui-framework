@@ -13,6 +13,7 @@ pub mod audit;
 pub mod genui;
 pub mod governance;
 pub mod http;
+pub mod injection;
 mod overlay;
 pub mod server;
 pub mod transport;
@@ -30,6 +31,9 @@ pub use genui::{
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
     params_digest,
+};
+pub use injection::{
+    INJECTION_CORPUS, InjectionCheck, InjectionSuiteReport, genui_doc, run_injection_suite,
 };
 pub use server::AxServer;
 pub use transport::{AxTransport, GovernedSession, SessionProfile, StdioTransport};
