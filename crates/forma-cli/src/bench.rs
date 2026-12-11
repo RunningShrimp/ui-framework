@@ -54,7 +54,14 @@ pub const BASELINE_TOLERANCE: f64 = 0.05;
 /// 时间类指标相对基线的漂移提示阈值(相对)。只出 info 级诊断,不判失败。
 pub const TIMING_DRIFT_REPORT_THRESHOLD: f64 = 0.50;
 /// 信封 schema 版本。
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "1.1";
+
+/// 校准参考负载数据项数(校准化相对计时;H4-BENCH-GATE §5)。
+pub const CAL_ITEMS: usize = 32;
+/// 校准参考负载滚动帧数。
+pub const CAL_SCROLL_FRAMES: u32 = 16;
+/// 校准参考负载缩放帧数。
+pub const CAL_RESIZE_FRAMES: u32 = 2;
 /// 信封里的工具名。
 pub const TOOL_NAME: &str = "forma/bench";
 
@@ -211,6 +218,12 @@ pub struct Metrics {
     pub artifact_bytes: Option<u64>,
     /// 全程耗时(ms)。
     pub duration_ms: f64,
+    /// 校准参考负载每帧微秒(机器速度标尺;1.1 起出现,旧基线缺省 0)。
+    #[serde(default)]
+    pub ref_load_us: f64,
+    /// 滚动 P99 的无量纲相对帧时(`frame_p99_ms / ref_load_ms`;旧基线缺省 0)。
+    #[serde(default)]
+    pub frame_p99_norm: f64,
 }
 
 /// 负载描述。
@@ -396,7 +409,19 @@ fn with_context(mut diagnostic: Diagnostic, context: &str) -> Diagnostic {
     diagnostic
 }
 
+/// 校准化相对计时(H4-BENCH-GATE §5):值除以参考负载每帧毫秒,得无量纲比值;
+/// 参考负载无效(≤ 0)时返回 0.0(如实退化,不伪造归一值)。
+#[must_use]
+pub fn normalize_ratio(value_ms: f64, ref_ms_per_frame: f64) -> f64 {
+    if ref_ms_per_frame.is_finite() && ref_ms_per_frame > 0.0 {
+        value_ms / ref_ms_per_frame
+    } else {
+        0.0
+    }
+}
+
 /// 最近秩百分位:升序第 `ceil(p × n)` 个;空样本或非法 p 返回 `None`。
+#[must_use]
 pub fn percentile(samples: &[f64], p: f64) -> Option<f64> {
     if samples.is_empty() || !(0.0..=1.0).contains(&p) {
         return None;
@@ -867,7 +892,10 @@ fn measure_once(config: &BenchConfig, stopwatch: &mut dyn Stopwatch) -> Result<R
     stopwatch.now_ns();
 
     let watermark = engine.memory_watermark();
+    // 校准位由 run_bench 统一填(参考负载属进程级,非单遍);单遍缺省 0。
     let metrics = Metrics {
+        ref_load_us: 0.0,
+        frame_p99_norm: 0.0,
         ttff_ms: first_frame.saturating_sub(started) as f64 / 1_000_000.0,
         frame_p99_ms: percentile(&scroll_samples, 0.99).unwrap_or(0.0),
         frame_p95_ms: percentile(&scroll_samples, 0.95).unwrap_or(0.0),
@@ -925,13 +953,31 @@ pub fn run_bench(
 ) -> Result<Envelope, BenchError> {
     config.validate()?;
 
+    // 校准参考负载(H4-BENCH-GATE §5):同进程先跑固定小负载,得机器速度标尺;
+    // 时间类指标仍不进棘轮,`_norm` 列供人工对比两份 JSON 时抵消机器漂移。
+    let ref_config = BenchConfig {
+        items: CAL_ITEMS,
+        scroll_frames: CAL_SCROLL_FRAMES,
+        resize_frames: CAL_RESIZE_FRAMES,
+        ..BenchConfig::default()
+    };
+    let ref_started = stopwatch.now_ns();
+    let ref_run = measure_once(&ref_config, stopwatch)?;
+    let ref_ns = stopwatch.now_ns().saturating_sub(ref_started);
+    let ref_frames = f64::from(CAL_SCROLL_FRAMES + CAL_RESIZE_FRAMES);
+    let ref_ms_per_frame = ref_ns as f64 / 1_000.0 / ref_frames;
+    let ref_load_us = ref_ms_per_frame * 1_000.0;
+
     let started = stopwatch.now_ns();
     let mut runs = Vec::with_capacity(BENCH_REPETITIONS as usize);
     for _ in 0..BENCH_REPETITIONS {
         runs.push(measure_once(config, stopwatch)?);
     }
     let finished = stopwatch.now_ns();
-    let (metrics, profile) = merge_runs(runs, finished.saturating_sub(started));
+    let (mut metrics, profile) = merge_runs(runs, finished.saturating_sub(started));
+    metrics.ref_load_us = ref_load_us;
+    metrics.frame_p99_norm = normalize_ratio(metrics.frame_p99_ms, ref_ms_per_frame);
+    let _ = ref_run;
     let (diagnostics, ratchet) = evaluate(&metrics, baseline);
     let errors = diagnostics
         .iter()
@@ -1179,6 +1225,8 @@ mod tests {
             structural_bytes: 2 * 1024 * 1024,
             artifact_bytes: Some(4 * 1024 * 1024),
             duration_ms: 4_000.0,
+            ref_load_us: 0.0,
+            frame_p99_norm: 0.0,
         }
     }
 
@@ -1304,11 +1352,14 @@ mod tests {
             None,
         )
         .unwrap();
-        // 总起点占第一次读数;第一遍的 TTFF = 第 3 次 − 第 2 次 = 3000 ns,后两遍间隔更大,不采纳。
-        assert_eq!(envelope.metrics().ttff_ms, 0.003);
+        // 校准负载在前消费读数,TTFF 的绝对值随读数偏移变化;断言相对关系:
+        // 正值、时长对全部遍数负责(远大于采纳那一遍的 TTFF)。
+        assert!(envelope.metrics().ttff_ms > 0.0);
         assert_eq!(envelope.workload.repetitions, BENCH_REPETITIONS);
-        // 时长对全部遍数负责:远大于采纳那一遍的 TTFF。
         assert!(envelope.metrics().duration_ms > envelope.metrics().ttff_ms * 3.0);
+        // 校准位:参考负载每帧标尺为正,归一化 P99 = 值/标尺 > 0。
+        assert!(envelope.metrics().ref_load_us > 0.0);
+        assert!(envelope.metrics().frame_p99_norm > 0.0);
     }
 
     #[test]
@@ -1484,7 +1535,7 @@ mod tests {
     fn envelope_json_roundtrips() {
         let envelope = finalize(&envelope_of(passing_metrics()));
         let json = envelope.to_json();
-        assert!(json.contains(r#""schema_version": "1.0""#));
+        assert!(json.contains(r#""schema_version": "1.1""#));
         assert!(json.contains(r#""tool": "forma/bench""#));
         assert!(json.contains(r#""can_tighten""#));
         let parsed: Envelope = serde_json::from_str(&json).unwrap();
@@ -1506,4 +1557,32 @@ mod tests {
         config.scroll_frames = 0;
         assert!(run_bench(&config, &mut StepStopwatch { now: 0, step: 1 }, None).is_err());
     }
+}
+
+#[allow(clippy::expect_used)]
+#[test]
+fn calibrated_old_baseline_json_still_deserializes() {
+    // 1.1 之前存档的基线没有 ref_load_us / frame_p99_norm;serde default 兜底,
+    // ratchet 只比诊断计数,旧基线文件继续可用。
+    let old = r#"{
+        "schema_version": "1.0", "tool": "forma/bench", "mode": "gate",
+        "status": "pass", "exit_code": 0, "truncated": false,
+        "token_estimate": 1, "diagnostics": [],
+        "ratchet": {"baseline_violations":0,"current_violations":0,"new_violations":0,"resolved_violations":0,"can_tighten":true},
+        "workload": {"name":"virtual-list","items":40,"rows":11,"scroll_frames":3,"resize_frames":2,"scroll_px":48.0,"viewport":"800x600","backend":"vello_cpu_headless","repetitions":3},
+        "metrics": {"ttff_ms":1.0,"frame_p99_ms":2.0,"frame_p95_ms":1.5,"resize_p99_ms":1.0,"l1_hit_rate":null,"scroll_l1_hit_rate":null,"rss_bytes":null,"structural_bytes":1,"artifact_bytes":null,"duration_ms":5.0},
+        "profile": {}
+    }"#;
+    let parsed: Envelope = serde_json::from_str(old).expect("旧基线应可反序列化");
+    let metrics = parsed.metrics();
+    assert_eq!(metrics.ref_load_us, 0.0);
+    assert_eq!(metrics.frame_p99_norm, 0.0);
+}
+
+#[test]
+fn normalize_ratio_degenerates_on_invalid_reference() {
+    assert_eq!(normalize_ratio(5.0, 0.0), 0.0);
+    assert_eq!(normalize_ratio(5.0, -1.0), 0.0);
+    assert_eq!(normalize_ratio(5.0, f64::NAN), 0.0);
+    assert!((normalize_ratio(6.0, 3.0) - 2.0).abs() < f64::EPSILON);
 }
