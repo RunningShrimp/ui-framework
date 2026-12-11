@@ -36,6 +36,8 @@ pub struct GpuWindowBackend {
     offscreen: Option<wgpu::Texture>,
     /// 持久纹理显存水位(M7a):当前仅持久离屏一张。
     persistent_texture_bytes: u64,
+    /// §6.2 自愈降级标记(M7b):Lost/OutOfMemory 后置位,调用方回 CPU 阶梯。
+    degraded: bool,
 }
 
 /// 脏区裁剪:取与帧相交的部分并四舍五入到像素边界(M6a)。
@@ -68,6 +70,33 @@ pub(crate) fn clipped_damage(
 #[must_use]
 pub fn texture_bytes(width: u32, height: u32) -> u64 {
     u64::from(width) * u64::from(height) * 4
+}
+
+/// 取帧结果的 §6.2 恢复分类(M7b,wgpu 29 `CurrentSurfaceTexture` 口径):
+/// Outdated 重配置重试一次;Timeout/Occluded/Validation 跳帧重试;Lost 标降级交上层回 CPU 阶梯(core-engine §6.2 自愈段)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRecovery {
+    /// 重配置交换链后可继续(Outdated:尺寸/模式变化)。
+    Reconfigure,
+    /// 瞬态跳帧后重试(Timeout/Occluded/Validation),无需任何恢复动作。
+    SkipFrame,
+    /// 重建设备级资源,当前实现标降级回 CPU 阶梯。
+    RebuildDevice,
+}
+
+/// 按 §6.2 决策表分类取帧结果。
+#[must_use]
+pub fn surface_recovery(result: &wgpu::CurrentSurfaceTexture) -> SurfaceRecovery {
+    match result {
+        wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
+            SurfaceRecovery::SkipFrame
+        }
+        wgpu::CurrentSurfaceTexture::Timeout
+        | wgpu::CurrentSurfaceTexture::Occluded
+        | wgpu::CurrentSurfaceTexture::Validation => SurfaceRecovery::SkipFrame,
+        wgpu::CurrentSurfaceTexture::Outdated => SurfaceRecovery::Reconfigure,
+        wgpu::CurrentSurfaceTexture::Lost => SurfaceRecovery::RebuildDevice,
+    }
 }
 
 /// 多矩形并集包围盒(M6b);空表返回 `None`。
@@ -201,12 +230,42 @@ impl GpuWindowBackend {
             config,
             offscreen: None,
             persistent_texture_bytes: 0,
+            degraded: false,
         })
     }
 
     /// 把 CPU 位图上传为 GPU 纹理并呈现到窗口(M5c §2)。
     ///
     /// # Errors
+    /// 取帧(§6.2 自愈,M7b):Outdated/Timeout 重配置后重试一次;其余置降级标记
+    /// 并返回 `FormaError`(调用方应回 CPU 阶梯)。
+    fn acquire_presentable(&mut self) -> Result<wgpu::SurfaceTexture, FormaError> {
+        let mut attempt = self.surface.get_current_texture();
+        if surface_recovery(&attempt) == SurfaceRecovery::Reconfigure {
+            self.surface.configure(&self.device, &self.config);
+            attempt = self.surface.get_current_texture();
+        }
+        match attempt {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
+            other => {
+                if surface_recovery(&other) == SurfaceRecovery::RebuildDevice {
+                    self.degraded = true;
+                }
+                Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("acquire failed: {other:?}"),
+                })
+            }
+        }
+    }
+
+    /// §6.2 自愈降级标记(M7b):置位后调用方应切换 CPU 阶梯。
+    #[must_use]
+    pub fn is_degraded(&self) -> bool {
+        self.degraded
+    }
+
     /// 位图尺寸与表面配置不符 / 取帧失败时返回 `FormaError`。
     pub fn present_bitmap(
         &mut self,
@@ -215,16 +274,7 @@ impl GpuWindowBackend {
         let start = std::time::Instant::now();
         let (w, h) = (self.config.width, self.config.height);
         let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
-        let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            other => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("acquire failed: {other:?}"),
-                });
-            }
-        };
+        let surface_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -254,16 +304,7 @@ impl GpuWindowBackend {
         let regions = clipped_damage(damage, w, h);
         if regions.is_empty() {
             // 无变化:仍需取帧并 present 以满足交换链节奏,不拷贝任何像素。
-            let surface_tex = match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                other => {
-                    return Err(FormaError::CapabilityDenied {
-                        extension: String::from("render-gpu-window"),
-                        reason: format!("acquire failed: {other:?}"),
-                    });
-                }
-            };
+            let surface_tex = self.acquire_presentable()?;
             surface_tex.present();
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
@@ -272,16 +313,7 @@ impl GpuWindowBackend {
         }
         let start = std::time::Instant::now();
         let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
-        let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            other => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("acquire failed: {other:?}"),
-                });
-            }
-        };
+        let surface_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -398,16 +430,7 @@ impl GpuWindowBackend {
         let regions = clipped_damage(damage, w, h);
         let Some(bbox) = union_bbox(&regions) else {
             // 无变化:present 保节奏,不渲染。
-            let surface_tex = match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(t)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-                other => {
-                    return Err(FormaError::CapabilityDenied {
-                        extension: String::from("render-gpu-window"),
-                        reason: format!("acquire failed: {other:?}"),
-                    });
-                }
-            };
+            let surface_tex = self.acquire_presentable()?;
             surface_tex.present();
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
@@ -459,6 +482,11 @@ impl GpuWindowBackend {
                     reason: format!("render failed: {e}"),
                 })?;
         }
+        // 取帧须在借用离屏之前(acquire_presentable 需 &mut self,E0502)。
+        // wgpu 29:get_current_texture 返回枚举;Lost/Outdated 对应
+        // §6.2 RebuildDevice/reconfigure 自愈,此处先错误上抛。
+        let surface_tex = self.acquire_presentable()?;
+
         // 离屏此刻必在(开头已兜底),取回安全。
         let offscreen = self
             .offscreen
@@ -467,19 +495,6 @@ impl GpuWindowBackend {
                 extension: String::from("render-gpu-window"),
                 reason: String::from("离屏纹理缺失"),
             })?;
-
-        // wgpu 29:get_current_texture 返回枚举;Lost/Outdated 对应
-        // §6.2 RebuildDevice/reconfigure 自愈,此处先错误上抛。
-        let surface_tex = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
-            other => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("acquire failed: {other:?}"),
-                });
-            }
-        };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -732,6 +747,30 @@ mod tests {
         assert_eq!(
             union_bbox(&[(2, 3, 4, 5), (8, 1, 2, 2), (1, 6, 3, 3)]),
             Some((1, 1, 9, 8))
+        );
+    }
+
+    /// §6.2 决策表:Outdated 重配置,瞬态跳帧,Lost 重建(降级)。
+    #[test]
+    fn surface_recovery_follows_ladder_table() {
+        use wgpu::CurrentSurfaceTexture;
+        assert_eq!(
+            super::surface_recovery(&CurrentSurfaceTexture::Outdated),
+            super::SurfaceRecovery::Reconfigure
+        );
+        for transient in [
+            CurrentSurfaceTexture::Timeout,
+            CurrentSurfaceTexture::Occluded,
+            CurrentSurfaceTexture::Validation,
+        ] {
+            assert_eq!(
+                super::surface_recovery(&transient),
+                super::SurfaceRecovery::SkipFrame
+            );
+        }
+        assert_eq!(
+            super::surface_recovery(&CurrentSurfaceTexture::Lost),
+            super::SurfaceRecovery::RebuildDevice
         );
     }
 
