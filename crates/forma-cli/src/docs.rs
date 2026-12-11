@@ -14,6 +14,8 @@ pub struct LlmsTxtConfig {
     pub workspace_root: PathBuf,
     /// 输出路径;缺省 `<root>/.forma/llms-local.txt`。
     pub out: Option<PathBuf>,
+    /// 在线站点静态产物目录(§7.3「/llms.txt + /llms-full.txt」);None 不产出。
+    pub site: Option<PathBuf>,
     /// `--verify-sync`:重算期望内容与哈希并对拍盘上文件,漂移退出 2。
     pub verify_sync: bool,
 }
@@ -101,6 +103,11 @@ fn render_quickref(config: &DocsConfig) -> String {
 /// `forma docs --llms-txt`(§7.3):锁文件精确版本 + 扁平公共 API + sha256。
 /// 生成写盘并打印摘要;`verify_sync` 对拍漂移(退出 2)。
 fn run_llms_txt(config: &LlmsTxtConfig) -> Result<LlmsTxtOutcome, FormaError> {
+    if config.site.is_some() && config.verify_sync {
+        return Err(FormaError::InvalidOperation {
+            reason: "llms-txt: --llms-site 与 --verify-sync 互斥(站点产物无哈希对拍)".into(),
+        });
+    }
     let content = expected_llms_content(&config.workspace_root)?;
     let hash = sha256_hex(content.as_bytes());
     let out_path = config
@@ -135,14 +142,89 @@ fn run_llms_txt(config: &LlmsTxtConfig) -> Result<LlmsTxtOutcome, FormaError> {
     fs::write(&sha_path, format!("{hash}\n")).map_err(|e| FormaError::InvalidOperation {
         reason: format!("llms-txt: write {}: {e}", sha_path.display()),
     })?;
+    let mut site_note = String::new();
+    if let Some(site) = &config.site {
+        write_llms_site(site, &content)?;
+        site_note = format!(
+            "llms site written: {}/llms.txt, {}/llms-full.txt\n",
+            site.display(),
+            site.display()
+        );
+    }
     let crates = content.matches("\n## ").count();
     Ok(LlmsTxtOutcome {
         text: format!(
-            "llms-local.txt written: {crates} crates, sha256 {hash} -> {}\n",
+            "llms-local.txt written: {crates} crates, sha256 {hash} -> {}\n{site_note}",
             sha_path.display()
         ),
         exit: 0,
     })
+}
+
+/// 在线文档站标准协议静态产物(§7.3):`llms.txt` 精简分层导航 + `llms-full.txt` 全量同源文。
+fn write_llms_site(site: &Path, content: &str) -> Result<(), FormaError> {
+    fs::create_dir_all(site).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: mkdir {}: {e}", site.display()),
+    })?;
+    let mut nav = String::from("# FormaUI llms.txt (layered navigation)\n");
+    for section in content.split("\n## ") {
+        let Some(first_line) = section.lines().next() else {
+            continue;
+        };
+        // 首段是文档头(`# …`),跳过;每个 crate/SKILL 节首行形如 `name version`。
+        if !first_line.starts_with('#') && !first_line.is_empty() {
+            nav.push_str(&format!("- {first_line} -> llms-full.txt\n"));
+        }
+    }
+    fs::write(site.join("llms.txt"), nav).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("llms-txt: write {}: {e}", site.join("llms.txt").display()),
+    })?;
+    fs::write(site.join("llms-full.txt"), content).map_err(|e| FormaError::InvalidOperation {
+        reason: format!(
+            "llms-txt: write {}: {e}",
+            site.join("llms-full.txt").display()
+        ),
+    })?;
+    Ok(())
+}
+
+/// pnpm-lock.yaml 中 forma-* 包的精确版本(§7.3 前端锁文件绑定);零依赖文本扫描,
+/// 兼容 v9 的 `pkg@ver:` 与 `pkg:\n  version: ver` 两种形态;无锁文件返回空表。
+fn pnpm_versions(root: &Path) -> Vec<(String, String)> {
+    let Ok(text) = fs::read_to_string(root.join("pnpm-lock.yaml")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("forma-") {
+            // 形态 A:`forma-foo@1.2.3:`(冒号结尾的键行)
+            if let Some((name, ver)) = rest.split_once('@') {
+                let name = name.trim_end_matches(':');
+                if trimmed.ends_with(':') {
+                    out.push((
+                        format!("forma-{name}"),
+                        ver.trim_end_matches(':').to_string(),
+                    ));
+                    pending = None;
+                    continue;
+                }
+            }
+            // 形态 B 键行:`forma-foo:`(version 在下一行)
+            if trimmed.ends_with(':') {
+                pending = Some(format!("forma-{}", rest.trim_end_matches(':')));
+            }
+            continue;
+        }
+        if let (Some(name), Some(ver)) = (pending.clone(), trimmed.strip_prefix("version:")) {
+            out.push((name, ver.trim().to_string()));
+            pending = None;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// verify-sync 漂移退出码(§2.4 ARCH_OR_LINT_VIOLATION)。
@@ -186,6 +268,9 @@ fn expected_llms_content(root: &Path) -> Result<String, FormaError> {
     }
     members.sort();
     let mut out = String::from("# FormaUI llms-local (lockfile-bound flat API)\n");
+    for (pkg, ver) in pnpm_versions(root) {
+        out.push_str(&format!("pnpm: {pkg} {ver}\n"));
+    }
     for (name, dir) in &members {
         let version = lock
             .iter()
@@ -464,6 +549,7 @@ mod tests {
         let cfg = LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: false,
         };
         let out = run_llms_txt(&cfg).unwrap();
@@ -492,11 +578,13 @@ mod tests {
         let cfg = LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: true,
         };
         run_llms_txt(&LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: false,
         })
         .unwrap();
@@ -523,11 +611,63 @@ mod tests {
         run_llms_txt(&LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: false,
         })
         .unwrap();
         let doc = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
         assert!(!doc.contains("SKILL.md 汇总"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pnpm_lock_versions_bind_into_header() {
+        let root = tempfile_dir("forma-llms-pnpm");
+        llms_fixture(&root);
+        std::fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\npackages:\n\n  forma-ui@0.7.0:\n    resolution: {}\n\n  forma-core:\n    resolution: {}\n    version: 0.6.1\n\n  lodash@4.0.0:\n",
+        )
+        .unwrap();
+        run_llms_txt(&LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            site: None,
+            verify_sync: false,
+        })
+        .unwrap();
+        let doc = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
+        assert!(doc.contains("pnpm: forma-ui 0.7.0"));
+        assert!(doc.contains("pnpm: forma-core 0.6.1"));
+        assert!(!doc.contains("lodash"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn llms_site_writes_nav_and_full_copy() {
+        let root = tempfile_dir("forma-llms-site");
+        llms_fixture(&root);
+        let site = root.join("site-out");
+        run_llms_txt(&LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            site: Some(site.clone()),
+            verify_sync: false,
+        })
+        .unwrap();
+        let local = std::fs::read_to_string(root.join(".forma/llms-local.txt")).unwrap();
+        let full = std::fs::read_to_string(site.join("llms-full.txt")).unwrap();
+        assert_eq!(local, full);
+        let nav = std::fs::read_to_string(site.join("llms.txt")).unwrap();
+        assert!(nav.contains("- forma-demo 0.7.0 -> llms-full.txt"));
+        // 与 verify-sync 互斥。
+        let cfg = LlmsTxtConfig {
+            workspace_root: root.clone(),
+            out: None,
+            site: Some(site),
+            verify_sync: true,
+        };
+        assert!(run_llms_txt(&cfg).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -538,6 +678,7 @@ mod tests {
         let cfg = LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: true,
         };
         // 未生成时漂移。
@@ -546,6 +687,7 @@ mod tests {
         run_llms_txt(&LlmsTxtConfig {
             workspace_root: root.clone(),
             out: None,
+            site: None,
             verify_sync: false,
         })
         .unwrap();

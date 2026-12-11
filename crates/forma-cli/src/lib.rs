@@ -164,7 +164,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some("dev") => {
             let mut config = dev::DevConfig::default();
             let flags: Vec<String> = iter.by_ref().cloned().collect();
-            for flag in flags {
+            // 注意:flags 已收集,路径参数从 flags 自身按下标取,iter 已耗尽。
+            let mut idx = 0;
+            while idx < flags.len() {
+                let flag = flags[idx].clone();
+                idx += 1;
                 match flag.as_str() {
                     "--headless" => {}
                     "--mcp-stdio" => {}
@@ -190,7 +194,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 llms_txt: None,
             };
             let flags: Vec<String> = iter.by_ref().cloned().collect();
-            for flag in flags {
+            // 注意:flags 已收集,路径参数从 flags 自身按下标取,iter 已耗尽。
+            let mut idx = 0;
+            while idx < flags.len() {
+                let flag = flags[idx].clone();
+                idx += 1;
                 match flag.as_str() {
                     "commands" => config.topic = Some(docs::DocTopic::Commands),
                     "errors" => config.topic = Some(docs::DocTopic::ErrorCodes),
@@ -199,6 +207,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                         config.llms_txt = Some(docs::LlmsTxtConfig {
                             workspace_root: repo.clone(),
                             out: None,
+                            site: None,
                             verify_sync: false,
                         });
                     }
@@ -214,10 +223,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                             .llms_txt
                             .as_mut()
                             .ok_or_else(|| CliError::usage("--out requires --llms-txt"))?;
-                        let path = iter
-                            .next()
+                        let path = flags
+                            .get(idx)
                             .ok_or_else(|| CliError::usage("--out requires a path argument"))?;
+                        idx += 1;
                         llms.out = Some(std::path::PathBuf::from(path));
+                    }
+                    "--llms-site" => {
+                        let llms = config
+                            .llms_txt
+                            .as_mut()
+                            .ok_or_else(|| CliError::usage("--llms-site requires --llms-txt"))?;
+                        let path = flags.get(idx).ok_or_else(|| {
+                            CliError::usage("--llms-site requires a path argument")
+                        })?;
+                        idx += 1;
+                        llms.site = Some(std::path::PathBuf::from(path));
                     }
                     other => return Err(CliError::usage(&format!("unknown docs topic: {other}"))),
                 }
