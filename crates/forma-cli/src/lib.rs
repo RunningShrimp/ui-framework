@@ -608,6 +608,12 @@ fn parse_metrics<'a>(
                 };
             }
             "--check-parallel-gate" => config.check_parallel_gate = true,
+            "--gate-input" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--gate-input needs a JSON file path"));
+                };
+                config.gate_input = Some(std::path::PathBuf::from(raw));
+            }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
     }
@@ -956,7 +962,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             }
             let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
             let agg = metrics::aggregate(&records);
-            let gate = metrics::check_parallel_gate(None, true);
+            let gate = match &config.gate_input {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(path)
+                        .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
+                    let inputs: metrics::GateInputs = serde_json::from_str(&raw)
+                        .map_err(|e| CliError::usage(&format!("gate-input invalid: {e}")))?;
+                    metrics::judge_parallel_gate(&inputs)
+                }
+                None => metrics::check_parallel_gate(None, true),
+            };
             let text = if config.format_md {
                 metrics::render_md(&agg, &gate)
             } else {

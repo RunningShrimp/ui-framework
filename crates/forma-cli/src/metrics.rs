@@ -17,6 +17,8 @@ pub struct MetricsConfig {
     pub format_md: bool,
     /// `--check-parallel-gate`(§6.4 核算)。
     pub check_parallel_gate: bool,
+    /// `--gate-input <file>`:§6.4 M2 判定输入 JSON;缺省恒 L0。
+    pub gate_input: Option<std::path::PathBuf>,
     /// `triage` 二级命令的分诊信号(§6.3;非 None 时执行 triage 而非 report)。
     pub triage_signal: Option<crate::triage::TriageSignal>,
 }
@@ -27,6 +29,7 @@ impl Default for MetricsConfig {
             window_days: 14,
             format_md: false,
             check_parallel_gate: false,
+            gate_input: None,
             triage_signal: None,
         }
     }
@@ -134,42 +137,142 @@ pub fn collect_telemetry(repo: &std::path::Path, window_days: u32) -> Vec<Teleme
         .collect()
 }
 
-/// 并发门禁核算结果(§6.4)。M1 永不解锁:输出证据与差距。
+/// 并发门禁判定输入(ai-native §6.4;编排器/CI 产物注入,全字段可选)。
+///
+/// 缺项 = 无数据源 = 停在当前级并记 `unknown`,不造假数字(M1 裁决延续)。
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct GateInputs {
+    /// `forma check --fast` 耗时毫秒(L1 前置 <2000)。
+    pub check_fast_ms: Option<u128>,
+    /// arch-lint 是否 clean(L1 前置)。
+    pub audit_clean: Option<bool>,
+    /// 检查点回滚演练是否 100% 通过(L1 前置)。
+    pub checkpoint_drill_pass: Option<bool>,
+    /// 测试通过率 TRR(L2 ≥0.85 / L3 ≥0.90)。
+    pub trr: Option<f64>,
+    /// 一次通过率 Pass@1(L2 ≥0.75 / L3 ≥0.80)。
+    pub pass1: Option<f64>,
+    /// 14 天翻修率 Churn(L2 <0.12)。
+    pub churn_14d: Option<f64>,
+    /// 缺陷逃逸率 DER(L2 <0.02 / L3 <0.015)。
+    pub der: Option<f64>,
+    /// P0 逃逸数(>0 时强制降级回 L1)。
+    pub p0_escapes: Option<u64>,
+    /// P1 逃逸数(L3 必须 =0)。
+    pub p1_escapes: Option<u64>,
+    /// 人工协作增益 HCE,百分点(L2 ≥+15pp)。
+    pub hce_pp: Option<f64>,
+    /// 验证税中位数,分钟(L2 <10)。
+    pub vt_median_min: Option<f64>,
+    /// L2 门槛窗口天数(规范:连续 14 天)。
+    pub window_days: Option<u32>,
+    /// L3 门槛窗口天数(规范:连续 30 天)。
+    pub l3_window_days: Option<u32>,
+}
+
+/// 并发门禁判定结果(§6.4):逐级"全有才升",给出三列证据。
 #[derive(Debug, PartialEq)]
 pub struct GateReport {
-    /// 当前自治等级(M1 恒 L0)。
+    /// 判定自治等级(L0–L3)。
     pub level: &'static str,
-    /// `forma check --fast` 耗时(毫秒;测不到为 None)。
-    pub check_fast_ms: Option<u128>,
-    /// arch-lint 是否 clean。
-    pub audit_clean: bool,
-    /// 无数据源而无法核算的门禁项。
+    /// 满足的门槛项名。
+    pub passed: Vec<&'static str>,
+    /// 有数据但不达标的门槛项名。
+    pub failed: Vec<&'static str>,
+    /// 无数据源而无法核算的门槛项名。
     pub unknown: Vec<&'static str>,
 }
 
-/// 核算 L1 前置(`forma check --fast < 2s` ∧ audit clean);其余项 unknown。
-pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> GateReport {
-    let unknown = vec![
-        "checkpoint_rollback_drill",
-        "TRR",
-        "Pass@1",
-        "Churn14d",
-        "DER",
-        "HCE",
-        "VT",
-    ];
+/// 纯判定:输入 → 等级。逐级全有才升;`p0_escapes > 0` 强制降级回 L1。
+pub fn judge_parallel_gate(inputs: &GateInputs) -> GateReport {
+    let mut passed: Vec<&'static str> = Vec::new();
+    let mut failed: Vec<&'static str> = Vec::new();
+    let mut unknown: Vec<&'static str> = Vec::new();
+    // 单项三态判定:闭包收项名 + 评估结果。
+    macro_rules! judge {
+        ($name:literal, $got:expr) => {
+            match $got {
+                Some(true) => passed.push($name),
+                Some(false) => failed.push($name),
+                None => unknown.push($name),
+            }
+        };
+    }
+
+    let mut level = "L0";
+    // L1:三条内环前置全达标才升。
+    judge!("check_fast_lt_2s", inputs.check_fast_ms.map(|ms| ms < 2000));
+    judge!("audit_clean", inputs.audit_clean);
+    judge!("checkpoint_drill", inputs.checkpoint_drill_pass);
+    if failed.is_empty() && unknown.is_empty() {
+        level = "L1";
+    } else {
+        return GateReport {
+            level,
+            passed,
+            failed,
+            unknown,
+        };
+    }
+
+    // L2:六 AX 指标门槛(§6.4 表)。
+    judge!("trr_ge_085", inputs.trr.map(|v| v >= 0.85));
+    judge!("pass1_ge_075", inputs.pass1.map(|v| v >= 0.75));
+    judge!("churn_lt_012", inputs.churn_14d.map(|v| v < 0.12));
+    judge!("der_lt_002", inputs.der.map(|v| v < 0.02));
+    judge!("p0_eq_0", inputs.p0_escapes.map(|v| v == 0));
+    judge!("hce_ge_15pp", inputs.hce_pp.map(|v| v >= 15.0));
+    judge!("vt_median_lt_10min", inputs.vt_median_min.map(|v| v < 10.0));
+    judge!("window_14d", inputs.window_days.map(|d| d >= 14));
+    if failed.is_empty() && unknown.is_empty() {
+        level = "L2";
+    } else {
+        return GateReport {
+            level,
+            passed,
+            failed,
+            unknown,
+        };
+    }
+
+    // L3:30 天窗口 + 更严红线。
+    judge!("trr_ge_090", inputs.trr.map(|v| v >= 0.90));
+    judge!("pass1_ge_080", inputs.pass1.map(|v| v >= 0.80));
+    judge!("der_lt_0015", inputs.der.map(|v| v < 0.015));
+    judge!("p1_eq_0", inputs.p1_escapes.map(|v| v == 0));
+    judge!("window_30d", inputs.l3_window_days.map(|d| d >= 30));
+    if failed.is_empty() && unknown.is_empty() {
+        level = "L3";
+    }
+
+    // P0 逃逸降级(§6.4:触发任一 P0 逃逸自动降级回 L1)。
+    if inputs.p0_escapes.unwrap_or(0) > 0 {
+        level = "L1";
+    }
     GateReport {
-        level: "L0",
-        check_fast_ms,
-        audit_clean,
+        level,
+        passed,
+        failed,
         unknown,
     }
+}
+
+/// M1 兼容入口:仅有本机可得的两项证据时核算(恒 L0,其余 unknown)。
+pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> GateReport {
+    let inputs = GateInputs {
+        check_fast_ms,
+        audit_clean: Some(audit_clean),
+        ..GateInputs::default()
+    };
+    let mut report = judge_parallel_gate(&inputs);
+    report.level = "L0"; // M1 裁决:无 CI 数据源永不输出解锁结论。
+    report
 }
 
 /// json 渲染(§6.1 六指标:无源项 null + 目标)。
 pub fn render_json(agg: &TelemetryAggregate, gate: &GateReport) -> String {
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":null,\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"check_fast_ms\":{},\"audit_clean\":{},\"unknown\":[{}]}}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":null,\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -178,22 +281,25 @@ pub fn render_json(agg: &TelemetryAggregate, gate: &GateReport) -> String {
         agg.self_heals_total,
         agg.audit_passed_total,
         gate.level,
-        gate.check_fast_ms
-            .map(|ms| ms.to_string())
-            .unwrap_or_else(|| "null".into()),
-        gate.audit_clean,
-        gate.unknown
-            .iter()
-            .map(|u| format!("\"{u}\""))
-            .collect::<Vec<_>>()
-            .join(","),
+        render_list(&gate.passed),
+        render_list(&gate.failed),
+        render_list(&gate.unknown),
     )
+}
+
+/// `["a","b"]` 形式渲染。
+fn render_list(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|i| format!("\"{i}\""))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// markdown 渲染。
 pub fn render_md(agg: &TelemetryAggregate, gate: &GateReport) -> String {
     format!(
-        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | n/a(需 FormaBench) | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- check_fast_ms: {}\n- audit_clean: {}\n- unknown: {}\n",
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | n/a(需 FormaBench) | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -202,10 +308,8 @@ pub fn render_md(agg: &TelemetryAggregate, gate: &GateReport) -> String {
         agg.self_heals_total,
         agg.audit_passed_total,
         gate.level,
-        gate.check_fast_ms
-            .map(|ms| ms.to_string())
-            .unwrap_or_else(|| "n/a".into()),
-        gate.audit_clean,
+        gate.passed.join(", "),
+        gate.failed.join(", "),
         gate.unknown.join(", "),
     )
 }
@@ -247,7 +351,9 @@ mod tests {
         let json = render_json(&agg, &gate);
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
-        assert!(json.contains("\"check_fast_ms\":1800"));
+        assert!(json.contains("\"passed\":["));
+        assert!(json.contains("\"failed\":["));
+        assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
         let md = render_md(&agg, &gate);
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
@@ -261,5 +367,107 @@ mod tests {
         // L1 数据全达标也只到证据层:level 仍 L0,M1 不解锁。
         let gate_ok = check_parallel_gate(Some(100), true);
         assert_eq!(gate_ok.level, "L0");
+    }
+
+    /// L1 达标基线:内环三前置全绿、六 AX 指标全空。
+    fn l1_inputs() -> GateInputs {
+        GateInputs {
+            check_fast_ms: Some(1500),
+            audit_clean: Some(true),
+            checkpoint_drill_pass: Some(true),
+            ..GateInputs::default()
+        }
+    }
+
+    /// L2 全达标输入:六 AX 门槛 + 14 天窗口。
+    fn l2_inputs() -> GateInputs {
+        GateInputs {
+            trr: Some(0.86),
+            pass1: Some(0.76),
+            churn_14d: Some(0.10),
+            der: Some(0.01),
+            p0_escapes: Some(0),
+            hce_pp: Some(16.0),
+            vt_median_min: Some(9.0),
+            window_days: Some(14),
+            ..l1_inputs()
+        }
+    }
+
+    #[test]
+    fn gate_unlocks_l1_when_prerequisites_pass() {
+        let gate = judge_parallel_gate(&l1_inputs());
+        assert_eq!(gate.level, "L1");
+        assert!(gate.failed.is_empty());
+        assert!(!gate.unknown.is_empty());
+    }
+
+    #[test]
+    fn gate_holds_l0_when_l1_prerequisite_fails() {
+        let mut inputs = l1_inputs();
+        inputs.check_fast_ms = Some(2500);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L0");
+        assert!(gate.failed.contains(&"check_fast_lt_2s"));
+    }
+
+    #[test]
+    fn gate_unlocks_l2_when_all_six_ax_thresholds_met() {
+        let gate = judge_parallel_gate(&l2_inputs());
+        assert_eq!(gate.level, "L2");
+    }
+
+    #[test]
+    fn gate_holds_l2_when_ax_threshold_missed() {
+        let mut inputs = l2_inputs();
+        inputs.hce_pp = Some(14.0);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L1");
+        assert!(gate.failed.contains(&"hce_ge_15pp"));
+    }
+
+    #[test]
+    fn gate_unlocks_l3_only_after_30d_window() {
+        // 30 天窗口数据缺失:仍 L2,记 unknown。
+        let mut inputs = l2_inputs();
+        inputs.p1_escapes = Some(0);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L2");
+        assert!(gate.unknown.contains(&"window_30d"));
+
+        // 更严红线全绿 + 30 天:L3。
+        inputs.l3_window_days = Some(30);
+        inputs.trr = Some(0.91);
+        inputs.pass1 = Some(0.81);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L3");
+    }
+
+    #[test]
+    fn p0_escape_downgrades_to_l1() {
+        let mut inputs = l2_inputs();
+        inputs.p0_escapes = Some(1);
+        inputs.l3_window_days = Some(30);
+        inputs.trr = Some(0.95);
+        inputs.pass1 = Some(0.9);
+        inputs.der = Some(0.001);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L1");
+    }
+
+    #[test]
+    fn missing_metric_stays_at_lower_level_and_reports_unknown() {
+        let mut inputs = l2_inputs();
+        inputs.der = None;
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L1");
+        assert!(gate.unknown.contains(&"der_lt_002"));
+    }
+
+    #[test]
+    fn gate_input_json_roundtrip() {
+        let raw = serde_json::to_string(&l2_inputs()).expect("serialize");
+        let parsed: GateInputs = serde_json::from_str(&raw).expect("deserialize");
+        assert_eq!(parsed, l2_inputs());
     }
 }
