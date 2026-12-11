@@ -29,6 +29,8 @@ pub struct GpuSurfaceSource {
 pub struct GpuWindowBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// M7d:保留适配器供 Device Lost 自愈重建(§6.2 RebuildDevice)。
+    adapter: wgpu::Adapter,
     renderer: std::sync::Mutex<vello::Renderer>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -42,6 +44,55 @@ pub struct GpuWindowBackend {
     timestamp_readback: Option<wgpu::Buffer>,
     /// §6.2 自愈降级标记(M7b):Lost/OutOfMemory 后置位,调用方回 CPU 阶梯。
     degraded: bool,
+}
+
+/// M8b/M7d 共用:按适配器能力协商设备。第三位 = 时间戳支持与否。
+fn request_device_pair(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue, bool), FormaError> {
+    let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("forma-gpu-window"),
+        required_features: if timestamp_supported {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        },
+        required_limits: wgpu::Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| FormaError::CapabilityDenied {
+        extension: String::from("render-gpu-window"),
+        reason: format!("device request failed: {e}"),
+    })?;
+    Ok((device, queue, timestamp_supported))
+}
+
+/// M8b/M7d 共用:时间戳查询集 + 8 字节解析回读缓冲。
+fn timestamp_resources(
+    device: &wgpu::Device,
+    timestamp_supported: bool,
+) -> (Option<wgpu::QuerySet>, Option<wgpu::Buffer>) {
+    let ts_set = timestamp_supported.then(|| {
+        device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("forma-gpu-frame-ts"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        })
+    });
+    let ts_rb = timestamp_supported.then(|| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forma-gpu-frame-ts-readback"),
+            size: 8,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    (ts_set, ts_rb)
 }
 
 /// 脏区裁剪:取与帧相交的部分并四舍五入到像素边界(M6a)。
@@ -179,23 +230,7 @@ impl GpuWindowBackend {
             reason: format!("adapter request failed: {e}"),
         })?;
         // M8b:适配器支持时才请求时间戳查询,不支持如实降级(gpu_time_ns = 0)。
-        let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("forma-gpu-window"),
-            required_features: if timestamp_supported {
-                wgpu::Features::TIMESTAMP_QUERY
-            } else {
-                wgpu::Features::empty()
-            },
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu-window"),
-            reason: format!("device request failed: {e}"),
-        })?;
+        let (device, queue, timestamp_supported) = request_device_pair(&adapter)?;
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -234,26 +269,11 @@ impl GpuWindowBackend {
                 reason: format!("renderer init failed: {e}"),
             })?,
         );
-        let timestamp_set = timestamp_supported.then(|| {
-            device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("forma-gpu-frame-ts"),
-                ty: wgpu::QueryType::Timestamp,
-                count: 2,
-            })
-        });
-        let timestamp_readback = timestamp_supported.then(|| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("forma-gpu-frame-ts-readback"),
-                size: 8,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        let (timestamp_set, timestamp_readback) = timestamp_resources(&device, timestamp_supported);
         Ok(Self {
             device,
             queue,
+            adapter,
             renderer,
             surface,
             config,
@@ -295,6 +315,46 @@ impl GpuWindowBackend {
     #[must_use]
     pub fn is_degraded(&self) -> bool {
         self.degraded
+    }
+
+    /// §6.2 自愈 RebuildDevice(M7d):从保留的适配器重请求设备,重建渲染器/
+    /// 时间戳资源并重配置表面,复位降级标记。失败时保持降级并返回错误,
+    /// 调用方应切 CPU 阶梯(ladder::decide 的 RebuildDevice 分支)。
+    ///
+    /// # Errors
+    /// 设备重请求失败(适配器不可用等)时返回 `CapabilityDenied`。
+    pub fn rebuild_device(&mut self) -> Result<(), FormaError> {
+        let (device, queue, timestamp_supported) = request_device_pair(&self.adapter)?;
+        self.device = device;
+        self.queue = queue;
+        self.surface.configure(&self.device, &self.config);
+        // vello Renderer 绑定旧 device,整只换新;离屏纹理随旧设备失效即弃。
+        let renderer = vello::Renderer::new(
+            &self.device,
+            vello::RendererOptions {
+                antialiasing_support: vello::AaSupport {
+                    area: true,
+                    msaa8: false,
+                    msaa16: false,
+                },
+                ..vello::RendererOptions::default()
+            },
+        )
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: format!("renderer rebuild failed: {e}"),
+        })?;
+        let _ = std::mem::replace(
+            &mut *self.renderer.lock().unwrap_or_else(|p| p.into_inner()),
+            renderer,
+        );
+        let (ts_set, ts_rb) = timestamp_resources(&self.device, timestamp_supported);
+        self.timestamp_set = ts_set;
+        self.timestamp_readback = ts_rb;
+        self.offscreen = None;
+        self.persistent_texture_bytes = 0;
+        self.degraded = false;
+        Ok(())
     }
 
     /// 位图尺寸与表面配置不符 / 取帧失败时返回 `FormaError`。

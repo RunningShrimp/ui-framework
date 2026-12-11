@@ -22,3 +22,8 @@
 - 回读:`map_async + channel` + `device.poll(PollType::wait_indefinitely())`(wgpu 29 无 `Maintain`;`PollType<T>` 是带泛型 struct 变体的 enum,用 `wait_indefinitely()` 构造);`delta × queue.get_timestamp_period()` 换算纳秒,失败如实落 0。
 - 验收:单元测试无法无窗口调 `present_frame`(真窗口验证属 M5F 人工清单);`cargo check/test -p forma-render --features gpu` 全绿,真实数值在 `forma dev --gpu` 冒烟与 M5F 手测中确认。
 - `RenderPassDescriptor` wgpu 29 必填五字段(label/color_attachments/depth_stencil_attachment/timestamp_writes/occlusion_query_set/multiview_mask=NonZeroU32);`color_attachments` 类型是 `&[Option<RenderPassColorAttachment>]`(裸切片引用,元素包 Some)。
+
+## 5. M7d 实现留痕(2026-12-11,Device Lost 自愈)
+- `GpuWindowBackend` 增存 `adapter`;`request_device_pair` / `timestamp_resources` 抽成文件级 helper,attach 与重建共用(时间戳协商口径单一来源)。
+- `rebuild_device()`:重请求设备 → 换 vello Renderer(旧设备绑定整只替换)→ 重配置表面 → 重建时间戳资源 → 弃离屏纹理并清零水位 → 复位 degraded;失败保持 degraded 并返回 `CapabilityDenied`(调用方按 ladder `RebuildDevice` 分支回 CPU 阶梯)。
+- 真实丢失演练需能注入错误设备,headless 单测不可达——验证途径:M5F 真窗口手测 + `forma dev --gpu` 冒烟;`is_degraded` 置位路径(M7b)已有测试。
