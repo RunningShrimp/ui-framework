@@ -241,7 +241,7 @@ pub fn parse_rfc3339_utc(ts: &str) -> Option<f64> {
     let mp = if m > 2 { m - 3 } else { m + 9 };
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + i64::from(doy);
-    let days = era * 146_097 + i64::from(doe) - 719_468;
+    let days = era * 146_097 + doe - 719_468;
     Some((days * 86_400 + i64::from(hh * 3600 + mm * 60 + ss)) as f64)
 }
 
