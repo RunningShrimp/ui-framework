@@ -689,6 +689,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     config.trr = true;
                     config
                 }
+                "vt" => {
+                    let mut config = parse_metrics(iter)?;
+                    config.vt = true;
+                    config
+                }
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
                 "promote" => parse_promote(iter)?,
@@ -1325,6 +1330,17 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     metrics::render_trr_markdown(&rows)
                 } else {
                     metrics::render_trr_json(&rows, config.window_days)
+                };
+                return Ok((output, EXIT_OK));
+            }
+            // VT 会话验证税模式(PHASE-8-VT-SESSION-M1):独立于 report 的轻量统计。
+            if config.vt {
+                let rows = metrics::vt_rows(&invocation.repo, config.window_days);
+                let vt = metrics::vt_median(&rows);
+                let output = if config.format_md {
+                    metrics::render_vt_markdown(&rows, vt, config.window_days)
+                } else {
+                    metrics::render_vt_json(&rows, vt, config.window_days)
                 };
                 return Ok((output, EXIT_OK));
             }

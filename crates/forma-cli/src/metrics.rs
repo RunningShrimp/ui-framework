@@ -31,6 +31,8 @@ pub struct MetricsConfig {
     pub external_evidence: Option<std::path::PathBuf>,
     /// `metrics trr` 三池模式(PHASE-8-TRR-POOLS-M1;true 时执行 TRR 统计而非 report)。
     pub trr: bool,
+    /// `metrics vt` 会话验证税模式(PHASE-8-VT-SESSION-M1;true 时执行 VT 统计而非 report)。
+    pub vt: bool,
 }
 
 impl Default for MetricsConfig {
@@ -46,6 +48,7 @@ impl Default for MetricsConfig {
             level_file: None,
             external_evidence: None,
             trr: false,
+            vt: false,
         }
     }
 }
@@ -1138,6 +1141,116 @@ pub fn render_trr_json(rows: &[TrrPoolRow], window_days: u32) -> String {
     serde_json::to_string_pretty(&payload).unwrap_or_default()
 }
 
+/// VT 会话行:(session id, 首末 commit 时间戳秒)(PHASE-8-VT-SESSION-M1)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VtRow {
+    /// `Forma-Agent-Session` trailer 值。
+    pub session: String,
+    /// 会话内最早 commit 的 author 时间(unix 秒)。
+    pub first_ts: i64,
+    /// 会话内最晚 commit 的 author 时间(unix 秒)。
+    pub last_ts: i64,
+}
+
+/// 窗口内按 `Forma-Agent-Session` trailer 聚合 commit,产出会话首末时间跨度
+/// (M1 本地代理口径,CI/PR 数据源接入后换真口径,签名不变)。
+#[must_use]
+pub fn vt_rows(repo: &std::path::Path, window_days: u32) -> Vec<VtRow> {
+    let since = format!("{window_days}.days");
+    let Ok(out) = Command::new("git")
+        .args(["log", "--format=%at%x1e%B%x1e", "--since", &since])
+        .current_dir(repo)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut spans: Vec<(String, i64, i64)> = Vec::new();
+    // %at%x1e%B%x1e:时间戳与 body 是相邻的两个 \x1e 分段,按 2 个一组取。
+    let entries: Vec<&str> = stdout.split('\x1e').collect();
+    for chunk in entries.chunks(2) {
+        if chunk.len() < 2 {
+            continue;
+        }
+        let (ts_raw, body) = (chunk[0].trim(), chunk[1].trim());
+        let Ok(ts) = ts_raw.parse::<i64>() else {
+            continue;
+        };
+        let rec = parse_trailers(body);
+        let Some(session) = rec.session.clone() else {
+            continue;
+        };
+        if let Some(row) = spans.iter_mut().find(|r| r.0 == session) {
+            row.1 = row.1.min(ts);
+            row.2 = row.2.max(ts);
+        } else {
+            spans.push((session, ts, ts));
+        }
+    }
+    spans
+        .into_iter()
+        .map(|(session, first_ts, last_ts)| VtRow {
+            session,
+            first_ts,
+            last_ts,
+        })
+        .collect()
+}
+
+/// VT 中位数(秒):仅统计跨度 ≥ 1(即 commit 数 ≥ 2)的会话;
+/// 无合格会话 = `None`(代理口径,§6.1 指标 4)。
+#[must_use]
+pub fn vt_median(rows: &[VtRow]) -> Option<f64> {
+    let mut spans: Vec<i64> = rows
+        .iter()
+        .map(|r| r.last_ts - r.first_ts)
+        .filter(|s| *s > 0)
+        .collect();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mid = spans.len() / 2;
+    Some(if spans.len() % 2 == 1 {
+        spans[mid] as f64
+    } else {
+        (spans[mid - 1] + spans[mid]) as f64 / 2.0
+    })
+}
+
+/// VT markdown 报告(带 M1 口径脚注)。
+#[must_use]
+pub fn render_vt_markdown(rows: &[VtRow], vt: Option<f64>, window_days: u32) -> String {
+    let measured = rows.iter().filter(|r| r.last_ts > r.first_ts).count();
+    let value = vt
+        .map(|v| format!("{v:.0}"))
+        .unwrap_or_else(|| "n/a".into());
+    format!(
+        "# forma metrics vt\n\n## Verification Tax(会话代理)\n\n- window_days: {}\n- sessions: {}\n- measured: {}\n- vt_median_seconds: {}\n\n> M1 代理口径:会话 = Forma-Agent-Session trailer;VT = 末 commit 时间 − 首 commit 时间(秒,中位)。PR 时间线数据源接入后换真口径(§6.1 指标 4)。",
+        window_days,
+        rows.len(),
+        measured,
+        value
+    )
+}
+
+/// VT JSON 信封(`tool:"forma/vt"`,`None` 记 `null`)。
+#[must_use]
+pub fn render_vt_json(rows: &[VtRow], vt: Option<f64>, window_days: u32) -> String {
+    let payload = serde_json::json!({
+        "schema_version": "1.0",
+        "tool": "forma/vt",
+        "mode": "report",
+        "status": "ok",
+        "exit_code": 0,
+        "window_days": window_days,
+        "sessions": rows.len(),
+        "measured": rows.iter().filter(|r| r.last_ts > r.first_ts).count(),
+        "vt_median_seconds": vt,
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1207,6 +1320,73 @@ mod tests {
         assert_eq!(ui.tasks, 0);
         assert_eq!(ui.ratio, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vt_median_uses_middle_of_sorted_session_spans() {
+        let rows = vec![
+            VtRow {
+                session: "a".into(),
+                first_ts: 0,
+                last_ts: 100,
+            },
+            VtRow {
+                session: "b".into(),
+                first_ts: 0,
+                last_ts: 200,
+            },
+            VtRow {
+                session: "c".into(),
+                first_ts: 0,
+                last_ts: 400,
+            },
+        ];
+        assert_eq!(vt_median(&rows), Some(200.0));
+    }
+
+    #[test]
+    fn vt_median_none_when_no_multi_commit_sessions() {
+        let rows = vec![VtRow {
+            session: "a".into(),
+            first_ts: 5,
+            last_ts: 5,
+        }];
+        assert_eq!(vt_median(&rows), None);
+        assert_eq!(vt_median(&[]), None);
+    }
+
+    #[test]
+    fn vt_rows_reads_trailer_sessions_from_temp_repo() {
+        let dir = std::env::temp_dir().join(format!("forma-vt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, ["init", "-q"]);
+        run_git(&dir, ["config", "user.email", "t@t"]);
+        run_git(&dir, ["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(
+            &dir,
+            ["commit", "-q", "-m", "s1 first\n\nForma-Agent-Session: s1"],
+        );
+        std::fs::write(dir.join("a.txt"), "2").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(
+            &dir,
+            ["commit", "-q", "-m", "s1 last\n\nForma-Agent-Session: s1"],
+        );
+        std::fs::write(dir.join("b.txt"), "3").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(&dir, ["commit", "-q", "-m", "no trailer at all"]);
+
+        let rows = vt_rows(&dir, 1);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.session, "s1");
+        assert!(row.last_ts >= row.first_ts);
+        // 无末次不同的会话不计入中位(单 commit 被过滤)。
+        let vt = vt_median(&rows);
+        assert!(vt.is_none() || vt.unwrap() >= 0.0);
     }
 
     #[test]
