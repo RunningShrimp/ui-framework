@@ -261,6 +261,17 @@ pub fn merge_bench_snapshot(
     inputs
 }
 
+/// promote 路径 Churn-14d 实测回填(PHASE-8-CHURN-GATEBACKFILL-M1)。
+/// 与 bench 快照回填同语义:显式 gate-input 值优先,实测只填缺省;
+/// 实测 `None`(git 不可得/空窗口)不回填,judge 维持 unknown,零幻觉。
+#[must_use]
+pub fn merge_churn_auto(mut inputs: GateInputs, churn: Option<f64>) -> GateInputs {
+    if inputs.churn_14d.is_none() {
+        inputs.churn_14d = churn;
+    }
+    inputs
+}
+
 /// bench-run 快照诊断警告(仅信息面,不改数值回填语义;PHASE-8-METRICS-WARN-M1)。
 /// 缺失/损坏/时间不可信各给一条可操作提示;新鲜健康返回空表。
 pub fn snapshot_warnings(bench: Option<&BenchRunSnapshot>, now_unix: f64) -> Vec<String> {
@@ -1023,6 +1034,29 @@ mod tests {
     }
 
     #[test]
+    fn merge_churn_auto_fills_missing_churn_from_measurement() {
+        let merged = merge_churn_auto(GateInputs::default(), Some(0.05));
+        assert_eq!(merged.churn_14d, Some(0.05));
+    }
+
+    #[test]
+    fn merge_churn_auto_keeps_explicit_gate_input_value() {
+        let explicit = GateInputs {
+            churn_14d: Some(0.10),
+            ..GateInputs::default()
+        };
+        // PHASE-8-CHURN-GATEBACKFILL-M1:显式 gate-input 值永远优先于实测。
+        assert_eq!(merge_churn_auto(explicit, Some(0.05)).churn_14d, Some(0.10));
+    }
+
+    #[test]
+    fn merge_churn_auto_without_measurement_stays_unknown() {
+        // git 不可得/空窗口:不回填,judge 维持 unknown(零幻觉)。
+        let merged = merge_churn_auto(GateInputs::default(), None);
+        assert_eq!(merged.churn_14d, None);
+    }
+
+    #[test]
     fn merge_bench_snapshot_missing_value_keeps_none() {
         let snapshot = BenchRunSnapshot {
             pass1: None,
@@ -1115,6 +1149,19 @@ mod tests {
         assert_eq!(second, "L1");
         assert!(!changed2);
         assert_eq!(load_gate_level(&path).as_deref(), Some("L1"));
+    }
+
+    #[test]
+    fn promote_with_measured_churn_backfill_judges_l2_line() {
+        // 端到端:gate-input 无 churn,实测回填后 churn_lt_012 有据可判。
+        let dir = tempdir("promote-churn");
+        let path = dir.join("level.json");
+        let inputs = merge_churn_auto(l1_inputs(), Some(0.08));
+        let (level, judged, _) = promote_gate(&path, &inputs).unwrap();
+        assert_eq!(level, "L1");
+        assert_eq!(judged, "L1");
+        let report = judge_parallel_gate(&inputs);
+        assert!(report.passed.contains(&"churn_lt_012"));
     }
 
     #[test]

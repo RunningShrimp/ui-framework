@@ -1135,6 +1135,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         crate::suite::unix_utc_now(),
                     );
                 }
+                // Churn-14d 实测回填(PHASE-8-CHURN-GATEBACKFILL-M1):gate-input 缺省时
+                // 用与 report 相同口径的实测值;显式输入优先,git 不可得不回填。
+                let pre_churn = inputs.churn_14d;
+                let commit_files =
+                    metrics::collect_commit_files(&invocation.repo, config.window_days);
+                let measured_churn = metrics::churn_ratio(
+                    commit_files.as_slice(),
+                    metrics::CHURN_FOLLOWUP_DAYS * 24 * 3600,
+                );
+                inputs = metrics::merge_churn_auto(inputs, measured_churn);
                 let level_path = invocation.repo.join(
                     config
                         .level_file
@@ -1148,8 +1158,13 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 } else {
                     "null".to_string()
                 };
+                let churn_source = match (pre_churn, inputs.churn_14d) {
+                    (Some(_), _) => "gate-input",
+                    (None, Some(_)) => "measured",
+                    (None, None) => "null",
+                };
                 let text = format!(
-                    "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed},\"pass1_source\":\"{source}\"}}"
+                    "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed},\"pass1_source\":\"{source}\",\"churn_source\":\"{churn_source}\"}}"
                 );
                 return Ok((text, if changed { EXIT_OK } else { 2 }));
             }
