@@ -33,6 +33,8 @@ pub mod guard;
 pub mod lease;
 pub mod observations;
 pub mod run_tests;
+
+pub mod sandbox;
 pub use run_tests::{
     ProcessRunner, RunTestsCommand, RunTestsProvider, TOOL_RUN_TESTS, TestRunOutput, TestRunRaw,
     TestRunner, default_run_id, execute as execute_run_tests, run_slice_tests, test_command_args,
