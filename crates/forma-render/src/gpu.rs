@@ -829,6 +829,62 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn m3_gpu_scrim_alpha_blend_matches_cpu() {
+        use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
+
+        if !super::gpu_available() {
+            return;
+        }
+        // Scrim = 黑底上 32% 白遮罩(SCRAM_ALPHA,extension.rs);GPU 与 CPU
+        // 同帧渲染,中心像素逐通道容差一致(ADR-011 M3 收口,详设
+        // PHASE-8-GPU-M3-CLOSEOUT.md)。
+        let scrim_alpha = (forma_kernel::SCRIM_ALPHA * 255.0).round() as u8;
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 64.0,
+                    },
+                    rgba: [0, 0, 0, 255],
+                    clip: None,
+                },
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 64.0,
+                        height: 64.0,
+                    },
+                    rgba: [255, 255, 255, scrim_alpha],
+                    clip: None,
+                },
+            ],
+        };
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.submit_frame(&frame).expect("gpu submit");
+        let mut cpu = crate::CpuBackend::new(64, 64);
+        cpu.submit_frame(&frame).expect("cpu submit");
+        let gp = gpu.readback_rgba(None).expect("gpu readback");
+        let cp = cpu.readback_rgba(None).expect("cpu readback");
+        let idx = (((gp.height / 2) * gp.width + gp.width / 2) * 4) as usize;
+        for ch in 0..3usize {
+            let g = gp.rgba[idx + ch];
+            let c = cp.rgba[idx + ch];
+            assert!(
+                g.abs_diff(c) <= 2,
+                "channel {ch}: gpu={g} cpu={c} (scrim alpha blend mismatch)"
+            );
+            // 遮罩后应明显离开纯黑:32% 白 ≈ 82。
+            assert!(g > 60, "channel {ch}: scrim did not lighten (gpu={g})");
+        }
+    }
+
+    #[test]
     fn m3_gpu_backend_requires_submitted_frame_for_readback() {
         if !super::gpu_available() {
             return;
