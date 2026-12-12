@@ -18,6 +18,8 @@ pub struct AuditConfig {
     pub min_target_px: f32,
     /// 矩阵策略;`Some("fast")` = Pairwise 代表组合,M1 仅接受 `fast`。
     pub matrix: Option<String>,
+    /// 矩阵结果输出为 JSON 信封(须与 matrix 同用)。
+    pub matrix_json: bool,
 }
 
 impl Default for AuditConfig {
@@ -25,6 +27,7 @@ impl Default for AuditConfig {
         Self {
             min_target_px: 24.0,
             matrix: None,
+            matrix_json: false,
         }
     }
 }
@@ -113,6 +116,7 @@ mod tests {
         let config = AuditConfig {
             min_target_px: 8.0,
             matrix: None,
+            matrix_json: false,
         };
         let output = run_audit(&config).expect("audit");
         assert!(output.contains("clean"), "report: {output}");
@@ -123,6 +127,7 @@ mod tests {
         let error = validate(&AuditConfig {
             min_target_px: 0.0,
             matrix: None,
+            matrix_json: false,
         })
         .expect_err("must reject");
         assert!(error.contains("positive"));
@@ -133,6 +138,7 @@ mod tests {
         let error = validate(&AuditConfig {
             min_target_px: 24.0,
             matrix: Some("full".to_string()),
+            matrix_json: false,
         })
         .expect_err("must reject");
         assert!(error.contains("--matrix"), "error: {error}");
@@ -144,6 +150,7 @@ mod tests {
             validate(&AuditConfig {
                 min_target_px: 24.0,
                 matrix: Some("fast".to_string()),
+                matrix_json: false,
             })
             .is_ok()
         );

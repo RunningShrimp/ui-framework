@@ -286,8 +286,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                         };
                         config.matrix = Some(raw.clone());
                     }
+                    // --json 仅与 --matrix 组合生效(PHASE-8-CLI-AUDIT-MATRIX-JSON-M1)。
+                    "--json" => config.matrix_json = true,
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
+            }
+            if config.matrix_json && config.matrix.is_none() {
+                return Err(CliError::usage("--json needs --matrix"));
             }
             audit::validate(&config).map_err(|message| CliError::usage(&message))?;
             Ok(Invocation {
@@ -1355,8 +1360,12 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((output, EXIT_OK))
         }
         Command::Audit(config) => {
-            let output = if config.matrix.is_some() {
-                audit_matrix::run_matrix_audit()?
+            let output = if let Some(_tier) = &config.matrix {
+                if config.matrix_json {
+                    audit_matrix::run_matrix_collect()?.render_json()
+                } else {
+                    audit_matrix::run_matrix_audit()?
+                }
             } else {
                 audit::run_audit(&config)?
             };

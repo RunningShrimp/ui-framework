@@ -211,15 +211,101 @@ pub fn combo_label(combo: &[MatrixValue]) -> String {
     label
 }
 
-/// 运行 fast 档矩阵审计,返回要打印的报告文本。
+/// 单条矩阵违例(PHASE-8-CLI-AUDIT-MATRIX-JSON-M1)。
+#[derive(Debug, Clone)]
+pub struct MatrixFinding {
+    /// 场景序号(Pairwise 组合顺序,00 起)。
+    pub index: usize,
+    /// 四轴组合标签,如 `coarse/text2.0`。
+    pub combo: String,
+    /// 违反的不变量名。
+    pub invariant: String,
+    /// 违例节点索引。
+    pub node: u32,
+    /// 人读消息。
+    pub message: String,
+}
+
+/// 矩阵审计结果(场景数 + 违例列表)。
+#[derive(Debug, Clone)]
+pub struct MatrixOutcome {
+    /// Pairwise 场景总数。
+    pub scenarios: usize,
+    /// 全部违例,场景顺序。
+    pub violations: Vec<MatrixFinding>,
+}
+
+impl MatrixOutcome {
+    /// "clean" 或 "violations"。
+    #[must_use]
+    pub fn verdict(&self) -> &'static str {
+        if self.violations.is_empty() {
+            "clean"
+        } else {
+            "violations"
+        }
+    }
+
+    /// text 报告(ai-native §8.1 Step 5 同款,字节级兼容旧输出)。
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        if self.violations.is_empty() {
+            return format!("audit-matrix: clean ({} scenarios)\n", self.scenarios);
+        }
+        let lines: Vec<String> = self
+            .violations
+            .iter()
+            .map(|v| {
+                format!(
+                    "- [{:02} {}] {} @e{}: {}",
+                    v.index, v.combo, v.invariant, v.node, v.message
+                )
+            })
+            .collect();
+        let mut out = format!(
+            "audit-matrix: {} scenarios, {} violations\n",
+            self.scenarios,
+            self.violations.len()
+        );
+        out.push_str(&lines.join("\n"));
+        out.push('\n');
+        out
+    }
+
+    /// JSON 信封(ai-native §8.1 Step 5 Failure Artifact)。
+    #[must_use]
+    pub fn render_json(&self) -> String {
+        let violations: Vec<serde_json::Value> = self
+            .violations
+            .iter()
+            .map(|v| {
+                serde_json::json!({
+                    "index": v.index,
+                    "combo": v.combo,
+                    "invariant": v.invariant,
+                    "node": v.node,
+                    "message": v.message,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "command": "audit-matrix",
+            "scenarios": self.scenarios,
+            "verdict": self.verdict(),
+            "violations": violations,
+        })
+        .to_string()
+    }
+}
+
+/// 运行 fast 档矩阵审计,返回结构化结果。
 ///
 /// # Errors
 ///
 /// 场景构建或环境校验失败时透传 [`FormaError`]。
-pub fn run_matrix_audit() -> Result<String, FormaError> {
+pub fn run_matrix_collect() -> Result<MatrixOutcome, FormaError> {
     let combos = pairwise_combos(&fast_axes());
-    let mut total = 0usize;
-    let mut lines: Vec<String> = Vec::new();
+    let mut findings: Vec<MatrixFinding> = Vec::new();
     for (index, combo) in combos.iter().enumerate() {
         let (env, width, height, min_target_px) = combo_env(combo);
         let graph = ReactiveGraph::new();
@@ -245,37 +331,71 @@ pub fn run_matrix_audit() -> Result<String, FormaError> {
         engine.tick(&graph, scene.root)?;
 
         let report = audit_with(&engine, min_target_px);
-        total += report.violations.len();
         for violation in &report.violations {
-            lines.push(format!(
-                "- [{:02} {}] {} @e{}: {}",
+            findings.push(MatrixFinding {
                 index,
-                combo_label(combo),
-                violation.invariant,
-                violation.node.index,
-                violation.message
-            ));
+                combo: combo_label(combo),
+                invariant: violation.invariant.to_string(),
+                node: violation.node.index,
+                message: violation.message.clone(),
+            });
         }
     }
-    if total == 0 {
-        return Ok(format!(
-            "audit-matrix: clean ({} scenarios)\n",
-            combos.len()
-        ));
-    }
-    let mut out = format!(
-        "audit-matrix: {} scenarios, {total} violations\n",
-        combos.len()
-    );
-    out.push_str(&lines.join("\n"));
-    out.push('\n');
-    Ok(out)
+    Ok(MatrixOutcome {
+        scenarios: combos.len(),
+        violations: findings,
+    })
+}
+
+/// 运行 fast 档矩阵审计,返回要打印的报告文本。
+///
+/// # Errors
+///
+/// 场景构建或环境校验失败时透传 [`FormaError`]。
+pub fn run_matrix_audit() -> Result<String, FormaError> {
+    Ok(run_matrix_collect()?.render_text())
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_json_envelope_matches_text_verdict() {
+        let outcome = run_matrix_collect().expect("matrix collect");
+        let text = outcome.render_text();
+        let json: serde_json::Value =
+            serde_json::from_str(&outcome.render_json()).expect("valid json");
+        assert_eq!(json["command"], "audit-matrix");
+        assert_eq!(json["scenarios"], outcome.scenarios);
+        let expected = if text.contains("clean") {
+            "clean"
+        } else {
+            "violations"
+        };
+        assert_eq!(json["verdict"], expected);
+        assert_eq!(
+            json["violations"].as_array().map(Vec::len),
+            Some(outcome.violations.len())
+        );
+    }
+
+    #[test]
+    fn matrix_json_findings_carry_combo_and_node() {
+        let outcome = run_matrix_collect().expect("matrix collect");
+        assert!(
+            !outcome.violations.is_empty(),
+            "tiny-button scene must violate"
+        );
+        let first = &outcome.violations[0];
+        assert!(!first.combo.is_empty());
+        assert!(!first.message.is_empty());
+        let json: serde_json::Value =
+            serde_json::from_str(&outcome.render_json()).expect("valid json");
+        assert_eq!(json["violations"][0]["combo"], first.combo);
+        assert_eq!(json["violations"][0]["invariant"], first.invariant);
+    }
 
     fn covers_all_pairs(combos: &[Vec<MatrixValue>], axes: &[Vec<MatrixValue>]) -> bool {
         for (ai, axis) in axes.iter().enumerate() {
