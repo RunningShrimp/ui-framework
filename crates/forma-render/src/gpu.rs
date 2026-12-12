@@ -829,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn m3_gpu_scrim_alpha_blend_matches_cpu() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
