@@ -120,6 +120,13 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
+    /// §5.3 四维熔断判定(PHASE-8-BREAKER-M1)。
+    Breaker {
+        /// 四维计数(steps/tokens/self_heals/repeat_fingerprints)。
+        input: forma_harness::BreakerInput,
+        /// 输出单行 JSON 信封。
+        json: bool,
+    },
     /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1/APPEND-M1)。
     Trailer(trailer::TrailerInput, bool, Option<std::path::PathBuf>),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
@@ -191,6 +198,40 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Bench(config, baseline, save),
+            })
+        }
+        Some("breaker") => {
+            let mut input = forma_harness::BreakerInput::default();
+            let mut json = false;
+            let u32_flag = |iter: &mut std::slice::Iter<'_, String>,
+                            flag: &str|
+             -> Result<u32, CliError> {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage(&format!("{flag} needs a value")))?;
+                raw.parse::<u32>()
+                    .map_err(|_| CliError::usage(&format!("{flag} needs a non-negative integer")))
+            };
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--steps" => input.steps = u32_flag(&mut iter, "--steps")?,
+                    "--tokens" => {
+                        let raw = iter
+                            .next()
+                            .ok_or_else(|| CliError::usage("--tokens needs a value"))?;
+                        input.tokens = raw.parse::<u64>().map_err(|_| {
+                            CliError::usage("--tokens needs a non-negative integer")
+                        })?;
+                    }
+                    "--self-heals" => input.self_heals = u32_flag(&mut iter, "--self-heals")?,
+                    "--repeat" => input.repeat_fingerprints = u32_flag(&mut iter, "--repeat")?,
+                    "--json" => json = true,
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Breaker { input, json },
             })
         }
         Some("bench-compare") => {
@@ -1379,6 +1420,35 @@ fn parse_bench<'a>(
 ///
 /// 门禁退出码在这里被丢弃(失败报告照样是 stdout);需要退出码的调用方用
 /// [`run_with_status`]。
+/// §5.3 熔断判定的单行 JSON 信封。
+fn render_breaker_json(verdict: &forma_harness::BreakerVerdict) -> String {
+    match verdict {
+        forma_harness::BreakerVerdict::Continue => {
+            r#"{"tool":"breaker","verdict":"continue"}"#.to_string()
+        }
+        forma_harness::BreakerVerdict::Warn { dimension, percent } => format!(
+            r#"{{"tool":"breaker","verdict":"warn","dimension":"{dimension}","percent":{percent}}}"#
+        ),
+        forma_harness::BreakerVerdict::Trip { dimension, action } => format!(
+            r#"{{"tool":"breaker","verdict":"trip","dimension":"{dimension}","action":"{action}"}}"#
+        ),
+    }
+}
+
+/// §5.3 熔断判定的文本输出。
+fn render_breaker_text(verdict: &forma_harness::BreakerVerdict) -> String {
+    match verdict {
+        forma_harness::BreakerVerdict::Continue => "breaker: continue".to_string(),
+        forma_harness::BreakerVerdict::Warn { dimension, percent } => format!(
+            "breaker: WARN {dimension} at {percent}% of budget — converge now, no new exploration"
+        ),
+        forma_harness::BreakerVerdict::Trip { dimension, action } => {
+            format!("breaker: TRIP {dimension} — {action}")
+        }
+    }
+}
+
+/// 运行 CLI,返回 stdout 文本(退出码语义见 [`run_with_status`])。
 pub fn run(args: &[String]) -> Result<String, CliError> {
     run_with_status(args).map(|(output, _)| output)
 }
@@ -1453,6 +1523,22 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             };
             // §6.2 红线:任一模型无增益或守卫不绿即不合入(退出码 4),与对照门同表。
             let code = if report.passed { EXIT_OK } else { 4 };
+            Ok((output, code))
+        }
+        Command::Breaker { input, json } => {
+            // §5.3:M1 使用默认阈值(forma.toml 微调留 M2);Trip 对齐升级退出码 6。
+            let limits = forma_harness::BreakerLimits::default();
+            limits.validate()?;
+            let verdict = forma_harness::breaker_evaluate(&input, &limits);
+            let output = if json {
+                render_breaker_json(&verdict)
+            } else {
+                render_breaker_text(&verdict)
+            };
+            let code = match verdict {
+                forma_harness::BreakerVerdict::Trip { .. } => EXIT_ESCALATION,
+                _ => EXIT_OK,
+            };
             Ok((output, code))
         }
         Command::Trailer(input, json, append_to) => {
@@ -2242,6 +2328,42 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_OK);
         assert!(output.contains("## forma bench"));
+    }
+
+    #[test]
+    fn breaker_json_envelope_shapes_trip() {
+        let (output, code) =
+            run_with_status(&words(&["breaker", "--steps", "30", "--json"])).unwrap();
+        assert!(output.contains(r#""verdict":"trip""#));
+        assert!(output.contains(r#""dimension":"steps""#));
+        assert_eq!(code, EXIT_ESCALATION);
+    }
+
+    #[test]
+    fn breaker_trips_map_to_exit_six() {
+        let (_, code) = run_with_status(&words(&["breaker", "--repeat", "2"])).unwrap();
+        assert_eq!(code, EXIT_ESCALATION);
+        let (_, code) = run_with_status(&words(&["breaker", "--tokens", "120000"])).unwrap();
+        assert_eq!(code, EXIT_ESCALATION);
+        let (_, code) = run_with_status(&words(&["breaker", "--self-heals", "3"])).unwrap();
+        assert_eq!(code, EXIT_ESCALATION);
+    }
+
+    #[test]
+    fn breaker_warn_exits_zero() {
+        let (output, code) =
+            run_with_status(&words(&["breaker", "--tokens", "100000", "--json"])).unwrap();
+        assert!(output.contains(r#""verdict":"warn""#));
+        assert_eq!(code, EXIT_OK);
+        let (_, code) = run_with_status(&words(&["breaker"])).unwrap();
+        assert_eq!(code, EXIT_OK);
+    }
+
+    #[test]
+    fn breaker_rejects_non_numeric_steps() {
+        let error = parse(&words(&["breaker", "--steps", "many"])).unwrap_err();
+        assert_eq!(error.code, EXIT_RUNTIME);
+        assert!(error.message.contains("--steps"));
     }
 
     #[test]
