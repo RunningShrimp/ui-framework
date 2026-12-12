@@ -145,8 +145,116 @@ pub fn evaluate(input: &BreakerInput, limits: &BreakerLimits) -> BreakerVerdict 
     BreakerVerdict::Continue
 }
 
+/// CLI 旗标显式给出的阈值覆盖(未给出的维度保持配置值)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BreakerFlagOverrides {
+    /// `--steps` 显式值。
+    pub max_steps: Option<u32>,
+    /// `--tokens` 显式值。
+    pub max_budget_tokens: Option<u64>,
+    /// `--budget-warn-percent` 显式值。
+    pub budget_warn_percent: Option<u64>,
+    /// `--self-heals` 显式值。
+    pub max_self_heal_retries: Option<u32>,
+    /// `--repeat` 显式值。
+    pub repeat_fingerprint_limit: Option<u32>,
+}
+
+impl BreakerFlagOverrides {
+    /// 把显式旗标覆盖到配置阈值上(旗标胜出,详设 M2)。
+    pub fn apply_to(&self, limits: &mut BreakerLimits) {
+        if let Some(v) = self.max_steps {
+            limits.max_steps = v;
+        }
+        if let Some(v) = self.max_budget_tokens {
+            limits.max_budget_tokens = v;
+        }
+        if let Some(v) = self.budget_warn_percent {
+            limits.budget_warn_percent = v;
+        }
+        if let Some(v) = self.max_self_heal_retries {
+            limits.max_self_heal_retries = v;
+        }
+        if let Some(v) = self.repeat_fingerprint_limit {
+            limits.repeat_fingerprint_limit = v;
+        }
+    }
+
+    /// 是否有任何旗标显式给出。
+    pub fn any(&self) -> bool {
+        self.max_steps.is_some()
+            || self.max_budget_tokens.is_some()
+            || self.budget_warn_percent.is_some()
+            || self.max_self_heal_retries.is_some()
+            || self.repeat_fingerprint_limit.is_some()
+    }
+}
+
+impl BreakerLimits {
+    /// 配置文件相对路径(仓库级阈值微调,详设 PHASE-8-BREAKER-CONFIG-M2)。
+    pub const BREAKER_CONFIG_RELPATH: &str = ".forma/breaker.toml";
+
+    /// 读取 `<repo>/.forma/breaker.toml` 覆盖默认阈值;文件缺失 → 默认值。
+    /// 极简 `key = value` 行解析(零新依赖);未知键与非数字值显式报错,
+    /// 防拼错静默失效;解析后走 [`validate`](Self::validate)。
+    pub fn from_repo(repo: &std::path::Path) -> Result<Self, FormaError> {
+        let path = repo.join(Self::BREAKER_CONFIG_RELPATH);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("breaker config unreadable {}: {e}", path.display()),
+                });
+            }
+        };
+        let mut limits = Self::default();
+        for (lineno, line) in raw.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let invalid = |why: String| FormaError::InvalidOperation {
+                reason: format!("{}:{} {why}", path.display(), lineno + 1),
+            };
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(invalid("expected `key = value`".to_owned()));
+            };
+            let key = key.trim();
+            let value = value.trim();
+            let parsed: u64 = value.parse().map_err(|_| {
+                invalid(format!(
+                    "value `{value}` for `{key}` is not a non-negative integer"
+                ))
+            })?;
+            match key {
+                "max_steps" => {
+                    limits.max_steps = u32::try_from(parsed)
+                        .map_err(|_| invalid(format!("max_steps `{parsed}` exceeds u32")))?
+                }
+                "max_budget_tokens" => limits.max_budget_tokens = parsed,
+                "budget_warn_percent" => limits.budget_warn_percent = parsed,
+                "max_self_heal_retries" => {
+                    limits.max_self_heal_retries = u32::try_from(parsed).map_err(|_| {
+                        invalid(format!("max_self_heal_retries `{parsed}` exceeds u32"))
+                    })?
+                }
+                "repeat_fingerprint_limit" => {
+                    limits.repeat_fingerprint_limit = u32::try_from(parsed).map_err(|_| {
+                        invalid(format!("repeat_fingerprint_limit `{parsed}` exceeds u32"))
+                    })?
+                }
+                other => return Err(invalid(format!("unknown key `{other}`"))),
+            }
+        }
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -364,5 +472,87 @@ mod tests {
             ..BreakerLimits::default()
         };
         assert!(bad_warn.validate().is_err());
+    }
+
+    #[test]
+    fn flag_overrides_replace_only_given_dimensions() {
+        let mut limits = BreakerLimits::default();
+        let ov = BreakerFlagOverrides {
+            max_steps: Some(5),
+            ..BreakerFlagOverrides::default()
+        };
+        assert!(ov.any());
+        ov.apply_to(&mut limits);
+        assert_eq!(limits.max_steps, 5);
+        assert_eq!(limits.max_budget_tokens, DEFAULT_MAX_BUDGET_TOKENS);
+    }
+
+    fn ok<T>(r: Result<T, FormaError>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("expected ok: {e}"),
+        }
+    }
+
+    fn wrote(path: &std::path::Path, content: &str) {
+        if let Err(e) = std::fs::write(path, content) {
+            panic!("write {path:?} failed: {e}");
+        }
+    }
+
+    fn made_dir(path: &std::path::Path) {
+        if let Err(e) = std::fs::create_dir_all(path) {
+            panic!("mkdir {path:?} failed: {e}");
+        }
+    }
+
+    #[test]
+    fn missing_config_file_yields_defaults() {
+        let dir = std::env::temp_dir().join(format!("breaker-cfg-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        made_dir(&dir);
+        assert_eq!(ok(BreakerLimits::from_repo(&dir)), BreakerLimits::default());
+    }
+
+    #[test]
+    fn config_overrides_apply_and_comments_are_skipped() {
+        let dir = std::env::temp_dir().join(format!("breaker-cfg-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        made_dir(&dir.join(".forma"));
+        wrote(
+            &dir.join(".forma/breaker.toml"),
+            "# tight budget for探查任务\n\nmax_steps = 7\nmax_budget_tokens = 900\nbudget_warn_percent = 50\nmax_self_heal_retries = 1\nrepeat_fingerprint_limit = 1\n",
+        );
+        let limits = ok(BreakerLimits::from_repo(&dir));
+        assert_eq!(limits.max_steps, 7);
+        assert_eq!(limits.max_budget_tokens, 900);
+        assert_eq!(limits.budget_warn_percent, 50);
+        assert_eq!(limits.max_self_heal_retries, 1);
+        assert_eq!(limits.repeat_fingerprint_limit, 1);
+    }
+
+    #[test]
+    fn unknown_key_and_non_numeric_value_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("breaker-cfg-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        made_dir(&dir.join(".forma"));
+        wrote(&dir.join(".forma/breaker.toml"), "max_stepz = 5\n");
+        assert!(BreakerLimits::from_repo(&dir).is_err());
+        wrote(&dir.join(".forma/breaker.toml"), "max_steps = many\n");
+        assert!(BreakerLimits::from_repo(&dir).is_err());
+        wrote(&dir.join(".forma/breaker.toml"), "max_steps\n");
+        assert!(BreakerLimits::from_repo(&dir).is_err());
+    }
+
+    #[test]
+    fn out_of_range_config_value_fails_validation() {
+        let dir = std::env::temp_dir().join(format!("breaker-cfg-range-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        made_dir(&dir.join(".forma"));
+        wrote(
+            &dir.join(".forma/breaker.toml"),
+            "budget_warn_percent = 120\n",
+        );
+        assert!(BreakerLimits::from_repo(&dir).is_err());
     }
 }

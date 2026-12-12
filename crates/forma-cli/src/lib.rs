@@ -120,7 +120,7 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
-    /// §5.3 四维熔断判定(PHASE-8-BREAKER-M1)。
+    /// §5.3 四维熔断判定(PHASE-8-BREAKER-M1/M2)。
     Breaker {
         /// 四维计数(steps/tokens/self_heals/repeat_fingerprints)。
         input: forma_harness::BreakerInput,
@@ -202,6 +202,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         }
         Some("breaker") => {
             let mut input = forma_harness::BreakerInput::default();
+            let mut repo = repo;
             let mut json = false;
             let u32_flag = |iter: &mut std::slice::Iter<'_, String>,
                             flag: &str|
@@ -214,6 +215,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             };
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
+                    "--repo" => {
+                        repo = PathBuf::from(
+                            iter.next()
+                                .ok_or_else(|| CliError::usage("--repo needs a value"))?,
+                        );
+                    }
                     "--steps" => input.steps = u32_flag(&mut iter, "--steps")?,
                     "--tokens" => {
                         let raw = iter
@@ -1526,8 +1533,9 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((output, code))
         }
         Command::Breaker { input, json } => {
-            // §5.3:M1 使用默认阈值(forma.toml 微调留 M2);Trip 对齐升级退出码 6。
-            let limits = forma_harness::BreakerLimits::default();
+            // §5.3/M2:阈值取 .forma/breaker.toml(缺失为默认);CLI 旗标只喂计数,
+            // 不当阈值覆盖(旗标同时抬高阈值会让 warn 永不可达,详见详设 M2)。
+            let limits = forma_harness::BreakerLimits::from_repo(&invocation.repo)?;
             limits.validate()?;
             let verdict = forma_harness::breaker_evaluate(&input, &limits);
             let output = if json {
