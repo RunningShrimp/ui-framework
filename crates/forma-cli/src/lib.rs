@@ -684,6 +684,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 ));
             };
             let config = match sub.as_str() {
+                "trr" => {
+                    let mut config = parse_metrics(iter)?;
+                    config.trr = true;
+                    config
+                }
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
                 "promote" => parse_promote(iter)?,
@@ -1313,6 +1318,16 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((text, code))
         }
         Command::Metrics(config) => {
+            // TRR 三池模式(PHASE-8-TRR-POOLS-M1):独立于 report 的轻量统计。
+            if config.trr {
+                let rows = metrics::trr_rows(&invocation.repo, config.window_days);
+                let output = if config.format_md {
+                    metrics::render_trr_markdown(&rows)
+                } else {
+                    metrics::render_trr_json(&rows, config.window_days)
+                };
+                return Ok((output, EXIT_OK));
+            }
             if let Some(signal) = config.triage_signal {
                 let triage_config = triage::TriageConfig {
                     signal: Some(signal),

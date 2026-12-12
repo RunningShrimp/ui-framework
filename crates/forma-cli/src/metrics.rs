@@ -29,6 +29,8 @@ pub struct MetricsConfig {
     pub level_file: Option<std::path::PathBuf>,
     /// 外部证据文件显式路径(PHASE-8-EXTERNAL-EVIDENCE-M1;`None` = 约定路径自动探测)。
     pub external_evidence: Option<std::path::PathBuf>,
+    /// `metrics trr` 三池模式(PHASE-8-TRR-POOLS-M1;true 时执行 TRR 统计而非 report)。
+    pub trr: bool,
 }
 
 impl Default for MetricsConfig {
@@ -43,6 +45,7 @@ impl Default for MetricsConfig {
             promote_gate_input: None,
             level_file: None,
             external_evidence: None,
+            trr: false,
         }
     }
 }
@@ -942,9 +945,295 @@ pub fn render_md(
     out
 }
 
+/// §6.2 指标 1 TRR 的三池归类(PHASE-8-TRR-POOLS-M1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskPool {
+    /// 纯 UI 切片(engine/layout/text/design/render/shell/cli/harness…)。
+    Ui,
+    /// 跨端适配(parity/shell-web/runtime-ts/rust-dsl)。
+    Cross,
+    /// 内核改造(kernel/architecture/adr)。
+    Kernel,
+}
+
+impl std::fmt::Display for TaskPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskPool::Ui => write!(f, "UI 切片"),
+            TaskPool::Cross => write!(f, "跨端适配"),
+            TaskPool::Kernel => write!(f, "内核改造"),
+        }
+    }
+}
+
+/// 三池归类(纯函数;优先级 kernel > cross > ui,详见详设 PHASE-8-TRR-POOLS-M1 §2)。
+#[must_use]
+pub fn pool_of(files: &[&str]) -> TaskPool {
+    let kernel = ["crates/forma-kernel/", "docs/architecture/", "docs/adr/"];
+    let cross = [
+        "forma-parity",
+        "forma-shell-web",
+        "forma-runtime-ts",
+        "forma-rust-dsl",
+    ];
+    if files
+        .iter()
+        .any(|f| kernel.iter().any(|p| f.starts_with(p)))
+    {
+        TaskPool::Kernel
+    } else if files.iter().any(|f| cross.iter().any(|p| f.contains(p))) {
+        TaskPool::Cross
+    } else {
+        TaskPool::Ui
+    }
+}
+
+/// 单池 TRR 行:任务数(§6.1 携带 trailer 的 agent commit)、解决数
+/// (Harness-Audit-Matrix 有 passed 正整数)、比率。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrrPoolRow {
+    /// 所属池。
+    pub pool: TaskPool,
+    /// 窗口内 agent commit 数(= 派发任务代理口径)。
+    pub tasks: usize,
+    /// 携带 audit passed 正整数的 commit 数(= CI 全绿代理口径)。
+    pub resolved: usize,
+    /// `resolved/tasks`;零任务 = 无数据(`None`)。
+    pub ratio: Option<f64>,
+}
+
+/// 窗口内逐 commit 收集 trailer + 触达文件,产出三池 TRR 行
+/// (M1 本地代理口径,CI/PR 数据源接入后换真口径,签名不变)。
+#[must_use]
+pub fn trr_rows(repo: &std::path::Path, window_days: u32) -> Vec<TrrPoolRow> {
+    let since = format!("{window_days}.days");
+    let Ok(out) = Command::new("git")
+        .args(["log", "--format=%H%x1e%B%x1e", "--since", &since])
+        .current_dir(repo)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut rows = [
+        TrrPoolRow {
+            pool: TaskPool::Ui,
+            tasks: 0,
+            resolved: 0,
+            ratio: None,
+        },
+        TrrPoolRow {
+            pool: TaskPool::Cross,
+            tasks: 0,
+            resolved: 0,
+            ratio: None,
+        },
+        TrrPoolRow {
+            pool: TaskPool::Kernel,
+            tasks: 0,
+            resolved: 0,
+            ratio: None,
+        },
+    ];
+    // %H%x1e%B%x1e:hash 与 body 是相邻的两个 \x1e 分段,按 2 个一组取。
+    let entries: Vec<&str> = stdout.split('\x1e').collect();
+    for chunk in entries.chunks(2) {
+        if chunk.len() < 2 {
+            continue;
+        }
+        let (hash, body) = (chunk[0].trim(), chunk[1].trim());
+        if hash.is_empty() || body.is_empty() {
+            continue;
+        }
+        let rec = parse_trailers(body);
+        if !rec.agent_authored {
+            continue;
+        }
+        let files = commit_files(repo, hash);
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let idx = match pool_of(&refs) {
+            TaskPool::Ui => 0,
+            TaskPool::Cross => 1,
+            TaskPool::Kernel => 2,
+        };
+        rows[idx].tasks += 1;
+        if rec.audit_passed.unwrap_or(0) > 0 {
+            rows[idx].resolved += 1;
+        }
+    }
+    rows.iter()
+        .map(|r| TrrPoolRow {
+            pool: r.pool,
+            tasks: r.tasks,
+            resolved: r.resolved,
+            ratio: if r.tasks > 0 {
+                Some(r.resolved as f64 / r.tasks as f64)
+            } else {
+                None
+            },
+        })
+        .collect()
+}
+
+/// 单 commit 触达文件(`git show --name-only --format=`);失败 = 空表(归 ui)。
+fn commit_files(repo: &std::path::Path, hash: &str) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args(["show", "--name-only", "--format=", hash])
+        .current_dir(repo)
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// TRR 三池 markdown 表(带 M1 口径脚注)。
+#[must_use]
+pub fn render_trr_markdown(rows: &[TrrPoolRow]) -> String {
+    let mut out = String::from(
+        "# forma metrics trr\n\n| 池 | 任务 | 解决 | TRR |\n| --- | --- | --- | --- |\n",
+    );
+    for r in rows {
+        let ratio = r
+            .ratio
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".into());
+        out.push_str(&format!(
+            "| {} | {} | {} | {} |\n",
+            r.pool, r.tasks, r.resolved, ratio
+        ));
+    }
+    out.push_str("\n> M1 代理口径:任务 = Agent-Authored commit;解决 = Harness-Audit-Matrix 有 passed 正整数。CI/PR 数据源接入后换真口径(§6.2 目标 MVP >=0.70)。\n");
+    out
+}
+
+/// TRR 三池 JSON 信封(`tool:"forma/trr"`,`None` ratio 记 `null`)。
+#[must_use]
+pub fn render_trr_json(rows: &[TrrPoolRow], window_days: u32) -> String {
+    let pools: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "pool": r.pool.to_string(),
+                "tasks": r.tasks,
+                "resolved": r.resolved,
+                "trr": r.ratio,
+            })
+        })
+        .collect();
+    let payload = serde_json::json!({
+        "schema_version": "1.0",
+        "tool": "forma/trr",
+        "mode": "report",
+        "status": "ok",
+        "exit_code": 0,
+        "window_days": window_days,
+        "pools": pools,
+    });
+    serde_json::to_string_pretty(&payload).unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+
+    #[test]
+    fn pool_of_classifies_three_pools_with_kernel_priority() {
+        assert_eq!(pool_of(&["crates/forma-engine/src/lib.rs"]), TaskPool::Ui);
+        assert_eq!(
+            pool_of(&["crates/forma-runtime-ts/src/bindings.ts"]),
+            TaskPool::Cross
+        );
+        assert_eq!(
+            pool_of(&["crates/forma-kernel/src/node.rs"]),
+            TaskPool::Kernel
+        );
+        // 优先级:同 commit 触达 cross 与 kernel → kernel。
+        assert_eq!(
+            pool_of(&["crates/forma-runtime-ts/src/a.ts", "docs/adr/ADR-012.md"]),
+            TaskPool::Kernel
+        );
+    }
+
+    #[test]
+    fn trr_rows_count_only_agent_commits_per_pool() {
+        let dir = std::env::temp_dir().join(format!("forma-trr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/forma-kernel")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/forma-runtime-ts")).unwrap();
+        std::fs::create_dir_all(dir.join("crates/forma-engine")).unwrap();
+        run_git(&dir, ["init", "-q"]);
+        run_git(&dir, ["config", "user.email", "t@t"]);
+        run_git(&dir, ["config", "user.name", "t"]);
+        std::fs::write(dir.join("crates/forma-kernel/k.rs"), "a").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(
+            &dir,
+            [
+                "commit",
+                "-q",
+                "-m",
+                "kernel resolved\n\nAgent-Authored: true\nHarness-Audit-Matrix: ci-12-passed",
+            ],
+        );
+        std::fs::write(dir.join("crates/forma-runtime-ts/b.ts"), "b").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(
+            &dir,
+            [
+                "commit",
+                "-q",
+                "-m",
+                "cross unresolved\n\nAgent-Authored: true\nHarness-Audit-Matrix: none",
+            ],
+        );
+        std::fs::write(dir.join("crates/forma-engine/c.rs"), "c").unwrap();
+        run_git(&dir, ["add", "."]);
+        run_git(&dir, ["commit", "-q", "-m", "human commit, no trailer"]);
+
+        let rows = trr_rows(&dir, 1);
+        let kernel = rows.iter().find(|r| r.pool == TaskPool::Kernel).unwrap();
+        assert_eq!((kernel.tasks, kernel.resolved), (1, 1));
+        assert_eq!(kernel.ratio, Some(1.0));
+        let cross = rows.iter().find(|r| r.pool == TaskPool::Cross).unwrap();
+        assert_eq!((cross.tasks, cross.resolved), (1, 0));
+        assert_eq!(cross.ratio, Some(0.0));
+        let ui = rows.iter().find(|r| r.pool == TaskPool::Ui).unwrap();
+        assert_eq!(ui.tasks, 0);
+        assert_eq!(ui.ratio, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trr_renders_markdown_and_json_envelopes() {
+        let rows = vec![TrrPoolRow {
+            pool: TaskPool::Ui,
+            tasks: 4,
+            resolved: 3,
+            ratio: Some(0.75),
+        }];
+        let md = render_trr_markdown(&rows);
+        assert!(md.contains("| UI 切片 | 4 | 3 | 0.75 |"));
+        assert!(md.contains("M1 代理口径"));
+        let json = render_trr_json(&rows, 14);
+        assert!(json.contains("\"tool\": \"forma/trr\""));
+        assert!(json.contains("\"trr\": 0.75"));
+        assert!(json.contains("\"window_days\": 14"));
+    }
+
+    fn run_git<const N: usize>(dir: &std::path::Path, args: [&str; N]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed", args);
+    }
     use super::*;
 
     const SAMPLE: &str = "feat(demo): add guard\n\nForma-Agent-Session: sess-20261209-9a4f\nAgent-Authored: true\nAgent-Model: test-model\nHarness-Version: forma-harness@0.4.2\nHarness-Steps: 9\nHarness-Tokens: 31400\nHarness-Self-Heals: 1\nHarness-Audit-Matrix: ci-40-passed\nReviewer-Agent: passed-1st-round\n";
