@@ -1,0 +1,80 @@
+# FormaUI 双周 HCE 对照评测(定时 + 手动):
+# FormaBench 套件 headless 跑卷(bench-suite) → 与上一周期快照做回归门(复用 metrics regress
+# 棘轮判定:pass1 掉档即红)→ 外部证据三态回显。完整 full-vs-raw 双例试卷需要
+# 外部 raw-shell 智能体,属仓库外流程,本 workflow 不伪造 raw 侧。
+# 详设:docs/design/PHASE-8-HCE-CRON-M1.md(引用子命令:bench-suite/metrics regress/metrics evidence)。
+# 基线经 actions/cache 滚动:只有绿周期才会保存新基线,红周期不污染(棘轮语义)。
+# 顺序关键:套件跑卷会覆写 bench-run-latest.json,所以必须在跑卷**之前**把旧快照抄到 /tmp 做基线。
+name: hce-cron
+
+on:
+  schedule:
+    # 每月 1/15 日 04:00 UTC(北京时间 12:00),错开 e2e-cron(03:00)。
+    - cron: "0 4 1,15 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hce-cron
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  hce:
+    name: bench suite + regression gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: restore previous cycle snapshot
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: .forma/metrics
+          key: hce-baseline-${{ github.run_number }}
+          restore-keys: hce-baseline-
+
+      # 跑卷覆写前,先保住上一周期基线(不存在时说明是首个周期,回归门如实跳过)。
+      - name: preserve old baseline
+        if: steps.baseline.outputs.cache-hit == 'true'
+        run: |
+          test -f .forma/metrics/bench-run-latest.json
+          cp .forma/metrics/bench-run-latest.json /tmp/bench-baseline.json
+
+      - name: run bench suite
+        run: cargo run -q -p forma-cli -- bench-suite --run
+
+      # 回归门:metrics regress 棘轮判定(candidate 不得低于 baseline;fail 退出码 4 → job 红)。
+      # hce 是「增益门」方向相反不可混用;bench-compare 消费 FormaBench 信封,另一种 schema,亦不可混用。
+      - name: regression gate vs previous cycle
+        if: steps.baseline.outputs.cache-hit == 'true'
+        run: |
+          cargo run -q -p forma-cli -- metrics regress \
+            --baseline /tmp/bench-baseline.json \
+            --candidate .forma/metrics/bench-run-latest.json
+
+      - name: external evidence status (informational)
+        run: cargo run -q -p forma-cli -- metrics evidence --check
+
+      - name: save snapshot as this cycle's baseline
+        uses: actions/cache@v4
+        with:
+          path: .forma/metrics
+          key: hce-baseline-${{ github.run_number }}
+
+      - name: upload bench snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-run-latest
+          path: .forma/metrics/bench-run-latest.json
+          if-no-files-found: ignore

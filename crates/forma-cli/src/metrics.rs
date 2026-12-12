@@ -41,6 +41,12 @@ pub struct MetricsConfig {
     pub hce_raw: Option<std::path::PathBuf>,
     /// `metrics hce --save-evidence <file>`:Δ 写入 ExternalEvidence 片段(merge_external 可消费)。
     pub hce_save_evidence: Option<std::path::PathBuf>,
+    /// `metrics regress` 套件回归模式(PHASE-8-HCE-CRON-M1;true 时执行棘轮判定而非 report)。
+    pub regress: bool,
+    /// `metrics regress --baseline <file>`:上一周期 bench-run 快照(棘轮基线)。
+    pub regress_baseline: Option<std::path::PathBuf>,
+    /// `metrics regress --candidate <file>`:本周期 bench-run 快照。
+    pub regress_candidate: Option<std::path::PathBuf>,
     /// evidence 子命令模式(--check / --init / --import-*;None = 未进入 evidence 模式)。
     pub evidence_mode: Option<EvidenceMode>,
     /// `metrics evidence-import` 输入(PHASE-8-EXTERNAL-SOURCES-M1)。
@@ -63,6 +69,9 @@ impl Default for MetricsConfig {
             hce_full: None,
             hce_raw: None,
             hce_save_evidence: None,
+            regress: false,
+            regress_baseline: None,
+            regress_candidate: None,
             evidence_mode: None,
             evidence_imports: Vec::new(),
             trr: false,
@@ -250,6 +259,59 @@ pub fn render_hce_json(report: &HceReport) -> String {
         opt_f64(report.pass1_raw),
         delta,
         HCE_THRESHOLD_PP,
+        report.verdict
+    )
+}
+
+/// 套件回归判定(PHASE-8-HCE-CRON-M1,ai-native §6.4 CI 编排;棘轮语义):
+/// candidate 的 pass1 不得低于 baseline;任一侧缺失即 insufficient(零幻觉)。
+/// 与 [`compute_hce`] 的「增益门」方向相反,消费同一快照格式,勿混用
+/// `bench-compare`(后者消费 FormaBench 信封,是另一种 schema)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegressReport {
+    /// 基线侧 Pass@1(上一周期)。
+    pub pass1_baseline: Option<f64>,
+    /// 本期侧 Pass@1。
+    pub pass1_candidate: Option<f64>,
+    /// `candidate − baseline` 百分点;任一侧缺失为 `None`。
+    pub delta_pp: Option<f64>,
+    /// `pass`(≥0)/`fail`(<0)/`insufficient`(缺数)。
+    pub verdict: &'static str,
+}
+
+/// 由两份 bench-run 快照的 pass1 计 `candidate − baseline` 百分点(棘轮回归门)。
+#[must_use]
+pub fn compute_regress(baseline: &BenchRunSnapshot, candidate: &BenchRunSnapshot) -> RegressReport {
+    let delta = match (baseline.pass1, candidate.pass1) {
+        (Some(a), Some(b)) => Some(b * 100.0 - a * 100.0),
+        _ => None,
+    };
+    let verdict = match delta {
+        None => "insufficient",
+        // 浮点容差:−1e-9 内视为持平(棘轮不许倒退,但同值重复不受表示误差影响)。
+        Some(d) if d >= -1e-9 => "pass",
+        Some(_) => "fail",
+    };
+    RegressReport {
+        pass1_baseline: baseline.pass1,
+        pass1_candidate: candidate.pass1,
+        delta_pp: delta,
+        verdict,
+    }
+}
+
+/// 回归判定渲染为单行 JSON(确定性键序,stable for agents)。
+#[must_use]
+pub fn render_regress_json(report: &RegressReport) -> String {
+    let delta = match report.delta_pp {
+        Some(d) => format!("{d}"),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"pass1_baseline\":{},\"pass1_candidate\":{},\"delta_pp\":{},\"verdict\":\"{}\"}}",
+        opt_f64(report.pass1_baseline),
+        opt_f64(report.pass1_candidate),
+        delta,
         report.verdict
     )
 }
@@ -2392,6 +2454,30 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn regress_ratchets_candidate_not_below_baseline() {
+        let mk = |p: Option<f64>| BenchRunSnapshot {
+            pass1: p,
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        // 持平/上行 = pass(棘轮);下行 = fail;任一侧缺数 = insufficient(零幻觉)。
+        let flat = compute_regress(&mk(Some(0.9)), &mk(Some(0.9)));
+        assert_eq!(flat.verdict, "pass");
+        assert_eq!(flat.delta_pp, Some(0.0));
+        let up = compute_regress(&mk(Some(0.8)), &mk(Some(0.9)));
+        assert_eq!(up.verdict, "pass");
+        assert_eq!(up.delta_pp, Some(10.0));
+        let down = compute_regress(&mk(Some(0.9)), &mk(Some(0.7)));
+        assert_eq!(down.verdict, "fail");
+        let insufficient = compute_regress(&mk(Some(0.9)), &mk(None));
+        assert_eq!(insufficient.verdict, "insufficient");
+        assert_eq!(insufficient.delta_pp, None);
+        assert!(
+            render_regress_json(&flat).contains("\"pass1_baseline\":0.9,\"pass1_candidate\":0.9")
+        );
     }
 
     #[test]

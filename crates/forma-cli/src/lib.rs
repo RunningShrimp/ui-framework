@@ -898,6 +898,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     config.hce = true;
                     config
                 }
+                "regress" => {
+                    let mut config = parse_regress(iter)?;
+                    config.regress = true;
+                    config
+                }
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
                 "evidence" => parse_evidence(iter)?,
@@ -1082,6 +1087,37 @@ fn parse_metrics<'a>(
             }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
+    }
+    Ok(config)
+}
+
+/// 解析 `metrics regress` 旗标(PHASE-8-HCE-CRON-M1:--baseline/--candidate 必填)。
+fn parse_regress<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<metrics::MetricsConfig, CliError> {
+    let mut config = metrics::MetricsConfig::default();
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
+        match flag.as_str() {
+            "--baseline" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--baseline needs a bench-run JSON path"));
+                };
+                config.regress_baseline = Some(std::path::PathBuf::from(raw));
+            }
+            "--candidate" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--candidate needs a bench-run JSON path"));
+                };
+                config.regress_candidate = Some(std::path::PathBuf::from(raw));
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    if config.regress_baseline.is_none() || config.regress_candidate.is_none() {
+        return Err(CliError::usage(
+            "metrics regress requires --baseline and --candidate (bench-run JSON paths)",
+        ));
     }
     Ok(config)
 }
@@ -1898,6 +1934,34 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         return Ok((text, EXIT_OK));
                     }
                 }
+            }
+            // 套件回归门(PHASE-8-HCE-CRON-M1,ai-native §6.4 CI 编排):棘轮语义——
+            // candidate 不得低于 baseline;红是性能红线(退出码 4,与 bench 门同表)。
+            if config.regress {
+                let baseline_path = config.regress_baseline.clone().ok_or_else(|| {
+                    CliError::usage("metrics regress requires --baseline <bench-run.json>")
+                })?;
+                let candidate_path = config.regress_candidate.clone().ok_or_else(|| {
+                    CliError::usage("metrics regress requires --candidate <bench-run.json>")
+                })?;
+                let (baseline, candidate) = match (
+                    metrics::load_bench_snapshot(&baseline_path),
+                    metrics::load_bench_snapshot(&candidate_path),
+                ) {
+                    (Some(b), Some(c)) => (b, c),
+                    _ => {
+                        return Err(CliError::usage(
+                            "metrics regress: snapshot unreadable or invalid",
+                        ));
+                    }
+                };
+                let report = metrics::compute_regress(&baseline, &candidate);
+                let code = if report.verdict == "pass" || report.verdict == "insufficient" {
+                    EXIT_OK
+                } else {
+                    EXIT_PERF
+                };
+                return Ok((metrics::render_regress_json(&report), code));
             }
             // HCE 对照评测模式(PHASE-8-HCE-COMMAND-M1,ai-native §6.2):
             // 两份 bench-run 快照的 pass1 相减,Δ≥15pp 判 pass;任一侧缺失零幻觉 insufficient。
