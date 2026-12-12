@@ -154,6 +154,15 @@ impl TransactionLog {
         Ok(record.checkpoint)
     }
 
+    /// 只读取句柄关联的检查点(未决期即查;PHASE-8-CHECKPOINT-AUTO-M1 自动锚点用)。
+    #[must_use]
+    pub fn checkpoint_of(&self, handle: &TransactionHandle) -> Option<CheckpointId> {
+        self.records
+            .iter()
+            .find(|r| r.seq == handle.seq)
+            .map(|r| r.checkpoint)
+    }
+
     /// 撤销横幅候选:已提交检查点,旧→新序。
     #[must_use]
     pub fn undoable_checkpoints(&self) -> Vec<CheckpointId> {

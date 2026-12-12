@@ -56,7 +56,7 @@ pub use checkpoint::{
     CheckpointCommand, CheckpointProvider, TOOL_CHECKPOINT_CREATE, TOOL_CHECKPOINT_DIFF,
     TOOL_CHECKPOINT_LIST, TOOL_CHECKPOINT_RESTORE, execute as execute_checkpoint,
 };
-pub use checkpoints::{Checkpoint, CheckpointRegistry};
+pub use checkpoints::{AutoAnchor, Checkpoint, CheckpointRegistry};
 pub use code_edit::{
     CodeEditProvider, EditCodeCommand, LineEdit, TOOL_CODE_EDIT_ATOMIC,
     execute as execute_code_edit_atomic,
