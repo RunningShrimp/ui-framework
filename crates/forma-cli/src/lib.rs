@@ -763,6 +763,14 @@ fn parse_metrics<'a>(
                 };
                 config.gate_input = Some(std::path::PathBuf::from(raw));
             }
+            "--external-evidence" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage(
+                        "--external-evidence needs a JSON file path",
+                    ));
+                };
+                config.external_evidence = Some(std::path::PathBuf::from(raw));
+            }
             "--bench-run" => {
                 let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--bench-run needs a JSON file path"));
@@ -788,6 +796,14 @@ fn parse_promote<'a>(
                     return Err(CliError::usage("--gate-input needs a JSON file path"));
                 };
                 config.promote_gate_input = Some(std::path::PathBuf::from(raw));
+            }
+            "--external-evidence" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage(
+                        "--external-evidence needs a JSON file path",
+                    ));
+                };
+                config.external_evidence = Some(std::path::PathBuf::from(raw));
             }
             "--level-file" => {
                 let Some(raw) = flags.pop_front() else {
@@ -1293,6 +1309,18 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
                 let mut inputs: metrics::GateInputs = serde_json::from_str(&raw)
                     .map_err(|e| CliError::usage(&format!("gate-input invalid: {e}")))?;
+                // 外部证据(PHASE-8-EXTERNAL-EVIDENCE-M1):只填空,显式 gate-input 优先。
+                let evidence_path = invocation.repo.join(
+                    config
+                        .external_evidence
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE)),
+                );
+                let evidence = metrics::load_external_evidence(&evidence_path)
+                    .map_err(|e| CliError::usage(&e))?;
+                if let Some(ext) = &evidence {
+                    inputs = metrics::merge_external(inputs, ext);
+                }
                 let bench_snapshot = config
                     .bench_run
                     .clone()
@@ -1345,8 +1373,21 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 Some(path) => {
                     let raw = std::fs::read_to_string(path)
                         .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
-                    let inputs: metrics::GateInputs = serde_json::from_str(&raw)
+                    let mut inputs: metrics::GateInputs = serde_json::from_str(&raw)
                         .map_err(|e| CliError::usage(&format!("gate-input invalid: {e}")))?;
+                    // 外部证据(PHASE-8-EXTERNAL-EVIDENCE-M1):约定路径自动探测,
+                    // 显式 --external-evidence 优先;不存在则静默跳过(缺项=unknown)。
+                    let evidence_path = invocation.repo.join(
+                        config
+                            .external_evidence
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE)),
+                    );
+                    let evidence = metrics::load_external_evidence(&evidence_path)
+                        .map_err(|e| CliError::usage(&e))?;
+                    if let Some(ext) = &evidence {
+                        inputs = metrics::merge_external(inputs, ext);
+                    }
                     metrics::judge_parallel_gate(&inputs)
                 }
                 None => metrics::check_parallel_gate(None, true),

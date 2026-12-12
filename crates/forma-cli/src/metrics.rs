@@ -27,6 +27,8 @@ pub struct MetricsConfig {
     pub promote_gate_input: Option<std::path::PathBuf>,
     /// 持久等级文件显式路径;`None` = [`DEFAULT_LEVEL_PATH`]。
     pub level_file: Option<std::path::PathBuf>,
+    /// 外部证据文件显式路径(PHASE-8-EXTERNAL-EVIDENCE-M1;`None` = 约定路径自动探测)。
+    pub external_evidence: Option<std::path::PathBuf>,
 }
 
 impl Default for MetricsConfig {
@@ -40,6 +42,7 @@ impl Default for MetricsConfig {
             bench_run: None,
             promote_gate_input: None,
             level_file: None,
+            external_evidence: None,
         }
     }
 }
@@ -172,6 +175,70 @@ pub const DEFAULT_BENCH_SNAPSHOT: &str = ".forma/metrics/bench-run-latest.json";
 
 /// 持久门禁等级文件缺省路径(PHASE-8-GATE-PROMOTE-M1.md;相对仓库根)。
 pub const DEFAULT_LEVEL_PATH: &str = ".forma/metrics/parallel-gate-level.json";
+
+/// 外部证据文件约定路径(PHASE-8-EXTERNAL-EVIDENCE-M1.md;相对仓库根)。
+pub const DEFAULT_EXTERNAL_EVIDENCE: &str = "docs/evidence/external.json";
+
+/// 外部证据文件 schema(ai-native §6:issue tracker / PR 时间线等仓库外
+/// 数据源以单一 JSON 落地;全字段可选,缺项 = unknown 不造假数字)。
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+pub struct ExternalEvidence {
+    /// 数据来源说明(自由文本,仅透传,不参与判定)。
+    pub source: Option<String>,
+    /// 测试通过率 TRR。
+    pub trr: Option<f64>,
+    /// 一次通过率 Pass@1。
+    pub pass1: Option<f64>,
+    /// 缺陷逃逸率 DER。
+    pub der: Option<f64>,
+    /// P0 逃逸数。
+    pub p0_escapes: Option<u64>,
+    /// P1 逃逸数。
+    pub p1_escapes: Option<u64>,
+    /// 人工协作增益 HCE(百分点)。
+    pub hce_pp: Option<f64>,
+    /// 验证税中位数(分钟)。
+    pub vt_median_min: Option<f64>,
+}
+
+/// 读取外部证据文件;文件不存在返回 `Ok(None)`(缺项语义不变),
+/// 存在但非法 → `Err`(与 gate-input 同口径报 usage)。
+pub fn load_external_evidence(path: &std::path::Path) -> Result<Option<ExternalEvidence>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("evidence unreadable: {e}"))?;
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| format!("evidence invalid: {e}"))
+}
+
+/// 外部证据并入判定输入:**只填空**——GateInputs 已有值(SOME)不覆盖,
+/// 优先级链 gate-input > bench snapshot > external evidence > measured churn。
+pub fn merge_external(mut inputs: GateInputs, ext: &ExternalEvidence) -> GateInputs {
+    if inputs.trr.is_none() {
+        inputs.trr = ext.trr;
+    }
+    if inputs.pass1.is_none() {
+        inputs.pass1 = ext.pass1;
+    }
+    if inputs.der.is_none() {
+        inputs.der = ext.der;
+    }
+    if inputs.p0_escapes.is_none() {
+        inputs.p0_escapes = ext.p0_escapes;
+    }
+    if inputs.p1_escapes.is_none() {
+        inputs.p1_escapes = ext.p1_escapes;
+    }
+    if inputs.hce_pp.is_none() {
+        inputs.hce_pp = ext.hce_pp;
+    }
+    if inputs.vt_median_min.is_none() {
+        inputs.vt_median_min = ext.vt_median_min;
+    }
+    inputs
+}
 
 /// 等级枚举顺序索引(棘轮与逐级判定用)。
 fn level_index(level: &str) -> Option<usize> {
@@ -1160,6 +1227,49 @@ mod tests {
         // git 不可得/空窗口:不回填,judge 维持 unknown(零幻觉)。
         let merged = merge_churn_auto(GateInputs::default(), None);
         assert_eq!(merged.churn_14d, None);
+    }
+
+    // PHASE-8-EXTERNAL-EVIDENCE-M1:外部证据只填空,显式输入优先。
+    #[test]
+    fn merge_external_fills_missing_fields_only() {
+        let ext = ExternalEvidence {
+            trr: Some(0.9),
+            der: Some(0.014),
+            vt_median_min: Some(8.0),
+            ..ExternalEvidence::default()
+        };
+        let inputs = GateInputs {
+            der: Some(0.01),
+            ..GateInputs::default()
+        };
+        let merged = merge_external(inputs, &ext);
+        assert_eq!(merged.der, Some(0.01)); // 显式 gate-input 不被覆盖
+        assert_eq!(merged.trr, Some(0.9));
+        assert_eq!(merged.vt_median_min, Some(8.0));
+    }
+
+    #[test]
+    fn external_evidence_unlocks_der_and_vt_judgments() {
+        let ext = ExternalEvidence {
+            der: Some(0.014),
+            vt_median_min: Some(8.0),
+            ..ExternalEvidence::default()
+        };
+        let merged = merge_external(GateInputs::default(), &ext);
+        let report = judge_parallel_gate(&merged);
+        assert!(!report.unknown.contains(&"der_lt_0015"));
+        assert!(!report.unknown.contains(&"vt_median_lt_10min"));
+    }
+
+    #[test]
+    fn load_external_evidence_missing_file_is_none_invalid_is_err() {
+        let dir = std::env::temp_dir().join(format!("forma-ext-ev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("absent.json");
+        assert_eq!(load_external_evidence(&missing).unwrap(), None);
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        assert!(load_external_evidence(&bad).is_err());
     }
 
     #[test]
