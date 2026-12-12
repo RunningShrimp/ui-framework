@@ -43,7 +43,8 @@
 - `metrics.rs` 采集/report/check(L1 等级化,unknown 项显式 der/p0/vt)、`trr`(三池)、
   `triage.rs`(元环分诊+外部证据回显,evidence 基线 78fab7f)、promote 棘轮/churn 恶化
   检测(549873a/e8737a1)、`--check-parallel-gate`(L1 两列实测,946 行)。
-- 未落地:双周多模型 HCE 流水线编排(CI 侧)、VT 压降/DER/P0 的真实外部数据源接入。
+- 双周多模型 HCE 编排:本地 cron 骨架已落(`bd2eb04`,PHASE-8-HCE-CRON-M1);远端 CI
+  侧实跑与 VT 压降/DER/P0 真实外部数据源接入为运维挂起项(见结论)。
 
 ## §7 零幻觉与 AGENTS.md 契约
 
@@ -56,13 +57,15 @@
   check fast 实测列守护)。
 - Phase 3 红线:FormaBench-50 ΔHCE≥+15pp 已有对照门(bench-multi gate,阈值 2 模型/逐模
   型正增益);**+15pp 阈值本身未作为默认门**(bench-multi 允许自定义 raw,护栏在
-  report 棘轮)。压缩率>90%、注入 100% 拦截:injection 套件在,量化指标未入 CI 红线。
+  report 棘轮)。压缩率>90%、注入 100% 拦截:两项量化指标已实测并进 `judge_parallel_gate`
+  三态判定(`injection_intercept` / `snapshot_compact_ge_090`,PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
 - Phase 4 红线:L2 并发解锁(TRR≥85%/Pass@1≥75%/Churn<12%/VT≥60%/DER<2%)——采集与
   判定函数在(`judge_parallel_gate`),外部真实数据未接,当前 L1。
 
 ## 结论
 
-ai-native harness 章工具面(§2/§5/§6 采集与判定/§7)已闭环;剩余缺口集中在
-①外部真实数据源(§6 DER/P0/VT)、②CI 编排型红线(双周 HCE/压缩率/注入率入 CI)、
-③Level B 任务循环自动接通与 Microsandbox 编排(§5)。三者均属「接外部系统」而非
-「写框架代码」,列入 Phase 8 收口后的运维项。
+ai-native harness 章工具面(§2/§5/§6 采集与判定/§7/§8 判读)已闭环;代码侧缺口已
+清零(Level B 自动接通 66ea3ae/1917adc、Doer/Reviewer 联动 987d9ca、量化红线
+PHASE-3-REDLINE-MEASURED)。剩余缺口均属「接外部系统」的运维项,不在框架代码内:
+①外部真实数据源(§6 DER/P0/VT);②双周 HCE 远端 CI 实跑;③Microsandbox 编排;
+④VoiceOver 手测。列入 Phase 8 收口后的运维项。
