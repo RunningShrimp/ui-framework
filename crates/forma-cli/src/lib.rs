@@ -1671,7 +1671,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             // unknown 归因(PHASE-8-REPORT-EVIDENCE-ATTRIB-M1):外部证据三态评级
             // 追加进 warnings,只回显不判定;文件损坏按 absent 处理(显式报错归
             // `metrics evidence --check`,不在 report 路径阻断)。
-            let evidence_flag = metrics::evidence_check(&evidence_path)
+            let evidence_file = config
+                .external_evidence
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE));
+            let evidence_flag = metrics::evidence_check(&invocation.repo.join(evidence_file))
                 .map(metrics::EvidenceStatus::flag)
                 .unwrap_or("evidence-absent");
             warnings.push(format!("external_evidence={evidence_flag}"));
