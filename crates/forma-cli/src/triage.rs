@@ -126,6 +126,8 @@ pub struct TriageConfig {
     pub signal: Option<TriageSignal>,
     /// 输出单行 JSON 信封而非 Markdown。
     pub json: bool,
+    /// 外部证据文件路径(缺省 docs/evidence/external.json;只回显评级,不参与判定)。
+    pub external_evidence: Option<std::path::PathBuf>,
 }
 
 /// 渲染分诊报告(Markdown)。
@@ -170,10 +172,22 @@ pub fn run_triage(config: &TriageConfig) -> Result<(String, i32), CliError> {
         }));
     };
     let entry = triage(signal);
+    // 外部证据评级只回显(ai-native §6:证据行让人看到 unknown 从哪来),不改变判定。
+    let evidence_path = config
+        .external_evidence
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(crate::metrics::DEFAULT_EXTERNAL_EVIDENCE));
+    let evidence_flag = crate::metrics::evidence_check(&evidence_path)
+        .map(crate::metrics::EvidenceStatus::flag)
+        .unwrap_or("evidence-absent");
     let output = if config.json {
-        render_json(signal, &entry)
+        render_json(signal, &entry).replace("}", &format!(",\"external\":\"{evidence_flag}\"}}"))
     } else {
-        render_md(signal, &entry)
+        format!(
+            "{}\n- **External evidence**: {}\n",
+            render_md(signal, &entry),
+            evidence_flag
+        )
     };
     Ok((output, 0))
 }
@@ -261,9 +275,45 @@ mod tests {
         let config = TriageConfig {
             signal: Some(TriageSignal::DerUp),
             json: false,
+            external_evidence: None,
         };
         let (output, code) = run_triage(&config).expect("success");
         assert_eq!(code, 0);
         assert!(output.contains("48 小时"));
+    }
+
+    #[test]
+    fn run_triage_embeds_external_evidence_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "forma-triage-ev-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("external.json");
+        crate::metrics::evidence_init(&path).expect("init");
+        let config_md = TriageConfig {
+            signal: Some(TriageSignal::ChurnUp),
+            json: false,
+            external_evidence: Some(path.clone()),
+        };
+        let (md, code) = run_triage(&config_md).expect("success");
+        assert_eq!(code, 0);
+        assert!(
+            md.contains("- **External evidence**: evidence-baseline-partial"),
+            "{md}"
+        );
+        let config_json = TriageConfig {
+            signal: Some(TriageSignal::ChurnUp),
+            json: true,
+            external_evidence: Some(path),
+        };
+        let (json, _) = run_triage(&config_json).expect("success");
+        assert!(
+            json.contains("\"external\":\"evidence-baseline-partial\""),
+            "{json}"
+        );
     }
 }

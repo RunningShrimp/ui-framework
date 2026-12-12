@@ -41,6 +41,8 @@ pub struct MetricsConfig {
     pub hce_raw: Option<std::path::PathBuf>,
     /// `metrics hce --save-evidence <file>`:Δ 写入 ExternalEvidence 片段(merge_external 可消费)。
     pub hce_save_evidence: Option<std::path::PathBuf>,
+    /// evidence 子命令模式(--check / --init;None = 未进入 evidence 模式)。
+    pub evidence_mode: Option<EvidenceMode>,
 }
 
 impl Default for MetricsConfig {
@@ -59,6 +61,7 @@ impl Default for MetricsConfig {
             hce_full: None,
             hce_raw: None,
             hce_save_evidence: None,
+            evidence_mode: None,
             trr: false,
             vt: false,
         }
@@ -277,7 +280,7 @@ pub const DEFAULT_EXTERNAL_EVIDENCE: &str = "docs/evidence/external.json";
 
 /// 外部证据文件 schema(ai-native §6:issue tracker / PR 时间线等仓库外
 /// 数据源以单一 JSON 落地;全字段可选,缺项 = unknown 不造假数字)。
-#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize, serde::Serialize)]
 pub struct ExternalEvidence {
     /// 数据来源说明(自由文本,仅透传,不参与判定)。
     pub source: Option<String>,
@@ -307,6 +310,86 @@ pub fn load_external_evidence(path: &std::path::Path) -> Result<Option<ExternalE
     serde_json::from_str(&raw)
         .map(Some)
         .map_err(|e| format!("evidence invalid: {e}"))
+}
+
+/// evidence 子命令模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceMode {
+    /// 校验外部证据完整度。
+    Check,
+    /// 写入外部证据模板(拒覆盖)。
+    Init,
+}
+
+/// 外部证据模板:source 标注人写,其余字段留空待逐步回填。
+#[must_use]
+pub fn evidence_template() -> ExternalEvidence {
+    ExternalEvidence {
+        source: Some("human".to_string()),
+        ..ExternalEvidence::default()
+    }
+}
+
+/// 写入外部证据模板;已存在则拒绝覆盖(零幻觉:不替人造数据)。
+///
+/// # Errors
+/// 文件已存在或目录不可写 → `Err`。
+pub fn evidence_init(path: &std::path::Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!(
+            "evidence file already exists, refusing to overwrite: {}",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("evidence dir: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&evidence_template())
+        .map_err(|e| format!("evidence serialize: {e}"))?;
+    std::fs::write(path, text).map_err(|e| format!("evidence unwritable: {e}"))
+}
+
+/// 外部证据完整度三态评级。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceStatus {
+    /// 文件缺失:所有外部判定项 unknown。
+    Absent,
+    /// 有文件但外部五字段(der/p0/p1/hce/vt)未填满。
+    Partial,
+    /// 外部五字段齐全,der/p0/vt/hce 判定可用。
+    Complete,
+}
+
+impl EvidenceStatus {
+    /// CLI 展示旗标。
+    #[must_use]
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Absent => "evidence-absent",
+            Self::Partial => "evidence-baseline-partial",
+            Self::Complete => "evidence-baseline-complete",
+        }
+    }
+}
+
+/// 评级外部证据:缺失=Absent;der/p0/p1/hce/vt 全 Some=Complete,否则 Partial。
+///
+/// # Errors
+/// 文件存在但非法 JSON → `Err`。
+pub fn evidence_check(path: &std::path::Path) -> Result<EvidenceStatus, String> {
+    let Some(ext) = load_external_evidence(path)? else {
+        return Ok(EvidenceStatus::Absent);
+    };
+    let complete = ext.der.is_some()
+        && ext.p0_escapes.is_some()
+        && ext.p1_escapes.is_some()
+        && ext.hce_pp.is_some()
+        && ext.vt_median_min.is_some();
+    Ok(if complete {
+        EvidenceStatus::Complete
+    } else {
+        EvidenceStatus::Partial
+    })
 }
 
 /// 外部证据并入判定输入:**只填空**——GateInputs 已有值(SOME)不覆盖,
@@ -2020,6 +2103,44 @@ mod tests {
         let report = judge_parallel_gate(&merged);
         assert!(!report.unknown.contains(&"der_lt_0015"));
         assert!(!report.unknown.contains(&"vt_median_lt_10min"));
+    }
+
+    #[test]
+    fn repo_template_matches_init_template() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let repo_template =
+            std::path::Path::new(manifest).join("../../docs/evidence/external.json");
+        let raw = std::fs::read_to_string(&repo_template).expect("template committed");
+        let parsed: ExternalEvidence = serde_json::from_str(&raw).expect("template valid");
+        assert_eq!(parsed, evidence_template());
+    }
+
+    #[test]
+    fn evidence_init_writes_template_and_refuses_overwrite() {
+        let dir = unique_temp_dir();
+        let path = dir.join("nested").join("external.json");
+        evidence_init(&path).expect("first init succeeds");
+        assert!(path.exists());
+        let err = evidence_init(&path).expect_err("second init refuses");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+    }
+
+    #[test]
+    fn evidence_check_grades_three_statuses() {
+        let dir = unique_temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        assert_eq!(evidence_check(&missing).unwrap(), EvidenceStatus::Absent);
+        let partial = dir.join("partial.json");
+        std::fs::write(&partial, "{\"source\":\"human\"}").unwrap();
+        assert_eq!(evidence_check(&partial).unwrap(), EvidenceStatus::Partial);
+        let full = dir.join("full.json");
+        std::fs::write(
+            &full,
+            "{\"source\":\"human\",\"der\":0.1,\"p0_escapes\":0,\"p1_escapes\":0,\"hce_pp\":20.0,\"vt_median_min\":30.0}",
+        )
+        .unwrap();
+        assert_eq!(evidence_check(&full).unwrap(), EvidenceStatus::Complete);
     }
 
     fn unique_temp_dir() -> std::path::PathBuf {

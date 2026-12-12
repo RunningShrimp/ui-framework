@@ -706,6 +706,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                 }
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
+                "evidence" => parse_evidence(iter)?,
                 "promote" => parse_promote(iter)?,
                 other => {
                     return Err(CliError::usage(&format!(
@@ -920,6 +921,47 @@ fn parse_triage<'a>(
             "--json" => config.format_md = false,
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
+    }
+    Ok(config)
+}
+
+/// 解析 `metrics evidence` 旗标(`--check`/`--init`/`--external-evidence`/`--format`)。
+fn parse_evidence<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<metrics::MetricsConfig, CliError> {
+    // evidence 缺省 Markdown(与 triage 同侧);--format json 才切 JSON。
+    let mut config = metrics::MetricsConfig {
+        format_md: true,
+        ..metrics::MetricsConfig::default()
+    };
+    let mut flags: std::collections::VecDeque<String> = iter.by_ref().cloned().collect();
+    while let Some(flag) = flags.pop_front() {
+        match flag.as_str() {
+            "--check" => config.evidence_mode = Some(metrics::EvidenceMode::Check),
+            "--init" => config.evidence_mode = Some(metrics::EvidenceMode::Init),
+            "--external-evidence" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--external-evidence needs a path"));
+                };
+                config.external_evidence = Some(std::path::PathBuf::from(raw));
+            }
+            "--format" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--format needs json|md"));
+                };
+                match raw.as_str() {
+                    "json" => config.format_md = false,
+                    "md" => config.format_md = true,
+                    other => return Err(CliError::usage(&format!("unknown format: {other}"))),
+                }
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    if config.evidence_mode.is_none() {
+        return Err(CliError::usage(
+            "metrics evidence requires --check or --init",
+        ));
     }
     Ok(config)
 }
@@ -1388,6 +1430,38 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((text, code))
         }
         Command::Metrics(config) => {
+            // 外部证据模板模式(PHASE-8-EVIDENCE-TEMPLATE-TRIAGE-M1,ai-native §6):
+            // --init 落模板;--check 三态评级并以 CLI flag 回显,零幻觉不造数字。
+            if let Some(mode) = config.evidence_mode {
+                let path = config.external_evidence.clone().unwrap_or_else(|| {
+                    std::path::PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE)
+                });
+                match mode {
+                    metrics::EvidenceMode::Init => {
+                        metrics::evidence_init(&path).map_err(|e| CliError::usage(&e))?;
+                        let text =
+                            format!("external evidence template written: {}", path.display());
+                        return Ok((text, EXIT_OK));
+                    }
+                    metrics::EvidenceMode::Check => {
+                        let status =
+                            metrics::evidence_check(&path).map_err(|e| CliError::usage(&e))?;
+                        let text = if config.format_md {
+                            format!(
+                                "- **External evidence**: {}\n  缺项时 `forma metrics evidence --init` 生成模板,回填 der/p0/p1/hce/vt 后判定解锁。\n",
+                                status.flag()
+                            )
+                        } else {
+                            format!(
+                                "{{\"flag\":\"{}\",\"file\":\"{}\"}}",
+                                status.flag(),
+                                path.display()
+                            )
+                        };
+                        return Ok((text, EXIT_OK));
+                    }
+                }
+            }
             // HCE 对照评测模式(PHASE-8-HCE-COMMAND-M1,ai-native §6.2):
             // 两份 bench-run 快照的 pass1 相减,Δ≥15pp 判 pass;任一侧缺失零幻觉 insufficient。
             if config.hce {
@@ -1445,6 +1519,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 let triage_config = triage::TriageConfig {
                     signal: Some(signal),
                     json: !config.format_md,
+                    external_evidence: config.external_evidence.clone(),
                 };
                 return triage::run_triage(&triage_config);
             }
