@@ -33,6 +33,14 @@ pub struct MetricsConfig {
     pub trr: bool,
     /// `metrics vt` 会话验证税模式(PHASE-8-VT-SESSION-M1;true 时执行 VT 统计而非 report)。
     pub vt: bool,
+    /// `metrics hce` 对照评测模式(PHASE-8-HCE-COMMAND-M1;true 时执行 HCE 计算而非 report)。
+    pub hce: bool,
+    /// `metrics hce --full <file>`:满配 Harness 侧 bench-run 快照(§6.2)。
+    pub hce_full: Option<std::path::PathBuf>,
+    /// `metrics hce --raw <file>`:裸 Shell 消融基线侧 bench-run 快照(§6.2)。
+    pub hce_raw: Option<std::path::PathBuf>,
+    /// `metrics hce --save-evidence <file>`:Δ 写入 ExternalEvidence 片段(merge_external 可消费)。
+    pub hce_save_evidence: Option<std::path::PathBuf>,
 }
 
 impl Default for MetricsConfig {
@@ -47,6 +55,10 @@ impl Default for MetricsConfig {
             promote_gate_input: None,
             level_file: None,
             external_evidence: None,
+            hce: false,
+            hce_full: None,
+            hce_raw: None,
+            hce_save_evidence: None,
             trr: false,
             vt: false,
         }
@@ -181,6 +193,84 @@ pub const DEFAULT_BENCH_SNAPSHOT: &str = ".forma/metrics/bench-run-latest.json";
 
 /// 持久门禁等级文件缺省路径(PHASE-8-GATE-PROMOTE-M1.md;相对仓库根)。
 pub const DEFAULT_LEVEL_PATH: &str = ".forma/metrics/parallel-gate-level.json";
+
+/// HCE 判定红线:Δ ≥ +15 pp(ai-native §6.2 MVP 列)。
+pub const HCE_THRESHOLD_PP: f64 = 15.0;
+
+/// HCE 对照评测输出(PHASE-8-HCE-COMMAND-M1;零幻觉:任一侧 pass1 缺失即 insufficient)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HceReport {
+    /// 满配 Harness 侧 Pass@1。
+    pub pass1_full: Option<f64>,
+    /// 裸 Shell 消融基线侧 Pass@1。
+    pub pass1_raw: Option<f64>,
+    /// Δ_HCE 百分点;任一侧缺失为 `None`。
+    pub delta_pp: Option<f64>,
+    /// `pass`(Δ≥15)/`fail`(Δ<15)/`insufficient`(缺数)。
+    pub verdict: &'static str,
+}
+
+/// 由两份 bench-run 快照的 pass1 计 Δ_HCE 百分点(ai-native §6.2)。
+#[must_use]
+pub fn compute_hce(full: &BenchRunSnapshot, raw: &BenchRunSnapshot) -> HceReport {
+    let delta = match (full.pass1, raw.pass1) {
+        (Some(a), Some(b)) => Some(a * 100.0 - b * 100.0),
+        _ => None,
+    };
+    let verdict = match delta {
+        None => "insufficient",
+        Some(d) if d >= HCE_THRESHOLD_PP => "pass",
+        Some(_) => "fail",
+    };
+    HceReport {
+        pass1_full: full.pass1,
+        pass1_raw: raw.pass1,
+        delta_pp: delta,
+        verdict,
+    }
+}
+
+/// HCE 结果渲染为单行 JSON(确定性键序,stable for agents)。
+#[must_use]
+pub fn render_hce_json(report: &HceReport) -> String {
+    let (delta, fmt) = match report.delta_pp {
+        Some(d) => (format!("{d}"), d),
+        None => ("null".to_string(), 0.0),
+    };
+    let _ = fmt;
+    format!(
+        "{{\"pass1_full\":{},\"pass1_raw\":{},\"delta_hce_pp\":{},\"threshold_pp\":{},\"verdict\":\"{}\"}}",
+        opt_f64(report.pass1_full),
+        opt_f64(report.pass1_raw),
+        delta,
+        HCE_THRESHOLD_PP,
+        report.verdict
+    )
+}
+
+/// `Option<f64>` 的 JSON 字面量(None → null)。
+fn opt_f64(value: Option<f64>) -> String {
+    match value {
+        Some(v) => format!("{v}"),
+        None => "null".to_string(),
+    }
+}
+
+/// 把 Δ_HCE 并入 ExternalEvidence 片段文件:目标已是合法 JSON 对象则合并写入
+/// `hce_pp` 键(保留其余键),否则新建 `{"hce_pp": …}`;写失败返回 Err 文本。
+pub fn save_hce_evidence(path: &std::path::Path, delta_pp: f64) -> Result<(), String> {
+    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("evidence invalid: {e}"))?,
+        Err(_) => serde_json::json!({}),
+    };
+    if !root.is_object() {
+        return Err("evidence invalid: not a JSON object".to_string());
+    }
+    root["hce_pp"] = serde_json::json!(delta_pp);
+    let text =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("evidence serialize: {e}"))?;
+    std::fs::write(path, text).map_err(|e| format!("evidence unwritable: {e}"))
+}
 
 /// 外部证据文件约定路径(PHASE-8-EXTERNAL-EVIDENCE-M1.md;相对仓库根)。
 pub const DEFAULT_EXTERNAL_EVIDENCE: &str = "docs/evidence/external.json";
@@ -1922,6 +2012,79 @@ mod tests {
         let report = judge_parallel_gate(&merged);
         assert!(!report.unknown.contains(&"der_lt_0015"));
         assert!(!report.unknown.contains(&"vt_median_lt_10min"));
+    }
+
+    fn unique_temp_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "forma-hce-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn hce_delta_computes_pp_from_two_pass1() {
+        let full = BenchRunSnapshot {
+            pass1: Some(0.90),
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        let raw = BenchRunSnapshot {
+            pass1: Some(0.70),
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        let report = compute_hce(&full, &raw);
+        assert_eq!(report.delta_pp, Some(20.0));
+        assert_eq!(report.verdict, "pass");
+    }
+
+    #[test]
+    fn hce_delta_none_when_either_pass1_missing() {
+        let full = BenchRunSnapshot {
+            pass1: None,
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        let raw = BenchRunSnapshot {
+            pass1: Some(0.70),
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        let report = compute_hce(&full, &raw);
+        assert_eq!(report.delta_pp, None);
+        assert_eq!(report.verdict, "insufficient");
+    }
+
+    #[test]
+    fn hce_verdict_thresholds_at_15pp() {
+        let mk = |p: f64| BenchRunSnapshot {
+            pass1: Some(p),
+            ran: 50,
+            saved_at: "t".into(),
+        };
+        assert_eq!(compute_hce(&mk(0.85), &mk(0.70)).verdict, "pass");
+        assert_eq!(compute_hce(&mk(0.84), &mk(0.70)).verdict, "fail");
+        let report = compute_hce(&mk(0.80), &mk(0.70));
+        assert!(render_hce_json(&report).contains("\"verdict\":\"fail\""));
+        assert!(
+            render_hce_json(&compute_hce(&mk(0.90), &mk(0.70))).contains("\"delta_hce_pp\":20")
+        );
+    }
+
+    #[test]
+    fn hce_evidence_save_merges_into_existing_object() {
+        let dir = unique_temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("external.json");
+        std::fs::write(&path, r#"{"source":"ci"}"#).unwrap();
+        save_hce_evidence(&path, 18.0).unwrap();
+        let loaded = load_external_evidence(&path).unwrap().unwrap();
+        assert_eq!(loaded.hce_pp, Some(18.0));
+        assert_eq!(loaded.source.as_deref(), Some("ci"));
     }
 
     #[test]

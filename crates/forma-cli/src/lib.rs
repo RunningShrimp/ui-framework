@@ -694,6 +694,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     config.vt = true;
                     config
                 }
+                "hce" => {
+                    let mut config = parse_metrics(iter)?;
+                    config.hce = true;
+                    config
+                }
                 "report" => parse_metrics(iter)?,
                 "triage" => parse_triage(iter)?,
                 "promote" => parse_promote(iter)?,
@@ -819,6 +824,24 @@ fn parse_metrics<'a>(
                     return Err(CliError::usage("--bench-run needs a JSON file path"));
                 };
                 config.bench_run = Some(std::path::PathBuf::from(raw));
+            }
+            "--full" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--full needs a bench-run JSON path"));
+                };
+                config.hce_full = Some(std::path::PathBuf::from(raw));
+            }
+            "--raw" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--raw needs a bench-run JSON path"));
+                };
+                config.hce_raw = Some(std::path::PathBuf::from(raw));
+            }
+            "--save-evidence" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--save-evidence needs a JSON file path"));
+                };
+                config.hce_save_evidence = Some(std::path::PathBuf::from(raw));
             }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
@@ -1356,6 +1379,38 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((text, code))
         }
         Command::Metrics(config) => {
+            // HCE 对照评测模式(PHASE-8-HCE-COMMAND-M1,ai-native §6.2):
+            // 两份 bench-run 快照的 pass1 相减,Δ≥15pp 判 pass;任一侧缺失零幻觉 insufficient。
+            if config.hce {
+                let full_path = config.hce_full.clone().ok_or_else(|| {
+                    CliError::usage("metrics hce requires --full <bench-run.json>")
+                })?;
+                let raw_path = config.hce_raw.clone().ok_or_else(|| {
+                    CliError::usage("metrics hce requires --raw <bench-run.json>")
+                })?;
+                let (full, raw) = match (
+                    metrics::load_bench_snapshot(&full_path),
+                    metrics::load_bench_snapshot(&raw_path),
+                ) {
+                    (Some(f), Some(r)) => (f, r),
+                    _ => {
+                        return Err(CliError::usage(
+                            "metrics hce: snapshot unreadable or invalid",
+                        ));
+                    }
+                };
+                let report = metrics::compute_hce(&full, &raw);
+                if let (Some(delta), Some(path)) =
+                    (report.delta_pp, config.hce_save_evidence.as_ref())
+                {
+                    metrics::save_hce_evidence(path, delta).map_err(|e| CliError::usage(&e))?;
+                }
+                let code = match report.verdict {
+                    "pass" | "insufficient" => EXIT_OK,
+                    _ => 2,
+                };
+                return Ok((metrics::render_hce_json(&report), code));
+            }
             // TRR 三池模式(PHASE-8-TRR-POOLS-M1):独立于 report 的轻量统计。
             if config.trr {
                 let rows = metrics::trr_rows(&invocation.repo, config.window_days);
