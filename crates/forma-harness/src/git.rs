@@ -149,7 +149,7 @@ impl GitRepo {
         Ok(())
     }
 
-    fn git(&self, args: &[&str]) -> Result<String, FormaError> {
+    pub(crate) fn git(&self, args: &[&str]) -> Result<String, FormaError> {
         let output = Command::new("git")
             .args(args)
             .current_dir(&self.root)

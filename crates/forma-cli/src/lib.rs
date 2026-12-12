@@ -127,6 +127,17 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
+    /// 熔断即回滚守卫(PHASE-8-GUARD-TRIP-ROLLBACK-M1)。
+    Guard {
+        /// 任务租约 id。
+        task: String,
+        /// 四维计数。
+        input: forma_harness::BreakerInput,
+        /// 判定时钟(毫秒)。
+        now_ms: u64,
+        /// 输出单行 JSON 信封。
+        json: bool,
+    },
     /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1/APPEND-M1)。
     Trailer(trailer::TrailerInput, bool, Option<std::path::PathBuf>),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
@@ -239,6 +250,69 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Breaker { input, json },
+            })
+        }
+        Some("guard") => {
+            let mut task: Option<String> = None;
+            let mut input = forma_harness::BreakerInput::default();
+            let mut now_ms = 0u64;
+            let mut json = false;
+            let mut repo = repo;
+            let u64_flag = |iter: &mut std::slice::Iter<'_, String>,
+                            flag: &str|
+             -> Result<u64, CliError> {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage(&format!("{flag} needs a value")))?;
+                raw.parse::<u64>()
+                    .map_err(|_| CliError::usage(&format!("{flag} needs a non-negative integer")))
+            };
+            let u32_flag = |iter: &mut std::slice::Iter<'_, String>,
+                            flag: &str|
+             -> Result<u32, CliError> {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage(&format!("{flag} needs a value")))?;
+                raw.parse::<u32>()
+                    .map_err(|_| CliError::usage(&format!("{flag} needs a non-negative integer")))
+            };
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--repo" => {
+                        repo = PathBuf::from(
+                            iter.next()
+                                .ok_or_else(|| CliError::usage("--repo needs a value"))?,
+                        );
+                    }
+                    "--task" => {
+                        task = Some(
+                            iter.next()
+                                .ok_or_else(|| CliError::usage("--task needs a value"))?
+                                .clone(),
+                        );
+                    }
+                    "--now-ms" => now_ms = u64_flag(&mut iter, "--now-ms")?,
+                    "--steps" => input.steps = u32_flag(&mut iter, "--steps")?,
+                    "--tokens" => input.tokens = u64_flag(&mut iter, "--tokens")?,
+                    "--self-heals" => {
+                        input.self_heals = u32_flag(&mut iter, "--self-heals")?;
+                    }
+                    "--repeat" => {
+                        input.repeat_fingerprints = u32_flag(&mut iter, "--repeat")?;
+                    }
+                    "--json" => json = true,
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            let task = task.ok_or_else(|| CliError::usage("guard needs --task"))?;
+            Ok(Invocation {
+                repo,
+                command: Command::Guard {
+                    task,
+                    input,
+                    now_ms,
+                    json,
+                },
             })
         }
         Some("bench-compare") => {
@@ -1496,6 +1570,14 @@ fn render_breaker_json(verdict: &forma_harness::BreakerVerdict) -> String {
 }
 
 /// §5.3 熔断判定的文本输出。
+fn guard_verdict_word(verdict: &forma_harness::BreakerVerdict) -> &'static str {
+    match verdict {
+        forma_harness::BreakerVerdict::Continue => "continue",
+        forma_harness::BreakerVerdict::Warn { .. } => "warn",
+        forma_harness::BreakerVerdict::Trip { .. } => "trip",
+    }
+}
+
 fn render_breaker_text(verdict: &forma_harness::BreakerVerdict) -> String {
     match verdict {
         forma_harness::BreakerVerdict::Continue => "breaker: continue".to_string(),
@@ -1597,6 +1679,53 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 render_breaker_text(&verdict)
             };
             let code = match verdict {
+                forma_harness::BreakerVerdict::Trip { .. } => EXIT_ESCALATION,
+                _ => EXIT_OK,
+            };
+            Ok((output, code))
+        }
+        Command::Guard {
+            task,
+            input,
+            now_ms,
+            json,
+        } => {
+            // §5.2×§5.3:Trip 即回滚 last_green_checkpoint 并释放租约;升级半边走 §5.4。
+            let limits = forma_harness::BreakerLimits::from_repo(&invocation.repo)?;
+            limits.validate()?;
+            let lease = forma_harness::lease::LeaseManager::new(
+                forma_harness::lease::LeaseStore::in_repo(&invocation.repo),
+            );
+            let outcome = forma_harness::guard::enforce(
+                &input,
+                &limits,
+                &invocation.repo,
+                &lease,
+                &task,
+                now_ms,
+            )?;
+            let output = if json {
+                match &outcome.restored {
+                    Some(restored) => {
+                        format!(r#"{{"tool":"guard","verdict":"trip","restored":"{restored}"}}"#)
+                    }
+                    None => format!(
+                        r#"{{"tool":"guard","verdict":"{}"}}"#,
+                        guard_verdict_word(&outcome.verdict)
+                    ),
+                }
+            } else {
+                match (&outcome.verdict, &outcome.restored) {
+                    (forma_harness::BreakerVerdict::Trip { action, .. }, Some(restored)) => {
+                        format!("guard: TRIP — restored {restored} ({action})")
+                    }
+                    (forma_harness::BreakerVerdict::Trip { action, .. }, None) => {
+                        format!("guard: TRIP — no anchor to restore ({action})")
+                    }
+                    _ => "guard: ok".to_owned(),
+                }
+            };
+            let code = match outcome.verdict {
                 forma_harness::BreakerVerdict::Trip { .. } => EXIT_ESCALATION,
                 _ => EXIT_OK,
             };

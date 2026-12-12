@@ -29,6 +29,7 @@ pub mod code_view;
 pub mod docs_tools;
 pub mod escalation;
 pub mod git;
+pub mod guard;
 pub mod lease;
 pub mod observations;
 pub mod run_tests;
