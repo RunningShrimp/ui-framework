@@ -975,6 +975,43 @@ fn run_checkpoint_drill(repo: &std::path::Path) -> Option<bool> {
     Some(create.is_ok() && list.is_ok() && restore.is_ok())
 }
 
+/// 注入对抗红线实测(§8.3 Phase 3):套件全过 = 拦截 100%。
+fn measure_injection_intercept() -> Option<bool> {
+    crate::injection::run_injection(&crate::injection::InjectionConfig)
+        .ok()
+        .map(|(_, code)| code == crate::EXIT_OK)
+}
+
+/// 紧凑快照压缩率实测(§8.3 Phase 3,>90%):300 轮 × 240 字符合成观察,
+/// ratio = 1 − (折叠视图字节 / 原始字节)。纯内存确定,无 unknown 分支。
+fn measure_snapshot_compact() -> f64 {
+    let mut log = forma_harness::observations::ObservationLog::new();
+    let text = "x".repeat(240);
+    for round in 1..=300u32 {
+        log.push(round, &text);
+    }
+    let raw_bytes: usize = log.entries().iter().map(|o| o.text.len() + 4).sum();
+    let view = log.view();
+    let view_bytes: usize =
+        view.summary.len() + view.recent.iter().map(|o| o.text.len() + 4).sum::<usize>();
+    1.0 - (view_bytes as f64 / raw_bytes.max(1) as f64)
+}
+
+#[cfg(test)]
+mod redline_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_compact_ratio_meets_phase3_threshold() {
+        assert!(measure_snapshot_compact() >= 0.90);
+    }
+
+    #[test]
+    fn injection_intercept_passes_on_default_catalog() {
+        assert_eq!(measure_injection_intercept(), Some(true));
+    }
+}
+
 fn parse_metrics<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<metrics::MetricsConfig, CliError> {
@@ -2029,6 +2066,9 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     );
                     inputs.check_fast_ms = fast_ms;
                     inputs.checkpoint_drill_pass = drill;
+                    // §8.3 Phase 3 红线量化回填(PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
+                    inputs.injection_intercept = measure_injection_intercept();
+                    inputs.snapshot_compact = Some(measure_snapshot_compact());
                     // 窗口回填(PHASE-8-WINDOW-BACKFILL-M1):churn 实测成立时补
                     // 测量窗口长度(实测窗口即证据窗口,§6.4 window_14d)。
                     if inputs.churn_14d.is_some() {

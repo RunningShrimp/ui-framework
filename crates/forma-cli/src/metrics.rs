@@ -894,6 +894,10 @@ pub struct GateInputs {
     pub hce_pp: Option<f64>,
     /// 验证税中位数,分钟(L2 <10)。
     pub vt_median_min: Option<f64>,
+    /// 注入对抗 100% 拦截(§8.3 Phase 3 红线;PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
+    pub injection_intercept: Option<bool>,
+    /// 紧凑快照压缩率 0–1(§8.3 Phase 3 红线 >90%)。
+    pub snapshot_compact: Option<f64>,
     /// L2 门槛窗口天数(规范:连续 14 天)。
     pub window_days: Option<u32>,
     /// L3 门槛窗口天数(规范:连续 30 天)。
@@ -952,6 +956,12 @@ pub fn judge_parallel_gate(inputs: &GateInputs) -> GateReport {
     judge!("der_lt_002", inputs.der.map(|v| v < 0.02));
     judge!("p0_eq_0", inputs.p0_escapes.map(|v| v == 0));
     judge!("hce_ge_15pp", inputs.hce_pp.map(|v| v >= 15.0));
+    // §8.3 Phase 3 红线量化列(PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
+    judge!("injection_intercept", inputs.injection_intercept);
+    judge!(
+        "snapshot_compact_ge_090",
+        inputs.snapshot_compact.map(|v| v >= 0.90)
+    );
     judge!("vt_median_lt_10min", inputs.vt_median_min.map(|v| v < 10.0));
     judge!("window_14d", inputs.window_days.map(|d| d >= 14));
     if failed.is_empty() && unknown.is_empty() {
@@ -2046,6 +2056,8 @@ mod tests {
             hce_pp: Some(16.0),
             vt_median_min: Some(9.0),
             window_days: Some(14),
+            injection_intercept: Some(true),
+            snapshot_compact: Some(0.95),
             ..l1_inputs()
         }
     }
@@ -2071,6 +2083,31 @@ mod tests {
     fn gate_unlocks_l2_when_all_six_ax_thresholds_met() {
         let gate = judge_parallel_gate(&l2_inputs());
         assert_eq!(gate.level, "L2");
+    }
+
+    #[test]
+    fn phase3_redline_columns_judge_in_three_states() {
+        let mut inputs = l2_inputs();
+        inputs.injection_intercept = Some(false);
+        inputs.snapshot_compact = Some(0.5);
+        let gate = judge_parallel_gate(&inputs);
+        assert!(gate.failed.contains(&"injection_intercept"));
+        assert!(gate.failed.contains(&"snapshot_compact_ge_090"));
+
+        let mut missing = l2_inputs();
+        missing.injection_intercept = None;
+        missing.snapshot_compact = None;
+        let gate = judge_parallel_gate(&missing);
+        assert!(gate.unknown.contains(&"injection_intercept"));
+        assert!(gate.unknown.contains(&"snapshot_compact_ge_090"));
+    }
+
+    #[test]
+    fn legacy_gate_input_json_without_redline_fields_still_parses() {
+        let raw = r#"{"check_fast_ms":100,"audit_clean":true,"checkpoint_drill_pass":true}"#;
+        let inputs: GateInputs = serde_json::from_str(raw).unwrap();
+        assert!(inputs.injection_intercept.is_none());
+        assert!(inputs.snapshot_compact.is_none());
     }
 
     #[test]
