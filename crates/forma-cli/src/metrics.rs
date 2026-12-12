@@ -334,13 +334,22 @@ pub fn merge_bench_snapshot(
     inputs
 }
 
-/// promote 路径 Churn-14d 实测回填(PHASE-8-CHURN-GATEBACKFILL-M1)。
-/// 与 bench 快照回填同语义:显式 gate-input 值优先,实测只填缺省;
-/// 实测 `None`(git 不可得/空窗口)不回填,judge 维持 unknown,零幻觉。
+/// promote 路径 Churn-14d 实测回填(PHASE-8-CHURN-GATEBACKFILL-M1;
+/// 窗口回填 PHASE-8-WINDOW-BACKFILL-M1)。与 bench 快照回填同语义:
+/// 显式 gate-input 值优先,实测只填缺省;实测 `None`(git 不可得/空窗口)
+/// 不回填任何列,judge 维持 unknown,零幻觉。churn 回填成立时同步把
+/// 实测窗口长度填入 `window_days`(实测窗口即证据窗口,§6.4 `window_14d`)。
 #[must_use]
-pub fn merge_churn_auto(mut inputs: GateInputs, churn: Option<f64>) -> GateInputs {
+pub fn merge_churn_auto(
+    mut inputs: GateInputs,
+    churn: Option<f64>,
+    window_days: Option<u32>,
+) -> GateInputs {
     if inputs.churn_14d.is_none() {
         inputs.churn_14d = churn;
+    }
+    if inputs.churn_14d.is_some() && inputs.window_days.is_none() {
+        inputs.window_days = window_days;
     }
     inputs
 }
@@ -1838,7 +1847,7 @@ mod tests {
 
     #[test]
     fn merge_churn_auto_fills_missing_churn_from_measurement() {
-        let merged = merge_churn_auto(GateInputs::default(), Some(0.05));
+        let merged = merge_churn_auto(GateInputs::default(), Some(0.05), Some(14));
         assert_eq!(merged.churn_14d, Some(0.05));
     }
 
@@ -1849,14 +1858,38 @@ mod tests {
             ..GateInputs::default()
         };
         // PHASE-8-CHURN-GATEBACKFILL-M1:显式 gate-input 值永远优先于实测。
-        assert_eq!(merge_churn_auto(explicit, Some(0.05)).churn_14d, Some(0.10));
+        assert_eq!(
+            merge_churn_auto(explicit, Some(0.05), Some(14)).churn_14d,
+            Some(0.10)
+        );
     }
 
     #[test]
     fn merge_churn_auto_without_measurement_stays_unknown() {
         // git 不可得/空窗口:不回填,judge 维持 unknown(零幻觉)。
-        let merged = merge_churn_auto(GateInputs::default(), None);
+        let merged = merge_churn_auto(GateInputs::default(), None, Some(14));
         assert_eq!(merged.churn_14d, None);
+        assert_eq!(merged.window_days, None);
+    }
+
+    #[test]
+    fn merge_churn_auto_fills_window_days_from_measurement() {
+        // PHASE-8-WINDOW-BACKFILL-M1:churn 实测成立时回填测量窗口长度。
+        let merged = merge_churn_auto(GateInputs::default(), Some(0.05), Some(14));
+        assert_eq!(merged.window_days, Some(14));
+    }
+
+    #[test]
+    fn merge_churn_auto_keeps_explicit_window_days() {
+        // 显式 gate-input 窗口优先,实测不覆盖(只填空)。
+        let explicit = GateInputs {
+            window_days: Some(30),
+            ..GateInputs::default()
+        };
+        assert_eq!(
+            merge_churn_auto(explicit, Some(0.05), Some(14)).window_days,
+            Some(30)
+        );
     }
 
     // PHASE-8-EXTERNAL-EVIDENCE-M1:外部证据只填空,显式输入优先。
@@ -2002,7 +2035,7 @@ mod tests {
         // 端到端:gate-input 无 churn,实测回填后 churn_lt_012 有据可判。
         let dir = tempdir("promote-churn");
         let path = dir.join("level.json");
-        let inputs = merge_churn_auto(l1_inputs(), Some(0.08));
+        let inputs = merge_churn_auto(l1_inputs(), Some(0.08), Some(14));
         let (level, judged, _) = promote_gate(&path, &inputs).unwrap();
         assert_eq!(level, "L1");
         assert_eq!(judged, "L1");

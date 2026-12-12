@@ -1418,7 +1418,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 // 用与 report 相同口径的实测值;显式输入优先,git 不可得不回填。
                 let pre_churn = inputs.churn_14d;
                 let measured_churn = metrics::measure_churn(&invocation.repo, config.window_days);
-                inputs = metrics::merge_churn_auto(inputs, measured_churn);
+                // 窗口回填(PHASE-8-WINDOW-BACKFILL-M1):churn 实测成立时把测量窗口
+                // 长度一并回填 window_days(实测窗口即证据窗口,§6.4 window_14d)。
+                let window = Some(config.window_days);
+                inputs = metrics::merge_churn_auto(inputs, measured_churn, window);
                 let level_path = invocation.repo.join(
                     config
                         .level_file
@@ -1487,6 +1490,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     );
                     inputs.check_fast_ms = fast_ms;
                     inputs.checkpoint_drill_pass = drill;
+                    // 窗口回填(PHASE-8-WINDOW-BACKFILL-M1):churn 实测成立时补
+                    // 测量窗口长度(实测窗口即证据窗口,§6.4 window_14d)。
+                    if inputs.churn_14d.is_some() {
+                        inputs.window_days = Some(config.window_days);
+                    }
                     metrics::judge_parallel_gate(&inputs)
                 }
             };
