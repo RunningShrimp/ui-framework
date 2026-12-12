@@ -1202,6 +1202,105 @@ pub fn compare(baseline: &Envelope, candidate: &Envelope) -> CompareReport {
     }
 }
 
+/// 多模型对照最少模型数(ai-native §6.2:≥2 个不同家族/档位)。
+pub const BENCH_MULTI_MIN_MODELS: usize = 2;
+
+/// 单个模型的双跑对照行。
+#[derive(Debug, Clone)]
+pub struct MultiModelRow {
+    /// 模型名(调用方命名,仅透传)。
+    pub name: String,
+    /// raw(基线) vs full(候选) 的 A/B 对照。
+    pub report: CompareReport,
+    /// `hce_proxy_pp > 0`(None 视为不可验证 → false)。
+    pub hce_positive: bool,
+}
+
+/// 多模型聚合裁决(ai-native §6.2;详设 PHASE-8-BENCH-MULTI-MODEL-M1)。
+#[derive(Debug, Clone)]
+pub struct MultiModelReport {
+    /// 逐模型行。
+    pub rows: Vec<MultiModelRow>,
+    /// 全部模型通过且模型数达下限。
+    pub passed: bool,
+}
+
+/// 多模型双跑聚合:每模型 compare(raw, full),裁决 `report.passed && hce > 0`
+/// 全绿且模型数 ≥ [`BENCH_MULTI_MIN_MODELS`]。纯函数,不跑 bench、不读盘。
+#[must_use]
+pub fn multi_model(models: &[(String, Envelope, Envelope)]) -> MultiModelReport {
+    let rows: Vec<MultiModelRow> = models
+        .iter()
+        .map(|(name, full, raw)| {
+            let report = compare(raw, full);
+            let hce_positive = report.hce_proxy_pp.is_some_and(|pp| pp > 0.0);
+            MultiModelRow {
+                name: name.clone(),
+                report,
+                hce_positive,
+            }
+        })
+        .collect();
+    let passed = rows.len() >= BENCH_MULTI_MIN_MODELS
+        && rows.iter().all(|row| row.hce_positive && row.report.passed);
+    MultiModelReport { rows, passed }
+}
+
+/// 多模型聚合 JSON(§2.4 单行信封)。
+#[must_use]
+pub fn render_multi_model_json(report: &MultiModelReport) -> String {
+    let rows: Vec<String> = report
+        .rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{{\"name\":\"{}\",\"hce_proxy_pp\":{},\"passed\":{}}}",
+                row.name,
+                opt_f64_json(row.report.hce_proxy_pp),
+                row.hce_positive && row.report.passed
+            )
+        })
+        .collect();
+    let models_json = format!("[{}]", rows.join(","));
+    format!(
+        "{{\"tool\":\"bench-multi\",\"models\":{models_json},\"passed\":{}}}",
+        report.passed
+    )
+}
+
+/// 多模型聚合 Markdown。
+#[must_use]
+pub fn render_multi_model_markdown(report: &MultiModelReport) -> String {
+    let mut out = String::from("# bench-multi\n\n");
+    for row in &report.rows {
+        let hce = row
+            .report
+            .hce_proxy_pp
+            .map_or_else(|| "unknown".to_string(), |pp| format!("{pp:.1}pp"));
+        out.push_str(&format!(
+            "- {}: hce_proxy={} guards={} -> {}\n",
+            row.name,
+            hce,
+            if row.report.passed { "green" } else { "red" },
+            if row.hce_positive && row.report.passed {
+                "pass"
+            } else {
+                "fail"
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "\nverdict: {}\n",
+        if report.passed { "pass" } else { "fail" }
+    ));
+    out
+}
+
+/// 可选 f64 的 JSON 字面量(None → null)。
+fn opt_f64_json(value: Option<f64>) -> String {
+    value.map_or_else(|| "null".to_string(), |v| format!("{v}"))
+}
+
 /// 比值:分母或分子非有限/≤0 时返回 `None`(如实退化,不伪造)。
 fn ratio_of(numerator: f64, denominator: f64) -> Option<f64> {
     if numerator.is_finite() && numerator > 0.0 && denominator.is_finite() && denominator > 0.0 {
@@ -1992,6 +2091,79 @@ mod tests {
         let error = save_baseline(Path::new("/nonexistent-dir/snap.json"), &envelope)
             .expect_err("不可写路径应报 Io");
         assert!(matches!(error, BenchError::Io(ref m) if m.contains("write")));
+    }
+    #[test]
+    fn multi_model_requires_two_models() {
+        let models = vec![(
+            "m-a".to_string(),
+            envelope_with(80, (1.0, 1.0, 1.0, 1.0)),
+            envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+        )];
+        let report = multi_model(&models);
+        assert!(!report.passed);
+        assert_eq!(report.rows.len(), 1);
+    }
+
+    #[test]
+    fn multi_model_fails_when_any_model_hce_not_positive() {
+        let models = vec![
+            (
+                "m-a".to_string(),
+                envelope_with(80, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            ),
+            (
+                "m-b".to_string(),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            ),
+        ];
+        let report = multi_model(&models);
+        assert!(!report.passed);
+        assert!(report.rows[0].hce_positive);
+        assert!(!report.rows[1].hce_positive);
+    }
+
+    #[test]
+    fn multi_model_fails_when_unverifiable_zero_token_raw() {
+        let models = vec![
+            (
+                "m-a".to_string(),
+                envelope_with(80, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(0, (1.0, 1.0, 1.0, 1.0)),
+            ),
+            (
+                "m-b".to_string(),
+                envelope_with(80, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            ),
+        ];
+        let report = multi_model(&models);
+        assert!(!report.passed);
+        assert!(report.rows[0].report.hce_proxy_pp.is_none());
+    }
+
+    #[test]
+    fn multi_model_passes_when_all_models_positive_and_guards_green() {
+        let models = vec![
+            (
+                "m-a".to_string(),
+                envelope_with(80, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            ),
+            (
+                "m-b".to_string(),
+                envelope_with(70, (1.0, 1.0, 1.0, 1.0)),
+                envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            ),
+        ];
+        let report = multi_model(&models);
+        assert!(report.passed);
+        let json = render_multi_model_json(&report);
+        assert!(json.contains(r#""tool":"bench-multi""#));
+        assert!(json.contains(r#""passed":true"#));
+        let md = render_multi_model_markdown(&report);
+        assert!(md.contains("verdict: pass"));
     }
 }
 

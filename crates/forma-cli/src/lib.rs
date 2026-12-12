@@ -113,6 +113,13 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
+    /// 多模型双跑对照门(ai-native §6.2;PHASE-8-BENCH-MULTI-MODEL-M1)。
+    BenchMulti {
+        /// 每模型 (name, full 信封, raw 信封) 三元组。
+        models: Vec<(String, std::path::PathBuf, std::path::PathBuf)>,
+        /// 输出单行 JSON 信封。
+        json: bool,
+    },
     /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1/APPEND-M1)。
     Trailer(trailer::TrailerInput, bool, Option<std::path::PathBuf>),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
@@ -219,6 +226,71 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     candidate,
                     json,
                 },
+            })
+        }
+        Some("bench-multi") => {
+            let mut models: Vec<(String, std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+            let mut json = false;
+            // 旗标态机:--model 开新三元组(name),--full/--raw 依序补齐后入列。
+            let mut current: Option<String> = None;
+            let mut full: Option<PathBuf> = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--model" => {
+                        if current.is_some() || full.is_some() {
+                            return Err(CliError::usage(
+                                "--model triple incomplete before next --model",
+                            ));
+                        }
+                        current = Some(
+                            iter.next()
+                                .ok_or_else(|| CliError::usage("--model needs a value"))?
+                                .to_string(),
+                        );
+                    }
+                    "--full" => {
+                        if current.is_none() || full.is_some() {
+                            return Err(CliError::usage("--full needs a preceding --model"));
+                        }
+                        full = Some(PathBuf::from(
+                            iter.next()
+                                .ok_or_else(|| CliError::usage("--full needs a value"))?,
+                        ));
+                    }
+                    "--raw" => match (current.take(), full.take()) {
+                        (Some(name), Some(full_path)) => {
+                            models.push((
+                                name,
+                                full_path,
+                                PathBuf::from(
+                                    iter.next()
+                                        .ok_or_else(|| CliError::usage("--raw needs a value"))?,
+                                ),
+                            ));
+                        }
+                        _ => {
+                            return Err(CliError::usage(
+                                "--raw needs a preceding --model <name> --full <f>",
+                            ));
+                        }
+                    },
+                    "--json" => json = true,
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            if !models.is_empty() && (current.is_some() || full.is_some()) {
+                return Err(CliError::usage(
+                    "dangling --model/--full triple at end of args",
+                ));
+            }
+            if models.is_empty() {
+                return Err(CliError::usage(
+                    "bench-multi needs at least one --model <name> --full <f> --raw <f> triple",
+                ));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::BenchMulti { models, json },
             })
         }
         Some("bench-suite") => {
@@ -1366,6 +1438,23 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let code = if report.passed { EXIT_OK } else { 4 };
             Ok((output, code))
         }
+        Command::BenchMulti { models, json } => {
+            let mut triples = Vec::with_capacity(models.len());
+            for (name, full, raw) in &models {
+                let full_env = bench::load_baseline(full)?;
+                let raw_env = bench::load_baseline(raw)?;
+                triples.push((name.clone(), full_env, raw_env));
+            }
+            let report = bench::multi_model(&triples);
+            let output = if json {
+                bench::render_multi_model_json(&report)
+            } else {
+                bench::render_multi_model_markdown(&report)
+            };
+            // §6.2 红线:任一模型无增益或守卫不绿即不合入(退出码 4),与对照门同表。
+            let code = if report.passed { EXIT_OK } else { 4 };
+            Ok((output, code))
+        }
         Command::Trailer(input, json, append_to) => {
             if let Some(path) = append_to {
                 if json {
@@ -2153,5 +2242,88 @@ mod tests {
         .unwrap();
         assert_eq!(code, EXIT_OK);
         assert!(output.contains("## forma bench"));
+    }
+
+    #[test]
+    fn bench_multi_parse_collects_repeatable_triples() {
+        let args: Vec<String> = [
+            "bench-multi",
+            "--model",
+            "a",
+            "--full",
+            "a-full.json",
+            "--raw",
+            "a-raw.json",
+            "--model",
+            "b",
+            "--full",
+            "b-full.json",
+            "--raw",
+            "b-raw.json",
+            "--json",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let invocation = parse(&args).unwrap();
+        match invocation.command {
+            Command::BenchMulti { models, json } => {
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[0].0, "a");
+                assert_eq!(models[1].2, PathBuf::from("b-raw.json"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_multi_parse_rejects_missing_triple_parts() {
+        let args: Vec<String> = ["bench-multi", "--model", "a", "--full", "f.json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse(&args).is_err());
+        let empty: Vec<String> = ["bench-multi"].iter().map(|s| s.to_string()).collect();
+        assert!(parse(&empty).is_err());
+    }
+
+    #[test]
+    fn bench_multi_exec_exit_four_on_failed_gate() {
+        let dir = std::env::temp_dir().join("forma-bench-multi-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 通过守卫的信封(与 passing_metrics 同基准),full/raw 只差 token;
+        // raw == full → hce=0 → 门禁不过,退出码 4。
+        let raw = dir.join("raw.json");
+        let full = dir.join("full.json");
+        // 完整可反序列化信封(与 bench 校准测试同构):raw 与 full 仅差 token → Δ_HCE=0。
+        let envelope = |tokens: u32| {
+            format!(
+                r#"{{"schema_version":"1.1","tool":"forma/bench","mode":"gate","status":"pass","exit_code":0,"truncated":false,"token_estimate":{tokens},"diagnostics":[],"ratchet":{{"baseline_violations":0,"current_violations":0,"new_violations":0,"resolved_violations":0,"can_tighten":true}},"workload":{{"name":"virtual-list","items":40,"rows":11,"scroll_frames":3,"resize_frames":2,"scroll_px":48.0,"viewport":"800x600","backend":"vello_cpu_headless","repetitions":3}},"metrics":{{"ttff_ms":1.0,"frame_p99_ms":2.0,"frame_p95_ms":1.5,"resize_p99_ms":1.0,"l1_hit_rate":null,"scroll_l1_hit_rate":null,"rss_bytes":null,"structural_bytes":1,"artifact_bytes":null,"duration_ms":5.0}},"profile":{{}}}}"#
+            )
+        };
+        std::fs::write(&raw, envelope(100)).unwrap();
+        std::fs::write(&full, envelope(100)).unwrap();
+        let args: Vec<String> = [
+            "bench-multi",
+            "--model",
+            "a",
+            "--full",
+            full.to_str().unwrap(),
+            "--raw",
+            raw.to_str().unwrap(),
+            "--model",
+            "b",
+            "--full",
+            full.to_str().unwrap(),
+            "--raw",
+            raw.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (output, code) = run_with_status(&args).unwrap();
+        assert_eq!(code, 4);
+        assert!(output.contains("m-a") || output.contains("a:"));
     }
 }
