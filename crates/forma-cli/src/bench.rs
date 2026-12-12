@@ -1299,6 +1299,15 @@ pub fn load_baseline(path: &Path) -> Result<Envelope, BenchError> {
     Ok(envelope)
 }
 
+/// 把校准后的信封落盘为基线快照(PHASE-8-BENCH-SAVE-BASELINE-M1)。
+///
+/// 复用 [`Envelope::to_json`] 保证与 stdout `--json` 同源;写入内容经
+/// [`load_baseline`] 天然可回读。I/O 失败走 [`BenchError::Io`]。
+pub fn save_baseline(path: &Path, envelope: &Envelope) -> Result<(), BenchError> {
+    std::fs::write(path, format!("{}\n", envelope.to_json()))
+        .map_err(|error| BenchError::Io(format!("write {}: {error}", path.display())))
+}
+
 fn mb(bytes: u64) -> String {
     format!("{:.2}", bytes as f64 / 1_048_576.0)
 }
@@ -1959,6 +1968,30 @@ mod tests {
         assert!(json.contains(r#""passed":true"#));
         let parsed: CompareReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
+    }
+
+    #[test]
+    fn save_baseline_roundtrips_through_load_baseline() {
+        let dir = std::env::temp_dir().join(format!("forma-bench-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshot.json");
+        let envelope = envelope_with(100, (1.0, 1.0, 1.0, 1.0));
+
+        save_baseline(&path, &envelope).unwrap();
+        let loaded = load_baseline(&path).unwrap();
+        assert_eq!(loaded, envelope);
+        // 落盘内容与 stdout --json 同源(除尾换行)。
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, format!("{}\n", envelope.to_json()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_baseline_reports_io_error_on_unwritable_path() {
+        let envelope = envelope_with(100, (1.0, 1.0, 1.0, 1.0));
+        let error = save_baseline(Path::new("/nonexistent-dir/snap.json"), &envelope)
+            .expect_err("不可写路径应报 Io");
+        assert!(matches!(error, BenchError::Io(ref m) if m.contains("write")));
     }
 }
 

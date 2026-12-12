@@ -96,7 +96,13 @@ pub enum Command {
     /// 检查点操作(与 MCP 工具共用 [`forma_harness::execute`])。
     Checkpoint(CheckpointCommand),
     /// 性能门禁;第二个分量是 `--baseline` 文件。
-    Bench(bench::BenchConfig, Option<PathBuf>),
+    Bench(
+        bench::BenchConfig,
+        /// 读基线(棘轮对拍)。
+        Option<PathBuf>,
+        /// 存基线快照(`--save-baseline`)。
+        Option<PathBuf>,
+    ),
     /// A/B 对照门禁(§6.2;`--baseline` 基线 + `--candidate` 候选,均 bench 信封)。
     BenchCompare {
         /// 基线信封文件。
@@ -171,10 +177,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             })
         }
         Some("bench") => {
-            let (config, baseline) = parse_bench(iter)?;
+            let (config, baseline, save) = parse_bench(iter)?;
             Ok(Invocation {
                 repo,
-                command: Command::Bench(config, baseline),
+                command: Command::Bench(config, baseline, save),
             })
         }
         Some("bench-compare") => {
@@ -1015,9 +1021,10 @@ fn parse_checkpoint<'a>(
 
 fn parse_bench<'a>(
     mut iter: impl Iterator<Item = &'a String>,
-) -> Result<(bench::BenchConfig, Option<PathBuf>), CliError> {
+) -> Result<(bench::BenchConfig, Option<PathBuf>, Option<PathBuf>), CliError> {
     let mut config = bench::BenchConfig::default();
     let mut baseline: Option<PathBuf> = None;
+    let mut save: Option<PathBuf> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--gate" => config.gate = true,
@@ -1035,6 +1042,12 @@ fn parse_bench<'a>(
                 config.items = raw
                     .parse::<usize>()
                     .map_err(|_| CliError::usage("--items must be a positive integer"))?;
+            }
+            "--save-baseline" => {
+                save =
+                    Some(PathBuf::from(iter.next().ok_or_else(|| {
+                        CliError::usage("--save-baseline needs a value")
+                    })?));
             }
             "--scroll-frames" => {
                 let raw = iter
@@ -1055,7 +1068,7 @@ fn parse_bench<'a>(
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
         }
     }
-    Ok((config, baseline))
+    Ok((config, baseline, save))
 }
 
 /// 执行一次调用,返回要打印到 stdout 的文本。
@@ -1076,7 +1089,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         Command::Checkpoint(command) => execute_checkpoint(&command)
             .map(|output| (output, EXIT_OK))
             .map_err(CliError::from),
-        Command::Bench(config, baseline) => {
+        Command::Bench(config, baseline, save) => {
             let baseline = baseline
                 .as_deref()
                 .map(bench::load_baseline)
@@ -1085,6 +1098,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let envelope =
                 bench::run_bench(&config, &mut bench::WallStopwatch::new(), baseline.as_ref())?;
             let envelope = bench::finalize(&envelope);
+            if let Some(path) = save.as_deref() {
+                // 落盘静默进行,不污染 stdout(--json 输出保持可管道化)。
+                bench::save_baseline(path, &envelope)?;
+            }
             let output = if config.json {
                 envelope.to_json()
             } else {
@@ -1578,7 +1595,7 @@ mod tests {
     #[test]
     fn parse_bench_defaults_and_flags() {
         let Invocation {
-            command: Command::Bench(config, baseline),
+            command: Command::Bench(config, baseline, _save),
             ..
         } = parse(&words(&["bench"])).unwrap()
         else {
@@ -1589,7 +1606,7 @@ mod tests {
         assert!(baseline.is_none());
 
         let Invocation {
-            command: Command::Bench(config, baseline),
+            command: Command::Bench(config, baseline, _save),
             ..
         } = parse(&words(&[
             "bench",
@@ -1613,6 +1630,22 @@ mod tests {
         assert_eq!(config.scroll_frames, 4);
         assert_eq!(config.resize_frames, 2);
         assert_eq!(baseline, Some(PathBuf::from("base.json")));
+    }
+
+    #[test]
+    fn parse_bench_save_baseline_flag() {
+        let Invocation {
+            command: Command::Bench(_, _, save),
+            ..
+        } = parse(&words(&["bench", "--save-baseline", "snap.json"])).unwrap()
+        else {
+            panic!("expected bench");
+        };
+        assert_eq!(save, Some(PathBuf::from("snap.json")));
+
+        let error = parse(&words(&["bench", "--save-baseline"])).unwrap_err();
+        assert_eq!(error.code, EXIT_RUNTIME);
+        assert!(error.message.contains("--save-baseline"));
     }
 
     #[test]
