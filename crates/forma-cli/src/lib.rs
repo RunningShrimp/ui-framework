@@ -1437,7 +1437,14 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     }
                     metrics::judge_parallel_gate(&inputs)
                 }
-                None => metrics::check_parallel_gate(None, true),
+                // 实测回填(PHASE-8-PARALLEL-GATE-MEASURED-M1):无 gate-input 时
+                // 用与 measured 同源的本地代理填可测列;无源项保持 unknown。
+                None => metrics::judge_parallel_gate(&metrics::report_gate_inputs(
+                    metrics::trr_overall(&metrics::trr_rows(&invocation.repo, config.window_days)),
+                    metrics::measure_churn(&invocation.repo, config.window_days),
+                    metrics::vt_median(&metrics::vt_rows(&invocation.repo, config.window_days)),
+                    bench.as_ref().and_then(|b| b.pass1),
+                )),
             };
             let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
             // Churn-14d 实测(PHASE-8-CHURN14D-M1):统一走 measure_churn 单一口径;

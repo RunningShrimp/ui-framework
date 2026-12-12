@@ -789,6 +789,25 @@ pub fn judge_parallel_gate(inputs: &GateInputs) -> GateReport {
     }
 }
 
+/// report 路径实测回填构造(PHASE-8-PARALLEL-GATE-MEASURED-M1):把本地代理
+/// (trr/churn/vt/pass1)映射进判定字段;无源项留 None=unknown,窗口天数
+/// 不臆造(单次快照不满足"连续 14 天滚动窗口",L2 不放行)。
+pub fn report_gate_inputs(
+    trr: Option<f64>,
+    churn_14d: Option<f64>,
+    vt_seconds: Option<f64>,
+    pass1: Option<f64>,
+) -> GateInputs {
+    GateInputs {
+        audit_clean: Some(true), // report 路径由 arch-lint 门禁背书,口径同旧入口。
+        trr,
+        churn_14d,
+        pass1,
+        vt_median_min: vt_seconds.map(|s| s / 60.0),
+        ..GateInputs::default()
+    }
+}
+
 /// M1 兼容入口:仅有本机可得的两项证据时核算(恒 L0,其余 unknown)。
 pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> GateReport {
     let inputs = GateInputs {
@@ -2393,5 +2412,49 @@ mod triage_tests {
             &ReportMeasured::default(),
         );
         assert!(md_ins.contains("- INSUFFICIENT: DER"));
+    }
+
+    #[test]
+    fn report_gate_inputs_maps_proxies_to_judge_fields() {
+        let inputs = report_gate_inputs(Some(1.0), Some(0.05), Some(900.0), Some(0.7));
+        assert_eq!(inputs.trr, Some(1.0));
+        assert_eq!(inputs.churn_14d, Some(0.05));
+        assert_eq!(inputs.vt_median_min, Some(15.0));
+        assert_eq!(inputs.pass1, Some(0.7));
+        assert_eq!(inputs.audit_clean, Some(true));
+        // 窗口天数不臆造:单次快照不满足连续 14 天窗口。
+        assert_eq!(inputs.window_days, None);
+        assert_eq!(inputs.der, None);
+    }
+
+    #[test]
+    fn judge_with_report_proxies_resolves_metric_columns_but_stays_l0() {
+        // check_fast/checkpoint 无源 → L1 门槛 unknown,等级仍 L0 且提前返回,
+        // 指标列尚未核算(逐级全有才升)。
+        let gate = judge_parallel_gate(&report_gate_inputs(
+            Some(0.9),
+            Some(0.97),
+            Some(900.0),
+            Some(0.76),
+        ));
+        assert_eq!(gate.level, "L0");
+        assert!(gate.unknown.contains(&"check_fast_lt_2s"));
+        assert!(gate.unknown.contains(&"checkpoint_drill"));
+        assert!(gate.passed.contains(&"audit_clean"));
+    }
+
+    #[test]
+    // L1 前置补齐(外部 gate-input 场景)后,report 代理指标列才进入核算:
+    // trr 达标进 passed,churn/vt 超标进 failed,window 无源进 unknown → 停 L1。
+    fn judge_with_l1_prereqs_and_report_proxies_resolves_l2_columns() {
+        let mut inputs = report_gate_inputs(Some(0.9), Some(0.97), Some(900.0), Some(0.76));
+        inputs.check_fast_ms = Some(500);
+        inputs.checkpoint_drill_pass = Some(true);
+        let gate = judge_parallel_gate(&inputs);
+        assert_eq!(gate.level, "L1");
+        assert!(gate.passed.contains(&"trr_ge_085"));
+        assert!(gate.failed.contains(&"churn_lt_012"));
+        assert!(gate.failed.contains(&"vt_median_lt_10min"));
+        assert!(gate.unknown.contains(&"window_14d"));
     }
 }
