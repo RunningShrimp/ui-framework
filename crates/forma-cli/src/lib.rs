@@ -1237,12 +1237,38 @@ fn parse_checkpoint<'a>(
     let mut repo = PathBuf::from(".");
     let mut session: Option<String> = None;
     let mut step: Option<u32> = None;
+    let mut base: Option<(String, u32)> = None;
+    let mut head: Option<(String, u32)> = None;
+    let mut message: Option<String> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--repo" => {
                 repo = PathBuf::from(
                     iter.next()
                         .ok_or_else(|| CliError::usage("--repo needs a value"))?,
+                );
+            }
+            "--base" => {
+                base = Some(parse_session_step(
+                    &iter
+                        .next()
+                        .ok_or_else(|| CliError::usage("--base needs a value"))?
+                        .clone(),
+                )?);
+            }
+            "--head" => {
+                head = Some(parse_session_step(
+                    &iter
+                        .next()
+                        .ok_or_else(|| CliError::usage("--head needs a value"))?
+                        .clone(),
+                )?);
+            }
+            "--message" => {
+                message = Some(
+                    iter.next()
+                        .ok_or_else(|| CliError::usage("--message needs a value"))?
+                        .clone(),
                 );
             }
             "--session" => {
@@ -1265,24 +1291,40 @@ fn parse_checkpoint<'a>(
         }
     }
 
-    let session = session.ok_or_else(|| CliError::usage("missing --session"))?;
     let command = match action {
         "create" => CheckpointCommand::Create {
             repo,
-            session,
+            session: session.ok_or_else(|| CliError::usage("missing --session"))?,
             step: step.ok_or_else(|| CliError::usage("create needs --step"))?,
         },
-        "list" => CheckpointCommand::List { repo, session },
+        "list" => CheckpointCommand::List {
+            repo,
+            session: session.ok_or_else(|| CliError::usage("missing --session"))?,
+        },
         "restore" => CheckpointCommand::Restore {
             repo,
-            session,
+            session: session.ok_or_else(|| CliError::usage("missing --session"))?,
             step: step.ok_or_else(|| CliError::usage("restore needs --step"))?,
         },
         "diff" => CheckpointCommand::Diff {
             repo,
-            session,
+            session: session.ok_or_else(|| CliError::usage("missing --session"))?,
             step: step.ok_or_else(|| CliError::usage("diff needs --step"))?,
         },
+        "finalize" => {
+            let (base_session, base_step) =
+                base.ok_or_else(|| CliError::usage("finalize needs --base <session>/<step>"))?;
+            let (head_session, head_step) =
+                head.ok_or_else(|| CliError::usage("finalize needs --head <session>/<step>"))?;
+            CheckpointCommand::Finalize {
+                repo,
+                base_session,
+                base_step,
+                head_session,
+                head_step,
+                message: message.unwrap_or_else(|| "feat: finalized checkpoint range".to_owned()),
+            }
+        }
         other => {
             return Err(CliError::usage(&format!(
                 "unknown checkpoint action: {other}"
@@ -1290,6 +1332,17 @@ fn parse_checkpoint<'a>(
         }
     };
     Ok(command)
+}
+
+/// 解析 `<session>/<step>` 形式参数(finalize 用)。
+fn parse_session_step(raw: &str) -> Result<(String, u32), CliError> {
+    let (session, step) = raw
+        .split_once('/')
+        .ok_or_else(|| CliError::usage(&format!("expected <session>/<step>: {raw}")))?;
+    let step = step
+        .parse::<u32>()
+        .map_err(|_| CliError::usage(&format!("step must be a non-negative integer: {raw}")))?;
+    Ok((session.to_owned(), step))
 }
 
 fn parse_trailer<'a>(
@@ -2125,6 +2178,42 @@ mod tests {
         let restored = run(&args(&root, &["restore", "--session", "s1", "--step", "1"])).unwrap();
         assert!(restored.contains("restored"));
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one");
+    }
+
+    #[test]
+    fn checkpoint_finalize_produces_single_clean_commit() {
+        let root = temp_repo();
+        commit_file(&root, "one");
+        run(&args(&root, &["create", "--session", "s9", "--step", "1"])).unwrap();
+        commit_file(&root, "two");
+        run(&args(&root, &["create", "--session", "s9", "--step", "2"])).unwrap();
+        let out = run(&args(
+            &root,
+            &[
+                "finalize",
+                "--base",
+                "s9/1",
+                "--head",
+                "s9/2",
+                "--message",
+                "feat: clean range",
+            ],
+        ))
+        .unwrap();
+        assert!(out.contains("finalized "));
+    }
+
+    #[test]
+    fn checkpoint_finalize_rejects_identical_range() {
+        let root = temp_repo();
+        commit_file(&root, "one");
+        run(&args(&root, &["create", "--session", "s9", "--step", "1"])).unwrap();
+        let error = run(&args(
+            &root,
+            &["finalize", "--base", "s9/1", "--head", "s9/1"],
+        ))
+        .unwrap_err();
+        assert!(error.message.contains("identical"));
     }
 
     #[test]

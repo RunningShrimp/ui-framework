@@ -64,6 +64,21 @@ pub enum CheckpointCommand {
         /// 步数。
         step: u32,
     },
+    /// 整理 base→head 为单原子提交(§5.2 末段)。
+    Finalize {
+        /// 仓库根。
+        repo: PathBuf,
+        /// 基线会话 id。
+        base_session: String,
+        /// 基线步数。
+        base_step: u32,
+        /// 终点会话 id。
+        head_session: String,
+        /// 终点步数。
+        head_step: u32,
+        /// 提交消息。
+        message: String,
+    },
 }
 
 impl CheckpointCommand {
@@ -71,7 +86,9 @@ impl CheckpointCommand {
     #[must_use]
     pub const fn risk_tier(&self) -> RiskTier {
         match self {
-            Self::Create { .. } | Self::List { .. } | Self::Diff { .. } => RiskTier::ReadOnly,
+            Self::Create { .. } | Self::List { .. } | Self::Diff { .. } | Self::Finalize { .. } => {
+                RiskTier::ReadOnly
+            }
             Self::Restore { .. } => RiskTier::ReversibleMutation,
         }
     }
@@ -121,7 +138,25 @@ pub fn execute(command: &CheckpointCommand) -> Result<String, FormaError> {
             }
             Ok(out)
         }
+        CheckpointCommand::Finalize {
+            repo,
+            base_session,
+            base_step,
+            head_session,
+            head_step,
+            message,
+        } => {
+            let git = GitRepo::new(repo);
+            let commit =
+                git.finalize(base_session, *base_step, head_session, *head_step, message)?;
+            Ok(format!("finalized {commit}\n"))
+        }
     }
+}
+
+/// `GitRepo::finalize` 需要按 session+step 解析 shadow ref;对外暴露的查找入口。
+pub fn find_shadow_pub(git: &GitRepo, session: &str, step: u32) -> Result<ShadowRef, FormaError> {
+    find_shadow(git, session, step)
 }
 
 fn find_shadow(git: &GitRepo, session: &str, step: u32) -> Result<ShadowRef, FormaError> {

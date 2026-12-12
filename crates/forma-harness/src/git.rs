@@ -106,6 +106,33 @@ impl GitRepo {
         self.git(&["diff", "--stat", commit])
     }
 
+    /// 把「初始基线 → 最终全绿检查点」整理为 1 个干净原子提交(§5.2 末段):
+    /// 树取 head 检查点,父取 base 的父;不移动 HEAD、不删 shadow refs。
+    /// 返回新提交 SHA。base 与 head 相同则拒绝(无从整理)。
+    pub fn finalize(
+        &self,
+        base_session: &str,
+        base_step: u32,
+        head_session: &str,
+        head_step: u32,
+        message: &str,
+    ) -> Result<String, FormaError> {
+        let base = crate::checkpoint::find_shadow_pub(self, base_session, base_step)?;
+        let head = crate::checkpoint::find_shadow_pub(self, head_session, head_step)?;
+        if base.commit == head.commit {
+            return Err(invalid("base and head checkpoints are identical"));
+        }
+        let tree = self.git(&["rev-parse", &format!("{}^{{tree}}", head.commit)])?;
+        let parent = self.git(&["rev-parse", &format!("{}^", base.commit)]).ok();
+        let mut args: Vec<&str> = vec!["commit-tree", tree.trim(), "-m", message];
+        if let Some(parent) = parent.as_deref() {
+            args.push("-p");
+            args.push(parent.trim());
+        }
+        let commit = self.git(&args)?;
+        Ok(commit.trim().to_owned())
+    }
+
     /// 清空某会话的全部 Shadow Ref(返回删除数量)。
     pub fn prune_session(&self, session: &str) -> Result<usize, FormaError> {
         let refs = self.list_shadow_refs(session)?;
@@ -194,6 +221,66 @@ mod tests {
                 .unwrap();
             assert!(status.success());
         }
+    }
+
+    #[test]
+    fn finalize_produces_single_commit_with_head_tree_and_base_parent() {
+        let root = temp_repo();
+        commit_file(&root, "a.txt", "base-content");
+        commit_file(&root, "seed.txt", "seed");
+        let repo = GitRepo::new(&root);
+        let base = repo.create_shadow_ref("sess-a", 1).unwrap();
+        let base_parent = repo
+            .git(&["rev-parse", &format!("{}^", base.commit)])
+            .unwrap();
+        commit_file(&root, "b.txt", "trial-1");
+        let _mid = repo.create_shadow_ref("sess-a", 2).unwrap();
+        commit_file(&root, "b.txt", "final-green");
+        let head = repo.create_shadow_ref("sess-a", 3).unwrap();
+
+        let clean = repo
+            .finalize("sess-a", 1, "sess-a", 3, "feat: finalized range")
+            .unwrap();
+        let clean_tree = repo
+            .git(&["rev-parse", &format!("{clean}^{{tree}}")])
+            .unwrap();
+        let head_tree = repo
+            .git(&["rev-parse", &format!("{}^{{tree}}", head.commit)])
+            .unwrap();
+        assert_eq!(clean_tree, head_tree, "tree must come from head checkpoint");
+        let clean_parent = repo.git(&["rev-parse", &format!("{clean}^")]).unwrap();
+        assert_eq!(
+            clean_parent.trim(),
+            base_parent.trim(),
+            "parent must be base's parent"
+        );
+        let subject = repo.git(&["log", "-1", "--format=%s"]).unwrap();
+        // HEAD 未被移动
+        assert_eq!(subject.trim(), "checkpoint");
+        let _ = base;
+    }
+
+    #[test]
+    fn finalize_rejects_identical_base_and_head() {
+        let root = temp_repo();
+        commit_file(&root, "a.txt", "one");
+        let repo = GitRepo::new(&root);
+        let _ = repo.create_shadow_ref("sess-b", 1).unwrap();
+        let err = repo.finalize("sess-b", 1, "sess-b", 1, "m").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("base and head checkpoints are identical")
+        );
+    }
+
+    #[test]
+    fn finalize_rejects_missing_base_checkpoint() {
+        let root = temp_repo();
+        commit_file(&root, "a.txt", "one");
+        let repo = GitRepo::new(&root);
+        let _ = repo.create_shadow_ref("sess-c", 2).unwrap();
+        let err = repo.finalize("sess-c", 1, "sess-c", 2, "m").unwrap_err();
+        assert!(err.to_string().contains("checkpoint not found"));
     }
 
     #[test]
