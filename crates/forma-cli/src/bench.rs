@@ -1077,6 +1077,194 @@ pub fn finalize(envelope: &Envelope) -> Envelope {
     envelope
 }
 
+/// bench-compare 守卫常量:Token 爆炸上限(ai-native §6.2;详设
+/// PHASE-8-BENCH-COMPARE-M1 §5)。改动须先改规范并走 ADR。
+pub const BENCH_COMPARE_TOKEN_EXPLOSION_RATIO: f64 = 1.5;
+/// bench-compare 守卫常量:校准化帧时退化上限(详设 §5)。
+pub const BENCH_COMPARE_PERF_REGRESSION_RATIO: f64 = 1.25;
+
+/// 对照守卫判定。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareVerdict {
+    /// 守卫通过。
+    Pass,
+    /// 一侧缺数据(旧基线全 0),不判 fail 也不判 pass。
+    Unknown,
+    /// 守卫违反,阻断合入(退出码 4)。
+    Fail,
+}
+
+impl CompareVerdict {
+    fn from_ratio(ratio: Option<f64>, cap: f64) -> Self {
+        match ratio {
+            // 任一侧无效(≤0)按未测处理;比值有限且超上限才 fail。
+            Some(r) if r.is_finite() && r > cap => Self::Fail,
+            Some(r) if r.is_finite() => Self::Pass,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// 单条校准化指标对照行。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerfCompareRow {
+    /// 指标键(如 `frame_p99_norm`)。
+    pub key: String,
+    /// 基线值(无量纲)。
+    pub base: f64,
+    /// 候选值(无量纲)。
+    pub candidate: f64,
+    /// `candidate / base`;一侧 ≤0 时为空。
+    pub ratio: Option<f64>,
+    /// 判定(上限 [`BENCH_COMPARE_PERF_REGRESSION_RATIO`])。
+    pub verdict: CompareVerdict,
+}
+
+/// A/B 对照报告(§6.2 确定性守卫层;详设 §3)。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompareReport {
+    /// 基线诊断 token 估算。
+    pub token_base: u32,
+    /// 候选诊断 token 估算。
+    pub token_candidate: u32,
+    /// `candidate / base`;基线为 0 时为空。
+    pub token_ratio: Option<f64>,
+    /// Token 守卫判定(上限 [`BENCH_COMPARE_TOKEN_EXPLOSION_RATIO`])。
+    pub token_guard: CompareVerdict,
+    /// Δ_HCE 确定性代理(百分点):`(base - cand) / base * 100`;基线为 0 时为空。
+    /// 仅报告不判定——§6.2 真判定属多模型双跑流程。
+    pub hce_proxy_pp: Option<f64>,
+    /// 逐指标对照行。
+    pub perf_rows: Vec<PerfCompareRow>,
+    /// 全部守卫通过(unknown 不阻断)。
+    pub passed: bool,
+}
+
+/// 两份 bench 信封的确定性 A/B 对照(§6.2;详设 PHASE-8-BENCH-COMPARE-M1)。
+/// 纯函数:不跑 bench、不读盘,消费方自备两份 `finalize` 后的信封。
+#[must_use]
+pub fn compare(baseline: &Envelope, candidate: &Envelope) -> CompareReport {
+    let token_base = baseline.token_estimate();
+    let token_candidate = candidate.token_estimate();
+    let token_ratio = ratio_of(f64::from(token_candidate), f64::from(token_base));
+    let token_guard = CompareVerdict::from_ratio(token_ratio, BENCH_COMPARE_TOKEN_EXPLOSION_RATIO);
+    let hce_proxy_pp = (token_base > 0).then(|| {
+        (f64::from(token_base) - f64::from(token_candidate)) / f64::from(token_base) * 100.0
+    });
+    let keys = [
+        (
+            "frame_p99_norm",
+            baseline.metrics.frame_p99_norm,
+            candidate.metrics.frame_p99_norm,
+        ),
+        (
+            "ttff_norm",
+            baseline.metrics.ttff_norm,
+            candidate.metrics.ttff_norm,
+        ),
+        (
+            "frame_p95_norm",
+            baseline.metrics.frame_p95_norm,
+            candidate.metrics.frame_p95_norm,
+        ),
+        (
+            "resize_p99_norm",
+            baseline.metrics.resize_p99_norm,
+            candidate.metrics.resize_p99_norm,
+        ),
+    ];
+    let perf_rows: Vec<PerfCompareRow> = keys
+        .iter()
+        .map(|(key, base, cand)| {
+            let ratio = ratio_of(*cand, *base);
+            PerfCompareRow {
+                key: (*key).to_owned(),
+                base: *base,
+                candidate: *cand,
+                ratio,
+                verdict: CompareVerdict::from_ratio(ratio, BENCH_COMPARE_PERF_REGRESSION_RATIO),
+            }
+        })
+        .collect();
+    let passed = token_guard != CompareVerdict::Fail
+        && perf_rows
+            .iter()
+            .all(|row| row.verdict != CompareVerdict::Fail);
+    CompareReport {
+        token_base,
+        token_candidate,
+        token_ratio,
+        token_guard,
+        hce_proxy_pp,
+        perf_rows,
+        passed,
+    }
+}
+
+/// 比值:分母或分子非有限/≤0 时返回 `None`(如实退化,不伪造)。
+fn ratio_of(numerator: f64, denominator: f64) -> Option<f64> {
+    if numerator.is_finite() && numerator > 0.0 && denominator.is_finite() && denominator > 0.0 {
+        Some(numerator / denominator)
+    } else {
+        None
+    }
+}
+
+/// 对照报告 JSON(§2.4 单行信封)。
+#[must_use]
+pub fn render_compare_json(report: &CompareReport) -> String {
+    let exit_code = i32::from(!report.passed) * 4;
+    let value = serde_json::json!({
+        "tool": "bench-compare",
+        "schema_version": SCHEMA_VERSION,
+        "exit_code": exit_code,
+        "token_base": report.token_base,
+        "token_candidate": report.token_candidate,
+        "token_ratio": report.token_ratio,
+        "token_guard": report.token_guard,
+        "hce_proxy_pp": report.hce_proxy_pp,
+        "perf_rows": report.perf_rows,
+        "passed": report.passed,
+    });
+    serde_json::to_string(&value).unwrap_or_else(|_| String::from("{}"))
+}
+
+/// 对照报告人读视图(markdown)。
+#[must_use]
+pub fn render_compare_markdown(report: &CompareReport) -> String {
+    let mut out = String::from("# forma bench compare\n\n");
+    out.push_str(&format!(
+        "- tokens: {} -> {} ({})\n",
+        report.token_base,
+        report.token_candidate,
+        report
+            .token_ratio
+            .map_or_else(|| String::from("n/a"), |r| format!("x{r:.2}")),
+    ));
+    out.push_str(&format!("- token_guard: {:?}\n", report.token_guard));
+    if let Some(hce) = report.hce_proxy_pp {
+        out.push_str(&format!("- hce_proxy_pp: {hce:.1}\n"));
+    }
+    out.push_str("\n| 指标 | 基线 | 候选 | 比值 | 判定 |\n| --- | --- | --- | --- | --- |\n");
+    for row in &report.perf_rows {
+        out.push_str(&format!(
+            "| {} | {:.4} | {:.4} | {} | {:?} |\n",
+            row.key,
+            row.base,
+            row.candidate,
+            row.ratio
+                .map_or_else(|| String::from("n/a"), |r| format!("x{r:.2}")),
+            row.verdict,
+        ));
+    }
+    out.push_str(&format!(
+        "\n结论: {}\n",
+        if report.passed { "PASS" } else { "FAIL" }
+    ));
+    out
+}
+
 /// 读基线文件(上一轮 `--json` 输出)。
 pub fn load_baseline(path: &Path) -> Result<Envelope, BenchError> {
     let text = std::fs::read_to_string(path)
@@ -1679,6 +1867,98 @@ mod tests {
         config.items = 60;
         config.scroll_frames = 0;
         assert!(run_bench(&config, &mut StepStopwatch { now: 0, step: 1 }, None).is_err());
+    }
+
+    fn envelope_with(tokens: u32, norms: (f64, f64, f64, f64)) -> Envelope {
+        let mut metrics = passing_metrics();
+        metrics.frame_p99_norm = norms.0;
+        metrics.ttff_norm = norms.1;
+        metrics.frame_p95_norm = norms.2;
+        metrics.resize_p99_norm = norms.3;
+        let mut envelope = envelope_of(metrics);
+        envelope.token_estimate = tokens;
+        envelope
+    }
+
+    #[test]
+    fn compare_passes_identical_envelopes() {
+        let report = compare(
+            &envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            &envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+        );
+        assert!(report.passed);
+        assert_eq!(report.token_guard, CompareVerdict::Pass);
+        assert_eq!(report.hce_proxy_pp, Some(0.0));
+        assert!(
+            report
+                .perf_rows
+                .iter()
+                .all(|row| row.verdict == CompareVerdict::Pass)
+        );
+    }
+
+    #[test]
+    fn compare_token_explosion_fails() {
+        let report = compare(
+            &envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            &envelope_with(200, (1.0, 1.0, 1.0, 1.0)),
+        );
+        assert!(!report.passed);
+        assert_eq!(report.token_guard, CompareVerdict::Fail);
+        assert_eq!(report.token_ratio, Some(2.0));
+        // Δ_HCE 代理为负(诊断变贵),仅报告不判定。
+        assert_eq!(report.hce_proxy_pp, Some(-100.0));
+        assert!(render_compare_json(&report).contains(r#""exit_code":4"#));
+    }
+
+    #[test]
+    fn compare_perf_regression_fails_and_hce_proxy_is_positive_when_cheaper() {
+        // 诊断更便宜、单指标 1.3× 退化(超 1.25 上限)→ 性能守卫 fail。
+        let report = compare(
+            &envelope_with(200, (1.0, 1.0, 1.0, 1.0)),
+            &envelope_with(100, (1.3, 1.0, 1.0, 1.0)),
+        );
+        assert!(!report.passed);
+        assert_eq!(report.token_guard, CompareVerdict::Pass);
+        assert_eq!(report.hce_proxy_pp, Some(50.0));
+        let row = report
+            .perf_rows
+            .iter()
+            .find(|row| row.key == "frame_p99_norm")
+            .unwrap();
+        assert_eq!(row.verdict, CompareVerdict::Fail);
+        assert_eq!(row.ratio, Some(1.3));
+    }
+
+    #[test]
+    fn compare_zero_baseline_norms_reads_unknown_not_fail() {
+        // 旧基线(1.1 前)无校准化指标 → 全 unknown,不误伤合入。
+        let report = compare(
+            &envelope_with(100, (0.0, 0.0, 0.0, 0.0)),
+            &envelope_with(100, (5.0, 5.0, 5.0, 5.0)),
+        );
+        assert!(report.passed);
+        assert!(
+            report
+                .perf_rows
+                .iter()
+                .all(|row| row.verdict == CompareVerdict::Unknown)
+        );
+        assert!(report.perf_rows.iter().all(|row| row.ratio.is_none()));
+    }
+
+    #[test]
+    fn compare_json_envelope_carries_verdict_fields() {
+        let report = compare(
+            &envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+            &envelope_with(100, (1.0, 1.0, 1.0, 1.0)),
+        );
+        let json = render_compare_json(&report);
+        assert!(json.contains(r#""tool":"bench-compare""#));
+        assert!(json.contains(r#""exit_code":0"#));
+        assert!(json.contains(r#""passed":true"#));
+        let parsed: CompareReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, report);
     }
 }
 

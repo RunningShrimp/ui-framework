@@ -97,6 +97,15 @@ pub enum Command {
     Checkpoint(CheckpointCommand),
     /// 性能门禁;第二个分量是 `--baseline` 文件。
     Bench(bench::BenchConfig, Option<PathBuf>),
+    /// A/B 对照门禁(§6.2;`--baseline` 基线 + `--candidate` 候选,均 bench 信封)。
+    BenchCompare {
+        /// 基线信封文件。
+        baseline: PathBuf,
+        /// 候选信封文件。
+        candidate: PathBuf,
+        /// 输出单行 JSON 信封。
+        json: bool,
+    },
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
     Inspect(inspect::InspectConfig),
     /// 无头 MCP stdio 会话(`forma dev --headless --mcp-stdio`,ai-native §7.4)。
@@ -166,6 +175,41 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Bench(config, baseline),
+            })
+        }
+        Some("bench-compare") => {
+            let mut baseline: Option<PathBuf> = None;
+            let mut candidate: Option<PathBuf> = None;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--baseline" => {
+                        baseline =
+                            Some(PathBuf::from(iter.next().ok_or_else(|| {
+                                CliError::usage("--baseline needs a value")
+                            })?));
+                    }
+                    "--candidate" => {
+                        candidate =
+                            Some(PathBuf::from(iter.next().ok_or_else(|| {
+                                CliError::usage("--candidate needs a value")
+                            })?));
+                    }
+                    "--json" => json = true,
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            let baseline =
+                baseline.ok_or_else(|| CliError::usage("bench-compare needs --baseline"))?;
+            let candidate =
+                candidate.ok_or_else(|| CliError::usage("bench-compare needs --candidate"))?;
+            Ok(Invocation {
+                repo,
+                command: Command::BenchCompare {
+                    baseline,
+                    candidate,
+                    json,
+                },
             })
         }
         Some("bench-suite") => {
@@ -1052,6 +1096,25 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             } else {
                 EXIT_OK
             };
+            Ok((output, code))
+        }
+        Command::BenchCompare {
+            baseline,
+            candidate,
+            json,
+        } => {
+            // 信封经 load_baseline 校验后按原样消费:finalize 会重算 token_estimate,
+            // 会抹掉 what-if 对照里人为放大的 token(对照守卫的输入就是信封本身)。
+            let baseline = bench::load_baseline(&baseline)?;
+            let candidate = bench::load_baseline(&candidate)?;
+            let report = bench::compare(&baseline, &candidate);
+            let output = if json {
+                bench::render_compare_json(&report)
+            } else {
+                bench::render_compare_markdown(&report)
+            };
+            // 守卫违反是性能/预算红线(退出码 4),报告照常输出——与 bench --gate 同表。
+            let code = if report.passed { EXIT_OK } else { 4 };
             Ok((output, code))
         }
         Command::BenchSuite(config) => {
