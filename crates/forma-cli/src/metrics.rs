@@ -926,6 +926,8 @@ pub struct ReportMeasured {
     pub trr: Option<f64>,
     /// 会话验证税中位数(秒,`vt_median`)。
     pub vt_seconds: Option<f64>,
+    /// HCE 对照评测 Δ(PHASE-8-REPORT-HCE-ECHO-M1,与 ExternalEvidence.hce_pp 同源)。
+    pub hce_pp: Option<f64>,
 }
 
 /// json 渲染(§6.1 六指标:无源项 null + 目标)。
@@ -972,9 +974,13 @@ pub fn render_json(
         Some(v) => format!("{v}"),
         None => "null".to_string(),
     };
+    let hce_json = match measured.hce_pp {
+        Some(v) => format!("{v}"),
+        None => "null".to_string(),
+    };
     let triage_json = render_triage_json(triage_report);
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":{trr_json},\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":{churn_json},\"churn_target_mvp\":\"<0.20\",\"vt\":{vt_json},\"vt_unit\":\"seconds\",\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":{trr_json},\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":{churn_json},\"churn_target_mvp\":\"<0.20\",\"vt\":{vt_json},\"vt_unit\":\"seconds\",\"hce\":{hce_json},\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -1631,6 +1637,7 @@ mod tests {
         let measured = ReportMeasured {
             trr: Some(0.75),
             vt_seconds: Some(900.0),
+            hce_pp: None,
         };
         let json = render_json(
             &agg,
@@ -1654,6 +1661,7 @@ mod tests {
         let measured = ReportMeasured {
             trr: Some(0.75),
             vt_seconds: Some(900.0),
+            hce_pp: None,
         };
         let md = render_md(
             &agg,

@@ -1507,7 +1507,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_BENCH_SNAPSHOT));
             let bench = metrics::load_bench_snapshot(&invocation.repo.join(&bench_snapshot));
-            let gate = match &config.gate_input {
+            let (gate, hce_echo) = match &config.gate_input {
                 Some(path) => {
                     let raw = std::fs::read_to_string(path)
                         .map_err(|e| CliError::usage(&format!("gate-input unreadable: {e}")))?;
@@ -1526,7 +1526,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     if let Some(ext) = &evidence {
                         inputs = metrics::merge_external(inputs, ext);
                     }
-                    metrics::judge_parallel_gate(&inputs)
+                    (metrics::judge_parallel_gate(&inputs), inputs.hce_pp)
                 }
                 // 实测回填(PHASE-8-PARALLEL-GATE-MEASURED-M1):无 gate-input 时
                 // 用与 measured 同源的本地代理填可测列;无源项保持 unknown。
@@ -1550,7 +1550,18 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     if inputs.churn_14d.is_some() {
                         inputs.window_days = Some(config.window_days);
                     }
-                    metrics::judge_parallel_gate(&inputs)
+                    // 外部证据同链(PHASE-8-REPORT-HCE-ECHO-M1):实测分支同样吃
+                    // evidence(显式 --external-evidence 优先),缺失静默跳过。
+                    let evidence_path = invocation.repo.join(
+                        config
+                            .external_evidence
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE)),
+                    );
+                    if let Ok(Some(ext)) = metrics::load_external_evidence(&evidence_path) {
+                        inputs = metrics::merge_external(inputs, &ext);
+                    }
+                    (metrics::judge_parallel_gate(&inputs), inputs.hce_pp)
                 }
             };
             let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
@@ -1583,6 +1594,8 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     &invocation.repo,
                     config.window_days,
                 )),
+                // HCE 回显(PHASE-8-REPORT-HCE-ECHO-M1):证据链 merge 后的判定输入。
+                hce_pp: hce_echo,
             };
             let text = if config.format_md {
                 metrics::render_md(
