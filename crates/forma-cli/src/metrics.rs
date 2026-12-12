@@ -297,6 +297,15 @@ pub struct ReportSnapshot {
     pub pass1: Option<f64>,
 }
 
+/// 实测 Churn-14d(仓库内唯一采集口径;ai-native §5.2 同口径证据):
+/// git 不可得/空窗口 → None。promote 回填与 report 渲染都走这里,
+/// 禁止再内联 collect_commit_files + churn_ratio 组合。
+#[must_use]
+pub fn measure_churn(repo: &std::path::Path, window_days: u32) -> Option<f64> {
+    let files = collect_commit_files(repo, window_days);
+    churn_ratio(files.as_slice(), CHURN_FOLLOWUP_DAYS * 24 * 3600)
+}
+
 /// 读取 report 棘轮快照;缺失/损坏一律 `None`,不造假数字。
 pub fn load_report_snapshot(path: &std::path::Path) -> Option<ReportSnapshot> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -1028,6 +1037,21 @@ mod tests {
         let raw = serde_json::to_string(&l2_inputs()).expect("serialize");
         let parsed: GateInputs = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(parsed, l2_inputs());
+    }
+
+    #[test]
+    fn measure_churn_none_on_dir_without_git_history() {
+        let dir = tempdir("measure-churn");
+        // 非 git 目录:采集不到 commit,口径约定返回 None 而非 0。
+        assert_eq!(measure_churn(&dir, 14), None);
+    }
+
+    #[test]
+    fn measure_churn_matches_direct_composition() {
+        let dir = tempdir("measure-churn-equiv");
+        let files = collect_commit_files(&dir, 14);
+        let direct = churn_ratio(files.as_slice(), CHURN_FOLLOWUP_DAYS * 24 * 3600);
+        assert_eq!(measure_churn(&dir, 14), direct);
     }
 
     #[test]

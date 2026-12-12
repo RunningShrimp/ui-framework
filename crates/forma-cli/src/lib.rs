@@ -1138,12 +1138,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 // Churn-14d 实测回填(PHASE-8-CHURN-GATEBACKFILL-M1):gate-input 缺省时
                 // 用与 report 相同口径的实测值;显式输入优先,git 不可得不回填。
                 let pre_churn = inputs.churn_14d;
-                let commit_files =
-                    metrics::collect_commit_files(&invocation.repo, config.window_days);
-                let measured_churn = metrics::churn_ratio(
-                    commit_files.as_slice(),
-                    metrics::CHURN_FOLLOWUP_DAYS * 24 * 3600,
-                );
+                let measured_churn = metrics::measure_churn(&invocation.repo, config.window_days);
                 inputs = metrics::merge_churn_auto(inputs, measured_churn);
                 let level_path = invocation.repo.join(
                     config
@@ -1186,13 +1181,9 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 None => metrics::check_parallel_gate(None, true),
             };
             let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
-            // Churn-14d 实测(PHASE-8-CHURN14D-M1):同一窗口再取 commit 文件集,
-            // 翻修回看窗 14 天;git 不可得时 churn_ratio 返回 None,渲染保持 null。
-            let commit_files = metrics::collect_commit_files(&invocation.repo, config.window_days);
-            let churn = metrics::churn_ratio(
-                commit_files.as_slice(),
-                metrics::CHURN_FOLLOWUP_DAYS * 24 * 3600,
-            );
+            // Churn-14d 实测(PHASE-8-CHURN14D-M1):统一走 measure_churn 单一口径;
+            // git 不可得时返回 None,渲染保持 null。
+            let churn = metrics::measure_churn(&invocation.repo, config.window_days);
             // report 棘轮(PHASE-8-REPORT-RATCHET-M1):对比上次快照产出恶化提示,
             // 然后原子落本次快照;快照读写失败静默,不影响报告本体。
             let now = crate::suite::unix_utc_now();
