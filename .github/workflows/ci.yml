@@ -81,6 +81,17 @@ jobs:
       - name: metrics report
         run: cargo run -q -p forma-cli -- metrics report
 
+      # §8.3 Phase 3 红线(PHASE-8-REDLINE-CI-M2):对抗拦截 100% 才放行。
+      - name: injection redline
+        run: cargo run -q -p forma-cli -- injection --check
+
+      # 三级检查点回滚演练(create/list/restore)全绿才放行。
+      - name: checkpoint drill
+        run: |
+          cargo run -q -p forma-cli -- checkpoint create --repo . --session ci-drill --step 0
+          cargo run -q -p forma-cli -- checkpoint list --repo . --session ci-drill
+          cargo run -q -p forma-cli -- checkpoint restore --repo . --session ci-drill --step 0
+
       # 内核 LOC 预算(AGENTS.md:≤15000,常量是护栏不是配置)。
       - name: kernel LOC budget
         if: runner.os == 'Linux'

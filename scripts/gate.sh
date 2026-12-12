@@ -32,6 +32,14 @@ step "agents budget" cargo run -q -p forma-cli -- agents --check
 step "check --fast" cargo run -q -p forma-cli -- check --fast
 step "metrics report" cargo run -q -p forma-cli -- metrics report
 
+# §8.3 Phase 3 红线入链(PHASE-8-REDLINE-CI-M2):确定性套件,可阻断。
+step "injection redline" cargo run -q -p forma-cli -- injection --check
+step "checkpoint drill" bash -c '
+  cargo run -q -p forma-cli -- checkpoint create --repo . --session ci-drill --step 0 >/dev/null
+  cargo run -q -p forma-cli -- checkpoint list --repo . --session ci-drill >/dev/null
+  cargo run -q -p forma-cli -- checkpoint restore --repo . --session ci-drill --step 0 >/dev/null
+'
+
 if [ "$WITH_WASM" -eq 1 ]; then
     step "wasm32 build (shell-web)" cargo build -p forma-shell-web --target wasm32-unknown-unknown
 fi
