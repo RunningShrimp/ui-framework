@@ -801,7 +801,17 @@ pub fn check_parallel_gate(check_fast_ms: Option<u128>, audit_clean: bool) -> Ga
     report
 }
 
+/// report 主路径实测值(R255/R256 代理口径;None = 无数据源,null)。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReportMeasured {
+    /// 三池合计 TRR(`trr_overall`,0~1)。
+    pub trr: Option<f64>,
+    /// 会话验证税中位数(秒,`vt_median`)。
+    pub vt_seconds: Option<f64>,
+}
+
 /// json 渲染(§6.1 六指标:无源项 null + 目标)。
+#[allow(clippy::too_many_arguments)] // 实测值与占位并行传参,M1 保持单一渲染入口。
 pub fn render_json(
     agg: &TelemetryAggregate,
     gate: &GateReport,
@@ -810,6 +820,7 @@ pub fn render_json(
     warnings: &[String],
     triage_report: &TriageReport,
     churn: Option<f64>,
+    measured: &ReportMeasured,
 ) -> String {
     let (pass1, pass1_source) = match bench {
         Some(b) => match b.pass1 {
@@ -835,9 +846,17 @@ pub fn render_json(
         Some(v) => format!("{v}"),
         None => "null".to_string(),
     };
+    let trr_json = match measured.trr {
+        Some(v) => format!("{v}"),
+        None => "null".to_string(),
+    };
+    let vt_json = match measured.vt_seconds {
+        Some(v) => format!("{v}"),
+        None => "null".to_string(),
+    };
     let triage_json = render_triage_json(triage_report);
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":{churn_json},\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":{trr_json},\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":{churn_json},\"churn_target_mvp\":\"<0.20\",\"vt\":{vt_json},\"vt_unit\":\"seconds\",\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -886,6 +905,7 @@ fn render_triage_json(report: &TriageReport) -> String {
 }
 
 /// markdown 渲染。
+#[allow(clippy::too_many_arguments)] // 同 render_json,M1 单一渲染入口。
 pub fn render_md(
     agg: &TelemetryAggregate,
     gate: &GateReport,
@@ -894,6 +914,7 @@ pub fn render_md(
     warnings: &[String],
     triage_report: &TriageReport,
     churn: Option<f64>,
+    measured: &ReportMeasured,
 ) -> String {
     let pass1_line = match bench.and_then(|b| b.pass1) {
         Some(v) => {
@@ -906,8 +927,16 @@ pub fn render_md(
         Some(v) => format!("{v:.4}"),
         None => "n/a(git 不可得)".to_string(),
     };
+    let trr_line = match measured.trr {
+        Some(v) => format!("{v:.4}(三池代理)"),
+        None => "n/a(需 CI)".to_string(),
+    };
+    let vt_line = match measured.vt_seconds {
+        Some(v) => format!("{v:.0}s(会话代理)"),
+        None => "n/a(需 PR 时间线)".to_string(),
+    };
     let mut out = format!(
-        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | {churn_line} | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | {trr_line} | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | {churn_line} | < 0.20 |\n| VT | {vt_line} | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -1076,6 +1105,18 @@ pub fn trr_rows(repo: &std::path::Path, window_days: u32) -> Vec<TrrPoolRow> {
             },
         })
         .collect()
+}
+
+/// 三池合计 TRR(任务/解决全池求和;无任务 = `None`)。
+#[must_use]
+pub fn trr_overall(rows: &[TrrPoolRow]) -> Option<f64> {
+    let tasks: usize = rows.iter().map(|r| r.tasks).sum();
+    let resolved: usize = rows.iter().map(|r| r.resolved).sum();
+    if tasks == 0 {
+        None
+    } else {
+        Some(resolved as f64 / tasks as f64)
+    }
 }
 
 /// 单 commit 触达文件(`git show --name-only --format=`);失败 = 空表(归 ui)。
@@ -1430,6 +1471,87 @@ mod tests {
     }
 
     #[test]
+    fn trr_overall_sums_tasks_and_resolved_across_pools() {
+        let rows = vec![
+            TrrPoolRow {
+                pool: TaskPool::Ui,
+                tasks: 3,
+                resolved: 2,
+                ratio: None,
+            },
+            TrrPoolRow {
+                pool: TaskPool::Cross,
+                tasks: 1,
+                resolved: 1,
+                ratio: None,
+            },
+            TrrPoolRow {
+                pool: TaskPool::Kernel,
+                tasks: 0,
+                resolved: 0,
+                ratio: None,
+            },
+        ];
+        assert_eq!(trr_overall(&rows), Some(3.0 / 4.0));
+    }
+
+    #[test]
+    fn trr_overall_none_when_no_tasks() {
+        let rows = vec![TrrPoolRow {
+            pool: TaskPool::Ui,
+            tasks: 0,
+            resolved: 0,
+            ratio: None,
+        }];
+        assert_eq!(trr_overall(&rows), None);
+    }
+
+    #[test]
+    fn render_json_embeds_measured_trr_and_vt() {
+        let agg = TelemetryAggregate::default();
+        let gate = check_parallel_gate(None, true);
+        let measured = ReportMeasured {
+            trr: Some(0.75),
+            vt_seconds: Some(900.0),
+        };
+        let json = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &measured,
+        );
+        assert!(json.contains(r#""trr":0.75,"#));
+        assert!(json.contains(r#""vt":900"#));
+        assert!(json.contains(r#""vt_unit":"seconds""#));
+    }
+
+    #[test]
+    fn render_md_embeds_measured_trr_and_vt_lines() {
+        let agg = TelemetryAggregate::default();
+        let gate = check_parallel_gate(None, true);
+        let measured = ReportMeasured {
+            trr: Some(0.75),
+            vt_seconds: Some(900.0),
+        };
+        let md = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &measured,
+        );
+        assert!(md.contains("| TRR | 0.7500(三池代理) | >= 0.70 |"));
+        assert!(md.contains("| VT | 900s(会话代理) | -35% |"));
+    }
+
+    #[test]
     fn window_aggregates_and_dedupes_sessions() {
         let mut rec2 = parse_trailers(SAMPLE);
         rec2.steps = Some(3);
@@ -1445,13 +1567,31 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
+        let json = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate, None, None, &[], &TriageReport::default(), None);
+        let md = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -1615,6 +1755,7 @@ mod tests {
             &[],
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(json.contains(r#""pass1":0.75,"#));
         assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
@@ -1635,6 +1776,7 @@ mod tests {
             &[],
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
@@ -1896,9 +2038,19 @@ mod tests {
             &[],
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(json.contains(r#""gate_level":"L1""#));
-        let none = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
+        let none = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(none.contains(r#""gate_level":null"#));
         let md = render_md(
             &agg,
@@ -1908,6 +2060,7 @@ mod tests {
             &[],
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(md.contains("gate_level: L2"));
     }
@@ -1932,6 +2085,7 @@ mod tests {
             &[],
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(md.contains(
             "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"
@@ -1956,6 +2110,7 @@ mod tests {
             &warns,
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(json.contains("\"warnings\":[\"snapshot stale"));
         let md = render_md(
@@ -1966,13 +2121,32 @@ mod tests {
             &warns,
             &TriageReport::default(),
             None,
+            &ReportMeasured::default(),
         );
         assert!(md.contains("## 证据诊断"));
         assert!(md.contains("- WARN: snapshot stale"));
         // 无警告时干净输出
-        let md_clean = render_md(&agg, &gate, None, None, &[], &TriageReport::default(), None);
+        let md_clean = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(!md_clean.contains("证据诊断"));
-        let json_clean = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
+        let json_clean = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &TriageReport::default(),
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(json_clean.contains("\"warnings\":[]"));
     }
     fn report_snapshot(saved_at: &str, churn: Option<f64>, pass1: Option<f64>) -> ReportSnapshot {
@@ -2179,10 +2353,28 @@ mod triage_tests {
         let report = triage(&records, None);
         let agg = aggregate(&records);
         let gate = check_parallel_gate(None, true);
-        let json = render_json(&agg, &gate, None, None, &[], &report, None);
+        let json = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &report,
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(json.contains(r#""triage":{"alerts":[{"signal":"step_spike""#));
         assert!(json.contains(r#""thresholds":{"max_steps_median":25"#));
-        let md = render_md(&agg, &gate, None, None, &[], &report, None);
+        let md = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &report,
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(md.contains("## 元环分诊(§6.3)"));
         assert!(md.contains("- step_spike:"));
         // insufficient 恒列(零幻觉)。
@@ -2190,7 +2382,16 @@ mod triage_tests {
             alerts: Vec::new(),
             insufficient: vec!["DER (需 issue tracker)"],
         };
-        let md_ins = render_md(&agg, &gate, None, None, &[], &clean, None);
+        let md_ins = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &[],
+            &clean,
+            None,
+            &ReportMeasured::default(),
+        );
         assert!(md_ins.contains("- INSUFFICIENT: DER"));
     }
 }

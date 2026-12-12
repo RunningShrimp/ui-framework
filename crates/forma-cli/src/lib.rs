@@ -1461,6 +1461,15 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             ));
             metrics::save_report_snapshot(&snapshot_path, &cur_snapshot);
             let triage = metrics::triage(&records, churn);
+            // trr/vt 实测回填(PHASE-8-REPORT-MEASURED-M1):复用 R255/R256 代理口径;
+            // git 不可得时 trr_rows/vt_rows 返回空,overall/median 为 None,null。
+            let measured = metrics::ReportMeasured {
+                trr: metrics::trr_overall(&metrics::trr_rows(&invocation.repo, config.window_days)),
+                vt_seconds: metrics::vt_median(&metrics::vt_rows(
+                    &invocation.repo,
+                    config.window_days,
+                )),
+            };
             let text = if config.format_md {
                 metrics::render_md(
                     &agg,
@@ -1471,6 +1480,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     &warnings,
                     &triage,
                     churn,
+                    &measured,
                 )
             } else {
                 metrics::render_json(
@@ -1482,6 +1492,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     &warnings,
                     &triage,
                     churn,
+                    &measured,
                 )
             };
             Ok((text, EXIT_OK))
