@@ -1668,6 +1668,13 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 &cur_snapshot,
                 now,
             ));
+            // unknown 归因(PHASE-8-REPORT-EVIDENCE-ATTRIB-M1):外部证据三态评级
+            // 追加进 warnings,只回显不判定;文件损坏按 absent 处理(显式报错归
+            // `metrics evidence --check`,不在 report 路径阻断)。
+            let evidence_flag = metrics::evidence_check(&evidence_path)
+                .map(metrics::EvidenceStatus::flag)
+                .unwrap_or("evidence-absent");
+            warnings.push(format!("external_evidence={evidence_flag}"));
             metrics::save_report_snapshot(&snapshot_path, &cur_snapshot);
             let triage = metrics::triage(&records, churn);
             // trr/vt 实测回填(PHASE-8-REPORT-MEASURED-M1):复用 R255/R256 代理口径;
