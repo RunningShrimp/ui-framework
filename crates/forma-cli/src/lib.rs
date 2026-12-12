@@ -400,10 +400,12 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
         Some("agents") => {
             let mut check = false;
             let mut strict = false;
+            let mut json = false;
             while let Some(flag) = iter.by_ref().next() {
                 match flag.as_str() {
                     "--check" => check = true,
                     "--strict" => strict = true,
+                    "--json" => json = true,
                     other => {
                         return Err(CliError::usage(&format!("unknown agents flag: {other}")));
                     }
@@ -414,7 +416,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             }
             Ok(Invocation {
                 repo,
-                command: Command::Agents(agents::AgentsConfig { strict }),
+                command: Command::Agents(agents::AgentsConfig { strict, json }),
             })
         }
         Some("escalate") => {
