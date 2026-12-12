@@ -24,6 +24,7 @@ pub mod ratchet;
 pub mod review;
 pub mod suite;
 pub mod test_runner;
+pub mod trailer;
 pub mod triage;
 
 use std::path::PathBuf;
@@ -112,6 +113,8 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
+    /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1)。
+    Trailer(trailer::TrailerInput, bool),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
     Inspect(inspect::InspectConfig),
     /// 无头 MCP stdio 会话(`forma dev --headless --mcp-stdio`,ai-native §7.4)。
@@ -310,6 +313,13 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::Dev(config),
+            })
+        }
+        Some("trailer") => {
+            let (input, json) = parse_trailer(iter)?;
+            Ok(Invocation {
+                repo,
+                command: Command::Trailer(input, json),
             })
         }
         Some("inspect") => {
@@ -1019,6 +1029,77 @@ fn parse_checkpoint<'a>(
     Ok(command)
 }
 
+fn parse_trailer<'a>(
+    mut iter: impl Iterator<Item = &'a String>,
+) -> Result<(trailer::TrailerInput, bool), CliError> {
+    let mut input = trailer::TrailerInput::default();
+    let mut json = false;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--session" => {
+                input.session = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--session needs a value"))?
+                    .to_owned();
+            }
+            "--model" => {
+                input.model = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--model needs a value"))?
+                    .to_owned();
+            }
+            "--steps" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--steps needs a value"))?;
+                input.steps = raw
+                    .parse::<u64>()
+                    .map_err(|_| CliError::usage("--steps must be a non-negative integer"))?;
+            }
+            "--tokens" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--tokens needs a value"))?;
+                input.tokens = raw
+                    .parse::<u64>()
+                    .map_err(|_| CliError::usage("--tokens must be a non-negative integer"))?;
+            }
+            "--self-heals" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--self-heals needs a value"))?;
+                input.self_heals = raw
+                    .parse::<u64>()
+                    .map_err(|_| CliError::usage("--self-heals must be a non-negative integer"))?;
+            }
+            "--audit-matrix" => {
+                input.audit_matrix = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--audit-matrix needs a value"))?
+                    .to_owned();
+            }
+            "--reviewer" => {
+                input.reviewer = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--reviewer needs a value"))?
+                    .to_owned();
+            }
+            "--version" => {
+                input.version = iter
+                    .next()
+                    .ok_or_else(|| CliError::usage("--version needs a value"))?
+                    .to_owned();
+            }
+            other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+        }
+    }
+    if let Some(reason) = trailer::validate(&input) {
+        return Err(CliError::usage(&reason));
+    }
+    Ok((input, json))
+}
+
 fn parse_bench<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<(bench::BenchConfig, Option<PathBuf>, Option<PathBuf>), CliError> {
@@ -1133,6 +1214,14 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             // 守卫违反是性能/预算红线(退出码 4),报告照常输出——与 bench --gate 同表。
             let code = if report.passed { EXIT_OK } else { 4 };
             Ok((output, code))
+        }
+        Command::Trailer(input, json) => {
+            let output = if json {
+                trailer::render_json(&input)
+            } else {
+                trailer::render_trailer(&input)
+            };
+            Ok((output, EXIT_OK))
         }
         Command::BenchSuite(config) => {
             let path = config
