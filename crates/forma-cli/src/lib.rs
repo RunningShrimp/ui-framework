@@ -113,8 +113,8 @@ pub enum Command {
         /// 输出单行 JSON 信封。
         json: bool,
     },
-    /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1)。
-    Trailer(trailer::TrailerInput, bool),
+    /// §6.1 Commit Trailer 遥测契约生成端(PHASE-8-TRAILER-M1/APPEND-M1)。
+    Trailer(trailer::TrailerInput, bool, Option<std::path::PathBuf>),
     /// 紧凑语义快照 / 增量 Diff(ai-native §7.4)。
     Inspect(inspect::InspectConfig),
     /// 无头 MCP stdio 会话(`forma dev --headless --mcp-stdio`,ai-native §7.4)。
@@ -316,10 +316,10 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             })
         }
         Some("trailer") => {
-            let (input, json) = parse_trailer(iter)?;
+            let (input, json, append_to) = parse_trailer(iter)?;
             Ok(Invocation {
                 repo,
-                command: Command::Trailer(input, json),
+                command: Command::Trailer(input, json, append_to),
             })
         }
         Some("inspect") => {
@@ -1047,12 +1047,20 @@ fn parse_checkpoint<'a>(
 
 fn parse_trailer<'a>(
     mut iter: impl Iterator<Item = &'a String>,
-) -> Result<(trailer::TrailerInput, bool), CliError> {
+) -> Result<(trailer::TrailerInput, bool, Option<std::path::PathBuf>), CliError> {
     let mut input = trailer::TrailerInput::default();
     let mut json = false;
+    let mut append_to: Option<std::path::PathBuf> = None;
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--append-to" => {
+                append_to = Some(
+                    iter.next()
+                        .ok_or_else(|| CliError::usage("--append-to needs a value"))?
+                        .into(),
+                );
+            }
             "--session" => {
                 input.session = iter
                     .next()
@@ -1113,7 +1121,7 @@ fn parse_trailer<'a>(
     if let Some(reason) = trailer::validate(&input) {
         return Err(CliError::usage(&reason));
     }
-    Ok((input, json))
+    Ok((input, json, append_to))
 }
 
 fn parse_bench<'a>(
@@ -1231,7 +1239,15 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let code = if report.passed { EXIT_OK } else { 4 };
             Ok((output, code))
         }
-        Command::Trailer(input, json) => {
+        Command::Trailer(input, json, append_to) => {
+            if let Some(path) = append_to {
+                if json {
+                    return Err(CliError::usage(
+                        "--append-to and --json are mutually exclusive",
+                    ));
+                }
+                return trailer::append_trailer(&path, &input);
+            }
             let output = if json {
                 trailer::render_json(&input)
             } else {
