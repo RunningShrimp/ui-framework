@@ -29,13 +29,13 @@
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
 | Level A Shadow Refs | 已落地 | `forma-harness/src/checkpoint.rs`+`git.rs`(盘点:PHASE-8-CHECKPOINT-SHADOW-M1.md) |
-| Level B 内核 CheckpointId | 已落地(kernel 侧) | `forma-kernel/src/transaction.rs`;与任务循环自动接通未做 |
+| Level B 内核 CheckpointId | 已落地 | `forma-kernel/src/transaction.rs`;任务循环自动接通:AutoAnchor(66ea3ae)+Session 钩子(1917adc,PHASE-8-CHECKPOINT-AUTO-M1/M2) |
 | Level C 状态机/租约 | 已落地 | `lease.rs`(JSON 载体,规范 sqlite 的偏离已注释留痕) |
 | 四维熔断 | 已落地 | `breaker.rs`(5f0c5bc+M2 a40320a 配置覆盖) |
 | Trip→回滚闭环 | 已落地 | `guard.rs`(9c17034) |
 | checkpoint finalize 整理 | 已落地 | `GitRepo::finalize`(0a13d45) |
 | 有界人工升级 | 已落地 | `escalate.rs`(dd09109)+EXIT_ESCALATION=6 |
-| Doer/Reviewer 分离判定 | 部分 | review.rs/review-pack 有;与熔断的职责门禁联动未做 |
+| Doer/Reviewer 分离判定 | 已落地 | 打回/二次否决判定在 `session.rs`;职责门禁 set_roles(自审→SelfReviewBlocked)+打回联动 repeat_fingerprint 熔断(987d9ca,PHASE-8-ROLE-GATE-M1) |
 | 纵深沙箱(Worktree×Microsandbox) | 部分 | `worktree.rs` 有;Microsandbox 编排未落地(podman cross-check 覆盖构建/测试面) |
 
 ## §6 六大 AX 指标与元环
