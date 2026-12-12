@@ -41,8 +41,10 @@ pub struct MetricsConfig {
     pub hce_raw: Option<std::path::PathBuf>,
     /// `metrics hce --save-evidence <file>`:Δ 写入 ExternalEvidence 片段(merge_external 可消费)。
     pub hce_save_evidence: Option<std::path::PathBuf>,
-    /// evidence 子命令模式(--check / --init;None = 未进入 evidence 模式)。
+    /// evidence 子命令模式(--check / --init / --import-*;None = 未进入 evidence 模式)。
     pub evidence_mode: Option<EvidenceMode>,
+    /// `metrics evidence-import` 输入(PHASE-8-EXTERNAL-SOURCES-M1)。
+    pub evidence_imports: Vec<(ImportKind, std::path::PathBuf)>,
 }
 
 impl Default for MetricsConfig {
@@ -62,6 +64,7 @@ impl Default for MetricsConfig {
             hce_raw: None,
             hce_save_evidence: None,
             evidence_mode: None,
+            evidence_imports: Vec::new(),
             trr: false,
             vt: false,
         }
@@ -319,6 +322,19 @@ pub enum EvidenceMode {
     Check,
     /// 写入外部证据模板(拒覆盖)。
     Init,
+    /// 导入离线数据源导出并合并写入(PHASE-8-EXTERNAL-SOURCES-M1)。
+    Import,
+}
+
+/// 导入数据源类型(详设 PHASE-8-EXTERNAL-SOURCES-M1 §1)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportKind {
+    /// 缺陷逃逸导出(issue tracker 标签)。
+    Der,
+    /// PR 时间线导出。
+    Vt,
+    /// HCE 对照评测双跑导出。
+    Hce,
 }
 
 /// 外部证据模板:source 标注人写,其余字段留空待逐步回填。
@@ -1497,6 +1513,193 @@ pub fn render_vt_json(rows: &[VtRow], vt: Option<f64>, window_days: u32) -> Stri
         "vt_median_seconds": vt,
     });
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into())
+}
+
+/// 只含本次计算键的外部证据补丁(合并时只覆盖这些键,保留其余)。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExternalEvidencePatch {
+    /// 缺陷逃逸率。
+    pub der: Option<f64>,
+    /// P0 逃逸数。
+    pub p0_escapes: Option<u64>,
+    /// P1 逃逸数。
+    pub p1_escapes: Option<u64>,
+    /// 验证税中位数(分钟)。
+    pub vt_median_min: Option<f64>,
+    /// HCE Δ(百分点)。
+    pub hce_pp: Option<f64>,
+}
+
+impl ExternalEvidencePatch {
+    fn apply(&self, ev: &mut ExternalEvidence) {
+        if let Some(v) = self.der {
+            ev.der = Some(v);
+        }
+        if let Some(v) = self.p0_escapes {
+            ev.p0_escapes = Some(v);
+        }
+        if let Some(v) = self.p1_escapes {
+            ev.p1_escapes = Some(v);
+        }
+        if let Some(v) = self.vt_median_min {
+            ev.vt_median_min = Some(v);
+        }
+        if let Some(v) = self.hce_pp {
+            ev.hce_pp = Some(v);
+        }
+    }
+
+    /// 本次补丁设置的键名(供 CLI 摘要)。
+    #[must_use]
+    pub fn keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.der.is_some() {
+            keys.push("der");
+            keys.push("p0_escapes");
+            keys.push("p1_escapes");
+        }
+        if self.vt_median_min.is_some() {
+            keys.push("vt_median_min");
+        }
+        if self.hce_pp.is_some() {
+            keys.push("hce_pp");
+        }
+        keys
+    }
+}
+
+/// 缺陷逃逸导出 schema(PHASE-8-EXTERNAL-SOURCES-M1 §1)。
+#[derive(serde::Deserialize)]
+struct DerExport {
+    ai_prs: u64,
+    escaped: Vec<DerEscaped>,
+}
+
+#[derive(serde::Deserialize)]
+struct DerEscaped {
+    severity: String,
+}
+
+/// PR 时间线导出 schema。
+#[derive(serde::Deserialize)]
+struct VtExport {
+    prs: Vec<VtPr>,
+}
+
+#[derive(serde::Deserialize)]
+struct VtPr {
+    first_green_commit_min: u64,
+    approved_min: u64,
+}
+
+/// HCE 双跑导出 schema。
+#[derive(serde::Deserialize)]
+struct HceExport {
+    pass1_full: f64,
+    pass1_raw: f64,
+}
+
+/// 解析 DER 导出:`der = escaped/ai_prs`,P0/P1 单独计数;`ai_prs == 0` 拒绝(除零造 0.0 属造假)。
+///
+/// # Errors
+/// JSON 非法或 `ai_prs == 0` → `Err`。
+pub fn import_der(raw: &str) -> Result<ExternalEvidencePatch, String> {
+    let export: DerExport =
+        serde_json::from_str(raw).map_err(|e| format!("der export invalid: {e}"))?;
+    if export.ai_prs == 0 {
+        return Err("der export invalid: ai_prs is zero, refusing to fabricate der".to_string());
+    }
+    let p0 = export.escaped.iter().filter(|e| e.severity == "P0").count();
+    let p1 = export.escaped.iter().filter(|e| e.severity == "P1").count();
+    Ok(ExternalEvidencePatch {
+        der: Some(export.escaped.len() as f64 / export.ai_prs as f64),
+        p0_escapes: Some(p0 as u64),
+        p1_escapes: Some(p1 as u64),
+        ..ExternalEvidencePatch::default()
+    })
+}
+
+/// 解析 VT 导出:中位数(分钟),偶数个取中间两值均值;空数组拒绝。
+///
+/// # Errors
+/// JSON 非法或 `prs` 为空 → `Err`。
+pub fn import_vt(raw: &str) -> Result<ExternalEvidencePatch, String> {
+    let export: VtExport =
+        serde_json::from_str(raw).map_err(|e| format!("vt export invalid: {e}"))?;
+    if export.prs.is_empty() {
+        return Err("vt export invalid: empty prs, refusing to fabricate vt".to_string());
+    }
+    let mut deltas: Vec<f64> = export
+        .prs
+        .iter()
+        .map(|p| p.approved_min.saturating_sub(p.first_green_commit_min) as f64)
+        .collect();
+    deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = deltas.len() / 2;
+    let median = if deltas.len() % 2 == 1 {
+        deltas[mid]
+    } else {
+        (deltas[mid - 1] + deltas[mid]) / 2.0
+    };
+    Ok(ExternalEvidencePatch {
+        vt_median_min: Some(median),
+        ..ExternalEvidencePatch::default()
+    })
+}
+
+/// 解析 HCE 导出:`hce_pp = (full - raw) * 100`;pass1 越界 [0,1] 拒绝。
+///
+/// # Errors
+/// JSON 非法或 pass1 越界 → `Err`。
+pub fn import_hce(raw: &str) -> Result<ExternalEvidencePatch, String> {
+    let export: HceExport =
+        serde_json::from_str(raw).map_err(|e| format!("hce export invalid: {e}"))?;
+    let in_range = |v: f64| (0.0..=1.0).contains(&v);
+    if !in_range(export.pass1_full) || !in_range(export.pass1_raw) {
+        return Err("hce export invalid: pass1 out of range [0,1]".to_string());
+    }
+    Ok(ExternalEvidencePatch {
+        hce_pp: Some((export.pass1_full - export.pass1_raw) * 100.0),
+        ..ExternalEvidencePatch::default()
+    })
+}
+
+/// 按数据源类型解析导出文本(与 [`ImportKind`] 一一对应)。
+///
+/// # Errors
+/// 透传各 parser 的 `Err`。
+pub fn import_export(kind: ImportKind, raw: &str) -> Result<ExternalEvidencePatch, String> {
+    match kind {
+        ImportKind::Der => import_der(raw),
+        ImportKind::Vt => import_vt(raw),
+        ImportKind::Hce => import_hce(raw),
+    }
+}
+
+/// 把补丁依次合并写入外部证据文件(只覆盖补丁键,保留其余;非对象拒绝)。
+/// 返回设置键名列表供 CLI 摘要。
+///
+/// # Errors
+/// 文件不可读/写、JSON 非法或非对象 → `Err`。
+pub fn evidence_import(
+    path: &std::path::Path,
+    patches: &[ExternalEvidencePatch],
+) -> Result<Vec<&'static str>, String> {
+    let mut ev: ExternalEvidence = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("evidence invalid: {e}"))?,
+        Err(_) => ExternalEvidence::default(),
+    };
+    let mut keys = Vec::new();
+    for patch in patches {
+        patch.apply(&mut ev);
+        keys.extend(patch.keys());
+    }
+    let text = serde_json::to_string_pretty(&ev).map_err(|e| format!("evidence serialize: {e}"))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("evidence dir unwritable: {e}"))?;
+    }
+    std::fs::write(path, text).map_err(|e| format!("evidence unwritable: {e}"))?;
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -2781,5 +2984,71 @@ mod triage_tests {
         assert!(gate.failed.contains(&"churn_lt_012"));
         assert!(gate.failed.contains(&"vt_median_lt_10min"));
         assert!(gate.unknown.contains(&"window_14d"));
+    }
+
+    #[test]
+    fn import_der_rejects_zero_ai_prs() {
+        let raw = r#"{"ai_prs": 0, "escaped": []}"#;
+        let err = import_der(raw).expect_err("zero ai_prs must be rejected");
+        assert!(err.contains("ai_prs is zero"), "got: {err}");
+    }
+
+    #[test]
+    fn import_der_counts_severities_and_ratio() {
+        let raw = r#"{"ai_prs": 40, "escaped": [{"severity": "P0"}, {"severity": "P1"}, {"severity": "P2"}]}"#;
+        let patch = import_der(raw).expect("valid der export");
+        assert_eq!(patch.der, Some(3.0 / 40.0));
+        assert_eq!(patch.p0_escapes, Some(1));
+        assert_eq!(patch.p1_escapes, Some(1));
+        assert_eq!(patch.keys(), vec!["der", "p0_escapes", "p1_escapes"]);
+    }
+
+    #[test]
+    fn import_vt_median_even_average_of_middle_two() {
+        let raw = r#"{"prs": [
+            {"first_green_commit_min": 0, "approved_min": 10},
+            {"first_green_commit_min": 0, "approved_min": 20},
+            {"first_green_commit_min": 0, "approved_min": 30},
+            {"first_green_commit_min": 0, "approved_min": 100}
+        ]}"#;
+        let patch = import_vt(raw).expect("valid vt export");
+        assert_eq!(patch.vt_median_min, Some(25.0));
+    }
+
+    #[test]
+    fn import_vt_rejects_empty_prs() {
+        let err = import_vt(r#"{"prs": []}"#).expect_err("empty prs must be rejected");
+        assert!(err.contains("empty prs"), "got: {err}");
+    }
+
+    #[test]
+    fn import_hce_rejects_out_of_range_pass1() {
+        let err = import_hce(r#"{"pass1_full": 1.5, "pass1_raw": 0.4}"#)
+            .expect_err("out-of-range pass1 must be rejected");
+        assert!(err.contains("out of range"), "got: {err}");
+    }
+
+    #[test]
+    fn import_hce_computes_delta_pp() {
+        let patch =
+            import_hce(r#"{"pass1_full": 0.62, "pass1_raw": 0.40}"#).expect("valid hce export");
+        assert!((patch.hce_pp.expect("hce set") - 22.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn evidence_import_merges_only_patch_keys_and_preserves_rest() {
+        let dir = std::env::temp_dir().join(format!("forma-evimport-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("external.json");
+        std::fs::write(&path, r#"{"source": "human", "trr": 0.9}"#).unwrap();
+        let patch = import_hce(r#"{"pass1_full": 0.6, "pass1_raw": 0.4}"#).unwrap();
+        let keys = evidence_import(&path, &[patch]).unwrap();
+        assert_eq!(keys, vec!["hce_pp"]);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let ev: ExternalEvidence = serde_json::from_str(&raw).unwrap();
+        assert_eq!(ev.source.as_deref(), Some("human"));
+        assert_eq!(ev.trr, Some(0.9));
+        assert!((ev.hce_pp.expect("hce set") - 20.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -939,6 +939,20 @@ fn parse_evidence<'a>(
         match flag.as_str() {
             "--check" => config.evidence_mode = Some(metrics::EvidenceMode::Check),
             "--init" => config.evidence_mode = Some(metrics::EvidenceMode::Init),
+            "--import-der" | "--import-vt" | "--import-hce" => {
+                let kind = match flag.as_str() {
+                    "--import-der" => metrics::ImportKind::Der,
+                    "--import-vt" => metrics::ImportKind::Vt,
+                    _ => metrics::ImportKind::Hce,
+                };
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage(&format!("{flag} needs a path")));
+                };
+                config
+                    .evidence_imports
+                    .push((kind, std::path::PathBuf::from(raw)));
+                config.evidence_mode = Some(metrics::EvidenceMode::Import);
+            }
             "--external-evidence" => {
                 let Some(raw) = flags.pop_front() else {
                     return Err(CliError::usage("--external-evidence needs a path"));
@@ -960,7 +974,7 @@ fn parse_evidence<'a>(
     }
     if config.evidence_mode.is_none() {
         return Err(CliError::usage(
-            "metrics evidence requires --check or --init",
+            "metrics evidence requires --check, --init or --import-{der,vt,hce}",
         ));
     }
     Ok(config)
@@ -1437,6 +1451,27 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     std::path::PathBuf::from(metrics::DEFAULT_EXTERNAL_EVIDENCE)
                 });
                 match mode {
+                    metrics::EvidenceMode::Import => {
+                        if config.evidence_imports.is_empty() {
+                            return Err(CliError::usage(
+                                "evidence import needs --import-der/--import-vt/--import-hce",
+                            ));
+                        }
+                        let mut patches = Vec::new();
+                        for (kind, file) in &config.evidence_imports {
+                            let raw = std::fs::read_to_string(file).map_err(|e| {
+                                CliError::usage(&format!("{} unreadable: {e}", file.display()))
+                            })?;
+                            let patch = metrics::import_export(*kind, &raw)
+                                .map_err(|e| CliError::usage(&e))?;
+                            patches.push(patch);
+                        }
+                        let keys = metrics::evidence_import(&path, &patches)
+                            .map_err(|e| CliError::usage(&e))?;
+                        let text =
+                            format!("imported keys=[{}] -> {}", keys.join(","), path.display());
+                        return Ok((text, EXIT_OK));
+                    }
                     metrics::EvidenceMode::Init => {
                         metrics::evidence_init(&path).map_err(|e| CliError::usage(&e))?;
                         let text =
