@@ -47,6 +47,8 @@ pub enum EscalationReason {
     RepeatFingerprint,
     /// Reviewer 二次否决。
     ReviewerRejected,
+    /// 同一身份自审被拦截(§5.3 双角色分离;PHASE-8-ROLE-GATE-M1)。
+    SelfReviewBlocked,
 }
 
 impl EscalationReason {
@@ -58,6 +60,7 @@ impl EscalationReason {
             Self::SelfHealExhausted => "SELF_HEAL_EXHAUSTED",
             Self::RepeatFingerprint => "REPEAT_FAILURE_FINGERPRINT",
             Self::ReviewerRejected => "REVIEWER_REJECTED",
+            Self::SelfReviewBlocked => "SELF_REVIEW_BLOCKED",
         }
     }
 }
@@ -107,6 +110,9 @@ pub struct Session {
     last_fingerprint: Option<String>,
     fingerprint_streak: u32,
     rejected_once: bool,
+    /// 角色登记(§5.3 双角色分离;PHASE-8-ROLE-GATE-M1)。
+    doer: Option<String>,
+    reviewer: Option<String>,
     passed_checks: Vec<String>,
     escalate_reason: Option<EscalationReason>,
     /// 任务循环自动锚点(ai-native §5.2 Level B;PHASE-8-CHECKPOINT-AUTO-M2,opt-in)。
@@ -130,6 +136,8 @@ impl Session {
             last_fingerprint: None,
             fingerprint_streak: 0,
             rejected_once: false,
+            doer: None,
+            reviewer: None,
             passed_checks: Vec::new(),
             escalate_reason: None,
             anchor: None,
@@ -282,6 +290,32 @@ impl Session {
         }
     }
 
+    /// Review 打回的失败指纹(进 repeat_fingerprint 熔断维度,§5.3 联动)。
+    pub const REVIEW_FINGERPRINT: &str = "review-request-changes";
+
+    /// 登记双角色(§5.3:Reviewer ≠ Doer)。两侧 trim 后非空且不相等才登记;
+    /// 自审(相等)是配置错误 → `InvalidOperation` 直接拒绝,不开会话。
+    ///
+    /// # Errors
+    /// 名单为空(含全空白)或两侧相同 → `FormaError::InvalidOperation`。
+    pub fn set_roles(&mut self, doer: &str, reviewer: &str) -> Result<(), FormaError> {
+        let doer = doer.trim();
+        let reviewer = reviewer.trim();
+        if doer.is_empty() || reviewer.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("role names must be non-empty"),
+            });
+        }
+        if doer == reviewer {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("self-review blocked: reviewer must differ from doer"),
+            });
+        }
+        self.doer = Some(doer.to_string());
+        self.reviewer = Some(reviewer.to_string());
+        Ok(())
+    }
+
     /// 提交 Reviewer 裁决:批准 → Done;首次打回 → Correct;二次打回 → Escalate。
     pub fn record_review(&mut self, verdict: ReviewVerdict) -> StepOutcome {
         if self.state == SessionState::Escalate || self.state == SessionState::Done {
@@ -297,8 +331,15 @@ impl Session {
                     return self.escalate(EscalationReason::ReviewerRejected);
                 }
                 self.rejected_once = true;
-                self.state = SessionState::Correct;
-                StepOutcome::Continue
+                // 熔断联动(PHASE-8-ROLE-GATE-M1):打回计入 repeat_fingerprint,
+                // 长 Review 循环由该维度兜底熔断;二次打回仍走 ReviewerRejected。
+                // note_failure 会先置 Verify,再收敛到 Correct;若指纹连击触发
+                // RepeatFingerprint 熔断,保持 Escalate 不被覆盖。
+                let outcome = self.note_failure(Self::REVIEW_FINGERPRINT);
+                if self.state != SessionState::Escalate {
+                    self.state = SessionState::Correct;
+                }
+                outcome
             }
         }
     }
@@ -319,6 +360,53 @@ impl Session {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn set_roles_rejects_self_review() {
+        let mut s = Session::new();
+        let err = s.set_roles("doer-a", " doer-a ").unwrap_err();
+        assert!(err.to_string().contains("self-review blocked"));
+        assert_eq!(s.escalation_reason(), None);
+    }
+
+    #[test]
+    fn set_roles_accepts_distinct_nonempty_names() {
+        let mut s = Session::new();
+        s.set_roles(" doer-a ", "reviewer-b").unwrap();
+        // 登记成功即无副作用:状态仍从 Constrain 起步。
+        assert_eq!(s.state(), SessionState::Constrain);
+    }
+
+    #[test]
+    fn set_roles_rejects_empty_names() {
+        let mut s = Session::new();
+        assert!(s.set_roles("  ", "reviewer-b").is_err());
+        assert!(s.set_roles("doer-a", "").is_err());
+    }
+
+    #[test]
+    fn review_rejection_feeds_breaker_fingerprint() {
+        let mut s = Session::new();
+        s.begin_work();
+        s.set_roles("doer-a", "reviewer-b").unwrap();
+        s.record_review(ReviewVerdict::RequestChanges);
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.last_fingerprint.as_deref(),
+            Some(Session::REVIEW_FINGERPRINT)
+        );
+        assert_eq!(snap.fingerprint_streak, 1);
+        assert_eq!(s.state(), SessionState::Correct);
+    }
+
+    #[test]
+    fn self_review_blocked_reason_string_is_stable() {
+        assert_eq!(
+            EscalationReason::SelfReviewBlocked.as_str(),
+            "SELF_REVIEW_BLOCKED"
+        );
+    }
+
     #[test]
     fn attach_anchor_rejects_second_mount() {
         let mut session = Session::new();
