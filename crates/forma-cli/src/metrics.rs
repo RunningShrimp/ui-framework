@@ -272,6 +272,88 @@ pub fn merge_churn_auto(mut inputs: GateInputs, churn: Option<f64>) -> GateInput
     inputs
 }
 
+/// report 棘轮快照缺省路径(PHASE-8-REPORT-RATCHET-M1.md;相对仓库根)。
+pub const DEFAULT_REPORT_SNAPSHOT: &str = ".forma/metrics/report-latest.json";
+
+/// 棘轮迟滞步长:churn 绝对增幅超过该值才算恶化(PHASE-8-REPORT-RATCHET-M1 §2)。
+pub const RATCHET_CHURN_STEP: f64 = 0.05;
+
+/// 棘轮迟滞步长:pass1 绝对降幅超过该值才算恶化(PHASE-8-REPORT-RATCHET-M1 §2)。
+pub const RATCHET_PASS1_STEP: f64 = 0.05;
+
+/// 棘轮快照新鲜度上限:超过 7 天的对比无意义,直接不比(PHASE-8-REPORT-RATCHET-M1 §2)。
+pub const RATCHET_MAX_AGE_H: f64 = 168.0;
+
+/// report 棘轮快照(上次 `metrics report` 的关键指标;PHASE-8-REPORT-RATCHET-M1)。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReportSnapshot {
+    /// 落盘时刻(RFC3339 UTC)。
+    pub saved_at: String,
+    /// 上次实测 Churn-14d(缺省 = 无数据)。
+    #[serde(default)]
+    pub churn_14d: Option<f64>,
+    /// 上次 pass1(bench 快照回填口径;缺省 = 无数据)。
+    #[serde(default)]
+    pub pass1: Option<f64>,
+}
+
+/// 读取 report 棘轮快照;缺失/损坏一律 `None`,不造假数字。
+pub fn load_report_snapshot(path: &std::path::Path) -> Option<ReportSnapshot> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 原子写 report 棘轮快照(先 tmp 再 rename);失败静默——报告输出不受影响。
+pub fn save_report_snapshot(path: &std::path::Path, snapshot: &ReportSnapshot) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(json) = serde_json::to_string(snapshot) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// report 恶化检测纯函数(PHASE-8-REPORT-RATCHET-M1 §2):
+/// prev 缺失/损坏/过旧(>7 天)/时间不可信 → 不比;一侧 None → 不比(零幻觉)。
+/// churn 上升且增幅 > 0.05 → WARN;pass1 下降且降幅 > 0.05 → WARN。
+#[must_use]
+pub fn ratchet_warnings(
+    prev: Option<&ReportSnapshot>,
+    cur: &ReportSnapshot,
+    now_unix: f64,
+) -> Vec<String> {
+    let Some(prev) = prev else {
+        return Vec::new();
+    };
+    let fresh = match parse_rfc3339_utc(&prev.saved_at) {
+        Some(ts) => ts <= now_unix + 300.0 && now_unix - ts <= RATCHET_MAX_AGE_H * 3600.0,
+        None => false,
+    };
+    if !fresh {
+        return Vec::new();
+    }
+    let mut warns = Vec::new();
+    if let (Some(p), Some(c)) = (prev.churn_14d, cur.churn_14d)
+        && c - p > RATCHET_CHURN_STEP
+    {
+        warns.push(format!(
+            "churn_14d deteriorated: {p:.4} -> {c:.4} (increase > {RATCHET_CHURN_STEP})"
+        ));
+    }
+    if let (Some(p), Some(c)) = (prev.pass1, cur.pass1)
+        && p - c > RATCHET_PASS1_STEP
+    {
+        warns.push(format!(
+            "pass1 deteriorated: {p:.4} -> {c:.4} (decrease > {RATCHET_PASS1_STEP})"
+        ));
+    }
+    warns
+}
+
 /// bench-run 快照诊断警告(仅信息面,不改数值回填语义;PHASE-8-METRICS-WARN-M1)。
 /// 缺失/损坏/时间不可信各给一条可操作提示;新鲜健康返回空表。
 pub fn snapshot_warnings(bench: Option<&BenchRunSnapshot>, now_unix: f64) -> Vec<String> {
@@ -1289,6 +1371,86 @@ mod tests {
         assert!(!md_clean.contains("证据诊断"));
         let json_clean = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(json_clean.contains("\"warnings\":[]"));
+    }
+    fn report_snapshot(saved_at: &str, churn: Option<f64>, pass1: Option<f64>) -> ReportSnapshot {
+        ReportSnapshot {
+            saved_at: saved_at.to_string(),
+            churn_14d: churn,
+            pass1,
+        }
+    }
+
+    #[test]
+    fn ratchet_warns_when_churn_rises_beyond_step() {
+        let prev = report_snapshot("2026-12-05T00:00:00Z", Some(0.05), None);
+        let cur = report_snapshot("2026-12-12T00:00:00Z", Some(0.15), None);
+        let warns = ratchet_warnings(Some(&prev), &cur, NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("churn_14d deteriorated"));
+    }
+
+    #[test]
+    fn ratchet_silent_within_churn_hysteresis() {
+        let prev = report_snapshot("2026-12-05T00:00:00Z", Some(0.05), None);
+        let cur = report_snapshot("2026-12-12T00:00:00Z", Some(0.09), None);
+        assert!(ratchet_warnings(Some(&prev), &cur, NOW).is_empty());
+    }
+
+    #[test]
+    fn ratchet_warns_when_pass1_drops_beyond_step() {
+        let prev = report_snapshot("2026-12-05T00:00:00Z", None, Some(0.9));
+        let cur = report_snapshot("2026-12-12T00:00:00Z", None, Some(0.8));
+        let warns = ratchet_warnings(Some(&prev), &cur, NOW);
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("pass1 deteriorated"));
+    }
+
+    #[test]
+    fn ratchet_silent_when_pass1_improves_or_flat() {
+        let prev = report_snapshot("2026-12-05T00:00:00Z", None, Some(0.8));
+        let better = report_snapshot("2026-12-12T00:00:00Z", None, Some(0.95));
+        let flat = report_snapshot("2026-12-12T00:00:00Z", None, Some(0.8));
+        assert!(ratchet_warnings(Some(&prev), &better, NOW).is_empty());
+        assert!(ratchet_warnings(Some(&prev), &flat, NOW).is_empty());
+    }
+
+    #[test]
+    fn ratchet_silent_on_stale_or_unparseable_prev() {
+        let cur = report_snapshot("2026-12-12T00:00:00Z", Some(0.5), Some(0.1));
+        let stale = report_snapshot("2026-11-20T00:00:00Z", Some(0.1), Some(0.9));
+        let bad_ts = report_snapshot("not a timestamp", Some(0.1), Some(0.9));
+        assert!(ratchet_warnings(Some(&stale), &cur, NOW).is_empty());
+        assert!(ratchet_warnings(Some(&bad_ts), &cur, NOW).is_empty());
+        assert!(ratchet_warnings(None, &cur, NOW).is_empty());
+    }
+
+    #[test]
+    fn ratchet_silent_when_either_side_lacks_value() {
+        let prev = report_snapshot("2026-12-05T00:00:00Z", Some(0.1), None);
+        let cur_no_pass1 = report_snapshot("2026-12-12T00:00:00Z", Some(0.1), None);
+        let prev2 = report_snapshot("2026-12-05T00:00:00Z", None, Some(0.9));
+        let cur_no_churn = report_snapshot("2026-12-12T00:00:00Z", None, Some(0.9));
+        assert!(ratchet_warnings(Some(&prev), &cur_no_pass1, NOW).is_empty());
+        assert!(ratchet_warnings(Some(&prev2), &cur_no_churn, NOW).is_empty());
+    }
+
+    #[test]
+    fn report_snapshot_roundtrips_through_disk() {
+        let dir = tempdir("report-ratchet");
+        let path = dir.join("metrics/report-latest.json");
+        let snap = report_snapshot("2026-12-12T00:00:00Z", Some(0.1), Some(0.95));
+        save_report_snapshot(&path, &snap);
+        assert_eq!(load_report_snapshot(&path), Some(snap));
+    }
+
+    #[test]
+    fn load_report_snapshot_silent_on_missing_and_corrupt() {
+        let dir = tempdir("report-ratchet");
+        let missing = dir.join("nope.json");
+        assert_eq!(load_report_snapshot(&missing), None);
+        let corrupt = dir.join("corrupt.json");
+        std::fs::write(&corrupt, "{not json").expect("write");
+        assert_eq!(load_report_snapshot(&corrupt), None);
     }
 }
 

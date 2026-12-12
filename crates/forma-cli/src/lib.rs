@@ -1193,6 +1193,23 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 commit_files.as_slice(),
                 metrics::CHURN_FOLLOWUP_DAYS * 24 * 3600,
             );
+            // report 棘轮(PHASE-8-REPORT-RATCHET-M1):对比上次快照产出恶化提示,
+            // 然后原子落本次快照;快照读写失败静默,不影响报告本体。
+            let now = crate::suite::unix_utc_now();
+            let snapshot_path = invocation.repo.join(metrics::DEFAULT_REPORT_SNAPSHOT);
+            let prev_snapshot = metrics::load_report_snapshot(&snapshot_path);
+            let cur_snapshot = metrics::ReportSnapshot {
+                saved_at: crate::suite::rfc3339_utc_now(),
+                churn_14d: churn,
+                pass1: bench.as_ref().and_then(|b| b.pass1),
+            };
+            let mut warnings = warnings;
+            warnings.extend(metrics::ratchet_warnings(
+                prev_snapshot.as_ref(),
+                &cur_snapshot,
+                now,
+            ));
+            metrics::save_report_snapshot(&snapshot_path, &cur_snapshot);
             let triage = metrics::triage(&records, churn);
             let text = if config.format_md {
                 metrics::render_md(
