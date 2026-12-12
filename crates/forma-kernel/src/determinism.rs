@@ -13,7 +13,7 @@ use core::cell::Cell;
 ///
 /// 与真实时钟解耦:回放 / 录屏 / CI 无头测试注入相同推进序列即得
 /// 相同结果(core-engine §2 确定性重放)。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct VirtualClock {
     now_ns: Cell<u64>,
 }

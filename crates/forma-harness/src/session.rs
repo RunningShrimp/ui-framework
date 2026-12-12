@@ -3,6 +3,9 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::checkpoints::AutoAnchor;
+use forma_kernel::{CheckpointId, FormaError};
+
 /// 最大执行步数(§5.3 默认 25;常量是护栏不是配置)。
 pub const MAX_STEPS: u32 = 25;
 /// Token/费用预算(§5.3 默认 120k)。
@@ -106,6 +109,8 @@ pub struct Session {
     rejected_once: bool,
     passed_checks: Vec<String>,
     escalate_reason: Option<EscalationReason>,
+    /// 任务循环自动锚点(ai-native §5.2 Level B;PHASE-8-CHECKPOINT-AUTO-M2,opt-in)。
+    anchor: Option<AutoAnchor>,
 }
 
 impl Default for Session {
@@ -127,6 +132,7 @@ impl Session {
             rejected_once: false,
             passed_checks: Vec::new(),
             escalate_reason: None,
+            anchor: None,
         }
     }
 
@@ -148,6 +154,46 @@ impl Session {
     /// 记录一个通过的检查项。
     pub fn pass_check(&mut self, name: &str) {
         self.passed_checks.push(name.to_string());
+    }
+
+    /// 挂载任务循环自动锚点(虚拟刻度起步;重复挂载拒绝——锚点生命周期=会话,
+    /// PHASE-8-CHECKPOINT-AUTO-M2)。
+    pub fn attach_anchor(&mut self, start_ns: u64) -> Result<(), FormaError> {
+        if self.anchor.is_some() {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("session anchor already attached"),
+            });
+        }
+        self.anchor = Some(AutoAnchor::new(start_ns));
+        Ok(())
+    }
+
+    /// 变更前自动记录(§5.2 时机①):委托锚点登记内核事务+非绿联合锚点,
+    /// 步标签=当前步数。未挂锚点时报错(自动记录显式 opt-in)。
+    pub fn anchor_before_mutation(&mut self, extension: &str, op: &str) -> Result<u64, FormaError> {
+        let step = self.steps;
+        self.anchor
+            .as_mut()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("session anchor not attached"),
+            })?
+            .before_mutation(step, extension, op)
+    }
+
+    /// 变更失败显式回滚未决事务。未挂锚点时报错。
+    pub fn anchor_abort(&mut self) -> Result<CheckpointId, FormaError> {
+        self.anchor
+            .as_mut()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("session anchor not attached"),
+            })?
+            .abort()
+    }
+
+    /// 锚点只读视图(回滚目标/registry;§5.2 毫秒级回滚)。
+    #[must_use]
+    pub fn anchor(&self) -> Option<&AutoAnchor> {
+        self.anchor.as_ref()
     }
 
     /// 快照(供预算/简报消费)。
@@ -228,6 +274,12 @@ impl Session {
         self.self_heal_retries = 0;
         self.last_fingerprint = None;
         self.fingerprint_streak = 0;
+        // §5.2 时机②:内环全绿自动提交未决事务;无锚点/无未决时静默跳过,
+        // 不改变 mark_verified 原语义(PHASE-8-CHECKPOINT-AUTO-M2)。
+        if let Some(anchor) = self.anchor.as_mut().filter(|a| a.pending_is_some()) {
+            let step = self.steps;
+            let _ = anchor.after_green(step, None);
+        }
     }
 
     /// 提交 Reviewer 裁决:批准 → Done;首次打回 → Correct;二次打回 → Escalate。
@@ -267,6 +319,86 @@ impl Session {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    #[test]
+    fn attach_anchor_rejects_second_mount() {
+        let mut session = Session::new();
+        session
+            .attach_anchor(1_000)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(session.attach_anchor(2_000).is_err());
+    }
+
+    #[test]
+    fn anchor_calls_error_without_mount() {
+        let mut session = Session::new();
+        assert!(
+            session
+                .anchor_before_mutation("forma-harness", "op")
+                .is_err()
+        );
+        assert!(session.anchor_abort().is_err());
+        assert!(session.anchor().is_none());
+    }
+
+    #[test]
+    fn anchor_before_mutation_registers_pending_on_current_step() {
+        let mut session = Session::new();
+        session
+            .attach_anchor(1_000)
+            .unwrap_or_else(|e| panic!("{e}"));
+        session.record_step(10);
+        let id = session
+            .anchor_before_mutation("forma-harness", "code_edit_atomic")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let reg = session
+            .anchor()
+            .unwrap_or_else(|| panic!("none"))
+            .registry()
+            .get(id)
+            .unwrap_or_else(|| panic!("no {id}"));
+        assert!(!reg.green);
+    }
+
+    #[test]
+    fn mark_verified_auto_commits_pending_anchor() {
+        let mut session = Session::new();
+        session
+            .attach_anchor(1_000)
+            .unwrap_or_else(|e| panic!("{e}"));
+        session
+            .anchor_before_mutation("forma-harness", "code_edit_atomic")
+            .unwrap_or_else(|e| panic!("{e}"));
+        session.mark_verified();
+        let anchor = session.anchor().unwrap_or_else(|| panic!("none"));
+        let green = anchor
+            .rollback_target()
+            .unwrap_or_else(|| panic!("no target"));
+        assert!(green.green);
+        assert!(anchor.log().undoable_checkpoints().len() == 1);
+    }
+
+    #[test]
+    fn anchor_abort_rolls_back_pending() {
+        let mut session = Session::new();
+        session
+            .attach_anchor(1_000)
+            .unwrap_or_else(|e| panic!("{e}"));
+        session
+            .anchor_before_mutation("forma-harness", "op")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let rolled = session.anchor_abort().unwrap_or_else(|e| panic!("{e}"));
+        let anchor = session.anchor().unwrap_or_else(|| panic!("none"));
+        assert!(!anchor.log().undoable_checkpoints().contains(&rolled));
+    }
+
+    #[test]
+    fn mark_verified_without_anchor_keeps_semantics() {
+        let mut session = Session::new();
+        session.begin_work();
+        session.record_step(10);
+        session.mark_verified();
+        assert_eq!(session.state(), SessionState::Verify);
+    }
 
     #[test]
     fn steps_over_max_escalate_and_rollback_reason_is_stable() {

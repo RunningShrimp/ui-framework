@@ -93,6 +93,7 @@ impl CheckpointRegistry {
 /// 把编排注册表与内核事务账本绑成单一入口——变更前自动开立内核事务并登记非绿锚点,
 /// 内环全绿后提交置绿;失败回滚内核事务。熔断器(`crate::breaker`)的
 /// `last_green_checkpoint` 由此处的 [`AutoAnchor::rollback_target`] 提供。
+#[derive(Clone, Debug)]
 pub struct AutoAnchor {
     registry: CheckpointRegistry,
     log: forma_kernel::TransactionLog,
@@ -161,6 +162,12 @@ impl AutoAnchor {
             });
         };
         self.log.rollback(handle)
+    }
+
+    /// 是否有未决事务(供任务循环在 mark_verified 时决定是否自动提交)。
+    #[must_use]
+    pub fn pending_is_some(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// 编排注册表(只读)。
