@@ -51,6 +51,8 @@ pub struct MetricsConfig {
     pub evidence_mode: Option<EvidenceMode>,
     /// `metrics evidence-import` 输入(PHASE-8-EXTERNAL-SOURCES-M1)。
     pub evidence_imports: Vec<(ImportKind, std::path::PathBuf)>,
+    /// `--fetch-repo owner/name`(PHASE-8-EVIDENCE-FETCH-GH-M1)。
+    pub fetch_repo: Option<String>,
 }
 
 impl Default for MetricsConfig {
@@ -74,6 +76,7 @@ impl Default for MetricsConfig {
             regress_candidate: None,
             evidence_mode: None,
             evidence_imports: Vec::new(),
+            fetch_repo: None,
             trr: false,
             vt: false,
         }
@@ -386,6 +389,8 @@ pub enum EvidenceMode {
     Init,
     /// 导入离线数据源导出并合并写入(PHASE-8-EXTERNAL-SOURCES-M1)。
     Import,
+    /// 在线拉取公开 GitHub REST 并合并写入(PHASE-8-EVIDENCE-FETCH-GH-M1)。
+    Fetch,
 }
 
 /// 导入数据源类型(详设 PHASE-8-EXTERNAL-SOURCES-M1 §1)。
@@ -1772,6 +1777,257 @@ pub fn evidence_import(
     }
     std::fs::write(path, text).map_err(|e| format!("evidence unwritable: {e}"))?;
     Ok(keys)
+}
+
+// ===== 在线接入(PHASE-8-EVIDENCE-FETCH-GH-M1):公开 GitHub REST 经 curl =====
+
+/// DER 分母标签:AI 归因的缺陷报告(ai-native §6)。
+pub const GH_LABEL_AGENT: &str = "agent";
+/// 逃逸标签:agent 缺陷流入生产。
+pub const GH_LABEL_ESCAPED: &str = "escaped-defect";
+/// P0/P1 严重度标签(仅在 escaped 集内计数)。
+pub const GH_LABEL_P0: &str = "P0";
+/// P1 严重度标签。
+pub const GH_LABEL_P1: &str = "P1";
+/// M1 只拉首页 30 条,不翻页(截断在 CLI 输出显式提示)。
+pub const GH_PAGE_LIMIT: usize = 30;
+
+/// URL→body 注入点;生产实现走 `curl`,测试用闭包喂 fixture(门禁零联网)。
+pub type GhCurl<'a> = dyn Fn(&str) -> Result<String, String> + 'a;
+
+/// 生产 curl:`curl -sSf --max-time 30`,GitHub API Accept 头;
+/// env `GITHUB_TOKEN` 存在时附带 Bearer 鉴权(token 不进任何输出)。
+pub fn gh_curl(url: &str) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.arg("-sSf")
+        .arg("--max-time")
+        .arg("30")
+        .arg("-H")
+        .arg("Accept: application/vnd.github+json")
+        .arg(url);
+    if std::env::var("GITHUB_TOKEN")
+        .ok()
+        .is_some_and(|t| !t.trim().is_empty())
+    {
+        // token 只进子进程 argv,不进任何返回值/日志。
+        let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+        cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("curl spawn failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn gh_labels(item: &serde_json::Value) -> Vec<String> {
+    item["labels"]
+        .as_array()
+        .map(|ls| {
+            ls.iter()
+                .filter_map(|l| l["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 解析 GitHub issues 数组 → DER 补丁。口径:ai_prs=含 agent 标签的 closed issue;
+/// escaped=其中含 escaped-defect 者;der=escaped/ai_prs(ai_prs==0 拒绝,同 import_der);
+/// p0/p1 仅在 escaped 集内按 P0/P1 标签计数。
+///
+/// # Errors
+/// JSON 非法或 `ai_prs == 0` → `Err`。
+pub fn parse_gh_issues(raw: &str) -> Result<ExternalEvidencePatch, String> {
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| format!("gh issues invalid: {e}"))?;
+    let mut ai_prs: u64 = 0;
+    let mut escaped: u64 = 0;
+    let mut p0: u64 = 0;
+    let mut p1: u64 = 0;
+    for item in &items {
+        let labels = gh_labels(item);
+        if !labels.iter().any(|l| l == GH_LABEL_AGENT) {
+            continue;
+        }
+        ai_prs += 1;
+        if labels.iter().any(|l| l == GH_LABEL_ESCAPED) {
+            escaped += 1;
+            if labels.iter().any(|l| l == GH_LABEL_P0) {
+                p0 += 1;
+            }
+            if labels.iter().any(|l| l == GH_LABEL_P1) {
+                p1 += 1;
+            }
+        }
+    }
+    if ai_prs == 0 {
+        return Err("gh issues invalid: no agent-labelled issue, refusing to fabricate der".into());
+    }
+    Ok(ExternalEvidencePatch {
+        der: Some(escaped as f64 / ai_prs as f64),
+        p0_escapes: Some(p0),
+        p1_escapes: Some(p1),
+        ..ExternalEvidencePatch::default()
+    })
+}
+
+/// 解析 GitHub pulls 数组 → VT 补丁。口径代理(与 import_vt 的
+/// 首绿提交→批准不同):created_at→merged_at 分钟差的中位数,仅取已合并 PR;
+/// 空集拒绝,同 import_vt。
+///
+/// # Errors
+/// JSON 非法或无已合并 PR → `Err`。
+pub fn parse_gh_pulls(raw: &str) -> Result<ExternalEvidencePatch, String> {
+    let items: Vec<serde_json::Value> =
+        serde_json::from_str(raw).map_err(|e| format!("gh pulls invalid: {e}"))?;
+    let mut deltas: Vec<f64> = Vec::new();
+    for item in &items {
+        let (Some(created), Some(merged)) =
+            (item["created_at"].as_str(), item["merged_at"].as_str())
+        else {
+            continue;
+        };
+        let (Some(c), Some(m)) = (parse_rfc3339_utc(created), parse_rfc3339_utc(merged)) else {
+            continue;
+        };
+        deltas.push(((m - c) / 60.0).max(0.0));
+    }
+    if deltas.is_empty() {
+        return Err("gh pulls invalid: no merged pr, refusing to fabricate vt".into());
+    }
+    deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = deltas.len() / 2;
+    let median = if deltas.len() % 2 == 1 {
+        deltas[mid]
+    } else {
+        (deltas[mid - 1] + deltas[mid]) / 2.0
+    };
+    Ok(ExternalEvidencePatch {
+        vt_median_min: Some(median),
+        ..ExternalEvidencePatch::default()
+    })
+}
+
+/// 在线拉取公开 GitHub REST(issues+pulls 各首页 [`GH_PAGE_LIMIT`] 条)并合并写入
+/// 外部证据文件;curl 实现经注入,便于测试与替换。
+///
+/// # Errors
+/// curl 失败、响应非法或解析拒绝 → `Err`(透传)。
+pub fn evidence_fetch(
+    owner_repo: &str,
+    path: &std::path::Path,
+    curl: &GhCurl<'_>,
+) -> Result<Vec<&'static str>, String> {
+    if !owner_repo.contains('/') || owner_repo.split('/').any(str::is_empty) {
+        return Err(format!("invalid owner/repo: {owner_repo}"));
+    }
+    let base = format!("https://api.github.com/repos/{owner_repo}");
+    let issues = curl(&format!(
+        "{base}/issues?state=closed&per_page={GH_PAGE_LIMIT}&sort=updated"
+    ))?;
+    let pulls = curl(&format!(
+        "{base}/pulls?state=closed&per_page={GH_PAGE_LIMIT}&sort=updated"
+    ))?;
+    let patches = vec![parse_gh_issues(&issues)?, parse_gh_pulls(&pulls)?];
+    let keys = evidence_import(path, &patches)?;
+    Ok(keys)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod gh_fetch_tests {
+    use super::*;
+
+    fn issues_fixture() -> String {
+        r#"[
+        {"labels":[{"name":"agent"},{"name":"escaped-defect"},{"name":"P0"}]},
+        {"labels":[{"name":"agent"},{"name":"escaped-defect"},{"name":"P1"}]},
+        {"labels":[{"name":"agent"}]},
+        {"labels":[{"name":"bug"}]}
+    ]"#
+        .into()
+    }
+
+    #[test]
+    fn parse_gh_issues_computes_der_and_severity_counts() {
+        let patch = parse_gh_issues(&issues_fixture()).unwrap();
+        assert_eq!(patch.der, Some(2.0 / 3.0));
+        assert_eq!(patch.p0_escapes, Some(1));
+        assert_eq!(patch.p1_escapes, Some(1));
+    }
+
+    #[test]
+    fn parse_gh_issues_rejects_zero_agent_issues() {
+        let raw = r#"[{"labels":[{"name":"bug"}]}]"#;
+        assert!(
+            parse_gh_issues(raw)
+                .unwrap_err()
+                .contains("refusing to fabricate")
+        );
+    }
+
+    #[test]
+    fn parse_gh_pulls_median_is_even_average_of_sorted() {
+        let raw = r#"[
+        {"created_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T01:00:00Z"},
+        {"created_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T02:00:00Z"},
+        {"created_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T04:00:00Z"},
+        {"created_at":"2026-01-01T00:00:00Z","merged_at":null}
+    ]"#;
+        let patch = parse_gh_pulls(raw).unwrap();
+        // 3 个有效差值(60/120/240 分钟,merged_at=null 跳过)→ 奇数取中位 120。
+        assert_eq!(patch.vt_median_min, Some(120.0));
+    }
+
+    #[test]
+    fn parse_gh_pulls_rejects_empty_merged_set() {
+        assert!(
+            parse_gh_pulls(r#"[{"created_at":"2026-01-01T00:00:00Z","merged_at":null}]"#)
+                .unwrap_err()
+                .contains("refusing to fabricate")
+        );
+    }
+
+    #[test]
+    fn evidence_fetch_merges_both_sources_via_injected_curl() {
+        let dir = std::env::temp_dir().join(format!("forma-ghfetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("external.json");
+        let pulls = r#"[{"created_at":"2026-01-01T00:00:00Z","merged_at":"2026-01-01T00:30:00Z"}]"#;
+        let called = std::cell::RefCell::new(0u32);
+        let curl = |url: &str| -> Result<String, String> {
+            assert!(url.contains("api.github.com/repos/o/r/"));
+            *called.borrow_mut() += 1;
+            Ok(if url.contains("/issues") {
+                issues_fixture()
+            } else {
+                pulls.into()
+            })
+        };
+        let keys = evidence_fetch("o/r", &path, &curl).unwrap();
+        assert_eq!(*called.borrow(), 2);
+        assert!(keys.contains(&"der") && keys.contains(&"vt_median_min"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evidence_fetch_rejects_invalid_repo_and_curl_failure() {
+        let curl = |_: &str| -> Result<String, String> { Ok("[]".into()) };
+        assert!(evidence_fetch("norepo", std::path::Path::new("/tmp/x.json"), &curl).is_err());
+        let fail = |_: &str| -> Result<String, String> { Err("curl failed (code 22)".into()) };
+        assert!(
+            evidence_fetch("o/r", std::path::Path::new("/tmp/x.json"), &fail)
+                .unwrap_err()
+                .contains("curl failed")
+        );
+    }
 }
 
 #[cfg(test)]

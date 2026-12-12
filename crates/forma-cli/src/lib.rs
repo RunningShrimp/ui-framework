@@ -1205,6 +1205,13 @@ fn parse_evidence<'a>(
     while let Some(flag) = flags.pop_front() {
         match flag.as_str() {
             "--check" => config.evidence_mode = Some(metrics::EvidenceMode::Check),
+            "--fetch-repo" => {
+                let Some(raw) = flags.pop_front() else {
+                    return Err(CliError::usage("--fetch-repo needs owner/name"));
+                };
+                config.fetch_repo = Some(raw);
+                config.evidence_mode = Some(metrics::EvidenceMode::Fetch);
+            }
             "--init" => config.evidence_mode = Some(metrics::EvidenceMode::Init),
             "--import-der" | "--import-vt" | "--import-hce" => {
                 let kind = match flag.as_str() {
@@ -1908,6 +1915,23 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                             .map_err(|e| CliError::usage(&e))?;
                         let text =
                             format!("imported keys=[{}] -> {}", keys.join(","), path.display());
+                        return Ok((text, EXIT_OK));
+                    }
+                    metrics::EvidenceMode::Fetch => {
+                        // PHASE-8-EVIDENCE-FETCH-GH-M1:公开 GitHub REST 经 curl;
+                        // token 走 env GITHUB_TOKEN,不进任何输出。分页截断显式提示。
+                        let Some(repo) = config.fetch_repo.as_deref() else {
+                            return Err(CliError::usage("evidence fetch needs --fetch-repo"));
+                        };
+                        let keys =
+                            metrics::evidence_fetch(repo, &path, &|url| metrics::gh_curl(url))
+                                .map_err(|e| CliError::usage(&e))?;
+                        let text = format!(
+                            "fetched keys=[{}] -> {} (page-limited {})",
+                            keys.join(","),
+                            path.display(),
+                            metrics::GH_PAGE_LIMIT
+                        );
                         return Ok((text, EXIT_OK));
                     }
                     metrics::EvidenceMode::Init => {
