@@ -331,9 +331,60 @@ fn median(values: &mut [u64]) -> Option<u64> {
     Some(values[values.len() / 2])
 }
 
-/// §6.3 元环分诊矩阵的仓库内可判定子集:步数/token 中位数与自愈均值,
-/// 全部来自 commit trailer 遥测(§6.1 契约),纯函数、确定性。
-pub fn triage(records: &[TelemetryRecord]) -> TriageReport {
+/// 分诊阈值:14 天翻修率上限(`TRIAGE_MAX_CHURN`,与 json `churn_target_mvp "<0.20"` 同源)。
+pub const TRIAGE_MAX_CHURN: f64 = 0.20;
+
+/// Churn rework review window (PHASE-8-CHURN14D-M1: commits within `CHURN_FOLLOWUP_DAYS` days after delivery touching the same file counts as rework).
+pub const CHURN_FOLLOWUP_DAYS: i64 = 14;
+
+/// Collect the (unix timestamp, list of changed files) within the window with a single `git log` call (M1 uses `--name-only` original paths, without rename detection).
+/// When git is unavailable / not a repository → an empty Vec (downstream `churn_ratio` yields `None`).
+pub fn collect_commit_files(repo: &std::path::Path, since_days: u32) -> Vec<(i64, Vec<String>)> {
+    let since = format!("{since_days}.days");
+    let out = Command::new("git")
+        .args(["log", "--since", &since, "--name-only", "--format=%x1e%ct"])
+        .current_dir(repo)
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split('\x1e')
+        .filter_map(|block| {
+            let mut lines = block.lines();
+            let ts: i64 = lines.next()?.trim().parse().ok()?;
+            let files = lines
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            Some((ts, files))
+        })
+        .collect()
+}
+
+/// Pure Churn ratio (PHASE-8-CHURN14D-M1 unique criterion): when commit i has a later commit j whose timestamp ≤ i+`followup_secs`
+/// and the file sets intersect, delivery i is counted as reworked; the window is empty → `None`.
+pub fn churn_ratio(commits: &[(i64, Vec<String>)], followup_secs: i64) -> Option<f64> {
+    if commits.is_empty() {
+        return None;
+    }
+    let mut reworked = 0usize;
+    for (i, (ts_i, files_i)) in commits.iter().enumerate() {
+        let hits = commits[i + 1..].iter().any(|(ts_j, files_j)| {
+            ts_j - ts_i <= followup_secs && files_i.iter().any(|f| files_j.contains(f))
+        });
+        if hits {
+            reworked += 1;
+        }
+    }
+    Some(reworked as f64 / commits.len() as f64)
+}
+
+/// §6.3 meta-ring triage matrix's in-repo decidable subset: median steps/tokens and mean self-heals,
+/// all from commit trailer telemetry (§6.1 contract), pure functions, deterministic.
+/// `churn` is the measured churn-14d (PHASE-8-CHURN14D-M1): `None` = no git data source.
+pub fn triage(records: &[TelemetryRecord], churn: Option<f64>) -> TriageReport {
     let mut steps = Vec::new();
     let mut tokens = Vec::new();
     let mut heals = Vec::new();
@@ -389,9 +440,24 @@ pub fn triage(records: &[TelemetryRecord]) -> TriageReport {
                 .to_owned(),
         });
     }
+    // Churn-14d 实测接线(PHASE-8-CHURN14D-M1):有值即判,≥ 阈值走 churn-up 矩阵行;
+    // None(git 不可得/空窗口)记 insufficient,不造假数字。
+    let mut insufficient = Vec::new();
+    match churn {
+        Some(v) if v >= TRIAGE_MAX_CHURN => {
+            let (hypothesis, action) = matrix_row(crate::triage::TriageSignal::ChurnUp);
+            alerts.push(TriageRow {
+                signal: "churn_up",
+                hypothesis,
+                action,
+            });
+        }
+        None => insufficient.push("Churn14d (git 不可得)"),
+        _ => {}
+    }
     TriageReport {
         alerts,
-        insufficient: Vec::new(),
+        insufficient,
     }
 }
 
@@ -568,6 +634,7 @@ pub fn render_json(
     gate_level: Option<&str>,
     warnings: &[String],
     triage_report: &TriageReport,
+    churn: Option<f64>,
 ) -> String {
     let (pass1, pass1_source) = match bench {
         Some(b) => match b.pass1 {
@@ -589,9 +656,13 @@ pub fn render_json(
         .map(|w| format!("\"{w}\""))
         .collect::<Vec<_>>()
         .join(",");
+    let churn_json = match churn {
+        Some(v) => format!("{v}"),
+        None => "null".to_string(),
+    };
     let triage_json = render_triage_json(triage_report);
     format!(
-        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":null,\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
+        "{{\"telemetry\":{{\"commits\":{},\"agent_authored\":{},\"sessions\":{},\"steps_total\":{},\"tokens_total\":{},\"self_heals_total\":{},\"audit_passed_total\":{}}},\"metrics\":{{\"trr\":null,\"trr_target_mvp\":\"0.70\",\"pass1\":{pass1},\"pass1_source\":{source_json},\"pass1_target_mvp\":\"0.65\",\"churn_14d\":{churn_json},\"churn_target_mvp\":\"<0.20\",\"vt\":null,\"hce\":null,\"der\":null,\"der_target_mvp\":\"<0.04\"}},\"parallel_gate\":{{\"level\":\"{}\",\"passed\":[{}],\"failed\":[{}],\"unknown\":[{}]}},\"gate_level\":{level_json},\"warnings\":[{warnings_json}],\"triage\":{triage_json}}}",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -647,6 +718,7 @@ pub fn render_md(
     gate_level: Option<&str>,
     warnings: &[String],
     triage_report: &TriageReport,
+    churn: Option<f64>,
 ) -> String {
     let pass1_line = match bench.and_then(|b| b.pass1) {
         Some(v) => {
@@ -655,8 +727,12 @@ pub fn render_md(
         }
         None => "n/a(需 FormaBench)".to_string(),
     };
+    let churn_line = match churn {
+        Some(v) => format!("{v:.4}"),
+        None => "n/a(git 不可得)".to_string(),
+    };
     let mut out = format!(
-        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | n/a(需 blame) | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
+        "# forma metrics report\n\n| 指标 | 值 | MVP 目标 |\n| --- | --- | --- |\n| commits | {} | - |\n| agent_authored | {} | - |\n| sessions | {} | - |\n| harness_steps | {} | - |\n| harness_tokens | {} | - |\n| self_heals | {} | - |\n| audit_passed | {} | - |\n| TRR | n/a(需 CI) | >= 0.70 |\n| Pass@1 | {} | >= 0.65 |\n| Churn14d | {churn_line} | < 0.20 |\n| VT | n/a(需 PR 时间线) | -35% |\n| HCE | n/a(需对照评测) | >= +15pp |\n| DER | n/a(需 tracker) | < 0.04 |\n\n## 并行门禁(§6.4)\n\n- level: {}\n- passed: {}\n- failed: {}\n- unknown: {}\n- gate_level: {}\n",
         agg.commits,
         agg.agent_authored,
         agg.sessions,
@@ -731,13 +807,13 @@ mod tests {
     fn json_and_md_render_metrics() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
+        let json = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(json.contains("\"trr\":null"));
         assert!(json.contains("\"level\":\"L0\""));
         assert!(json.contains("\"passed\":["));
         assert!(json.contains("\"failed\":["));
         assert!(json.contains("\"unknown\":[\"checkpoint_drill\""));
-        let md = render_md(&agg, &gate, None, None, &[], &TriageReport::default());
+        let md = render_md(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(md.contains("| TRR | n/a"));
         assert!(md.contains("level: L0"));
     }
@@ -885,6 +961,7 @@ mod tests {
             None,
             &[],
             &TriageReport::default(),
+            None,
         );
         assert!(json.contains(r#""pass1":0.75,"#));
         assert!(json.contains(r#""pass1_source":"bench-run-latest.json""#));
@@ -904,6 +981,7 @@ mod tests {
             None,
             &[],
             &TriageReport::default(),
+            None,
         );
         assert!(json.contains(r#""pass1":null,"#));
         assert!(json.contains(r#""pass1_source":null"#));
@@ -1078,11 +1156,27 @@ mod tests {
     fn report_json_emits_persisted_gate_level() {
         let agg = aggregate(&[parse_trailers(SAMPLE)]);
         let gate = check_parallel_gate(Some(1800), true);
-        let json = render_json(&agg, &gate, None, Some("L1"), &[], &TriageReport::default());
+        let json = render_json(
+            &agg,
+            &gate,
+            None,
+            Some("L1"),
+            &[],
+            &TriageReport::default(),
+            None,
+        );
         assert!(json.contains(r#""gate_level":"L1""#));
-        let none = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
+        let none = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(none.contains(r#""gate_level":null"#));
-        let md = render_md(&agg, &gate, None, Some("L2"), &[], &TriageReport::default());
+        let md = render_md(
+            &agg,
+            &gate,
+            None,
+            Some("L2"),
+            &[],
+            &TriageReport::default(),
+            None,
+        );
         assert!(md.contains("gate_level: L2"));
     }
 
@@ -1105,6 +1199,7 @@ mod tests {
             None,
             &[],
             &TriageReport::default(),
+            None,
         );
         assert!(md.contains(
             "| Pass@1 | 1.0000(from bench-run-latest.json @ 2026-12-12T00:00:00Z) | >= 0.65 |"
@@ -1121,15 +1216,31 @@ mod tests {
             failed: vec![],
             unknown: vec![],
         };
-        let json = render_json(&agg, &gate, None, None, &warns, &TriageReport::default());
+        let json = render_json(
+            &agg,
+            &gate,
+            None,
+            None,
+            &warns,
+            &TriageReport::default(),
+            None,
+        );
         assert!(json.contains("\"warnings\":[\"snapshot stale"));
-        let md = render_md(&agg, &gate, None, None, &warns, &TriageReport::default());
+        let md = render_md(
+            &agg,
+            &gate,
+            None,
+            None,
+            &warns,
+            &TriageReport::default(),
+            None,
+        );
         assert!(md.contains("## 证据诊断"));
         assert!(md.contains("- WARN: snapshot stale"));
         // 无警告时干净输出
-        let md_clean = render_md(&agg, &gate, None, None, &[], &TriageReport::default());
+        let md_clean = render_md(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(!md_clean.contains("证据诊断"));
-        let json_clean = render_json(&agg, &gate, None, None, &[], &TriageReport::default());
+        let json_clean = render_json(&agg, &gate, None, None, &[], &TriageReport::default(), None);
         assert!(json_clean.contains("\"warnings\":[]"));
     }
 }
@@ -1153,16 +1264,74 @@ mod triage_tests {
     #[test]
     fn triage_quiet_when_budgets_respected() {
         let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 0)).collect();
-        let report = triage(&records);
+        // Churn-14d 实测达标(PHASE-8-CHURN14D-M1):有值且低于阈值时 insufficient 为空。
+        let report = triage(&records, Some(0.05));
         assert!(report.alerts.is_empty());
         assert!(report.insufficient.is_empty());
+    }
+
+    #[test]
+    fn churn_ratio_empty_window_is_none() {
+        assert_eq!(churn_ratio(&[], 14 * 24 * 3600), None);
+    }
+
+    #[test]
+    fn churn_ratio_zero_when_no_followup_touches_same_file() {
+        let commits = vec![
+            (1_000, vec!["a.rs".to_owned()]),
+            (5_000, vec!["b.rs".to_owned()]),
+        ];
+        assert_eq!(churn_ratio(commits.as_slice(), 14 * 24 * 3600), Some(0.0));
+    }
+
+    #[test]
+    fn churn_ratio_counts_in_window_rework() {
+        let commits = vec![
+            (1_000, vec!["a.rs".to_owned()]),
+            (2_000, vec!["a.rs".to_owned(), "b.rs".to_owned()]),
+            (3_000, vec!["c.rs".to_owned()]),
+        ];
+        assert_eq!(
+            churn_ratio(commits.as_slice(), 14 * 24 * 3600),
+            Some(1.0 / 3.0)
+        );
+    }
+
+    #[test]
+    fn churn_ratio_ignores_followup_beyond_window() {
+        let day = 24 * 3600;
+        let commits = vec![
+            (0, vec!["a.rs".to_owned()]),
+            (15 * day, vec!["a.rs".to_owned()]),
+        ];
+        assert_eq!(churn_ratio(commits.as_slice(), 14 * day), Some(0.0));
+    }
+
+    #[test]
+    fn triage_flags_churn_up_above_threshold_with_matrix_copy() {
+        let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 0)).collect();
+        let report = triage(&records, Some(0.30));
+        let signals: Vec<_> = report.alerts.iter().map(|a| a.signal).collect();
+        assert_eq!(signals, ["churn_up"]);
+        let entry = crate::triage::triage(crate::triage::TriageSignal::ChurnUp);
+        let row = &report.alerts[0];
+        assert_eq!(row.hypothesis, entry.hypothesis);
+        assert_eq!(row.action, entry.actions.join("; "));
+    }
+
+    #[test]
+    fn triage_churn_unavailable_goes_to_insufficient() {
+        let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 0)).collect();
+        let report = triage(&records, None);
+        assert!(report.alerts.is_empty());
+        assert_eq!(report.insufficient, ["Churn14d (git 不可得)"]);
     }
 
     #[test]
     fn triage_flags_step_and_token_spikes_from_matrix_table() {
         let mut records: Vec<_> = (0..3).map(|_| rec(50, 200_000, 0)).collect();
         records.push(rec(10, 30_000, 0));
-        let report = triage(&records);
+        let report = triage(&records, None);
         let signals: Vec<_> = report.alerts.iter().map(|a| a.signal).collect();
         assert_eq!(signals, ["step_spike", "token_spike"]);
         // 文案必须来自手工查表模块的同一张矩阵(PHASE-8-META-TRIAGE-M1)。
@@ -1179,7 +1348,7 @@ mod triage_tests {
     #[test]
     fn triage_flags_self_heal_storm() {
         let records: Vec<_> = (0..4).map(|_| rec(10, 30_000, 2)).collect();
-        let report = triage(&records);
+        let report = triage(&records, None);
         assert_eq!(report.alerts.len(), 1);
         assert_eq!(report.alerts[0].signal, "self_heal_storm");
     }
@@ -1187,7 +1356,7 @@ mod triage_tests {
     #[test]
     fn triage_insufficient_below_min_sample() {
         let records: Vec<_> = (0..2).map(|_| rec(90, 300_000, 3)).collect();
-        let report = triage(&records);
+        let report = triage(&records, None);
         assert!(report.alerts.is_empty());
         assert_eq!(report.insufficient.len(), 5);
     }
@@ -1195,13 +1364,13 @@ mod triage_tests {
     #[test]
     fn render_outputs_embed_triage() {
         let records: Vec<_> = (0..4).map(|_| rec(50, 30_000, 0)).collect();
-        let report = triage(&records);
+        let report = triage(&records, None);
         let agg = aggregate(&records);
         let gate = check_parallel_gate(None, true);
-        let json = render_json(&agg, &gate, None, None, &[], &report);
+        let json = render_json(&agg, &gate, None, None, &[], &report, None);
         assert!(json.contains(r#""triage":{"alerts":[{"signal":"step_spike""#));
         assert!(json.contains(r#""thresholds":{"max_steps_median":25"#));
-        let md = render_md(&agg, &gate, None, None, &[], &report);
+        let md = render_md(&agg, &gate, None, None, &[], &report, None);
         assert!(md.contains("## 元环分诊(§6.3)"));
         assert!(md.contains("- step_spike:"));
         // insufficient 恒列(零幻觉)。
@@ -1209,7 +1378,7 @@ mod triage_tests {
             alerts: Vec::new(),
             insufficient: vec!["DER (需 issue tracker)"],
         };
-        let md_ins = render_md(&agg, &gate, None, None, &[], &clean);
+        let md_ins = render_md(&agg, &gate, None, None, &[], &clean, None);
         assert!(md_ins.contains("- INSUFFICIENT: DER"));
     }
 }

@@ -1171,7 +1171,14 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 None => metrics::check_parallel_gate(None, true),
             };
             let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
-            let triage = metrics::triage(&records);
+            // Churn-14d 实测(PHASE-8-CHURN14D-M1):同一窗口再取 commit 文件集,
+            // 翻修回看窗 14 天;git 不可得时 churn_ratio 返回 None,渲染保持 null。
+            let commit_files = metrics::collect_commit_files(&invocation.repo, config.window_days);
+            let churn = metrics::churn_ratio(
+                commit_files.as_slice(),
+                metrics::CHURN_FOLLOWUP_DAYS * 24 * 3600,
+            );
+            let triage = metrics::triage(&records, churn);
             let text = if config.format_md {
                 metrics::render_md(
                     &agg,
@@ -1181,6 +1188,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         .as_deref(),
                     &warnings,
                     &triage,
+                    churn,
                 )
             } else {
                 metrics::render_json(
@@ -1191,6 +1199,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         .as_deref(),
                     &warnings,
                     &triage,
+                    churn,
                 )
             };
             Ok((text, EXIT_OK))
