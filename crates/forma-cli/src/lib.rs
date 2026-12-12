@@ -737,6 +737,39 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
     }
 }
 
+/// L1 前置实测(PHASE-8-L1-PREREQ-MEASURED-M1):本地计得 check --fast 毫秒与
+/// 检查点演练结果,作为 parallel gate L1 两列的证据源;测量失败保持 unknown。
+fn measure_l1_prereqs(repo: &std::path::Path) -> (Option<u128>, Option<bool>) {
+    let started = std::time::Instant::now();
+    let fast_ms = crate::check::run_check(repo, &crate::check::CheckConfig::default())
+        .ok()
+        .map(|_| started.elapsed().as_millis());
+    (fast_ms, run_checkpoint_drill(repo))
+}
+
+/// 检查点演练:Create/List/Restore 三步走通即通过;非 git 目录无源(None)。
+fn run_checkpoint_drill(repo: &std::path::Path) -> Option<bool> {
+    if !repo.join(".git").exists() {
+        return None;
+    }
+    let session = "forma-report-drill";
+    let create = forma_harness::execute_checkpoint(&CheckpointCommand::Create {
+        repo: repo.to_path_buf(),
+        session: session.to_string(),
+        step: 0,
+    });
+    let list = forma_harness::execute_checkpoint(&CheckpointCommand::List {
+        repo: repo.to_path_buf(),
+        session: session.to_string(),
+    });
+    let restore = forma_harness::execute_checkpoint(&CheckpointCommand::Restore {
+        repo: repo.to_path_buf(),
+        session: session.to_string(),
+        step: 0,
+    });
+    Some(create.is_ok() && list.is_ok() && restore.is_ok())
+}
+
 fn parse_metrics<'a>(
     mut iter: impl Iterator<Item = &'a String>,
 ) -> Result<metrics::MetricsConfig, CliError> {
@@ -1439,12 +1472,23 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 }
                 // 实测回填(PHASE-8-PARALLEL-GATE-MEASURED-M1):无 gate-input 时
                 // 用与 measured 同源的本地代理填可测列;无源项保持 unknown。
-                None => metrics::judge_parallel_gate(&metrics::report_gate_inputs(
-                    metrics::trr_overall(&metrics::trr_rows(&invocation.repo, config.window_days)),
-                    metrics::measure_churn(&invocation.repo, config.window_days),
-                    metrics::vt_median(&metrics::vt_rows(&invocation.repo, config.window_days)),
-                    bench.as_ref().and_then(|b| b.pass1),
-                )),
+                None => {
+                    // L1 前置实测回填(PHASE-8-L1-PREREQ-MEASURED-M1):无 gate-input
+                    // 时本地计得 check --fast 毫秒与检查点演练,补齐 L1 两列。
+                    let (fast_ms, drill) = measure_l1_prereqs(&invocation.repo);
+                    let mut inputs = metrics::report_gate_inputs(
+                        metrics::trr_overall(&metrics::trr_rows(
+                            &invocation.repo,
+                            config.window_days,
+                        )),
+                        metrics::measure_churn(&invocation.repo, config.window_days),
+                        metrics::vt_median(&metrics::vt_rows(&invocation.repo, config.window_days)),
+                        bench.as_ref().and_then(|b| b.pass1),
+                    );
+                    inputs.check_fast_ms = fast_ms;
+                    inputs.checkpoint_drill_pass = drill;
+                    metrics::judge_parallel_gate(&inputs)
+                }
             };
             let warnings = metrics::snapshot_warnings(bench.as_ref(), crate::suite::unix_utc_now());
             // Churn-14d 实测(PHASE-8-CHURN14D-M1):统一走 measure_churn 单一口径;
@@ -1692,6 +1736,22 @@ mod tests {
         let restored = run(&args(&root, &["restore", "--session", "s1", "--step", "1"])).unwrap();
         assert!(restored.contains("restored"));
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one");
+    }
+
+    #[test]
+    fn l1_prereqs_measure_on_git_repo() {
+        let root = temp_repo();
+        commit_file(&root, "one");
+        let (fast_ms, drill) = measure_l1_prereqs(&root);
+        assert!(fast_ms.unwrap_or(0) > 0);
+        assert_eq!(drill, Some(true));
+    }
+
+    #[test]
+    fn l1_prereqs_drill_is_none_without_git() {
+        let root = unique_temp_dir("no-git");
+        let (_, drill) = measure_l1_prereqs(&root);
+        assert_eq!(drill, None);
     }
 
     #[test]
