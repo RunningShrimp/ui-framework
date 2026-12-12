@@ -1,0 +1,63 @@
+# FormaBench-50 HCE 回归(定时证据面,ai-native §6.2/§8.3 Phase 4,PHASE-8-BENCH-CRON-M1):
+# 双周节奏跑 FormaBench 用例集 + metrics 快照,产物上传 artifact;非门禁面,不挂 PR。
+# 语义:bench-suite --validate exit != 0 视为套件非法(失败本 job);
+#       bench-suite --run --no-save exit 3(用例违例)是 Pass@1 证据链(§6.3),不失败;
+#       metrics report 恒 exit 0(CI 无基准快照,信息性;同 ci.yml 口径)。
+# 多模型 HCE 对照走外部证据链(docs/evidence/external.json),CI 只跑本地基线,不臆造 HCE。
+name: bench-cron
+
+on:
+  schedule:
+    # 每月 1/15 日 04:00 UTC,近似双周节奏(GitHub cron 无“每 2 周”算子)。
+    - cron: "0 4 1,15 * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bench-cron
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  formabench:
+    name: formabench regression (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build forma-cli
+        run: cargo build -q -p forma-cli
+
+      # 套件合法性是硬门:清单结构/用例引用坏了必须让本 job 红。
+      - name: bench-suite validate
+        run: target/debug/forma bench-suite --validate
+
+      # 用例违例(exit 3)不失败:失败本身是证据链输入(PHASE-8-FORMA-BENCH-RUN-M2 §2)。
+      - name: bench-suite run
+        run: |
+          set +e
+          target/debug/forma bench-suite --run --no-save > bench-run.json
+          code=$?
+          echo "bench-suite --run exit: $code (0/3 informational; 2 = suite integrity)"
+          test "$code" -ne 2
+
+      - name: metrics report snapshot
+        run: target/debug/forma metrics report --format json > metrics-report.json
+
+      - name: upload regression artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: formabench-regression
+          path: |
+            bench-run.json
+            metrics-report.json
+          retention-days: 90
