@@ -4,7 +4,10 @@
 //! 供 DLP 与引擎消费。仲裁顺序按 §4.2 五级链:P1 无障碍 > P2 输入模态 >
 //! P3 空间几何 > P4 平台文化;本层不渲染,不依赖 layout/render。
 
+use crate::dlp::{Anatomy, FocusKind};
+use crate::platform::{Platform, WindowDecoration};
 use crate::primitives::MaterialTier;
+use forma_kernel::NativeBackdrop;
 
 /// 窗口宽度分类(§4.1 决策矩阵:Compact <600 / Medium 600–839 / Expanded 840–1199 / Large 1200–1599 / XLarge ≥1600)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -94,6 +97,8 @@ pub struct EnvironmentInput {
     pub gpu_tier: GpuTier,
     /// 宿主区域(BCP-47 前缀,如 `zh` / `ja` / `en`)。
     pub locale: &'static str,
+    /// 运行端身份(轴 3;§1.1 八端取值域,宿主必须显式上报)。
+    pub platform: Platform,
 }
 
 impl Default for EnvironmentInput {
@@ -113,6 +118,7 @@ impl Default for EnvironmentInput {
             window_focused: true,
             gpu_tier: GpuTier::Standard,
             locale: "en",
+            platform: Platform::MacOS,
         }
     }
 }
@@ -120,12 +126,14 @@ impl Default for EnvironmentInput {
 /// 导航形态(§4.1 轴 1 适配输出)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum NavigationMode {
-    /// 窄屏:底栏/抽屉。
+    /// 窄屏:桌面/Web 收纳式导航(汉堡/抽屉)。
     Collapsed,
     /// 中屏:导航栏。
     Rail,
     /// 大屏:侧栏。
     Sidebar,
+    /// 窄/中屏:底部标签栏(HIG TabView / M3 NavigationBar / HdsTabs)。
+    BottomTabs,
 }
 
 /// 裁决结果。
@@ -149,6 +157,14 @@ pub struct AdaptiveResolution {
     pub content_clamp: bool,
     /// 建议皮肤 id。
     pub dlp_id: &'static str,
+    /// 平台解剖表取值:按钮序/主修饰键/滚动物理(§3.3 第 4 维)。
+    pub anatomy: Anatomy,
+    /// 焦点环绘制方式(§3.3 第 5 维)。
+    pub focus_kind: FocusKind,
+    /// 窗口装饰与布局避让侧(§3.4)。
+    pub window_decoration: WindowDecoration,
+    /// 材质窗口底板惯用值(§3.4;真实配方随激活 DLP,E2 落地)。
+    pub backdrop: NativeBackdrop,
 }
 
 /// 最小触控热区(platform-dlp EI-01:Coarse ≥48dp,Fine ≥24px)。
@@ -163,7 +179,8 @@ pub const MIN_HIT_GAP_DP: u16 = 8;
 /// 按 §4.2 仲裁链解析环境。
 ///
 /// P1:强制/高对比 → HighContrast 材质,动效归零;
-/// P2:粗指针 → 48dp 热区;P3:窄屏折叠导航并启用内容钳制;P4:locale 选皮肤。
+/// P2:粗指针 → 48dp 热区;P3:平台+宽度+输入模态裁决导航形态(§4.1 轴 1/2/3);
+/// P4:平台基包优先,通用包上 CJK 区域细化(§4.2 P4)。
 #[must_use]
 pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
     let size_class = WindowSizeClass::from_width(env.window_width_dp);
@@ -194,26 +211,24 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
         FINE_MIN_HIT_DP
     };
 
-    // P3:空间几何决定导航形态与内容钳制。
-    let navigation_mode = match size_class {
-        WindowSizeClass::Compact | WindowSizeClass::Medium => NavigationMode::Collapsed,
-        WindowSizeClass::Expanded => NavigationMode::Rail,
-        WindowSizeClass::Large | WindowSizeClass::XLarge => NavigationMode::Sidebar,
-    };
+    // P3:导航形态 = f(平台, 宽度档, 输入模态)(K2;桌面四端保持既有宽度阶梯)。
+    let navigation_mode = env.platform.navigation_mode(size_class, coarse);
     let content_clamp = matches!(
         size_class,
         WindowSizeClass::Expanded | WindowSizeClass::Large | WindowSizeClass::XLarge
     );
 
-    // P4:平台文化选择皮肤(CJK 区域走 cjk 排版皮肤)。
-    let dlp_id = if env.locale.starts_with("zh")
-        || env.locale.starts_with("ja")
-        || env.locale.starts_with("ko")
+    let profile = env.platform.profile();
+    // P4:平台基包优先(轴 3);仅当平台挂通用包时,CJK 区域细化走 cjk 排版皮肤
+    // (排版文化属轴 3;Android 已有专属 m3e 包,E2 补齐其余端专属包后此分支收窄)。
+    let mut dlp_id = profile.dlp_id;
+    if dlp_id == "dlp-default"
+        && (env.locale.starts_with("zh")
+            || env.locale.starts_with("ja")
+            || env.locale.starts_with("ko"))
     {
-        "dlp-cjk"
-    } else {
-        "dlp-default"
-    };
+        dlp_id = "dlp-cjk";
+    }
 
     AdaptiveResolution {
         size_class,
@@ -225,6 +240,10 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
         navigation_mode,
         content_clamp,
         dlp_id,
+        anatomy: profile.anatomy,
+        focus_kind: profile.focus_kind,
+        window_decoration: profile.window_decoration,
+        backdrop: profile.backdrop,
     }
 }
 
@@ -233,6 +252,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::dlp::{
+        ButtonOrder, DesignLanguagePack, M3ExpressivePack, PrimaryModifier, ScrollPhysics,
+    };
 
     #[test]
     fn width_class_boundaries_match_matrix() {
@@ -348,5 +370,155 @@ mod tests {
             ..EnvironmentInput::default()
         };
         assert_eq!(resolve(&env).material_tier, MaterialTier::Balanced);
+    }
+
+    // —— E1:平台轴驱动(K1/K2),断言按验收计划目标行为书写。——
+
+    #[test]
+    fn android_platform_selects_m3e_pack() {
+        let env = EnvironmentInput {
+            platform: Platform::Android,
+            locale: "en-US",
+            ..EnvironmentInput::default()
+        };
+        assert_eq!(resolve(&env).dlp_id, "dlp-android-m3e");
+    }
+
+    #[test]
+    fn platform_pack_takes_precedence_over_cjk_locale() {
+        let env = EnvironmentInput {
+            platform: Platform::Android,
+            locale: "zh-CN",
+            ..EnvironmentInput::default()
+        };
+        assert_eq!(resolve(&env).dlp_id, "dlp-android-m3e");
+    }
+
+    #[test]
+    fn cjk_locale_refines_only_generic_base_pack() {
+        let zh = resolve(&EnvironmentInput {
+            platform: Platform::Windows,
+            locale: "zh-CN",
+            ..EnvironmentInput::default()
+        });
+        let en = resolve(&EnvironmentInput {
+            platform: Platform::Windows,
+            locale: "en-US",
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(zh.dlp_id, "dlp-cjk");
+        assert_eq!(en.dlp_id, "dlp-default");
+    }
+
+    #[test]
+    fn desktop_platforms_keep_width_ladder() {
+        let mac_narrow = resolve(&EnvironmentInput {
+            platform: Platform::MacOS,
+            window_width_dp: 480,
+            ..EnvironmentInput::default()
+        });
+        let harmony_pc_mid = resolve(&EnvironmentInput {
+            platform: Platform::HarmonyPc,
+            window_width_dp: 900,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(mac_narrow.navigation_mode, NavigationMode::Collapsed);
+        assert_eq!(harmony_pc_mid.navigation_mode, NavigationMode::Rail);
+    }
+
+    #[test]
+    fn handheld_compact_and_medium_use_bottom_tabs() {
+        let ios = resolve(&EnvironmentInput {
+            platform: Platform::Ios,
+            window_width_dp: 480,
+            ..EnvironmentInput::default()
+        });
+        let harmony = resolve(&EnvironmentInput {
+            platform: Platform::HarmonyMobile,
+            window_width_dp: 700,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(ios.navigation_mode, NavigationMode::BottomTabs);
+        assert_eq!(harmony.navigation_mode, NavigationMode::BottomTabs);
+    }
+
+    #[test]
+    fn handheld_expanded_promotes_to_sidebar() {
+        let env = resolve(&EnvironmentInput {
+            platform: Platform::Ios,
+            window_width_dp: 900,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(env.navigation_mode, NavigationMode::Sidebar);
+    }
+
+    #[test]
+    fn android_follows_m3_navigation_ladder() {
+        let ladder = |width: u32| {
+            resolve(&EnvironmentInput {
+                platform: Platform::Android,
+                window_width_dp: width,
+                ..EnvironmentInput::default()
+            })
+            .navigation_mode
+        };
+        assert_eq!(ladder(480), NavigationMode::BottomTabs);
+        assert_eq!(ladder(700), NavigationMode::Rail);
+        assert_eq!(ladder(900), NavigationMode::Sidebar);
+    }
+
+    #[test]
+    fn web_coarse_compact_uses_bottom_tabs_but_fine_pointer_does_not() {
+        let coarse = resolve(&EnvironmentInput {
+            platform: Platform::Web,
+            window_width_dp: 480,
+            pointer: PointerPrecision::Coarse,
+            ..EnvironmentInput::default()
+        });
+        let fine = resolve(&EnvironmentInput {
+            platform: Platform::Web,
+            window_width_dp: 480,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(coarse.navigation_mode, NavigationMode::BottomTabs);
+        assert_eq!(fine.navigation_mode, NavigationMode::Collapsed);
+    }
+
+    #[test]
+    fn windows_profile_binds_fluent_idiom() {
+        let r = resolve(&EnvironmentInput {
+            platform: Platform::Windows,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(r.anatomy.button_order, ButtonOrder::PrimaryTrailing);
+        assert_eq!(r.anatomy.primary_modifier, PrimaryModifier::Ctrl);
+        assert_eq!(r.anatomy.scroll_physics, ScrollPhysics::Clamp);
+        assert_eq!(r.focus_kind, FocusKind::DoubleRing);
+        assert_eq!(r.window_decoration, WindowDecoration::NativeTrailing);
+        assert_eq!(r.backdrop, NativeBackdrop::Mica);
+    }
+
+    #[test]
+    fn android_profile_matches_m3e_pack_anatomy() {
+        let r = resolve(&EnvironmentInput {
+            platform: Platform::Android,
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(r.anatomy, M3ExpressivePack.anatomy());
+        assert_eq!(r.focus_kind, FocusKind::DoubleRing);
+    }
+
+    #[test]
+    fn default_platform_is_macos_and_resolution_carries_profile() {
+        let r = resolve(&EnvironmentInput::default());
+        let profile = Platform::default().profile();
+        assert_eq!(Platform::default(), Platform::MacOS);
+        assert_eq!(r.anatomy, profile.anatomy);
+        assert_eq!(r.focus_kind, profile.focus_kind);
+        assert_eq!(r.window_decoration, profile.window_decoration);
+        assert_eq!(r.backdrop, profile.backdrop);
+        assert_eq!(r.window_decoration, WindowDecoration::TrafficLeading);
+        assert_eq!(r.anatomy.primary_modifier, PrimaryModifier::Cmd);
+        assert_eq!(r.backdrop, NativeBackdrop::Acrylic);
     }
 }

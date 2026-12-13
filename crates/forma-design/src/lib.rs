@@ -16,6 +16,7 @@ extern crate alloc;
 pub mod dlp;
 pub mod environment;
 pub mod motion;
+pub mod platform;
 pub mod primitives;
 pub mod resolution;
 pub mod scroll;
@@ -32,6 +33,7 @@ pub use environment::{
     PointerPrecision, WindowSizeClass, resolve,
 };
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
+pub use platform::{Platform, PlatformProfile, WindowDecoration};
 pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,
