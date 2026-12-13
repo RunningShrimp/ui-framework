@@ -13,7 +13,7 @@ M1 实装 §3.4 的最小确定性子集——**水位线棘轮**(机制 2「只
 | 单调收紧 `can_tighten` | ✅ | 计数 < 水位时报告收紧建议 |
 | 语义指纹豁免(`exemptions`) | ⏸ M2 | 现 arch-lint 违例为零存量债,豁免通道无真实需求 |
 | TTL 衰减 / non_exemptible | ⏸ M2 | 依赖豁免通道 |
-| 防篡改 governance-change exit 6 | ⏸ M2 | 依赖基线人工审签流程 |
+| 防篡改 governance-change exit 6 | ⏸ M2（测试面已由 PHASE-8-CHECK-TEST-GUARD-M1 落地） | 依赖基线人工审签流程 |
 | `--mode diff` 增量闭包 | ⏸ M2 | 现 crate 集小,全量 < 1.5s |
 
 ## 2. 基线文件 `.forma/ratchet-baseline.json`(M1 子集)

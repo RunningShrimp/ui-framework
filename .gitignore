@@ -4,6 +4,13 @@ crates/forma-shell-web-demo/pkg*
 # E2E 运行产物(CI 以 artifact 上传,不入库)
 tests/e2e/out/
 
-# Harness 运行时状态(租约/工作树)
-.forma/
+# Harness 运行时状态(租约/工作树);基线文件入库(ADR-012)
+.forma/*
+!.forma/check-baseline.json
+!.forma/ratchet-baseline.json
+!.forma/test-baseline.json
 .well-known/
+
+# 审查/初始化工具运行态(不入库)
+.mimosa/
+.v2c/

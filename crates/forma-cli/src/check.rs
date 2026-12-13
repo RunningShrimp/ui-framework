@@ -29,12 +29,16 @@ pub struct CheckReport {
     pub baseline: usize,
     /// 基线之外的新增违例。
     pub new_violations: Vec<Violation>,
+    /// 测试水位反作弊判定(ADR-012)。
+    pub tests: crate::test_guard::TestVerdict,
 }
 
 impl CheckReport {
-    /// 规范退出码:新增违例 → 2(§2.4 ARCH_OR_LINT_VIOLATION)。
+    /// 规范退出码:测试水位阻断 → 6(需人工裁决);新增违例 → 2(§2.4 ARCH_OR_LINT_VIOLATION)。
     pub fn exit_code(&self) -> i32 {
-        if self.new_violations.is_empty() {
+        if self.tests.is_blocked() {
+            crate::EXIT_ESCALATION
+        } else if self.new_violations.is_empty() {
             crate::EXIT_OK
         } else {
             crate::EXIT_ARCH_OR_LINT
@@ -131,11 +135,13 @@ pub fn run_check(
         .filter(|v| !baseline.contains(&violation_key(v)))
         .cloned()
         .collect();
+    let tests = crate::test_guard::evaluate(workspace_root, &scan)?;
     Ok(CheckReport {
         crates_scanned: scanned,
         violations,
         baseline: baseline.len(),
         new_violations,
+        tests,
     })
 }
 
@@ -163,6 +169,7 @@ pub fn render(report: &CheckReport) -> String {
             report.baseline,
         ));
     }
+    out.push_str(&crate::test_guard::render(&report.tests));
     out
 }
 
@@ -186,6 +193,7 @@ pub fn render_json(report: &CheckReport) -> String {
         "new_violations": news,
         "lint": "delegated",
         "tier1": "delegated",
+        "tests": crate::test_guard::render_json(&report.tests),
     })
     .to_string()
 }
@@ -230,6 +238,13 @@ mod tests {
             "[package]\nname = \"forma-layout\"\n[dependencies]\nforma-kernel = {}\nforma-text = {}\n",
         )
         .unwrap();
+        // 带一个 #[test] 与一条断言,供测试水位门首拍种子。
+        std::fs::create_dir_all(layout.join("src")).unwrap();
+        std::fs::write(
+            layout.join("src/lib.rs"),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn a() { assert_eq!(1, 1); }\n}\n",
+        )
+        .unwrap();
         // 变更集走 git diff:fixture 需要 git 仓库并把初态提交进 HEAD,
         // 测试再对工作树追加依赖制造 diff。
         let git = |args: &[&str]| {
@@ -269,6 +284,25 @@ mod tests {
         let json = render_json(&report);
         assert!(json.contains("\"dep\":\"forma-render\""));
         assert!(json.contains("\"new_violations\":[{"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_guard_block_takes_precedence_over_new_violation() {
+        let dir = fixture();
+        run_check(&dir, &CheckConfig::default()).unwrap();
+
+        // 同时制造两类问题:删掉唯一的 #[test],并新增一条架构违例依赖。
+        std::fs::write(dir.join("crates/forma-layout/src/lib.rs"), "// no tests\n").unwrap();
+        let manifest = dir.join("crates/forma-layout/Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}forma-render = {{}}\n")).unwrap();
+
+        let report = run_check(&dir, &CheckConfig::default()).unwrap();
+        assert_eq!(report.new_violations.len(), 1);
+        assert!(report.tests.is_blocked(), "{:?}", report.tests);
+        assert_eq!(report.exit_code(), crate::EXIT_ESCALATION);
+        assert!(render(&report).contains("governance-change"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod ratchet;
 pub mod review;
 pub mod suite;
+pub mod test_guard;
 pub mod test_runner;
 pub mod trailer;
 pub mod triage;

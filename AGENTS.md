@@ -1,7 +1,7 @@
 # FormaUI Repository Agent Contract (≤ 3,000 chars, ai-native §7.2)
 
 FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 UI 框架。
-真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…011);实现级设计:`docs/design/`。
+真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…012);实现级设计:`docs/design/`。
 改动本文件或规范常量,必须先改 `docs/architecture/` 并走 ADR,再动代码。
 
 ## 1. Mandatory 4-Step Workflow
@@ -29,6 +29,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 
 - GPU 后端编译线(ADR-011):`cargo check -p forma-render --features gpu`(无 GPU 环境只验编译)
 - Web 平台构建(wasm32):`cargo build -p forma-shell-web --target wasm32-unknown-unknown`
 - AGENTS.md 预算门(ai-native §7.2):`cargo run -q -p forma-cli -- agents --check`
+- 反作弊门(测试水位只增不减):`cargo run -q -p forma-cli -- check`;删测试/删断言/加 `#[ignore]`/下调 `.forma/test-baseline.json` → exit 6 需人工审签。
 
 ## 4. Zero-Hallucination Local Docs (Version-Pinned)
 

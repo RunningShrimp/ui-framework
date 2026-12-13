@@ -453,6 +453,7 @@ required_invariants = ["EI-01", "EI-02", "EI-03", "EI-04", "EI-07", "EI-08"]
    - 允许豁免的历史债条目强制绑定 `expires_at`（最长 90 天），逾期自动升级为阻断错误，防止基线沦为“永久垃圾场”。
 4. **防 Agent 绕过与防“改卷子”守卫（Anti-Tampering）**：
    - 任何 PR 修改 `.forma/ratchet-baseline.json`（非自动收紧方向，即水位上升或新增豁免）、修改 `forma.toml` 规则降级，或在代码里插入 `// forma-lint-disable` 注释时，CI 自动打标 `governance-change` 并返回退出码 `6`（`ESCALATION_REQUIRED`），**禁止任何 Agent 自审自合，强制要求 `CODEOWNERS` 人工审签**。
+   - 测试面同规：`.forma/test-baseline.json` 记录各 crate 的 `#[test]` / 断言宏 / `#[ignore]` 水位，**只可上调**；水位下调、删除既有测试或新增 `#[ignore]` 跳过测试，一律打标 `governance-change` 并返回退出码 `6`（实现见 `docs/design/PHASE-8-CHECK-TEST-GUARD-M1.md`）。
 
 ---
 
