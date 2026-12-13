@@ -193,7 +193,7 @@
 
 | # | 前置条件 | 依赖 | 当前状态 |
 | :-- | :-- | :-- | :-- |
-| E1 | 平台感知主干：`EnvironmentInput` 增 platform 轴；`resolve()` 由 platform 选 DLP；平台解剖表落地 | — | ❌ 未实现（K1/K2） |
+| E1 | 平台感知主干：`EnvironmentInput` 增 platform 轴；`resolve()` 由 platform 选 DLP；平台解剖表落地 | — | ✅ 已实现（e1045f1；2026-12-13 独立复核通过：platform 轴 / profile.dlp_id 选包 / 八端解剖表 / 94 测试全绿） |
 | E2 | DLP 补齐至 8 套（apple-hig / windows-fluent2 / gnome-adwaita / web-adaptive / harmonyos-mobile / harmonyos-pc / default / high-contrast） | E1 | ❌ 4/8（K3） |
 | E3 | 壳层补齐：iOS、鸿蒙（移动+PC）、Linux 桌面 | — | ❌ 缺 3（K4） |
 | E4 | macOS / Win32 / Android 从类型级升到运行级（真机或模拟器 CI） | E3 | ❌ 仅类型级（K5） |
