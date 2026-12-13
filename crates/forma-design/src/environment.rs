@@ -219,8 +219,10 @@ pub fn resolve(env: &EnvironmentInput) -> AdaptiveResolution {
     );
 
     let profile = env.platform.profile();
-    // P4:平台基包优先(轴 3);仅当平台挂通用包时,CJK 区域细化走 cjk 排版皮肤
-    // (排版文化属轴 3;Android 已有专属 m3e 包,E2 补齐其余端专属包后此分支收窄)。
+    // P4:平台基包优先(轴 3)。E2 起内置八端全挂官方专属包,平台文化(排版/
+    // 密度/惯用配色)由包内承载;此细化分支保留为「宿主挂 dlp-default 兜底」
+    // 场景的 CJK 排版皮肤入口(dlp-cjk 仍可被宿主显式选择;E1「专属包补齐前
+    // 靠 locale 细化」的口径就此作废)。
     let mut dlp_id = profile.dlp_id;
     if dlp_id == "dlp-default"
         && (env.locale.starts_with("zh")
@@ -336,31 +338,20 @@ mod tests {
     }
 
     #[test]
-    fn cjk_locale_selects_cjk_pack() {
-        assert_eq!(
-            resolve(&EnvironmentInput {
-                locale: "zh-CN",
-                ..EnvironmentInput::default()
-            })
-            .dlp_id,
-            "dlp-cjk"
-        );
-        assert_eq!(
-            resolve(&EnvironmentInput {
-                locale: "ja",
-                ..EnvironmentInput::default()
-            })
-            .dlp_id,
-            "dlp-cjk"
-        );
-        assert_eq!(
-            resolve(&EnvironmentInput {
-                locale: "en-US",
-                ..EnvironmentInput::default()
-            })
-            .dlp_id,
-            "dlp-default"
-        );
+    fn macos_locale_binds_apple_hig_base() {
+        // E2:macOS 基包 = dlp-apple-hig,排版文化由包内承载,locale 不再换包。
+        for locale in ["zh-CN", "ja", "en-US"] {
+            assert_eq!(
+                resolve(&EnvironmentInput {
+                    platform: Platform::MacOS,
+                    locale,
+                    ..EnvironmentInput::default()
+                })
+                .dlp_id,
+                "dlp-apple-hig",
+                "{locale}"
+            );
+        }
     }
 
     #[test]
@@ -395,19 +386,44 @@ mod tests {
     }
 
     #[test]
-    fn cjk_locale_refines_only_generic_base_pack() {
-        let zh = resolve(&EnvironmentInput {
-            platform: Platform::Windows,
+    fn windows_locale_binds_fluent2_base() {
+        // E2:Windows 基包 = dlp-windows-fluent2,locale 不再换包。
+        for locale in ["zh-CN", "en-US"] {
+            assert_eq!(
+                resolve(&EnvironmentInput {
+                    platform: Platform::Windows,
+                    locale,
+                    ..EnvironmentInput::default()
+                })
+                .dlp_id,
+                "dlp-windows-fluent2",
+                "{locale}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_binds_official_platform_packs_end_to_end() {
+        // 验收计划 §7 E2:resolve() 输出八端官方专属包(E2 前先红:
+        // 鸿蒙移动/Web/macOS+zh 均未绑定专属包)。
+        let zh_mobile = resolve(&EnvironmentInput {
+            platform: Platform::HarmonyMobile,
             locale: "zh-CN",
             ..EnvironmentInput::default()
         });
-        let en = resolve(&EnvironmentInput {
-            platform: Platform::Windows,
+        assert_eq!(zh_mobile.dlp_id, "dlp-harmonyos-mobile");
+        let web = resolve(&EnvironmentInput {
+            platform: Platform::Web,
             locale: "en-US",
             ..EnvironmentInput::default()
         });
-        assert_eq!(zh.dlp_id, "dlp-cjk");
-        assert_eq!(en.dlp_id, "dlp-default");
+        assert_eq!(web.dlp_id, "dlp-web-adaptive");
+        let zh_mac = resolve(&EnvironmentInput {
+            platform: Platform::MacOS,
+            locale: "zh-CN",
+            ..EnvironmentInput::default()
+        });
+        assert_eq!(zh_mac.dlp_id, "dlp-apple-hig");
     }
 
     #[test]

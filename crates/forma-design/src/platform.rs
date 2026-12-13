@@ -47,9 +47,9 @@ pub enum WindowDecoration {
 /// 取值是端级惯例的**数据面**;E6 探针(`forma verify --platform`)与壳层据此对拍。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PlatformProfile {
-    /// 平台基包 id。E1 暂映射:仅 Android 有已落地的 `dlp-android-m3e`,其余端挂
-    /// 通用包;E2 补 apple-hig/windows-fluent2/gnome-adwaita/web-adaptive/
-    /// harmonyos-pc/harmonyos-mobile 后逐端收窄。
+    /// 平台基包 id。E2 收窄:八端全部绑定官方专属包(验收计划 §7 E2;
+    /// `dlp-cjk` 与 `dlp-android-m3e` 为既有附加包)。`dlp-default` 保留为
+    /// 未登记平台的兜底。E1 暂映射「除 Android 外全挂通用包」就此作废。
     pub dlp_id: &'static str,
     /// 对话框按钮序/主修饰键/滚动越界物理(§3.3 第 4 维)。
     pub anatomy: Anatomy,
@@ -65,13 +65,13 @@ impl Platform {
     /// 返回该端解剖表(§5 八端矩阵的可探针取值)。
     ///
     /// 非视觉分歧(按钮序/修饰键/滚动物理/焦点环/装饰/底板)全部在此表落档;
-    /// 视觉令牌与真实材质配方归 DLP 包(E2)。
+    /// 视觉令牌与真实材质配方归 DLP 包(E2 已补齐官方八包)。
     #[must_use]
     pub const fn profile(self) -> PlatformProfile {
         match self {
             // §5 macOS 27:侧栏+工具栏;Cmd;苹果弹簧;NSVisualEffectView 玻璃。
             Self::MacOS => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-apple-hig",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Cmd,
@@ -83,7 +83,7 @@ impl Platform {
             },
             // §5 Windows 11:NavigationView;Ctrl;Mica/Acrylic 底板;双层焦点环。
             Self::Windows => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-windows-fluent2",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
@@ -95,7 +95,7 @@ impl Platform {
             },
             // §5 Linux GNOME:AdwNavigationView/HeaderBar;实线聚焦框;扁平无底板。
             Self::LinuxGnome => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-gnome-adwaita",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
@@ -107,7 +107,7 @@ impl Platform {
             },
             // §5 鸿蒙 PC:右上三键避让;沉浸光感玻璃;实线聚焦框。
             Self::HarmonyPc => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-harmonyos-pc",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
@@ -119,7 +119,7 @@ impl Platform {
             },
             // §5 iOS 27:TabView;Cmd(妙控键盘);弹簧;无窗口装饰;HIG 玻璃。
             Self::Ios => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-apple-hig",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Cmd,
@@ -144,7 +144,7 @@ impl Platform {
             },
             // §5 鸿蒙移动:HdsTabs;实线聚焦框;沉浸光感玻璃;无装饰。
             Self::HarmonyMobile => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-harmonyos-mobile",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
@@ -156,7 +156,7 @@ impl Platform {
             },
             // §5 Web:响应式;平台无关排版与焦点环;浏览器壳接管装饰;无底板。
             Self::Web => PlatformProfile {
-                dlp_id: "dlp-default",
+                dlp_id: "dlp-web-adaptive",
                 anatomy: Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn gnome_profile_binds_adwaita_idiom() {
         let p = Platform::LinuxGnome.profile();
-        assert_eq!(p.dlp_id, "dlp-default");
+        assert_eq!(p.dlp_id, "dlp-gnome-adwaita");
         assert_eq!(p.focus_kind, FocusKind::Ring);
         assert_eq!(p.window_decoration, WindowDecoration::NativeTrailing);
         assert_eq!(p.backdrop, NativeBackdrop::None);
@@ -214,7 +214,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_ids_stay_within_e1_provisional_mapping() {
+    fn profile_dlp_ids_resolve_in_pack_registry() {
         let all = [
             Platform::MacOS,
             Platform::Windows,
@@ -228,10 +228,29 @@ mod tests {
         for p in all {
             let profile = p.profile();
             assert!(
-                profile.dlp_id == "dlp-default" || profile.dlp_id == "dlp-android-m3e",
-                "E1 暂映射只允许通用包或 m3e:{p:?} -> {}",
+                crate::dlp::pack(profile.dlp_id).is_some(),
+                "平台基包必须可在注册表解析:{p:?} -> {}",
                 profile.dlp_id
             );
+        }
+    }
+
+    #[test]
+    fn profiles_bind_official_platform_packs() {
+        // 验收计划 §7 E2:八端基包收窄为官方专属包(E1 暂映射 dlp-default
+        // 仅保留为未登记平台兜底)。E2 前本测试先红(7 端仍挂 dlp-default)。
+        let cases = [
+            (Platform::MacOS, "dlp-apple-hig"),
+            (Platform::Windows, "dlp-windows-fluent2"),
+            (Platform::LinuxGnome, "dlp-gnome-adwaita"),
+            (Platform::HarmonyPc, "dlp-harmonyos-pc"),
+            (Platform::Ios, "dlp-apple-hig"),
+            (Platform::Android, "dlp-android-m3e"),
+            (Platform::HarmonyMobile, "dlp-harmonyos-mobile"),
+            (Platform::Web, "dlp-web-adaptive"),
+        ];
+        for (platform, dlp) in cases {
+            assert_eq!(platform.profile().dlp_id, dlp, "{platform:?}");
         }
     }
 }

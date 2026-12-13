@@ -647,6 +647,455 @@ impl DesignLanguagePack for HighContrastPack {
     }
 }
 
+/// 中性浅色槽位指令共享解析(E2 平台包共用;与 DefaultPack 同构语义)。
+fn neutral_directive(
+    t: Tokens,
+    kind: PrimitiveKind,
+    state: VisualState,
+    intent: Option<TriggerIntent>,
+) -> SlotDirective {
+    let c = t.colors;
+    let disabled = state == VisualState::Disabled;
+    let (fill, foreground) = match kind {
+        PrimitiveKind::Surface(SurfaceRole::Canvas) => (c.background, c.text),
+        PrimitiveKind::Surface(_) => (c.surface, c.text),
+        PrimitiveKind::ActionTrigger => match intent {
+            Some(TriggerIntent::Destructive) if !disabled => (c.danger, c.on_accent),
+            Some(TriggerIntent::Primary) if !disabled => (c.accent, c.on_accent),
+            _ => (c.surface, c.text),
+        },
+        _ => (c.surface, c.text),
+    };
+    let fill = if disabled { dim(fill) } else { fill };
+    let border = if state == VisualState::Hover && kind.is_interactive() {
+        c.focus_ring
+    } else {
+        c.border
+    };
+    SlotDirective {
+        fill,
+        foreground,
+        border,
+        radius: t.corner_radius,
+        padding: t.spacing.md,
+        focus_ring: false,
+    }
+}
+
+/// 中性材质共享解析(E2 平台包共用):角色取面,档位原样透传,降级走
+/// trait 默认的四级强制规则。
+fn neutral_material(
+    t: Tokens,
+    role: SurfaceRole,
+    tier: crate::primitives::MaterialTier,
+) -> MaterialSpec {
+    let color = match role {
+        SurfaceRole::Canvas => t.colors.background,
+        SurfaceRole::Chrome | SurfaceRole::Elevated => t.colors.elevated,
+        SurfaceRole::Transient | SurfaceRole::Scrim => t.colors.surface,
+    };
+    MaterialSpec { tier, color }
+}
+
+/// Apple HIG 皮肤(macOS/iOS;验收计划 §7 E2 官方八包之一,§5 macOS 行):
+/// systemBlue 强调、12dp 圆角、苹果弹簧(Liquid Glass 预设)、Glow 焦点外晕。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AppleHigPack;
+
+impl AppleHigPack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [246, 246, 248, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [0, 0, 0, 255],
+            text_muted: [110, 110, 115, 255],
+            accent: [0, 122, 255, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [255, 59, 48, 255],
+            border: [210, 210, 215, 255],
+            focus_ring: [0, 122, 255, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 15,
+            title: 22,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 220,
+        },
+        physics: MotionPhysicsTable::liquid_glass(),
+        corner_radius: 12,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for AppleHigPack {
+    fn id(&self) -> &'static str {
+        "dlp-apple-hig"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+
+    fn focus_style(&self) -> FocusStyle {
+        FocusStyle {
+            kind: FocusKind::Glow,
+            width: 2,
+            offset: 2,
+            color: Self::TOKENS.colors.accent,
+        }
+    }
+
+    fn anatomy(&self) -> Anatomy {
+        Anatomy {
+            button_order: ButtonOrder::PrimaryTrailing,
+            primary_modifier: PrimaryModifier::Cmd,
+            scroll_physics: ScrollPhysics::RubberBand,
+        }
+    }
+}
+
+/// Windows Fluent 2 皮肤(验收计划 §7 E2 官方八包之一,§5 Windows 行):
+/// Fluent 蓝、8dp 圆角、克制弹簧(Fluent 预设)、DoubleRing 双描边焦点。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WindowsFluent2Pack;
+
+impl WindowsFluent2Pack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [243, 243, 243, 255],
+            surface: [249, 249, 249, 255],
+            elevated: [251, 251, 251, 255],
+            text: [26, 26, 26, 255],
+            text_muted: [96, 96, 96, 255],
+            accent: [0, 103, 192, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [196, 43, 28, 255],
+            border: [224, 224, 224, 255],
+            focus_ring: [0, 103, 192, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 20,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 250,
+        },
+        physics: MotionPhysicsTable::fluent(),
+        corner_radius: 8,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for WindowsFluent2Pack {
+    fn id(&self) -> &'static str {
+        "dlp-windows-fluent2"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+
+    fn focus_style(&self) -> FocusStyle {
+        FocusStyle {
+            kind: FocusKind::DoubleRing,
+            width: 2,
+            offset: 2,
+            color: Self::TOKENS.colors.accent,
+        }
+    }
+}
+
+/// GNOME Libadwaita 皮肤(验收计划 §7 E2 官方八包之一,§5 GNOME 行):
+/// GNOME 蓝、6dp 圆角、扁平面、近临界弹簧(web 预设)、单描边聚焦框。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct GnomeAdwaitaPack;
+
+impl GnomeAdwaitaPack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [250, 250, 249, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [45, 45, 45, 255],
+            text_muted: [115, 115, 115, 255],
+            accent: [53, 132, 228, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [224, 27, 36, 255],
+            border: [222, 221, 218, 255],
+            focus_ring: [53, 132, 228, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 20,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 220,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 6,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for GnomeAdwaitaPack {
+    fn id(&self) -> &'static str {
+        "dlp-gnome-adwaita"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+}
+
+/// HarmonyOS PC 皮肤(验收计划 §7 E2 官方八包之一,§5 鸿蒙 PC 行):
+/// 鸿蒙蓝、12dp 圆角、自由多窗桌面密度、近临界弹簧(文档化假设:现成
+/// web 预设,§5 未给定鸿蒙弹簧示例,不新造常量)、单描边聚焦框。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HarmonyPcPack;
+
+impl HarmonyPcPack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [241, 243, 245, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [26, 26, 26, 255],
+            text_muted: [102, 102, 102, 255],
+            accent: [10, 89, 247, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [232, 64, 38, 255],
+            border: [224, 224, 226, 255],
+            focus_ring: [10, 89, 247, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 20,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 180,
+            emphasized_ms: 260,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 12,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for HarmonyPcPack {
+    fn id(&self) -> &'static str {
+        "dlp-harmonyos-pc"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+}
+
+/// HarmonyOS 移动皮肤(验收计划 §7 E2 官方八包之一,§5 鸿蒙移动行):
+/// 与 PC 同族色板,16dp 圆角与 16dp 触控密度(一多断点的移动档)。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct HarmonyMobilePack;
+
+impl HarmonyMobilePack {
+    const TOKENS: Tokens = Tokens {
+        colors: HarmonyPcPack::TOKENS.colors,
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 24,
+        },
+        type_scale: HarmonyPcPack::TOKENS.type_scale,
+        motion: HarmonyPcPack::TOKENS.motion,
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 16,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for HarmonyMobilePack {
+    fn id(&self) -> &'static str {
+        "dlp-harmonyos-mobile"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+}
+
+/// Web Adaptive 皮肤(验收计划 §7 E2 官方八包之一,§5 Web 行):
+/// 平台无关的中性靛蓝强调、16px 正文与 150% 行高(浏览器排版基线)、
+/// 近临界弹簧(web 预设)、单描边焦点环。
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WebAdaptivePack;
+
+impl WebAdaptivePack {
+    const TOKENS: Tokens = Tokens {
+        colors: Colors {
+            background: [248, 249, 250, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [17, 24, 39, 255],
+            text_muted: [107, 114, 128, 255],
+            accent: [79, 70, 229, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [220, 38, 38, 255],
+            border: [229, 231, 235, 255],
+            focus_ring: [79, 70, 229, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 16,
+            title: 20,
+            caption: 12,
+            line_height_pct: 150,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 250,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 6,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+}
+
+impl DesignLanguagePack for WebAdaptivePack {
+    fn id(&self) -> &'static str {
+        "dlp-web-adaptive"
+    }
+
+    fn tokens(&self) -> Tokens {
+        Self::TOKENS
+    }
+
+    fn directive(
+        &self,
+        kind: PrimitiveKind,
+        state: VisualState,
+        intent: Option<TriggerIntent>,
+    ) -> SlotDirective {
+        neutral_directive(Self::TOKENS, kind, state, intent)
+    }
+
+    fn material(&self, role: SurfaceRole, tier: crate::primitives::MaterialTier) -> MaterialSpec {
+        neutral_material(Self::TOKENS, role, tier)
+    }
+}
+
 /// 按 id 查内置皮肤包(未知 id 返回 `None`)。
 #[must_use]
 pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
@@ -654,11 +1103,25 @@ pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
     static CJK: CjkPack = CjkPack;
     static M3: M3ExpressivePack = M3ExpressivePack;
     static HIGH_CONTRAST: HighContrastPack = HighContrastPack;
+    static APPLE: AppleHigPack = AppleHigPack;
+    static WINDOWS: WindowsFluent2Pack = WindowsFluent2Pack;
+    static GNOME: GnomeAdwaitaPack = GnomeAdwaitaPack;
+    static HARMONY_PC: HarmonyPcPack = HarmonyPcPack;
+    static HARMONY_MOBILE: HarmonyMobilePack = HarmonyMobilePack;
+    static WEB: WebAdaptivePack = WebAdaptivePack;
     match id {
         "dlp-default" => Some(&DEFAULT),
         "dlp-cjk" => Some(&CJK),
         "dlp-android-m3e" => Some(&M3),
         "dlp-high-contrast" => Some(&HIGH_CONTRAST),
+        // E2 官方八包补齐(验收计划 §7 E2;id 以验收计划为准,规范 §6.2 的
+        // `dlp-apple-liquid-glass` 是 DTCG 示例 id,非注册 SSOT)。
+        "dlp-apple-hig" => Some(&APPLE),
+        "dlp-windows-fluent2" => Some(&WINDOWS),
+        "dlp-gnome-adwaita" => Some(&GNOME),
+        "dlp-harmonyos-pc" => Some(&HARMONY_PC),
+        "dlp-harmonyos-mobile" => Some(&HARMONY_MOBILE),
+        "dlp-web-adaptive" => Some(&WEB),
         _ => None,
     }
 }
@@ -833,6 +1296,101 @@ mod m2_tests {
         assert_eq!(
             HighContrastPack.anatomy().button_order,
             ButtonOrder::PrimaryLeading
+        );
+    }
+
+    #[test]
+    fn official_eight_pack_ids_resolve() {
+        // 验收计划 §7 E2:8 套官方包 id 全部可解析(既有 default/high-contrast
+        // 加六个平台专属包;E2 前六个平台包未注册,本测试先红)。
+        const OFFICIAL: [&str; 8] = [
+            "dlp-apple-hig",
+            "dlp-windows-fluent2",
+            "dlp-gnome-adwaita",
+            "dlp-web-adaptive",
+            "dlp-harmonyos-mobile",
+            "dlp-harmonyos-pc",
+            "dlp-default",
+            "dlp-high-contrast",
+        ];
+        for id in OFFICIAL {
+            assert!(pack(id).is_some(), "官方包未注册:{id}");
+        }
+        assert!(pack("dlp-unknown").is_none(), "未注册 id 必须返回 None");
+    }
+
+    #[test]
+    fn apple_hig_pack_declares_apple_idioms() {
+        let p = AppleHigPack;
+        let a = p.anatomy();
+        assert_eq!(a.button_order, ButtonOrder::PrimaryTrailing);
+        assert_eq!(a.primary_modifier, PrimaryModifier::Cmd);
+        assert_eq!(a.scroll_physics, ScrollPhysics::RubberBand);
+        let f = p.focus_style();
+        assert_eq!(f.kind, FocusKind::Glow);
+        assert_eq!(f.width, 2);
+        assert_eq!(p.tokens().physics, MotionPhysicsTable::liquid_glass());
+    }
+
+    #[test]
+    fn apple_hig_primary_trigger_uses_accent_fill() {
+        let d = AppleHigPack.directive(
+            PrimitiveKind::ActionTrigger,
+            VisualState::Rest,
+            Some(TriggerIntent::Primary),
+        );
+        assert_eq!(d.fill, AppleHigPack.tokens().colors.accent);
+        assert_eq!(d.radius, 12);
+    }
+
+    #[test]
+    fn windows_fluent2_pack_declares_double_ring_and_fluent_springs() {
+        let p = WindowsFluent2Pack;
+        assert_eq!(p.focus_style().kind, FocusKind::DoubleRing);
+        assert_eq!(p.tokens().physics, MotionPhysicsTable::fluent());
+        let a = p.anatomy();
+        assert_eq!(a.primary_modifier, PrimaryModifier::Ctrl);
+        assert_eq!(a.scroll_physics, ScrollPhysics::Clamp);
+    }
+
+    #[test]
+    fn adwaita_harmony_web_packs_share_restrained_idioms() {
+        // GNOME/鸿蒙/Web:默认 Ring 焦点 + Clamp 滚动 + Ctrl(§3.3 第 4/5 维)。
+        for p in [
+            &GnomeAdwaitaPack as &dyn DesignLanguagePack,
+            &HarmonyPcPack,
+            &HarmonyMobilePack,
+            &WebAdaptivePack,
+        ] {
+            assert_eq!(p.focus_style().kind, FocusKind::Ring, "{}", p.id());
+            let a = p.anatomy();
+            assert_eq!(a.scroll_physics, ScrollPhysics::Clamp, "{}", p.id());
+            assert_eq!(a.primary_modifier, PrimaryModifier::Ctrl, "{}", p.id());
+        }
+    }
+
+    #[test]
+    fn platform_packs_carry_distinct_brand_accents() {
+        // 六包品牌强调色互不相同;鸿蒙 PC 与移动同族(家族一致性是有意为之)。
+        let family = [
+            AppleHigPack.tokens().colors.accent,
+            WindowsFluent2Pack.tokens().colors.accent,
+            GnomeAdwaitaPack.tokens().colors.accent,
+            WebAdaptivePack.tokens().colors.accent,
+            DefaultPack.tokens().colors.accent,
+        ];
+        for i in 0..family.len() {
+            for j in (i + 1)..family.len() {
+                assert_ne!(family[i], family[j], "{i} vs {j}");
+            }
+        }
+        assert_eq!(
+            HarmonyPcPack.tokens().colors.accent,
+            HarmonyMobilePack.tokens().colors.accent
+        );
+        assert_ne!(
+            HarmonyPcPack.tokens().colors.accent,
+            DefaultPack.tokens().colors.accent
         );
     }
 }

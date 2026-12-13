@@ -338,6 +338,12 @@ mod tests {
             "dlp-cjk",
             "dlp-android-m3e",
             "dlp-high-contrast",
+            "dlp-apple-hig",
+            "dlp-windows-fluent2",
+            "dlp-gnome-adwaita",
+            "dlp-harmonyos-pc",
+            "dlp-harmonyos-mobile",
+            "dlp-web-adaptive",
         ] {
             let p = pack(id).expect("内置包 id 必须可解析");
             let resolved = resolve_tokens(p, MaterialTier::HighContrast);
