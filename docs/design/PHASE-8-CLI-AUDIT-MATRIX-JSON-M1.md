@@ -20,3 +20,7 @@
 
 ## 退出码
 沿用 audit 契约(json 不改变退出码;violations 时与 text 同码)。
+
+## M-2 修订(2026-12-13,评审 ui-framework-REVIEW-2026-12-13)
+
+上述「同码」契约曾破约:派发层按文本 `contains(" violations")` 推退出码,紧凑 JSON(`"verdict":"violations"`)漏判为 exit 0。已修复:退出码由 `MatrixOutcome.violations.len()` 结构化决定(详见 PHASE-7-CLI-AUDIT-M1.md §3c);重放 `--matrix fast --json` 得 exit 3。

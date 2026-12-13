@@ -32,6 +32,15 @@ impl Default for AuditConfig {
     }
 }
 
+/// 单场景审计结果:报告文本 + 结构化违例数(M-2:退出码以违例数为准)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditOutcome {
+    /// 人类可读报告(text 渲染)。
+    pub text: String,
+    /// 违例条数(结构化 verdict,与渲染文本解耦)。
+    pub violations: usize,
+}
+
 /// 校验配置(非法值返回可读错误,供 CLI usage 通道)。
 pub fn validate(config: &AuditConfig) -> Result<(), String> {
     if config.min_target_px <= 0.0 {
@@ -45,8 +54,8 @@ pub fn validate(config: &AuditConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// 运行一次审计,返回要打印的报告文本。
-pub fn run_audit(config: &AuditConfig) -> Result<String, FormaError> {
+/// 运行一次审计,返回报告文本与结构化违例数。
+pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, FormaError> {
     let graph = ReactiveGraph::new();
     let mut engine = FrameEngine::new(Size {
         width: 320.0,
@@ -72,10 +81,10 @@ pub fn run_audit(config: &AuditConfig) -> Result<String, FormaError> {
     engine.tick(&graph, scene.root)?;
 
     let report = audit_with(&engine, config.min_target_px);
+    let violations = report.violations.len();
     let mut out = format!(
         "audit: {} checked, {} violations\n",
-        report.checked,
-        report.violations.len()
+        report.checked, violations
     );
     for violation in &report.violations {
         out.push_str(&format!(
@@ -86,12 +95,19 @@ pub fn run_audit(config: &AuditConfig) -> Result<String, FormaError> {
     if report.violations.is_empty() {
         out = format!("audit: clean ({} checked)\n", report.checked);
     }
-    Ok(out)
+    Ok(AuditOutcome {
+        text: out,
+        violations,
+    })
 }
 
 /// 违例时按 ai-native §2.4 返回退出码 3(`ERGONOMIC_INVARIANT_FAIL`),零违例 0。
-pub fn exit_code(output: &str) -> i32 {
-    if output.contains(" violations") {
+///
+/// M-2 修订(2026-12-13):入参从渲染文本改为结构化违例数。旧实现按
+/// `contains(" violations")` 嗅探文本,紧凑 JSON 信封的 `"verdict":"violations"`
+/// 不含该子串,导致 `audit --matrix --json` 红判 exit 0。
+pub fn exit_code(violations: usize) -> i32 {
+    if violations > 0 {
         crate::EXIT_ERGONOMIC
     } else {
         crate::EXIT_OK
@@ -105,10 +121,19 @@ mod tests {
 
     #[test]
     fn default_scene_reports_small_target_violation() {
-        let output = run_audit(&AuditConfig::default()).expect("audit");
-        assert!(output.contains("violations"), "header: {output}");
-        assert!(output.contains("EI-01"), "target rule: {output}");
-        assert!(output.contains("@e"), "node anchor: {output}");
+        let outcome = run_audit(&AuditConfig::default()).expect("audit");
+        assert!(
+            outcome.text.contains("violations"),
+            "header: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("EI-01"),
+            "target rule: {}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("@e"), "node anchor: {}", outcome.text);
+        assert!(outcome.violations > 0, "structured count must be nonzero");
     }
 
     #[test]
@@ -118,8 +143,9 @@ mod tests {
             matrix: None,
             matrix_json: false,
         };
-        let output = run_audit(&config).expect("audit");
-        assert!(output.contains("clean"), "report: {output}");
+        let outcome = run_audit(&config).expect("audit");
+        assert!(outcome.text.contains("clean"), "report: {}", outcome.text);
+        assert_eq!(outcome.violations, 0, "relaxed floor must be clean");
     }
 
     #[test]
@@ -157,8 +183,24 @@ mod tests {
     }
 
     #[test]
-    fn violation_output_maps_to_exit_three() {
-        assert_eq!(exit_code("audit: 5 checked, 1 violations\n"), 3);
-        assert_eq!(exit_code("audit: clean (5 checked)\n"), 0);
+    fn violation_count_maps_to_exit_three() {
+        // M-2 修订:退出码由结构化违例数决定,与渲染措辞解耦。
+        assert_eq!(exit_code(0), 0);
+        assert_eq!(exit_code(1), crate::EXIT_ERGONOMIC);
+        assert_eq!(exit_code(7), crate::EXIT_ERGONOMIC);
+    }
+
+    #[test]
+    fn compact_json_envelope_carries_no_sniffable_violations_word() {
+        // M-2 回归锚:紧凑 JSON 不含 " violations" 子串,文本嗅探必漏判
+        //(评审附录A重放:--json verdict:violations 却 exit 0)。
+        let outcome = crate::audit_matrix::run_matrix_collect().expect("matrix collect");
+        assert!(
+            !outcome.violations.is_empty(),
+            "tiny-button scene must violate"
+        );
+        let json = outcome.render_json();
+        assert!(!json.contains(" violations"), "compact json: {json}");
+        assert_eq!(exit_code(outcome.violations.len()), crate::EXIT_ERGONOMIC);
     }
 }

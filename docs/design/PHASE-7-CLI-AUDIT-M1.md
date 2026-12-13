@@ -23,6 +23,10 @@
 
 M1 曾将违例退出码设为 0(不区分)且 docs 速查表自造 1 usage 口径;规范 ai-native §2.4 明确 `3 = ERGONOMIC_INVARIANT_FAIL`。已改为:违例输出退出码 3(`audit::exit_code`),零违例 0。
 
+## 3c. M-2 修订(2026-12-13,评审 ui-framework-REVIEW-2026-12-13)
+
+§3b 的 `audit::exit_code` 原实现对**渲染文本**做 `contains(" violations")` 嗅探;矩阵 JSON 信封是紧凑序列化(`"verdict":"violations"` 不含空格子串),导致 `audit --matrix --json` 红判 exit 0(评审附录A重放)。修订:`run_audit` 返回 `AuditOutcome { text, violations }`,`exit_code(violations: usize)` 由结构化违例数决定退出码;矩阵路径由 `MatrixOutcome.violations.len()` 直接供数。回归测试:`tests::audit_matrix_json_verdict_drives_exit_status`(派发层)与 `audit::tests::compact_json_envelope_carries_no_sniffable_violations_word`(回归锚)。e2e 重放:`--matrix fast --json` exit 3、text exit 3、`--min-target-px 8` exit 0。
+
 ## 4. 门禁
 
 fmt/clippy `-D warnings`/`cargo test --workspace` + podman Linux + kernel no_std。

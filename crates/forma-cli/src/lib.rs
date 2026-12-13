@@ -1875,16 +1875,22 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             Ok((output, EXIT_OK))
         }
         Command::Audit(config) => {
-            let output = if let Some(_tier) = &config.matrix {
-                if config.matrix_json {
-                    audit_matrix::run_matrix_collect()?.render_json()
+            // M-2 修订(2026-12-13):退出码取结构化违例数,不再对渲染文本做
+            // contains 嗅探——紧凑 JSON 信封("verdict":"violations")无空格子串,
+            // 旧实现把 --matrix --json 的红判成 exit 0(评审 M-2)。
+            if let Some(_tier) = &config.matrix {
+                let outcome = audit_matrix::run_matrix_collect()?;
+                let code = audit::exit_code(outcome.violations.len());
+                let output = if config.matrix_json {
+                    outcome.render_json()
                 } else {
-                    audit_matrix::run_matrix_audit()?
-                }
+                    outcome.render_text()
+                };
+                Ok((output, code))
             } else {
-                audit::run_audit(&config)?
-            };
-            Ok((output.clone(), audit::exit_code(&output)))
+                let outcome = audit::run_audit(&config)?;
+                Ok((outcome.text, audit::exit_code(outcome.violations)))
+            }
         }
         Command::ArchLint(baseline, tighten, apply) => {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
@@ -2523,6 +2529,23 @@ mod tests {
         assert!(error.message.contains("checkpoint not found"));
     }
 
+    #[test]
+    fn audit_matrix_json_verdict_drives_exit_status() {
+        // M-2 修订(2026-12-13):--json 信封 verdict=violations 与 text 同码
+        // (ai-native §2.4 exit 3);旧实现按文本 contains 判红,紧凑 JSON 漏判 exit 0。
+        let args = vec![
+            "audit".to_string(),
+            "--matrix".to_string(),
+            "fast".to_string(),
+            "--json".to_string(),
+        ];
+        let (output, status) = run_with_status(&args).expect("audit matrix json");
+        assert!(
+            output.contains("\"verdict\":\"violations\""),
+            "json envelope: {output}"
+        );
+        assert_eq!(status, EXIT_ERGONOMIC);
+    }
     #[test]
     fn dev_gpu_flag_is_parsed() {
         // parse 的首元是命令名(dev),不含程序名。
