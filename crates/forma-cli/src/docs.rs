@@ -238,6 +238,7 @@ fn render_quickref(config: &DocsConfig) -> String {
     if print_constants {
         out.push_str("guardrail constants\n");
         out.push_str("  MAX_REACTIVE_DEPTH=64\n  MAX_LAYOUT_PASSES=4\n");
+        out.push_str("  MAX_TEXT_SETTLE_ROUNDS=1\n");
         out.push_str("  LAYOUT_HYSTERESIS_DP=4.0\n  MAX_PENDING_APPROVALS=64\n");
         out.push_str("  MAX_COMPACT_NODES=150\n  MAX_COMPACT_TOKENS=2500\n");
     }
@@ -894,6 +895,7 @@ mod tests {
         for line in [
             "MAX_REACTIVE_DEPTH=64",
             "MAX_LAYOUT_PASSES=4",
+            "MAX_TEXT_SETTLE_ROUNDS=1",
             "LAYOUT_HYSTERESIS_DP=4.0",
             "MAX_PENDING_APPROVALS=64",
             "MAX_COMPACT_NODES=150",

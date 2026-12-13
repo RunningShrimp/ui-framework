@@ -486,7 +486,7 @@ FormaUI 在**运行期、硬件渲染期、AI 协同期、研发交付期**构�
 | :--- | :--- | :--- |
 | **子树逻辑/脚本异常** | 空值解引用、格式化溢出、自定义绘制 panic | 强制支持 `ErrorBoundary` 边界节点：Rust 侧以 `catch_unwind`、TS 侧以沙箱异常捕获隔离单子树，降级展示可重试恢复态并向 MCP 上报结构化故障帧，**绝不崩溃整进程** |
 | **响应式死循环（Doom Loop）** | `Effect` A 改写 Signal B，间接又触发 A | P1 阶段硬上限 `MAX_REACTIVE_DEPTH = 64`；越界即熔断本轮更新、回滚至帧前 `Checkpoint` 并输出完整依赖环路径 |
-| **布局震荡（Layout Thrashing）** | 容器查询在断点临界值（如 `599px ↔ 600px`）来回跳变 | P3 阶段单帧最大重排轮次 `MAX_LAYOUT_PASSES = 4`，并引入 `±4dp` 迟滞带（Hysteresis）防止窗口临界抖动 |
+| **布局震荡（Layout Thrashing）** | 容器查询在断点临界值（如 `599px ↔ 600px`）来回跳变 | P3 阶段单次布局 pass 循环最大轮次 `MAX_LAYOUT_PASSES = 4`，并引入 `±4dp` 迟滞带（Hysteresis）防止窗口临界抖动；文本收口（P4 前置两遍测量失配）至多追加 `MAX_TEXT_SETTLE_ROUNDS = 1` 轮清缓存重算——单帧复合硬上限 `4 × (1 + 1) = 8` 遍，由引擎帧内计数熔断（`LayoutThrash`；登记见 PHASE-8-FRAMELOOP-GUARDS-M1） |
 | **长任务阻塞主线程** | 业务回调同步跑重计算或超大 JSON 解析 | Watchdog 监测单帧逻辑耗时 `> 8 ms` 自动记录火焰图告警；所有文件/网络/数据库 I/O 强制异步化，内核不暴露阻塞式主线程 I/O API |
 | **内存与显存无界膨胀** | 大图列表无限缓存、超高分辨率离屏纹理泄漏 | 硬设资源预算上限：Glyph Atlas 默认 `≤ 16 MB` LRU、图像缓存池可配（默认 `≤ 64 MB`）、`CollectionView` 强制虚拟化回收；响应 OS 低内存警告一键清空非可见离屏缓存 |
 

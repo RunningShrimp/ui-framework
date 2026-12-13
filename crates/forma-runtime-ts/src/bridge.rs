@@ -483,6 +483,10 @@ impl BridgeState {
 
     /// `appendChild(parent, child)` → 0 / -1。
     pub fn append_child(&mut self, parent: f64, child: f64) -> f64 {
+        // M-9b:布局期([P3,P7])树变更被调度器守卫拒绝(PHASE-8 §2.3;§4.1 P3)。
+        if let Err(err) = self.engine.scheduler.check_tree_mutation() {
+            return self.fail_err(&err);
+        }
         let (Some(parent), Some(child)) = (self.resolve(parent), self.resolve(child)) else {
             return self.fail("invalid node handle");
         };
@@ -511,6 +515,10 @@ impl BridgeState {
 
     /// `removeNode(handle)` → 0 / -1(回收整棵子树;句柄与语义条目一并清理)。
     pub fn remove_node(&mut self, handle: f64) -> f64 {
+        // M-9b:布局期([P3,P7])树变更被调度器守卫拒绝(PHASE-8 §2.3;§4.1 P3)。
+        if let Err(err) = self.engine.scheduler.check_tree_mutation() {
+            return self.fail_err(&err);
+        }
         let Some(node) = self.resolve(handle) else {
             return self.fail("invalid node handle");
         };
@@ -531,6 +539,10 @@ impl BridgeState {
 
     /// `insertBefore(parent, child, index)` → 0 / -1(先摘出 child,再插到 `index`)。
     pub fn insert_before(&mut self, parent: f64, child: f64, index: f64) -> f64 {
+        // M-9b:布局期([P3,P7])树变更被调度器守卫拒绝(PHASE-8 §2.3;§4.1 P3)。
+        if let Err(err) = self.engine.scheduler.check_tree_mutation() {
+            return self.fail_err(&err);
+        }
         let (Some(parent), Some(child)) = (self.resolve(parent), self.resolve(child)) else {
             return self.fail("invalid node handle");
         };
@@ -1460,6 +1472,54 @@ mod tests {
             state.engine.selection(list_node).unwrap(),
             vec![first_node, second_node],
             "多选:选择累加并按文档序回传"
+        );
+    }
+
+    // M-9b:布局期([P3,P7])树变更被调度器守卫拒绝,帧外恢复。
+    // (PHASE-8-FRAMELOOP-GUARDS-M1 §2.3;core-engine §4.1 P3 行)
+    // 修整:调度器借用收进作用域块,不跨 state 方法调用(规避 E0499)。
+    #[test]
+    fn bridge_mutations_reject_during_write_guard() {
+        let mut state = BridgeState::new(200, 120);
+        let parent = state.create_node("view", r#"{"name":"容器"}"#);
+        let child = state.create_node("view", r#"{"name":"甲"}"#);
+        let later = state.create_node("view", r#"{"name":"乙"}"#);
+        assert!(
+            state.append_child(parent, child) >= 0.0,
+            "{:?}",
+            state.last_error
+        );
+
+        // 帧内推进到 P3:守卫区间开始,树变更须被拒。
+        {
+            let sched = &mut state.engine.scheduler;
+            sched.begin_frame().unwrap();
+            sched
+                .advance_to(forma_kernel::FramePhase::ReactiveFlush)
+                .unwrap();
+            sched
+                .advance_to(forma_kernel::FramePhase::TreeAdaptiveResolve)
+                .unwrap();
+            sched
+                .advance_to(forma_kernel::FramePhase::LayoutTextCoPass)
+                .unwrap();
+        }
+        assert_eq!(
+            state.append_child(parent, later),
+            -1.0,
+            "布局期增删节点须被守卫拒绝"
+        );
+        assert!(state.last_error.is_some(), "拒绝须留可读错误");
+
+        // 收帧解除守卫:变更恢复。
+        {
+            let sched = &mut state.engine.scheduler;
+            sched.end_frame();
+        }
+        assert!(
+            state.append_child(parent, later) >= 0.0,
+            "{:?}",
+            state.last_error
         );
     }
 }

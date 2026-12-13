@@ -12,10 +12,10 @@ use forma_kernel::telemetry::PhaseHistogram;
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, ColorRole,
     DirtyFlags, EnvironmentSignal, EventBus, EventType, FormaError, FramePhase, FrameScheduler,
-    FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP, NodeArena, NodeId, PassOutcome,
-    PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial,
-    ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, SurfaceRole, VirtualClock, is_anchor,
-    run_layout_passes,
+    FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId,
+    PassOutcome, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend,
+    ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, SurfaceRole, VirtualClock,
+    is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Overflow, Point, Size, StyleTable, run_layout_with_text,
@@ -65,6 +65,13 @@ struct CompositionState {
 /// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
 const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
+/// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限
+/// (PHASE-8-FRAMELOOP-GUARDS-M1 §2.1;core-engine §4.1 登记口径)。
+#[must_use]
+pub const fn composite_layout_cap() -> u32 {
+    (MAX_TEXT_SETTLE_ROUNDS + 1) * MAX_LAYOUT_PASSES
+}
+
 /// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
 #[derive(Debug, Clone, Copy)]
 pub struct EngineInput {
@@ -102,6 +109,8 @@ pub struct TickReport {
     pub damage: Vec<Rect>,
     /// 本帧被 EI-07 拦截的默认键盘激活次数(破坏性意图节点上的 Enter/Space)。
     pub blocked_actions: u32,
+    /// M-9a:帧末从响应式图汇流的诊断错误数(drain_errors 生产消费点)。
+    pub reactive_errors: usize,
 }
 
 /// 布局输入指纹(R-M3):树修订、视口、叶子文本、样式表规模与字体倍率(AX-M17)。
@@ -2619,6 +2628,13 @@ impl FrameEngine {
                         }
                     }
                 })?;
+                // M-8 防御性熔断:复合上限在现行常量下不可达;settle 轮数或
+                // 调度策略日后变化时第一时间暴露,不静默放宽(PHASE-8 §2.1)。
+                if layout_passes > composite_layout_cap() {
+                    return Err(FormaError::LayoutThrash {
+                        passes: layout_passes,
+                    });
+                }
                 if let Some(e) = layout_err.take() {
                     return Err(e);
                 }
@@ -2700,6 +2716,9 @@ impl FrameEngine {
         let rendered = snapshot.render();
         self.prev_snapshot = Some(snapshot);
 
+        // M-9a:帧末汇流响应式诊断错误,纳入帧报告并清空诊断缓冲
+        // (PHASE-8-FRAMELOOP-GUARDS-M1 §2.2;drain_errors 生产消费点)。
+        let reactive_errors = graph.drain_errors().len();
         // 帧末解除写守卫:§4.1 禁写窗口为 P3..=帧末。
         graph.set_write_guard(None);
         self.scheduler.end_frame();
@@ -2720,6 +2739,7 @@ impl FrameEngine {
             scene_changed,
             damage,
             blocked_actions: self.blocked_actions,
+            reactive_errors,
         };
         self.last_report = Some(report.clone());
         Ok(report)
@@ -2742,6 +2762,28 @@ mod tests {
             width: 200.0,
             height: 200.0,
         }
+    }
+
+    // M-8:复合上限 = MAX_LAYOUT_PASSES × (1 + MAX_TEXT_SETTLE_ROUNDS),
+    // 与 core-engine §4.1 登记值一致(登记见 PHASE-8-FRAMELOOP-GUARDS-M1)。
+    #[test]
+    fn composite_layout_cap_equals_registered_bound() {
+        assert_eq!(composite_layout_cap(), 8);
+    }
+
+    // M-9a:失败 Effect 不阻断帧;错误在帧末 drain 进 TickReport,图内不残留。
+    #[test]
+    fn tick_drains_reactive_errors_into_report() {
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _button) = small_button_tree(&mut engine, false);
+        let graph = ReactiveGraph::new();
+        let owner = graph.owner();
+        owner
+            .effect(|_ctx| -> Result<(), FormaError> { Err(FormaError::Disposed) })
+            .unwrap();
+        let report = engine.tick(&graph, root).unwrap();
+        assert_eq!(report.reactive_errors, 1, "帧内失败 Effect 应记入帧报告");
+        assert!(graph.drain_errors().is_empty(), "帧末已取走,不得残留");
     }
 
     // root(固定 100×100) 下挂两个固定尺寸盒,构最小可布局树。

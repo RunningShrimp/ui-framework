@@ -333,7 +333,18 @@ impl GpuWindowBackend {
     /// # Errors
     /// 设备重请求失败(适配器不可用等)时返回 `CapabilityDenied`。
     pub fn rebuild_device(&mut self) -> Result<(), FormaError> {
-        let (device, queue, timestamp_supported) = request_device_pair(&self.adapter)?;
+        let (device, queue, timestamp_supported) = match request_device_pair(&self.adapter) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // M-9c:重建失败消费固定降级决策,原因并入返回错误供宿主切
+                // CPU 阶梯(PHASE-8 §2.4;ladder::decide 生产消费点)。
+                let decision = crate::ladder::device_lost_fallback();
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: format!("rebuild failed: {err:?}; ladder: {:?}", decision.reasons),
+                });
+            }
+        };
         self.device = device;
         self.queue = queue;
         self.surface.configure(&self.device, &self.config);

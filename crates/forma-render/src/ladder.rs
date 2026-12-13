@@ -103,6 +103,18 @@ pub fn decide(inputs: &LadderInputs) -> LadderDecision {
     LadderDecision { level, reasons }
 }
 
+/// M-9c:GPU Device Lost 不可恢复时重建失败路径消费的固定降级输入
+/// (PHASE-8-FRAMELOOP-GUARDS-M1 §2.4):`gpu_device_lost_unrecoverable=true`
+/// 的阶梯决策——CPU 阶梯 + 可诊断原因;GPU 窗口执行体重建失败即取此值。
+#[must_use]
+pub fn device_lost_fallback() -> LadderDecision {
+    decide(&LadderInputs {
+        gpu_available: true,
+        gpu_device_lost_unrecoverable: true,
+        ..LadderInputs::default()
+    })
+}
+
 /// `wgpu::SurfaceError` 自愈裁决(§6.2 末段:Lost/OutOfMemory 自动重建设备)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HealAction {
@@ -197,5 +209,12 @@ mod tests {
             on_surface_error(SurfaceErrorKind::Other),
             HealAction::Report
         );
+    }
+    // M-9c:重建失败路径消费的固定决策锁定 CPU 阶梯与可诊断原因。
+    #[test]
+    fn device_lost_fallback_lands_cpu_level_with_reason() {
+        let d = device_lost_fallback();
+        assert_eq!(d.level, RenderLevel::CpuSparseStrips);
+        assert!(d.reasons.contains(&"gpu device lost unrecoverable"));
     }
 }
