@@ -111,6 +111,18 @@ pub struct TickReport {
     pub blocked_actions: u32,
     /// M-9a:帧末从响应式图汇流的诊断错误数(drain_errors 生产消费点)。
     pub reactive_errors: usize,
+    /// M-10:本帧是否复用上一帧场景(P5 干净帧跳过全树录制;
+    /// PHASE-8-INCREMENTAL-PAINT-M3 §2.3)。
+    pub scene_reused: bool,
+}
+
+/// M-10 场景复用指纹(PHASE-8-INCREMENTAL-PAINT-M3 §2.3):场景输入状态
+/// 摘要 + 解析令牌集。`ResolvedTokenSet` 字段私有无法哈希,经 `Copy+Eq`
+/// 独立比对;其余输入走 [`FrameEngine::scene_input_digest`] 的状态式 FNV。
+#[derive(PartialEq)]
+struct SceneFingerprint {
+    digest: u64,
+    tokens: Option<ResolvedTokenSet>,
 }
 
 /// 布局输入指纹(R-M3):树修订、视口、叶子文本、样式表规模与字体倍率(AX-M17)。
@@ -398,6 +410,8 @@ pub struct FrameEngine {
     last_layout_inputs: Option<LayoutInputs>,
     /// 上一帧场景项(帧间增量重绘比较基准,R-M3)。
     prev_scene: Vec<SceneItem>,
+    /// M-10:上一帧全量录制时的场景输入指纹;`None` 表示尚无可复用场景(首帧必录)。
+    scene_inputs: Option<SceneFingerprint>,
     /// 跨帧相位耗时直方图(AX-M18;只写不读,不影响帧结果)。
     telemetry: PhaseHistogram,
     /// 观测时钟(AX-M18;默认墙钟,测试可注入)。
@@ -608,6 +622,7 @@ impl FrameEngine {
             layout_dirty: true,
             last_layout_inputs: None,
             prev_scene: Vec::new(),
+            scene_inputs: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: wall_clock_ns,
         }
@@ -2088,6 +2103,104 @@ impl FrameEngine {
         }
     }
 
+    /// M-10 场景输入摘要(PHASE-8-INCREMENTAL-PAINT-M3 §2.3):对全部影响
+    /// `collect_scene` 输出的小表做状态式 FNV-1a 摘要。事件计数拦不住公开表
+    /// 直写(colors/scroll/leaf_texts 等),故指纹按状态计算;`resolved` 令牌集
+    /// 字段私有,由 [`SceneFingerprint`] 经 `Copy+Eq` 独立比对。复杂度
+    /// O(场景输入表规模),远小于被替代的全树录制。
+    fn scene_input_digest(&self) -> u64 {
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100_0000_01B3);
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        mix(&mut h, self.tree.scene_epoch());
+        mix(&mut h, self.viewport.width.to_bits() as u64);
+        mix(&mut h, self.viewport.height.to_bits() as u64);
+        if let Some(focus) = self.ax.focus() {
+            mix(&mut h, focus.index as u64);
+            mix(&mut h, focus.generation as u64);
+        }
+        for color in [
+            self.caret_color,
+            self.selection_color,
+            self.focus_ring_color,
+        ] {
+            mix(&mut h, u32::from_le_bytes(color) as u64);
+        }
+        for (id, offset) in &self.scroll {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, offset.to_bits() as u64);
+        }
+        for (id, rgba) in &self.colors {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, u32::from_le_bytes(*rgba) as u64);
+        }
+        for (id, rect) in &self.caret_rects {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, rect.x.to_bits() as u64);
+            mix(&mut h, rect.y.to_bits() as u64);
+            mix(&mut h, rect.width.to_bits() as u64);
+            mix(&mut h, rect.height.to_bits() as u64);
+        }
+        for (id, rects) in &self.selection_rects {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, rects.len() as u64);
+            for rect in rects {
+                mix(&mut h, rect.x.to_bits() as u64);
+                mix(&mut h, rect.y.to_bits() as u64);
+                mix(&mut h, rect.width.to_bits() as u64);
+                mix(&mut h, rect.height.to_bits() as u64);
+            }
+        }
+        let role_key = |role: &SurfaceRole| -> u64 {
+            match role {
+                SurfaceRole::Canvas => 0,
+                SurfaceRole::Elevated => 1,
+                SurfaceRole::Chrome => 2,
+                SurfaceRole::Transient => 3,
+                SurfaceRole::Scrim => 4,
+            }
+        };
+        for (id, role) in &self.surface_roles {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, role_key(role));
+        }
+        for (id, material) in &self.surface_materials {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            mix(&mut h, u32::from_le_bytes(material.color) as u64);
+            mix(&mut h, u64::from(material.border.is_some()));
+            if let Some(border) = material.border {
+                mix(&mut h, u32::from_le_bytes(border) as u64);
+            }
+        }
+        for (id, leaf) in &self.leaf_texts {
+            mix(&mut h, id.index as u64);
+            mix(&mut h, id.generation as u64);
+            for byte in leaf.content.as_bytes() {
+                mix(&mut h, u64::from(*byte));
+            }
+            mix(&mut h, 0xFF);
+            mix(&mut h, leaf.font_size.to_bits() as u64);
+            mix(&mut h, u64::from(leaf.weight));
+            mix(&mut h, leaf.line_height_px.map_or(0, f32::to_bits) as u64);
+            mix(&mut h, u64::from(leaf.multiline));
+            mix(&mut h, leaf.spans.len() as u64);
+            for span in &leaf.spans {
+                mix(&mut h, u64::from(span.start));
+                mix(&mut h, u64::from(span.end));
+                mix(&mut h, u64::from(span.weight));
+                mix(&mut h, span.size.to_bits() as u64);
+            }
+        }
+        h
+    }
     /// 录制场景帧(P5):遍历树,把颜色表命中的节点按绝对矩形展开(§5.2)。
     pub fn record_scene(&self, root: NodeId) -> Result<RecordedSceneFrame, FormaError> {
         let mut items = Vec::new();
@@ -2662,7 +2775,27 @@ impl FrameEngine {
         // P5:增量绘制——录制场景帧(颜色表 + 布局矩形)并交后端(P5/P6 契约)。
         self.scheduler
             .advance_to(FramePhase::IncrementalPaintScene)?;
-        let scene = self.record_scene(root)?;
+        // M-10 场景复用指纹(PHASE-8-INCREMENTAL-PAINT-M3 §2.3):场景输入
+        // 状态摘要与令牌集全部未变,且已有一次全量录制,才允许复用。事件
+        // 计数拦不住公开表直写(colors/scroll/leaf_texts),故按状态计算。
+        let fingerprint = SceneFingerprint {
+            digest: self.scene_input_digest(),
+            tokens: self.resolved,
+        };
+        let scene_reused = self.frame > 0
+            && !relayout
+            && self.fades.is_empty()
+            && self.scene_inputs.as_ref() == Some(&fingerprint);
+        let scene = if scene_reused {
+            RecordedSceneFrame {
+                frame_index: self.frame,
+                items: self.prev_scene.clone(),
+            }
+        } else {
+            let recorded = self.record_scene(root)?;
+            self.scene_inputs = Some(fingerprint);
+            recorded
+        };
         // R-M3 帧间增量重绘:与上一帧逐项比较,全等则后端提交直接跳过。
         let scene_changed = scene_changed(&self.prev_scene, &scene.items) as u32;
         let viewport_rect = Rect {
@@ -2740,6 +2873,7 @@ impl FrameEngine {
             damage,
             blocked_actions: self.blocked_actions,
             reactive_errors,
+            scene_reused,
         };
         self.last_report = Some(report.clone());
         Ok(report)
@@ -3541,6 +3675,68 @@ mod tests {
         );
     }
 
+    // M-10(PHASE-8-INCREMENTAL-PAINT-M3 §3):干净帧跳过全树录制,复用上一帧场景。
+    #[test]
+    fn clean_tree_reuses_previous_scene_without_rerecording() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let r1 = engine.tick(&graph, root).unwrap();
+        assert!(!r1.scene_reused, "首帧必须全量录制");
+        let r2 = engine.tick(&graph, root).unwrap();
+        assert!(r2.scene_reused, "干净帧应复用上一帧场景");
+        assert_eq!(r2.scene_items, r1.scene_items, "复用帧场景项数不变");
+    }
+
+    #[test]
+    fn dirty_mark_forces_full_scene_rerecord() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .tree
+            .propagate_dirty(root, forma_kernel::DirtyFlags::PAINT)
+            .unwrap();
+        let r2 = engine.tick(&graph, root).unwrap();
+        assert!(!r2.scene_reused, "脏标记必须触发全量重录");
+    }
+
+    #[test]
+    fn viewport_resize_forces_full_scene_rerecord() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        engine
+            .set_viewport(Size {
+                width: 320.0,
+                height: 240.0,
+            })
+            .unwrap();
+        let r2 = engine.tick(&graph, root).unwrap();
+        assert!(!r2.scene_reused, "视口变化必须触发全量重录");
+    }
+
+    #[test]
+    fn reused_scene_equals_fully_recorded_scene() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        engine.tick(&graph, root).unwrap();
+        let r2 = engine.tick(&graph, root).unwrap();
+        assert!(r2.scene_reused);
+        let golden = engine.record_scene(root).unwrap();
+        assert_eq!(
+            r2.scene_items as usize,
+            golden.items.len(),
+            "复用帧与全量录制逐项等价(项数口径)"
+        );
+    }
     // AX-M12:语义容器进紧凑锚点(规范 §7.3 样例的列表条目),矩形仍只属于交互角色。
     #[test]
     fn p7_publishes_semantic_container_anchor_without_rect() {

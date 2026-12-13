@@ -51,6 +51,9 @@ pub struct NodeArena {
     live: u32,
     /// 结构修订号(拓扑变更自增;引擎 R-M3 据此跳过无变更帧的布局重排)。
     revision: u64,
+    /// 场景修订号(任意树突变入口自增;引擎 P5 干净帧场景复用指纹,
+    /// core-engine §4.3 P5 与 PHASE-8-INCREMENTAL-PAINT-M3 §2.2)。
+    scene_epoch: u64,
 }
 
 /// 子节点插入位置。
@@ -81,6 +84,13 @@ impl NodeArena {
         self.revision
     }
 
+    /// 场景修订号(任意树突变入口自增;引擎 P5 据此判断上一帧场景是否可复用,
+    /// M-10/PHASE-8-INCREMENTAL-PAINT-M3 §2.2)。
+    #[must_use]
+    pub const fn scene_epoch(&self) -> u64 {
+        self.scene_epoch
+    }
+
     /// 新建孤立节点(未挂树)。
     pub fn create_node(&mut self) -> NodeId {
         let index = if let Some(index) = self.free.pop() {
@@ -95,6 +105,7 @@ impl NodeArena {
         };
         self.slots[index as usize].row = Some(NodeRow::empty());
         self.live += 1;
+        self.scene_epoch += 1;
         NodeId {
             index,
             generation: self.slots[index as usize].generation,
@@ -213,6 +224,7 @@ impl NodeArena {
         };
         self.link_child(parent, child, index);
         self.revision += 1;
+        self.scene_epoch += 1;
         Ok(())
     }
 
@@ -221,6 +233,7 @@ impl NodeArena {
         let _ = self.row(id)?;
         self.detach_internal(id);
         self.revision += 1;
+        self.scene_epoch += 1;
         Ok(())
     }
 
@@ -231,6 +244,7 @@ impl NodeArena {
         self.collect_subtree(id, &mut to_free);
         self.detach_internal(id);
         self.revision += 1;
+        self.scene_epoch += 1;
         let freed = to_free.len() as u32;
         for node in to_free {
             {
@@ -249,6 +263,7 @@ impl NodeArena {
     pub fn propagate_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
         self.row_mut(id)?.flags |= flags;
         let mask = flags & DirtyFlags::UPDATE_FLAGS;
+        self.scene_epoch += 1;
         let mut cur = self.parent(id)?;
         while let Some(p) = cur {
             let already_marked = {
@@ -271,12 +286,14 @@ impl NodeArena {
     /// 直接置位(不传播)。
     pub fn set_flags(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
         self.row_mut(id)?.flags |= flags;
+        self.scene_epoch += 1;
         Ok(())
     }
 
     /// 直接清位(不传播;P1 冲刷完成后清理用)。
     pub fn clear_flags(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
         self.row_mut(id)?.flags.remove(flags);
+        self.scene_epoch += 1;
         Ok(())
     }
 
@@ -427,6 +444,33 @@ mod tests {
         arena.insert_child(root, mid, InsertPos::At(1)).unwrap();
         assert_eq!(arena.children(root).unwrap(), vec![a, mid, b]);
         assert_eq!(arena.parent(mid).unwrap(), Some(root));
+    }
+
+    #[test]
+    fn tree_scene_epoch_bumps_on_every_mutation_entry() {
+        let mut arena = NodeArena::new();
+        let root = arena.create_node();
+        let a = arena.create_node();
+        let e0 = arena.scene_epoch();
+        arena.insert_child(root, a, InsertPos::Append).unwrap();
+        assert!(arena.scene_epoch() > e0, "insert_child 计入 epoch");
+        arena.set_flags(a, DirtyFlags::PAINT).unwrap();
+        let e1 = arena.scene_epoch();
+        arena.propagate_dirty(a, DirtyFlags::LAYOUT).unwrap();
+        assert!(arena.scene_epoch() > e1, "propagate_dirty 计入 epoch");
+        let e2 = arena.scene_epoch();
+        arena.clear_flags(a, DirtyFlags::LAYOUT).unwrap();
+        assert!(arena.scene_epoch() > e2, "clear_flags 计入 epoch");
+        let e3 = arena.scene_epoch();
+        arena.detach(a).unwrap();
+        assert!(arena.scene_epoch() > e3, "detach 计入 epoch");
+        let e4 = arena.scene_epoch();
+        arena.insert_child(root, a, InsertPos::Append).unwrap();
+        arena.remove_subtree(a).unwrap();
+        assert!(arena.scene_epoch() > e4, "remove_subtree 计入 epoch");
+        let e5 = arena.scene_epoch();
+        arena.create_node();
+        assert!(arena.scene_epoch() > e5, "create_node 计入 epoch");
     }
 
     #[test]
