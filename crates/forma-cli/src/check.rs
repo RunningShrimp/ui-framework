@@ -16,6 +16,8 @@ pub struct CheckConfig {
     pub base: Option<String>,
     /// 结构化输出(`--json`)。
     pub json: bool,
+    /// 首拍显式同意:基线缺失且存在违例时,是否允许写入存量债基线(`--write-baseline`)。
+    pub write_baseline: bool,
 }
 
 /// 快检结果。
@@ -27,6 +29,8 @@ pub struct CheckReport {
     pub violations: Vec<Violation>,
     /// 基线(存量债)违例数。
     pub baseline: usize,
+    /// 本次运行是否为首拍播种(基线文件由当前违例写入)。
+    pub baseline_seeded: bool,
     /// 基线之外的新增违例。
     pub new_violations: Vec<Violation>,
     /// 测试水位反作弊判定(ADR-012)。
@@ -55,9 +59,12 @@ fn violation_key(v: &Violation) -> String {
 pub fn changed_crates(repo: &Path, base: Option<&str>) -> Vec<String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).arg("diff").arg("--name-only");
-    if let Some(base) = base {
-        cmd.arg(base);
-    }
+    // M-1 修订:缺省对比 HEAD(暂存与未暂存都算变更);旧行为只比工作树 vs 暂存区,
+    // git add 之后 diff 为空 → scanned 0 → 假阴性 clean,与 `--base 缺省 HEAD` 的文档注释矛盾。
+    match base {
+        Some(base) => cmd.arg(base),
+        None => cmd.arg("HEAD"),
+    };
     let Ok(out) = cmd.output() else {
         return Vec::new();
     };
@@ -94,7 +101,8 @@ pub fn dependency_closure(workspace_root: &Path, crates: &[String]) -> (BTreeSet
     (scan, scanned)
 }
 
-/// 执行快检;基线文件 `.forma/check-baseline.json` 缺失时以当前违例首拍。
+/// 执行快检;基线文件 `.forma/check-baseline.json` 缺失时以当前违例首拍,
+/// 但写入须经 `--write-baseline` 显式同意(M-1:拒绝静默把现存违例收编为存量债)。
 pub fn run_check(
     workspace_root: &Path,
     config: &CheckConfig,
@@ -111,6 +119,7 @@ pub fn run_check(
     violations.sort_by_key(violation_key);
 
     let baseline_path = workspace_root.join(".forma/check-baseline.json");
+    let mut baseline_seeded = false;
     let baseline: BTreeSet<String> = if baseline_path.is_file() {
         let text = std::fs::read_to_string(&baseline_path)
             .map_err(|e| crate::CliError::usage(&format!("read baseline: {e}")))?;
@@ -119,7 +128,15 @@ pub fn run_check(
             .into_iter()
             .collect()
     } else {
-        // 首拍:当前全部违例即存量债基线(增量零容忍自此生效)。
+        // 首拍:当前全部违例即存量债基线(增量零容忍自此生效);
+        // 有违例且未显式同意 → 拒绝(M-1:静默收编 = 假阴性源头)。
+        if !config.write_baseline && !violations.is_empty() {
+            return Err(crate::CliError::usage(&format!(
+                "check baseline missing ({}): {} current violation(s) would be silently admitted as debt; rerun with --write-baseline to seed it",
+                baseline_path.display(),
+                violations.len(),
+            )));
+        }
         let keys: Vec<String> = violations.iter().map(violation_key).collect();
         if let Some(parent) = baseline_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -128,6 +145,7 @@ pub fn run_check(
                 serde_json::to_string_pretty(&keys).unwrap_or_else(|_| "[]".into()),
             );
         }
+        baseline_seeded = true;
         keys.into_iter().collect()
     };
     let new_violations: Vec<Violation> = violations
@@ -140,6 +158,7 @@ pub fn run_check(
         crates_scanned: scanned,
         violations,
         baseline: baseline.len(),
+        baseline_seeded,
         new_violations,
         tests,
     })
@@ -150,10 +169,16 @@ pub fn render(report: &CheckReport) -> String {
     let mut out = String::new();
     out.push_str("lint: delegated (forma audit)\ntier1: delegated (cargo test in CI)\n");
     out.push_str(&format!("scanned {} crate(s)\n", report.crates_scanned));
+    if report.baseline_seeded {
+        out.push_str(&format!(
+            "baseline: seeded {} violation(s) as debt (--write-baseline)\n",
+            report.baseline,
+        ));
+    }
     if report.new_violations.is_empty() {
         out.push_str(&format!(
-            "check: clean ({} new violation(s); baseline {})\n",
-            report.violations.len(),
+            "check: clean ({} new violation(s); {} admitted as baseline debt)\n",
+            report.new_violations.len(),
             report.baseline,
         ));
     } else {
@@ -188,9 +213,10 @@ pub fn render_json(report: &CheckReport) -> String {
         .collect();
     serde_json::json!({
         "crates_scanned": report.crates_scanned,
-        "violations": report.violations.len(),
-        "baseline": report.baseline,
-        "new_violations": news,
+       "violations": report.violations.len(),
+       "baseline": report.baseline,
+        "baseline_seeded": report.baseline_seeded,
+       "new_violations": news,
         "lint": "delegated",
         "tier1": "delegated",
         "tests": crate::test_guard::render_json(&report.tests),
@@ -260,6 +286,13 @@ mod tests {
         dir
     }
 
+    /// 首拍场景:同一 fixture 但基线文件缺失(首拍路径 M-1 行为)。
+    fn fixture_without_baseline() -> std::path::PathBuf {
+        let dir = fixture();
+        std::fs::remove_file(dir.join(".forma/check-baseline.json")).unwrap();
+        dir
+    }
+
     #[test]
     fn baseline_admits_existing_debt() {
         let dir = fixture();
@@ -325,6 +358,59 @@ mod tests {
         for field in ["crates_scanned", "violations", "baseline", "lint", "tier1"] {
             assert!(json.contains(field), "missing {field}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn first_shoot_requires_explicit_baseline_consent() {
+        let dir = fixture_without_baseline();
+        // 工作树追加一条未提交违例(forma-render 不在许可表):首拍可见 1 条现存违例。
+        let manifest = dir.join("crates/forma-layout/Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}forma-render = {{}}\n")).unwrap();
+
+        let Err(err) = run_check(&dir, &CheckConfig::default()) else {
+            panic!("first shoot without consent must fail");
+        };
+        assert!(err.message.contains("--write-baseline"), "{}", err.message);
+        assert!(
+            !dir.join(".forma/check-baseline.json").exists(),
+            "baseline must not be written without consent"
+        );
+
+        // 显式同意后播种:当前全部违例(forma-text + forma-render)收编为存量债。
+        let config = CheckConfig {
+            write_baseline: true,
+            ..CheckConfig::default()
+        };
+        let report = run_check(&dir, &config).unwrap();
+        assert!(report.baseline_seeded);
+        assert_eq!(report.baseline, 2);
+        assert!(report.new_violations.is_empty());
+        assert!(render(&report).contains("baseline: seeded 2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_diff_base_is_head_not_index() {
+        let dir = fixture();
+        // 只暂存、未提交的违例:缺省口径必须与 HEAD 对比;
+        // 旧实现比工作树 vs 暂存区 → diff 为空 → scanned 0 → 假阴性 clean(M-1)。
+        let manifest = dir.join("crates/forma-layout/Cargo.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, format!("{text}forma-render = {{}}\n")).unwrap();
+        let _ = Command::new("git")
+            .args(["-C", dir.to_str().unwrap(), "add", "."])
+            .output();
+
+        let report = run_check(&dir, &CheckConfig::default()).unwrap();
+        assert!(
+            report.crates_scanned >= 1,
+            "scanned: {}",
+            report.crates_scanned
+        );
+        assert_eq!(report.new_violations.len(), 1);
+        assert_eq!(report.exit_code(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

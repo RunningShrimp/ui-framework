@@ -1321,12 +1321,17 @@ fn parse_check<'a>(
                 config.base = Some(raw.to_owned());
             }
             "--json" => config.json = true,
-            "--fast" | "--mode" => {
-                // 形参旗标:M1 只有 fast/diff 一档,出现即接受。
-                if flag == "--mode" {
-                    let Some(_) = flags.pop_front() else {
-                        return Err(CliError::usage("--mode needs a value"));
-                    };
+            "--write-baseline" => config.write_baseline = true,
+            "--fast" => {}
+            "--mode" => {
+                // M-1 修订:--mode 必须是已知值;M1 只有 fast 一档,其余拒绝(旧实现收下后丢弃)。
+                let Some(value) = flags.pop_front() else {
+                    return Err(CliError::usage("--mode needs a value"));
+                };
+                if value != "fast" {
+                    return Err(CliError::usage(&format!(
+                        "unknown --mode {value} (only 'fast' is supported)"
+                    )));
                 }
             }
             other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
@@ -2578,6 +2583,34 @@ mod tests {
             panic!("expected Check");
         };
         assert_eq!(config.base.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn parse_check_rejects_unknown_mode_value() {
+        let Err(err) = parse(&words(&["check", "--fast", "--mode", "diff"])) else {
+            panic!("unknown --mode rejected");
+        };
+        assert!(err.message.contains("only 'fast'"), "{}", err.message);
+        let Invocation {
+            command: Command::Check(config),
+            ..
+        } = parse(&words(&["check", "--mode", "fast"])).expect("fast accepted")
+        else {
+            panic!("expected Check");
+        };
+        assert!(!config.write_baseline);
+    }
+
+    #[test]
+    fn parse_check_write_baseline_flag_sets_consent() {
+        let Invocation {
+            command: Command::Check(config),
+            ..
+        } = parse(&words(&["check", "--write-baseline"])).expect("parse check")
+        else {
+            panic!("expected Check");
+        };
+        assert!(config.write_baseline);
     }
 
     #[test]

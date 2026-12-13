@@ -26,3 +26,14 @@
 ## 4. 非目标
 
 Lint 规则内联执行、Tier 1 cargo test 内嵌、TS 面扫描、`--mode full`(M2+)。
+
+## 5. M-1 修订(2026-12-13,评审 REVIEW-2026-12-13 §3 M-1)
+
+评审实证三处假阴性源头,本次全部收口:
+
+1. **首拍静默收编 → `--write-baseline` 显式同意**:基线缺失且存在违例时,`run_check` 拒绝(`check baseline missing (…): N current violation(s) would be silently admitted as debt; rerun with --write-baseline to seed it`,usage exit 1),不再把现存违例静默写成基线;`--write-baseline` 后播种并在输出加 `baseline: seeded N violation(s) as debt (--write-baseline)` 行、`--json` 增 `baseline_seeded`。零违例首拍仍静默播种空基线(诚实 bootstrap,无收编风险)。
+2. **缺省 diff 基准改 HEAD**:`changed_crates` 无 `--base` 时显式传 `HEAD`(暂存与未暂存都算变更)——旧行为只比工作树 vs 暂存区,`git add` 之后 diff 为空 → scanned 0 → 假阴性 clean,与 §1「缺省 HEAD」注释矛盾。
+3. **`--mode` 拒绝未知值**:解析只接受 `fast`(出现即接受但值收下丢弃 → 现按值校验,`unknown --mode <v> (only 'fast' is supported)` usage 拒绝)。
+4. **render 措辞修正**(顺手,同文件历史缺陷):clean 行原把**总违例数**误标为 "new violation(s)",改为 `check: clean (N new violation(s); M admitted as baseline debt)`,N 恒为真实新增数。
+
+`CheckConfig` 增 `write_baseline: bool`;`CheckReport` 增 `baseline_seeded: bool`。测试新增:首拍需显式同意(拒绝且基线文件不落盘)、consent 后播种、缺省 HEAD 口径(仅暂存的违例仍被抓,exit 2)、`--mode` 拒绝/接受、`--write-baseline` 解析。e2e 重放(真实仓库克隆):首拍拒绝 exit 1 → `--write-baseline` 播种 1 条 → `--mode diff` 拒绝 → 仅暂存场景 scanned 含该 crate(旧实现为 0)。
