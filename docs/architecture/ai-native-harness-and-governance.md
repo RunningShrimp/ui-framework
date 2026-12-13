@@ -126,11 +126,11 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 | :--- | :--- | :--- | :--- |
 | `crates/forma-harness` | L6 Harness 控制面 | `forma-kernel`（只读/事务接口）、`forma-ax` | 会话状态机、观察折叠器、步数/预算熔断、三级检查点编排、升级简报生成 |
 | `forma-harness::arch_gate`（经 `forma-cli arch-lint/check` 子命令暴露） | L6 静态门禁 | 独立静态分析，零渲染依赖 | `--mode diff / audit` 架构拓扑检查、垂直切片隔离、棘轮基线比对与收紧 |
-| `forma-cli` 无头子命令（`test` / `suite`）+ `forma-harness` 语义检查 | L6 测试引擎 | `forma-kernel`、`forma-layout`、`forma-text`、`forma-render`（`vello_cpu`）、`forma-design` | 无头行为测试运行器、`MockOsShellBridge`、四轴矩阵仿真与 `EI-01~08` 断言器 |
-| `crates/forma-ax`（扩展） | L6 运行态协议 | `forma-kernel`（只读视图 + 受限 `ActionDispatcher`） | 应用内嵌 MCP Server、`@eN` 紧凑快照/Diff、UI-as-API、A2UI 沙箱与 HITL 审批盾 |
-| `crates/forma-cli`（扩展） | L6 无头 CLI | `forma-harness`、`forma-ax` | 统一 `forma` 无头子命令分发、锁文件 `llms.txt` 生成与 CI 退出码封装 |
+| `crates/forma-ax`（扩展） | L6 运行态协议 | `forma-kernel`（只读视图 + 受限 `ActionDispatcher`）、`forma-layout`/`forma-text`/`forma-design`/`forma-render`/`forma-engine`（快照渲染只读面，dev 含 `forma-rust-dsl`；ADR-015） | 应用内嵌 MCP Server、`@eN` 紧凑快照/Diff、UI-as-API、A2UI 沙箱与 HITL 审批盾 |
+| `crates/forma-cli`（无头 CLI + `test`/`suite` 子命令，经 `forma-harness` 语义检查；ADR-015 两行合一） | L6 无头 CLI 与测试引擎 | `forma-harness`、`forma-ax`、`forma-engine`、`forma-kernel`、`forma-layout`、`forma-render` | 统一 `forma` 无头子命令分发、锁文件 `llms.txt` 生成与 CI 退出码封装 |
 | `packages/@formaui/lint` | TS 静态插件 | Oxlint 插件 API + Rust 单源生成的 Token/原语 Schema | Forma-TS 内环 `< 150 ms` 语义原语、Token、无障碍与切片导入规则校验 |
 
+> 勘误（2026-12-13，评审 M-4/M-5，ADR-015）：依赖面按「表即现实」全量枚举进 `forma-harness::arch_gate` 对拍表；`forma-ax` 全栈只读视图与 `forma-cli` 直依 `forma-engine` 为溯源豁免，外部依赖增补见 `docs/design/DEPENDENCY-REGISTRY.md`。
 ### 1.4 五步自治控制闭环与“最后再并行”铁律
 
 所有通过 FormaUI Harness 执行的自治研发任务，严格受控于确定性有限状态机——**Constrain（约束）→ Inform（告知）→ Verify（验证）→ Correct（修正）→ Escalate（有界升级）**：

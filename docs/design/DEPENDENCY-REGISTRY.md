@@ -10,13 +10,17 @@
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
 | `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 复用 render::encode_png) |
-| `wasm-bindgen` / `web-sys` / `js-sys` | forma-shell-web | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
+| `wasm-bindgen` / `web-sys` / `js-sys` | forma-shell-web / forma-shell-web-demo | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
 | `objc2-quartz-core` | forma-shell-native-macos | E-M12j:背景视图圆角(CALayer.cornerRadius),仅 macOS 目标编译;ADR-008 受控 `unsafe` 破例区 |
 | `windows-sys` | forma-shell-native-win32 | ADR-008:Win32 原生窗口后端(仅 `cfg(windows)` 编译;非 Windows 目标空壳),与 native-macos 同级受控 `unsafe` 破例 |
 | `serde` / `serde_json` | forma-harness | ai-native §5.2 Level C:任务租约与状态机持久化(`.forma/harness-state.json`,原子写),纯 Rust 无 FFI;仅 L6 层引入,kernel 红线不动 |
 | `serde` | forma-runtime-ts | ADR-004 + ai-native §2.3:`createNode` 的 JSON props 解码与工具参数序列化(derive,纯 Rust) |
 | `serde` / `serde_json` | forma-cli | ai-native §2.4 `forma bench --gate --json` + §2.5 `FormaDiagnosticEnvelope` 诊断信封的编解码(基线棘轮读上一轮输出),纯 Rust 无 FFI;仅 L6 CLI 层引入,kernel 红线不动(H-M4) |
 
+| `syn` | forma-harness | ai-native §5.2:Harness 语义检查对 `.rs` 测试清单/断言做 AST 抽取,纯 Rust 无 FFI;仅 L6 层引入(ADR-015) |
+| `rquickjs` | forma-runtime-ts | ADR-004 + ai-native §2.3:Forma-TS 行为仿真 JS 执行器(QuickJS 纯 Rust 绑定);仅 runtime 层引入,kernel 红线不动(ADR-015) |
+| `serde_json` | forma-runtime-ts | ai-native §2.3:JS 执行器输入/输出信封 JSON 编解码;仅 runtime 层引入(ADR-015) |
+| `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-shell-native-macos | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008 受控 `unsafe` 破例区(ADR-015 补登记) |
 ## 目录速览
 
 `docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 实现

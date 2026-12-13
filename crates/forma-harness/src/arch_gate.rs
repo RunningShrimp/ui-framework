@@ -58,23 +58,137 @@ pub fn violation_fingerprint(rule: &str, crate_name: &str, dep: &str) -> String 
 
 /// 红线 1/2 三层的允许外部依赖(AGENTS.md 外部依赖登记表)。
 pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
+    // M-5(ADR-015):全 19 crate 外部依赖对拍表,与 docs/design/DEPENDENCY-REGISTRY.md
+    // 同步维护;新增依赖必须先改登记文档与本表,否则 arch-lint exit 2。
     match crate_name {
-        "forma-kernel" => Some(&[]),
+        "forma-kernel"
+        | "forma-design"
+        | "forma-engine"
+        | "forma-parity"
+        | "forma-rust-dsl"
+        | "forma-shell"
+        | "forma-shell-native"
+        | "forma-shell-native-android" => Some(&[]),
         "forma-layout" => Some(&["taffy"]),
         "forma-text" => Some(&["parley", "ttf-parser"]),
-        "forma-design" => Some(&[]),
         "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
-        "forma-engine" => Some(&[]),
+        "forma-runtime-ts" => Some(&["rquickjs", "serde", "serde_json"]),
+        "forma-ax" => Some(&["serde_json"]),
+        "forma-cli" => Some(&["serde", "serde_json"]),
+        "forma-harness" => Some(&["serde", "serde_json", "syn"]),
+        "forma-shell-native-macos" => Some(&[
+            "objc2",
+            "objc2-app-kit",
+            "objc2-core-foundation",
+            "objc2-foundation",
+            "objc2-quartz-core",
+        ]),
+        "forma-shell-native-win32" => Some(&["windows-sys"]),
+        "forma-shell-web" | "forma-shell-web-demo" => Some(&["js-sys", "wasm-bindgen", "web-sys"]),
         _ => None,
     }
 }
 
 /// 红线 1/2/2b 的允许 path 依赖。
 pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
+    // M-4(ADR-015):全 19 crate path 依赖对拍表(含 dev-dependencies;与实然
+    // Cargo.toml 一致)。forma-ax 全栈只读视图与 forma-cli 编排直依为 ADR-015
+    // 溯源豁免;方向一律自下而上,kernel 红线不动。
     match crate_name {
         "forma-kernel" => Some(&[]),
-        "forma-layout" | "forma-text" | "forma-design" | "forma-render" => Some(&["forma-kernel"]),
+        "forma-design" | "forma-layout" | "forma-text" | "forma-render" => Some(&["forma-kernel"]),
         "forma-engine" => Some(&["forma-kernel", "forma-layout", "forma-text"]),
+        "forma-runtime-ts" => Some(&[
+            "forma-design",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-text",
+        ]),
+        "forma-rust-dsl" => Some(&[
+            "forma-ax",
+            "forma-design",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+        ]),
+        "forma-parity" => Some(&[
+            "forma-design",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-runtime-ts",
+            "forma-rust-dsl",
+            "forma-text",
+        ]),
+        "forma-ax" => Some(&[
+            "forma-design",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-rust-dsl",
+            "forma-text",
+        ]),
+        "forma-harness" => Some(&["forma-kernel"]),
+        "forma-cli" => Some(&[
+            "forma-ax",
+            "forma-engine",
+            "forma-harness",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+        ]),
+        "forma-shell" => Some(&[
+            "forma-design",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-text",
+        ]),
+        "forma-shell-native" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-rust-dsl",
+            "forma-shell",
+        ]),
+        "forma-shell-native-android" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-shell",
+            "forma-shell-native",
+        ]),
+        "forma-shell-native-macos" | "forma-shell-native-win32" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-rust-dsl",
+            "forma-shell",
+            "forma-shell-native",
+        ]),
+        "forma-shell-web" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-shell",
+        ]),
+        "forma-shell-web-demo" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-rust-dsl",
+            "forma-shell",
+            "forma-shell-web",
+        ]),
         _ => None,
     }
 }
@@ -178,7 +292,8 @@ pub fn dependency_names(manifest: &Path) -> Vec<String> {
     deps
 }
 
-/// 校验单个 crate;`None` 白名单 = L6,M1 不校验。
+/// 校验单个 crate(ADR-015 后覆盖全 19 crate);`None` = 未登记新 crate,
+/// 跳过对拍并进 unlinted 通道显式报告(新 crate 逃逸警报)。
 pub fn lint_crate(crate_name: &str, manifest: &Path) -> Vec<Violation> {
     let Some(path_allow) = allowed_path_deps(crate_name) else {
         return Vec::new();
@@ -472,6 +587,53 @@ mod tests {
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert_eq!(violations[0].dep, "windows-sys");
         assert_eq!(violations[0].rule, "external-registry");
+    }
+
+    // M-4(PHASE-8-DEPSURFACE-GATE-M2/ADR-015):forma-ax path 依赖表外即违例,
+    // 不再因整 crate 逃逸对拍而静默。
+    #[test]
+    fn forma_ax_unknown_path_dep_is_a_violation() {
+        let dir =
+            std::env::temp_dir().join(format!("forma-arch-gate-ax-path-{}", std::process::id(),));
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-ax\"\n\n[dependencies]\nforma-harness = { path = \"../forma-harness\" }\n",
+        );
+        let violations = lint_crate("forma-ax", &manifest);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].dep, "forma-harness");
+        assert_eq!(violations[0].rule, "red-1/2/2b");
+    }
+
+    // M-5(同上):外部依赖按宿主 crate 对拍——syn 只允许挂在 forma-harness,
+    // 挂到 runtime-ts 必须报 external-registry。
+    #[test]
+    fn external_dep_registered_only_for_its_host_is_a_violation_elsewhere() {
+        let dir =
+            std::env::temp_dir().join(format!("forma-arch-gate-ext-host-{}", std::process::id(),));
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-runtime-ts\"\n\n[dependencies]\nsyn = \"2\"\n",
+        );
+        let violations = lint_crate("forma-runtime-ts", &manifest);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].dep, "syn");
+        assert_eq!(violations[0].rule, "external-registry");
+    }
+
+    // M-4/M-5 防回归锚:真实 forma-ax/forma-cli manifest 必须通过全量对拍
+    // (ADR-015 溯源豁免集;依赖面一旦漂移即红)。
+    #[test]
+    fn forma_ax_and_cli_real_manifests_pass_full_surface_gate() {
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (crate_name, dir) in [("forma-ax", "forma-ax"), ("forma-cli", "forma-cli")] {
+            let manifest = workspace.join("crates").join(dir).join("Cargo.toml");
+            let violations = lint_crate(crate_name, &manifest);
+            assert!(
+                violations.is_empty(),
+                "real {crate_name} manifest must pass full-surface gate: {violations:?}"
+            );
+        }
     }
 
     #[test]
