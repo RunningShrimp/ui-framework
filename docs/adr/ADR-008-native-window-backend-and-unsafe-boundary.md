@@ -41,3 +41,15 @@
 - `forma-shell` 保持零 unsafe、零平台依赖；平台 crate 依赖 `forma-shell` + `forma-shell-native` + `forma-engine`，禁止被 L2/L6 反向依赖（仅组合根/示例使用）。
 - CI 新增：`cargo test -p forma-shell-native`（翻译器/调度器全绿）+ `cargo build -p forma-shell-cocoa`（macOS 本机）。
 - 未做真实窗口前，Web 后端仍是端到端主验证路径；原生窗口接入不阻塞 Web 路径的回归。
+
+---
+
+## 修订留痕(2026-12-13,评审 B-4 追认与纪律收紧)
+
+实际落地与 §2.2 原规划存在两处偏移,本节追认并立纪律:
+
+1. **平台 crate 命名**:`forma-shell-cocoa/win32/linux` 未启用,实际平台后端为 `forma-shell-native-macos` / `forma-shell-native-win32` / `forma-shell-native-android`(见 crates/ 目录)。
+2. **unsafe 破例粒度**:§2.2 原文为「仅在这些 crate 的 `ffi.rs` 模块内允许 unsafe」;实际实现为**平台后端 crate 整体破例**(`Cargo.toml [lints.rust] unsafe_code = "allow"`,android 侧 `lib.rs:15` crate 属性同款并已注 ADR-008)。本修订**追认 crate 级破例**:平台后端 crate 本身即 FFI 边界,等价于原规划的「整个 crate 是一个 ffi.rs」;红线不变量保留——公开 API 仍是安全函数、unsafe 不泄漏到类型签名、kernel/layout/text/design/render/engine/ax 永不允许 unsafe。
+3. **落点纪律(新增)**:每个 `unsafe` 块必须附 OS 契约注释;unsafe 只允许出现在平台绑定模块(`ffi` / `surface` / `event` / `window`),平台 crate 内的业务逻辑模块仍禁止。
+4. **已知执行缺口(如实登记)**:crate 级 allow 无法机械拦截「新增 unsafe 落点漂移」(评审 B-4 指出)。收口方案为 forma-harness 静态检查「unsafe 落点白名单」(per-crate per-module 清单),登记批次6(M-4/M-5 依赖面同批),批次0 不改代码。
+

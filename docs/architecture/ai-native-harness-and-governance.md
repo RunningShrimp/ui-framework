@@ -120,13 +120,15 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 
 **新增工具链 Crate 与既有 Monorepo 依赖边界对齐**：
 
+> 勘误（2026-12-13，评审 M-7）：`crates/forma-arch-lint`、`crates/forma-test` 为规划期独立 crate 名，从未落地；实际落点为 `forma-harness` 静态门禁（`arch_gate` 模块）与 `forma-cli` 无头子命令（`arch-lint` / `check` / `test` / `suite`）。下表已按实际落点更正；正文其余处（含 §2.3 架构图、Phase 交付清单）出现 `forma-arch-lint` / `forma-test` 字样一律按本勘误读作实际落点。
+
 | 新增/扩展包 | 所属层级 | 允许依赖范围 | 核心职责 |
 | :--- | :--- | :--- | :--- |
 | `crates/forma-harness` | L6 Harness 控制面 | `forma-kernel`（只读/事务接口）、`forma-ax` | 会话状态机、观察折叠器、步数/预算熔断、三级检查点编排、升级简报生成 |
-| `crates/forma-arch-lint` | L6 静态门禁 | 独立静态分析（`syn`/`oxc_parser`/`petgraph`），零渲染依赖 | `--mode diff / audit` 架构拓扑检查、垂直切片隔离、棘轮基线比对与收紧 |
-| `crates/forma-test` | L6 测试引擎 | `forma-kernel`、`forma-layout`、`forma-text`、`forma-render`（`vello_cpu`）、`forma-design` | 无头行为测试运行器、`MockOsShellBridge`、四轴矩阵仿真与 `EI-01~08` 断言器 |
+| `forma-harness::arch_gate`（经 `forma-cli arch-lint/check` 子命令暴露） | L6 静态门禁 | 独立静态分析，零渲染依赖 | `--mode diff / audit` 架构拓扑检查、垂直切片隔离、棘轮基线比对与收紧 |
+| `forma-cli` 无头子命令（`test` / `suite`）+ `forma-harness` 语义检查 | L6 测试引擎 | `forma-kernel`、`forma-layout`、`forma-text`、`forma-render`（`vello_cpu`）、`forma-design` | 无头行为测试运行器、`MockOsShellBridge`、四轴矩阵仿真与 `EI-01~08` 断言器 |
 | `crates/forma-ax`（扩展） | L6 运行态协议 | `forma-kernel`（只读视图 + 受限 `ActionDispatcher`） | 应用内嵌 MCP Server、`@eN` 紧凑快照/Diff、UI-as-API、A2UI 沙箱与 HITL 审批盾 |
-| `crates/forma-cli`（扩展） | L6 无头 CLI | `forma-harness`、`forma-arch-lint`、`forma-test`、`forma-ax` | 统一 `forma` 无头子命令分发、锁文件 `llms.txt` 生成与 CI 退出码封装 |
+| `crates/forma-cli`（扩展） | L6 无头 CLI | `forma-harness`、`forma-ax` | 统一 `forma` 无头子命令分发、锁文件 `llms.txt` 生成与 CI 退出码封装 |
 | `packages/@formaui/lint` | TS 静态插件 | Oxlint 插件 API + Rust 单源生成的 Token/原语 Schema | Forma-TS 内环 `< 150 ms` 语义原语、Token、无障碍与切片导入规则校验 |
 
 ### 1.4 五步自治控制闭环与“最后再并行”铁律

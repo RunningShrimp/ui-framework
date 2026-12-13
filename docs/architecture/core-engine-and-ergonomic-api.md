@@ -355,7 +355,7 @@ bitflags::bitflags! {
 **关键工程设计要点**：
 - **借鉴 Impeller 的“零着色器编译抖动”铁律**：Vello 的 Sparse Strips 架构天然仅需极少数固定通用管线（非 Skia 式按滤镜/混合模式组合爆炸式动态拼装着色器）。FormaUI 在构建期通过 `naga` 完成全量 WGSL 静态编译校验，首次启动加载持久化 `wgpu::PipelineCache`，彻底杜绝运行期首帧 50–200ms 编译卡顿。
 - **跨硬件兼容性兜底**：传统纯 Compute Shader 方案（早期全 GPU Vello）在老旧集成显卡、WebGL/GLES 与部分低端 Android GPU 上易受 Workgroup 限制；采用 **Vello Sparse Strips（`vello_gpu` / `vello_cpu` 双栈同源）**，既获得现代 GPU 的 120 FPS 吞吐，又能无痛兼容中低端硬件与无 GPU Docker 容器。
-- **一等公民 Headless 离屏渲染**：`forma-render` 将 `HeadlessBackend` 置于与 `WgpuSurfaceBackend` 完全同等的地位，且每次 PR 在纯 Linux CI 容器中验证 GPU/CPU 两条路径的像素一致性容差（Perceptual SSIM ≥ 0.995），确保 AI Agent 在无显示器沙箱里看到的画面与真实桌面高度一致。
+- **一等公民 Headless 离屏渲染**：`forma-render` 将 `HeadlessBackend` 置于与 `WgpuSurfaceBackend` 完全同等的地位，确保 AI Agent 在无显示器沙箱里看到的画面与真实桌面一致。GPU/CPU 像素一致性（SSIM ≥ 0.995）属有 GPU 宿主的夜间/人工验证通道，**不进 PR 回归门禁**——PR 门禁只验 `cargo check -p forma-render --features gpu` 编译线（ADR-011 §4）。〔2026-12-13 评审 M-7 勘误：原文「每次 PR 验证像素一致性」与 ADR-011 冲突，以 ADR-011 为准。〕
 
 ---
 
@@ -818,11 +818,14 @@ tools:
 | ADR 编号 | 决策主题 | 最终选型 | 放弃方案及否决原因 |
 | :--- | :--- | :--- | :--- |
 | **ADR-001** | 内核组织形态 | 极薄微内核（`forma-kernel < 15k LOC`）+ 6 大可插拔子系统 | 大单体耦合架构：测试缓慢、平台与渲染互相渗透、AI 上下文难以局部隔离 |
-| **ADR-002** | 引擎与业务语言 | **Rust 引擎（Flat Rust 约束）+ 无 WebView 同构双前端（Forma-TS / Forma-Rust）** | 私有模板 DSL（LLM 语料冷启动 + LSP 黑洞）；WebView 混合（包体/内存/渲染割裂）；仅允许纯 Rust 写业务（高频 UI 迭代编译慢 1.4–2.6× 且流失 TS 语料红利） |
-| **ADR-003** | 响应与树模型 | Glitch-Free Push-Pull Signals DAG + SoA 保留树（稳定 `NodeId`） | Virtual DOM（更新成本耦合树规模）；纯 IMGUI（无稳定 `NodeId`，破坏无障碍树与 MCP 引用） |
-| **ADR-004** | 布局与排版底座 | Taffy（Block/Flex/Grid）+ Parley/HarfBuzz（两级缓存 + 异步字体） | Yoga（缺失 CSS Grid）；裸 HarfBuzz 自研全套排版（重复造轮子周期不可控） |
-| **ADR-005** | 图形与无头后端 | `wgpu` + `Vello Sparse Strips`（`vello_gpu` / `vello_cpu` 双栈） | 传统 Skia GPU（JIT 着色器编译首帧卡顿）；纯 Compute-only 管线（老旧 GPU/无头容器兼容性差） |
-| **ADR-006** | AI 交互与安全治理 | 应用内嵌 MCP + 紧凑 `@eN` Diff + UI-as-API（WebMCP）+ A2UI 沙箱 + 不可绕过 HITL | 外部 IDE 外挂代理（CI 无头环境断链）；全量树倾倒（Token 爆炸）；运行期 eval 生成脚本（高危安全漏洞） |
+| **ADR-002** | 语义原语与平台 DLP | **语义原语 × 平台 DLP × 八大人体工学不变量**；同构双前端（Forma-TS / Forma-Rust）承接同一语义层 | 私有模板 DSL（LLM 语料冷启动 + LSP 黑洞）；WebView 混合（包体/内存/渲染割裂）；每端各写一套语义层（双实现漂移） |
+| **ADR-003** | AI Harness 与行为优先验证 | AI-Native Harness 控制面 + 行为优先无头测试引擎（先行为后像素） | 像素比对作主门禁（脆、慢、无法归因）；全量树倾倒（Token 爆炸） |
+| **ADR-004** | 移动与鸿蒙全场景 | 移动端零 JIT / 16KB 页对齐合规 + 鸿蒙移动/PC 双形态全场景架构 | WebView 套壳（内存/合规不可控）；为鸿蒙另起私有内核（双内核漂移） |
+| **ADR-005** | 帧循环与引擎 crate | `forma-engine`（L2）收口 kernel+layout+text，8 阶段确定性帧循环 | 渲染/布局/文本各自为政（帧序不确定）；引擎直连 L6 与前端（依赖倒挂） |
+| **ADR-006** | forma-ax 工具面 | 应用内嵌 MCP Server + 紧凑 `@eN` Diff + UI-as-API + A2UI 沙箱 + 不可绕过 HITL | 外部 IDE 外挂代理（CI 无头环境断链）；全量树倾倒（Token 爆炸）；运行期 eval 生成脚本（高危安全漏洞） |
+| **ADR-011** | 图形与无头后端 | `wgpu` + `Vello Sparse Strips`（`vello_gpu` / `vello_cpu` 双栈）；GPU 像素对拍不进回归门禁 | 传统 Skia GPU（JIT 着色器编译首帧卡顿）；纯 Compute-only 管线（老旧 GPU/无头容器兼容性差） |
+
+> 勘误（2026-12-13，评审 M-7）：本表原将 ADR-002~006 的主题错排为引擎/响应式/布局/图形/治理（编号与主题错位），已按 `docs/adr/` 实际决策重排，并补入 ADR-011 行；完整决策清单以 `docs/adr/` 为准（另含 ADR-007 overflow/clip/scroll、ADR-008 原生窗口与 unsafe 边界、ADR-009/010 AccessKit、ADR-012 测试水位反作弊门、ADR-013 响应式句柄豁免等）。
 
 ### 8.2 全架构量化验收红线总表
 
@@ -843,7 +846,7 @@ tools:
 
 - **Phase 1 — 微内核与确定性渲染骨架（M1–M3）**：
   - 交付 `forma-kernel`（`NodeId` / Signals DAG / 8 阶段调度 / Checkpoints）、`forma-layout`（Taffy + `ContentClamp`）、`forma-text`（Parley + 两级缓存）、`forma-render`（`wgpu` + `Vello Sparse Strips` + `vello_cpu` Headless）。
-  - 验收门禁：无显示器 Docker 容器内跑通 `forma bench --gate`（10,000 项虚拟列表 120 FPS、冷启动 `< 150 ms`、内存 `< 20 MB`）。
+  - 验收门禁：无显示器 Docker 容器内跑通 `forma bench --gate`（10,000 项虚拟列表 120 FPS、冷启动 `< 150 ms`、内存 `< 20 MB`（bench 加载态口径：10,000 项虚拟列表加载完成时的进程 RSS；与红线表「单窗口空闲 RSS」为不同场景，两值并存不冲突））。
 - **Phase 2 — 同构双前端、OS 壳层与首批 DLP（M4–M6）**：
   - 交付 `forma-shell`（macOS / Windows / Linux Wayland `OsShellBridge` + AccessKit）、`forma-design`（16+ 核心语义原语 + 四轴自适应 + `dlp-apple-liquid-glass` & `dlp-windows-fluent2`）、`forma-runtime-ts`（QuickJS-NG 无 WebView 宿主 + `< 80 ms` 热重载）与 `forma-rust-dsl`。
   - 验收门禁：同一份任务设置页在 macOS 27 与 Win11 上通过原生材质、菜单/按键顺序与 `EI-01 ~ EI-04` 自动检查。

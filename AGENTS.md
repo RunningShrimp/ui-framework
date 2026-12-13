@@ -1,7 +1,7 @@
 # FormaUI Repository Agent Contract (≤ 3,000 chars, ai-native §7.2)
 
 FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 UI 框架。
-真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…012);实现级设计:`docs/design/`。
+真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…013);实现级设计:`docs/design/`。
 改动本文件或规范常量,必须先改 `docs/architecture/` 并走 ADR,再动代码。
 
 ## 1. Mandatory 4-Step Workflow
@@ -15,7 +15,7 @@ FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 
 
 - **Kernel DAG(红线 1/2/2b)**:`forma-kernel` 零外部依赖(仅 core+alloc;`std` 仅 panic 隔离),不依赖 sibling crate;layout/text/design/render 仅依赖 kernel、彼此禁依赖;`forma-engine`(L2)收口 kernel+layout+text(ADR-005),禁依赖 L6 与前端。
 - **No unsafe/no-panic**:全 workspace `unsafe_code = deny`(ADR-008 受控破例区除外);库代码禁 `unwrap/expect`(clippy deny);错误统一 `forma_kernel::FormaError`。
-- **Flat Rust API(红线 4)**:公共句柄一律 `Copy` 代际句柄(NodeId);公共 API 禁返回借用生命周期、禁 `<'a>` 借用迭代器。
+- **Flat Rust API(红线 4)**:场景/渲染树公共句柄一律 `Copy` 代际句柄(NodeId);响应式句柄(Signal/Memo/Effect/Owner)按 ADR-013 豁免(Clone 非 Copy、生命周期受管);公共 API 禁返回借用生命周期、禁 `<'a>` 借用迭代器。
 - **Constants are guardrails(红线 5)**:`MAX_REACTIVE_DEPTH=64`、`MAX_LAYOUT_PASSES=4`、`LAYOUT_HYSTERESIS_DP=4.0`、DirtyFlags 位定义——改前先改规范并走 ADR。
 - **Frame-loop invariants(core-engine §4.1)**:P1 菱形依赖仅算一次,单帧重入 ≤64,闭环写入熔断 `ReactiveCycleDetected`;P3 起布局到帧末禁写业务 Signal、布局期禁增删节点;单帧重排 ≤4 轮、迟滞 ±4dp;交互节点必带 Role + 非空 AccessibleName。
 - **Dependency registry**:新增外部依赖必须先登记到 `docs/design/DEPENDENCY-REGISTRY.md` 并同步 `forma-harness/src/arch_gate.rs::allowed_externals` 静态对拍表;kernel 现状零依赖。
