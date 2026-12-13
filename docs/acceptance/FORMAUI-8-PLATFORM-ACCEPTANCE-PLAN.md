@@ -198,7 +198,7 @@
 | E3 | 壳层补齐：iOS、鸿蒙（移动+PC）、Linux 桌面 | — | ❌ 缺 3（K4） |
 | E4 | macOS / Win32 / Android 从类型级升到运行级（真机或模拟器 CI） | E3 | ❌ 仅类型级（K5） |
 | E5 | 组件层：24 原语可实例化 + CollectionView 虚拟化 | — | ❌ 未实现（K6） |
-| E6 | G1–G4 四道门落地为 CI 门禁（arch-lint 扩展 + 可复现构建校验 + 平台绑定探针） | E1 | ❌ 未实现 |
+| E6 | G1–G4 四道门落地为 CI 门禁（arch-lint 扩展 + 可复现构建校验 + 平台绑定探针） | E1 | ✅ 已实现（60c5517；G1 差异位置门 `arch-lint --gate g1 --path` + G3 平台绑定冻结期望表逐端对拍 `verify --platform all` 8/8 + G2 `scripts/reproducible-build.sh forma-kernel` 双跑哈希一致，均已入 gate 链与 CI；G4 像素/结构基线门（snapshot-a11y / capture --baseline）未建——现有 G1+G3 提供差异位置与差异可枚举探针，像素基线仍留 E8；2026-12-14 独立 Reviewer 复核：6 项 findings 全部修复（F2 drill 脏树守卫+跟踪态快照锚根修、F1 接线重放、F3 探针增补、F4 文案如实、F5 material 入表、F6 备案），门禁全绿） |
 | E7 | 阻断级风险关闭：治理门旁路、MCP HTTP 无鉴权、审计仅内存、门禁未上 CI | — | ❌ 未关闭（K7–K10） |
 | E8 | 验证工具齐备（见 §11） | E1–E6 | ❌ 多数需新建 |
 | E9 | 验收应用 P0 功能（F1–F13）实现完成 | E1–E5 | ❌ 未开始 |
@@ -295,14 +295,14 @@ evidence/<platform>/
 
 | 工具 | 用途 | 现状 |
 | :-- | :-- | :-- |
-| `forma arch-lint --gate g1` | 业务层平台标识符扫描（零容忍） | 需扩展（现仅红线 1/2/2b + 依赖登记） |
-| `forma verify --platform <p>` | 平台绑定探针：输出 DLP/导航/材质/解剖/快捷键/焦点环实际绑定 | 需新建 |
+| `forma arch-lint --gate g1` | 业务层平台标识符扫描（零容忍） | ✅ 已落地（platform_gate：NEEDLE 嗅探 + Cargo/npm 外部依赖对拍 + 探针语法;含 TARGET_OS_ 宏与 process.platform 运行时嗅探;违例 exit≠0） |
+| `forma verify --platform <p>` | 平台绑定探针：输出 DLP/导航/材质/解剖/快捷键/焦点环实际绑定 | ✅ 已新建（8 端冻结期望表逐值对拍含 material_tier;`--json` 证据包;G3 入 CI） |
 | `forma snapshot-a11y` | 导出 a11y 树快照供跨端结构等价对比 | 需新建（内核有 AccessKit 载荷） |
 | `forma capture --baseline` | 像素基线采集与 SSIM 对比 | 部分（`capture_frame` 有 PNG） |
 | `forma bench --gate`（入 CI） | 性能红线 + 棘轮 | 已有，未入 CI |
 | `forma audit`（入 CI，扩 EI-05/06/07） | 人体工学不变量 | 部分（缺 EI-05/06/07） |
 | 端上 E2E harness | 8 端真实输入/输入法/平台能力驱动（macOS/Win/Linux/鸿蒙/iOS/Android/Web） | 仅 Web（CDP） |
-| 可复现构建校验脚本 | 两次构建哈希比对 | 需新建 |
+| 可复现构建校验脚本 | 两次构建哈希比对 | ✅ 已新建（scripts/reproducible-build.sh,--locked + CARGO_INCREMENTAL=0,双跑哈希一致;单 crate 单机口径,同源/SBOM/签名未覆盖已备案） |
 | 审计导出与对账工具 | 审计记录导出、哈希链校验、与实际调用对账 | 需新建 |
 
 ---
