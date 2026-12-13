@@ -13,10 +13,10 @@ use forma_kernel::telemetry::{
     CacheRate, FRAME_BUCKET_BOUNDS_NS, PHASE_BUCKET_BOUNDS_NS, TELEMETRY_BUCKET_COUNT,
 };
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, AgentToolSpec, AxStates, BackendKind, CheckpointId,
-    ContrastMode, EventType, FormaError, FramePhase, HitlApprovalProof, InputSource, Key,
-    NodeArena, NodeId, PayloadValue, PixelBuffer, PointerPrecision, Rect, RenderBackend, RiskTier,
-    Role,
+    ActionIntent, AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolSpec, AxStates,
+    BackendKind, CheckpointId, ContrastMode, EventType, FormaError, FramePhase, HitlApprovalProof,
+    InputSource, Key, NodeArena, NodeId, PayloadValue, PixelBuffer, PointerPrecision, Rect,
+    RenderBackend, RiskTier, Role,
 };
 use forma_layout::{Point, Size};
 
@@ -32,10 +32,12 @@ use crate::{
 /// 不可信输出边界声明(治理规范 §2.2)。
 const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
 
-/// L1 内嵌 MCP 工具面:静态目录 + 确定性分发。
+/// L1 内嵌 MCP 工具面:静态目录 + 确定性分发 + 外部 provider 扩展(M-13)。
 pub struct AxServer {
     projector: CompactProjector,
     initialized: bool,
+    /// 外部扩展 provider:目录追加进 [`AxServer::tools`],未知工具经此兜底分发。
+    external: Vec<Box<dyn AgentToolProvider>>,
 }
 
 /// 经治理门执行的结果:业务值 + 审计序号 + 事务检查点证据(AX-M6b)。
@@ -56,6 +58,7 @@ impl AxServer {
         Self {
             projector: CompactProjector::default(),
             initialized: false,
+            external: Vec::new(),
         }
     }
 
@@ -65,7 +68,16 @@ impl AxServer {
         Self {
             projector: CompactProjector::default(),
             initialized: true,
+            external: Vec::new(),
         }
+    }
+
+    /// 挂载一个外部 `AgentToolProvider`(M-13):其目录追加进工具清单、
+    /// 调用作为未知工具的兜底分发落点。多次调用按顺序追加;同名工具先注册者生效。
+    #[must_use]
+    pub fn with_external_provider(mut self, provider: Box<dyn AgentToolProvider>) -> Self {
+        self.external.push(provider);
+        self
     }
 
     /// 会话是否已通过 `initialize` 握手(§2.2 MCP 生命周期)。
@@ -82,7 +94,7 @@ impl AxServer {
     /// 静态工具目录:每次从常量构造新 `Vec`,不读取任何运行态数据(§2.2)。
     #[must_use]
     pub fn tools(&self) -> Vec<AgentToolSpec> {
-        vec![
+        let mut specs = vec![
             tool_spec(
                 TOOL_INSPECT_TREE,
                 "Inspect the @eN compact semantic tree (interactive anchors + semantic containers). Pass root=\"@eN\" to publish one subtree.",
@@ -159,7 +171,11 @@ for reversal; ReversibleMutation.",
                 r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"}}}"#,
                 RiskTier::ReversibleMutation,
             ),
-        ]
+        ];
+        for provider in &self.external {
+            specs.extend(provider.list_tools());
+        }
+        specs
     }
 
     /// 分发一次工具调用。`payload` 必须是对象(`PayloadValue::Map`);无参调用传空 Map。
@@ -185,7 +201,7 @@ for reversal; ReversibleMutation.",
             TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
             TOOL_PATCH_NODES => patch_nodes(ctx, payload),
             TOOL_SET_ADAPTIVE_ENV => set_adaptive_env(ctx, payload),
-            other => Err(denied(format!("unknown tool `{other}`"))),
+            other => external_fallback(self, other, payload),
         }
     }
 
@@ -576,6 +592,32 @@ fn node_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<NodeId, FormaError> {
         .find(|entry| entry.eid == eid)
         .map(|entry| entry.node)
         .ok_or_else(|| denied(format!("compact anchor `@e{eid}` not found")))
+}
+
+/// 未知工具的外部 provider 兜底分发(M-13):命中目录即路由 `execute_tool`
+/// (审批透传 `None`——provider 内部按 `require_hitl_approval` 自行裁决);
+/// 仍落空维持 `denied`。
+fn external_fallback(
+    server: &mut AxServer,
+    tool: &str,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let call = AgentToolCall {
+        tool: tool.to_string(),
+        payload: payload.clone(),
+    };
+    for provider in &server.external {
+        if provider
+            .list_tools()
+            .iter()
+            .any(|spec| spec.name == call.tool)
+        {
+            return provider
+                .execute_tool(&call, None)
+                .map(|result| result.output);
+        }
+    }
+    Err(denied(format!("unknown tool `{tool}`")))
 }
 
 fn denied(reason: impl Into<String>) -> FormaError {
@@ -2069,10 +2111,13 @@ mod tests {
     use forma_design::tokens_to_resolved;
     use forma_engine::FrameEngine;
     use forma_kernel::{
-        ActionIntent, ColorRole, EventPhase, HitlLedger, InsertPos, NodeId, ReactiveGraph, Role,
+        ActionIntent, AgentToolResult, ColorRole, EventPhase, HitlLedger, InsertPos, NodeId,
+        ReactiveGraph, Role,
     };
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn viewport() -> forma_layout::Size<f32> {
         forma_layout::Size {
@@ -2117,6 +2162,84 @@ mod tests {
         )
     }
 
+    struct FakeExternal {
+        calls: Arc<AtomicU32>,
+    }
+
+    impl AgentToolProvider for FakeExternal {
+        fn list_tools(&self) -> Vec<AgentToolSpec> {
+            vec![AgentToolSpec {
+                name: String::from("forma/fake_external"),
+                description: String::from("fake external provider tool"),
+                input_schema: String::from("{}"),
+                risk_tier: RiskTier::ReadOnly,
+            }]
+        }
+
+        fn execute_tool(
+            &self,
+            call: &AgentToolCall,
+            _approval: Option<HitlApprovalProof>,
+        ) -> Result<AgentToolResult, FormaError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentToolResult {
+                output: PayloadValue::Str(format!("ran:{}", call.tool)),
+            })
+        }
+    }
+
+    #[test]
+    fn external_provider_tools_appended_to_catalog() {
+        let server = AxServer::new();
+        assert!(
+            !server
+                .tools()
+                .iter()
+                .any(|t| t.name == "forma/fake_external")
+        );
+        let server = server.with_external_provider(Box::new(FakeExternal {
+            calls: Arc::new(AtomicU32::new(0)),
+        }));
+        assert!(
+            server
+                .tools()
+                .iter()
+                .any(|t| t.name == "forma/fake_external")
+        );
+        assert!(server.tools().iter().any(|t| t.name == TOOL_INSPECT_TREE));
+    }
+
+    #[test]
+    fn external_provider_call_routes_and_unknown_still_denied() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let mut server = AxServer::new().with_external_provider(Box::new(FakeExternal {
+            calls: calls.clone(),
+        }));
+        let mut engine = FrameEngine::new(viewport());
+        let (root, _) = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let payload = PayloadValue::Map(BTreeMap::new());
+        let out = server
+            .call(&mut ctx, "forma/fake_external", &payload)
+            .unwrap();
+        assert_eq!(out, PayloadValue::Str("ran:forma/fake_external".into()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            server
+                .call(&mut ctx, "forma/nope_external", &payload)
+                .is_err()
+        );
+    }
     struct NullActions;
 
     impl AgentActionDispatcher for NullActions {

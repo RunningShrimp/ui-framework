@@ -317,6 +317,7 @@ impl Session {
     }
 
     /// 提交 Reviewer 裁决:批准 → Done;首次打回 → Correct;二次打回 → Escalate。
+    /// 内部受信通道;外部署名裁决入口见 [`Session::record_review_as`]。
     pub fn record_review(&mut self, verdict: ReviewVerdict) -> StepOutcome {
         if self.state == SessionState::Escalate || self.state == SessionState::Done {
             return StepOutcome::Continue;
@@ -342,6 +343,27 @@ impl Session {
                 outcome
             }
         }
+    }
+
+    /// 外部裁决入口(M-15):verdict 必须署名,且署名者须与 [`Session::set_roles`]
+    /// 登记的 Reviewer 一致;未登记或不匹配一律拒绝,阻断“名字比较仅登记、
+    /// 裁决无归属”的缺口。
+    ///
+    /// # Errors
+    /// Reviewer 未登记或与署名不一致时返回 [`FormaError::InvalidOperation`]。
+    pub fn record_review_as(
+        &mut self,
+        reviewer: &str,
+        verdict: ReviewVerdict,
+    ) -> Result<StepOutcome, FormaError> {
+        let reviewer = reviewer.trim();
+        let registered = self.reviewer.as_deref().map(str::trim);
+        if registered != Some(reviewer) {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("verdict not from registered reviewer"),
+            });
+        }
+        Ok(self.record_review(verdict))
     }
 
     /// 主动升级(例如触及 Destructive 授权或治理规则变更)。
@@ -569,5 +591,38 @@ mod tests {
         assert_eq!(s.state(), SessionState::Done);
         assert_eq!(s.record_step(10_000), StepOutcome::Continue);
         assert_eq!(s.escalation_reason(), None);
+    }
+
+    #[test]
+    fn record_review_as_rejects_unregistered_reviewer() {
+        let mut s = Session::new();
+        s.begin_work();
+        let err = match s.record_review_as("ghost", ReviewVerdict::Approve) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected unregistered reviewer rejection"),
+        };
+        assert!(err.contains("not from registered reviewer"), "{err}");
+    }
+
+    #[test]
+    fn record_review_as_rejects_mismatched_reviewer() {
+        let mut s = Session::new();
+        s.begin_work();
+        s.set_roles("doer-a", "rev-a").unwrap();
+        let err = match s.record_review_as("rev-b", ReviewVerdict::Approve) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected mismatched reviewer rejection"),
+        };
+        assert!(err.contains("not from registered reviewer"), "{err}");
+    }
+
+    #[test]
+    fn record_review_as_accepts_registered_reviewer() {
+        let mut s = Session::new();
+        s.begin_work();
+        s.mark_verified();
+        s.set_roles("doer-a", "rev-a").unwrap();
+        s.record_review_as("rev-a", ReviewVerdict::Approve).unwrap();
+        assert_eq!(s.state(), SessionState::Done);
     }
 }

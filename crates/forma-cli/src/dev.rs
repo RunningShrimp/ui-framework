@@ -30,6 +30,25 @@ pub fn run_dev_gpu<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, Cl
     run_dev_with(reader, writer, None, true)
 }
 
+/// 组装 dev 会话工具面:内嵌 11 工具 + harness 7 provider(M-13,详设 §3)。
+/// worktree 工具面按详设裁决不接线;checkpoint list/diff 随 provider 随行
+/// (契约超集,只读无风险)。
+fn dev_ax_server() -> AxServer {
+    let mut server = AxServer::default();
+    for provider in [
+        Box::new(forma_harness::CodeViewProvider) as Box<dyn forma_kernel::AgentToolProvider>,
+        Box::new(forma_harness::SymbolGraphProvider),
+        Box::new(forma_harness::CodeEditProvider),
+        Box::new(forma_harness::DocsProvider),
+        Box::new(forma_harness::ArchGateProvider),
+        Box::new(forma_harness::RunTestsProvider),
+        Box::new(forma_harness::CheckpointProvider),
+    ] {
+        server = server.with_external_provider(provider);
+    }
+    server
+}
+
 /// 带会话 profile 的变体(`forma mcp serve --profile readonly` 走治理会话)。
 pub fn run_dev_with<R: BufRead, W: Write>(
     reader: R,
@@ -64,14 +83,14 @@ pub fn run_dev_with<R: BufRead, W: Write>(
     let mut transport = StdioTransport::new(reader, writer);
     match profile {
         Some(forma_ax::SessionProfile::ReadOnly) => {
-            let mut session = forma_ax::GovernedSession::new(AxServer::default(), 0)
+            let mut session = forma_ax::GovernedSession::new(dev_ax_server(), 0)
                 .with_profile(forma_ax::SessionProfile::ReadOnly);
             session
                 .serve(&mut ctx, &mut transport)
                 .map_err(|error| CliError::usage(&error.to_string()))?;
         }
         _ => {
-            let mut server = AxServer::default();
+            let mut server = dev_ax_server();
             server
                 .serve(&mut ctx, &mut transport)
                 .map_err(|error| CliError::usage(&error.to_string()))?;
@@ -129,5 +148,79 @@ mod tests {
         engine.tick(&graph, scene.root).expect("tick");
         let anchor = scene.first_item.expect("first item");
         assert_eq!(engine.ax.role(anchor).ok(), Some(Role::ListItem));
+    }
+
+    #[test]
+    fn sandbox_profile_exposes_harness_catalog() {
+        let reader = Cursor::new(dev_lines().into_bytes());
+        let mut writer = Vec::new();
+        let code = run_dev_with(
+            reader,
+            &mut writer,
+            Some(forma_ax::SessionProfile::ReadOnly),
+            false,
+        )
+        .expect("readonly dev session");
+        assert_eq!(code, EXIT_OK);
+        let out = String::from_utf8(writer).expect("utf8");
+        for tool in [
+            "forma/code_view",
+            "forma/symbol_graph",
+            "forma/read_docs_local",
+            "forma/check_arch",
+            "forma/run_tests",
+            "forma/checkpoint_create",
+        ] {
+            assert!(out.contains(tool), "readonly catalog lists {tool}: {out}");
+        }
+    }
+
+    #[test]
+    fn readonly_profile_filters_harness_mutations() {
+        let reader = Cursor::new(dev_lines().into_bytes());
+        let mut writer = Vec::new();
+        run_dev_with(
+            reader,
+            &mut writer,
+            Some(forma_ax::SessionProfile::ReadOnly),
+            false,
+        )
+        .expect("readonly dev session");
+        let out = String::from_utf8(writer).expect("utf8");
+        assert!(
+            !out.contains("forma/code_edit_atomic"),
+            "reversible mutation filtered in readonly: {out}"
+        );
+        assert!(
+            !out.contains("forma/checkpoint_restore"),
+            "reversible restore filtered in readonly: {out}"
+        );
+    }
+
+    #[test]
+    fn code_view_roundtrip_via_mcp() {
+        let repo = std::env::temp_dir().join(format!("forma-b6-codeview-{}", std::process::id()));
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn forma_format(input: &str) -> bool {\n    true\n}\n",
+        )
+        .expect("write fixture");
+        let call = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"forma/code_view","arguments":{{"repo":"{}","path":"src/lib.rs"}}}}}}"#,
+            repo.display()
+        );
+        let lines = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            call.as_str(),
+        ]
+        .join("\n");
+        let reader = Cursor::new(lines.into_bytes());
+        let mut writer = Vec::new();
+        let code = run_dev(reader, &mut writer).expect("dev session");
+        assert_eq!(code, EXIT_OK);
+        let out = String::from_utf8(writer).expect("utf8");
+        assert!(out.contains("forma_format"), "code_view roundtrip: {out}");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

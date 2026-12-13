@@ -758,6 +758,7 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     }
                     "--round" => config.round = flags.pop_front().and_then(|v| v.parse().ok()),
                     "--verdict" => verdict_flag = flags.pop_front(),
+                    "--reviewer" => config.reviewer = flags.pop_front(),
                     "--spec" => {
                         config.evidence.spec = flags.pop_front().map(std::path::PathBuf::from);
                     }

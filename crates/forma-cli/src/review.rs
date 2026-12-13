@@ -99,6 +99,8 @@ pub struct ReviewConfig {
     pub round: Option<u8>,
     /// 裁决(必填)。
     pub verdict: Option<Verdict>,
+    /// 裁决署名(必填,M-15):verdict 必须可归属到具名 Reviewer。
+    pub reviewer: Option<String>,
     /// 五份客观证据。
     pub evidence: Evidence,
     /// 修改测试文件清单(逗号分隔;必填)。
@@ -121,6 +123,10 @@ pub fn render_verdict(config: &ReviewConfig) -> String {
         config.task_id,
         verdict.title(),
         config.round.unwrap_or(1)
+    ));
+    out.push_str(&format!(
+        "- **Reviewer(署名归属)**: {}\n\n",
+        config.reviewer.as_deref().unwrap_or("(未署名)")
     ));
     out.push_str("- **四份客观证据**(Reviewer 零共享 Doer 会话历史):\n");
     for (name, path) in config.evidence.items() {
@@ -196,6 +202,17 @@ pub fn run_review(config: &ReviewConfig) -> Result<(String, i32), CliError> {
             reason: "review requires --verdict <approve|request-changes>".to_string(),
         }));
     };
+    // M-15:裁决必须署名归属;空串与纯空白视同未署名。
+    let reviewer = config
+        .reviewer
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let Some(reviewer) = reviewer else {
+        return Err(CliError::from(FormaError::InvalidOperation {
+            reason: "review requires --reviewer <name>".to_string(),
+        }));
+    };
     if config.changed_tests.is_empty() {
         return Err(CliError::from(FormaError::InvalidOperation {
             reason: "review requires --changed-tests <comma-separated list>".to_string(),
@@ -222,6 +239,7 @@ pub fn run_review(config: &ReviewConfig) -> Result<(String, i32), CliError> {
         let output = if config.json {
             let envelope = serde_json::json!({
                 "task_id": config.task_id,
+                "reviewer": reviewer,
                 "verdict": verdict.flag(),
                 "round": round,
                 "exit_code": crate::EXIT_ESCALATION,
@@ -247,6 +265,7 @@ pub fn run_review(config: &ReviewConfig) -> Result<(String, i32), CliError> {
     let output = if config.json {
         let envelope = serde_json::json!({
             "task_id": config.task_id,
+            "reviewer": reviewer,
             "verdict": verdict.flag(),
             "round": round,
             "exit_code": verdict_exit(verdict, round),
@@ -339,6 +358,7 @@ mod tests {
             task_id: "TASK-42".to_string(),
             round: Some(1),
             verdict: Some(Verdict::Approve),
+            reviewer: Some("reviewer-a".to_string()),
             evidence: make_evidence(tag),
             changed_tests: vec!["forma-design/tests/scrim.rs".to_string()],
             findings: Vec::new(),
@@ -364,6 +384,36 @@ mod tests {
         let mut config = approve_config("req");
         config.changed_tests.clear();
         assert_eq!(run_review(&config).unwrap_err().code, crate::EXIT_RUNTIME);
+    }
+
+    #[test]
+    fn review_requires_explicit_reviewer() {
+        let mut config = approve_config("rev");
+        config.reviewer = None;
+        let error = run_review(&config).unwrap_err();
+        assert_eq!(error.code, crate::EXIT_RUNTIME);
+        assert!(
+            error.message.contains("--reviewer"),
+            "msg: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn review_output_names_signed_reviewer() {
+        let mut config = approve_config("rev-name");
+        config.reviewer = Some("rev-a".to_string());
+        let (out, code) = run_review(&config).expect("approve ok");
+        assert_eq!(code, crate::EXIT_OK);
+        assert!(out.contains("rev-a"), "md missing reviewer: {out}");
+        config.json = true;
+        let (json_out, json_code) = run_review(&config).expect("json ok");
+        assert_eq!(json_code, crate::EXIT_OK);
+        assert!(
+            json_out.contains("\"reviewer\""),
+            "json missing reviewer: {json_out}"
+        );
+        assert!(json_out.contains("rev-a"));
     }
 
     #[test]
