@@ -73,6 +73,14 @@ jobs:
       - name: arch-lint
         run: cargo run -q -p forma-cli -- arch-lint
 
+      # E6 G3:平台绑定冻结期望表逐端对拍(8 端全过才放行)。
+      - name: g3 platform bindings
+        run: cargo run -q -p forma-cli -- verify --platform all
+
+      # E6 G2:forma-kernel 可复现构建(双跑哈希一致才放行)。
+      - name: g2 reproducible build
+        run: bash scripts/reproducible-build.sh forma-kernel
+
       # AGENTS.md 预算门(ai-native §7.2):超 3000 字符 exit 3。
       - name: agents budget
         run: cargo run -q -p forma-cli -- agents --check

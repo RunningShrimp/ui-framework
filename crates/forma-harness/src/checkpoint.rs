@@ -30,7 +30,7 @@ pub const TOOL_CHECKPOINT_DIFF: &str = "forma/checkpoint_diff";
 /// 检查点命令(与 CLI 共享)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointCommand {
-    /// 在 `HEAD` 上创建 Shadow Ref。
+    /// 在当前跟踪态快照上创建 Shadow Ref(脏树取 stash 快照,净树取 `HEAD`)。
     Create {
         /// 仓库根。
         repo: PathBuf,

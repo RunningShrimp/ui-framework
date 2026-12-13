@@ -136,6 +136,8 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
         "forma-harness" => Some(&["forma-kernel"]),
         "forma-cli" => Some(&[
             "forma-ax",
+            // E6 G3:verify 平台绑定探针直依 forma-design 冻结期望表真源。
+            "forma-design",
             "forma-engine",
             "forma-harness",
             "forma-kernel",

@@ -20,6 +20,7 @@ pub mod injection;
 pub mod inspect;
 pub mod mcp_serve;
 pub mod metrics;
+pub mod platform_gate;
 pub mod ratchet;
 pub mod review;
 pub mod suite;
@@ -27,6 +28,7 @@ pub mod test_guard;
 pub mod test_runner;
 pub mod trailer;
 pub mod triage;
+pub mod verify;
 
 use std::path::PathBuf;
 
@@ -155,6 +157,9 @@ pub enum Command {
     /// `--baseline` 启用棘轮水位线对拍;`--ratchet-tighten` 配合 `--apply`
     /// 自动收紧写回(ai-native §3.4 M1/M2)。
     ArchLint(Option<std::path::PathBuf>, bool, bool),
+    /// E6 G1 差异位置校验(`forma arch-lint --gate g1 --path <file>`,
+    /// 验收计划 §8.2:报告完整导出差异清单并给出可操作修复建议)。
+    ArchGateG1(std::path::PathBuf),
     /// ai-native L262:按废弃规则执行确定性迁移(详设 PHASE-7-CLI-FIX-M1.md)。
     Fix(fix::FixConfig),
     /// ai-native L253:编辑后内环快检(详设 PHASE-7-CLI-CHECK-M1.md)。
@@ -182,6 +187,9 @@ pub enum Command {
     /// ai-native §5.3 Doer/Reviewer 职责分离的确定性裁决面
     /// (`forma review`,详设 PHASE-8-REVIEW-PACK-M1.md)。
     Review(review::ReviewConfig),
+    /// E6 G3 平台绑定校验(`forma verify --platform all`,
+    /// 验收计划 §8.2:冻结期望表逐端对拍)。
+    Verify(verify::VerifyConfig),
 }
 
 /// 解析后的完整调用。
@@ -815,6 +823,11 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             let mut baseline: Option<std::path::PathBuf> = None;
             let mut tighten = false;
             let mut apply = false;
+            // E6 G1 入口:--gate 仅 g1,语义等价 arch-lint 本体但要求 --path;
+            // --mode 只接受 audit(组合禁用),无旗标保持原行为。
+            let mut gate: Option<String> = None;
+            let mut mode: Option<String> = None;
+            let mut path: Option<std::path::PathBuf> = None;
             while let Some(flag) = iter.by_ref().next() {
                 match flag.as_str() {
                     "--baseline" => {
@@ -825,8 +838,46 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     }
                     "--ratchet-tighten" => tighten = true,
                     "--apply" => apply = true,
+                    "--gate" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--gate needs a value"));
+                        };
+                        gate = Some(raw.clone());
+                    }
+                    "--mode" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--mode needs a value"));
+                        };
+                        mode = Some(raw.clone());
+                    }
+                    "--path" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--path needs a value"));
+                        };
+                        path = Some(std::path::PathBuf::from(raw));
+                    }
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
+            }
+            if gate.is_some() && mode.is_some() {
+                return Err(CliError::usage("--gate and --mode are mutually exclusive"));
+            }
+            if let Some(gate_name) = gate.as_deref() {
+                if gate_name != "g1" {
+                    return Err(CliError::usage("unknown --gate value (only g1, E6)"));
+                }
+                let Some(path) = path else {
+                    return Err(CliError::usage("--gate g1 requires --path"));
+                };
+                return Ok(Invocation {
+                    repo,
+                    command: Command::ArchGateG1(path),
+                });
+            }
+            if let Some(mode_name) = mode.as_deref()
+                && mode_name != "audit"
+            {
+                return Err(CliError::usage("unknown --mode value (only audit)"));
             }
             if tighten && !apply {
                 // §3.4 机制 2:收紧只经 --apply 落盘,预演旗标暂不提供。
@@ -838,6 +889,31 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::ArchLint(baseline, tighten, apply),
+            })
+        }
+        Some("verify") => {
+            // E6 G3:平台绑定校验;--platform 必需,--json 切换输出形态。
+            let mut config = verify::VerifyConfig::default();
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--platform" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--platform needs a value"));
+                        };
+                        config.platform = raw.clone();
+                    }
+                    "--json" => config.json = true,
+                    other => return Err(CliError::usage(&format!("unknown verify flag: {other}"))),
+                }
+            }
+            if config.platform.is_empty() {
+                return Err(CliError::usage(
+                    "verify requires --platform (e.g. --platform all)",
+                ));
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::Verify(config),
             })
         }
         Some("mcp") => {
@@ -1912,6 +1988,18 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
             let text = arch_lint::render(&output);
             let code = arch_lint::exit_code(&output);
             Ok((text, code))
+        }
+        Command::ArchGateG1(path) => {
+            // E6 G1:对指定文件跑完整 arch-lint 扫描,报告全部差异与修复建议。
+            let scan = platform_gate::scan(&path)?;
+            let output = platform_gate::render(&scan);
+            let code = platform_gate::exit_code(&scan);
+            Ok((output, code))
+        }
+        Command::Verify(config) => {
+            // E6 G3:平台绑定校验;违例端存在时以 EXIT_ARCH_OR_LINT 退出。
+            let (output, code) = verify::run(&config)?;
+            Ok((output, code))
         }
         Command::Metrics(config) => {
             // 外部证据模板模式(PHASE-8-EVIDENCE-TEMPLATE-TRIAGE-M1,ai-native §6):

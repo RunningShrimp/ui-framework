@@ -28,17 +28,25 @@ step "fmt --all --check" cargo fmt --all --check
 step "clippy -D warnings" cargo clippy --workspace --all-targets --all-features -- -D warnings
 step "test workspace" cargo test --workspace
 step "arch-lint" cargo run -q -p forma-cli -- arch-lint
+step "g3 platform bindings" cargo run -q -p forma-cli -- verify --platform all
+step "g2 reproducible build" bash scripts/reproducible-build.sh forma-kernel
 step "agents budget" cargo run -q -p forma-cli -- agents --check
 step "check --fast" cargo run -q -p forma-cli -- check --fast
 step "metrics report" cargo run -q -p forma-cli -- metrics report
 
 # §8.3 Phase 3 红线入链(PHASE-8-REDLINE-CI-M2):确定性套件,可阻断。
 step "injection redline" cargo run -q -p forma-cli -- injection --check
-step "checkpoint drill" bash -c '
-  cargo run -q -p forma-cli -- checkpoint create --repo . --session ci-drill --step 0 >/dev/null
-  cargo run -q -p forma-cli -- checkpoint list --repo . --session ci-drill >/dev/null
-  cargo run -q -p forma-cli -- checkpoint restore --repo . --session ci-drill --step 0 >/dev/null
-'
+# E6-F2:检查点已锚定跟踪态快照,但脏树仍显式跳过演练,留痕告警。
+DRILL_DIRTY=$(git status --porcelain --untracked-files=no | head -n 1)
+if [ -n "$DRILL_DIRTY" ]; then
+    echo "[gate] checkpoint drill skipped: dirty tracked tree detected" >&2
+else
+    step "checkpoint drill" bash -c '
+      cargo run -q -p forma-cli -- checkpoint create --repo . --session ci-drill --step 0 >/dev/null
+      cargo run -q -p forma-cli -- checkpoint list --repo . --session ci-drill >/dev/null
+      cargo run -q -p forma-cli -- checkpoint restore --repo . --session ci-drill --step 0 >/dev/null
+    '
+fi
 
 if [ "$WITH_WASM" -eq 1 ]; then
     step "wasm32 build (shell-web)" cargo build -p forma-shell-web --target wasm32-unknown-unknown

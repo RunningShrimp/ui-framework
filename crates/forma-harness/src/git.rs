@@ -47,10 +47,22 @@ impl GitRepo {
             .map(|out| out.trim().to_owned())
     }
 
-    /// 为会话步数创建 Shadow Ref(指向当前 `HEAD`)。
+    /// 为会话步数创建 Shadow Ref(锚定**当前跟踪态**快照)。
+    ///
+    /// 工作树有未提交改动时取 `git stash create` 快照提交(只建对象,不动
+    /// 工作树/索引/HEAD),净树取 `HEAD`——restore 因此永不吞未提交改动
+    /// (E6 复核 E6-F2;stash create 失败或无改动时回退 HEAD,CI 干净树不受影响)。
     pub fn create_shadow_ref(&self, session: &str, step: u32) -> Result<ShadowRef, FormaError> {
         let name = shadow_ref_name(session, step)?;
-        let commit = self.head()?;
+        let snapshot = self
+            .git(&["stash", "create"])
+            .ok()
+            .map(|out| out.trim().to_owned())
+            .filter(|out| !out.is_empty());
+        let commit = match snapshot {
+            Some(commit) => commit,
+            None => self.head()?,
+        };
         self.git(&["update-ref", &name, &commit])?;
         Ok(ShadowRef { name, commit })
     }
@@ -84,7 +96,8 @@ impl GitRepo {
         Ok(refs)
     }
 
-    /// 恢复索引与工作树到指定 Shadow Ref(不移动 `HEAD`,不污染提交史)。
+    /// 恢复索引与工作树到指定 Shadow Ref(不移动 `HEAD`,不污染提交史;
+    /// 锚点为创建时的跟踪态快照,未提交改动不会丢失)。
     pub fn restore_worktree(&self, shadow: &ShadowRef) -> Result<(), FormaError> {
         self.ensure_shadow_ref(&shadow.name)?;
         self.git(&["read-tree", "--reset", "-u", &shadow.commit])?;
@@ -300,6 +313,24 @@ mod tests {
         let refs = repo.list_shadow_refs("sess-1").unwrap();
         assert_eq!(refs.len(), 1);
         assert!(refs[0].name.ends_with("/sess-1/001"));
+    }
+
+    #[test]
+    fn dirty_tree_checkpoint_preserves_uncommitted_changes() {
+        let root = temp_repo();
+        commit_file(&root, "a.txt", "one");
+        let repo = GitRepo::new(&root);
+        let head_before = repo.head().unwrap();
+        // 未提交的跟踪态改动:检查点必须锚住这份脏快照,而非 HEAD。
+        fs::write(root.join("a.txt"), "dirty-work").unwrap();
+        let shadow = repo.create_shadow_ref("sess-dirty", 1).unwrap();
+        repo.restore_worktree(&shadow).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "dirty-work",
+            "uncommitted changes must survive checkpoint restore"
+        );
+        assert_eq!(repo.head().unwrap(), head_before, "HEAD must not move");
     }
 
     #[test]
