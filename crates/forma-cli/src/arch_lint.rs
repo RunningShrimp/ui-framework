@@ -16,10 +16,11 @@ pub use forma_harness::arch_gate::{
 /// 渲染为人类可读输出(§3,arch-lint 前缀)。
 #[must_use]
 pub fn render(output: &ArchLintOutput) -> String {
+    let note = output.unlinted_note();
     if output.violations.is_empty() {
         return format!(
-            "arch-lint: clean ({} crates checked)\n",
-            output.crates_checked
+            "arch-lint: clean ({} crates checked)\n{}",
+            output.crates_checked, note
         );
     }
     let mut text = String::new();
@@ -29,6 +30,7 @@ pub fn render(output: &ArchLintOutput) -> String {
             v.crate_name, v.dep, v.rule
         ));
     }
+    text.push_str(&note);
     text.push_str(&format!(
         "arch-lint: {} violations\n",
         output.violations.len()

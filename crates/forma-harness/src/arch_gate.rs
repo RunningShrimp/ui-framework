@@ -111,26 +111,69 @@ fn manifest_crate_name(manifest: &Path) -> Option<String> {
     None
 }
 
-/// 抽取 `[dependencies]` 段的依赖名(path 或普通声明;跳过 target/dev 段)。
+/// 依赖表段头处置(B-2 修订)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DepsHeader {
+    /// 普通依赖表:`[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`
+    /// 及 `[target.'cfg…'.dependencies]` 等变体——键即依赖名。
+    DepsTable,
+    /// 嵌套依赖子表(如 `[target.'cfg(windows)'.dependencies.windows-sys]`):
+    /// 头里点名了依赖,键是版本/特性,不得再当依赖名。
+    NestedDeps(String),
+    /// 非依赖段。
+    Other,
+}
+
+/// 段头分类:按 `.` 切分定位 `dependencies`/`*-dependencies` 段;
+/// 其后还有段名即嵌套子表。cfg 字符串内含 `.` 的情况不支持(仓内不存在)。
+fn classify_header(inner: &str) -> DepsHeader {
+    let segs: Vec<&str> = inner.split('.').collect();
+    let Some(pos) = segs
+        .iter()
+        .position(|s| *s == "dependencies" || s.ends_with("-dependencies"))
+    else {
+        return DepsHeader::Other;
+    };
+    if pos + 1 == segs.len() {
+        DepsHeader::DepsTable
+    } else {
+        DepsHeader::NestedDeps(segs[pos + 1].to_owned())
+    }
+}
+
+fn push_dep(deps: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !deps.iter().any(|d| d == name) {
+        deps.push(name.to_owned());
+    }
+}
+
+/// 抽取全部依赖表的依赖名(path 或普通声明)。B-2 修订:此前只读
+/// `[dependencies]`,`[target.'cfg'.…]`/dev/build 段是逃逸面——kernel 加
+/// `[target.'cfg(any())'.dependencies]` 即可绕过红线对拍(评审 B-2)。现在
+/// 覆盖所有 `*dependencies` 表(含嵌套子表头点名的依赖),顺序保持、去重。
 pub fn dependency_names(manifest: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(manifest) else {
         return Vec::new();
     };
-    let mut deps = Vec::new();
-    let mut in_section = false;
+    let mut deps: Vec<String> = Vec::new();
+    let mut mode = DepsHeader::Other;
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_section = line == "[dependencies]";
+            let inner = line.trim_start_matches('[').trim_end_matches(']');
+            mode = classify_header(inner);
+            if let DepsHeader::NestedDeps(dep) = &mode {
+                push_dep(&mut deps, dep);
+            }
             continue;
         }
-        if !in_section || line.is_empty() || line.starts_with('#') {
+        if mode != DepsHeader::DepsTable || line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((name, _)) = line.split_once('=') else {
             continue;
         };
-        deps.push(name.trim().to_owned());
+        push_dep(&mut deps, name.trim());
     }
     deps
 }
@@ -169,16 +212,20 @@ pub struct ArchLintOutput {
     pub crates_checked: usize,
     /// 违例(已按 crate 排序)。
     pub violations: Vec<Violation>,
+    /// 不在边界对拍表内的 crate(B-2 修订:显式呈现,不再静默跳过——
+    /// 白名单外 crate 此前零输出,新增 crate 落在红线视野外无人知晓)。
+    pub unlinted: Vec<String>,
 }
 
 impl ArchLintOutput {
     /// 渲染为人类可读输出(M1:上限 50 条 + 缩窄提示)。
     #[must_use]
     pub fn render(&self) -> String {
+        let note = self.unlinted_note();
         if self.violations.is_empty() {
             return format!(
-                "arch-gate: clean ({} crates checked)\n",
-                self.crates_checked
+                "arch-gate: clean ({} crates checked)\n{}",
+                self.crates_checked, note
             );
         }
         let total = self.violations.len();
@@ -190,6 +237,7 @@ impl ArchLintOutput {
                 v.crate_name, v.dep, v.rule
             ));
         }
+        text.push_str(&note);
         if total > shown {
             text.push_str(&format!(
                 "truncated: {total} -> {shown}; narrow_hint: \"传 path 收紧单 crate 或先修前 50 条\"\n"
@@ -197,6 +245,19 @@ impl ArchLintOutput {
         }
         text.push_str(&format!("arch-gate: {total} violations\n"));
         text
+    }
+
+    /// 未登记 crate 提示行;为空时零输出(保持既有 clean 行格式不变)。
+    #[must_use]
+    pub fn unlinted_note(&self) -> String {
+        if self.unlinted.is_empty() {
+            return String::new();
+        }
+        format!(
+            "arch-gate: {} crate(s) not in boundary map (unlinted): {}\n",
+            self.unlinted.len(),
+            self.unlinted.join(", ")
+        )
     }
 
     /// 按 2,000 字符硬顶整行截断。
@@ -226,12 +287,17 @@ pub fn run_arch_scan(workspace_root: &Path) -> Result<ArchLintOutput, FormaError
         return Err(invalid("no crates found under crates/"));
     }
     let mut violations = Vec::new();
+    let mut unlinted = Vec::new();
     for (name, dir) in &crates {
+        if allowed_path_deps(name).is_none() {
+            unlinted.push(name.clone());
+        }
         violations.extend(lint_crate(name, &dir.join("Cargo.toml")));
     }
     Ok(ArchLintOutput {
         crates_checked: crates.len(),
         violations,
+        unlinted,
     })
 }
 
@@ -381,6 +447,34 @@ mod tests {
     }
 
     #[test]
+    fn target_section_dependency_is_linted() {
+        let dir =
+            std::env::temp_dir().join(format!("forma-arch-gate-target-{}", std::process::id(),));
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-kernel\"\n\n[target.'cfg(any())'.dependencies]\nforma-layout = { path = \"../forma-layout\" }\n",
+        );
+        let violations = lint_crate("forma-kernel", &manifest);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].dep, "forma-layout");
+        assert_eq!(violations[0].rule, "red-1/2/2b");
+    }
+
+    #[test]
+    fn nested_dependency_table_declares_dep_without_feature_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("forma-arch-gate-nested-{}", std::process::id(),));
+        let manifest = write_manifest(
+            &dir,
+            "[package]\nname = \"forma-kernel\"\n\n[target.'cfg(windows)'.dependencies.windows-sys]\nversion = \"0.59\"\nfeatures = [\"Win32_Graphics\"]\n",
+        );
+        let violations = lint_crate("forma-kernel", &manifest);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0].dep, "windows-sys");
+        assert_eq!(violations[0].rule, "external-registry");
+    }
+
+    #[test]
     fn execute_clean_repo_reports_crate_count() {
         let root = std::env::temp_dir().join("forma-arch-gate-clean");
         std::fs::create_dir_all(root.join("crates/demo")).unwrap();
@@ -421,6 +515,25 @@ mod tests {
     }
 
     #[test]
+    fn unlinted_crates_are_reported_not_skipped_silently() {
+        let root =
+            std::env::temp_dir().join(format!("forma-arch-gate-unlinted-{}", std::process::id(),));
+        std::fs::create_dir_all(root.join("crates/demo")).unwrap();
+        write_manifest(
+            &root.join("crates/demo"),
+            "[package]\nname = \"demo-app\"\n\n[dev-dependencies]\ninsta = \"1\"\n",
+        );
+        let output = run_arch_scan(&root).expect("scan");
+        assert!(output.violations.is_empty());
+        assert_eq!(output.unlinted, vec!["demo-app".to_owned()]);
+        let text = output.render();
+        assert!(
+            text.contains("not in boundary map (unlinted): demo-app"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn render_truncates_over_cap() {
         let violations: Vec<Violation> = (0..60)
             .map(|i| Violation {
@@ -433,6 +546,7 @@ mod tests {
         let output = ArchLintOutput {
             crates_checked: 60,
             violations,
+            unlinted: Vec::new(),
         };
         let text = output.render_capped();
         // 50 行渲染已超 2000 字符硬顶,字符截断优先于条数截断行(ai-native §2.3 ≤2000 tok 语义)。

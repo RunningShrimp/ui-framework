@@ -21,7 +21,7 @@ pub fn execute(command: &CheckArchCommand) -> Result<String, FormaError>;
 pub struct ArchGateProvider; // AgentToolProvider,ReadOnly,TOOL_CHECK_ARCH = "forma/check_arch"
 ```
 
-- 输出:`arch-gate: clean (N crates checked)` 或逐行 `- {crate}: dep \`{dep}\` violates {rule}` + `arch-gate: K violations` + 缩窄提示。
+- 输出:`arch-gate: clean (N crates checked)` 或逐行 `- {crate}: dep \`{dep}\` violates {rule}` + `arch-gate: K violations` + 缩窄提示;对拍表外 crate 追加 `arch-gate: M crate(s) not in boundary map (unlinted): …`(B-2 修订,见 §5)。
 - 硬上限:违例 ≤ 50 条,超限截断并附 `truncated: N -> 50; narrow_hint`;全文 ≤ 2,000 字符。
 - 错误:`repo` 不存在/无 `crates/` → FormaError::InvalidOperation(usage 语义)。
 - mode 非法值拒绝。
@@ -44,7 +44,11 @@ pub struct ArchGateProvider; // AgentToolProvider,ReadOnly,TOOL_CHECK_ARCH = "fo
 
 CLI 侧保留既有 clean_workspace_passes(经薄绑定复用核心)。
 
-## 5. 非目标(M2+)
+## 5. B-2 修订(2026-12-13,评审 ui-framework-REVIEW-2026-12-13)
+
+原实现只解析 `[dependencies]` 段,`[target.'cfg'.…]`/dev/build 段是逃逸面(kernel 加 `[target.'cfg(any())'.dependencies]` bypass 后 clean exit 0);白名单外 crate 直接静默跳过。修订:`dependency_names` 覆盖全部 `*dependencies` 表与嵌套子表头(子表键 version/features 不当依赖名,去重保序);`ArchLintOutput` 增 `unlinted: Vec<String>`,`run_arch_scan` 对 `allowed_path_deps` 为 None 的 crate 记入并在渲染尾部显式列出(退出码不变,`unlinted_note()` 为空时零输出保持既有 clean 行格式);测试 +3(target_section_dependency_is_linted / nested_dependency_table_declares_dep_without_feature_keys / unlinted_crates_are_reported_not_skipped_silently,arch_gate 合计 10)。
+
+## 6. 非目标(M2+)
 
 - diff 模式的 git 变更范围收紧、`.forma/ratchet-baseline.json` 棘轮对照。
 - 垂直切片边界(`@slice/<name>` import 图)扫描——现 M1 仅红线 1/2/2b + 外部依赖登记(与 arch-lint 同口径)。

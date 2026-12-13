@@ -334,6 +334,7 @@ mod tests {
         ArchLintOutput {
             crates_checked: 2,
             violations,
+            unlinted: Vec::new(),
         }
     }
 
