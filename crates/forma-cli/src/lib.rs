@@ -948,14 +948,22 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
     }
 }
 
-/// L1 前置实测(PHASE-8-L1-PREREQ-MEASURED-M1):本地计得 check --fast 毫秒与
-/// 检查点演练结果,作为 parallel gate L1 两列的证据源;测量失败保持 unknown。
+/// L1 前置实测(PHASE-8-L1-PREREQ-MEASURED-M1;B-1 修订):本地计得 check
+/// --fast 微秒与检查点演练结果,作为 parallel gate L1 两列的证据源;测量失败
+/// 保持 unknown。微秒刻度:评审 B-1(2026-12-13)——毫秒截断在 Linux 并行调度下
+/// 把 <1ms 的真实测量记成 0ms,L1 证据自相矛盾(`fast_ms=Some(0)` 探针)。
 fn measure_l1_prereqs(repo: &std::path::Path) -> (Option<u128>, Option<bool>) {
     let started = std::time::Instant::now();
-    let fast_ms = crate::check::run_check(repo, &crate::check::CheckConfig::default())
+    let fast_us = crate::check::run_check(repo, &crate::check::CheckConfig::default())
         .ok()
-        .map(|_| started.elapsed().as_millis());
-    (fast_ms, run_checkpoint_drill(repo))
+        .map(|_| started.elapsed().as_micros());
+    (fast_us, run_checkpoint_drill(repo))
+}
+
+/// µs → ms 向上取整:B-1 修订——报告契约 `check_fast_ms` 保持毫秒口径不变,
+/// 但任何非零测量取整后不得为 0(0ms 证据 = "没测过",不是"很快")。
+fn us_to_ms_ceil(us: u128) -> u128 {
+    us.div_ceil(1000)
 }
 
 /// 检查点演练:Create/List/Restore 三步走通即通过;非 git 目录无源(None)。
@@ -2141,9 +2149,10 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 // 实测回填(PHASE-8-PARALLEL-GATE-MEASURED-M1):无 gate-input 时
                 // 用与 measured 同源的本地代理填可测列;无源项保持 unknown。
                 None => {
-                    // L1 前置实测回填(PHASE-8-L1-PREREQ-MEASURED-M1):无 gate-input
-                    // 时本地计得 check --fast 毫秒与检查点演练,补齐 L1 两列。
-                    let (fast_ms, drill) = measure_l1_prereqs(&invocation.repo);
+                    // L1 前置实测回填(PHASE-8-L1-PREREQ-MEASURED-M1;B-1 修订):
+                    // 无 gate-input 时本地计得 check --fast 耗时(µs 刻度,回填
+                    // 毫秒口径向上取整)与检查点演练,补齐 L1 两列。
+                    let (fast_us, drill) = measure_l1_prereqs(&invocation.repo);
                     let mut inputs = metrics::report_gate_inputs(
                         metrics::trr_overall(&metrics::trr_rows(
                             &invocation.repo,
@@ -2153,7 +2162,7 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                         metrics::vt_median(&metrics::vt_rows(&invocation.repo, config.window_days)),
                         bench.as_ref().and_then(|b| b.pass1),
                     );
-                    inputs.check_fast_ms = fast_ms;
+                    inputs.check_fast_ms = fast_us.map(us_to_ms_ceil);
                     inputs.checkpoint_drill_pass = drill;
                     // §8.3 Phase 3 红线量化回填(PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
                     inputs.injection_intercept = measure_injection_intercept();
@@ -2478,9 +2487,19 @@ mod tests {
     fn l1_prereqs_measure_on_git_repo() {
         let root = temp_repo();
         commit_file(&root, "one");
-        let (fast_ms, drill) = measure_l1_prereqs(&root);
-        assert!(fast_ms.unwrap_or(0) > 0);
+        let (fast_us, drill) = measure_l1_prereqs(&root);
+        assert!(fast_us.unwrap_or(0) > 0);
         assert_eq!(drill, Some(true));
+    }
+
+    #[test]
+    fn us_to_ms_ceil_keeps_sub_millisecond_evidence_nonzero() {
+        // B-1:毫秒截断曾把 <1ms 真实测量记成 0ms;取整口径必须保住非零证据。
+        assert_eq!(us_to_ms_ceil(300), 1);
+        assert_eq!(us_to_ms_ceil(999), 1);
+        assert_eq!(us_to_ms_ceil(1000), 1);
+        assert_eq!(us_to_ms_ceil(1001), 2);
+        assert_eq!(us_to_ms_ceil(0), 0);
     }
 
     #[test]
