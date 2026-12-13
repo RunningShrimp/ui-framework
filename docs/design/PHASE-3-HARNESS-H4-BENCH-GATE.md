@@ -53,9 +53,9 @@
 | `resize_p99_ms` | 缩放阶段帧时 P99 | 无绝对线,只上报不入基线比较 | resize | 计时器 |
 | `l1_hit_rate` | 缩放阶段 L1 命中率 | `> 0.95` | resize | `engine.text.cache_stats()` 阶段差分 |
 | `scroll_l1_hit_rate` | 滚动阶段 L1 命中率 | 无绝对线,入基线 | scroll | 同上 |
-| `rss_bytes` | 进程常驻内存 | `< 20 MB`(L846) | — | Linux 读 `/proc/self/statm`(std,零 `unsafe`);其他平台 `null` |
+| `rss_bytes` | 进程常驻内存 | `< 20 MB`(L846) | — | Linux 读 `/proc/self/smaps_rollup` 的 `Rss:` 行(std,零 `unsafe`);其他平台 `null`,判定退 `structural_bytes` 下界并出 info(M-11 注:非 macOS 不判红线,而是下界代理) |
 | `structural_bytes` | 像素缓冲 + 留存场景字节 | 同上下界 | — | `engine.memory_watermark()` |
-| `artifact_bytes` | CLI 自身可执行文件大小 | 无绝对线,入基线 | — | `current_exe()` |
+| `artifact_bytes` | CLI 自身可执行文件大小 | 无绝对线,入基线 | — | `current_exe()`;M-11 注:非 core-engine L831「应用单文件 <6 MB」口径,该红线对象是 shell 应用产物(发布流水线测) |
 | `duration_ms` | 全程 | `≤ 45 000` | — | 计时器 |
 
 判定口径:

@@ -1,7 +1,7 @@
 # FormaUI Repository Agent Contract (≤ 3,000 chars, ai-native §7.2)
 
 FormaUI:<15k LOC Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 UI 框架。
-真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…013);实现级设计:`docs/design/`。
+真相源:`docs/architecture/`(总纲 + 4 专题规范 + ADR-001…014);实现级设计:`docs/design/`。
 改动本文件或规范常量,必须先改 `docs/architecture/` 并走 ADR,再动代码。
 
 ## 1. Mandatory 4-Step Workflow

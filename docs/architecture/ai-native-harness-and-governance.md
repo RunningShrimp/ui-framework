@@ -274,6 +274,8 @@ FormaUI 区分两类可组合 MCP 端点：**应用内嵌 MCP（`forma-ax`，运
 | **`4`** | `PERF_OR_BUDGET_REGRESSION` | 包体、内存、TTFF、120Hz P99 帧时或 L1 缓存命中率越红线 | 阻断合并，附带 P0–P7 帧遥测剖析 |
 | **`5`** | `SECURITY_OR_HITL_BLOCKED` | 越权访问、违反 Capability、触发 Prompt Injection 防护或 `Destructive` 缺 HITL 证明 | 立即终止当前动作并记入安全审计日志 |
 | **`6`** | `ESCALATION_REQUIRED` | 触及步数/Token 熔断、连续 2 次相同失败指纹或修改治理规则需人工裁决 | 停止空转，挂起任务并派发人工升级简报 |
+>
+> **metrics 评估类子命令派生映射**(ADR-014):`hce` fail→`2`、`promote` 判定后等级未变→`2`、`regress` fail→`4`;`trr`/`vt`/`report`/`--check-parallel-gate`→恒 `0`(判定在 JSON,编排器自行裁决)。
 
 ### 2.5 “错误即 Prompt”统一结构化诊断信封（`FormaDiagnosticEnvelope`）
 

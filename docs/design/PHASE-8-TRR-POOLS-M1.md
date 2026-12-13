@@ -29,3 +29,10 @@ TRR 全口径需要 CI Webhook + PR 状态机(外部依赖,DER/VT 同批暂缓)�
 ## 非目标
 
 不接 CI webhook、不算 PR 时间线 VT;不改 report/promote 既有输出。
+
+## M-6 修订(2026-12-13):最小样本阈值
+
+评审 M-6 实测「TRR 4/4=1.0 小样本失真」。裁决:`trr_overall` 引入
+`MIN_TRR_SAMPLE_TASKS = 5`——窗口内合计任务数不足 5 时返回 `None`,
+judge 按 unknown 呈现(零幻觉),不把偶然全绿放大成达标证据;池级 ratio
+仍如实显示。CI/PR 数据源接入后阈值可按真分母重校。

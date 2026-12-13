@@ -638,6 +638,10 @@ pub struct ReportSnapshot {
 /// 实测 Churn-14d(仓库内唯一采集口径;ai-native §5.2 同口径证据):
 /// git 不可得/空窗口 → None。promote 回填与 report 渲染都走这里,
 /// 禁止再内联 collect_commit_files + churn_ratio 组合。
+///
+/// M-6 口径注:这是 **commit 触达文件粒度**的下界代理——ai-native §5.2
+/// churn 原口径按改动行数计;重命名/搬运类提交会被高估、微调类被低估。
+/// 本地无 CI/tracker 数据源,接入后(M3)换行级真口径,函数签名不变。
 #[must_use]
 pub fn measure_churn(repo: &std::path::Path, window_days: u32) -> Option<f64> {
     let files = collect_commit_files(repo, window_days);
@@ -1067,6 +1071,9 @@ pub fn judge_parallel_gate(inputs: &GateInputs) -> GateReport {
 /// report 路径实测回填构造(PHASE-8-PARALLEL-GATE-MEASURED-M1):把本地代理
 /// (trr/churn/vt/pass1)映射进判定字段;无源项留 None=unknown,窗口天数
 /// 不臆造(单次快照不满足"连续 14 天滚动窗口",L2 不放行)。
+/// M-6 修订:`audit_clean` 不再硬编码 `Some(true)`(评审实测为造假面),
+/// 由调用点以 `forma_harness::arch_gate::run_arch_scan` 同源扫描实测回填,
+/// 扫描失败保持 unknown。
 pub fn report_gate_inputs(
     trr: Option<f64>,
     churn_14d: Option<f64>,
@@ -1074,7 +1081,7 @@ pub fn report_gate_inputs(
     pass1: Option<f64>,
 ) -> GateInputs {
     GateInputs {
-        audit_clean: Some(true), // report 路径由 arch-lint 门禁背书,口径同旧入口。
+        audit_clean: None, // M-6:不伪造;lib.rs 实测回填,失败=unknown。
         trr,
         churn_14d,
         pass1,
@@ -1407,12 +1414,16 @@ pub fn trr_rows(repo: &std::path::Path, window_days: u32) -> Vec<TrrPoolRow> {
         .collect()
 }
 
-/// 三池合计 TRR(任务/解决全池求和;无任务 = `None`)。
+/// 合计 TRR 的最小样本阈值(M-6 修订):任务数不足时返回 `None`,判定按
+/// unknown 呈现(零幻觉)——小样本下 4/4=1.0 会把偶然全绿放大成达标证据。
+pub const MIN_TRR_SAMPLE_TASKS: usize = 5;
+
+/// 三池合计 TRR(任务/解决全池求和;样本不足 = `None`)。
 #[must_use]
 pub fn trr_overall(rows: &[TrrPoolRow]) -> Option<f64> {
     let tasks: usize = rows.iter().map(|r| r.tasks).sum();
     let resolved: usize = rows.iter().map(|r| r.resolved).sum();
-    if tasks == 0 {
+    if tasks < MIN_TRR_SAMPLE_TASKS {
         None
     } else {
         Some(resolved as f64 / tasks as f64)
@@ -2213,13 +2224,13 @@ mod tests {
         let rows = vec![
             TrrPoolRow {
                 pool: TaskPool::Ui,
-                tasks: 3,
-                resolved: 2,
+                tasks: 4,
+                resolved: 3,
                 ratio: None,
             },
             TrrPoolRow {
                 pool: TaskPool::Cross,
-                tasks: 1,
+                tasks: 2,
                 resolved: 1,
                 ratio: None,
             },
@@ -2230,7 +2241,20 @@ mod tests {
                 ratio: None,
             },
         ];
-        assert_eq!(trr_overall(&rows), Some(3.0 / 4.0));
+        assert_eq!(trr_overall(&rows), Some(4.0 / 6.0));
+    }
+
+    #[test]
+    fn trr_overall_below_min_sample_is_insufficient() {
+        // M-6 修订:合计任务数 < MIN_TRR_SAMPLE_TASKS(5)= 样本不足,
+        // 返回 None(判定 unknown,零幻觉)——4/4=1.0 的偶然全绿不再充当证据。
+        let rows = vec![TrrPoolRow {
+            pool: TaskPool::Ui,
+            tasks: 4,
+            resolved: 4,
+            ratio: None,
+        }];
+        assert_eq!(trr_overall(&rows), None);
     }
 
     #[test]
@@ -3328,7 +3352,8 @@ mod triage_tests {
         assert_eq!(inputs.churn_14d, Some(0.05));
         assert_eq!(inputs.vt_median_min, Some(15.0));
         assert_eq!(inputs.pass1, Some(0.7));
-        assert_eq!(inputs.audit_clean, Some(true));
+        // M-6 修订:audit_clean 不再伪造,缺省 unknown(调用点实测回填)。
+        assert_eq!(inputs.audit_clean, None);
         // 窗口天数不臆造:单次快照不满足连续 14 天窗口。
         assert_eq!(inputs.window_days, None);
         assert_eq!(inputs.der, None);
@@ -3347,7 +3372,8 @@ mod triage_tests {
         assert_eq!(gate.level, "L0");
         assert!(gate.unknown.contains(&"check_fast_lt_2s"));
         assert!(gate.unknown.contains(&"checkpoint_drill"));
-        assert!(gate.passed.contains(&"audit_clean"));
+        // M-6 修订:audit_clean 也不再由 report 伪造,同样落 unknown。
+        assert!(gate.unknown.contains(&"audit_clean"));
     }
 
     #[test]
@@ -3357,6 +3383,7 @@ mod triage_tests {
         let mut inputs = report_gate_inputs(Some(0.9), Some(0.97), Some(900.0), Some(0.76));
         inputs.check_fast_ms = Some(500);
         inputs.checkpoint_drill_pass = Some(true);
+        inputs.audit_clean = Some(true); // 实测回填后的前置齐备(M-6 修订)。
         let gate = judge_parallel_gate(&inputs);
         assert_eq!(gate.level, "L1");
         assert!(gate.passed.contains(&"trr_ge_085"));

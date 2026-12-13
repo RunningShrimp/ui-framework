@@ -26,3 +26,11 @@
 ## 验证
 
 `cargo test -p forma-cli --lib metrics` → fmt/clippy/gate.sh/cross-check.sh → 提交。
+
+## M-6 修订(2026-12-13):两项量化列的代理口径声明
+
+- `snapshot_compact`:300 轮 × 240 字符合成观察 = 折叠机制压缩率的上限代理,
+  不是真实会话端到端口径;真实 telemetry 回放留 M3。判定阈值(>90%)按
+  代理口径放行,`measure_snapshot_compact` 文档同步声明。
+- `injection_intercept`:M1 实现 = 对抗套件全过即 100%,套件覆盖面即证据
+  边界;新增对抗样本会如实改变读数,不属造假。

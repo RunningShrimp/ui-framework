@@ -998,6 +998,10 @@ fn measure_injection_intercept() -> Option<bool> {
 
 /// 紧凑快照压缩率实测(§8.3 Phase 3,>90%):300 轮 × 240 字符合成观察,
 /// ratio = 1 − (折叠视图字节 / 原始字节)。纯内存确定,无 unknown 分支。
+///
+/// M-6 口径注:这是**合成负载下折叠机制压缩率的上限代理**,不是真实
+/// 会话端到端口径(telemetry 回放真实日志留 M3);判定面按代理值放行,
+/// 证据链已在 PHASE-8-PHASE3-REDLINE-MEASURED-M1 声明。
 fn measure_snapshot_compact() -> f64 {
     let mut log = forma_harness::observations::ObservationLog::new();
     let text = "x".repeat(240);
@@ -2035,7 +2039,8 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 }
                 let code = match report.verdict {
                     "pass" | "insufficient" => EXIT_OK,
-                    _ => 2,
+                    // ADR-014:hce fail = 判据族判负,与 arch-lint 违例同码。
+                    _ => EXIT_ARCH_OR_LINT,
                 };
                 return Ok((metrics::render_hce_json(&report), code));
             }
@@ -2127,7 +2132,9 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 let text = format!(
                     "{{\"level\":\"{new_level}\",\"judged\":\"{judged}\",\"changed\":{changed},\"pass1_source\":\"{source}\",\"churn_source\":\"{churn_source}\"}}"
                 );
-                return Ok((text, if changed { EXIT_OK } else { 2 }));
+                // ADR-014:判定后等级未变 = 棘轮未前进,归判据族判负同码 2。
+                let code = if changed { EXIT_OK } else { EXIT_ARCH_OR_LINT };
+                return Ok((text, code));
             }
             let records = metrics::collect_telemetry(&invocation.repo, config.window_days);
             let agg = metrics::aggregate(&records);
@@ -2175,6 +2182,11 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                     );
                     inputs.check_fast_ms = fast_us.map(us_to_ms_ceil);
                     inputs.checkpoint_drill_pass = drill;
+                    // audit_clean 实测回填(M-6 修订):与 `forma arch-lint` 同源扫描,
+                    // 违例空 = clean;扫描失败保持 unknown,不再硬编码 Some(true)。
+                    inputs.audit_clean = forma_harness::arch_gate::run_arch_scan(&invocation.repo)
+                        .ok()
+                        .map(|scan| scan.violations.is_empty());
                     // §8.3 Phase 3 红线量化回填(PHASE-8-PHASE3-REDLINE-MEASURED-M1)。
                     inputs.injection_intercept = measure_injection_intercept();
                     inputs.snapshot_compact = Some(measure_snapshot_compact());

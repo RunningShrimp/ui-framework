@@ -471,7 +471,12 @@ pub fn resident_bytes() -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-/// CLI 可执行文件字节数。
+/// CLI 可执行文件字节数(`current_exe` 元数据)。
+///
+/// 口径注(M-11 评审澄清):这是 bench 工具自身二进制的体积,按
+/// PHASE-3-HARNESS-H4-BENCH-GATE §3 只入基线棘轮、**无绝对红线**;
+/// core-engine L831 的「应用单文件 <6 MB」红线对象是 shell 应用产物
+/// (发布流水线测量),不是本字段——不要把两者混为一谈。
 pub fn artifact_bytes() -> Option<u64> {
     std::env::current_exe()
         .ok()?
@@ -995,8 +1000,9 @@ pub fn run_bench(
     let ref_run = measure_once(&ref_config, stopwatch)?;
     let ref_ns = stopwatch.now_ns().saturating_sub(ref_started);
     let ref_frames = f64::from(CAL_SCROLL_FRAMES + CAL_RESIZE_FRAMES);
-    let ref_ms_per_frame = ref_ns as f64 / 1_000.0 / ref_frames;
-    let ref_load_us = ref_ms_per_frame * 1_000.0;
+    // M-11 修订:换算收口到纯函数 `reference_scales`(旧实现把 ns/1e3 当
+    // 毫秒、再 ×1e3 当微秒,单位错 1000 倍,实测 ref_load_us=1817384.27)。
+    let (ref_ms_per_frame, ref_load_us) = reference_scales(ref_ns, ref_frames);
 
     // 后端与名字只解析一次,信封如实上报实际后端(详设 §2;适配器不可用落 CPU 名)。
     let backend_name =
@@ -1407,6 +1413,19 @@ pub fn save_baseline(path: &Path, envelope: &Envelope) -> Result<(), BenchError>
         .map_err(|error| BenchError::Io(format!("write {}: {error}", path.display())))
 }
 
+/// M-11 修订(评审 ui-framework-REVIEW-2026-12-13.md):参考负载换算唯一入口。
+/// `ref_ns` 是参考负载总耗时,均摊到每帧:毫秒 = ns/1e6/frames,微秒 = ns/1e3/frames;
+/// 帧数为零或非正 = 未校准,返回 (0.0, 0.0)(消费侧按 n/a 呈现)。两刻度恒差 1000 倍。
+fn reference_scales(ref_ns: u64, ref_frames: f64) -> (f64, f64) {
+    if ref_frames <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let ns = ref_ns as f64;
+    let ms = ns / 1_000_000.0 / ref_frames;
+    let us = ns / 1_000.0 / ref_frames;
+    (ms, us)
+}
+
 fn mb(bytes: u64) -> String {
     format!("{:.2}", bytes as f64 / 1_048_576.0)
 }
@@ -1507,7 +1526,7 @@ pub fn render_markdown(envelope: &Envelope) -> String {
     );
     let _ = writeln!(
         out,
-        "| artifact_bytes | {} | 基线 |",
+        "| artifact_bytes | {} | 基线(CLI 可执行文件;非 L831 应用单文件口径) |",
         metrics
             .artifact_bytes
             .map_or_else(|| String::from("null"), |bytes| format!("{} MB", mb(bytes)))
@@ -1801,6 +1820,37 @@ mod tests {
         let mut metrics = passing_metrics();
         metrics.ref_load_us = 0.0;
         assert!(render_markdown(&envelope_of(metrics)).contains("frame_p99_norm | n/a"));
+    }
+
+    #[test]
+    fn markdown_labels_artifact_row_as_cli_binary_scope() {
+        // M-11:artifact_bytes 只量 CLI 自身二进制(棘轮无绝对线),
+        // markdown 行必须显式标注口径,避免误读成 L831 应用单文件 <6 MB 红线。
+        let md = render_markdown(&envelope_of(passing_metrics()));
+        assert!(
+            md.contains("| artifact_bytes | 4.00 MB | 基线(CLI 可执行文件"),
+            "artifact row label missing: {}",
+            md.lines()
+                .find(|l| l.contains("artifact_bytes"))
+                .unwrap_or("(no row)")
+        );
+    }
+
+    #[test]
+    fn reference_scales_convert_ns_to_true_ms_and_us_per_frame() {
+        // M-11 红基线:评审实测旧公式下 ref_load_us=1817384.27(实为纳秒值)。
+        // 2ms 总耗时摊 10 帧 = 每帧 0.2ms = 200µs;两刻度恒差 1000 倍。
+        let (ms, us) = reference_scales(2_000_000, 10.0);
+        assert_eq!(ms, 0.2);
+        assert_eq!(us, 200.0);
+        assert_eq!(ms * 1_000.0, us);
+    }
+
+    #[test]
+    fn reference_scales_zero_inputs_mean_uncalibrated() {
+        let (ms, us) = reference_scales(0, 0.0);
+        assert_eq!((ms, us), (0.0, 0.0));
+        assert_eq!(reference_scales(123, -1.0), (0.0, 0.0));
     }
 
     #[test]
