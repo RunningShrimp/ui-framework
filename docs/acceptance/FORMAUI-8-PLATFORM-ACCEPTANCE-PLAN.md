@@ -50,9 +50,9 @@
 
 | # | 缺口 | 证据 | 对验收的影响 | 关闭标准 |
 | :-- | :-- | :-- | :-- | :-- |
-| K1 | **设计语言按 locale 选，不按平台选** | `crates/forma-design/src/environment.rs:208-216`；`EnvironmentInput`（68-97 行）无 platform 字段 | 同一代码在 8 端拿到同一套皮肤，"自动呈现原生设计语言"不成立 | `EnvironmentInput` 增 platform 轴；`resolve()` 由 platform 选 DLP；新增平台解剖表（导航形态/材质/按钮序/主修饰键/滚动物理/焦点环/窗口装饰） |
-| K2 | **导航形态只看宽度** | 同上 198-202 行 | iOS TabView / Android Rail / 鸿蒙 HdsTabs / GNOME HeaderBar 无法区分 | 导航形态 = f(platform, 宽度, 输入模态) |
-| K3 | **DLP 只有 4 套** | `crates/forma-design/src/dlp.rs:652-664`（default / cjk / android-m3e / high-contrast） | 缺 apple-hig、windows-fluent2、gnome-adwaita、web-adaptive、harmonyos-mobile、harmonyos-pc | `pack()` 提供 8 套（含 high-contrast），每套有 id/令牌/材质/解剖/焦点样式 |
+ | K1 | **设计语言按 locale 选，不按平台选** | `crates/forma-design/src/environment.rs:208-216`；`EnvironmentInput`（68-97 行）无 platform 字段 | 同一代码在 8 端拿到同一套皮肤，"自动呈现原生设计语言"不成立 | `EnvironmentInput` 增 platform 轴；`resolve()` 由 platform 选 DLP；新增平台解剖表（导航形态/材质/按钮序/主修饰键/滚动物理/焦点环/窗口装饰）｜✅ 已随 E1 关闭（e1045f1，2026-12-13 独立复核） |
+ | K2 | **导航形态只看宽度** | 同上 198-202 行 | iOS TabView / Android Rail / 鸿蒙 HdsTabs / GNOME HeaderBar 无法区分 | 导航形态 = f(platform, 宽度, 输入模态)｜✅ 已随 E1 关闭（e1045f1，2026-12-13 独立复核） |
+ | K3 | **DLP 只有 4 套** | `crates/forma-design/src/dlp.rs:652-664`（default / cjk / android-m3e / high-contrast） | 缺 apple-hig、windows-fluent2、gnome-adwaita、web-adaptive、harmonyos-mobile、harmonyos-pc | `pack()` 提供 8 套（含 high-contrast），每套有 id/令牌/材质/解剖/焦点样式｜✅ 已关闭（7ecb763，2026-12-14 独立复核：注册表现 10 id，dlp.rs:1101-1127） |
 | K4 | **壳层缺 3 个** | 无 iOS / 鸿蒙 / Linux 桌面 crate | 3 端无法构建产物 | 三端壳层可构建 + 运行级 CI（真机或模拟器） |
 | K5 | **平台后端仅类型级证据** | `crates/forma-shell-native-android/src/lib.rs:12-13`（自述"不得把类型检查表述为运行证据"） | macOS/Win32/Android 的"原生能力"不可验证 | 每端至少一条运行级 E2E（真实窗口 + 真实输入 + 截图） |
 | K6 | **无组件层** | 24 原语仅 `PrimitiveKind` 枚举；CollectionView 虚拟化未实现（`docs/design/PHASE-3-HARNESS-H4-BENCH-GATE.md:15`） | 验收应用的 10k 行列表、对话框、表单无法用框架原语实现 | 原语可实例化 + CollectionView 虚拟化回收 |
@@ -194,7 +194,7 @@
 | # | 前置条件 | 依赖 | 当前状态 |
 | :-- | :-- | :-- | :-- |
 | E1 | 平台感知主干：`EnvironmentInput` 增 platform 轴；`resolve()` 由 platform 选 DLP；平台解剖表落地 | — | ✅ 已实现（e1045f1；2026-12-13 独立复核通过：platform 轴 / profile.dlp_id 选包 / 八端解剖表 / 94 测试全绿） |
-| E2 | DLP 补齐至 8 套（apple-hig / windows-fluent2 / gnome-adwaita / web-adaptive / harmonyos-mobile / harmonyos-pc / default / high-contrast） | E1 | ❌ 4/8（K3） |
+ | E2 | DLP 补齐至 8 套（apple-hig / windows-fluent2 / gnome-adwaita / web-adaptive / harmonyos-mobile / harmonyos-pc / default / high-contrast） | E1 | ✅ 已实现（7ecb763；8/8 官方包注册 + 八端 profile 专属绑定；2026-12-14 独立复核 pass：10 id 注册表、每套四要素、6 注册测试、门禁全绿 94/94） |
 | E3 | 壳层补齐：iOS、鸿蒙（移动+PC）、Linux 桌面 | — | ❌ 缺 3（K4） |
 | E4 | macOS / Win32 / Android 从类型级升到运行级（真机或模拟器 CI） | E3 | ❌ 仅类型级（K5） |
 | E5 | 组件层：24 原语可实例化 + CollectionView 虚拟化 | — | ❌ 未实现（K6） |
@@ -315,7 +315,7 @@ evidence/<platform>/
 | 🔴 阻断 | K8 MCP HTTP 无鉴权/无 TLS/单线程无超时 | 默认关闭 HTTP；开启需 loopback + token + 并发与超时治理 |
 | 🔴 阻断 | K9 审计仅内存、无身份、无防篡改 | append-only 落盘 + 哈希链 + actor/session + 保留期 |
 | 🔴 阻断 | K10 门禁未上 CI | CI 必跑 arch-lint / bench / audit + PR 级 E2E |
-| 🟠 高 | K1–K3 平台感知与 DLP 缺口（核心卖点未成立） | E1/E2 优先，作为阶段一主线 |
+ | 🟠 高 | K1–K3 平台感知与 DLP 缺口（核心卖点未成立） | E1/E2 优先，作为阶段一主线；K1/K2 已随 E1（e1045f1）关闭、K3 已随 E2（7ecb763）关闭，2026-12-14 复核 |
 | 🟠 高 | K4/K5 壳层缺失与仅类型级证据 | E3/E4；真机 CI 预算前置确认 |
 | 🟠 高 | K6 组件层缺失（虚拟化未实现） | E5；在此之前性能门禁只能用等价负载 |
 | 🟠 高 | 可观测性仅内存直方图 | 结构化日志 + 指标导出 + 崩溃上报 |
