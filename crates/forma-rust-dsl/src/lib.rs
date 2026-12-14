@@ -18,11 +18,17 @@
 #![forbid(unsafe_code)]
 
 pub mod mount;
+pub mod primitives;
 pub mod scope;
 pub mod view;
 
 pub use mount::{
     ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, sync_semantics, update,
+};
+pub use primitives::{
+    ActionBar, AnchoredOverlay, AppScaffold, CollectionView, CommandSurface, DestinationSet,
+    ModalPresentation, RichEditor, RowBuilder, SegmentedSelection, SplitAction, SplitNavigation,
+    Toggle, TransientFeedback, catalog, catalog_role,
 };
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{
@@ -32,6 +38,11 @@ pub use view::{
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
 pub mod prelude {
+    pub use super::primitives::{
+        ActionBar, AnchoredOverlay, AppScaffold, CollectionView, CommandSurface, DestinationSet,
+        ModalPresentation, RichEditor, SegmentedSelection, SplitAction, SplitNavigation, Toggle,
+        TransientFeedback,
+    };
     pub use super::{
         ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction, Element,
         Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind, View, bind, mount,

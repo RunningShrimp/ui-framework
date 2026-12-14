@@ -165,6 +165,26 @@ pub enum PrimitiveKind {
 }
 
 impl PrimitiveKind {
+    /// 全部变体(声明序;载荷变体取代表值,E5 目录对拍用)。
+    pub const ALL: [PrimitiveKind; 16] = [
+        PrimitiveKind::AppScaffold,
+        PrimitiveKind::SplitNavigation,
+        PrimitiveKind::DestinationSet,
+        PrimitiveKind::CommandSurface,
+        PrimitiveKind::ModalPresentation,
+        PrimitiveKind::AnchoredOverlay,
+        PrimitiveKind::TransientFeedback,
+        PrimitiveKind::ActionTrigger,
+        PrimitiveKind::ActionBar,
+        PrimitiveKind::SplitAction,
+        PrimitiveKind::SelectionControl(SelectionMode::Single),
+        PrimitiveKind::SegmentedSelection,
+        PrimitiveKind::TextField,
+        PrimitiveKind::RichEditor,
+        PrimitiveKind::CollectionView,
+        PrimitiveKind::Surface(SurfaceRole::Canvas),
+    ];
+
     /// 所属原语族。
     pub fn family(self) -> Family {
         match self {
