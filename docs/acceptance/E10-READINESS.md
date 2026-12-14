@@ -13,7 +13,7 @@
 | iOS | Simulator | iPhone 18 Pro (443D6815) **Booted** + iOS 27.2 runtime (24B8117)；截屏 /tmp/ios_sim_ready.png sha256=4a71e34f…4fc9c；`aarch64-apple-ios` target 已装（E3 类型级 PASS） | ✅ 模拟器就绪（真机/签名待用户） |
 | Android | AVD + NDK | AVD pixel7_api35（android-35 arm64-v8a）+ NDK 27.2.12479018；E4 运行级 E2E PASS（真实输入 source=Human） | ✅ 模拟器就绪（真机/签名待用户） |
 | 鸿蒙移动 | DevEco 模拟器 | DevEco 26.0.1 + Mate 90 Pro 实例（HarmonyOS 7.0.0.130，免登录）；启动/触控/截屏取证 PASS | ✅ 模拟器就绪（真机/签名待用户） |
-| 鸿蒙 PC | DevEco 模拟器（2in1 形态） | 设备管理器含 MateBook Pro 实例；`aarch64-unknown-linux-ohos` target 已装（E3 类型级 PASS）；2in1 启动取证未单独执行 | ⚠️ 就绪待补 2in1 实例启动取证 |
+| 鸿蒙 PC | DevEco 模拟器（2in1 形态） | MateBook Pro 实例启动 PASS：`Emulator -start 'MateBook Pro'`，hdc 127.0.0.1:5555 在线，屏幕 3120×2080（2in1 3:2 形态），snapshot_display 截屏 /tmp/hm_pc_ready.jpeg sha256=55313185…c28b4d；`aarch64-unknown-linux-ohos` target 已装（E3 类型级 PASS） | ✅ 模拟器就绪（真机/签名待用户） |
 | Windows | Parallels VM | Windows 11 ARM64 + VS Build Tools 2022（x64/aarch64 link）+ rust stable 1.100.1；E4 Win32 x64 运行级 E2E PASS | ✅ VM 就绪（真机/签名待用户） |
 | Linux | 容器 | podman rust:1.99-trixie (1.6 GB)；E3 cross-check 31 slots×5 线 EXIT=0 | ✅ 就绪 |
 | Web | wasm 工具链 + 浏览器 | `wasm32-unknown-unknown` target 已装；CI no_std/wasm 线绿；Web E2E 走 CDP（计划 :304） | ✅ 就绪 |
@@ -33,5 +33,5 @@
 
 ## 3. 关账条件（:205 翻 ✅ 的充分口径）
 
-§1 八腿全部 ✅（当前 7 ✅ + 鸿蒙 PC 补 1 项启动取证）**且** §2 八项全部获得用户裁决/资源。
+§1 八腿全部 ✅（**当前 8/8 模拟器腿就绪**）**且** §2 八项全部获得用户裁决/资源。
 在此之前 E10 保持 ⚠️ 待确认；本矩阵随证据更新重写。
