@@ -23,13 +23,13 @@
 
 | 类别 | 端 | 最低版本（待确认） | 壳层现状 |
 | :-- | :-- | :-- | :-- |
-| 桌面 | macOS | macOS 27 | `forma-shell-native-macos`（Cocoa，仅类型级+本机运行） |
-| 桌面 | Windows | Windows 11 24H2 | `forma-shell-native-win32`（Win32，仅类型级） |
-| 桌面 | Linux GNOME | Ubuntu 24.04 / GNOME 46 | **缺失** |
-| 桌面 | 鸿蒙 PC（2in1） | HarmonyOS 5/6 | **缺失** |
-| 移动 | iOS | iOS 27 | **缺失** |
-| 移动 | Android | Android 16/17 | `forma-shell-native-android`（NDK 骨架，**仅类型级**） |
-| 移动 | 鸿蒙移动 | HarmonyOS 5/6 | **缺失** |
+| 桌面 | macOS | macOS 27 | `forma-shell-native-macos`（Cocoa，类型级 + 本机运行级 E2E，E4） |
+| 桌面 | Windows | Windows 11 24H2 | `forma-shell-native-win32`（Win32，类型级 + x64 VM 运行级 E2E，E4） |
+| 桌面 | Linux GNOME | Ubuntu 24.04 / GNOME 46 | `forma-shell-native-linux`（gtk-ffi 类型级，E3；运行级待 CI 资源） |
+| 桌面 | 鸿蒙 PC（2in1） | HarmonyOS 5/6 | `forma-shell-native-harmonyos`（ohos target 类型级，E3；模拟器资源就绪） |
+| 移动 | iOS | iOS 27 | `forma-shell-native-ios`（ios target 类型级，E3；模拟器资源就绪） |
+| 移动 | Android | Android 16/17 | `forma-shell-native-android`（NDK，类型级 + AVD 运行级 E2E，E4） |
+| 移动 | 鸿蒙移动 | HarmonyOS 5/6 | `forma-shell-native-harmonyos`（ohos target 类型级，E3；模拟器资源就绪） |
 | Web | Adaptive Web（wasm） | Chrome / Safari / Firefox 最新两版 | `forma-shell-web`（有 CDP E2E） |
 
 ### 1.2 验收命题
