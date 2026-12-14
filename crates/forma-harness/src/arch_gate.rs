@@ -75,7 +75,18 @@ pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
         "forma-layout" => Some(&["taffy"]),
         "forma-text" => Some(&["parley", "ttf-parser"]),
         "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
-        "forma-runtime-ts" => Some(&["rquickjs", "serde", "serde_json"]),
+        // M6: TS 直跑示例(oxc 解析+transform 剥型+codegen),仅 dev-dependencies。
+        "forma-runtime-ts" => Some(&[
+            "rquickjs",
+            "serde",
+            "serde_json",
+            "oxc_allocator",
+            "oxc_codegen",
+            "oxc_parser",
+            "oxc_semantic",
+            "oxc_span",
+            "oxc_transformer",
+        ]),
         "forma-ax" => Some(&["serde_json"]),
         // E9-M1: 验收应用(F8 审计 JSON 序列化,见 DEPENDENCY-REGISTRY.md)。
         "forma-acceptance-app" => Some(&["serde_json"]),

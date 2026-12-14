@@ -12,9 +12,20 @@ forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 forma-render = { path = "../forma-render" }
 forma-text = { path = "../forma-text" }
+# M6:TS 直跑管线(oxc 解析并重渲 JS,类型随 AST 丢弃 → 脚本模式 eval)详见
+# PHASE-4-FORMA-TS-M6-PRODUCT-SURFACE.md;dev-dependencies 为示例/测试专用。
+# oxc 0.126:swc_fast_ts_strip 与本仓 serde 地板(zerovec ^1.0.220)冲突的替代路线。
 rquickjs = "0.9.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+oxc_allocator = "=0.126.0"
+oxc_codegen = "=0.126.0"
+oxc_parser = "=0.126.0"
+oxc_semantic = "=0.126.0"
+oxc_span = "=0.126.0"
+oxc_transformer = "=0.126.0"

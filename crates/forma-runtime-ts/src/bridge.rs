@@ -34,7 +34,8 @@ pub const MAX_HANDLE: f64 = 9_007_199_254_740_992.0;
 const PALETTE_LEN: usize = 8;
 
 /// 内嵌 Forma-TS 反应式核心(signal/computed/effect/agentAction)。
-const FORMA_JS: &str = include_str!("../assets/forma.js");
+/// M6 SSOT:唯一真源是 npm 包 `packages/forma-ts/src/forma.js`,由对拍测试锁定。
+const FORMA_JS: &str = include_str!("../../../packages/forma-ts/src/forma.js");
 
 /// 组件属性(JSON 解码;字段全部可选)。
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1072,7 +1073,7 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
         )
         .map_err(js_err)?;
     ctx.globals().set("forma", forma).map_err(js_err)?;
-    // 内嵌 Forma-TS 反应式核心(显式零魔法;见 assets/forma.js)。
+    // 内嵌 Forma-TS 反应式核心(显式零魔法;SSOT 见 packages/forma-ts/src/forma.js)。
     ctx.eval::<(), _>(FORMA_JS).map_err(js_err)?;
     Ok(())
 }
@@ -1097,6 +1098,59 @@ mod tests {
         assert!((a - 1.0).abs() < f64::EPSILON);
         assert!((b - 2.0).abs() < f64::EPSILON);
         assert_eq!(state.handles.len(), 2);
+    }
+
+    #[test]
+    fn embedded_runtime_matches_npm_package_ssot() {
+        // M6 SSOT:`packages/forma-ts/src/forma.js` 是运行时唯一真源,include_str!
+        // 内嵌副本必须与 npm 包文件逐字节一致(两份副本即漂移起点)。
+        let ssot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/forma-ts/src/forma.js");
+        let on_disk = std::fs::read_to_string(ssot).expect("npm 包运行时存在");
+        assert_eq!(FORMA_JS, on_disk);
+    }
+
+    #[test]
+    fn typescript_source_runs_after_type_strip() {
+        // M6 直跑管线:与 examples/ts_demo.rs 同一链路 —— TS 类型标注剥离后
+        // 即可在宿主求值("TS 即构建产物")。
+        fn strip_typescript(filename: &str, source: &str) -> String {
+            // M6 管线(与 examples/ts_demo.rs 同链路):oxc 解析 → typescript
+            // transform 剥型 → codegen 重渲 JS。
+            let allocator = oxc_allocator::Allocator::default();
+            let mut parsed =
+                oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::ts()).parse();
+            assert!(
+                parsed.errors.is_empty(),
+                "inline TS parses: {:?}",
+                parsed.errors.first().map(|e| e.message.to_string()),
+            );
+            let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
+            let transformed = oxc_transformer::Transformer::new(
+                &allocator,
+                std::path::Path::new(filename),
+                &oxc_transformer::TransformOptions::default(),
+            )
+            .build_with_scoping(semantic.semantic.into_scoping(), &mut parsed.program);
+            assert!(
+                transformed.errors.is_empty(),
+                "TS transform succeeds: {:?}",
+                transformed.errors.first().map(|e| e.message.to_string()),
+            );
+            oxc_codegen::Codegen::new().build(&parsed.program).code
+        }
+        let ts = concat!(
+            "interface Counts { total: number }\n",
+            "const counts: Counts = { total: 3 };\n",
+            "FormaTS.h(\"text\", { role: \"caption\", text: \"共 \" + counts.total + \" 项\" });\n",
+        );
+        let js = strip_typescript("inline.ts", ts);
+        assert!(
+            !js.contains("interface Counts"),
+            "type declarations are erased"
+        );
+        let runtime = TsRuntime::new(120, 80);
+        runtime.eval(&js).expect("stripped typescript evaluates");
     }
 
     #[test]

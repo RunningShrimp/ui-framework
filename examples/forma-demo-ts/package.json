@@ -1,0 +1,9 @@
+{
+  "name": "forma-demo-ts",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FormaUI 官方 TypeScript 示例(宿主直跑,无 node 构建步骤)",
+  "dependencies": {
+    "forma-ts": "workspace:*"
+  }
+}

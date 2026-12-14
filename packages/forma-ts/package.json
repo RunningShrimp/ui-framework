@@ -1,0 +1,18 @@
+{
+  "name": "forma-ts",
+  "version": "0.1.0",
+  "description": "FormaUI Forma-TS reactive core (signal/computed/effect/agentAction + h/mount/defineView) with host API type contract",
+  "license": "UNLICENSED",
+  "main": "src/forma.js",
+  "types": "types/forma-ts.d.ts",
+  "files": [
+    "src/forma.js",
+    "types/forma-ts.d.ts",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rs/formaui"
+  },
+  "private": true
+}

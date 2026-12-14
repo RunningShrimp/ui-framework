@@ -1,7 +1,7 @@
 # Forma-TS M5 详设：键控列表差量（keyed children reconcile）
 
 > 规范锚点：core-engine §7.2（defineView/patch 语义）、AI-native §2.3（组件树 API）；前置里程碑 PHASE-4-FORMA-TS-M3（声明式组件层）与 M4（结构 diff：增删/替换）。
-> 本文档为 M5 实现级设计，代码 `crates/forma-runtime-ts/assets/forma.js`（patchChildren）。
+> 本文档为 M5 实现级设计，代码 `packages/forma-ts/src/forma.js`（patchChildren；M6 起该文件自 crates/forma-runtime-ts/assets/ 迁出为 npm 包 SSOT）。
 
 ## 1. 问题
 
