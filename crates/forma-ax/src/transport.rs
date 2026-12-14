@@ -6,11 +6,13 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::sync::{Arc, Mutex};
 
 use forma_kernel::{FormaError, PayloadValue, RiskTier};
 use serde_json::{Value, json};
 
 use crate::governance::GovernanceGate;
+use crate::journal::AuditJournal;
 use crate::{AxContext, AxServer};
 
 /// 传输抽象:读一行 = 收一条 JSON-RPC 消息;写一行 = 回一条响应。
@@ -271,6 +273,11 @@ pub struct GovernedSession {
     gate: GovernanceGate,
     tick_ns: u64,
     profile: Option<SessionProfile>,
+    actor: String,
+    session: String,
+    journal: Option<Arc<Mutex<AuditJournal>>>,
+    /// 下一个待密封序号(K9;审计 seq 自 0 起,故初值 0 =「一条都还没漏」)。
+    journal_watermark: u64,
 }
 
 impl GovernedSession {
@@ -284,6 +291,10 @@ impl GovernedSession {
             gate,
             tick_ns: start_tick_ns,
             profile: None,
+            actor: "local".to_owned(),
+            session: "stdio".to_owned(),
+            journal: None,
+            journal_watermark: 0,
         }
     }
 
@@ -291,6 +302,28 @@ impl GovernedSession {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfile) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    /// 设置审计 actor(K9:宿主侧身份,缺省 `local`)。
+    #[must_use]
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = actor.into();
+        self
+    }
+
+    /// 设置审计 session 标识(K9:传输通道/会话来源,缺省 `stdio`)。
+    #[must_use]
+    pub fn with_session_name(mut self, session: impl Into<String>) -> Self {
+        self.session = session.into();
+        self
+    }
+
+    /// 挂载共享审计台账(K9):`tools/call` 的审计记录按 seq 水位增量密封进
+    /// 磁盘 JSONL 段(哈希链)。`Arc<Mutex<..>>` 使同一进程内多个会话共享一条链。
+    #[must_use]
+    pub fn with_journal(mut self, journal: Arc<Mutex<AuditJournal>>) -> Self {
+        self.journal = Some(journal);
         self
     }
 
@@ -442,6 +475,16 @@ impl GovernedSession {
         let outcome =
             self.server
                 .call_governed(ctx, &mut self.gate, &tool, &payload, None, self.tick_ns);
+        // K9:每次工具调用后把新增审计记录密封进台账;写失败视为台账不可用,
+        // 显式报错而非静默丢失(含被拒调用——审计先于响应)。
+        if let Err(error) = self.flush_journal() {
+            return Some(error_envelope(
+                id,
+                -32000,
+                format!("audit journal write failed: {error}"),
+                None,
+            ));
+        }
         match outcome.map(|outcome| outcome.value) {
             Ok(output) => Some(json!({
                 "jsonrpc": "2.0",
@@ -455,6 +498,32 @@ impl GovernedSession {
                 Some(json!({ "forma_error": forma_error_kind(&err) })),
             )),
         }
+    }
+
+    /// K9:把治理门审计记录中 seq 高于水位的新增条目密封进共享台账。
+    fn flush_journal(&mut self) -> Result<(), std::io::Error> {
+        let pending: Vec<crate::governance::AuditRecord> = self
+            .gate
+            .audit()
+            .records()
+            .iter()
+            .filter(|record| record.seq >= self.journal_watermark)
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let Some(journal) = &self.journal else {
+            return Ok(());
+        };
+        let mut journal = journal
+            .lock()
+            .map_err(|error| std::io::Error::other(format!("journal lock poisoned: {error}")))?;
+        for record in pending {
+            journal.append(&self.actor, &self.session, &record)?;
+            self.journal_watermark = record.seq + 1;
+        }
+        Ok(())
     }
 }
 

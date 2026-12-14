@@ -14,6 +14,7 @@ pub mod genui;
 pub mod governance;
 pub mod http;
 pub mod injection;
+pub mod journal;
 mod overlay;
 pub mod server;
 pub mod transport;
@@ -34,6 +35,10 @@ pub use governance::{
 };
 pub use injection::{
     INJECTION_CORPUS, InjectionCheck, InjectionSuiteReport, genui_doc, run_injection_suite,
+};
+pub use journal::{
+    AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
+    SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
 pub use server::AxServer;
 pub use transport::{AxTransport, GovernedSession, SessionProfile, StdioTransport};

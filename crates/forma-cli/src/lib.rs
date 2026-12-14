@@ -149,6 +149,8 @@ pub enum Command {
     Dev(dev::DevConfig),
     /// EI 人体工学静态审计(`forma audit`,core-engine §6.1)。
     Audit(audit::AuditConfig),
+    /// E7 K9:审计台账校验(`forma audit-verify --dir <path>`;链断即 exit 1)。
+    AuditVerify(std::path::PathBuf),
     /// 规范速查打印(`forma docs`,core-engine L146)。
     Docs(docs::DocsConfig),
     /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
@@ -491,16 +493,46 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     }
                     // --json 仅与 --matrix 组合生效(PHASE-8-CLI-AUDIT-MATRIX-JSON-M1)。
                     "--json" => config.matrix_json = true,
+                    // E7 K10:审计器自检门(默认形态必须恰好 1 条 EI-01)。
+                    "--gate" => config.gate = true,
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
             }
             if config.matrix_json && config.matrix.is_none() {
                 return Err(CliError::usage("--json needs --matrix"));
             }
+            // K10 自检门只对默认形态有意义;矩阵形态有自己的确定性载荷。
+            if config.gate && config.matrix.is_some() {
+                return Err(CliError::usage(
+                    "--gate and --matrix are mutually exclusive",
+                ));
+            }
             audit::validate(&config).map_err(|message| CliError::usage(&message))?;
             Ok(Invocation {
                 repo,
                 command: Command::Audit(config),
+            })
+        }
+        Some("audit-verify") => {
+            // E7 K9:审计台账校验入口(读侧命令,不动仓库状态)。
+            let mut dir: Option<PathBuf> = None;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--dir" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--dir needs a value"));
+                        };
+                        dir = Some(PathBuf::from(raw.clone()));
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            let Some(dir) = dir else {
+                return Err(CliError::usage("audit-verify needs --dir <path>"));
+            };
+            Ok(Invocation {
+                repo,
+                command: Command::AuditVerify(dir),
             })
         }
         Some("dev") => {
@@ -515,6 +547,14 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                     "--headless" => {}
                     "--mcp-stdio" => {}
                     "--gpu" => config.gpu = true,
+                    "--audit-dir" => {
+                        // E7 K9:审计台账目录(会话工具调用落盘 JSONL 哈希链)。
+                        let Some(raw) = flags.get(idx) else {
+                            return Err(CliError::usage("--audit-dir needs a value"));
+                        };
+                        config.audit_dir = Some(PathBuf::from(raw.clone()));
+                        idx += 1;
+                    }
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
             }
@@ -945,6 +985,20 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
                             return Err(CliError::usage("--profile needs a value"));
                         };
                         config.profile = Some(mcp_serve::parse_profile(raw)?);
+                    }
+                    "--token" => {
+                        // E7 K8:http 通道必需的 Bearer 令牌(stdio 不需要)。
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--token needs a value"));
+                        };
+                        config.token = Some(raw.clone());
+                    }
+                    "--audit-dir" => {
+                        // E7 K9:审计台账目录(audit-*.jsonl 哈希链)。
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--audit-dir needs a value"));
+                        };
+                        config.audit_dir = Some(PathBuf::from(raw));
                     }
                     other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
                 }
@@ -1970,8 +2024,30 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 Ok((output, code))
             } else {
                 let outcome = audit::run_audit(&config)?;
-                Ok((outcome.text, audit::exit_code(outcome.violations)))
+                // K10:--gate 退出码取审计器自检门判定,而非违例数。
+                let code = if config.gate {
+                    audit::gate_exit(&outcome)
+                } else {
+                    audit::exit_code(outcome.violations)
+                };
+                Ok((outcome.text, code))
             }
+        }
+        Command::AuditVerify(dir) => {
+            // E7 K9:台账校验——段内哈希链 + 跨段 prev_hash/seq 连续,链断 exit 1。
+            let report = forma_ax::verify_dir(&dir);
+            let mut text = format!(
+                "audit-verify: {} segments, {} records\n",
+                report.segments, report.records
+            );
+            let code = if let Some(break_at) = &report.first_break {
+                text.push_str(&format!("broken: {break_at}\n"));
+                EXIT_RUNTIME
+            } else {
+                text.push_str("chain intact\n");
+                EXIT_OK
+            };
+            Ok((text, code))
         }
         Command::ArchLint(baseline, tighten, apply) => {
             let output = arch_lint::run_arch_lint(&invocation.repo)?;
@@ -2425,11 +2501,17 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
         }
         Command::Dev(config) => {
             // 响应经 transport 直写 stdout;进程输出为空,EOF 后干净退出。
-            let code = if config.gpu {
-                dev::run_dev_gpu(std::io::stdin().lock(), std::io::stdout().lock())?
-            } else {
-                dev::run_dev(std::io::stdin().lock(), std::io::stdout().lock())?
+            // E7 K9:`--audit-dir` 注入审计台账;K7:全 profile 统一走治理门。
+            let options = dev::DevSessionOptions {
+                audit: config.audit_dir.clone().map(dev::SessionAudit::Dir),
+                ..dev::DevSessionOptions::default()
             };
+            let code = dev::run_dev_with(
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+                options,
+                config.gpu,
+            )?;
             Ok((String::new(), code))
         }
     }
@@ -2661,6 +2743,52 @@ mod tests {
             Command::Dev(config) => assert!(config.gpu, "--gpu must set gpu=true"),
             other => panic!("expected Dev, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn audit_gate_flag_is_parsed() {
+        // E7 K10:--gate 开启审计器自检门。
+        let args = ["audit".to_string(), "--gate".to_string()];
+        let invocation = parse(&args).expect("parse audit --gate");
+        match invocation.command {
+            Command::Audit(config) => assert!(config.gate, "--gate must set gate=true"),
+            other => panic!("expected Audit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audit_gate_conflicts_with_matrix() {
+        let args = [
+            "audit".to_string(),
+            "--gate".to_string(),
+            "--matrix".to_string(),
+            "EI-01".to_string(),
+        ];
+        let error = parse(&args).unwrap_err();
+        assert!(error.message.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn audit_verify_takes_dir() {
+        let args = [
+            "audit-verify".to_string(),
+            "--dir".to_string(),
+            ".forma/audit".to_string(),
+        ];
+        let invocation = parse(&args).expect("parse audit-verify");
+        match invocation.command {
+            Command::AuditVerify(dir) => {
+                assert!(dir.ends_with(".forma/audit"), "dir={dir:?}")
+            }
+            other => panic!("expected AuditVerify, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn audit_verify_requires_dir() {
+        let args = ["audit-verify".to_string()];
+        let error = parse(&args).unwrap_err();
+        assert!(error.message.contains("--dir"));
     }
 
     #[test]

@@ -81,6 +81,17 @@ jobs:
       - name: g2 reproducible build
         run: bash scripts/reproducible-build.sh forma-kernel
 
+      # E7 K9:审计台账自检——治理会话落盘 JSONL,哈希链断即 exit 1。
+      - name: governance audit chain
+        run: bash scripts/e2e-governance-smoke.sh
+
+      # E7 K10:EI 静态审计自检门(默认形态必须恰好 1 条 EI-01,漂移即红)。
+      # bench --gate 不入 CI:绝对红线(P95<6.5ms)在本机各负载档实测均红
+      # (GPU Submit ~9ms/帧地板;M-11 裁决共享机器墙钟不可比),护栏常量
+      # 不可降,重裁须走 ADR(留 E8 备案)。
+      - name: ergonomic audit gate
+        run: cargo run -q -p forma-cli -- audit --gate
+
       # AGENTS.md 预算门(ai-native §7.2):超 3000 字符 exit 3。
       - name: agents budget
         run: cargo run -q -p forma-cli -- agents --check

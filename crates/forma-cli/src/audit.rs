@@ -20,6 +20,8 @@ pub struct AuditConfig {
     pub matrix: Option<String>,
     /// 矩阵结果输出为 JSON 信封(须与 matrix 同用)。
     pub matrix_json: bool,
+    /// K10 审计器自检门:默认形态必须恰好 1 条 EI-01,计数/指纹漂移即红。
+    pub gate: bool,
 }
 
 impl Default for AuditConfig {
@@ -28,6 +30,7 @@ impl Default for AuditConfig {
             min_target_px: 24.0,
             matrix: None,
             matrix_json: false,
+            gate: false,
         }
     }
 }
@@ -114,6 +117,20 @@ pub fn exit_code(violations: usize) -> i32 {
     }
 }
 
+/// K10 审计器自检门:默认形态的确定性违例源必须恰好产出 1 条 EI-01。
+///
+/// `forma audit` 默认形态恒有 1 条 EI-01(刻意注入的 10×10 小按钮),直接挂 CI
+/// 永红无意义;本门审计的是**审计器本身**——计数漂移(漏报/多报)或指纹漂移
+/// (违例不再是 EI-01)都按 exit 3 红判。EI-05/06/07 扩充时须有意识更新本门。
+pub fn gate_exit(outcome: &AuditOutcome) -> i32 {
+    let ok = outcome.violations == 1 && outcome.text.contains("- EI-01 ");
+    if ok {
+        crate::EXIT_OK
+    } else {
+        crate::EXIT_ERGONOMIC
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -142,6 +159,7 @@ mod tests {
             min_target_px: 8.0,
             matrix: None,
             matrix_json: false,
+            gate: false,
         };
         let outcome = run_audit(&config).expect("audit");
         assert!(outcome.text.contains("clean"), "report: {}", outcome.text);
@@ -154,6 +172,7 @@ mod tests {
             min_target_px: 0.0,
             matrix: None,
             matrix_json: false,
+            gate: false,
         })
         .expect_err("must reject");
         assert!(error.contains("positive"));
@@ -165,6 +184,7 @@ mod tests {
             min_target_px: 24.0,
             matrix: Some("full".to_string()),
             matrix_json: false,
+            gate: false,
         })
         .expect_err("must reject");
         assert!(error.contains("--matrix"), "error: {error}");
@@ -177,6 +197,7 @@ mod tests {
                 min_target_px: 24.0,
                 matrix: Some("fast".to_string()),
                 matrix_json: false,
+                gate: false,
             })
             .is_ok()
         );
@@ -188,6 +209,33 @@ mod tests {
         assert_eq!(exit_code(0), 0);
         assert_eq!(exit_code(1), crate::EXIT_ERGONOMIC);
         assert_eq!(exit_code(7), crate::EXIT_ERGONOMIC);
+    }
+
+    #[test]
+    fn gate_exit_is_green_on_default_shape() {
+        // K10:默认形态恒 1 条 EI-01,门必须绿;计数/指纹漂移即红(审计器自检)。
+        let outcome = run_audit(&AuditConfig {
+            gate: true,
+            ..AuditConfig::default()
+        })
+        .expect("audit");
+        assert_eq!(outcome.violations, 1, "default shape: {}", outcome.text);
+        assert_eq!(gate_exit(&outcome), crate::EXIT_OK);
+    }
+
+    #[test]
+    fn gate_exit_red_when_expected_violation_drifts() {
+        // 漏报(0 条)或多报(2 条)都必须红——门盯的是审计器本身。
+        let zero = AuditOutcome {
+            text: "clean".to_string(),
+            violations: 0,
+        };
+        let extra = AuditOutcome {
+            text: "- EI-01 x\n- EI-01 y\n".to_string(),
+            violations: 2,
+        };
+        assert_eq!(gate_exit(&zero), crate::EXIT_ERGONOMIC);
+        assert_eq!(gate_exit(&extra), crate::EXIT_ERGONOMIC);
     }
 
     #[test]

@@ -4,30 +4,66 @@
 //! 详设 `docs/design/PHASE-7-CLI-DEV-HEADLESS-M1.md`。
 
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crate::inspect::build_scene;
 use crate::{CliError, EXIT_OK};
-use forma_ax::{AxContext, AxServer, StdioTransport};
+use forma_ax::{AuditJournal, AxContext, AxServer, StdioTransport};
 use forma_engine::FrameEngine;
 use forma_kernel::{HitlLedger, ReactiveGraph};
-
-/// dev 会话配置(M2:`--gpu` 请求 GPU 后端,经 `FORMA_GPU` 通道透传)。
+/// dev 会话配置(M2:`--gpu` 请求 GPU 后端,经 `FORMA_GPU` 通道透传;E7 K9:`--audit-dir` 审计台账)。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevConfig {
     /// `--gpu`:FORMA_GPU=1(ADR-011 M4/M4b;无 GPU 环境自动回退 CPU)。
     pub gpu: bool,
+    /// `--audit-dir`:K9 审计台账目录(`audit-*.jsonl` 哈希链);`None` 不落盘。
+    pub audit_dir: Option<PathBuf>,
+}
+
+/// K9:dev 会话审计台账注入方式。
+#[derive(Clone, Debug)]
+pub enum SessionAudit {
+    /// 由会话按目录自行打开(单会话场景)。
+    Dir(PathBuf),
+    /// 宿主预先打开并共享(http 多连接共用一条链,防 fork 出分叉历史)。
+    Shared(Arc<Mutex<AuditJournal>>),
+}
+
+/// dev 会话运行选项(E7 K7:全 profile 统一治理门;K9:审计台账落盘)。
+#[derive(Clone, Debug)]
+pub struct DevSessionOptions {
+    /// 会话 profile;`None` 归一为 Sandbox(全集,仍过治理门)。
+    pub profile: Option<forma_ax::SessionProfile>,
+    /// 审计台账;`None` 不落盘(内存审计仍在治理门内)。
+    pub audit: Option<SessionAudit>,
+    /// 审计 actor(K9;缺省 `local`)。
+    pub actor: String,
+    /// 审计 session 标识(缺省 `stdio`)。
+    pub session: String,
+}
+
+impl Default for DevSessionOptions {
+    fn default() -> Self {
+        Self {
+            profile: None,
+            audit: None,
+            actor: "local".to_owned(),
+            session: "stdio".to_owned(),
+        }
+    }
 }
 
 /// 启动无头 MCP stdio 会话:构造示例场景,推一帧,然后阻塞服务到流结束。
 ///
 /// 读写端由调用方注入(生产走 stdin/stdout,测试注入内存缓冲)。
 pub fn run_dev<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
-    run_dev_with(reader, writer, None, false)
+    run_dev_with(reader, writer, DevSessionOptions::default(), false)
 }
 
 /// 带 `--gpu` 的变体:进程内设置 `FORMA_GPU=1` 后进入无头会话。
 pub fn run_dev_gpu<R: BufRead, W: Write>(reader: R, writer: W) -> Result<i32, CliError> {
-    run_dev_with(reader, writer, None, true)
+    run_dev_with(reader, writer, DevSessionOptions::default(), true)
 }
 
 /// 组装 dev 会话工具面:内嵌 11 工具 + harness 7 provider(M-13,详设 §3)。
@@ -49,11 +85,12 @@ fn dev_ax_server() -> AxServer {
     server
 }
 
-/// 带会话 profile 的变体(`forma mcp serve --profile readonly` 走治理会话)。
+/// 无头会话入口(E7 K7:四分支收敛——全 profile 都走 `GovernedSession`,
+/// `None` 归一 Sandbox 全集,治理门审计全程在场;K9:按选项挂审计台账)。
 pub fn run_dev_with<R: BufRead, W: Write>(
     reader: R,
     writer: W,
-    profile: Option<forma_ax::SessionProfile>,
+    options: DevSessionOptions,
     gpu: bool,
 ) -> Result<i32, CliError> {
     let graph = ReactiveGraph::new();
@@ -81,21 +118,25 @@ pub fn run_dev_with<R: BufRead, W: Write>(
         actions: &mut actions,
     };
     let mut transport = StdioTransport::new(reader, writer);
-    match profile {
-        Some(forma_ax::SessionProfile::ReadOnly) => {
-            let mut session = forma_ax::GovernedSession::new(dev_ax_server(), 0)
-                .with_profile(forma_ax::SessionProfile::ReadOnly);
-            session
-                .serve(&mut ctx, &mut transport)
-                .map_err(|error| CliError::usage(&error.to_string()))?;
-        }
-        _ => {
-            let mut server = dev_ax_server();
-            server
-                .serve(&mut ctx, &mut transport)
-                .map_err(|error| CliError::usage(&error.to_string()))?;
-        }
+    let mut session = forma_ax::GovernedSession::new(dev_ax_server(), 0)
+        .with_profile(options.profile.unwrap_or(forma_ax::SessionProfile::Sandbox))
+        .with_actor(options.actor)
+        .with_session_name(options.session);
+    if let Some(audit) = options.audit {
+        let journal = match audit {
+            SessionAudit::Dir(dir) => {
+                let opened = AuditJournal::open(&dir).map_err(|error| {
+                    CliError::usage(&format!("open audit dir {}: {error}", dir.display()))
+                })?;
+                Arc::new(Mutex::new(opened))
+            }
+            SessionAudit::Shared(shared) => shared,
+        };
+        session = session.with_journal(journal);
     }
+    session
+        .serve(&mut ctx, &mut transport)
+        .map_err(|error| CliError::usage(&error.to_string()))?;
     Ok(EXIT_OK)
 }
 
@@ -157,7 +198,10 @@ mod tests {
         let code = run_dev_with(
             reader,
             &mut writer,
-            Some(forma_ax::SessionProfile::ReadOnly),
+            DevSessionOptions {
+                profile: Some(forma_ax::SessionProfile::ReadOnly),
+                ..DevSessionOptions::default()
+            },
             false,
         )
         .expect("readonly dev session");
@@ -182,7 +226,10 @@ mod tests {
         run_dev_with(
             reader,
             &mut writer,
-            Some(forma_ax::SessionProfile::ReadOnly),
+            DevSessionOptions {
+                profile: Some(forma_ax::SessionProfile::ReadOnly),
+                ..DevSessionOptions::default()
+            },
             false,
         )
         .expect("readonly dev session");
@@ -222,5 +269,24 @@ mod tests {
         let out = String::from_utf8(writer).expect("utf8");
         assert!(out.contains("forma_format"), "code_view roundtrip: {out}");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn audit_dir_writes_verifiable_chain() {
+        let dir = std::env::temp_dir().join(format!("forma-dev-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let options = DevSessionOptions {
+            audit: Some(SessionAudit::Dir(dir.clone())),
+            ..DevSessionOptions::default()
+        };
+        let reader = Cursor::new(dev_lines().into_bytes());
+        let mut writer = Vec::new();
+        let code = run_dev_with(reader, &mut writer, options, false).expect("dev session");
+        assert_eq!(code, EXIT_OK);
+        let report = forma_ax::verify_dir(&dir);
+        assert_eq!(report.first_break, None, "report: {report:?}");
+        assert!(report.records >= 1, "records: {}", report.records);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

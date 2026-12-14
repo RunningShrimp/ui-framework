@@ -11,15 +11,29 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// 请求体上限(与 `ws::MAX_MESSAGE_BYTES` 同量级;超出返回 `Err`)。
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// 解析后的请求(method/path/body)。
+/// 解析后的请求(method/path/headers/body)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
     /// 请求方法(原样,大写比较由调用方决定)。
     pub method: String,
     /// 请求路径(含 query,未解码)。
     pub path: String,
+    /// 请求头(名称统一小写,值 trim;K8 守卫输入)。
+    pub headers: Vec<(String, String)>,
     /// 请求体(按 `Content-Length` 截取)。
     pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    /// 大小写不敏感取第一个匹配头(存储键已统一小写,查询名同样归一)。
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let wanted = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(key, _)| key == &wanted)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 /// 从缓冲区解析一条完整请求。
@@ -44,6 +58,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
     let method = parts.next().ok_or("缺少方法")?;
     let path = parts.next().ok_or("缺少路径")?;
     let mut length = 0usize;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -61,6 +76,7 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
             }
             length = parsed;
         }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
     if length > MAX_BODY_BYTES {
         return Err("请求体超限(> 1 MiB)");
@@ -74,10 +90,58 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
         HttpRequest {
             method: method.to_owned(),
             path: path.to_owned(),
+            headers,
             body: buf[body_start..consumed].to_vec(),
         },
         consumed,
     )))
+}
+
+/// K8 守卫:Bearer 令牌精确匹配(逐字节异或折叠,长度差异也不提前返回)。
+#[must_use]
+pub fn check_bearer(expected: &str, provided: Option<&str>) -> bool {
+    let Some(provided) = provided.and_then(|raw| raw.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    let expected_bytes = expected.as_bytes();
+    let provided_bytes = provided.as_bytes();
+    let mut diff = expected_bytes.len() ^ provided_bytes.len();
+    for (index, byte) in expected_bytes.iter().enumerate() {
+        diff |= usize::from(*byte ^ provided_bytes.get(index).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+/// K8 守卫:Host 必须回环(防 DNS rebinding 把内网服务暴露到公网域名)。
+#[must_use]
+pub fn check_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    // 去端口:IPv6 括号形态 `[::1]:8080`,其余取最后一个 `:` 之后为端口。
+    let bare = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, _port)) => return inner == "::1",
+            None => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+                name
+            }
+            _ => host,
+        }
+    };
+    bare == "127.0.0.1" || bare == "localhost"
+}
+
+/// K8 守卫:Origin 若存在必须是本机回环同端口(浏览器跨站防护;非浏览器客户端不带 Origin)。
+#[must_use]
+pub fn check_origin(origin: Option<&str>, port: u16) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
 }
 
 /// 序列化一条 `Connection: close` 的 JSON 响应。
@@ -165,6 +229,44 @@ mod tests {
     fn invalid_content_length_is_rejected() {
         let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: abc\r\n\r\n";
         assert!(parse_request(raw).is_err());
+    }
+
+    #[test]
+    fn headers_are_captured_case_insensitively() {
+        let raw = b"POST / HTTP/1.1\r\nContent-Length: 0\r\nX-FORMA-Token: abc\r\n\r\n";
+        let (request, _) = parse_request(raw).unwrap().unwrap();
+        assert_eq!(request.header("x-forma-token"), Some("abc"));
+        assert_eq!(request.header("X-Forma-Token"), Some("abc"));
+        assert_eq!(request.header("missing"), None);
+    }
+
+    #[test]
+    fn bearer_guard_requires_exact_prefix_and_bytes() {
+        assert!(check_bearer("s3cret", Some("Bearer s3cret")));
+        assert!(!check_bearer("s3cret", Some("Bearer wrong")));
+        assert!(!check_bearer("s3cret", Some("s3cret")));
+        assert!(!check_bearer("s3cret", Some("Bearer s3cret2")));
+        assert!(!check_bearer("s3cret", None));
+    }
+
+    #[test]
+    fn host_guard_only_allows_loopback() {
+        assert!(check_host(Some("127.0.0.1:9345")));
+        assert!(check_host(Some("localhost:9345")));
+        assert!(check_host(Some("127.0.0.1")));
+        assert!(check_host(Some("[::1]:9345")));
+        assert!(!check_host(Some("evil.example.com:9345")));
+        assert!(!check_host(Some("192.168.1.10:9345")));
+        assert!(!check_host(None));
+    }
+
+    #[test]
+    fn origin_guard_allows_loopback_same_port_or_absent() {
+        assert!(check_origin(None, 9345));
+        assert!(check_origin(Some("http://127.0.0.1:9345"), 9345));
+        assert!(check_origin(Some("http://localhost:9345"), 9345));
+        assert!(!check_origin(Some("http://127.0.0.1:9999"), 9345));
+        assert!(!check_origin(Some("http://evil.example.com"), 9345));
     }
 
     #[test]
