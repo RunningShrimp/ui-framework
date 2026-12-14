@@ -663,6 +663,28 @@ mod tests {
         assert!(json.contains("\"checked\""), "JSON 必须含 checked: {json}");
     }
 
+    #[test]
+    fn to_json_lists_ei_status_table() {
+        // E8-F3:EI-05/06/07 状态段必须进完整报告 JSON(违反面为零覆盖)。
+        let (engine, _) = engine_with_button(10.0, 10.0);
+        let json = audit(&engine).to_json();
+        assert!(
+            json.contains("\"ei_status\""),
+            "报告必须含 ei_status: {json}"
+        );
+        assert!(json.contains("\"EI-05\""), "EI-05 必须在表: {json}");
+        assert!(json.contains("\"EI-06\""), "EI-06 必须在表: {json}");
+        assert!(json.contains("\"EI-07\""), "EI-07 必须在表: {json}");
+        assert!(
+            json.contains("\"implemented\""),
+            "EI-05 必须标 implemented: {json}"
+        );
+        assert!(
+            json.contains("\"exempted\""),
+            "EI-06/07 必须标 exempted: {json}"
+        );
+    }
+
     /// 白底上一段指定字号与颜色的文本;返回 `(engine, text)`。
     fn engine_with_text(font_size: f32, text_color: [u8; 4]) -> (FrameEngine, NodeId) {
         let mut engine = FrameEngine::new(Size {

@@ -163,6 +163,27 @@ mod tests {
     }
 
     #[test]
+    fn ei_status_lines_rendered_in_text() {
+        // E8-F3:EI-05/06/07 状态三行必须出现在 audit 文本输出。
+        let outcome = run_audit(&AuditConfig::default()).expect("audit");
+        assert!(
+            outcome.text.contains("ei EI-05 implemented"),
+            "EI-05 行: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("ei EI-06 exempted"),
+            "EI-06 行: {}",
+            outcome.text
+        );
+        assert!(
+            outcome.text.contains("ei EI-07 exempted"),
+            "EI-07 行: {}",
+            outcome.text
+        );
+    }
+
+    #[test]
     fn relaxed_floor_passes_the_scene() {
         let config = AuditConfig {
             min_target_px: 8.0,

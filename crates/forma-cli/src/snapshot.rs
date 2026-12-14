@@ -272,11 +272,24 @@ fn read_snapshot(path: &Path) -> Result<Snapshot, CliError> {
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
+    // E8-F1:期望文件自身自洽校验——重算 tree/scene/node_count 的摘要并与存储
+    // sha256 对拍;基线被改而未同步哈希(手工合并/误编辑/位翻转)在此即红,
+    // 防止「内容篡改 + 哈希字段不动」静默假绿。
+    let node_count = u32::try_from(node_count).unwrap_or(u32::MAX);
+    let recomputed = sha256_hex(digest_input(&tree, &scene, node_count).as_bytes());
+    if recomputed != sha256 {
+        return Err(CliError::usage(&format!(
+            "baseline corrupt (stored sha256 {} != recomputed {}): {}",
+            sha256,
+            recomputed,
+            path.display()
+        )));
+    }
     Ok(Snapshot {
         scene,
         tree,
         sha256,
-        node_count: u32::try_from(node_count).unwrap_or(u32::MAX),
+        node_count,
     })
 }
 
@@ -355,10 +368,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(code_match, EXIT_OK);
-        // 篡改基线摘要 → 漂移 exit 1。
+        // E8-F1:篡改摘要字段 → 自洽校验红(corrupt, Err 族 exit 1)。
         let mut raw = std::fs::read_to_string(&baseline).unwrap();
         raw = raw.replace("\"sha256\":\"", "\"sha256\":\"0000");
         std::fs::write(&baseline, raw).unwrap();
+        let outcome_hash = run(
+            &engine,
+            scene.root,
+            "forma-demo",
+            None,
+            Some(baseline.clone()),
+        );
+        assert!(matches!(&outcome_hash, Err(e) if e.code == EXIT_RUNTIME));
+        // 内容漂移且哈希自洽重算 → diff 路径 exit 1(漂移检测本身可用)。
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&baseline).unwrap()).unwrap();
+        {
+            let object = value.as_object_mut().unwrap();
+            let scene_name = object
+                .get("scene")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown")
+                .to_owned();
+            let node_count = object
+                .get("node_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let tree = object.get_mut("tree").unwrap();
+            let header = tree
+                .get_mut("children")
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .first_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            header.insert(
+                "name".to_owned(),
+                serde_json::Value::String("demo-header-x".to_owned()),
+            );
+            let digest = digest_input(
+                tree,
+                &scene_name,
+                u32::try_from(node_count).unwrap_or(u32::MAX),
+            );
+            object.insert(
+                "sha256".to_owned(),
+                serde_json::Value::String(sha256_hex(digest.as_bytes())),
+            );
+        }
+        std::fs::write(&baseline, value.to_string()).unwrap();
         let (_t3, code_drift) =
             run(&engine, scene.root, "forma-demo", None, Some(baseline)).unwrap();
         assert_eq!(code_drift, EXIT_RUNTIME);
@@ -371,5 +431,30 @@ mod tests {
             Some(dir.join("absent.json")),
         );
         assert!(matches!(&outcome_missing, Err(e) if e.code == EXIT_RUNTIME));
+    }
+
+    #[test]
+    fn tampered_baseline_content_reports_corrupt() {
+        // E8-F1 回归:改 tree 内容但不动 sha256 字段 → 不得静默 match。
+        let (engine, scene) = demo_engine();
+        let dir = std::env::temp_dir().join("forma-e8-snapshot-corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let baseline = dir.join("baseline.json");
+        run(
+            &engine,
+            scene.root,
+            "forma-demo",
+            Some(baseline.clone()),
+            None,
+        )
+        .unwrap();
+        let mut raw = std::fs::read_to_string(&baseline).unwrap();
+        raw = raw.replace("demo-header", "tampered-header");
+        std::fs::write(&baseline, raw).unwrap();
+        let outcome = run(&engine, scene.root, "forma-demo", None, Some(baseline));
+        assert!(
+            matches!(&outcome, Err(e) if e.code == EXIT_RUNTIME),
+            "内容篡改必须被自洽校验拦截: {outcome:?}"
+        );
     }
 }

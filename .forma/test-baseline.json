@@ -2,33 +2,33 @@
   "schema_version": "1.0",
   "test_watermarks": {
     "forma-ax": {
-      "tests": 184,
-      "asserts": 505,
+      "tests": 197,
+      "asserts": 551,
       "ignored": 0
     },
     "forma-cli": {
-      "tests": 310,
-      "asserts": 833,
+      "tests": 361,
+      "asserts": 964,
       "ignored": 4
     },
     "forma-design": {
-      "tests": 73,
-      "asserts": 233,
+      "tests": 94,
+      "asserts": 290,
       "ignored": 0
     },
     "forma-engine": {
-      "tests": 131,
-      "asserts": 388,
+      "tests": 137,
+      "asserts": 398,
       "ignored": 0
     },
     "forma-harness": {
-      "tests": 117,
-      "asserts": 277,
+      "tests": 129,
+      "asserts": 300,
       "ignored": 0
     },
     "forma-kernel": {
-      "tests": 150,
-      "asserts": 480,
+      "tests": 151,
+      "asserts": 486,
       "ignored": 0
     },
     "forma-layout": {
@@ -42,18 +42,18 @@
       "ignored": 0
     },
     "forma-render": {
-      "tests": 30,
-      "asserts": 65,
+      "tests": 31,
+      "asserts": 67,
       "ignored": 0
     },
     "forma-runtime-ts": {
-      "tests": 36,
-      "asserts": 110,
+      "tests": 37,
+      "asserts": 114,
       "ignored": 0
     },
     "forma-rust-dsl": {
-      "tests": 38,
-      "asserts": 132,
+      "tests": 46,
+      "asserts": 159,
       "ignored": 0
     },
     "forma-shell": {
@@ -69,6 +69,21 @@
     "forma-shell-native-android": {
       "tests": 10,
       "asserts": 17,
+      "ignored": 0
+    },
+    "forma-shell-native-harmonyos": {
+      "tests": 5,
+      "asserts": 12,
+      "ignored": 0
+    },
+    "forma-shell-native-ios": {
+      "tests": 5,
+      "asserts": 11,
+      "ignored": 0
+    },
+    "forma-shell-native-linux": {
+      "tests": 5,
+      "asserts": 12,
       "ignored": 0
     },
     "forma-shell-native-macos": {
