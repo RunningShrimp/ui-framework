@@ -48,6 +48,8 @@ pub struct ErgonomicsReport {
     pub checked: u32,
     /// 违例列表(稳定序:按检查顺序)。
     pub violations: Vec<ErgonomicsViolation>,
+    /// EI-05/06/07 覆盖状态段(E8;有实现或书面豁免,不计入违例)。
+    pub ei_status: &'static [EiStatus],
 }
 
 impl ErgonomicsReport {
@@ -82,7 +84,23 @@ impl ErgonomicsReport {
                 })
             })
             .collect();
-        serde_json::json!({ "checked": self.checked, "violations": violations }).to_string()
+        let ei_status: Vec<serde_json::Value> = self
+            .ei_status
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "evidence": s.evidence,
+                    "invariant": s.invariant,
+                    "state": s.state.as_str(),
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "checked": self.checked,
+            "ei_status": ei_status,
+            "violations": violations,
+        })
+        .to_string()
     }
 }
 
@@ -182,10 +200,63 @@ pub fn audit(engine: &FrameEngine) -> ErgonomicsReport {
     audit_with(engine, DEFAULT_MIN_TARGET_PX)
 }
 
+/// 一条 EI 探针覆盖状态(E8;计划 §5 :147「有实现或书面豁免」)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EiStatus {
+    /// 不变量编号。
+    pub invariant: &'static str,
+    /// 覆盖状态。
+    pub state: EiState,
+    /// 实现证据或豁免理由(引用规范/详设锚点,机器可读)。
+    pub evidence: &'static str,
+}
+
+/// EI 探针覆盖状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EiState {
+    /// 有实现:引擎/设计层有受测实现或可运行检查。
+    Implemented,
+    /// 书面豁免:前提能力未落地,理由与锚点见 `evidence`。
+    Exempted,
+}
+
+impl EiState {
+    /// JSON/文本口径的稳定字面量。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Implemented => "implemented",
+            Self::Exempted => "exempted",
+        }
+    }
+}
+
+/// EI-05/06/07 覆盖状态表(E8 编译期固定;EI-01…04/08 仍按违例判定)。
+pub const EI_STATUS_TABLE: &[EiStatus] = &[
+    EiStatus {
+        invariant: "EI-05",
+        state: EiState::Implemented,
+        evidence: "engine reduced_motion clears fades/scroll_inertia and skips enter/fling (reduced_motion_skips_enter_and_fling); MotionPhysicsTable::validate enforces effects springs zeta>=1.0 (PHASE-10-VERIFY-E8-M1 §5.1)",
+    },
+    EiStatus {
+        invariant: "EI-06",
+        state: EiState::Exempted,
+        evidence: "engine has no corner_radius/safe_insets geometry fields; concentric derivation deferred with geometry (MVP-2 route :505)",
+    },
+    EiStatus {
+        invariant: "EI-07",
+        state: EiState::Exempted,
+        evidence: "no form default-submit concept (M5 :23, AX-M15 :140); destructive runtime guard E-M6 landed",
+    },
+];
+
 /// 按指定最小目标尺寸审计(`Coarse` 触控传 44)。
 #[must_use]
 pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport {
-    let mut report = ErgonomicsReport::default();
+    let mut report = ErgonomicsReport {
+        ei_status: EI_STATUS_TABLE,
+        ..ErgonomicsReport::default()
+    };
 
     // 交互节点集合:非禁用交互角色。
     let mut interactive: Vec<(NodeId, Rect)> = Vec::new();

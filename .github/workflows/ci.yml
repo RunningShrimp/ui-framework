@@ -81,6 +81,16 @@ jobs:
       - name: g2 reproducible build
         run: bash scripts/reproducible-build.sh forma-kernel
 
+      # E8:验证工具链——a11y 结构快照对拍冻结基线(结构等价,跨平台稳定)。
+      - name: snapshot a11y
+        run: cargo run -q -p forma-cli -- snapshot-a11y --expect .forma/snapshot-a11y-baseline.json
+
+      # E8:capture 写→读自洽(像素基线不提交,跨架构像素等价不主张)。
+      - name: capture roundtrip
+        run: |
+          cargo run -q -p forma-cli -- capture --baseline "$RUNNER_TEMP/forma-capture"
+          cargo run -q -p forma-cli -- capture --baseline "$RUNNER_TEMP/forma-capture" --check
+
       # E7 K9:审计台账自检——治理会话落盘 JSONL,哈希链断即 exit 1。
       - name: governance audit chain
         run: bash scripts/e2e-governance-smoke.sh

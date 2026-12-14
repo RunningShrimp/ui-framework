@@ -98,6 +98,15 @@ pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, FormaError> {
     if report.violations.is_empty() {
         out = format!("audit: clean ({} checked)\n", report.checked);
     }
+    // E8:EI-05/06/07 覆盖状态逐行备案(有实现或书面豁免,不计违例)。
+    for status in report.ei_status {
+        out.push_str(&format!(
+            "ei {} {}: {}\n",
+            status.invariant,
+            status.state.as_str(),
+            status.evidence
+        ));
+    }
     Ok(AuditOutcome {
         text: out,
         violations,

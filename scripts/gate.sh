@@ -30,6 +30,8 @@ step "test workspace" cargo test --workspace
 step "arch-lint" cargo run -q -p forma-cli -- arch-lint
 step "g3 platform bindings" cargo run -q -p forma-cli -- verify --platform all
 step "g2 reproducible build" bash scripts/reproducible-build.sh forma-kernel
+# E8:验证工具链——a11y 结构快照与冻结基线对拍(结构等价,架构无关)。
+step "snapshot a11y" cargo run -q -p forma-cli -- snapshot-a11y --expect .forma/snapshot-a11y-baseline.json
 step "agents budget" cargo run -q -p forma-cli -- agents --check
 step "check --fast" cargo run -q -p forma-cli -- check --fast
 step "metrics report" cargo run -q -p forma-cli -- metrics report

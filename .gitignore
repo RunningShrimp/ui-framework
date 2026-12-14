@@ -9,6 +9,7 @@ tests/e2e/out/
 !.forma/check-baseline.json
 !.forma/ratchet-baseline.json
 !.forma/test-baseline.json
+!.forma/snapshot-a11y-baseline.json
 .well-known/
 
 # 审查/初始化工具运行态(不入库)

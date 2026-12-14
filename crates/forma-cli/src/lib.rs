@@ -10,7 +10,9 @@ pub mod arch_lint;
 pub mod audit;
 pub mod audit_matrix;
 pub mod bench;
+pub mod capture;
 pub mod check;
+pub mod demo;
 pub mod dev;
 pub mod docs;
 pub mod escalate;
@@ -23,6 +25,7 @@ pub mod metrics;
 pub mod platform_gate;
 pub mod ratchet;
 pub mod review;
+pub mod snapshot;
 pub mod suite;
 pub mod test_guard;
 pub mod test_runner;
@@ -151,6 +154,20 @@ pub enum Command {
     Audit(audit::AuditConfig),
     /// E7 K9:审计台账校验(`forma audit-verify --dir <path>`;链断即 exit 1)。
     AuditVerify(std::path::PathBuf),
+    /// E8:确定性像素基线写入/自检(`forma capture --baseline <dir> [--check]`)。
+    Capture {
+        /// 基线目录。
+        dir: std::path::PathBuf,
+        /// 自检模式(与基线精确比对)。
+        check: bool,
+    },
+    /// E8:可访问性结构快照投影与基线比对(`forma snapshot-a11y`)。
+    SnapshotA11y {
+        /// 快照落盘路径。
+        out: Option<std::path::PathBuf>,
+        /// 期望快照路径(比对模式;漂移 exit 1)。
+        expect: Option<std::path::PathBuf>,
+    },
     /// 规范速查打印(`forma docs`,core-engine L146)。
     Docs(docs::DocsConfig),
     /// MCP 服务入口(`forma mcp serve`,ai-native §2.4)。
@@ -533,6 +550,58 @@ pub fn parse(args: &[String]) -> Result<Invocation, CliError> {
             Ok(Invocation {
                 repo,
                 command: Command::AuditVerify(dir),
+            })
+        }
+        Some("capture") => {
+            // E8:像素基线写入/自检(共享确定性演示场景)。
+            let mut dir: Option<PathBuf> = None;
+            let mut check = false;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--baseline" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--baseline needs a value"));
+                        };
+                        dir = Some(PathBuf::from(raw.clone()));
+                    }
+                    "--check" => check = true,
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            let Some(dir) = dir else {
+                return Err(CliError::usage(
+                    "capture needs --baseline <dir> (add --check to verify)",
+                ));
+            };
+            Ok(Invocation {
+                repo,
+                command: Command::Capture { dir, check },
+            })
+        }
+        Some("snapshot-a11y") => {
+            // E8:可访问性结构快照(--out 写基线 / --expect 比对)。
+            let mut out: Option<PathBuf> = None;
+            let mut expect: Option<PathBuf> = None;
+            while let Some(flag) = iter.by_ref().next() {
+                match flag.as_str() {
+                    "--out" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--out needs a value"));
+                        };
+                        out = Some(PathBuf::from(raw.clone()));
+                    }
+                    "--expect" => {
+                        let Some(raw) = iter.by_ref().next() else {
+                            return Err(CliError::usage("--expect needs a value"));
+                        };
+                        expect = Some(PathBuf::from(raw.clone()));
+                    }
+                    other => return Err(CliError::usage(&format!("unknown flag: {other}"))),
+                }
+            }
+            Ok(Invocation {
+                repo,
+                command: Command::SnapshotA11y { out, expect },
             })
         }
         Some("dev") => {
@@ -2047,6 +2116,31 @@ pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
                 text.push_str("chain intact\n");
                 EXIT_OK
             };
+            Ok((text, code))
+        }
+        Command::Capture { dir, check } => {
+            // E8:CPU 后端渲染共享确定性演示场景(写基线或 --check 比对)。
+            let mut engine = forma_engine::FrameEngine::new(forma_layout::Size {
+                width: demo::VIEWPORT_WIDTH,
+                height: demo::VIEWPORT_HEIGHT,
+            });
+            engine.backend = Box::new(forma_render::CpuBackend::new(320, 240));
+            let scene = demo::build_demo_scene(&mut engine)?;
+            demo::tick_scene(&mut engine, scene.root)?;
+            let (text, code) =
+                capture::run_baseline(&mut engine, demo::DEMO_SCENE_NAME, &dir, check)?;
+            Ok((text, code))
+        }
+        Command::SnapshotA11y { out, expect } => {
+            // E8:投影演示场景的规范化语义结构树(写基线或 --expect 比对)。
+            let mut engine = forma_engine::FrameEngine::new(forma_layout::Size {
+                width: demo::VIEWPORT_WIDTH,
+                height: demo::VIEWPORT_HEIGHT,
+            });
+            let scene = demo::build_demo_scene(&mut engine)?;
+            demo::tick_scene(&mut engine, scene.root)?;
+            let (text, code) =
+                snapshot::run(&engine, scene.root, demo::DEMO_SCENE_NAME, out, expect)?;
             Ok((text, code))
         }
         Command::ArchLint(baseline, tighten, apply) => {
