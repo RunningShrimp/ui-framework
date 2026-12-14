@@ -58,7 +58,7 @@ pub fn violation_fingerprint(rule: &str, crate_name: &str, dep: &str) -> String 
 
 /// 红线 1/2 三层的允许外部依赖(AGENTS.md 外部依赖登记表)。
 pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
-    // M-5(ADR-015):全 19 crate 外部依赖对拍表,与 docs/design/DEPENDENCY-REGISTRY.md
+    // M-5(ADR-015):全 22 crate 外部依赖对拍表,与 docs/design/DEPENDENCY-REGISTRY.md
     // 同步维护;新增依赖必须先改登记文档与本表,否则 arch-lint exit 2。
     match crate_name {
         "forma-kernel"
@@ -68,7 +68,10 @@ pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
         | "forma-rust-dsl"
         | "forma-shell"
         | "forma-shell-native"
-        | "forma-shell-native-android" => Some(&[]),
+        | "forma-shell-native-android"
+        | "forma-shell-native-ios"
+        | "forma-shell-native-harmonyos"
+        | "forma-shell-native-linux" => Some(&[]),
         "forma-layout" => Some(&["taffy"]),
         "forma-text" => Some(&["parley", "ttf-parser"]),
         "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
@@ -91,7 +94,7 @@ pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
 
 /// 红线 1/2/2b 的允许 path 依赖。
 pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
-    // M-4(ADR-015):全 19 crate path 依赖对拍表(含 dev-dependencies;与实然
+    // M-4(ADR-015):全 22 crate path 依赖对拍表(含 dev-dependencies;与实然
     // Cargo.toml 一致)。forma-ax 全栈只读视图与 forma-cli 编排直依为 ADR-015
     // 溯源豁免;方向一律自下而上,kernel 红线不动。
     match crate_name {
@@ -164,6 +167,24 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "forma-kernel",
             "forma-layout",
             "forma-render",
+            "forma-shell",
+            "forma-shell-native",
+        ]),
+        "forma-shell-native-ios" | "forma-shell-native-harmonyos" => Some(&[
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-shell",
+            "forma-shell-native",
+        ]),
+        // Linux 骨架仅用 kernel/layout/shell/shell-native(engine/render 未用到;
+        // 注意 forma-shell 仍传递引入 text→parley→fontique,linux-gnu 目标会拉
+        // fontconfig-sys,故该 crate 的 gtk-ffi 类型检查需原生 Linux 容器,见
+        // scripts/cross-check.sh 的 podman 分支)。
+        "forma-shell-native-linux" => Some(&[
+            "forma-kernel",
+            "forma-layout",
             "forma-shell",
             "forma-shell-native",
         ]),
