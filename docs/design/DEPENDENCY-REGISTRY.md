@@ -20,7 +20,7 @@
 | `syn` | forma-harness | ai-native §5.2:Harness 语义检查对 `.rs` 测试清单/断言做 AST 抽取,纯 Rust 无 FFI;仅 L6 层引入(ADR-015) |
 | `rquickjs` | forma-runtime-ts | ADR-004 + ai-native §2.3:Forma-TS 行为仿真 JS 执行器(QuickJS 纯 Rust 绑定);仅 runtime 层引入,kernel 红线不动(ADR-015) |
 | `serde_json` | forma-runtime-ts | ai-native §2.3:JS 执行器输入/输出信封 JSON 编解码;仅 runtime 层引入(ADR-015) |
-| `oxc_allocator` / `oxc_parser` / `oxc_semantic` / `oxc_transformer` / `oxc_codegen` / `oxc_span` | forma-runtime-ts | M6 产品面:TS 直跑示例经 oxc 解析+typescript transform 剥型+codegen 重渲 JS 后交 QuickJS 求值;仅 dev-dependencies(示例与测试消费,不进库公共面),kernel 红线不动(PHASE-4-FORMA-TS-M6;swc 路线因 swc_common→serde 地板冲突废弃,见详设决策 5) |
+| `oxc_allocator` / `oxc_parser` / `oxc_semantic` / `oxc_transformer` / `oxc_codegen` / `oxc_span` | forma-runtime-ts | M6 产品面:TS 直跑示例经 oxc 解析+typescript transform 剥型+codegen 重渲 JS 后交 QuickJS 求值;仅 dev-dependencies(示例与测试消费,不进库公共面),kernel 红线不动(PHASE-4-FORMA-TS-M6;swc 路线因 swc_common→serde 地板冲突废弃,见详设决策 4 与风险段) |
 | `serde_json` | forma-acceptance-app | ai-native §2 + 验收计划 §3 F8:治理门工具参数 JSON 编解码(`serde_json::json!` 字面量)与审计记录 params_digest 复算;纯 Rust 无 FFI;仅 E9 验收应用层引入,kernel 红线不动(E9-M1 补登记) |
 | `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-shell-native-macos | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008 受控 `unsafe` 破例区(ADR-015 补登记) |
 
