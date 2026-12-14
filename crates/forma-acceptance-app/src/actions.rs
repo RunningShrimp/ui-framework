@@ -105,6 +105,37 @@ impl Workbench {
             .collect()
     }
 
+    /// 按工具名与裁决过滤审计行(F8 查询入口;`None` 表示不过滤该维)。
+    #[must_use]
+    pub fn audit_rows_matching(&self, tool: Option<&str>, verdict: Option<&str>) -> Vec<AuditRow> {
+        self.audit_rows()
+            .into_iter()
+            .filter(|row| tool.is_none_or(|name| row.tool == name))
+            .filter(|row| verdict.is_none_or(|name| row.verdict == name))
+            .collect()
+    }
+
+    /// 审计导出(F8 对账载体):canonical JSON 数组,每条
+    /// `{seq, tick_ns, tool, verdict, params_digest, checkpoint}`;与
+    /// [`Self::audit_records`] 1:1,`checkpoint` 缺省为 `null`。
+    #[must_use]
+    pub fn export_audit(&self) -> String {
+        let entries: Vec<Value> = self
+            .audit_records()
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "seq": record.seq,
+                    "tick_ns": record.tick_ns,
+                    "tool": record.tool,
+                    "verdict": record.verdict.as_str(),
+                    "params_digest": record.params_digest,
+                    "checkpoint": record.checkpoint.map(|checkpoint| checkpoint.0),
+                })
+            })
+            .collect();
+        serde_json::to_string(&entries).unwrap_or_else(|_| String::from("[]"))
+    }
     /// 拒绝留痕只读访问。
     #[must_use]
     pub fn refusals(&self) -> &[RefusalEntry] {

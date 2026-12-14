@@ -96,12 +96,21 @@ pub fn order_list_at(selected: &BTreeSet<u32>, scroll_offset_px: f32) -> View {
     .into()
 }
 
-/// 审计视图(F8):每条治理审计记录一行,`audit-{seq}` 键控,可 1:1 对账。
+/// 审计视图(F8):摘要头行 + 每条治理审计记录一行,`audit-{seq}` 键控,可 1:1 对账。
 #[must_use]
 pub fn audit_view(rows: &[AuditRow]) -> View {
+    let first = rows.first().map_or(0, |row| row.seq);
+    let last = rows.last().map_or(0, |row| row.seq);
     let mut section = Element::new(Role::List, "审计视图")
         .key("audit-view")
-        .direction(Direction::Column);
+        .direction(Direction::Column)
+        .push(
+            Element::new(
+                Role::ListItem,
+                format!("审计视图 · {} 条 · seq {first}..{last}", rows.len()),
+            )
+            .key("audit-summary"),
+        );
     for row in rows {
         section = section.push(
             Element::new(

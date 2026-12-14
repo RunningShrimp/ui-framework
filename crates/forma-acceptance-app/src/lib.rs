@@ -9,6 +9,7 @@
 
 pub mod actions;
 pub mod adaptive;
+pub mod agent_panel;
 pub mod editor;
 pub mod headless;
 pub mod keyboard;
