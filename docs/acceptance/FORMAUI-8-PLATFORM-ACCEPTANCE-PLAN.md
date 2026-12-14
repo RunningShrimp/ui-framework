@@ -21,7 +21,7 @@
 
 ### 1.1 八端清单（最低版本为假设，需确认）
 
-| 类别 | 端 | 最低版本（待确认） | 壳层现状 |
+| 类别 | 端 | 最低版本（已确认 · 2026-12-14 对话框裁决，按本表假设） | 壳层现状 |
 | :-- | :-- | :-- | :-- |
 | 桌面 | macOS | macOS 27 | `forma-shell-native-macos`（Cocoa，类型级 + 本机运行级 E2E，E4） |
 | 桌面 | Windows | Windows 11 24H2 | `forma-shell-native-win32`（Win32，类型级 + x64 VM 运行级 E2E，E4） |
@@ -174,7 +174,7 @@
 | :-- | :-- | :-- |
 | **稳定性** | 72h soak；10k 次随机事件 fuzz（固定种子）；故障注入（后端降级、超长文本、畸形 MCP 报文、审批队列打满） | 0 panic / 0 崩溃；24h RSS 增长 < 5%；故障 100% 落在 ErrorBoundary 且主窗口存活；重入/重排熔断不误触 |
 | **性能（分级）** | 10k 行滚动、缩放、TTFF、冷启动 | 桌面与旗舰移动：P99 < 8.33 ms、P95 < 6.5 ms（120Hz）；中端移动：P99 < 16.7 ms（60Hz）；低端走降级阶梯且不崩；桌面 TTFF < 150 ms；移动 TTFF < 400 ms；resize 阶段 L1 命中率 > 95% |
-| **包体** | 各端产物与增量 | 桌面 Rust < 6 MB / TS < 8 MB；移动端增量 < 15 MB（**基线待确认**）；`forma bench --gate` 退出码 0 且棘轮无退化 |
+| **包体** | 各端产物与增量 | 桌面 Rust < 6 MB / TS < 8 MB；移动端增量 < 15 MB（基线已确认 · 2026-12-14 对话框裁决，冷启动 < 400 ms 同批确认）；`forma bench --gate` 退出码 0 且棘轮无退化 |
 | **安全** | MCP 通道鉴权与传输；提示词注入对抗；依赖漏洞；unsafe 面 | 默认通道必须鉴权（token 或 Unix socket 权限），HTTP 默认关闭或仅 loopback+token；`untrusted_text` 边界对抗用例 100% 不越权；cargo-audit / cargo-deny 0 高危；`unsafe` 仅限平台 crate 且有 ADR-008 对应 |
 | **权限** | 风险分级粒度；会话 profile；最小权限 | 每个业务 action 独立风险分级（可逆动作不得被整体封死）；**sandbox 档也必须走治理门**（审计+事务），readonly 为其子集；越级调用 100% 拒绝并留痕 |
 | **审计** | 持久化、身份、防篡改、保留期 | append-only 落盘；含 actor / session / tool / risk / verdict / 时间戳 / 参数密码学摘要；哈希链或只追加存储；保留 ≥ 180 天；内存上限不得淘汰未落盘记录 |
@@ -202,7 +202,7 @@
 | E7 | 阻断级风险关闭：治理门旁路、MCP HTTP 无鉴权、审计仅内存、门禁未上 CI | — | ✅ 已实现（ae9b12c；K7 `dev`/`mcp serve` 全 profile 统一走 `GovernedSession`（缺省归一 sandbox，不再裸 serve，sandbox 全集 readonly 子集）+ actor/session/audit 会话选项；K8 HTTP 默认回环 bind 之上补 Bearer token 必需 + Host/Origin 回环守卫 + 10s IO 超时 + 16 连接上限（401/403/503 拒绝路径，stdio 不需要 token）；K9 新模块 `forma-ax/src/journal.rs`：自实现 SHA-256（FIPS 180-4 向量对拍）+ JSONL 哈希链（canonical_json 复算、prev_hash/seq 连续、跨 reopen 续链）+ 64KiB 段轮转保留 8 段 + `forma audit-verify --dir` 读侧校验（链断 exit 1），`GovernedSession` 按水位增量密封 actor/session 入链；K10 `forma audit --gate` 审计器自检门（默认形态恒 1 条 EI-01，计数/指纹漂移即红）+ `scripts/e2e-governance-smoke.sh` PR 级治理冒烟入 CI；bench 如实备案不入 CI（红线本机各档均红，见 K10）；forma-ax 195 + forma-cli 337 测试绿，gate.sh 11 步全绿（/tmp/e7_gates.log:1728-1729，步数以 log 实跑为准）。2026-12-14 独立 Reviewer 复核：首轮 4 条 low（F1 详设冒烟命令形态、F2 提交信息口径、F3 步数、F4 bench 数字存档）全部修复，复核确认 **pass**；F2 备案口径随本行落盘——ae9b12c 提交信息「CI 补 bench 小负载档」与其自身 diff 矛盾，实况为 bench 不入 CI（红线本机各负载档实测均红，复核独立复现 P95 28.88ms 同红），以本备案为准。 |
 | E8 | 验证工具齐备（见 §11） | E1–E6 | ✅ 已实现（d60502c + 复核修复 8424cd8；①`forma snapshot-a11y` 新建：确定性 a11y 结构树 JSON（version/scene/node_count/tree，无 rect/浮点，跨架构稳定）+ sha256（除 sha256 外规范 JSON 全文），`--expect` 比对冻结基线；基线自洽校验（重算 tree/scene/node_count 摘要对拍存储 sha256，内容篡改不动哈希字段→corrupt exit 1，堵静默假绿）+ 首个差异路径定位（`/tree/children/[0]/name`）；基线 `.forma/snapshot-a11y-baseline.json` 入库，gate.sh 12 步 + ci.yml 三腿接线；②`forma capture --baseline`：CPU 后端共享确定性演示场景（320×240，无文本字形），PNG+RGBA+meta.json，`--check` 精确哈希回放，漂移报 SSIM 诊断值（Rec.601 亮度 8×8 窗）exit 1；像素基线不提交（跨架构像素等价不主张），CI=写读自洽（$RUNNER_TEMP）；③`forma audit` 扩 EI 状态段：EI-05=implemented（引擎 reduced_motion 清空/跳过登记 + MotionPhysicsTable ζ≥1.0）、EI-06/07=exempted（引擎无 corner_radius/safe_insets 几何字段/无表单默认提交概念，书面豁免），进 ErgonomicsReport.ei_status 与 CLI 文本，不改 violations/--gate 语义（plain audit 无 --json，经库层 to_json 测试 + CLI 文本测试覆盖）；④ADR-016：bench --gate 暂不入 CI、护栏常量不降（M-11 墙钟不可比，本机 P95 23.65/25.98ms、复核 28.88ms 实测红，GPU Submit ~9ms/帧地板），未来相对棘轮（bench-compare）；测试 forma-cli 347→349 + forma-ax 195→196，水位 test-baseline.json 重拍 310→361（只增不减）；2026-12-14 独立 Reviewer 复核：首轮 needs_revision 5 findings（F1 基线自洽校验 high / F2 测试增量口径 medium / F3 EI 测试覆盖 medium / F4 水位刷新 low / F5 计划翻转 low）全部修复后 **pass**（篡改实验 A/B 重放 + python 独立复算哈希逐字节吻合），全量门禁 /tmp/e8_gates3.log sha256=0061ccf0…6a755 12 步全绿） |
 | E9 | 验收应用 P0 功能（F1–F13）实现完成 | E1–E5 | ✅ 已实现（三里程碑:P0 F1–F8 + F13 全落地,F9–F12 属运行级/真机/跨端一致性归 E10;M1 无头底座 f84c0bc（F1 10k 虚拟列表 keyed 差量回收、F3 三类审批动作走治理门、F4 HITL 双层对抗、F8 审计 1:1 投影、F13 VirtualClock+CPU 无头回归底座）;M2 编辑/键盘/自适应 be3e8ec→2a5bbf8（F2 IME 组合/光标/撤销重做、F5 全键盘 Tab/Shift+Tab/方向/Enter+Space + 焦点环 + 完整语义树、F6 15 断点×4 模态×3 对比度=180 格矩阵回归;两处引擎 wrapper 焦点下沉修复 + R1-R4 复核修复 99bbabe）;M3 Agent 面板与审计完整化 eb7c573（F7 内嵌 MCP 治理会话协议级 E2E:`@eN` YAML 锚快照 ≤4096 字符、patch state 受控变更+可逆事务检查点、增量 Diff、只读 profile 目录过滤与越级拦截;依 E7 transport 契约「MCP 通道不携带 HITL 证明」,invoke_agent_action 经 MCP 一律门级拒绝 -32000 + Blocked 审计,挂起/审批属宿主侧 HITL（M1 F4 已覆盖）;F8 export_audit canonical 导出与审计记录 1:1 对账 + audit_view 摘要头;详设 PHASE-11-ACCEPTANCE-APP-E9-M3.md 按实测契约修正）;forma-acceptance-app 27 测试;全量门禁 /tmp/e9m3_gates.log:1803 RESULT: PASS 12 步全绿 sha256=25ed7820…3295f;2026-12-14 独立 Reviewer 复核 pass（findings 无;A–G 逐项取证:acceptance-app 27/27+agent_panel 5/5 断言实质核对、-32000 断言非恒真且与 Blocked==2 审计绑定、anchor_for_name 锚 id+name 同行双重校验、export_audit 四字段 zip 全等对账、详设与 transport.rs:473/compact.rs:137-139 契约逐字一致、五哈希可达历史、门禁哈希复算吻合 12 步全 PASS、fmt/clippy 复跑 exit 0、工作树全净;非阻断观察 1 条:agent_panel.rs:2 模块头覆盖面概括措辞,正文 :50-54 等已按契约明确;证据 /tmp/e9m3_review.log 57 行）） |
-| E10 | 8 端 CI 资源就位（真机/模拟器、签名证书、商店账号） | — | ⚠️ 待确认（§10） |
+| E10 | 8 端 CI 资源就位（真机/模拟器、签名证书、商店账号） | — | ✅ 已裁决并关账（2026-12-14 对话框逐项裁决 §10 八项：①最低版本按 §1.1 假设确认；②CI 以本地模拟器取证为准、维持 GitHub-hosted 3 OS 零新增预算；③商店账号/签名证书暂缓——验收以模拟器级关账，上架与真机签名归后续阶段；④包体 <15 MB/冷启动 <400 ms 确认；⑤品牌 native-first 确认；⑥走查签字=用户本人兼任五角色；⑦合规基线用户裁定不涉及；⑧Agent 生产范围=只读+受控审计。§1 八腿模拟器资源 8/8 就绪（docs/acceptance/E10-READINESS.md，§2.1 裁决记录）；暂缓资源项如实备案） |
 
 ---
 
@@ -272,14 +272,14 @@ evidence/<platform>/
 
 **需补充的材料**
 
-1. 8 端最低系统版本确认（§1.1 现为假设）
-2. 真机 / 模拟器 CI 预算（尤其鸿蒙移动、鸿蒙 PC、折叠屏设备）
-3. 商店账号与签名证书（Apple / Google / 华为）
-4. 移动端包体与冷启动基线（现假设 < 15 MB / < 400 ms）
-5. 品牌策略是否参与验收（现假设仅验证开关，不做视觉验收）
-6. 设计语言走查签字方（内部设计团队 or 第三方）
-7. 审计合规基线（等保级别 / 保留期 / 是否需国密）
-8. Agent 工具面在生产环境允许的范围
+1. 8 端最低系统版本确认（§1.1 现为假设）——✅ 已裁决（2026-12-14 对话框）：按 §1.1 假设确认
+2. 真机 / 模拟器 CI 预算（尤其鸿蒙移动、鸿蒙 PC、折叠屏设备）——✅ 已裁决：以本地模拟器取证为准，CI 维持 GitHub-hosted 3 OS 零新增预算；真机/折叠屏采购暂缓
+3. 商店账号与签名证书（Apple / Google / 华为）——✅ 已裁决：暂缓，模拟器级关账，上架与真机签名归后续阶段
+4. 移动端包体与冷启动基线（现假设 < 15 MB / < 400 ms）——✅ 已裁决：按假设确认
+5. 品牌策略是否参与验收（现假设仅验证开关，不做视觉验收）——✅ 已裁决：确认 native-first，品牌仅开关验证
+6. 设计语言走查签字方（内部设计团队 or 第三方）——✅ 已裁决：用户本人兼任五角色签字
+7. 审计合规基线（等保级别 / 保留期 / 是否需国密）——✅ 已裁决：不涉及（用户裁定）
+8. Agent 工具面在生产环境允许的范围——✅ 已裁决：只读 + 受控审计（ReadOnly profile + 审计导出；Sandbox/破坏性工具限验收环境）
 
 **当前假设**
 
