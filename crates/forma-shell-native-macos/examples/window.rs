@@ -77,6 +77,10 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     let started = Instant::now();
     let mut gpu_attach_logged = false;
     let mut snapshot_saved = false;
+    // E2E 模式(K5 运行级证据):不注入任何合成输入,焦点只由真实 OS 事件驱动;
+    // 每批真实输入打一行 stdout,帧底另存退出时刻快照供前后对比。
+    let e2e = std::env::var_os("FORMA_E2E_LOG").is_some();
+    let snapshot_wanted = e2e || std::env::var_os("FORMA_SNAPSHOT").is_some();
     loop {
         let pump = runtime.pump(&graph)?;
         if pump.exited {
@@ -87,8 +91,11 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             let native = surface.take_native();
             native.iter().filter_map(input_event).collect()
         };
+        if e2e && !inputs.is_empty() {
+            println!("e2e_input n={} {:?}", inputs.len(), inputs);
+        }
         runtime.tick_with_inputs(id, &graph, &inputs)?;
-        if !snapshot_saved && std::env::var_os("FORMA_SNAPSHOT").is_some() {
+        if !e2e && !snapshot_saved && snapshot_wanted {
             // 快照前合成一次 Tab:验证「原生键事件→焦点遍历→聚焦环」可渲染。
             runtime.tick_with_inputs(
                 id,
@@ -104,7 +111,7 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             )?;
         }
         if !snapshot_saved
-            && std::env::var_os("FORMA_SNAPSHOT").is_some()
+            && snapshot_wanted
             && let Some(engine) = runtime.engine_mut(id)
         {
             let frame = engine.capture_rgba()?;
@@ -134,6 +141,11 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             break;
         }
         std::thread::sleep(Duration::from_millis(8));
+    }
+    if e2e && let Some(engine) = runtime.engine_mut(id) {
+        let frame = engine.capture_rgba()?;
+        let png = encode_png(&frame)?;
+        std::fs::write("target/native-window-e2e-final.png", png).ok();
     }
     Ok(())
 }

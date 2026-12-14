@@ -181,7 +181,9 @@ impl AndroidSurface {
         self.bgra.clear();
         self.bgra.reserve(frame.rgba.len());
         for px in frame.rgba.as_chunks::<4>().0 {
-            self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+            // WINDOW_FORMAT_RGBA_8888 = 内存序 R,G,B,A(NDK 像素按低地址在前);
+            // 直接写 RGBA。E4 实机证据:蓝按钮 [59,130,246] 若做 R/B 互换会渲染为橙色。
+            self.bgra.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
         }
         blit(window.window, &self.bgra, frame.width, frame.height, y0, y1)
     }

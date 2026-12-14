@@ -36,6 +36,10 @@ pub struct ANativeWindowBuffer {
 
 /// `WINDOW_FORMAT_RGBA_8888`。
 pub const WINDOW_FORMAT_RGBA_8888: c_int = 1;
+/// `LOOPER_ID_MAIN`(glue 的 cmdPollSource ident)。
+pub const LOOPER_ID_MAIN: c_int = 1;
+/// `LOOPER_ID_INPUT`(glue 的 inputPollSource ident)。
+pub const LOOPER_ID_INPUT: c_int = 2;
 /// `AINPUT_EVENT_TYPE_KEY`。
 pub const AINPUT_EVENT_TYPE_KEY: c_int = 1;
 /// `AINPUT_EVENT_TYPE_MOTION`。
@@ -80,6 +84,13 @@ unsafe extern "C" {
         out_events: *mut c_int,
         out_data: *mut *mut c_void,
     ) -> c_int;
+    /// 轮询并分发全部就绪事件(含回调源);glue 的 cmdPollSource 靠它驱动。
+    pub fn ALooper_pollAll(
+        timeout_millis: c_int,
+        out_fd: *mut c_int,
+        out_events: *mut c_int,
+        out_data: *mut *mut c_void,
+    ) -> c_int;
     /// 唤醒 looper。
     pub fn ALooper_wake(looper: *mut ALooper);
     /// 把输入队列挂到 looper(IDENT_INPUT 回调里取 `AInputEvent`)。
@@ -104,4 +115,10 @@ unsafe extern "C" {
     pub fn AKeyEvent_getKeyCode(event: *const AInputEvent) -> c_int;
     /// 按键动作(DOWN/UP)。
     pub fn AKeyEvent_getAction(event: *const AInputEvent) -> c_int;
+    /// 按键元状态(AMETA_SHIFT_ON = 1)。
+    pub fn AKeyEvent_getMetaState(event: *const AInputEvent) -> c_int;
+    /// 窗口像素宽(setBuffersGeometry 后为配置值)。
+    pub fn ANativeWindow_getWidth(window: *const ANativeWindow) -> c_int;
+    /// 窗口像素高(setBuffersGeometry 后为配置值)。
+    pub fn ANativeWindow_getHeight(window: *const ANativeWindow) -> c_int;
 }

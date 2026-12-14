@@ -470,6 +470,7 @@ dependencies = [
  "forma-kernel",
  "forma-layout",
  "forma-render",
+ "forma-rust-dsl",
  "forma-shell",
  "forma-shell-native",
 ]

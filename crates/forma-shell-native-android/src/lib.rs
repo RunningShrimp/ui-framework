@@ -21,6 +21,8 @@ mod keymap;
 #[cfg(target_os = "android")]
 mod ffi;
 #[cfg(target_os = "android")]
+mod host;
+#[cfg(target_os = "android")]
 mod surface;
 
 #[cfg(target_os = "android")]

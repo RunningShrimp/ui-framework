@@ -167,6 +167,7 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "forma-kernel",
             "forma-layout",
             "forma-render",
+            "forma-rust-dsl", // E4:NativeActivity 宿主(host.rs)构建 E2E 视图
             "forma-shell",
             "forma-shell-native",
         ]),
