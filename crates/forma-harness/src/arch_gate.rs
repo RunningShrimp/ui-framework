@@ -58,7 +58,7 @@ pub fn violation_fingerprint(rule: &str, crate_name: &str, dep: &str) -> String 
 
 /// 红线 1/2 三层的允许外部依赖(AGENTS.md 外部依赖登记表)。
 pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
-    // M-5(ADR-015):全 22 crate 外部依赖对拍表,与 docs/design/DEPENDENCY-REGISTRY.md
+    // M-5(ADR-015):全 23 crate 外部依赖对拍表,与 docs/design/DEPENDENCY-REGISTRY.md
     // 同步维护;新增依赖必须先改登记文档与本表,否则 arch-lint exit 2。
     match crate_name {
         "forma-kernel"
@@ -77,6 +77,8 @@ pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
         "forma-render" => Some(&["vello_cpu", "png", "wgpu", "vello", "pollster"]),
         "forma-runtime-ts" => Some(&["rquickjs", "serde", "serde_json"]),
         "forma-ax" => Some(&["serde_json"]),
+        // E9-M1: 验收应用(F8 审计 JSON 序列化,见 DEPENDENCY-REGISTRY.md)。
+        "forma-acceptance-app" => Some(&["serde_json"]),
         "forma-cli" => Some(&["serde", "serde_json"]),
         "forma-harness" => Some(&["serde", "serde_json", "syn"]),
         "forma-shell-native-macos" => Some(&[
@@ -94,7 +96,7 @@ pub fn allowed_externals(crate_name: &str) -> Option<&'static [&'static str]> {
 
 /// 红线 1/2/2b 的允许 path 依赖。
 pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
-    // M-4(ADR-015):全 22 crate path 依赖对拍表(含 dev-dependencies;与实然
+    // M-4(ADR-015):全 23 crate path 依赖对拍表(含 dev-dependencies;与实然
     // Cargo.toml 一致)。forma-ax 全栈只读视图与 forma-cli 编排直依为 ADR-015
     // 溯源豁免;方向一律自下而上,kernel 红线不动。
     match crate_name {
@@ -135,6 +137,15 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "forma-render",
             "forma-rust-dsl",
             "forma-text",
+        ]),
+        // E9-M1: 验收应用(无头工作台;model/workbench/actions/headless 四模块)。
+        "forma-acceptance-app" => Some(&[
+            "forma-ax",
+            "forma-engine",
+            "forma-kernel",
+            "forma-layout",
+            "forma-render",
+            "forma-rust-dsl",
         ]),
         "forma-harness" => Some(&["forma-kernel"]),
         "forma-cli" => Some(&[
@@ -316,7 +327,7 @@ pub fn dependency_names(manifest: &Path) -> Vec<String> {
     deps
 }
 
-/// 校验单个 crate(ADR-015 后覆盖全 19 crate);`None` = 未登记新 crate,
+/// 校验单个 crate(ADR-015 后覆盖全 23 crate);`None` = 未登记新 crate,
 /// 跳过对拍并进 unlinted 通道显式报告(新 crate 逃逸警报)。
 pub fn lint_crate(crate_name: &str, manifest: &Path) -> Vec<Violation> {
     let Some(path_allow) = allowed_path_deps(crate_name) else {

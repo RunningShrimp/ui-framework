@@ -1,0 +1,19 @@
+[package]
+name = "forma-acceptance-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI 验收应用:变更审批与故障处置工作台(验收计划 §3 P0;E9-M1 无头核心)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+forma-ax = { path = "../forma-ax" }
+forma-engine = { path = "../forma-engine" }
+forma-kernel = { path = "../forma-kernel" }
+forma-layout = { path = "../forma-layout" }
+forma-render = { path = "../forma-render" }
+forma-rust-dsl = { path = "../forma-rust-dsl" }
+serde_json = "1"
+
+[lints]
+workspace = true
