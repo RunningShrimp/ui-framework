@@ -324,6 +324,7 @@ name = "forma-acceptance-app"
 version = "0.1.0"
 dependencies = [
  "forma-ax",
+ "forma-design",
  "forma-engine",
  "forma-kernel",
  "forma-layout",

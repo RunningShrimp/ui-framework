@@ -142,6 +142,7 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
         "forma-acceptance-app" => Some(&[
             "forma-ax",
             "forma-engine",
+            "forma-design",
             "forma-kernel",
             "forma-layout",
             "forma-render",

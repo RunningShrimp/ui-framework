@@ -8,6 +8,9 @@
 //! 运行级验证属阶段四,见 docs/design/PHASE-11-ACCEPTANCE-APP-E9-M1.md。
 
 pub mod actions;
+pub mod adaptive;
+pub mod editor;
 pub mod headless;
+pub mod keyboard;
 pub mod model;
 pub mod workbench;

@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 forma-ax = { path = "../forma-ax" }
+forma-design = { path = "../forma-design" }
 forma-engine = { path = "../forma-engine" }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
