@@ -19,7 +19,7 @@ macOS NSWindow 先行。TS 侧声明 UI;Rust 窗口宿主把原生事件翻译�
 ### D1:不搬 engine——组合而非融合
 
 `TsRuntime` 的 `BridgeState { engine: FrameEngine, graph: ReactiveGraph, .. }` 持有于
-`Rc<RefCell<BridgeState>>`(bridge.rs:836-838),JS 宿主闭包全靠这块共享状态。
+`Rc<RefCell<BridgeState>>`(bridge.rs:892,复核更正:33cc846 自身 +215 行使原锚 :836-838 漂移),JS 宿主闭包全靠这块共享状态。
 `ShellRuntime::attach(id, engine, node)` 按值搬移 engine,会撕裂借用模型,不可行。
 
 因此窗口宿主**直接组合两个既有抽象**,不引入新的运行时:
@@ -118,3 +118,15 @@ path dev-dependencies 不登记外部依赖表(`DEPENDENCY-REGISTRY.md` 只管�
   目检:标题/副题/蓝底白字按钮「点我 +1」/`count = 0` 全部可辨。
 - `npx -y -p typescript@5.9.3 tsc --noEmit -p examples/forma-window-demo/tsconfig.json`:EXIT=0。
 - `cargo fmt --all --check` EXIT=0;`cargo clippy -p forma-runtime-ts -p forma-shell-native-macos --all-targets -- -D warnings` EXIT=0。
+- 全量门禁 `scripts/gate.sh`:/tmp/m7_gates.log 1974 行
+  sha256 `8c67af1b597daa37464deed3d80f18b1a7a5d4578cc487aff79031a8a82b92e2`,
+  :1973 `RESULT: PASS` / :1974 `GATES_EXIT=0`,12 步全 PASS
+  (fmt:2/clippy:105/test workspace:1874/arch-lint:1877/g3:1944/g2:1953/
+  snapshot a11y:1957/agents:1959/check:1966/metrics:1968/injection:1970/drill:1972)。
+- 独立复核(m7-reviewer 子代理,2026-12-14):**verdict = pass**,8 项取证全过
+  (详设对拍/bridge 四机制/forma.js 同形/运行级复跑含截屏哈希字节级一致/
+  门禁哈希复算/约束审查/提交一致性),复核证据 /tmp/m7_review.log
+  sha256 `f9d024f5a5cef5a7e028e76b6c7e356f5b4d93ef5a750991d6540ac203fd2e50`;
+  4 条非阻断 low:D1 锚点漂移(已按复核更正)、按钮 label 跨 patch 时
+  无障碍名不随可见文本更新(M3/M4 既有语义,备案)、metrics churn_lt_012
+  信息性报告(既有,与本里程碑无关)、Cargo.lock 未列交付物表(dev-deps 隐含)。
