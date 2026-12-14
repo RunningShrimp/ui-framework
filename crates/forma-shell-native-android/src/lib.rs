@@ -5,12 +5,14 @@
 //!   native-win32 同级);不引入 `jni`/`ndk` crate,直接声明所需 `extern "C"` 符号,链接
 //!   `libandroid` / `liblog`(由 NDK 工具链在目标平台提供)。
 //! - [`surface`]:安全逻辑——`Surface` 事件泵(ALooper/AInputQueue)、`PresentTarget` 帧提交
-//!   (ANativeWindow lock/unlockAndPost,逐行 RGBA→BGRA)。
+//!   (ANativeWindow lock/unlockAndPost;`WINDOW_FORMAT_RGBA_8888` 帧缓冲内存序即 RGBA,
+//!   逐行直写不做通道互换)。
 //!
 //! 非 Android 目标编译为空壳(保证 workspace 跨平台构建)。
 //!
-//! 验证级别:类型级(android 目标 `cargo check` + 宿主空壳测试);运行级需要 NDK + 真机/模拟器,
-//! 本仓库 CI 不含该环境——不得把类型检查表述为运行证据。
+//! 验证级别:E4 已含运行级腿(NDK 构建链 + AVD 真实输入,`scripts/check-android-run.sh`,
+//! 见 PHASE-5-SHELL-M7.8-E4-RUN-E2E);本仓库 CI 不含该环境,运行级证据由脚本化取证归档、
+//! 不进 CI 必过路径——CI 缺位不得表述为未验证,类型级门禁(`cargo check` + 宿主空壳测试)照常在 CI。
 
 #![allow(unsafe_code)] // ADR-008:平台后端 ffi 是 workspace 内受控破例
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]

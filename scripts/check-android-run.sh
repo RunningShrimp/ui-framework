@@ -108,7 +108,7 @@ step "4/5 install & run e2e"
 sleep 3
 "$ADB" shell input keyevent 61   # TAB:焦点遍历
 sleep 1
-"$ADB" shell input tap 540 1200  # 屏幕中心 → PointerPressed(240,160)
+"$ADB" shell input tap 540 1200  # 屏幕中心,原始显示坐标(未缩放至 480x320 逻辑面)→ PointerPressed(540,1200)
 sleep 2
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
 

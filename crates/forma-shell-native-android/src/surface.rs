@@ -49,8 +49,8 @@ pub struct AndroidSurface {
     looper: *mut ffi::ALooper,
     queue: *mut ffi::AInputQueue,
     pending_window: *mut c_void,
-    /// RGBA→BGRA 转换缓冲(复用,避免每帧分配)。
-    bgra: Vec<u8>,
+    /// 上屏行缓冲(复用,避免每帧分配;内容与帧同序 RGBA,直写不互换)。
+    rgba: Vec<u8>,
 }
 
 impl std::fmt::Debug for AndroidSurface {
@@ -78,7 +78,7 @@ impl AndroidSurface {
             looper,
             queue: ptr::null_mut(),
             pending_window: ptr::null_mut(),
-            bgra: Vec::new(),
+            rgba: Vec::new(),
         }
     }
 
@@ -171,21 +171,21 @@ impl AndroidSurface {
         }
     }
 
-    /// 贴 `y0..y1` 行(RGBA→BGRA 转换后逐行拷贝)。
+    /// 贴 `y0..y1` 行(逐行直写 RGBA,不做通道互换)。
     fn present_rows(&mut self, frame: &PixelBuffer, y0: u32, y1: u32) -> Result<(), FormaError> {
         let Some(window) = self.windows.values_mut().next() else {
             return Err(FormaError::InvalidOperation {
                 reason: "没有窗口可上屏".to_owned(),
             });
         };
-        self.bgra.clear();
-        self.bgra.reserve(frame.rgba.len());
+        self.rgba.clear();
+        self.rgba.reserve(frame.rgba.len());
         for px in frame.rgba.as_chunks::<4>().0 {
             // WINDOW_FORMAT_RGBA_8888 = 内存序 R,G,B,A(NDK 像素按低地址在前);
             // 直接写 RGBA。E4 实机证据:蓝按钮 [59,130,246] 若做 R/B 互换会渲染为橙色。
-            self.bgra.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
+            self.rgba.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
         }
-        blit(window.window, &self.bgra, frame.width, frame.height, y0, y1)
+        blit(window.window, &self.rgba, frame.width, frame.height, y0, y1)
     }
 
     fn window(&mut self, id: WindowId) -> Result<&mut AndroidWindow, FormaError> {
@@ -310,10 +310,10 @@ impl PresentTarget for AndroidSurface {
     }
 }
 
-/// 逐行把 RGBA→BGRA 缓冲写进窗口(`y0..y1` 行区间,便于按脏行局部贴图)。
+/// 逐行把 RGBA 行缓冲写进窗口(`y0..y1` 行区间,便于按脏行局部贴图)。
 fn blit(
     window: *mut ffi::ANativeWindow,
-    bgra: &[u8],
+    rgba: &[u8],
     width: u32,
     height: u32,
     y0: u32,
@@ -346,14 +346,14 @@ fn blit(
         for y in y0..y1 {
             let source_start = y as usize * row_bytes;
             let source_end = source_start + row_bytes;
-            if source_end > bgra.len() {
+            if source_end > rgba.len() {
                 break;
             }
             let destination = target.wrapping_add(y as usize * stride_bytes);
             // SAFETY: 行区间在 lock 返回的缓冲内;stride ≥ width 已由 NDK 保证。
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    bgra[source_start..source_end].as_ptr(),
+                    rgba[source_start..source_end].as_ptr(),
                     destination,
                     row_bytes,
                 );

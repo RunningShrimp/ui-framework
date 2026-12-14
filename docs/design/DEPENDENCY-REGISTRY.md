@@ -21,6 +21,12 @@
 | `rquickjs` | forma-runtime-ts | ADR-004 + ai-native §2.3:Forma-TS 行为仿真 JS 执行器(QuickJS 纯 Rust 绑定);仅 runtime 层引入,kernel 红线不动(ADR-015) |
 | `serde_json` | forma-runtime-ts | ai-native §2.3:JS 执行器输入/输出信封 JSON 编解码;仅 runtime 层引入(ADR-015) |
 | `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-shell-native-macos | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008 受控 `unsafe` 破例区(ADR-015 补登记) |
+
+## 平台构建期依赖(非 Cargo,不进依赖图)
+
+| 依赖 | 宿主 crate | 用途与边界 |
+| --- | --- | --- |
+| Android NDK `android_native_app_glue.c`(NDK r27.2.12479018,经 `scripts/check-android-run.sh` 固定) | forma-shell-native-android | E4:NativeActivity 宿主线程/生命周期泵(build.rs 静态链入,入口 `-D` 重命名契约);仅构建期依赖,不进 Cargo 依赖图,不影响其他 crate |
 ## 目录速览
 
 `docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 实现
