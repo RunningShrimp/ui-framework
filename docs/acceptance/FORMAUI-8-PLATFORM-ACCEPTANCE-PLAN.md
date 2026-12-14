@@ -59,7 +59,7 @@
 | K7 | **治理门默认旁路** | `crates/forma-cli/src/dev.rs:65-79`（仅 `--profile readonly` 走 `GovernedSession`） | 默认/sandbox 无审计、无事务检查点 | 所有 profile 统一走治理门；sandbox = 治理门全集，readonly = 子集 |
 | K8 | **MCP HTTP 无鉴权/无 TLS/无跨源校验/单线程无超时** | `crates/forma-cli/src/mcp_serve.rs:132-140` | 本机任意进程可驱动 Agent 工具面；慢连接可挂死服务 | 默认关闭 HTTP；开启需 loopback + token；并发与超时治理 |
 | K9 | **审计仅内存、上限 1024 淘汰最旧、无身份、无防篡改** | `crates/forma-ax/src/governance.rs:20-107` | 不满足合规留存与追责 | append-only 落盘 + actor/session + 密码学摘要 + 哈希链 + 保留期 |
-| K10 | **门禁未上 CI** | `.github/workflows/ci.yml` 无 `arch-lint` / `bench --gate` / `audit`；E2E 仅每日 cron | 规范门禁靠人自觉 | CI 必跑 fmt/clippy/test/arch-lint/bench/audit + PR 级 E2E 冒烟 |
+| K10 | **门禁未上 CI** | `.github/workflows/ci.yml` 无 `arch-lint` / `bench --gate` / `audit`；E2E 仅每日 cron | 规范门禁靠人自觉 | CI 必跑 fmt/clippy/test/arch-lint/bench/audit + PR 级 E2E 冒烟｜✅ 已随 E7 关闭（ae9b12c：arch-lint/g3/g2/agents/metrics/injection/drill 均已在三平台 gates 矩阵，`forma audit --gate` 自检门与 PR 级 governance E2E 冒烟入 CI；bench 不入 CI 属如实备案——绝对红线 P95<6.5ms 在本机各负载档实测均红（GPU Submit ~9ms/帧地板，P95 25.98ms），M-11 裁决共享机器墙钟不可比，护栏常量不可降、重裁须走 ADR，留 E8） |
 
 ---
 
@@ -199,7 +199,7 @@
 | E4 | macOS / Win32 / Android 从类型级升到运行级（真机或模拟器 CI） | E3 | ✅ 已实现（d73829c；三端各一条运行级 E2E（真实窗口 + 真实 OS 输入 + 截图取证）：macOS 本机 NSApplication 窗口 + osascript System Events 真实按键 + screencapture（TCC 已授权）；Win32 x64 于 Parallels VM 桌面会话（schtasks + SendKeys 真实按键 + 桌面截图）；Android AVD pixel7_api35 NativeActivity 纯 Rust 宿主（android_native_app_glue）+ adb input 真实 Tab/tap + screencap，e2e_input 全部 source=Human；两处实机契约修复已留档：rustc cdylib version script 只导出 no_mangle 符号（glue 入口 -D 重命名 + Rust 包装转发）与 WINDOW_FORMAT_RGBA_8888 通道序（present 直接写 RGBA，蓝按钮变橙→蓝哈希对照）；运行级证据由本机/VM 逐项取证归档，不进 CI 必过路径，真机/签名资源留 E10；2026-12-14 独立 Reviewer 复核 pass（16/16 证据哈希复算吻合、三端 source=Human 链路逐一核实、限制文案如实；6 条 low 全闭：crate 头注运行级实况 / bgra→rgba 命名债 / tap 坐标注释 / NDK glue 构建期依赖登记 DEPENDENCY-REGISTRY，F2/F5 属 /tmp 证据注记，5b7372e）） |
 | E5 | 组件层：24 原语可实例化 + CollectionView 虚拟化 | — | ✅ 已实现（f6fdb93；PrimitiveKind 全目录可实例化——规范「约 24 原语」为约数口径，按 §3.2 的 15 kind 经 `catalog()` 穷尽覆盖：ActionTrigger/TextField/SelectionControl 直配既有 Button/Input/Checkbox，其余展开为容器元素，参数化具名形态共 22 个，如实备案；CollectionView 虚拟化：offset 窗口 + overscan + 上下 spacer，窗口行 `key=row-N`（Role::ListItem），10_000 行挂载后滚动窗口节点数有界（<40）且两次滚动计数相等（回收证明）；详设 docs/design/PHASE-9-COMPONENTS-E5-M1.md；dsl 测试 38→46，workspace 1315 passed；计数衔接：§3.2 列 15 具名原语 ↔ 枚举 16 kind（SegmentedSelection 独立成 kind，PHASE-2 详设有据），门禁全绿） |
 | E6 | G1–G4 四道门落地为 CI 门禁（arch-lint 扩展 + 可复现构建校验 + 平台绑定探针） | E1 | ✅ 已实现（60c5517；G1 差异位置门 `arch-lint --gate g1 --path` + G3 平台绑定冻结期望表逐端对拍 `verify --platform all` 8/8 + G2 `scripts/reproducible-build.sh forma-kernel` 双跑哈希一致，均已入 gate 链与 CI；G4 像素/结构基线门（snapshot-a11y / capture --baseline）未建——现有 G1+G3 提供差异位置与差异可枚举探针，像素基线仍留 E8；2026-12-14 独立 Reviewer 复核：6 项 findings 全部修复（F2 drill 脏树守卫+跟踪态快照锚根修、F1 接线重放、F3 探针增补、F4 文案如实、F5 material 入表、F6 备案），门禁全绿） |
-| E7 | 阻断级风险关闭：治理门旁路、MCP HTTP 无鉴权、审计仅内存、门禁未上 CI | — | ❌ 未关闭（K7–K10） |
+| E7 | 阻断级风险关闭：治理门旁路、MCP HTTP 无鉴权、审计仅内存、门禁未上 CI | — | ✅ 已实现（ae9b12c；K7 `dev`/`mcp serve` 全 profile 统一走 `GovernedSession`（缺省归一 sandbox，不再裸 serve，sandbox 全集 readonly 子集）+ actor/session/audit 会话选项；K8 HTTP 默认回环 bind 之上补 Bearer token 必需 + Host/Origin 回环守卫 + 10s IO 超时 + 16 连接上限（401/403/503 拒绝路径，stdio 不需要 token）；K9 新模块 `forma-ax/src/journal.rs`：自实现 SHA-256（FIPS 180-4 向量对拍）+ JSONL 哈希链（canonical_json 复算、prev_hash/seq 连续、跨 reopen 续链）+ 64KiB 段轮转保留 8 段 + `forma audit-verify --dir` 读侧校验（链断 exit 1），`GovernedSession` 按水位增量密封 actor/session 入链；K10 `forma audit --gate` 审计器自检门（默认形态恒 1 条 EI-01，计数/指纹漂移即红）+ `scripts/e2e-governance-smoke.sh` PR 级治理冒烟入 CI；bench 如实备案不入 CI（红线本机各档均红，见 K10）；forma-ax 195 + forma-cli 337 测试绿，gate.sh 13 步全绿） |
 | E8 | 验证工具齐备（见 §11） | E1–E6 | ❌ 多数需新建 |
 | E9 | 验收应用 P0 功能（F1–F13）实现完成 | E1–E5 | ❌ 未开始 |
 | E10 | 8 端 CI 资源就位（真机/模拟器、签名证书、商店账号） | — | ⚠️ 待确认（§10） |
@@ -299,11 +299,11 @@ evidence/<platform>/
 | `forma verify --platform <p>` | 平台绑定探针：输出 DLP/导航/材质/解剖/快捷键/焦点环实际绑定 | ✅ 已新建（8 端冻结期望表逐值对拍含 material_tier;`--json` 证据包;G3 入 CI） |
 | `forma snapshot-a11y` | 导出 a11y 树快照供跨端结构等价对比 | 需新建（内核有 AccessKit 载荷） |
 | `forma capture --baseline` | 像素基线采集与 SSIM 对比 | 部分（`capture_frame` 有 PNG） |
-| `forma bench --gate`（入 CI） | 性能红线 + 棘轮 | 已有，未入 CI |
-| `forma audit`（入 CI，扩 EI-05/06/07） | 人体工学不变量 | 部分（缺 EI-05/06/07） |
+| `forma bench --gate`（入 CI） | 性能红线 + 棘轮 | 已有；未入 CI——绝对红线（P95<6.5ms）在本机各负载档实测均红（GPU Submit ~9ms/帧地板，P95 25.98ms；M-11 共享机器墙钟不可比），护栏常量不降、重裁须走 ADR，留 E8 |
+| `forma audit`（入 CI，扩 EI-05/06/07） | 人体工学不变量 | ✅ `--gate` 自检门已入 CI（默认形态恒 1 条 EI-01，计数/指纹漂移即红）；EI-05/06/07 仍留 E8 |
 | 端上 E2E harness | 8 端真实输入/输入法/平台能力驱动（macOS/Win/Linux/鸿蒙/iOS/Android/Web） | Web（CDP）+ E4 三端运行级（macOS 本机 / Win32 x64 VM / Android AVD，脚本化取证非 CI）；iOS/鸿蒙/Linux 仍 E3 类型级 |
 | 可复现构建校验脚本 | 两次构建哈希比对 | ✅ 已新建（scripts/reproducible-build.sh,--locked + CARGO_INCREMENTAL=0,双跑哈希一致;单 crate 单机口径,同源/SBOM/签名未覆盖已备案） |
-| 审计导出与对账工具 | 审计记录导出、哈希链校验、与实际调用对账 | 需新建 |
+| 审计导出与对账工具 | 审计记录导出、哈希链校验、与实际调用对账 | ✅ 已新建（E7 K9：`forma audit-verify --dir`；SHA-256 哈希链 JSONL，64KiB 段轮转保留 8 段，actor/session 入链；PR 级 governance 冒烟已入 CI；「与实际调用对账」的深对账留 E8+） |
 
 ---
 
