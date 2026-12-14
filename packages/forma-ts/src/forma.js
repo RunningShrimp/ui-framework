@@ -120,6 +120,13 @@
 
   function h(kind, props) {
     var children = Array.prototype.slice.call(arguments, 2);
+    // 按钮标签可见化:label 只进无障碍名时按钮渲染成色块;同步生成一个
+    // 文本子节点作为可见标签(ink 取 props.color 或 on_accent,与 DSL
+    // Button 的白字同规则)。子节点数组在创建与 patch 两侧同形,不破坏
+    // M4/M5 差量契约。
+    if (kind === "button" && props && props.label != null && children.length === 0) {
+      children.push(h("text", { role: "body", text: String(props.label), color: props.color == null ? 6 : props.color }));
+    }
     return { kind: kind, props: props || {}, children: children };
   }
 

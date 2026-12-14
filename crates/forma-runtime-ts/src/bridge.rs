@@ -6,7 +6,7 @@
 //! 读取——宿主不做 panic 穿越(`unsafe_code` 与 `unwrap` 双禁)。
 
 use core::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use forma_design::dlp::{DefaultPack, DesignLanguagePack, Tokens};
@@ -15,8 +15,9 @@ use forma_design::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_r
 use forma_engine::{EngineInput, FrameEngine, TickReport};
 use forma_kernel::SurfaceRole;
 use forma_kernel::{
-    ActionIntent, ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
-    InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role,
+    ActionIntent, ApprovalRequestId, AxStates, ColorRole, EventPhase, EventType, FormaError,
+    HitlLedger, InputSource, InsertPos, ListenerId, NodeId, PixelBuffer, ReactiveGraph, Role,
+    UiEvent,
 };
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
@@ -104,6 +105,12 @@ pub struct BridgeState {
     pub last_error: Option<String>,
     /// HITL 审批台账(§6.3:确认仅人类通道,核销一次性)。
     pub hitl: HitlLedger,
+    /// M7:交互组件的用户动作待取队列(`Click` 派发时由监听器推入,
+    /// `pollActions` 排干;Rc 共享给监听器闭包,借名不借状态)。
+    pub fired: Rc<RefCell<Vec<NodeId>>>,
+    /// M7:交互组件已注册的动作监听器(节点回收时同步注销,不挤占
+    /// `MAX_EVENT_LISTENERS` 护栏)。
+    action_listeners: BTreeMap<NodeId, ListenerId>,
     next_handle: u64,
 }
 
@@ -130,6 +137,8 @@ impl BridgeState {
             root: None,
             last_error: None,
             hitl: HitlLedger::new(),
+            fired: Rc::new(RefCell::new(Vec::new())),
+            action_listeners: BTreeMap::new(),
             next_handle: 0,
         }
     }
@@ -152,6 +161,31 @@ impl BridgeState {
     fn fail_err(&mut self, err: &FormaError) -> f64 {
         self.last_error = Some(err.to_string());
         -1.0
+    }
+
+    /// M7:`pollActions()` —— 排干桥回的用户动作,返回 JSON 数组
+    /// `[{"node":<句柄>,"kind":"click","name":"<AccessibleName>"}]`。
+    /// 同帧去重保序(同节点多次派发只报一次);已回收节点跳过。
+    fn poll_actions(&mut self) -> String {
+        let fired = self.fired.borrow_mut().drain(..).collect::<Vec<_>>();
+        let mut reported = BTreeSet::new();
+        let mut actions = Vec::new();
+        for node in fired {
+            if !reported.insert(node) {
+                continue;
+            }
+            let Some((&handle, _)) = self.handles.iter().find(|(_, mapped)| **mapped == node)
+            else {
+                continue;
+            };
+            let name = self.engine.ax.name(node).unwrap_or_default();
+            actions.push(serde_json::json!({
+                "node": handle,
+                "kind": "click",
+                "name": name,
+            }));
+        }
+        serde_json::to_string(&actions).unwrap_or_else(|_| "[]".to_owned())
     }
 
     /// 调色板索引 → 语义颜色角色(与 [`BridgeState::palette`] 同一枚举顺序)。
@@ -475,6 +509,24 @@ impl BridgeState {
                 self.engine.action_intents.insert(node, intent);
             }
         }
+        // M7:交互组件注册 Click 监听器——引擎把指针命中与键盘激活统一派发为
+        // Click(Target 相位),回调只把目标推入 `fired`,由 `forma.pollActions()`
+        // 排干回 JS;注册失败(护栏满)走统一错误通道。
+        if matches!(kind, "button" | "input" | "checkbox" | "radio") {
+            let fired = Rc::clone(&self.fired);
+            let registered = match self.engine.bus.add_listener(
+                node,
+                EventType::Click,
+                EventPhase::Target,
+                move |_event: &mut UiEvent| {
+                    fired.borrow_mut().push(node);
+                },
+            ) {
+                Ok(listener) => listener,
+                Err(err) => return self.fail_err(&err),
+            };
+            self.action_listeners.insert(node, registered);
+        }
         self.next_handle += 1;
         #[allow(clippy::cast_precision_loss)]
         let handle = self.next_handle as f64;
@@ -530,6 +582,9 @@ impl BridgeState {
                     self.engine.action_intents.remove(&id);
                     self.handles.retain(|_, mapped| *mapped != id);
                     self.roles.remove(&id);
+                    if let Some(listener) = self.action_listeners.remove(&id) {
+                        self.engine.bus.remove_listener(listener);
+                    }
                     let _ = self.engine.ax.unregister(id);
                 }
                 0.0
@@ -891,6 +946,13 @@ impl TsRuntime {
         self.state.borrow_mut().engine.bus.disarm_approval_shield();
     }
 
+    /// M7:排干桥回的用户动作(JS 侧 `forma.pollActions()`;窗口宿主每帧
+    /// flush 与运行级取证共用同一入口)。
+    #[must_use]
+    pub fn poll_actions(&self) -> String {
+        self.state.borrow_mut().poll_actions()
+    }
+
     /// 新建运行时(视口宽高为逻辑 px;首次 `eval` 时惰性创建 QuickJS 上下文)。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
@@ -1072,7 +1134,20 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
             }),
         )
         .map_err(js_err)?;
+    let state_poll = Rc::clone(&state);
+    forma
+        .set(
+            "__pollActionsRaw",
+            Function::new(ctx.clone(), move || -> String {
+                state_poll.borrow_mut().poll_actions()
+            }),
+        )
+        .map_err(js_err)?;
     ctx.globals().set("forma", forma).map_err(js_err)?;
+    ctx.eval::<(), _>(
+        "forma.pollActions = function () { return JSON.parse(forma.__pollActionsRaw()); };",
+    )
+    .map_err(js_err)?;
     // 内嵌 Forma-TS 反应式核心(显式零魔法;SSOT 见 packages/forma-ts/src/forma.js)。
     ctx.eval::<(), _>(FORMA_JS).map_err(js_err)?;
     Ok(())
@@ -1575,5 +1650,139 @@ mod tests {
             "{:?}",
             state.last_error
         );
+    }
+
+    fn key_input(key: forma_kernel::Key) -> EngineInput {
+        EngineInput {
+            event_type: EventType::KeyDown,
+            source: InputSource::Human,
+            at: Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(key),
+            shift: false,
+        }
+    }
+
+    fn bridge_with_button() -> (BridgeState, NodeId, f64) {
+        let mut state = BridgeState::new(240, 160);
+        let root = state.create_node(
+            "view",
+            r#"{"name":"root","width":240,"height":160,"padding":20,"gap":8}"#,
+        );
+        let button = state.create_node("button", r#"{"label":"点我","width":120,"height":40}"#);
+        assert!(
+            state.append_child(root, button) >= 0.0,
+            "{:?}",
+            state.last_error
+        );
+        assert!(
+            state.set_accessible(button, "button", "点我") >= 0.0,
+            "{:?}",
+            state.last_error
+        );
+        assert!(state.finish(root) >= 0.0, "{:?}", state.last_error);
+        let root_node = state.root.expect("root registered");
+        (state, root_node, button)
+    }
+
+    #[test]
+    fn enter_on_focused_button_reports_action_with_handle_and_name() {
+        let (mut state, root, _button) = bridge_with_button();
+        assert_eq!(state.poll_actions(), "[]", "未交互时队列为空");
+        state
+            .engine
+            .tick_with_inputs(
+                &state.graph,
+                root,
+                &[
+                    key_input(forma_kernel::Key::Tab),
+                    key_input(forma_kernel::Key::Enter),
+                ],
+            )
+            .expect("tick");
+        let actions = state.poll_actions();
+        assert!(actions.contains("\"kind\":\"click\""), "{actions}");
+        assert!(actions.contains("\"name\":\"点我\""), "{actions}");
+        assert!(actions.contains("\"node\":2"), "{actions}");
+        assert_eq!(state.poll_actions(), "[]", "排干后队列为空");
+    }
+
+    #[test]
+    fn pointer_click_on_button_reports_action() {
+        let (mut state, root, _button) = bridge_with_button();
+        let press = |event_type| EngineInput {
+            event_type,
+            source: InputSource::Human,
+            at: Point { x: 80.0, y: 40.0 }, // padding 20 + 按钮中心(60,20)
+            delta: 0.0,
+            key: None,
+            shift: false,
+        };
+        // P0 命中查 taffy 布局缓存:先渲染一帧预热,指针事件才落得到按钮。
+        state.render().expect("warmup layout");
+        state
+            .engine
+            .tick_with_inputs(
+                &state.graph,
+                root,
+                &[press(EventType::PointerDown), press(EventType::PointerUp)],
+            )
+            .expect("tick");
+        let actions = state.poll_actions();
+        assert!(actions.contains("\"name\":\"点我\""), "{actions}");
+        assert!(actions.contains("\"node\":2"), "{actions}");
+    }
+
+    #[test]
+    fn removing_button_unregisters_action_listener() {
+        let (mut state, _root, button) = bridge_with_button();
+        assert_eq!(state.action_listeners.len(), 1, "按钮创建时注册动作监听器");
+        assert!(state.remove_node(button) >= 0.0, "{:?}", state.last_error);
+        assert_eq!(
+            state.action_listeners.len(),
+            0,
+            "节点回收时同步注销,护栏不被慢性挤占"
+        );
+    }
+
+    #[test]
+    fn window_flush_loop_updates_state_and_pixels() {
+        let runtime = TsRuntime::new(240, 160);
+        let script = [
+            "const app = FormaTS.defineView({",
+            "  state: () => ({ hits: 0 }),",
+            "  render: (vm) => {",
+            "    const hits = vm.state.hits.get();",
+            "    return FormaTS.h('view', { name: 'root', width: 240, height: 160, padding: 20, gap: 8 },",
+            "      FormaTS.h('button', { key: 'b', label: '增加', width: 120, height: 40 }),",
+            "      FormaTS.h('text', { key: 't', role: 'body', text: 'hits=' + hits, color: 3 }));",
+            "  },",
+            "});",
+            "if (app.mount() < 0) throw new Error(forma.lastError());",
+            "globalThis.app = app;",
+            "globalThis.__flush = function () {",
+            "  for (const action of forma.pollActions()) {",
+            "    if (action.name === '增加') app.state.hits.set(app.state.hits.get() + 1);",
+            "  }",
+            "};",
+        ]
+        .join("\n");
+        runtime.eval(&script).expect("script mounts");
+        let before = runtime.render().expect("render");
+        runtime
+            .tick_with_inputs(&[
+                key_input(forma_kernel::Key::Tab),
+                key_input(forma_kernel::Key::Enter),
+            ])
+            .expect("tick");
+        runtime.eval("globalThis.__flush();").expect("flush");
+        runtime
+            .eval(
+                "if (app.state.hits.get() !== 1) throw new Error('hits=' + app.state.hits.get());",
+            )
+            .expect("count incremented via pollActions flush");
+        let after = runtime.render().expect("render");
+        assert_ne!(before.rgba, after.rgba, "状态变更必须体现在像素");
+        assert_eq!(runtime.poll_actions(), "[]", "flush 已排干动作");
     }
 }

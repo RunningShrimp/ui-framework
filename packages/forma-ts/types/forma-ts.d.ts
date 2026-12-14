@@ -126,6 +126,13 @@ export interface AgentActionHandle {
 
 export function agentAction(spec: AgentActionSpec): AgentActionHandle;
 
+/** M7:桥回的用户动作(`forma.pollActions()` 排干;node 为 JS 句柄)。 */
+export interface PollAction {
+  node: number;
+  kind: "click";
+  name: string;
+}
+
 declare global {
   /** 宿主注入的底层 API 表(参考实现 crates/forma-runtime-ts)。 */
   interface FormaHost {
@@ -142,6 +149,8 @@ declare global {
     requestApproval(name: string): number;
     confirmApproval(request: number): number;
     pendingApprovals(): number;
+    /** M7:排干引擎桥回的用户动作(指针命中/键盘激活统一为 click)。 */
+    pollActions(): PollAction[];
   }
   var forma: FormaHost;
 }

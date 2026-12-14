@@ -120,6 +120,10 @@ pub fn allowed_path_deps(crate_name: &str) -> Option<&'static [&'static str]> {
             "forma-kernel",
             "forma-layout",
             "forma-render",
+            // M7:窗口宿主示例经 dev-dependencies 组合平台后端(ADR-008 边界内)。
+            "forma-shell",
+            "forma-shell-native",
+            "forma-shell-native-macos",
             "forma-text",
         ]),
         "forma-rust-dsl" => Some(&[

@@ -23,6 +23,10 @@ serde_json = "1.0"
 workspace = true
 
 [dev-dependencies]
+# M7:窗口宿主示例组合 MacSurface(不搬引擎,详设 PHASE-4-FORMA-TS-M7-WINDOW-HOST.md)。
+forma-shell = { path = "../forma-shell" }
+forma-shell-native = { path = "../forma-shell-native" }
+forma-shell-native-macos = { path = "../forma-shell-native-macos" }
 oxc_allocator = "=0.126.0"
 oxc_codegen = "=0.126.0"
 oxc_parser = "=0.126.0"

@@ -23,5 +23,9 @@ pub use bridge::MacShellBridge;
 #[cfg(target_os = "macos")]
 pub use surface::{MacSurface, POLL_INTERVAL};
 
+/// 主线程标记(M7:窗口宿主示例经本 crate 取用,不新增 objc2 依赖面)。
+#[cfg(target_os = "macos")]
+pub use objc2::MainThreadMarker;
+
 /// 本平台后端是否在当前目标可用(非 macOS 目标编译为空壳,保证 workspace 跨平台构建)。
 pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "macos");
