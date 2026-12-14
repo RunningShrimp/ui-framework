@@ -137,16 +137,22 @@ mod tests {
     }
 
     #[test]
-    fn collection_window_node_count_stays_bounded_across_scroll() {
-        let selected = BTreeSet::new();
-        let view = order_list_at(&selected, 0.0);
-        let View::Element(list) = &view else {
-            panic!("列表应为 Element");
-        };
-        // 视口 480/行高 40 = 12 行 + overscan 2;上下 spacer 视位置增减,
-        // 总节点数有界且与 10k 无关。
-        let count = list.children.len();
-        assert!(count <= 12 + 2 + 2, "窗口节点数 {count} 超界");
+    fn collection_window_node_count_stays_bounded() {
+        // E9R-2:0 / 4000 / 399_000px 三个偏移(首/中/尾窗)都断言有界。
+        for offset_px in [0.0, 4000.0, 399_000.0] {
+            let selected = BTreeSet::new();
+            let view = order_list_at(&selected, offset_px);
+            let View::Element(list) = &view else {
+                panic!("列表应为 Element");
+            };
+            // 视口 480/行高 40 = 12 行 + overscan 2;上下 spacer 视位置增减,
+            // 总节点数有界且与 10k 无关。
+            let count = list.children.len();
+            assert!(
+                count <= 12 + 2 + 2,
+                "偏移 {offset_px} 窗口节点数 {count} 超界"
+            );
+        }
     }
 
     #[test]
