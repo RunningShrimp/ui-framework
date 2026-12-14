@@ -60,17 +60,19 @@
   1. **audit 入 CI**:`forma audit` 现状刻意注入确定性违例源(audit.rs:65-80,10×10 小按钮,
      恒 1 条 EI-01)——默认形态 exit 3,直接挂 CI 无意义。新增 `forma audit --gate`:审计器自检门,
      期望恰好 1 条 EI-01 违例(锚定注入源);计数漂移(审计器漏报/多报)= exit 3。这把「审计器灵敏度」
-     变成回归门,而非伪造全绿。EI-05/06/07 扩充属 §11 工具面(E8),不在 E7 范围,计划行如实注记。
-  2. **bench 入 CI**:gates 矩阵 Linux 腿跑 `bench --gate` 的 **CI 固定小负载档**
-     `--items 2000 --scroll-frames 120 --resize-frames 100`(同一条 measure_once 代码路径;
-     绝对红线 ttff<150ms / P99<8.33ms / P95<6.5ms / L1≥0.95 / 45s 预算不变)。
-     理由:H4 §5 与 M-11 已裁决「共享机器墙钟不可比」;默认满载档(10000 项 660 帧)本机实测
-     59.3s 已超 45s 预算,共享 CI runner 更不可比——CI 用固定小负载使绝对红线在 runner 级硬件有
-     充裕裕度;满载档维持本地发布纪律(gate.sh 不入,与现状一致),口径写入本节备查。
+  2. **bench 入 CI(E7-F4 实测推翻,不入)**:原设想 gates 矩阵 Linux 腿跑 `bench --gate`
+      固定小负载档。实测(2026-12-14,本机):2000 项/120/100 帧 P95=23.65ms;最小档
+      40 项/12/4 帧 P95=25.98ms;复核独立复现 28.88ms——均远超红线 6.5ms;
+      GPU Submit/Headless 相位 ~9ms/帧为地板,缩负载不改变每帧成本。结论:绝对红线在本机
+      任意档位均红,共享 CI runner 更不可比(M-11);护栏常量不降、重裁须走 ADR。bench 维持
+      本地发布纪律(证据面 metrics report),**不入 CI**(数字为本机实测,未存档证据文件,
+      由独立复核复现背书)。
   3. **PR 级 E2E 冒烟**:新脚本 `scripts/e2e-governance-smoke.sh`:stdio 治理会话全链——
-     `forma dev --headless --mcp-stdio --profile sandbox --audit-dir <tmp>` 喂 initialize + tools/list +
-     tools/call forma/inspect_tree → 断言三响应;`forma audit-verify --dir <tmp>` exit 0 且记录数 ≥1。
-     一步同时覆盖 K7(治理门真走)、K9(落盘+链)、E2E 冒烟。入 gates Linux 腿。
+      `forma mcp serve --transport stdio --profile sandbox --audit-dir <tmp>` 喂 initialize + tools/list +
+      tools/call forma/inspect_tree → 断言三响应;`forma audit-verify --dir <tmp>` exit 0 且记录数 ≥1。
+      一步同时覆盖 K7(治理门真走)、K9(落盘+链)、E2E 冒烟。入 CI gates 矩阵。
+      (E7-F1 更正:实现态治理入口为 `mcp serve`;`forma dev` 无 --profile 面,初稿 dev 形态
+      不可运行——实测 `forma: unknown flag: --profile`。)
 
 ## 5. 非目标
 
