@@ -76,7 +76,9 @@ iOS/HarmonyOS 无此问题:目标平台非 CI 宿主,ffi 由 `cfg(target_os=...)
 
 1. iOS:Xcode 工程(宿主 Swift)建 `CAMetalLayer`/`CALayer`,把本层 `pixel_buffer()`
    指给 `layer.contents`;指针事件从 UIKit 手势回调转 `push_*`;判据=窗口出帧、
-   点击计数 +1、Tab 焦点环。
+   点击计数 +1、Tab 焦点环。**E3-F5 登记**:`ensure_buffer` 目前 resize 时替换
+   `CVPixelBuffer` 不释放旧对象;运行级接线前须补 `CVPixelBufferRelease`
+   (或 `CVBufferRelease`)声明与 Drop/清理路径,否则每次 resize 泄漏一个 CF 对象。
 2. HarmonyOS:DevEco 工程 XComponent 绑定本层;`OH_NativeWindow` mmap 像素路径
    (`RequestBuffer` → `BufferHandle` 映射 → 逐行拷贝 → `FlushBuffer`);PC(2in1)与移动
    共用本 crate(验收计划 :288 假设),分设备实测。

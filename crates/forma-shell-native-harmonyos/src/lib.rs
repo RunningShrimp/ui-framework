@@ -8,7 +8,7 @@
 //!   RequestBuffer→FlushBuffer 提交链。
 //! - [`keymap`]:OHOS KeyCode → [`NativeKey`] 纯映射,任意宿主可测。
 //!
-//! 移动与 2in1(PC)共用本 crate(验收计划 §6 假设;ohos 目标 =
+//! 移动与 2in1(PC)共用本 crate(验收计划 §10 :288 假设;ohos 目标 =
 //! `target_os = "linux" && target_env = "ohos"`,已 rustc --print cfg 实测)。
 //! 非 ohos 目标编译为空壳(保证 workspace 跨平台构建)。
 //!

@@ -74,4 +74,4 @@ else
   echo "SKIP: podman 不可用;Linux gtk-ffi 类型检查需原生 Linux 容器(M7.7 §4)" >&2
 fi
 
-echo "cross-check: OK ($SLOTS crate-slots × 4 平台检查线)"
+echo "cross-check: OK ($SLOTS crate-slots × 5 平台检查线)"

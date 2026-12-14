@@ -6,7 +6,7 @@
 //!   与参考实现一致)。`OHNativeWindowBuffer` 结构体展开未核实 → 缓冲内容写入
 //!   (stride/CPU 贴图)留运行级(E4/E7);本层完成句柄流与缓冲提交链。
 //!
-//! 移动与 2in1(PC)共用本 crate(验收计划 §6 假设,依赖运行级验证)。
+//! 移动与 2in1(PC)共用本 crate(验收计划 §10 :288 假设,依赖运行级验证)。
 
 use std::collections::BTreeMap;
 use std::ptr;

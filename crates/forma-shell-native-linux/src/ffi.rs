@@ -1,7 +1,8 @@
 //! GTK4 绑定(全部 `unsafe` 集中于此;ADR-008 受控破例)。
 //!
 //! 仅在 `gtk-ffi` feature 下编译:签名经 GTK4 文档核对(gtk_init/gtk_window_new
-//! 均为无参;记录见 PHASE-5-SHELL-M7.7-E3 §3)。不引入 `gtk4`/`gtk-rs` crate:
+//! 均为无参;gtk_widget_show_all 属 GTK3、GTK4 已移除,不声明;记录见
+//! PHASE-5-SHELL-M7.7-E3 §3)。不引入 `gtk4`/`gtk-rs` crate:
 //! 只做 extern 声明与类型检查,链接与运行由 E4/E7 的运行级阶段完成(GTK dev
 //! 头文件与动态库在 CI/podman 环境不可用,`cargo check` 不链接故可过)。
 
@@ -24,8 +25,9 @@ unsafe extern "C" {
     /// 设置窗口标题。
     pub fn gtk_window_set_title(window: *mut GtkWindow, title: *const c_char);
 
-    /// 显示部件树。
-    pub fn gtk_widget_show_all(widget: *mut GtkWidget);
+    /// 请求窗口置顶并获得焦点(GTK4;E3-F1:`gtk_widget_show_all` 已在 GTK4 移除,
+    /// widgets 默认 visible,勿再引入)。
+    pub fn gtk_window_present(window: *mut GtkWindow);
 
     /// 进入 GTK 主循环(阻塞)。
     pub fn gtk_main();
