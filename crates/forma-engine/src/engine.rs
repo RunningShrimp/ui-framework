@@ -1975,9 +1975,9 @@ impl FrameEngine {
         self.insert_text(node, text)
     }
 
-    /// 对焦点文本节点退格(宿主调用;文本 M8.3)。
+    /// 对焦点文本节点退格(宿主调用;文本 M8.3;经 `text_edit_target` 解析容器焦点到叶)。
     pub fn backspace_to_focus(&mut self) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.backspace(node)
@@ -1993,17 +1993,17 @@ impl FrameEngine {
         Some((node, rect))
     }
 
-    /// 撤销焦点文本节点的最近编辑(宿主调用;文本 M8.3)。
+    /// 撤销焦点文本节点的最近编辑(宿主调用;文本 M8.3;经 `text_edit_target` 解析容器焦点到叶)。
     pub fn undo_text_to_focus(&mut self) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.undo_text(node)
     }
 
-    /// 重做焦点文本节点的最近撤销(宿主调用;文本 M8.3b)。
+    /// 重做焦点文本节点的最近撤销(宿主调用;文本 M8.3b;经 `text_edit_target` 解析容器焦点到叶)。
     pub fn redo_text_to_focus(&mut self) -> bool {
-        let Some(node) = self.ax.focus() else {
+        let Some(node) = self.ax.focus().and_then(|n| self.text_edit_target(n)) else {
             return false;
         };
         self.redo_text(node)
@@ -4808,6 +4808,33 @@ mod tests {
         assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "abni");
         assert!(engine.commit_composition_to_focus("你"));
         assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab你");
+    }
+
+    // 文本 M8.4b:undo/redo/backspace *_to_focus 在容器焦点下同样下沉到叶,
+    // 与同族 begin/update/commit/insert/apply_text_key 解析口径一致(E9-M2 R2)。
+    #[test]
+    fn undo_text_to_focus_resolves_container_focus_to_leaf() {
+        let mut engine = FrameEngine::new(viewport());
+        let leaf = text_with(&mut engine, "ab");
+        let input = engine.tree.create_node();
+        engine
+            .tree
+            .insert_child(input, leaf, InsertPos::Append)
+            .unwrap();
+        engine.ax.register(input, Role::TextInput, "昵称").unwrap();
+        engine.ax.set_focus(Some(input)).expect("焦点可设");
+        engine.set_text_caret(leaf, 2);
+        assert!(engine.insert_text_to_focus("你"));
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab你");
+        assert!(engine.undo_text_to_focus(), "undo 必须经容器焦点解析到叶");
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab");
+        assert!(engine.redo_text_to_focus(), "redo 必须经容器焦点解析到叶");
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab你");
+        assert!(
+            engine.backspace_to_focus(),
+            "backspace 必须经容器焦点解析到叶"
+        );
+        assert_eq!(engine.leaf_texts.get(&leaf).unwrap().content, "ab");
     }
 
     // 文本 M8.4b:容器焦点下空格同样下沉到文本叶子。

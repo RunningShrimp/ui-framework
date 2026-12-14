@@ -178,7 +178,7 @@ pub const MIN_HIT_GAP_DP: u16 = 8;
 
 /// 按 §4.2 仲裁链解析环境。
 ///
-/// P1:强制/高对比 → HighContrast 材质,动效归零;
+/// P1:强制/高对比 → HighContrast 材质;动效归零仅由 Reduced Motion 触发(EI-05)。
 /// P2:粗指针 → 48dp 热区;P3:平台+宽度+输入模态裁决导航形态(§4.1 轴 1/2/3);
 /// P4:平台基包优先,通用包上 CJK 区域细化(§4.2 P4)。
 #[must_use]
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_contrast_overrides_material_and_motion() {
+    fn forced_contrast_sets_high_contrast_and_reduced_motion_zeroes_motion() {
         let env = EnvironmentInput {
             contrast: ContrastMode::ForcedColors,
             reduced_motion: true,

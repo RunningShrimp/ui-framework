@@ -38,3 +38,15 @@
 |---|---|
 | 无头编辑事务/键盘遍历/矩阵回归(本 M2) | 本轮落地,测试为证 |
 | 真机 IME(中日韩)/真机键盘 E2E | 留 E10/阶段四,不伪造证据 |
+
+## 6. 备案(E9-M2 Reviewer R2 裁决:defer-with-note,E9 关账前引擎跟进)
+
+1. **undo/redo/backspace `*_to_focus` 不解析叶节点**:实现当轮发现 `undo_text_to_focus`/`redo_text_to_focus`(engine.rs:1997/:2005)与 `backspace_to_focus`(:1979)只取 `ax.focus()` 直调,不经 `text_edit_target`(:1785)解析容器焦点到文本叶;同族 `apply_text_key_to_focus`(:1553)与 `begin/update/commit/insert_*_to_focus`(:1939–1976)全部解析。M8.4 详设把 `*_to_focus` 定义为「按当前焦点分发」,`text_edit_target` doc 自述「否则容器焦点下编辑静默无效」——属引擎一致性缺陷。三函数在实现当轮零调用方、零测试,故 M2 场景改用 `undo_text(leaf)`/`redo_text(leaf)` 公开 API 直调。**处置:已在 E9-M2 修复轮将三处 wrapper 改为 `focus().and_then(|n| self.text_edit_target(n))`,并补引擎回归测试 `undo_text_to_focus_resolves_container_focus_to_leaf`(undo/redo/backspace 三链路容器焦点下沉)。**
+2. **environment.rs resolve doc 注释夸大**:原注释「强制/高对比 → HighContrast 材质,动效归零」中「动效归零」与实现(:203,`motion_ms` 只随 `reduced_motion`)及规范 EI-05(platform-design-languages §5.1:动效归零由 Reduced Motion 触发)不符;既有测试 `forced_contrast_overrides_material_and_motion` 同时设 ForcedColors 与 reduced_motion,掩盖了语义。**处置:doc 注释已改为「P1:强制/高对比 → HighContrast 材质;动效归零仅由 Reduced Motion 触发(EI-05)」,测试更名 `forced_contrast_sets_high_contrast_and_reduced_motion_zeroes_motion`。**
+
+## 7. 实测记录
+
+- 红基线:/tmp/e9m2_red_baseline.log(2026-12-14 15:16)——`cargo test -p forma-acceptance-app -- editor`、`-- keyboard`、`-- adaptive` 三过滤器各 0 tests。
+- 定向:`cargo test -p forma-acceptance-app` = 22 passed / 0 failed(M1 16 + editor 2 + keyboard 1 + adaptive 3);修复轮另加引擎测试 `undo_text_to_focus_resolves_container_focus_to_leaf`。
+- 全量门禁:be3e8ec 后 scripts/gate.sh → /tmp/e9m2_gates.log(1777 行 109967B,sha256=bf04db17331c717b0a68e5f7bdcfaa07212fea160412f79ede2456ed50f5af19):1776 行 `RESULT: PASS`,1777 行 `GATES_EXIT=0`;12 步全 PASS(fmt:2 / clippy:5 / workspace test:1677 / arch-lint:1680 / g3 verify:1747 / g2 reproducible:1756 / snapshot-a11y:1760 / agents:1762 / check:1769 / metrics:1771 / injection:1773 / checkpoint drill:1775)。
+- Reviewer:e9m2-reviewer 独立复核(/tmp/e9m2_review.log,sha256=20512fea786155f585e28450546931f1f10ec67e4a40a583201e1878cfcf7a03),首轮 verdict=needs_revision(R1–R4),修复轮复核转 pass(见验收计划 E9 行复核记录)。

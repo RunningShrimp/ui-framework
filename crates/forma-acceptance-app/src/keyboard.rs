@@ -133,5 +133,10 @@ mod tests {
         assert_eq!(a.cycle_len, 3);
         assert_eq!(a.backward_first, "回滚删除", "Shift+Tab 从环首回环尾");
         assert_eq!(a.destructive_blocked, 1, "EI-07:破坏性 Enter 必须被拦截");
+        assert_eq!(
+            a.ring_rgba,
+            [255, 255, 255, 255],
+            "焦点环经解析令牌按按钮底色取白环(EI-04,确定性)"
+        );
     }
 }
