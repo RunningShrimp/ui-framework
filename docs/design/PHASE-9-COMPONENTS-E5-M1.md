@@ -26,7 +26,7 @@
 |---|---|---|
 | `AppScaffold` | AppScaffold | Generic 纵排容器(标题区+内容区由调用方 push) |
 | `SplitNavigation` | SplitNavigation | Generic 横排容器(primary/detail 槽) |
-| `DestinationSet` | DestinationSet | Navigation 纵排,items→Role::Tab 子项(钳制 3–8) |
+| `DestinationSet` | DestinationSet | Navigation 纵排,items→Role::Tab 子项(钳制上界 8) |
 | `CommandSurface` | CommandSurface | Navigation 容器(命令行/面板槽) |
 | `ModalPresentation` | ModalPresentation | Dialog 容器(标题+内容槽) |
 | `AnchoredOverlay` | AnchoredOverlay | Generic + `clip()`(锚定弹层槽) |
@@ -48,7 +48,8 @@
 
 ## 边界与遗留
 
-- DestinationSet 钳制 3–8 项:落选静默饱和(与 SegmentedSelectionState 的越界饱和纪律一致),`#[must_use]` 语义。
+- DestinationSet 仅强制上界 8 项截断（3 项下界由调用方保证，实现不强制）:落选静默饱和(与 SegmentedSelectionState 的越界饱和纪律一致),`#[must_use]` 语义。
+- 计数口径衔接：§3.2 表列 15 个具名原语 ↔ 实现枚举 16 个 kind（SegmentedSelection 在实现中独立成 kind，见 PHASE-2 详设）。
 - CollectionView 的行闭包持有 `Box<dyn Fn>`:手写 `Debug`(只打印窗口参数,不打印闭包)。
 - CollectionView 滚动条/触摸手势不在本档(手势归 shell/engine 输入层);`scroll_offset` 是受控输入。
 - 「约 24」口径差异如实备案于验收计划翻转行。

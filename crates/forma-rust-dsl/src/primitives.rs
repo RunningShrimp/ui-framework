@@ -144,7 +144,7 @@ impl From<SplitNavigation> for View {
     }
 }
 /// 一级目的地集合(`PrimitiveKind::DestinationSet`):Navigation 容器,
-/// 子项为 Tab;超过 8 项静默截断(§3.2 的 3–8 项钳制)。
+/// 子项为 Tab;超过 8 项静默截断(§3.2 的 8 项上界钳制；3 项下界由调用方保证)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DestinationSet {
     /// 列表键。

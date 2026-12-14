@@ -33,7 +33,7 @@ M1 明确**不**做:DLP 令牌三元组(`Tokens`)、材质配方、弹簧动效�
 `MaterialTier`(4,§3.3 降级阶梯):`Full` → `Balanced` → `Solid` → `HighContrast`;`degrade()` 单步下移,`HighContrast` 为终点。
 
 `ax_role()` 映射(内核 `Role` 17 变体闭集):
-- `ActionTrigger`/`ActionBar`/`SplitAction` → `Button`
+- `ActionTrigger` → `Button`；`ActionBar`/`SplitAction` → `Generic` 容器（动作以 `Button` 角色子项表达，E5 实现口径）
 - `SelectionControl(Checkbox|Radio|Toggle)` → `Checkbox`/`Radio`/`Switch`;`SegmentedSelection` → `Tab`? 否——分段选择是单选组,选 `Radio`;`Tabs`(DestinationSet)→ `Tab`
 - `TextField`/`RichEditor` → `TextInput`
 - `Slider` → `Slider`
