@@ -47,10 +47,13 @@ pub struct GpuWindowBackend {
     /// M7d:保留适配器供 Device Lost 自愈重建(§6.2 RebuildDevice)。
     adapter: wgpu::Adapter,
     renderer: std::sync::Mutex<vello::Renderer>,
+    scene: vello::Scene,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
     offscreen: Option<wgpu::Texture>,
+    /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
+    damage_offscreen: Option<wgpu::Texture>,
     /// 持久纹理显存水位(M7a):当前仅持久离屏一张。
     persistent_texture_bytes: u64,
     /// M8b:时间戳查询资源(支持时 Some,2 个查询点:帧前后)。
@@ -333,9 +336,11 @@ impl GpuWindowBackend {
             queue,
             adapter,
             renderer,
+            scene: vello::Scene::new(),
             surface,
             config,
             offscreen: None,
+            damage_offscreen: None,
             persistent_texture_bytes: 0,
             degraded: false,
             timestamp,
@@ -404,6 +409,7 @@ impl GpuWindowBackend {
         );
         self.timestamp = timestamp_resources(&self.device, timestamp_supported);
         self.offscreen = None;
+        self.damage_offscreen = None;
         self.persistent_texture_bytes = 0;
         self.degraded = false;
         Ok(())
@@ -487,8 +493,8 @@ impl GpuWindowBackend {
         // 先非阻塞收割上一帧挂起的时间戳回读,避免向仍在映射中的 readback 缓冲拷贝。
         let prev_gpu_time_ns = self.read_timestamp_ns();
         let start = std::time::Instant::now();
-        let mut scene = vello::Scene::new();
-        let draw_calls = super::gpu::encode_items(&mut scene, &frame.items);
+        self.scene.reset();
+        let draw_calls = super::gpu::encode_items(&mut self.scene, &frame.items);
 
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
@@ -510,7 +516,7 @@ impl GpuWindowBackend {
             .render_to_texture(
                 &self.device,
                 &self.queue,
-                &scene,
+                &self.scene,
                 &view,
                 &vello::RenderParams {
                     base_color: Color::from_rgb8(0, 0, 0),
@@ -703,14 +709,21 @@ impl GpuWindowBackend {
         let start = std::time::Instant::now();
         let (bx, by, bw, bh) = bbox;
 
-        // 包围盒大小的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
-        let temp = create_offscreen(&self.device, bw, bh);
+        // 复用尺寸匹配的临时纹理;层变换把场景平移到临时原点,裁剪到盒内。
+        let temp = match self.damage_offscreen.as_ref() {
+            Some(t) if t.width() == bw && t.height() == bh => t.clone(),
+            _ => {
+                let t = create_offscreen(&self.device, bw, bh);
+                self.damage_offscreen = Some(t.clone());
+                t
+            }
+        };
         let view = temp.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut scene = vello::Scene::new();
+        self.scene.reset();
         {
             use vello::kurbo::Affine;
             use vello::peniko::{BlendMode, Compose, Fill, Mix, kurbo::Rect as KRect};
-            scene.push_layer(
+            self.scene.push_layer(
                 Fill::NonZero,
                 BlendMode::new(Mix::Normal, Compose::SrcOver),
                 1.0,
@@ -718,8 +731,8 @@ impl GpuWindowBackend {
                 &KRect::new(0.0, 0.0, f64::from(bw), f64::from(bh)),
             );
         }
-        let draw_calls = super::gpu::encode_items(&mut scene, &frame.items);
-        scene.pop_layer();
+        let draw_calls = super::gpu::encode_items(&mut self.scene, &frame.items);
+        self.scene.pop_layer();
         {
             use vello::peniko::Color;
             self.renderer
@@ -731,7 +744,7 @@ impl GpuWindowBackend {
                 .render_to_texture(
                     &self.device,
                     &self.queue,
-                    &scene,
+                    &self.scene,
                     &view,
                     &vello::RenderParams {
                         base_color: Color::from_rgb8(0, 0, 0),
@@ -817,6 +830,7 @@ impl GpuWindowBackend {
         self.config.height = u32::from(height);
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
+        self.damage_offscreen = None;
         self.persistent_texture_bytes = 0;
     }
 }

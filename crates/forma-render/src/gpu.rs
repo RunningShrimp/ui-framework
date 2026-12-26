@@ -176,6 +176,7 @@ pub struct GpuBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::sync::Mutex<vello::Renderer>,
+    scene: vello::Scene,
     width: u16,
     height: u16,
     offscreen: Option<wgpu::Texture>,
@@ -523,6 +524,7 @@ impl GpuBackend {
             device,
             queue,
             renderer,
+            scene: vello::Scene::new(),
             width,
             height,
             offscreen: None,
@@ -545,9 +547,9 @@ impl GpuBackend {
         let bytes_per_row = (width * 4).next_multiple_of(256);
         let staging_size = u64::from(bytes_per_row) * u64::from(height);
 
-        let mut scene = vello::Scene::new();
+        self.scene.reset();
         let draw_calls = encode_items_with_bounds(
-            &mut scene,
+            &mut self.scene,
             &frame.items,
             (f64::from(width), f64::from(height)),
         );
@@ -593,7 +595,7 @@ impl GpuBackend {
                 .render_to_texture(
                     &self.device,
                     &self.queue,
-                    &scene,
+                    &self.scene,
                     &view,
                     &RenderParams {
                         base_color: Color::from_rgb8(0, 0, 0),

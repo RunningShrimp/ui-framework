@@ -18,44 +18,197 @@ pub mod gpu_window;
 #[cfg(feature = "gpu")]
 pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use forma_kernel::{
     BackendKind, FormaError, FrameStats, ImageFit, LuminanceStats, Paint, PixelBuffer,
     RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
 };
 use vello_cpu::{
-    ImageSource, Pixmap, RenderContext, RenderMode, Resources, TargetInit,
+    ImageSource, Level, PixelFormat, Pixmap, RasterizerSettings, RenderContext, RenderMode,
+    RenderSettings, ResetOptions, Resources, TargetInit,
     color::{AlphaColor, PremulRgba8},
     kurbo::{Affine, Stroke as KurboStroke},
     peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
 };
+
+/// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
+const IMAGE_CACHE_CAP: usize = 16;
+
+#[derive(Debug)]
+struct CachedImage {
+    width: u32,
+    height: u32,
+    hash: u64,
+    source: ImageSource,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct ImageSourceCache {
+    entries: Vec<CachedImage>,
+    tick: u64,
+}
+
+impl ImageSourceCache {
+    fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
+        let hash = hash_rgba_bytes(image.width, image.height, &image.rgba);
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.width == image.width && e.height == image.height && e.hash == hash)
+        {
+            entry.last_used = now;
+            return entry.source.clone();
+        }
+        let img_data = ImageData {
+            data: Blob::new(Arc::new(image.rgba.clone())),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: image.width,
+            height: image.height,
+        };
+        let source = ImageSource::from_peniko_image_data(&img_data);
+        if self.entries.len() >= IMAGE_CACHE_CAP
+            && let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+        {
+            self.entries.swap_remove(lru_idx);
+        }
+        self.entries.push(CachedImage {
+            width: image.width,
+            height: image.height,
+            hash,
+            source: source.clone(),
+            last_used: now,
+        });
+        source
+    }
+}
+
+/// 确定性全字节 64 位哈希(4 路并行混合,确保任意单像素变更均失效缓存)。
+fn hash_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut s0 = u64::from(width).wrapping_mul(K) ^ bytes.len() as u64;
+    let mut s1 = u64::from(height).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut s2 = 0xbf58_476d_1ce4_e5b9_u64;
+    let mut s3 = 0x94d0_49bb_1331_11eb_u64;
+
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let w0 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30], chunk[31],
+        ]);
+        s0 = (s0.rotate_left(5) ^ w0).wrapping_mul(K);
+        s1 = (s1.rotate_left(5) ^ w1).wrapping_mul(K);
+        s2 = (s2.rotate_left(5) ^ w2).wrapping_mul(K);
+        s3 = (s3.rotate_left(5) ^ w3).wrapping_mul(K);
+    }
+
+    let mut h = s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47);
+    let (tail_words, tail_bytes) = rem.as_chunks::<8>();
+    for w in tail_words {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+    }
+    for &b in tail_bytes {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
+fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
+    let settings = RenderSettings {
+        level: Level::try_detect().unwrap_or_else(Level::baseline),
+        num_threads,
+    };
+    RenderContext::new_with(width, height, settings)
+}
+
+/// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
+/// 归入 `Mutex` 以满足 `RenderBackend: Send + Sync`;热路径经 `get_mut()` 零锁访问。
+#[derive(Debug)]
+struct CpuScratch {
+    ctx: RenderContext,
+    resources: Resources,
+    damage_ctx: Option<RenderContext>,
+    damage_pixmap: Option<Pixmap>,
+    image_cache: ImageSourceCache,
+}
 
 /// Vello CPU 无头后端。
 #[derive(Debug)]
 pub struct CpuBackend {
     width: u16,
     height: u16,
+    num_threads: u16,
     pixmap: Pixmap,
+    scratch: Mutex<CpuScratch>,
     frames: u64,
 }
 
 impl CpuBackend {
-    /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约)。
+    /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
     pub fn new(width: u16, height: u16) -> Self {
+        Self::new_with_threads(width, height, 0)
+    }
+
+    /// 创建指定尺寸与工作线程数的后端。
+    ///
+    /// 当未启用 `parallel` Cargo feature 时忽略 `num_threads` 并回退单线程确定性光栅;
+    /// 启用 `parallel` 时 `num_threads == 0` 仍保持单线程,`> 0` 启用 `vello_cpu` 多线程稀疏条带。
+    pub fn new_with_threads(width: u16, height: u16, num_threads: u16) -> Self {
+        let effective_threads = if cfg!(feature = "parallel") {
+            num_threads
+        } else {
+            0
+        };
         Self {
             width,
             height,
+            num_threads: effective_threads,
             pixmap: Pixmap::new(width, height),
+            scratch: Mutex::new(CpuScratch {
+                ctx: make_render_context(width, height, effective_threads),
+                resources: Resources::new(),
+                damage_ctx: None,
+                damage_pixmap: None,
+                image_cache: ImageSourceCache::default(),
+            }),
             frames: 0,
         }
     }
 
-    /// 调整画布尺寸(窗口 resize 时重录)。
+    /// 调整画布尺寸(窗口 resize 时重建画布与上下文缓冲)。
     pub fn resize(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
         self.pixmap = Pixmap::new(width, height);
+        let scratch = self
+            .scratch
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scratch.ctx = make_render_context(width, height, self.num_threads);
+        scratch.damage_ctx = None;
+        scratch.damage_pixmap = None;
     }
 
     /// 画布宽(像素)。
@@ -94,7 +247,11 @@ impl CpuBackend {
     }
 
     /// 绘制单条非模糊/非层切换场景项;返回是否实际产生一次绘制调用。
-    fn paint_item(ctx: &mut RenderContext, item: &SceneItem) -> bool {
+    fn paint_item(
+        ctx: &mut RenderContext,
+        image_cache: &mut ImageSourceCache,
+        item: &SceneItem,
+    ) -> bool {
         match item {
             SceneItem::Rect { rect, rgba, clip } => {
                 if !common::is_valid_rect(*rect) || rgba[3] == 0 {
@@ -220,14 +377,7 @@ impl CpuBackend {
                 else {
                     return false;
                 };
-                let img_data = ImageData {
-                    data: Blob::new(Arc::new(image.rgba.clone())),
-                    format: ImageFormat::Rgba8,
-                    alpha_type: ImageAlphaType::Alpha,
-                    width: image.width,
-                    height: image.height,
-                };
-                let source = ImageSource::from_peniko_image_data(&img_data);
+                let source = image_cache.get_or_insert(image);
                 let brush = ImageBrush {
                     image: source,
                     sampler: ImageSampler::default(),
@@ -283,7 +433,7 @@ impl CpuBackend {
     }
 
     fn flush_segment(
-        &mut self,
+        pixmap: &mut Pixmap,
         ctx: &mut RenderContext,
         resources: &mut Resources,
         rendered_any: &mut bool,
@@ -294,19 +444,23 @@ impl CpuBackend {
         } else {
             TargetInit::Clear(AlphaColor::TRANSPARENT)
         };
-        let settings = vello_cpu::RasterizerSettings {
+        let settings = RasterizerSettings {
             render_mode: RenderMode::OptimizeSpeed,
             target_init,
-            pixel_format: vello_cpu::PixelFormat::Rgba8,
+            pixel_format: PixelFormat::Rgba8,
             offset: (0, 0),
         };
-        ctx.render_with(&mut self.pixmap, resources, settings);
+        ctx.render_with(pixmap, resources, settings);
         *rendered_any = true;
     }
 
     fn draw(&mut self, frame: &RecordedSceneFrame) -> u32 {
-        let mut ctx = RenderContext::new(self.width, self.height);
-        let mut resources = Resources::new();
+        let scratch = self
+            .scratch
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
+        scratch.ctx.reset();
         let mut transform_stack: Vec<Affine> = Vec::new();
         let mut draw_calls = 0u32;
         let mut rendered_any = false;
@@ -318,23 +472,25 @@ impl CpuBackend {
                     opacity,
                     transform,
                 } => {
-                    let prev = *ctx.transform();
+                    let prev = *scratch.ctx.transform();
                     transform_stack.push(prev);
                     let next = prev * Affine::new(transform.0);
-                    ctx.set_transform(next);
-                    ctx.set_fill_rule(Fill::NonZero);
+                    scratch.ctx.set_transform(next);
+                    scratch.ctx.set_fill_rule(Fill::NonZero);
                     let clip_path = clip.map(|rc| common::rounded_rect_path(rc.rect, rc.radii));
                     let alpha = if opacity.is_finite() {
                         opacity.clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
-                    ctx.push_layer(clip_path.as_ref(), None, Some(alpha), None, None);
+                    scratch
+                        .ctx
+                        .push_layer(clip_path.as_ref(), None, Some(alpha), None, None);
                 }
                 SceneItem::PopLayer => {
                     if let Some(prev) = transform_stack.pop() {
-                        ctx.pop_layer();
-                        ctx.set_transform(prev);
+                        scratch.ctx.pop_layer();
+                        scratch.ctx.set_transform(prev);
                     }
                 }
                 SceneItem::BackdropBlur {
@@ -347,13 +503,18 @@ impl CpuBackend {
                     if !common::is_valid_rect(*rect) {
                         continue;
                     }
-                    self.flush_segment(&mut ctx, &mut resources, &mut rendered_any);
+                    Self::flush_segment(
+                        &mut self.pixmap,
+                        &mut scratch.ctx,
+                        &mut scratch.resources,
+                        &mut rendered_any,
+                    );
                     apply_backdrop_blur(&mut self.pixmap, *rect, *radii, *sigma, *tint, *clip);
-                    ctx.reset();
+                    scratch.ctx.reset();
                     draw_calls = draw_calls.saturating_add(1);
                 }
                 other => {
-                    if Self::paint_item(&mut ctx, other) {
+                    if Self::paint_item(&mut scratch.ctx, &mut scratch.image_cache, other) {
                         draw_calls = draw_calls.saturating_add(1);
                     }
                 }
@@ -361,10 +522,15 @@ impl CpuBackend {
         }
         // 收敛未配对的 PushLayer,避免底层断言失败。
         while transform_stack.pop().is_some() {
-            ctx.pop_layer();
+            scratch.ctx.pop_layer();
         }
         if !rendered_any || !frame.items.is_empty() {
-            self.flush_segment(&mut ctx, &mut resources, &mut rendered_any);
+            Self::flush_segment(
+                &mut self.pixmap,
+                &mut scratch.ctx,
+                &mut scratch.resources,
+                &mut rendered_any,
+            );
         }
         draw_calls
     }
@@ -403,12 +569,35 @@ impl CpuBackend {
         if regions.is_empty() || dirty_area * 2 >= viewport_area || regions.len() > 32 {
             return self.draw(frame);
         }
+        let scratch = self
+            .scratch
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut draw_calls = 0u32;
+        let mut d_ctx = scratch.damage_ctx.take();
+        let mut d_pix = scratch.damage_pixmap.take();
         for &(x0, y0, x1, y1) in &regions {
             let rw = (x1 - x0) as u16;
             let rh = (y1 - y0) as u16;
-            let mut region = Pixmap::new(rw, rh);
-            let mut ctx = RenderContext::new(rw, rh);
+            let region = match d_pix.as_mut() {
+                Some(p) => {
+                    if p.width() != rw || p.height() != rh {
+                        p.resize(rw, rh);
+                    }
+                    p
+                }
+                None => d_pix.insert(Pixmap::new(rw, rh)),
+            };
+            let ctx = match d_ctx.as_mut() {
+                Some(c) => {
+                    c.reset_with(ResetOptions {
+                        size: Some((rw, rh)),
+                        shrink: false,
+                    });
+                    c
+                }
+                None => d_ctx.insert(make_render_context(rw, rh, self.num_threads)),
+            };
             ctx.set_transform(Affine::translate((
                 -f64::from(x0 as u32),
                 -f64::from(y0 as u32),
@@ -417,13 +606,18 @@ impl CpuBackend {
                 if !item_intersects(item, x0, y0, x1, y1) {
                     continue;
                 }
-                if Self::paint_item(&mut ctx, item) {
+                if Self::paint_item(ctx, &mut scratch.image_cache, item) {
                     draw_calls = draw_calls.saturating_add(1);
                 }
             }
             ctx.flush();
-            let mut resources = Resources::new();
-            ctx.render(&mut region, &mut resources);
+            let settings = RasterizerSettings {
+                render_mode: RenderMode::OptimizeSpeed,
+                target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
+                pixel_format: PixelFormat::Rgba8,
+                offset: (0, 0),
+            };
+            ctx.render_with(&mut *region, &mut scratch.resources, settings);
             let src = region.data();
             let dst = self.pixmap.data_mut();
             let dst_width = usize::from(self.width);
@@ -434,6 +628,8 @@ impl CpuBackend {
                 dst[dst_start..dst_start + rw].copy_from_slice(&src[src_start..src_start + rw]);
             }
         }
+        scratch.damage_ctx = d_ctx;
+        scratch.damage_pixmap = d_pix;
         draw_calls
     }
 }
@@ -534,65 +730,125 @@ fn apply_backdrop_blur(
     }
 }
 
+/// Exact `(acc + half) / win` using a precomputed reciprocal for small windows.
+#[inline]
+fn div_round_win(acc: u32, half: u32, win: u32, recip: u64) -> u8 {
+    let q = if win <= 1024 {
+        ((u64::from(acc + half) * recip) >> 32) as u32
+    } else {
+        (acc + half) / win
+    };
+    q.min(255) as u8
+}
+
+/// O(w×h) 滑动窗口水平盒式模糊(钳制边界语义与朴素求和逐字节一致)。
 fn box_blur_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
     let win = (radius * 2 + 1) as u32;
     let half = win / 2;
+    let recip = (1u64 << 32).div_ceil(u64::from(win));
+    let left_init = radius as u32 + 1;
     for y in 0..h {
         let row = y * w;
+        let row_src = &src[row..row + w];
+        let row_dst = &mut dst[row..row + w];
+        let p_left = row_src[0];
+        let p_right = row_src[w - 1];
+        let mut acc = [
+            u32::from(p_left[0]) * left_init,
+            u32::from(p_left[1]) * left_init,
+            u32::from(p_left[2]) * left_init,
+            u32::from(p_left[3]) * left_init,
+        ];
+        for i in 1..=radius {
+            let p = row_src[i.min(w - 1)];
+            acc[0] += u32::from(p[0]);
+            acc[1] += u32::from(p[1]);
+            acc[2] += u32::from(p[2]);
+            acc[3] += u32::from(p[3]);
+        }
         for x in 0..w {
-            let mut acc = [0u32; 4];
-            let x_start = x.saturating_sub(radius);
-            let x_end = (x + radius).min(w - 1);
-            let left_pad = radius.saturating_sub(x) as u32;
-            let right_pad = (x + radius).saturating_sub(w - 1) as u32;
-            let p_left = src[row];
-            let p_right = src[row + w - 1];
-            for ch in 0..4 {
-                acc[ch] += u32::from(p_left[ch]) * left_pad + u32::from(p_right[ch]) * right_pad;
-            }
-            for ix in x_start..=x_end {
-                let p = src[row + ix];
-                for ch in 0..4 {
-                    acc[ch] += u32::from(p[ch]);
-                }
-            }
-            dst[row + x] = [
-                ((acc[0] + half) / win).min(255) as u8,
-                ((acc[1] + half) / win).min(255) as u8,
-                ((acc[2] + half) / win).min(255) as u8,
-                ((acc[3] + half) / win).min(255) as u8,
+            row_dst[x] = [
+                div_round_win(acc[0], half, win, recip),
+                div_round_win(acc[1], half, win, recip),
+                div_round_win(acc[2], half, win, recip),
+                div_round_win(acc[3], half, win, recip),
             ];
+            let p_out = if x >= radius {
+                row_src[x - radius]
+            } else {
+                p_left
+            };
+            let in_idx = x + radius + 1;
+            let p_in = if in_idx < w { row_src[in_idx] } else { p_right };
+            acc[0] = acc[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
+            acc[1] = acc[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
+            acc[2] = acc[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
+            acc[3] = acc[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
         }
     }
 }
 
+/// O(w×h) 滑动窗口垂直盒式模糊(行主序遍历以保持缓存局部性,逐字节一致)。
 fn box_blur_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
     let win = (radius * 2 + 1) as u32;
     let half = win / 2;
+    let recip = (1u64 << 32).div_ceil(u64::from(win));
+    let top_init = radius as u32 + 1;
+    let top_row = &src[..w];
+    let bot_row = &src[(h - 1) * w..h * w];
+    let mut acc: Vec<[u32; 4]> = top_row
+        .iter()
+        .map(|p| {
+            [
+                u32::from(p[0]) * top_init,
+                u32::from(p[1]) * top_init,
+                u32::from(p[2]) * top_init,
+                u32::from(p[3]) * top_init,
+            ]
+        })
+        .collect();
+    for i in 1..=radius {
+        let row_src = &src[i.min(h - 1) * w..(i.min(h - 1) + 1) * w];
+        for (a, p) in acc.iter_mut().zip(row_src.iter()) {
+            a[0] += u32::from(p[0]);
+            a[1] += u32::from(p[1]);
+            a[2] += u32::from(p[2]);
+            a[3] += u32::from(p[3]);
+        }
+    }
     for y in 0..h {
-        let y_start = y.saturating_sub(radius);
-        let y_end = (y + radius).min(h - 1);
-        let top_pad = radius.saturating_sub(y) as u32;
-        let bot_pad = (y + radius).saturating_sub(h - 1) as u32;
-        for x in 0..w {
-            let mut acc = [0u32; 4];
-            let p_top = src[x];
-            let p_bot = src[(h - 1) * w + x];
-            for ch in 0..4 {
-                acc[ch] += u32::from(p_top[ch]) * top_pad + u32::from(p_bot[ch]) * bot_pad;
-            }
-            for iy in y_start..=y_end {
-                let p = src[iy * w + x];
-                for ch in 0..4 {
-                    acc[ch] += u32::from(p[ch]);
-                }
-            }
-            dst[y * w + x] = [
-                ((acc[0] + half) / win).min(255) as u8,
-                ((acc[1] + half) / win).min(255) as u8,
-                ((acc[2] + half) / win).min(255) as u8,
-                ((acc[3] + half) / win).min(255) as u8,
+        let dst_row = &mut dst[y * w..(y + 1) * w];
+        for (d, a) in dst_row.iter_mut().zip(acc.iter()) {
+            *d = [
+                div_round_win(a[0], half, win, recip),
+                div_round_win(a[1], half, win, recip),
+                div_round_win(a[2], half, win, recip),
+                div_round_win(a[3], half, win, recip),
             ];
+        }
+        let out_row = if y >= radius {
+            let sy = y - radius;
+            &src[sy * w..(sy + 1) * w]
+        } else {
+            top_row
+        };
+        let in_idx = y + radius + 1;
+        let in_row = if in_idx < h {
+            &src[in_idx * w..(in_idx + 1) * w]
+        } else {
+            bot_row
+        };
+        for ((a, p_in), p_out) in acc.iter_mut().zip(in_row.iter()).zip(out_row.iter()) {
+            a[0] = a[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
+            a[1] = a[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
+            a[2] = a[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
+            a[3] = a[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
         }
     }
 }
@@ -696,22 +952,43 @@ impl RenderBackend for CpuBackend {
         };
         let width = x1.saturating_sub(x0);
         let height = y1.saturating_sub(y0);
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for row in 0..height {
-            for col in 0..width {
-                let px = self
-                    .pixmap
-                    .data()
-                    .get(((y0 + row) * u32::from(self.width) + x0 + col) as usize)
-                    .copied()
-                    .unwrap_or(PremulRgba8 {
-                        r: 0,
-                        g: 0,
-                        b: 0,
-                        a: 0,
-                    });
-                let (r, g, b) = common::unpremultiply(px.r, px.g, px.b, px.a);
-                rgba.extend_from_slice(&[r, g, b, px.a]);
+        let src_bytes = self.pixmap.data_as_u8_slice();
+        let mut rgba = if x0 == 0
+            && y0 == 0
+            && width == u32::from(self.width)
+            && height == u32::from(self.height)
+        {
+            // 整帧快路径:单次 memcpy,避免逐像素 Bounds Check 与预清零。
+            src_bytes.to_vec()
+        } else {
+            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            let stride = usize::from(self.width) * 4;
+            let row_bytes = width as usize * 4;
+            for row in 0..height {
+                let start = (y0 + row) as usize * stride + x0 as usize * 4;
+                if let Some(slice) = src_bytes.get(start..start + row_bytes) {
+                    out.extend_from_slice(slice);
+                } else {
+                    out.resize(out.len() + row_bytes, 0);
+                }
+            }
+            out
+        };
+        // 原地反预乘:全不透明(a == 255)与全透明(a == 0)走快路径免除法。
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a == 255 {
+                continue;
+            }
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else {
+                let (r, g, b) = common::unpremultiply(px[0], px[1], px[2], a);
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
             }
         }
         Ok(PixelBuffer {
@@ -726,14 +1003,13 @@ impl RenderBackend for CpuBackend {
     }
 
     fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
-        let w = u32::from(self.width);
-        let h = u32::from(self.height);
-        let mut rgba = Vec::with_capacity(self.pixmap.data().len() * 4);
-        for px in self.pixmap.data() {
-            let (r, g, b) = common::unpremultiply(px.r, px.g, px.b, px.a);
-            rgba.extend_from_slice(&[r, g, b, px.a]);
-        }
-        common::sample_luminance_stats_rgba(&rgba, w, h, region)
+        // 直接在目标区域上读取并反预乘,避免整帧拷贝与分配。
+        common::sample_luminance_stats_rgba(
+            self.pixmap.data_as_u8_slice(),
+            u32::from(self.width),
+            u32::from(self.height),
+            region,
+        )
     }
 }
 
@@ -1252,5 +1528,394 @@ mod tests {
             let draws = gpu::encode_items(&mut scene, &v2.items);
             assert_eq!(draws, 3);
         }
+    }
+
+    #[test]
+    fn cpu_backend_reused_context_matches_fresh_byte_exact() {
+        let frame_a = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![
+                SceneItem::PushLayer {
+                    clip: Some(RoundedClip {
+                        rect: Rect {
+                            x: 10.0,
+                            y: 10.0,
+                            width: 100.0,
+                            height: 80.0,
+                        },
+                        radii: [12.0; 4],
+                    }),
+                    opacity: 0.65,
+                    transform: Affine2D([1.0, 0.0, 0.0, 1.0, 16.0, 8.0]),
+                },
+                SceneItem::RoundedRect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 140.0,
+                        height: 100.0,
+                    },
+                    radii: [16.0; 4],
+                    fill: Paint::LinearGradient {
+                        start: (0.0, 0.0),
+                        end: (140.0, 100.0),
+                        stops: vec![(0.0, [255, 80, 40, 255]), (1.0, [40, 80, 255, 255])],
+                    },
+                    border: Some(Stroke {
+                        width: 3.0,
+                        color: [10, 20, 30, 255],
+                    }),
+                    clip: None,
+                },
+                SceneItem::PopLayer,
+            ],
+        };
+        let frame_b = RecordedSceneFrame {
+            frame_index: 1,
+            items: vec![
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 160.0,
+                        height: 120.0,
+                    },
+                    rgba: [240, 242, 245, 255],
+                    clip: None,
+                },
+                SceneItem::BoxShadow {
+                    rect: Rect {
+                        x: 24.0,
+                        y: 24.0,
+                        width: 80.0,
+                        height: 60.0,
+                    },
+                    radii: [8.0; 4],
+                    color: [0, 0, 0, 120],
+                    blur: 10.0,
+                    spread: 2.0,
+                    offset: (2.0, 4.0),
+                    clip: None,
+                },
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 40.0,
+                        y: 36.0,
+                        width: 48.0,
+                        height: 36.0,
+                    },
+                    rgba: [30, 140, 90, 200],
+                    clip: Some(Rect {
+                        x: 40.0,
+                        y: 36.0,
+                        width: 32.0,
+                        height: 32.0,
+                    }),
+                },
+            ],
+        };
+
+        let mut reused = CpuBackend::new(160, 120);
+        reused.submit_frame(&frame_a).unwrap();
+        reused.submit_frame(&frame_b).unwrap();
+        let got = reused.readback_rgba(None).unwrap();
+
+        let mut fresh = CpuBackend::new(160, 120);
+        fresh.submit_frame(&frame_b).unwrap();
+        let want = fresh.readback_rgba(None).unwrap();
+        assert_eq!(
+            got, want,
+            "复用 RenderContext 后连续不同帧输出必须逐字节一致"
+        );
+    }
+
+    #[test]
+    fn cpu_backend_image_cache_invalidates_on_single_pixel_change() {
+        let mut rgba = vec![0u8; 16 * 16 * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[20, 40, 200, 255]);
+        }
+        let make_frame = |pixels: Vec<u8>| RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![SceneItem::Image {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                image: ImageBuffer {
+                    width: 16,
+                    height: 16,
+                    rgba: pixels,
+                },
+                fit: ImageFit::Fill,
+                radii: [0.0; 4],
+                clip: None,
+            }],
+        };
+
+        let mut backend = CpuBackend::new(16, 16);
+        // 首次渲染填充缓存,第二次命中缓存。
+        backend.submit_frame(&make_frame(rgba.clone())).unwrap();
+        let first = backend.readback_rgba(None).unwrap();
+        assert_eq!(pixel_at(&first, 7, 7), [20, 40, 200, 255]);
+        assert_eq!(
+            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+            1
+        );
+
+        // 仅修改单一像素(7, 7)。
+        let mut mutated = rgba;
+        let off = (7 * 16 + 7) * 4;
+        mutated[off..off + 4].copy_from_slice(&[250, 10, 10, 255]);
+        backend.submit_frame(&make_frame(mutated)).unwrap();
+        let second = backend.readback_rgba(None).unwrap();
+        assert_eq!(
+            pixel_at(&second, 7, 7),
+            [250, 10, 10, 255],
+            "单像素变更必须使图片缓存失效"
+        );
+        assert_eq!(
+            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+            2
+        );
+
+        // 验证 LRU 容量有界(<= IMAGE_CACHE_CAP)。
+        for i in 0..(IMAGE_CACHE_CAP + 8) {
+            let mut img = vec![0u8; 4 * 4 * 4];
+            img[0] = (i & 0xFF) as u8;
+            img[3] = 255;
+            let frame = RecordedSceneFrame {
+                frame_index: i as u64,
+                items: vec![SceneItem::Image {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    image: ImageBuffer {
+                        width: 4,
+                        height: 4,
+                        rgba: img,
+                    },
+                    fit: ImageFit::Fill,
+                    radii: [0.0; 4],
+                    clip: None,
+                }],
+            };
+            backend.submit_frame(&frame).unwrap();
+        }
+        assert_eq!(
+            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+            IMAGE_CACHE_CAP
+        );
+    }
+
+    #[test]
+    fn backdrop_blur_sliding_window_matches_naive_exact() {
+        fn naive_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+            let win = (radius * 2 + 1) as u32;
+            let half = win / 2;
+            for y in 0..h {
+                let row = y * w;
+                for x in 0..w {
+                    let mut acc = [0u32; 4];
+                    let x_start = x.saturating_sub(radius);
+                    let x_end = (x + radius).min(w - 1);
+                    let left_pad = radius.saturating_sub(x) as u32;
+                    let right_pad = (x + radius).saturating_sub(w - 1) as u32;
+                    let p_left = src[row];
+                    let p_right = src[row + w - 1];
+                    for ch in 0..4 {
+                        acc[ch] +=
+                            u32::from(p_left[ch]) * left_pad + u32::from(p_right[ch]) * right_pad;
+                    }
+                    for ix in x_start..=x_end {
+                        let p = src[row + ix];
+                        for ch in 0..4 {
+                            acc[ch] += u32::from(p[ch]);
+                        }
+                    }
+                    dst[row + x] = [
+                        ((acc[0] + half) / win).min(255) as u8,
+                        ((acc[1] + half) / win).min(255) as u8,
+                        ((acc[2] + half) / win).min(255) as u8,
+                        ((acc[3] + half) / win).min(255) as u8,
+                    ];
+                }
+            }
+        }
+        fn naive_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+            let win = (radius * 2 + 1) as u32;
+            let half = win / 2;
+            for y in 0..h {
+                let y_start = y.saturating_sub(radius);
+                let y_end = (y + radius).min(h - 1);
+                let top_pad = radius.saturating_sub(y) as u32;
+                let bot_pad = (y + radius).saturating_sub(h - 1) as u32;
+                for x in 0..w {
+                    let mut acc = [0u32; 4];
+                    let p_top = src[x];
+                    let p_bot = src[(h - 1) * w + x];
+                    for ch in 0..4 {
+                        acc[ch] += u32::from(p_top[ch]) * top_pad + u32::from(p_bot[ch]) * bot_pad;
+                    }
+                    for iy in y_start..=y_end {
+                        let p = src[iy * w + x];
+                        for ch in 0..4 {
+                            acc[ch] += u32::from(p[ch]);
+                        }
+                    }
+                    dst[y * w + x] = [
+                        ((acc[0] + half) / win).min(255) as u8,
+                        ((acc[1] + half) / win).min(255) as u8,
+                        ((acc[2] + half) / win).min(255) as u8,
+                        ((acc[3] + half) / win).min(255) as u8,
+                    ];
+                }
+            }
+        }
+
+        for (w, h, radius) in [
+            (1, 1, 3),
+            (3, 5, 12),
+            (17, 13, 4),
+            (64, 48, 12),
+            (40, 30, 24),
+        ] {
+            let src: Vec<[u8; 4]> = (0..w * h)
+                .map(|i| {
+                    let v = (i * 73 + 19) as u32;
+                    [
+                        (v & 0xFF) as u8,
+                        ((v * 3) & 0xFF) as u8,
+                        ((v * 7) & 0xFF) as u8,
+                        ((v * 11) & 0xFF) as u8,
+                    ]
+                })
+                .collect();
+            let mut fast_h = vec![[0u8; 4]; w * h];
+            let mut ref_h = vec![[0u8; 4]; w * h];
+            box_blur_h(&src, &mut fast_h, w, h, radius);
+            naive_h(&src, &mut ref_h, w, h, radius);
+            assert_eq!(fast_h, ref_h, "box_blur_h mismatch for {w}x{h} r={radius}");
+
+            let mut fast_v = vec![[0u8; 4]; w * h];
+            let mut ref_v = vec![[0u8; 4]; w * h];
+            box_blur_v(&fast_h, &mut fast_v, w, h, radius);
+            naive_v(&ref_h, &mut ref_v, w, h, radius);
+            assert_eq!(fast_v, ref_v, "box_blur_v mismatch for {w}x{h} r={radius}");
+        }
+    }
+
+    #[test]
+    fn readback_rgba_opaque_and_transparent_exact() {
+        let mut backend = CpuBackend::new(8, 4);
+        let data = backend.pixmap.data_mut();
+        // (0,0): opaque
+        data[0] = PremulRgba8 {
+            r: 12,
+            g: 34,
+            b: 56,
+            a: 255,
+        };
+        // (1,0): transparent with garbage premul rgb must normalize to [0,0,0,0]
+        data[1] = PremulRgba8 {
+            r: 9,
+            g: 8,
+            b: 7,
+            a: 0,
+        };
+        // (2,0): semi-transparent premultiplied (128, 64, 0, 128) -> (255, 128, 0, 128)
+        data[2] = PremulRgba8 {
+            r: 128,
+            g: 64,
+            b: 0,
+            a: 128,
+        };
+
+        let full = backend.readback_rgba(None).unwrap();
+        assert_eq!(pixel_at(&full, 0, 0), [12, 34, 56, 255]);
+        assert_eq!(pixel_at(&full, 1, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&full, 2, 0), [255, 128, 0, 128]);
+
+        let crop = backend
+            .readback_rgba(Some(Rect {
+                x: 1.0,
+                y: 0.0,
+                width: 2.0,
+                height: 1.0,
+            }))
+            .unwrap();
+        assert_eq!((crop.width, crop.height), (2, 1));
+        assert_eq!(pixel_at(&crop, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(pixel_at(&crop, 1, 0), [255, 128, 0, 128]);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_render_matches_single_thread_byte_exact() {
+        let mut items = vec![SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+            },
+            rgba: [244, 245, 248, 255],
+            clip: None,
+        }];
+        for i in 0..16 {
+            let x = 16.0 + (i % 4) as f32 * 72.0;
+            let y = 16.0 + (i / 4) as f32 * 52.0;
+            items.push(SceneItem::BoxShadow {
+                rect: Rect {
+                    x,
+                    y,
+                    width: 60.0,
+                    height: 40.0,
+                },
+                radii: [8.0; 4],
+                color: [15, 23, 42, 48],
+                blur: 8.0,
+                spread: 0.0,
+                offset: (0.0, 4.0),
+                clip: None,
+            });
+            items.push(SceneItem::RoundedRect {
+                rect: Rect {
+                    x,
+                    y,
+                    width: 60.0,
+                    height: 40.0,
+                },
+                radii: [8.0; 4],
+                fill: Paint::LinearGradient {
+                    start: (x, y),
+                    end: (x + 60.0, y + 40.0),
+                    stops: vec![(0.0, [255, 100, 80, 255]), (1.0, [40, 100, 240, 255])],
+                },
+                border: Some(Stroke {
+                    width: 1.5,
+                    color: [20, 24, 32, 255],
+                }),
+                clip: None,
+            });
+        }
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items,
+        };
+
+        let mut single = CpuBackend::new_with_threads(320, 240, 0);
+        single.submit_frame(&frame).unwrap();
+        let want = single.readback_rgba(None).unwrap();
+
+        let mut parallel = CpuBackend::new_with_threads(320, 240, 4);
+        parallel.submit_frame(&frame).unwrap();
+        let got = parallel.readback_rgba(None).unwrap();
+        assert_eq!(got, want, "parallel 模式输出必须与单线程逐字节一致");
     }
 }

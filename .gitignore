@@ -17,3 +17,4 @@ tests/e2e/out/
 .v2c/
 .hvigor/
 .mavis/
+bindings/forma-uniffi/generated/

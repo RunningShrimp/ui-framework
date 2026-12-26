@@ -51,13 +51,14 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Registered non-core workspace packages under `examples/*` and `tests/*`.
+/// Registered non-core workspace packages under `examples/*`, `tests/*`, and `bindings/*`.
 const OUTER_MEMBERS: &[&str] = &[
     "forma-android-e2e",
     "forma-acceptance-app",
     "forma-shell-web-demo",
     "forma-workbench",
     "forma-parity",
+    "forma-uniffi",
 ];
 
 /// Single architecture violation entry (`SPEC-01-R2.6`).
@@ -177,7 +178,10 @@ pub fn lint_metadata_json(
             .unwrap_or_else(|_| rel_path(&canon, mp));
         if rel.starts_with("crates/") {
             core_names.insert(name.to_owned());
-        } else if rel.starts_with("examples/") || rel.starts_with("tests/") {
+        } else if rel.starts_with("examples/")
+            || rel.starts_with("tests/")
+            || rel.starts_with("bindings/")
+        {
             outer_names.insert(name.to_owned());
         }
         ws_pkgs.push((name.to_owned(), rel, pkg));
@@ -258,7 +262,7 @@ pub fn lint_metadata_json(
     }
 
     detect_cycles(&graph, &mut violations);
-    for dir_name in ["crates", "examples", "tests"] {
+    for dir_name in ["crates", "examples", "tests", "bindings"] {
         let mut files = Vec::new();
         collect_rs_files(&canon.join(dir_name), &mut files);
         files.sort();

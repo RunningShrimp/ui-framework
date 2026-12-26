@@ -1,0 +1,11 @@
+[bindings.swift]
+module_name = "FormaUniFFI"
+cdylib_name = "forma_uniffi"
+generate_codable_conformance = true
+
+[bindings.kotlin]
+package_name = "dev.formaui.uniffi"
+cdylib_name = "forma_uniffi"
+
+[bindings.python]
+cdylib_name = "forma_uniffi"

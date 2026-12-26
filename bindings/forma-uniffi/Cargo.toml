@@ -1,0 +1,33 @@
+[package]
+name = "forma-uniffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI unified multi-language UniFFI binding and cross-language layout engine (ADR-019)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["cli"]
+
+[features]
+default = []
+cli = ["uniffi/cli"]
+
+[dependencies]
+uniffi = "0.33.0"
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-layout = { path = "../../crates/forma-layout" }
+forma-text = { path = "../../crates/forma-text" }
+forma-render = { path = "../../crates/forma-render" }
+forma-design = { path = "../../crates/forma-design" }
+forma-runtime = { path = "../../crates/forma-runtime" }
+forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }
+serde_json = "1"
+
+[lints]
+workspace = true
