@@ -2,10 +2,10 @@
 //!
 //! 输出 `target/text-composition-demo/text-composition-default.png`。
 
-use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::{InputSource, InsertPos, Key, ReactiveGraph, Role, events::EventType};
 use forma_layout::{Dimension, Point, Size, Style};
 use forma_render::CpuBackend;
+use forma_runtime::{EngineInput, FrameEngine};
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 240;
@@ -16,10 +16,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: WIDTH as f32,
         height: HEIGHT as f32,
     });
-    engine.backend = Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16));
+    engine.set_backend(Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16)));
 
-    let root = engine.tree.create_node();
-    engine.styles.insert(
+    let root = engine.create_node();
+    let _ = engine.set_style(
         root,
         Style {
             size: Size {
@@ -35,11 +35,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Style::default()
         },
     );
-    engine.colors.insert(root, [250, 250, 250, 255]);
+    engine.set_color(root, [250, 250, 250, 255]);
 
-    let text = engine.tree.create_node();
-    engine.tree.insert_child(root, text, InsertPos::Append)?;
-    engine.styles.insert(
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append)?;
+    let _ = engine.set_style(
         text,
         Style {
             size: Size {
@@ -51,9 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     engine.set_leaf_text(text, "", 18.0, 400, Some(26.0));
     engine.set_leaf_multiline(text, true);
-    engine.colors.insert(text, [24, 24, 27, 255]);
-    engine.ax.register(text, Role::TextInput, "留言")?;
-    engine.ax.set_focus(Some(text))?;
+    engine.set_color(text, [24, 24, 27, 255]);
+    engine.register_ax(text, Role::TextInput, "留言")?;
+    engine.set_focus(Some(text))?;
     engine.set_text_caret(text, 0);
 
     // 第一段:输入法组合(预编辑 "ni" → "你好"),提交为单个撤销步。
@@ -79,12 +79,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.commit_composition(text, "世界");
 
     let content = engine
-        .leaf_texts
-        .get(&text)
+        .leaf_text(text)
         .map(|leaf| leaf.content.clone())
         .unwrap_or_default();
     println!("content = {:?}", content);
-    println!("caret = {:?}", engine.caret.get(&text));
+    println!("caret = {:?}", engine.caret(text));
     println!("can_undo = {}", engine.can_undo_text(text));
 
     let report = engine.tick(&graph, root)?;
@@ -94,8 +93,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let pixels = engine
-        .backend
-        .readback_rgba(None)
+        .capture_rgba()
         .map_err(|error| format!("读回失败: {error:?}"))?;
     std::fs::write(
         "target/text-composition-demo/text-composition-default.png",

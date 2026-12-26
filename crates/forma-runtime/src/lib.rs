@@ -1,0 +1,60 @@
+//! FormaUI 运行时总编(ADR-018):合并帧循环总编(`FrameEngine`)与 OS 表面抽象(`Surface` / `ShellRuntime`)。
+//!
+//! 依赖收口:`forma-kernel` + `forma-layout` + `forma-text`,不绑定任何平台 FFI 或前端。
+//! - 帧循环:单线程确定性 [`FrameEngine::tick`](P0 输入 → P1 Signal flush → P2 → P3 布局
+//!   → P4 → P5 增量场景绘制 → P6 → P7 语义同步)。
+//! - 壳层抽象:定义「窗口是什么、事件怎么来」,并提供无头实现 [`HeadlessShell`] 供测试与 CI 使用。
+
+#![forbid(unsafe_code)]
+
+pub mod accesskit_decode;
+mod bridge;
+mod engine;
+mod geometry;
+pub mod headless;
+mod input;
+pub mod ir;
+mod motion;
+pub mod native;
+pub mod platform;
+pub mod present;
+mod render;
+pub mod runtime;
+mod scene;
+pub mod surface;
+pub mod telemetry;
+mod text_edit;
+mod visual;
+
+pub use accesskit_decode::{
+    AccessKitDecoder, DecodedNodeV2, DecodedTreeUpdate, DecodedTreeUpdateV2, DecodedUpdate,
+    decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3, merge_ax_update,
+};
+pub use bridge::TextBridgeAdapter;
+pub use engine::{
+    EngineInput, FrameEngine, MemoryWatermark, TableCounts, TelemetryClock, TickReport,
+};
+pub use forma_kernel::RenderBackend;
+pub use headless::HeadlessShell;
+pub use ir::{
+    ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
+    NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
+};
+pub use motion::{ScrollInertia, Spring, SpringSolver, SpringState};
+pub use platform::{
+    AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,
+    OpaqueInputQueueHandle, OpaqueLayerHandle, OpaqueWindowHandle, PlatformCapabilities,
+    PlatformEvent, PointerKind, WindowEntry, WindowEvent, capability_denied,
+};
+pub use present::{
+    MemoryTarget, PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
+    ScrimDecision, decide_scrim,
+};
+pub use render::NullBackend;
+pub use runtime::{PumpReport, ShellRuntime};
+pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
+pub use text_edit::MAX_EDIT_HISTORY;
+pub use visual::NodeTokenInfo;
+
+/// 壳层表面 ABI 版本(事件/窗口规格变更须递增并同步规范)。
+pub const SHELL_ABI_VERSION: u32 = 1;

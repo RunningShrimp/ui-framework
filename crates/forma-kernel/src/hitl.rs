@@ -98,7 +98,7 @@ impl HitlLedger {
         }
         let serial = self.next_serial();
         self.outstanding.insert(serial, tool.clone());
-        Ok(HitlApprovalProof { serial, tool })
+        Ok(HitlApprovalProof::new(serial, tool))
     }
 
     /// 取消待决请求(人类驳回/请求方撤销)。
@@ -117,14 +117,14 @@ impl HitlLedger {
     pub fn redeem(&mut self, proof: &HitlApprovalProof) -> Result<(), FormaError> {
         let bound_tool =
             self.outstanding
-                .remove(&proof.serial)
+                .remove(&proof.serial())
                 .ok_or(FormaError::HitlApprovalRequired {
-                    tool: proof.tool.clone(),
+                    tool: String::from(proof.tool()),
                 })?;
-        if bound_tool != proof.tool {
+        if bound_tool != proof.tool() {
             // 串绑校验失败:条目已移除,重放同一 serial 依然失败(一次性语义)。
             return Err(FormaError::HitlApprovalRequired {
-                tool: proof.tool.clone(),
+                tool: String::from(proof.tool()),
             });
         }
         Ok(())
@@ -190,8 +190,8 @@ mod tests {
     fn human_confirmation_issues_tool_bound_proof() {
         let mut ledger = HitlLedger::new();
         let proof = proof_of(&mut ledger, "delete_project");
-        assert_eq!(proof.tool, "delete_project");
-        assert!(ledger.is_outstanding(proof.serial));
+        assert_eq!(proof.tool(), "delete_project");
+        assert!(ledger.is_outstanding(proof.serial()));
         assert_eq!(ledger.pending_len(), 0);
     }
 
@@ -200,7 +200,7 @@ mod tests {
         let mut ledger = HitlLedger::new();
         let proof = proof_of(&mut ledger, "delete_project");
         ledger.redeem(&proof).unwrap();
-        assert!(!ledger.is_outstanding(proof.serial));
+        assert!(!ledger.is_outstanding(proof.serial()));
         let err = ledger.redeem(&proof).unwrap_err();
         assert!(
             matches!(err, FormaError::HitlApprovalRequired { .. }),
@@ -212,13 +212,10 @@ mod tests {
     fn proof_cannot_be_transferred_to_another_tool() {
         let mut ledger = HitlLedger::new();
         let proof = proof_of(&mut ledger, "delete_project");
-        let forged = HitlApprovalProof {
-            serial: proof.serial,
-            tool: String::from("purge_cache"),
-        };
+        let forged = HitlApprovalProof::new(proof.serial(), String::from("purge_cache"));
         assert!(ledger.redeem(&forged).is_err());
         // 串绑校验失败即销账:原证明重放同样失效。
-        assert!(!ledger.is_outstanding(proof.serial));
+        assert!(!ledger.is_outstanding(proof.serial()));
         assert!(ledger.redeem(&proof).is_err());
     }
 
@@ -261,16 +258,13 @@ mod tests {
         assert!(id_b.0 > id_a.0);
         let proof_a = ledger.confirm(id_a, InputSource::Human).unwrap();
         let proof_b = ledger.confirm(id_b, InputSource::Human).unwrap();
-        assert!(proof_b.serial > proof_a.serial);
+        assert!(proof_b.serial() > proof_a.serial());
     }
 
     #[test]
     fn redeem_unknown_serial_is_rejected() {
         let mut ledger = HitlLedger::new();
-        let ghost = HitlApprovalProof {
-            serial: 42,
-            tool: String::from("delete_project"),
-        };
+        let ghost = HitlApprovalProof::new(42, String::from("delete_project"));
         assert!(ledger.redeem(&ghost).is_err());
     }
 }

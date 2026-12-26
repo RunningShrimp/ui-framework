@@ -7,6 +7,8 @@
 > - 前序竞品全景调研：[2026 主流跨平台 UI 框架体系深度调研与 AI 友好度评估报告](../research/ui-frameworks-survey-report.md)
 > - AI 友好理论基准：[AI 大模型与 Agent 时代：开发工具框架核心特征](file:///Users/rs/Desktop/AI%E5%8F%8B%E5%A5%BD%E5%9E%8B%E5%BC%80%E5%8F%91%E6%A1%86%E6%9E%B6%E7%89%B9%E5%BE%81.md)
 
+> **现行 SSOT 对账说明（ADR-018，2026-12-26）**：下文保留原始六层概念设计（L1–L6）与早期路线图供历史溯源。**当前唯一有效的工程分层、Crate 收敛拓扑（23 → 11 核心 crate，统一 L0–L4 向内单向依赖：L0 `forma-kernel` / L1 `layout`+`text`+`render` / L2 `design` / L3 `runtime`+`platform`+`rust-dsl`+`runtime-ts` / L4 `ax`+`cli`；`examples/` 与 `tests/` 移出 `crates/`）以及 8 端 OS 最低版本矩阵，均以 [ADR-018](../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) 与 [docs/sdd/](../sdd/README.md) 为准。**
+
 ---
 
 ## 0. 文档体系导航（Single Source of Truth）
@@ -25,6 +27,8 @@
 ---
 
 ## 1. 九大核心设计目标与架构落点总映射
+
+**每一行代码都是负担。** 先查已有能力，能删则删，能复用则复用。新增代码须说明它保护的行为和维护成本。用可观察行为、性能预算和依赖边界检验简化效果，保留测试、诊断和安全检查。详见 [ADR-017](../adr/ADR-017-CODE-IS-A-LIABILITY.md)。
 
 FormaUI 将所有设计诉求全部转化为**可机械化检验的架构原语与工程预算**，杜绝停留在口号层面的空泛承诺：
 

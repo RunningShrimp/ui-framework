@@ -1,0 +1,148 @@
+12-27 03:05:27.425  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_napi_init enter
+12-27 03:05:27.425  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_napi_init registered rc=0
+12-27 03:05:27.425  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_display 1280x2598 render 540x1096 platform=harmonyos-mobile
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=0 case=buttons-variants theme=Light brand=NativeFirst
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accent=#3B82F6FF disabled=false label=Save variant=Primary
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_meta stories=12 ax_nodes=27
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:brand lx=434.0 ly=1000.0 dx=1029 dy=2370
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:27.517  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_boot ready
+12-27 03:05:41.579  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(491.0,2487.0) log=(207.1,1049.2)
+12-27 03:05:41.687  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(491.0,2487.0) log=(207.1,1049.2)
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=1 case=buttons-variants theme=Light brand=NativeFirst
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accent=#3B82F6FF disabled=false label=Save variant=Primary
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=case:buttons-variants lx=270.0 ly=139.0 dx=640 dy=329
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=case:ergonomic-form-card lx=270.0 ly=539.0 dx=640 dy=1278
+12-27 03:05:41.695  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=case:data-table-sortable lx=270.0 ly=459.0 dx=640 dy=1088
+12-27 03:05:45.972  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(640.0,1278.0) log=(270.0,539.1)
+12-27 03:05:46.087  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(640.0,1278.0) log=(270.0,539.1)
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=0 case=ergonomic-form-card theme=Light brand=NativeFirst
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=true display_name=Elena Vance refresh_hz=60.00 section=Profile
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:brand lx=434.0 ly=1000.0 dx=1029 dy=2370
+12-27 03:05:46.095  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:47.074  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(802.0,2487.0) log=(338.3,1049.2)
+12-27 03:05:47.186  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(802.0,2487.0) log=(338.3,1049.2)
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=2 case=ergonomic-form-card theme=Light brand=NativeFirst
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=true display_name=Elena Vance refresh_hz=60.00 section=Profile
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:reset_knobs lx=501.5 ly=84.0 dx=1189 dy=199
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:0 lx=39.0 ly=147.5 dx=92 dy=350
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:1 lx=105.0 ly=147.5 dx=249 dy=350
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:2 lx=170.0 ly=147.5 dx=403 dy=350
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:cloud_sync lx=510.5 ly=274.0 dx=1210 dy=650
+12-27 03:05:47.192  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:accepted_terms lx=510.5 ly=239.5 dx=1210 dy=568
+12-27 03:05:51.719  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(249.0,350.0) log=(105.0,147.7)
+12-27 03:05:51.863  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(249.0,350.0) log=(105.0,147.7)
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=2 case=ergonomic-form-card theme=Light brand=NativeFirst
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=true display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:reset_knobs lx=501.5 ly=84.0 dx=1189 dy=199
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:0 lx=39.0 ly=147.5 dx=92 dy=350
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:1 lx=105.0 ly=147.5 dx=249 dy=350
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:2 lx=170.0 ly=147.5 dx=403 dy=350
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:cloud_sync lx=510.5 ly=274.0 dx=1210 dy=650
+12-27 03:05:51.874  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:accepted_terms lx=510.5 ly=239.5 dx=1210 dy=568
+12-27 03:05:52.636  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(1210.0,650.0) log=(510.5,274.2)
+12-27 03:05:52.769  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(1210.0,650.0) log=(510.5,274.2)
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=2 case=ergonomic-form-card theme=Light brand=NativeFirst
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=false display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:reset_knobs lx=501.5 ly=84.0 dx=1189 dy=199
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:0 lx=39.0 ly=147.5 dx=92 dy=350
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:1 lx=105.0 ly=147.5 dx=249 dy=350
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:enum:section:2 lx=170.0 ly=147.5 dx=403 dy=350
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:cloud_sync lx=509.0 ly=274.0 dx=1207 dy=650
+12-27 03:05:52.777  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=knob:bool:accepted_terms lx=510.5 ly=239.5 dx=1210 dy=568
+12-27 03:05:54.054  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(1112.0,2487.0) log=(469.1,1049.2)
+12-27 03:05:54.170  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(1112.0,2487.0) log=(469.1,1049.2)
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=3 case=ergonomic-form-card theme=Light brand=NativeFirst
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=false display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:light lx=35.0 ly=212.5 dx=83 dy=504
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:dark lx=87.5 ly=212.5 dx=207 dy=504
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:high-contrast lx=134.0 ly=212.5 dx=318 dy=504
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:native lx=39.0 ly=270.0 dx=92 dy=640
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:brand lx=99.5 ly=270.0 dx=236 dy=640
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:dtcg lx=157.0 ly=270.0 dx=372 dy=640
+12-27 03:05:54.178  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:custom lx=219.0 ly=270.0 dx=519 dy=640
+12-27 03:05:58.541  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(207.0,504.0) log=(87.3,212.6)
+12-27 03:05:58.646  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(207.0,504.0) log=(87.3,212.6)
+12-27 03:05:58.656  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=3 case=ergonomic-form-card theme=Dark brand=NativeFirst
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=false display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:light lx=35.0 ly=212.5 dx=83 dy=504
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:dark lx=87.5 ly=212.5 dx=207 dy=504
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:high-contrast lx=134.0 ly=212.5 dx=318 dy=504
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:native lx=39.0 ly=270.0 dx=92 dy=640
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:brand lx=99.5 ly=270.0 dx=236 dy=640
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:dtcg lx=157.0 ly=270.0 dx=372 dy=640
+12-27 03:05:58.657  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:custom lx=219.0 ly=270.0 dx=519 dy=640
+12-27 03:05:59.399  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(372.0,640.0) log=(156.9,270.0)
+12-27 03:05:59.523  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(372.0,640.0) log=(156.9,270.0)
+12-27 03:05:59.539  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=3 case=ergonomic-form-card theme=Dark brand=DtcgJson
+12-27 03:05:59.539  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=false display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:light lx=35.0 ly=212.5 dx=83 dy=504
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:dark lx=87.5 ly=212.5 dx=207 dy=504
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=theme:high-contrast lx=134.0 ly=212.5 dx=318 dy=504
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:native lx=39.0 ly=270.0 dx=92 dy=640
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:brand lx=99.5 ly=270.0 dx=236 dy=640
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:dtcg lx=157.0 ly=270.0 dx=372 dy=640
+12-27 03:05:59.540  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=brand:custom lx=219.0 ly=270.0 dx=519 dy=640
+12-27 03:06:00.285  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=0 disp=(169.0,2487.0) log=(71.3,1049.2)
+12-27 03:06:00.414  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_touch kind=1 disp=(169.0,2487.0) log=(71.3,1049.2)
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_state instance=1 tab=0 case=ergonomic-form-card theme=Dark brand=DtcgJson
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_knobs accepted_terms=true cloud_sync=false display_name=Elena Vance refresh_hz=60.00 section=Security
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:0 lx=71.5 ly=1049.0 dx=169 dy=2487
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:1 lx=207.0 ly=1049.0 dx=491 dy=2487
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:2 lx=338.5 ly=1049.0 dx=802 dy=2487
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=mobile:3 lx=469.0 ly=1049.0 dx=1112 dy=2487
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:theme lx=434.5 ly=31.0 dx=1030 dy=73
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:brand lx=435.0 ly=1000.0 dx=1031 dy=2370
+12-27 03:06:00.426  6155  6155 I A0F020/com.formaui.workbench/FORMA_OHOS: wb_action name=wb:palette lx=501.0 ly=31.0 dx=1188 dy=73

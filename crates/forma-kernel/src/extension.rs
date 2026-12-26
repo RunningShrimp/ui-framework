@@ -1,9 +1,8 @@
-//! 扩展契约:六大标准扩展点 + 风险分级 + HITL 审批(core-engine §5.2)。
+//! 扩展契约:保留的标准端口 Trait + 风险分级 + HITL 审批(core-engine §5.2)。
 //!
-//! M1 只编译期锁定签名,M2 落注册表(`ExtensionRegistry` / 版本兼容检查)。
-//! 与规范代码块的两处偏差均为 AGENTS 红线 4(Flat Rust:公共 API 禁返回借用):
-//! `DesignLanguagePack::id` 返回 [`String`];`ServicePlugin::manifest` 返回
-//! Clone 值。规范源文件在 M2 注册表落地时随 ADR 同步修正。
+//! 本模块保留活跃端口(`RenderBackend` / `OsShellBridge` / `DesignLanguagePack`
+//! / `AgentToolProvider`)与相关值对象。`DesignLanguagePack::id` 返回
+//! [`String`],遵循 Flat Rust 约定(公共 API 禁返回借用)。
 //!
 //! 错误统一 [`FormaError`](crate::FormaError)(红线 3),规范中的
 //! `RenderError` / `ExtensionError` / `AgentToolError` 均映射到统一类型。
@@ -106,7 +105,87 @@ pub struct RecordedSceneFrame {
     pub items: Vec<SceneItem>,
 }
 
-/// 单条场景绘制指令(§5.2 渲染契约的最小确定性面)。
+/// 填充画刷(SPEC-03-R1:纯色/线性渐变/径向渐变,`no_std` 纯值对象)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    /// 非预乘 RGBA8 实色。
+    Solid([u8; 4]),
+    /// 线性渐变(起点、终点及 `[0.0, 1.0]` 色标列表)。
+    LinearGradient {
+        /// 渐变起点(设备像素)。
+        start: (f32, f32),
+        /// 渐变终点(设备像素)。
+        end: (f32, f32),
+        /// `(offset, rgba)` 色标列表。
+        stops: Vec<(f32, [u8; 4])>,
+    },
+    /// 径向渐变(圆心、半径及 `[0.0, 1.0]` 色标列表)。
+    RadialGradient {
+        /// 渐变圆心(设备像素)。
+        center: (f32, f32),
+        /// 渐变半径(设备像素)。
+        radius: f32,
+        /// `(offset, rgba)` 色标列表。
+        stops: Vec<(f32, [u8; 4])>,
+    },
+}
+
+/// 描边样式(SPEC-03-R1)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Stroke {
+    /// 线宽(设备像素)。
+    pub width: f32,
+    /// 非预乘 RGBA8 描边色。
+    pub color: [u8; 4],
+}
+
+/// 圆角裁剪区域(SPEC-03-R1)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RoundedClip {
+    /// 裁剪矩形(设备像素)。
+    pub rect: Rect,
+    /// 四角半径(顺时针:左上、右上、右下、左下)。
+    pub radii: [f32; 4],
+}
+
+/// 二维仿射变换矩阵 `[a, b, c, d, e, f]`(与 `kurbo::Affine::as_coeffs` 同序)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Affine2D(pub [f64; 6]);
+
+impl Affine2D {
+    /// 单位矩阵。
+    pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+}
+
+impl Default for Affine2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// 图片缩放适配模式(SPEC-03-R1)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ImageFit {
+    /// 拉伸填满目标矩形。
+    Fill,
+    /// 等比完整容纳在目标矩形内(留白)。
+    Contain,
+    /// 等比覆盖整个目标矩形(溢出裁剪)。
+    Cover,
+}
+
+/// 内联 RGBA8 图片缓冲(SPEC-03-R1,`no_std` 无外部图像句柄依赖)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageBuffer {
+    /// 图片宽(像素)。
+    pub width: u32,
+    /// 图片高(像素)。
+    pub height: u32,
+    /// 非预乘 RGBA8 行主序像素字节(长度须为 `width * height * 4`)。
+    pub rgba: Vec<u8>,
+}
+
+/// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 Paint IR)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneItem {
     /// 实心矩形(背景/分隔线/占位块)。
@@ -127,6 +206,73 @@ pub enum SceneItem {
         /// 裁剪矩形(设备像素,ADR-007;`None` 表示无裁剪)。
         clip: Option<Rect>,
     },
+    /// 圆角矩形(支持纯色/渐变填充与可选描边)。
+    RoundedRect {
+        /// 目标矩形(设备像素)。
+        rect: Rect,
+        /// 四角半径(顺时针:左上、右上、右下、左下)。
+        radii: [f32; 4],
+        /// 填充画刷。
+        fill: Paint,
+        /// 可选描边。
+        border: Option<Stroke>,
+        /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 圆角盒阴影(解析高斯模糊阴影近似)。
+    BoxShadow {
+        /// 投影源矩形(设备像素)。
+        rect: Rect,
+        /// 四角半径(顺时针:左上、右上、右下、左下)。
+        radii: [f32; 4],
+        /// 阴影颜色(非预乘 RGBA8)。
+        color: [u8; 4],
+        /// 模糊直径(设备像素)。
+        blur: f32,
+        /// 扩散半径(设备像素,可为负)。
+        spread: f32,
+        /// 阴影偏移 `(dx, dy)`(设备像素)。
+        offset: (f32, f32),
+        /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 背景模糊玻璃材质(CPU 后端执行可分离盒式模糊 + 着色;GPU 编码近似着色彩层)。
+    BackdropBlur {
+        /// 目标矩形(设备像素)。
+        rect: Rect,
+        /// 四角半径(顺时针:左上、右上、右下、左下)。
+        radii: [f32; 4],
+        /// 模糊标准差(设备像素)。
+        sigma: f32,
+        /// 叠加着色(非预乘 RGBA8)。
+        tint: [u8; 4],
+        /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 光栅图片(支持适配模式与圆角裁剪)。
+    Image {
+        /// 目标矩形(设备像素)。
+        rect: Rect,
+        /// RGBA8 像素缓冲。
+        image: ImageBuffer,
+        /// 适配模式。
+        fit: ImageFit,
+        /// 四角半径(顺时针:左上、右上、右下、左下)。
+        radii: [f32; 4],
+        /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 压入合成层(可选圆角裁剪、透明度与仿射变换)。
+    PushLayer {
+        /// 可选圆角裁剪。
+        clip: Option<RoundedClip>,
+        /// 层不透明度 `[0.0, 1.0]`。
+        opacity: f32,
+        /// 层仿射变换。
+        transform: Affine2D,
+    },
+    /// 弹出合成层(与 [`Self::PushLayer`] 成对使用)。
+    PopLayer,
 }
 
 /// 单帧提交统计。
@@ -386,42 +532,7 @@ pub trait OsShellBridge: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// 3. CustomElement
-// ---------------------------------------------------------------------------
-
-/// 绘制上下文(M1 占位:M2 携带 Vello 录制器 / 共享 wgpu::TextureView)。
-#[derive(Debug, Default)]
-pub struct PaintContext {
-    /// 占位:M2 落地。
-    pub frame_index: u64,
-}
-
-/// 语义构建器(EI-08:杜绝黑盒画布造成读屏器与 Agent 失明)。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SemanticsBuilder {
-    /// 累积的语义标签(M1 占位:M2 落 Role + AccessibleName + ActionSpec)。
-    pub labels: Vec<String>,
-}
-
-impl SemanticsBuilder {
-    /// 追加一条语义标签。
-    pub fn push_label(&mut self, label: &str) {
-        self.labels.push(String::from(label));
-    }
-}
-
-/// 3. 自定义视觉/画布扩展契约(规范 §5.2:零拷贝 wgpu 嵌入,强制无障碍同源)。
-pub trait CustomElement: Send + Sync {
-    /// 布局测量(Taffy 同形签名)。
-    fn measure(&self, known: Size<Option<f32>>, available: Size<AvailableSpace>) -> Size<f32>;
-    /// 绘制。
-    fn paint(&self, ctx: &mut PaintContext);
-    /// 强制实现:语义披露(守卫 EI-08)。
-    fn semantics(&self, builder: &mut SemanticsBuilder);
-}
-
-// ---------------------------------------------------------------------------
-// 4. DesignLanguagePack
+// 3. DesignLanguagePack
 // ---------------------------------------------------------------------------
 
 /// 动态字体倍率合法区间下界(platform-dlp §4.1 轴 4:0.8× ~ 3.0×)。
@@ -472,7 +583,68 @@ pub enum ContrastMode {
     ForcedColors,
 }
 
-/// 自适应环境快照(platform-dlp §4.1 四轴;AX-M17 起承载运行时可切的七项)。
+/// 系统配色方案(Light / Dark;SPEC-03-R3.2)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ColorScheme {
+    /// 浅色方案。
+    #[default]
+    Light,
+    /// 深色方案。
+    Dark,
+}
+
+/// 焦点指示器的绘制方式(§3.3 第 5 维 / SPEC-03-R3.2)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum FocusKind {
+    /// 单描边环。
+    #[default]
+    Ring,
+    /// 双描边环(Fluent 风格:内描边 + 外描边)。
+    DoubleRing,
+    /// 强调色外晕(Apple 风格)。
+    Glow,
+    /// 虚线框(高对比/复古风格)。
+    Dashed,
+}
+
+/// 焦点环渲染规格(SPEC-03-R3.5)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FocusRingSpec {
+    /// 绘制方式。
+    pub kind: FocusKind,
+    /// 环宽(设备像素)。
+    pub width: f32,
+    /// 与节点边缘的外扩偏移(设备像素)。
+    pub offset: f32,
+    /// 环颜色(非预乘 RGBA8)。
+    pub color: [u8; 4],
+}
+
+impl Default for FocusRingSpec {
+    fn default() -> Self {
+        Self {
+            kind: FocusKind::Ring,
+            width: 2.0,
+            offset: 0.0,
+            color: [24, 24, 27, 255],
+        }
+    }
+}
+
+/// 盒阴影规格(SPEC-03-R3.2/R3.5)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BoxShadowSpec {
+    /// 阴影颜色(非预乘 RGBA8)。
+    pub color: [u8; 4],
+    /// 模糊直径(设备像素)。
+    pub blur: f32,
+    /// 扩散半径(设备像素)。
+    pub spread: f32,
+    /// 偏移 `(dx, dy)`(设备像素)。
+    pub offset: (f32, f32),
+}
+
+/// 自适应环境快照(platform-dlp §4.1 四轴;AX-M17 承载运行时可切项)。
 ///
 /// 规范 §6.1 的完整字段集里只收「工具面能切、引擎或审计能消费」的子集;
 /// 其余各轴等消费者出现再入内核,不预先占位。
@@ -488,6 +660,8 @@ pub struct AdaptiveEnvironment {
     pub text_scale: f32,
     /// 轴 4:对比度模式。
     pub contrast_mode: ContrastMode,
+    /// 轴 4:配色方案(浅色 / 深色)。
+    pub color_scheme: ColorScheme,
     /// 轴 4:是否减少动效(EI-05:减少动效下空间位移归零)。
     pub reduced_motion: bool,
     /// 轴 4:玻璃透明度 0.0..=1.0,越大越实。
@@ -495,7 +669,7 @@ pub struct AdaptiveEnvironment {
 }
 
 impl Default for AdaptiveEnvironment {
-    /// 默认环境:倍率 1.0、透明度 0.6(设计层既有默认)、精密指针、标准对比度。
+    /// 默认环境:倍率 1.0、透明度 0.6(设计层既有默认)、精密指针、标准对比度、浅色方案。
     fn default() -> Self {
         Self {
             platform: String::new(),
@@ -503,6 +677,7 @@ impl Default for AdaptiveEnvironment {
             primary_pointer: PointerPrecision::Fine,
             text_scale: 1.0,
             contrast_mode: ContrastMode::Standard,
+            color_scheme: ColorScheme::Light,
             reduced_motion: false,
             glass_opacity: 0.6,
         }
@@ -535,8 +710,9 @@ impl AdaptiveEnvironment {
     }
 }
 
-/// 表面角色(材质解析输入;规范 platform-design-languages §6.1 的五类语义表面)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+/// 表面角色(材质解析输入;规范 platform-design-languages §6.1 的五类语义表面,
+/// 全仓唯一 SSOT)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SurfaceRole {
     /// 主内容底层画布。
     Canvas,
@@ -548,6 +724,17 @@ pub enum SurfaceRole {
     Transient,
     /// 模态遮罩隔离层。
     Scrim,
+}
+
+impl SurfaceRole {
+    /// 全部表面角色。
+    pub const ALL: [SurfaceRole; 5] = [
+        Self::Canvas,
+        Self::Elevated,
+        Self::Chrome,
+        Self::Transient,
+        Self::Scrim,
+    ];
 }
 
 /// 语义颜色角色(规范 core-engine §5.2 `resolve_tokens` 的输出维度,
@@ -783,7 +970,7 @@ pub trait DesignLanguagePack: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// 5. ServicePlugin
+// 4. 跨值载荷 & AgentToolProvider + 风险分级 + HITL
 // ---------------------------------------------------------------------------
 
 /// 跨值载荷(JSON 同构子集;M1 内核零依赖,不引 serde)。
@@ -802,45 +989,6 @@ pub enum PayloadValue {
     /// 映射(键序确定,保证重放一致)。
     Map(BTreeMap<String, PayloadValue>),
 }
-
-/// 扩展清单(最小权限 ACL 载体)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExtensionManifest {
-    /// 扩展名。
-    pub name: String,
-    /// 语义版本。
-    pub version: String,
-    /// 申请的能力列表(如 `render.readback` / `shell.menu`)。
-    pub capabilities: Vec<String>,
-}
-
-/// 插件注册上下文(M1 占位:M2 落注册表句柄与 ACL 校验)。
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct PluginRegisterContext {
-    /// 当前注册表规模(诊断用)。
-    pub registry_size: u32,
-}
-
-/// 5. 受控能力服务插件契约(规范 §5.2:最小权限 ACL 校验)。
-///
-/// 偏差注记:`manifest` 返回 Clone 值而非借用(红线 4,见模块文档)。
-pub trait ServicePlugin: Send + Sync {
-    /// 返回扩展清单的副本。
-    fn manifest(&self) -> ExtensionManifest;
-    /// 注册回调:校验清单并挂入注册表。
-    fn on_register(&mut self, ctx: &PluginRegisterContext) -> Result<(), crate::FormaError>;
-    /// 受控调用:`cap` 必须覆盖 `op` 所需能力。
-    fn invoke(
-        &self,
-        cap: &CapabilityToken,
-        op: &str,
-        payload: PayloadValue,
-    ) -> Result<PayloadValue, crate::FormaError>;
-}
-
-// ---------------------------------------------------------------------------
-// 6. AgentToolProvider + 风险分级 + HITL
-// ---------------------------------------------------------------------------
 
 /// 工具风险分级(规范 §5.2 / §6.3)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -890,22 +1038,66 @@ pub struct AgentToolResult {
     pub output: PayloadValue,
 }
 
-/// HITL 一次性审批证明(规范 §6.3:仅人类真实键鼠/触控确认后签发)。
+/// HITL 一次性审批证明(规范 §6.3:仅人类真实键鼠/触控确认后经 `HitlLedger` 签发)。
+///
+/// 字段私有:外部 crate 无法伪造字面量构造(SPEC-02-R3.3)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HitlApprovalProof {
-    /// 证明序号(签发方保证一次性消费,M2 落核销台账)。
-    pub serial: u64,
+    /// 证明序号(签发方保证一次性消费)。
+    serial: u64,
     /// 被批准的工具名(串绑工具,不可转用)。
-    pub tool: String,
+    tool: String,
 }
 
-/// 能力令牌(规范 §5.1:注册表校验的最小权限凭证)。
+impl HitlApprovalProof {
+    /// 构造证明(仅限内核 `hitl::HitlLedger` 签发路径)。
+    pub(crate) fn new(serial: u64, tool: String) -> Self {
+        Self { serial, tool }
+    }
+
+    /// 证明序号(只读)。
+    #[must_use]
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// 被批准的工具名(只读)。
+    #[must_use]
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+}
+
+/// 能力令牌(规范 §5.1:最小权限凭证;字段私有,外部不可伪造)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CapabilityToken {
     /// 授权批次 id。
-    pub grant_id: u64,
-    /// 签发时刻(虚拟时钟刻度,见 [`crate::determinism`]。
-    pub issued_tick_ns: u64,
+    grant_id: u64,
+    /// 签发时刻(虚拟时钟刻度,见 [`crate::determinism`])。
+    issued_tick_ns: u64,
+}
+
+impl CapabilityToken {
+    /// 构造能力令牌(仅限内核内部签发)。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn new(grant_id: u64, issued_tick_ns: u64) -> Self {
+        Self {
+            grant_id,
+            issued_tick_ns,
+        }
+    }
+
+    /// 授权批次 id(只读)。
+    #[must_use]
+    pub const fn grant_id(&self) -> u64 {
+        self.grant_id
+    }
+
+    /// 签发时刻(纳秒,只读)。
+    #[must_use]
+    pub const fn issued_tick_ns(&self) -> u64 {
+        self.issued_tick_ns
+    }
 }
 
 /// 6. AI 工具与安全生成式 UI 契约(规范 §5.2:WebMCP UI-as-API + A2UI/AG-UI 沙箱)。
@@ -967,20 +1159,21 @@ mod tests {
 
     #[test]
     fn destructive_with_matching_proof_passes() {
-        let proof = HitlApprovalProof {
-            serial: 7,
-            tool: String::from("delete_project"),
-        };
+        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
         require_hitl_approval(RiskTier::Destructive, "delete_project", Some(&proof)).unwrap();
     }
 
     #[test]
     fn proof_bound_to_another_tool_is_rejected() {
-        let proof = HitlApprovalProof {
-            serial: 7,
-            tool: String::from("delete_project"),
-        };
+        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
         assert!(require_hitl_approval(RiskTier::Destructive, "purge_cache", Some(&proof)).is_err());
+    }
+
+    #[test]
+    fn capability_token_exposes_read_only_getters() {
+        let token = CapabilityToken::new(3, 42);
+        assert_eq!(token.grant_id(), 3);
+        assert_eq!(token.issued_tick_ns(), 42);
     }
 
     #[test]

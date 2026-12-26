@@ -1,0 +1,861 @@
+{
+  "preview": {
+    "brand": "custom",
+    "case_id": "selection-controls",
+    "dlp_id": "dlp-gnome-adwaita",
+    "frontend": "Rust",
+    "instance_id": 1,
+    "locale": "en-US",
+    "node_count": 12,
+    "nodes": [
+      {
+        "name": "Balanced",
+        "rect": [
+          36,
+          108,
+          86,
+          24
+        ],
+        "role": "Radio",
+        "states": "AxStates(4)"
+      },
+      {
+        "name": "Balanced",
+        "rect": [
+          60,
+          110,
+          62,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Checkbox / Radio / Switch",
+        "rect": [
+          18,
+          18,
+          243,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Custom Styled Switch",
+        "rect": [
+          164,
+          142,
+          48,
+          24
+        ],
+        "role": "Switch",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Enable auto-save",
+        "rect": [
+          36,
+          74,
+          138,
+          24
+        ],
+        "role": "Checkbox",
+        "states": "AxStates(4)"
+      },
+      {
+        "name": "Enable auto-save",
+        "rect": [
+          60,
+          76,
+          114,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Performance",
+        "rect": [
+          134,
+          108,
+          110,
+          24
+        ],
+        "role": "Radio",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Performance",
+        "rect": [
+          158,
+          110,
+          86,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sync Cloud",
+        "rect": [
+          36,
+          142,
+          118,
+          24
+        ],
+        "role": "Switch",
+        "states": "AxStates(4)"
+      },
+      {
+        "name": "Sync Cloud",
+        "rect": [
+          80,
+          144,
+          74,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "[dlp-gnome-adwaita · Dark · CustomStyle · 100% · LTR]",
+        "rect": [
+          269,
+          24,
+          304,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "env:linux dark 100% LTR",
+        "rect": [
+          18,
+          194,
+          138,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "platform": "linux",
+    "rtl": false,
+    "text_scale": "1.00",
+    "theme": "dark"
+  },
+  "router_hash": "#case=selection-controls&platform=linux&theme=dark&brand=custom&device=medium&scale=1.00&locale=en-US&overlay=1100&zoom=1.00&pan=0.0,0.0&k.checked=b%3Atrue&k.disabled=b%3Afalse&k.radio_option=e%3A0&k.switch_on=b%3Atrue",
+  "shell": {
+    "height": 700,
+    "node_count": 64,
+    "nodes": [
+      {
+        "name": "    Buttons & Variants [Rust]",
+        "rect": [
+          16,
+          165,
+          181,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Checkbox / Radio / Switch [Rust]",
+        "rect": [
+          16,
+          194,
+          227,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    CollectionView 10k Rows [Rust]",
+        "rect": [
+          16,
+          313,
+          219,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Modal Dialog [Rust]",
+        "rect": [
+          16,
+          253,
+          145,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Slider & TextInput [Rust]",
+        "rect": [
+          16,
+          224,
+          175,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    TS Counter [TS]",
+        "rect": [
+          16,
+          372,
+          117,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    TS Selection Card [TS]",
+        "rect": [
+          16,
+          401,
+          158,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Tabs & TreeView [Rust]",
+        "rect": [
+          16,
+          283,
+          164,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "#case=selection-controls&platform=linux&th...",
+        "rect": [
+          642,
+          15,
+          262,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "100% · en-US",
+        "rect": [
+          559,
+          15,
+          75,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          891,
+          60,
+          62,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          897,
+          66,
+          50,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Balanced",
+        "rect": [
+          916,
+          201,
+          52,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Buttons & Variants [Rust]",
+        "rect": [
+          12,
+          161,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "CATALOG",
+        "rect": [
+          12,
+          60,
+          256,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog Search",
+        "rect": [
+          12,
+          87,
+          220,
+          34
+        ],
+        "role": "TextInput",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog Sidebar",
+        "rect": [
+          0,
+          48,
+          280,
+          652
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Checkbox / Radio / Switch [Rust]",
+        "rect": [
+          12,
+          190,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Checkbox Checked",
+        "rect": [
+          832,
+          127,
+          107,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "CollectionView 10k Rows [Rust]",
+        "rect": [
+          12,
+          309,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "CustomStyle",
+        "rect": [
+          448,
+          4,
+          103,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "CustomStyle",
+        "rect": [
+          458,
+          14,
+          83,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          387,
+          4,
+          53,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          397,
+          14,
+          33,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Device: Medium 720×540",
+        "rect": [
+          832,
+          251,
+          276,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Disabled",
+        "rect": [
+          832,
+          176,
+          50,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Forma-Rust",
+        "rect": [
+          12,
+          131,
+          256,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(8)"
+      },
+      {
+        "name": "Forma-TS (disabled)",
+        "rect": [
+          12,
+          338,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(8)"
+      },
+      {
+        "name": "FormaUI Workbench",
+        "rect": [
+          10,
+          10,
+          196,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Frontend: Rust",
+        "rect": [
+          832,
+          276,
+          276,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Inspector Panel",
+        "rect": [
+          820,
+          48,
+          300,
+          652
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Inspector Tabs",
+        "rect": [
+          832,
+          60,
+          276,
+          32
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          832,
+          60,
+          55,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          838,
+          66,
+          43,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "LIVE KNOBS",
+        "rect": [
+          832,
+          102,
+          276,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Live Preview Stage",
+        "rect": [
+          280,
+          48,
+          540,
+          618
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Log",
+        "rect": [
+          1021,
+          60,
+          37,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Log",
+        "rect": [
+          1027,
+          66,
+          25,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Modal Dialog [Rust]",
+        "rect": [
+          12,
+          249,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "PREVIEW",
+        "rect": [
+          832,
+          226,
+          276,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform Badge",
+        "rect": [
+          216,
+          12,
+          155,
+          24
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Preview Frame selection-controls",
+        "rect": [
+          296,
+          167,
+          508,
+          381
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Radio Choice",
+        "rect": [
+          832,
+          201,
+          74,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Search stories...",
+        "rect": [
+          36,
+          94,
+          104,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Slider & TextInput [Rust]",
+        "rect": [
+          12,
+          220,
+          256,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Stage Status",
+        "rect": [
+          280,
+          666,
+          540,
+          34
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Stories: 8",
+        "rect": [
+          12,
+          435,
+          256,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Story Catalog",
+        "rect": [
+          12,
+          131,
+          256,
+          294
+        ],
+        "role": "List",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Switch Enabled",
+        "rect": [
+          832,
+          152,
+          87,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TS Counter [TS]",
+        "rect": [
+          12,
+          368,
+          256,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TS Selection Card [TS]",
+        "rect": [
+          12,
+          397,
+          256,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tabs & TreeView [Rust]",
+        "rect": [
+          12,
+          279,
+          256,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tokens",
+        "rect": [
+          957,
+          60,
+          60,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tokens",
+        "rect": [
+          963,
+          66,
+          48,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Workbench Top Bar",
+        "rect": [
+          0,
+          0,
+          1120,
+          48
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "clicks: 1R/0TS",
+        "rect": [
+          609,
+          675,
+          76,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "false",
+        "rect": [
+          892,
+          176,
+          27,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "instance#1 · selection-controls · 720×540 · zoom 100%",
+        "rect": [
+          288,
+          675,
+          305,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "linux · dlp-gnome-adwaita",
+        "rect": [
+          220,
+          16,
+          147,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "true",
+        "rect": [
+          929,
+          152,
+          24,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "true",
+        "rect": [
+          949,
+          127,
+          24,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "⌕",
+        "rect": [
+          20,
+          94,
+          10,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "▾ Forma-Rust",
+        "rect": [
+          16,
+          135,
+          90,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "▾ Forma-TS (disabled)",
+        "rect": [
+          16,
+          342,
+          143,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "width": 1120
+  }
+}

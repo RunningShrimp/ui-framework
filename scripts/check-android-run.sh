@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# M7.8 E4:Android 运行级 E2E(aarch64-linux-android + AVD)。
+# Stage 6C-2c: Android 15 (pixel7_api35) live mobile forma-workbench v2 APK verification.
 #
-# 前置:ANDROID_NDK_HOME(默认 ~/android-env/sdk/ndk/27.2.12479018)、
-# ANDROID_SDK_HOME(默认 ~/android-env/sdk)、已装 aarch64-linux-android std、
-# 一个在线模拟器或真机(默认尝试启动 pixel7_api35)。Java 用 DevEco jbr
-# (keytool/jarsigner)。无模拟器时显式 BLOCKED,不伪造运行证据。
+# Preconditions: ANDROID_NDK_HOME (default ~/android-env/sdk/ndk/27.2.12479018),
+# ANDROID_SDK_HOME (default ~/android-env/sdk), aarch64-linux-android Rust target,
+# and pixel7_api35 AVD (or an attached device).
 #
-# 证据:logcat 的 FORMA_E2E 行(e2e_boot/e2e_input/e2e_exit)+ adb screencap
-# 前后帧 PNG,落 /tmp/forma-android-e2e/,sha256 汇总打印。
+# Evidence written to /tmp/forma-android-e2e/:
+#   before.png, catalog.png, knobs.png, after.png, android-e2e.png,
+#   logcat.txt, interaction-log.txt, ax-tree.json, elf-pt-load.txt,
+#   forma-e2e.apk, am-start.txt, taps.txt.
 
 set -euo pipefail
 
@@ -21,52 +22,79 @@ PLATFORM_JAR="$SDK/platforms/android-35/android.jar"
 ADB="$SDK/platform-tools/adb"
 JAVA_HOME="${ANDROID_JAVA_HOME:-/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home}"
 export JAVA_HOME
-export PATH="$JAVA_HOME/bin:$PATH"   # apksigner 是包装脚本,经 PATH 找 java(/usr/bin/java 是系统桩)
-CRATE=forma-shell-native-android
-LIB=libforma_shell_native_android.so
+export PATH="$JAVA_HOME/bin:$PATH"
+CRATE=forma-android-e2e
+LIB=libforma_android_e2e.so
 TARGET=aarch64-linux-android
+PROFILE="${CARGO_PROFILE:-release}"
+TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/forma-android-target}"
 PKG=com.formaui.e2e
 EVIDENCE_DIR=/tmp/forma-android-e2e
+EMU_PID=""
 
 case "$(uname -s)" in
   Darwin) HOST_TAG=darwin-x86_64 ;;
   Linux) HOST_TAG=linux-x86_64 ;;
   *) HOST_TAG=windows-x86_64 ;;
 esac
-CLANG="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/aarch64-linux-android24-clang"
+NDK_BIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
+CLANG="$NDK_BIN/aarch64-linux-android24-clang"
+READELF="$NDK_BIN/llvm-readelf"
 
 step() { echo "[android-e2e] $*"; }
 blocked() { echo "[android-e2e] BLOCKED: $*" >&2; exit 3; }
 
-[[ -d "$NDK" ]] || blocked "NDK 不存在:$NDK(先 sdkmanager 'ndk;27.2.12479018')"
-[[ -x "$CLANG" ]] || blocked "NDK clang 不存在:$CLANG"
-[[ -f "$PLATFORM_JAR" ]] || blocked "android.jar 不存在:$PLATFORM_JAR(先 sdkmanager 'platforms;android-35')"
-[[ -d "$BT" ]] || blocked "build-tools 不存在:$BT"
-[[ -x "$ADB" ]] || blocked "adb 不存在:$ADB"
+cleanup() {
+  if [[ -n "$EMU_PID" ]]; then
+    "$ADB" emu kill >/dev/null 2>&1 || true
+    wait "$EMU_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
 
+[[ -d "$NDK" ]] || blocked "NDK not found: $NDK"
+[[ -x "$CLANG" ]] || blocked "NDK clang not found: $CLANG"
+[[ -x "$READELF" ]] || blocked "llvm-readelf not found: $READELF"
+[[ -f "$PLATFORM_JAR" ]] || blocked "android.jar not found: $PLATFORM_JAR"
+[[ -d "$BT" ]] || blocked "build-tools not found: $BT"
+[[ -x "$ADB" ]] || blocked "adb not found: $ADB"
+
+rm -rf "$EVIDENCE_DIR"
 mkdir -p "$EVIDENCE_DIR"
 WORK=$(mktemp -d "$EVIDENCE_DIR/work.XXXXXX")
 
-# ── 1. 构建 cdylib(build.rs 编译 native_app_glue 并链接 libandroid/liblog)──
-step "1/5 build $TARGET cdylib"
+# ── 1. Build aarch64-linux-android cdylib & verify 16 KiB PT_LOAD alignment ──
+step "1/5 build $TARGET cdylib ($PROFILE)"
 cd "$REPO_ROOT"
+PROFILE_ARGS=()
+if [[ "$PROFILE" == "release" ]]; then
+  PROFILE_ARGS+=(--release)
+fi
 ANDROID_NDK_HOME="$NDK" \
+  CARGO_TARGET_DIR="$TARGET_DIR" \
   CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG" \
-  cargo build --locked --target "$TARGET" -p "$CRATE"
-SO="target/$TARGET/debug/$LIB"
-[[ -f "$SO" ]] || blocked "cdylib 未产出:$SO"
+  cargo build "${PROFILE_ARGS[@]}" --target "$TARGET" -p "$CRATE"
+SO="$TARGET_DIR/$TARGET/$PROFILE/$LIB"
+[[ -f "$SO" ]] || blocked "cdylib missing: $SO"
 
-# ── 2. 手工组装 APK(aapt2 + aapt add .so + zipalign + apksigner)──
-step "2/5 assemble apk"
+"$READELF" -lW "$SO" > "$EVIDENCE_DIR/elf-pt-load.txt"
+BAD_ALIGN=$(python3 -c 'import sys; bad=[l.split()[-1] for l in open(sys.argv[1]) if l.lstrip().startswith("LOAD ") and int(l.split()[-1],16)<16384]; print("\n".join(bad))' "$EVIDENCE_DIR/elf-pt-load.txt")
+if [[ -n "$BAD_ALIGN" ]]; then
+  echo "[android-e2e] FAIL: ELF PT_LOAD alignment < 0x4000: $BAD_ALIGN" >&2
+  exit 1
+fi
+
+# ── 2. Assemble, 16 KiB zipalign, sign & verify APK ──
+step "2/5 assemble & sign apk (16 KiB aligned)"
 mkdir -p "$WORK/lib/arm64-v8a"
 cp "$SO" "$WORK/lib/arm64-v8a/$LIB"
-# aapt2 link 产出 manifest-only 基础 APK(build-tools 35 的 aapt v1 package 静默失效,
-# aapt add 则正常);.so 随后用 aapt add 追加。
+cp "$SCRIPT_DIR/android/AndroidManifest.xml" "$WORK/AndroidManifest.xml"
 "$BT/aapt2" link -o "$WORK/base.apk" \
   -I "$PLATFORM_JAR" \
-  --manifest "$SCRIPT_DIR/android/AndroidManifest.xml"
-(cd "$WORK" && "$BT/aapt" add base.apk "lib/arm64-v8a/$LIB") >/dev/null
-"$BT/zipalign" -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
+  --manifest "$WORK/AndroidManifest.xml"
+(cd "$WORK" && zip -q -0 -u base.apk "lib/arm64-v8a/$LIB")
+"$BT/zipalign" -P 16 -f 4 "$WORK/base.apk" "$WORK/aligned.apk"
+"$BT/zipalign" -c -P 16 4 "$WORK/aligned.apk"
 KEYSTORE="$HOME/.forma-android-debug.keystore"
 if [[ ! -f "$KEYSTORE" ]]; then
   step "generate debug keystore"
@@ -77,68 +105,172 @@ if [[ ! -f "$KEYSTORE" ]]; then
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android --key-pass pass:android \
   --out "$WORK/forma-e2e.apk" "$WORK/aligned.apk"
+"$BT/apksigner" verify "$WORK/forma-e2e.apk"
+cp "$WORK/forma-e2e.apk" "$EVIDENCE_DIR/forma-e2e.apk"
 
-# ── 3. 设备就绪(模拟器或真机)──
+# ── 3. Boot pixel7_api35 if needed ──
 step "3/5 wait device"
 if ! "$ADB" devices | grep -qw "emulator\|device$"; then
-  if command -v emulator >/dev/null 2>&1; then
+  if [[ -x "$SDK/emulator/emulator" ]]; then
     EMU="$SDK/emulator/emulator"
     step "boot pixel7_api35"
-    "$EMU" -avd pixel7_api35 -no-snapshot-save >/dev/null 2>&1 &
+    "$EMU" -avd pixel7_api35 -no-snapshot-save -no-audio -no-boot-anim -gpu swiftshader_indirect -no-window >/dev/null 2>&1 &
     EMU_PID=$!
   fi
 fi
 "$ADB" wait-for-device
-for _ in $(seq 1 60); do
-  BOOT=$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+for _ in $(seq 1 90); do
+  BOOT=$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
   [[ "$BOOT" == "1" ]] && break
   sleep 2
 done
-[[ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]] \
-  || blocked "设备未完成启动"
+[[ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" == "1" ]] \
+  || blocked "device did not complete boot"
+# Let Android 15 finish post-boot Dynamic Color overlay before launching NativeActivity.
+sleep 5
 "$ADB" devices
 
-# ── 4. 安装 + 运行 + 真实输入 ──
-step "4/5 install & run e2e"
+# ── 4. Install, launch & execute full mobile Widgetbook v2 tap flow ──
+step "4/5 install & run mobile workbench v2 flow"
 "$ADB" uninstall "$PKG" >/dev/null 2>&1 || true
-"$ADB" install "$WORK/forma-e2e.apk"
+"$ADB" install "$EVIDENCE_DIR/forma-e2e.apk"
 "$ADB" logcat -c
-"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/before.png"
-"$ADB" shell am start -W -n "$PKG/android.app.NativeActivity"
-sleep 3
-"$ADB" shell input keyevent 61   # TAB:焦点遍历
-sleep 1
-"$ADB" shell input tap 540 1200  # 屏幕中心,原始显示坐标(未缩放至 480x320 逻辑面)→ PointerPressed(540,1200)
-sleep 2
-"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
+"$ADB" shell input keyevent 224 || true
+"$ADB" shell wm dismiss-keyguard || true
+"$ADB" shell am start -W -n "$PKG/android.app.NativeActivity" | tee "$EVIDENCE_DIR/am-start.txt"
 
-# 等待宿主 30 秒预算后自行 finish(pidof 消失),最多再等 45 秒
-for _ in $(seq 1 45); do
-  [[ -z "$($ADB shell pidof "$PKG" 2>/dev/null | tr -d '\r')" ]] && break
+wait_for_log() {
+  local pattern="$1"
+  local label="$2"
+  local timeout_s="${3:-30}"
+  for _ in $(seq 1 "$timeout_s"); do
+    if "$ADB" logcat -d -s FORMA_E2E:I | grep -qE "$pattern"; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "[android-e2e] FAIL: timed out waiting for $label ($pattern)" >&2
+  "$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/logcat.txt" || true
+  exit 1
+}
+
+tap_action() {
+  local action="$1"
+  local expect_pattern="$2"
+  local log_now line sx sy
+  log_now=$("$ADB" logcat -d -s FORMA_E2E:I)
+  line=$(echo "$log_now" | grep "e2e_action name=${action} " | tail -n 1 || true)
+  if [[ -z "$line" ]]; then
+    echo "[android-e2e] FAIL: missing e2e_action for '$action'" >&2
+    echo "$log_now" | tail -n 30 >&2
+    exit 1
+  fi
+  sx=$(echo "$line" | sed -n 's/.* sx=\([0-9]*\).*/\1/p')
+  sy=$(echo "$line" | sed -n 's/.* sy=\([0-9]*\).*/\1/p')
+  if [[ -z "$sx" || -z "$sy" ]]; then
+    echo "[android-e2e] FAIL: could not parse coords from: $line" >&2
+    exit 1
+  fi
+  step "tap $action at ($sx, $sy)"
+  echo "$action $sx $sy" >> "$EVIDENCE_DIR/taps.txt"
+  "$ADB" shell input tap "$sx" "$sy"
+  if [[ -n "$expect_pattern" ]]; then
+    wait_for_log "$expect_pattern" "state after $action" 15
+  fi
+  sleep 1
+}
+
+wait_for_log 'e2e_boot ready' 'boot ready' 30
+sleep 2
+
+# Verify NativeActivity actually holds window focus before capturing/tapping.
+for _ in $(seq 1 15); do
+  if "$ADB" shell dumpsys window 2>/dev/null | grep -q 'mCurrentFocus=.*com\.formaui\.e2e'; then
+    break
+  fi
   sleep 1
 done
 
-"$ADB" logcat -d | grep FORMA_E2E > "$EVIDENCE_DIR/e2e.log" || true
-E2E_INPUTS=$(grep -c 'e2e_input' "$EVIDENCE_DIR/e2e.log" || true)
-if [[ "$E2E_INPUTS" -eq 0 ]]; then
-  echo "[android-e2e] FAIL: logcat 无 e2e_input 行(输入链路未打通)" >&2
-  cat "$EVIDENCE_DIR/e2e.log" >&2 || true
-  exit 1
-fi
+# Step 0: Preview (Light, M3ExpressivePack, Buttons & Variants)
+step "capture before.png (Preview tab 0)"
+"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/before.png"
 
-# ── 5. 证据汇总 ──
-step "5/5 evidence"
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "$EVIDENCE_DIR/before.png" "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/e2e.log"
-else
-  shasum -a 256 "$EVIDENCE_DIR/before.png" "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/e2e.log"
-fi
-cp "$WORK/forma-e2e.apk" "$EVIDENCE_DIR/forma-e2e.apk"
-cat "$EVIDENCE_DIR/e2e.log"
-step "PASS:e2e_input 行=$E2E_INPUTS;证据目录 $EVIDENCE_DIR"
+# Step 1: Catalog (12 stories)
+tap_action "mobile:1" 'e2e_state .* tab=1 '
+step "capture catalog.png (Catalog tab 1)"
+"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/catalog.png"
 
-# 清理模拟器(由本脚本拉起时)
-if [[ -n "${EMU_PID:-}" ]]; then
-  "$ADB" emu kill >/dev/null 2>&1 || true
-  wait "$EMU_PID" 2>/dev/null || true
-fi
+# Step 2: Select Ergonomic Form Card -> auto-switches to Preview tab 0
+tap_action "case:ergonomic-form-card" 'e2e_state .* tab=0 case=ergonomic-form-card '
+
+# Step 3: Knobs tab -> section=1 (Security), cloud_sync=false
+tap_action "mobile:2" 'e2e_state .* tab=2 case=ergonomic-form-card '
+tap_action "knob:enum:section:1" 'e2e_state .* tab=2 case=ergonomic-form-card .*k\.section=e%3A1'
+tap_action "knob:bool:cloud_sync" 'e2e_state .* tab=2 case=ergonomic-form-card .*k\.cloud_sync=b%3Afalse'
+step "capture knobs.png (Knobs tab 2)"
+"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/knobs.png"
+
+# Step 4: Addons tab -> Dark + DTCG JSON (Sunset Amber)
+tap_action "mobile:3" 'e2e_state .* tab=3 case=ergonomic-form-card '
+tap_action "theme:dark" 'e2e_state .* tab=3 case=ergonomic-form-card theme=dark '
+tap_action "brand:dtcg" 'e2e_state .* tab=3 case=ergonomic-form-card theme=dark brand=dtcg '
+
+# Step 5: Preview tab -> Dark DTCG JSON Ergonomic Form Card
+tap_action "mobile:0" 'e2e_state .* tab=0 case=ergonomic-form-card theme=dark brand=dtcg '
+step "capture after.png (Preview tab 0 Dark DTCG)"
+"$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
+cp "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/android-e2e.png"
+
+# Capture full FORMA_E2E logcat before exit/stop.
+"$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/logcat.txt"
+cp "$EVIDENCE_DIR/logcat.txt" "$EVIDENCE_DIR/interaction-log.txt"
+
+# Extract latest live AX JSON from logcat chunks.
+python3 - "$EVIDENCE_DIR/logcat.txt" "$EVIDENCE_DIR/ax-tree.json" <<'PY'
+import json, re, sys
+log_path, out_path = sys.argv[1], sys.argv[2]
+text = open(log_path, "r", encoding="utf-8", errors="replace").read()
+pat = re.compile(r"e2e_ax_json i=(\d+) n=(\d+) data=(.*)")
+dumps = []
+cur = {}
+cur_n = None
+for line in text.splitlines():
+    m = pat.search(line)
+    if not m:
+        continue
+    i, n, data = int(m.group(1)), int(m.group(2)), m.group(3)
+    if i == 0:
+        cur = {}
+        cur_n = n
+    cur[i] = data
+    if cur_n is not None and len(cur) == cur_n:
+        dumps.append("".join(cur[k] for k in range(cur_n)))
+        cur = {}
+        cur_n = None
+if not dumps:
+    sys.stderr.write("ERROR: no complete e2e_ax_json dump found in logcat\n")
+    sys.exit(1)
+obj = json.loads(dumps[-1])
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(obj, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+print(f"extracted ax-tree.json: {obj['shell']['node_count']} shell nodes, case={obj['preview'].get('active_case')}")
+PY
+
+# Wait cleanly for app auto-finish (or stop gracefully).
+"$ADB" shell am force-stop "$PKG" >/dev/null 2>&1 || true
+
+# ── 5. Evidence summary ──
+step "5/5 evidence summary"
+E2E_INPUTS=$(grep -c 'e2e_input' "$EVIDENCE_DIR/logcat.txt" || true)
+shasum -a 256 \
+  "$EVIDENCE_DIR/before.png" \
+  "$EVIDENCE_DIR/catalog.png" \
+  "$EVIDENCE_DIR/knobs.png" \
+  "$EVIDENCE_DIR/after.png" \
+  "$EVIDENCE_DIR/android-e2e.png" \
+  "$EVIDENCE_DIR/logcat.txt" \
+  "$EVIDENCE_DIR/ax-tree.json" \
+  "$EVIDENCE_DIR/elf-pt-load.txt" \
+  "$EVIDENCE_DIR/forma-e2e.apk"
+step "PASS: e2e_input=$E2E_INPUTS; evidence=$EVIDENCE_DIR"

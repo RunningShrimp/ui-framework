@@ -14,9 +14,10 @@
 //!
 //! 实现注:依赖边表(`deps`/`subs`)按槽索引放在图侧而不是节点体内,避免重算
 //! 持有节点 `RefMut` 期间记录依赖边的重入借用冲突。反应式句柄是 `Clone` 而非
-//! `Copy`:句柄持图引用以保活,规范的 Copy 代际句柄指树 [`crate::NodeId`]。
+//! `Copy`:句柄按 ADR-013 弱引用所属图,规范的 Copy 代际句柄指树 [`crate::NodeId`]。
 
 use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -30,6 +31,12 @@ use crate::schedule::FramePhase;
 type ComputeFn = Box<dyn FnMut(&ReactiveContext) -> Result<Box<dyn Any>, FormaError> + 'static>;
 type EqFn = Box<dyn Fn(&dyn Any, &dyn Any) -> bool + 'static>;
 type NodeRef = Rc<RefCell<SlotNode>>;
+
+struct FlushUndoEntry {
+    key: Rid,
+    value: Option<Box<dyn Any>>,
+    version: u64,
+}
 
 /// 反应式槽内部键(代际句柄,与树 [`crate::NodeId`] 分域)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -57,6 +64,8 @@ struct SlotNode {
     tag: NodeTag,
     state: NodeState,
     version: u64,
+    owner_depth: u32,
+    creation_seq: u64,
     disposed: bool,
     compute: Option<ComputeFn>,
     eq_fn: Option<EqFn>,
@@ -92,6 +101,11 @@ struct GraphCore {
     depth: Cell<u32>,
     errors: RefCell<Vec<FormaError>>,
     write_guard: Cell<Option<FramePhase>>,
+    flushing: Cell<bool>,
+    /// Pre-flush Signal snapshots recorded on first write per `Rid` during `flush()`.
+    flush_undo: RefCell<Vec<FlushUndoEntry>>,
+    /// Monotonic creation counter so slot reuse never inverts Effect execution order.
+    next_seq: Cell<u64>,
 }
 
 impl GraphCore {
@@ -107,6 +121,74 @@ impl GraphCore {
             depth: Cell::new(0),
             errors: RefCell::new(Vec::new()),
             write_guard: Cell::new(None),
+            flushing: Cell::new(false),
+            flush_undo: RefCell::new(Vec::new()),
+            next_seq: Cell::new(0),
+        }
+    }
+
+    fn next_creation_seq(&self) -> u64 {
+        let seq = self.next_seq.get();
+        self.next_seq.set(seq.saturating_add(1));
+        seq
+    }
+
+    /// Compute dataflow depth from source nodes along `deps` (cycle-safe).
+    fn dep_depth(
+        &self,
+        key: Rid,
+        memo: &mut BTreeMap<u32, u32>,
+        visiting: &mut BTreeSet<u32>,
+    ) -> u32 {
+        if let Some(&d) = memo.get(&key.index) {
+            return d;
+        }
+        if !visiting.insert(key.index) {
+            return 0;
+        }
+        let dep_keys: Vec<Rid> = self
+            .deps
+            .borrow()
+            .get(key.index as usize)
+            .map(|list| list.iter().map(|d| d.key).collect())
+            .unwrap_or_default();
+        let mut max_d = 0u32;
+        for dk in dep_keys {
+            let d = self.dep_depth(dk, memo, visiting).saturating_add(1);
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        visiting.remove(&key.index);
+        memo.insert(key.index, max_d);
+        max_d
+    }
+
+    /// Restore all Signal values written during the aborted flush and reset dirty effects.
+    fn rollback_flush(&self, last_dirty: &[u32]) {
+        let entries = core::mem::take(&mut *self.flush_undo.borrow_mut());
+        for entry in entries.into_iter().rev() {
+            let Ok(rc) = self.slot_rc(entry.key) else {
+                continue;
+            };
+            if let Ok(mut node) = rc.try_borrow_mut()
+                && !node.disposed
+            {
+                node.value = entry.value;
+                node.version = entry.version;
+            }
+            self.mark_check_downstream(entry.key);
+        }
+        self.pending.borrow_mut().clear();
+        let slots = self.slots.borrow();
+        for &slot_idx in last_dirty {
+            if let Some(rc) = slots.get(slot_idx as usize).and_then(|s| s.node.as_ref())
+                && let Ok(mut node) = rc.try_borrow_mut()
+                && !node.disposed
+                && node.tag == NodeTag::Effect
+            {
+                node.state = NodeState::Clean;
+            }
         }
     }
 
@@ -489,6 +571,17 @@ pub struct ReactiveGraph {
     core: Rc<GraphCore>,
 }
 
+struct FlushGuard<'a> {
+    core: &'a GraphCore,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        self.core.flushing.set(false);
+        self.core.flush_undo.borrow_mut().clear();
+    }
+}
+
 impl ReactiveGraph {
     /// 空图。
     #[must_use]
@@ -504,6 +597,7 @@ impl ReactiveGraph {
         Owner {
             core: Rc::new(OwnerCell {
                 graph: Rc::downgrade(&self.core),
+                depth: 0,
                 children: RefCell::new(Vec::new()),
                 nodes: RefCell::new(Vec::new()),
                 disposed: Cell::new(false),
@@ -517,38 +611,66 @@ impl ReactiveGraph {
         context_of(&self.core)
     }
 
-    /// P1 冲刷:按槽序拉取脏 Effect,递归先稳定上游;写循环超 64 轮熔断,
-    /// 以末轮仍脏的 Effect 槽位集合作为环参与者路径输出(规范 §4.2)。
+    /// P1 冲刷:按拓扑深度(`owner_depth`, `dep_depth`, `creation_seq`)拉取脏 Effect,
+    /// 递归先稳定上游;向上传播 Effect `pull` 错误;写循环超 64 轮熔断时将本帧写入的
+    /// Signal 回滚至冲刷前状态,并以末轮仍脏的 Effect 槽位集合作为环路径输出(规范 §4.2)。
     pub fn flush(&self) -> Result<(), FormaError> {
+        self.core.flush_undo.borrow_mut().clear();
+        self.core.flushing.set(true);
+        let _guard = FlushGuard { core: &self.core };
+
         let mut last_dirty: Vec<u32> = Vec::new();
         for _ in 0..MAX_REACTIVE_DEPTH {
-            let mut dirty_keys: Vec<u32> = Vec::new();
-            let dirty: Vec<NodeRef> = {
+            let mut candidates: Vec<(u32, u64, Rid, NodeRef)> = {
                 let slots = self.core.slots.borrow();
                 let mut out = Vec::new();
                 for slot in slots.iter() {
-                    if let Some(rc) = slot.node.as_ref().filter(|rc| {
-                        rc.try_borrow().is_ok_and(|node| {
-                            !node.disposed
-                                && node.tag == NodeTag::Effect
-                                && node.state != NodeState::Clean
-                        })
-                    }) {
-                        dirty_keys.push(rc.borrow().key.index);
-                        out.push(rc.clone());
+                    if let Some(rc) = slot.node.as_ref()
+                        && let Ok(node) = rc.try_borrow()
+                        && !node.disposed
+                        && node.tag == NodeTag::Effect
+                        && node.state != NodeState::Clean
+                    {
+                        out.push((node.owner_depth, node.creation_seq, node.key, rc.clone()));
                     }
                 }
                 out
             };
-            last_dirty = dirty_keys;
-            if dirty.is_empty() {
+            if candidates.is_empty() {
                 return Ok(());
             }
+            let (dirty_keys, dirty): (Vec<u32>, Vec<NodeRef>) = if candidates.len() > 1 {
+                let mut memo = BTreeMap::new();
+                let mut visiting = BTreeSet::new();
+                let mut keyed: Vec<(u32, u32, u64, u32, NodeRef)> = candidates
+                    .drain(..)
+                    .map(|(owner_depth, seq, key, rc)| {
+                        let d_depth = self.core.dep_depth(key, &mut memo, &mut visiting);
+                        (owner_depth, d_depth, seq, key.index, rc)
+                    })
+                    .collect();
+                keyed.sort_by_key(|&(owner_d, dep_d, seq, _, _)| (owner_d, dep_d, seq));
+                keyed
+                    .into_iter()
+                    .map(|(_, _, _, idx, rc)| (idx, rc))
+                    .unzip()
+            } else {
+                candidates
+                    .into_iter()
+                    .map(|(_, _, key, rc)| (key.index, rc))
+                    .unzip()
+            };
+            last_dirty = dirty_keys;
             for rc in &dirty {
-                // 单个 Effect 失败已记录进 errors,不阻断同轮其余 Effect(图持续可用)。
-                let _ = pull(&self.core, rc, None);
+                if let Err(err) = pull(&self.core, rc, None) {
+                    if matches!(err, FormaError::ReactiveCycleDetected { .. }) {
+                        self.core.rollback_flush(&last_dirty);
+                    }
+                    return Err(err);
+                }
             }
         }
+        self.core.rollback_flush(&last_dirty);
         let e = FormaError::ReactiveCycleDetected { cycle: last_dirty };
         self.core.record_error(e.clone());
         Err(e)
@@ -579,12 +701,38 @@ pub struct ReactiveContext {
 }
 
 impl ReactiveContext {
-    fn core(&self) -> Result<Rc<GraphCore>, FormaError> {
-        self.core.upgrade().ok_or(FormaError::Disposed)
+    fn read<T: Clone + 'static>(
+        &self,
+        graph: &alloc::rc::Weak<GraphCore>,
+        key: Rid,
+        kind: NodeTag,
+    ) -> Result<T, FormaError> {
+        // Rid 只在所属图内唯一；外图可能恰好持有同代、同类型的槽。
+        if !self.core.ptr_eq(graph) {
+            return Err(FormaError::Disposed);
+        }
+        let core = graph.upgrade().ok_or(FormaError::Disposed)?;
+        let rc = core.slot_rc(key)?;
+        if kind == NodeTag::Memo {
+            pull(&core, &rc, Some(key))?;
+        }
+        let value = {
+            let node = rc.try_borrow().map_err(|_| core.cycle_error(Some(key)))?;
+            if node.disposed {
+                return Err(FormaError::Disposed);
+            }
+            node.value
+                .as_ref()
+                .and_then(|b| b.downcast_ref::<T>())
+                .ok_or(FormaError::ReactiveComputeFailed)?
+                .clone()
+        };
+        core.record_edge(key)?;
+        Ok(value)
     }
 }
 
-/// Signal 句柄:`Clone` 保活,值读写经图。
+/// Signal 句柄（ADR-013）：弱引用所属图，跨图读取返回 `Disposed`。
 pub struct Signal<T> {
     core: alloc::rc::Weak<GraphCore>,
     key: Rid,
@@ -607,23 +755,7 @@ where
 {
     /// 读值(信号即时有效;闭包内调用自动记录依赖边)。
     pub fn get(&self, ctx: &ReactiveContext) -> Result<T, FormaError> {
-        let core = ctx.core()?;
-        let rc = core.slot_rc(self.key)?;
-        let value = {
-            let node = rc
-                .try_borrow()
-                .map_err(|_| core.cycle_error(Some(self.key)))?;
-            if node.disposed {
-                return Err(FormaError::Disposed);
-            }
-            node.value
-                .as_ref()
-                .and_then(|b| b.downcast_ref::<T>())
-                .ok_or(FormaError::ReactiveComputeFailed)?
-                .clone()
-        };
-        core.record_edge(self.key)?;
-        Ok(value)
+        ctx.read(&self.core, self.key, NodeTag::Source)
     }
 
     /// 写值:先 `PartialEq` 判变;值变才上版本号并 Push 标记。返回是否变化。
@@ -645,6 +777,16 @@ where
                 _ => true,
             };
             if changed {
+                if core.flushing.get() {
+                    let mut undo = core.flush_undo.borrow_mut();
+                    if !undo.iter().any(|entry| entry.key == self.key) {
+                        undo.push(FlushUndoEntry {
+                            key: self.key,
+                            value: node.value.take(),
+                            version: node.version,
+                        });
+                    }
+                }
                 node.value = Some(Box::new(value));
                 node.version += 1;
             }
@@ -657,7 +799,7 @@ where
     }
 }
 
-/// Memo 句柄:惰性派生值;`Check` 态先做上游版本回溯,可整棵剪枝。
+/// Memo 句柄（ADR-013）：跨图读取返回 `Disposed`。`Check` 态先做上游版本回溯,可整棵剪枝。
 pub struct Memo<T> {
     core: alloc::rc::Weak<GraphCore>,
     key: Rid,
@@ -680,24 +822,7 @@ where
 {
     /// 读值:`Check/Dirty` 时先拉取上游再按需重算。
     pub fn get(&self, ctx: &ReactiveContext) -> Result<T, FormaError> {
-        let core = ctx.core()?;
-        let rc = core.slot_rc(self.key)?;
-        pull(&core, &rc, Some(self.key))?;
-        let value = {
-            let node = rc
-                .try_borrow()
-                .map_err(|_| core.cycle_error(Some(self.key)))?;
-            if node.disposed {
-                return Err(FormaError::Disposed);
-            }
-            node.value
-                .as_ref()
-                .and_then(|b| b.downcast_ref::<T>())
-                .ok_or(FormaError::ReactiveComputeFailed)?
-                .clone()
-        };
-        core.record_edge(self.key)?;
-        Ok(value)
+        ctx.read(&self.core, self.key, NodeTag::Memo)
     }
 }
 
@@ -718,6 +843,7 @@ impl Clone for Effect {
 
 struct OwnerCell {
     graph: alloc::rc::Weak<GraphCore>,
+    depth: u32,
     children: RefCell<Vec<Rc<OwnerCell>>>,
     nodes: RefCell<Vec<NodeRef>>,
     disposed: Cell<bool>,
@@ -745,6 +871,7 @@ impl Owner {
         }
         let child = Rc::new(OwnerCell {
             graph: self.core.graph.clone(),
+            depth: self.core.depth.saturating_add(1),
             children: RefCell::new(Vec::new()),
             nodes: RefCell::new(Vec::new()),
             disposed: Cell::new(false),
@@ -779,6 +906,8 @@ impl Owner {
             tag: NodeTag::Source,
             state: NodeState::Clean,
             version: 0,
+            owner_depth: self.core.depth,
+            creation_seq: core.next_creation_seq(),
             disposed: false,
             compute: None,
             eq_fn: Some(eq_fn),
@@ -816,6 +945,8 @@ impl Owner {
             tag: NodeTag::Memo,
             state: NodeState::Dirty,
             version: 0,
+            owner_depth: self.core.depth,
+            creation_seq: core.next_creation_seq(),
             disposed: false,
             compute: Some(compute_fn),
             eq_fn: Some(eq_fn),
@@ -850,6 +981,8 @@ impl Owner {
             tag: NodeTag::Effect,
             state: NodeState::Dirty,
             version: 0,
+            owner_depth: self.core.depth,
+            creation_seq: core.next_creation_seq(),
             disposed: false,
             compute: Some(compute_fn),
             eq_fn: None,
@@ -904,7 +1037,23 @@ mod tests {
         matches!(e, FormaError::ReactiveCycleDetected { .. })
     }
 
-    // 保留树旧注释已作废:child() 已将子 Owner 登记进父 children(级联 dispose 覆盖子树)。
+    #[test]
+    fn signal_rejects_same_slot_in_another_graph() {
+        let a = ReactiveGraph::new();
+        let b = ReactiveGraph::new();
+        let signal = a.owner().signal(11).unwrap();
+        let _other = b.owner().signal(22).unwrap();
+        assert_eq!(signal.get(&b.context()), Err(FormaError::Disposed));
+    }
+
+    #[test]
+    fn memo_rejects_same_slot_in_another_graph() {
+        let a = ReactiveGraph::new();
+        let b = ReactiveGraph::new();
+        let memo = a.owner().memo(|_| Ok(31)).unwrap();
+        let _other = b.owner().memo(|_| Ok(42)).unwrap();
+        assert_eq!(memo.get(&b.context()), Err(FormaError::Disposed));
+    }
 
     #[test]
     fn set_marks_and_flush_runs_effect_once() {
@@ -1111,26 +1260,114 @@ mod tests {
     }
 
     #[test]
+    fn reactive_cycle_rolls_back_frame_state_and_reports_error() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let ctx = g.context();
+        let s = o.signal(0i32).unwrap();
+        let s2 = s.clone();
+        let _looping = o
+            .effect(move |ctx| {
+                let v = s2.get(ctx)?;
+                s2.set(v + 1)?;
+                Ok(())
+            })
+            .unwrap();
+        let err = g.flush().unwrap_err();
+        assert!(matches_cycle(&err));
+        assert_eq!(s.get(&ctx).unwrap(), 0, "熔断必须将本帧写入的信号回滚至 0");
+
+        // 下一合法帧可正常运行。
+        let ok_sig = o.signal(10i32).unwrap();
+        let observed = Rc::new(Cell::new(0i32));
+        let (ok_sig2, obs2) = (ok_sig.clone(), observed.clone());
+        let _ok_eff = o
+            .effect(move |ctx| {
+                obs2.set(ok_sig2.get(ctx)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(observed.get(), 10);
+        ok_sig.set(42).unwrap();
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(observed.get(), 42);
+    }
+
+    #[test]
+    fn flush_orders_effects_topologically_across_slot_reuse() {
+        let g = ReactiveGraph::new();
+        let root = g.owner();
+        let child = root.child().unwrap();
+        let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+
+        // Occupy slot 0 with a dummy effect, then free it so the child effect reuses slot 0.
+        let temp = root.child().unwrap();
+        let _dummy = temp.effect(|_| Ok(())).unwrap();
+        let s = root.signal(0i32).unwrap();
+        let (s_parent, log_parent) = (s.clone(), log.clone());
+        let _parent_eff = root
+            .effect(move |ctx| {
+                let _ = s_parent.get(ctx)?;
+                log_parent.borrow_mut().push("parent");
+                Ok(())
+            })
+            .unwrap();
+        temp.dispose().unwrap();
+
+        let (s_child, log_child) = (s.clone(), log.clone());
+        let child_eff = child
+            .effect(move |ctx| {
+                let _ = s_child.get(ctx)?;
+                log_child.borrow_mut().push("child");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(child_eff.key.index, 0, "子 Effect 确实复用了更早的槽位 0");
+
+        g.flush().unwrap();
+        assert_eq!(*log.borrow(), vec!["parent", "child"]);
+
+        log.borrow_mut().clear();
+        s.set(1).unwrap();
+        g.flush().unwrap();
+        assert_eq!(*log.borrow(), vec!["parent", "child"]);
+    }
+
+    #[test]
     fn panicking_effect_is_isolated_and_recorded() {
         let g = ReactiveGraph::new();
         let o = g.owner();
         let s = o.signal(1i32).unwrap();
         let s2 = s.clone();
-        let _e = o
+        let bad_owner = o.child().unwrap();
+        let _e = bad_owner
             .effect(move |ctx| {
                 let _ = s2.get(ctx)?;
                 panic!("boom");
             })
             .unwrap();
-        g.flush().unwrap();
+        assert_eq!(g.flush(), Err(FormaError::ReactiveComputeFailed));
         assert!(
             g.drain_errors()
                 .iter()
                 .any(|e| matches!(e, FormaError::ReactiveComputeFailed)),
             "panic 已隔离并记录"
         );
+        bad_owner.dispose().unwrap();
         s.set(2).unwrap();
         assert!(g.flush().is_ok(), "图持续可用");
+    }
+
+    #[test]
+    fn flush_propagates_effect_pull_errors() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let _e = o
+            .effect(|_| Err(FormaError::ReactiveComputeFailed))
+            .unwrap();
+        assert_eq!(g.flush(), Err(FormaError::ReactiveComputeFailed));
+        assert_eq!(g.drain_errors(), vec![FormaError::ReactiveComputeFailed]);
     }
 
     #[test]

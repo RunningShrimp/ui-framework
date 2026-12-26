@@ -10,7 +10,7 @@
 //!
 //! `InputSource` 词汇对齐治理规范 EI-07 攻击模型(合成点击审批盾攻击 100% 拦截)。
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -234,9 +234,11 @@ pub struct EventBus {
     node: Vec<NodeId>,
     phase: Vec<EventPhase>,
     event_type: Vec<EventType>,
-    callback: Vec<ListenerFn>,
+    callback: Vec<Option<ListenerFn>>,
     slot: Vec<SlotState>,
     free: Vec<usize>,
+    /// 按 `NodeId` 索引的存活监听槽位(保注册顺序,派发 O(链深 × 节点监听数))。
+    node_listeners: BTreeMap<NodeId, Vec<usize>>,
     live_count: u32,
     shield_armed: bool,
     protected: BTreeSet<NodeId>,
@@ -259,6 +261,7 @@ impl EventBus {
             callback: Vec::new(),
             slot: Vec::new(),
             free: Vec::new(),
+            node_listeners: BTreeMap::new(),
             live_count: 0,
             shield_armed: false,
             protected: BTreeSet::new(),
@@ -291,11 +294,12 @@ impl EventBus {
             self.node[index] = node;
             self.phase[index] = phase;
             self.event_type[index] = event_type;
-            self.callback[index] = callback;
+            self.callback[index] = Some(callback);
             self.slot[index] = SlotState {
                 generation,
                 alive: true,
             };
+            self.node_listeners.entry(node).or_default().push(index);
             ListenerId {
                 index: index as u32,
                 generation,
@@ -305,11 +309,12 @@ impl EventBus {
             self.node.push(node);
             self.phase.push(phase);
             self.event_type.push(event_type);
-            self.callback.push(callback);
+            self.callback.push(Some(callback));
             self.slot.push(SlotState {
                 generation: 1,
                 alive: true,
             });
+            self.node_listeners.entry(node).or_default().push(index);
             ListenerId {
                 index: index as u32,
                 generation: 1,
@@ -331,6 +336,15 @@ impl EventBus {
             return false;
         }
         slot.alive = false;
+        let owner_node = self.node[index];
+        // Drop the closure immediately instead of keeping it alive until slot reuse.
+        let _ = self.callback[index].take();
+        if let Some(list) = self.node_listeners.get_mut(&owner_node) {
+            list.retain(|&i| i != index);
+            if list.is_empty() {
+                self.node_listeners.remove(&owner_node);
+            }
+        }
         self.free.push(index);
         self.live_count -= 1;
         true
@@ -338,10 +352,14 @@ impl EventBus {
 
     /// 移除某节点的全部监听器(节点销毁级联清理的内核侧入口),返回移除数。
     pub fn remove_node_listeners(&mut self, node: NodeId) -> u32 {
+        let Some(indices) = self.node_listeners.remove(&node) else {
+            return 0;
+        };
         let mut removed = 0;
-        for (index, slot) in self.slot.iter_mut().enumerate() {
-            if slot.alive && self.node[index] == node {
-                slot.alive = false;
+        for index in indices {
+            if self.slot[index].alive {
+                self.slot[index].alive = false;
+                let _ = self.callback[index].take();
                 self.free.push(index);
                 removed += 1;
             }
@@ -386,11 +404,8 @@ impl EventBus {
         source: InputSource,
         target: NodeId,
     ) -> Result<DispatchReport, FormaError> {
-        if self.shield_armed && source == InputSource::Agent && self.protected.contains(&target) {
-            return Err(FormaError::SyntheticInputBlocked { node: target });
-        }
-
-        // 自目标上溯根节点建链,再反转得 root..target(确定性拓扑序)。
+        // 自目标上溯根节点建链,检查目标及全部祖先是否受审批盾保护(EI-07),
+        // 再反转得 root..target(确定性拓扑序)。
         let mut chain = Vec::new();
         let mut current = target;
         loop {
@@ -399,6 +414,12 @@ impl EventBus {
                 Some(parent) => current = parent,
                 None => break,
             }
+        }
+        if self.shield_armed
+            && source == InputSource::Agent
+            && let Some(&blocked) = chain.iter().find(|&&node| self.protected.contains(&node))
+        {
+            return Err(FormaError::SyntheticInputBlocked { node: blocked });
         }
         chain.reverse();
         let strict_ancestors = chain.len() - 1;
@@ -465,15 +486,18 @@ impl EventBus {
     /// 执行单节点上与当前事件(类型+相位)匹配的全部监听器(表序)。
     /// 返回是否触发了立即终止(`StopNow`)。
     fn run_node(&mut self, node: NodeId, event: &mut UiEvent, report: &mut DispatchReport) -> bool {
-        // 先收集匹配回调快照(Rc 克隆),再快照外调用:监听器闭包与表互不借用。
+        // 先按节点索引收集匹配回调快照(Rc 克隆),再快照外调用:监听器闭包与表互不借用。
+        let Some(indices) = self.node_listeners.get(&node) else {
+            return false;
+        };
         let mut snapshot = Vec::new();
-        for index in 0..self.slot.len() {
+        for &index in indices {
             if self.slot[index].alive
-                && self.node[index] == node
                 && self.phase[index] == event.phase
                 && self.event_type[index] == event.event_type
+                && let Some(cb) = self.callback[index].as_ref()
             {
-                snapshot.push(Rc::clone(&self.callback[index]));
+                snapshot.push(Rc::clone(cb));
             }
         }
         for callback in snapshot {
@@ -885,6 +909,79 @@ mod tests {
 
         assert_eq!(*log.borrow(), ["root"]);
         assert_eq!(report.listeners_called, 1);
+    }
+
+    #[test]
+    fn event_bus_shield_blocks_bubbled_child_click() {
+        let (tree, _root, protected_button, child_text) = chain_tree();
+        let log = Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut bus = EventBus::new();
+        bus.add_listener(
+            protected_button,
+            EventType::Click,
+            EventPhase::Bubble,
+            log_cb(&log, "button-bubble"),
+        )
+        .unwrap();
+        bus.add_listener(
+            child_text,
+            EventType::Click,
+            EventPhase::Target,
+            log_cb(&log, "child-target"),
+        )
+        .unwrap();
+        bus.arm_approval_shield([protected_button]);
+
+        let err = bus
+            .dispatch(&tree, EventType::Click, InputSource::Agent, child_text)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FormaError::SyntheticInputBlocked {
+                node: protected_button
+            }
+        );
+        assert!(log.borrow().is_empty(), "受保护祖先的子节点亦须拦截");
+    }
+
+    #[test]
+    fn removed_listener_drops_closure_immediately() {
+        let (_tree, _root, _mid, leaf) = chain_tree();
+        let mut bus = EventBus::new();
+        let sentinel = Rc::new(());
+        let weak_single = Rc::downgrade(&sentinel);
+        let id = bus
+            .add_listener(leaf, EventType::Click, EventPhase::Target, {
+                let captured = Rc::clone(&sentinel);
+                move |_| {
+                    let _ = &captured;
+                }
+            })
+            .unwrap();
+        drop(sentinel);
+        assert!(weak_single.upgrade().is_some());
+        assert!(bus.remove_listener(id));
+        assert!(
+            weak_single.upgrade().is_none(),
+            "remove_listener 必须立即释放闭包"
+        );
+
+        let sentinel2 = Rc::new(());
+        let weak_node = Rc::downgrade(&sentinel2);
+        bus.add_listener(leaf, EventType::Click, EventPhase::Target, {
+            let captured = Rc::clone(&sentinel2);
+            move |_| {
+                let _ = &captured;
+            }
+        })
+        .unwrap();
+        drop(sentinel2);
+        assert!(weak_node.upgrade().is_some());
+        assert_eq!(bus.remove_node_listeners(leaf), 1);
+        assert!(
+            weak_node.upgrade().is_none(),
+            "remove_node_listeners 必须立即释放闭包"
+        );
     }
 
     #[test]

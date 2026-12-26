@@ -1,36 +1,21 @@
-//! 工具目录与确定性分发(Phase 3 详设 §3/§4/§6):五工具 + `untrusted_text` 封装。
+//! 工具目录与确定性分发(`SPEC-02-R3.1`):核心 [`AxServer`] + 分离的 `use_cases`。
+//!
+//! 只读查询(`query`/`capture`)经不可变 `&FrameEngine` 分发;变更工具(`mutate`/`env`)
+//! 经封装的 `FrameEngine` 命令提交。
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use forma_design::dlp::{self, DefaultPack};
-use forma_design::environment::{
-    COARSE_MIN_HIT_DP, EnvironmentInput, FINE_MIN_HIT_DP, resolve as resolve_environment,
-};
-use forma_design::{material_tier, resolve_material, resolve_tokens};
-use forma_engine::{EngineInput, FrameEngine};
-use forma_kernel::compact::{CompactDiff, CompactProjector, CompactSnapshot};
-use forma_kernel::telemetry::{
-    CacheRate, FRAME_BUCKET_BOUNDS_NS, PHASE_BUCKET_BOUNDS_NS, TELEMETRY_BUCKET_COUNT,
-};
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, AgentToolCall, AgentToolProvider, AgentToolSpec, AxStates,
-    BackendKind, CheckpointId, ContrastMode, EventType, FormaError, FramePhase, HitlApprovalProof,
-    InputSource, Key, NodeArena, NodeId, PayloadValue, PixelBuffer, PointerPrecision, Rect,
-    RenderBackend, RiskTier, Role,
+    AgentToolCall, AgentToolProvider, AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof,
+    PayloadValue, RiskTier,
 };
-use forma_layout::{Point, Size};
 
-use forma_render::CpuBackend;
-
+use crate::compact::CompactProjector;
+use crate::governance::GovernanceGate;
+use crate::use_cases::{capture, denied, env, mutate, query};
 use crate::{
-    AxContext, MAX_BATCH_PATCHES, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME,
-    TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE,
-    TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
-    governance::GovernanceGate,
+    AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT,
+    TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION,
+    TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
 };
-
-/// 不可信输出边界声明(治理规范 §2.2)。
-const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
 
 /// L1 内嵌 MCP 工具面:静态目录 + 确定性分发 + 外部 provider 扩展(M-13)。
 pub struct AxServer {
@@ -127,16 +112,13 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_ADVANCE_CLOCK,
-                "Advance the deterministic virtual clock and run frames: `ms` (or `ns`) for one \
-step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (capped).",
+                "Advance the deterministic virtual clock and run frames: `ms` (or `ns`) for one step, or `until=\"springs_settled\"` to step 16 ms frames until motion rests (capped).",
                 r#"{"type":"object","properties":{"ms":{"type":"number"},"ns":{"type":"number"},"until":{"type":"string","enum":["springs_settled"]}}}"#,
                 RiskTier::ReversibleMutation,
             ),
             tool_spec(
                 TOOL_QUERY_TELEMETRY,
-                "Read frame telemetry: frame number, layout passes, compact sizes, clock, \
-viewport, P0-P7 phase timing histogram, frame P99, text cache hit rates, memory \
-watermark.",
+                "Read frame telemetry: frame number, layout passes, compact sizes, clock, viewport, P0-P7 phase timing histogram, frame P99, text cache hit rates, memory watermark.",
                 r#"{"type":"object","properties":{}}"#,
                 RiskTier::ReadOnly,
             ),
@@ -160,15 +142,8 @@ watermark.",
             ),
             tool_spec(
                 TOOL_SET_ADAPTIVE_ENV,
-                "Switch the adaptive environment (partial update): window_size{width,height}, \
-pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), \
-glass_opacity(0..1), reduced_motion, dlp. window_size/text_scale trigger relayout; \
-reduced_motion disables enter transitions and flings; pointer sets the audit hit-target \
-floor. contrast_mode re-resolves the design tokens (material_tier, surface_border_width, \
-changed): nodes bound to a token color follow the new palette, literal colors do not; \
-glass_opacity is recorded and resolved only (no pixel change yet). Returns `previous` \
-for reversal; ReversibleMutation.",
-                r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"}}}"#,
+                "Switch the adaptive environment (partial update): window_size{width,height}, pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), glass_opacity(0..1), reduced_motion, dlp, platform. Unknown DLP or platform IDs return InvalidOperation without silent fallback. Returns `previous` for reversal; ReversibleMutation.",
+                r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"},"platform":{"type":"string"}}}"#,
                 RiskTier::ReversibleMutation,
             ),
         ];
@@ -180,9 +155,8 @@ for reversal; ReversibleMutation.",
 
     /// 分发一次工具调用。`payload` 必须是对象(`PayloadValue::Map`);无参调用传空 Map。
     ///
-    /// 错误面:未知工具/动作/目标与参数缺失 → [`FormaError::CapabilityDenied`];
-    /// 合成输入命中审批盾 → [`FormaError::SyntheticInputBlocked`];
-    /// HITL 队列满 → [`FormaError::ApprovalQueueFull`]。
+    /// 只读工具(`inspect_tree`/`inspect_node`/`query_telemetry`/`capture_frame`/
+    /// `audit_ergonomics`/`escalate_to_human`)仅借用不可变 `&FrameEngine`。
     pub fn call(
         &mut self,
         ctx: &mut AxContext<'_>,
@@ -190,28 +164,26 @@ for reversal; ReversibleMutation.",
         payload: &PayloadValue,
     ) -> Result<PayloadValue, FormaError> {
         match tool {
-            TOOL_INSPECT_TREE => inspect_tree(self, ctx, payload),
-            TOOL_INSPECT_NODE => inspect_node(ctx, payload),
-            TOOL_DISPATCH_INPUT => dispatch_input(ctx, payload),
-            TOOL_INVOKE_AGENT_ACTION => invoke_agent_action(ctx, payload),
-            TOOL_ESCALATE_TO_HUMAN => escalate_to_human(payload),
-            TOOL_ADVANCE_CLOCK => advance_clock(ctx, payload),
-            TOOL_QUERY_TELEMETRY => query_telemetry(ctx),
-            TOOL_CAPTURE_FRAME => capture_frame(ctx, payload),
-            TOOL_AUDIT_ERGONOMICS => audit_ergonomics(ctx, payload),
-            TOOL_PATCH_NODES => patch_nodes(ctx, payload),
-            TOOL_SET_ADAPTIVE_ENV => set_adaptive_env(ctx, payload),
+            TOOL_INSPECT_TREE => query::inspect_tree(&mut self.projector, ctx.engine, payload),
+            TOOL_INSPECT_NODE => query::inspect_node(ctx.engine, payload),
+            TOOL_QUERY_TELEMETRY => query::query_telemetry(ctx.engine, ctx.root),
+            TOOL_CAPTURE_FRAME => capture::capture_frame(ctx.engine, ctx.root, payload),
+            TOOL_AUDIT_ERGONOMICS => query::audit_ergonomics(ctx.engine, payload),
+            TOOL_ESCALATE_TO_HUMAN => query::escalate_to_human(payload),
+            TOOL_DISPATCH_INPUT => mutate::dispatch_input(ctx, payload),
+            TOOL_INVOKE_AGENT_ACTION => mutate::invoke_agent_action(ctx, payload),
+            TOOL_ADVANCE_CLOCK => mutate::advance_clock(ctx, payload),
+            TOOL_PATCH_NODES => mutate::patch_nodes(ctx, payload),
+            TOOL_SET_ADAPTIVE_ENV => env::set_adaptive_env(ctx, payload),
             other => external_fallback(self, other, payload),
         }
     }
 
-    /// 经治理门执行一次工具调用(AX-M6b):与 [`AxServer::call`] 同一分发面,
-    /// 但执行前过 [`GovernanceGate`]——未登记直接拒绝并落审计、可逆自动开具
-    /// 事务检查点、破坏性强制人类一次性证明。
+    /// 经治理门执行一次工具调用(AX-M6b):风险登记 → 审计 → 可逆事务 → 破坏性 HITL 证明。
     ///
     /// # Errors
     ///
-    /// 同 [`AxServer::call`];治理层额外返回工具未登记(> `InvalidOperation`)与
+    /// 同 [`AxServer::call`];治理层额外返回工具未登记(`InvalidOperation`)与
     /// HITL 证明失效(`HitlApprovalRequired`)。
     pub fn call_governed(
         &mut self,
@@ -251,352 +223,6 @@ fn tool_spec(name: &str, description: &str, schema: &str, risk: RiskTier) -> Age
     }
 }
 
-/// `patch_nodes` 实现(两阶段):先全量校验目标与参数,再统一应用;任何一条非法
-/// 整批拒绝,不产生半批生效。文本补丁保留既有叶子的字号/字重/行高(无则 Body 档
-/// 默认 14/400/20);状态补丁按 checked/unchecked/disabled/enabled 增删位。
-/// 选择位与多选位走引擎联动(AX-M19 §2.4):列表容器内子项的 `selected` 在单选容器里
-/// 互斥、多选容器里累加;容器的 `selected` 引用补丁整体替换选择集合。
-fn patch_nodes(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let patches = match map.get("patches") {
-        Some(PayloadValue::List(items)) => items,
-        _ => return Err(denied("`patches` must be an array")),
-    };
-    if patches.len() > MAX_BATCH_PATCHES {
-        return Err(denied(format!(
-            "too many patches: {} > {MAX_BATCH_PATCHES}",
-            patches.len()
-        )));
-    }
-
-    enum Step {
-        Text {
-            node: NodeId,
-            text: String,
-        },
-        State {
-            node: NodeId,
-            bit: AxStates,
-            set: bool,
-        },
-        /// 动作意图(AX-M15):`Primary` 表示从意图表移除该节点。
-        Intent {
-            node: NodeId,
-            intent: ActionIntent,
-        },
-        /// 子项选择(AX-M19):最近锚点祖先是列表容器时走 `set_selection`。
-        Selection {
-            node: NodeId,
-            selected: bool,
-        },
-        /// 容器引用补丁(AX-M19):整体替换容器的选择集合。
-        ContainerSelection {
-            container: NodeId,
-            items: Vec<NodeId>,
-        },
-        /// 容器模式切换(AX-M19):多选位走 `set_multiselectable`。
-        Multiselectable {
-            container: NodeId,
-            on: bool,
-        },
-    }
-
-    // 本批触及的选择容器(AX-M19:`selection` 回传用)与单选容器的批内打点计数。
-    let mut touched_containers: BTreeSet<NodeId> = BTreeSet::new();
-    let mut single_select_picks: BTreeMap<NodeId, usize> = BTreeMap::new();
-    let mut steps: Vec<Step> = Vec::with_capacity(patches.len() * 3);
-    for item in patches {
-        let item = as_map(item)?;
-        let eid = parse_eid(require_str(item, "target")?)?;
-        let node = node_for_eid(ctx, eid)?;
-        let role = ctx.engine.ax.role(node)?;
-        let mut touched = false;
-        if let Some(text) = param_str(item, "text") {
-            steps.push(Step::Text {
-                node,
-                text: text.to_owned(),
-            });
-            touched = true;
-        }
-        if let Some(state) = param_str(item, "state") {
-            let (bit, set) =
-                state_bit(state).ok_or_else(|| denied(format!("unknown state `{state}`")))?;
-            if role == Role::List && bit == AxStates::SELECTED {
-                // AX-M19 §2.4 规则 3:容器自身的选中位没有语义,选择集合由子项表达。
-                return Err(denied(format!(
-                    "`@e{eid}` is a list container; patch it with `selected`, not a state bit"
-                )));
-            }
-            if role == Role::List && bit == AxStates::MULTISELECTABLE {
-                if !set {
-                    let selected = ctx.engine.selection(node)?.len();
-                    if selected > 1 {
-                        return Err(denied(format!(
-                            "`@e{eid}` has {selected} selected items; clear them before `single-select`"
-                        )));
-                    }
-                }
-                touched_containers.insert(node);
-                steps.push(Step::Multiselectable {
-                    container: node,
-                    on: set,
-                });
-            } else if let Some(container) = ctx.engine.selection_container(node)?
-                && bit == AxStates::SELECTED
-            {
-                if set && !ctx.engine.is_multiselectable(container)? {
-                    let picks = single_select_picks.entry(container).or_insert(0);
-                    *picks += 1;
-                    if *picks > 1 {
-                        return Err(denied(format!(
-                            "`@e{}` is single-select; select one item per batch",
-                            eid_label(ctx, container).trim_start_matches("@e")
-                        )));
-                    }
-                }
-                touched_containers.insert(container);
-                steps.push(Step::Selection {
-                    node,
-                    selected: set,
-                });
-            } else {
-                steps.push(Step::State { node, bit, set });
-            }
-            touched = true;
-        }
-        if let Some(value) = item.get("selected") {
-            if role != Role::List {
-                return Err(denied(format!(
-                    "`@e{eid}` is not a list container; `selected` references patch the container"
-                )));
-            }
-            let items = parse_selection_refs(ctx, node, value, eid)?;
-            touched_containers.insert(node);
-            steps.push(Step::ContainerSelection {
-                container: node,
-                items,
-            });
-            touched = true;
-        }
-        if let Some(raw) = param_str(item, "intent") {
-            let intent =
-                parse_intent(raw).ok_or_else(|| denied(format!("unknown intent `{raw}`")))?;
-            // AX-M15 §3.2:意图只对能承载动作的角色有意义。
-            if !carries_action_intent(role) {
-                return Err(denied(format!(
-                    "`@e{eid}` cannot carry an action intent (role is not an action node)"
-                )));
-            }
-            // AX-M15 §3.3:EI-07 是 Error 级不变量——补丁面只加保护,不减保护。
-            if ctx
-                .engine
-                .action_intents
-                .get(&node)
-                .is_some_and(|intent| intent.is_destructive())
-                && !intent.is_destructive()
-            {
-                return Err(denied(format!(
-                    "cannot downgrade destructive intent on `@e{eid}` via patch_nodes"
-                )));
-            }
-            steps.push(Step::Intent { node, intent });
-            touched = true;
-        }
-        if !touched {
-            return Err(denied("patch item needs `text`, `state` or `intent`"));
-        }
-    }
-
-    let applied = u32::try_from(steps.len()).unwrap_or(u32::MAX);
-    for step in steps {
-        match step {
-            Step::Text { node, text } => {
-                let (font_size, weight, line_height) = ctx
-                    .engine
-                    .leaf_texts
-                    .get(&node)
-                    .map(|leaf| (leaf.font_size, leaf.weight, leaf.line_height_px))
-                    .unwrap_or((14.0, 400, Some(20.0)));
-                ctx.engine
-                    .set_leaf_text(node, text, font_size, weight, line_height);
-            }
-            Step::State { node, bit, set } => {
-                let current = ctx.engine.ax.states(node)?;
-                let next = if set {
-                    current.union(bit)
-                } else {
-                    current.minus(bit)
-                };
-                ctx.engine.ax.update_states(node, next)?;
-            }
-            Step::Selection { node, selected } => ctx.engine.set_selection(node, selected)?,
-            Step::ContainerSelection { container, items } => {
-                ctx.engine.replace_selection(container, &items)?;
-            }
-            Step::Multiselectable { container, on } => {
-                ctx.engine.set_multiselectable(container, on)?;
-            }
-            Step::Intent { node, intent } => {
-                // 与 TS 宿主、Rust DSL 同一不变量:Primary 等价于「表中无条目」。
-                if intent == ActionIntent::Primary {
-                    ctx.engine.action_intents.remove(&node);
-                } else {
-                    ctx.engine.action_intents.insert(node, intent);
-                }
-            }
-        }
-    }
-    ctx.engine.invalidate_layout();
-    // AX-M19 §2.4:`selection` 回传本批触及的每个选择容器应用后仍选中的子项引用。
-    let mut selection = BTreeMap::new();
-    for container in touched_containers {
-        let refs = ctx
-            .engine
-            .selection(container)?
-            .into_iter()
-            .filter_map(|item| eid_ref(ctx, item))
-            .map(PayloadValue::Str)
-            .collect();
-        selection.insert(eid_label(ctx, container), PayloadValue::List(refs));
-    }
-    Ok(PayloadValue::Map(BTreeMap::from([
-        ("applied".to_owned(), PayloadValue::Num(f64::from(applied))),
-        ("selection".to_owned(), PayloadValue::Map(selection)),
-    ])))
-}
-
-/// 节点在当前紧凑投影里的 `@eN`(AX-M19:拒绝文案与 `selection` 回传用;未发布的
-/// 节点没有引用,回退为内部 id,文案里已带「不是容器」之类的上下文)。
-fn eid_label(ctx: &AxContext<'_>, node: NodeId) -> String {
-    eid_ref(ctx, node).unwrap_or_else(|| format!("node ({}, {})", node.index, node.generation))
-}
-
-/// 已发布节点的 `@eN` 引用;未发布的节点没有引用(与紧凑投影同源,AX-M19)。
-fn eid_ref(ctx: &AxContext<'_>, node: NodeId) -> Option<String> {
-    ctx.engine
-        .compact_snapshot()
-        .nodes
-        .iter()
-        .find(|entry| entry.node == node)
-        .map(|entry| format!("@e{}", entry.eid))
-}
-
-/// `selected` 引用补丁的取值(AX-M19 §2.4):`"@e5"`、`["@e5", "@e7"]` 或 `null`。
-/// 引用必须指向该容器的语义子项;单选容器一次只能选一项。
-fn parse_selection_refs(
-    ctx: &AxContext<'_>,
-    container: NodeId,
-    value: &PayloadValue,
-    eid: u32,
-) -> Result<Vec<NodeId>, FormaError> {
-    let invalid = || denied("`selected` takes \"@eN\", an array of \"@eN\", or null");
-    let raw: Vec<&str> = match value {
-        PayloadValue::Null => Vec::new(),
-        PayloadValue::Str(text) => vec![text.as_str()],
-        PayloadValue::List(items) => items
-            .iter()
-            .map(|item| match item {
-                PayloadValue::Str(text) => Ok(text.as_str()),
-                _ => Err(invalid()),
-            })
-            .collect::<Result<_, _>>()?,
-        _ => return Err(invalid()),
-    };
-    let mut items = Vec::with_capacity(raw.len());
-    for text in raw {
-        let item_eid = parse_eid(text)?;
-        let item = node_for_eid(ctx, item_eid)?;
-        if !ctx.engine.selection_items(container)?.contains(&item) {
-            return Err(denied(format!(
-                "`@e{item_eid}` is not an item of `@e{eid}`"
-            )));
-        }
-        items.push(item);
-    }
-    if items.len() > 1 && !ctx.engine.is_multiselectable(container)? {
-        return Err(denied(format!(
-            "`@e{eid}` is single-select; patch `state: \"multiselectable\"` first or select one item"
-        )));
-    }
-    Ok(items)
-}
-
-/// 补丁可写的状态名 → (位, 置位/清位)。覆盖语义树里可安全批量切换的共识位;
-/// 未知名字返回 `None`(整批拒绝,不猜)。
-fn state_bit(name: &str) -> Option<(AxStates, bool)> {
-    Some(match name {
-        "checked" => (AxStates::CHECKED, true),
-        "unchecked" => (AxStates::CHECKED, false),
-        "disabled" => (AxStates::DISABLED, true),
-        "enabled" => (AxStates::DISABLED, false),
-        "selected" => (AxStates::SELECTED, true),
-        "unselected" => (AxStates::SELECTED, false),
-        "expanded" => (AxStates::EXPANDED, true),
-        "collapsed" => (AxStates::EXPANDED, false),
-        "required" => (AxStates::REQUIRED, true),
-        "optional" => (AxStates::REQUIRED, false),
-        "readonly" => (AxStates::READONLY, true),
-        "writable" => (AxStates::READONLY, false),
-        "multiselectable" => (AxStates::MULTISELECTABLE, true),
-        "single-select" => (AxStates::MULTISELECTABLE, false),
-        _ => return None,
-    })
-}
-
-/// 补丁可写的动作意图名 → 内核枚举(AX-M15;取值与 TS 宿主 `parse_intent`、
-/// `ActionTrigger(intent)` 声明面一致)。
-fn parse_intent(name: &str) -> Option<ActionIntent> {
-    Some(match name {
-        "primary" => ActionIntent::Primary,
-        "secondary" => ActionIntent::Secondary,
-        "destructive" => ActionIntent::Destructive,
-        _ => return None,
-    })
-}
-
-/// 角色能否承载动作意图(AX-M15 §3.2):交互角色里排除文本输入——它的
-/// Enter/Space 是编辑行为,引擎的编辑目标判定先于意图判定,写意图是无效写入。
-fn carries_action_intent(role: Role) -> bool {
-    role.is_interactive() && role != Role::TextInput
-}
-
-/// `dispatch_input` 的键名 → 内核 `Key`(AX-M15;空格是 `Space`,不沿用 DOM 的 `" "`)。
-fn parse_key(name: &str) -> Option<Key> {
-    Some(match name {
-        "Tab" => Key::Tab,
-        "Enter" => Key::Enter,
-        "Space" => Key::Space,
-        "Escape" => Key::Escape,
-        "ArrowUp" => Key::ArrowUp,
-        "ArrowDown" => Key::ArrowDown,
-        "ArrowLeft" => Key::ArrowLeft,
-        "ArrowRight" => Key::ArrowRight,
-        "Home" => Key::Home,
-        "End" => Key::End,
-        _ => return None,
-    })
-}
-
-/// `@eN` 短引用 → NodeId(取当前紧凑投影的稳定锚点)。
-///
-/// 与帧末发布共用同一投影函数(AX-M11):矩形会改变 token 截断点,
-/// 两处必须同源,否则同一个 `@eN` 可能指向不同节点。
-fn node_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<NodeId, FormaError> {
-    ctx.engine
-        .compact_snapshot()
-        .nodes
-        .iter()
-        .find(|entry| entry.eid == eid)
-        .map(|entry| entry.node)
-        .ok_or_else(|| denied(format!("compact anchor `@e{eid}` not found")))
-}
-
-/// 未知工具的外部 provider 兜底分发(M-13):命中目录即路由 `execute_tool`
-/// (审批透传 `None`——provider 内部按 `require_hitl_approval` 自行裁决);
-/// 仍落空维持 `denied`。
 fn external_fallback(
     server: &mut AxServer,
     tool: &str,
@@ -620,1501 +246,33 @@ fn external_fallback(
     Err(denied(format!("unknown tool `{tool}`")))
 }
 
-fn denied(reason: impl Into<String>) -> FormaError {
-    FormaError::CapabilityDenied {
-        extension: "forma-ax".into(),
-        reason: reason.into(),
-    }
-}
-
-fn as_map(payload: &PayloadValue) -> Result<&BTreeMap<String, PayloadValue>, FormaError> {
-    match payload {
-        PayloadValue::Map(map) => Ok(map),
-        _ => Err(denied("payload must be an object")),
-    }
-}
-
-fn param_str<'a>(map: &'a BTreeMap<String, PayloadValue>, key: &str) -> Option<&'a str> {
-    match map.get(key) {
-        Some(PayloadValue::Str(s)) => Some(s),
-        _ => None,
-    }
-}
-
-fn require_str<'a>(
-    map: &'a BTreeMap<String, PayloadValue>,
-    key: &str,
-) -> Result<&'a str, FormaError> {
-    param_str(map, key).ok_or_else(|| denied(format!("missing or invalid `{key}`")))
-}
-
-fn param_bool(map: &BTreeMap<String, PayloadValue>, key: &str) -> bool {
-    matches!(map.get(key), Some(PayloadValue::Bool(true)))
-}
-
-fn untrusted(text: String) -> BTreeMap<String, PayloadValue> {
-    let mut out = BTreeMap::new();
-    out.insert("untrusted_text".into(), PayloadValue::Str(text));
-    out.insert(
-        "boundary".into(),
-        PayloadValue::Str(UI_STATE_BOUNDARY.into()),
-    );
-    out
-}
-
-fn parse_eid(target: &str) -> Result<u32, FormaError> {
-    target
-        .strip_prefix("@e")
-        .and_then(|n| n.parse::<u32>().ok())
-        .ok_or_else(|| denied(format!("invalid target `{target}` (expected `@eN`)")))
-}
-
-fn parse_point(value: &PayloadValue) -> Result<Point<f32>, FormaError> {
-    let PayloadValue::List(items) = value else {
-        return Err(denied("`at` must be [x, y]"));
-    };
-    let mut nums = items.iter().filter_map(|v| match v {
-        PayloadValue::Num(n) => Some(*n as f32),
-        _ => None,
-    });
-    match (nums.next(), nums.next()) {
-        (Some(x), Some(y)) => Ok(Point { x, y }),
-        _ => Err(denied("`at` must be [x, y]")),
-    }
-}
-
-/// `ColorRole` 的 snake_case 名(AX-M20;inspect 工具面 JSON 口径)。
-fn role_name(role: forma_kernel::ColorRole) -> String {
-    let debug = format!("{role:?}");
-    let mut out = String::with_capacity(debug.len() + 4);
-    for (index, ch) in debug.chars().enumerate() {
-        if ch.is_ascii_uppercase() && index > 0 {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
-}
-
-fn entry_for_eid(ctx: &AxContext<'_>, eid: u32) -> Result<PayloadValue, FormaError> {
-    let snapshot = ctx.engine.compact_snapshot();
-    let entry = snapshot
-        .nodes
-        .iter()
-        .find(|e| e.eid == eid)
-        .ok_or_else(|| {
-            denied(format!(
-                "compact anchor `@e{eid}` not found (`{}` of `{}` nodes)",
-                snapshot.selected, snapshot.total_registered
-            ))
-        })?;
-    let mut out = untrusted(format!("@e{} {} \"{}\"", entry.eid, entry.role, entry.name));
-    out.insert("eid".into(), PayloadValue::Num(f64::from(entry.eid)));
-    out.insert(
-        "node_index".into(),
-        PayloadValue::Num(f64::from(entry.node.index)),
-    );
-    out.insert("role".into(), PayloadValue::Str(entry.role.to_string()));
-    out.insert("name".into(), PayloadValue::Str(entry.name.clone()));
-    out.insert(
-        "intent".into(),
-        PayloadValue::Str(
-            match entry.intent {
-                forma_kernel::ActionIntent::Primary => "primary",
-                forma_kernel::ActionIntent::Secondary => "secondary",
-                forma_kernel::ActionIntent::Destructive => "destructive",
-            }
-            .to_string(),
-        ),
-    );
-    out.insert(
-        "states".into(),
-        PayloadValue::Str(format!("{:?}", entry.states)),
-    );
-    out.insert("focusable".into(), PayloadValue::Bool(entry.focusable));
-    // 按节点 DLP 令牌透出(AX-M20):绑定角色 + 生效色 + 令牌/字面来源。
-    if let Some(info) = ctx.engine.node_token_info(entry.node) {
-        let source = if info.color_role.is_some() && ctx.engine.resolved_tokens().is_some() {
-            "token"
-        } else {
-            "literal"
-        };
-        let [r, g, b, a] = info.color_rgba;
-        let mut color = BTreeMap::new();
-        if let Some(role) = info.color_role {
-            color.insert("role".into(), PayloadValue::Str(role_name(role)));
-        }
-        color.insert(
-            "rgba".into(),
-            PayloadValue::Str(format!("#{r:02X}{g:02X}{b:02X}{a:02X}")),
-        );
-        color.insert("source".into(), PayloadValue::Str(source.into()));
-        out.insert("color".into(), PayloadValue::Map(color));
-    }
-    // 文本节点附带对比度实测(规范 L217「APCA 对比度」;AX-M14 单一出口)。
-    if let Some(contrast) = crate::audit::text_contrast(ctx.engine, entry.node) {
-        let mut values = BTreeMap::new();
-        values.insert(
-            "lc".into(),
-            PayloadValue::Num(round_to(f64::from(contrast.lc), 10.0)),
-        );
-        values.insert(
-            "min_lc".into(),
-            PayloadValue::Num(f64::from(contrast.min_lc)),
-        );
-        values.insert(
-            "ratio".into(),
-            PayloadValue::Num(round_to(f64::from(contrast.ratio), 100.0)),
-        );
-        values.insert(
-            "min_ratio".into(),
-            PayloadValue::Num(f64::from(contrast.min_ratio)),
-        );
-        values.insert("pass".into(), PayloadValue::Bool(contrast.passes()));
-        out.insert("contrast".into(), PayloadValue::Map(values));
-    }
-    if let Some(layout) = ctx.engine.cache.final_layout(entry.node) {
-        let mut bounds = BTreeMap::new();
-        bounds.insert(
-            "left".into(),
-            PayloadValue::Num(f64::from(layout.location.x)),
-        );
-        bounds.insert(
-            "top".into(),
-            PayloadValue::Num(f64::from(layout.location.y)),
-        );
-        bounds.insert(
-            "width".into(),
-            PayloadValue::Num(f64::from(layout.size.width)),
-        );
-        bounds.insert(
-            "height".into(),
-            PayloadValue::Num(f64::from(layout.size.height)),
-        );
-        out.insert("bounds".into(), PayloadValue::Map(bounds));
-    }
-    Ok(PayloadValue::Map(out))
-}
-
-fn inspect_tree(
-    server: &mut AxServer,
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let diff_wanted = param_bool(map, "diff");
-    let interactive_only = param_bool(map, "interactive_only");
-    // 下钻(AX-M13,core-engine §7.3):先按全量投影反查节点(与 `@eN` 反查同源),
-    // 再只发布该子树;预算在视图内重算,eid 仍是全局序。下钻不触碰增量状态——
-    // 投影器记录的上一帧必须是全量视图,否则下一帧全量 Diff 会拿子树来比。
-    let scoped = match map.get("root") {
-        Some(PayloadValue::Str(target)) => {
-            let node = node_for_eid(ctx, parse_eid(target)?)?;
-            if ctx.engine.tree.children(node).is_err() {
-                return Err(denied(format!(
-                    "compact anchor `{target}` is detached from the node tree"
-                )));
-            }
-            Some((target.clone(), node))
-        }
-        Some(_) => return Err(denied("`root` must be \"@eN\"")),
-        None => None,
-    };
-    // 增量 Diff 只对全量视图有意义:与 `root` 同现时忽略 `diff`。
-    let diff = diff_wanted && scoped.is_none();
-    let (mut snapshot, diff_text) = match scoped {
-        Some((_, node)) => (
-            forma_kernel::compact::render_compact_from(
-                &ctx.engine.tree,
-                &ctx.engine.ax,
-                Some(node),
-                |node| ctx.engine.hit_rect(node),
-            ),
-            None,
-        ),
-        None => {
-            let projection =
-                server
-                    .projector
-                    .snapshot_from(&ctx.engine.tree, &ctx.engine.ax, None, |node| {
-                        ctx.engine.hit_rect(node)
-                    });
-            let diff_text = match projection.diff.as_ref() {
-                Some(d) if diff && !is_empty(d) => Some(d.render()),
-                _ => None,
-            };
-            (projection.snapshot, diff_text)
-        }
-    };
-    if interactive_only {
-        snapshot.nodes.retain(|e| e.role.is_interactive());
-    }
-    let text = diff_text.clone().unwrap_or_else(|| snapshot.render());
-    let mut out = untrusted(text);
-    out.insert(
-        "node_count".into(),
-        PayloadValue::Num(snapshot.nodes.len() as f64),
-    );
-    out.insert("truncated".into(), PayloadValue::Bool(snapshot.truncated));
-    out.insert(
-        "token_estimate".into(),
-        PayloadValue::Num(f64::from(snapshot.token_estimate())),
-    );
-    out.insert("diff".into(), PayloadValue::Bool(diff_text.is_some()));
-    if let Some((target, _)) = scoped {
-        out.insert("root".into(), PayloadValue::Str(target));
-    }
-    Ok(PayloadValue::Map(out))
-}
-
-fn is_empty(diff: &CompactDiff) -> bool {
-    diff.added.is_empty() && diff.removed.is_empty() && diff.changed.is_empty()
-}
-
-fn inspect_node(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let target = require_str(map, "target")?;
-    entry_for_eid(ctx, parse_eid(target)?)
-}
-
-fn node_center(ctx: &AxContext<'_>, eid: u32) -> Result<Point<f32>, FormaError> {
-    let snapshot = ctx.engine.compact_snapshot();
-    let entry = snapshot
-        .nodes
-        .iter()
-        .find(|e| e.eid == eid)
-        .ok_or_else(|| denied(format!("compact anchor `@e{eid}` not found")))?;
-    let layout = ctx.engine.cache.final_layout(entry.node).ok_or_else(|| {
-        denied(format!(
-            "no layout for `@e{eid}`; tick once before dispatching"
-        ))
-    })?;
-    Ok(Point {
-        x: layout.location.x + layout.size.width / 2.0,
-        y: layout.location.y + layout.size.height / 2.0,
-    })
-}
-
-fn dispatch_input(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let kind = require_str(map, "kind")?;
-    let event_type = match kind {
-        "click" => EventType::Click,
-        "pointer_down" => EventType::PointerDown,
-        "pointer_up" => EventType::PointerUp,
-        "pointer_move" => EventType::PointerMove,
-        "wheel" => EventType::Wheel,
-        "key_down" => EventType::KeyDown,
-        "key_up" => EventType::KeyUp,
-        "input" => EventType::Input,
-        other => return Err(denied(format!("unknown input kind `{other}`"))),
-    };
-    let is_pointer = matches!(
-        event_type,
-        EventType::Click
-            | EventType::PointerDown
-            | EventType::PointerUp
-            | EventType::PointerMove
-            | EventType::Wheel
-    );
-    let at = if let Some(value) = map.get("at") {
-        parse_point(value)?
-    } else if let Some(target) = param_str(map, "target") {
-        node_center(ctx, parse_eid(target)?)?
-    } else if is_pointer {
-        return Err(denied("pointer input requires `at` or `target`"));
-    } else {
-        // 键盘/输入类由引擎落焦点,坐标不参与命中(详设 §4)。
-        Point { x: 0.0, y: 0.0 }
-    };
-    let is_key = matches!(event_type, EventType::KeyDown | EventType::KeyUp);
-    // AX-M15:键位透传——`key_down`/`key_up` 必须带 `key`,其余 kind 忽略键位参数。
-    let key = if is_key {
-        let name = require_str(map, "key")?;
-        Some(parse_key(name).ok_or_else(|| denied(format!("unknown key `{name}`")))?)
-    } else {
-        None
-    };
-    let shift = is_key && param_bool(map, "shift");
-    // AX-M15:`input` 把文本送进焦点文本节点,与 `forma-shell` 的 `ShellEvent::TextInput`
-    // 同一个引擎入口;没有焦点文本节点时不是错误,只是没有落字。
-    let mut applied = false;
-    if event_type == EventType::Input {
-        let text = require_str(map, "text")?;
-        if text.is_empty() {
-            return Err(denied("`text` must be a non-empty string for input"));
-        }
-        applied = ctx.engine.insert_text_to_focus(text);
-    }
-    let input = EngineInput {
-        event_type,
-        source: InputSource::Agent,
-        at,
-        delta: 0.0,
-        key,
-        shift,
-    };
-    let report = ctx.engine.tick_with_inputs(ctx.graph, ctx.root, &[input])?;
-    let mut out = BTreeMap::new();
-    out.insert("frame".into(), PayloadValue::Num(report.frame as f64));
-    out.insert(
-        "passes".into(),
-        PayloadValue::Num(f64::from(report.layout_passes)),
-    );
-    out.insert("executed".into(), PayloadValue::Bool(true));
-    // EI-07 在 P0 拦截的默认键盘激活次数:没有它,Agent 分不清「Enter 被吞」与「没挂监听器」。
-    out.insert(
-        "blocked_actions".into(),
-        PayloadValue::Num(f64::from(report.blocked_actions)),
-    );
-    if event_type == EventType::Input {
-        out.insert("applied".into(), PayloadValue::Bool(applied));
-    }
-    Ok(PayloadValue::Map(out))
-}
-
-fn invoke_agent_action(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let action = require_str(map, "action")?;
-    let call_payload = map.get("payload").cloned().unwrap_or(PayloadValue::Null);
-    let spec = ctx
-        .actions
-        .describe(action)
-        .ok_or_else(|| denied(format!("action `{action}` is not registered")))?;
-    let mut out = BTreeMap::new();
-    if spec.risk.requires_hitl() {
-        let id = ctx.hitl.request_approval(action)?;
-        out.insert("approval_required".into(), PayloadValue::Bool(true));
-        out.insert("request_id".into(), PayloadValue::Num(id.0 as f64));
-        out.insert("action".into(), PayloadValue::Str(action.into()));
-        out.insert(
-            "boundary".into(),
-            PayloadValue::Str(UI_STATE_BOUNDARY.into()),
-        );
-    } else {
-        let result = ctx.actions.invoke(action, &call_payload)?;
-        out.insert("executed".into(), PayloadValue::Bool(true));
-        out.insert("action".into(), PayloadValue::Str(action.into()));
-        out.insert("result".into(), result);
-    }
-    Ok(PayloadValue::Map(out))
-}
-
-/// `until="springs_settled"` 的单步步长(规范示例 `ms=16`)。
-const SETTLE_STEP_NS: u64 = 16_000_000;
-
-/// `until="springs_settled"` 的步数上限(16 ms × 1024 ≈ 16.4 s):到上限仍未静止时
-/// 停步并如实返回 `truncated: true`,不报错。
-const MAX_SETTLE_STEPS: u32 = 1024;
-
-/// 把 `ms`/`ns` 参数读成非负有限的纳秒数。
-fn duration_ns(value: Option<&PayloadValue>, name: &str) -> Result<Option<u64>, FormaError> {
-    match value {
-        None => Ok(None),
-        Some(PayloadValue::Num(n)) if *n >= 0.0 && n.is_finite() => {
-            let ns = if name == "ms" { n * 1_000_000.0 } else { *n };
-            Ok(Some(ns as u64))
-        }
-        Some(_) => Err(denied(format!(
-            "`{name}` must be a non-negative finite number"
-        ))),
-    }
-}
-
-/// `advance_clock` 实现:每步 = 拨虚拟时钟 + 推进动效 + 跑一帧。
-///
-/// 只拨时钟不推动效时弹簧纹丝不动(动效只经 `FrameEngine::step_motion` 推进),
-/// 等于静默空操作——所以三者必须同步(AX-M16 §3.2)。
-fn advance_clock(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let single_ns = match (
-        duration_ns(map.get("ms"), "ms")?,
-        duration_ns(map.get("ns"), "ns")?,
-    ) {
-        (Some(_), Some(_)) => return Err(denied("pass either `ms` or `ns`, not both")),
-        (ms, ns) => ms.or(ns),
-    };
-    let until = match param_str(map, "until") {
-        None => None,
-        Some("springs_settled") => Some(()),
-        Some(other) => {
-            return Err(denied(format!(
-                "unknown `until` `{other}` (expected `springs_settled`)"
-            )));
-        }
-    };
-    let (step_ns, max_steps) = match (single_ns, until) {
-        (Some(ns), None) => (ns, 1),
-        (None, Some(())) => (SETTLE_STEP_NS, MAX_SETTLE_STEPS),
-        (Some(_), Some(_)) => {
-            return Err(denied("pass either `ms`/`ns` or `until`, not both"));
-        }
-        (None, None) => {
-            return Err(denied(
-                "missing `ms` (non-negative number) or `until: \"springs_settled\"`",
-            ));
-        }
-    };
-    let mut frames = 0_u32;
-    let mut settled = false;
-    while frames < max_steps {
-        ctx.engine.clock.advance_ns(step_ns);
-        ctx.engine.step_motion(step_ns as f32 / 1_000_000_000.0);
-        ctx.engine.tick(ctx.graph, ctx.root)?;
-        frames += 1;
-        if !ctx.engine.motion_active() {
-            settled = true;
-            break;
-        }
-    }
-    let now = ctx.engine.clock.now_ns();
-    let mut out = BTreeMap::new();
-    out.insert("now_ns".into(), PayloadValue::Num(now as f64));
-    let advanced_ns = u64::from(frames) * step_ns;
-    out.insert("advanced_ns".into(), PayloadValue::Num(advanced_ns as f64));
-    out.insert(
-        "advanced_ms".into(),
-        PayloadValue::Num(advanced_ns as f64 / 1_000_000.0),
-    );
-    out.insert("frames".into(), PayloadValue::Num(f64::from(frames)));
-    out.insert("settled".into(), PayloadValue::Bool(settled));
-    out.insert(
-        "truncated".into(),
-        PayloadValue::Bool(until.is_some() && !settled),
-    );
-    Ok(PayloadValue::Map(out))
-}
-
-/// 耗时摘要(ns):`last` / `mean` / `max`,`p99` 仅在有样本时输出。
-fn ns_summary(last: u64, mean: u64, max: u64, p99: Option<u64>) -> PayloadValue {
-    let mut out = BTreeMap::new();
-    out.insert("last".into(), PayloadValue::Num(last as f64));
-    out.insert("mean".into(), PayloadValue::Num(mean as f64));
-    out.insert("max".into(), PayloadValue::Num(max as f64));
-    if let Some(p99) = p99 {
-        out.insert("p99".into(), PayloadValue::Num(p99 as f64));
-    }
-    PayloadValue::Map(out)
-}
-
-/// 直方图桶上界列表(最后一个为开放桶的下界)。
-fn bucket_bounds(bounds: &[u64; 7]) -> PayloadValue {
-    PayloadValue::List(
-        bounds
-            .iter()
-            .map(|bound| PayloadValue::Num(*bound as f64))
-            .collect(),
-    )
-}
-
-/// 直方图各桶帧数列表。
-fn bucket_counts(counts: &[u32; TELEMETRY_BUCKET_COUNT]) -> PayloadValue {
-    PayloadValue::List(
-        counts
-            .iter()
-            .map(|count| PayloadValue::Num(f64::from(*count)))
-            .collect(),
-    )
-}
-
-/// 一级文本缓存的命中/未中与命中率(无查询时省略命中率)。
-fn cache_rate(hits: u64, misses: u64) -> PayloadValue {
-    let rate = CacheRate::new(hits, misses);
-    let mut out = BTreeMap::new();
-    out.insert("hits".into(), PayloadValue::Num(hits as f64));
-    out.insert("misses".into(), PayloadValue::Num(misses as f64));
-    if let Some(hit_rate) = rate.hit_rate() {
-        out.insert("hit_rate".into(), PayloadValue::Num(f64::from(hit_rate)));
-    }
-    PayloadValue::Map(out)
-}
-
-/// `forma/query_telemetry`:帧遥测(只读;AX-M18)。
-///
-/// 既有帧/树/视口信息保持不变,另回:P0–P7 相位耗时(末帧/均值/峰值)与
-/// 直方图、整帧耗时与 P99、L1/L2 文本缓存命中率、内存水位。
-/// 耗时来自引擎注入的观测时钟,与确定性时钟无关;显存水位待 GPU 后端,恒为 `null`。
-/// 进程常驻内存(字节);`None` = 平台不支持。
-///
-/// 与 `forma-cli` bench 红线的 `resident_bytes()` 同口径(Linux
-/// `/proc/self/smaps_rollup` 的 `Rss:` 行,已含页大小);其他平台没有 std
-/// 接口且红线禁 `unsafe`,返回 `None`(AX-M21)。
-fn resident_bytes() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
-    parse_rss_bytes(&text)
-}
-
-// 纯解析器独立成函数:两次读 smaps_rollup 之间 RSS 会漂移
-// (容器内实测出现过 0.5% 级抖动),等值断言天然竞态,只能测解析本身。
-fn parse_rss_bytes(text: &str) -> Option<u64> {
-    let rss_line = text.lines().find(|line| line.starts_with("Rss:"))?;
-    let kib: u64 = rss_line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
-}
-
-fn query_telemetry(ctx: &mut AxContext<'_>) -> Result<PayloadValue, FormaError> {
-    let mut out = BTreeMap::new();
-    let report = ctx.engine.last_report.as_ref();
-    out.insert(
-        "frame".into(),
-        PayloadValue::Num(report.map_or(0.0, |r| r.frame as f64)),
-    );
-    out.insert(
-        "layout_passes".into(),
-        PayloadValue::Num(report.map_or(0.0, |r| f64::from(r.layout_passes))),
-    );
-    out.insert(
-        "compact_rendered_bytes".into(),
-        PayloadValue::Num(report.map_or(0.0, |r| r.compact_rendered.len() as f64)),
-    );
-    out.insert(
-        "compact_diff_present".into(),
-        PayloadValue::Bool(report.is_some_and(|r| r.compact_diff.is_some())),
-    );
-    out.insert(
-        "now_ns".into(),
-        PayloadValue::Num(ctx.engine.clock.now_ns() as f64),
-    );
-    out.insert(
-        "ax_entries".into(),
-        PayloadValue::Num(ctx.engine.ax.entries().count() as f64),
-    );
-    out.insert(
-        "node_count".into(),
-        PayloadValue::Num(f64::from(count_nodes(&ctx.engine.tree, ctx.root))),
-    );
-    let mut viewport = BTreeMap::new();
-    viewport.insert(
-        "width".into(),
-        PayloadValue::Num(f64::from(ctx.engine.viewport.width)),
-    );
-    viewport.insert(
-        "height".into(),
-        PayloadValue::Num(f64::from(ctx.engine.viewport.height)),
-    );
-    out.insert("viewport".into(), PayloadValue::Map(viewport));
-
-    // 进程常驻内存(AX-M21):与 bench 红线的 forma_cli::resident_bytes 同口径
-    // (Linux /proc/self/smaps_rollup;两处注释互指)。None = 平台不支持 std 读法。
-    let rss = resident_bytes();
-    out.insert(
-        "rss_bytes".into(),
-        rss.map(|b| PayloadValue::Num(b as f64))
-            .unwrap_or(PayloadValue::Null),
-    );
-    out.insert("rss_supported".into(), PayloadValue::Bool(rss.is_some()));
-
-    let stats = ctx.engine.telemetry();
-    let frames = stats.frames();
-    out.insert("frames".into(), PayloadValue::Num(frames as f64));
-    out.insert(
-        "frame_ns".into(),
-        ns_summary(
-            stats.frame_last_ns(),
-            stats.frame_mean_ns(),
-            stats.frame_max_ns(),
-            (frames > 0).then_some(stats.frame_p99_ns()),
-        ),
-    );
-    out.insert(
-        "frame_buckets_ns".into(),
-        bucket_bounds(&FRAME_BUCKET_BOUNDS_NS),
-    );
-    out.insert(
-        "frame_histogram".into(),
-        bucket_counts(&stats.frame_bucket_counts()),
-    );
-    let mut phase_ns = BTreeMap::new();
-    let mut phase_histogram = BTreeMap::new();
-    let mut phase_names = Vec::new();
-    for phase in FramePhase::all() {
-        let key = format!("P{}", phase.index());
-        phase_ns.insert(
-            key.clone(),
-            ns_summary(
-                stats.last_ns(phase),
-                stats.mean_ns(phase),
-                stats.max_ns(phase),
-                None,
-            ),
-        );
-        phase_histogram.insert(key, bucket_counts(&stats.bucket_counts(phase)));
-        phase_names.push(PayloadValue::Str(phase.name().to_owned()));
-    }
-    out.insert("phase_ns".into(), PayloadValue::Map(phase_ns));
-    out.insert(
-        "phase_buckets_ns".into(),
-        bucket_bounds(&PHASE_BUCKET_BOUNDS_NS),
-    );
-    out.insert("phase_histogram".into(), PayloadValue::Map(phase_histogram));
-    out.insert("phase_names".into(), PayloadValue::List(phase_names));
-
-    let cache = ctx.engine.text.cache_stats();
-    let mut text_cache = BTreeMap::new();
-    text_cache.insert(
-        "shape".into(),
-        cache_rate(cache.shape_hits, cache.shape_misses),
-    );
-    text_cache.insert(
-        "line_break".into(),
-        cache_rate(cache.break_hits, cache.break_misses),
-    );
-    out.insert("text_cache".into(), PayloadValue::Map(text_cache));
-
-    let memory = ctx.engine.memory_watermark();
-    let mut watermark = BTreeMap::new();
-    watermark.insert(
-        "backend".into(),
-        PayloadValue::Str(backend_name(memory.backend).to_owned()),
-    );
-    watermark.insert(
-        "pixel_buffer_bytes".into(),
-        PayloadValue::Num(memory.pixel_buffer_bytes as f64),
-    );
-    watermark.insert(
-        "retained_scene_bytes".into(),
-        PayloadValue::Num(memory.retained_scene_bytes as f64),
-    );
-    // 显存水位依赖 GPU 后端(ADR-003 现状为 CPU 离屏),以 null 明示缺测。
-    watermark.insert("gpu_bytes".into(), PayloadValue::Null);
-    out.insert("memory".into(), PayloadValue::Map(watermark));
-    Ok(PayloadValue::Map(out))
-}
-
-/// 后端类别的小写标识(与 `BackendKind` 的 Debug 名一一对应,便于 Agent 比较)。
-fn backend_name(kind: BackendKind) -> &'static str {
-    match kind {
-        BackendKind::WgpuGpu => "wgpu_gpu",
-        BackendKind::VelloCpuHeadless => "vello_cpu_headless",
-        BackendKind::Custom => "custom",
-    }
-}
-
-/// `forma/audit_ergonomics`:人体工学体检(EI-01/02/03/04/08,只读)。
-fn audit_ergonomics(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let min_target = match payload {
-        PayloadValue::Map(map) => match map.get("min_target_px") {
-            Some(PayloadValue::Num(v)) if v.is_finite() && *v > 0.0 => *v as f32,
-            Some(_) => {
-                return Err(FormaError::CapabilityDenied {
-                    extension: "forma/audit_ergonomics".into(),
-                    reason: "min_target_px 必须是正数".into(),
-                });
-            }
-            None => default_min_target(ctx.engine),
-        },
-        _ => {
-            return Err(FormaError::CapabilityDenied {
-                extension: "forma/audit_ergonomics".into(),
-                reason: "payload 必须是对象".into(),
-            });
-        }
-    };
-    let report = crate::audit::audit_with(ctx.engine, min_target);
-    let mut out = BTreeMap::new();
-    out.insert(
-        "checked".into(),
-        PayloadValue::Num(f64::from(report.checked)),
-    );
-    out.insert(
-        "violations".into(),
-        PayloadValue::Str(report.violations_json()),
-    );
-    Ok(PayloadValue::Map(out))
-}
-
-/// 未显式传 `min_target_px` 时的热区下限(AX-M17 详设 §2.4):跟随环境主指针。
-///
-/// Coarse → 48dp(EI-01 触控下限),其余 → 24px;唯一来源是设计层常量。
-fn default_min_target(engine: &FrameEngine) -> f32 {
-    let floor_dp = match engine.adaptive_environment().primary_pointer {
-        PointerPrecision::Coarse => COARSE_MIN_HIT_DP,
-        PointerPrecision::Fine | PointerPrecision::None => FINE_MIN_HIT_DP,
-    };
-    f32::from(floor_dp)
-}
-
-/// `set_adaptive_env` 接受的字段(AX-M17 详设 §2.3);此外一律拒绝,防静默空操作。
-const ENV_FIELDS: [&str; 7] = [
-    "window_size",
-    "pointer",
-    "text_scale",
-    "contrast_mode",
-    "glass_opacity",
-    "reduced_motion",
-    "dlp",
-];
-
-fn env_fields_hint() -> &'static str {
-    "window_size, pointer, text_scale, contrast_mode, glass_opacity, reduced_motion, dlp"
-}
-
-/// 取有限数值入参;缺失或非数值、非有限 → CapabilityDenied(「错误即 Prompt」)。
-fn env_number(value: Option<&PayloadValue>, field: &str) -> Result<f32, FormaError> {
-    match value {
-        Some(PayloadValue::Num(v)) if v.is_finite() => Ok(*v as f32),
-        Some(_) => Err(denied(format!(
-            "`{field}` must be a finite number (got {})",
-            env_fields_hint()
-        ))),
-        None => Err(denied(format!("missing `{field}`"))),
-    }
-}
-
-/// 指针精度的入参名。
-fn parse_pointer(value: &PayloadValue) -> Result<PointerPrecision, FormaError> {
-    match value {
-        PayloadValue::Str(name) => match name.as_str() {
-            "fine" => Ok(PointerPrecision::Fine),
-            "coarse" => Ok(PointerPrecision::Coarse),
-            "none" => Ok(PointerPrecision::None),
-            other => Err(denied(format!(
-                "unknown pointer `{other}` (expected fine|coarse|none)"
-            ))),
-        },
-        _ => Err(denied("`pointer` must be a string: fine|coarse|none")),
-    }
-}
-
-/// 对比度模式的入参名。
-fn parse_contrast_mode(value: &PayloadValue) -> Result<ContrastMode, FormaError> {
-    match value {
-        PayloadValue::Str(name) => match name.as_str() {
-            "standard" => Ok(ContrastMode::Standard),
-            "high" => Ok(ContrastMode::High),
-            "forced_colors" => Ok(ContrastMode::ForcedColors),
-            other => Err(denied(format!(
-                "unknown contrast_mode `{other}` (expected standard|high|forced_colors)"
-            ))),
-        },
-        _ => Err(denied(
-            "`contrast_mode` must be a string: standard|high|forced_colors",
-        )),
-    }
-}
-
-/// 指针精度的回报名(与入参同名)。
-fn pointer_name(pointer: PointerPrecision) -> &'static str {
-    match pointer {
-        PointerPrecision::Fine => "fine",
-        PointerPrecision::Coarse => "coarse",
-        PointerPrecision::None => "none",
-    }
-}
-
-/// 对比度模式的回报名(与入参同名)。
-fn contrast_mode_name(mode: ContrastMode) -> &'static str {
-    match mode {
-        ContrastMode::Standard => "standard",
-        ContrastMode::High => "high",
-        ContrastMode::ForcedColors => "forced_colors",
-    }
-}
-
-/// 环境 → 回报对象(字段名与入参同名,原样可回传还原)。
-fn environment_payload(env: &AdaptiveEnvironment) -> PayloadValue {
-    PayloadValue::Map(BTreeMap::from([
-        (
-            "platform".to_string(),
-            PayloadValue::Str(env.platform.clone()),
-        ),
-        ("dlp".to_string(), PayloadValue::Str(env.dlp.clone())),
-        (
-            "pointer".to_string(),
-            PayloadValue::Str(pointer_name(env.primary_pointer).to_string()),
-        ),
-        (
-            "text_scale".to_string(),
-            PayloadValue::Num(f64::from(env.text_scale)),
-        ),
-        (
-            "contrast_mode".to_string(),
-            PayloadValue::Str(contrast_mode_name(env.contrast_mode).to_string()),
-        ),
-        (
-            "reduced_motion".to_string(),
-            PayloadValue::Bool(env.reduced_motion),
-        ),
-        (
-            "glass_opacity".to_string(),
-            PayloadValue::Num(f64::from(env.glass_opacity)),
-        ),
-    ]))
-}
-
-/// 用环境与当前窗口宽度拼出设计层 `resolve` 的输入(其余轴取设计层默认)。
-fn environment_input(env: &AdaptiveEnvironment, window_width: f32) -> EnvironmentInput {
-    EnvironmentInput {
-        window_width_dp: window_width.max(0.0) as u32,
-        pointer: env.primary_pointer,
-        text_scale: env.text_scale,
-        contrast: env.contrast_mode,
-        reduced_motion: env.reduced_motion,
-        glass_opacity: env.glass_opacity,
-        ..EnvironmentInput::default()
-    }
-}
-
-/// `forma/set_adaptive_env`(AX-M17 详设 §2.3):偏更新自适应环境并发布一帧。
-///
-/// 同时按新环境重解析设计令牌集(E-M8 详设 §2.5):绑定角色的节点随令牌集取色,
-/// 字面色不动;`tokens.changed` 报告令牌集是否与此前不同。
-///
-/// 逐字段校验,**任一非法整条拒绝且引擎不变**;全部通过才写视口与环境,
-/// 再 `tick` 一帧让重排与重新塑形立即发生。返回 `previous` 供调用方按原值还原。
-fn set_adaptive_env(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    for key in map.keys() {
-        if !ENV_FIELDS.contains(&key.as_str()) {
-            return Err(denied(format!(
-                "unknown field `{key}` (expected one of {})",
-                env_fields_hint()
-            )));
-        }
-    }
-    if map.is_empty() {
-        return Err(denied(format!(
-            "pass at least one of {}",
-            env_fields_hint()
-        )));
-    }
-    let previous = ctx.engine.adaptive_environment();
-    let mut next = previous.clone();
-    let mut window = None;
-    if let Some(value) = map.get("window_size") {
-        let PayloadValue::Map(size) = value else {
-            return Err(denied(
-                "`window_size` must be an object with numeric `width` and `height`",
-            ));
-        };
-        let width = env_number(size.get("width"), "window_size.width")?;
-        let height = env_number(size.get("height"), "window_size.height")?;
-        if width <= 0.0 || height <= 0.0 {
-            return Err(denied("`window_size` must be positive"));
-        }
-        window = Some(Size { width, height });
-    }
-    if let Some(value) = map.get("pointer") {
-        next.primary_pointer = parse_pointer(value)?;
-    }
-    if let Some(value) = map.get("text_scale") {
-        next.text_scale = env_number(Some(value), "text_scale")?;
-    }
-    if let Some(value) = map.get("contrast_mode") {
-        next.contrast_mode = parse_contrast_mode(value)?;
-    }
-    if let Some(value) = map.get("glass_opacity") {
-        next.glass_opacity = env_number(Some(value), "glass_opacity")?;
-    }
-    if let Some(value) = map.get("reduced_motion") {
-        let PayloadValue::Bool(flag) = value else {
-            return Err(denied("`reduced_motion` must be a boolean"));
-        };
-        next.reduced_motion = *flag;
-    }
-    if let Some(value) = map.get("dlp") {
-        let PayloadValue::Str(dlp) = value else {
-            return Err(denied("`dlp` must be a non-empty string"));
-        };
-        if dlp.trim().is_empty() {
-            return Err(denied("`dlp` must be a non-empty string"));
-        }
-        next.dlp = dlp.clone();
-    }
-    // 校验到此全部通过:下面才开始写引擎(任一失败都不会走到这里)。
-    if let Err(err) = next.validate() {
-        return Err(denied(format!(
-            "invalid adaptive environment ({err}); nothing was applied"
-        )));
-    }
-    if let Some(window) = window {
-        ctx.engine.set_viewport(window)?;
-    }
-    ctx.engine.set_adaptive_environment(next.clone())?;
-    // E-M9:档位可能随环境变化,已绑表面按新档位重解析材质(角色不变)。
-    {
-        let new_tier = material_tier(&next);
-        let roles: Vec<(forma_kernel::NodeId, forma_kernel::SurfaceRole)> = ctx
-            .engine
-            .surface_roles
-            .iter()
-            .map(|(node, role)| (*node, *role))
-            .collect();
-        for (node, role) in roles {
-            let design_role = match role {
-                forma_kernel::SurfaceRole::Canvas => forma_design::SurfaceRole::Canvas,
-                forma_kernel::SurfaceRole::Elevated => forma_design::SurfaceRole::Elevated,
-                forma_kernel::SurfaceRole::Chrome => forma_design::SurfaceRole::Chrome,
-                forma_kernel::SurfaceRole::Transient => forma_design::SurfaceRole::Transient,
-                forma_kernel::SurfaceRole::Scrim => forma_design::SurfaceRole::Scrim,
-            };
-            let material = resolve_material(
-                dlp::pack(next.dlp.as_str()).unwrap_or(&DefaultPack),
-                design_role,
-                new_tier,
-            );
-            ctx.engine.bind_surface_material(node, Some(material));
-        }
-    }
-    let tier = material_tier(&next);
-    let tokens = resolve_tokens(dlp::pack(next.dlp.as_str()).unwrap_or(&DefaultPack), tier);
-    // 首次注入(此前为空)也算变化:已绑角色的节点会从字面色切到令牌色。
-    let tokens_changed = ctx.engine.resolved_tokens() != Some(tokens);
-    ctx.engine.set_resolved_tokens(tokens);
-    let report = ctx.engine.tick(ctx.graph, ctx.root)?;
-    let viewport = ctx.engine.viewport;
-    let resolution = resolve_environment(&environment_input(&next, viewport.width));
-    let relayout = report.layout_passes > 0;
-    let mut out = untrusted(format!(
-        "adaptive env applied: pointer={}, text_scale={:.2}, contrast_mode={}, glass_opacity={:.2}, \
-reduced_motion={}, dlp={:?}; window={}x{}; relayout={relayout}; resolved: size_class={:?}, \
-min_hit_target_dp={}, min_hit_gap_dp={}, motion_ms={}, material_tier={:?}, \
-navigation_mode={:?}, dlp_id={}",
-        pointer_name(next.primary_pointer),
-        next.text_scale,
-        contrast_mode_name(next.contrast_mode),
-        next.glass_opacity,
-        next.reduced_motion,
-        next.dlp,
-        viewport.width,
-        viewport.height,
-        resolution.size_class,
-        resolution.min_hit_target_dp,
-        resolution.min_hit_gap_dp,
-        resolution.motion_ms,
-        resolution.material_tier,
-        resolution.navigation_mode,
-        resolution.dlp_id,
-    ));
-    out.insert("environment".to_string(), environment_payload(&next));
-    out.insert("previous".to_string(), environment_payload(&previous));
-    out.insert(
-        "tokens".to_string(),
-        PayloadValue::Map(BTreeMap::from([
-            (
-                "material_tier".to_string(),
-                PayloadValue::Str(format!("{tier:?}")),
-            ),
-            (
-                "surface_border_width".to_string(),
-                PayloadValue::Num(f64::from(
-                    ctx.engine
-                        .resolved_tokens()
-                        .map_or(0, |tokens| tokens.surface_border_width),
-                )),
-            ),
-            ("changed".to_string(), PayloadValue::Bool(tokens_changed)),
-        ])),
-    );
-    out.insert(
-        "resolution".to_string(),
-        PayloadValue::Map(BTreeMap::from([
-            (
-                "size_class".to_string(),
-                PayloadValue::Str(format!("{:?}", resolution.size_class)),
-            ),
-            (
-                "min_hit_target_dp".to_string(),
-                PayloadValue::Num(f64::from(resolution.min_hit_target_dp)),
-            ),
-            (
-                "min_hit_gap_dp".to_string(),
-                PayloadValue::Num(f64::from(resolution.min_hit_gap_dp)),
-            ),
-            (
-                "motion_ms".to_string(),
-                PayloadValue::Num(f64::from(resolution.motion_ms)),
-            ),
-            (
-                "material_tier".to_string(),
-                PayloadValue::Str(format!("{:?}", resolution.material_tier)),
-            ),
-            (
-                "navigation_mode".to_string(),
-                PayloadValue::Str(format!("{:?}", resolution.navigation_mode)),
-            ),
-            (
-                "content_clamp".to_string(),
-                PayloadValue::Bool(resolution.content_clamp),
-            ),
-            (
-                "dlp_id".to_string(),
-                PayloadValue::Str(resolution.dlp_id.to_string()),
-            ),
-        ])),
-    );
-    out.insert(
-        "viewport".to_string(),
-        PayloadValue::Map(BTreeMap::from([
-            (
-                "width".to_string(),
-                PayloadValue::Num(f64::from(viewport.width)),
-            ),
-            (
-                "height".to_string(),
-                PayloadValue::Num(f64::from(viewport.height)),
-            ),
-        ])),
-    );
-    out.insert("relayout".to_string(), PayloadValue::Bool(relayout));
-    Ok(PayloadValue::Map(out))
-}
-
-/// `capture_frame` 的请求参数(AX-M14 详设 §3.1)。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct CaptureRequest {
-    /// `region="@eN"`:只裁剪该锚点的命中盒及其四周。
-    region: Option<u32>,
-    /// 请求了 `overlay=hit_rects`。
-    hit_rects: bool,
-    /// 请求了 `overlay=apca`。
-    apca: bool,
-}
-
-impl CaptureRequest {
-    /// 解析并校验参数;错误消息即修复提示(详设 §3.6)。
-    fn parse(map: &BTreeMap<String, PayloadValue>) -> Result<Self, FormaError> {
-        let mut request = Self::default();
-        match map.get("region") {
-            None => {}
-            Some(PayloadValue::Str(region)) => {
-                request.region = Some(
-                    region
-                        .strip_prefix("@e")
-                        .and_then(|n| n.parse::<u32>().ok())
-                        .ok_or_else(|| {
-                            denied(format!("invalid `region` `{region}` (expected `@eN`)"))
-                        })?,
-                );
-            }
-            Some(_) => return Err(denied("`region` must be \"@eN\"")),
-        }
-        match map.get("overlay") {
-            None => {}
-            Some(PayloadValue::Str(overlay)) => {
-                for token in overlay.split(',').map(str::trim) {
-                    match token {
-                        "" => {}
-                        "hit_rects" => request.hit_rects = true,
-                        "apca" => request.apca = true,
-                        other => {
-                            return Err(denied(format!(
-                                "unknown overlay `{other}` (expected hit_rects, apca)"
-                            )));
-                        }
-                    }
-                }
-            }
-            Some(_) => return Err(denied("`overlay` must be a string")),
-        }
-        match map.get("format") {
-            None => {}
-            Some(PayloadValue::Str(format)) if format == "png" => {}
-            Some(_) => return Err(denied("`format` supports png only")),
-        }
-        Ok(request)
-    }
-}
-
-/// 局部裁剪四周的外扩像素(详设 §3.2;与 EI-01 最小间距 8dp 同量级)。
-const CAPTURE_REGION_PADDING_PX: i32 = 8;
-/// 摘要里 `apca` 的条数上限(详设 §3.5)。
-const CAPTURE_SUMMARY_MAX_ITEMS: usize = 8;
-
-/// 局部裁剪区(视口坐标)。
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct CropRect {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-}
-
-impl CropRect {
-    /// 视口坐标矩形是否与裁剪区相交。
-    fn intersects(&self, rect: [i32; 4]) -> bool {
-        let [x, y, w, h] = rect;
-        x < self.x + self.width && x + w > self.x && y < self.y + self.height && y + h > self.y
-    }
-}
-
-/// 一条文本对比度标注(矩形为视口坐标)。
-#[derive(Debug, Clone, PartialEq)]
-struct ApcaMark {
-    /// 文本叶子。
-    node: NodeId,
-    /// 叶子矩形的裁剪区局部坐标。
-    rect: [i32; 4],
-    /// 最近的已发布祖先锚点。
-    anchor: Option<u32>,
-    /// 叶子文本的前 12 个字符。
-    text: String,
-    /// 对比度实测。
-    contrast: crate::audit::TextContrast,
-}
-
-/// `region="@eN"` 的裁剪区:命中盒四周外扩后与视口求交;交集为空即拒绝,
-/// 不回退成整帧(回退会让调用方误以为拿到的是局部图)。
-fn crop_rect(engine: &FrameEngine, node: NodeId, eid: u32) -> Result<CropRect, FormaError> {
-    let viewport_width = i32::from(engine.viewport.width.max(1.0) as u16);
-    let viewport_height = i32::from(engine.viewport.height.max(1.0) as u16);
-    engine
-        .hit_rect(node)
-        .map(|[x, y, w, h]| {
-            let left = (x - CAPTURE_REGION_PADDING_PX).clamp(0, viewport_width);
-            let top = (y - CAPTURE_REGION_PADDING_PX).clamp(0, viewport_height);
-            let right = (x + w + CAPTURE_REGION_PADDING_PX).clamp(0, viewport_width);
-            let bottom = (y + h + CAPTURE_REGION_PADDING_PX).clamp(0, viewport_height);
-            CropRect {
-                x: left,
-                y: top,
-                width: right - left,
-                height: bottom - top,
-            }
-        })
-        .filter(|crop| crop.width > 0 && crop.height > 0)
-        .ok_or_else(|| denied(format!("`region` `@e{eid}` is outside the viewport")))
-}
-
-/// 文本叶子最近的已发布锚点(逐级向上找)。
-fn nearest_anchor(snapshot: &CompactSnapshot, tree: &NodeArena, node: NodeId) -> Option<u32> {
-    let mut current = tree.parent(node).ok().flatten();
-    while let Some(parent) = current {
-        if let Some(entry) = snapshot.nodes.iter().find(|entry| entry.node == parent) {
-            return Some(entry.eid);
-        }
-        current = tree.parent(parent).ok().flatten();
-    }
-    None
-}
-
-/// 光栅化前就能确定的文本叶子候选(矩形为视口坐标,已按裁剪区过滤)。
-struct ApcaCandidate {
-    /// 文本叶子。
-    node: NodeId,
-    /// 叶子矩形。
-    rect: [i32; 4],
-    /// 最近的已发布祖先锚点。
-    anchor: Option<u32>,
-    /// 叶子文本的前 12 个字符。
-    text: String,
-    /// 叶子文字色。
-    text_color: [u8; 4],
-}
-
-/// 裁剪区内带文字色的文本叶子候选(详设 §3.7:候选在光栅化前收集)。
-fn apca_candidates(ctx: &AxContext<'_>, crop: Option<CropRect>) -> Vec<ApcaCandidate> {
-    let snapshot = ctx.engine.compact_snapshot();
-    let mut candidates: Vec<ApcaCandidate> = Vec::new();
-    for (&node, leaf) in ctx.engine.leaf_texts.iter() {
-        if leaf.content.is_empty() {
-            continue;
-        }
-        let Some(text_color) = ctx.engine.node_color(node) else {
-            continue;
-        };
-        let Some(rect) = ctx.engine.hit_rect(node) else {
-            continue;
-        };
-        if crop.is_some_and(|crop| !crop.intersects(rect)) {
-            continue;
-        }
-        candidates.push(ApcaCandidate {
-            node,
-            rect,
-            anchor: nearest_anchor(&snapshot, &ctx.engine.tree, node),
-            text: leaf.content.chars().take(12).collect(),
-            text_color,
-        });
-    }
-    candidates
-}
-
-/// 回读后逐候选定底色并算对比度(详设 §3.7):先采样叶子矩形内合成后的真实像素;
-/// 采样不足时回退到最近带色祖先;两者都取不到底色(文字悬空)则不出标注。
-/// 失败项排前,组内按节点序。
-fn resolve_apca_marks(
-    engine: &FrameEngine,
-    buffer: &PixelBuffer,
-    crop: Option<CropRect>,
-    candidates: Vec<ApcaCandidate>,
-) -> Vec<ApcaMark> {
-    let origin = crop.map_or([0; 2], |crop| [crop.x, crop.y]);
-    let mut marks: Vec<ApcaMark> = Vec::new();
-    for candidate in candidates {
-        let local = [
-            candidate.rect[0] - origin[0],
-            candidate.rect[1] - origin[1],
-            candidate.rect[2],
-            candidate.rect[3],
-        ];
-        let text_rgb = [
-            candidate.text_color[0],
-            candidate.text_color[1],
-            candidate.text_color[2],
-        ];
-        let sampled = crate::overlay::sampled_background(buffer, local, text_rgb)
-            .and_then(|background| {
-                crate::audit::text_contrast_against(engine, candidate.node, background)
-            })
-            .or_else(|| crate::audit::text_contrast(engine, candidate.node));
-        let Some(contrast) = sampled else {
-            continue;
-        };
-        marks.push(ApcaMark {
-            node: candidate.node,
-            rect: local,
-            anchor: candidate.anchor,
-            text: candidate.text,
-            contrast,
-        });
-    }
-    // 叶子表按节点序遍历,稳定排序后失败项在前、组内保持节点序。
-    marks.sort_by_key(|mark| mark.contrast.passes());
-    marks
-}
-
-/// 把诊断标注画在回读出的像素副本上(不进场景帧;详设 §3.3)。
-fn paint_overlay(
-    buffer: &mut PixelBuffer,
-    crop: Option<CropRect>,
-    hit_rects: &[[i32; 4]],
-    marks: &[ApcaMark],
-) {
-    let (origin_x, origin_y) = crop.map_or((0, 0), |crop| (crop.x, crop.y));
-    for [x, y, w, h] in hit_rects {
-        crate::overlay::stroke_rect(
-            buffer,
-            x - origin_x,
-            y - origin_y,
-            *w,
-            *h,
-            crate::overlay::HIT_RECT_RGBA,
-        );
-    }
-    for mark in marks {
-        let lc = mark.contrast.lc.abs();
-        let color = if !mark.contrast.passes() {
-            crate::overlay::APCA_FAIL_RGBA
-        } else if lc < crate::audit::MIN_TEXT_APCA_LC {
-            crate::overlay::APCA_LARGE_ONLY_RGBA
-        } else {
-            crate::overlay::APCA_PASS_RGBA
-        };
-        let [x, y, w, h] = mark.rect;
-        crate::overlay::stroke_rect(buffer, x, y, w, h, color);
-        crate::overlay::draw_tag(
-            buffer,
-            x + 1,
-            y + 1,
-            &format!("{}", mark.contrast.lc.round() as i32),
-        );
-    }
-}
-
-/// 保留 `factor` 位小数(10 = 一位,100 = 两位);在 f64 上舍入,
-/// 避免 `f32` 的表示误差经序列化变成一长串尾数。
-fn round_to(value: f64, factor: f64) -> f64 {
-    (value * factor).round() / factor
-}
-
-/// 一次截图光栅化的中间结果(像素 + 叠加层数据);`capture_frame` 负责编码与摘要。
-struct CapturedPixels {
-    buffer: PixelBuffer,
-    hit_rects: Vec<[i32; 4]>,
-    marks: Vec<ApcaMark>,
-}
-
-/// 光栅化整帧或局部裁剪区,并把诊断叠加层画在回读出的像素副本上。
-fn capture_pixels(
-    ctx: &mut AxContext<'_>,
-    request: &CaptureRequest,
-) -> Result<CapturedPixels, FormaError> {
-    let width = ctx.engine.viewport.width.max(1.0) as u16;
-    let height = ctx.engine.viewport.height.max(1.0) as u16;
-    let crop = match request.region {
-        Some(eid) => Some(crop_rect(ctx.engine, node_for_eid(ctx, eid)?, eid)?),
-        None => None,
-    };
-    let hit_rects: Vec<[i32; 4]> = if request.hit_rects {
-        ctx.engine
-            .compact_snapshot()
-            .nodes
-            .iter()
-            .filter(|entry| entry.role.is_interactive())
-            .filter_map(|entry| entry.hit_rect)
-            .filter(|rect| crop.is_none_or(|crop| crop.intersects(*rect)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let apca_candidates = if request.apca {
-        apca_candidates(ctx, crop)
-    } else {
-        Vec::new()
-    };
-
-    let mut backend = CpuBackend::new(width, height);
-    let scene = ctx.engine.record_scene(ctx.root)?;
-    backend.submit_frame(&scene)?;
-    let region = crop.map(|crop| Rect {
-        x: crop.x as f32,
-        y: crop.y as f32,
-        width: crop.width as f32,
-        height: crop.height as f32,
-    });
-    let mut buffer = backend.readback_rgba(region)?;
-    let marks = resolve_apca_marks(ctx.engine, &buffer, crop, apca_candidates);
-    paint_overlay(&mut buffer, crop, &hit_rects, &marks);
-    Ok(CapturedPixels {
-        buffer,
-        hit_rects,
-        marks,
-    })
-}
-
-/// 取整帧或 `region="@eN"` 局部裁剪的 PNG;可选诊断叠加层与摘要(AX-M14)。
-fn capture_frame(
-    ctx: &mut AxContext<'_>,
-    payload: &PayloadValue,
-) -> Result<PayloadValue, FormaError> {
-    let request = CaptureRequest::parse(as_map(payload)?)?;
-    let captured = capture_pixels(ctx, &request)?;
-    let png = crate::encode_png(&captured.buffer)?;
-    let data = crate::base64_encode(&png);
-    let mut out: BTreeMap<String, PayloadValue> = BTreeMap::from([
-        ("type".to_string(), PayloadValue::Str("image".into())),
-        (
-            "mimeType".to_string(),
-            PayloadValue::Str("image/png".into()),
-        ),
-        ("data".to_string(), PayloadValue::Str(data)),
-        (
-            "width".to_string(),
-            PayloadValue::Num(f64::from(captured.buffer.width)),
-        ),
-        (
-            "height".to_string(),
-            PayloadValue::Num(f64::from(captured.buffer.height)),
-        ),
-    ]);
-    if let Some(eid) = request.region {
-        out.insert("region".into(), PayloadValue::Str(format!("@e{eid}")));
-    }
-    if request.hit_rects || request.apca {
-        let names: Vec<&str> = [
-            request.hit_rects.then_some("hit_rects"),
-            request.apca.then_some("apca"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        out.insert("overlay".into(), PayloadValue::Str(names.join(",")));
-    }
-    if request.hit_rects {
-        out.insert(
-            "hit_rects".into(),
-            PayloadValue::Num(captured.hit_rects.len() as f64),
-        );
-    }
-    if request.apca {
-        let shown = captured.marks.len().min(CAPTURE_SUMMARY_MAX_ITEMS);
-        let items: Vec<serde_json::Value> = captured.marks[..shown]
-            .iter()
-            .map(|mark| {
-                serde_json::json!({
-                    "anchor": mark.anchor.map(|eid| format!("@e{eid}")),
-                    "text": mark.text,
-                    "lc": round_to(f64::from(mark.contrast.lc), 10.0),
-                    "min": f64::from(mark.contrast.min_lc),
-                    "pass": mark.contrast.passes(),
-                })
-            })
-            .collect();
-        out.insert(
-            "apca".into(),
-            PayloadValue::Str(serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_owned())),
-        );
-        if captured.marks.len() > shown {
-            out.insert(
-                "apca_truncated".into(),
-                PayloadValue::Num((captured.marks.len() - shown) as f64),
-            );
-        }
-    }
-    Ok(PayloadValue::Map(out))
-}
-
-fn count_nodes(tree: &NodeArena, root: NodeId) -> u32 {
-    let Ok(children) = tree.children(root) else {
-        return 0;
-    };
-    let mut total = 1u32;
-    for child in children {
-        total = total.saturating_add(count_nodes(tree, child));
-    }
-    total
-}
-
-fn escalate_to_human(payload: &PayloadValue) -> Result<PayloadValue, FormaError> {
-    let map = as_map(payload)?;
-    let question = require_str(map, "question")?;
-    let options = match map.get("options") {
-        Some(PayloadValue::List(items)) => items
-            .iter()
-            .filter_map(|v| match v {
-                PayloadValue::Str(s) => Some(PayloadValue::Str(s.clone())),
-                _ => None,
-            })
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    let mut out = BTreeMap::new();
-    out.insert("question".into(), PayloadValue::Str(question.into()));
-    out.insert("options".into(), PayloadValue::List(options));
-    out.insert("status".into(), PayloadValue::Str("pending_human".into()));
-    out.insert(
-        "boundary".into(),
-        PayloadValue::Str(UI_STATE_BOUNDARY.into()),
-    );
-    Ok(PayloadValue::Map(out))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::governance::{AuditVerdict, GovernanceGate};
+    use crate::use_cases::UI_STATE_BOUNDARY;
+    use crate::use_cases::capture::{
+        CAPTURE_SUMMARY_MAX_ITEMS, CaptureRequest, CapturedPixels, capture_pixels,
+    };
+    use crate::use_cases::node_for_eid;
+    use crate::use_cases::query::escalate_to_human;
+    #[cfg(target_os = "linux")]
+    use crate::use_cases::query::parse_rss_bytes;
+    use crate::use_cases::snapshot_of;
     use crate::{AgentActionDispatcher, AgentActionSpec, AxContext};
-    use forma_design::dlp::DesignLanguagePack;
+    use forma_design::dlp::DefaultPack;
+    use forma_design::resolve_tokens;
     use forma_design::tokens_to_resolved;
-    use forma_engine::FrameEngine;
     use forma_kernel::{
         ActionIntent, AgentToolResult, ColorRole, EventPhase, HitlLedger, InsertPos, NodeId,
         ReactiveGraph, Role,
     };
+    use forma_kernel::{AxStates, EventType, FramePhase, InputSource, PixelBuffer};
+    use forma_render::CpuBackend;
+    use forma_runtime::FrameEngine;
     use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2127,19 +285,13 @@ mod tests {
     }
 
     fn sample_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
-        let root = engine.tree.create_node();
-        let a = engine.tree.create_node();
-        let b = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, a, InsertPos::Append)
-            .unwrap();
-        engine
-            .tree
-            .insert_child(root, b, InsertPos::Append)
-            .unwrap();
+        let root = engine.create_node();
+        let a = engine.create_node();
+        let b = engine.create_node();
+        engine.insert_child(root, a, InsertPos::Append).unwrap();
+        engine.insert_child(root, b, InsertPos::Append).unwrap();
         for (id, w, h) in [(root, 100.0, 100.0), (a, 50.0, 50.0), (b, 50.0, 50.0)] {
-            engine.styles.insert(
+            let _ = engine.set_style(
                 id,
                 forma_layout::Style {
                     size: forma_layout::Size {
@@ -2299,9 +451,8 @@ mod tests {
     fn patch_nodes_applies_text_and_state_in_one_call() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
-        let eid = engine
-            .compact_snapshot()
+        engine.register_ax(b, Role::Checkbox, "接收通知").unwrap();
+        let eid = snapshot_of(&engine)
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -2335,18 +486,17 @@ mod tests {
         )]);
         let out = server.call(&mut ctx, TOOL_PATCH_NODES, &payload).unwrap();
         assert!(matches!(out, PayloadValue::Map(_)));
-        let leaf = ctx.engine.leaf_texts.get(&b).unwrap();
+        let leaf = ctx.engine.leaf_text(b).unwrap();
         assert_eq!(leaf.content, "已勾选");
-        assert_eq!(ctx.engine.ax.states(b).unwrap(), AxStates::CHECKED);
+        assert_eq!(ctx.engine.ax().states(b).unwrap(), AxStates::CHECKED);
     }
 
     #[test]
     fn patch_nodes_sets_and_clears_selection_and_expansion_bits() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::Tab, "第一项").unwrap();
-        let eid = engine
-            .compact_snapshot()
+        engine.register_ax(b, Role::Tab, "第一项").unwrap();
+        let eid = snapshot_of(&engine)
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -2379,7 +529,7 @@ mod tests {
         server
             .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("expanded"))
             .unwrap();
-        let states = ctx.engine.ax.states(b).unwrap();
+        let states = ctx.engine.ax().states(b).unwrap();
         assert!(states.intersects(AxStates::SELECTED));
         assert!(states.intersects(AxStates::EXPANDED));
         server
@@ -2388,16 +538,15 @@ mod tests {
         server
             .call(&mut ctx, TOOL_PATCH_NODES, &state_patch("collapsed"))
             .unwrap();
-        assert!(ctx.engine.ax.states(b).unwrap().is_empty());
+        assert!(ctx.engine.ax().states(b).unwrap().is_empty());
     }
 
     #[test]
     fn patch_nodes_rejects_whole_batch_when_any_item_invalid() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::Checkbox, "接收通知").unwrap();
-        let eid = engine
-            .compact_snapshot()
+        engine.register_ax(b, Role::Checkbox, "接收通知").unwrap();
+        let eid = snapshot_of(&engine)
             .nodes
             .iter()
             .find(|e| e.node == b)
@@ -2431,10 +580,10 @@ mod tests {
         )]);
         assert!(server.call(&mut ctx, TOOL_PATCH_NODES, &payload).is_err());
         assert!(
-            !ctx.engine.leaf_texts.contains_key(&b),
+            !ctx.engine.leaf_texts().contains_key(&b),
             "整批拒绝,首条不得半生效"
         );
-        assert!(ctx.engine.ax.states(b).unwrap().is_empty());
+        assert!(ctx.engine.ax().states(b).unwrap().is_empty());
     }
 
     // AX-M11 §4:帧末布局后,MCP 树查询文本带交互锚点的命中矩形。
@@ -2442,7 +591,7 @@ mod tests {
     fn inspect_tree_renders_hit_rect() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::Button, "OK").unwrap();
+        engine.register_ax(b, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2475,18 +624,22 @@ mod tests {
     fn eid_lookup_shares_frame_projection() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::Button, "OK").unwrap();
+        engine.register_ax(b, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let report = engine.tick(&graph, root).unwrap();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
         let mut server = AxServer::new();
-        let snapshot = engine.compact_snapshot();
+        let snapshot = snapshot_of(&engine);
+        assert!(
+            report.compact_rendered.is_empty(),
+            "常规 tick 惰性跳过 YAML 序列化"
+        );
         assert_eq!(
             snapshot.render(),
-            report.compact_rendered,
-            "MCP 投影与帧末发布同源"
+            snapshot_of(&engine).render(),
+            "MCP 投影与按需渲染同源"
         );
         let mut ctx = AxContext {
             graph: &graph,
@@ -2497,10 +650,10 @@ mod tests {
         };
         assert_eq!(snapshot.nodes.len(), 1, "仅交互锚点入快照");
         for entry in &snapshot.nodes {
-            assert_eq!(node_for_eid(&ctx, entry.eid), Ok(entry.node));
+            assert_eq!(node_for_eid(ctx.engine, entry.eid), Ok(entry.node));
             assert_eq!(entry.hit_rect, Some([50, 0, 50, 50]));
         }
-        assert!(node_for_eid(&ctx, snapshot.selected + 1).is_err());
+        assert!(node_for_eid(ctx.engine, snapshot.selected + 1).is_err());
         let _ = server.call(&mut ctx, TOOL_INSPECT_TREE, &map(&[]));
     }
 
@@ -2508,7 +661,7 @@ mod tests {
     fn inspect_tree_wraps_compact_output_in_untrusted_text() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
@@ -2541,7 +694,7 @@ mod tests {
     fn inspect_tree_diff_reports_changed_nodes() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
@@ -2565,7 +718,7 @@ mod tests {
                 Some(PayloadValue::Str(s)) if s.contains("OK")
             ));
         }
-        engine.ax.register(root, Role::Button, "Done").unwrap();
+        engine.register_ax(root, Role::Button, "Done").unwrap();
         let mut ctx = AxContext {
             graph: &graph,
             engine: &mut engine,
@@ -2588,7 +741,7 @@ mod tests {
     fn inspect_node_reports_token_role_and_resolved_rgba() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         engine.set_resolved_tokens(forma_kernel::ResolvedTokenSet::from_colors([
             [0, 0, 0, 255],
             [10, 10, 10, 255],
@@ -2651,8 +804,8 @@ mod tests {
     fn inspect_node_marks_literal_color_without_role() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
-        engine.colors.insert(root, [12, 34, 56, 255]);
+        engine.register_ax(root, Role::Button, "OK").unwrap();
+        engine.set_color(root, [12, 34, 56, 255]);
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2692,7 +845,7 @@ mod tests {
     fn inspect_node_omits_color_for_uncolored_node() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2726,7 +879,7 @@ mod tests {
     fn inspect_node_reports_role_and_bounds_for_valid_target() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2767,7 +920,7 @@ mod tests {
     fn patch_nodes_accepts_semantic_containers_and_still_denies_anonymous() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        engine.register_ax(b, Role::ListItem, "卡片 B").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2796,7 +949,7 @@ mod tests {
         );
         assert!(
             ctx.engine
-                .ax
+                .ax()
                 .states(b)
                 .unwrap()
                 .intersects(AxStates::SELECTED)
@@ -2822,7 +975,7 @@ mod tests {
             matches!(err, FormaError::CapabilityDenied { .. }),
             "{err:?}"
         );
-        let states = ctx.engine.ax.states(b).unwrap();
+        let states = ctx.engine.ax().states(b).unwrap();
         assert!(states.intersects(AxStates::SELECTED), "已写状态保留");
         assert!(
             !states.intersects(AxStates::DISABLED),
@@ -2835,8 +988,8 @@ mod tests {
     fn inspect_tree_includes_semantic_containers() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::List, "卡片列表").unwrap();
-        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        engine.register_ax(root, Role::List, "卡片列表").unwrap();
+        engine.register_ax(b, Role::ListItem, "卡片 B").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2869,9 +1022,9 @@ mod tests {
             }
             other => panic!("untrusted_text missing: {other:?}"),
         }
-        assert_eq!(node_for_eid(&ctx, 1), Ok(root));
-        assert_eq!(node_for_eid(&ctx, 2), Ok(b));
-        assert!(node_for_eid(&ctx, 3).is_err(), "未注册节点不是锚点");
+        assert_eq!(node_for_eid(ctx.engine, 1), Ok(root));
+        assert_eq!(node_for_eid(ctx.engine, 2), Ok(b));
+        assert!(node_for_eid(ctx.engine, 3).is_err(), "未注册节点不是锚点");
         let out = server
             .call(
                 &mut ctx,
@@ -2894,8 +1047,8 @@ mod tests {
     fn inspect_tree_root_drills_into_container() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::List, "卡片列表").unwrap();
-        engine.ax.register(b, Role::ListItem, "卡片 B").unwrap();
+        engine.register_ax(root, Role::List, "卡片列表").unwrap();
+        engine.register_ax(b, Role::ListItem, "卡片 B").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -2965,7 +1118,7 @@ mod tests {
     fn inspect_tree_rejects_unknown_root() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::List, "卡片列表").unwrap();
+        engine.register_ax(root, Role::List, "卡片列表").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3010,10 +1163,10 @@ mod tests {
     fn inspect_node_reports_destructive_intent() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         engine
-            .action_intents
-            .insert(root, ActionIntent::Destructive);
+            .set_action_intent(root, Some(ActionIntent::Destructive))
+            .unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3045,10 +1198,10 @@ mod tests {
     fn inspect_node_intent_waits_for_frame_publish() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         engine
-            .action_intents
-            .insert(root, ActionIntent::Destructive);
+            .set_action_intent(root, Some(ActionIntent::Destructive))
+            .unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let intent_of = |engine: &mut FrameEngine| {
@@ -3123,7 +1276,6 @@ mod tests {
         let hits = Rc::new(Cell::new(0u32));
         let sink = hits.clone();
         engine
-            .bus
             .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
                 sink.set(sink.get() + 1);
             })
@@ -3294,7 +1446,7 @@ mod tests {
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
-        let before = engine.last_report.as_ref().unwrap().frame;
+        let before = engine.last_report().as_ref().unwrap().frame;
         let out = call_tool(
             &graph,
             &mut engine,
@@ -3309,7 +1461,7 @@ mod tests {
         assert!(clock_flag(&out, "settled"));
         assert!(!clock_flag(&out, "truncated"));
         assert_eq!(
-            engine.last_report.as_ref().unwrap().frame,
+            engine.last_report().as_ref().unwrap().frame,
             before + 1,
             "一步必须跑一帧"
         );
@@ -3377,7 +1529,7 @@ mod tests {
                 "{payload:?} -> {err:?}"
             );
         }
-        assert_eq!(engine.clock.now_ns(), 0);
+        assert_eq!(engine.clock().now_ns(), 0);
     }
 
     // AX-M16 §3.4:规范把 advance_clock 列为 ReversibleMutation。
@@ -3395,7 +1547,7 @@ mod tests {
     fn query_telemetry_reports_frame_tree_and_viewport() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3430,7 +1582,7 @@ mod tests {
     fn query_telemetry_reports_rss_when_supported() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3472,12 +1624,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn parse_rss_bytes_reads_rollup_format() {
         let text = "Rss:  18920 kB\nPss:  12000 kB\n";
-        assert_eq!(super::parse_rss_bytes(text), Some(18920 * 1024));
-        assert_eq!(super::parse_rss_bytes("no rss line"), None);
-        assert_eq!(super::parse_rss_bytes("Rss: abc kB"), None);
+        assert_eq!(parse_rss_bytes(text), Some(18920 * 1024));
+        assert_eq!(parse_rss_bytes("no rss line"), None);
+        assert_eq!(parse_rss_bytes("Rss: abc kB"), None);
         // 真实文件可读且能解析(Linux 冒烟;数值不再做跨读断言)。
         if let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") {
-            assert!(super::parse_rss_bytes(&text).is_some());
+            assert!(parse_rss_bytes(&text).is_some());
         }
     }
 
@@ -3487,12 +1639,10 @@ mod tests {
         let (root, b) = sample_tree(&mut engine);
         // 审计需要语义树;sample_tree 只建布局节点,这里补登记。
         engine
-            .ax
-            .register(root, forma_kernel::Role::Generic, "Root")
+            .register_ax(root, forma_kernel::Role::Generic, "Root")
             .unwrap();
         engine
-            .ax
-            .register(b, forma_kernel::Role::Button, "OK")
+            .register_ax(b, forma_kernel::Role::Button, "OK")
             .unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
@@ -3525,7 +1675,7 @@ mod tests {
     fn capture_frame_emits_png_image_base64() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.colors.insert(root, [255, 0, 0, 255]);
+        engine.set_color(root, [255, 0, 0, 255]);
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3562,9 +1712,9 @@ mod tests {
     fn capture_pixels_paint_recorded_color() {
         let mut engine = FrameEngine::new(viewport());
         // 引擎默认 NullBackend 无光栅面:像素断言需显式装入 CPU 后端。
-        engine.backend = Box::new(CpuBackend::new(200, 200));
+        engine.set_backend(Box::new(CpuBackend::new(200, 200)));
         let (root, _b) = sample_tree(&mut engine);
-        engine.colors.insert(root, [255, 0, 0, 255]);
+        engine.set_color(root, [255, 0, 0, 255]);
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3597,18 +1747,15 @@ mod tests {
     /// 叶子 `80×20` 位于 `(0,0)`、文字色 `text_color`。
     fn text_tree(text_color: [u8; 4], font_size: f32) -> (FrameEngine, NodeId, NodeId) {
         let mut engine = FrameEngine::new(viewport());
-        let root = engine.tree.create_node();
-        let leaf = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, leaf, InsertPos::Append)
-            .unwrap();
+        let root = engine.create_node();
+        let leaf = engine.create_node();
+        engine.insert_child(root, leaf, InsertPos::Append).unwrap();
         for (id, style) in [sized(root, 100.0, 40.0), sized(leaf, 80.0, 20.0)] {
-            engine.styles.insert(id, style);
+            let _ = engine.set_style(id, style);
         }
-        engine.colors.insert(root, [255, 255, 255, 255]);
-        engine.colors.insert(leaf, text_color);
-        engine.ax.register(root, Role::Button, "面板").unwrap();
+        engine.set_color(root, [255, 255, 255, 255]);
+        engine.set_color(leaf, text_color);
+        engine.register_ax(root, Role::Button, "面板").unwrap();
         engine.set_leaf_text(leaf, "警告标签", font_size, 400, Some(font_size * 1.5));
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
@@ -3649,14 +1796,14 @@ mod tests {
         let request = CaptureRequest::parse(request).unwrap();
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
-        let mut ctx = AxContext {
+        let ctx = AxContext {
             graph,
             engine,
             root,
             hitl: &mut hitl,
             actions: &mut actions,
         };
-        capture_pixels(&mut ctx, &request).unwrap()
+        capture_pixels(ctx.engine, ctx.root, &request).unwrap()
     }
 
     fn px(buffer: &PixelBuffer, x: i32, y: i32) -> [u8; 4] {
@@ -3689,11 +1836,11 @@ mod tests {
     fn capture_frame_region_crops_with_padding() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        let a = engine.tree.children(root).unwrap()[0];
-        engine.ax.register(root, Role::Button, "OK").unwrap();
-        engine.ax.register(a, Role::Button, "A").unwrap();
-        engine.ax.register(b, Role::Button, "B").unwrap();
-        engine.colors.insert(b, [0, 0, 255, 255]);
+        let a = engine.tree().children(root).unwrap()[0];
+        engine.register_ax(root, Role::Button, "OK").unwrap();
+        engine.register_ax(a, Role::Button, "A").unwrap();
+        engine.register_ax(b, Role::Button, "B").unwrap();
+        engine.set_color(b, [0, 0, 255, 255]);
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3734,7 +1881,7 @@ mod tests {
         );
         assert_eq!((pixels.buffer.width, pixels.buffer.height), (108, 108));
         // 四周都不贴边时外扩不被裁:根放大到 140 并加 20 内边距后 a 位于 [20,20,50,50]。
-        engine.styles.insert(
+        let _ = engine.set_style(
             root,
             forma_layout::Style {
                 padding: forma_layout::Rect {
@@ -3820,7 +1967,7 @@ mod tests {
             height: 10.0,
         });
         let (tiny_root, tiny_b) = sample_tree(&mut tiny);
-        tiny.ax.register(tiny_b, Role::Button, "B").unwrap();
+        tiny.register_ax(tiny_b, Role::Button, "B").unwrap();
         tiny.tick(&graph, tiny_root).unwrap();
         assert_eq!(
             denied_reason(call_capture(
@@ -3852,7 +1999,7 @@ mod tests {
     fn capture_frame_overlay_hit_rects_paints_red_outline() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -3927,19 +2074,16 @@ mod tests {
     #[test]
     fn capture_frame_summary_caps_apca_entries() {
         let mut engine = FrameEngine::new(viewport());
-        let root = engine.tree.create_node();
-        engine.styles.insert(root, sized(root, 100.0, 100.0).1);
-        engine.colors.insert(root, [255, 255, 255, 255]);
-        engine.ax.register(root, Role::Button, "列表").unwrap();
+        let root = engine.create_node();
+        let _ = engine.set_style(root, sized(root, 100.0, 100.0).1);
+        engine.set_color(root, [255, 255, 255, 255]);
+        engine.register_ax(root, Role::Button, "列表").unwrap();
         for n in 0..9 {
-            let leaf = engine.tree.create_node();
-            engine
-                .tree
-                .insert_child(root, leaf, InsertPos::Append)
-                .unwrap();
+            let leaf = engine.create_node();
+            engine.insert_child(root, leaf, InsertPos::Append).unwrap();
             let style = sized(leaf, 10.0, 10.0).1;
-            engine.styles.insert(leaf, style);
-            engine.colors.insert(leaf, [118, 118, 118, 255]);
+            let _ = engine.set_style(leaf, style);
+            engine.set_color(leaf, [118, 118, 118, 255]);
             engine.set_leaf_text(leaf, format!("项{n}"), 14.0, 400, Some(20.0));
         }
         let graph = ReactiveGraph::new();
@@ -3965,17 +2109,14 @@ mod tests {
     /// 文字叶子压在同尺寸色块上(负左边距让两者重叠);根不上色。
     fn text_over_sibling_block(text_color: [u8; 4]) -> (FrameEngine, NodeId, NodeId) {
         let mut engine = FrameEngine::new(viewport());
-        let root = engine.tree.create_node();
-        let block = engine.tree.create_node();
-        let leaf = engine.tree.create_node();
+        let root = engine.create_node();
+        let block = engine.create_node();
+        let leaf = engine.create_node();
         for child in [block, leaf] {
-            engine
-                .tree
-                .insert_child(root, child, InsertPos::Append)
-                .unwrap();
+            engine.insert_child(root, child, InsertPos::Append).unwrap();
         }
-        engine.styles.insert(root, sized(root, 100.0, 20.0).1);
-        engine.styles.insert(block, sized(block, 50.0, 20.0).1);
+        let _ = engine.set_style(root, sized(root, 100.0, 20.0).1);
+        let _ = engine.set_style(block, sized(block, 50.0, 20.0).1);
         let leaf_style = forma_layout::Style {
             margin: forma_layout::Rect {
                 left: forma_layout::LengthPercentage::length(-50.0).into(),
@@ -3985,10 +2126,10 @@ mod tests {
             },
             ..sized(leaf, 50.0, 20.0).1
         };
-        engine.styles.insert(leaf, leaf_style);
-        engine.colors.insert(block, [255, 0, 0, 255]);
-        engine.colors.insert(leaf, text_color);
-        engine.ax.register(root, Role::Button, "面板").unwrap();
+        let _ = engine.set_style(leaf, leaf_style);
+        engine.set_color(block, [255, 0, 0, 255]);
+        engine.set_color(leaf, text_color);
+        engine.register_ax(root, Role::Button, "面板").unwrap();
         engine.set_leaf_text(leaf, "压字", 14.0, 400, Some(21.0));
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
@@ -4028,17 +2169,14 @@ mod tests {
     fn capture_frame_apca_skips_text_without_background() {
         // 祖先与像素都给不出底色(文字悬空):不出标注,而不是报 1:1。
         let mut engine = FrameEngine::new(viewport());
-        let root = engine.tree.create_node();
-        let leaf = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, leaf, InsertPos::Append)
-            .unwrap();
+        let root = engine.create_node();
+        let leaf = engine.create_node();
+        engine.insert_child(root, leaf, InsertPos::Append).unwrap();
         for (id, style) in [sized(root, 100.0, 40.0), sized(leaf, 80.0, 20.0)] {
-            engine.styles.insert(id, style);
+            let _ = engine.set_style(id, style);
         }
-        engine.colors.insert(leaf, [118, 118, 118, 255]);
-        engine.ax.register(root, Role::Button, "面板").unwrap();
+        engine.set_color(leaf, [118, 118, 118, 255]);
+        engine.register_ax(root, Role::Button, "面板").unwrap();
         engine.set_leaf_text(leaf, "悬空文字", 14.0, 400, Some(21.0));
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
@@ -4134,7 +2272,7 @@ mod tests {
     #[test]
     fn inspect_node_reports_contrast_for_text() {
         let (mut engine, root, leaf) = text_tree([118, 118, 118, 255], 14.0);
-        engine.ax.register(leaf, Role::Heading, "标题").unwrap();
+        engine.register_ax(leaf, Role::Heading, "标题").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -4178,7 +2316,7 @@ mod tests {
     fn governed_call_read_only_passes_and_audits() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
@@ -4217,7 +2355,6 @@ mod tests {
         let hits = Rc::new(Cell::new(0u32));
         let sink = hits.clone();
         engine
-            .bus
             .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
                 sink.set(sink.get() + 1);
             })
@@ -4392,16 +2529,15 @@ mod tests {
     /// 两个已注册为按钮的兄弟节点:`(root, 第一个, 第二个)`。
     fn two_buttons(engine: &mut FrameEngine) -> (NodeId, NodeId, NodeId) {
         let (root, b) = sample_tree(engine);
-        let first = engine.tree.children(root).unwrap()[0];
-        engine.ax.register(first, Role::Button, "保存").unwrap();
-        engine.ax.register(b, Role::Button, "删除").unwrap();
+        let first = engine.tree().children(root).unwrap()[0];
+        engine.register_ax(first, Role::Button, "保存").unwrap();
+        engine.register_ax(b, Role::Button, "删除").unwrap();
         (root, first, b)
     }
 
     /// 节点在当前紧凑快照里的 `@eN`(不假定编号顺序)。
     fn eid_of(engine: &FrameEngine, node: NodeId) -> String {
-        let eid = engine
-            .compact_snapshot()
+        let eid = snapshot_of(engine)
             .nodes
             .iter()
             .find(|entry| entry.node == node)
@@ -4465,12 +2601,11 @@ mod tests {
         let hits = Rc::new(Cell::new(0u32));
         let sink = hits.clone();
         engine
-            .bus
             .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
                 sink.set(sink.get() + 1);
             })
             .unwrap();
-        engine.ax.set_focus(Some(b)).unwrap();
+        engine.set_focus(Some(b)).unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -4483,10 +2618,7 @@ mod tests {
             &intent_patch(&target, "destructive"),
         )
         .unwrap();
-        assert_eq!(
-            engine.action_intents.get(&b),
-            Some(&ActionIntent::Destructive)
-        );
+        assert_eq!(engine.action_intent(b), Some(ActionIntent::Destructive));
         let out = call_tool(
             &graph,
             &mut engine,
@@ -4516,10 +2648,7 @@ mod tests {
             &intent_patch(&target, "secondary"),
         )
         .unwrap();
-        assert_eq!(
-            engine.action_intents.get(&first),
-            Some(&ActionIntent::Secondary)
-        );
+        assert_eq!(engine.action_intent(first), Some(ActionIntent::Secondary));
         call_tool(
             &graph,
             &mut engine,
@@ -4528,7 +2657,7 @@ mod tests {
             &intent_patch(&target, "primary"),
         )
         .unwrap();
-        assert!(!engine.action_intents.contains_key(&first));
+        assert!(engine.action_intent(first).is_none());
     }
 
     // AX-M15 §3.3:破坏性意图不能经补丁面降级;同批里的合法写入也不生效。
@@ -4559,11 +2688,8 @@ mod tests {
             matches!(err, FormaError::CapabilityDenied { .. }),
             "{err:?}"
         );
-        assert_eq!(
-            engine.action_intents.get(&b),
-            Some(&ActionIntent::Destructive)
-        );
-        assert!(!engine.leaf_texts.contains_key(&b));
+        assert_eq!(engine.action_intent(b), Some(ActionIntent::Destructive));
+        assert!(!engine.leaf_texts().contains_key(&b));
     }
 
     // AX-M15 §3.5:未知意图整批拒绝,排在前面的合法补丁也不落盘。
@@ -4590,7 +2716,7 @@ mod tests {
             matches!(err, FormaError::CapabilityDenied { .. }),
             "{err:?}"
         );
-        assert!(engine.action_intents.is_empty());
+        assert!(engine.action_intent_entries().is_empty());
     }
 
     // AX-M15 §3.2:文本输入的 Enter/Space 是编辑行为,不接受动作意图。
@@ -4598,7 +2724,7 @@ mod tests {
     fn patch_nodes_rejects_intent_on_text_input() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::TextInput, "搜索").unwrap();
+        engine.register_ax(b, Role::TextInput, "搜索").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -4615,7 +2741,7 @@ mod tests {
             matches!(err, FormaError::CapabilityDenied { .. }),
             "{err:?}"
         );
-        assert!(engine.action_intents.is_empty());
+        assert!(engine.action_intent_entries().is_empty());
     }
 
     // AX-M15 §3.4:意图镜像是 P7 发布的——补丁之后、下一帧之前读到的是上一帧的值。
@@ -4663,12 +2789,15 @@ mod tests {
         let payload = map(&[("patches", PayloadValue::List(vec![item]))]);
         let out = call_tool(&graph, &mut engine, root, TOOL_PATCH_NODES, &payload).unwrap();
         assert_eq!(num_of(&out, "applied"), 3.0);
-        assert_eq!(engine.leaf_texts.get(&b).unwrap().content, "存为草稿");
-        assert!(engine.ax.states(b).unwrap().intersects(AxStates::DISABLED));
-        assert_eq!(
-            engine.action_intents.get(&b),
-            Some(&ActionIntent::Secondary)
+        assert_eq!(engine.leaf_text(b).unwrap().content, "存为草稿");
+        assert!(
+            engine
+                .ax()
+                .states(b)
+                .unwrap()
+                .intersects(AxStates::DISABLED)
         );
+        assert_eq!(engine.action_intent(b), Some(ActionIntent::Secondary));
     }
 
     // AX-M15 §3.6:`key` 透传后,Tab 在已注册的按钮之间推进焦点。
@@ -4681,9 +2810,9 @@ mod tests {
         engine.tick(&graph, root).unwrap();
         let tab = key_event("key_down", "Tab", false);
         call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &tab).unwrap();
-        assert_eq!(engine.ax.focus(), Some(first));
+        assert_eq!(engine.focus(), Some(first));
         call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &tab).unwrap();
-        assert_eq!(engine.ax.focus(), Some(b));
+        assert_eq!(engine.focus(), Some(b));
     }
 
     // AX-M15 §3.6:Shift+Tab 反向遍历。
@@ -4691,13 +2820,13 @@ mod tests {
     fn dispatch_input_shift_tab_moves_focus_backwards() {
         let mut engine = FrameEngine::new(viewport());
         let (root, first, b) = two_buttons(&mut engine);
-        engine.ax.set_focus(Some(b)).unwrap();
+        engine.set_focus(Some(b)).unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
         let back = key_event("key_down", "Tab", true);
         call_tool(&graph, &mut engine, root, TOOL_DISPATCH_INPUT, &back).unwrap();
-        assert_eq!(engine.ax.focus(), Some(first));
+        assert_eq!(engine.focus(), Some(first));
     }
 
     // AX-M15 §3.6:非破坏性按钮上的 Enter 正常激活,`blocked_actions` 如实为 0。
@@ -4708,12 +2837,11 @@ mod tests {
         let hits = Rc::new(Cell::new(0u32));
         let sink = hits.clone();
         engine
-            .bus
             .add_listener(b, EventType::Click, EventPhase::Target, move |_ev| {
                 sink.set(sink.get() + 1);
             })
             .unwrap();
-        engine.ax.set_focus(Some(b)).unwrap();
+        engine.set_focus(Some(b)).unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -4750,9 +2878,9 @@ mod tests {
     fn dispatch_input_text_inserts_into_focused_text_input() {
         let mut engine = FrameEngine::new(viewport());
         let (root, b) = sample_tree(&mut engine);
-        engine.ax.register(b, Role::TextInput, "搜索").unwrap();
+        engine.register_ax(b, Role::TextInput, "搜索").unwrap();
         engine.set_leaf_text(b, "", 14.0, 400, Some(20.0));
-        engine.ax.set_focus(Some(b)).unwrap();
+        engine.set_focus(Some(b)).unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -4767,7 +2895,7 @@ mod tests {
             }
             other => panic!("object expected, got {other:?}"),
         }
-        assert_eq!(engine.leaf_texts.get(&b).unwrap().content, " Forma");
+        assert_eq!(engine.leaf_text(b).unwrap().content, " Forma");
     }
 
     // AX-M15 §3.7:没有焦点文本节点时是「无目标」而非错误;缺 `text` 才是参数错误。
@@ -4835,21 +2963,18 @@ mod tests {
     }
 
     fn scaled_text_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
-        let root = engine.tree.create_node();
+        let root = engine.create_node();
         // 列方向:叶子高度由文本内容决定(行方向下 stretch 会把它拉到容器高)。
-        engine.styles.insert(
+        let _ = engine.set_style(
             root,
             forma_layout::Style {
                 flex_direction: forma_layout::FlexDirection::Column,
                 ..style_of(100.0, 100.0)
             },
         );
-        let leaf = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, leaf, InsertPos::Append)
-            .unwrap();
-        engine.styles.insert(
+        let leaf = engine.create_node();
+        engine.insert_child(root, leaf, InsertPos::Append).unwrap();
+        let _ = engine.set_style(
             leaf,
             forma_layout::Style {
                 size: forma_layout::Size {
@@ -4872,7 +2997,7 @@ mod tests {
 
     fn leaf_height(engine: &FrameEngine, leaf: NodeId) -> f32 {
         engine
-            .cache
+            .cache()
             .final_layout(leaf)
             .map(|layout| layout.size.height)
             .unwrap()
@@ -4886,7 +3011,7 @@ mod tests {
         let payload = map(&[("window_size", size_payload(120.0, 90.0))]);
         let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
         assert_eq!(
-            (engine.viewport.width, engine.viewport.height),
+            (engine.viewport().width, engine.viewport().height),
             (120.0, 90.0)
         );
         assert_eq!(field(&out, "relayout"), &PayloadValue::Bool(true));
@@ -4941,15 +3066,12 @@ mod tests {
     #[test]
     fn set_adaptive_env_pointer_sets_audit_hit_target_floor() {
         let mut engine = FrameEngine::new(viewport());
-        let root = engine.tree.create_node();
-        engine.styles.insert(root, style_of(100.0, 100.0));
-        let small = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, small, InsertPos::Append)
-            .unwrap();
-        engine.styles.insert(small, style_of(30.0, 30.0));
-        engine.ax.register(small, Role::Button, "小按钮").unwrap();
+        let root = engine.create_node();
+        let _ = engine.set_style(root, style_of(100.0, 100.0));
+        let small = engine.create_node();
+        engine.insert_child(root, small, InsertPos::Append).unwrap();
+        let _ = engine.set_style(small, style_of(30.0, 30.0));
+        engine.register_ax(small, Role::Button, "小按钮").unwrap();
         let graph = ReactiveGraph::new();
         call_tool(&graph, &mut engine, root, TOOL_AUDIT_ERGONOMICS, &map(&[])).unwrap();
         let coarse = map(&[("pointer", PayloadValue::Str("coarse".into()))]);
@@ -5005,7 +3127,7 @@ mod tests {
                 "{payload:?} 被拒绝后环境不应改变"
             );
             assert_eq!(
-                (engine.viewport.width, engine.viewport.height),
+                (engine.viewport().width, engine.viewport().height),
                 (200.0, 200.0)
             );
         }
@@ -5070,7 +3192,7 @@ mod tests {
         let (root, _b) = sample_tree(&mut engine);
         let tokens = tokens_to_resolved(&DefaultPack.tokens());
         let literal = tokens.get(ColorRole::Text);
-        engine.colors.insert(root, literal);
+        engine.set_color(root, literal);
         engine.bind_color_role(root, Some(ColorRole::Text));
         engine.set_resolved_tokens(tokens);
         let graph = ReactiveGraph::new();
@@ -5098,7 +3220,7 @@ mod tests {
             Some(high.get(ColorRole::Text)),
             "绑了角色的节点取到高对比文字色"
         );
-        assert_eq!(engine.colors.get(&root), Some(&literal), "字面色表不被改写");
+        assert_eq!(engine.color(root), Some(literal), "字面色表不被改写");
         let payload = map(&[("reduced_motion", PayloadValue::Bool(true))]);
         let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
         assert_eq!(
@@ -5121,7 +3243,7 @@ mod tests {
             &DefaultPack,
             forma_design::primitives::MaterialTier::HighContrast,
         );
-        let material = engine.surface_materials.get(&root).copied();
+        let material = engine.surface_material(root);
         assert_eq!(
             material.map(|m| m.border),
             Some(Some(high.get(ColorRole::Border)))
@@ -5134,7 +3256,7 @@ mod tests {
         // 回到标准档:描边消失,底色回 Full 档材质色。
         let payload = map(&[("contrast_mode", PayloadValue::Str("standard".into()))]);
         let _ = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
-        let material = engine.surface_materials.get(&root).copied();
+        let material = engine.surface_material(root);
         assert_eq!(
             material.map(|m| m.border),
             Some(None),
@@ -5143,18 +3265,18 @@ mod tests {
     }
 
     #[test]
-    fn set_adaptive_env_unknown_dlp_falls_back_to_default_pack() {
+    fn set_adaptive_env_unknown_dlp_returns_invalid_operation() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
         let graph = ReactiveGraph::new();
         let payload = map(&[("dlp", PayloadValue::Str("dlp-no-such-pack".into()))]);
-        let out = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
-        assert_eq!(nested(&out, "tokens", "changed"), &PayloadValue::Bool(true));
-        assert_eq!(
-            engine.resolved_tokens(),
-            Some(tokens_to_resolved(&DefaultPack.tokens())),
-            "未知 dlp 回退默认包,不报错"
+        let err =
+            call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap_err();
+        assert!(
+            matches!(err, FormaError::InvalidOperation { .. }),
+            "未知 dlp 必须显式报错, got {err:?}"
         );
+        assert_eq!(engine.resolved_tokens(), None);
         let payload = map(&[("dlp", PayloadValue::Str("dlp-cjk".into()))]);
         call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
         assert_eq!(
@@ -5217,12 +3339,9 @@ mod tests {
 
     /// 一个带文本叶子的根:`(root, leaf)`。
     fn telemetry_text_tree(engine: &mut FrameEngine) -> (NodeId, NodeId) {
-        let root = engine.tree.create_node();
-        let leaf = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, leaf, InsertPos::Append)
-            .unwrap();
+        let root = engine.create_node();
+        let leaf = engine.create_node();
+        engine.insert_child(root, leaf, InsertPos::Append).unwrap();
         engine.set_leaf_text(leaf, "遥测文本", 14.0, 400, Some(20.0));
         (root, leaf)
     }
@@ -5299,7 +3418,7 @@ mod tests {
     fn query_telemetry_stays_within_token_budget() {
         let mut engine = FrameEngine::new(viewport());
         let (root, _b) = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
@@ -5344,15 +3463,15 @@ mod tests {
         let tokens = tokens_to_resolved(&DefaultPack.tokens());
         engine.set_resolved_tokens(tokens);
         let (root, button) = sample_tree(&mut engine);
-        engine.colors.insert(button, tokens.get(ColorRole::Accent));
+        engine.set_color(button, tokens.get(ColorRole::Accent));
         engine.bind_color_role(button, Some(ColorRole::Accent));
-        engine.ax.register(button, Role::Button, "运行").unwrap();
-        engine.ax.set_focus(Some(button)).unwrap();
+        engine.register_ax(button, Role::Button, "运行").unwrap();
+        engine.set_focus(Some(button)).unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         engine.tick(&graph, root).unwrap();
         // 环令牌与按钮底色同为强调色:引擎回退到 on_accent。
-        assert_eq!(engine.focus_ring_color, tokens.get(ColorRole::FocusRing));
+        assert_eq!(engine.focus_ring_color(), tokens.get(ColorRole::FocusRing));
         assert_eq!(
             engine.focus_ring_color_for(button),
             tokens.get(ColorRole::OnAccent)
@@ -5371,12 +3490,9 @@ mod tests {
         let (root, b) = sample_tree(engine);
         let mut items = vec![b];
         for _ in 0..2 {
-            let item = engine.tree.create_node();
-            engine
-                .tree
-                .insert_child(root, item, InsertPos::Append)
-                .unwrap();
-            engine.styles.insert(
+            let item = engine.create_node();
+            engine.insert_child(root, item, InsertPos::Append).unwrap();
+            let _ = engine.set_style(
                 item,
                 forma_layout::Style {
                     size: forma_layout::Size {
@@ -5388,14 +3504,13 @@ mod tests {
             );
             items.push(item);
         }
-        engine.ax.register(root, Role::List, "选项").unwrap();
+        engine.register_ax(root, Role::List, "选项").unwrap();
         for (item, name) in items.iter().zip(["甲", "乙", "丙"]) {
-            engine.ax.register(*item, Role::ListItem, name).unwrap();
+            engine.register_ax(*item, Role::ListItem, name).unwrap();
         }
         if multiselectable {
             engine
-                .ax
-                .update_states(root, AxStates::MULTISELECTABLE)
+                .set_ax_states(root, AxStates::MULTISELECTABLE)
                 .unwrap();
         }
         root
@@ -5671,7 +3786,7 @@ mod tests {
             assert_eq!(engine.selection(root).unwrap().len(), 2);
             assert!(
                 !engine
-                    .ax
+                    .ax()
                     .states(engine.selection_items(root).unwrap()[2])
                     .unwrap()
                     .intersects(AxStates::SELECTED)

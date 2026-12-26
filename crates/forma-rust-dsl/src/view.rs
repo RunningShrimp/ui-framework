@@ -3,13 +3,15 @@
 //! 视图形状是纯数据(无回调、无借用生命周期):构建期零 IO,挂载期一次性
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
-use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+use forma_design::dlp::DefaultPack;
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
-    SELECTION_MARKER_PX, ScrollOrientation, ScrollViewProps, selection_label_rgba,
-    selection_marker_rgba,
+    ControlKind, ControlVisualState, DefaultStyleDelegate, ScrollOrientation, ScrollViewProps,
+    TriggerIntent, VisualState, tokens_to_resolved,
 };
-use forma_kernel::{ActionIntent, AxStates, RiskTier, Role};
+use forma_kernel::{
+    ActionIntent, AxStates, BoxShadowSpec, ColorRole, Rect, RiskTier, Role, SceneItem, Stroke,
+};
 
 /// 交叉轴对齐(子项在容器交叉轴上的落位;对拍 M11)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -25,6 +27,71 @@ pub enum Align {
     End,
 }
 
+/// 四边独立内边距(dp; 顺序与 CSS 一致: top/right/bottom/left)。
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct EdgeInsets {
+    /// 上内边距(dp)。
+    pub top: f32,
+    /// 右内边距(dp)。
+    pub right: f32,
+    /// 下内边距(dp)。
+    pub bottom: f32,
+    /// 左内边距(dp)。
+    pub left: f32,
+}
+
+impl EdgeInsets {
+    /// 全零内边距。
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    }
+
+    /// 四边等值内边距。
+    #[must_use]
+    pub const fn all(v: f32) -> Self {
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    /// 水平/垂直对称内边距。
+    #[must_use]
+    pub const fn symmetric(horizontal: f32, vertical: f32) -> Self {
+        Self {
+            top: vertical,
+            right: horizontal,
+            bottom: vertical,
+            left: horizontal,
+        }
+    }
+
+    /// 指定四边独立内边距。
+    #[must_use]
+    pub const fn only(top: f32, right: f32, bottom: f32, left: f32) -> Self {
+        Self {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    /// 转为 `[top, right, bottom, left]` 数组。
+    #[must_use]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.top, self.right, self.bottom, self.left]
+    }
+}
+
 /// 主轴对齐(子项沿容器主轴的分布;对拍 M11)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub enum Justify {
@@ -35,6 +102,10 @@ pub enum Justify {
     Center,
     /// 靠主轴终点。
     End,
+    /// 两端对齐。
+    SpaceBetween,
+    /// 环绕均分对齐。
+    SpaceAround,
 }
 
 /// 主轴方向(容器子项排列)。
@@ -146,16 +217,48 @@ pub struct Element {
     pub gap: f32,
     /// 内边距(px,四边等值)。
     pub padding: f32,
+    /// 四边独立内边距(px; 优先于等值 `padding`)。
+    pub padding_insets: Option<EdgeInsets>,
     /// 底色(非预乘 RGBA8;`None` 不绘制)。
     pub fill: Option<[u8; 4]>,
+    /// 显式语义颜色角色(优先于字面色反查,`SPEC-03-R3.6`)。
+    pub fill_role: Option<ColorRole>,
+    /// 圆角半径(顺时针:左上/右上/右下/左下)。
+    pub corner_radii: Option<[f32; 4]>,
+    /// 描边样式。
+    pub border: Option<Stroke>,
+    /// 盒阴影规格。
+    pub shadow: Option<BoxShadowSpec>,
+    /// 控件外观代理分发种类(供 `ControlStyleDelegate` 完整接管绘制,`SPEC-03-R3.5`)。
+    pub control_kind: Option<ControlKind>,
+    /// 控件外观代理交互态。
+    pub control_state: ControlVisualState,
+    /// 直接附加的局部坐标绘制指令。
+    pub custom_paint: Option<Vec<SceneItem>>,
     /// 固定宽度(px;`None` 由布局决定)。
     pub width: Option<f32>,
     /// 固定高度(px;`None` 由布局决定)。
     pub height: Option<f32>,
+    /// 最小宽度(px;`None` 为 `auto`)。
+    pub min_width: Option<f32>,
+    /// 最大宽度(px;`None` 为 `auto`)。
+    pub max_width: Option<f32>,
+    /// 最大高度(px;`None` 为 `auto`)。
+    pub max_height: Option<f32>,
+    /// Flex 拉伸系数(`None` 默认 0.0)。
+    pub flex_grow: Option<f32>,
+    /// Flex 收缩系数(`None` 默认 1.0;`Some(0.0)` 防压缩)。
+    pub flex_shrink: Option<f32>,
+    /// Flex 换行开关(`None` 默认 `false` / `NoWrap`)。
+    pub flex_wrap: Option<bool>,
+    /// 垂直滚动偏移(px;`None` 保持当前偏移)。
+    pub scroll_offset: Option<f32>,
     /// 是否裁剪溢出内容(滚动容器与浮层用;ADR-007)。
     pub overflow_hidden: bool,
     /// 表面角色(E-M9:声明后按当前环境解析材质绑定,像素上优先于 `fill`)。
     pub surface: Option<forma_design::SurfaceRole>,
+    /// 行动名(可点击容器注册 `ActionRef`,子文本点击经冒泡到达)。
+    pub action: Option<String>,
     /// 子视图。
     pub children: Vec<View>,
 }
@@ -175,11 +278,27 @@ impl Element {
             justify: Justify::Start,
             gap: 0.0,
             padding: 0.0,
+            padding_insets: None,
             fill: None,
+            fill_role: None,
+            corner_radii: None,
+            border: None,
+            shadow: None,
+            control_kind: None,
+            control_state: ControlVisualState::rest(),
+            custom_paint: None,
             width: None,
             height: None,
+            min_width: None,
+            max_width: None,
+            max_height: None,
+            flex_grow: None,
+            flex_shrink: None,
+            flex_wrap: None,
+            scroll_offset: None,
             overflow_hidden: false,
             surface: None,
+            action: None,
             children: Vec::new(),
         }
     }
@@ -264,6 +383,26 @@ impl Element {
         self
     }
 
+    /// 设置四边独立内边距(优先于等值 `padding`)。
+    #[must_use]
+    pub fn padding_insets(mut self, insets: EdgeInsets) -> Self {
+        self.padding_insets = Some(insets);
+        self
+    }
+
+    /// 设置水平/垂直对称内边距。
+    #[must_use]
+    pub fn padding_xy(self, horizontal: f32, vertical: f32) -> Self {
+        self.padding_insets(EdgeInsets::symmetric(horizontal, vertical))
+    }
+
+    /// 绑定点击行动名(容器与子文本点击均经冒泡派发)。
+    #[must_use]
+    pub fn action(mut self, name: impl Into<String>) -> Self {
+        self.action = Some(name.into());
+        self
+    }
+
     /// 设置无障碍状态位(选中/禁用等;M8 表单元数据)。
     #[must_use]
     pub fn states(mut self, states: AxStates) -> Self {
@@ -278,6 +417,49 @@ impl Element {
         self
     }
 
+    /// 显式绑定底色语义角色(`SPEC-03-R3.6`:避免 RGBA 反查)。
+    #[must_use]
+    pub fn fill_role(mut self, role: ColorRole) -> Self {
+        self.fill_role = Some(role);
+        self
+    }
+
+    /// 设置四角圆角。
+    #[must_use]
+    pub fn radii(mut self, radii: [f32; 4]) -> Self {
+        self.corner_radii = Some(radii);
+        self
+    }
+
+    /// 设置描边。
+    #[must_use]
+    pub fn border(mut self, border: Stroke) -> Self {
+        self.border = Some(border);
+        self
+    }
+
+    /// 设置盒阴影。
+    #[must_use]
+    pub fn shadow(mut self, shadow: BoxShadowSpec) -> Self {
+        self.shadow = Some(shadow);
+        self
+    }
+
+    /// 绑定控件外观代理种类与交互态(`SPEC-03-R3.5`)。
+    #[must_use]
+    pub fn control_style(mut self, kind: ControlKind, state: ControlVisualState) -> Self {
+        self.control_kind = Some(kind);
+        self.control_state = state;
+        self
+    }
+
+    /// 设置节点局部坐标自定义绘制指令。
+    #[must_use]
+    pub fn custom_paint(mut self, items: Vec<SceneItem>) -> Self {
+        self.custom_paint = Some(items);
+        self
+    }
+
     /// 设置固定宽度。
     #[must_use]
     pub fn width(mut self, px: f32) -> Self {
@@ -289,6 +471,61 @@ impl Element {
     #[must_use]
     pub fn height(mut self, px: f32) -> Self {
         self.height = Some(px);
+        self
+    }
+
+    /// 设置最小宽度。
+    #[must_use]
+    pub fn min_width(mut self, px: f32) -> Self {
+        self.min_width = Some(px);
+        self
+    }
+
+    /// 设置最大宽度。
+    #[must_use]
+    pub fn max_width(mut self, px: f32) -> Self {
+        self.max_width = Some(px);
+        self
+    }
+
+    /// 设置最大高度。
+    #[must_use]
+    pub fn max_height(mut self, px: f32) -> Self {
+        self.max_height = Some(px);
+        self
+    }
+
+    /// 设置 flex 拉伸系数。
+    #[must_use]
+    pub fn flex_grow(mut self, factor: f32) -> Self {
+        self.flex_grow = Some(factor);
+        self
+    }
+
+    /// 设置 flex 换行开关。
+    #[must_use]
+    pub fn flex_wrap(mut self, wrap: bool) -> Self {
+        self.flex_wrap = Some(wrap);
+        self
+    }
+
+    /// 设置 flex 收缩系数(`0.0` 防压缩)。
+    #[must_use]
+    pub fn flex_shrink(mut self, factor: f32) -> Self {
+        self.flex_shrink = Some(factor);
+        self
+    }
+
+    /// 禁止 flex 压缩(等价于 `.flex_shrink(0.0)`)。
+    #[must_use]
+    pub fn no_shrink(self) -> Self {
+        self.flex_shrink(0.0)
+    }
+
+    /// 设置垂直滚动偏移(px;单次应用于 `GeometryIndex`,不双重偏移)。
+    #[must_use]
+    pub fn scroll_offset(mut self, px: f32) -> Self {
+        self.scroll_offset = Some(px);
         self
     }
 
@@ -347,6 +584,8 @@ pub struct Text {
     pub content: String,
     /// 文字色(非预乘 RGBA8;`None` 沿用默认)。
     pub color: Option<[u8; 4]>,
+    /// 显式语义文字色角色(`SPEC-03-R3.6`)。
+    pub color_role: Option<ColorRole>,
 }
 
 impl Text {
@@ -358,6 +597,7 @@ impl Text {
             kind: TextKind::Body,
             content: content.into(),
             color: None,
+            color_role: None,
         }
     }
 
@@ -383,6 +623,13 @@ impl Text {
     #[must_use]
     pub fn color(mut self, rgba: [u8; 4]) -> Self {
         self.color = Some(rgba);
+        self
+    }
+
+    /// 显式绑定文字色语义角色(`SPEC-03-R3.6`)。
+    #[must_use]
+    pub fn color_role(mut self, role: ColorRole) -> Self {
+        self.color_role = Some(role);
         self
     }
 
@@ -427,17 +674,25 @@ impl AgentActionTool {
     }
 }
 
-/// 按钮快捷件(M1:标签 + 强调底色 + 白字;回调在 M2)。
+/// 按钮快捷件(`Primary`/`Secondary`/`Subtle`/`Ghost`/`Destructive` + 图标槽 + 外观代理)。
 #[derive(Clone, Debug)]
 pub struct Button {
     /// 列表键(M5 键控差量;同一父级内须唯一)。
     pub key: Option<String>,
     /// 标签(同时作为无障碍名)。
     pub label: String,
+    /// 可选前导图标字符/符号槽。
+    pub icon: Option<String>,
     /// 底色。
     pub fill: [u8; 4],
+    /// 显式底色语义角色。
+    pub fill_role: Option<ColorRole>,
     /// 文字色。
     pub label_color: [u8; 4],
+    /// 视觉意图(`Primary`/`Secondary`/`Subtle`/`Ghost`/`Destructive`)。
+    pub variant: TriggerIntent,
+    /// 禁用态。
+    pub disabled: bool,
     /// 行动名(宿主/`bind` 据此把闭包挂到点击上;`None` 表示无行为)。
     pub action: Option<String>,
     /// UI-as-API 声明(可同时暴露给 AI Agent;`None` 表示仅人类可点)。
@@ -458,12 +713,47 @@ impl Button {
         Self {
             key: None,
             label: label.into(),
+            icon: None,
             fill: Self::ACCENT,
+            fill_role: Some(ColorRole::Accent),
             label_color: Self::ON_ACCENT,
+            variant: TriggerIntent::Primary,
+            disabled: false,
             action: None,
             agent: None,
             intent: ActionIntent::Primary,
         }
+    }
+
+    /// 设置按钮视觉变体(`Primary`/`Secondary`/`Subtle`/`Ghost`/`Destructive`)。
+    #[must_use]
+    pub fn variant(mut self, variant: TriggerIntent) -> Self {
+        self.variant = variant;
+        self.fill_role = match variant {
+            TriggerIntent::Primary => Some(ColorRole::Accent),
+            TriggerIntent::Destructive => {
+                self.intent = ActionIntent::Destructive;
+                Some(ColorRole::Danger)
+            }
+            TriggerIntent::Secondary => Some(ColorRole::Surface),
+            TriggerIntent::Subtle => Some(ColorRole::Background),
+            TriggerIntent::Ghost => None,
+        };
+        self
+    }
+
+    /// 设置前导图标槽文本。
+    #[must_use]
+    pub fn icon(mut self, icon: impl Into<String>) -> Self {
+        self.icon = Some(icon.into());
+        self
+    }
+
+    /// 设置禁用态。
+    #[must_use]
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// 设置列表键(M5 键控差量)。
@@ -473,10 +763,11 @@ impl Button {
         self
     }
 
-    /// 自定义底色。
+    /// 自定义底色(清除语义角色绑定)。
     #[must_use]
     pub fn fill(mut self, rgba: [u8; 4]) -> Self {
         self.fill = rgba;
+        self.fill_role = None;
         self
     }
 
@@ -498,18 +789,58 @@ impl Button {
     #[must_use]
     pub fn destructive(mut self) -> Self {
         self.intent = ActionIntent::Destructive;
+        self.variant = TriggerIntent::Destructive;
+        self.fill_role = Some(ColorRole::Danger);
         self
     }
 
-    /// 展开为容器元素(容器角色为 `Button`,标签文本单独成叶)。
+    /// 展开为容器元素(容器角色为 `Button`,携带 `ControlKind::Button` 代理元数据)。
     pub fn to_element(&self) -> Element {
-        Element::new(Role::Button, self.label.clone())
+        let mut states = AxStates::default();
+        if self.disabled {
+            states = states.union(AxStates::DISABLED);
+        }
+        let ctrl_state = if self.disabled {
+            ControlVisualState::disabled()
+        } else {
+            ControlVisualState::rest()
+        };
+        let label_text = match &self.icon {
+            Some(icon) if !icon.is_empty() => format!("{icon} {}", self.label),
+            _ => self.label.clone(),
+        };
+        let text_role = match self.variant {
+            TriggerIntent::Primary | TriggerIntent::Destructive => ColorRole::OnAccent,
+            TriggerIntent::Secondary | TriggerIntent::Subtle | TriggerIntent::Ghost => {
+                ColorRole::Text
+            }
+        };
+        let mut el = Element::new(Role::Button, self.label.clone())
+            .key_opt_view(self.key.clone())
             .intent(self.intent)
+            .states(states)
             .align(Align::Center)
             .justify(Justify::Center)
             .padding(10.0)
             .fill(self.fill)
-            .push(Text::new(self.label.clone()).color(self.label_color))
+            .radii([8.0; 4])
+            .control_style(ControlKind::Button(self.variant), ctrl_state)
+            .push(
+                Text::new(label_text)
+                    .color(self.label_color)
+                    .color_role(text_role),
+            );
+        el.fill_role = self.fill_role;
+        el
+    }
+}
+
+impl Element {
+    fn key_opt_view(mut self, key: Option<String>) -> Self {
+        if let Some(k) = key {
+            self = self.key(k);
+        }
+        self
     }
 }
 
@@ -520,51 +851,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selection_markers_follow_the_design_rule() {
-        fn marker(element: &Element) -> (Option<[u8; 4]>, Option<f32>, Option<f32>) {
-            let View::Element(marker) = element.children.first().unwrap() else {
-                panic!("首子项应为标记元素")
-            };
-            (marker.fill, marker.width, marker.height)
-        }
-        let tokens = DefaultPack.tokens();
-        let size = Some(SELECTION_MARKER_PX);
+    fn selection_markers_are_distinct_delegate_shapes() {
+        let cb_el = Checkbox::new("a").checked(true).to_element();
+        let View::Element(cb_marker) = cb_el.children.first().unwrap() else {
+            panic!("首子项应为标记元素")
+        };
         assert_eq!(
-            marker(&Checkbox::new("a").to_element()),
-            (Some(tokens.colors.surface), size, size)
+            (cb_marker.width, cb_marker.height),
+            (Some(16.0), Some(16.0))
         );
-        assert_eq!(
-            marker(&Checkbox::new("a").checked(true).to_element()).0,
-            Some(tokens.colors.accent)
+        assert!(matches!(
+            cb_marker.control_kind,
+            Some(ControlKind::Checkbox { checked: true, .. })
+        ));
+        assert!(
+            cb_marker
+                .custom_paint
+                .as_ref()
+                .is_some_and(|items| items.iter().any(|i| matches!(i, SceneItem::Path { .. }))),
+            "checked Checkbox must include checkmark Path"
         );
+
+        let rd_el = Radio::new("r").checked(true).to_element();
+        let View::Element(rd_marker) = rd_el.children.first().unwrap() else {
+            panic!("首子项应为标记元素")
+        };
         assert_eq!(
-            marker(&Checkbox::new("a").disabled(true).to_element()).0,
-            Some([200, 200, 200, 255])
+            (rd_marker.width, rd_marker.height),
+            (Some(16.0), Some(16.0))
         );
-        assert_eq!(
-            marker(&Radio::new("r").checked(true).to_element()).0,
-            Some(tokens.colors.accent)
+        assert!(matches!(
+            rd_marker.control_kind,
+            Some(ControlKind::Radio { selected: true })
+        ));
+        assert!(
+            rd_marker.custom_paint.as_ref().is_some_and(|items| {
+                items
+                    .iter()
+                    .filter(|i| matches!(i, SceneItem::RoundedRect { .. }))
+                    .count()
+                    >= 2
+            }),
+            "selected Radio must include outer ring + inner dot"
         );
     }
 
     #[test]
-    fn selection_label_uses_design_rule() {
-        let tokens = DefaultPack.tokens();
-        let label = |element: &Element| match element.children.last() {
-            Some(View::Text(text)) => text.color,
+    fn selection_label_uses_semantic_color_role() {
+        let label_role = |element: &Element| match element.children.last() {
+            Some(View::Text(text)) => text.color_role,
             _ => panic!("末子项应为标签文本"),
         };
         assert_eq!(
-            label(&Checkbox::new("a").to_element()),
-            Some(tokens.colors.text)
+            label_role(&Checkbox::new("a").to_element()),
+            Some(ColorRole::Text)
         );
         assert_eq!(
-            label(&Checkbox::new("a").disabled(true).to_element()),
-            Some(tokens.colors.text_muted)
+            label_role(&Checkbox::new("a").disabled(true).to_element()),
+            Some(ColorRole::TextMuted)
         );
         assert_eq!(
-            label(&Radio::new("r").disabled(true).to_element()),
-            Some(tokens.colors.text_muted)
+            label_role(&Radio::new("r").disabled(true).to_element()),
+            Some(ColorRole::TextMuted)
         );
     }
 
@@ -695,7 +1043,7 @@ impl ScrollView {
     }
 }
 
-/// 文本输入框快捷件(展开为「行容器 + 值文本」;`Role::TextInput`)。
+/// 文本输入框快捷件(展开为带圆角描边、占位符与代理元数据的行容器;`Role::TextInput`)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Input {
     /// 列表键。
@@ -704,6 +1052,8 @@ pub struct Input {
     pub name: String,
     /// 当前值。
     pub value: String,
+    /// 占位提示文本。
+    pub placeholder: Option<String>,
     /// 禁用态。
     pub disabled: bool,
     /// 底色(`None` 不绘制)。
@@ -723,10 +1073,18 @@ impl Input {
             key: None,
             name: name.into(),
             value: value.into(),
+            placeholder: None,
             disabled: false,
             fill: None,
             text_color: Self::TEXT,
         }
+    }
+
+    /// 设置占位符文本。
+    #[must_use]
+    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
+        self.placeholder = Some(placeholder.into());
+        self
     }
 
     /// 设置列表键。
@@ -750,7 +1108,7 @@ impl Input {
         self
     }
 
-    /// 展开为容器元素(值文本作为子节点,供文本引擎塑形)。
+    /// 展开为容器元素(带圆角描边与 `ControlKind::TextInput` 代理元数据)。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let states = if self.disabled {
@@ -758,15 +1116,47 @@ impl Input {
         } else {
             AxStates::default()
         };
+        let display_text = if self.value.is_empty() {
+            self.placeholder.clone().unwrap_or_default()
+        } else {
+            self.value.clone()
+        };
+        let text_role = if self.value.is_empty() && self.placeholder.is_some() {
+            ColorRole::TextMuted
+        } else {
+            ColorRole::Text
+        };
+        let tokens = DefaultPack.tokens();
         let mut element = Element::new(Role::TextInput, self.name.clone())
+            .key_opt_view(self.key.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(6.0)
             .padding(8.0)
             .width(200.0)
             .height(32.0)
+            .radii([4.0; 4])
+            .border(Stroke {
+                width: 1.0,
+                color: tokens.colors.border,
+            })
+            .control_style(
+                ControlKind::TextInput {
+                    focused: false,
+                    has_value: !self.value.is_empty(),
+                },
+                if self.disabled {
+                    ControlVisualState::disabled()
+                } else {
+                    ControlVisualState::rest()
+                },
+            )
             .states(states)
-            .push(Text::new(self.value.clone()).color(self.text_color));
+            .push(
+                Text::new(display_text)
+                    .color(self.text_color)
+                    .color_role(text_role),
+            );
         if let Some(fill) = self.fill {
             element = element.fill(fill);
         }
@@ -774,7 +1164,7 @@ impl Input {
     }
 }
 
-/// 复选快捷件(展开为「行容器 + 标签文本」;`Role::Checkbox`)。
+/// 复选快捷件(`Role::Checkbox`:圆角方框 + 可见描边 + 勾选对勾/不确定横杠)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Checkbox {
     /// 列表键。
@@ -783,6 +1173,8 @@ pub struct Checkbox {
     pub label: String,
     /// 选中态。
     pub checked: bool,
+    /// 半选/不确定态。
+    pub indeterminate: bool,
     /// 禁用态。
     pub disabled: bool,
 }
@@ -795,6 +1187,7 @@ impl Checkbox {
             key: None,
             label: label.into(),
             checked: false,
+            indeterminate: false,
             disabled: false,
         }
     }
@@ -813,6 +1206,13 @@ impl Checkbox {
         self
     }
 
+    /// 设置不确定(半选)态。
+    #[must_use]
+    pub fn indeterminate(mut self, indeterminate: bool) -> Self {
+        self.indeterminate = indeterminate;
+        self
+    }
+
     /// 设置禁用态。
     #[must_use]
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -820,15 +1220,12 @@ impl Checkbox {
         self
     }
 
-    /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
-    fn marker_color(&self) -> [u8; 4] {
-        let tokens = DefaultPack.tokens();
-        selection_marker_rgba(&tokens, self.checked, self.disabled)
-    }
-
-    /// 展开为容器元素。
+    /// 展开为容器元素(方框 + 描边 + 对勾路径,通过 `ControlStyleDelegate` 渲染)。
     #[must_use]
     pub fn to_element(&self) -> Element {
+        use forma_design::ControlStyleDelegate;
+        let tokens = DefaultPack.tokens();
+        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -836,26 +1233,54 @@ impl Checkbox {
         if self.disabled {
             states = states.union(AxStates::DISABLED);
         }
-        // 视觉标记:16×16 方块(选中=accent,未选=surface;禁用=muted)。
+        let kind = ControlKind::Checkbox {
+            checked: self.checked,
+            indeterminate: self.indeterminate,
+        };
+        let state = ControlVisualState {
+            visual: if self.disabled {
+                VisualState::Disabled
+            } else {
+                VisualState::Rest
+            },
+            focused: false,
+            error: false,
+        };
+        let delegate = DefaultStyleDelegate::default();
+        let (mw, mh) = delegate.suggested_size(kind);
+        let custom = delegate.paint_control(
+            kind,
+            state,
+            &resolved,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: mw,
+                height: mh,
+            },
+        );
         let marker = Element::new(Role::Generic, "")
-            .width(SELECTION_MARKER_PX)
-            .height(SELECTION_MARKER_PX)
-            .fill(self.marker_color());
+            .width(mw)
+            .height(mh)
+            .control_style(kind, state)
+            .custom_paint(custom);
         Element::new(Role::Checkbox, self.label.clone())
+            .key_opt_view(self.key.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(8.0)
             .height(24.0)
             .states(states)
             .push(marker)
-            .push(Text::new(self.label.clone()).color({
-                let tokens = DefaultPack.tokens();
-                selection_label_rgba(&tokens, self.disabled)
+            .push(Text::new(self.label.clone()).color_role(if self.disabled {
+                ColorRole::TextMuted
+            } else {
+                ColorRole::Text
             }))
     }
 }
 
-/// 单选快捷件(展开为「行容器 + 标签文本」;`Role::Radio`)。
+/// 单选快捷件(`Role::Radio`:圆形外框 + 可见描边 + 内部实心圆点)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Radio {
     /// 列表键。
@@ -901,15 +1326,12 @@ impl Radio {
         self
     }
 
-    /// 标记色(选中 accent / 未选 surface / 禁用 muted)。
-    fn marker_color(&self) -> [u8; 4] {
-        let tokens = DefaultPack.tokens();
-        selection_marker_rgba(&tokens, self.checked, self.disabled)
-    }
-
-    /// 展开为容器元素。
+    /// 展开为容器元素(圆形描边 + 实心内点,通过 `ControlStyleDelegate` 渲染)。
     #[must_use]
     pub fn to_element(&self) -> Element {
+        use forma_design::ControlStyleDelegate;
+        let tokens = DefaultPack.tokens();
+        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -917,20 +1339,48 @@ impl Radio {
         if self.disabled {
             states = states.union(AxStates::DISABLED);
         }
+        let kind = ControlKind::Radio {
+            selected: self.checked,
+        };
+        let state = ControlVisualState {
+            visual: if self.disabled {
+                VisualState::Disabled
+            } else {
+                VisualState::Rest
+            },
+            focused: false,
+            error: false,
+        };
+        let delegate = DefaultStyleDelegate::default();
+        let (mw, mh) = delegate.suggested_size(kind);
+        let custom = delegate.paint_control(
+            kind,
+            state,
+            &resolved,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: mw,
+                height: mh,
+            },
+        );
         let marker = Element::new(Role::Generic, "")
-            .width(SELECTION_MARKER_PX)
-            .height(SELECTION_MARKER_PX)
-            .fill(self.marker_color());
+            .width(mw)
+            .height(mh)
+            .control_style(kind, state)
+            .custom_paint(custom);
         Element::new(Role::Radio, self.label.clone())
+            .key_opt_view(self.key.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(8.0)
             .height(24.0)
             .states(states)
             .push(marker)
-            .push(Text::new(self.label.clone()).color({
-                let tokens = DefaultPack.tokens();
-                selection_label_rgba(&tokens, self.disabled)
+            .push(Text::new(self.label.clone()).color_role(if self.disabled {
+                ColorRole::TextMuted
+            } else {
+                ColorRole::Text
             }))
     }
 }

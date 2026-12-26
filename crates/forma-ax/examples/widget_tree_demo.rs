@@ -10,15 +10,16 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use forma_ax::typography::text_style;
-use forma_design::dlp::{CjkPack, DefaultPack, DesignLanguagePack, Tokens};
+use forma_design::StylePackage;
+use forma_design::dlp::{CjkPack, DefaultPack, Tokens};
 use forma_design::typography::TextRole;
-use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
     Point, Rect, Size, Style,
 };
 use forma_render::{CpuBackend, encode_png};
+use forma_runtime::FrameEngine;
 
 /// 视口尺寸。
 const VIEWPORT_W: u16 = 480;
@@ -41,16 +42,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// 用指定皮肤渲染同一棵组件树并写出 PNG。
 fn render_pack(
-    pack: &dyn DesignLanguagePack,
+    pack: &dyn StylePackage,
     name: &str,
     out_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let tokens = pack.tokens();
+    let tokens = pack.tokens_for(forma_design::ColorScheme::Light);
     let mut engine = FrameEngine::new(Size {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),
     });
-    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H));
+    engine.set_backend(Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H)));
 
     let graph = ReactiveGraph::new();
     let _owner = graph.owner();
@@ -109,7 +110,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         },
         Some(tokens.colors.background),
     )?;
-    engine.ax.register(root, Role::Generic, "演示窗口")?;
+    engine.register_ax(root, Role::Generic, "演示窗口")?;
 
     let title = text_node(
         engine,
@@ -119,9 +120,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "FormaUI 组件树演示",
         Some(tokens.colors.text),
     )?;
-    engine
-        .ax
-        .register(title, Role::Heading, "FormaUI 组件树演示")?;
+    engine.register_ax(title, Role::Heading, "FormaUI 组件树演示")?;
 
     let card = add_node(
         engine,
@@ -147,7 +146,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         },
         Some(tokens.colors.surface),
     )?;
-    engine.ax.register(card, Role::Generic, "内容卡片")?;
+    engine.register_ax(card, Role::Generic, "内容卡片")?;
 
     let card_title = text_node(
         engine,
@@ -157,9 +156,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "语义原语 × DLP × 引擎",
         Some(tokens.colors.text),
     )?;
-    engine
-        .ax
-        .register(card_title, Role::Text, "语义原语 × DLP × 引擎")?;
+    engine.register_ax(card_title, Role::Text, "语义原语 × DLP × 引擎")?;
 
     let subtitle = text_node(
         engine,
@@ -169,9 +166,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "同一棵组件树,两套皮肤",
         Some(tokens.colors.text_muted),
     )?;
-    engine
-        .ax
-        .register(subtitle, Role::Text, "同一棵组件树,两套皮肤")?;
+    engine.register_ax(subtitle, Role::Text, "同一棵组件树,两套皮肤")?;
 
     // §4.4 两遍测量演示:容器定宽 → 长文本自动折行,按真实行数占高度。
     let paragraph = text_node(
@@ -182,7 +177,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "这是一段用于验证两遍测量的长文本:容器宽度固定,文本应当自动折行并按真实行数占高度,不再与下一行重叠。",
         Some(tokens.colors.text_muted),
     )?;
-    engine.ax.register(paragraph, Role::Text, "两遍测量说明")?;
+    engine.register_ax(paragraph, Role::Text, "两遍测量说明")?;
 
     let button = add_node(
         engine,
@@ -199,7 +194,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         },
         Some(tokens.colors.accent),
     )?;
-    engine.ax.register(button, Role::Button, "运行")?;
+    engine.register_ax(button, Role::Button, "运行")?;
     let button_label = text_node(
         engine,
         button,
@@ -208,9 +203,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "运行",
         Some(tokens.colors.on_accent),
     )?;
-    engine
-        .ax
-        .register(button_label, Role::Text, "运行按钮标签")?;
+    engine.register_ax(button_label, Role::Text, "运行按钮标签")?;
 
     // 可滚动列表(ADR-007 裁剪+滚动偏移):高 90 的裁剪视口,内容 4×30=120 溢出,
     // 滚动 40 后首行被裁掉、其余整体上移。
@@ -236,7 +229,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         },
         Some(tokens.colors.surface),
     )?;
-    engine.ax.register(list, Role::List, "可滚动列表")?;
+    engine.register_ax(list, Role::List, "可滚动列表")?;
     for row in 0..4 {
         let row_node = add_node(
             engine,
@@ -256,7 +249,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
                 blend(tokens.colors.background, tokens.colors.accent, 0.18)
             }),
         )?;
-        engine.ax.register(
+        engine.register_ax(
             row_node,
             Role::ListItem,
             if row == 0 {
@@ -276,7 +269,7 @@ fn build_tree(engine: &mut FrameEngine, tokens: &Tokens) -> Result<NodeId, Forma
         "P0→P7 单帧闭环 · 无平台窗口",
         Some(tokens.colors.text_muted),
     )?;
-    engine.ax.register(footer, Role::Text, "单帧闭环说明")?;
+    engine.register_ax(footer, Role::Text, "单帧闭环说明")?;
 
     Ok(root)
 }
@@ -288,13 +281,13 @@ fn add_node(
     style: Style,
     fill: Option<[u8; 4]>,
 ) -> Result<NodeId, FormaError> {
-    let node = engine.tree.create_node();
+    let node = engine.create_node();
     if let Some(parent) = parent {
-        engine.tree.insert_child(parent, node, InsertPos::Append)?;
+        engine.insert_child(parent, node, InsertPos::Append)?;
     }
-    engine.styles.insert(node, style);
+    let _ = engine.set_style(node, style);
     if let Some(rgba) = fill {
-        engine.colors.insert(node, rgba);
+        engine.set_color(node, rgba);
     }
     Ok(node)
 }

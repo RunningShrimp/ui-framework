@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = [
+    "crates/*",
+    "examples/android-e2e",
+    "examples/forma-acceptance-app",
+    "examples/forma-shell-web-demo",
+    "examples/forma-workbench",
+    "tests/parity",
+]
 
 [workspace.package]
 version = "0.1.0"

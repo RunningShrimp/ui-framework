@@ -459,12 +459,23 @@ version = "0.1.0"
 dependencies = [
  "forma-ax",
  "forma-design",
- "forma-engine",
  "forma-kernel",
  "forma-layout",
  "forma-render",
+ "forma-runtime",
  "forma-rust-dsl",
  "serde_json",
+]
+
+[[package]]
+name = "forma-android-e2e"
+version = "0.1.0"
+dependencies = [
+ "forma-design",
+ "forma-kernel",
+ "forma-platform",
+ "forma-runtime",
+ "forma-workbench",
 ]
 
 [[package]]
@@ -472,11 +483,10 @@ name = "forma-ax"
 version = "0.1.0"
 dependencies = [
  "forma-design",
- "forma-engine",
  "forma-kernel",
  "forma-layout",
  "forma-render",
- "forma-rust-dsl",
+ "forma-runtime",
  "forma-text",
  "serde_json",
 ]
@@ -487,11 +497,11 @@ version = "0.1.0"
 dependencies = [
  "forma-ax",
  "forma-design",
- "forma-engine",
- "forma-harness",
  "forma-kernel",
  "forma-layout",
  "forma-render",
+ "forma-runtime",
+ "forma-rust-dsl",
  "serde",
  "serde_json",
 ]
@@ -501,25 +511,6 @@ name = "forma-design"
 version = "0.1.0"
 dependencies = [
  "forma-kernel",
-]
-
-[[package]]
-name = "forma-engine"
-version = "0.1.0"
-dependencies = [
- "forma-kernel",
- "forma-layout",
- "forma-text",
-]
-
-[[package]]
-name = "forma-harness"
-version = "0.1.0"
-dependencies = [
- "forma-kernel",
- "serde",
- "serde_json",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -538,14 +529,34 @@ dependencies = [
 name = "forma-parity"
 version = "0.1.0"
 dependencies = [
+ "forma-ax",
  "forma-design",
- "forma-engine",
  "forma-kernel",
  "forma-layout",
  "forma-render",
+ "forma-runtime",
  "forma-runtime-ts",
  "forma-rust-dsl",
  "forma-text",
+]
+
+[[package]]
+name = "forma-platform"
+version = "0.1.0"
+dependencies = [
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-runtime",
+ "js-sys",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-quartz-core",
+ "wasm-bindgen",
+ "web-sys",
+ "windows-sys",
 ]
 
 [[package]]
@@ -561,18 +572,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-runtime"
+version = "0.1.0"
+dependencies = [
+ "forma-kernel",
+ "forma-layout",
+ "forma-render",
+ "forma-text",
+]
+
+[[package]]
 name = "forma-runtime-ts"
 version = "0.1.0"
 dependencies = [
  "forma-design",
- "forma-engine",
  "forma-kernel",
  "forma-layout",
+ "forma-platform",
  "forma-render",
- "forma-shell",
- "forma-shell-native",
- "forma-shell-native-macos",
- "forma-text",
+ "forma-runtime",
  "oxc_allocator",
  "oxc_codegen",
  "oxc_parser",
@@ -590,138 +608,24 @@ version = "0.1.0"
 dependencies = [
  "forma-ax",
  "forma-design",
- "forma-engine",
  "forma-kernel",
  "forma-layout",
  "forma-render",
-]
-
-[[package]]
-name = "forma-shell"
-version = "0.1.0"
-dependencies = [
- "forma-design",
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-text",
-]
-
-[[package]]
-name = "forma-shell-native"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-rust-dsl",
- "forma-shell",
-]
-
-[[package]]
-name = "forma-shell-native-android"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-rust-dsl",
- "forma-shell",
- "forma-shell-native",
-]
-
-[[package]]
-name = "forma-shell-native-harmonyos"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-shell",
- "forma-shell-native",
-]
-
-[[package]]
-name = "forma-shell-native-ios"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-shell",
- "forma-shell-native",
-]
-
-[[package]]
-name = "forma-shell-native-linux"
-version = "0.1.0"
-dependencies = [
- "forma-kernel",
- "forma-layout",
- "forma-shell",
- "forma-shell-native",
-]
-
-[[package]]
-name = "forma-shell-native-macos"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-rust-dsl",
- "forma-shell",
- "forma-shell-native",
- "objc2",
- "objc2-app-kit",
- "objc2-core-foundation",
- "objc2-foundation",
- "objc2-quartz-core",
-]
-
-[[package]]
-name = "forma-shell-native-win32"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-render",
- "forma-rust-dsl",
- "forma-shell",
- "forma-shell-native",
- "windows-sys",
-]
-
-[[package]]
-name = "forma-shell-web"
-version = "0.1.0"
-dependencies = [
- "forma-engine",
- "forma-kernel",
- "forma-layout",
- "forma-shell",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
+ "forma-runtime",
 ]
 
 [[package]]
 name = "forma-shell-web-demo"
 version = "0.1.0"
 dependencies = [
- "forma-engine",
+ "forma-design",
  "forma-kernel",
  "forma-layout",
+ "forma-platform",
  "forma-render",
+ "forma-runtime",
  "forma-rust-dsl",
- "forma-shell",
- "forma-shell-web",
+ "forma-workbench",
  "js-sys",
  "wasm-bindgen",
  "web-sys",
@@ -734,6 +638,23 @@ dependencies = [
  "forma-kernel",
  "parley",
  "ttf-parser",
+]
+
+[[package]]
+name = "forma-workbench"
+version = "0.1.0"
+dependencies = [
+ "forma-ax",
+ "forma-design",
+ "forma-kernel",
+ "forma-layout",
+ "forma-platform",
+ "forma-render",
+ "forma-runtime",
+ "forma-runtime-ts",
+ "forma-rust-dsl",
+ "forma-text",
+ "serde_json",
 ]
 
 [[package]]

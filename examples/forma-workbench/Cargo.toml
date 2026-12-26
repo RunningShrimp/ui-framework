@@ -1,0 +1,28 @@
+[package]
+name = "forma-workbench"
+version = "0.1.0"
+edition = "2024"
+description = "Self-hosted FormaUI multi-platform Widgetbook workbench (SPEC-04-R3)"
+
+[features]
+default = ["ts"]
+ts = ["dep:forma-runtime-ts"]
+gtk = ["forma-platform/gtk"]
+
+[dependencies]
+forma-design = { path = "../../crates/forma-design" }
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-layout = { path = "../../crates/forma-layout" }
+forma-platform = { path = "../../crates/forma-platform" }
+forma-render = { path = "../../crates/forma-render" }
+forma-runtime = { path = "../../crates/forma-runtime" }
+forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }
+forma-runtime-ts = { path = "../../crates/forma-runtime-ts", optional = true }
+forma-text = { path = "../../crates/forma-text" }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+forma-ax = { path = "../../crates/forma-ax" }
+
+[lints]
+workspace = true

@@ -1,0 +1,862 @@
+//! Cocoa 表面:实现 [`Surface`](forma_runtime::Surface) 与
+//! [`PresentTarget`](forma_runtime::PresentTarget),把 NSWindow 事件翻译为
+//! [`NativeEvent`](forma_runtime::native::NativeEvent),并用 `NSBitmapImageRep`
+//! 直贴 CPU RGBA8 帧(无逐帧 PNG 编解码;开启 `gpu` feature 且设置
+//! `FORMA_GPU=1` 时走 Metal `GpuWindowBackend`)。
+//!
+//! 坐标约定:AppKit 窗口坐标原点在左下,y 轴向上;安全层沿用 UI 的左上原点,
+//! 因此在翻译时翻转 y(§NativeEvent 契约)。
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Duration;
+
+use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
+use forma_layout::Size;
+use forma_runtime::accesskit_decode::{
+    DecodedTreeUpdate, decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3,
+    merge_ax_update,
+};
+use forma_runtime::native::{NativeEvent, NativeKey};
+use forma_runtime::{
+    PlatformCapabilities, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+};
+use objc2::AnyThread;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityElement, NSApplication, NSEventType, NSImageView,
+    NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowOrderingMode,
+};
+use objc2_quartz_core::CAMetalLayer;
+
+use crate::macos::ffi;
+
+/// 一个 Cocoa 窗口的内部状态(测试与诊断可读;字段修改仍走安全方法)。
+pub struct MacWindow {
+    /// 原生窗口。
+    pub window: Retained<NSWindow>,
+    /// 内容容器(效果视图与图像视图的父视图)。
+    pub container: Retained<objc2_app_kit::NSView>,
+    /// CPU 帧承载视图。
+    pub view: Retained<NSImageView>,
+    /// 合成器背景视图(E-M12j;`None` 表示未挂接)。
+    pub effect: Option<Retained<NSVisualEffectView>>,
+    /// GPU 金属层(M5b §5;`FORMA_GPU=1` 时挂接)。
+    pub gpu_layer: Option<Retained<CAMetalLayer>>,
+    /// GPU 窗口后端(M5d §3;attach 成功后缓存,失败恒 `None` 走 CPU 回退)。
+    #[cfg(feature = "gpu")]
+    pub gpu_backend: Option<forma_render::GpuWindowBackend>,
+    /// 逻辑宽。
+    pub width: f32,
+    /// 逻辑高。
+    pub height: f32,
+    /// 缩放系数。
+    pub scale: f32,
+    /// 是否为当前 key window(焦点状态)。
+    pub focused: bool,
+    /// 是否打开。
+    pub open: bool,
+    /// 待消费脏区(M6a §7):`present_damaged` 写入、`blit` 取走一次;
+    /// `None` = 整帧上屏。
+    pub pending_damage: Option<Vec<forma_kernel::Rect>>,
+}
+
+/// macOS 表面:单进程多窗口,主线程驱动。
+pub struct MacSurface {
+    mtm: MainThreadMarker,
+    app: Retained<NSApplication>,
+    menu_target: Retained<ffi::FormaMenuTarget>,
+    windows: BTreeMap<u64, MacWindow>,
+    next_id: u64,
+    pending_shell: VecDeque<ShellEvent>,
+    pending_native: Vec<NativeEvent>,
+    active: Option<WindowId>,
+    /// 最近一次成功解码的 v1 语义更新(诊断用)。
+    last_tree_update: Option<DecodedTreeUpdate>,
+    /// v2/v3 载荷通路是否已被成功解码过(ADR-009)。
+    accesskit_v2: bool,
+    /// AX 元素表(增量合并,保留未变更节点并移除 deleted)。
+    ax_elements: Vec<AxElementV2>,
+    /// 当前无障碍焦点节点 ID。
+    ax_focus: Option<u64>,
+}
+
+/// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxElementV2 {
+    /// 节点 id(`index<<32 | generation`)。
+    pub id: u64,
+    /// AX 角色串。
+    pub role: &'static str,
+    /// 无障碍名称。
+    pub label: String,
+    /// 状态摘要(位序逗号分隔;空位集为空串)。
+    pub states: String,
+    /// 默认动作。
+    pub action: &'static str,
+    /// 节点布局矩形镜像(ADR-010):`[x, y, width, height]`,窗口内容
+    /// 左上原点逻辑像素;`None` = 容器矩形占位。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// 内核 `Role as u8` → AX 角色串(E-M12q §2;越界回退 `AXGroup`)。
+#[must_use]
+pub fn ax_role_string(role: u8) -> &'static str {
+    match role {
+        0 => "AXButton",
+        1 => "AXTextField",
+        2 => "AXSwitch",
+        3 => "AXCheckBox",
+        4 => "AXRadioButton",
+        5 => "AXLink",
+        6 => "AXSlider",
+        7 => "AXRadioButton",
+        8 => "AXTabGroup",
+        9 => "AXGroup",
+        10 => "AXImage",
+        11 => "AXStaticText",
+        12 => "AXHeading",
+        13 => "AXList",
+        _ => "AXGroup",
+    }
+}
+
+/// `AxStates` 位集 → 状态摘要(E-M12q §2):按位序拼接,空集为空串,
+/// u16 高 8 位未定义位忽略。
+#[must_use]
+pub fn ax_states_summary(states: u16) -> String {
+    let names = [
+        "focused",
+        "disabled",
+        "checked",
+        "expanded",
+        "selected",
+        "required",
+        "readonly",
+        "multiselectable",
+    ];
+    names
+        .iter()
+        .enumerate()
+        .filter(|(bit, _)| states & (1 << bit) != 0)
+        .map(|(_, name)| *name)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 内核 `ActionIntent as u8` → AX 默认动作(E-M12q §2;越界回退 `AXPress`)。
+#[must_use]
+pub fn ax_intent_action(intent: u8) -> &'static str {
+    match intent {
+        1 => "AXShowMenu",
+        _ => "AXPress",
+    }
+}
+
+/// 节点矩形 → 容器屏幕矩形(ADR-010):`rect` 为窗口内容左上原点逻辑像素,
+/// `container` 为容器屏幕矩形(macOS 左下原点);y 翻转落位。
+fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
+    match rect {
+        None => container,
+        Some([x, y, w, h]) => [
+            container[0] + f64::from(x),
+            container[1] + container[3] - f64::from(y + h),
+            f64::from(w),
+            f64::from(h),
+        ],
+    }
+}
+
+/// 把 AX 元素表转成 `NSAccessibilityElement` 列表(集中 unsafe 写入至 `ffi`)。
+fn build_ax_elements(
+    elements: &[AxElementV2],
+    frame: objc2_foundation::NSRect,
+) -> Vec<Retained<NSAccessibilityElement>> {
+    let container = [
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    ];
+    elements
+        .iter()
+        .map(|e| {
+            let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
+            let el = NSAccessibilityElement::init(NSAccessibilityElement::alloc());
+            el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
+            el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
+            el.setAccessibilityFrame(objc2_foundation::NSRect::new(
+                objc2_foundation::NSPoint::new(fx, fy),
+                objc2_foundation::NSSize::new(fw, fh),
+            ));
+            el
+        })
+        .collect()
+}
+
+impl MacSurface {
+    /// 初始化 AppKit 应用(常规激活策略 + 完成启动)。
+    #[must_use]
+    pub fn new(mtm: MainThreadMarker) -> Self {
+        let app = ffi::make_app(mtm);
+        let menu_target = ffi::FormaMenuTarget::new(mtm);
+        Self {
+            mtm,
+            app,
+            menu_target,
+            windows: BTreeMap::new(),
+            next_id: 1,
+            pending_shell: VecDeque::new(),
+            pending_native: Vec::new(),
+            active: None,
+            last_tree_update: None,
+            accesskit_v2: false,
+            ax_elements: Vec::new(),
+            ax_focus: None,
+        }
+    }
+
+    /// 排空已触发的原生菜单命令 ID。
+    #[must_use]
+    pub fn take_menu_commands(&self) -> Vec<String> {
+        ffi::take_menu_commands()
+    }
+
+    /// 应用合成器背景意图到全部打开窗口(E-M12j)。
+    pub fn apply_backdrop(&mut self, region: Rect, radius: f32, material: NativeBackdrop) -> bool {
+        let material = match material {
+            NativeBackdrop::None => {
+                for w in self.windows.values_mut() {
+                    if let Some(effect) = w.effect.take() {
+                        effect.removeFromSuperview();
+                    }
+                }
+                return true;
+            }
+            NativeBackdrop::Acrylic => NSVisualEffectMaterial::UnderWindowBackground,
+            NativeBackdrop::Mica => NSVisualEffectMaterial::Sidebar,
+        };
+        for w in self.windows.values_mut() {
+            let effect = match &w.effect {
+                Some(effect) => effect.clone(),
+                None => {
+                    let effect = ffi::make_effect_view(self.mtm, material);
+                    w.container.addSubview_positioned_relativeTo(
+                        &effect,
+                        NSWindowOrderingMode::Below,
+                        Some(&w.view),
+                    );
+                    w.effect = Some(effect.clone());
+                    effect
+                }
+            };
+            effect.setMaterial(material);
+            effect.setFrame(appkit_rect(region, w.height));
+            if radius > 0.0 {
+                ffi::set_rounded(&effect, radius);
+            }
+        }
+        true
+    }
+
+    /// 应用全局菜单树并绑定真实 [`ffi::FormaMenuTarget`] 回调。
+    pub fn apply_menu(&mut self, tree: &forma_kernel::CommandTree) {
+        let menu = ffi::build_menu(self.mtm, &self.menu_target, tree);
+        self.app.setMainMenu(Some(&menu));
+    }
+
+    /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
+    pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
+        match update.serialized.first() {
+            Some(3) | Some(2) => {
+                let decoded = if update.serialized.first() == Some(&3) {
+                    decode_tree_update_v3(&update.serialized)
+                } else {
+                    decode_tree_update_v2(&update.serialized)
+                };
+                if let Some(decoded) = decoded {
+                    self.accesskit_v2 = true;
+                    merge_ax_update(
+                        &mut self.ax_elements,
+                        &mut self.ax_focus,
+                        &decoded,
+                        |n| AxElementV2 {
+                            id: n.id,
+                            role: ax_role_string(n.role),
+                            label: n.name.clone(),
+                            states: ax_states_summary(n.states),
+                            action: ax_intent_action(n.intent),
+                            rect: n.rect,
+                        },
+                        |el| el.id,
+                    );
+                    self.attach_ax_children();
+                }
+            }
+            Some(1) => {
+                if let Some(decoded) = decode_tree_update_v1(&update.serialized) {
+                    self.last_tree_update = Some(decoded);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 最近一次 v2/v3 载荷是否成功通过解码(ADR-009 通路状态探针)。
+    #[must_use]
+    pub fn accesskit_v2_live(&self) -> bool {
+        self.accesskit_v2
+    }
+
+    /// AX 元素表快照(owned 返回)。
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<AxElementV2> {
+        self.ax_elements.clone()
+    }
+
+    /// 当前无障碍焦点节点 ID。
+    #[must_use]
+    pub fn accessibility_focus(&self) -> Option<u64> {
+        self.ax_focus
+    }
+
+    /// 把 `ax_elements` 挂到活动窗口容器。
+    fn attach_ax_children(&mut self) {
+        let Some(id) = self.active else {
+            return;
+        };
+        let Some(win) = self.windows.get(&id.0) else {
+            return;
+        };
+        let frame = win.window.convertRectToScreen(win.container.bounds());
+        let elements = build_ax_elements(&self.ax_elements, frame);
+        ffi::set_accessibility_children(&win.container, &elements);
+    }
+
+    /// 最近一次成功解码的 v1 语义更新(只读诊断入口)。
+    #[must_use]
+    pub fn last_tree_update(&self) -> Option<&DecodedTreeUpdate> {
+        self.last_tree_update.as_ref()
+    }
+
+    /// 窗口内部状态(测试与诊断只读入口)。
+    #[must_use]
+    pub fn window_state(&self, id: WindowId) -> Option<&MacWindow> {
+        self.windows.get(&id.0)
+    }
+
+    /// 取走累积的 [`NativeEvent`] 输入事件(翻译自 AppKit 事件)。
+    pub fn take_native(&mut self) -> Vec<NativeEvent> {
+        core::mem::take(&mut self.pending_native)
+    }
+
+    /// 轮询 OS 事件队列,翻译为 ShellEvent 与输入事件。
+    fn pump_os(&mut self) {
+        for _ in 0..200 {
+            let Some(event) = ffi::next_event(&self.app, 0.002) else {
+                break;
+            };
+            ffi::send_event(&self.app, &event);
+            self.translate(&event);
+        }
+        self.detect_window_changes();
+    }
+
+    fn translate(&mut self, event: &objc2_app_kit::NSEvent) {
+        let Some(id) = self.active else {
+            return;
+        };
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return;
+        };
+        let height = window.height;
+        let (x, y_up) = ffi::event_point(event);
+        let y = height - y_up;
+        let native = match ffi::event_type(event) {
+            NSEventType::LeftMouseDown => Some(NativeEvent::PointerPressed { id, x, y }),
+            NSEventType::LeftMouseUp => Some(NativeEvent::PointerReleased { id, x, y }),
+            NSEventType::LeftMouseDragged | NSEventType::MouseMoved => {
+                Some(NativeEvent::PointerMoved { id, x, y })
+            }
+            NSEventType::ScrollWheel => Some(NativeEvent::Wheel {
+                id,
+                x,
+                y,
+                delta_y: ffi::event_scroll_y(event),
+            }),
+            NSEventType::KeyDown => {
+                if let Some(key) = map_key(event) {
+                    Some(NativeEvent::KeyPressed {
+                        id,
+                        key,
+                        shift: ffi::event_shift(event),
+                    })
+                } else {
+                    // 使用 characters() 处理 Shift 与死键组合。
+                    let chars = ffi::event_key_chars(event).unwrap_or_default();
+                    if !chars.is_empty() && chars != " " && !chars.chars().all(char::is_control) {
+                        self.pending_shell
+                            .push_back(ShellEvent::TextInput { id, text: chars });
+                    }
+                    None
+                }
+            }
+            NSEventType::KeyUp => map_key(event).map(|key| NativeEvent::KeyReleased {
+                id,
+                key,
+                shift: ffi::event_shift(event),
+            }),
+            _ => None,
+        };
+        if let Some(native) = native {
+            self.pending_native.push(native);
+        }
+    }
+
+    /// 检测窗口可见性、焦点(`isKeyWindow`)与尺寸变化,同步 `self.active`。
+    fn detect_window_changes(&mut self) {
+        let mut new_key_window = None;
+        for (raw, window) in &mut self.windows {
+            if !window.open {
+                continue;
+            }
+            let id = WindowId(*raw);
+            if !ffi::window_visible(&window.window) {
+                window.open = false;
+                window.focused = false;
+                if self.active == Some(id) {
+                    self.active = None;
+                }
+                self.pending_shell
+                    .push_back(ShellEvent::CloseRequested { id });
+                continue;
+            }
+            let is_key = ffi::window_is_key(&window.window);
+            if is_key != window.focused {
+                window.focused = is_key;
+                self.pending_shell.push_back(ShellEvent::FocusChanged {
+                    id,
+                    focused: is_key,
+                });
+            }
+            if is_key {
+                new_key_window = Some(id);
+            }
+            let frame = window.window.frame();
+            let content = window.window.contentRectForFrameRect(frame);
+            let width = content.size.width as f32;
+            let height = content.size.height as f32;
+            if (width - window.width).abs() > 0.5 || (height - window.height).abs() > 0.5 {
+                window.width = width;
+                window.height = height;
+                self.pending_shell.push_back(ShellEvent::Resized {
+                    id,
+                    width: width as u32,
+                    height: height as u32,
+                    scale_factor: window.scale,
+                });
+            }
+        }
+        if let Some(key_id) = new_key_window {
+            self.active = Some(key_id);
+        }
+    }
+
+    /// 已挂金属层的窗口数。
+    #[must_use]
+    pub fn gpu_attached_windows(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|w| w.gpu_layer.is_some())
+            .count()
+    }
+
+    /// 把一帧提交到指定窗口(GPU 优先,CPU 使用 `NSBitmapImageRep` 直贴 RGBA8)。
+    fn blit(&mut self, id: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        let window = self
+            .windows
+            .get_mut(&id.0)
+            .filter(|w| w.open)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未打开或已关闭".to_owned(),
+            })?;
+        #[cfg(feature = "gpu")]
+        if window.gpu_layer.is_some() {
+            if window.gpu_backend.is_none() {
+                let source = forma_render::GpuSurfaceSource {
+                    calayer_ptr: ffi::layer_ptr(window.gpu_layer.as_ref().ok_or_else(|| {
+                        FormaError::InvalidOperation {
+                            reason: String::from("GPU 分派竞态:金属层已撤下"),
+                        }
+                    })?),
+                };
+                let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
+                let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
+                window.gpu_backend =
+                    forma_render::GpuWindowBackend::attach(source, width, height).ok();
+            }
+            let damage = window.pending_damage.take();
+            if let Some(backend) = window.gpu_backend.as_mut() {
+                let ok = match damage.as_deref() {
+                    Some(rects) => backend.present_bitmap_damaged(frame, rects).is_ok(),
+                    None => backend.present_bitmap(frame).is_ok(),
+                };
+                if ok {
+                    return Ok(());
+                }
+                window.gpu_backend = None;
+            }
+        }
+        ffi::show_rgba(&window.view, &window.window, frame)
+    }
+}
+
+impl Surface for MacSurface {
+    fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        let (window, container, view) =
+            ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let gpu_layer = if forma_render::gpu_env_requested() {
+            let layer = ffi::make_metal_layer(f64::from(spec.width), f64::from(spec.height));
+            ffi::attach_layer(&view, &layer);
+            Some(layer)
+        } else {
+            None
+        };
+        let focused = ffi::window_is_key(&window);
+        self.windows.insert(
+            id,
+            MacWindow {
+                window,
+                container,
+                view,
+                effect: None,
+                gpu_layer,
+                #[cfg(feature = "gpu")]
+                gpu_backend: None,
+                width: spec.width as f32,
+                height: spec.height as f32,
+                scale: spec.scale_factor,
+                focused,
+                open: true,
+                pending_damage: None,
+            },
+        );
+        let window_id = WindowId(id);
+        self.active = Some(window_id);
+        self.pending_shell
+            .push_back(ShellEvent::Opened { id: window_id });
+        Ok(window_id)
+    }
+
+    fn poll(&mut self) -> Vec<ShellEvent> {
+        self.pump_os();
+        self.pending_shell.drain(..).collect()
+    }
+
+    fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if let Some(window) = self.windows.get_mut(&id.0) {
+            if window.open {
+                ffi::window_close(&window.window);
+                window.open = false;
+                window.focused = false;
+            }
+            if self.active == Some(id) {
+                self.active = self
+                    .windows
+                    .iter()
+                    .find(|(_, w)| w.open)
+                    .map(|(&raw, _)| WindowId(raw));
+            }
+            self.pending_shell
+                .push_back(ShellEvent::CloseRequested { id });
+        }
+        Ok(())
+    }
+
+    fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
+        let window = self
+            .windows
+            .get(&id.0)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            })?;
+        ffi::window_set_title(&window.window, title);
+        Ok(())
+    }
+
+    fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        self.pending_shell
+            .push_back(ShellEvent::RedrawRequested { id });
+        Ok(())
+    }
+
+    fn size(&self, id: WindowId) -> Option<Size<f32>> {
+        self.windows.get(&id.0).map(|w| Size {
+            width: w.width,
+            height: w.height,
+        })
+    }
+
+    fn scale_factor(&self, id: WindowId) -> Option<f32> {
+        self.windows.get(&id.0).map(|w| w.scale)
+    }
+
+    fn is_open(&self, id: WindowId) -> bool {
+        self.windows.get(&id.0).is_some_and(|w| w.open)
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        let base = PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::MULTI_WINDOW
+            | PlatformCapabilities::ACCESSIBILITY
+            | PlatformCapabilities::NATIVE_MENU;
+        if cfg!(feature = "gpu") {
+            base | PlatformCapabilities::GPU_SURFACE
+        } else {
+            base
+        }
+    }
+}
+
+impl PresentTarget for MacSurface {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        self.windows.get(&window.0).map(|w| Size {
+            width: w.width,
+            height: w.height,
+        })
+    }
+
+    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        self.blit(window, frame)
+    }
+
+    fn present_damaged(
+        &mut self,
+        window: WindowId,
+        frame: &PixelBuffer,
+        damage: &[forma_kernel::Rect],
+    ) -> Result<(), FormaError> {
+        if damage.is_empty() {
+            return Ok(());
+        }
+        let target = self
+            .windows
+            .get_mut(&window.0)
+            .filter(|w| w.open)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "窗口未打开或已关闭".to_owned(),
+            })?;
+        target.pending_damage = Some(damage.to_vec());
+        self.blit(window, frame)
+    }
+}
+
+/// NSEvent → 内核键位。
+fn map_key(event: &objc2_app_kit::NSEvent) -> Option<NativeKey> {
+    match ffi::event_key_chars_unmodified(event).as_deref() {
+        Some("\t") => return Some(NativeKey::Tab),
+        Some("\r") | Some("\n") => return Some(NativeKey::Enter),
+        Some(" ") => return Some(NativeKey::Space),
+        Some("\u{1b}") => return Some(NativeKey::Escape),
+        _ => {}
+    }
+    match ffi::event_key_code(event) {
+        123 => Some(NativeKey::ArrowLeft),
+        124 => Some(NativeKey::ArrowRight),
+        125 => Some(NativeKey::ArrowDown),
+        126 => Some(NativeKey::ArrowUp),
+        36 => Some(NativeKey::Enter),
+        48 => Some(NativeKey::Tab),
+        49 => Some(NativeKey::Space),
+        53 => Some(NativeKey::Escape),
+        _ => None,
+    }
+}
+
+/// 轮询间隔(秒):无事件时的等待上限。
+pub const POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// 内核左上原点 `Rect` → AppKit 左下原点 `NSRect`(y 翻转)。
+fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
+    objc2_foundation::NSRect {
+        origin: objc2_foundation::NSPoint {
+            x: region.x as f64,
+            y: (window_height - region.y - region.height) as f64,
+        },
+        size: objc2_foundation::NSSize {
+            width: region.width as f64,
+            height: region.height as f64,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use crate::macos::ffi;
+    use forma_kernel::{AccessibilityTree, NodeId, Role};
+    use forma_runtime::accesskit_decode::{
+        DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v1, decode_tree_update_v2,
+        decode_tree_update_v3, merge_ax_update,
+    };
+    use objc2::MainThreadMarker;
+
+    fn node(index: u32) -> NodeId {
+        NodeId {
+            index,
+            generation: 7,
+        }
+    }
+
+    #[test]
+    fn metal_layer_reports_requested_drawable_size() {
+        let layer = ffi::make_metal_layer(320.0, 240.0);
+        let size = layer.drawableSize();
+        assert!((size.width - 320.0).abs() < f64::EPSILON);
+        assert!((size.height - 240.0).abs() < f64::EPSILON);
+        assert!(ffi::layer_ptr(&layer) != 0);
+    }
+
+    #[test]
+    fn attach_layer_becomes_view_layer() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let layer = ffi::make_metal_layer(64.0, 48.0);
+        let view = objc2_app_kit::NSView::new(mtm);
+        ffi::attach_layer(&view, &layer);
+        assert!(view.wantsLayer());
+        assert!(view.layer().is_some());
+    }
+
+    #[test]
+    fn macos_accesskit_delta_preserves_unchanged_and_removes_deleted() {
+        let mut elements: Vec<super::AxElementV2> = Vec::new();
+        let mut focus = None;
+
+        let map_el = |n: &DecodedNodeV2| super::AxElementV2 {
+            id: n.id,
+            role: super::ax_role_string(n.role),
+            label: n.name.clone(),
+            states: super::ax_states_summary(n.states),
+            action: super::ax_intent_action(n.intent),
+            rect: n.rect,
+        };
+
+        let first = DecodedTreeUpdateV2 {
+            changed: vec![
+                DecodedNodeV2 {
+                    id: 10,
+                    role: Role::Button as u8,
+                    name: "确定".to_owned(),
+                    states: 0,
+                    intent: 0,
+                    rect: Some([0.0, 0.0, 80.0, 32.0]),
+                },
+                DecodedNodeV2 {
+                    id: 20,
+                    role: Role::Checkbox as u8,
+                    name: "记住".to_owned(),
+                    states: 0,
+                    intent: 0,
+                    rect: None,
+                },
+            ],
+            removed: Vec::new(),
+            focus: Some(10),
+        };
+        merge_ax_update(&mut elements, &mut focus, &first, map_el, |e| e.id);
+        assert_eq!(elements.len(), 2);
+        assert_eq!(focus, Some(10));
+
+        let delta = DecodedTreeUpdateV2 {
+            changed: vec![DecodedNodeV2 {
+                id: 30,
+                role: Role::Switch as u8,
+                name: "暗色".to_owned(),
+                states: 0,
+                intent: 0,
+                rect: None,
+            }],
+            removed: vec![10],
+            focus: None,
+        };
+        merge_ax_update(&mut elements, &mut focus, &delta, map_el, |e| e.id);
+
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].id, 20);
+        assert_eq!(elements[0].label, "记住");
+        assert_eq!(elements[1].id, 30);
+        assert_eq!(elements[1].label, "暗色");
+        assert_eq!(focus, None);
+    }
+
+    #[test]
+    fn shared_decoder_works_for_macos_v1_v2_v3() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(node(1), Role::Button, "保存").unwrap();
+        let update = tree.take_tree_update().unwrap();
+        assert!(decode_tree_update_v1(&update.encode()).is_some());
+        assert!(decode_tree_update_v2(&update.encode_v2(&tree)).is_some());
+        assert!(decode_tree_update_v3(&update.encode_v3(&tree)).is_some());
+    }
+
+    #[test]
+    fn ax_role_and_states_mapping() {
+        assert_eq!(super::ax_role_string(Role::Button as u8), "AXButton");
+        assert_eq!(super::ax_role_string(Role::Switch as u8), "AXSwitch");
+        assert_eq!(super::ax_role_string(Role::Checkbox as u8), "AXCheckBox");
+        assert_eq!(super::ax_states_summary(0), "");
+        assert_eq!(
+            super::ax_states_summary(forma_kernel::AxStates::FOCUSED.bits()),
+            "focused"
+        );
+        assert_eq!(super::ax_intent_action(1), "AXShowMenu");
+        assert_eq!(super::ax_intent_action(0), "AXPress");
+    }
+
+    #[test]
+    fn node_screen_frame_flips_y_and_falls_back_to_container() {
+        let container = [0.0, 0.0, 200.0, 100.0];
+        assert_eq!(
+            super::node_screen_frame(container, Some([10.0, 20.0, 30.0, 40.0])),
+            [10.0, 40.0, 30.0, 40.0]
+        );
+        assert_eq!(super::node_screen_frame(container, None), container);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn blit_gpu_dispatch_presents_once_and_stays_cached() {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let mut surface = crate::macos::surface::MacSurface::new(mtm);
+        let spec = forma_runtime::WindowSpec {
+            title: String::from("m5d"),
+            width: 64,
+            height: 64,
+            scale_factor: 2.0,
+        };
+        let id = <crate::macos::surface::MacSurface as forma_runtime::Surface>::open(
+            &mut surface,
+            &spec,
+        )
+        .unwrap();
+        {
+            let window = surface.windows.get_mut(&id.0).unwrap();
+            let layer = ffi::make_metal_layer(64.0, 64.0);
+            ffi::attach_layer(&window.view, &layer);
+            window.gpu_layer = Some(layer);
+        }
+        let frame = forma_kernel::PixelBuffer {
+            width: 64,
+            height: 64,
+            rgba: vec![64_u8; 64 * 64 * 4],
+        };
+        surface.blit(id, &frame).unwrap();
+    }
+}

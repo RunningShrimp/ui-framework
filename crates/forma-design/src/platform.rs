@@ -44,7 +44,7 @@ pub enum WindowDecoration {
 
 /// 平台解剖表(§3.3 第 4/5 维 + §3.4 在八端的落地取值;验收计划 §8.2 E1)。
 ///
-/// 取值是端级惯例的**数据面**;E6 探针(`forma verify --platform`)与壳层据此对拍。
+/// 取值是端级惯例的**数据面**;单测 `all_eight_platforms_match_frozen_bindings_matrix` 与壳层据此对拍。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PlatformProfile {
     /// 平台基包 id。E2 收窄:八端全部绑定官方专属包(验收计划 §7 E2;
@@ -64,108 +64,76 @@ pub struct PlatformProfile {
 impl Platform {
     /// 返回该端解剖表(§5 八端矩阵的可探针取值)。
     ///
-    /// 非视觉分歧(按钮序/修饰键/滚动物理/焦点环/装饰/底板)全部在此表落档;
-    /// 视觉令牌与真实材质配方归 DLP 包(E2 已补齐官方八包)。
+    /// 解剖与焦点样式直接派生自绑定的 [`crate::dlp::PackSpec`],消除双份常量维护。
     #[must_use]
-    pub const fn profile(self) -> PlatformProfile {
-        match self {
+    pub fn profile(self) -> PlatformProfile {
+        let (dlp_id, window_decoration, backdrop) = match self {
             // §5 macOS 27:侧栏+工具栏;Cmd;苹果弹簧;NSVisualEffectView 玻璃。
-            Self::MacOS => PlatformProfile {
-                dlp_id: "dlp-apple-hig",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Cmd,
-                    scroll_physics: ScrollPhysics::RubberBand,
-                },
-                focus_kind: FocusKind::Glow,
-                window_decoration: WindowDecoration::TrafficLeading,
-                backdrop: NativeBackdrop::Acrylic,
-            },
+            Self::MacOS => (
+                "dlp-apple-hig",
+                WindowDecoration::TrafficLeading,
+                NativeBackdrop::Acrylic,
+            ),
             // §5 Windows 11:NavigationView;Ctrl;Mica/Acrylic 底板;双层焦点环。
-            Self::Windows => PlatformProfile {
-                dlp_id: "dlp-windows-fluent2",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::Clamp,
-                },
-                focus_kind: FocusKind::DoubleRing,
-                window_decoration: WindowDecoration::NativeTrailing,
-                backdrop: NativeBackdrop::Mica,
-            },
+            Self::Windows => (
+                "dlp-windows-fluent2",
+                WindowDecoration::NativeTrailing,
+                NativeBackdrop::Mica,
+            ),
             // §5 Linux GNOME:AdwNavigationView/HeaderBar;实线聚焦框;扁平无底板。
-            Self::LinuxGnome => PlatformProfile {
-                dlp_id: "dlp-gnome-adwaita",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::Clamp,
-                },
-                focus_kind: FocusKind::Ring,
-                window_decoration: WindowDecoration::NativeTrailing,
-                backdrop: NativeBackdrop::None,
-            },
+            Self::LinuxGnome => (
+                "dlp-gnome-adwaita",
+                WindowDecoration::NativeTrailing,
+                NativeBackdrop::None,
+            ),
             // §5 鸿蒙 PC:右上三键避让;沉浸光感玻璃;实线聚焦框。
-            Self::HarmonyPc => PlatformProfile {
-                dlp_id: "dlp-harmonyos-pc",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::Clamp,
-                },
-                focus_kind: FocusKind::Ring,
-                window_decoration: WindowDecoration::NativeTrailing,
-                backdrop: NativeBackdrop::Acrylic,
-            },
+            Self::HarmonyPc => (
+                "dlp-harmonyos-pc",
+                WindowDecoration::NativeTrailing,
+                NativeBackdrop::Acrylic,
+            ),
             // §5 iOS 27:TabView;Cmd(妙控键盘);弹簧;无窗口装饰;HIG 玻璃。
-            Self::Ios => PlatformProfile {
-                dlp_id: "dlp-apple-hig",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Cmd,
-                    scroll_physics: ScrollPhysics::RubberBand,
-                },
-                focus_kind: FocusKind::Glow,
-                window_decoration: WindowDecoration::None,
-                backdrop: NativeBackdrop::Acrylic,
-            },
-            // §5 Android:NavigationRail/BottomBar;M3 焦点样式跟随 m3e 包(现编码
-            // DoubleRing,E2 落专属包时可经 ADR 评估独立实框变体);EdgeGlow;无装饰。
-            Self::Android => PlatformProfile {
-                dlp_id: "dlp-android-m3e",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::EdgeGlow,
-                },
-                focus_kind: FocusKind::DoubleRing,
-                window_decoration: WindowDecoration::None,
-                backdrop: NativeBackdrop::None,
-            },
+            Self::Ios => (
+                "dlp-apple-hig",
+                WindowDecoration::None,
+                NativeBackdrop::Acrylic,
+            ),
+            // §5 Android:NavigationRail/BottomBar;EdgeGlow;无装饰。
+            Self::Android => (
+                "dlp-android-m3e",
+                WindowDecoration::None,
+                NativeBackdrop::None,
+            ),
             // §5 鸿蒙移动:HdsTabs;实线聚焦框;沉浸光感玻璃;无装饰。
-            Self::HarmonyMobile => PlatformProfile {
-                dlp_id: "dlp-harmonyos-mobile",
-                anatomy: Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::Clamp,
-                },
-                focus_kind: FocusKind::Ring,
-                window_decoration: WindowDecoration::None,
-                backdrop: NativeBackdrop::Acrylic,
-            },
+            Self::HarmonyMobile => (
+                "dlp-harmonyos-mobile",
+                WindowDecoration::None,
+                NativeBackdrop::Acrylic,
+            ),
             // §5 Web:响应式;平台无关排版与焦点环;浏览器壳接管装饰;无底板。
-            Self::Web => PlatformProfile {
-                dlp_id: "dlp-web-adaptive",
-                anatomy: Anatomy {
+            Self::Web => (
+                "dlp-web-adaptive",
+                WindowDecoration::None,
+                NativeBackdrop::None,
+            ),
+        };
+        let (anatomy, focus_kind) = match crate::dlp::pack_spec(dlp_id) {
+            Some(spec) => (spec.anatomy, spec.focus_style.kind),
+            None => (
+                Anatomy {
                     button_order: ButtonOrder::PrimaryTrailing,
                     primary_modifier: PrimaryModifier::Ctrl,
                     scroll_physics: ScrollPhysics::Clamp,
                 },
-                focus_kind: FocusKind::Ring,
-                window_decoration: WindowDecoration::None,
-                backdrop: NativeBackdrop::None,
-            },
+                FocusKind::Ring,
+            ),
+        };
+        PlatformProfile {
+            dlp_id,
+            anatomy,
+            focus_kind,
+            window_decoration,
+            backdrop,
         }
     }
 
@@ -251,6 +219,245 @@ mod tests {
         ];
         for (platform, dlp) in cases {
             assert_eq!(platform.profile().dlp_id, dlp, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn all_eight_platforms_match_frozen_bindings_matrix() {
+        use crate::environment::{EnvironmentInput, resolve};
+
+        struct ExpectedRow {
+            platform: Platform,
+            dlp_id: &'static str,
+            button_order: ButtonOrder,
+            modifier: PrimaryModifier,
+            scroll: ScrollPhysics,
+            focus: FocusKind,
+            decoration: WindowDecoration,
+            backdrop: NativeBackdrop,
+            material: &'static str,
+            ladder: [(&'static str, &'static str); 5],
+            nav_compact_coarse: &'static str,
+        }
+
+        let size_ladder = [
+            ("Compact", WindowSizeClass::Compact),
+            ("Medium", WindowSizeClass::Medium),
+            ("Expanded", WindowSizeClass::Expanded),
+            ("Large", WindowSizeClass::Large),
+            ("XLarge", WindowSizeClass::XLarge),
+        ];
+
+        let expected = [
+            ExpectedRow {
+                platform: Platform::MacOS,
+                dlp_id: "dlp-apple-hig",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Cmd,
+                scroll: ScrollPhysics::RubberBand,
+                focus: FocusKind::Glow,
+                decoration: WindowDecoration::TrafficLeading,
+                backdrop: NativeBackdrop::Acrylic,
+                material: "Full",
+                ladder: [
+                    ("Compact", "Collapsed"),
+                    ("Medium", "Collapsed"),
+                    ("Expanded", "Rail"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "Collapsed",
+            },
+            ExpectedRow {
+                platform: Platform::Windows,
+                dlp_id: "dlp-windows-fluent2",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::Clamp,
+                focus: FocusKind::DoubleRing,
+                decoration: WindowDecoration::NativeTrailing,
+                backdrop: NativeBackdrop::Mica,
+                material: "Full",
+                ladder: [
+                    ("Compact", "Collapsed"),
+                    ("Medium", "Collapsed"),
+                    ("Expanded", "Rail"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "Collapsed",
+            },
+            ExpectedRow {
+                platform: Platform::LinuxGnome,
+                dlp_id: "dlp-gnome-adwaita",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::Clamp,
+                focus: FocusKind::Ring,
+                decoration: WindowDecoration::NativeTrailing,
+                backdrop: NativeBackdrop::None,
+                material: "Full",
+                ladder: [
+                    ("Compact", "Collapsed"),
+                    ("Medium", "Collapsed"),
+                    ("Expanded", "Rail"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "Collapsed",
+            },
+            ExpectedRow {
+                platform: Platform::HarmonyPc,
+                dlp_id: "dlp-harmonyos-pc",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::Clamp,
+                focus: FocusKind::Ring,
+                decoration: WindowDecoration::NativeTrailing,
+                backdrop: NativeBackdrop::Acrylic,
+                material: "Full",
+                ladder: [
+                    ("Compact", "Collapsed"),
+                    ("Medium", "Collapsed"),
+                    ("Expanded", "Rail"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "Collapsed",
+            },
+            ExpectedRow {
+                platform: Platform::Ios,
+                dlp_id: "dlp-apple-hig",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Cmd,
+                scroll: ScrollPhysics::RubberBand,
+                focus: FocusKind::Glow,
+                decoration: WindowDecoration::None,
+                backdrop: NativeBackdrop::Acrylic,
+                material: "Full",
+                ladder: [
+                    ("Compact", "BottomTabs"),
+                    ("Medium", "BottomTabs"),
+                    ("Expanded", "Sidebar"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "BottomTabs",
+            },
+            ExpectedRow {
+                platform: Platform::Android,
+                dlp_id: "dlp-android-m3e",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::EdgeGlow,
+                focus: FocusKind::DoubleRing,
+                decoration: WindowDecoration::None,
+                backdrop: NativeBackdrop::None,
+                material: "Full",
+                ladder: [
+                    ("Compact", "BottomTabs"),
+                    ("Medium", "Rail"),
+                    ("Expanded", "Sidebar"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "BottomTabs",
+            },
+            ExpectedRow {
+                platform: Platform::HarmonyMobile,
+                dlp_id: "dlp-harmonyos-mobile",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::Clamp,
+                focus: FocusKind::Ring,
+                decoration: WindowDecoration::None,
+                backdrop: NativeBackdrop::Acrylic,
+                material: "Full",
+                ladder: [
+                    ("Compact", "BottomTabs"),
+                    ("Medium", "BottomTabs"),
+                    ("Expanded", "Sidebar"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "BottomTabs",
+            },
+            ExpectedRow {
+                platform: Platform::Web,
+                dlp_id: "dlp-web-adaptive",
+                button_order: ButtonOrder::PrimaryTrailing,
+                modifier: PrimaryModifier::Ctrl,
+                scroll: ScrollPhysics::Clamp,
+                focus: FocusKind::Ring,
+                decoration: WindowDecoration::None,
+                backdrop: NativeBackdrop::None,
+                material: "Full",
+                ladder: [
+                    ("Compact", "Collapsed"),
+                    ("Medium", "Collapsed"),
+                    ("Expanded", "Rail"),
+                    ("Large", "Sidebar"),
+                    ("XLarge", "Sidebar"),
+                ],
+                nav_compact_coarse: "BottomTabs",
+            },
+        ];
+
+        for row in expected {
+            let platform = row.platform;
+            let profile = platform.profile();
+            assert!(
+                crate::dlp::pack(profile.dlp_id).is_some(),
+                "{platform:?}: dlp pack must be registered"
+            );
+            assert_eq!(profile.dlp_id, row.dlp_id, "{platform:?}: dlp_id");
+            assert_eq!(
+                profile.anatomy.button_order, row.button_order,
+                "{platform:?}: button_order"
+            );
+            assert_eq!(
+                profile.anatomy.primary_modifier, row.modifier,
+                "{platform:?}: primary_modifier"
+            );
+            assert_eq!(
+                profile.anatomy.scroll_physics, row.scroll,
+                "{platform:?}: scroll_physics"
+            );
+            assert_eq!(profile.focus_kind, row.focus, "{platform:?}: focus_kind");
+            assert_eq!(
+                profile.window_decoration, row.decoration,
+                "{platform:?}: window_decoration"
+            );
+            assert_eq!(profile.backdrop, row.backdrop, "{platform:?}: backdrop");
+            let resolution = resolve(&EnvironmentInput {
+                platform,
+                ..EnvironmentInput::default()
+            });
+            assert_eq!(
+                resolution.dlp_id, row.dlp_id,
+                "{platform:?}: resolve dlp_id"
+            );
+            assert_eq!(
+                format!("{:?}", resolution.material_tier),
+                row.material,
+                "{platform:?}: material_tier"
+            );
+            for ((name, class), (exp_name, exp_mode)) in size_ladder.iter().zip(row.ladder.iter()) {
+                assert_eq!(*name, *exp_name);
+                assert_eq!(
+                    format!("{:?}", platform.navigation_mode(*class, false)),
+                    *exp_mode,
+                    "{platform:?}: navigation:{name}"
+                );
+            }
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    platform.navigation_mode(WindowSizeClass::Compact, true)
+                ),
+                row.nav_compact_coarse,
+                "{platform:?}: navigation_compact_coarse"
+            );
         }
     }
 }

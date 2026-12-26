@@ -6,12 +6,12 @@
 
 use std::path::PathBuf;
 
-use forma_engine::FrameEngine;
 use forma_kernel::{InsertPos, ReactiveGraph};
 use forma_layout::{
     Dimension, Display, FlexDirection, LeafSpan, LengthPercentage, Rect, Size, Style,
 };
 use forma_render::{CpuBackend, encode_png};
+use forma_runtime::FrameEngine;
 
 const VIEWPORT_W: u16 = 480;
 const VIEWPORT_H: u16 = 320;
@@ -26,11 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),
     });
-    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H));
+    engine.set_backend(Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H)));
 
-    let root = engine.tree.create_node();
+    let root = engine.create_node();
     let edge = LengthPercentage::length(20.0);
-    engine.styles.insert(
+    let _ = engine.set_style(
         root,
         Style {
             display: Display::Flex,
@@ -52,15 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Style::default()
         },
     );
-    engine.colors.insert(root, [250, 250, 250, 255]);
+    engine.set_color(root, [250, 250, 250, 255]);
 
-    let title = engine.tree.create_node();
-    engine.tree.insert_child(root, title, InsertPos::Append)?;
+    let title = engine.create_node();
+    engine.insert_child(root, title, InsertPos::Append)?;
     engine.set_leaf_text(title, "FormaUI 富文本", 20.0, 600, Some(28.0));
-    engine.colors.insert(title, [24, 24, 27, 255]);
+    engine.set_color(title, [24, 24, 27, 255]);
 
-    let mixed = engine.tree.create_node();
-    engine.tree.insert_child(root, mixed, InsertPos::Append)?;
+    let mixed = engine.create_node();
+    engine.insert_child(root, mixed, InsertPos::Append)?;
     let content = "普通正文 14px 与 粗体大字 28px 混排";
     let needle = "粗体大字";
     let start = content.find(needle).map_or(0, |p| p as u32);
@@ -77,15 +77,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             size: 28.0,
         }],
     );
-    engine.colors.insert(mixed, [24, 24, 27, 255]);
+    engine.set_color(mixed, [24, 24, 27, 255]);
 
     let graph = ReactiveGraph::new();
     engine.tick(&graph, root)?;
     engine.tick(&graph, root)?;
 
     let frame = engine
-        .backend
-        .readback_rgba(None)
+        .capture_rgba()
         .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
     let path = out_dir.join("rich-default.png");
     std::fs::write(&path, encode_png(&frame)?)?;
@@ -98,8 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.tick(&graph, root)?;
     let (spans, content) = {
         let leaf = engine
-            .leaf_texts
-            .get(&mixed)
+            .leaf_text(mixed)
             .ok_or_else(|| Box::<dyn std::error::Error>::from("mixed leaf missing"))?;
         let spans = leaf
             .spans
@@ -110,8 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     println!("编辑后 span={spans:?} content={content:?}");
     let frame = engine
-        .backend
-        .readback_rgba(None)
+        .capture_rgba()
         .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
     let path = out_dir.join("rich-edited.png");
     std::fs::write(&path, encode_png(&frame)?)?;

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FormaUI · 组件工作台</title>
+<style>
+* { box-sizing:border-box }
+:root { --edge:#dce1de; --muted:#5e6965; --ink:#1c2926; --accent:#086954; color:var(--ink); font:14px/1.55 system-ui,sans-serif }
+body,h1,h2,p,figure,pre { margin:0 }
+header,footer,figcaption,.row,.brand { display:flex; align-items:center; justify-content:space-between; gap:12px }
+header,footer { padding:16px 24px; flex-wrap:wrap }
+header { border-bottom:1px solid var(--edge) }
+.brand { font-size:19px; font-weight:720; letter-spacing:-.6px }
+.brand svg { width:31px; height:31px }
+.brand span { font-size:14px; font-weight:500; letter-spacing:.3px; border-left:1px solid var(--edge); padding-left:14px }
+button,input,select { color:inherit; background:white; border:1px solid #ccd3cf; border-radius:7px; font:inherit; padding:8px 12px }
+input,select { width:100%; min-width:0 }
+button,select,input[type=color] { cursor:pointer }
+button:hover { background:#eef3f1 }
+:focus-visible { outline:3px solid #c87521; outline-offset:2px }
+button.primary { background:var(--accent); border-color:var(--accent); color:white }
+button.primary:hover { background:#004837 }
+main { display:grid; grid-template-columns:214px minmax(0,1fr) 262px; min-height:calc(100vh - 121px) }
+nav,aside { padding:26px 20px }
+nav { border-right:1px solid var(--edge) }
+aside { border-left:1px solid var(--edge) }
+h2 { font-size:14px; font-weight:650; margin-bottom:14px }
+small,footer,label,.muted { color:var(--muted); font-size:12px }
+code,pre,figcaption,output { font:12px/1.6 ui-monospace,Menlo,monospace }
+nav button { width:100%; border:none; text-align:left; font-weight:500; padding:10px; margin:2px 0 }
+nav button::before { content:""; display:inline-block; width:7px; height:7px; border:1px solid var(--muted); transform:rotate(45deg); margin:0 12px 1px 2px }
+nav button[aria-pressed=true] { background:#e1f1eb; color:#065b48; font-weight:650 }
+nav button[aria-pressed=true]::before { background:var(--accent); border-color:var(--accent) }
+nav input { margin-bottom:16px }
+article { background:#f4f6f5; min-width:0; display:flex; flex-direction:column }
+.intro { background:white; padding:23px 28px; border-bottom:1px solid var(--edge); flex-wrap:wrap }
+h1 { font-size:27px; letter-spacing:-.6px; line-height:1.35; margin-bottom:4px }
+.intro select { width:auto }
+#stage { background:radial-gradient(#d3dad6 .8px,transparent 1px) 0 0 / 16px 16px; flex:1; display:flex; justify-content:center; align-content:center; gap:22px; flex-wrap:wrap; padding:32px 20px }
+figure { min-width:0; max-width:100% }
+figcaption { margin:0 0 8px; color:var(--muted) }
+figcaption b { color:var(--ink); font:600 13px system-ui,sans-serif }
+output { display:flex; align-items:center; gap:6px }
+output::before { content:""; width:10px; height:10px; border-radius:50%; background:var(--swatch); border:1px solid #0002 }
+canvas { display:block; max-width:100%; height:auto; outline:1px solid #d8deda; box-shadow:0 6px 16px #1c29260a }
+#inspect { background:white; border-top:1px solid var(--edge); padding:18px 26px; flex-wrap:wrap }
+pre { white-space:pre-wrap; overflow-wrap:anywhere }
+aside label { display:block; margin:0 0 16px }
+aside input,aside select { font-size:14px; color:var(--ink); margin-top:6px; display:block }
+input[type=color] { width:42px; height:36px; padding:3px; margin:0 }
+input[type=checkbox] { width:16px; height:16px; accent-color:var(--accent); margin:0 }
+hr { border:none; border-top:1px solid var(--edge); margin:24px 0 }
+footer { border-top:1px solid var(--edge) }
+#notice { color:#a33914 }
+[hidden] { display:none }
+@media(max-width:940px) {
+ main { grid-template-columns:minmax(0,1fr) 240px }
+ nav { display:flex; align-items:center; grid-column:1/-1; padding:8px 16px; gap:5px; flex-wrap:wrap; border-bottom:1px solid var(--edge) }
+ nav button { width:auto } nav input { width:118px; margin:0 } nav h2,nav button::before { display:none }
+}
+@media(max-width:700px) {
+ header,footer,.intro,#inspect { padding:14px 16px }
+ main { display:block } aside { border:0; border-top:1px solid var(--edge); padding:20px }
+ .brand span { font-size:13px } #stage { padding:22px 16px } nav button { padding:7px }
+}
+</style>
+<header>
+ <div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#086954" d="M2 2h28L23 9H2zm0 10h19l-7 7H2zm0 10h9l-9 9z"/><circle fill="#d38130" cx="25" cy="25" r="5"/></svg>FormaUI<span>组件工作台</span></div>
+ <div class="row"><button id="reset">重置</button><button id="save" class="primary" disabled>导出预览 PNG</button></div>
+</header>
+<main>
+ <nav aria-label="组件"><h2>组件目录</h2><input id="filter" type="search" aria-label="搜索组件" placeholder="搜索组件"><small id="empty" hidden>没有匹配的组件</small></nav>
+ <article>
+  <div class="intro row">
+   <div><h1 id="name">Dialog</h1><p class="muted" id="design">正在加载 FormaUI…</p></div>
+   <select aria-label="视口宽度" id="width"><option>320 dp</option><option selected>360 dp</option><option>640 dp</option><option>900 dp</option></select>
+  </div>
+  <div id="stage">
+   <figure><figcaption><b>平台默认</b><output></output></figcaption><canvas role="img"></canvas></figure>
+   <figure><figcaption><b>自定义预览</b><output></output></figcaption><canvas role="img"></canvas></figure>
+  </div>
+  <div id="inspect" class="row"><div><small>交互语义 · 角色 / 名称 / 状态位</small><pre id="ax"></pre></div><span id="notice" role="status"></span></div>
+ </article>
+ <aside>
+  <h2>预览环境</h2>
+  <label>目标平台<select id="target">
+    <option value="macos">macOS</option><option value="windows">Windows</option><option value="linux">Linux GNOME</option>
+    <option value="harmony-pc">鸿蒙 PC</option><option value="ios">iOS</option><option value="android">Android</option>
+    <option value="harmony-mobile">鸿蒙移动</option><option value="web">Web</option>
+  </select></label>
+  <label>用例状态<select id="state"></select></label>
+  <label>内容<input id="label" maxlength="32" required spellcheck="false"></label>
+  <hr>
+  <h2>自定义预览</h2>
+  <label class="row">品牌强调色 <code id="hex"></code><input type="color" id="color" value="#086954"></label>
+  <label class="row">强制高对比色<input type="checkbox" id="contrast"></label>
+  <p class="muted">品牌色只覆盖强调色。强制高对比色优先，危险操作保留独立语义。</p>
+ </aside>
+</main>
+<footer><span>Forma-Rust · CPU 渲染　/　平台配置预览，未模拟原生窗口</span><span>在浏览器地址中保留当前用例</span></footer>
+<script>
+/* BINDINGS */
+const $ = id => document.getElementById(id);
+const catalog = {
+ Dialog: [["分享", "Share preview"], ["删除", "Delete draft"]],
+ Button: [["主要", "Publish"], ["危险", "Delete"]],
+ Checkbox: [["选中", "Send a copy"], ["未选中", "Send a copy"]],
+ Radio: [["选中", "Team only"], ["未选中", "Team only"]],
+ Toggle: [["开启", "Notifications"], ["关闭", "Notifications"]],
+ Input: [["有内容", "Forma Studio"], ["空白", "Forma Studio"]]
+};
+let active;
+const cards = document.querySelectorAll("figure");
+function selectCase(name, index = 0) {
+ active = name;
+ $("name").textContent = name;
+ for (const button of document.querySelectorAll("nav button"))
+   button.setAttribute("aria-pressed", button.textContent === name);
+ $("state").replaceChildren(...catalog[name].map(([state], i) => new Option(state, i)));
+ $("state").selectedIndex = index;
+ $("label").value = catalog[name][index][1];
+}
+function render() {
+ const width = parseInt($("width").value);
+ const state = $("state").selectedIndex;
+ const alternate = ["Checkbox","Radio","Toggle"].includes(active) ? state === 0 : state === 1;
+ const label = $("label").value.trim();
+ const color = $("color").value, forced = $("contrast").checked;
+ $("color").disabled = forced;
+ $("hex").textContent = forced ? "系统" : color.toUpperCase();
+ $("save").disabled = true;
+ $("notice").textContent = "";
+ try {
+  if (!label) throw "请输入非空内容";
+  for (const [index, card] of cards.entries()) {
+   const preview = wasm_bindgen.render($("target").value, active, alternate, label, width,
+     index ? parseInt(color.slice(1),16) : undefined, !!index && forced);
+   try {
+    card.hidden = false;
+    const canvas = card.querySelector("canvas"), swatch = card.querySelector("output");
+    const pixels = new Uint8ClampedArray(preview.rgba.buffer);
+    canvas.width = width;
+    canvas.height = pixels.length / (width * 4);
+    canvas.getContext("2d").putImageData(new ImageData(pixels,width),0,0);
+    canvas.setAttribute("aria-label", card.querySelector("b").textContent + " · " + preview.semantics);
+    swatch.textContent = preview.accent;
+    swatch.style.setProperty("--swatch",preview.accent);
+    $("design").textContent = preview.pack_id + "　/　导航裁决 " + preview.navigation;
+    $("ax").textContent = preview.semantics;
+   } finally { preview.free(); }
+  }
+  $("save").disabled = false;
+  const params = new URLSearchParams({case:active,target:$("target").value,state,label,width,color,forced:Number(forced)});
+  history.replaceState(null,"","#" + params);
+ } catch (error) {
+  $("notice").textContent = String(error);
+  $("ax").textContent = "";
+  for (const card of cards) card.hidden = true;
+ }
+}
+function restore() {
+ const params = new URLSearchParams(location.hash.slice(1));
+ const name = params.get("case");
+ selectCase(Object.hasOwn(catalog,name) ? name : "Dialog", params.get("state") === "1" ? 1 : 0);
+ for (const id of ["target","width"]) {
+  const select = $(id);
+  select.value = id === "width" ? (params.get(id) || "360") + " dp" : params.get(id);
+  if (select.selectedIndex < 0) select.selectedIndex = 0;
+ }
+ $("label").value = params.get("label")?.slice(0,32) || $("label").value;
+ $("color").value = params.get("color") || "#086954";
+ $("contrast").checked = params.get("forced") === "1";
+ $("filter").value = "";
+ $("filter").oninput();
+ render();
+}
+async function start() {
+ const bytes = Uint8Array.from(atob("WASM_BASE64"), c => c.charCodeAt(0));
+ await wasm_bindgen({module_or_path:bytes});
+ const nav = document.querySelector("nav");
+ for (const name of Object.keys(catalog)) {
+  const button = document.createElement("button");
+  button.textContent = name;
+  button.onclick = () => { selectCase(name); render(); };
+  nav.append(button);
+ }
+ $("filter").oninput = () => {
+  for (const button of nav.querySelectorAll("button"))
+   button.hidden = !button.textContent.toLowerCase().includes($("filter").value.trim().toLowerCase());
+  $("empty").hidden = !!nav.querySelector("button:not([hidden])");
+ };
+ $("state").oninput = () => { $("label").value = catalog[active][$("state").selectedIndex][1]; render(); };
+ for (const id of ["target","width","label","color","contrast"]) $(id).oninput = render;
+ $("reset").onclick = () => { history.replaceState(null,"","#"); restore(); };
+ $("save").onclick = () => {
+  const link = document.createElement("a");
+  link.href = cards[1].querySelector("canvas").toDataURL();
+  link.download = active + "-" + $("target").value + ".png";
+  link.click();
+ };
+ window.onhashchange = restore;
+ restore();
+}
+start().catch(err => { $("notice").textContent = String(err); });
+</script>
+</html>

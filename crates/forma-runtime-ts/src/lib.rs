@@ -23,6 +23,106 @@ mod tests {
     }
 
     #[test]
+    fn js_reactive_diamond_publishes_one_settled_result_per_write() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const {signal, computed, effect} = FormaTS;
+                const n = signal(0);
+                const left = computed(() => n.get() + 1);
+                const right = computed(() => n.get() + 2);
+                const sum = computed(() => left.get() + right.get());
+                const seen = [];
+                effect(() => seen.push(sum.get()));
+                n.set(2);
+                if (seen.join() !== "3,7") throw new Error("observed " + seen);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn js_reactive_view_renders_once_per_derived_change() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const n = FormaTS.signal(0);
+                const label = FormaTS.computed(() => "count " + n.get());
+                const rendered = [];
+                const view = FormaTS.defineView({
+                  render() {
+                    rendered.push(label.get());
+                    return FormaTS.h("text", {text: label.get()});
+                  }
+                });
+                view.mount();
+                rendered.length = 0;
+                n.set(1);
+                if (rendered.join() !== "count 1") throw new Error("rendered " + rendered);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn js_reactive_branch_replaces_old_dependencies() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const {signal, computed, effect} = FormaTS;
+                const pickA = signal(true), a = signal("a"), b = signal("b");
+                const selected = computed(() => (pickA.get() ? a : b).get());
+                const seen = [];
+                effect(() => seen.push(selected.get()));
+                pickA.set(false);
+                a.set("inactive");
+                b.set("active");
+                if (seen.join() !== "a,b,active") throw new Error("observed " + seen);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn js_reactive_unchanged_derivation_skips_downstream_effect() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const {signal, computed, effect} = FormaTS;
+                const number = signal(0);
+                const odd = computed(() => number.get() % 2);
+                const seen = [];
+                effect(() => seen.push(odd.get()));
+                number.set(2);
+                number.set(3);
+                if (seen.join() !== "0,1") throw new Error("observed " + seen);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn js_reactive_write_cycle_stops_at_kernel_limit() {
+        let runtime = TsRuntime::new(64, 48);
+        let err = runtime
+            .eval(
+                r#"
+                const n = FormaTS.signal(0);
+                globalThis.runs = 0;
+                FormaTS.effect(() => { runs++; n.set(n.get() + 1); });
+                "#,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("ReactiveCycleDetected"), "{err}");
+        runtime
+            .eval(&format!(
+                "if (runs !== {}) throw new Error('runs=' + runs);",
+                forma_kernel::MAX_REACTIVE_DEPTH
+            ))
+            .unwrap();
+    }
+
+    #[test]
     fn js_builds_tree_and_renders_without_platform_window() {
         let runtime = TsRuntime::new(120, 90);
         runtime
@@ -279,17 +379,18 @@ mod tests {
             .unwrap();
         let destructive_node = {
             let engine = runtime.engine();
-            assert_eq!(engine.action_intents.len(), 1);
-            let (node, intent) = engine.action_intents.iter().next().unwrap();
-            assert_eq!(*intent, forma_kernel::ActionIntent::Destructive);
-            *node
+            let intents = engine.action_intent_entries();
+            assert_eq!(intents.len(), 1);
+            let (node, intent) = intents[0];
+            assert_eq!(intent, forma_kernel::ActionIntent::Destructive);
+            node
         };
         // 同 kind 同位置 patch:属性不再声明 intent → 意图条目必须消失。
         runtime.eval("app.state.danger.set(false);").unwrap();
         let _ = runtime.render().unwrap();
         let engine = runtime.engine();
         assert!(
-            !engine.action_intents.contains_key(&destructive_node),
+            engine.action_intent(destructive_node).is_none(),
             "dropping the intent prop must clear the keyboard guard"
         );
     }
@@ -313,10 +414,10 @@ mod tests {
             )
             .unwrap();
         runtime.render().unwrap();
-        let node = *runtime.engine().action_intents.keys().next().unwrap();
+        let node = runtime.engine().action_intent_entries()[0].0;
         runtime.set_focus(Some(node)).unwrap();
 
-        let enter = forma_engine::EngineInput {
+        let enter = forma_runtime::EngineInput {
             event_type: forma_kernel::EventType::KeyDown,
             source: forma_kernel::InputSource::Human,
             at: forma_layout::Point { x: 0.0, y: 0.0 },
@@ -331,7 +432,7 @@ mod tests {
         );
 
         // 显式指针点击不受默认提交拦截影响(EI-07:只拦键盘默认提交)。
-        let pointer = |event_type| forma_engine::EngineInput {
+        let pointer = |event_type| forma_runtime::EngineInput {
             event_type,
             source: forma_kernel::InputSource::Human,
             at: forma_layout::Point { x: 60.0, y: 45.0 },
@@ -374,7 +475,7 @@ mod tests {
             )
             .unwrap();
         let root = runtime.node_of_handle(1.0).unwrap();
-        let before_ids = runtime.engine().tree.children(root).unwrap();
+        let before_ids = runtime.engine().tree().children(root).unwrap();
         assert_eq!(before_ids.len(), 2, "two keyed boxes mounted");
         let before = runtime.render().unwrap();
         let top_before = pixel_at(&before, 10, 10);
@@ -382,7 +483,7 @@ mod tests {
 
         runtime.eval("app.state.flipped.set(true);").unwrap();
         let after = runtime.render().unwrap();
-        let after_ids = runtime.engine().tree.children(root).unwrap();
+        let after_ids = runtime.engine().tree().children(root).unwrap();
         assert_eq!(
             after_ids,
             vec![before_ids[1], before_ids[0]],
@@ -426,10 +527,10 @@ mod tests {
             )
             .unwrap();
         let root = runtime.node_of_handle(1.0).unwrap();
-        let before = runtime.engine().tree.children(root).unwrap();
+        let before = runtime.engine().tree().children(root).unwrap();
         assert_eq!(before.len(), 3);
         runtime.eval("app.state.mode.set('bd');").unwrap();
-        let after = runtime.engine().tree.children(root).unwrap();
+        let after = runtime.engine().tree().children(root).unwrap();
         assert_eq!(after.len(), 2, "a and c removed");
         assert_eq!(after[0], before[1], "b survives with its NodeId");
         assert!(!before.contains(&after[1]), "d is a newly created node");
@@ -459,9 +560,9 @@ mod tests {
             )
             .unwrap();
         let root = runtime.node_of_handle(1.0).unwrap();
-        let before = runtime.engine().tree.children(root).unwrap();
+        let before = runtime.engine().tree().children(root).unwrap();
         runtime.eval("app.state.bump.set(1);").unwrap();
-        let after = runtime.engine().tree.children(root).unwrap();
+        let after = runtime.engine().tree().children(root).unwrap();
         assert_eq!(
             after, before,
             "duplicate keys fall back to in-place index update"

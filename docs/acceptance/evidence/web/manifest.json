@@ -1,0 +1,93 @@
+{
+  "platform": "web",
+  "status": "GA",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10,
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "wasm32-unknown-unknown (live headless Chrome 159.0.8154.113 @ DPR=2 via CDP)",
+  "arch": "wasm32",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13) + wasm-bindgen 0.2.130",
+  "backend": "vello_cpu + web-sys/canvas2d (wasm32-unknown-unknown)",
+  "artifact_name": "forma_shell_web_demo_bg.wasm",
+  "artifact_bytes": 9498270,
+  "artifact_gzip_bytes": 5343348,
+  "artifact_sha256": "f90b26784f5e9c0ada73d473f31c05f3740e031962cd2e55dfb62a68b7bb3eb5",
+  "wasm_demo_build": "OK (release wasm32-unknown-unknown + wasm-bindgen 0.2.130, forma-workbench default-features=false)",
+  "browser": "Chrome/159.0.8154.113",
+  "dpr": 2,
+  "canvas_logical_size": "1120x700",
+  "canvas_backing_size": "2240x1400",
+  "tick_p50_ms": 0,
+  "tick_p95_ms": 0.01,
+  "tick_samples": "30 batches x 10 idle ticks (dirty-flag skip path)",
+  "rss_bytes": null,
+  "cold_start_ms": null,
+  "files": {
+    "before.png": {
+      "bytes": 147964,
+      "sha256": "dbd8a740cef0bafb1ecabed76c246e99072c8c715e1b46633cbcd694b48ea20d",
+      "width": 2400,
+      "height": 1560
+    },
+    "after.png": {
+      "bytes": 132390,
+      "sha256": "9824ad3f5975153a18714461a45d91a32f0391354737fa9b97c4bac3a4efe745",
+      "width": 2400,
+      "height": 1560
+    },
+    "workbench-walkthrough.png": {
+      "bytes": 196148,
+      "sha256": "6b2d6641ddfd895fff1f9099fadffd92be750f7bde1c62a8f963251b9980bdb2",
+      "width": 2240,
+      "height": 1400
+    },
+    "ax-tree.json": {
+      "bytes": 17602,
+      "sha256": "e28d63b258fd2e4be55289a45dd9fcabe218df9e35ec46018f1c607b6d82c21f"
+    },
+    "interaction-log.json": {
+      "bytes": 11727,
+      "sha256": "6f6b06b418e3b2d539176f1de131248c7aac50a7cf8b7c59b73fccc659c143a3"
+    }
+  },
+  "evidence": [
+    "before.png",
+    "after.png",
+    "workbench-walkthrough.png",
+    "ax-tree.json",
+    "interaction-log.json"
+  ],
+  "assertions": {
+    "wasmBootReady": true,
+    "stageCss1120x700": true,
+    "stageBacking2240x1400": true,
+    "logicalBacking1120x700": true,
+    "fullCanvasFilledNoCornerShrink": true,
+    "hiddenImeInputPresent": true,
+    "ariaMirrorNonEmpty": true,
+    "initialHashSynced": true,
+    "storySwitchedToDataTable": true,
+    "hashUpdatedOnStorySwitch": true,
+    "themeSwitchedToDark": true,
+    "brandSwitchedToDtcgJson": true,
+    "knobCompactToggledAndEncodedInHash": true,
+    "instanceIdUnchangedAfterKnobToggle": true,
+    "imeSearchQueryUpdated": true,
+    "catalogFilteredLiveByIme": true,
+    "significantPixelDiff": true,
+    "commandPaletteOpened": true,
+    "commandPaletteClosed": true,
+    "addonsTabShowsDtcgDark": true,
+    "addonsTabExposesBrandDtcgChip": true,
+    "reloadWithHashBootReady": true,
+    "hashRestoredOnReload": true,
+    "knobRestoredFromHash": true,
+    "zeroConsoleErrors": true,
+    "zeroUncaughtExceptions": true,
+    "zeroBrowserLogErrors": true
+  },
+  "blocker": null,
+  "missing_evidence": [],
+  "notes": "Stage 6C-1b live headless Chrome 159 CDP verification of full 3-column forma-workbench v2 (default-features=false, WebAdaptivePack) passed all 27 assertions: 1120x700 logical CanvasTarget blitted crisp onto 2240x1400 2x DPR #stage (4 quadrants non-white: [103912,115280,107497,85809], zero corner shrink), 94 DOM ARIA semantic mirror nodes synced via WebSurface::sync_aria_tree, hidden <input> IME bridge active, real CDP mouse clicks switched case buttons-variants -> data-table-sortable, theme light -> dark, brand native -> brand -> dtcg (Sunset Amber), toggled knob compact false -> true (instance_id=1 unchanged), CompositionEvent(表->Data) filtered catalog live (AX nodes 91 -> 67), 784,000/784,000 logical pixels changed (100%), Command Palette opened & closed, Addons tab verified brand:dtcg chip, cold reload from URL hash restored case+theme+brand+compact knob, steady-state idle tick P50=0ms P95=0.01ms (355/374 frames skipped), 0 console/exception/log errors. Open polish notes: (1) forma_kernel::Key lacks a Backspace variant so keyboard Backspace does not yet pop search query characters; (2) Search and tree-disclosure glyphs render as tofu rectangles on wasm32 without fallback symbol font; (3) Forma-TS stories are shown as disabled because default-features=false omits JS runtime on wasm32."
+}

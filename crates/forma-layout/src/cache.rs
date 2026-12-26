@@ -1,11 +1,12 @@
 //! 布局缓存表(core-engine §4.4):Taffy 结果原地写回,含未取整/取整双份与测量缓存。
 //!
-//! 真相源:§4.4「结果原地写回 LayoutCacheTable」;P7 之后渲染与 hit_test 均从
+//! 真相源:§4.4「结果原地写回 LayoutCacheTable」;P7 之后渲染与命中投影均从
 //! 取整结果(`final_layout`)读取。键为内核 `NodeId`(带代际),代际过期条目自然失配。
 
-use forma_kernel::{FormaError, NodeArena, NodeId};
+use core::cell::Cell;
+use forma_kernel::NodeId;
 use std::collections::BTreeMap;
-use taffy::{AvailableSpace, Cache, Layout, LayoutOutput, Point, RunMode, Size};
+use taffy::{AvailableSpace, Cache, Layout, LayoutOutput, RunMode, Size};
 
 /// 每节点 Taffy 测量缓存(`CacheTree` 语义的存储体)。
 #[derive(Default)]
@@ -19,6 +20,8 @@ pub struct LayoutCacheTable {
     pub(crate) unrounded: BTreeMap<NodeId, Layout>,
     pub(crate) final_layout: BTreeMap<NodeId, Layout>,
     measure: BTreeMap<NodeId, NodeMeasure>,
+    cache_hits: Cell<u64>,
+    cache_misses: Cell<u64>,
 }
 
 impl LayoutCacheTable {
@@ -28,7 +31,7 @@ impl LayoutCacheTable {
         Self::default()
     }
 
-    /// 取整后布局(渲染/hit_test 的消费面,P7)。
+    /// 取整后布局(渲染/几何索引的消费面,P7)。
     #[must_use]
     pub fn final_layout(&self, id: NodeId) -> Option<Layout> {
         self.final_layout.get(&id).copied()
@@ -38,6 +41,62 @@ impl LayoutCacheTable {
     #[must_use]
     pub fn unrounded_layout(&self, id: NodeId) -> Option<Layout> {
         self.unrounded.get(&id).copied()
+    }
+
+    /// 遍历全部节点的取整布局(零分配、无借用生命周期)。
+    pub fn for_each_final_layout(&self, mut f: impl FnMut(NodeId, Layout)) {
+        for (&id, &layout) in &self.final_layout {
+            f(id, layout);
+        }
+    }
+
+    /// 当前缓存的布局节点数(诊断与卸载基线测试用)。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.final_layout.len()
+    }
+
+    /// 缓存是否为空。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.final_layout.is_empty()
+    }
+
+    /// 测量缓存条目数(卸载基线校验用)。
+    #[must_use]
+    pub fn measure_len(&self) -> usize {
+        self.measure.len()
+    }
+
+    /// 未取整布局条目数(卸载基线校验用)。
+    #[must_use]
+    pub fn unrounded_len(&self) -> usize {
+        self.unrounded.len()
+    }
+
+    /// 累计 Taffy 测量缓存命中次数。
+    #[must_use]
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits.get()
+    }
+
+    /// 累计 Taffy 测量缓存未命中次数。
+    #[must_use]
+    pub fn cache_misses(&self) -> u64 {
+        self.cache_misses.get()
+    }
+
+    /// 重置缓存命中/未命中统计计数器。
+    pub fn reset_stats(&mut self) {
+        self.cache_hits.set(0);
+        self.cache_misses.set(0);
+    }
+
+    /// 移除单个节点的全部布局与测量缓存条目(原子卸载用)。
+    pub fn remove_node(&mut self, id: NodeId) {
+        self.unrounded.remove(&id);
+        self.final_layout.remove(&id);
+        self.measure.remove(&id);
     }
 
     /// 清空全部缓存(树结构性变更后调用;代际键本身已隔离旧条目)。
@@ -54,10 +113,17 @@ impl LayoutCacheTable {
         available_space: Size<AvailableSpace>,
         run_mode: RunMode,
     ) -> Option<LayoutOutput> {
-        self.measure
-            .get(&id)?
-            .cache
-            .get(known_dimensions, available_space, run_mode)
+        let hit = self
+            .measure
+            .get(&id)
+            .and_then(|entry| entry.cache.get(known_dimensions, available_space, run_mode));
+        if hit.is_some() {
+            self.cache_hits.set(self.cache_hits.get().saturating_add(1));
+        } else {
+            self.cache_misses
+                .set(self.cache_misses.get().saturating_add(1));
+        }
+        hit
     }
 
     pub(crate) fn measure_store(
@@ -78,124 +144,5 @@ impl LayoutCacheTable {
 
     pub(crate) fn measure_clear(&mut self, id: NodeId) {
         self.measure.remove(&id);
-    }
-}
-
-/// 布局矩形 hit 测试(§4.4 投影基元,forma-ax/HITL 消费)。
-///
-/// 沿取整布局递归;命中时取画序最后(文档序末尾=顶层)且最深者。
-/// 点不在根矩形内返回 `None`;根无效透传内核错误。
-pub fn hit_test(
-    cache: &LayoutCacheTable,
-    tree: &NodeArena,
-    root: NodeId,
-    point: Point<f32>,
-) -> Result<Option<NodeId>, FormaError> {
-    tree.flags(root)?;
-    Ok(walk(cache, tree, root, point))
-}
-
-fn walk(
-    cache: &LayoutCacheTable,
-    tree: &NodeArena,
-    node: NodeId,
-    point: Point<f32>,
-) -> Option<NodeId> {
-    let layout = cache.final_layout(node)?;
-    let (loc, size) = (layout.location, layout.size);
-    let inside = point.x >= loc.x
-        && point.y >= loc.y
-        && point.x < loc.x + size.width
-        && point.y < loc.y + size.height;
-    if !inside {
-        return None;
-    }
-    // 画序 = 文档序:后面的兄弟盖在上面,逆序先查。
-    let mut children = tree.children(node).ok()?;
-    children.reverse();
-    children
-        .into_iter()
-        .find_map(|child| walk(cache, tree, child, point))
-        .or(Some(node))
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)] // 行为化测试允许断言式解包
-    use super::*;
-    use forma_kernel::InsertPos;
-    use taffy::{Dimension, Display, LengthPercentageAuto, Position, Rect, Style};
-
-    fn add_child(
-        tree: &mut NodeArena,
-        parent: NodeId,
-        styles: &mut BTreeMap<NodeId, Style>,
-        style: Style,
-    ) -> NodeId {
-        let id = tree.create_node();
-        tree.insert_child(parent, id, InsertPos::Append).unwrap();
-        styles.insert(id, style);
-        id
-    }
-
-    fn sized(w: f32, h: f32) -> Style {
-        Style {
-            size: Size {
-                width: Dimension::length(w),
-                height: Dimension::length(h),
-            },
-            ..Style::default()
-        }
-    }
-
-    fn pinned_at_origin(w: f32, h: f32) -> Style {
-        Style {
-            position: Position::Absolute,
-            inset: Rect {
-                left: LengthPercentageAuto::length(0.0),
-                top: LengthPercentageAuto::length(0.0),
-                ..Rect::auto()
-            },
-            ..sized(w, h)
-        }
-    }
-
-    // 兄弟重叠时 hit_test 取文档序末尾(顶层);越界点返回 None。
-    #[test]
-    fn hit_test_returns_topmost_child() {
-        let mut tree = NodeArena::new();
-        let mut styles = BTreeMap::new();
-        let root = tree.create_node();
-        styles.insert(
-            root,
-            Style {
-                display: Display::Flex,
-                ..sized(100.0, 100.0)
-            },
-        );
-        add_child(&mut tree, root, &mut styles, pinned_at_origin(100.0, 100.0));
-        let second = add_child(&mut tree, root, &mut styles, pinned_at_origin(100.0, 100.0));
-
-        let mut cache = LayoutCacheTable::new();
-        crate::world::run_layout(
-            &tree,
-            root,
-            Size {
-                width: 100.0,
-                height: 100.0,
-            },
-            &styles,
-            &mut cache,
-        )
-        .unwrap();
-
-        assert_eq!(
-            hit_test(&cache, &tree, root, Point { x: 10.0, y: 10.0 }).unwrap(),
-            Some(second)
-        );
-        assert_eq!(
-            hit_test(&cache, &tree, root, Point { x: 150.0, y: 150.0 }).unwrap(),
-            None
-        );
     }
 }

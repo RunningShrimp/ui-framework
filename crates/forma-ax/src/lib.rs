@@ -10,44 +10,45 @@
 
 pub mod actions;
 pub mod audit;
-pub mod genui;
+pub mod compact;
 pub mod governance;
 pub mod http;
-pub mod injection;
 pub mod journal;
 mod overlay;
 pub mod server;
+pub mod transaction;
 pub mod transport;
 pub mod typography;
-pub mod ws;
+mod use_cases;
 
 pub use actions::{ActionHandler, UiActionRegistry};
 pub use audit::{
     ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
 };
-pub use genui::{
-    GENUI_SCHEMA, GenUiCatalog, MAX_GENUI_DEPTH, MAX_GENUI_NODES, payload_from_json,
-    validate_document,
+pub use compact::{
+    CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
+    MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
+    render_compact_from, render_compact_with, render_diff,
 };
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
     params_digest,
-};
-pub use injection::{
-    INJECTION_CORPUS, InjectionCheck, InjectionSuiteReport, genui_doc, run_injection_suite,
 };
 pub use journal::{
     AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
     SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
 pub use server::AxServer;
+pub use transaction::{
+    MAX_TRANSACTION_RECORDS, TransactionHandle, TransactionLog, TransactionRecord, TxState,
+};
 pub use transport::{AxTransport, GovernedSession, SessionProfile, StdioTransport};
 pub use typography::text_style;
 
-use forma_engine::FrameEngine;
 use forma_kernel::{
     FormaError, HitlLedger, NodeId, PayloadValue, PixelBuffer, ReactiveGraph, RiskTier,
 };
+use forma_runtime::FrameEngine;
 
 /// `inspect_tree` 工具名(治理规范 §2.3 工具族 1)。
 pub const TOOL_INSPECT_TREE: &str = "forma/inspect_tree";

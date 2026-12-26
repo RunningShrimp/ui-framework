@@ -1,9 +1,11 @@
-//! L1 `ShapeCache` + L2 `LineBreakCache` 两级确定性文本缓存
-//! ([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md))。
+//! L1 `ShapeCache` + L2 `LineBreakCache` 两级 O(1) 有界 LRU 文本缓存
+//! ([core-engine §4.4](docs/architecture/core-engine-and-ergonomic-api.md),
+//! [SPEC-03-R2.1](docs/sdd/SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md))。
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::spec::ShapeKey;
+use crate::spec::TextCacheKey;
 
 /// 一次文本度量的全部产物(owned `Copy`,守红线 4)。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -18,10 +20,12 @@ pub struct TextMeasurement {
     pub min_content_width: f32,
     /// 最大内容宽:不做任何软断行的宽。
     pub max_content_width: f32,
+    /// 首行基线 Y 偏移(逻辑像素;空文本为 `None`)。
+    pub first_baseline: Option<f32>,
 }
 
 /// 单键缓存槽:L1 摘要 + L2 最近 2 组定宽折行。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CacheEntry {
     /// 不限宽测量(`None` 请求);缺省 `None` 表示尚未计算。
     unconstrained: Option<TextMeasurement>,
@@ -31,6 +35,16 @@ struct CacheEntry {
     filled: u8,
     /// L2 环形下一写入位。
     cursor: usize,
+    /// 缓存的 Parley 布局及其对应宽度位模式(`None` = 不限宽)。
+    layout: Option<(Option<u32>, parley::Layout<[u8; 4]>)>,
+}
+
+/// 双向链表槽位节点(索引链表,零 `unsafe`)。
+struct LruNode {
+    key: Arc<TextCacheKey>,
+    entry: CacheEntry,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 /// 缓存命中统计(可观测层)。
@@ -46,16 +60,21 @@ pub struct CacheStats {
     pub break_misses: u64,
 }
 
-/// 两级确定性文本缓存。
+/// 两级确定性 O(1) 有界 LRU 文本缓存。
 ///
-/// L1 键 = [`ShapeKey`](crate::spec::ShapeKey)(文本+样式),L1 值 = 塑形
-/// 摘要与不限宽测量;L2 = 同键下最近 2 组定宽折行结果,直接化解 Taffy
-/// 多轮 Intrinsic 探测的重复回调(§4.4)。
+/// L1 键 = [`TextCacheKey`](crate::spec::TextCacheKey)(持有完整文本与样式,
+/// 全值相等,零 64-bit 裸哈希碰撞风险),L1 值 = 塑形摘要与不限宽测量;
+/// L2 = 同键下最近 2 组定宽折行结果,直接化解 Taffy 多轮 Intrinsic 探测的
+/// 重复回调(§4.4)。
 ///
-/// 淘汰策略:容量上限 [`MAX_SHAPE_CACHE_ENTRIES`],满时淘汰最久未用键
-/// (LRU,`VecDeque` 提位实现),不静默超限。
+/// 淘汰策略:`HashMap<Arc<TextCacheKey>, usize>` + 槽位池双向链表,
+/// 查询、提位、插入、淘汰最久未用键均为均摊 O(1),容量上限恒 `>= 1`。
 pub(crate) struct ShapeCache {
-    entries: VecDeque<(ShapeKey, CacheEntry)>,
+    map: HashMap<Arc<TextCacheKey>, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     capacity: usize,
     stats: CacheStats,
 }
@@ -64,7 +83,11 @@ impl ShapeCache {
     /// 以给定容量建缓存(生产面用 [`MAX_SHAPE_CACHE_ENTRIES`])。
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             capacity: capacity.max(1),
             stats: CacheStats::default(),
         }
@@ -78,13 +101,17 @@ impl ShapeCache {
     /// 当前条目数(测试与可观测用)。
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.map.len()
     }
 
-    /// 查询不限宽测量;命中则提位并计 L1 命中,未命中计塑形未中。
-    pub(crate) fn unconstrained(&mut self, key: ShapeKey) -> Option<TextMeasurement> {
-        let found = self.promote(key);
-        match found.and_then(|e| e.1.unconstrained) {
+    /// 查询不限宽测量;命中则 O(1) 提位并计 L1 命中,未命中计塑形未中。
+    pub(crate) fn unconstrained(&mut self, key: &TextCacheKey) -> Option<TextMeasurement> {
+        let index = self.map.get(key).copied();
+        let found = index.and_then(|idx| {
+            self.move_to_tail(idx);
+            self.nodes.get(idx).and_then(Option::as_ref)
+        });
+        match found.and_then(|node| node.entry.unconstrained) {
             Some(m) => {
                 self.stats.shape_hits += 1;
                 Some(m)
@@ -96,11 +123,18 @@ impl ShapeCache {
         }
     }
 
-    /// 查询定宽折行;命中则提位并计 L2 命中,行未中计 L2 未中(不计入 L1)。
-    pub(crate) fn constrained(&mut self, key: ShapeKey, width: f32) -> Option<TextMeasurement> {
-        let hit = self.promote(key).and_then(|slot| {
-            (0..usize::from(slot.1.filled))
-                .map(|i| slot.1.rows[i])
+    /// 查询定宽折行;命中则 O(1) 提位并计 L2 命中,行未中计 L2 未中(不计入 L1)。
+    pub(crate) fn constrained(
+        &mut self,
+        key: &TextCacheKey,
+        width: f32,
+    ) -> Option<TextMeasurement> {
+        let index = self.map.get(key).copied();
+        let hit = index.and_then(|idx| {
+            self.move_to_tail(idx);
+            let node = self.nodes.get(idx)?.as_ref()?;
+            (0..usize::from(node.entry.filled))
+                .map(|i| node.entry.rows[i])
                 .find(|(w, _)| *w == width)
         });
         match hit {
@@ -115,67 +149,185 @@ impl ShapeCache {
         }
     }
 
-    /// 写入不限宽测量;键不存在则插入(容量满先淘汰最旧)。
-    pub(crate) fn store_unconstrained(&mut self, key: ShapeKey, m: TextMeasurement) {
-        if let Some(slot) = self.slot_for(key) {
-            slot.1.unconstrained = Some(m);
+    /// 查询缓存的 Parley 布局(命中则 O(1) 提位并返回克隆)。
+    pub(crate) fn layout(
+        &mut self,
+        key: &TextCacheKey,
+        width: Option<f32>,
+    ) -> Option<parley::Layout<[u8; 4]>> {
+        let width_bits = width.map(f32::to_bits);
+        let idx = self.map.get(key).copied()?;
+        self.move_to_tail(idx);
+        let node = self.nodes.get(idx)?.as_ref()?;
+        let (cached_width, layout) = node.entry.layout.as_ref()?;
+        (*cached_width == width_bits).then(|| layout.clone())
+    }
+
+    /// 缓存未截断的 Parley 布局(供测量/轮廓跨阶段复用,不扰动度量统计)。
+    pub(crate) fn store_layout(
+        &mut self,
+        key: TextCacheKey,
+        width: Option<f32>,
+        layout: parley::Layout<[u8; 4]>,
+    ) {
+        let idx = self.slot_for(key);
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.entry.layout = Some((width.map(f32::to_bits), layout));
+        }
+    }
+
+    /// 写入不限宽测量;键不存在则插入(容量满先 O(1) 淘汰最旧)。
+    pub(crate) fn store_unconstrained(
+        &mut self,
+        key: TextCacheKey,
+        m: TextMeasurement,
+        layout: Option<parley::Layout<[u8; 4]>>,
+    ) {
+        let idx = self.slot_for(key);
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.entry.unconstrained = Some(m);
+            if let Some(layout) = layout {
+                node.entry.layout = Some((None, layout));
+            }
         }
     }
 
     /// 写入定宽折行(环形 2 槽,最旧行被覆盖,§4.4 L2 语义)。
-    pub(crate) fn store_constrained(&mut self, key: ShapeKey, width: f32, m: TextMeasurement) {
-        let Some(slot) = self.slot_for(key) else {
+    pub(crate) fn store_constrained(
+        &mut self,
+        key: TextCacheKey,
+        width: f32,
+        m: TextMeasurement,
+        layout: Option<parley::Layout<[u8; 4]>>,
+    ) {
+        let idx = self.slot_for(key);
+        let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) else {
             return;
         };
-        let cursor = slot.1.cursor;
-        slot.1.rows[cursor] = (width, m);
-        slot.1.filled = slot.1.filled.min(2).max((slot.1.cursor + 1) as u8);
-        slot.1.cursor = (slot.1.cursor + 1) % 2;
+        let cursor = node.entry.cursor;
+        node.entry.rows[cursor] = (width, m);
+        node.entry.filled = node.entry.filled.min(2).max((cursor + 1) as u8);
+        node.entry.cursor = (cursor + 1) % 2;
+        if let Some(layout) = layout {
+            node.entry.layout = Some((Some(width.to_bits()), layout));
+        }
     }
 
-    /// 命中即提位(LRU,不计统计);键不存在返回 `None`。
-    fn promote(&mut self, key: ShapeKey) -> Option<&mut (ShapeKey, CacheEntry)> {
-        let index = self.entries.iter().position(|(k, _)| *k == key)?;
-        let entry = self.entries.remove(index);
-        self.entries.push_back(entry?);
-        self.entries.back_mut()
-    }
-
-    /// 取槽位,不存在则建(容量满先 pop_front);容量恒 ≥1 故返回恒 Some。
-    fn slot_for(&mut self, key: ShapeKey) -> Option<&mut (ShapeKey, CacheEntry)> {
-        let index = self.entries.iter().position(|(k, _)| *k == key);
-        match index {
-            Some(i) => {
-                let entry = self.entries.remove(i);
-                self.entries.push_back(entry?);
-            }
-            None => {
-                while self.entries.len() >= self.capacity {
-                    self.entries.pop_front();
-                }
-                self.entries.push_back((
-                    key,
-                    CacheEntry {
-                        unconstrained: None,
-                        rows: [(f32::NAN, TextMeasurement::EMPTY); 2],
-                        filled: 0,
-                        cursor: 0,
-                    },
-                ));
+    /// 获取键对应槽位索引;不存在则创建(容量满先淘汰 `head` 即 LRU 键)。
+    fn slot_for(&mut self, key: TextCacheKey) -> usize {
+        if let Some(&idx) = self.map.get(&key) {
+            self.move_to_tail(idx);
+            return idx;
+        }
+        while self.map.len() >= self.capacity {
+            if !self.evict_head() {
+                break;
             }
         }
-        self.entries.back_mut()
+        let key_arc = Arc::new(key);
+        let node = LruNode {
+            key: Arc::clone(&key_arc),
+            entry: CacheEntry {
+                unconstrained: None,
+                rows: [(f32::NAN, TextMeasurement::EMPTY); 2],
+                filled: 0,
+                cursor: 0,
+                layout: None,
+            },
+            prev: self.tail,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            if let Some(cell) = self.nodes.get_mut(slot) {
+                *cell = Some(node);
+            }
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        if let Some(old_tail) = self.tail {
+            if let Some(tail_node) = self.nodes.get_mut(old_tail).and_then(Option::as_mut) {
+                tail_node.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+        self.map.insert(key_arc, idx);
+        idx
+    }
+
+    /// 将已有节点 O(1) 移至链表尾(`tail`,最近使用端)。
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        let (prev, next) = match self.nodes.get(idx).and_then(Option::as_ref) {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes.get_mut(p).and_then(Option::as_mut) {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next
+            && let Some(nn) = self.nodes.get_mut(n).and_then(Option::as_mut)
+        {
+            nn.prev = prev;
+        }
+        let old_tail = self.tail;
+        if let Some(node) = self.nodes.get_mut(idx).and_then(Option::as_mut) {
+            node.prev = old_tail;
+            node.next = None;
+        }
+        if let Some(t) = old_tail {
+            if let Some(tn) = self.nodes.get_mut(t).and_then(Option::as_mut) {
+                tn.next = Some(idx);
+            }
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
+    /// 淘汰链表头(`head`,最久未用端)节点。
+    fn evict_head(&mut self) -> bool {
+        let Some(head_idx) = self.head else {
+            return false;
+        };
+        let Some(removed) = self.nodes.get_mut(head_idx).and_then(Option::take) else {
+            self.head = None;
+            self.tail = None;
+            return false;
+        };
+        self.head = removed.next;
+        if let Some(new_head) = self.head {
+            if let Some(hn) = self.nodes.get_mut(new_head).and_then(Option::as_mut) {
+                hn.prev = None;
+            }
+        } else {
+            self.tail = None;
+        }
+        self.map.remove(&removed.key);
+        self.free.push(head_idx);
+        true
     }
 }
 
 impl TextMeasurement {
-    /// 空文本测量:零宽零高零行。
+    /// 空文本测量:零宽零高零行,无基线。
     pub(crate) const EMPTY: Self = Self {
         width: 0.0,
         height: 0.0,
         line_count: 0,
         min_content_width: 0.0,
         max_content_width: 0.0,
+        first_baseline: None,
     };
 }
 
@@ -183,15 +335,13 @@ impl TextMeasurement {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use crate::spec::{MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextStyleSpec};
+    use crate::spec::{MAX_SHAPE_CACHE_ENTRIES, TextCacheKey, TextStyleSpec};
 
     use super::*;
 
-    fn key(n: u64) -> ShapeKey {
-        // 用整数文本产生可区分键:直接以 bits 构造规格文本不可行,改以
-        // 数字文本生成真键。
+    fn key(n: u64) -> TextCacheKey {
         let text = std::format!("t{n}");
-        ShapeKey::of(&text, &TextStyleSpec::body())
+        TextCacheKey::of(&text, &TextStyleSpec::body())
     }
 
     fn measurement(w: f32) -> TextMeasurement {
@@ -201,6 +351,7 @@ mod tests {
             line_count: 1,
             min_content_width: 4.0,
             max_content_width: w,
+            first_baseline: Some(15.0),
         }
     }
 
@@ -208,7 +359,7 @@ mod tests {
     fn cache_holds_at_most_capacity_entries() {
         let mut cache = ShapeCache::new(2);
         for n in 0..3 {
-            cache.store_unconstrained(key(n), measurement(10.0 + n as f32));
+            cache.store_unconstrained(key(n), measurement(10.0 + n as f32), None);
         }
         assert_eq!(cache.len(), 2);
     }
@@ -216,39 +367,39 @@ mod tests {
     #[test]
     fn eviction_drops_least_recently_used_key() {
         let mut cache = ShapeCache::new(2);
-        cache.store_unconstrained(key(0), measurement(1.0));
-        cache.store_unconstrained(key(1), measurement(2.0));
+        cache.store_unconstrained(key(0), measurement(1.0), None);
+        cache.store_unconstrained(key(1), measurement(2.0), None);
         // 提位 key(0),使 key(1) 成为最旧。
-        let _ = cache.unconstrained(key(0));
-        cache.store_unconstrained(key(2), measurement(3.0));
-        assert!(cache.unconstrained(key(0)).is_some(), "热键应存活");
-        assert!(cache.unconstrained(key(1)).is_none(), "最旧键应被淘汰");
-        assert!(cache.unconstrained(key(2)).is_some());
+        let _ = cache.unconstrained(&key(0));
+        cache.store_unconstrained(key(2), measurement(3.0), None);
+        assert!(cache.unconstrained(&key(0)).is_some(), "热键应存活");
+        assert!(cache.unconstrained(&key(1)).is_none(), "最旧键应被淘汰");
+        assert!(cache.unconstrained(&key(2)).is_some());
     }
 
     #[test]
     fn second_break_cache_row_overwrites_oldest_width() {
         let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
         let k = key(7);
-        cache.store_constrained(k, 100.0, measurement(100.0));
-        cache.store_constrained(k, 200.0, measurement(200.0));
-        assert!(cache.constrained(k, 100.0).is_some());
-        assert!(cache.constrained(k, 200.0).is_some());
+        cache.store_constrained(k.clone(), 100.0, measurement(100.0), None);
+        cache.store_constrained(k.clone(), 200.0, measurement(200.0), None);
+        assert!(cache.constrained(&k, 100.0).is_some());
+        assert!(cache.constrained(&k, 200.0).is_some());
         // 第三宽度覆盖最旧(100.0)。
-        cache.store_constrained(k, 300.0, measurement(300.0));
-        assert!(cache.constrained(k, 100.0).is_none());
-        assert!(cache.constrained(k, 300.0).is_some());
+        cache.store_constrained(k.clone(), 300.0, measurement(300.0), None);
+        assert!(cache.constrained(&k, 100.0).is_none());
+        assert!(cache.constrained(&k, 300.0).is_some());
     }
 
     #[test]
     fn stats_distinguish_hit_and_miss_layers() {
         let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
         let k = key(9);
-        let _ = cache.unconstrained(k); // miss
-        cache.store_unconstrained(k, measurement(5.0));
-        let _ = cache.unconstrained(k); // L1 hit
-        cache.store_constrained(k, 42.0, measurement(42.0));
-        let _ = cache.constrained(k, 42.0); // L2 hit
+        let _ = cache.unconstrained(&k); // miss
+        cache.store_unconstrained(k.clone(), measurement(5.0), None);
+        let _ = cache.unconstrained(&k); // L1 hit
+        cache.store_constrained(k.clone(), 42.0, measurement(42.0), None);
+        let _ = cache.constrained(&k, 42.0); // L2 hit
         let s = cache.stats();
         assert_eq!(
             s,
@@ -265,14 +416,14 @@ mod tests {
     fn constrained_miss_counts_in_break_layer() {
         let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
         let k = key(11);
-        let _ = cache.unconstrained(k); // L1 miss
-        cache.store_unconstrained(k, measurement(5.0));
-        assert!(cache.constrained(k, 7.0).is_none()); // L2 miss
+        let _ = cache.unconstrained(&k); // L1 miss
+        cache.store_unconstrained(k.clone(), measurement(5.0), None);
+        assert!(cache.constrained(&k, 7.0).is_none()); // L2 miss
         let after_miss = cache.stats();
         assert_eq!(after_miss.shape_misses, 1, "L2 未中不计入 L1");
         assert_eq!(after_miss.break_misses, 1);
-        cache.store_constrained(k, 7.0, measurement(7.0));
-        assert!(cache.constrained(k, 7.0).is_some()); // L2 hit
+        cache.store_constrained(k.clone(), 7.0, measurement(7.0), None);
+        assert!(cache.constrained(&k, 7.0).is_some()); // L2 hit
         let s = cache.stats();
         assert_eq!(
             s,
@@ -283,5 +434,27 @@ mod tests {
                 break_misses: 1,
             }
         );
+    }
+
+    // SPEC-03-R2.1:完整值相等键对不同文本/样式零碰撞。
+    #[test]
+    fn distinct_keys_never_collide_on_exact_equality() {
+        let mut cache = ShapeCache::new(MAX_SHAPE_CACHE_ENTRIES);
+        let a = TextCacheKey::of("alpha", &TextStyleSpec::body());
+        let b = TextCacheKey::of("alphb", &TextStyleSpec::body());
+        let c = TextCacheKey::of(
+            "alpha",
+            &TextStyleSpec {
+                weight: 700,
+                ..TextStyleSpec::body()
+            },
+        );
+        cache.store_unconstrained(a.clone(), measurement(10.0), None);
+        cache.store_unconstrained(b.clone(), measurement(20.0), None);
+        cache.store_unconstrained(c.clone(), measurement(30.0), None);
+        assert_eq!(cache.unconstrained(&a).unwrap().width, 10.0);
+        assert_eq!(cache.unconstrained(&b).unwrap().width, 20.0);
+        assert_eq!(cache.unconstrained(&c).unwrap().width, 30.0);
+        assert_eq!(cache.len(), 3);
     }
 }

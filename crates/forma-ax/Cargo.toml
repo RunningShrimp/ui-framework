@@ -11,12 +11,9 @@ forma-render = { path = "../forma-render" }
 serde_json = "1"
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
-forma-engine = { path = "../forma-engine" }
+forma-runtime = { path = "../forma-runtime" }
 forma-design = { path = "../forma-design" }
 forma-text = { path = "../forma-text" }
-
-[dev-dependencies]
-forma-rust-dsl = { path = "../forma-rust-dsl" }
 
 [lints]
 workspace = true

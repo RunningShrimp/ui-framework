@@ -10,9 +10,10 @@
 //!   [`HitlApprovalProof`],且经 [`HitlLedger::redeem`] 一次性核销(重放即失效);
 //! - **审计宁可多记**:拒绝(未登记/缺证明/证明失效/执行失败)同样落审计记录。
 
+use crate::transaction::{TransactionHandle, TransactionLog};
 use forma_kernel::{
     AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof, HitlLedger, PayloadValue, RiskTier,
-    TransactionHandle, TransactionLog, require_hitl_approval,
+    require_hitl_approval,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -145,12 +146,12 @@ pub struct GovernanceGate {
 }
 
 impl GovernanceGate {
-    /// 新建治理门(事务日志以 `start_tick_ns` 起步)。
+    /// 新建治理门(`_start_tick_ns` 保留签名兼容;每次调用按显式 `tick_ns` 入账)。
     #[must_use]
-    pub fn new(start_tick_ns: u64) -> Self {
+    pub fn new(_start_tick_ns: u64) -> Self {
         Self {
             ledger: HitlLedger::new(),
-            transactions: TransactionLog::new(start_tick_ns),
+            transactions: TransactionLog::new(),
             audit: AuditLog::new(),
             policies: BTreeMap::new(),
         }
@@ -248,7 +249,8 @@ impl GovernanceGate {
                 }
             },
             RiskTier::ReversibleMutation => {
-                let handle: TransactionHandle = self.transactions.begin_reversible(tool, "call")?;
+                let handle: TransactionHandle =
+                    self.transactions.begin_reversible(tool, "call", tick_ns)?;
                 match handler(params) {
                     Ok(value) => {
                         let checkpoint = self.transactions.commit(handle)?;

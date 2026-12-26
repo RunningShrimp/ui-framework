@@ -1,0 +1,328 @@
+{
+  "workbench_version": "v2",
+  "browser": "Chrome/159.0.8154.113",
+  "url": "http://127.0.0.1:50985/index.html",
+  "canvas": {
+    "stageRect": {
+      "x": 40,
+      "y": 40,
+      "width": 1120,
+      "height": 700
+    },
+    "stageBacking": {
+      "width": 2240,
+      "height": 1400
+    },
+    "logicalBacking": {
+      "width": 1120,
+      "height": 700
+    },
+    "dpr": 2,
+    "nonTransparent": 784000,
+    "nonWhite": 412498,
+    "quadsNonWhite": [
+      103912,
+      115280,
+      107497,
+      85809
+    ],
+    "hasImeInput": true,
+    "imeAttrs": {
+      "type": "text",
+      "ariaHidden": "true",
+      "autocomplete": "off"
+    },
+    "ariaMirrorCount": 94
+  },
+  "before_stats": {
+    "instance_id": 1,
+    "active_case": "buttons-variants",
+    "theme": "light",
+    "brand": "native",
+    "mobile_tab": 0,
+    "command_palette_open": false,
+    "search_query": "",
+    "preedit": "",
+    "ax_count": 94,
+    "logical": "1120x700",
+    "backing": "2240x1400",
+    "tick_ms": 0,
+    "hash": "#case=buttons-variants&platform=web&theme=light&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accent=c%3A3b82f6ff&k.disabled=b%3Afalse&k.label=s%3ASave&k.variant=e%3A0"
+  },
+  "before_hash": "#case=buttons-variants&platform=web&theme=light&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accent=c%3A3b82f6ff&k.disabled=b%3Afalse&k.label=s%3ASave&k.variant=e%3A0",
+  "before_ax_count": 94,
+  "after_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0",
+  "restored_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0",
+  "restored_stats": {
+    "instance_id": 1,
+    "active_case": "data-table-sortable",
+    "theme": "dark",
+    "brand": "dtcg",
+    "mobile_tab": 0,
+    "command_palette_open": false,
+    "search_query": "",
+    "preedit": "",
+    "ax_count": 90,
+    "logical": "1120x700",
+    "backing": "2240x1400",
+    "tick_ms": 0,
+    "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+  },
+  "pixel_diff": {
+    "changed_pixels": 784000,
+    "total_pixels": 784000,
+    "changed_pct": 100
+  },
+  "tick_perf": {
+    "p50_ms": 0,
+    "p95_ms": 0.01,
+    "present_stats": {
+      "frames": 374,
+      "full": 19,
+      "partial": 0,
+      "skipped": 355
+    }
+  },
+  "steps": [
+    {
+      "action": "case:data-table-sortable",
+      "logical": [
+        122,
+        344
+      ],
+      "viewport": [
+        162,
+        384
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "light",
+        "brand": "native",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 91,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=light&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=light&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "wb:theme",
+      "logical": [
+        828.5,
+        23
+      ],
+      "viewport": [
+        868.5,
+        63
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "native",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 91,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "wb:brand",
+      "logical": [
+        907.5,
+        23
+      ],
+      "viewport": [
+        947.5,
+        63
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "brand",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 91,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=brand&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=brand&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "wb:brand",
+      "logical": [
+        894,
+        23
+      ],
+      "viewport": [
+        934,
+        63
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 91,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "knob:bool:compact",
+      "logical": [
+        1089,
+        154
+      ],
+      "viewport": [
+        1129,
+        194
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 91,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "ime:composition(表->Data)",
+      "search_query": "Data",
+      "unfiltered_ax_count": 91,
+      "filtered_ax_count": 67,
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "Data",
+        "preedit": "",
+        "ax_count": 67,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      }
+    },
+    {
+      "action": "wb:palette",
+      "logical": [
+        1077,
+        23
+      ],
+      "viewport": [
+        1117,
+        63
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": true,
+        "search_query": "Data",
+        "preedit": "",
+        "ax_count": 109,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "wb:palette:close",
+      "logical": [
+        796,
+        48
+      ],
+      "viewport": [
+        836,
+        88
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "Data",
+        "preedit": "",
+        "ax_count": 66,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    },
+    {
+      "action": "tab:1",
+      "logical": [
+        920,
+        72
+      ],
+      "viewport": [
+        960,
+        112
+      ],
+      "stats": {
+        "instance_id": 1,
+        "active_case": "data-table-sortable",
+        "theme": "dark",
+        "brand": "dtcg",
+        "mobile_tab": 0,
+        "command_palette_open": false,
+        "search_query": "",
+        "preedit": "",
+        "ax_count": 137,
+        "logical": "1120x700",
+        "backing": "2240x1400",
+        "tick_ms": 0,
+        "hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+      },
+      "window_hash": "#case=data-table-sortable&platform=web&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Atrue&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0"
+    }
+  ],
+  "console_errors": [],
+  "exceptions": [],
+  "log_errors": []
+}

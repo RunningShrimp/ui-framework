@@ -8,11 +8,11 @@ publish = false
 
 [features]
 default = ["cjk-segmentation"]
-cjk-segmentation = ["forma-engine/cjk-segmentation"]
+cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 
 [dependencies]
 forma-design = { path = "../forma-design" }
-forma-engine = { path = "../forma-engine", default-features = false }
+forma-runtime = { path = "../forma-runtime", default-features = false }
 forma-kernel = { path = "../forma-kernel" }
 forma-layout = { path = "../forma-layout" }
 

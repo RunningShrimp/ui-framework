@@ -1,0 +1,139 @@
+//! DOM / ARIA 语义镜像辅助模块(`SPEC-04-R2`)。
+//!
+//! 将内核 [`AccessibilityTree`] 映射为浏览器可遍历的 DOM/ARIA 快照条目;
+//! 纯映射逻辑可在任意宿主测试,`wasm32` 下额外提供 [`sync_aria_dom`] 写入隐藏容器。
+
+use forma_kernel::{AccessibilityTree, AxStates, NodeId, Role};
+
+/// 单条 ARIA 语义镜像节点。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AriaMirrorNode {
+    /// 内核节点 ID 字符串(`index:generation`)。
+    pub id: String,
+    /// ARIA `role` 属性值。
+    pub role: &'static str,
+    /// ARIA `aria-label` 可读名称。
+    pub label: String,
+    /// 是否处于聚焦状态。
+    pub focused: bool,
+    /// 是否禁用。
+    pub disabled: bool,
+    /// 复选/开关/单选的选中状态(`None` 表示不适用)。
+    pub checked: Option<bool>,
+}
+
+/// 将内核 [`Role`] 映射为标准 ARIA 角色字符串。
+#[must_use]
+pub const fn role_to_aria(role: Role) -> &'static str {
+    match role {
+        Role::Button => "button",
+        Role::TextInput => "textbox",
+        Role::Switch => "switch",
+        Role::Checkbox => "checkbox",
+        Role::Radio => "radio",
+        Role::Link => "link",
+        Role::Slider => "slider",
+        Role::Tab => "tab",
+        Role::TabPanel => "tabpanel",
+        Role::Dialog => "dialog",
+        Role::Image => "img",
+        Role::Text => "text",
+        Role::Heading => "heading",
+        Role::List => "listbox",
+        Role::ListItem => "option",
+        Role::Navigation => "navigation",
+        Role::Generic => "group",
+    }
+}
+
+/// 从内核 [`AccessibilityTree`] 生成完整的 ARIA 镜像快照(纯函数,宿主可测)。
+#[must_use]
+pub fn build_aria_mirror(tree: &AccessibilityTree, focus: Option<NodeId>) -> Vec<AriaMirrorNode> {
+    let mut nodes = Vec::new();
+    for (node_id, entry) in tree.entries() {
+        let checked = matches!(entry.role, Role::Checkbox | Role::Radio | Role::Switch)
+            .then_some(entry.states.intersects(AxStates::CHECKED));
+        nodes.push(AriaMirrorNode {
+            id: format!("{}:{}", node_id.index, node_id.generation),
+            role: role_to_aria(entry.role),
+            label: entry.name.clone(),
+            focused: focus == Some(node_id) || entry.states.intersects(AxStates::FOCUSED),
+            disabled: entry.states.intersects(AxStates::DISABLED),
+            checked,
+        });
+    }
+    nodes
+}
+
+/// 将 ARIA 镜像节点同步写入 DOM 容器元素(`wasm32` 目标)。
+#[cfg(target_arch = "wasm32")]
+pub fn sync_aria_dom(
+    document: &web_sys::Document,
+    container: &web_sys::Element,
+    nodes: &[AriaMirrorNode],
+) -> Result<(), forma_kernel::FormaError> {
+    container.set_inner_html("");
+    for node in nodes {
+        let el = document.create_element("div").map_err(|_| {
+            forma_kernel::FormaError::InvalidOperation {
+                reason: "创建 ARIA 镜像节点失败".to_owned(),
+            }
+        })?;
+        let _ = el.set_attribute("data-forma-id", &node.id);
+        let _ = el.set_attribute("role", node.role);
+        let _ = el.set_attribute("aria-label", &node.label);
+        if node.disabled {
+            let _ = el.set_attribute("aria-disabled", "true");
+        }
+        if let Some(checked) = node.checked {
+            let _ = el.set_attribute("aria-checked", if checked { "true" } else { "false" });
+        }
+        if node.focused {
+            let _ = el.set_attribute("tabindex", "0");
+            let _ = el.set_attribute("data-forma-focused", "true");
+        } else {
+            let _ = el.set_attribute("tabindex", "-1");
+        }
+        container
+            .append_child(&el)
+            .map_err(|_| forma_kernel::FormaError::InvalidOperation {
+                reason: "挂载 ARIA 镜像节点失败".to_owned(),
+            })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn aria_mirror_captures_roles_labels_focus_and_checked_state() {
+        let mut tree = AccessibilityTree::default();
+        let btn = NodeId {
+            index: 1,
+            generation: 0,
+        };
+        let chk = NodeId {
+            index: 2,
+            generation: 0,
+        };
+        tree.register(btn, Role::Button, "保存").unwrap();
+        tree.register(chk, Role::Checkbox, "同意").unwrap();
+        tree.update_states(chk, AxStates::CHECKED).unwrap();
+
+        let mirror = build_aria_mirror(&tree, Some(btn));
+        assert_eq!(mirror.len(), 2);
+        assert_eq!(mirror[0].role, "button");
+        assert_eq!(mirror[0].label, "保存");
+        assert!(mirror[0].focused);
+        assert_eq!(mirror[0].checked, None);
+
+        assert_eq!(mirror[1].role, "checkbox");
+        assert_eq!(mirror[1].label, "同意");
+        assert!(!mirror[1].focused);
+        assert_eq!(mirror[1].checked, Some(true));
+    }
+}

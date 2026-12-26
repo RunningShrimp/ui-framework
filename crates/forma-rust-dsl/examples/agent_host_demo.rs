@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
     );
 
-    let root = engine.tree.create_node();
+    let root = engine.create_node();
     let mounted = mount(&mut engine, Some(root), &view)?;
     for tool in &mounted.agent_actions {
         println!(

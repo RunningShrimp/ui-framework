@@ -203,26 +203,28 @@ impl NodeArena {
         child: NodeId,
         pos: InsertPos,
     ) -> Result<(), FormaError> {
-        let _ = self.row(parent)?;
-        let _ = self.row(child)?;
+        let current_count = self.row(parent)?.child_count;
+        let child_parent = self.row(child)?.parent;
         if parent == child || self.is_ancestor(child, parent) {
             return Err(FormaError::NodeCycle);
         }
-        self.detach_internal(child);
-        let count = self.row(parent)?.child_count;
-        let index = match pos {
-            InsertPos::Append => count,
-            InsertPos::At(index) => {
-                if index > count {
-                    return Err(FormaError::InsertIndexOutOfBounds {
-                        index,
-                        child_count: count,
-                    });
-                }
-                index
-            }
+        // Validate bounds against the post-detach child count BEFORE detaching so
+        // a rejected insert leaves the tree completely unchanged.
+        let effective_count = if child_parent == Some(parent) {
+            current_count.saturating_sub(1)
+        } else {
+            current_count
         };
-        self.link_child(parent, child, index);
+        if let InsertPos::At(index) = pos
+            && index > effective_count
+        {
+            return Err(FormaError::InsertIndexOutOfBounds {
+                index,
+                child_count: effective_count,
+            });
+        }
+        self.detach_internal(child);
+        self.link_child(parent, child, pos);
         self.revision += 1;
         self.scene_epoch += 1;
         Ok(())
@@ -290,10 +292,9 @@ impl NodeArena {
         Ok(())
     }
 
-    /// 直接清位(不传播;P1 冲刷完成后清理用)。
+    /// 直接清位(不传播;P1 冲刷完成后清理用;不递增 `scene_epoch`)。
     pub fn clear_flags(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
         self.row_mut(id)?.flags.remove(flags);
-        self.scene_epoch += 1;
         Ok(())
     }
 
@@ -364,18 +365,25 @@ impl NodeArena {
         }
     }
 
-    fn link_child(&mut self, parent: NodeId, child: NodeId, index: u32) {
-        let (prev, next) = if index == 0 {
-            (None, self.row(parent).ok().and_then(|r| r.first_child))
-        } else {
-            let mut cur = self.row(parent).ok().and_then(|r| r.first_child);
-            let mut prev = None;
-            for _ in 0..index {
-                let Some(c) = cur else { break };
-                prev = Some(c);
-                cur = self.next_sibling_raw(c);
+    fn link_child(&mut self, parent: NodeId, child: NodeId, pos: InsertPos) {
+        let (first_child, last_child, count) = match self.row(parent) {
+            Ok(r) => (r.first_child, r.last_child, r.child_count),
+            Err(_) => return,
+        };
+        let (prev, next) = match pos {
+            InsertPos::Append => (last_child, None),
+            InsertPos::At(0) => (None, first_child),
+            InsertPos::At(index) if index == count => (last_child, None),
+            InsertPos::At(index) => {
+                let mut cur = first_child;
+                let mut prev = None;
+                for _ in 0..index {
+                    let Some(c) = cur else { break };
+                    prev = Some(c);
+                    cur = self.next_sibling_raw(c);
+                }
+                (prev, cur)
             }
-            (prev, cur)
         };
         if let Ok(row) = self.row_mut(child) {
             row.parent = Some(parent);
@@ -404,9 +412,15 @@ impl NodeArena {
     }
 
     fn collect_subtree(&self, id: NodeId, out: &mut Vec<NodeId>) {
-        out.push(id);
-        for c in self.children_raw(id) {
-            self.collect_subtree(c, out);
+        let mut stack = alloc::vec![id];
+        while let Some(cur) = stack.pop() {
+            out.push(cur);
+            // Reverse sibling walk preserves DFS preorder without per-node Vec allocation.
+            let mut child = self.row(cur).ok().and_then(|r| r.last_child);
+            while let Some(c) = child {
+                stack.push(c);
+                child = self.row(c).ok().and_then(|r| r.prev);
+            }
         }
     }
 }
@@ -460,7 +474,7 @@ mod tests {
         assert!(arena.scene_epoch() > e1, "propagate_dirty 计入 epoch");
         let e2 = arena.scene_epoch();
         arena.clear_flags(a, DirtyFlags::LAYOUT).unwrap();
-        assert!(arena.scene_epoch() > e2, "clear_flags 计入 epoch");
+        assert_eq!(arena.scene_epoch(), e2, "clear_flags 不递增 epoch");
         let e3 = arena.scene_epoch();
         arena.detach(a).unwrap();
         assert!(arena.scene_epoch() > e3, "detach 计入 epoch");
@@ -471,6 +485,60 @@ mod tests {
         let e5 = arena.scene_epoch();
         arena.create_node();
         assert!(arena.scene_epoch() > e5, "create_node 计入 epoch");
+    }
+
+    #[test]
+    fn failed_insert_out_of_bounds_leaves_tree_unchanged() {
+        let mut arena = NodeArena::new();
+        let p1 = arena.create_node();
+        let p2 = arena.create_node();
+        let a = arena.create_node();
+        let b = arena.create_node();
+        arena.insert_child(p1, a, InsertPos::Append).unwrap();
+        arena.insert_child(p2, b, InsertPos::Append).unwrap();
+        let rev = arena.revision();
+        let epoch = arena.scene_epoch();
+
+        // Cross-parent out-of-bounds insert must not detach `a` from `p1`.
+        assert_eq!(
+            arena.insert_child(p2, a, InsertPos::At(5)),
+            Err(FormaError::InsertIndexOutOfBounds {
+                index: 5,
+                child_count: 1
+            })
+        );
+        assert_eq!(arena.parent(a).unwrap(), Some(p1));
+        assert_eq!(arena.children(p1).unwrap(), vec![a]);
+        assert_eq!(arena.children(p2).unwrap(), vec![b]);
+        assert_eq!(arena.revision(), rev);
+        assert_eq!(arena.scene_epoch(), epoch);
+
+        // Same-parent out-of-bounds insert must not detach `a` either.
+        assert_eq!(
+            arena.insert_child(p1, a, InsertPos::At(1)),
+            Err(FormaError::InsertIndexOutOfBounds {
+                index: 1,
+                child_count: 0
+            })
+        );
+        assert_eq!(arena.parent(a).unwrap(), Some(p1));
+        assert_eq!(arena.children(p1).unwrap(), vec![a]);
+    }
+
+    #[test]
+    fn remove_subtree_handles_deep_chain_iteratively() {
+        let mut arena = NodeArena::new();
+        let root = arena.create_node();
+        let mut prev = root;
+        for _ in 0..2000 {
+            let next = arena.create_node();
+            arena.insert_child(prev, next, InsertPos::Append).unwrap();
+            prev = next;
+        }
+        assert_eq!(arena.live_count(), 2001);
+        let freed = arena.remove_subtree(root).unwrap();
+        assert_eq!(freed, 2001);
+        assert_eq!(arena.live_count(), 0);
     }
 
     #[test]

@@ -5,6 +5,16 @@
   "license": "UNLICENSED",
   "main": "src/forma.js",
   "types": "types/forma-ts.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/forma-ts.d.ts",
+      "default": "./src/forma.js"
+    },
+    "./ui": {
+      "types": "./types/forma-ts.d.ts",
+      "default": "./src/forma.js"
+    }
+  },
   "files": [
     "src/forma.js",
     "types/forma-ts.d.ts",

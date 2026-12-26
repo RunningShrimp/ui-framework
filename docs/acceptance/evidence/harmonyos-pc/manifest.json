@@ -1,0 +1,166 @@
+{
+  "platform": "harmonyos-pc",
+  "status": "GA",
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "OpenHarmony-7.0.0.130 (HarmonyOS 7.0.0 API 26, emulator MateBook Pro / 2in1)",
+  "kernel": "Linux localhost 5.10.210 #1 SMP Thu Nov 19 16:27:17 CST 2026 aarch64 Toybox",
+  "device_type": "2in1",
+  "screen_resolution": "3120x2080 @ 60Hz (density 304)",
+  "arch": "aarch64-unknown-linux-ohos",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13) + DevEco Studio 26.0 OpenHarmony native clang-15 + hvigorw 6.26.22",
+  "backend": "HarmonyosSurface (forma-platform::harmonyos, HarmonyFormFactor::Pc2In1, OH_NativeWindow capi + #[link(name = \"native_window\")]) + ArkTS XComponent HAP + CpuBackend",
+  "hap_signing_available": true,
+  "hap_signing_note": "Signed cleanly with local DevEco Studio OpenHarmony SDK debug signing assets (OpenHarmony.p12 + OpenHarmonyProfileDebug.pem chain + UnsgnedDebugProfileTemplate.json + tmpl-dev.pem matching key) via hap-sign-tool.jar with MateBook Pro UDID; not AGC release signing. verify-profile: success; verify-app: success; hdc install: install bundle successfully.",
+  "executed_probes": {
+    "xcomponent_hap_sign_and_verify": {
+      "bundle_name": "com.formaui.workbench",
+      "udid_prefix": "454D5504D4143041524D03DC16CC307D",
+      "verify_profile": "verify-profile success",
+      "verify_app": "verify-app success (codesign + Digest SHA-256 + permission sign)",
+      "hdc_install": "[Info]App install path:/tmp/forma-ohos-hap/sign/forma-ohos-pc-signed.hap msg:install bundle successfully."
+    },
+    "xcomponent_hap_live_gui": {
+      "exit_code": 0,
+      "workbench_version": "v2",
+      "stories": 12,
+      "addons": 10,
+      "form_factor": "Pc2In1",
+      "dlp_pack": "HarmonyPcPack",
+      "window_bounds": "[515, 281, 2090, 1394]",
+      "xcomponent_origin": [
+        515,
+        351
+      ],
+      "display_surface": "2090x1324",
+      "render_buffer": "1040x658",
+      "bottom_clipping": false,
+      "ax_nodes_shell": 93,
+      "instance_id_before": 1,
+      "instance_id_after": 1,
+      "touches": [
+        "Dismiss system shortcut dialog \u4e0d\u6dfb\u52a0 (1380,1157)",
+        "case:data-table-sortable (728,1043) -> case=data-table-sortable (0.0px error)",
+        "wb:theme (2007,397) -> theme=Dark (0.0px error)",
+        "wb:brand x2 (2166,397) -> brand=DtcgJson (0.0px error)",
+        "knob:bool:compact (2543,661) -> compact=true (0.0px error)",
+        "tab:1 Addons (2267,496) -> Addons inspector opened (0.0px error)"
+      ],
+      "pixel_diff_count": 2818054,
+      "pixel_diff_total": 6489600,
+      "pixel_diff_percent": 43.42
+    },
+    "cargo_check_harmonyos": {
+      "exit_code": 0
+    },
+    "cargo_check_render": {
+      "exit_code": 0
+    },
+    "cargo_check_workbench_no_default_features": {
+      "exit_code": 0
+    },
+    "probe_link_without_lnative_window": {
+      "exit_code": 101,
+      "error": "ld.lld undefined symbols: OH_NativeWindow_NativeWindowRequestBuffer, OH_NativeWindow_NativeWindowAbortBuffer, OH_NativeWindow_NativeWindowFlushBuffer, OH_NativeWindow_GetBufferHandleFromNative"
+    },
+    "probe_link_with_lnative_window": {
+      "exit_code": 0,
+      "needed": [
+        "libc.so",
+        "libnative_window.so"
+      ]
+    },
+    "emulator_forma_ohos_probe": {
+      "exit_code": 0,
+      "platform_supported": true,
+      "mobile_caps": "PlatformCapabilities(129)",
+      "pc2in1_caps": "PlatformCapabilities(133)"
+    },
+    "emulator_harmonyos_unit_tests": {
+      "exit_code": 0,
+      "passed": 5,
+      "failed": 0
+    },
+    "emulator_forma_workbench_headless": {
+      "exit_code": 0,
+      "platform_flag": "harmonyos-pc",
+      "frame1_sha256": "58897191a0d935f38923af7abae986d8d0dd62f46faf4f9641f93a8b047b9b48",
+      "frame2_sha256": "4ec5868c16affdffdae9a64813b380fd7260a666e126a0162a1354fb4451815d",
+      "frames_differ": true
+    }
+  },
+  "files": {
+    "emulator-display.png": {
+      "bytes": 1640241,
+      "sha256": "aa6759b5e19af683b7dc6af07a0c15d11234e2cdb6a08ccc1910994054408aeb",
+      "width": 3120,
+      "height": 2080
+    },
+    "smoke-two-frames.png": {
+      "bytes": 95499,
+      "sha256": "186a36bf95c74a0e9cc2cf45ead394c2359a12de1ef03748c91d745dba050ed3",
+      "width": 1440,
+      "height": 540
+    },
+    "workbench-walkthrough.png": {
+      "bytes": 190993,
+      "sha256": "30e4e4839ffa77b743efa801a7b3b7155a23d18aa62e070d4b5209cee017805c",
+      "width": 1120,
+      "height": 700
+    },
+    "ax-tree.json": {
+      "bytes": 15595,
+      "sha256": "cc7692eff5927f03c448a1f361a6a70e2fa43848618e06aef23815b07af29157"
+    },
+    "interaction-log.json": {
+      "bytes": 652,
+      "sha256": "8c8adbc1360658e4ec7a95690c8a7e9d66495afbe25ba81c73260a5e275286ce"
+    },
+    "probe-output.txt": {
+      "bytes": 459,
+      "sha256": "40ab5045637e7f3a6b4de0b409b61d412bcf6e44c8b15ebfa311da0fe81bd01b"
+    },
+    "unit-tests-output.txt": {
+      "bytes": 473,
+      "sha256": "93e2bbf764f15b9fe7ec8c11b7c9474b7400416d7a6f9b7ae3c84f5ee2bc4def"
+    },
+    "before.png": {
+      "bytes": 1436645,
+      "sha256": "a5d816f59237710d202297e40834593bc7e5f6ea6e9f0b16480915c2f8989022",
+      "width": 3120,
+      "height": 2080
+    },
+    "after.png": {
+      "bytes": 1530002,
+      "sha256": "623233fc9befd02f758e7c7efe3d1a714952dd0aaf69dd4811f2f523253d8384",
+      "width": 3120,
+      "height": 2080
+    },
+    "hap-install.log": {
+      "bytes": 121,
+      "sha256": "be49e8633000aa6f9504c60ea14b4031c2f96e3dec40e6750044794d87766cce"
+    },
+    "hilog-xcomponent.log": {
+      "bytes": 17519,
+      "sha256": "5a4a8c3107c85f28d3f7169c0e174169fe486f4521ae252daf70b8c8d920b745"
+    },
+    "workbench-output.txt": {
+      "bytes": 428,
+      "sha256": "7f72eac78b7edab477504fe81868e604226e45cabb5cb7b35b8f7d8b0558f4f8"
+    },
+    "addons.png": {
+      "bytes": 1748109,
+      "sha256": "e15e407ab51a8e6b7257a330cdad3d85f019c04ac5965305ba2c5673e365107c",
+      "width": 3120,
+      "height": 2080
+    }
+  },
+  "known_issues": [
+    "Fixed in Stage 5F (not yet re-run on OHOS device): examples/forma-workbench/src/addons.rs default_host_platform() now checks target_env = \"ohos\" -> Platform::HarmonyMobile and excludes ohos from cfg!(all(target_os = \"linux\", not(target_env = \"ohos\"))).",
+    "Uses local DevEco Studio OpenHarmony SDK debug certs, not AGC release signing.",
+    "Stage 5A resolved the previous missing #[link(name = \"native_window\")] and Region.rect_number issues inside crates/forma-platform/src/harmonyos/ffi.rs."
+  ],
+  "notes": "Stage 6C-2d GA: signed ArkTS XComponent HAP (com.formaui.workbench) embedding real forma-workbench v2 (12 stories, 10 addons) on HarmonyOS 7.0.0.130 MateBook Pro 2in1 (3120x2080 display, floating desktop window 2090x1394, XComponent 2090x1324 at (515,351) -> 1040x658 HarmonyPcPack 3-column IDE, 93 AX nodes, zero bottom clipping). Full interactive flow verified via uinput clicks (0.0px error, instance_id=1 unchanged across story/theme/brand/knob/tab switches, 43.42% pixel diff).",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10
+}

@@ -1,7 +1,5 @@
-//! `forma` 命令行入口:参数来自 `std::env::args`,输出到 stdout,错误到 stderr。
-//!
-//! 门禁类子命令(`bench --gate`)越线时报告仍然输出到 stdout,只有退出码变化
-//! (ai-native §2.4 确定性退出码表),方便 `--json > baseline.json` 直接落盘。
+//! `forma` binary entrypoint: passes CLI args to [`forma_cli::run_with_status`]
+//! and maps the result onto deterministic exit codes `0..6` (`SPEC-01-R3.6`).
 
 use std::process::ExitCode;
 

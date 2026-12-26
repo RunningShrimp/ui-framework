@@ -1,0 +1,76 @@
+{
+  "platform": "linux",
+  "status": "GA",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10,
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "Ubuntu 26.04 LTS (Resolute Raccoon) Linux 7.0.0-48-generic aarch64",
+  "arch": "aarch64",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "build_flags": "--release -p forma-workbench --features gtk",
+  "backend": "vello_cpu + gtk4/gdk-memory-texture (wayland)",
+  "bench_backend": "vello_cpu_headless",
+  "artifact_name": "forma-workbench",
+  "artifact_bytes": 12182104,
+  "artifact_sha256": "96a5e4718db76566990440716518315e60bfdf55266ff1f622f5f18bd972018a",
+  "rss_bytes": 221061120,
+  "rss_hwm_bytes": 223051776,
+  "pss_bytes": 198007808,
+  "cold_start_ms": 18.777083,
+  "perf_file": "perf-runs.json",
+  "smoke_frames": {
+    "frame1_sha256": "c2d561d8de523ed07edd2fe6bf657674cb3b71e92d419f5a5c0f423dc0fdc138",
+    "frame2_sha256": "8c3e4da11c4db0a97eff19d1379176a9092c140d5f8ec095299ff6ab08d70a01"
+  },
+  "pixel_diff": {
+    "before_vs_after_pixels": 669900,
+    "total_pixels": 669900,
+    "percent": 100.0
+  },
+  "files": {
+    "before.png": {
+      "bytes": 147806,
+      "sha256": "3bd9eeeb52adbf351e0b68ce75bbe5f3c7a331edf6754d5b6ae320e63246ae41",
+      "width": 957,
+      "height": 700
+    },
+    "after.png": {
+      "bytes": 193869,
+      "sha256": "71ab64762ed52d7d4a90ffedfcf7bbcf001aadafd4131dfd1b25b814e0cfb9ad",
+      "width": 957,
+      "height": 700
+    },
+    "workbench-walkthrough.png": {
+      "bytes": 185673,
+      "sha256": "46c3cb5921bd5a9d4a35715977e773a3fa93eee41132139e8423bdf690e9bfeb",
+      "width": 957,
+      "height": 700
+    },
+    "smoke-two-frames.png": {
+      "bytes": 91118,
+      "sha256": "293a5b6d750cb20e92cd403ba139dbadfbd6ca851f06b70d1eefcd891f0f6cab",
+      "width": 1440,
+      "height": 540
+    },
+    "workbench-headless.png": {
+      "bytes": 188445,
+      "sha256": "07041b202a3d3a6002c60985a532296e95b76cb3b7f1bc3a5fb831db7a5dddc8",
+      "width": 1120,
+      "height": 700
+    },
+    "ax-tree.json": {
+      "bytes": 28474,
+      "sha256": "27a1d600cc5e9ab4486a51e33a077224c0ace597f8c6fcc744952ba21dbf1378"
+    },
+    "interaction-log.json": {
+      "bytes": 654,
+      "sha256": "34ecc778726ac6b7983b45401d823df343007b6a1381fabdf771ca956ea2090f"
+    },
+    "perf-runs.json": {
+      "bytes": 1333,
+      "sha256": "54ea4287ea22c7ba32d6e8cd87e602228bb89be60d2b159fd18d740b8404af57"
+    }
+  },
+  "notes": "Live release forma-workbench v2 (GTK4 Wayland, --release -p forma-workbench --features gtk) executed as user parallels on Ubuntu 26.04 ARM64 GNOME Wayland (1024x768 desktop; GNOME dock clamps default 1120x700 window to 957x700). before.png = Light GnomeAdwaitaPack Buttons & Variants; after.png = Dark DTCG JSON Sortable DataTable; workbench-walkthrough.png = Light GnomeAdwaitaPack Ergonomic Form Card (FORMA_SNAPSHOT from live GTK4 loop). Headless export verified frame1 != frame2 (12 stories, 10 addons, router_hash includes data-table-sortable). Real forma-workbench process memory measured via /proc/9832/status and smaps_rollup (VmRSS=215880 kB, VmHWM=217824 kB, Pss=193367 kB). Note: minor glyph tofu box on shortcut button U+2318 ('\u2318K') due to Linux fallback font; prlctl capture intermittently returned stale/partial Wayland framebuffer frames while desktop was idle. Existing perf-runs.json and workbench-headless.png preserved."
+}

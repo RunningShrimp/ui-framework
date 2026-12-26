@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FormaUI · Workbench v2 (Web)</title>
+  <link rel="icon" href="data:," />
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      display: grid;
+      place-items: center;
+      min-height: 100vh;
+      background: #e9edf2;
+      font-family: system-ui, -apple-system, "PingFang SC", sans-serif;
+    }
+    #stage {
+      width: 1120px;
+      height: 700px;
+      display: block;
+      background: #ffffff;
+      border-radius: 8px;
+      box-shadow: 0 8px 32px rgba(15, 23, 42, 0.14);
+      outline: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="1120" height="700" tabindex="0"></canvas>
+  <canvas id="forma-logical-buffer" width="1120" height="700" style="display:none" aria-hidden="true"></canvas>
+  <script type="module">
+    // WebSurface mounts hidden <input> IME bridge and DOM ARIA mirror automatically.
+    // Offscreen #forma-logical-buffer receives 1120x700 logical pixels via CanvasTarget
+    // and blits cleanly onto 2x DPR #stage backing buffer (2240x1400) for crisp scaling.
+    window.__forma_boot = "importing";
+    import("./pkg/forma_shell_web_demo.js").then((m) => {
+      window.__forma = m;
+      window.__forma_boot = "imported";
+      return m.default().then(() => {
+        window.__forma_boot = "ready";
+        const loop = () => {
+          try { m.tick(); } catch (e) { console.error("FormaUI tick failed:", e); }
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+        setInterval(() => {
+          if (document.hidden) {
+            try { m.tick(); } catch (e) { console.error("FormaUI tick failed:", e); }
+          }
+        }, 200);
+      });
+    }).catch((err) => {
+      window.__forma_boot = "error";
+      console.error("FormaUI wasm startup failed:", err);
+      document.body.insertAdjacentHTML(
+        "beforeend",
+        `<pre style="color:#b00;margin-top:16px">${String(err)}</pre>`,
+      );
+    });
+  </script>
+</body>
+</html>

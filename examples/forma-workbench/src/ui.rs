@@ -1,0 +1,2298 @@
+//! 100% self-hosted, DLP-native, 3-tier responsive FormaUI Workbench shell (`SPEC-04-R3.1` v2).
+//!
+//! Zero HTML/CSS/JS — built entirely with `forma-rust-dsl` real widgets across:
+//! - Desktop (`width >= 960`): 3-column IDE Workbench
+//! - Tablet (`640 <= width < 960`): 2-column adaptive Workbench
+//! - Mobile (`width < 640`): SafeArea-aware header + full-width page + 4-tab bottom navigation bar
+//!
+//! Every button, tab, tree node, chip, knob stepper, addon switch, and Command Palette item is
+//! wired through `forma_rust_dsl::mount::bind` into a live `pending_actions` queue drained after
+//! each `shell_engine.tick_with_inputs(...)`.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use forma_design::dlp::{ButtonOrder, FocusKind};
+use forma_design::primitives::TriggerIntent;
+use forma_design::{
+    DlpRegistry, Platform, SafeAreaInsets, StylePackage, TabsState, WindowDecoration,
+};
+use forma_kernel::{
+    AccessibilityTree, ColorRole, FocusRingSpec, FormaError, ImageBuffer, ImageFit, Key,
+    ListenerId, NodeId, Paint, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, Stroke,
+    contrast_ratio,
+};
+use forma_layout::{Point, Size};
+use forma_render::CpuBackend;
+use forma_runtime::{EngineInput, FrameEngine};
+use forma_rust_dsl::mount::{
+    Mounted, bind, mount_with_style, sync_semantics, unmount, update_with_style,
+};
+use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
+use forma_rust_dsl::widgets::{
+    Badge, BadgeTone, Card, Chip, CodeView, Divider, SearchInput, Tabs, TreeNode, TreeView,
+};
+use serde_json::{Value, json};
+
+use crate::addons::{
+    ALL_PLATFORMS, AddonState, AlignmentOption, BrandMode, DevicePreset, InspectorFlags,
+    LocaleOption, ThemeMode, default_host_platform, platform_slug,
+};
+use crate::catalog::{DefaultCatalog, FrontendKind, UseCaseCatalog, UseCaseEntry};
+use crate::knobs::KnobValue;
+use crate::preview::PreviewViewport;
+use crate::router::RouterState;
+
+/// Default workbench window width (logical dp).
+pub const WORKBENCH_WIDTH: u32 = 1120;
+/// Default workbench window height (logical dp).
+pub const WORKBENCH_HEIGHT: u32 = 700;
+
+const DESKTOP_MIN_W: u32 = 960;
+const TABLET_MIN_W: u32 = 640;
+
+const CURATED_SWATCHES: [[u8; 4]; 6] = [
+    [37, 99, 235, 255],  // Blue
+    [124, 58, 237, 255], // Indigo
+    [194, 65, 12, 255],  // Sunset Amber
+    [15, 118, 110, 255], // Teal
+    [22, 163, 74, 255],  // Green
+    [190, 24, 93, 255],  // Rose
+];
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ShellLayoutMode {
+    Desktop,
+    Tablet,
+    Mobile,
+}
+
+impl ShellLayoutMode {
+    fn from_width(width: u32) -> Self {
+        if width >= DESKTOP_MIN_W {
+            Self::Desktop
+        } else if width >= TABLET_MIN_W {
+            Self::Tablet
+        } else {
+            Self::Mobile
+        }
+    }
+}
+
+/// Resolved DLP-derived palette and anatomy used across all shell chrome.
+#[derive(Copy, Clone, Debug)]
+struct ShellPalette {
+    chrome_bg: [u8; 4],
+    panel_bg: [u8; 4],
+    stage_bg: [u8; 4],
+    ink: [u8; 4],
+    muted: [u8; 4],
+    border: [u8; 4],
+    accent: [u8; 4],
+    on_accent: [u8; 4],
+    danger: [u8; 4],
+    radius_sm: f32,
+    radius_md: f32,
+    border_w: f32,
+    focus_kind: FocusKind,
+    window_decoration: WindowDecoration,
+    button_order: ButtonOrder,
+}
+
+impl ShellPalette {
+    fn from_preview(preview: &PreviewViewport) -> Self {
+        let tokens = &preview.resolved_brand().tokens;
+        let addons = preview.addons();
+        let profile = addons.platform.profile();
+        let bg = tokens.get(ColorRole::Background);
+        let surface = tokens.get(ColorRole::Surface);
+        let elevated = tokens.get(ColorRole::Elevated);
+        let border = if addons.theme == ThemeMode::HighContrast {
+            [255, 255, 0, 255]
+        } else if addons.brand == BrandMode::CustomStyle {
+            [0, 245, 255, 255]
+        } else {
+            tokens.get(ColorRole::Border)
+        };
+        let radii = preview.resolved_brand().radii;
+        let border_w =
+            if addons.theme == ThemeMode::HighContrast || addons.brand == BrandMode::CustomStyle {
+                2.0
+            } else {
+                1.0
+            };
+        Self {
+            chrome_bg: elevated,
+            panel_bg: surface,
+            stage_bg: bg,
+            ink: tokens.get(ColorRole::Text),
+            muted: tokens.get(ColorRole::TextMuted),
+            border,
+            accent: tokens.get(ColorRole::Accent),
+            on_accent: tokens.get(ColorRole::OnAccent),
+            danger: tokens.get(ColorRole::Danger),
+            radius_sm: radii.sm.max(0.0),
+            radius_md: radii.md.max(0.0),
+            border_w,
+            focus_kind: preview.resolved_brand().focus_style.kind,
+            window_decoration: profile.window_decoration,
+            button_order: profile.anatomy.button_order,
+        }
+    }
+}
+
+/// Complete self-hosted FormaUI Workbench application owning both the shell `FrameEngine`
+/// and the persistent isolated `PreviewViewport`.
+pub struct WorkbenchApp {
+    catalog: DefaultCatalog,
+    registry: DlpRegistry,
+    shell_graph: ReactiveGraph,
+    shell_engine: FrameEngine,
+    shell_mounted: Mounted,
+    shell_listeners: Vec<ListenerId>,
+    pending_actions: Rc<RefCell<Vec<String>>>,
+    preview: PreviewViewport,
+    search_query: String,
+    inspector_tab: usize,
+    mobile_tab: usize,
+    tablet_show_inspector: bool,
+    command_palette_open: bool,
+    expanded_groups: BTreeSet<String>,
+    safe_area: SafeAreaInsets,
+    width: u32,
+    height: u32,
+}
+
+impl WorkbenchApp {
+    /// Construct a fresh workbench targeting the host platform DLP and default safe area.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell or preview initialization fails.
+    pub fn new(width: u32, height: u32) -> Result<Self, FormaError> {
+        let host = default_host_platform();
+        Self::new_for_platform(host, width, height, SafeAreaInsets::for_platform(host))
+    }
+
+    /// Construct a fresh workbench explicitly configured for a target platform and safe area.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell or preview initialization fails.
+    pub fn new_for_platform(
+        platform: Platform,
+        width: u32,
+        height: u32,
+        safe_area: SafeAreaInsets,
+    ) -> Result<Self, FormaError> {
+        let catalog = DefaultCatalog::new();
+        let initial =
+            catalog
+                .entries()
+                .first()
+                .cloned()
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: String::from("workbench catalog is empty"),
+                })?;
+        let addons = AddonState {
+            platform,
+            device: if width < TABLET_MIN_W {
+                DevicePreset::Compact
+            } else {
+                DevicePreset::Medium
+            },
+            ..AddonState::default()
+        };
+        Self::build(catalog, initial, addons, width, height, safe_area)
+    }
+
+    /// Construct a workbench restored from a serialized `RouterState` hash (`SPEC-04-AC8`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if parsing, lookup, knob restore, or rendering fails.
+    pub fn from_router_hash(hash: &str, width: u32, height: u32) -> Result<Self, FormaError> {
+        let state = RouterState::parse_hash(hash)?;
+        let catalog = DefaultCatalog::new();
+        let entry =
+            catalog
+                .find(&state.case_id)
+                .cloned()
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("unknown story `{}`", state.case_id),
+                })?;
+        let safe_area = SafeAreaInsets::for_platform(state.addons.platform);
+        let mut app = Self::build(catalog, entry, state.addons, width, height, safe_area)?;
+        app.preview.apply_encoded_knobs(&state.knobs)?;
+        app.sync_shell()?;
+        Ok(app)
+    }
+
+    fn build(
+        catalog: DefaultCatalog,
+        initial: UseCaseEntry,
+        addons: AddonState,
+        width: u32,
+        height: u32,
+        safe_area: SafeAreaInsets,
+    ) -> Result<Self, FormaError> {
+        let w = width.max(320);
+        let h = height.max(320);
+        let mut registry = DlpRegistry::with_builtins();
+        if let Ok(spec) = crate::addons::load_sunset_dtcg_pack() {
+            registry.register_style(std::sync::Arc::new(spec));
+        }
+        let preview = PreviewViewport::new(initial, addons)?;
+        let shell_graph = ReactiveGraph::new();
+        let mut shell_engine = FrameEngine::new(Size {
+            width: w as f32,
+            height: h as f32,
+        });
+        shell_engine.set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+
+        let mut expanded_groups = BTreeSet::new();
+        expanded_groups.insert(String::from("group-rust"));
+        expanded_groups.insert(String::from("group-ts"));
+
+        let ctx = ShellRenderCtx {
+            catalog: &catalog,
+            preview: &preview,
+            search_query: "",
+            inspector_tab: 0,
+            mobile_tab: 0,
+            tablet_show_inspector: false,
+            command_palette_open: false,
+            expanded_groups: &expanded_groups,
+            safe_area,
+            width: w,
+            height: h,
+        };
+        let palette = ShellPalette::from_preview(&preview);
+        apply_shell_theme(&mut shell_engine, &preview, &palette);
+        let view = build_shell_view(&ctx, &palette);
+        let style = resolve_shell_style(&registry, &preview)?;
+        let shell_mounted = mount_with_style(&mut shell_engine, None, &view, style.as_ref())?;
+        sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
+        let _ = shell_engine.tick(&shell_graph, shell_mounted.root)?;
+
+        let mut app = Self {
+            catalog,
+            registry,
+            shell_graph,
+            shell_engine,
+            shell_mounted,
+            shell_listeners: Vec::new(),
+            pending_actions: Rc::new(RefCell::new(Vec::new())),
+            preview,
+            search_query: String::new(),
+            inspector_tab: 0,
+            mobile_tab: 0,
+            tablet_show_inspector: false,
+            command_palette_open: false,
+            expanded_groups,
+            safe_area,
+            width: w,
+            height: h,
+        };
+        app.rebind_shell_actions();
+        Ok(app)
+    }
+
+    /// Borrow the story catalog.
+    #[must_use]
+    pub fn catalog(&self) -> &DefaultCatalog {
+        &self.catalog
+    }
+
+    /// Borrow the persistent live preview viewport.
+    #[must_use]
+    pub fn preview(&self) -> &PreviewViewport {
+        &self.preview
+    }
+
+    /// Mutable borrow of the persistent live preview viewport.
+    pub fn preview_mut(&mut self) -> &mut PreviewViewport {
+        &mut self.preview
+    }
+
+    /// Capture current router state.
+    #[must_use]
+    pub fn router_state(&self) -> RouterState {
+        RouterState::capture(
+            self.preview.active_case().id.clone(),
+            self.preview.knobs(),
+            self.preview.addons(),
+        )
+    }
+
+    /// Serialize current router state as a URL hash string.
+    #[must_use]
+    pub fn router_hash(&self) -> String {
+        self.router_state().to_hash()
+    }
+
+    /// Active shell dimensions `(width, height)`.
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Active mobile bottom navigation tab (`0=Preview, 1=Catalog, 2=Knobs, 3=Addons`).
+    #[must_use]
+    pub const fn mobile_tab(&self) -> usize {
+        self.mobile_tab
+    }
+
+    /// Select the active mobile bottom navigation tab (`0=Preview, 1=Catalog, 2=Knobs, 3=Addons`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell sync fails.
+    pub fn set_mobile_tab(&mut self, index: usize) -> Result<(), FormaError> {
+        self.mobile_tab = index.min(3);
+        self.sync_shell()
+    }
+
+    /// Whether the floating Command Palette overlay is currently open.
+    #[must_use]
+    pub const fn command_palette_open(&self) -> bool {
+        self.command_palette_open
+    }
+
+    /// Toggle the floating Command Palette overlay.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell sync fails.
+    pub fn toggle_command_palette(&mut self) -> Result<(), FormaError> {
+        self.command_palette_open = !self.command_palette_open;
+        self.sync_shell()
+    }
+
+    /// Update the active shell [`SafeAreaInsets`] (for notch/home-indicator devices).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell sync fails.
+    pub fn set_safe_area(&mut self, safe_area: SafeAreaInsets) -> Result<(), FormaError> {
+        self.safe_area = safe_area;
+        self.sync_shell()
+    }
+
+    /// Access the shell engine's live accessibility tree (for Web ARIA / native AX sync).
+    #[must_use]
+    pub fn shell_ax(&self) -> &AccessibilityTree {
+        self.shell_engine.ax()
+    }
+
+    /// Return the currently focused node in the shell engine, if any.
+    #[must_use]
+    pub fn shell_focus(&self) -> Option<NodeId> {
+        self.shell_engine.focus()
+    }
+
+    /// Return the world-space center `(cx, cy)` of a mounted shell action node by name.
+    #[must_use]
+    pub fn action_center(&self, action_name: &str) -> Option<(f32, f32)> {
+        let act = self
+            .shell_mounted
+            .actions
+            .iter()
+            .find(|a| a.name == action_name)?;
+        let rect = self.shell_engine.world_rect(act.node)?;
+        Some((rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+    }
+
+    /// Synthesize a real `PointerDown` + `PointerUp` click at `(x, y)` through the shell engine.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or executing the triggered action fails.
+    pub fn click_shell(&mut self, x: f32, y: f32) -> Result<(), FormaError> {
+        let down = EngineInput {
+            event_type: forma_kernel::EventType::PointerDown,
+            source: forma_kernel::InputSource::Human,
+            at: Point { x, y },
+            delta: 0.0,
+            key: None,
+            shift: false,
+        };
+        let up = EngineInput {
+            event_type: forma_kernel::EventType::PointerUp,
+            ..down
+        };
+        self.dispatch_shell_inputs(&[down, up])
+    }
+
+    /// Handle a keyboard event in the shell (`Escape` closes Command Palette; others forwarded).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or forwarding fails.
+    pub fn handle_key(&mut self, key: Key, shift: bool) -> Result<(), FormaError> {
+        if key == Key::Escape && self.command_palette_open {
+            self.command_palette_open = false;
+            return self.sync_shell();
+        }
+        let input = EngineInput {
+            event_type: forma_kernel::EventType::KeyDown,
+            source: forma_kernel::InputSource::Human,
+            at: Point { x: 0.0, y: 0.0 },
+            delta: 0.0,
+            key: Some(key),
+            shift,
+        };
+        self.dispatch_shell_inputs(&[input])
+    }
+
+    /// Resize the outer workbench shell without destroying the preview instance.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if viewport update or shell sync fails.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
+        let w = width.max(320);
+        let h = height.max(320);
+        if w == self.width && h == self.height {
+            return Ok(());
+        }
+        self.width = w;
+        self.height = h;
+        self.shell_engine.set_viewport(Size {
+            width: w as f32,
+            height: h as f32,
+        })?;
+        self.shell_engine
+            .set_backend(Box::new(CpuBackend::new(w as u16, h as u16)));
+        self.sync_shell()
+    }
+
+    /// Switch the active story by ID.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if the story ID is unknown or mounting fails.
+    pub fn select_case(&mut self, case_id: &str) -> Result<(), FormaError> {
+        let entry =
+            self.catalog
+                .find(case_id)
+                .cloned()
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("unknown story `{case_id}`"),
+                })?;
+        self.preview.load_case(entry)?;
+        self.sync_shell()
+    }
+
+    /// Update a knob on the active story without destroying the preview engine.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if updating or syncing fails.
+    pub fn set_knob(&mut self, name: &str, value: KnobValue) -> Result<(), FormaError> {
+        self.preview.set_knob(name, value)?;
+        self.sync_shell()
+    }
+
+    /// Reset all knobs on the active story to their declared defaults.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if resetting or syncing fails.
+    pub fn reset_knobs(&mut self) -> Result<(), FormaError> {
+        let active_id = self.preview.active_case().id.clone();
+        if let Some(entry) = self.catalog.find(&active_id).cloned() {
+            self.preview.load_case(entry)?;
+            self.sync_shell()?;
+        }
+        Ok(())
+    }
+
+    /// Switch target platform DLP (`PlatformDlpAddon`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_platform(&mut self, platform: Platform) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.platform = platform;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Switch theme mode (`Light` / `Dark` / `HighContrast`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_theme(&mut self, theme: ThemeMode) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.theme = theme;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Switch brand strategy (`NativeFirst` / `BrandAdaptive` / `DtcgJson` / `CustomStyle`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_brand(&mut self, brand: BrandMode) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.brand = brand;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Switch preview device frame preset.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_device(&mut self, device: DevicePreset) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.device = device;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Set continuous text scale (`0.8..=3.0`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_text_scale(&mut self, scale: f32) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.text_scale = scale.clamp(0.8, 3.0);
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Set active locale (`zh-CN` / `en-US` / `ar` RTL). Never alters platform DLP!
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_locale(&mut self, locale: LocaleOption) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.locale = locale;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Toggle inspector overlay & guide flags.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_overlay(&mut self, overlay: InspectorFlags) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.overlay = overlay;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Set stage preview alignment (`TopLeft` / `Center` / `Stretch`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_alignment(&mut self, alignment: AlignmentOption) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.alignment = alignment;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Set zoom multiplier (`0.5..=2.0`) and pan offset.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if applying addons fails.
+    pub fn set_zoom_pan(&mut self, zoom: f32, pan: (f32, f32)) -> Result<(), FormaError> {
+        let mut addons = self.preview.addons();
+        addons.zoom = zoom.clamp(0.5, 2.0);
+        addons.pan = pan;
+        self.preview.apply_addons(addons)?;
+        self.sync_shell()
+    }
+
+    /// Select the active right-hand inspector tab (`0=Knobs, 1=Addons, 2=Tokens, 3=Log`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell sync fails.
+    pub fn set_inspector_tab(&mut self, index: usize) -> Result<(), FormaError> {
+        self.inspector_tab = index.min(3);
+        self.sync_shell()
+    }
+
+    /// Update the left catalog search filter.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if shell sync fails.
+    pub fn set_search_query(&mut self, query: &str) -> Result<(), FormaError> {
+        self.search_query = query.to_owned();
+        self.sync_shell()
+    }
+
+    /// Click directly inside the preview viewport (in preview-local dp).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if forwarding or re-rendering fails.
+    pub fn click_preview(&mut self, x: f32, y: f32) -> Result<(), FormaError> {
+        self.preview.click(x, y)?;
+        self.sync_shell()
+    }
+
+    /// Forward a key event directly into the preview viewport.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if forwarding or re-rendering fails.
+    pub fn dispatch_preview_key(&mut self, key: Key, shift: bool) -> Result<(), FormaError> {
+        self.preview.key_down(key, shift)?;
+        self.sync_shell()
+    }
+
+    /// Forward a shell-level input event (from native macOS/Windows/Linux event pumps).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or forwarding fails.
+    pub fn dispatch_shell_input(&mut self, input: EngineInput) -> Result<(), FormaError> {
+        self.dispatch_shell_inputs(&[input])
+    }
+
+    /// Forward a batch of shell-level input events into the self-hosted workbench.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking fails.
+    pub fn dispatch_shell_inputs(&mut self, inputs: &[EngineInput]) -> Result<(), FormaError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        self.pending_actions.borrow_mut().clear();
+        let preview_rect = self.preview_frame_world_rect();
+        let _ = self.shell_engine.tick_with_inputs(
+            &self.shell_graph,
+            self.shell_mounted.root,
+            inputs,
+        )?;
+        let fired: Vec<String> = self.pending_actions.borrow_mut().drain(..).collect();
+
+        let mut needs_sync = false;
+        if !fired.is_empty() {
+            for action in fired {
+                if self.execute_action(&action)? {
+                    needs_sync = true;
+                }
+            }
+        } else if !self.command_palette_open {
+            // Forward clicks inside the actual laid-out Preview Frame rect directly into PreviewViewport.
+            for input in inputs {
+                match input.event_type {
+                    forma_kernel::EventType::PointerUp => {
+                        if let Some(rect) = preview_rect
+                            && point_in_rect(input.at, rect)
+                            && rect.width > 1.0
+                            && rect.height > 1.0
+                        {
+                            let (pw, ph) = self.preview.dimensions();
+                            let local_x = ((input.at.x - rect.x) / rect.width) * pw as f32;
+                            let local_y = ((input.at.y - rect.y) / rect.height) * ph as f32;
+                            self.preview.click(local_x, local_y)?;
+                            needs_sync = true;
+                        }
+                    }
+                    forma_kernel::EventType::Wheel => {
+                        let scrolled_shell = self.shell_engine.scroll_by(input.at, input.delta);
+                        if !scrolled_shell
+                            && let Some(rect) = preview_rect
+                            && point_in_rect(input.at, rect)
+                        {
+                            self.preview.wheel(input.delta)?;
+                            needs_sync = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if needs_sync {
+            self.sync_shell()?;
+        }
+        Ok(())
+    }
+
+    /// Render the complete self-hosted workbench shell frame (`width × height`).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if ticking or rasterization fails.
+    pub fn render_frame(&mut self) -> Result<PixelBuffer, FormaError> {
+        let _ = self
+            .shell_engine
+            .tick(&self.shell_graph, self.shell_mounted.root)?;
+        self.shell_engine.capture_rgba()
+    }
+
+    /// Export combined AX JSON containing both the self-hosted shell and the live preview.
+    #[must_use]
+    pub fn export_ax_json(&self) -> Value {
+        let mut shell_nodes = Vec::new();
+        for (id, entry) in self.shell_engine.ax().entries() {
+            let rect = self.shell_engine.world_rect(id).or(entry.rect).map(|r| {
+                json!([
+                    r.x.round() as i32,
+                    r.y.round() as i32,
+                    r.width.round() as i32,
+                    r.height.round() as i32
+                ])
+            });
+            shell_nodes.push(json!({
+                "role": format!("{:?}", entry.role),
+                "name": entry.name,
+                "states": format!("{:?}", entry.states),
+                "rect": rect,
+            }));
+        }
+        shell_nodes.sort_by_key(|a| a.to_string());
+        json!({
+            "router_hash": self.router_hash(),
+            "layout_mode": format!("{:?}", ShellLayoutMode::from_width(self.width)),
+            "mobile_tab": self.mobile_tab,
+            "command_palette_open": self.command_palette_open,
+            "shell": {
+                "width": self.width,
+                "height": self.height,
+                "node_count": shell_nodes.len(),
+                "nodes": shell_nodes,
+            },
+            "preview": self.preview.ax_snapshot_json(),
+        })
+    }
+
+    /// Export the recorded interactive action log as structured JSON.
+    #[must_use]
+    pub fn export_interaction_log(&self) -> Value {
+        json!({
+            "instance_id": self.preview.instance_id(),
+            "active_case": self.preview.active_case().id,
+            "router_hash": self.router_hash(),
+            "interactive_clicks": self.preview.interactive_clicks(),
+            "ts_clicks": self.preview.ts_clicks(),
+            "events": self.preview.action_log(),
+        })
+    }
+
+    fn preview_frame_world_rect(&self) -> Option<Rect> {
+        for (id, entry) in self.shell_engine.ax().entries() {
+            if entry.name.starts_with("Preview Frame ") {
+                return self.shell_engine.world_rect(id).or(entry.rect);
+            }
+        }
+        None
+    }
+
+    fn execute_action(&mut self, action: &str) -> Result<bool, FormaError> {
+        let mut addons = self.preview.addons();
+        match action {
+            "wb:theme" => {
+                addons.theme = addons.theme.next();
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:brand" => {
+                addons.brand = addons.brand.next();
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:platform" => {
+                let idx = ALL_PLATFORMS
+                    .iter()
+                    .position(|p| *p == addons.platform)
+                    .unwrap_or(0);
+                addons.platform = ALL_PLATFORMS[(idx + 1) % ALL_PLATFORMS.len()];
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:locale" => {
+                addons.locale = match addons.locale {
+                    LocaleOption::ZhCn => LocaleOption::EnUs,
+                    LocaleOption::EnUs => LocaleOption::Ar,
+                    LocaleOption::Ar => LocaleOption::ZhCn,
+                };
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:device" => {
+                addons.device = match addons.device {
+                    DevicePreset::Compact => DevicePreset::Medium,
+                    DevicePreset::Medium => DevicePreset::Expanded,
+                    DevicePreset::Expanded => DevicePreset::Foldable,
+                    DevicePreset::Foldable => DevicePreset::Landscape,
+                    DevicePreset::Landscape => DevicePreset::Compact,
+                };
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:zoom:in" => {
+                addons.zoom = (addons.zoom + 0.1).clamp(0.5, 2.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:zoom:out" => {
+                addons.zoom = (addons.zoom - 0.1).clamp(0.5, 2.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:zoom:reset" => {
+                addons.zoom = 1.0;
+                addons.pan = (0.0, 0.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:scale:inc" => {
+                addons.text_scale = (addons.text_scale + 0.15).clamp(0.8, 2.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:scale:dec" => {
+                addons.text_scale = (addons.text_scale - 0.15).clamp(0.8, 2.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:bounds" => {
+                addons.overlay.bounds = !addons.overlay.bounds;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:hit" => {
+                addons.overlay.hit_rects = !addons.overlay.hit_rects;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:focus" => {
+                addons.overlay.focus_order = !addons.overlay.focus_order;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:grid" => {
+                addons.overlay.grid = !addons.overlay.grid;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:safe" => {
+                addons.overlay.safe_area = !addons.overlay.safe_area;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:palette" => {
+                self.command_palette_open = !self.command_palette_open;
+                return Ok(true);
+            }
+            "wb:palette:close" => {
+                self.command_palette_open = false;
+                return Ok(true);
+            }
+            "wb:reset_knobs" => {
+                let id = self.preview.active_case().id.clone();
+                if let Some(entry) = self.catalog.find(&id).cloned() {
+                    self.preview.load_case(entry)?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            "tablet:view:0" => {
+                self.tablet_show_inspector = false;
+                return Ok(true);
+            }
+            "tablet:view:1" => {
+                self.tablet_show_inspector = true;
+                return Ok(true);
+            }
+            _ => {}
+        }
+
+        if let Some(slug) = action.strip_prefix("theme:") {
+            if let Some(theme) = ThemeMode::parse(slug) {
+                addons.theme = theme;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(slug) = action.strip_prefix("brand:") {
+            if let Some(brand) = BrandMode::parse(slug) {
+                addons.brand = brand;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(slug) = action.strip_prefix("plat:") {
+            if let Some(platform) = crate::addons::parse_platform(slug) {
+                addons.platform = platform;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(tag) = action.strip_prefix("locale:") {
+            if let Some(locale) = LocaleOption::parse(tag) {
+                addons.locale = locale;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(slug) = action.strip_prefix("device:") {
+            if let Some(device) = DevicePreset::parse(slug) {
+                addons.device = device;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(slug) = action.strip_prefix("align:") {
+            if let Some(align) = AlignmentOption::parse(slug) {
+                addons.alignment = align;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(slug) = action.strip_prefix("wb:align:") {
+            if let Some(align) = AlignmentOption::parse(slug) {
+                addons.alignment = align;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+        } else if let Some(case_id) = action.strip_prefix("case:") {
+            if let Some(entry) = self.catalog.find(case_id).cloned() {
+                self.preview.load_case(entry)?;
+                self.command_palette_open = false;
+                if ShellLayoutMode::from_width(self.width) == ShellLayoutMode::Mobile {
+                    self.mobile_tab = 0;
+                }
+                return Ok(true);
+            }
+        } else if let Some(tab_raw) = action.strip_prefix("tab:") {
+            if let Ok(idx) = tab_raw.parse::<usize>() {
+                self.inspector_tab = idx.min(3);
+                return Ok(true);
+            }
+        } else if let Some(mob_raw) = action.strip_prefix("mobile:") {
+            if let Ok(idx) = mob_raw.parse::<usize>() {
+                self.mobile_tab = idx.min(3);
+                return Ok(true);
+            }
+        } else if let Some(group_id) = action.strip_prefix("tree:toggle:") {
+            if !self.expanded_groups.remove(group_id) {
+                self.expanded_groups.insert(group_id.to_owned());
+            }
+            return Ok(true);
+        } else if let Some(knob_cmd) = action.strip_prefix("knob:") {
+            return self.execute_knob_action(knob_cmd);
+        }
+        Ok(false)
+    }
+
+    fn execute_knob_action(&mut self, knob_cmd: &str) -> Result<bool, FormaError> {
+        if let Some(name) = knob_cmd.strip_prefix("bool:") {
+            let cur = self.preview.knobs().bool_or(name, false);
+            self.preview.set_knob(name, KnobValue::Bool(!cur))?;
+            return Ok(true);
+        }
+        if let Some(rest) = knob_cmd.strip_prefix("enum:")
+            && let Some((name, idx_str)) = rest.rsplit_once(':')
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && let Some(KnobValue::Enum { options, .. }) = self.preview.knobs().get(name).cloned()
+        {
+            let clamped = idx.min(options.len().saturating_sub(1));
+            self.preview.set_knob(
+                name,
+                KnobValue::Enum {
+                    index: clamped,
+                    options,
+                },
+            )?;
+            return Ok(true);
+        }
+        if let Some(rest) = knob_cmd.strip_prefix("slider:")
+            && let Some((name, dir)) = rest.rsplit_once(':')
+            && let Some(KnobValue::Slider {
+                value,
+                min,
+                max,
+                step,
+            }) = self.preview.knobs().get(name).cloned()
+        {
+            let delta = if dir == "inc" { step } else { -step };
+            let next = (value + delta).clamp(min, max);
+            self.preview.set_knob(
+                name,
+                KnobValue::Slider {
+                    value: next,
+                    min,
+                    max,
+                    step,
+                },
+            )?;
+            return Ok(true);
+        }
+        if let Some(rest) = knob_cmd.strip_prefix("int:")
+            && let Some((name, dir)) = rest.rsplit_once(':')
+        {
+            let cur = self.preview.knobs().int_or(name, 0);
+            let next = if dir == "inc" { cur + 1 } else { cur - 1 };
+            self.preview.set_knob(name, KnobValue::Int(next))?;
+            return Ok(true);
+        }
+        if let Some(rest) = knob_cmd.strip_prefix("color:")
+            && let Some((name, idx_str)) = rest.rsplit_once(':')
+            && let Ok(idx) = idx_str.parse::<usize>()
+            && let Some(swatch) = CURATED_SWATCHES.get(idx % CURATED_SWATCHES.len())
+        {
+            self.preview.set_knob(name, KnobValue::Color(*swatch))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn clear_shell_listeners(&mut self) {
+        for id in self.shell_listeners.drain(..) {
+            let _ = self.shell_engine.remove_listener(id);
+        }
+    }
+
+    fn rebind_shell_actions(&mut self) {
+        self.clear_shell_listeners();
+        for action in &self.shell_mounted.actions {
+            let queue = Rc::clone(&self.pending_actions);
+            let name = action.name.clone();
+            if let Ok(lid) = bind(&mut self.shell_engine, action, move || {
+                queue.borrow_mut().push(name.clone());
+            }) {
+                self.shell_listeners.push(lid);
+            }
+        }
+    }
+
+    fn sync_shell(&mut self) -> Result<(), FormaError> {
+        // Clear stale listeners before updating nodes.
+        self.clear_shell_listeners();
+        let palette = ShellPalette::from_preview(&self.preview);
+        apply_shell_theme(&mut self.shell_engine, &self.preview, &palette);
+        let style = resolve_shell_style(&self.registry, &self.preview)?;
+
+        let ctx = ShellRenderCtx {
+            catalog: &self.catalog,
+            preview: &self.preview,
+            search_query: &self.search_query,
+            inspector_tab: self.inspector_tab,
+            mobile_tab: self.mobile_tab,
+            tablet_show_inspector: self.tablet_show_inspector,
+            command_palette_open: self.command_palette_open,
+            expanded_groups: &self.expanded_groups,
+            safe_area: self.safe_area,
+            width: self.width,
+            height: self.height,
+        };
+        let view = build_shell_view(&ctx, &palette);
+        if update_with_style(
+            &mut self.shell_engine,
+            &mut self.shell_mounted,
+            &view,
+            style.as_ref(),
+        )
+        .is_err()
+        {
+            let old = std::mem::replace(
+                &mut self.shell_mounted,
+                mount_with_style(&mut self.shell_engine, None, &view, style.as_ref())?,
+            );
+            let _ = unmount(&mut self.shell_engine, old);
+        }
+        sync_semantics(&mut self.shell_engine, &self.shell_mounted.semantics)?;
+        let _ = self
+            .shell_engine
+            .tick(&self.shell_graph, self.shell_mounted.root)?;
+        self.rebind_shell_actions();
+        Ok(())
+    }
+}
+
+struct ShellRenderCtx<'a> {
+    catalog: &'a DefaultCatalog,
+    preview: &'a PreviewViewport,
+    search_query: &'a str,
+    inspector_tab: usize,
+    mobile_tab: usize,
+    tablet_show_inspector: bool,
+    command_palette_open: bool,
+    expanded_groups: &'a BTreeSet<String>,
+    safe_area: SafeAreaInsets,
+    width: u32,
+    height: u32,
+}
+
+fn point_in_rect(p: Point<f32>, r: Rect) -> bool {
+    p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+}
+
+fn resolve_shell_style(
+    registry: &DlpRegistry,
+    preview: &PreviewViewport,
+) -> Result<std::sync::Arc<dyn StylePackage>, FormaError> {
+    let addons = preview.addons();
+    if addons.theme == ThemeMode::HighContrast
+        && let Ok(pkg) = registry.resolve_style("dlp-high-contrast")
+    {
+        return Ok(pkg);
+    }
+    if addons.brand == BrandMode::CustomStyle {
+        return Ok(std::sync::Arc::new(crate::addons::CyberpunkWorkbenchStyle));
+    }
+    if addons.brand == BrandMode::DtcgJson
+        && let Ok(pkg) = registry.resolve_style("dlp-sunset-dtcg")
+    {
+        return Ok(pkg);
+    }
+    let id = addons.platform_dlp_id();
+    registry
+        .resolve_style(id)
+        .or_else(|_| registry.resolve_style("dlp-default"))
+}
+
+fn apply_shell_theme(engine: &mut FrameEngine, preview: &PreviewViewport, palette: &ShellPalette) {
+    let _ = engine.set_adaptive_environment(preview.env());
+    engine.set_resolved_tokens(preview.resolved_brand().tokens);
+    engine.set_focus_ring_spec(FocusRingSpec {
+        kind: palette.focus_kind,
+        width: if palette.focus_kind == FocusKind::DoubleRing {
+            3.0
+        } else {
+            2.0
+        },
+        offset: 2.0,
+        color: preview.resolved_brand().tokens.get(ColorRole::FocusRing),
+    });
+}
+
+fn build_shell_view(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    let mode = ShellLayoutMode::from_width(ctx.width);
+    let base = match mode {
+        ShellLayoutMode::Desktop => build_desktop_shell(ctx, pal),
+        ShellLayoutMode::Tablet => build_tablet_shell(ctx, pal),
+        ShellLayoutMode::Mobile => build_mobile_shell(ctx, pal),
+    };
+    if ctx.command_palette_open {
+        let palette_card = build_command_palette(ctx, pal);
+        // Wrap base + modal scrim/card in a single root column overlay fallback using fixed height
+        // inside a clipped container. FrameEngine lays children sequentially unless positioned,
+        // so on desktop/tablet/mobile we show the Command Palette card prominently at the top.
+        let mut root = Element::column(0.0)
+            .width(ctx.width as f32)
+            .height(ctx.height as f32)
+            .fill(pal.stage_bg)
+            .push(palette_card)
+            .push(base);
+        root = root.clip();
+        root.into()
+    } else {
+        base
+    }
+}
+
+fn build_command_palette(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    let w = (ctx.width as f32 - 24.0).clamp(280.0, 560.0);
+    let mut card = Card::new("Command Palette")
+        .radii([pal.radius_md; 4])
+        .border(Stroke {
+            width: pal.border_w + 0.5,
+            color: pal.accent,
+        })
+        .push(
+            Element::row(8.0)
+                .align(Align::Center)
+                .justify(Justify::SpaceBetween)
+                .push(Text::title("Command Palette").color(pal.ink))
+                .push(
+                    Button::new("Close")
+                        .variant(TriggerIntent::Secondary)
+                        .action("wb:palette:close"),
+                ),
+        )
+        .push(
+            Element::row(6.0)
+                .flex_wrap(true)
+                .push(Chip::new("Toggle Dark").action("wb:theme"))
+                .push(Chip::new("Switch Platform").action("wb:platform"))
+                .push(Chip::new("Cycle Brand").action("wb:brand"))
+                .push(Chip::new("Toggle Grid").action("wb:overlay:grid"))
+                .push(Chip::new("Safe Area").action("wb:overlay:safe"))
+                .push(Chip::new("Reset Knobs").action("wb:reset_knobs")),
+        )
+        .push(Divider::horizontal());
+
+    let mut stories_row = Element::row(6.0).flex_wrap(true);
+    for entry in ctx.catalog.entries() {
+        let selected = entry.id == ctx.preview.active_case().id;
+        stories_row = stories_row.push(
+            Chip::new(format!("{} [{}]", entry.case_name, entry.frontend.badge()))
+                .selected(selected)
+                .tone(if entry.frontend == FrontendKind::TypeScript {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Accent
+                })
+                .action(format!("case:{}", entry.id)),
+        );
+    }
+    card = card.push(stories_row);
+
+    Element::new(Role::Dialog, "Command Palette Scrim")
+        .direction(Direction::Column)
+        .align(Align::Center)
+        .justify(Justify::Start)
+        .width(ctx.width as f32)
+        .padding(12.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.accent,
+        })
+        .push(Element::column(0.0).width(w).max_width(w).push(card))
+        .into()
+}
+
+fn build_desktop_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    let addons = ctx.preview.addons();
+    let compact_desk = ctx.width < 1080;
+    let top_h = 46.0_f32;
+    let body_h = (ctx.height as f32 - top_h).max(200.0);
+    let left_w = if compact_desk { 212.0 } else { 244.0 };
+    let right_w = if compact_desk { 268.0 } else { 300.0 };
+    let center_w = (ctx.width as f32 - left_w - right_w).max(260.0);
+
+    let pad_left = if pal.window_decoration == WindowDecoration::TrafficLeading {
+        14.0
+    } else {
+        10.0
+    };
+    let pad_right = if pal.window_decoration == WindowDecoration::NativeTrailing {
+        16.0
+    } else {
+        10.0
+    };
+
+    let top_bar = Element::new(Role::Navigation, "Workbench Top Bar")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .with_gap(8.0)
+        .width(ctx.width as f32)
+        .height(top_h)
+        .padding_insets(forma_rust_dsl::view::EdgeInsets {
+            top: 6.0,
+            right: pad_right,
+            bottom: 6.0,
+            left: pad_left,
+        })
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .push(
+            Element::row(8.0)
+                .align(Align::Center)
+                .push(Text::title("FormaUI Workbench").color(pal.ink))
+                .push(
+                    Badge::new(format!(
+                        "{} · {}",
+                        platform_slug(addons.platform),
+                        addons.platform_dlp_id()
+                    ))
+                    .tone(BadgeTone::Accent),
+                ),
+        )
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .push(Button::new(addons.theme.label()).action("wb:theme"))
+                .push(Button::new(addons.brand.label()).action("wb:brand"))
+                .push(Button::new("Platform").action("wb:platform"))
+                .push(Button::new("Palette").action("wb:palette")),
+        );
+
+    let sidebar = build_catalog_sidebar(ctx, pal, left_w, body_h);
+    let center_stage = build_preview_stage(ctx, pal, center_w, body_h);
+    let inspector = build_inspector_panel(ctx, pal, right_w, body_h);
+
+    let main_row = Element::row(0.0)
+        .width(ctx.width as f32)
+        .height(body_h)
+        .push(sidebar)
+        .push(center_stage)
+        .push(inspector);
+
+    Element::column(0.0)
+        .width(ctx.width as f32)
+        .height(ctx.height as f32)
+        .fill(pal.chrome_bg)
+        .push(top_bar)
+        .push(main_row)
+        .into()
+}
+
+fn build_tablet_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    let addons = ctx.preview.addons();
+    let top_h = 46.0_f32;
+    let body_h = (ctx.height as f32 - top_h).max(200.0);
+    let left_w = 200.0_f32;
+    let right_w = (ctx.width as f32 - left_w).max(260.0);
+
+    let top_bar = Element::new(Role::Navigation, "Workbench Tablet Bar")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .with_gap(6.0)
+        .width(ctx.width as f32)
+        .height(top_h)
+        .padding_xy(10.0, 6.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .push(
+            Element::row(8.0)
+                .align(Align::Center)
+                .push(Text::title("FormaUI").color(pal.ink))
+                .push(Badge::new(platform_slug(addons.platform)).tone(BadgeTone::Accent)),
+        )
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .push(
+                    Chip::new("Stage")
+                        .selected(!ctx.tablet_show_inspector)
+                        .action("tablet:view:0"),
+                )
+                .push(
+                    Chip::new("Inspector")
+                        .selected(ctx.tablet_show_inspector)
+                        .action("tablet:view:1"),
+                )
+                .push(Button::new(addons.theme.label()).action("wb:theme"))
+                .push(Button::new("⌘K").action("wb:palette")),
+        );
+
+    let sidebar = build_catalog_sidebar(ctx, pal, left_w, body_h);
+    let right_pane = if ctx.tablet_show_inspector {
+        build_inspector_panel(ctx, pal, right_w, body_h)
+    } else {
+        build_preview_stage(ctx, pal, right_w, body_h)
+    };
+
+    let main_row = Element::row(0.0)
+        .width(ctx.width as f32)
+        .height(body_h)
+        .push(sidebar)
+        .push(right_pane);
+
+    Element::column(0.0)
+        .width(ctx.width as f32)
+        .height(ctx.height as f32)
+        .fill(pal.chrome_bg)
+        .push(top_bar)
+        .push(main_row)
+        .into()
+}
+
+fn build_mobile_shell(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    let addons = ctx.preview.addons();
+    let active = ctx.preview.active_case();
+    let safe_top = ctx.safe_area.top.clamp(0.0, 64.0);
+    let safe_bottom = ctx.safe_area.bottom.clamp(0.0, 48.0);
+    let header_h = 46.0_f32;
+    let nav_h = 54.0_f32;
+    let content_w = (ctx.width as f32 - ctx.safe_area.left - ctx.safe_area.right).max(280.0);
+    let body_h = (ctx.height as f32 - safe_top - safe_bottom - header_h - nav_h).max(180.0);
+
+    let header = Element::new(Role::Navigation, "Mobile Header")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .width(content_w)
+        .height(header_h)
+        .padding_xy(10.0, 6.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .push(Text::title(&active.case_name).color(pal.ink))
+                .push(Badge::new(platform_slug(addons.platform)).tone(BadgeTone::Accent)),
+        )
+        .push(
+            Element::row(4.0)
+                .align(Align::Center)
+                .push(Button::new("Theme").action("wb:theme"))
+                .push(Button::new("Menu").action("wb:palette")),
+        );
+
+    let body: View = match ctx.mobile_tab.min(3) {
+        0 => build_mobile_preview_body(ctx, pal, content_w, body_h),
+        1 => build_mobile_catalog_body(ctx, pal, content_w, body_h),
+        2 => build_mobile_knobs_body(ctx, pal, content_w, body_h),
+        _ => build_mobile_addons_body(ctx, pal, content_w, body_h),
+    };
+
+    let tab_labels = ["Preview", "Catalog", "Knobs", "Addons"];
+    let mut bottom_nav = Element::new(Role::Navigation, "Mobile Bottom Navigation")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceAround)
+        .width(content_w)
+        .height(nav_h)
+        .padding_xy(4.0, 4.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        });
+    for (idx, label) in tab_labels.iter().enumerate() {
+        let selected = ctx.mobile_tab.min(3) == idx;
+        let btn = Element::new(Role::Tab, *label)
+            .key(format!("mob-tab-{idx}"))
+            .direction(Direction::Column)
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .flex_grow(1.0)
+            .height(44.0)
+            .radii([pal.radius_sm; 4])
+            .fill(if selected { pal.accent } else { pal.panel_bg })
+            .border(Stroke {
+                width: 1.0,
+                color: if selected { pal.accent } else { pal.border },
+            })
+            .states(if selected {
+                forma_kernel::AxStates::SELECTED
+            } else {
+                forma_kernel::AxStates::default()
+            })
+            .action(format!("mobile:{idx}"))
+            .push(Text::caption(*label).color(if selected { pal.on_accent } else { pal.ink }));
+        bottom_nav = bottom_nav.push(btn);
+    }
+
+    let mut root = Element::column(0.0)
+        .width(ctx.width as f32)
+        .height(ctx.height as f32)
+        .padding_insets(forma_rust_dsl::view::EdgeInsets {
+            top: 0.0,
+            right: ctx.safe_area.right,
+            bottom: 0.0,
+            left: ctx.safe_area.left,
+        })
+        .fill(pal.chrome_bg);
+    if safe_top > 0.0 {
+        root = root.push(
+            Element::new(Role::Generic, "Safe Area Top")
+                .width(content_w)
+                .height(safe_top)
+                .fill(pal.chrome_bg),
+        );
+    }
+    root = root.push(header).push(body).push(bottom_nav);
+    if safe_bottom > 0.0 {
+        root = root.push(
+            Element::new(Role::Generic, "Safe Area Bottom")
+                .width(content_w)
+                .height(safe_bottom)
+                .fill(pal.chrome_bg),
+        );
+    }
+    root.into()
+}
+
+fn build_mobile_preview_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let strip_h = 44.0_f32;
+    let stage_h = (h - strip_h).max(120.0);
+    let stage = build_preview_canvas(ctx, pal, w, stage_h);
+    let addons = ctx.preview.addons();
+    let strip = Element::new(Role::Generic, "Mobile Quick Strip")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .width(w)
+        .height(strip_h)
+        .padding_xy(10.0, 4.0)
+        .fill(pal.panel_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .push(
+            Text::caption(format!(
+                "#{} · {}R/{}TS · {}",
+                ctx.preview.instance_id(),
+                ctx.preview.interactive_clicks(),
+                ctx.preview.ts_clicks(),
+                addons.platform_dlp_id()
+            ))
+            .color(pal.muted),
+        )
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .push(Chip::new(addons.brand.label()).action("wb:brand"))
+                .push(Chip::new(addons.theme.label()).action("wb:theme")),
+        );
+    Element::column(0.0)
+        .width(w)
+        .height(h)
+        .push(stage)
+        .push(strip)
+        .into()
+}
+
+fn build_mobile_catalog_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let query_lc = ctx.search_query.to_ascii_lowercase();
+    let mut list = Element::column(4.0)
+        .width(w)
+        .height(h)
+        .padding(8.0)
+        .fill(pal.stage_bg)
+        .clip()
+        .push(SearchInput::new("Catalog Search", ctx.search_query).placeholder("Search stories..."))
+        .push(Text::caption(format!("{} STORIES", ctx.catalog.entries().len())).color(pal.muted));
+    for entry in ctx.catalog.entries() {
+        let matches = query_lc.is_empty()
+            || entry.case_name.to_ascii_lowercase().contains(&query_lc)
+            || entry.id.to_ascii_lowercase().contains(&query_lc)
+            || entry
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&query_lc));
+        if !matches {
+            continue;
+        }
+        let selected = entry.id == ctx.preview.active_case().id;
+        let row = Element::new(Role::Button, entry.case_name.clone())
+            .direction(Direction::Row)
+            .align(Align::Center)
+            .justify(Justify::SpaceBetween)
+            .height(36.0)
+            .padding_xy(10.0, 4.0)
+            .radii([pal.radius_sm; 4])
+            .fill(if selected {
+                pal.chrome_bg
+            } else {
+                pal.panel_bg
+            })
+            .border(Stroke {
+                width: if selected { 1.5 } else { 1.0 },
+                color: if selected { pal.accent } else { pal.border },
+            })
+            .action(format!("case:{}", entry.id))
+            .push(Text::new(&entry.case_name).color(pal.ink))
+            .push(Badge::new(entry.frontend.badge()).tone(
+                if entry.frontend == FrontendKind::TypeScript {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Accent
+                },
+            ));
+        list = list.push(row);
+    }
+    list.into()
+}
+
+fn build_mobile_knobs_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    Element::column(8.0)
+        .width(w)
+        .height(h)
+        .padding(10.0)
+        .fill(pal.stage_bg)
+        .clip()
+        .push(build_knobs_controls(ctx, pal, true))
+        .into()
+}
+
+fn build_mobile_addons_body(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    Element::column(8.0)
+        .width(w)
+        .height(h)
+        .padding(10.0)
+        .fill(pal.stage_bg)
+        .clip()
+        .push(build_addons_controls(ctx, pal, true))
+        .push(Divider::horizontal())
+        .push(build_wcag_badges(ctx, pal))
+        .into()
+}
+
+fn build_catalog_sidebar(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let query_lc = ctx.search_query.to_ascii_lowercase();
+    let mut rust_group = TreeNode::new("group-rust", "Forma-Rust");
+    #[cfg(feature = "ts")]
+    let mut ts_group = TreeNode::new("group-ts", "Forma-TS");
+    #[cfg(not(feature = "ts"))]
+    let mut ts_group = TreeNode::new("group-ts", "Forma-TS (disabled)");
+    for entry in ctx.catalog.entries() {
+        let matches = query_lc.is_empty()
+            || entry.case_name.to_ascii_lowercase().contains(&query_lc)
+            || entry.id.to_ascii_lowercase().contains(&query_lc)
+            || entry
+                .tags
+                .iter()
+                .any(|t| t.to_ascii_lowercase().contains(&query_lc));
+        if !matches {
+            continue;
+        }
+        let node = TreeNode::new(
+            entry.id.clone(),
+            format!("{} [{}]", entry.case_name, entry.frontend.badge()),
+        );
+        match entry.frontend {
+            FrontendKind::Rust => rust_group = rust_group.push(node),
+            FrontendKind::TypeScript => ts_group = ts_group.push(node),
+        }
+    }
+    let mut tree = TreeView::new("Story Catalog", vec![rust_group, ts_group])
+        .select_action_prefix("case")
+        .toggle_action_prefix("tree:toggle");
+    tree.expanded = ctx.expanded_groups.clone();
+    tree.selected = Some(ctx.preview.active_case().id.clone());
+
+    Element::new(Role::Navigation, "Catalog Sidebar")
+        .direction(Direction::Column)
+        .with_gap(8.0)
+        .padding(10.0)
+        .width(w)
+        .height(h)
+        .fill(pal.panel_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .clip()
+        .push(Text::caption(format!("CATALOG ({})", ctx.catalog.entries().len())).color(pal.muted))
+        .push(SearchInput::new("Catalog Search", ctx.search_query).placeholder("Search..."))
+        .push(tree)
+        .into()
+}
+
+fn build_preview_stage(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let footer_h = 44.0_f32;
+    let stage_h = (h - footer_h).max(120.0);
+    let stage_canvas = build_preview_canvas(ctx, pal, w, stage_h);
+    let (pw, ph) = ctx.preview.dimensions();
+    let addons = ctx.preview.addons();
+
+    let zoom_btn = |symbol: &str, name: &str, action: &str| {
+        Element::new(Role::Button, name)
+            .width(28.0)
+            .height(26.0)
+            .align(Align::Center)
+            .justify(Justify::Center)
+            .radii([pal.radius_sm; 4])
+            .fill(pal.accent)
+            .border(Stroke {
+                width: 1.0,
+                color: pal.accent,
+            })
+            .action(action)
+            .push(Text::caption(symbol).color(pal.on_accent))
+    };
+
+    let stage_footer = Element::new(Role::Generic, "Stage Status")
+        .direction(Direction::Row)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .with_gap(8.0)
+        .width(w)
+        .height(footer_h)
+        .padding_xy(10.0, 6.0)
+        .fill(pal.chrome_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .push(
+            Text::caption(format!(
+                "#{} · {} · {}×{} · {:.0}%",
+                ctx.preview.instance_id(),
+                ctx.preview.active_case().id,
+                pw,
+                ph,
+                addons.zoom * 100.0
+            ))
+            .color(pal.muted),
+        )
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .push(zoom_btn("-", "Zoom Out", "wb:zoom:out"))
+                .push(zoom_btn("+", "Zoom In", "wb:zoom:in"))
+                .push(
+                    Text::caption(format!(
+                        "{}R/{}TS",
+                        ctx.preview.interactive_clicks(),
+                        ctx.preview.ts_clicks()
+                    ))
+                    .color(pal.ink),
+                ),
+        );
+
+    Element::column(0.0)
+        .width(w)
+        .height(h)
+        .push(stage_canvas)
+        .push(stage_footer)
+        .into()
+}
+
+fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let addons = ctx.preview.addons();
+    let active = ctx.preview.active_case();
+    let stage_pad = 12.0_f32;
+    let max_stage_w = (w - stage_pad * 2.0).max(160.0);
+    let max_stage_h = (h - stage_pad * 2.0).max(120.0);
+    let (pw, ph) = ctx.preview.dimensions();
+    let (draw_w, draw_h, align, justify) = match addons.alignment {
+        AlignmentOption::Stretch => (max_stage_w, max_stage_h, Align::Stretch, Justify::Start),
+        AlignmentOption::TopLeft => {
+            let fit = (max_stage_w / pw as f32)
+                .min(max_stage_h / ph as f32)
+                .min(1.0);
+            (
+                (pw as f32 * fit * addons.zoom.clamp(0.5, 2.0))
+                    .round()
+                    .clamp(120.0, max_stage_w),
+                (ph as f32 * fit * addons.zoom.clamp(0.5, 2.0))
+                    .round()
+                    .clamp(90.0, max_stage_h),
+                Align::Start,
+                Justify::Start,
+            )
+        }
+        AlignmentOption::Center => {
+            let fit = (max_stage_w / pw as f32)
+                .min(max_stage_h / ph as f32)
+                .min(1.0);
+            (
+                (pw as f32 * fit * addons.zoom.clamp(0.5, 2.0))
+                    .round()
+                    .clamp(120.0, max_stage_w),
+                (ph as f32 * fit * addons.zoom.clamp(0.5, 2.0))
+                    .round()
+                    .clamp(90.0, max_stage_h),
+                Align::Center,
+                Justify::Center,
+            )
+        }
+    };
+
+    let preview_px = ctx.preview.pixel_buffer();
+    let mut paint_items = vec![SceneItem::Image {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: draw_w,
+            height: draw_h,
+        },
+        image: ImageBuffer {
+            width: preview_px.width,
+            height: preview_px.height,
+            rgba: preview_px.rgba.clone(),
+        },
+        fit: ImageFit::Contain,
+        radii: [pal.radius_sm; 4],
+        clip: None,
+    }];
+
+    // Crisp 8dp baseline grid overlay (`LayoutGuidesAddon`).
+    if addons.overlay.grid {
+        let mut gx = 8.0_f32;
+        while gx < draw_w {
+            paint_items.push(SceneItem::Rect {
+                rect: Rect {
+                    x: gx,
+                    y: 0.0,
+                    width: 1.0,
+                    height: draw_h,
+                },
+                rgba: [14, 165, 233, 45],
+                clip: None,
+            });
+            gx += 8.0;
+        }
+        let mut gy = 8.0_f32;
+        while gy < draw_h {
+            paint_items.push(SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: gy,
+                    width: draw_w,
+                    height: 1.0,
+                },
+                rgba: [14, 165, 233, 45],
+                clip: None,
+            });
+            gy += 8.0;
+        }
+    }
+
+    // Translucent safe-area guide overlays (`LayoutGuidesAddon`).
+    if addons.overlay.safe_area {
+        let top_h = (ctx.safe_area.top.max(24.0)).min(draw_h * 0.25);
+        let bot_h = (ctx.safe_area.bottom.max(20.0)).min(draw_h * 0.2);
+        paint_items.push(SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: draw_w,
+                height: top_h,
+            },
+            rgba: [244, 63, 94, 52],
+            clip: None,
+        });
+        paint_items.push(SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: draw_h - bot_h,
+                width: draw_w,
+                height: bot_h,
+            },
+            rgba: [244, 63, 94, 52],
+            clip: None,
+        });
+    }
+
+    // Layout bounds / hit-rects / focus indicators from live preview engine.
+    if addons.overlay.bounds || addons.overlay.hit_rects || addons.overlay.focus_order {
+        let sx = draw_w / pw as f32;
+        let sy = draw_h / ph as f32;
+        for entry in ctx.preview.overlay_entries() {
+            if !entry.interactive && !addons.overlay.bounds {
+                continue;
+            }
+            let r = Rect {
+                x: entry.rect.x * sx,
+                y: entry.rect.y * sy,
+                width: (entry.rect.width * sx).max(2.0),
+                height: (entry.rect.height * sy).max(2.0),
+            };
+            let color = if entry.focused {
+                [250, 204, 21, 230]
+            } else if entry.interactive && addons.overlay.hit_rects {
+                [239, 68, 68, 200]
+            } else {
+                [56, 189, 248, 160]
+            };
+            paint_items.push(SceneItem::RoundedRect {
+                rect: r,
+                radii: [2.0; 4],
+                fill: Paint::Solid([0, 0, 0, 0]),
+                border: Some(Stroke { width: 1.0, color }),
+                clip: None,
+            });
+        }
+    }
+
+    if addons.device == DevicePreset::Foldable {
+        paint_items.push(SceneItem::Rect {
+            rect: Rect {
+                x: (draw_w * 0.5) - 1.5,
+                y: 0.0,
+                width: 3.0,
+                height: draw_h,
+            },
+            rgba: [245, 158, 11, 200],
+            clip: None,
+        });
+    }
+
+    Element::new(Role::Generic, "Live Preview Stage")
+        .direction(Direction::Column)
+        .align(align)
+        .justify(justify)
+        .padding(stage_pad)
+        .width(w)
+        .height(h)
+        .fill(pal.stage_bg)
+        .push(
+            Element::new(Role::Generic, format!("Preview Frame {}", active.id))
+                .width(draw_w)
+                .height(draw_h)
+                .radii([pal.radius_sm; 4])
+                .border(Stroke {
+                    width: pal.border_w,
+                    color: pal.border,
+                })
+                .custom_paint(paint_items),
+        )
+        .into()
+}
+
+fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
+    let active = ctx.preview.active_case();
+    let mut tabs_state = TabsState::new(4);
+    let _ = tabs_state.select(ctx.inspector_tab.min(3));
+    let inspector_body: View = match ctx.inspector_tab.min(3) {
+        0 => build_knobs_controls(ctx, pal, false),
+        1 => build_addons_controls(ctx, pal, false),
+        2 => {
+            let mut col = Element::column(6.0)
+                .push(Text::caption("RESOLVED TOKENS & WCAG").color(pal.muted))
+                .push(build_wcag_badges(ctx, pal));
+            for line in ctx.preview.token_summary_lines() {
+                col = col.push(Text::caption(line).color(pal.ink));
+            }
+            col.into()
+        }
+        _ => {
+            let mut col = Element::column(6.0)
+                .push(Text::caption("SOURCE SNIPPET").color(pal.muted))
+                .push(CodeView::new("Story Source", &active.source_snippet))
+                .push(Text::caption("ACTION LOG").color(pal.muted));
+            for line in ctx.preview.action_log().iter().rev().take(8) {
+                col = col.push(Text::caption(line.clone()).color(pal.muted));
+            }
+            col.into()
+        }
+    };
+
+    Element::new(Role::Generic, "Inspector Panel")
+        .direction(Direction::Column)
+        .with_gap(8.0)
+        .padding(10.0)
+        .width(w)
+        .height(h)
+        .fill(pal.panel_bg)
+        .border(Stroke {
+            width: pal.border_w,
+            color: pal.border,
+        })
+        .clip()
+        .push(
+            Tabs::new(
+                "Inspector Tabs",
+                ["Knobs", "Addons", "Tokens", "Log"],
+                &tabs_state,
+            )
+            .action_prefix("tab"),
+        )
+        .push(inspector_body)
+        .into()
+}
+
+fn build_knobs_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, touch: bool) -> View {
+    let active = ctx.preview.active_case();
+    let row_gap = if touch { 10.0 } else { 6.0 };
+    let mut col = Element::column(row_gap).push(
+        Element::row(8.0)
+            .align(Align::Center)
+            .justify(Justify::SpaceBetween)
+            .push(Text::caption("LIVE KNOBS").color(pal.muted))
+            .push(Button::new("Reset").action("wb:reset_knobs")),
+    );
+
+    for spec in &active.knobs {
+        let value = ctx
+            .preview
+            .knobs()
+            .get(&spec.name)
+            .cloned()
+            .unwrap_or_else(|| spec.default.clone());
+        match value {
+            KnobValue::Bool(b) => {
+                col = col.push(
+                    Element::row(8.0)
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween)
+                        .push(Text::caption(&spec.label).color(pal.ink))
+                        .push(
+                            Chip::new(if b { "ON" } else { "OFF" })
+                                .selected(b)
+                                .action(format!("knob:bool:{}", spec.name)),
+                        ),
+                );
+            }
+            KnobValue::Enum { index, options } => {
+                let mut opts = Element::row(4.0).flex_wrap(true);
+                for (i, opt) in options.iter().enumerate() {
+                    opts = opts.push(
+                        Chip::new(opt.clone())
+                            .selected(i == index)
+                            .action(format!("knob:enum:{}:{i}", spec.name)),
+                    );
+                }
+                col = col.push(
+                    Element::column(4.0)
+                        .push(Text::caption(&spec.label).color(pal.ink))
+                        .push(opts),
+                );
+            }
+            KnobValue::Slider { value: v, .. } => {
+                col = col.push(
+                    Element::row(6.0)
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween)
+                        .push(Text::caption(format!("{}: {:.2}", spec.label, v)).color(pal.ink))
+                        .push(
+                            Element::row(4.0)
+                                .push(
+                                    Button::new("-")
+                                        .action(format!("knob:slider:{}:dec", spec.name)),
+                                )
+                                .push(
+                                    Button::new("+")
+                                        .action(format!("knob:slider:{}:inc", spec.name)),
+                                ),
+                        ),
+                );
+            }
+            KnobValue::Int(i) => {
+                col = col.push(
+                    Element::row(6.0)
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween)
+                        .push(Text::caption(format!("{}: {i}", spec.label)).color(pal.ink))
+                        .push(
+                            Element::row(4.0)
+                                .push(
+                                    Button::new("-").action(format!("knob:int:{}:dec", spec.name)),
+                                )
+                                .push(
+                                    Button::new("+").action(format!("knob:int:{}:inc", spec.name)),
+                                ),
+                        ),
+                );
+            }
+            KnobValue::Color(rgba) => {
+                let mut swatches = Element::row(4.0).flex_wrap(true);
+                for (idx, c) in CURATED_SWATCHES.iter().enumerate() {
+                    let active_sw = *c == rgba;
+                    swatches = swatches.push(
+                        Element::new(Role::Button, format!("Swatch {idx}"))
+                            .width(if touch { 30.0 } else { 22.0 })
+                            .height(if touch { 26.0 } else { 20.0 })
+                            .radii([4.0; 4])
+                            .fill(*c)
+                            .border(Stroke {
+                                width: if active_sw { 2.0 } else { 1.0 },
+                                color: if active_sw { pal.ink } else { pal.border },
+                            })
+                            .action(format!("knob:color:{}:{idx}", spec.name)),
+                    );
+                }
+                col = col.push(
+                    Element::column(4.0)
+                        .push(Text::caption(&spec.label).color(pal.ink))
+                        .push(swatches),
+                );
+            }
+            KnobValue::String(s) => {
+                let display = if s.is_empty() { "(empty)" } else { s.as_str() };
+                let color = if s.is_empty() { pal.muted } else { pal.ink };
+                col = col.push(
+                    Element::column(4.0)
+                        .push(Text::caption(&spec.label).color(pal.ink))
+                        .push(
+                            Element::new(Role::TextInput, spec.label.clone())
+                                .direction(Direction::Row)
+                                .align(Align::Center)
+                                .padding_xy(8.0, 5.0)
+                                .radii([pal.radius_sm; 4])
+                                .fill(pal.stage_bg)
+                                .border(Stroke {
+                                    width: 1.0,
+                                    color: pal.border,
+                                })
+                                .push(Text::caption(display).color(color)),
+                        ),
+                );
+            }
+            other => {
+                col = col.push(
+                    Element::row(8.0)
+                        .justify(Justify::SpaceBetween)
+                        .push(Text::caption(&spec.label).color(pal.ink))
+                        .push(Text::caption(other.display_value()).color(pal.accent)),
+                );
+            }
+        }
+    }
+    let _ = pal.danger;
+    let _ = pal.button_order;
+    col.into()
+}
+
+fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: bool) -> View {
+    let addons = ctx.preview.addons();
+    let mut plat_chips = Element::row(4.0).flex_wrap(true);
+    for p in ALL_PLATFORMS {
+        plat_chips = plat_chips.push(
+            Chip::new(platform_slug(p))
+                .selected(addons.platform == p)
+                .action(format!("plat:{}", platform_slug(p))),
+        );
+    }
+
+    Element::column(8.0)
+        .push(Text::caption("10 BUILT-IN ADDONS").color(pal.muted))
+        .push(Text::caption("1. Platform DLP").color(pal.ink))
+        .push(plat_chips)
+        .push(Text::caption("2. Theme Mode").color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("Light")
+                        .selected(addons.theme == ThemeMode::Light)
+                        .action("theme:light"),
+                )
+                .push(
+                    Chip::new("Dark")
+                        .selected(addons.theme == ThemeMode::Dark)
+                        .action("theme:dark"),
+                )
+                .push(
+                    Chip::new("HC")
+                        .selected(addons.theme == ThemeMode::HighContrast)
+                        .action("theme:high-contrast"),
+                ),
+        )
+        .push(Text::caption("3. Brand / DTCG JSON").color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("Native")
+                        .selected(addons.brand == BrandMode::NativeFirst)
+                        .action("brand:native"),
+                )
+                .push(
+                    Chip::new("Brand")
+                        .selected(addons.brand == BrandMode::BrandAdaptive)
+                        .action("brand:brand"),
+                )
+                .push(
+                    Chip::new("DTCG")
+                        .selected(addons.brand == BrandMode::DtcgJson)
+                        .action("brand:dtcg"),
+                )
+                .push(
+                    Chip::new("Custom")
+                        .selected(addons.brand == BrandMode::CustomStyle)
+                        .action("brand:custom"),
+                ),
+        )
+        .push(
+            Element::row(6.0)
+                .align(Align::Center)
+                .justify(Justify::SpaceBetween)
+                .push(
+                    Text::caption(format!("5. Text Scale: {:.0}%", addons.text_scale * 100.0))
+                        .color(pal.ink),
+                )
+                .push(
+                    Element::row(4.0)
+                        .push(Button::new("-").action("wb:scale:dec"))
+                        .push(Button::new("+").action("wb:scale:inc")),
+                ),
+        )
+        .push(Text::caption("6. Locale & Direction").color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("zh-CN")
+                        .selected(addons.locale == LocaleOption::ZhCn)
+                        .action("locale:zh-CN"),
+                )
+                .push(
+                    Chip::new("en-US")
+                        .selected(addons.locale == LocaleOption::EnUs)
+                        .action("locale:en-US"),
+                )
+                .push(
+                    Chip::new("ar (RTL)")
+                        .selected(addons.locale == LocaleOption::Ar)
+                        .action("locale:ar"),
+                ),
+        )
+        .push(Text::caption("9. Alignment").color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("Top-Left")
+                        .selected(addons.alignment == AlignmentOption::TopLeft)
+                        .action("wb:align:top-left"),
+                )
+                .push(
+                    Chip::new("Center")
+                        .selected(addons.alignment == AlignmentOption::Center)
+                        .action("wb:align:center"),
+                )
+                .push(
+                    Chip::new("Stretch")
+                        .selected(addons.alignment == AlignmentOption::Stretch)
+                        .action("wb:align:stretch"),
+                ),
+        )
+        .push(Text::caption("7/10. Overlays & Guides").color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("Bounds")
+                        .selected(addons.overlay.bounds)
+                        .action("wb:overlay:bounds"),
+                )
+                .push(
+                    Chip::new("Hits")
+                        .selected(addons.overlay.hit_rects)
+                        .action("wb:overlay:hit"),
+                )
+                .push(
+                    Chip::new("Focus")
+                        .selected(addons.overlay.focus_order)
+                        .action("wb:overlay:focus"),
+                )
+                .push(
+                    Chip::new("8dp Grid")
+                        .selected(addons.overlay.grid)
+                        .action("wb:overlay:grid"),
+                )
+                .push(
+                    Chip::new("Safe Area")
+                        .selected(addons.overlay.safe_area)
+                        .action("wb:overlay:safe"),
+                ),
+        )
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(Button::new("Device").action("wb:device"))
+                .push(Button::new("Reset Zoom").action("wb:zoom:reset")),
+        )
+        .into()
+}
+
+fn build_wcag_badges(ctx: &ShellRenderCtx<'_>, _pal: &ShellPalette) -> View {
+    let tokens = &ctx.preview.resolved_brand().tokens;
+    let pairs = [
+        (
+            "Txt/Bg",
+            tokens.get(ColorRole::Text),
+            tokens.get(ColorRole::Background),
+        ),
+        (
+            "Acc/On",
+            tokens.get(ColorRole::Accent),
+            tokens.get(ColorRole::OnAccent),
+        ),
+        (
+            "Mut/Srf",
+            tokens.get(ColorRole::TextMuted),
+            tokens.get(ColorRole::Surface),
+        ),
+    ];
+    let mut row = Element::row(4.0).flex_wrap(true);
+    for (label, fg, bg) in pairs {
+        let ratio = contrast_ratio(fg, bg);
+        let grade = if ratio >= 7.0 {
+            "AAA"
+        } else if ratio >= 4.5 {
+            "AA"
+        } else {
+            "Low"
+        };
+        let tone = if ratio >= 7.0 {
+            BadgeTone::Success
+        } else if ratio >= 4.5 {
+            BadgeTone::Accent
+        } else {
+            BadgeTone::Warning
+        };
+        row = row.push(Badge::new(format!("{label} {ratio:.1} {grade}")).tone(tone));
+    }
+    row.into()
+}

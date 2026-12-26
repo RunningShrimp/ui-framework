@@ -7,10 +7,13 @@
 //! `CollectionView` 按 scroll_offset/row_height 窗口化行(强制虚拟化回收)。
 
 use crate::view::{Align, Button, Checkbox, Direction, Element, Input, Justify, Text, View};
-use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+use forma_design::dlp::DefaultPack;
 use forma_design::primitives::{PrimitiveKind, SurfaceRole};
-use forma_design::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
-use forma_kernel::{AxStates, Role};
+use forma_design::{
+    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, VisualState,
+    tokens_to_resolved,
+};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Rect, Role, Stroke};
 
 /// 顶栏/标题 + 内容槽的顶级结构容器(`PrimitiveKind::AppScaffold`)。
 #[derive(Clone, Debug)]
@@ -189,25 +192,52 @@ impl DestinationSet {
         self
     }
 
-    /// 展开为 Navigation 容器(子项 Tab,超 8 截断)。
+    /// 展开为 Navigation 容器(子项 Tab,含可见标签与选中指示器,超 8 截断)。
     #[must_use]
     pub fn to_element(&self) -> Element {
+        let tokens = DefaultPack.tokens();
+        let resolved = tokens_to_resolved(&tokens);
+        let delegate = DefaultStyleDelegate::default();
         let mut element = Element::new(Role::Navigation, self.name.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Column)
             .with_gap(4.0);
         for (index, item) in self.items.iter().take(Self::MAX_ITEMS).enumerate() {
-            let states = if self.selected == Some(index) {
+            let is_selected = self.selected == Some(index);
+            let states = if is_selected {
                 AxStates::SELECTED
             } else {
                 AxStates::default()
             };
+            let kind = ControlKind::Tab {
+                selected: is_selected,
+            };
+            let state = ControlVisualState::rest();
+            let custom = delegate.paint_control(
+                kind,
+                state,
+                &resolved,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 120.0,
+                    height: 28.0,
+                },
+            );
             element = element.push(
                 Element::new(Role::Tab, item.clone())
                     .key(format!("destination-{index}"))
+                    .align(Align::Center)
                     .padding(6.0)
                     .height(28.0)
-                    .states(states),
+                    .states(states)
+                    .control_style(kind, state)
+                    .custom_paint(custom)
+                    .push(Text::new(item.clone()).color_role(if is_selected {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Text
+                    })),
             );
         }
         element
@@ -317,14 +347,26 @@ impl ModalPresentation {
         self
     }
 
-    /// 展开为 Dialog 纵排容器(抬升面 + 标题)。
+    /// 展开为 Dialog 纵排容器(抬升面 + 圆角 + 描边 + 阴影 + 标题)。
     #[must_use]
     pub fn to_element(&self) -> Element {
+        let tokens = DefaultPack.tokens();
         let mut element = Element::new(Role::Dialog, self.name.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Column)
             .with_gap(8.0)
             .padding(16.0)
+            .radii([12.0; 4])
+            .border(Stroke {
+                width: 1.0,
+                color: tokens.colors.border,
+            })
+            .shadow(BoxShadowSpec {
+                color: [0, 0, 0, 48],
+                blur: 24.0,
+                spread: 0.0,
+                offset: (0.0, 12.0),
+            })
             .surface(SurfaceRole::Elevated)
             .push(Text::title(self.title.clone()));
         for child in &self.children {
@@ -604,10 +646,11 @@ impl Toggle {
         self
     }
 
-    /// 展开为「行容器 + 标记 + 标签」(Switch 角色,标记规则同 M8 选控)。
+    /// 展开为「行容器 + 36×20 胶囊滑轨/圆滑块 + 标签」(Switch 角色)。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let tokens = DefaultPack.tokens();
+        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -615,10 +658,36 @@ impl Toggle {
         if self.disabled {
             states = states.union(AxStates::DISABLED);
         }
-        let marker = Element::new(Role::Generic, "")
-            .width(SELECTION_MARKER_PX)
-            .height(SELECTION_MARKER_PX)
-            .fill(selection_marker_rgba(&tokens, self.checked, self.disabled));
+        let kind = ControlKind::Switch {
+            checked: self.checked,
+        };
+        let state = ControlVisualState {
+            visual: if self.disabled {
+                VisualState::Disabled
+            } else {
+                VisualState::Rest
+            },
+            focused: false,
+            error: false,
+        };
+        let delegate = DefaultStyleDelegate::default();
+        let (mw, mh) = delegate.suggested_size(kind);
+        let custom = delegate.paint_control(
+            kind,
+            state,
+            &resolved,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: mw,
+                height: mh,
+            },
+        );
+        let track = Element::new(Role::Generic, "")
+            .width(mw)
+            .height(mh)
+            .control_style(kind, state)
+            .custom_paint(custom);
         Element::new(Role::Switch, self.label.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Row)
@@ -626,8 +695,12 @@ impl Toggle {
             .with_gap(8.0)
             .height(24.0)
             .states(states)
-            .push(marker)
-            .push(Text::new(self.label.clone()).color(selection_label_rgba(&tokens, self.disabled)))
+            .push(track)
+            .push(Text::new(self.label.clone()).color_role(if self.disabled {
+                ColorRole::TextMuted
+            } else {
+                ColorRole::Text
+            }))
     }
 }
 
@@ -680,9 +753,12 @@ impl SegmentedSelection {
         self
     }
 
-    /// 展开为横排分段容器。
+    /// 展开为横排分段容器(选中段带可见高亮指示器)。
     #[must_use]
     pub fn to_element(&self) -> Element {
+        let tokens = DefaultPack.tokens();
+        let resolved = tokens_to_resolved(&tokens);
+        let delegate = DefaultStyleDelegate::default();
         let last = self.segments.len().saturating_sub(1);
         let selected = self.selected.min(last);
         let mut element = Element::new(Role::Generic, self.name.clone())
@@ -690,11 +766,27 @@ impl SegmentedSelection {
             .direction(Direction::Row)
             .with_gap(4.0);
         for (index, segment) in self.segments.iter().enumerate() {
-            let states = if index == selected {
+            let is_selected = index == selected;
+            let states = if is_selected {
                 AxStates::SELECTED
             } else {
                 AxStates::default()
             };
+            let kind = ControlKind::Tab {
+                selected: is_selected,
+            };
+            let state = ControlVisualState::rest();
+            let custom = delegate.paint_control(
+                kind,
+                state,
+                &resolved,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 64.0,
+                    height: 28.0,
+                },
+            );
             element = element.push(
                 Element::new(Role::Radio, segment.clone())
                     .key(format!("segment-{index}"))
@@ -703,7 +795,13 @@ impl SegmentedSelection {
                     .padding(6.0)
                     .height(28.0)
                     .states(states)
-                    .push(Text::new(segment.clone())),
+                    .control_style(kind, state)
+                    .custom_paint(custom)
+                    .push(Text::new(segment.clone()).color_role(if is_selected {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Text
+                    })),
             );
         }
         element
@@ -895,7 +993,7 @@ impl CollectionView {
         (first, end)
     }
 
-    /// 展开为「List 容器 + 窗口内键控行 + 上下 spacer」。
+    /// 展开为「List 容器 + 窗口内键控行 + 稳定键上下 spacer」。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (first, end) = self.window();
@@ -903,20 +1001,23 @@ impl CollectionView {
             .key_opt(self.key.clone())
             .direction(Direction::Column)
             .height(self.viewport_height)
+            .scroll_offset(self.scroll_offset.max(0.0))
             .clip();
         if first > 0 {
-            element = element.push(spacer(first as f32 * self.row_height));
+            element = element.push(spacer(first as f32 * self.row_height).key("__spacer_top"));
         }
         for index in first..end {
             element = element.push(
                 Element::new(Role::ListItem, format!("{} 行 {}", self.name, index + 1))
                     .key(format!("row-{index}"))
                     .height(self.row_height)
+                    .no_shrink()
                     .push((self.row)(index)),
             );
         }
         if end < self.total {
-            element = element.push(spacer((self.total - end) as f32 * self.row_height));
+            element = element
+                .push(spacer((self.total - end) as f32 * self.row_height).key("__spacer_bottom"));
         }
         element
     }
@@ -944,9 +1045,9 @@ impl From<CollectionView> for View {
     }
 }
 
-/// 窗外占位 spacer(无语义纯容器)。
+/// 窗外占位 spacer(无语义纯容器,禁压缩防 flex 挤扁行高)。
 fn spacer(height: f32) -> Element {
-    Element::new(Role::Generic, "").height(height)
+    Element::new(Role::Generic, "").height(height).no_shrink()
 }
 
 /// `PrimitiveKind` 全部变体的示例实例化(K6「可实例化」对拍入口)。
@@ -999,9 +1100,9 @@ mod tests {
 
     use super::*;
     use crate::mount::{mount, update};
-    use forma_engine::FrameEngine;
     use forma_kernel::NodeId;
     use forma_layout::Size;
+    use forma_runtime::FrameEngine;
 
     fn engine() -> FrameEngine {
         FrameEngine::new(Size {
@@ -1012,7 +1113,7 @@ mod tests {
 
     fn node_count(engine: &FrameEngine, node: NodeId) -> usize {
         let mut total = 1;
-        if let Ok(children) = engine.tree.children(node) {
+        if let Ok(children) = engine.tree().children(node) {
             for child in children {
                 total += node_count(engine, child);
             }
@@ -1078,7 +1179,7 @@ mod tests {
     #[test]
     fn collection_view_recycles_between_scrolls() {
         let mut engine = engine();
-        let root = engine.tree.create_node();
+        let root = engine.create_node();
         let mut mounted = mount(&mut engine, Some(root), &make_list(0.0)).unwrap();
         let initial = node_count(&engine, root);
         update(&mut engine, &mut mounted, &make_list(4000.0)).unwrap();
@@ -1088,6 +1189,135 @@ mod tests {
         assert!(initial < 40, "虚拟化后节点数应有界: {initial}");
         assert_eq!(scrolled, again, "两次滚动后节点数应相等(回收)");
         assert!(scrolled < 40, "滚动窗口节点数应有界: {scrolled}");
+    }
+
+    /// `SPEC-02-AC2`:10,000 行 × 40dp 高 × 360×320 视口下,
+    /// 在偏移 `0.0`、`20.0`(半行)、`396_000.0`(末尾)三处校验:
+    /// 首末可见逻辑行 ID、每行精确高度 `40.0`、精确世界坐标 `y`、以及 spacer 与数据行绝不复用 `NodeId`。
+    #[test]
+    fn collection_view_10k_rows_geometry_exact() {
+        use crate::{Mounted, sync_semantics};
+        use forma_kernel::ReactiveGraph;
+        use std::collections::BTreeMap;
+
+        let mut engine = FrameEngine::new(Size {
+            width: 360.0,
+            height: 320.0,
+        });
+        let graph = ReactiveGraph::new();
+        let make = |offset: f32| -> View {
+            CollectionView::new("万行列表", 10_000, |index| {
+                Text::new(format!("row-{index}")).into()
+            })
+            .height(320.0)
+            .row_height(40.0)
+            .scroll_offset(offset)
+            .into()
+        };
+
+        let mut mounted = mount(&mut engine, None, &make(0.0)).unwrap();
+        let mut seen_spacer_ids = std::collections::BTreeSet::new();
+        let mut seen_row_ids = std::collections::BTreeSet::new();
+
+        let check =
+            |engine: &mut FrameEngine,
+             mounted: &Mounted,
+             offset: f32,
+             expected_first_visible: usize,
+             expected_last_visible: usize,
+             seen_spacer_ids: &mut std::collections::BTreeSet<forma_kernel::NodeId>,
+             seen_row_ids: &mut std::collections::BTreeSet<forma_kernel::NodeId>| {
+                sync_semantics(engine, &mounted.semantics).unwrap();
+                engine.tick(&graph, mounted.root).unwrap();
+                assert!((engine.scroll_offset(mounted.root) - offset).abs() < 1e-4);
+
+                let children = engine.tree().children(mounted.root).unwrap();
+                let mut rows_by_idx = BTreeMap::new();
+                for child in children {
+                    let key = mounted.key_of_node(child).unwrap_or_default().to_owned();
+                    if key == "__spacer_top" || key == "__spacer_bottom" {
+                        assert!(
+                            !seen_row_ids.contains(&child),
+                            "spacer `{key}` must never reuse a data row NodeId"
+                        );
+                        seen_spacer_ids.insert(child);
+                    } else {
+                        assert!(
+                            !seen_spacer_ids.contains(&child),
+                            "data row `{key}` must never reuse a spacer NodeId"
+                        );
+                        seen_row_ids.insert(child);
+                        let idx: usize = key
+                            .strip_prefix("row-")
+                            .expect("row key prefix")
+                            .parse()
+                            .expect("row index");
+                        let world = engine.world_rect(child).expect("row world_rect");
+                        assert!(
+                            (world.height - 40.0).abs() < 0.01,
+                            "row {idx} height must be exact 40.0 at offset {offset}, got {}",
+                            world.height
+                        );
+                        let expected_y = idx as f32 * 40.0 - offset;
+                        assert!(
+                            (world.y - expected_y).abs() < 0.01,
+                            "row {idx} world y at offset {offset}: expected {expected_y}, got {}",
+                            world.y
+                        );
+                        rows_by_idx.insert(idx, world);
+                    }
+                }
+
+                let visible: Vec<usize> = rows_by_idx
+                    .iter()
+                    .filter_map(|(&idx, r)| (r.y + r.height > 0.0 && r.y < 320.0).then_some(idx))
+                    .collect();
+                assert_eq!(
+                    visible.first().copied(),
+                    Some(expected_first_visible),
+                    "first visible logical row mismatch at offset {offset}"
+                );
+                assert_eq!(
+                    visible.last().copied(),
+                    Some(expected_last_visible),
+                    "last visible logical row mismatch at offset {offset}"
+                );
+            };
+
+        // 偏移 0.0:可见行 0..=7,行 0 y=0.0, 行 7 y=280.0
+        check(
+            &mut engine,
+            &mounted,
+            0.0,
+            0,
+            7,
+            &mut seen_spacer_ids,
+            &mut seen_row_ids,
+        );
+
+        // 偏移 20.0(半行):可见行 0..=8,行 0 y=-20.0, 行 8 y=300.0
+        update(&mut engine, &mut mounted, &make(20.0)).unwrap();
+        check(
+            &mut engine,
+            &mounted,
+            20.0,
+            0,
+            8,
+            &mut seen_spacer_ids,
+            &mut seen_row_ids,
+        );
+
+        // 偏移 396_000.0(近末尾):row-9900..=row-9907,行 9900 y=0.0, 行 9907 y=280.0
+        update(&mut engine, &mut mounted, &make(396_000.0)).unwrap();
+        check(
+            &mut engine,
+            &mounted,
+            396_000.0,
+            9900,
+            9907,
+            &mut seen_spacer_ids,
+            &mut seen_row_ids,
+        );
     }
 
     #[test]
@@ -1107,18 +1337,18 @@ mod tests {
     }
 
     #[test]
-    fn toggle_uses_switch_role_and_checked_state() {
+    fn toggle_uses_switch_role_and_pill_track_shape() {
         let element = Toggle::new("深色模式").checked(true).to_element();
         assert_eq!(element.role, Role::Switch);
         assert_eq!(element.states, AxStates::CHECKED);
-        let tokens = DefaultPack.tokens();
-        let View::Element(marker) = &element.children[0] else {
-            panic!("首子项应为标记元素");
+        let View::Element(track) = &element.children[0] else {
+            panic!("首子项应为滑轨元素");
         };
-        assert_eq!(
-            marker.fill,
-            Some(selection_marker_rgba(&tokens, true, false))
-        );
+        assert_eq!((track.width, track.height), (Some(36.0), Some(20.0)));
+        assert!(matches!(
+            track.control_kind,
+            Some(ControlKind::Switch { checked: true })
+        ));
     }
 
     #[test]

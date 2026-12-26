@@ -26,10 +26,10 @@ DevTools 协议,对 wasm demo 做真实指针/键盘事件断言。CI 定时任�
 cargo build -p forma-shell-web-demo --target wasm32-unknown-unknown --release
 wasm-bindgen \
   target/wasm32-unknown-unknown/release/forma_shell_web_demo.wasm \
-  --target web --out-dir crates/forma-shell-web-demo/pkg
+  --target web --out-dir examples/forma-shell-web-demo/pkg
 
 # 2) 静态服务
-python3 -m http.server 8080 --directory crates/forma-shell-web-demo &
+python3 -m http.server 8080 --directory examples/forma-shell-web-demo &
 
 # 3) headless Chrome(CDP 9222)
 google-chrome --headless=new --disable-gpu --no-first-run \

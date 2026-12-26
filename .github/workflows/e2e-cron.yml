@@ -48,11 +48,11 @@ jobs:
           cargo install wasm-bindgen-cli --version 0.2.130 --locked
           wasm-bindgen \
             target/wasm32-unknown-unknown/release/forma_shell_web_demo.wasm \
-            --target web --out-dir crates/forma-shell-web-demo/pkg
+            --target web --out-dir examples/forma-shell-web-demo/pkg
 
       - name: serve demo
         run: |
-          python3 -m http.server 8080 --directory crates/forma-shell-web-demo &
+          python3 -m http.server 8080 --directory examples/forma-shell-web-demo &
           sleep 1
 
       - name: start chrome

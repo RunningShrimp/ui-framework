@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- M7.8 E4 NativeActivity E2E 宿主清单:NativeActivity 直接加载 cdylib
-     (android.app.lib_name = forma_shell_native_android),无 Java/Kotlin 代码
+     (android.app.lib_name = forma_android_e2e),无 Java/Kotlin 代码
      (hasCode=false)。package 名固定,便于 adb 定位进程与卸载。 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.formaui.e2e"
@@ -19,7 +19,7 @@
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
             <meta-data
                 android:name="android.app.lib_name"
-                android:value="forma_shell_native_android" />
+                android:value="forma_android_e2e" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

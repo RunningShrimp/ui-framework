@@ -3,8 +3,8 @@
 //! 规范锚点:platform-design-languages §5.1 红线表;core-engine §2.2(L6 工具)、
 //! §4.1 P4;ai-native §2.3(工具族 1)。只读 `FrameEngine` 既有状态,不改帧循环。
 
-use forma_engine::FrameEngine;
 use forma_kernel::{AxStates, NodeId, Role, contrast_ratio};
+use forma_runtime::FrameEngine;
 
 /// 精密指针(EI-01 Fine)默认目标下限(CSS px)。
 ///
@@ -178,7 +178,7 @@ pub fn text_contrast_against(
     node: NodeId,
     background: [u8; 4],
 ) -> Option<TextContrast> {
-    let leaf = engine.leaf_texts.get(&node)?;
+    let leaf = engine.leaf_text(node)?;
     let text_color = engine.node_color(node)?;
     let large = leaf.font_size >= LARGE_TEXT_PX;
     let (min_ratio, min_lc) = if large {
@@ -260,7 +260,7 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
 
     // 交互节点集合:非禁用交互角色。
     let mut interactive: Vec<(NodeId, Rect)> = Vec::new();
-    for (node, entry) in engine.ax.entries() {
+    for (node, entry) in engine.ax().entries() {
         report.checked += 1;
         // EI-08:交互角色必须有非空可访问名(注册期已强制,此处兜底)。
         if entry.name.is_empty() && entry.role.is_interactive() {
@@ -271,7 +271,7 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
             });
         }
         let disabled = entry.states.intersects(AxStates::DISABLED);
-        let Some(layout) = engine.cache.final_layout(node) else {
+        let Some(layout) = engine.cache().final_layout(node) else {
             continue;
         };
         let rect = Rect {
@@ -308,7 +308,7 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
             });
         }
         // EI-03:行高比。
-        if let Some(leaf) = engine.leaf_texts.get(&node)
+        if let Some(leaf) = engine.leaf_text(node)
             && let Some(line_height) = leaf.line_height_px
             && leaf.font_size > 0.0
         {
@@ -330,7 +330,7 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     let mut by_parent: std::collections::BTreeMap<Option<NodeId>, Vec<(NodeId, Rect)>> =
         std::collections::BTreeMap::new();
     for (node, rect) in &interactive {
-        let parent = engine.tree.parent(*node).ok().flatten();
+        let parent = engine.tree().parent(*node).ok().flatten();
         by_parent.entry(parent).or_default().push((*node, *rect));
     }
     for siblings in by_parent.values() {
@@ -390,7 +390,7 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     }
 
     // EI-04:焦点环对比度。
-    if let Some(focus) = engine.ax.focus()
+    if let Some(focus) = engine.focus()
         && let Some(fill) = engine.focus_backdrop(focus)
     {
         let ratio = contrast_ratio(engine.focus_ring_color_for(focus), fill);
@@ -419,12 +419,12 @@ struct Rect {
 
 /// 最近的带色祖先(用于取背景色;文本叶子自身是文字色,须向上找)。
 fn nearest_fill(engine: &FrameEngine, node: NodeId) -> Option<[u8; 4]> {
-    let mut current = engine.tree.parent(node).ok().flatten();
+    let mut current = engine.tree().parent(node).ok().flatten();
     while let Some(parent) = current {
         if let Some(color) = engine.node_color(parent) {
             return Some(color);
         }
-        current = engine.tree.parent(parent).ok().flatten();
+        current = engine.tree().parent(parent).ok().flatten();
     }
     None
 }
@@ -438,9 +438,9 @@ pub fn is_target_role(role: Role) -> bool {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use forma_engine::FrameEngine;
     use forma_kernel::{ReactiveGraph, Role};
-    use forma_layout::{Dimension, LeafText, Size, Style};
+    use forma_layout::{Dimension, Size, Style};
+    use forma_runtime::FrameEngine;
 
     use super::*;
 
@@ -449,13 +449,12 @@ mod tests {
             width: 400.0,
             height: 300.0,
         });
-        let root = engine.tree.create_node();
-        let button = engine.tree.create_node();
+        let root = engine.create_node();
+        let button = engine.create_node();
         engine
-            .tree
             .insert_child(root, button, forma_kernel::InsertPos::Append)
             .unwrap();
-        engine.styles.insert(
+        let _ = engine.set_style(
             root,
             Style {
                 size: Size {
@@ -465,7 +464,7 @@ mod tests {
                 ..Style::default()
             },
         );
-        engine.styles.insert(
+        let _ = engine.set_style(
             button,
             Style {
                 size: Size {
@@ -475,8 +474,8 @@ mod tests {
                 ..Style::default()
             },
         );
-        engine.ax.register(root, Role::Button, "Root").unwrap();
-        engine.ax.register(button, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "Root").unwrap();
+        engine.register_ax(button, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
         (engine, button)
@@ -502,8 +501,8 @@ mod tests {
             width: 400.0,
             height: 300.0,
         });
-        let root = engine.tree.create_node();
-        engine.styles.insert(
+        let root = engine.create_node();
+        let _ = engine.set_style(
             root,
             Style {
                 size: Size {
@@ -513,15 +512,14 @@ mod tests {
                 ..Style::default()
             },
         );
-        engine.ax.register(root, Role::Generic, "画板").unwrap();
+        engine.register_ax(root, Role::Generic, "画板").unwrap();
         let mut buttons = Vec::new();
         for (index, (w, h)) in [(20.0_f32, 20.0_f32), (20.0, 20.0)].into_iter().enumerate() {
-            let b = engine.tree.create_node();
+            let b = engine.create_node();
             engine
-                .tree
                 .insert_child(root, b, forma_kernel::InsertPos::Append)
                 .unwrap();
-            engine.styles.insert(
+            let _ = engine.set_style(
                 b,
                 Style {
                     size: Size {
@@ -532,8 +530,7 @@ mod tests {
                 },
             );
             engine
-                .ax
-                .register(b, Role::Button, format!("按钮{}", index + 1))
+                .register_ax(b, Role::Button, format!("按钮{}", index + 1))
                 .unwrap();
             buttons.push(b);
         }
@@ -549,7 +546,7 @@ mod tests {
 
         // 达标:30×30 无热区扩展,紧邻不相交。
         for (index, b) in buttons.iter().enumerate() {
-            engine.styles.insert(
+            let _ = engine.set_style(
                 *b,
                 Style {
                     size: Size {
@@ -589,27 +586,16 @@ mod tests {
             width: 400.0,
             height: 300.0,
         });
-        let root = engine.tree.create_node();
-        let text = engine.tree.create_node();
+        let root = engine.create_node();
+        let text = engine.create_node();
         engine
-            .tree
             .insert_child(root, text, forma_kernel::InsertPos::Append)
             .unwrap();
-        engine.colors.insert(root, [255, 255, 255, 255]);
-        engine.colors.insert(text, [200, 200, 200, 255]);
-        engine.ax.register(root, Role::Generic, "Card").unwrap();
-        engine.ax.register(text, Role::Text, "muted").unwrap();
-        engine.leaf_texts.insert(
-            text,
-            LeafText {
-                spans: Vec::new(),
-                content: "low".to_owned(),
-                font_size: 14.0,
-                weight: 400,
-                line_height_px: Some(20.0),
-                multiline: false,
-            },
-        );
+        engine.set_color(root, [255, 255, 255, 255]);
+        engine.set_color(text, [200, 200, 200, 255]);
+        engine.register_ax(root, Role::Generic, "Card").unwrap();
+        engine.register_ax(text, Role::Text, "muted").unwrap();
+        engine.set_leaf_text(text, "low".to_owned(), 14.0, 400, Some(20.0));
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
         let report = audit(&engine);
@@ -625,27 +611,16 @@ mod tests {
             width: 400.0,
             height: 300.0,
         });
-        let root = engine.tree.create_node();
-        let text = engine.tree.create_node();
+        let root = engine.create_node();
+        let text = engine.create_node();
         engine
-            .tree
             .insert_child(root, text, forma_kernel::InsertPos::Append)
             .unwrap();
-        engine.colors.insert(root, [255, 255, 255, 255]);
-        engine.colors.insert(text, [24, 24, 27, 255]);
-        engine.ax.register(root, Role::Generic, "Card").unwrap();
-        engine.ax.register(text, Role::Text, "body").unwrap();
-        engine.leaf_texts.insert(
-            text,
-            LeafText {
-                spans: Vec::new(),
-                content: "body".to_owned(),
-                font_size: 14.0,
-                weight: 400,
-                line_height_px: Some(16.0),
-                multiline: false,
-            },
-        );
+        engine.set_color(root, [255, 255, 255, 255]);
+        engine.set_color(text, [24, 24, 27, 255]);
+        engine.register_ax(root, Role::Generic, "Card").unwrap();
+        engine.register_ax(text, Role::Text, "body").unwrap();
+        engine.set_leaf_text(text, "body".to_owned(), 14.0, 400, Some(16.0));
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
         let report = audit(&engine);
@@ -691,27 +666,16 @@ mod tests {
             width: 400.0,
             height: 300.0,
         });
-        let root = engine.tree.create_node();
-        let text = engine.tree.create_node();
+        let root = engine.create_node();
+        let text = engine.create_node();
         engine
-            .tree
             .insert_child(root, text, forma_kernel::InsertPos::Append)
             .unwrap();
-        engine.colors.insert(root, [255, 255, 255, 255]);
-        engine.colors.insert(text, text_color);
-        engine.ax.register(root, Role::Generic, "Card").unwrap();
-        engine.ax.register(text, Role::Text, "body").unwrap();
-        engine.leaf_texts.insert(
-            text,
-            LeafText {
-                spans: Vec::new(),
-                content: "body".to_owned(),
-                font_size,
-                weight: 400,
-                line_height_px: Some(font_size * 1.5),
-                multiline: false,
-            },
-        );
+        engine.set_color(root, [255, 255, 255, 255]);
+        engine.set_color(text, text_color);
+        engine.register_ax(root, Role::Generic, "Card").unwrap();
+        engine.register_ax(text, Role::Text, "body").unwrap();
+        engine.set_leaf_text(text, "body", font_size, 400, Some(font_size * 1.5));
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
         (engine, text)
@@ -778,12 +742,12 @@ mod tests {
     fn text_contrast_is_none_without_text_or_fill() {
         let (mut engine, text) = engine_with_text(14.0, [0, 0, 0, 255]);
         // 祖先失去带色:背景不可知,不参与对比度判定。
-        engine.colors.clear();
-        engine.colors.insert(text, [0, 0, 0, 255]);
+        engine.clear_color(engine.tree().parent(text).unwrap().unwrap());
+        engine.set_color(text, [0, 0, 0, 255]);
         assert!(text_contrast(&engine, text).is_none());
         // 节点没有叶文本:同样不可算。
         let (mut plain_engine, _text) = engine_with_text(14.0, [0, 0, 0, 255]);
-        let fresh = plain_engine.tree.create_node();
+        let fresh = plain_engine.create_node();
         assert!(text_contrast(&plain_engine, fresh).is_none());
     }
 }

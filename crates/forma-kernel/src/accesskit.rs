@@ -81,6 +81,20 @@ impl Role {
                 | Role::Tab
         )
     }
+
+    /// 是否为语义容器角色(`listbox` / `option` / `navigation` / `tab_panel` / `dialog`)。
+    pub fn is_semantic_container(self) -> bool {
+        matches!(
+            self,
+            Role::List | Role::ListItem | Role::Navigation | Role::TabPanel | Role::Dialog
+        )
+    }
+}
+
+/// 语义锚点过滤(core-engine §6.3.1 / AX-M19):交互角色、语义标题或语义容器。
+#[must_use]
+pub fn is_anchor(role: Role) -> bool {
+    role.is_interactive() || role == Role::Heading || role.is_semantic_container()
 }
 
 impl fmt::Display for Role {
@@ -223,121 +237,94 @@ pub struct TreeUpdate {
     pub focus: Option<NodeId>,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum WireVersion {
+    V1 = 1,
+    V2 = 2,
+    V3 = 3,
+}
+
+fn push_node(out: &mut Vec<u8>, node: NodeId) {
+    out.extend_from_slice(&node.index.to_le_bytes());
+    out.extend_from_slice(&node.generation.to_le_bytes());
+}
+
 impl TreeUpdate {
     /// 编码为确定性小端线格式(§5.2 桥接契约载荷;同输入恒同字节,
     /// 无平台差异):v1 布局 = 版本字节 1 + changed 计数 u32 + 节点对
     /// (index u32 + generation u32)* + removed 计数 u32 + 节点对* +
     /// focus 存在字节 u8 + (存在时)节点对。
-    pub fn encode(&self) -> alloc::vec::Vec<u8> {
-        let mut out = alloc::vec::Vec::new();
-        out.push(1);
-        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
-        for node in &self.changed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
-        for node in &self.removed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
-        }
-        match self.focus {
-            None => out.push(0),
-            Some(node) => {
-                out.push(1);
-                out.extend_from_slice(&node.index.to_le_bytes());
-                out.extend_from_slice(&node.generation.to_le_bytes());
-            }
-        }
-        out
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_version(WireVersion::V1, None)
     }
 
     /// 编码为 v2 线格式(ADR-009;v1 的超集):v2 = 版本字节 2 +
     /// 与 v1 同构的头部,但每个 changed 节点对后追加语义载荷——
     /// role u8 + name len u16 + utf8 字节 + states u16 + intent u8。
-    /// removed/focus 仍为纯节点对(注销与焦点无语义载荷)。同输入
-    /// 恒同字节。
-    pub fn encode_v2(&self, tree: &AccessibilityTree) -> alloc::vec::Vec<u8> {
-        let payloads = &tree.entries;
-        let mut out = alloc::vec::Vec::new();
-        out.push(2);
-        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
-        for node in &self.changed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
-            // 载荷缺省视为调用侧违例:跳过该节点会导致消费侧计数失配,
-            // 因此编码端必须拿到完整镜像;这里按契约只写存在条目。
-            if let Some(entry) = payloads.get(node) {
-                out.push(entry.role as u8);
-                let name = entry.name.as_bytes();
-                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                out.extend_from_slice(name);
-                out.extend_from_slice(&entry.states.bits().to_le_bytes());
-                out.push(entry.intent as u8);
-            }
-        }
-        out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
-        for node in &self.removed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
-        }
-        match self.focus {
-            None => out.push(0),
-            Some(node) => {
-                out.push(1);
-                out.extend_from_slice(&node.index.to_le_bytes());
-                out.extend_from_slice(&node.generation.to_le_bytes());
-            }
-        }
-        out
+    /// 缺省载荷的节点会在写入计数字段前被过滤,保证头部与条目数恒一致。
+    pub fn encode_v2(&self, tree: &AccessibilityTree) -> Vec<u8> {
+        self.encode_version(WireVersion::V2, Some(tree))
     }
 
     /// 编码为 v3 线格式(ADR-010;v2 的超集):v3 = 版本字节 3 +
     /// 与 v2 同构的头部与语义载荷,但每个 changed 载荷尾部追加几何
     /// 尾块——存在字节 u8 + (存在时)x/y/width/height 4×f32(左上
-    /// 原点逻辑像素,§5.2 坐标约定)。removed/focus 仍为纯节点对。
-    /// 同输入恒同字节。
-    pub fn encode_v3(&self, tree: &AccessibilityTree) -> alloc::vec::Vec<u8> {
-        let payloads = &tree.entries;
-        let mut out = alloc::vec::Vec::new();
-        out.push(3);
-        out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
-        for node in &self.changed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
-            let entry = payloads.get(node);
-            let Some(entry) = entry else {
-                // 载荷缺省视为调用侧违例(同 encode_v2 契约)。
-                continue;
-            };
-            out.push(entry.role as u8);
-            let name = entry.name.as_bytes();
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(name);
-            out.extend_from_slice(&entry.states.bits().to_le_bytes());
-            out.push(entry.intent as u8);
-            match entry.rect {
-                None => out.push(0),
-                Some(rect) => {
-                    out.push(1);
-                    out.extend_from_slice(&rect.x.to_le_bytes());
-                    out.extend_from_slice(&rect.y.to_le_bytes());
-                    out.extend_from_slice(&rect.width.to_le_bytes());
-                    out.extend_from_slice(&rect.height.to_le_bytes());
+    /// 原点逻辑像素,§5.2 坐标约定)。缺省载荷的节点会在写入计数字段
+    /// 前被过滤,保证头部与条目数恒一致。
+    pub fn encode_v3(&self, tree: &AccessibilityTree) -> Vec<u8> {
+        self.encode_version(WireVersion::V3, Some(tree))
+    }
+
+    fn encode_version(&self, version: WireVersion, tree: Option<&AccessibilityTree>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(version as u8);
+        match (version, tree) {
+            (WireVersion::V1, _) | (_, None) => {
+                out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
+                for &node in &self.changed {
+                    push_node(&mut out, node);
+                }
+            }
+            (WireVersion::V2 | WireVersion::V3, Some(ax)) => {
+                // Filter before writing the length header so count always matches payload entries.
+                let entries: Vec<(NodeId, &AxEntry)> = self
+                    .changed
+                    .iter()
+                    .filter_map(|&node| ax.entries.get(&node).map(|entry| (node, entry)))
+                    .collect();
+                out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                for (node, entry) in entries {
+                    push_node(&mut out, node);
+                    out.push(entry.role as u8);
+                    let name = entry.name.as_bytes();
+                    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(&entry.states.bits().to_le_bytes());
+                    out.push(entry.intent as u8);
+                    if version == WireVersion::V3 {
+                        match entry.rect {
+                            None => out.push(0),
+                            Some(rect) => {
+                                out.push(1);
+                                out.extend_from_slice(&rect.x.to_le_bytes());
+                                out.extend_from_slice(&rect.y.to_le_bytes());
+                                out.extend_from_slice(&rect.width.to_le_bytes());
+                                out.extend_from_slice(&rect.height.to_le_bytes());
+                            }
+                        }
+                    }
                 }
             }
         }
         out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
-        for node in &self.removed {
-            out.extend_from_slice(&node.index.to_le_bytes());
-            out.extend_from_slice(&node.generation.to_le_bytes());
+        for &node in &self.removed {
+            push_node(&mut out, node);
         }
         match self.focus {
             None => out.push(0),
             Some(node) => {
                 out.push(1);
-                out.extend_from_slice(&node.index.to_le_bytes());
-                out.extend_from_slice(&node.generation.to_le_bytes());
+                push_node(&mut out, node);
             }
         }
         out
@@ -576,7 +563,8 @@ impl AccessibilityTree {
         Ok(changed)
     }
 
-    pub(crate) fn each_entry(&self, mut visit: impl FnMut(NodeId, &AxEntry) -> bool) {
+    /// Visit every registered accessibility entry in `NodeId` order; stop when `visit` returns `false`.
+    pub fn each_entry(&self, mut visit: impl FnMut(NodeId, &AxEntry) -> bool) {
         for (node, entry) in &self.entries {
             if !visit(*node, entry) {
                 break;
@@ -1019,6 +1007,30 @@ mod tests {
         assert_eq!(f32::from_le_bytes(tail[5..9].try_into().unwrap()), 2.0);
         assert_eq!(f32::from_le_bytes(tail[9..13].try_into().unwrap()), 3.0);
         assert_eq!(f32::from_le_bytes(tail[13..17].try_into().unwrap()), 4.0);
+    }
+
+    #[test]
+    fn encode_v2_and_v3_keep_header_in_sync_when_payload_missing() {
+        let mut tree = AccessibilityTree::default();
+        let present = nid(1, 0);
+        let missing = nid(2, 0);
+        tree.register(present, Role::Button, "ok").unwrap();
+        let update = TreeUpdate {
+            changed: vec![missing, present],
+            removed: vec![],
+            focus: None,
+        };
+        let v2 = update.encode_v2(&tree);
+        assert_eq!(v2[0], 2);
+        assert_eq!(u32::from_le_bytes(v2[1..5].try_into().unwrap()), 1);
+        // 1(ver) + 4(count) + 8(node) + 1(role) + 2(len) + 2("ok") + 2(states) + 1(intent) + 4(rem) + 1(focus) = 26
+        assert_eq!(v2.len(), 26);
+
+        let v3 = update.encode_v3(&tree);
+        assert_eq!(v3[0], 3);
+        assert_eq!(u32::from_le_bytes(v3[1..5].try_into().unwrap()), 1);
+        // v2 + 1(absent rect marker) = 27
+        assert_eq!(v3.len(), 27);
     }
 
     #[test]

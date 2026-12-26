@@ -11,8 +11,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession, StdioTransport};
-use forma_engine::FrameEngine;
 use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
+use forma_runtime::FrameEngine;
 
 struct NoActions;
 
@@ -31,8 +31,8 @@ fn main() -> std::io::Result<()> {
         width: 320.0,
         height: 240.0,
     });
-    let root = engine.tree.create_node();
-    engine.styles.insert(
+    let root = engine.create_node();
+    let _ = engine.set_style(
         root,
         forma_layout::Style {
             size: forma_layout::Size {
@@ -42,12 +42,11 @@ fn main() -> std::io::Result<()> {
             ..forma_layout::Style::default()
         },
     );
-    let button = engine.tree.create_node();
+    let button = engine.create_node();
     engine
-        .tree
         .insert_child(root, button, InsertPos::Append)
         .expect("demo tree is well-formed");
-    engine.styles.insert(
+    let _ = engine.set_style(
         button,
         forma_layout::Style {
             size: forma_layout::Size {
@@ -58,8 +57,7 @@ fn main() -> std::io::Result<()> {
         },
     );
     engine
-        .ax
-        .register(button, Role::Button, "OK")
+        .register_ax(button, Role::Button, "OK")
         .expect("button is a valid interactive node");
 
     let graph = ReactiveGraph::new();

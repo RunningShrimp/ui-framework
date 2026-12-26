@@ -1,6 +1,10 @@
-# Win32 运行级验证脚本(M7.5-R)。用法:pwsh scripts/check-win32-run.ps1 -TimeoutSec 40
-# 只做可自动化的部分:环境校验 → 快照运行 → PNG 产物校验;交互判据见
-# docs/design/PHASE-5-SHELL-M7.5-WIN32-RUN-CHECKLIST.md。
+﻿# Win32 运行级验证脚本(历史 M7.5-R)。用法:pwsh scripts/check-win32-run.ps1 -TimeoutSec 40
+# 注意(ADR-018 / Stage 5F): 旧 crate `forma-shell-native-win32` 及其 `window` example
+# 已合并为 `forma-platform`(纯 rlib,`crates/forma-platform/src/win32/`);
+# 现行 Windows 11 实时 GUI 验证入口为 `forma-workbench`
+# (`cargo run --release -p forma-workbench --no-default-features -- --platform windows`)。
+# 下方保留历史脚本步骤供追溯,未在无 Win32 example 环境下改动其快照断言。
+# 历史交互判据见 docs/archive/design-phases/PHASE-5-SHELL-M7.5-WIN32-RUN-CHECKLIST.md。
 param([int]$TimeoutSec = 40)
 
 $ErrorActionPreference = 'Stop'

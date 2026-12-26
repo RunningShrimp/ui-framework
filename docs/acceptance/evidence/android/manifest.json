@@ -1,0 +1,192 @@
+{
+  "platform": "android",
+  "status": "GA",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10,
+  "ts_feature_enabled": false,
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "Android 15 (API 35) AVD pixel7_api35",
+  "arch": "aarch64-linux-android (arm64-v8a)",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13) + NDK 27.2.12479018 (aarch64-linux-android24-clang)",
+  "backend": "forma-workbench v2 (M3ExpressivePack / dlp-android-m3e + CpuBackend 540x1200) -> forma-platform::android::AndroidSurface (ANativeWindow/NativeActivity)",
+  "design_language_pack": "M3ExpressivePack (dlp-android-m3e) + DTCG JSON (Sunset Amber)",
+  "display_resolution": "1080x2400",
+  "render_resolution": "540x1200",
+  "aspect_ratio_matched": true,
+  "artifact_name": "libforma_android_e2e.so",
+  "artifact_bytes": 10492296,
+  "artifact_sha256": "ff6dc5cdc1d7c54adca9cd8a2723ffe17af9045b587353eb67019258e49c6fe8",
+  "apk_artifact_name": "forma-e2e.apk",
+  "apk_artifact_bytes": 10518975,
+  "apk_artifact_sha256": "7b6d02e38112ddf027aa1041afe89d30ac030360681d4ad9b0f79dbe6d60b853",
+  "elf_pt_load_align": [
+    "0x4000",
+    "0x4000",
+    "0x4000",
+    "0x4000"
+  ],
+  "elf_16k_aligned": true,
+  "apk_zipalign_16k_verified": true,
+  "apk_signature_verified": true,
+  "cold_start_ms": 758,
+  "instance_ids_observed": [
+    1
+  ],
+  "instance_id_preserved_across_flow": true,
+  "e2e_input_events": 18,
+  "shell_ax_counts": [
+    27,
+    70,
+    27,
+    45,
+    45,
+    45,
+    95,
+    95,
+    95,
+    27
+  ],
+  "tapped_actions": [
+    {
+      "action": "mobile:1",
+      "screen_px": [
+        414,
+        2306
+      ]
+    },
+    {
+      "action": "case:ergonomic-form-card",
+      "screen_px": [
+        540,
+        1118
+      ]
+    },
+    {
+      "action": "mobile:2",
+      "screen_px": [
+        677,
+        2306
+      ]
+    },
+    {
+      "action": "knob:enum:section:1",
+      "screen_px": [
+        210,
+        335
+      ]
+    },
+    {
+      "action": "knob:bool:cloud_sync",
+      "screen_px": [
+        1021,
+        588
+      ]
+    },
+    {
+      "action": "mobile:3",
+      "screen_px": [
+        938,
+        2306
+      ]
+    },
+    {
+      "action": "theme:dark",
+      "screen_px": [
+        175,
+        465
+      ]
+    },
+    {
+      "action": "brand:dtcg",
+      "screen_px": [
+        314,
+        580
+      ]
+    },
+    {
+      "action": "mobile:0",
+      "screen_px": [
+        143,
+        2306
+      ]
+    }
+  ],
+  "pixel_diff": {
+    "before_vs_catalog": {
+      "diff_pixels": 446769,
+      "total_pixels": 2592000,
+      "diff_pct": 17.236
+    },
+    "before_vs_knobs": {
+      "diff_pixels": 220545,
+      "total_pixels": 2592000,
+      "diff_pct": 8.509
+    },
+    "before_vs_after": {
+      "diff_pixels": 2592000,
+      "total_pixels": 2592000,
+      "diff_pct": 100.0
+    },
+    "knobs_vs_after": {
+      "diff_pixels": 2592000,
+      "total_pixels": 2592000,
+      "diff_pct": 100.0
+    }
+  },
+  "files": {
+    "before.png": {
+      "bytes": 180202,
+      "sha256": "0ca6769c1ab5112288cd3f4dd702ec639243cbce0c00b334a2df5e245319e3d9",
+      "width": 1080,
+      "height": 2400
+    },
+    "catalog.png": {
+      "bytes": 279424,
+      "sha256": "81e42749df650ca63a86563ef1eb92d68557b32a7cd8a57a1b470269173225b5",
+      "width": 1080,
+      "height": 2400
+    },
+    "knobs.png": {
+      "bytes": 152975,
+      "sha256": "2a42a3d4476b2aa1802f99843f4031eef5533164a2da1895fc815e8f6a56bd13",
+      "width": 1080,
+      "height": 2400
+    },
+    "after.png": {
+      "bytes": 246487,
+      "sha256": "df65ef78b65765ef3a7bb9c80ca9204b98feec6f5681afa2c7873207b49f41c8",
+      "width": 1080,
+      "height": 2400
+    },
+    "android-e2e.png": {
+      "bytes": 246487,
+      "sha256": "df65ef78b65765ef3a7bb9c80ca9204b98feec6f5681afa2c7873207b49f41c8",
+      "width": 1080,
+      "height": 2400
+    },
+    "ax-tree.json": {
+      "bytes": 11484,
+      "sha256": "dda68380dbabae8eff199ec7430bfb81154fea0bc2b8d322e575bb7adff2d0bb"
+    },
+    "interaction-log.txt": {
+      "bytes": 101178,
+      "sha256": "64f84411b319f33187bdb992ed6fbc68f1cd54091fd312a066d6ddd892946936"
+    },
+    "logcat.txt": {
+      "bytes": 101178,
+      "sha256": "64f84411b319f33187bdb992ed6fbc68f1cd54091fd312a066d6ddd892946936"
+    },
+    "elf-pt-load.txt": {
+      "bytes": 1676,
+      "sha256": "f8b1462c1ff60bdc83be394377de1cab3b2aba8bbd06cf33a421386c5ee820ec"
+    }
+  },
+  "known_issues": [
+    "Built with forma-workbench default-features = false (ts feature disabled); all 12 catalog stories render and the 2 TS stories show static fallback badges/metadata.",
+    "Harmless runtime warning: Looper already prepared for this thread with a different value for LOOPER_PREPARE_ALLOW_NON_CALLBACKS.",
+    "Fresh post-boot Android 15 Dynamic Color overlay can recreate NativeActivity ~1s after sys.boot_completed=1; scripts/check-android-run.sh waits 5s post-boot and verifies window focus before tapping.",
+    "Knobs tab -/+ buttons render as slightly narrow circular pills at 540x1200 mobile M3E styling (readable and tappable)."
+  ],
+  "notes": "Stage 6C-2c live Android 15 (pixel7_api35) real mobile forma-workbench v2 APK verification passed. All 4 ELF PT_LOAD segments aligned to 0x4000 (16 KiB), zipalign -c -P 16 4 passed, apksigner verify passed. 1080x2400 display maps 1:1 to 540x1200 logical render buffer with SafeArea top/bottom and zero stretch. Real adb shell input tap drove all 9 live action_center coordinates across Preview -> Catalog (12 stories) -> Ergonomic Form Card -> Knobs (section=Security, cloud_sync=OFF) -> Addons (Dark + DTCG JSON Sunset Amber) -> Preview with instance_id=1 preserved throughout."
+}

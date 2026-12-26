@@ -1,0 +1,4 @@
+frame1_sha256=58897191a0d935f38923af7abae986d8d0dd62f46faf4f9641f93a8b047b9b48
+frame2_sha256=4ec5868c16affdffdae9a64813b380fd7260a666e126a0162a1354fb4451815d
+router_hash=#case=selection-controls&platform=harmonyos-pc&theme=dark&brand=custom&device=medium&scale=1.00&locale=en-US&overlay=1100&zoom=1.00&pan=0.0,0.0&k.checked=b%3Atrue&k.disabled=b%3Afalse&k.radio_option=e%3A0&k.switch_on=b%3Atrue
+exported=/data/local/tmp/wb-pc2

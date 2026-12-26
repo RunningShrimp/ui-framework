@@ -1,0 +1,17 @@
+{
+  "active_case": "data-table-sortable",
+  "events": [
+    "case:selection-controls (Rust)",
+    "knob:checked=false",
+    "addon:theme=dark",
+    "addon:brand=dtcg",
+    "click:rust(120,120) case=selection-controls count=1",
+    "case:ts-counter (TS)",
+    "click:ts(120,140) case=ts-counter count=1",
+    "case:data-table-sortable (Rust)"
+  ],
+  "instance_id": 1,
+  "interactive_clicks": 1,
+  "router_hash": "#case=data-table-sortable&platform=linux&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=110010&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0",
+  "ts_clicks": 1
+}

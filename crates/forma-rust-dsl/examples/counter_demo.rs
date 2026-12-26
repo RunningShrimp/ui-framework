@@ -8,10 +8,10 @@
 
 use std::path::PathBuf;
 
-use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::{EventType, InputSource, ReactiveGraph, RiskTier};
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
+use forma_runtime::{EngineInput, FrameEngine};
 use forma_rust_dsl::prelude::*;
 
 const VIEWPORT_W: u16 = 480;
@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),
     });
-    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H));
+    engine.set_backend(Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H)));
 
     let graph = ReactiveGraph::new();
     let cx = Scope::new(&graph);
@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // UI-as-API:宿主把 agent_actions 映射为 MCP 工具(此处打印清单)。
-    let root = engine.tree.create_node();
+    let root = engine.create_node();
     let mut mounted = mount(&mut engine, Some(root), &view)?;
     for tool in &mounted.agent_actions {
         println!(
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 首帧布局(命中测试依赖上一帧布局)。
     engine.tick(&graph, root)?;
     let button_layout = engine
-        .cache
+        .cache()
         .final_layout(action.node)
         .ok_or_else(|| std::io::Error::other("按钮未完成布局"))?;
     let click_at = Point {
@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     update(&mut engine, &mut mounted, &updated)?;
     engine.tick(&graph, root)?;
 
-    let pixels = engine.backend.readback_rgba(None)?;
+    let pixels = engine.capture_rgba()?;
     let png = encode_png(&pixels)?;
     let out_dir = PathBuf::from("target/rust-dsl-demo");
     std::fs::create_dir_all(&out_dir)?;

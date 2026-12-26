@@ -1,0 +1,58 @@
+{
+  "platform": "android",
+  "package": "com.formaui.e2e",
+  "activity": "android.app.NativeActivity",
+  "device": "pixel7_api35 (Android 15, API 35, arm64-v8a, 1080x2400, 420dpi)",
+  "inputs_injected": [
+    {
+      "type": "keyevent",
+      "code": 61,
+      "name": "KEYCODE_TAB",
+      "purpose": "focus traversal"
+    },
+    {
+      "type": "tap",
+      "x": 391,
+      "y": 835,
+      "space": "display_px_1080x2400",
+      "purpose": "visual center of blue button (bbox 46..736, 692..979)"
+    },
+    {
+      "type": "tap",
+      "x": 174,
+      "y": 111,
+      "space": "logical_px_480x320",
+      "purpose": "logical center of blue button (bbox 20..327, 92..131)"
+    }
+  ],
+  "pixel_diff": {
+    "before_file": "smoke-before.png",
+    "after_file": "android-e2e.png",
+    "changed_pixels": 34799,
+    "changed_ratio": 0.013426,
+    "changed_bbox_screen_px": [
+      44,
+      686,
+      738,
+      985
+    ],
+    "button_bbox_screen_px": [
+      46,
+      692,
+      736,
+      979
+    ]
+  },
+  "forma_e2e_log_lines": [
+    "12-27 00:11:50.203  3661  3677 I FORMA_E2E: e2e_boot pending-window",
+    "12-27 00:11:50.291  3661  3677 I FORMA_E2E: e2e_display 1080x2400",
+    "12-27 00:11:50.999  3661  3677 I FORMA_E2E: e2e_boot ready",
+    "12-27 00:11:53.143  3661  3677 I FORMA_E2E: e2e_input n=1 [EngineInput { event_type: KeyDown, source: Human, at: Point { x: 0.0, y: 0.0 }, delta: 0.0, key: Some(Tab), shift: false }]",
+    "12-27 00:11:54.261  3661  3677 I FORMA_E2E: e2e_input n=1 [EngineInput { event_type: PointerDown, source: Human, at: Point { x: 391.0, y: 835.0 }, delta: 0.0, key: None, shift: false }]",
+    "12-27 00:11:54.271  3661  3677 I FORMA_E2E: e2e_input n=1 [EngineInput { event_type: PointerUp, source: Human, at: Point { x: 391.0, y: 835.0 }, delta: 0.0, key: None, shift: false }]",
+    "12-27 00:11:55.332  3661  3677 I FORMA_E2E: e2e_input n=1 [EngineInput { event_type: PointerDown, source: Human, at: Point { x: 174.0, y: 111.0 }, delta: 0.0, key: None, shift: false }]",
+    "12-27 00:11:55.342  3661  3677 I FORMA_E2E: e2e_input n=1 [EngineInput { event_type: PointerUp, source: Human, at: Point { x: 174.0, y: 111.0 }, delta: 0.0, key: None, shift: false }]",
+    "12-27 00:12:21.010  3661  3677 I FORMA_E2E: e2e_timeout",
+    "12-27 00:12:21.010  3661  3677 I FORMA_E2E: e2e_exit"
+  ]
+}

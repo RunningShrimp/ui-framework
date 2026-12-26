@@ -21,9 +21,11 @@ pub mod mount;
 pub mod primitives;
 pub mod scope;
 pub mod view;
+pub mod widgets;
 
 pub use mount::{
-    ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, sync_semantics, update,
+    ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, mount_with_style, sync_semantics,
+    unmount, update, update_with_style,
 };
 pub use primitives::{
     ActionBar, AnchoredOverlay, AppScaffold, CollectionView, CommandSurface, DestinationSet,
@@ -32,8 +34,13 @@ pub use primitives::{
 };
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{
-    AgentActionTool, Align, Button, Checkbox, Direction, Element, Input, Justify, Radio, Text,
-    TextKind, View,
+    AgentActionTool, Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify,
+    Radio, Text, TextKind, View,
+};
+pub use widgets::{
+    Accordion, AlertBanner, Badge, BadgeTone, Card, Chip, CodeView, ColorPicker, DataTable,
+    Divider, ModalDialog, Popover, ProgressBar, SearchInput, SegmentedControl, Select, Slider,
+    SplitPane, Tabs, TreeNode, TreeView,
 };
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
@@ -43,11 +50,16 @@ pub mod prelude {
         ModalPresentation, RichEditor, SegmentedSelection, SplitAction, SplitNavigation, Toggle,
         TransientFeedback,
     };
-    pub use super::{
-        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction, Element,
-        Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind, View, bind, mount,
-        sync_semantics, update,
+    pub use super::widgets::{
+        Accordion, AlertBanner, Badge, BadgeTone, Card, Chip, CodeView, ColorPicker, DataTable,
+        Divider, ModalDialog, Popover, ProgressBar, SearchInput, SegmentedControl, Select, Slider,
+        SplitPane, Tabs, TreeNode, TreeView,
     };
-    pub use forma_engine::FrameEngine;
+    pub use super::{
+        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction,
+        EdgeInsets, Element, Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind,
+        View, bind, mount, mount_with_style, sync_semantics, unmount, update, update_with_style,
+    };
     pub use forma_kernel::{FormaError, RiskTier, Role};
+    pub use forma_runtime::FrameEngine;
 }

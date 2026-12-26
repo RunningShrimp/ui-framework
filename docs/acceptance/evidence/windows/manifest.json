@@ -1,0 +1,85 @@
+{
+  "platform": "windows",
+  "status": "GA",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10,
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "Microsoft Windows 11 Pro 10.0.26300.10251 (Build 26300) ARM64",
+  "arch": "aarch64",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13) aarch64-pc-windows-msvc + VS 2022 BuildTools ARM64 (v17.14.46)",
+  "build_flags": "--release -p forma-workbench --no-default-features",
+  "backend": "vello_cpu + win32/StretchDIBits (Per-Monitor V2 DPI)",
+  "bench_backend": "vello_cpu_headless",
+  "artifact_name": "forma-workbench.exe",
+  "artifact_bytes": 10808832,
+  "artifact_sha256": "f9b6bef30b479879abf8710ad4b27885bbcba8ecd0761b2406297b6d06c90081",
+  "rss_bytes": 47411200,
+  "peak_working_set_bytes": 47906816,
+  "private_memory_bytes": 31727616,
+  "cold_start_ms": 6.994834,
+  "perf_file": "perf-runs.json",
+  "smoke_frames": {
+    "frame1_sha256": "aca7cb1b2e3acb15d86941cc3741eca5101832e23b91e8671c9ed894f145433f",
+    "frame2_sha256": "31c5ee95cfd2a7d241e57118093d80955234b5e21ea057c620a9a9f98f47252e"
+  },
+  "pixel_diff": {
+    "before_vs_after_pixels": 666400,
+    "total_pixels": 666400,
+    "percent": 100.0
+  },
+  "files": {
+    "before.png": {
+      "bytes": 188332,
+      "sha256": "ddd3a441e087938b2d352beecebac826d8122b30f8ef748a14756a8e6d2edfa0",
+      "width": 980,
+      "height": 680
+    },
+    "after.png": {
+      "bytes": 215137,
+      "sha256": "45010da208e956d85083e163bce646d64b2de8e34de4d84b1aa4d886344244fd",
+      "width": 980,
+      "height": 680
+    },
+    "workbench-walkthrough.png": {
+      "bytes": 213476,
+      "sha256": "748fc2cd2cb152d667c62611f54722593f8c1ca357a6d40bec5d6d4f364a382c",
+      "width": 980,
+      "height": 680
+    },
+    "workbench-headless.png": {
+      "bytes": 192287,
+      "sha256": "a177691166c9f277c2397e1eba25c6ed144f229e04d4bda82ffea0c0b086b74f",
+      "width": 1120,
+      "height": 700
+    },
+    "smoke-two-frames.png": {
+      "bytes": 94454,
+      "sha256": "5b6439a978ec32bd987136c62f8f494cd4035e52fff497c08508f9fd51e3fed3",
+      "width": 1440,
+      "height": 540
+    },
+    "win32-smoke.png": {
+      "bytes": 201122,
+      "sha256": "a573610656748f67e22cfc74dee41faf35048fa3157a0bdbad1c6c5f2a4b725a",
+      "width": 1024,
+      "height": 768
+    },
+    "ax-tree.json": {
+      "bytes": 28513,
+      "sha256": "5591156c7ebfcc88af4a159a29beed6786008c446bc580c16de0c42078c1e5c5"
+    },
+    "interaction-log.json": {
+      "bytes": 657,
+      "sha256": "75edf291acfcf0d334f25040b775345ef5338f7fe5c18b73f95741d877d5b41d"
+    },
+    "perf-runs.json": {
+      "bytes": 1247,
+      "sha256": "14ed639a942068bf188b6d708f436271a6a2db6952332e63a24808c1b03f852b"
+    }
+  },
+  "missing_evidence": [
+    "multi-window.png"
+  ],
+  "notes": "Live release forma-workbench.exe v2 (built with --release -p forma-workbench --no-default-features, disabling rquickjs-sys/Forma-TS because rquickjs-sys 0.9.0 lacks aarch64-pc-windows-msvc.rs and VM lacks clang) executed cleanly in the interactive Windows 11 Pro ARM64 session via prlctl exec --current-user with FORMA_WIDTH=980 FORMA_HEIGHT=680 (fits cleanly inside 1024x768 desktop with zero clipping, showing full 3-column IDE layout). before.png = Light WindowsFluent2Pack Buttons & Variants (RC=0); after.png = Dark DTCG JSON Sortable DataTable (RC=0); workbench-walkthrough.png = Light WindowsFluent2Pack Ergonomic Form Card (FORMA_SNAPSHOT from live Win32 loop; WorkingSet64=47411200 B, PeakWorkingSet64=47906816 B, PrivateMemorySize64=31727616 B). Headless export verified frame1 != frame2 (12 stories, 10 addons). prlctl capture returned 2388-byte black frames on resume without an open console window, so FORMA_SNAPSHOT captures from the live Win32Surface render loop are stored. Existing perf-runs.json, workbench-headless.png, and win32-smoke.png preserved intact."
+}

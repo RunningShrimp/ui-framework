@@ -5,11 +5,11 @@
 
 use std::path::PathBuf;
 
-use forma_design::{PrimitiveKind, SurfaceRole, TriggerIntent, VisualState, pack};
-use forma_engine::FrameEngine;
+use forma_design::{PrimitiveKind, SurfaceRole, TriggerIntent, VisualState, pack_spec};
 use forma_kernel::{InsertPos, ReactiveGraph};
 use forma_layout::{Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style};
 use forma_render::{CpuBackend, encode_png};
+use forma_runtime::FrameEngine;
 
 const W: u16 = 360;
 const H: u16 = 240;
@@ -26,14 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dlp-android-m3e",
         "dlp-high-contrast",
     ] {
-        let skin = pack(id).ok_or_else(|| format!("missing pack {id}"))?;
+        let skin = pack_spec(id).ok_or_else(|| format!("missing pack {id}"))?;
         let tokens = skin.tokens();
-        let canvas = skin.directive(
+        let canvas = skin.directive_for(
             PrimitiveKind::Surface(SurfaceRole::Canvas),
             VisualState::Rest,
             None,
         );
-        let action = skin.directive(
+        let action = skin.directive_for(
             PrimitiveKind::ActionTrigger,
             VisualState::Rest,
             Some(TriggerIntent::Primary),
@@ -43,11 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             width: f32::from(W),
             height: f32::from(H),
         });
-        engine.backend = Box::new(CpuBackend::new(W, H));
+        engine.set_backend(Box::new(CpuBackend::new(W, H)));
 
-        let root = engine.tree.create_node();
+        let root = engine.create_node();
         let edge = LengthPercentage::length(20.0);
-        engine.styles.insert(
+        let _ = engine.set_style(
             root,
             Style {
                 display: Display::Flex,
@@ -69,13 +69,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Style::default()
             },
         );
-        engine.colors.insert(root, canvas.fill);
+        engine.set_color(root, canvas.fill);
 
-        let title = engine.tree.create_node();
-        engine.tree.insert_child(root, title, InsertPos::Append)?;
+        let title = engine.create_node();
+        engine.insert_child(root, title, InsertPos::Append)?;
         engine.set_leaf_text(
             title,
-            skin.id(),
+            skin.id.clone(),
             f32::from(tokens.type_scale.title),
             600,
             Some(
@@ -83,10 +83,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     / 100.0,
             ),
         );
-        engine.colors.insert(title, tokens.colors.text);
+        engine.set_color(title, tokens.colors.text);
 
-        let desc = engine.tree.create_node();
-        engine.tree.insert_child(root, desc, InsertPos::Append)?;
+        let desc = engine.create_node();
+        engine.insert_child(root, desc, InsertPos::Append)?;
         engine.set_leaf_text(
             desc,
             "同一棵语义树 · 四套皮肤",
@@ -97,11 +97,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     / 100.0,
             ),
         );
-        engine.colors.insert(desc, tokens.colors.text_muted);
+        engine.set_color(desc, tokens.colors.text_muted);
 
-        let button = engine.tree.create_node();
-        engine.tree.insert_child(root, button, InsertPos::Append)?;
-        engine.styles.insert(
+        let button = engine.create_node();
+        engine.insert_child(root, button, InsertPos::Append)?;
+        let _ = engine.set_style(
             button,
             Style {
                 size: Size {
@@ -117,13 +117,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..Style::default()
             },
         );
-        engine.colors.insert(button, action.fill);
-        engine
-            .ax
-            .register(button, forma_kernel::Role::Button, "动作")?;
+        engine.set_color(button, action.fill);
+        engine.register_ax(button, forma_kernel::Role::Button, "动作")?;
 
-        let label = engine.tree.create_node();
-        engine.tree.insert_child(button, label, InsertPos::Append)?;
+        let label = engine.create_node();
+        engine.insert_child(button, label, InsertPos::Append)?;
         engine.set_leaf_text(
             label,
             "主行动",
@@ -131,16 +129,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             400,
             None,
         );
-        engine.colors.insert(label, action.foreground);
-        engine.ax.register(label, forma_kernel::Role::Text, "")?;
+        engine.set_color(label, action.foreground);
+        engine.register_ax(label, forma_kernel::Role::Text, "")?;
 
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root)?;
         engine.tick(&graph, root)?;
 
         let frame = engine
-            .backend
-            .readback_rgba(None)
+            .capture_rgba()
             .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
         let path = out_dir.join(format!("{id}.png"));
         std::fs::write(&path, encode_png(&frame)?)?;

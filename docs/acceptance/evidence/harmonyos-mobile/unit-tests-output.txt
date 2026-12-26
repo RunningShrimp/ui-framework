@@ -1,0 +1,10 @@
+
+running 5 tests
+test keymap::tests::dpad_codes_map_to_arrow_variants ... ok
+test framebuffer::tests::form_factor_capability_profiles_differ_for_mobile_and_pc ... ok
+test framebuffer::tests::harmonyos_stride_copy_writes_expected_pixels ... ok
+test keymap::tests::editing_codes_map_to_tab_enter_space_escape ... ok
+test keymap::tests::unknown_key_maps_to_none_not_escape ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

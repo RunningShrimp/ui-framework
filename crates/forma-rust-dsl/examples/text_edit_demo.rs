@@ -2,11 +2,11 @@
 //!
 //! 输出 `target/text-edit-demo/text-edit-default.png`。
 
-use forma_engine::FrameEngine;
 use forma_kernel::events::Key;
 use forma_kernel::{InsertPos, ReactiveGraph, Role};
 use forma_layout::{Dimension, Size, Style};
 use forma_render::CpuBackend;
+use forma_runtime::FrameEngine;
 
 const WIDTH: u32 = 480;
 const HEIGHT: u32 = 240;
@@ -17,10 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: WIDTH as f32,
         height: HEIGHT as f32,
     });
-    engine.backend = Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16));
+    engine.set_backend(Box::new(CpuBackend::new(WIDTH as u16, HEIGHT as u16)));
 
-    let root = engine.tree.create_node();
-    engine.styles.insert(
+    let root = engine.create_node();
+    let _ = engine.set_style(
         root,
         Style {
             size: Size {
@@ -31,9 +31,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    let text = engine.tree.create_node();
-    engine.tree.insert_child(root, text, InsertPos::Append)?;
-    engine.styles.insert(
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append)?;
+    let _ = engine.set_style(
         text,
         Style {
             size: Size {
@@ -44,9 +44,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     engine.set_leaf_text(text, "你好世界abc 光标移动与选区", 20.0, 400, Some(28.0));
-    engine.colors.insert(text, [24, 24, 27, 255]);
-    engine.ax.register(text, Role::TextInput, "编辑区")?;
-    engine.ax.set_focus(Some(text))?;
+    engine.set_color(text, [24, 24, 27, 255]);
+    engine.register_ax(text, Role::TextInput, "编辑区")?;
+    engine.set_focus(Some(text))?;
     engine.set_text_caret(text, 0);
 
     // 光标右移三个全角字符(各 3 字节):0 → 9。
@@ -61,8 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "frame={} caret={:?} selection={:?}",
         report.frame,
-        engine.caret.get(&text),
-        engine.selection.get(&text)
+        engine.caret(text),
+        engine.text_selection(text)
     );
 
     let pixels = engine.capture_rgba()?;

@@ -1,0 +1,581 @@
+//! 共享渲染辅助模块(SPEC-03-R1.2):消除 `lib.rs`/`gpu.rs`/`gpu_window.rs`
+//! 间的路径转换、圆角夹取、渐变/图片布局、亮度采样与 wgpu 初始化重复代码。
+
+use forma_kernel::{ImageBuffer, ImageFit, LuminanceStats, Paint, PathCommand, Rect, SceneItem};
+use vello_cpu::{
+    kurbo::{Affine, BezPath, Rect as KurboRect, RoundedRect, RoundedRectRadii, Shape},
+    peniko::{Color, ColorStop, Gradient},
+};
+
+/// 内核矩形 → `kurbo::Rect`(设备像素)。
+#[inline]
+pub(crate) fn to_kurbo_rect(rect: Rect) -> KurboRect {
+    KurboRect::new(
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.x + rect.width),
+        f64::from(rect.y + rect.height),
+    )
+}
+
+/// 校验矩形是否有限且面积为正。
+#[inline]
+pub(crate) fn is_valid_rect(rect: Rect) -> bool {
+    rect.x.is_finite()
+        && rect.y.is_finite()
+        && rect.width.is_finite()
+        && rect.height.is_finite()
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
+/// 将四角半径夹取到 `[0, min(w, h) / 2]` 并转换为 `kurbo::RoundedRectRadii`。
+#[inline]
+pub(crate) fn clamped_rrect_radii(rect: Rect, radii: [f32; 4]) -> RoundedRectRadii {
+    let max_r = (rect.width.min(rect.height) * 0.5).max(0.0);
+    let clamp = |r: f32| -> f64 {
+        if r.is_finite() {
+            f64::from(r.clamp(0.0, max_r))
+        } else {
+            0.0
+        }
+    };
+    RoundedRectRadii::new(
+        clamp(radii[0]),
+        clamp(radii[1]),
+        clamp(radii[2]),
+        clamp(radii[3]),
+    )
+}
+
+/// 构造夹取后的 `kurbo::RoundedRect`。
+#[inline]
+pub(crate) fn to_rounded_rect(rect: Rect, radii: [f32; 4]) -> RoundedRect {
+    RoundedRect::from_rect(to_kurbo_rect(rect), clamped_rrect_radii(rect, radii))
+}
+
+/// 构造夹取后的圆角矩形 `BezPath`。
+#[inline]
+pub(crate) fn rounded_rect_path(rect: Rect, radii: [f32; 4]) -> BezPath {
+    to_rounded_rect(rect, radii).to_path(0.1)
+}
+
+/// 任意非零圆角判定。
+#[inline]
+pub(crate) fn has_nonzero_radius(radii: [f32; 4]) -> bool {
+    radii.iter().any(|&r| r.is_finite() && r > 0.0)
+}
+
+/// 将 RGBA8 转为 `peniko::Color`。
+#[inline]
+pub(crate) fn to_color(rgba: [u8; 4]) -> Color {
+    Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+/// `forma_kernel::paint::Path` → `kurbo::BezPath`(CPU/GPU 共用单一转换)。
+pub(crate) fn bez_path_from_commands(path: &forma_kernel::paint::Path) -> BezPath {
+    let mut bez = BezPath::new();
+    for command in &path.commands {
+        match *command {
+            PathCommand::MoveTo(x, y) => {
+                bez.move_to((f64::from(x), f64::from(y)));
+            }
+            PathCommand::LineTo(x, y) => {
+                bez.line_to((f64::from(x), f64::from(y)));
+            }
+            PathCommand::QuadTo(cx, cy, x, y) => {
+                bez.quad_to((f64::from(cx), f64::from(cy)), (f64::from(x), f64::from(y)));
+            }
+            PathCommand::CubicTo(x1, y1, x2, y2, x, y) => {
+                bez.curve_to(
+                    (f64::from(x1), f64::from(y1)),
+                    (f64::from(x2), f64::from(y2)),
+                    (f64::from(x), f64::from(y)),
+                );
+            }
+            PathCommand::Close => bez.close_path(),
+        }
+    }
+    bez
+}
+
+/// 将 `Paint` 的渐变变体转换为 `peniko::Gradient`;实色或无有效色标返回 `None`。
+pub(crate) fn build_peniko_gradient(paint: &Paint) -> Option<Gradient> {
+    let to_stops = |stops: &[(f32, [u8; 4])]| -> Vec<ColorStop> {
+        let mut out: Vec<ColorStop> = stops
+            .iter()
+            .filter(|(offset, _)| offset.is_finite())
+            .map(|&(offset, rgba)| ColorStop {
+                offset: offset.clamp(0.0, 1.0),
+                color: to_color(rgba).into(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        out
+    };
+    match paint {
+        Paint::Solid(_) => None,
+        Paint::LinearGradient { start, end, stops } => {
+            if !start.0.is_finite()
+                || !start.1.is_finite()
+                || !end.0.is_finite()
+                || !end.1.is_finite()
+            {
+                return None;
+            }
+            let cs = to_stops(stops);
+            if cs.is_empty() {
+                return None;
+            }
+            Some(
+                Gradient::new_linear(
+                    (f64::from(start.0), f64::from(start.1)),
+                    (f64::from(end.0), f64::from(end.1)),
+                )
+                .with_stops(cs.as_slice()),
+            )
+        }
+        Paint::RadialGradient {
+            center,
+            radius,
+            stops,
+        } => {
+            if !center.0.is_finite()
+                || !center.1.is_finite()
+                || !radius.is_finite()
+                || *radius <= 0.0
+            {
+                return None;
+            }
+            let cs = to_stops(stops);
+            if cs.is_empty() {
+                return None;
+            }
+            Some(
+                Gradient::new_radial((f64::from(center.0), f64::from(center.1)), *radius)
+                    .with_stops(cs.as_slice()),
+            )
+        }
+    }
+}
+
+/// 校验图片缓冲尺寸与字节长度是否一致且非空。
+#[inline]
+pub(crate) fn is_valid_image(image: &ImageBuffer) -> bool {
+    if image.width == 0 || image.height == 0 {
+        return false;
+    }
+    let expected = usize::try_from(image.width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(image.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .and_then(|px| px.checked_mul(4));
+    expected == Some(image.rgba.len())
+}
+
+/// 计算图片从像素坐标 `(0..img_w, 0..img_h)` 映射到目标矩形的变换。
+///
+/// 返回 `(draw_rect, image_to_dest_affine)`:`Fill` 拉伸填满目标矩形,
+/// `Contain` 居中留白完整容纳,`Cover` 居中覆盖(由调用方以 `dest` 裁剪溢出)。
+pub(crate) fn compute_image_placement(
+    dest: Rect,
+    img_w: u32,
+    img_h: u32,
+    fit: ImageFit,
+) -> Option<(Rect, Affine)> {
+    if !is_valid_rect(dest) || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let dw = f64::from(dest.width);
+    let dh = f64::from(dest.height);
+    let iw = f64::from(img_w);
+    let ih = f64::from(img_h);
+    let (sx, sy, ox, oy, draw_rect) = match fit {
+        ImageFit::Fill => (dw / iw, dh / ih, f64::from(dest.x), f64::from(dest.y), dest),
+        ImageFit::Contain => {
+            let s = (dw / iw).min(dh / ih);
+            let rw = iw * s;
+            let rh = ih * s;
+            let x = f64::from(dest.x) + (dw - rw) * 0.5;
+            let y = f64::from(dest.y) + (dh - rh) * 0.5;
+            (
+                s,
+                s,
+                x,
+                y,
+                Rect {
+                    x: x as f32,
+                    y: y as f32,
+                    width: rw as f32,
+                    height: rh as f32,
+                },
+            )
+        }
+        ImageFit::Cover => {
+            let s = (dw / iw).max(dh / ih);
+            let rw = iw * s;
+            let rh = ih * s;
+            let x = f64::from(dest.x) + (dw - rw) * 0.5;
+            let y = f64::from(dest.y) + (dh - rh) * 0.5;
+            (s, s, x, y, dest)
+        }
+    };
+    let transform = Affine::new([sx, 0.0, 0.0, sy, ox, oy]);
+    Some((draw_rect, transform))
+}
+
+/// 估算阴影渲染矩形(扩散 + 平移)与有效圆角/高斯标准差。
+#[inline]
+pub(crate) fn shadow_geometry(
+    rect: Rect,
+    radii: [f32; 4],
+    blur: f32,
+    spread: f32,
+    offset: (f32, f32),
+) -> Option<(Rect, f64, f32)> {
+    if !is_valid_rect(rect)
+        || !blur.is_finite()
+        || !spread.is_finite()
+        || !offset.0.is_finite()
+        || !offset.1.is_finite()
+    {
+        return None;
+    }
+    let w = rect.width + spread * 2.0;
+    let h = rect.height + spread * 2.0;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let avg_r = (radii[0] + radii[1] + radii[2] + radii[3]) * 0.25;
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let radius = (avg_r + spread).clamp(0.0, max_r);
+    let std_dev = (blur.max(0.0)) * 0.5;
+    Some((
+        Rect {
+            x: rect.x + offset.0 - spread,
+            y: rect.y + offset.1 - spread,
+            width: w,
+            height: h,
+        },
+        f64::from(radius),
+        std_dev,
+    ))
+}
+
+/// 预乘 RGBA8 → 非预乘 RGB8。
+#[inline]
+pub(crate) fn unpremultiply(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
+    if a == 0 {
+        return (0, 0, 0);
+    }
+    if a == 255 {
+        return (r, g, b);
+    }
+    let scale = |c: u8| -> u8 {
+        let v = (u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a);
+        v.min(255) as u8
+    };
+    (scale(r), scale(g), scale(b))
+}
+
+/// sRGB 相对亮度(WCAG 2.x)。
+#[inline]
+pub(crate) fn luminance(r: u8, g: u8, b: u8) -> f32 {
+    let lin = |c: u8| -> f32 {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
+/// 采样非预乘 RGBA8 缓冲中指定区域的亮度均值与对比度(CPU/GPU 共用单一实现)。
+pub(crate) fn sample_luminance_stats_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    region: Rect,
+) -> Option<LuminanceStats> {
+    let x0 = region.x.max(0.0) as u32;
+    let y0 = region.y.max(0.0) as u32;
+    let x1 = ((region.x + region.width).max(0.0) as u32).min(width);
+    let y1 = ((region.y + region.height).max(0.0) as u32).min(height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut sum = 0.0f32;
+    let mut count = 0u32;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let off = ((y * width + x) * 4) as usize;
+            let px = rgba.get(off..off + 4)?;
+            let (r, g, b) = unpremultiply(px[0], px[1], px[2], px[3]);
+            let lum = luminance(r, g, b);
+            sum += lum;
+            count += 1;
+            min = min.min(lum);
+            max = max.max(lum);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let mean = sum / count as f32;
+    let contrast = if max > min {
+        (max + 0.05) / (min + 0.05)
+    } else {
+        1.0
+    };
+    Some(LuminanceStats { mean, contrast })
+}
+
+/// 路径控制点保守包围盒。
+pub(crate) fn path_bounds(path: &forma_kernel::paint::Path) -> Rect {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include = |x: f32, y: f32| {
+        if x < min_x {
+            min_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if x > max_x {
+            max_x = x;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    };
+    for command in &path.commands {
+        match *command {
+            PathCommand::MoveTo(x, y) | PathCommand::LineTo(x, y) => include(x, y),
+            PathCommand::QuadTo(cx, cy, x, y) => {
+                include(cx, cy);
+                include(x, y);
+            }
+            PathCommand::CubicTo(x1, y1, x2, y2, x, y) => {
+                include(x1, y1);
+                include(x2, y2);
+                include(x, y);
+            }
+            PathCommand::Close => {}
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+    }
+    Rect {
+        x: min_x,
+        y: min_y,
+        width: (max_x - min_x).max(0.0),
+        height: (max_y - min_y).max(0.0),
+    }
+}
+
+/// 计算场景项的局部包围盒与可选裁剪矩形。
+pub(crate) fn scene_item_region(item: &SceneItem) -> Option<(Rect, Option<Rect>)> {
+    match item {
+        SceneItem::Rect { rect, clip, .. }
+        | SceneItem::BackdropBlur { rect, clip, .. }
+        | SceneItem::Image { rect, clip, .. } => Some((*rect, *clip)),
+        SceneItem::Path { path, clip, .. } => Some((path_bounds(path), *clip)),
+        SceneItem::RoundedRect {
+            rect, border, clip, ..
+        } => {
+            let pad = border.map_or(0.0, |s| s.width.max(0.0) * 0.5);
+            Some((
+                Rect {
+                    x: rect.x - pad,
+                    y: rect.y - pad,
+                    width: rect.width + pad * 2.0,
+                    height: rect.height + pad * 2.0,
+                },
+                *clip,
+            ))
+        }
+        SceneItem::BoxShadow {
+            rect,
+            blur,
+            spread,
+            offset,
+            clip,
+            ..
+        } => {
+            let pad = blur.max(0.0) * 1.25;
+            let w = (rect.width + spread * 2.0).max(0.0);
+            let h = (rect.height + spread * 2.0).max(0.0);
+            Some((
+                Rect {
+                    x: rect.x + offset.0 - spread - pad,
+                    y: rect.y + offset.1 - spread - pad,
+                    width: w + pad * 2.0,
+                    height: h + pad * 2.0,
+                },
+                *clip,
+            ))
+        }
+        SceneItem::PushLayer { .. } | SceneItem::PopLayer => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU 共享辅助(SPEC-03-R1.2)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu")]
+pub(crate) fn create_wgpu_instance() -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        display: None,
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+    })
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn init_vello_renderer(
+    device: &wgpu::Device,
+    extension: &str,
+) -> Result<vello::Renderer, forma_kernel::FormaError> {
+    vello::Renderer::new(
+        device,
+        vello::RendererOptions {
+            antialiasing_support: vello::AaSupport {
+                area: true,
+                msaa8: false,
+                msaa16: false,
+            },
+            ..vello::RendererOptions::default()
+        },
+    )
+    .map_err(|e| forma_kernel::FormaError::CapabilityDenied {
+        extension: String::from(extension),
+        reason: format!("renderer init failed: {e}"),
+    })
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn create_offscreen_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        // SPEC-03-R1.3 #2: 持久离屏纹理必须包含 COPY_DST 以支持局部脏区写入。
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn create_readback_buffer(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Buffer {
+    let bytes_per_row = (width * 4).next_multiple_of(256);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: u64::from(bytes_per_row) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
+}
+
+/// 将 `Rgba8Unorm` 纹理拷入 `staging` 并同步回读去对齐填充的 RGBA8 像素。
+#[cfg(feature = "gpu")]
+pub(crate) fn readback_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    staging: &wgpu::Buffer,
+    extension: &str,
+) -> Result<Vec<u8>, forma_kernel::FormaError> {
+    use forma_kernel::FormaError;
+    use std::sync::mpsc;
+
+    let bytes_per_row = (width * 4).next_multiple_of(256);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("forma-gpu-readback-copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let (tx, rx) = mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+    rx.recv()
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from(extension),
+            reason: format!("map channel closed: {e}"),
+        })?
+        .map_err(|e| FormaError::CapabilityDenied {
+            extension: String::from(extension),
+            reason: format!("map failed: {e}"),
+        })?;
+
+    // MappedRange 必须在 unmap 之前 drop(wgpu 29 约束)。
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    {
+        let data = staging.slice(..).get_mapped_range();
+        let row_bytes = (width * 4) as usize;
+        for y in 0..height {
+            let start = (y * bytes_per_row) as usize;
+            rgba.extend_from_slice(&data[start..start + row_bytes]);
+        }
+    }
+    staging.unmap();
+    Ok(rgba)
+}

@@ -7,15 +7,16 @@
 //! 确定性约定:时钟只前进(`advance_ns` 饱和递增,永不回退),
 //! 回放按检查点重置由 M2 的 `CheckpointLedger` 负责。
 
+use alloc::rc::Rc;
 use core::cell::Cell;
 
-/// 单调虚拟时钟(纳秒刻度;`Copy` 共享同一 `Cell` 状态)。
+/// 单调虚拟时钟(纳秒刻度;`Clone` 共享同一 `Rc<Cell<u64>>` 状态)。
 ///
 /// 与真实时钟解耦:回放 / 录屏 / CI 无头测试注入相同推进序列即得
 /// 相同结果(core-engine §2 确定性重放)。
 #[derive(Clone, Debug)]
 pub struct VirtualClock {
-    now_ns: Cell<u64>,
+    now_ns: Rc<Cell<u64>>,
 }
 
 impl VirtualClock {
@@ -23,7 +24,7 @@ impl VirtualClock {
     #[must_use]
     pub fn new(start_ns: u64) -> Self {
         Self {
-            now_ns: Cell::new(start_ns),
+            now_ns: Rc::new(Cell::new(start_ns)),
         }
     }
 
@@ -63,6 +64,16 @@ mod tests {
     fn clock_saturates_instead_of_wrapping() {
         let clock = VirtualClock::new(u64::MAX - 10);
         assert_eq!(clock.advance_ns(100), u64::MAX);
+    }
+
+    #[test]
+    fn cloned_clock_shares_state() {
+        let a = VirtualClock::new(10);
+        let b = a.clone();
+        assert_eq!(a.advance_ns(25), 35);
+        assert_eq!(b.now_ns(), 35);
+        assert_eq!(b.advance_ns(15), 50);
+        assert_eq!(a.now_ns(), 50);
     }
 
     #[test]

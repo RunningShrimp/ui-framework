@@ -1,0 +1,58 @@
+{
+  "workload": "collection-view",
+  "backend": "vello_cpu_headless",
+  "items": 1000,
+  "frames_per_run": 24,
+  "runs": [
+    {
+      "run_index": 0,
+      "ttff_ms": 18.777083,
+      "p50_ms": 0.525,
+      "p95_ms": 0.7292919999999999,
+      "p99_ms": 1.221291,
+      "duration_ms": 32.248458,
+      "window_rows": 17
+    },
+    {
+      "run_index": 1,
+      "ttff_ms": 16.928417,
+      "p50_ms": 0.585958,
+      "p95_ms": 0.745625,
+      "p99_ms": 0.7951670000000001,
+      "duration_ms": 31.112292,
+      "window_rows": 17
+    },
+    {
+      "run_index": 2,
+      "ttff_ms": 17.396749999999997,
+      "p50_ms": 0.540875,
+      "p95_ms": 0.7436250000000001,
+      "p99_ms": 0.7951250000000001,
+      "duration_ms": 30.39,
+      "window_rows": 17
+    },
+    {
+      "run_index": 3,
+      "ttff_ms": 17.074083,
+      "p50_ms": 0.516125,
+      "p95_ms": 0.691083,
+      "p99_ms": 0.8620410000000001,
+      "duration_ms": 30.172375000000002,
+      "window_rows": 17
+    },
+    {
+      "run_index": 4,
+      "ttff_ms": 16.002708000000002,
+      "p50_ms": 0.497833,
+      "p95_ms": 0.7048329999999999,
+      "p99_ms": 0.7224170000000001,
+      "duration_ms": 28.21625,
+      "window_rows": 17
+    }
+  ],
+  "p50_ms": 0.523208,
+  "p95_ms": 0.743459,
+  "p99_ms": 0.8620410000000001,
+  "rss_bytes": 10256384,
+  "artifact_bytes": 10691528
+}

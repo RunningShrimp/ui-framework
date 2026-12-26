@@ -1,0 +1,853 @@
+{
+  "node_count": 94,
+  "has_hidden_ime_input": true,
+  "router_hash": "#case=buttons-variants&platform=web&theme=light&brand=native&device=medium&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accent=c%3A3b82f6ff&k.disabled=b%3Afalse&k.label=s%3ASave&k.variant=e%3A0",
+  "nodes": [
+    {
+      "id": "1:0",
+      "role": "navigation",
+      "label": "Workbench Top Bar",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "3:0",
+      "role": "text",
+      "label": "FormaUI Workbench",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "4:0",
+      "role": "group",
+      "label": "web · dlp-web-adaptive",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "5:0",
+      "role": "text",
+      "label": "web · dlp-web-adaptive",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "7:0",
+      "role": "button",
+      "label": "Light",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "8:0",
+      "role": "text",
+      "label": "Light",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "9:0",
+      "role": "button",
+      "label": "NativeFirst",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "10:0",
+      "role": "text",
+      "label": "NativeFirst",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "11:0",
+      "role": "button",
+      "label": "Platform",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "12:0",
+      "role": "text",
+      "label": "Platform",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "13:0",
+      "role": "button",
+      "label": "Palette",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "14:0",
+      "role": "text",
+      "label": "Palette",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "16:0",
+      "role": "navigation",
+      "label": "Catalog Sidebar",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "17:0",
+      "role": "text",
+      "label": "CATALOG (12)",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "18:0",
+      "role": "textbox",
+      "label": "Catalog Search",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "19:0",
+      "role": "text",
+      "label": "⌕",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "20:0",
+      "role": "text",
+      "label": "Search...",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "21:0",
+      "role": "listbox",
+      "label": "Story Catalog",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "22:0",
+      "role": "option",
+      "label": "Forma-Rust",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "23:0",
+      "role": "button",
+      "label": "Toggle Forma-Rust",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "24:0",
+      "role": "text",
+      "label": "▾ ",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "26:0",
+      "role": "text",
+      "label": "Forma-Rust",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "27:0",
+      "role": "option",
+      "label": "Buttons & Variants [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "28:0",
+      "role": "text",
+      "label": "    Buttons & Variants [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "29:0",
+      "role": "option",
+      "label": "Selection Controls [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "30:0",
+      "role": "text",
+      "label": "    Selection Controls [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "31:0",
+      "role": "option",
+      "label": "Slider & TextInput [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "32:0",
+      "role": "text",
+      "label": "    Slider & TextInput [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "33:0",
+      "role": "option",
+      "label": "Modal Dialog [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "34:0",
+      "role": "text",
+      "label": "    Modal Dialog [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "35:0",
+      "role": "option",
+      "label": "Tabs & TreeView [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "36:0",
+      "role": "text",
+      "label": "    Tabs & TreeView [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "37:0",
+      "role": "option",
+      "label": "Collection 10k [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "38:0",
+      "role": "text",
+      "label": "    Collection 10k [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "39:0",
+      "role": "option",
+      "label": "Sortable DataTable [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "40:0",
+      "role": "text",
+      "label": "    Sortable DataTable [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "41:0",
+      "role": "option",
+      "label": "Feedback & Progress [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "42:0",
+      "role": "text",
+      "label": "    Feedback & Progress [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "43:0",
+      "role": "option",
+      "label": "Ergonomic Form Card [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "44:0",
+      "role": "text",
+      "label": "    Ergonomic Form Card [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "45:0",
+      "role": "option",
+      "label": "Adaptive Design Gallery [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "46:0",
+      "role": "text",
+      "label": "    Adaptive Design Gallery [Rust]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "47:0",
+      "role": "option",
+      "label": "Forma-TS (disabled)",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "48:0",
+      "role": "button",
+      "label": "Toggle Forma-TS (disabled)",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "49:0",
+      "role": "text",
+      "label": "▾ ",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "51:0",
+      "role": "text",
+      "label": "Forma-TS (disabled)",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "52:0",
+      "role": "option",
+      "label": "TS Counter [TS]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "53:0",
+      "role": "text",
+      "label": "    TS Counter [TS]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "54:0",
+      "role": "option",
+      "label": "TS Selection Card [TS]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "55:0",
+      "role": "text",
+      "label": "    TS Selection Card [TS]",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "57:0",
+      "role": "group",
+      "label": "Live Preview Stage",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "58:0",
+      "role": "group",
+      "label": "Preview Frame buttons-variants",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "59:0",
+      "role": "group",
+      "label": "Stage Status",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "60:0",
+      "role": "text",
+      "label": "#1 · buttons-variants · 720×540 · 100%",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "62:0",
+      "role": "button",
+      "label": "-",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "63:0",
+      "role": "text",
+      "label": "-",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "64:0",
+      "role": "button",
+      "label": "+",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "65:0",
+      "role": "text",
+      "label": "+",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "66:0",
+      "role": "text",
+      "label": "0R/0TS",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "67:0",
+      "role": "group",
+      "label": "Inspector Panel",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "68:0",
+      "role": "navigation",
+      "label": "Inspector Tabs",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "69:0",
+      "role": "tab",
+      "label": "Knobs",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "70:0",
+      "role": "text",
+      "label": "Knobs",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "71:0",
+      "role": "tab",
+      "label": "Addons",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "72:0",
+      "role": "text",
+      "label": "Addons",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "73:0",
+      "role": "tab",
+      "label": "Tokens",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "74:0",
+      "role": "text",
+      "label": "Tokens",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "75:0",
+      "role": "tab",
+      "label": "Log",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "76:0",
+      "role": "text",
+      "label": "Log",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "79:0",
+      "role": "text",
+      "label": "LIVE KNOBS",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "80:0",
+      "role": "button",
+      "label": "Reset",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "81:0",
+      "role": "text",
+      "label": "Reset",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "83:0",
+      "role": "text",
+      "label": "Primary Label",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "84:0",
+      "role": "textbox",
+      "label": "Primary Label",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "85:0",
+      "role": "text",
+      "label": "Save",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "87:0",
+      "role": "text",
+      "label": "Disabled",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "88:0",
+      "role": "button",
+      "label": "OFF",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "89:0",
+      "role": "text",
+      "label": "OFF",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "91:0",
+      "role": "text",
+      "label": "Accent Swatch",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "93:0",
+      "role": "button",
+      "label": "Swatch 0",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "94:0",
+      "role": "button",
+      "label": "Swatch 1",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "95:0",
+      "role": "button",
+      "label": "Swatch 2",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "96:0",
+      "role": "button",
+      "label": "Swatch 3",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "97:0",
+      "role": "button",
+      "label": "Swatch 4",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "98:0",
+      "role": "button",
+      "label": "Swatch 5",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "100:0",
+      "role": "text",
+      "label": "Default Variant",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "102:0",
+      "role": "button",
+      "label": "Primary",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "103:0",
+      "role": "text",
+      "label": "Primary",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "104:0",
+      "role": "button",
+      "label": "Secondary",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "105:0",
+      "role": "text",
+      "label": "Secondary",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "106:0",
+      "role": "button",
+      "label": "Subtle",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "107:0",
+      "role": "text",
+      "label": "Subtle",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "108:0",
+      "role": "button",
+      "label": "Ghost",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    },
+    {
+      "id": "109:0",
+      "role": "text",
+      "label": "Ghost",
+      "focused": false,
+      "disabled": false,
+      "checked": null,
+      "tabindex": "-1"
+    }
+  ]
+}

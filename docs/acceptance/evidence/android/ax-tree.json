@@ -1,0 +1,633 @@
+{
+  "command_palette_open": false,
+  "layout_mode": "Mobile",
+  "mobile_tab": 0,
+  "preview": {
+    "brand": "dtcg",
+    "case_id": "ergonomic-form-card",
+    "dlp_id": "dlp-android-m3e",
+    "frontend": "Rust",
+    "instance_id": 1,
+    "locale": "en-US",
+    "node_count": 28,
+    "nodes": [
+      {
+        "name": "Accept Terms & Privacy",
+        "rect": [
+          28,
+          166,
+          304,
+          24
+        ],
+        "role": "Checkbox",
+        "states": "AxStates(4)"
+      },
+      {
+        "name": "Accept Terms & Privacy",
+        "rect": [
+          52,
+          168,
+          154,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "All checks passed (PrimaryTrailing order).",
+        "rect": [
+          42,
+          326,
+          280,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Billing",
+        "rect": [
+          158,
+          91,
+          56,
+          25
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Billing",
+        "rect": [
+          168,
+          95,
+          36,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "ButtonOrder: PrimaryTrailing (android)",
+        "rect": [
+          28,
+          406,
+          304,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Cancel",
+        "rect": [
+          192,
+          358,
+          65,
+          39
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Cancel",
+        "rect": [
+          202,
+          368,
+          45,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Display Name",
+        "rect": [
+          28,
+          126,
+          200,
+          32
+        ],
+        "role": "TextInput",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Display Refresh Rate: 60 Hz",
+        "rect": [
+          28,
+          230,
+          304,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Elena Vance",
+        "rect": [
+          36,
+          132,
+          80,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Enable Cloud Sync",
+        "rect": [
+          28,
+          198,
+          304,
+          24
+        ],
+        "role": "Switch",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Enable Cloud Sync",
+        "rect": [
+          72,
+          200,
+          122,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Ergonomic Form Card",
+        "rect": [
+          12,
+          12,
+          207,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Form Section",
+        "rect": [
+          28,
+          89,
+          304,
+          29
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "HorizontalDivider",
+        "rect": [
+          28,
+          287,
+          304,
+          1
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Preferences Card",
+        "rect": [
+          12,
+          73,
+          336,
+          365
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Profile",
+        "rect": [
+          30,
+          91,
+          58,
+          25
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Profile",
+        "rect": [
+          40,
+          95,
+          38,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Ready to Save",
+        "rect": [
+          42,
+          304,
+          280,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Ready to Save: All checks passed (PrimaryTrailing order).",
+        "rect": [
+          28,
+          296,
+          304,
+          55
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Refresh Rate",
+        "rect": [
+          28,
+          255,
+          260,
+          24
+        ],
+        "role": "Slider",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Security",
+        "rect": [
+          100,
+          95,
+          46,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Security",
+        "rect": [
+          90,
+          91,
+          66,
+          25
+        ],
+        "role": "Tab",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Submit",
+        "rect": [
+          265,
+          358,
+          67,
+          39
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Submit",
+        "rect": [
+          275,
+          368,
+          47,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "[dlp-android-m3e · Dark · DTCG JSON · 100% · LTR]",
+        "rect": [
+          12,
+          48,
+          282,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "env:android dark 100% LTR",
+        "rect": [
+          12,
+          446,
+          155,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "platform": "android",
+    "rtl": false,
+    "text_scale": "1.00",
+    "theme": "dark"
+  },
+  "router_hash": "#case=ergonomic-form-card&platform=android&theme=dark&brand=dtcg&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+  "shell": {
+    "height": 1200,
+    "node_count": 27,
+    "nodes": [
+      {
+        "name": "#1 · 0R/0TS · dlp-android-m3e",
+        "rect": [
+          10,
+          1096,
+          168,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          402,
+          1131,
+          134,
+          44
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          447,
+          1145,
+          44,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog",
+        "rect": [
+          139,
+          1131,
+          136,
+          44
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog",
+        "rect": [
+          184,
+          1145,
+          44,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DTCG JSON",
+        "rect": [
+          393,
+          1092,
+          84,
+          24
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DTCG JSON",
+        "rect": [
+          403,
+          1096,
+          64,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          483,
+          1092,
+          47,
+          24
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          493,
+          1096,
+          27,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Ergonomic Form Card",
+        "rect": [
+          10,
+          37,
+          207,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          275,
+          1131,
+          127,
+          44
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          320,
+          1145,
+          36,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Live Preview Stage",
+        "rect": [
+          0,
+          74,
+          540,
+          1008
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Menu",
+        "rect": [
+          472,
+          31,
+          58,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Menu",
+        "rect": [
+          482,
+          41,
+          38,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Mobile Bottom Navigation",
+        "rect": [
+          0,
+          1126,
+          540,
+          54
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Mobile Header",
+        "rect": [
+          0,
+          28,
+          540,
+          46
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Mobile Quick Strip",
+        "rect": [
+          0,
+          1082,
+          540,
+          44
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Preview Frame ergonomic-form-card",
+        "rect": [
+          90,
+          258,
+          360,
+          640
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Preview",
+        "rect": [
+          4,
+          1131,
+          135,
+          44
+        ],
+        "role": "Tab",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Preview",
+        "rect": [
+          49,
+          1145,
+          45,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Safe Area Bottom",
+        "rect": [
+          0,
+          1180,
+          540,
+          20
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Safe Area Top",
+        "rect": [
+          0,
+          0,
+          540,
+          28
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Theme",
+        "rect": [
+          401,
+          31,
+          67,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Theme",
+        "rect": [
+          411,
+          41,
+          47,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "android",
+        "rect": [
+          223,
+          41,
+          60,
+          20
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "android",
+        "rect": [
+          231,
+          43,
+          44,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "width": 540
+  }
+}

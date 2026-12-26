@@ -1,0 +1,175 @@
+//! Canvas2D 呈现后端(`wasm32` 目标)。
+//!
+//! 把 [`PixelBuffer`] 以 `ImageData` 提交到页面 `<canvas>` 的 2D 上下文。
+//! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
+
+use forma_kernel::{FormaError, PixelBuffer, Rect};
+use forma_layout::Size;
+use forma_runtime::WindowId;
+use forma_runtime::present::PresentTarget;
+use wasm_bindgen::{Clamped, JsCast, JsValue};
+use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
+
+/// Web Canvas2D 呈现目标。
+///
+/// 用法:`CanvasTarget::attach("view")?` 绑定页面中 `id="view"` 的画布,
+/// 由宿主按 `backing_size` 设置后备尺寸,再把 `ShellRuntime::present(id, &mut target)`
+/// 接到浏览器 `requestAnimationFrame` 循环。
+pub struct CanvasTarget {
+    canvas: HtmlCanvasElement,
+    ctx: CanvasRenderingContext2d,
+    window: Option<WindowId>,
+}
+
+impl CanvasTarget {
+    /// 绑定页面中的画布元素(`id` 必须在文档中且为 `<canvas>`)。
+    ///
+    /// # Errors
+    /// 无 `window`/`document`、找不到元素、元素不是画布、拿不到 2D 上下文时返回 `JsValue` 错误。
+    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
+        let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| JsValue::from_str("no document"))?;
+        let element = document
+            .get_element_by_id(canvas_id)
+            .ok_or_else(|| JsValue::from_str("canvas not found"))?;
+        let canvas = element
+            .dyn_into::<HtmlCanvasElement>()
+            .map_err(|_| JsValue::from_str("element is not a canvas"))?;
+        let ctx = canvas
+            .get_context("2d")
+            .map_err(|_| JsValue::from_str("get_context failed"))?
+            .ok_or_else(|| JsValue::from_str("no 2d context"))?
+            .dyn_into::<CanvasRenderingContext2d>()
+            .map_err(|_| JsValue::from_str("context is not CanvasRenderingContext2d"))?;
+        Ok(Self {
+            canvas,
+            ctx,
+            window: None,
+        })
+    }
+
+    /// 绑定画布所属窗口;此后不同 `WindowId` 的提交将被显式拒绝。
+    #[must_use]
+    pub fn with_window(mut self, window: WindowId) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    fn validate_window_and_size(
+        &self,
+        window: WindowId,
+        frame: &PixelBuffer,
+    ) -> Result<(), FormaError> {
+        if let Some(bound) = self.window
+            && bound != window
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("CanvasTarget 已绑定窗口 {bound:?},拒绝向不同窗口 {window:?} 提交"),
+            });
+        }
+        if self.canvas.width() != frame.width || self.canvas.height() != frame.height {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("forma-shell-web"),
+                reason: format!(
+                    "canvas {}x{} != frame {}x{}",
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    frame.width,
+                    frame.height
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// 设置画布后备尺寸(设备像素;至少 1)。
+    pub fn set_backing_size(&self, width: u32, height: u32) {
+        self.canvas.set_width(width.max(1));
+        self.canvas.set_height(height.max(1));
+    }
+
+    /// 底层画布元素(宿主可自行挂事件监听)。
+    pub fn canvas(&self) -> &HtmlCanvasElement {
+        &self.canvas
+    }
+}
+
+impl PresentTarget for CanvasTarget {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        if let Some(bound) = self.window
+            && bound != window
+        {
+            return None;
+        }
+        let width = self.canvas.width().clamp(1, u32::from(u16::MAX)) as f32;
+        let height = self.canvas.height().clamp(1, u32::from(u16::MAX)) as f32;
+        Some(Size { width, height })
+    }
+
+    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        self.validate_window_and_size(window, frame)?;
+        self.window = Some(window);
+        let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+            Clamped(frame.rgba.as_slice()),
+            frame.width,
+            frame.height,
+        )
+        .map_err(|_| FormaError::InvalidOperation {
+            reason: String::from("ImageData 创建失败:rgba 长度须为 width*height*4"),
+        })?;
+        self.ctx
+            .put_image_data(&image, 0.0, 0.0)
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("putImageData 失败"),
+            })?;
+        Ok(())
+    }
+
+    fn present_damaged(
+        &mut self,
+        window: WindowId,
+        frame: &PixelBuffer,
+        damage: &[Rect],
+    ) -> Result<(), FormaError> {
+        self.validate_window_and_size(window, frame)?;
+        self.window = Some(window);
+        if damage.is_empty() {
+            return self.present(window, frame);
+        }
+        let width = usize::try_from(frame.width).unwrap_or(0);
+        let height = usize::try_from(frame.height).unwrap_or(0);
+        for rect in damage {
+            let x0 = (rect.x.max(0.0) as usize).min(width);
+            let y0 = (rect.y.max(0.0) as usize).min(height);
+            let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
+            let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let rw = x1 - x0;
+            let rh = y1 - y0;
+            let mut region = Vec::with_capacity(rw * rh * 4);
+            for y in y0..y1 {
+                let start = (y * width + x0) * 4;
+                let end = (y * width + x1) * 4;
+                region.extend_from_slice(&frame.rgba[start..end]);
+            }
+            let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                Clamped(region.as_slice()),
+                rw as u32,
+                rh as u32,
+            )
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("ImageData 创建失败(脏区)"),
+            })?;
+            self.ctx
+                .put_image_data(&image, x0 as f64, y0 as f64)
+                .map_err(|_| FormaError::InvalidOperation {
+                    reason: String::from("putImageData(脏区)失败"),
+                })?;
+        }
+        Ok(())
+    }
+}

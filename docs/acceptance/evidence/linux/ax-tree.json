@@ -1,0 +1,1612 @@
+{
+  "command_palette_open": false,
+  "layout_mode": "Desktop",
+  "mobile_tab": 0,
+  "preview": {
+    "brand": "dtcg",
+    "case_id": "data-table-sortable",
+    "dlp_id": "dlp-gnome-adwaita",
+    "frontend": "Rust",
+    "instance_id": 1,
+    "locale": "en-US",
+    "node_count": 55,
+    "nodes": [
+      {
+        "name": "0.9ms",
+        "rect": [
+          529,
+          368,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "1.2ms",
+        "rect": [
+          529,
+          188,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "1.4ms",
+        "rect": [
+          529,
+          152,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "1.5ms",
+        "rect": [
+          529,
+          332,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "1.8ms",
+        "rect": [
+          529,
+          296,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "2.1ms",
+        "rect": [
+          529,
+          224,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "2.4ms",
+        "rect": [
+          529,
+          260,
+          35,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "7 GA",
+        "rect": [
+          106,
+          76,
+          27,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "7 GA",
+        "rect": [
+          98,
+          74,
+          43,
+          21
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "7 rows",
+        "rect": [
+          36,
+          74,
+          54,
+          21
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "7 rows",
+        "rect": [
+          44,
+          76,
+          38,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "ASC",
+        "rect": [
+          149,
+          74,
+          39,
+          21
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "ASC",
+        "rect": [
+          157,
+          76,
+          23,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Accordion HarmonyOS GA 1.4ms",
+        "rect": [
+          36,
+          142,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Accordion",
+        "rect": [
+          46,
+          152,
+          58,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Android",
+        "rect": [
+          207,
+          296,
+          46,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Button macOS GA 1.2ms",
+        "rect": [
+          36,
+          178,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Button",
+        "rect": [
+          46,
+          188,
+          40,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Card Web GA 2.1ms",
+        "rect": [
+          36,
+          214,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Card",
+        "rect": [
+          46,
+          224,
+          28,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Click any column header to toggle sort order.",
+        "rect": [
+          36,
+          404,
+          644,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Component ↑",
+        "rect": [
+          46,
+          115,
+          83,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DataTable Windows GA 2.4ms",
+        "rect": [
+          36,
+          250,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DataTable",
+        "rect": [
+          46,
+          260,
+          58,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          152,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          188,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          224,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          260,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          296,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          332,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "GA",
+        "rect": [
+          368,
+          368,
+          18,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "HarmonyOS",
+        "rect": [
+          207,
+          152,
+          70,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "HorizontalDivider",
+        "rect": [
+          36,
+          141,
+          644,
+          1
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Latency",
+        "rect": [
+          529,
+          115,
+          45,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Linux",
+        "rect": [
+          207,
+          368,
+          32,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform",
+        "rect": [
+          207,
+          115,
+          50,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Runtime Benchmarks",
+        "rect": [
+          36,
+          105,
+          644,
+          289
+        ],
+        "role": "List",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Slider Android GA 1.8ms",
+        "rect": [
+          36,
+          286,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Slider",
+        "rect": [
+          46,
+          296,
+          33,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Component",
+        "rect": [
+          36,
+          107,
+          161,
+          33
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Latency",
+        "rect": [
+          519,
+          107,
+          161,
+          33
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Platform",
+        "rect": [
+          197,
+          107,
+          161,
+          33
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Status",
+        "rect": [
+          358,
+          107,
+          161,
+          33
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sortable DataTable",
+        "rect": [
+          18,
+          18,
+          179,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Status",
+        "rect": [
+          368,
+          115,
+          37,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TabBar iOS GA 1.5ms",
+        "rect": [
+          36,
+          322,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TabBar",
+        "rect": [
+          46,
+          332,
+          41,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Toggle Linux GA 0.9ms",
+        "rect": [
+          36,
+          358,
+          644,
+          36
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Toggle",
+        "rect": [
+          46,
+          368,
+          39,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Web",
+        "rect": [
+          207,
+          224,
+          27,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Windows",
+        "rect": [
+          207,
+          260,
+          53,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "[dlp-gnome-adwaita · Dark · DTCG JSON · 100% · LTR]",
+        "rect": [
+          205,
+          24,
+          296,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "env:linux dark 100% LTR",
+        "rect": [
+          18,
+          449,
+          138,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "iOS",
+        "rect": [
+          207,
+          332,
+          21,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "macOS",
+        "rect": [
+          207,
+          188,
+          41,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "platform": "linux",
+    "rtl": false,
+    "text_scale": "1.00",
+    "theme": "dark"
+  },
+  "router_hash": "#case=data-table-sortable&platform=linux&theme=dark&brand=dtcg&device=medium&scale=1.00&locale=en-US&overlay=110010&align=center&zoom=1.00&pan=0.0,0.0&k.compact=b%3Afalse&k.filter=s%3A&k.sort_asc=b%3Atrue&k.sort_col=e%3A0",
+  "shell": {
+    "height": 700,
+    "node_count": 89,
+    "nodes": [
+      {
+        "name": "    Adaptive Design Gallery [Rust]",
+        "rect": [
+          14,
+          423,
+          215,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Buttons & Variants [Rust]",
+        "rect": [
+          14,
+          157,
+          181,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Collection 10k [Rust]",
+        "rect": [
+          14,
+          305,
+          150,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Ergonomic Form Card [Rust]",
+        "rect": [
+          14,
+          393,
+          202,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Feedback & Progress [Rust]",
+        "rect": [
+          14,
+          364,
+          196,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Modal Dialog [Rust]",
+        "rect": [
+          14,
+          245,
+          145,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Selection Controls [Rust]",
+        "rect": [
+          14,
+          186,
+          177,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Slider & TextInput [Rust]",
+        "rect": [
+          14,
+          216,
+          175,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Sortable DataTable [Rust]",
+        "rect": [
+          14,
+          334,
+          182,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    TS Counter [TS]",
+        "rect": [
+          14,
+          482,
+          117,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    TS Selection Card [TS]",
+        "rect": [
+          14,
+          512,
+          158,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "    Tabs & TreeView [Rust]",
+        "rect": [
+          14,
+          275,
+          164,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "#1 · data-table-sortable · 720×540 · 100%",
+        "rect": [
+          254,
+          670,
+          231,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "(empty)",
+        "rect": [
+          838,
+          310,
+          45,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "+",
+        "rect": [
+          747,
+          670,
+          7,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "-",
+        "rect": [
+          715,
+          670,
+          5,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "1R/1TS",
+        "rect": [
+          771,
+          670,
+          39,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Adaptive Design Gallery [Rust]",
+        "rect": [
+          10,
+          419,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          889,
+          56,
+          62,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Addons",
+        "rect": [
+          895,
+          62,
+          50,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Buttons & Variants [Rust]",
+        "rect": [
+          10,
+          153,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "CATALOG (12)",
+        "rect": [
+          10,
+          56,
+          224,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog Search",
+        "rect": [
+          10,
+          81,
+          220,
+          34
+        ],
+        "role": "TextInput",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Catalog Sidebar",
+        "rect": [
+          0,
+          46,
+          244,
+          654
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Collection 10k [Rust]",
+        "rect": [
+          10,
+          301,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Compact Rows",
+        "rect": [
+          830,
+          146,
+          85,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Component",
+        "rect": [
+          830,
+          193,
+          88,
+          25
+        ],
+        "role": "Button",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Component",
+        "rect": [
+          840,
+          197,
+          68,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DTCG JSON",
+        "rect": [
+          854,
+          3,
+          93,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "DTCG JSON",
+        "rect": [
+          864,
+          13,
+          73,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          795,
+          3,
+          53,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Dark",
+        "rect": [
+          805,
+          13,
+          33,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Ergonomic Form Card [Rust]",
+        "rect": [
+          10,
+          389,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Feedback & Progress [Rust]",
+        "rect": [
+          10,
+          360,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Forma-Rust",
+        "rect": [
+          10,
+          123,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(8)"
+      },
+      {
+        "name": "Forma-Rust",
+        "rect": [
+          26,
+          127,
+          77,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Forma-TS",
+        "rect": [
+          10,
+          449,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(8)"
+      },
+      {
+        "name": "Forma-TS",
+        "rect": [
+          26,
+          453,
+          62,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "FormaUI Workbench",
+        "rect": [
+          10,
+          9,
+          196,
+          28
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Inspector Panel",
+        "rect": [
+          820,
+          46,
+          300,
+          654
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Inspector Tabs",
+        "rect": [
+          830,
+          56,
+          280,
+          32
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          830,
+          56,
+          55,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Knobs",
+        "rect": [
+          836,
+          62,
+          43,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "LIVE KNOBS",
+        "rect": [
+          830,
+          107,
+          69,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Latency",
+        "rect": [
+          830,
+          222,
+          65,
+          25
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Latency",
+        "rect": [
+          840,
+          226,
+          45,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Live Preview Stage",
+        "rect": [
+          244,
+          46,
+          576,
+          610
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Log",
+        "rect": [
+          1019,
+          56,
+          37,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Log",
+        "rect": [
+          1025,
+          62,
+          25,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Modal Dialog [Rust]",
+        "rect": [
+          10,
+          241,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "OFF",
+        "rect": [
+          1068,
+          142,
+          42,
+          24
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "OFF",
+        "rect": [
+          1078,
+          146,
+          22,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "ON",
+        "rect": [
+          1071,
+          253,
+          39,
+          25
+        ],
+        "role": "Button",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "ON",
+        "rect": [
+          1081,
+          257,
+          19,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Palette",
+        "rect": [
+          1038,
+          3,
+          66,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Palette",
+        "rect": [
+          1048,
+          13,
+          46,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform",
+        "rect": [
+          922,
+          193,
+          69,
+          25
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform",
+        "rect": [
+          932,
+          197,
+          49,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform",
+        "rect": [
+          953,
+          3,
+          79,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Platform",
+        "rect": [
+          963,
+          13,
+          59,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Preview Frame data-table-sortable",
+        "rect": [
+          256,
+          144,
+          552,
+          414
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Reset",
+        "rect": [
+          1053,
+          96,
+          57,
+          40
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Reset",
+        "rect": [
+          1063,
+          106,
+          37,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Row Filter",
+        "rect": [
+          830,
+          284,
+          280,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Row Filter",
+        "rect": [
+          830,
+          305,
+          280,
+          27
+        ],
+        "role": "TextInput",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Search...",
+        "rect": [
+          18,
+          88,
+          57,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Selection Controls [Rust]",
+        "rect": [
+          10,
+          182,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Slider & TextInput [Rust]",
+        "rect": [
+          10,
+          212,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Ascending",
+        "rect": [
+          830,
+          257,
+          86,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sort Column",
+        "rect": [
+          830,
+          172,
+          280,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Sortable DataTable [Rust]",
+        "rect": [
+          10,
+          330,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(16)"
+      },
+      {
+        "name": "Stage Status",
+        "rect": [
+          244,
+          656,
+          576,
+          44
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Status",
+        "rect": [
+          1005,
+          197,
+          37,
+          17
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Status",
+        "rect": [
+          995,
+          193,
+          57,
+          25
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Story Catalog",
+        "rect": [
+          10,
+          123,
+          224,
+          412
+        ],
+        "role": "List",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TS Counter [TS]",
+        "rect": [
+          10,
+          478,
+          224,
+          28
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "TS Selection Card [TS]",
+        "rect": [
+          10,
+          508,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tabs & TreeView [Rust]",
+        "rect": [
+          10,
+          271,
+          224,
+          27
+        ],
+        "role": "ListItem",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Toggle Forma-Rust",
+        "rect": [
+          14,
+          127,
+          12,
+          19
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Toggle Forma-TS",
+        "rect": [
+          14,
+          453,
+          12,
+          20
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tokens",
+        "rect": [
+          955,
+          56,
+          60,
+          32
+        ],
+        "role": "Tab",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Tokens",
+        "rect": [
+          961,
+          62,
+          48,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Workbench Top Bar",
+        "rect": [
+          0,
+          0,
+          1120,
+          46
+        ],
+        "role": "Navigation",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Zoom In",
+        "rect": [
+          737,
+          665,
+          28,
+          26
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "Zoom Out",
+        "rect": [
+          703,
+          665,
+          28,
+          26
+        ],
+        "role": "Button",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "linux · dlp-gnome-adwaita",
+        "rect": [
+          214,
+          13,
+          163,
+          20
+        ],
+        "role": "Generic",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "linux · dlp-gnome-adwaita",
+        "rect": [
+          222,
+          15,
+          147,
+          16
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "v ",
+        "rect": [
+          14,
+          127,
+          12,
+          19
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      },
+      {
+        "name": "v ",
+        "rect": [
+          14,
+          453,
+          12,
+          20
+        ],
+        "role": "Text",
+        "states": "AxStates(0)"
+      }
+    ],
+    "width": 1120
+  }
+}

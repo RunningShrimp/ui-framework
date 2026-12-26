@@ -12,45 +12,20 @@
 //! - 30 秒无关闭则自动退出。非 macOS 目标编译为显式 unavailable
 //!   (其余平台窗口宿主不在本里程碑范围,不伪造运行级证据)。
 
-#![allow(clippy::expect_used)]
+#[cfg(target_os = "macos")]
+mod common;
 
-use std::path::Path;
-
+#[cfg(not(target_os = "macos"))]
 fn main() -> Result<(), forma_kernel::FormaError> {
-    if cfg!(target_os = "macos") {
-        run_window()
-    } else {
-        Err(forma_kernel::FormaError::InvalidOperation {
-            reason: "window_demo 需要 target_os = macos(其余平台窗口宿主未实现)".to_owned(),
-        })
-    }
+    Err(forma_kernel::FormaError::InvalidOperation {
+        reason: "window_demo 需要 target_os = macos(其余平台窗口宿主未实现)".to_owned(),
+    })
 }
 
-/// 剥除 TypeScript 类型(oxc parser → typescript transform → codegen;与
-/// ts_demo.rs 同链路,示例间不共享代码故就地复制)。
-fn strip_typescript(filename: &str, source: &str) -> Result<String, String> {
-    let allocator = oxc_allocator::Allocator::default();
-    let source_type = oxc_span::SourceType::ts();
-    let mut parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
-    if !parsed.errors.is_empty() {
-        return Err(format!("parse: {}", parsed.errors[0]));
-    }
-    let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
-    let transformed = oxc_transformer::Transformer::new(
-        &allocator,
-        Path::new(filename),
-        &oxc_transformer::TransformOptions::default(),
-    )
-    .build_with_scoping(semantic.semantic.into_scoping(), &mut parsed.program);
-    if !transformed.errors.is_empty() {
-        return Err(format!("transform: {}", transformed.errors[0]));
-    }
-    Ok(oxc_codegen::Codegen::new().build(&parsed.program).code)
-}
-
+#[cfg(target_os = "macos")]
 /// 合成键输入(运行级取证用;正常交互由 NSWindow 真实事件驱动)。
-fn key_input(key: forma_kernel::Key) -> forma_engine::EngineInput {
-    forma_engine::EngineInput {
+fn key_input(key: forma_kernel::Key) -> forma_runtime::EngineInput {
+    forma_runtime::EngineInput {
         event_type: forma_kernel::EventType::KeyDown,
         source: forma_kernel::InputSource::Human,
         at: forma_layout::Point { x: 0.0, y: 0.0 },
@@ -60,24 +35,21 @@ fn key_input(key: forma_kernel::Key) -> forma_engine::EngineInput {
     }
 }
 
-fn flush_script() -> &'static str {
-    "globalThis.__formaFlush && globalThis.__formaFlush();"
-}
-
 #[cfg(target_os = "macos")]
-fn run_window() -> Result<(), forma_kernel::FormaError> {
+fn main() -> Result<(), forma_kernel::FormaError> {
     use std::time::{Duration, Instant};
 
+    use forma_platform::macos::{MacSurface, POLL_INTERVAL};
     use forma_render::encode_png;
+    use forma_runtime::native::input_event;
+    use forma_runtime::{Surface, WindowSpec, apply_event};
     use forma_runtime_ts::TsRuntime;
-    use forma_shell::{Surface, WindowSpec, apply_event};
-    use forma_shell_native::input_event;
-    use forma_shell_native_macos::{MacSurface, POLL_INTERVAL};
 
+    const FLUSH: &str = "globalThis.__formaFlush && globalThis.__formaFlush();";
     const WIDTH: u16 = 480;
     const HEIGHT: u16 = 320;
 
-    let mtm = forma_shell_native_macos::MainThreadMarker::new().ok_or_else(|| {
+    let mtm = forma_platform::macos::MainThreadMarker::new().ok_or_else(|| {
         forma_kernel::FormaError::InvalidOperation {
             reason: "必须在主线程运行".to_owned(),
         }
@@ -95,7 +67,7 @@ fn run_window() -> Result<(), forma_kernel::FormaError> {
             reason: format!("读取 {}: {err}", ts_path.display()),
         }
     })?;
-    let js = strip_typescript("main.ts", &source)
+    let js = common::strip_typescript("main.ts", &source)
         .map_err(|err| forma_kernel::FormaError::InvalidOperation { reason: err })?;
     runtime.eval(&js)?;
 
@@ -104,7 +76,7 @@ fn run_window() -> Result<(), forma_kernel::FormaError> {
         u32::from(WIDTH),
         u32::from(HEIGHT),
     ))?;
-    runtime.eval(flush_script())?;
+    runtime.eval(FLUSH)?;
 
     let e2e = std::env::var_os("FORMA_E2E").is_some();
     if e2e {
@@ -117,7 +89,7 @@ fn run_window() -> Result<(), forma_kernel::FormaError> {
         // 第二轮:TS flush 消费动作 → 状态变更 → 像素差异;断言在 JS 侧复述。
         let before = runtime.render()?;
         runtime.tick_with_inputs(&[key_input(forma_kernel::Key::Enter)])?;
-        runtime.eval(flush_script())?;
+        runtime.eval(FLUSH)?;
         runtime.eval(
             "if (app.state.count.get() !== 1) throw new Error('count=' + app.state.count.get());",
         )?;
@@ -148,15 +120,15 @@ fn run_window() -> Result<(), forma_kernel::FormaError> {
         if !inputs.is_empty() {
             runtime.tick_with_inputs(&inputs)?;
         }
-        runtime.eval(flush_script())?;
+        runtime.eval(FLUSH)?;
         let frame = runtime.render()?;
         if snapshot_wanted && !snapshot_saved {
             std::fs::write("target/ts-window-frame.png", encode_png(&frame)?).ok();
             snapshot_saved = true;
         }
         // PresentTarget 直提交(尺寸契约:窗口逻辑尺寸 == 帧尺寸,无缩放)。
-        use forma_shell::PresentTarget;
-        surface.present(&frame)?;
+        use forma_runtime::PresentTarget;
+        surface.present(id, &frame)?;
         if started.elapsed() > Duration::from_secs(30) {
             break;
         }

@@ -10,25 +10,24 @@
 # 明确排除:
 #   - forma-runtime-ts:rquickjs-sys 需目标平台的 C 工具链(mingw/NDK),由原生 CI 矩阵覆盖;
 #   - forma-shell-web-demo:仅 wasm32;
-#   - forma-shell-native-macos:非 macOS 目标编译为空壳(cfg 门控),无需交叉检查。
+#   - forma-platform(macos 模块):非 macOS 目标编译为空壳(cfg 门控);
 #
-# 说明:forma-shell-native-win32 在非 Windows 目标编译为空壳,列在 Windows 目标下检查;
-# 真正平台代码由 windows-gnu 目标类型检查覆盖。M7.7 三壳同理:iOS/鸿蒙在各自目标下
-# 编译真身;Linux 桌面的 gtk-ffi 类型检查需原生 Linux 环境(podman rust:trixie):
-# forma-shell→forma-text→parley→fontique 在 linux-gnu 目标拉 fontconfig-sys,其
+# 说明:forma-platform 按目标 OS 编译真身(其余平台为空壳);
+# Linux 桌面的 gtk-ffi 类型检查需原生 Linux 环境(podman rust:trixie):
+# forma-runtime→forma-text→parley→fontique 在 linux-gnu 目标拉 fontconfig-sys,其
 # build.rs 拒绝 mac 宿主交叉编译(pkg-config 无 sysroot),只能在容器内跑;
 # podman 缺席时显式 SKIP 并告警。
 set -euo pipefail
 
 CRATES=(
   forma-kernel forma-layout forma-text forma-design forma-render
-  forma-engine forma-shell forma-shell-native forma-ax forma-parity forma-shell-web forma-harness forma-cli
+  forma-runtime forma-platform forma-ax forma-parity forma-cli
 )
-WINDOWS_EXTRA=(forma-shell-native-win32)
-ANDROID_EXTRA=(forma-shell-native-android)
-IOS_EXTRA=(forma-shell-native-ios)
-OHOS_EXTRA=(forma-shell-native-harmonyos)
-LINUX_EXTRA=(forma-shell-native-linux)
+WINDOWS_EXTRA=()
+ANDROID_EXTRA=()
+IOS_EXTRA=(forma-platform)
+OHOS_EXTRA=(forma-platform)
+LINUX_EXTRA=(forma-platform)
 TARGETS=(x86_64-pc-windows-gnu aarch64-linux-android)
 SLOTS=0
 

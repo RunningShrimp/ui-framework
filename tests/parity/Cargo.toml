@@ -1,0 +1,21 @@
+[package]
+name = "forma-parity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "双前端对拍:Forma-TS 与 Forma-Rust 声明/补丁/渲染一致性的清单式测试"
+publish = false
+
+[lib]
+doctest = false
+
+[dev-dependencies]
+forma-ax = { path = "../../crates/forma-ax" }
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-layout = { path = "../../crates/forma-layout" }
+forma-text = { path = "../../crates/forma-text" }
+forma-runtime = { path = "../../crates/forma-runtime" }
+forma-render = { path = "../../crates/forma-render" }
+forma-design = { path = "../../crates/forma-design" }
+forma-runtime-ts = { path = "../../crates/forma-runtime-ts" }
+forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }

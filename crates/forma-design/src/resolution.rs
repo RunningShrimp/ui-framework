@@ -11,9 +11,9 @@
 //! [`MaterialTier`],解析函数只吃档位,所以两条路径得到同一份令牌。
 
 use crate::dlp::{DesignLanguagePack, HighContrastPack, Tokens};
-use crate::primitives::{MaterialTier, SurfaceRole};
+use crate::primitives::MaterialTier;
 use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
-use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet};
+use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet, SurfaceRole};
 
 /// 把令牌表的十个颜色字段投影成内核的解析令牌集(描边宽度为 0)。
 #[must_use]
@@ -52,10 +52,48 @@ pub fn material_tier(env: &AdaptiveEnvironment) -> MaterialTier {
     MaterialTier::Full
 }
 
+/// 将材质档位投影到最小内核环境(供统一 `DesignLanguagePack` 契约调用)。
+fn env_for_tier(tier: MaterialTier) -> AdaptiveEnvironment {
+    match tier {
+        MaterialTier::HighContrast => AdaptiveEnvironment {
+            contrast_mode: ContrastMode::High,
+            ..AdaptiveEnvironment::default()
+        },
+        MaterialTier::Solid => AdaptiveEnvironment {
+            glass_opacity: 0.0,
+            ..AdaptiveEnvironment::default()
+        },
+        MaterialTier::Full | MaterialTier::Balanced => AdaptiveEnvironment::default(),
+    }
+}
+
 /// 按材质档位解析包的令牌集(规范 §6.2 降级底线)。
 #[must_use]
 pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> ResolvedTokenSet {
-    resolve_tokens_from(&pack.tokens(), tier)
+    let raw = pack.resolve_tokens(&env_for_tier(tier));
+    match tier {
+        MaterialTier::HighContrast => {
+            let system = HighContrastPack.tokens();
+            let mut resolved = tokens_to_resolved(&system);
+            resolved.surface_border_width = system.border_width.max(2);
+            enforce_level3(resolved)
+        }
+        MaterialTier::Solid => {
+            let mut colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
+            for role in ColorRole::ALL {
+                let mut rgba = raw.get(role);
+                if matches!(
+                    role,
+                    ColorRole::Background | ColorRole::Surface | ColorRole::Elevated
+                ) {
+                    rgba[3] = 255;
+                }
+                colors[role.index()] = rgba;
+            }
+            ResolvedTokenSet::from_colors(colors)
+        }
+        MaterialTier::Full | MaterialTier::Balanced => raw,
+    }
 }
 
 /// L3 高对比安全态强制(core-engine §6.2 `HighContrastSafe`)。
@@ -127,9 +165,15 @@ pub fn resolve_material(
         }
         _ => None,
     };
-    let mut color = pack.material_color(role, tier);
+    let mut color = pack.resolve_material(role, &env_for_tier(tier)).color;
     // L3 零透明:高对比档下材质实色不透明(规范 §6.2 HighContrastSafe)。
     if tier == MaterialTier::HighContrast {
+        let hc = HighContrastPack.tokens().colors;
+        color = match role {
+            SurfaceRole::Canvas => hc.background,
+            SurfaceRole::Elevated => hc.elevated,
+            SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => hc.surface,
+        };
         color[3] = 255;
     }
     ResolvedMaterial { color, border }

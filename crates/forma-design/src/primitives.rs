@@ -28,31 +28,7 @@ impl Family {
     ];
 }
 
-/// 表面角色(§3.2 第四族);材质配方由 DLP 与轴 4 算力/无障碍策略解析。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub enum SurfaceRole {
-    /// 主画布/内容底。
-    Canvas,
-    /// 抬升内容面(卡片、对话框面)。
-    Elevated,
-    /// 窗口框架/工具栏等 chrome 面。
-    Chrome,
-    /// 浮层(菜单、popover)面。
-    Transient,
-    /// 阻断遮罩面。
-    Scrim,
-}
-
-impl SurfaceRole {
-    /// 全部表面角色。
-    pub const ALL: [SurfaceRole; 5] = [
-        SurfaceRole::Canvas,
-        SurfaceRole::Elevated,
-        SurfaceRole::Chrome,
-        SurfaceRole::Transient,
-        SurfaceRole::Scrim,
-    ];
-}
+pub use forma_kernel::SurfaceRole;
 
 /// 材质降级阶梯(§3.3:`Full → Balanced → Solid → HighContrast`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]

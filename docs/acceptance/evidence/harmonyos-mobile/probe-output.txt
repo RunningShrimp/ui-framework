@@ -1,0 +1,7 @@
+forma-ohos-probe: PLATFORM_SUPPORTED=true
+CAPS mobile=PlatformCapabilities(129) pc2in1=PlatformCapabilities(133)
+STRIDE_COPY ok (2x2 stride=12, padding preserved, invalid stride/len rejected)
+KEYMAP ok (dpad+tab+enter+space+escape mapped, unknown->None)
+SURFACE[mobile] ok (1280x2832 -> resize 640x1416, 5 native events, clean close)
+SURFACE[pc2in1] ok (3120x2080 -> resize 1560x1040, 5 native events, clean close)
+PASS: all forma-ohos-probe checks succeeded

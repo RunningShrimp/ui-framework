@@ -6,12 +6,12 @@
 
 use std::path::PathBuf;
 
-use forma_engine::{EngineInput, FrameEngine};
 use forma_kernel::ReactiveGraph;
 use forma_kernel::events::EventType;
 use forma_kernel::{InputSource, Key};
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
+use forma_runtime::{EngineInput, FrameEngine};
 use forma_rust_dsl::prelude::*;
 
 const VIEWPORT_W: u16 = 360;
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),
     });
-    engine.backend = Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H));
+    engine.set_backend(Box::new(CpuBackend::new(VIEWPORT_W, VIEWPORT_H)));
 
     let view = Element::column(10.0)
         .padding(20.0)
@@ -39,9 +39,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(Radio::new("标准版").disabled(true));
     let mounted = mount(&mut engine, None, &View::Element(view))?;
     for sem in &mounted.semantics {
-        engine.ax.register(sem.node, sem.role, &sem.name)?;
+        engine.register_ax(sem.node, sem.role, &sem.name)?;
         if !sem.states.is_empty() {
-            engine.ax.update_states(sem.node, sem.states)?;
+            engine.set_ax_states(sem.node, sem.states)?;
         }
     }
     let graph = ReactiveGraph::new();
@@ -49,8 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.tick(&graph, mounted.root)?;
 
     let frame = engine
-        .backend
-        .readback_rgba(None)
+        .capture_rgba()
         .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
     let path = out_dir.join("form-default.png");
     std::fs::write(&path, encode_png(&frame)?)?;
@@ -69,17 +68,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }],
     )?;
     let tabbed = engine
-        .backend
-        .readback_rgba(None)
+        .capture_rgba()
         .map_err(|e| Box::<dyn std::error::Error>::from(format!("{e}")))?;
     let tab_path = out_dir.join("form-tab-default.png");
     std::fs::write(&tab_path, encode_png(&tabbed)?)?;
     println!("tab 后焦点 → {}", tab_path.display());
 
     let mut forms = 0u32;
-    for (node, entry) in engine.ax.entries() {
+    for (node, entry) in engine.ax().entries() {
         if entry.role.is_interactive() && !entry.name.is_empty() {
-            let states = engine.ax.states(node).map(|s| s.bits()).unwrap_or(0);
+            let states = engine.ax().states(node).map(|s| s.bits()).unwrap_or(0);
             println!(
                 "{:?} name={:?} states=0x{states:04x}",
                 entry.role, entry.name

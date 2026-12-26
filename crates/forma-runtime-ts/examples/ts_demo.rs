@@ -11,32 +11,12 @@
 #![allow(clippy::expect_used)]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use forma_render::encode_png;
 use forma_runtime_ts::TsRuntime;
 
-/// 剥除 TypeScript 类型(oxc parser → typescript transform → codegen)。
-/// 只允许可擦除 TS 语法(interface/类型标注),demo 源有此约束。
-fn strip_typescript(filename: &str, source: &str) -> Result<String, String> {
-    let allocator = oxc_allocator::Allocator::default();
-    let source_type = oxc_span::SourceType::ts();
-    let mut parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
-    if !parsed.errors.is_empty() {
-        return Err(format!("parse: {}", parsed.errors[0]));
-    }
-    let semantic = oxc_semantic::SemanticBuilder::new().build(&parsed.program);
-    let transformed = oxc_transformer::Transformer::new(
-        &allocator,
-        Path::new(filename),
-        &oxc_transformer::TransformOptions::default(),
-    )
-    .build_with_scoping(semantic.semantic.into_scoping(), &mut parsed.program);
-    if !transformed.errors.is_empty() {
-        return Err(format!("transform: {}", transformed.errors[0]));
-    }
-    Ok(oxc_codegen::Codegen::new().build(&parsed.program).code)
-}
+mod common;
 
 fn main() {
     let ts_path =
@@ -48,7 +28,7 @@ fn main() {
         "demo source is TypeScript"
     );
 
-    let js = strip_typescript("main.ts", &ts_source).expect("strip demo typescript");
+    let js = common::strip_typescript("main.ts", &ts_source).expect("strip demo typescript");
     assert!(
         !js.contains("interface DemoState"),
         "type declarations are erased"

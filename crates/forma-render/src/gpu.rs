@@ -29,13 +29,7 @@ pub fn backend_kind_for_level(level: u8) -> Result<BackendKind, FormaError> {
 /// 阶梯决策(`ladder::decide`)据此落 Level 2,不 panic、不误报。
 #[must_use]
 pub fn gpu_available() -> bool {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        flags: wgpu::InstanceFlags::default(),
-        backend_options: wgpu::BackendOptions::default(),
-        display: None,
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-    });
+    let instance = crate::common::create_wgpu_instance();
     !pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY)).is_empty()
 }
 
@@ -43,13 +37,7 @@ pub fn gpu_available() -> bool {
 /// 无 GPU 返回 `None`。供诊断信封与阶梯决策日志使用,不承担任何绘制职责。
 #[must_use]
 pub fn gpu_adapter_summary() -> Option<String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        flags: wgpu::InstanceFlags::default(),
-        backend_options: wgpu::BackendOptions::default(),
-        display: None,
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-    });
+    let instance = crate::common::create_wgpu_instance();
     pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
         .into_iter()
         .next()
@@ -65,13 +53,7 @@ pub fn gpu_adapter_summary() -> Option<String> {
 /// 渲染器(M2c)的前置条件。
 #[must_use]
 pub fn gpu_device_summary() -> Option<String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        flags: wgpu::InstanceFlags::default(),
-        backend_options: wgpu::BackendOptions::default(),
-        display: None,
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-    });
+    let instance = crate::common::create_wgpu_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
@@ -100,22 +82,13 @@ pub fn gpu_device_summary() -> Option<String> {
 /// # Errors
 /// 无 GPU / vello 渲染器创建失败 / GPU 管线错误时返回 `FormaError`。
 pub fn gpu_scene_smoke() -> Result<(), FormaError> {
-    use std::sync::mpsc;
-
     use vello::peniko::Color;
     use vello::peniko::kurbo::{Affine, Rect};
-    use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
+    use vello::{AaConfig, RenderParams, Scene};
 
     const SIZE: u32 = 64;
-    const BYTES_PER_ROW: u32 = SIZE * 4; // 256 字节,满足 COPY_BYTES_PER_ROW_ALIGNMENT。
 
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        flags: wgpu::InstanceFlags::default(),
-        backend_options: wgpu::BackendOptions::default(),
-        display: None,
-        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-    });
+    let instance = crate::common::create_wgpu_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
         compatible_surface: None,
@@ -140,21 +113,7 @@ pub fn gpu_scene_smoke() -> Result<(), FormaError> {
         reason: format!("device request failed: {e}"),
     })?;
 
-    let mut renderer = Renderer::new(
-        &device,
-        RendererOptions {
-            antialiasing_support: AaSupport {
-                area: true,
-                msaa8: false,
-                msaa16: false,
-            },
-            ..RendererOptions::default()
-        },
-    )
-    .map_err(|e| FormaError::CapabilityDenied {
-        extension: String::from("render-gpu"),
-        reason: format!("renderer init failed: {e}"),
-    })?;
+    let mut renderer = crate::common::init_vello_renderer(&device, "render-gpu")?;
 
     let mut scene = Scene::new();
     scene.fill(
@@ -165,20 +124,8 @@ pub fn gpu_scene_smoke() -> Result<(), FormaError> {
         &Rect::new(16.0, 16.0, 48.0, 48.0),
     );
 
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("forma-gpu-smoke-target"),
-        size: wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    let texture =
+        crate::common::create_offscreen_texture(&device, SIZE, SIZE, "forma-gpu-smoke-target");
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     renderer
         .render_to_texture(
@@ -198,68 +145,22 @@ pub fn gpu_scene_smoke() -> Result<(), FormaError> {
             reason: format!("render failed: {e}"),
         })?;
 
-    // 回读:纹理 → buffer → map(回调 + poll Wait)→ 比对矩形区与背景。
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("forma-gpu-smoke-readback"),
-        size: u64::from(BYTES_PER_ROW * SIZE),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("forma-gpu-smoke-copy"),
-    });
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(BYTES_PER_ROW),
-                rows_per_image: None,
-            },
-        },
-        wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([encoder.finish()]);
-    let (tx, rx) = mpsc::channel();
-    readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
-    rx.recv()
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: format!("map channel closed: {e}"),
-        })?
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: format!("map failed: {e}"),
-        })?;
-
-    // 取样作用域内持有 MappedRange,出作用域 drop 后再 unmap
-    // (wgpu 29:存在存活视图时 unmap 会 panic)。
-    let (inside_red, outside_red);
-    {
-        let data = readback.slice(..).get_mapped_range();
-        let pixel = |x: u32, y: u32| -> u8 {
-            let off = (y * BYTES_PER_ROW + x * 4) as usize;
-            data[off]
-        };
-        // 矩形中心应带红通道;左上角背景应为黑。
-        inside_red = pixel(32, 32);
-        outside_red = pixel(4, 4);
-    }
-    readback.unmap();
-    let inside = [inside_red, 0, 0, 0];
-    let outside = [outside_red, 0, 0, 0];
-    if inside[0] == 0 && outside[0] == 0 {
+    let readback =
+        crate::common::create_readback_buffer(&device, SIZE, SIZE, "forma-gpu-smoke-readback");
+    let rgba = crate::common::readback_texture(
+        &device,
+        &queue,
+        &texture,
+        SIZE,
+        SIZE,
+        &readback,
+        "render-gpu",
+    )?;
+    let pixel = |x: u32, y: u32| -> u8 { rgba[((y * SIZE + x) * 4) as usize] };
+    // 矩形中心应带红通道;左上角背景应为黑。
+    let inside_red = pixel(32, 32);
+    let outside_red = pixel(4, 4);
+    if inside_red == 0 && outside_red == 0 {
         return Err(FormaError::CapabilityDenied {
             extension: String::from("render-gpu"),
             reason: "smoke rect produced no red pixels".to_string(),
@@ -270,48 +171,59 @@ pub fn gpu_scene_smoke() -> Result<(), FormaError> {
 
 /// Level 0/1 执行体(ADR-011 M3):`RenderBackend` 的 GPU 适配器。
 ///
-/// 帧通路与 M2c 冒烟一致:vello `render_to_texture`(Rgba8Unorm)→
-/// `copy_texture_to_buffer`(行 256 对齐)→ `poll(Wait)`+`map_async` →
-/// 去行填充存 `latest`。damage 路径整帧重绘(GPU 增量属后续里程碑)。
+/// 复用持久离屏纹理与 staging buffer(SPEC-03-R1.4),仅在尺寸变化时重建。
 pub struct GpuBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::sync::Mutex<vello::Renderer>,
     width: u16,
     height: u16,
+    offscreen: Option<wgpu::Texture>,
+    staging: Option<wgpu::Buffer>,
     latest: Option<forma_kernel::PixelBuffer>,
     last_draw_calls: u32,
 }
 
-/// 场景项闭集 → vello 场景(§5.2 最小确定性面)。
+/// 场景项闭集 → vello 场景(§5.2 + SPEC-03-R1 Paint IR)。
 pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
-    use forma_kernel::{PathCommand, Rect, SceneItem};
-    use vello::kurbo::Point as KurboPoint;
-    use vello::peniko::kurbo::{Affine, BezPath, Rect as KRect};
-    use vello::peniko::{Color, Fill, Mix};
+    encode_items_with_bounds(scene, items, (16_384.0, 16_384.0))
+}
 
-    let color = |rgba: [u8; 4]| Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
-    let krect = |r: &Rect| {
-        KRect::new(
-            f64::from(r.x),
-            f64::from(r.y),
-            f64::from(r.x + r.width),
-            f64::from(r.y + r.height),
-        )
-    };
+/// 携带视口尺寸的场景编码(无裁剪 `PushLayer` 使用准确视口矩形作为合成边界)。
+pub(crate) fn encode_items_with_bounds(
+    scene: &mut vello::Scene,
+    items: &[forma_kernel::SceneItem],
+    viewport: (f64, f64),
+) -> u32 {
+    use std::sync::Arc;
+
+    use forma_kernel::{ImageFit, Paint, SceneItem};
+    use vello::peniko::kurbo::{Affine, Rect as KRect, Stroke as KurboStroke};
+    use vello::peniko::{Blob, Brush, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+
+    let viewport_rect = KRect::new(0.0, 0.0, viewport.0.max(1.0), viewport.1.max(1.0));
+    let mut layer_depth = 0usize;
     let mut draw_calls = 0u32;
+
     for item in items {
         match item {
             SceneItem::Rect { rect, rgba, clip } => {
+                if !crate::common::is_valid_rect(*rect) || rgba[3] == 0 {
+                    continue;
+                }
                 if let Some(c) = clip {
-                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &krect(c));
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
                 }
                 scene.fill(
                     Fill::NonZero,
                     Affine::IDENTITY,
-                    color(*rgba),
+                    crate::common::to_color(*rgba),
                     None,
-                    &krect(rect),
+                    &crate::common::to_kurbo_rect(*rect),
                 );
                 if clip.is_some() {
                     scene.pop_layer();
@@ -319,47 +231,259 @@ pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::Scen
                 draw_calls = draw_calls.saturating_add(1);
             }
             SceneItem::Path { path, rgba, clip } => {
-                if path.is_empty() {
+                if rgba[3] == 0 || path.is_empty() {
                     continue;
                 }
-                let mut bez = BezPath::new();
-                for cmd in &path.commands {
-                    match cmd {
-                        PathCommand::MoveTo(x, y) => {
-                            bez.move_to(KurboPoint::new(f64::from(*x), f64::from(*y)));
-                        }
-                        PathCommand::LineTo(x, y) => {
-                            bez.line_to(KurboPoint::new(f64::from(*x), f64::from(*y)));
-                        }
-                        PathCommand::QuadTo(cx, cy, x, y) => {
-                            bez.quad_to(
-                                KurboPoint::new(f64::from(*cx), f64::from(*cy)),
-                                KurboPoint::new(f64::from(*x), f64::from(*y)),
-                            );
-                        }
-                        PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                            bez.curve_to(
-                                KurboPoint::new(f64::from(*c1x), f64::from(*c1y)),
-                                KurboPoint::new(f64::from(*c2x), f64::from(*c2y)),
-                                KurboPoint::new(f64::from(*x), f64::from(*y)),
-                            );
-                        }
-                        PathCommand::Close => bez.close_path(),
-                    }
-                }
+                let bez = crate::common::bez_path_from_commands(path);
                 if bez.is_empty() {
                     continue;
                 }
                 if let Some(c) = clip {
-                    scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &krect(c));
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
                 }
-                scene.fill(Fill::NonZero, Affine::IDENTITY, color(*rgba), None, &bez);
+                scene.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    crate::common::to_color(*rgba),
+                    None,
+                    &bez,
+                );
                 if clip.is_some() {
                     scene.pop_layer();
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
+            SceneItem::RoundedRect {
+                rect,
+                radii,
+                fill,
+                border,
+                clip,
+            } => {
+                if !crate::common::is_valid_rect(*rect) {
+                    continue;
+                }
+                let rrect = crate::common::to_rounded_rect(*rect, *radii);
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                let mut drew = false;
+                match fill {
+                    Paint::Solid(rgba) if rgba[3] > 0 => {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            crate::common::to_color(*rgba),
+                            None,
+                            &rrect,
+                        );
+                        drew = true;
+                    }
+                    Paint::LinearGradient { .. } | Paint::RadialGradient { .. } => {
+                        if let Some(gradient) = crate::common::build_peniko_gradient(fill) {
+                            let brush: Brush = gradient.into();
+                            scene.fill(Fill::NonZero, Affine::IDENTITY, &brush, None, &rrect);
+                            drew = true;
+                        }
+                    }
+                    Paint::Solid(_) => {}
+                }
+                if let Some(stroke) = border
+                    && stroke.width.is_finite()
+                    && stroke.width > 0.0
+                    && stroke.color[3] > 0
+                {
+                    scene.stroke(
+                        &KurboStroke::new(f64::from(stroke.width)),
+                        Affine::IDENTITY,
+                        crate::common::to_color(stroke.color),
+                        None,
+                        &rrect,
+                    );
+                    drew = true;
+                }
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                if drew {
+                    draw_calls = draw_calls.saturating_add(1);
+                }
+            }
+            SceneItem::BoxShadow {
+                rect,
+                radii,
+                color,
+                blur,
+                spread,
+                offset,
+                clip,
+            } => {
+                if color[3] == 0 {
+                    continue;
+                }
+                let Some((shadow_rect, radius, std_dev)) =
+                    crate::common::shadow_geometry(*rect, *radii, *blur, *spread, *offset)
+                else {
+                    continue;
+                };
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                if std_dev <= 0.01 {
+                    let rrect = crate::common::to_rounded_rect(shadow_rect, [radius as f32; 4]);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        crate::common::to_color(*color),
+                        None,
+                        &rrect,
+                    );
+                } else {
+                    scene.draw_blurred_rounded_rect(
+                        Affine::IDENTITY,
+                        crate::common::to_kurbo_rect(shadow_rect),
+                        crate::common::to_color(*color),
+                        radius,
+                        f64::from(std_dev),
+                    );
+                }
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            SceneItem::BackdropBlur {
+                rect,
+                radii,
+                tint,
+                clip,
+                ..
+            } => {
+                // GPU 编码路径近似:半透明着色磨砂圆角背板(不阻塞回读/多 pass)。
+                if !crate::common::is_valid_rect(*rect) {
+                    continue;
+                }
+                let approx_alpha = tint[3].max(96);
+                let approx_color =
+                    crate::common::to_color([tint[0], tint[1], tint[2], approx_alpha]);
+                let rrect = crate::common::to_rounded_rect(*rect, *radii);
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                scene.fill(Fill::NonZero, Affine::IDENTITY, approx_color, None, &rrect);
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            SceneItem::Image {
+                rect,
+                image,
+                fit,
+                radii,
+                clip,
+            } => {
+                if !crate::common::is_valid_image(image) {
+                    continue;
+                }
+                let Some((_draw_rect, transform)) =
+                    crate::common::compute_image_placement(*rect, image.width, image.height, *fit)
+                else {
+                    continue;
+                };
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                let rounded = crate::common::has_nonzero_radius(*radii);
+                if rounded {
+                    let rrect = crate::common::to_rounded_rect(*rect, *radii);
+                    scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rrect);
+                } else if *fit == ImageFit::Cover {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*rect),
+                    );
+                }
+                let img_data = ImageData {
+                    data: Blob::new(Arc::new(image.rgba.clone())),
+                    format: ImageFormat::Rgba8,
+                    alpha_type: ImageAlphaType::Alpha,
+                    width: image.width,
+                    height: image.height,
+                };
+                let brush = ImageBrush::new(img_data);
+                scene.draw_image(&brush, transform);
+                if rounded || *fit == ImageFit::Cover {
+                    scene.pop_layer();
+                }
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            } => {
+                let alpha = if opacity.is_finite() {
+                    opacity.clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let affine = Affine::new(transform.0);
+                if let Some(rc) = clip {
+                    let rrect = crate::common::to_rounded_rect(rc.rect, rc.radii);
+                    scene.push_layer(
+                        Fill::NonZero,
+                        vello::peniko::Mix::Normal,
+                        alpha,
+                        affine,
+                        &rrect,
+                    );
+                } else {
+                    scene.push_layer(
+                        Fill::NonZero,
+                        vello::peniko::Mix::Normal,
+                        alpha,
+                        affine,
+                        &viewport_rect,
+                    );
+                }
+                layer_depth += 1;
+            }
+            SceneItem::PopLayer => {
+                if layer_depth > 0 {
+                    scene.pop_layer();
+                    layer_depth -= 1;
+                }
+            }
         }
+    }
+    while layer_depth > 0 {
+        scene.pop_layer();
+        layer_depth -= 1;
     }
     draw_calls
 }
@@ -370,15 +494,7 @@ impl GpuBackend {
     /// # Errors
     /// 无 GPU 适配器 / 设备或渲染器创建失败时返回 `FormaError`。
     pub fn new(width: u16, height: u16) -> Result<Self, FormaError> {
-        use vello::{AaSupport, Renderer, RendererOptions};
-
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-        });
+        let instance = crate::common::create_wgpu_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: None,
@@ -401,145 +517,105 @@ impl GpuBackend {
             extension: String::from("render-gpu"),
             reason: format!("device request failed: {e}"),
         })?;
-        let renderer = std::sync::Mutex::new(
-            Renderer::new(
-                &device,
-                RendererOptions {
-                    antialiasing_support: AaSupport {
-                        area: true,
-                        msaa8: false,
-                        msaa16: false,
-                    },
-                    ..RendererOptions::default()
-                },
-            )
-            .map_err(|e| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: format!("renderer init failed: {e}"),
-            })?,
-        );
+        let renderer =
+            std::sync::Mutex::new(crate::common::init_vello_renderer(&device, "render-gpu")?);
         Ok(Self {
             device,
             queue,
             renderer,
             width,
             height,
+            offscreen: None,
+            staging: None,
             latest: None,
             last_draw_calls: 0,
         })
     }
 
-    /// 渲染一帧并回读到 `latest`(行去 256 对齐填充)。
+    /// 渲染一帧并回读到 `latest`(复用同尺寸离屏纹理与 staging buffer)。
     fn render_and_readback(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<(), FormaError> {
-        use std::sync::mpsc;
-
         use vello::peniko::Color;
-
         use vello::{AaConfig, RenderParams};
 
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         let bytes_per_row = (width * 4).next_multiple_of(256);
+        let staging_size = u64::from(bytes_per_row) * u64::from(height);
+
         let mut scene = vello::Scene::new();
-        let draw_calls = encode_items(&mut scene, &frame.items);
+        let draw_calls = encode_items_with_bounds(
+            &mut scene,
+            &frame.items,
+            (f64::from(width), f64::from(height)),
+        );
         self.last_draw_calls = draw_calls;
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("forma-gpu-frame-target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut renderer = self
-            .renderer
-            .lock()
-            .map_err(|_| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: "renderer mutex poisoned".to_string(),
-            })?;
-        renderer
-            .render_to_texture(
-                &self.device,
-                &self.queue,
-                &scene,
-                &view,
-                &RenderParams {
-                    base_color: Color::from_rgb8(0, 0, 0),
+
+        let texture = match self.offscreen.as_ref() {
+            Some(t) if t.width() == width && t.height() == height => t.clone(),
+            _ => {
+                let t = crate::common::create_offscreen_texture(
+                    &self.device,
                     width,
                     height,
-                    antialiasing_method: AaConfig::Area,
-                },
-            )
-            .map_err(|e| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: format!("render failed: {e}"),
-            })?;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forma-gpu-frame-readback"),
-            size: u64::from(bytes_per_row * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forma-gpu-frame-copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: None,
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.queue.submit([encoder.finish()]);
-        let (tx, rx) = mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: None,
-        });
-        rx.recv()
-            .map_err(|e| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: format!("map channel closed: {e}"),
-            })?
-            .map_err(|e| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: format!("map failed: {e}"),
-            })?;
-        // MappedRange 作用域内取样,drop 后再 unmap(wgpu 29 约束,见 M2c)。
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        {
-            let data = readback.slice(..).get_mapped_range();
-            for y in 0..height {
-                let row = (y * bytes_per_row) as usize;
-                rgba.extend_from_slice(&data[row..row + (width * 4) as usize]);
+                    "forma-gpu-frame-target",
+                );
+                self.offscreen = Some(t.clone());
+                t
             }
+        };
+        let staging = match self.staging.as_ref() {
+            Some(b) if b.size() == staging_size => b.clone(),
+            _ => {
+                let b = crate::common::create_readback_buffer(
+                    &self.device,
+                    width,
+                    height,
+                    "forma-gpu-frame-readback",
+                );
+                self.staging = Some(b.clone());
+                b
+            }
+        };
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut renderer = self
+                .renderer
+                .lock()
+                .map_err(|_| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu"),
+                    reason: "renderer mutex poisoned".to_string(),
+                })?;
+            renderer
+                .render_to_texture(
+                    &self.device,
+                    &self.queue,
+                    &scene,
+                    &view,
+                    &RenderParams {
+                        base_color: Color::from_rgb8(0, 0, 0),
+                        width,
+                        height,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .map_err(|e| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu"),
+                    reason: format!("render failed: {e}"),
+                })?;
         }
-        readback.unmap();
+        let rgba = crate::common::readback_texture(
+            &self.device,
+            &self.queue,
+            &texture,
+            width,
+            height,
+            &staging,
+            "render-gpu",
+        )?;
         self.latest = Some(forma_kernel::PixelBuffer {
             width,
             height,
@@ -558,7 +634,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
     fn capabilities(&self) -> forma_kernel::RenderCapabilities {
         forma_kernel::RenderCapabilities {
             supports_readback: true,
-            max_layers: 1,
+            max_layers: 32,
         }
     }
 
@@ -619,9 +695,13 @@ impl forma_kernel::RenderBackend for GpuBackend {
     }
 
     fn on_resize(&mut self, width: u16, height: u16) {
-        self.width = width;
-        self.height = height;
-        self.latest = None;
+        if self.width != width || self.height != height {
+            self.width = width;
+            self.height = height;
+            self.offscreen = None;
+            self.staging = None;
+            self.latest = None;
+        }
     }
 
     fn sample_luminance_stats(
@@ -629,39 +709,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
         region: forma_kernel::Rect,
     ) -> Option<forma_kernel::LuminanceStats> {
         let buf = self.latest.as_ref()?;
-        let x0 = region.x.max(0.0) as u32;
-        let y0 = region.y.max(0.0) as u32;
-        let x1 = ((region.x + region.width).max(0.0) as u32).min(buf.width);
-        let y1 = ((region.y + region.height).max(0.0) as u32).min(buf.height);
-        if x1 <= x0 || y1 <= y0 {
-            return None;
-        }
-        let mut sum = 0.0f32;
-        let mut count = 0u32;
-        let mut min = f32::INFINITY;
-        let mut max = f32::NEG_INFINITY;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let off = ((y * buf.width + x) * 4) as usize;
-                let b = &buf.rgba[off..off + 4];
-                let (r, g, bl) = crate::unpremultiply(b[0], b[1], b[2], b[3]);
-                let lum = crate::luminance(r, g, bl);
-                sum += lum;
-                count += 1;
-                min = min.min(lum);
-                max = max.max(lum);
-            }
-        }
-        if count == 0 {
-            return None;
-        }
-        let mean = sum / count as f32;
-        let contrast = if max > min {
-            (max + 0.05) / (min + 0.05)
-        } else {
-            1.0
-        };
-        Some(forma_kernel::LuminanceStats { mean, contrast })
+        crate::common::sample_luminance_stats_rgba(&buf.rgba, buf.width, buf.height, region)
     }
 }
 
@@ -922,5 +970,139 @@ mod tests {
         assert_eq!(ready, summary.is_some());
         #[cfg(target_os = "macos")]
         assert!(summary.is_some_and(|s| s.contains("Metal")));
+    }
+
+    #[test]
+    fn paint_ir_gpu_renders_all_variants_and_reuses_buffers() {
+        use forma_kernel::{
+            Affine2D, ImageBuffer, ImageFit, Paint, RecordedSceneFrame, Rect, RoundedClip,
+            SceneItem, Stroke,
+        };
+
+        if !super::gpu_available() {
+            return;
+        }
+        let img = ImageBuffer {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ],
+        };
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 128.0,
+                        height: 96.0,
+                    },
+                    rgba: [240, 240, 245, 255],
+                    clip: None,
+                },
+                SceneItem::RoundedRect {
+                    rect: Rect {
+                        x: 8.0,
+                        y: 8.0,
+                        width: 48.0,
+                        height: 32.0,
+                    },
+                    radii: [8.0, 8.0, 8.0, 8.0],
+                    fill: Paint::LinearGradient {
+                        start: (8.0, 8.0),
+                        end: (56.0, 40.0),
+                        stops: vec![(0.0, [255, 64, 64, 255]), (1.0, [64, 64, 255, 255])],
+                    },
+                    border: Some(Stroke {
+                        width: 2.0,
+                        color: [16, 16, 16, 255],
+                    }),
+                    clip: None,
+                },
+                SceneItem::BoxShadow {
+                    rect: Rect {
+                        x: 68.0,
+                        y: 12.0,
+                        width: 40.0,
+                        height: 24.0,
+                    },
+                    radii: [6.0, 6.0, 6.0, 6.0],
+                    color: [0, 0, 0, 140],
+                    blur: 8.0,
+                    spread: 1.0,
+                    offset: (3.0, 3.0),
+                    clip: None,
+                },
+                SceneItem::Image {
+                    rect: Rect {
+                        x: 8.0,
+                        y: 48.0,
+                        width: 32.0,
+                        height: 32.0,
+                    },
+                    image: img,
+                    fit: ImageFit::Fill,
+                    radii: [4.0, 4.0, 4.0, 4.0],
+                    clip: None,
+                },
+                SceneItem::BackdropBlur {
+                    rect: Rect {
+                        x: 48.0,
+                        y: 48.0,
+                        width: 32.0,
+                        height: 32.0,
+                    },
+                    radii: [6.0, 6.0, 6.0, 6.0],
+                    sigma: 4.0,
+                    tint: [180, 200, 255, 120],
+                    clip: None,
+                },
+                SceneItem::PushLayer {
+                    clip: Some(RoundedClip {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 28.0,
+                            height: 28.0,
+                        },
+                        radii: [8.0, 8.0, 8.0, 8.0],
+                    }),
+                    opacity: 0.5,
+                    transform: Affine2D([1.0, 0.0, 0.0, 1.0, 90.0, 50.0]),
+                },
+                SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                    rgba: [0, 200, 0, 255],
+                    clip: None,
+                },
+                SceneItem::PopLayer,
+            ],
+        };
+        let mut gpu = super::GpuBackend::new(128, 96).expect("device");
+        let stats1 = gpu.submit_frame(&frame).expect("submit 1");
+        assert_eq!(stats1.draw_calls, 6);
+        let tex_usage = gpu.offscreen.as_ref().expect("offscreen").usage();
+        assert!(tex_usage.contains(wgpu::TextureUsages::COPY_DST));
+        let off1 = gpu.offscreen.as_ref().expect("offscreen").clone();
+        let stg1 = gpu.staging.as_ref().expect("staging").clone();
+        // 第二帧同尺寸应复用持久纹理与 staging buffer。
+        let _stats2 = gpu.submit_frame(&frame).expect("submit 2");
+        assert_eq!(gpu.offscreen.as_ref().expect("offscreen"), &off1);
+        assert_eq!(gpu.staging.as_ref().expect("staging"), &stg1);
+        let px = gpu.readback_rgba(None).expect("readback");
+        // 图片左上象限应明显偏红。
+        let idx = ((54 * 128 + 14) * 4) as usize;
+        assert!(
+            px.rgba[idx] > 180 && px.rgba[idx + 1] < 60,
+            "tl={:?}",
+            &px.rgba[idx..idx + 4]
+        );
     }
 }

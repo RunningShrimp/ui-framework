@@ -27,7 +27,7 @@ pub fn text_style(tokens: &Tokens, role: TextRole) -> TextStyleSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forma_design::dlp::{DefaultPack, DesignLanguagePack};
+    use forma_design::dlp::DefaultPack;
 
     #[test]
     fn body_style_matches_type_scale() {

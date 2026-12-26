@@ -1,0 +1,87 @@
+{
+  "platform": "macos",
+  "status": "GA",
+  "workbench_version": "v2",
+  "stories": 12,
+  "addons": 10,
+  "commit": "7ce1ce93633ce0b414bc9506edac24d9b1791890",
+  "os_version": "macOS 27.2.1 26B131",
+  "arch": "arm64",
+  "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "backend": "vello_cpu + appkit/coreanimation",
+  "bench_backend": "vello_cpu_headless",
+  "artifact_name": "forma-workbench",
+  "artifact_bytes": 11769680,
+  "artifact_sha256": "3e20c90fbf96ffa33cfcd6cade1265ef30c5bb8a536b4178ab382385de7c01bc",
+  "cli_artifact_bytes": 10427424,
+  "cli_artifact_sha256": "ac8508f05cdb91e1f043c575ac102590b459b8580c3faad4b6ee9161d452cd47",
+  "rss_bytes": null,
+  "cold_start_ms": 48.730833000000004,
+  "perf_file": "perf-runs.json",
+  "smoke_frames": {
+    "frame1_sha256": "2e04b483128751227d8173808998d1bacb92395b832837c50347aeadb24ca113",
+    "frame2_sha256": "90e7028135060a10b0490e7f5228694e488f19d4b86540a17194bdbd6ec9ab19"
+  },
+  "pixel_diff_before_after": {
+    "changed_pixels": 784000,
+    "total_pixels": 784000,
+    "changed_pct": 100.0,
+    "bbox": [
+      0,
+      0,
+      1119,
+      699
+    ]
+  },
+  "files": {
+    "before.png": {
+      "bytes": 192076,
+      "sha256": "161c5df45d7fe35d9b33abcb72d1705b8b56af9ca19fc2bd236fbae6fc8749f8",
+      "width": 1120,
+      "height": 700
+    },
+    "after.png": {
+      "bytes": 227550,
+      "sha256": "d09db761b92277a08991049ff5e955aff4599debf0837dee9cbc440ab32a7d58",
+      "width": 1120,
+      "height": 700
+    },
+    "native-gui-frame.png": {
+      "bytes": 192076,
+      "sha256": "161c5df45d7fe35d9b33abcb72d1705b8b56af9ca19fc2bd236fbae6fc8749f8",
+      "width": 1120,
+      "height": 700
+    },
+    "ergonomic-form-card.png": {
+      "bytes": 222958,
+      "sha256": "69e824eb1962a3a38b5347678444d4a2b23653396a7f689dcaa1f097cf30ffb7",
+      "width": 1120,
+      "height": 700
+    },
+    "smoke-two-frames.png": {
+      "bytes": 90284,
+      "sha256": "9f0b70957df6ad2c326778697ce71a3df6f3659d9c5b5a44a16eb16837f94f15",
+      "width": 1440,
+      "height": 540
+    },
+    "workbench-walkthrough.png": {
+      "bytes": 456857,
+      "sha256": "3926135a6acb8024888f23efa57697150148f1a79d269cb071476cff8c800856",
+      "width": 1120,
+      "height": 700
+    },
+    "ax-tree.json": {
+      "bytes": 28630,
+      "sha256": "fdd15fda9c9b973736ee3b826133704ae536d4027200510ee07af9c0e198aaa7"
+    },
+    "interaction-log.json": {
+      "bytes": 654,
+      "sha256": "df38b7039b0ce52cd944a70e9360e84ba26a6d9a6a9c91bb31bac3c0c3125adc"
+    },
+    "perf-runs.json": {
+      "bytes": 1289,
+      "sha256": "6977fe653cf7697b1d5d9ac29c0947afc7c8f44251722b8b815842d625763e46"
+    }
+  },
+  "notes": "Stage 6C-1a live macOS native Cocoa verification of forma-workbench v2 (12 stories, 10 addons, 3-column IDE Desktop layout at 1120x700). Native AppKit windows ran cleanly (RC=0, zero panics): before.png (Light AppleHigMacPack Buttons & Variants), after.png (Dark DTCG JSON Sortable DataTable), ergonomic-form-card.png (Light AppleHigMacPack Ergonomic Form Card). Headless export verified 2 distinct smoke frames, AX tree, interaction log (exercising Rust selection-controls + TS ts-counter + Rust data-table-sortable), and workbench-walkthrough.png. Release forma bench ran 5 full iterations (no cherry-picking). Minor non-blocking visual polish noted: tofu boxes for search/folder icon glyphs in bundled font stack, and faint duplicate track on Sync Cloud toggle in smoke-two-frames.png."
+}

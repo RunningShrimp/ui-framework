@@ -565,7 +565,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::dlp::{DefaultPack, DesignLanguagePack};
+    use crate::dlp::DefaultPack;
 
     #[test]
     fn enabled_action_fires_once_from_press_to_release() {

@@ -1,0 +1,185 @@
+{
+  "device": "Compact",
+  "preview_ax_count": 28,
+  "backing_height": 2622,
+  "iosurface_id": 232,
+  "platform": "Ios",
+  "instance_id_initial": 1,
+  "backing_width": 1206,
+  "state": "after",
+  "direct_iosurface_layer": 1,
+  "ok": 1,
+  "no_uiimageview": true,
+  "locale": "en-US",
+  "touch_frame_ms": 8.502708,
+  "total_pixels": 3162132,
+  "is_open": 1,
+  "ts_feature_enabled": false,
+  "theme": "Dark",
+  "initial_iosurface_id": 232,
+  "router_hash": "#case=ergonomic-form-card&platform=ios&theme=dark&brand=dtcg&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+  "pixel_diff_hint": true,
+  "instance_id_after": 1,
+  "brand": "DTCG JSON",
+  "workbench_version": "v2",
+  "capabilities_bits": 129,
+  "raster_scale_mode": "3x_integer_upscale_from_logical_402x874_cpu_backend (WorkbenchApp owns internal CpuBackend::new(w,h); exact 1:1 logical pt layout & touch mapping)",
+  "screen_bounds_h_pt": 874,
+  "pb_height": 2622,
+  "pb_bytes_per_row": 4864,
+  "screen_bounds_w_pt": 402,
+  "pb_width": 1206,
+  "mobile_tabs_visited": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "tapped_actions": [
+    {
+      "action": "mobile:1",
+      "mobile_tab_after": 1,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=buttons-variants&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accent=c%3A3b82f6ff&k.disabled=b%3Afalse&k.label=s%3ASave&k.variant=e%3A0",
+      "frame_ms": 14.015959,
+      "found": true,
+      "center_pt": [
+        155.5,
+        813
+      ],
+      "active_case_after": "buttons-variants"
+    },
+    {
+      "action": "case:ergonomic-form-card",
+      "mobile_tab_after": 0,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Atrue&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A0",
+      "frame_ms": 11.000958,
+      "found": true,
+      "center_pt": [
+        201,
+        585
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "mobile:2",
+      "mobile_tab_after": 2,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Atrue&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A0",
+      "frame_ms": 10.119667,
+      "found": true,
+      "center_pt": [
+        252,
+        813
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "knob:bool:cloud_sync",
+      "mobile_tab_after": 2,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A0",
+      "frame_ms": 16.900209,
+      "found": true,
+      "center_pt": [
+        372.5,
+        320
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "knob:enum:section:1",
+      "mobile_tab_after": 2,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+      "frame_ms": 10.144083,
+      "found": true,
+      "center_pt": [
+        105,
+        193.5
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "mobile:3",
+      "mobile_tab_after": 3,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=light&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+      "frame_ms": 10.762832999999999,
+      "found": true,
+      "center_pt": [
+        348,
+        813
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "theme:dark",
+      "mobile_tab_after": 3,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=dark&brand=native&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+      "frame_ms": 19.962833999999997,
+      "found": true,
+      "center_pt": [
+        87.5,
+        258.5
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "brand:dtcg",
+      "mobile_tab_after": 3,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=dark&brand=dtcg&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+      "frame_ms": 25.497125,
+      "found": true,
+      "center_pt": [
+        157,
+        316
+      ],
+      "active_case_after": "ergonomic-form-card"
+    },
+    {
+      "action": "mobile:0",
+      "mobile_tab_after": 0,
+      "instance_id_after": 1,
+      "router_hash_after": "#case=ergonomic-form-card&platform=ios&theme=dark&brand=dtcg&device=compact&scale=1.00&locale=en-US&overlay=000000&align=center&zoom=1.00&pan=0.0,0.0&k.accepted_terms=b%3Atrue&k.cloud_sync=b%3Afalse&k.display_name=s%3AElena%20Vance&k.refresh_hz=f%3A60.0000&k.section=e%3A1",
+      "frame_ms": 8.502708,
+      "found": true,
+      "center_pt": [
+        54.5,
+        813
+      ],
+      "active_case_after": "ergonomic-form-card"
+    }
+  ],
+  "unique_sampled_colors_before": 256,
+  "instance_id_current": 1,
+  "pb_pixel_format_hex": "0x42475241",
+  "active_case": "ergonomic-form-card",
+  "active_case_name": "Ergonomic Form Card",
+  "instance_id_before": 1,
+  "instance_id_preserved_across_knobs": true,
+  "touch_dispatch_method": "handleTouchPhase:point: (shared UITouch delegate path; CLI simctl lacks touch injection)",
+  "frame_ms": 604.897625,
+  "non_background_pixels_before": 2376624,
+  "mobile_tab": 0,
+  "iosurface_pixel_format_hex": "0x42475241",
+  "display_path": "CVPixelBuffer (IOSurface-backed, kCVPixelFormatType_32BGRA) -> direct CALayer.contents = (id)IOSurfaceRef (zero UIImageView, zero CGImage copy)",
+  "ax_count": 27,
+  "scale": 3,
+  "stories_count": 12,
+  "touch_dispatched_same_path": true,
+  "pixel_diff_before_after": {
+    "diff_pixels": 3162123,
+    "total_pixels": 3162132,
+    "diff_pct": 100.0,
+    "bbox_px": [
+      0,
+      0,
+      1205,
+      2621
+    ]
+  }
+}

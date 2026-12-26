@@ -1,0 +1,17 @@
+{
+  "active_case": "selection-controls",
+  "events": [
+    "case:selection-controls (Rust)",
+    "knob:checked=false",
+    "addon:theme=dark",
+    "addon:brand=custom",
+    "click:rust(120,120) case=selection-controls count=1",
+    "case:ts-counter (TS)",
+    "click:ts-disabled(120,140) case=ts-counter",
+    "case:selection-controls (Rust)"
+  ],
+  "instance_id": 1,
+  "interactive_clicks": 1,
+  "router_hash": "#case=selection-controls&platform=linux&theme=dark&brand=custom&device=medium&scale=1.00&locale=en-US&overlay=1100&zoom=1.00&pan=0.0,0.0&k.checked=b%3Atrue&k.disabled=b%3Afalse&k.radio_option=e%3A0&k.switch_on=b%3Atrue",
+  "ts_clicks": 0
+}

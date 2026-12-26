@@ -1,0 +1,22 @@
+{
+  "capabilities_bits" : 129,
+  "non_background_pixels" : 151985,
+  "screen_bounds_w_pt" : 402,
+  "display_path" : "CVPixelBuffer (IOSurface-backed, kCVPixelFormatType_32BGRA) -> locked readback -> CGImage -> UIImageView",
+  "pb_pixel_format_hex" : "0x42475241",
+  "iosurface_non_null" : 1,
+  "is_open" : 1,
+  "unique_sampled_colors" : 175,
+  "ok" : 1,
+  "pb_width" : 402,
+  "pb_bytes_per_row" : 1664,
+  "lock_return_code" : 0,
+  "total_pixels" : 351348,
+  "cv_pixel_buffer_non_null" : true,
+  "screen_scale" : 3,
+  "screen_bounds_h_pt" : 874,
+  "pb_pixel_format_fourcc" : "BGRA",
+  "present_again_rc" : 0,
+  "iosurface_id" : 614,
+  "pb_height" : 874
+}

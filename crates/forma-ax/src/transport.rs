@@ -121,62 +121,8 @@ impl AxServer {
     ///
     /// 纯函数式:解析/分发/封包一步完成,便于宿主与测试直接驱动。
     pub fn handle_line(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<Value> {
-        let value: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => return Some(error_envelope(Value::Null, -32700, "parse error", None)),
-        };
-        let Some(obj) = value.as_object() else {
-            return Some(error_envelope(
-                Value::Null,
-                -32700,
-                "parse error: message is not an object",
-                None,
-            ));
-        };
-        let id = obj.get("id").cloned().unwrap_or(Value::Null);
-        let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return Some(error_envelope(
-                id,
-                -32600,
-                "invalid request: missing method",
-                None,
-            ));
-        };
-        if method == "notifications/initialized" {
-            // 通知无响应;握手完成标记(§2.2 生命周期)。
-            self.mark_initialized();
-            return None;
-        }
-        if method.starts_with("notifications/") {
-            // 其余通知无 id、无响应。
-            return None;
-        }
-        if method != "initialize" && !self.is_initialized() {
-            return Some(error_envelope(
-                id,
-                -32002,
-                "server not initialized: send initialize first",
-                None,
-            ));
-        }
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let result = match method {
-            "initialize" => {
-                self.mark_initialized();
-                Ok(initialize_result(&params))
-            }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(self.tools_list_result()),
-            "tools/call" => self.tools_call(ctx, &params),
-            other => Err(RpcError::new(
-                -32601,
-                format!("method not found: {other}"),
-                None,
-            )),
-        };
-        Some(match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(err) => error_envelope(id, err.code, err.message, err.data),
+        dispatch_json_rpc(self, ctx, line, None, |server, ctx, name, payload| {
+            server.call(ctx, name, payload)
         })
     }
 
@@ -186,16 +132,7 @@ impl AxServer {
         ctx: &mut AxContext<'_>,
         transport: &mut T,
     ) -> Result<(), std::io::Error> {
-        while let Some(line) = transport.read_line()? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(response) = self.handle_line(ctx, &line) {
-                let encoded = serde_json::to_string(&response).map_err(std::io::Error::other)?;
-                transport.write_line(&encoded)?;
-            }
-        }
-        Ok(())
+        serve_lines(transport, |line| self.handle_line(ctx, line))
     }
 
     /// 处理一条消息并序列化为响应字符串(非 stdio 宿主:HTTP/WS 每请求调用一次)。
@@ -205,10 +142,13 @@ impl AxServer {
             .map(|response| serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()))
     }
 
-    fn tools_list_result(&self) -> Value {
+    fn tools_list_result(&self, profile: Option<SessionProfile>) -> Value {
         let tools: Vec<Value> = self
             .tools()
             .into_iter()
+            .filter(|spec| {
+                profile != Some(SessionProfile::ReadOnly) || spec.risk_tier == RiskTier::ReadOnly
+            })
             .map(|spec| {
                 json!({
                     "name": spec.name,
@@ -219,36 +159,152 @@ impl AxServer {
             .collect();
         json!({ "tools": tools })
     }
+}
 
-    fn tools_call(&mut self, ctx: &mut AxContext<'_>, params: &Value) -> Result<Value, RpcError> {
-        let Some(obj) = params.as_object() else {
+/// 唯一 JSON-RPC 2.0 主循环(`SPEC-02-R3.1`):`AxServer` 与 `GovernedSession` 共用。
+fn dispatch_json_rpc<F>(
+    server: &mut AxServer,
+    ctx: &mut AxContext<'_>,
+    line: &str,
+    profile: Option<SessionProfile>,
+    call_tool: F,
+) -> Option<Value>
+where
+    F: FnOnce(
+        &mut AxServer,
+        &mut AxContext<'_>,
+        &str,
+        &PayloadValue,
+    ) -> Result<PayloadValue, FormaError>,
+{
+    let value: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => return Some(error_envelope(Value::Null, -32700, "parse error", None)),
+    };
+    let Some(obj) = value.as_object() else {
+        return Some(error_envelope(
+            Value::Null,
+            -32700,
+            "parse error: message is not an object",
+            None,
+        ));
+    };
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(error_envelope(
+            id,
+            -32600,
+            "invalid request: missing method",
+            None,
+        ));
+    };
+    if method == "notifications/initialized" {
+        server.mark_initialized();
+        return None;
+    }
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    if method != "initialize" && !server.is_initialized() {
+        return Some(error_envelope(
+            id,
+            -32002,
+            "server not initialized: send initialize first",
+            None,
+        ));
+    }
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => {
+            server.mark_initialized();
+            Ok(initialize_result(&params))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(server.tools_list_result(profile)),
+        "tools/call" => dispatch_tools_call(server, ctx, &params, profile, call_tool),
+        other => Err(RpcError::new(
+            -32601,
+            format!("method not found: {other}"),
+            None,
+        )),
+    };
+    Some(match result {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err(err) => error_envelope(id, err.code, err.message, err.data),
+    })
+}
+
+fn dispatch_tools_call<F>(
+    server: &mut AxServer,
+    ctx: &mut AxContext<'_>,
+    params: &Value,
+    profile: Option<SessionProfile>,
+    call_tool: F,
+) -> Result<Value, RpcError>
+where
+    F: FnOnce(
+        &mut AxServer,
+        &mut AxContext<'_>,
+        &str,
+        &PayloadValue,
+    ) -> Result<PayloadValue, FormaError>,
+{
+    let Some(obj) = params.as_object() else {
+        return Err(RpcError::new(
+            -32602,
+            "invalid params: object expected",
+            None,
+        ));
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return Err(RpcError::new(
+            -32602,
+            "invalid params: missing `name`",
+            None,
+        ));
+    };
+    if profile == Some(SessionProfile::ReadOnly) {
+        let allowed = server
+            .tools()
+            .into_iter()
+            .any(|spec| spec.name == name && spec.risk_tier == RiskTier::ReadOnly);
+        if !allowed {
             return Err(RpcError::new(
-                -32602,
-                "invalid params: object expected",
+                -32604,
+                format!("tool blocked by session profile (readonly): {name}"),
                 None,
             ));
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            return Err(RpcError::new(
-                -32602,
-                "invalid params: missing `name`",
-                None,
-            ));
-        };
-        let arguments = obj
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        let payload = value_to_payload(&arguments);
-        match self.call(ctx, name, &payload) {
-            Ok(output) => Ok(tool_result(&output)),
-            Err(err) => Err(RpcError::new(
-                -32000,
-                err.to_string(),
-                Some(json!({ "forma_error": forma_error_kind(&err) })),
-            )),
         }
     }
+    let arguments = obj
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let payload = crate::governance::json_to_payload(&arguments);
+    match call_tool(server, ctx, name, &payload) {
+        Ok(output) => Ok(tool_result(&output)),
+        Err(err) => Err(RpcError::new(
+            -32000,
+            err.to_string(),
+            Some(json!({ "forma_error": forma_error_kind(&err) })),
+        )),
+    }
+}
+
+fn serve_lines<T: AxTransport + ?Sized>(
+    transport: &mut T,
+    mut handle: impl FnMut(&str) -> Option<Value>,
+) -> Result<(), std::io::Error> {
+    while let Some(line) = transport.read_line()? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(response) = handle(&line) {
+            let encoded = serde_json::to_string(&response).map_err(std::io::Error::other)?;
+            transport.write_line(&encoded)?;
+        }
+    }
+    Ok(())
 }
 
 /// 会话 profile(§2.4 `forma mcp serve --profile`)。
@@ -333,16 +389,6 @@ impl GovernedSession {
         self.profile
     }
 
-    /// ReadOnly 档放行的工具名集合。
-    fn readonly_allowed_names(&self) -> Vec<String> {
-        self.server
-            .tools()
-            .into_iter()
-            .filter(|spec| spec.risk_tier == RiskTier::ReadOnly)
-            .map(|spec| spec.name)
-            .collect()
-    }
-
     /// 底层服务器(只读)。
     #[must_use]
     pub fn server(&self) -> &AxServer {
@@ -366,16 +412,7 @@ impl GovernedSession {
         ctx: &mut AxContext<'_>,
         transport: &mut T,
     ) -> Result<(), std::io::Error> {
-        while let Some(line) = transport.read_line()? {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(response) = self.handle_line(ctx, &line) {
-                let encoded = serde_json::to_string(&response).map_err(std::io::Error::other)?;
-                transport.write_line(&encoded)?;
-            }
-        }
-        Ok(())
+        serve_lines(transport, |line| self.handle_line(ctx, line))
     }
 
     /// 处理一条消息并序列化为响应字符串(非 stdio 宿主入口)。
@@ -385,146 +422,65 @@ impl GovernedSession {
             .map(|response| serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_owned()))
     }
 
-    /// 处理一行 JSON-RPC:`tools/call` 走治理门,其余委托 [`AxServer::handle_line`]。
+    /// 处理一行 JSON-RPC:共用 [`dispatch_json_rpc`],`tools/call` 经治理门并密封审计台账。
     pub fn handle_line(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<Value> {
-        let parsed: Value = match serde_json::from_str(line) {
-            Ok(value) => value,
-            Err(_) => return self.server.handle_line(ctx, line),
-        };
-        let method = parsed
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        match method.as_deref() {
-            Some("tools/list") if self.profile == Some(SessionProfile::ReadOnly) => {
-                let allowed = self.readonly_allowed_names();
-                let filtered = self.server.handle_line(ctx, line).map(|mut response| {
-                    if let Some(tools) = response
-                        .get_mut("result")
-                        .and_then(|result| result.get_mut("tools"))
-                        .and_then(Value::as_array_mut)
-                    {
-                        tools.retain(|tool| {
-                            tool.get("name")
-                                .and_then(Value::as_str)
-                                .is_some_and(|name| allowed.iter().any(|a| a == name))
-                        });
-                    }
-                    response
-                });
-                return filtered.or_else(|| self.server.handle_line(ctx, line));
-            }
-            Some("tools/call") if self.profile == Some(SessionProfile::ReadOnly) => {
-                let name = parsed
-                    .get("params")
-                    .and_then(|params| params.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                if let Some(name) = name {
-                    let allowed = self.readonly_allowed_names();
-                    if !allowed.iter().any(|a| a == &name) {
-                        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-                        return Some(error_envelope(
-                            id,
-                            -32604,
-                            format!("tool blocked by session profile (readonly): {name}"),
-                            None,
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-        if parsed.get("method").and_then(Value::as_str) != Some("tools/call") {
-            return self.server.handle_line(ctx, line);
-        }
-        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
-        if !self.server.is_initialized() {
-            return Some(error_envelope(
-                id,
-                -32002,
-                "server not initialized: send initialize first",
-                None,
-            ));
-        }
-        let params = parsed.get("params").cloned().unwrap_or(Value::Null);
-        let Some(obj) = params.as_object() else {
-            return Some(error_envelope(
-                id,
-                -32602,
-                "invalid params: object expected",
-                None,
-            ));
-        };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else {
-            return Some(error_envelope(
-                id,
-                -32602,
-                "invalid params: missing `name`",
-                None,
-            ));
-        };
-        let arguments = obj
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-        let payload = value_to_payload(&arguments);
-        let tool = name.to_owned();
-        // MCP 通道不携带 HITL 证明:破坏性工具在此必然被治理门拒绝。
-        self.tick_ns = self.tick_ns.saturating_add(1_000_000);
-        let outcome =
-            self.server
-                .call_governed(ctx, &mut self.gate, &tool, &payload, None, self.tick_ns);
-        // K9:每次工具调用后把新增审计记录密封进台账;写失败视为台账不可用,
-        // 显式报错而非静默丢失(含被拒调用——审计先于响应)。
-        if let Err(error) = self.flush_journal() {
-            return Some(error_envelope(
-                id,
-                -32000,
-                format!("audit journal write failed: {error}"),
-                None,
-            ));
-        }
-        match outcome.map(|outcome| outcome.value) {
-            Ok(output) => Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": tool_result(&output),
-            })),
-            Err(err) => Some(error_envelope(
-                id,
-                -32000,
-                err.to_string(),
-                Some(json!({ "forma_error": forma_error_kind(&err) })),
-            )),
-        }
+        let profile = self.profile;
+        let gate = &mut self.gate;
+        let tick_ns = &mut self.tick_ns;
+        let journal = self.journal.clone();
+        let actor = self.actor.as_str();
+        let session = self.session.as_str();
+        let watermark = &mut self.journal_watermark;
+        dispatch_json_rpc(
+            &mut self.server,
+            ctx,
+            line,
+            profile,
+            |server, ctx, name, payload| {
+                // MCP 通道不携带 HITL 证明:破坏性工具在此必然被治理门拒绝。
+                *tick_ns = tick_ns.saturating_add(1_000_000);
+                let outcome = server.call_governed(ctx, gate, name, payload, None, *tick_ns);
+                // K9:每次工具调用后密封新增审计记录(含被拒调用——审计先于响应)。
+                flush_journal_inner(gate, journal.as_deref(), actor, session, watermark).map_err(
+                    |error| FormaError::InvalidOperation {
+                        reason: format!("audit journal write failed: {error}"),
+                    },
+                )?;
+                outcome.map(|outcome| outcome.value)
+            },
+        )
     }
+}
 
-    /// K9:把治理门审计记录中 seq 高于水位的新增条目密封进共享台账。
-    fn flush_journal(&mut self) -> Result<(), std::io::Error> {
-        let pending: Vec<crate::governance::AuditRecord> = self
-            .gate
-            .audit()
-            .records()
-            .iter()
-            .filter(|record| record.seq >= self.journal_watermark)
-            .cloned()
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let Some(journal) = &self.journal else {
-            return Ok(());
-        };
-        let mut journal = journal
-            .lock()
-            .map_err(|error| std::io::Error::other(format!("journal lock poisoned: {error}")))?;
-        for record in pending {
-            journal.append(&self.actor, &self.session, &record)?;
-            self.journal_watermark = record.seq + 1;
-        }
-        Ok(())
+/// K9:把治理门审计记录中 seq 高于水位的新增条目密封进共享台账。
+fn flush_journal_inner(
+    gate: &GovernanceGate,
+    journal: Option<&Mutex<AuditJournal>>,
+    actor: &str,
+    session: &str,
+    watermark: &mut u64,
+) -> Result<(), std::io::Error> {
+    let pending: Vec<crate::governance::AuditRecord> = gate
+        .audit()
+        .records()
+        .iter()
+        .filter(|record| record.seq >= *watermark)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
     }
+    let Some(journal) = journal else {
+        return Ok(());
+    };
+    let mut journal = journal
+        .lock()
+        .map_err(|error| std::io::Error::other(format!("journal lock poisoned: {error}")))?;
+    for record in pending {
+        journal.append(actor, session, &record)?;
+        *watermark = record.seq + 1;
+    }
+    Ok(())
 }
 
 /// 支持的 MCP 协议版本(新→旧;协商规则:请求方版本受支持则回显,否则用最新)。
@@ -596,21 +552,6 @@ fn id_map_to_value(input_schema: &str) -> Value {
     serde_json::from_str(input_schema).unwrap_or_else(|_| json!({ "type": "object" }))
 }
 
-fn value_to_payload(value: &Value) -> PayloadValue {
-    match value {
-        Value::Null => PayloadValue::Null,
-        Value::Bool(b) => PayloadValue::Bool(*b),
-        Value::Number(n) => PayloadValue::Num(n.as_f64().unwrap_or(0.0)),
-        Value::String(s) => PayloadValue::Str(s.clone()),
-        Value::Array(items) => PayloadValue::List(items.iter().map(value_to_payload).collect()),
-        Value::Object(map) => PayloadValue::Map(
-            map.iter()
-                .map(|(k, v)| (k.clone(), value_to_payload(v)))
-                .collect(),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -620,9 +561,9 @@ mod tests {
         AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE,
         TOOL_INVOKE_AGENT_ACTION,
     };
-    use forma_engine::FrameEngine;
     use forma_kernel::extension::RiskTier;
     use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
+    use forma_runtime::FrameEngine;
 
     fn viewport() -> forma_layout::Size<f32> {
         forma_layout::Size {
@@ -632,8 +573,8 @@ mod tests {
     }
 
     fn sample_tree(engine: &mut FrameEngine) -> NodeId {
-        let root = engine.tree.create_node();
-        engine.styles.insert(
+        let root = engine.create_node();
+        let _ = engine.set_style(
             root,
             forma_layout::Style {
                 size: forma_layout::Size {
@@ -643,12 +584,9 @@ mod tests {
                 ..forma_layout::Style::default()
             },
         );
-        let child = engine.tree.create_node();
-        engine
-            .tree
-            .insert_child(root, child, InsertPos::Append)
-            .unwrap();
-        engine.styles.insert(
+        let child = engine.create_node();
+        engine.insert_child(root, child, InsertPos::Append).unwrap();
+        let _ = engine.set_style(
             child,
             forma_layout::Style {
                 size: forma_layout::Size {
@@ -752,7 +690,7 @@ mod tests {
     fn governed_session_routes_tool_call_through_gate_and_audits() {
         let mut engine = FrameEngine::new(viewport());
         let root = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();
@@ -817,7 +755,7 @@ mod tests {
     fn tools_call_inspect_tree_returns_untrusted_text_content() {
         let mut engine = FrameEngine::new(viewport());
         let root = sample_tree(&mut engine);
-        engine.ax.register(root, Role::Button, "OK").unwrap();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
         let graph = ReactiveGraph::new();
         let _owner = graph.owner();
         let mut hitl = HitlLedger::new();

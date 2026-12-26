@@ -1,0 +1,571 @@
+//! Web 平台表面(`Surface` 实现,壳层 M5 / `SPEC-04-R2`):DOM 事件 → [`ShellEvent`] / [`EngineInput`]。
+//!
+//! 关键改进(`SPEC-04-R2`):
+//! - 挂载隐藏 `<input>` IME 桥接元素并监听 `compositionstart` / `compositionupdate` /
+//!   `compositionend` / `input`,修复裸 `<canvas>` 无法弹出/接收中文 IME 组合的问题;
+//! - 挂载隐藏 DOM/ARIA 语义镜像容器,可通过 [`WebSurface::sync_aria_tree`] 同步 `AccessibilityTree`;
+//! - `Drop` 精确调用 `remove_event_listener_with_callback` 解绑全部监听器并清理辅助节点;
+//! - 显式报告 `PlatformCapabilities::PRESENT_PIXELS | IME | ACCESSIBILITY`。
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use forma_kernel::{AccessibilityTree, EventType, FormaError, Key, NodeId};
+use forma_layout::Size;
+use forma_runtime::EngineInput;
+use forma_runtime::{PlatformCapabilities, ShellEvent, Surface, WindowId, WindowSpec};
+
+use wasm_bindgen::JsCast;
+use wasm_bindgen::closure::Closure;
+use web_sys::{
+    CompositionEvent, EventTarget, HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent,
+    PointerEvent, WheelEvent,
+};
+
+use crate::web::aria_mirror::{build_aria_mirror, sync_aria_dom};
+
+/// 本平台表面固定单窗口句柄。
+const WINDOW_ID: WindowId = WindowId(1);
+
+type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
+type ListenerEntry = (EventTarget, &'static str, EventClosure);
+
+/// 共享事件队列(闭包写入,宿主经 `take_*` 排空)。
+#[derive(Default)]
+struct Queues {
+    /// 壳层事件(尺寸/焦点/重绘/关闭/IME)。
+    events: Vec<ShellEvent>,
+    /// 引擎输入(指针/键/滚轮)。
+    inputs: Vec<EngineInput>,
+}
+
+/// Web 表面状态。
+pub struct WebSurface {
+    /// 画布元素(尺寸来源与指针目标)。
+    canvas: HtmlCanvasElement,
+    /// 隐藏 `<input>` IME 桥接元素。
+    ime_input: HtmlInputElement,
+    /// DOM/ARIA 语义镜像容器。
+    aria_container: web_sys::Element,
+    /// 逻辑宽(px,来自画布 CSS 尺寸)。
+    width: Rc<Cell<u32>>,
+    /// 逻辑高(px)。
+    height: Rc<Cell<u32>>,
+    /// 设备像素比(窗口级)。
+    scale: Rc<Cell<f64>>,
+    /// 焦点状态。
+    focused: Rc<Cell<bool>>,
+    /// 窗口是否打开。
+    open: Rc<Cell<bool>>,
+    /// 事件/输入队列(闭包与宿主共享)。
+    queues: Rc<RefCell<Queues>>,
+    /// 已注册监听器列表(`Drop` 时精确移除,零泄漏)。
+    listeners: Vec<ListenerEntry>,
+}
+
+impl Drop for WebSurface {
+    fn drop(&mut self) {
+        for (target, name, closure) in self.listeners.drain(..) {
+            let _ =
+                target.remove_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
+        }
+        self.ime_input.remove();
+        self.aria_container.remove();
+    }
+}
+
+impl WebSurface {
+    /// 附着到指定 id 的画布,创建隐藏 `<input>` IME 桥与 ARIA 镜像容器并注册事件监听。
+    ///
+    /// # Errors
+    /// 画布不存在/上下文初始化失败/事件注册失败 → [`FormaError::InvalidOperation`]。
+    pub fn attach(canvas_id: &str) -> Result<Self, FormaError> {
+        let window = web_sys::window().ok_or_else(|| invalid("window 不可用"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| invalid("document 不可用"))?;
+        let element = document
+            .get_element_by_id(canvas_id)
+            .ok_or_else(|| invalid("画布元素不存在"))?;
+        let canvas: HtmlCanvasElement = element
+            .dyn_into()
+            .map_err(|_| invalid("元素不是 <canvas>"))?;
+
+        let ime_input: HtmlInputElement = document
+            .create_element("input")
+            .map_err(|_| invalid("创建隐藏 IME <input> 失败"))?
+            .dyn_into()
+            .map_err(|_| invalid("IME 元素不是 HtmlInputElement"))?;
+        let _ = ime_input.set_attribute("type", "text");
+        let _ = ime_input.set_attribute("aria-hidden", "true");
+        let _ = ime_input.set_attribute("autocomplete", "off");
+        let _ = ime_input.set_attribute(
+            "style",
+            "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;",
+        );
+
+        let aria_container = document
+            .create_element("div")
+            .map_err(|_| invalid("创建 ARIA 镜像容器失败"))?;
+        let _ = aria_container.set_attribute("data-forma-aria-mirror", "true");
+        let _ = aria_container.set_attribute(
+            "style",
+            "position:fixed;left:-9999px;top:0;width:1px;height:1px;overflow:hidden;",
+        );
+
+        if let Some(body) = document.body() {
+            let _ = body.append_child(&ime_input);
+            let _ = body.append_child(&aria_container);
+        }
+
+        let width = Rc::new(Cell::new(canvas.client_width().max(1) as u32));
+        let height = Rc::new(Cell::new(canvas.client_height().max(1) as u32));
+        let scale = Rc::new(Cell::new(sanitize_scale(window.device_pixel_ratio())));
+        let focused = Rc::new(Cell::new(true));
+        let open = Rc::new(Cell::new(true));
+        let composing = Rc::new(Cell::new(false));
+        let queues = Rc::new(RefCell::new(Queues::default()));
+
+        let mut listeners: Vec<ListenerEntry> = Vec::new();
+        let canvas_target: &EventTarget = canvas.as_ref();
+        let ime_target: &EventTarget = ime_input.as_ref();
+
+        register(&mut listeners, canvas_target, "pointerdown", {
+            let queues = Rc::clone(&queues);
+            let ime_input = ime_input.clone();
+            move |event: web_sys::Event| {
+                // 点击画布时聚焦隐藏 <input>,确保浏览器弹出中文 IME 候选窗。
+                let _ = ime_input.focus();
+                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                    push_input(
+                        &queues,
+                        EventType::PointerDown,
+                        f64::from(pointer.offset_x()),
+                        f64::from(pointer.offset_y()),
+                        0.0,
+                    );
+                }
+            }
+        })?;
+        register(&mut listeners, canvas_target, "pointerup", {
+            let queues = Rc::clone(&queues);
+            move |event: web_sys::Event| {
+                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                    push_input(
+                        &queues,
+                        EventType::PointerUp,
+                        f64::from(pointer.offset_x()),
+                        f64::from(pointer.offset_y()),
+                        0.0,
+                    );
+                }
+            }
+        })?;
+        register(&mut listeners, canvas_target, "pointermove", {
+            let queues = Rc::clone(&queues);
+            move |event: web_sys::Event| {
+                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                    push_input(
+                        &queues,
+                        EventType::PointerMove,
+                        f64::from(pointer.offset_x()),
+                        f64::from(pointer.offset_y()),
+                        0.0,
+                    );
+                }
+            }
+        })?;
+        register(&mut listeners, canvas_target, "wheel", {
+            let queues = Rc::clone(&queues);
+            move |event: web_sys::Event| {
+                if let Some(wheel) = event.dyn_ref::<WheelEvent>() {
+                    push_input(
+                        &queues,
+                        EventType::Wheel,
+                        f64::from(wheel.offset_x()),
+                        f64::from(wheel.offset_y()),
+                        wheel.delta_y() as f32,
+                    );
+                }
+            }
+        })?;
+
+        // 键盘事件同时在画布与隐藏 IME <input> 上监听。
+        for target in [canvas_target, ime_target] {
+            register(&mut listeners, target, "keydown", {
+                let queues = Rc::clone(&queues);
+                let composing = Rc::clone(&composing);
+                move |event: web_sys::Event| {
+                    if composing.get() {
+                        return;
+                    }
+                    if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                        let key = keyboard.key();
+                        let mapped = map_key(&key);
+                        if matches!(mapped, Some(Key::Tab)) {
+                            keyboard.prevent_default();
+                        }
+                        push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
+                        let modifiers =
+                            keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
+                        if key.chars().count() == 1 && key != " " && !modifiers {
+                            queues.borrow_mut().events.push(ShellEvent::TextInput {
+                                id: WINDOW_ID,
+                                text: key,
+                            });
+                        }
+                    }
+                }
+            })?;
+            register(&mut listeners, target, "keyup", {
+                let queues = Rc::clone(&queues);
+                move |event: web_sys::Event| {
+                    if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                        push_key(
+                            &queues,
+                            EventType::KeyUp,
+                            map_key(&keyboard.key()),
+                            keyboard.shift_key(),
+                        );
+                    }
+                }
+            })?;
+        }
+
+        // 隐藏 <input> 上的 IME 组合监听(真实浏览器唯一可靠入口)。
+        register(&mut listeners, ime_target, "compositionstart", {
+            let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
+            move |_event: web_sys::Event| {
+                composing.set(true);
+                queues
+                    .borrow_mut()
+                    .events
+                    .push(ShellEvent::CompositionBegan { id: WINDOW_ID });
+            }
+        })?;
+        register(&mut listeners, ime_target, "compositionupdate", {
+            let queues = Rc::clone(&queues);
+            move |event: web_sys::Event| {
+                if let Some(composition) = event.dyn_ref::<CompositionEvent>() {
+                    queues
+                        .borrow_mut()
+                        .events
+                        .push(ShellEvent::CompositionUpdated {
+                            id: WINDOW_ID,
+                            text: composition.data().unwrap_or_default(),
+                        });
+                }
+            }
+        })?;
+        register(&mut listeners, ime_target, "compositionend", {
+            let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
+            let ime_input = ime_input.clone();
+            move |event: web_sys::Event| {
+                composing.set(false);
+                let text = event
+                    .dyn_ref::<CompositionEvent>()
+                    .and_then(|composition| composition.data())
+                    .unwrap_or_default();
+                ime_input.set_value("");
+                queues
+                    .borrow_mut()
+                    .events
+                    .push(ShellEvent::CompositionEnded {
+                        id: WINDOW_ID,
+                        text,
+                    });
+            }
+        })?;
+        register(&mut listeners, ime_target, "input", {
+            let queues = Rc::clone(&queues);
+            let composing = Rc::clone(&composing);
+            let ime_input = ime_input.clone();
+            move |event: web_sys::Event| {
+                if composing.get() {
+                    return;
+                }
+                if let Some(input_ev) = event.dyn_ref::<InputEvent>()
+                    && let Some(data) = input_ev.data()
+                    && !data.is_empty()
+                {
+                    queues.borrow_mut().events.push(ShellEvent::TextInput {
+                        id: WINDOW_ID,
+                        text: data,
+                    });
+                    ime_input.set_value("");
+                }
+            }
+        })?;
+
+        let window_target: &EventTarget = window.as_ref();
+        register(&mut listeners, window_target, "resize", {
+            let queues = Rc::clone(&queues);
+            let canvas = canvas.clone();
+            let width = Rc::clone(&width);
+            let height = Rc::clone(&height);
+            let scale = Rc::clone(&scale);
+            move |_event: web_sys::Event| {
+                let w = canvas.client_width().max(1) as u32;
+                let h = canvas.client_height().max(1) as u32;
+                let s = sanitize_scale(window_scale());
+                width.set(w);
+                height.set(h);
+                scale.set(s);
+                queues.borrow_mut().events.push(ShellEvent::Resized {
+                    id: WINDOW_ID,
+                    width: w,
+                    height: h,
+                    scale_factor: s as f32,
+                });
+            }
+        })?;
+        register(&mut listeners, window_target, "focus", {
+            let queues = Rc::clone(&queues);
+            let focused = Rc::clone(&focused);
+            move |_event: web_sys::Event| {
+                focused.set(true);
+                queues.borrow_mut().events.push(ShellEvent::FocusChanged {
+                    id: WINDOW_ID,
+                    focused: true,
+                });
+            }
+        })?;
+        register(&mut listeners, window_target, "blur", {
+            let queues = Rc::clone(&queues);
+            let focused = Rc::clone(&focused);
+            move |_event: web_sys::Event| {
+                focused.set(false);
+                queues.borrow_mut().events.push(ShellEvent::FocusChanged {
+                    id: WINDOW_ID,
+                    focused: false,
+                });
+            }
+        })?;
+        register(&mut listeners, window_target, "beforeunload", {
+            let queues = Rc::clone(&queues);
+            move |_event: web_sys::Event| {
+                queues
+                    .borrow_mut()
+                    .events
+                    .push(ShellEvent::CloseRequested { id: WINDOW_ID });
+            }
+        })?;
+
+        Ok(Self {
+            canvas,
+            ime_input,
+            aria_container,
+            width,
+            height,
+            scale,
+            focused,
+            open,
+            queues,
+            listeners,
+        })
+    }
+
+    /// 同步内核 [`AccessibilityTree`] 到隐藏 DOM/ARIA 镜像容器。
+    ///
+    /// # Errors
+    /// DOM 操作失败时返回 [`FormaError::InvalidOperation`]。
+    pub fn sync_aria_tree(
+        &self,
+        tree: &AccessibilityTree,
+        focus: Option<NodeId>,
+    ) -> Result<(), FormaError> {
+        let window = web_sys::window().ok_or_else(|| invalid("window 不可用"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| invalid("document 不可用"))?;
+        let nodes = build_aria_mirror(tree, focus);
+        sync_aria_dom(&document, &self.aria_container, &nodes)
+    }
+
+    /// 主动聚焦隐藏 IME `<input>` 桥接元素。
+    pub fn focus_ime(&self) {
+        let _ = self.ime_input.focus();
+    }
+
+    /// 排空自上次调用以来的引擎输入。
+    pub fn take_inputs(&mut self) -> Vec<EngineInput> {
+        std::mem::take(&mut self.queues.borrow_mut().inputs)
+    }
+
+    /// 排空自上次调用以来的壳事件(组合输入/尺寸/焦点/重绘)。
+    pub fn take_events(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.queues.borrow_mut().events)
+    }
+
+    /// 队列中尚未消费的壳事件数。
+    #[must_use]
+    pub fn queued_event_count(&self) -> u32 {
+        u32::try_from(self.queues.borrow().events.len()).unwrap_or(u32::MAX)
+    }
+
+    /// 画布元素(供宿主绑定 `CanvasTarget` 时复用)。
+    #[must_use]
+    pub fn canvas(&self) -> &HtmlCanvasElement {
+        &self.canvas
+    }
+
+    /// 隐藏 IME `<input>` 元素。
+    #[must_use]
+    pub fn ime_input(&self) -> &HtmlInputElement {
+        &self.ime_input
+    }
+
+    /// 窗口是否聚焦。
+    #[must_use]
+    pub fn is_focused(&self) -> bool {
+        self.focused.get()
+    }
+}
+
+impl Surface for WebSurface {
+    fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        if self.open.get() {
+            return Err(invalid("窗口已打开"));
+        }
+        self.open.set(true);
+        self.width.set(spec.width.max(1));
+        self.height.set(spec.height.max(1));
+        self.scale.set(sanitize_scale(f64::from(spec.scale_factor)));
+        self.queues
+            .borrow_mut()
+            .events
+            .push(ShellEvent::Opened { id: WINDOW_ID });
+        Ok(WINDOW_ID)
+    }
+
+    fn poll(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.queues.borrow_mut().events)
+    }
+
+    fn close(&mut self, _id: WindowId) -> Result<(), FormaError> {
+        self.open.set(false);
+        Ok(())
+    }
+
+    fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
+        if id != WINDOW_ID || !self.open.get() {
+            return Err(invalid("窗口未打开"));
+        }
+        let window = web_sys::window().ok_or_else(|| invalid("window 不可用"))?;
+        let document = window
+            .document()
+            .ok_or_else(|| invalid("document 不可用"))?;
+        document.set_title(title);
+        Ok(())
+    }
+
+    fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if id != WINDOW_ID || !self.open.get() {
+            return Err(invalid("窗口未打开"));
+        }
+        self.queues
+            .borrow_mut()
+            .events
+            .push(ShellEvent::RedrawRequested { id: WINDOW_ID });
+        Ok(())
+    }
+
+    fn size(&self, id: WindowId) -> Option<Size<f32>> {
+        if id == WINDOW_ID && self.open.get() {
+            Some(Size {
+                width: self.width.get() as f32,
+                height: self.height.get() as f32,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn scale_factor(&self, id: WindowId) -> Option<f32> {
+        if id == WINDOW_ID && self.open.get() {
+            Some(self.scale.get() as f32)
+        } else {
+            None
+        }
+    }
+
+    fn is_open(&self, id: WindowId) -> bool {
+        id == WINDOW_ID && self.open.get()
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::ACCESSIBILITY
+    }
+}
+
+/// 窗口设备像素比(事件回调内读取,失败退化为 1.0)。
+fn window_scale() -> f64 {
+    web_sys::window()
+        .map(|window| window.device_pixel_ratio())
+        .unwrap_or(1.0)
+}
+
+/// 设备像素比钳制到 `[1, 4]`(与 `layout::backing_size` 一致,防零/NaN)。
+fn sanitize_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn push_input(queues: &Rc<RefCell<Queues>>, event_type: EventType, x: f64, y: f64, delta: f32) {
+    let input = crate::web::mapping::pointer(event_type, x, y);
+    queues
+        .borrow_mut()
+        .inputs
+        .push(EngineInput { delta, ..input });
+}
+
+fn push_key(queues: &Rc<RefCell<Queues>>, event_type: EventType, key: Option<Key>, shift: bool) {
+    queues
+        .borrow_mut()
+        .inputs
+        .push(crate::web::mapping::key(event_type, key, shift));
+}
+
+/// DOM `KeyboardEvent.key` → 内核键位(未知键返回 `None`)。
+fn map_key(key: &str) -> Option<Key> {
+    match key {
+        "Tab" => Some(Key::Tab),
+        "Enter" => Some(Key::Enter),
+        " " => Some(Key::Space),
+        "Escape" => Some(Key::Escape),
+        "ArrowUp" => Some(Key::ArrowUp),
+        "ArrowDown" => Some(Key::ArrowDown),
+        "ArrowLeft" => Some(Key::ArrowLeft),
+        "ArrowRight" => Some(Key::ArrowRight),
+        _ => None,
+    }
+}
+
+fn register(
+    listeners: &mut Vec<ListenerEntry>,
+    target: &EventTarget,
+    name: &'static str,
+    mut handler: impl FnMut(web_sys::Event) + 'static,
+) -> Result<(), FormaError> {
+    let callback: EventClosure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+        handler(event);
+    }));
+    target
+        .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())
+        .map_err(|_| invalid("事件监听注册失败"))?;
+    listeners.push((target.clone(), name, callback));
+    Ok(())
+}
+
+fn invalid(reason: &str) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: reason.to_owned(),
+    }
+}

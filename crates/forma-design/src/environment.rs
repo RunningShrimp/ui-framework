@@ -136,6 +136,62 @@ pub enum NavigationMode {
     BottomTabs,
 }
 
+/// 屏幕安全区避让边距(dp: 刘海/灵动岛/状态栏/手势条等)。
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct SafeAreaInsets {
+    /// Top safe-area inset (dp).
+    pub top: f32,
+    /// Right safe-area inset (dp).
+    pub right: f32,
+    /// Bottom safe-area inset (dp).
+    pub bottom: f32,
+    /// Left safe-area inset (dp).
+    pub left: f32,
+}
+
+impl SafeAreaInsets {
+    /// 全零安全区(桌面/Web 或无避让需求)。
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        }
+    }
+
+    /// 返回指定运行端的默认安全区边距(dp)。
+    #[must_use]
+    pub const fn for_platform(platform: Platform) -> Self {
+        match platform {
+            Platform::Ios => Self {
+                top: 54.0,
+                right: 0.0,
+                bottom: 34.0,
+                left: 0.0,
+            },
+            Platform::Android => Self {
+                top: 28.0,
+                right: 0.0,
+                bottom: 20.0,
+                left: 0.0,
+            },
+            Platform::HarmonyMobile => Self {
+                top: 44.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            },
+            Platform::MacOS
+            | Platform::Windows
+            | Platform::LinuxGnome
+            | Platform::HarmonyPc
+            | Platform::Web => Self::zero(),
+        }
+    }
+}
+
 /// 裁决结果。
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AdaptiveResolution {
@@ -254,9 +310,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::dlp::{
-        ButtonOrder, DesignLanguagePack, M3ExpressivePack, PrimaryModifier, ScrollPhysics,
-    };
+    use crate::dlp::{ButtonOrder, M3ExpressivePack, PrimaryModifier, ScrollPhysics};
 
     #[test]
     fn width_class_boundaries_match_matrix() {
@@ -536,5 +590,50 @@ mod tests {
         assert_eq!(r.window_decoration, WindowDecoration::TrafficLeading);
         assert_eq!(r.anatomy.primary_modifier, PrimaryModifier::Cmd);
         assert_eq!(r.backdrop, NativeBackdrop::Acrylic);
+    }
+
+    #[test]
+    fn safe_area_insets_match_platform_defaults() {
+        assert_eq!(SafeAreaInsets::zero(), SafeAreaInsets::default());
+        assert_eq!(
+            SafeAreaInsets::for_platform(Platform::Ios),
+            SafeAreaInsets {
+                top: 54.0,
+                right: 0.0,
+                bottom: 34.0,
+                left: 0.0,
+            }
+        );
+        assert_eq!(
+            SafeAreaInsets::for_platform(Platform::Android),
+            SafeAreaInsets {
+                top: 28.0,
+                right: 0.0,
+                bottom: 20.0,
+                left: 0.0,
+            }
+        );
+        assert_eq!(
+            SafeAreaInsets::for_platform(Platform::HarmonyMobile),
+            SafeAreaInsets {
+                top: 44.0,
+                right: 0.0,
+                bottom: 24.0,
+                left: 0.0,
+            }
+        );
+        for desktop in [
+            Platform::MacOS,
+            Platform::Windows,
+            Platform::LinuxGnome,
+            Platform::HarmonyPc,
+            Platform::Web,
+        ] {
+            assert_eq!(
+                SafeAreaInsets::for_platform(desktop),
+                SafeAreaInsets::zero(),
+                "{desktop:?}"
+            );
+        }
     }
 }

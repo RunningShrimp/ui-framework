@@ -14,24 +14,30 @@
 extern crate alloc;
 
 pub mod dlp;
+pub mod dtcg;
 pub mod environment;
 pub mod motion;
 pub mod platform;
 pub mod primitives;
+pub mod registry;
 pub mod resolution;
 pub mod scroll;
 pub mod state;
+pub mod style;
 pub mod typography;
 
 pub use dlp::{
-    Anatomy, AppleHigPack, ButtonOrder, CjkPack, Colors, DefaultPack, DesignLanguagePack,
-    FocusKind, FocusStyle, GnomeAdwaitaPack, HarmonyMobilePack, HarmonyPcPack, HighContrastPack,
-    M3ExpressivePack, MaterialSpec, Motion, PrimaryModifier, ScrollPhysics, SlotDirective,
-    SpacingScale, Tokens, TypeScale, VisualState, WebAdaptivePack, contrast_ratio, pack,
+    Anatomy, AppleHigIosPack, AppleHigPack, ButtonOrder, CjkPack, ColorScheme, Colors, CornerRadii,
+    DefaultPack, DesignLanguagePack, ExtendedColors, FocusKind, FocusStyle, GnomeAdwaitaPack,
+    HarmonyMobilePack, HarmonyPcPack, HighContrastPack, M3ExpressivePack, MaterialSpec, Motion,
+    PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale, SlotDirective,
+    SpacingScale, Tokens, TypeScale, VisualState, WebAdaptivePack, WindowsFluent2Pack,
+    builtin_specs, contrast_ratio, pack, pack_spec,
 };
+pub use dtcg::load_dtcg_json;
 pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
-    PointerPrecision, WindowSizeClass, resolve,
+    PointerPrecision, SafeAreaInsets, WindowSizeClass, resolve,
 };
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
 pub use platform::{Platform, PlatformProfile, WindowDecoration};
@@ -39,6 +45,7 @@ pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
     TriggerIntent,
 };
+pub use registry::DlpRegistry;
 pub use resolution::{
     FillBinding, SCRIM_ALPHA_CEILING, backdrop_for_material, fill_role_of_literal,
     ink_role_of_literal, material_tier, resolve_material, resolve_tokens, resolve_tokens_from,
@@ -50,4 +57,10 @@ pub use state::{
     SliderState, StateChange, TabsState, TextFieldState, TransientFeedbackState,
 };
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
+pub use style::{
+    APCA_BODY_MIN_LC, BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate,
+    ControlVisualState, DefaultStyleDelegate, ResolvedBrand, StylePackage, allows_default_submit,
+    apca_lc, default_delegate_for, emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target,
+    guard_resolved_material, resolve_with_brand,
+};
 pub use typography::{TextRole, role_weight, text_metrics};
