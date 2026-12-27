@@ -1781,11 +1781,7 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
             width: draw_w,
             height: draw_h,
         },
-        image: ImageBuffer {
-            width: preview_px.width,
-            height: preview_px.height,
-            rgba: preview_px.rgba.clone(),
-        },
+        image: ImageBuffer::new(preview_px.width, preview_px.height, preview_px.rgba.clone()),
         fit: ImageFit::Contain,
         radii: [pal.radius_sm; 4],
         clip: None,

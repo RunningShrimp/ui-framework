@@ -30,7 +30,7 @@ pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use crate::common;
     use forma_kernel::{
@@ -42,7 +42,7 @@ mod cpu_backend {
         RenderSettings, ResetOptions, Resources, TargetInit,
         color::{AlphaColor, PremulRgba8},
         kurbo::{Affine, Stroke as KurboStroke},
-        peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
+        peniko::{Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
     };
 
     /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
@@ -52,6 +52,7 @@ mod cpu_backend {
     struct CachedImage {
         width: u32,
         height: u32,
+        content_id: u64,
         hash: u64,
         source: ImageSource,
         last_used: u64,
@@ -65,19 +66,36 @@ mod cpu_backend {
 
     impl ImageSourceCache {
         fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
-            let hash = hash_rgba_bytes(image.width, image.height, &image.rgba);
             self.tick = self.tick.wrapping_add(1);
             let now = self.tick;
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.width == image.width && e.height == image.height && e.hash == hash)
+            if image.content_id != 0
+                && let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.content_id == image.content_id
+                        && e.width == image.width
+                        && e.height == image.height
+                })
+            {
+                entry.last_used = now;
+                return entry.source.clone();
+            }
+            let hash = if image.content_id == 0 {
+                hash_rgba_bytes(image.width, image.height, &image.rgba)
+            } else {
+                0
+            };
+            if image.content_id == 0
+                && let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.content_id == 0
+                        && e.width == image.width
+                        && e.height == image.height
+                        && e.hash == hash
+                })
             {
                 entry.last_used = now;
                 return entry.source.clone();
             }
             let img_data = ImageData {
-                data: Blob::new(Arc::new(image.rgba.clone())),
+                data: crate::common::shared_blob(&image.rgba),
                 format: ImageFormat::Rgba8,
                 alpha_type: ImageAlphaType::Alpha,
                 width: image.width,
@@ -96,6 +114,7 @@ mod cpu_backend {
             self.entries.push(CachedImage {
                 width: image.width,
                 height: image.height,
+                content_id: image.content_id,
                 hash,
                 source: source.clone(),
                 last_used: now,
@@ -1268,13 +1287,13 @@ mod cpu_backend {
             let mut backend = CpuBackend::new(256, 192);
 
             // 2x2 棋盘图:红、绿、蓝、黄。
-            let img = ImageBuffer {
-                width: 2,
-                height: 2,
-                rgba: vec![
+            let img = ImageBuffer::new(
+                2,
+                2,
+                vec![
                     255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
                 ],
-            };
+            );
 
             let frame = RecordedSceneFrame {
                 frame_index: 0,
@@ -1663,11 +1682,7 @@ mod cpu_backend {
                         width: 16.0,
                         height: 16.0,
                     },
-                    image: ImageBuffer {
-                        width: 16,
-                        height: 16,
-                        rgba: pixels,
-                    },
+                    image: ImageBuffer::with_id(16, 16, pixels, 0),
                     fit: ImageFit::Fill,
                     radii: [0.0; 4],
                     clip: None,
@@ -1714,11 +1729,7 @@ mod cpu_backend {
                             width: 4.0,
                             height: 4.0,
                         },
-                        image: ImageBuffer {
-                            width: 4,
-                            height: 4,
-                            rgba: img,
-                        },
+                        image: ImageBuffer::with_id(4, 4, img, 0),
                         fit: ImageFit::Fill,
                         radii: [0.0; 4],
                         clip: None,
@@ -1730,6 +1741,27 @@ mod cpu_backend {
                 backend.scratch.get_mut().unwrap().image_cache.entries.len(),
                 IMAGE_CACHE_CAP
             );
+        }
+
+        #[test]
+        fn image_cache_reuses_content_id_in_o1_without_hashing() {
+            let pixels = [40u8, 120, 240, 255].repeat(4);
+            let buf = ImageBuffer::new(2, 2, pixels);
+            assert_ne!(buf.content_id, 0);
+            let clone = buf.clone();
+            let mut cache = ImageSourceCache::default();
+            let _first = cache.get_or_insert(&buf);
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].content_id, buf.content_id);
+            assert_eq!(cache.entries[0].hash, 0, "content_id path skips byte hashing");
+            let _second = cache.get_or_insert(&clone);
+            assert_eq!(cache.entries.len(), 1);
+
+            let zero_id = ImageBuffer::with_id(2, 2, [10u8, 20, 30, 255].repeat(4), 0);
+            let _third = cache.get_or_insert(&zero_id);
+            assert_eq!(cache.entries.len(), 2);
+            assert_eq!(cache.entries[1].content_id, 0);
+            assert_ne!(cache.entries[1].hash, 0, "content_id==0 falls back to byte hash");
         }
 
         #[test]

@@ -243,13 +243,13 @@ fn path_polygon_and_layer_transform_and_image_render() {
     tri.line_to(4.0, 38.0);
     tri.close();
 
-    let img = ImageBuffer {
-        width: 2,
-        height: 2,
-        rgba: vec![
+    let img = ImageBuffer::new(
+        2,
+        2,
+        vec![
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
         ],
-    };
+    );
 
     let items = vec![
         SceneItem::Path {
