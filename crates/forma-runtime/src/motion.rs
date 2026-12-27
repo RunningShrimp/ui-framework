@@ -277,7 +277,22 @@ impl Default for EnterFade {
     }
 }
 
-/// 动效运行时聚合(`MotionRuntime`, SPEC-02-R2.1):滚动偏移、滚动惯性与入场过渡。
+/// 通用弹簧驱动的节点动效属性。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum MotionProperty {
+    /// 不透明度(`0.0..=1.0`)。
+    Opacity,
+    /// X 轴位移(px)。
+    OffsetX,
+    /// Y 轴位移(px)。
+    OffsetY,
+    /// 等比缩放倍率。
+    Scale,
+    /// 业务自定义数值轨道。
+    Custom(u16),
+}
+
+/// 动效运行时聚合(`MotionRuntime`, SPEC-02-R2.1):滚动偏移、滚动惯性、入场过渡与通用弹簧轨道。
 #[derive(Default)]
 pub(crate) struct MotionRuntime {
     /// 滚动偏移表(节点 → 垂直偏移 px,ADR-007)。
@@ -286,6 +301,9 @@ pub(crate) struct MotionRuntime {
     pub(crate) scroll_inertia: std::collections::BTreeMap<forma_kernel::NodeId, ScrollInertia>,
     /// 入场过渡表(节点 → 透明度/位移弹簧)。
     pub(crate) fades: std::collections::BTreeMap<forma_kernel::NodeId, EnterFade>,
+    /// 通用可中断弹簧轨道表(`(node, property)` → 弹簧求解器)。
+    pub(crate) tracks:
+        std::collections::BTreeMap<(forma_kernel::NodeId, MotionProperty), SpringSolver>,
 }
 
 impl MotionRuntime {
@@ -293,22 +311,137 @@ impl MotionRuntime {
         Self::default()
     }
 
-    /// 原子卸载单节点的滚动、惯性与过渡状态。
+    /// 启动或中途改写通用弹簧轨道(已有轨道时保留当前速度实现可中断过渡)。
+    pub(crate) fn set_track(
+        &mut self,
+        node: forma_kernel::NodeId,
+        property: MotionProperty,
+        from: f32,
+        to: f32,
+        spring: Spring,
+    ) {
+        let key = (node, property);
+        if let Some(existing) = self.tracks.get_mut(&key) {
+            existing.retarget(to);
+        } else {
+            let mut solver = SpringSolver::new(spring, from);
+            solver.retarget(to);
+            self.tracks.insert(key, solver);
+        }
+    }
+
+    /// 减少动效模式:立即落位到目标值且速度归零。
+    pub(crate) fn snap_track(
+        &mut self,
+        node: forma_kernel::NodeId,
+        property: MotionProperty,
+        value: f32,
+        spring: Spring,
+    ) {
+        self.tracks
+            .insert((node, property), SpringSolver::new(spring, value));
+    }
+
+    /// 读取指定属性轨道当前值。
+    #[must_use]
+    pub(crate) fn track_value(
+        &self,
+        node: forma_kernel::NodeId,
+        property: MotionProperty,
+    ) -> Option<f32> {
+        self.tracks
+            .get(&(node, property))
+            .map(|solver| solver.state().value)
+    }
+
+    /// 推进所有尚未静止的通用弹簧轨道,收敛项精确落位到目标值。
+    pub(crate) fn step_tracks(&mut self, dt_seconds: f32) -> usize {
+        let mut moved = 0_usize;
+        for solver in self.tracks.values_mut() {
+            if solver.is_settled(0.004) {
+                continue;
+            }
+            solver.step(dt_seconds);
+            if solver.is_settled(0.004) {
+                *solver = SpringSolver::new(solver.spring, solver.target());
+            }
+            moved += 1;
+        }
+        moved
+    }
+
+    /// 原子卸载单节点的滚动、惯性、过渡与弹簧轨道状态。
     pub(crate) fn remove_node(&mut self, node: forma_kernel::NodeId) {
         self.scroll.remove(&node);
         self.scroll_inertia.remove(&node);
         self.fades.remove(&node);
+        self.tracks.retain(|(n, _), _| *n != node);
     }
 
-    /// 是否有未静止的动效(入场过渡或滚动惯性)。
+    /// 是否有未静止的动效(入场过渡、滚动惯性或未收敛弹簧轨道)。
     #[must_use]
     pub(crate) fn is_active(&self) -> bool {
-        !self.fades.is_empty() || !self.scroll_inertia.is_empty()
+        !self.fades.is_empty()
+            || !self.scroll_inertia.is_empty()
+            || self.tracks.values().any(|s| !s.is_settled(0.004))
     }
 
-    /// 清空全部在途动效(减少动效 EI-05 触发)。
+    /// 清空全部在途动效(减少动效 EI-05 触发),已存在轨道直接落位到目标。
     pub(crate) fn clear_active(&mut self) {
         self.fades.clear();
         self.scroll_inertia.clear();
+        for solver in self.tracks.values_mut() {
+            *solver = SpringSolver::new(solver.spring, solver.target());
+        }
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn spring_tracks_converge_and_preserve_velocity_on_retarget() {
+        let node = forma_kernel::NodeId {
+            index: 1,
+            generation: 0,
+        };
+        let mut rt = MotionRuntime::new();
+        let spring = Spring::new(1000, 520);
+        rt.set_track(node, MotionProperty::OffsetX, 0.0, 100.0, spring);
+        assert!(rt.is_active());
+        for _ in 0..4 {
+            assert_eq!(rt.step_tracks(1.0 / 60.0), 1);
+        }
+        let mid = rt.track_value(node, MotionProperty::OffsetX).unwrap();
+        assert!(mid > 0.0 && mid < 100.0);
+        let vel_before = rt
+            .tracks
+            .get(&(node, MotionProperty::OffsetX))
+            .unwrap()
+            .state()
+            .velocity;
+        rt.set_track(node, MotionProperty::OffsetX, 0.0, 200.0, spring);
+        let vel_after = rt
+            .tracks
+            .get(&(node, MotionProperty::OffsetX))
+            .unwrap()
+            .state()
+            .velocity;
+        assert_eq!(vel_before, vel_after);
+
+        for _ in 0..600 {
+            if !rt.is_active() {
+                break;
+            }
+            rt.step_tracks(1.0 / 60.0);
+        }
+        assert!(!rt.is_active());
+        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), Some(200.0));
+
+        rt.remove_node(node);
+        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), None);
     }
 }

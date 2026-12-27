@@ -108,6 +108,11 @@ pub trait LeafTextBridge {
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
         self.measure(leaf, None)
     }
+
+    /// 首行基线偏移(距内容区顶边 px);`None` 时沿用默认基线。
+    fn measure_baseline(&mut self, _leaf: &LeafText, _available: Option<f32>) -> Option<f32> {
+        None
+    }
 }
 
 /// 行为化测试桩:文本表驱动,固定度量(每字符 0.5×字号行宽,行高 1.4×)。

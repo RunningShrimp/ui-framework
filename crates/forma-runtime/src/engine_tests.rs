@@ -4893,3 +4893,77 @@ fn refresh_glyphs_reuses_untouched_nodes_across_single_leaf_edit() {
     assert_eq!(hits2 - hits1, 19);
     assert_eq!(misses2 - misses1, 1);
 }
+
+#[test]
+fn row_align_items_baseline_aligns_large_and_small_text_leaves() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                align_items: Some(forma_layout::AlignItems::Baseline),
+                size: Size {
+                    width: forma_layout::Dimension::length(400.0),
+                    height: forma_layout::Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    let big = engine.create_node();
+    let small = engine.create_node();
+    engine.insert_child(root, big, InsertPos::Append).unwrap();
+    engine.insert_child(root, small, InsertPos::Append).unwrap();
+    engine.set_leaf_text(big, "Hg", 28.0, 400, None);
+    engine.set_leaf_text(small, "Hg", 12.0, 400, None);
+
+    engine.tick(&graph, root).unwrap();
+    let big_rect = engine.world_rect(big).unwrap();
+    let small_rect = engine.world_rect(small).unwrap();
+    assert!(
+        small_rect.y > big_rect.y + 4.0,
+        "smaller text must shift down to align baselines: big={big_rect:?}, small={small_rect:?}"
+    );
+}
+
+#[test]
+fn animate_spring_respects_reduced_motion_and_cleans_up_on_unmount() {
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    let spring = crate::Spring::new(1000, 520);
+
+    engine.animate_spring(child, crate::MotionProperty::Opacity, 0.0, 1.0, spring);
+    assert!(engine.motion_active());
+    assert!(engine.step_motion(1.0 / 60.0) >= 1);
+    let mid = engine
+        .spring_value(child, crate::MotionProperty::Opacity)
+        .unwrap();
+    assert!(mid > 0.0 && mid < 1.0);
+
+    let mut env = engine.adaptive_environment();
+    env.reduced_motion = true;
+    engine.set_adaptive_environment(env).unwrap();
+    engine.animate_spring(child, crate::MotionProperty::OffsetY, 40.0, 0.0, spring);
+    assert_eq!(
+        engine.spring_value(child, crate::MotionProperty::OffsetY),
+        Some(0.0)
+    );
+
+    engine.unmount_subtree(child).unwrap();
+    assert_eq!(
+        engine.spring_value(child, crate::MotionProperty::Opacity),
+        None
+    );
+}

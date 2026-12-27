@@ -52,7 +52,7 @@ pub use ir::{
     ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
     NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
 };
-pub use motion::{ScrollInertia, Spring, SpringSolver, SpringState};
+pub use motion::{MotionProperty, ScrollInertia, Spring, SpringSolver, SpringState};
 pub use platform::{
     AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,
     OpaqueInputQueueHandle, OpaqueLayerHandle, OpaqueWindowHandle, PlatformCapabilities,

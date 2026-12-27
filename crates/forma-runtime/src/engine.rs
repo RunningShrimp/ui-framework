@@ -25,7 +25,7 @@ use forma_text::{CacheStats, TextEngine};
 use crate::bridge::{TextBridgeAdapter, text_spans_at_scale, text_style_at_scale};
 use crate::geometry::GeometryIndex;
 use crate::input::{DragSession, InputRouter};
-use crate::motion::{EnterFade, MotionRuntime};
+use crate::motion::{EnterFade, MotionProperty, MotionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
 use crate::telemetry::PhaseHistogram;
@@ -1898,10 +1898,37 @@ impl FrameEngine {
             }
             moved += 1;
         }
+        moved += self.motion.step_tracks(dt_seconds);
         if moved > 0 {
             self.scene.mark_geometry_dirty();
         }
         moved
+    }
+
+    /// 启动或中途改写节点的通用弹簧动效轨道(尊重 `reduced_motion` EI-05)。
+    pub fn animate_spring(
+        &mut self,
+        node: NodeId,
+        property: MotionProperty,
+        from: f32,
+        to: f32,
+        spring: crate::motion::Spring,
+    ) {
+        if self.scene.tree.children(node).is_err() {
+            return;
+        }
+        if self.visual.adaptive_env.reduced_motion {
+            self.motion.snap_track(node, property, to, spring);
+        } else {
+            self.motion.set_track(node, property, from, to, spring);
+        }
+        self.scene.mark_geometry_dirty();
+    }
+
+    /// 读取指定节点通用弹簧轨道当前值。
+    #[must_use]
+    pub fn spring_value(&self, node: NodeId, property: MotionProperty) -> Option<f32> {
+        self.motion.track_value(node, property)
     }
 
     /// 启动子树入场过渡(标记几何/绘制脏)。
