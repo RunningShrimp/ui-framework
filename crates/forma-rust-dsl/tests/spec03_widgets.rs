@@ -8,8 +8,8 @@ use forma_design::dlp::DefaultPack;
 use forma_design::primitives::MaterialTier;
 use forma_design::{
     Anatomy, ControlKind, ControlStyleDelegate, ControlVisualState, CornerRadii, ExtendedColors,
-    FocusKind, FocusStyle, MaterialSpec, PrimitiveKind, ShadowScale, SlotDirective, StylePackage,
-    SurfaceRole, Tokens, TriggerIntent, VisualState,
+    FocusKind, FocusStyle, MaterialSpec, PartStyleDelegate, PrimitiveKind, ShadowScale,
+    SlotDirective, StylePackage, SurfaceRole, Tokens, TriggerIntent, VisualState,
 };
 use forma_kernel::{
     AdaptiveEnvironment, AxStates, ColorRole, ColorScheme, DesignLanguagePack, EventPhase,
@@ -168,6 +168,8 @@ impl ControlStyleDelegate for CyberpunkDelegate {
     }
 }
 
+impl PartStyleDelegate for CyberpunkDelegate {}
+
 struct CyberpunkStyle {
     delegate: CyberpunkDelegate,
 }
@@ -232,7 +234,7 @@ impl StylePackage for CyberpunkStyle {
     fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
         DefaultPack.material(role, tier)
     }
-    fn delegate(&self) -> &dyn ControlStyleDelegate {
+    fn delegate(&self) -> &dyn PartStyleDelegate {
         &self.delegate
     }
 }

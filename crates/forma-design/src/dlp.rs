@@ -21,7 +21,7 @@ use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
 use crate::resolution::{
     enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
 };
-use crate::style::{ControlStyleDelegate, DefaultStyleDelegate, StylePackage};
+use crate::style::{DefaultStyleDelegate, PartStyleDelegate, StylePackage};
 
 /// 核心语义色板(RGBA8;与 `forma_kernel::ColorRole` 10 个核心槽位一一对应)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -640,7 +640,7 @@ impl StylePackage for PackSpec {
         MaterialSpec { tier, color }
     }
 
-    fn delegate(&self) -> &dyn ControlStyleDelegate {
+    fn delegate(&self) -> &dyn PartStyleDelegate {
         &self.delegate
     }
 
@@ -1501,7 +1501,7 @@ macro_rules! define_builtin_pack {
                 StylePackage::material(self.spec(), role, tier)
             }
 
-            fn delegate(&self) -> &dyn ControlStyleDelegate {
+            fn delegate(&self) -> &dyn PartStyleDelegate {
                 self.spec().delegate()
             }
 

@@ -920,7 +920,7 @@ pub trait StylePackage: DesignLanguagePack + Send + Sync {
     /// 表面材质解析。
     fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec;
     /// 控件外观代理。
-    fn delegate(&self) -> &dyn ControlStyleDelegate;
+    fn delegate(&self) -> &dyn PartStyleDelegate;
     /// 底层数据规范(若来自 [`PackSpec`])。
     fn pack_spec(&self) -> Option<&PackSpec> {
         None
@@ -1309,5 +1309,20 @@ mod tests {
             painted.iter().any(|item| item == &expected_check),
             "checkbox checkmark must match IconRegistry::to_scene_item(IconId::Check, ...)"
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn style_package_delegate_exposes_part_style_resolution() {
+        let pkg = crate::dlp::pack_spec("default").unwrap();
+        let d: &dyn PartStyleDelegate = pkg.delegate();
+        let tokens = pkg.resolve_tokens(&AdaptiveEnvironment::default());
+        let resolved: Option<PartStyle> = d.resolve_part(
+            ControlKind::Button(TriggerIntent::Primary),
+            PartId::Root,
+            ControlVisualState::rest(),
+            &tokens,
+        );
+        assert_eq!(resolved, None);
     }
 }

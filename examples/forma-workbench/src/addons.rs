@@ -11,8 +11,8 @@ use forma_design::dlp::{
 use forma_design::dtcg::load_dtcg_json;
 use forma_design::primitives::{MaterialTier, PrimitiveKind, SurfaceRole, TriggerIntent};
 use forma_design::{
-    BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState, Platform,
-    StylePackage, tokens_to_resolved,
+    BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState,
+    PartStyleDelegate, Platform, StylePackage, tokens_to_resolved,
 };
 use forma_kernel::{
     AdaptiveEnvironment, ColorRole, ContrastMode, DesignLanguagePack, FocusRingSpec, FormaError,
@@ -500,6 +500,8 @@ impl CyberpunkWorkbenchStyle {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CyberpunkControlDelegate;
 
+impl PartStyleDelegate for CyberpunkControlDelegate {}
+
 impl ControlStyleDelegate for CyberpunkControlDelegate {
     fn paint_control(
         &self,
@@ -730,7 +732,7 @@ impl StylePackage for CyberpunkWorkbenchStyle {
         }
     }
 
-    fn delegate(&self) -> &dyn ControlStyleDelegate {
+    fn delegate(&self) -> &dyn PartStyleDelegate {
         &CYBER_DELEGATE
     }
 }
