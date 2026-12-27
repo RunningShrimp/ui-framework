@@ -2391,7 +2391,7 @@ fn enter_transition_fades_in_and_settles() {
                 engine.step_motion(1.0 / 60.0);
             }
             engine.tick(&graph, root).unwrap();
-            assert!(engine.motion.fades.is_empty(), "静止后过渡应清理");
+            assert!(!engine.motion.is_active(), "静止后过渡应清理");
             let settled = engine.record_scene(root).unwrap().items;
             let settled_rect = settled
                     .iter()

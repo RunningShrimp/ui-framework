@@ -11,11 +11,11 @@ use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, BoxShadowSpec,
     COLOR_ROLE_COUNT, ColorRole, DirtyFlags, DispatchReport, EnvironmentSignal, EventBus,
     EventType, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameScheduler, FrameStats,
-    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES, NodeArena,
-    NodeId, NodeTable, Paint, PassOutcome, Path, PathCommand, PixelBuffer, PointerPrecision,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet,
-    Role, SCRIM_ALPHA, SceneItem, Stroke, SurfaceRole, TreeUpdate, VirtualClock, is_anchor,
-    run_layout_passes,
+    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES,
+    MotionPhysicsTable, NodeArena, NodeId, NodeTable, Paint, PassOutcome, Path, PathCommand,
+    PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend,
+    ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke, SurfaceRole,
+    TreeUpdate, VirtualClock, is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafSpan, LeafText, Overflow, Point, Size, Style, StyleTable,
@@ -25,8 +25,10 @@ use forma_text::{CacheStats, TextEngine};
 
 use crate::bridge::{TextBridgeAdapter, text_spans_at_scale, text_style_at_scale};
 use crate::geometry::GeometryIndex;
-use crate::input::{DragSession, InputRouter};
-use crate::motion::{EnterFade, MotionRuntime};
+use crate::input::{
+    DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, GestureBinding, GestureOutcome, InputRouter,
+};
+use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime, TransitionSpec};
 use crate::paint::CustomPaint;
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -698,9 +700,11 @@ pub struct FrameEngine {
     text: TextEngine,
     editor: TextEditorService,
     visual: VisualThemeService,
-    motion: MotionRuntime,
+    motion: TransitionRuntime,
+    motion_physics: MotionPhysicsTable,
     state_store: NodeStateStore,
     input: InputRouter,
+    pending_gesture_outcomes: Vec<GestureOutcome>,
     scheduler: FrameScheduler,
     bus: EventBus,
     ax: AccessibilityTree,
@@ -740,9 +744,11 @@ impl FrameEngine {
             },
             editor: TextEditorService::new(),
             visual: VisualThemeService::new(),
-            motion: MotionRuntime::new(),
+            motion: TransitionRuntime::new(),
+            motion_physics: DEFAULT_PHYSICS,
             state_store: NodeStateStore::new(),
             input: InputRouter::new(),
+            pending_gesture_outcomes: Vec::new(),
             scheduler: FrameScheduler::new(),
             bus: EventBus::new(),
             ax: AccessibilityTree::default(),
@@ -1016,7 +1022,7 @@ impl FrameEngine {
             surface_materials: self.visual.surface_materials.len(),
             scroll: self.motion.scroll.len(),
             scroll_inertia: self.motion.scroll_inertia.len(),
-            fades: self.motion.fades.len(),
+            fades: self.motion.active_transition_count(),
             caret: self.editor.caret.len(),
             selection: self.editor.selection.len(),
             text_edit_anchor: self.editor.text_edit_anchor.len(),
@@ -1564,8 +1570,7 @@ impl FrameEngine {
                 root,
                 &self.scene.styles,
                 &self.cache,
-                &self.motion.scroll,
-                &self.motion.fades,
+                &self.motion,
             );
             self.last_geometry_root = Some(root);
         }
@@ -1591,8 +1596,7 @@ impl FrameEngine {
                 root,
                 &self.scene.styles,
                 &self.cache,
-                &self.motion.scroll,
-                &self.motion.fades,
+                &self.motion,
             );
             temp = built;
             &temp
@@ -1639,8 +1643,7 @@ impl FrameEngine {
                 overlay_root,
                 &self.scene.styles,
                 &self.cache,
-                &self.motion.scroll,
-                &self.motion.fades,
+                &self.motion,
             );
             temp = built;
             &temp
@@ -1708,16 +1711,62 @@ impl FrameEngine {
     /// 当前活跃拖拽会话的目标节点与累计位移(ADR-021:G4 拖拽捕获)。
     #[must_use]
     pub fn active_drag_delta(&self) -> Option<(NodeId, Point<f32>)> {
-        let session = self.input.drag_state?;
-        session.active.then_some((session.target, session.delta()))
+        self.input.arena.active_drag_delta()
     }
 
     /// 指定节点是否正处于活跃拖拽态。
     #[must_use]
     pub fn is_dragging(&self, node: NodeId) -> bool {
-        self.input
-            .drag_state
-            .is_some_and(|session| session.active && session.target == node)
+        self.input.arena.is_dragging(node)
+    }
+
+    /// 注册节点手势绑定及可选无障碍退路(EI-08)。
+    pub fn register_gesture(&mut self, node: NodeId, binding: GestureBinding) {
+        self.input.arena.register(node, binding);
+    }
+
+    /// 喂入多指针事件到统一手势竞技场(支持双指 `Pinch` / `Pan` 等)。
+    pub fn feed_pointer_event(
+        &mut self,
+        pointer_id: u32,
+        event_type: EventType,
+        at: Point<f32>,
+        now_ns: u64,
+    ) -> Result<Vec<GestureOutcome>, FormaError> {
+        let hit = match self.last_geometry_root.or(self.last_layout_root) {
+            Some(root) => self.hit_test_scrolled(root, at)?,
+            None => None,
+        };
+        let threshold = self.current_drag_threshold();
+        let (outcomes, _suppress) = self.input.arena.feed_pointer(
+            pointer_id,
+            event_type,
+            hit,
+            at,
+            now_ns,
+            threshold,
+            self.viewport.width,
+        );
+        self.pending_gesture_outcomes.extend(outcomes.clone());
+        Ok(outcomes)
+    }
+
+    /// 取走自上次读取以来积攒的全部手势结果。
+    pub fn drain_gesture_outcomes(&mut self) -> Vec<GestureOutcome> {
+        std::mem::take(&mut self.pending_gesture_outcomes)
+    }
+
+    /// 审计缺少无障碍替代动作(`fallback: None`)的交互节点(EI-08)。
+    #[must_use]
+    pub fn gestures_missing_a11y_fallback(&self) -> Vec<NodeId> {
+        self.input.arena.bindings_missing_fallback(&self.ax)
+    }
+
+    fn current_drag_threshold(&self) -> f32 {
+        match self.visual.adaptive_env.primary_pointer {
+            PointerPrecision::Coarse => DRAG_THRESHOLD_COARSE_DP,
+            PointerPrecision::Fine | PointerPrecision::None => DRAG_THRESHOLD_FINE_DP,
+        }
     }
 
     /// 交互节点的世界坐标 HitSlop 热区矩形(基于 `GeometryIndex`)。
@@ -1907,30 +1956,35 @@ impl FrameEngine {
         self.motion
             .scroll_inertia
             .retain(|_, inertia| inertia.is_active());
-        let fading: Vec<NodeId> = self.motion.fades.keys();
-        for node in fading {
-            let Some(fade) = self.motion.fades.get_mut(node) else {
-                continue;
-            };
-            fade.step(dt_seconds);
-            if fade.is_settled() {
-                self.motion.fades.remove(node);
-            }
-            moved += 1;
-        }
+        moved += self.motion.step(dt_seconds);
         if moved > 0 {
             self.scene.mark_geometry_dirty();
         }
         moved
     }
 
-    /// 启动子树入场过渡(标记几何/绘制脏)。
-    pub fn begin_enter_transition(&mut self, node: NodeId) {
+    /// 设置动效物理弹簧表(DLP 热插拔)。
+    pub fn set_motion_physics(&mut self, physics: MotionPhysicsTable) {
+        self.motion_physics = physics;
+    }
+
+    /// 启动指定规格的节点过渡(标记几何/绘制脏)。
+    pub fn begin_transition(&mut self, node: NodeId, spec: TransitionSpec) {
         if self.visual.adaptive_env.reduced_motion || self.scene.tree.children(node).is_err() {
             return;
         }
-        self.motion.fades.insert(node, EnterFade::default());
+        self.motion.begin_enter(
+            node,
+            spec,
+            self.motion_physics,
+            self.visual.adaptive_env.reduced_motion,
+        );
         self.scene.mark_geometry_dirty();
+    }
+
+    /// 启动子树入场过渡(标记几何/绘制脏)。
+    pub fn begin_enter_transition(&mut self, node: NodeId) {
+        self.begin_transition(node, TransitionSpec::fade_rise());
     }
 
     fn max_scroll(&self, node: NodeId) -> f32 {
@@ -2513,8 +2567,7 @@ impl FrameEngine {
                 root,
                 &self.scene.styles,
                 &self.cache,
-                &self.motion.scroll,
-                &self.motion.fades,
+                &self.motion,
             );
             temp = built;
             &temp
@@ -2564,8 +2617,7 @@ impl FrameEngine {
                         overlay.node,
                         &self.scene.styles,
                         &self.cache,
-                        &self.motion.scroll,
-                        &self.motion.fades,
+                        &self.motion,
                     );
                     o_temp = built;
                     &o_temp
@@ -3066,12 +3118,9 @@ impl FrameEngine {
         stamps[0] = (self.telemetry_clock)();
 
         // P0:输入派发(使用当前 GeometryIndex 逆绘制序命中;Wheel 单次命中)。
-        let drag_threshold = match self.visual.adaptive_env.primary_pointer {
-            PointerPrecision::Coarse => 8.0,
-            PointerPrecision::Fine | PointerPrecision::None => 4.0,
-        };
+        let drag_threshold = self.current_drag_threshold();
         for input in inputs {
-            let mut released_drag: Option<DragSession> = None;
+            let mut suppress_click = false;
             let (hit_target, dispatch_target) = match input.event_type {
                 EventType::PointerDown
                 | EventType::PointerUp
@@ -3094,32 +3143,59 @@ impl FrameEngine {
                                         let _ = self.pop_overlay();
                                     }
                                     self.input.captured_target = None;
-                                    self.input.drag_state = None;
+                                    self.input.arena.cancel_pointer(0);
                                     continue;
                                 }
                             }
                             self.input.captured_target = hit;
-                            self.input.drag_state = hit
-                                .map(|target| DragSession::new(target, input.at, drag_threshold));
+                            let (outcomes, _) = self.input.arena.feed_pointer(
+                                0,
+                                EventType::PointerDown,
+                                hit,
+                                input.at,
+                                self.clock.now_ns(),
+                                drag_threshold,
+                                self.viewport.width,
+                            );
+                            self.pending_gesture_outcomes.extend(outcomes);
                             let target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
                             (hit, target)
                         }
                         EventType::PointerMove => {
-                            if let Some(mut session) = self.input.drag_state {
-                                session.update(input.at);
-                                self.input.drag_state = Some(session);
-                                (Some(session.target), session.target)
+                            if let Some(locked) = self.input.arena.captured_pointer_target(0) {
+                                let (outcomes, _) = self.input.arena.feed_pointer(
+                                    0,
+                                    EventType::PointerMove,
+                                    Some(locked),
+                                    input.at,
+                                    self.clock.now_ns(),
+                                    drag_threshold,
+                                    self.viewport.width,
+                                );
+                                self.pending_gesture_outcomes.extend(outcomes);
+                                (Some(locked), locked)
                             } else {
                                 let target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
                                 (hit, target)
                             }
                         }
                         EventType::PointerUp => {
-                            released_drag = self.input.take_drag();
-                            if let Some(drag) = released_drag
-                                && drag.active
-                            {
-                                (hit, drag.target)
+                            let locked = self.input.arena.captured_pointer_target(0);
+                            let was_dragging_before =
+                                self.input.arena.active_drag_delta().is_some();
+                            let (outcomes, suppress) = self.input.arena.feed_pointer(
+                                0,
+                                EventType::PointerUp,
+                                hit,
+                                input.at,
+                                self.clock.now_ns(),
+                                drag_threshold,
+                                self.viewport.width,
+                            );
+                            self.pending_gesture_outcomes.extend(outcomes);
+                            suppress_click = suppress;
+                            if was_dragging_before && let Some(drag_target) = locked {
+                                (hit, drag_target)
                             } else {
                                 let Some(target) = hit else {
                                     self.input.captured_target = None;
@@ -3145,13 +3221,12 @@ impl FrameEngine {
                 input.source,
                 dispatch_target,
             )?;
-            // PointerUp 仅当未发生越阈值拖拽且命中目标与捕获目标一致时合成 Click(SPEC-02-R2.5, ADR-021)。
+            // PointerUp 仅当未发生越阈值拖拽/手势抑制且命中目标与捕获目标一致时合成 Click(SPEC-02-R2.5, ADR-021)。
             if input.event_type == EventType::PointerUp {
                 let captured = self.input.captured_target.take();
-                let was_dragging = released_drag.is_some_and(|d| d.active);
                 if let Some(hit) = hit_target
                     && captured == Some(hit)
-                    && !was_dragging
+                    && !suppress_click
                 {
                     self.bus
                         .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;

@@ -43,18 +43,26 @@ pub use engine::{
     EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
     TelemetryClock, TickReport,
 };
-pub use forma_kernel::RenderBackend;
+pub use forma_kernel::{RenderBackend, SpringSpec};
 pub use forma_text::{
     DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, LexerState,
     SyntaxTheme, TokenKind, TokenSpan, TokenStyle, find_matching_bracket,
     find_matching_bracket_for_lang,
 };
 pub use headless::HeadlessShell;
+pub use input::{
+    DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
+    Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,
+    GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
+};
 pub use ir::{
     ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
     NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
 };
-pub use motion::{ScrollInertia, Spring, SpringSolver, SpringState};
+pub use motion::{
+    DEFAULT_PHYSICS, LayoutTransition, PresenceTransition, ScrollInertia, SharedElementKey,
+    SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
+};
 pub use paint::CustomPaint;
 pub use platform::{
     AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,

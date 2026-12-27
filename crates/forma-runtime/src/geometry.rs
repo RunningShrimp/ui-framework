@@ -11,7 +11,7 @@
 use forma_kernel::{NodeArena, NodeId, NodeTable, Rect};
 use forma_layout::{Display, LayoutCacheTable, Overflow, StyleTable};
 
-use crate::motion::EnterFade;
+use crate::motion::TransitionRuntime;
 
 /// 单个活节点的世界坐标几何快照。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,8 +63,7 @@ impl GeometryIndex {
         root: NodeId,
         styles: &StyleTable,
         cache: &LayoutCacheTable,
-        scroll: &NodeTable<f32>,
-        fades: &NodeTable<EnterFade>,
+        motion: &TransitionRuntime,
     ) {
         self.entries.clear();
         self.paint_order.clear();
@@ -95,10 +94,11 @@ impl GeometryIndex {
                 }
                 None => (origin_x, origin_y, 0.0, 0.0, 0.0, 0.0, 0.0),
             };
-            let (node_alpha, dy) = match fades.get(node) {
-                Some(fade) => (alpha * fade.alpha(), fade.offset_y()),
-                None => (alpha, 0.0),
+            let (node_alpha, dx, dy) = match motion.sample(node) {
+                Some((a, dx, dy, _scale)) => (alpha * a, dx, dy),
+                None => (alpha, 0.0, 0.0),
             };
+            let x = x + dx;
             let y = y + dy;
             let world_rect = Rect {
                 x,
@@ -140,7 +140,7 @@ impl GeometryIndex {
                     });
                 }
             }
-            let scroll_offset = scroll.get(node).copied().unwrap_or(0.0);
+            let scroll_offset = motion.scroll.get(node).copied().unwrap_or(0.0);
             if let Ok(mut children) = tree.children(node) {
                 // 逆序压栈以保证 DFS 先序(与绘制顺序严格一致:后绘制兄弟 paint_order 更大)。
                 children.reverse();
