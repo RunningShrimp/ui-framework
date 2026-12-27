@@ -277,13 +277,23 @@ pub(crate) fn merge_part_style(
             }
             PartOverride::Modifier(modifier) => {
                 let mut filtered = Modifier::new();
+                let mut overrides_shadow = false;
                 for op in &modifier.ops {
                     match op {
                         // 禁止子部件 Modifier 覆盖语义 Role 或清空非空 AccessibleName。
                         ModifierOp::AxRole(_) => {}
                         ModifierOp::AxName(name) if name.is_empty() || !saved_name.is_empty() => {}
+                        ModifierOp::Shadow(_) => {
+                            overrides_shadow = true;
+                            filtered.ops.push(op.clone());
+                        }
                         other => filtered.ops.push(other.clone()),
                     }
+                }
+                if overrides_shadow {
+                    // 清空基础 shadow/shadow_level,避免 mount.rs 在 SetModifiers 之后用 PendingElementExtras.shadow 覆盖 ModifierOp::Shadow。
+                    el.shadow_level = None;
+                    el.shadow = None;
                 }
                 el = el.modifier(filtered);
             }
@@ -911,5 +921,128 @@ mod tests {
                 .any(|op| matches!(op, ModifierOp::AxRole(_) | ModifierOp::AxName(_))),
             "PartOverride::Modifier must not clobber Role or clear non-empty AccessibleName"
         );
+    }
+
+    #[test]
+    fn merge_part_style_modifier_shadow_clears_shadow_level_and_delegate_paints_live_tokens() {
+        struct ShadowDelegate;
+        impl ControlStyleDelegate for ShadowDelegate {
+            fn paint_control(
+                &self,
+                _kind: ControlKind,
+                _state: ControlVisualState,
+                tokens: &ResolvedTokenSet,
+                rect: Rect,
+            ) -> Vec<SceneItem> {
+                vec![SceneItem::Rect {
+                    rect,
+                    rgba: tokens.get(ColorRole::Accent),
+                    clip: None,
+                }]
+            }
+
+            fn suggested_size(&self, _kind: ControlKind) -> (f32, f32) {
+                (100.0, 32.0)
+            }
+
+            fn focus_ring_spec(&self, tokens: &ResolvedTokenSet) -> forma_kernel::FocusRingSpec {
+                forma_kernel::FocusRingSpec {
+                    kind: forma_design::FocusKind::Ring,
+                    width: 2.0,
+                    offset: 2.0,
+                    color: tokens.get(ColorRole::FocusRing),
+                }
+            }
+
+            fn corner_radius(&self, _kind: ControlKind) -> f32 {
+                6.0
+            }
+        }
+        impl PartStyleDelegate for ShadowDelegate {
+            fn resolve_part(
+                &self,
+                _control: ControlKind,
+                _part: PartId,
+                _state: ControlVisualState,
+                _tokens: &ResolvedTokenSet,
+            ) -> Option<PartStyle> {
+                Some(PartStyle {
+                    shadow: Some(forma_design::ShadowLevel {
+                        blur: 10.0,
+                        spread: 1.0,
+                        offset_x: 0.0,
+                        offset_y: 4.0,
+                        color: [0, 0, 0, 40],
+                    }),
+                    ..PartStyle::default()
+                })
+            }
+        }
+
+        let tokens = crate::view::fallback_resolved_tokens();
+        let control = ControlKind::Button(forma_design::TriggerIntent::Secondary);
+        let state = ControlVisualState::rest();
+        let mod_shadow = forma_kernel::BoxShadowSpec {
+            color: [10, 20, 30, 120],
+            blur: 22.0,
+            spread: 3.0,
+            offset: (2.0, 8.0),
+        };
+        let base = Element::new(Role::ComboBox, "Country")
+            .width(120.0)
+            .height(36.0)
+            .shadow(forma_kernel::BoxShadowSpec {
+                color: [1, 2, 3, 4],
+                blur: 1.0,
+                spread: 0.0,
+                offset: (0.0, 1.0),
+            });
+        let merged = merge_part_style(
+            base.clone(),
+            &ShadowDelegate,
+            control,
+            PartId::Popup,
+            state,
+            &tokens,
+            Some(&PartOverride::Modifier(Modifier::new().shadow(mod_shadow))),
+        );
+        assert_eq!(merged.shadow_level, None);
+        assert_eq!(merged.shadow, None);
+
+        let mut engine = test_engine();
+        let view = View::Element(merged);
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        assert_eq!(engine.shadow(mounted.root), Some(mod_shadow));
+
+        let delegated = merge_part_style(
+            base,
+            &ShadowDelegate,
+            control,
+            PartId::Trigger,
+            state,
+            &tokens,
+            Some(&PartOverride::Delegate(Arc::new(ShadowDelegate))),
+        );
+        assert_eq!(delegated.control_kind, Some(control));
+        assert_eq!(delegated.control_state, state);
+        let mut colors = [[0u8; 4]; forma_kernel::COLOR_ROLE_COUNT];
+        colors[ColorRole::Accent.index()] = [12, 200, 140, 255];
+        let live_tokens = ResolvedTokenSet::from_colors(colors);
+        let items = match delegated.custom_paint {
+            Some(CustomPaint::Dynamic(cb)) => cb(
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 24.0,
+                    height: 12.0,
+                },
+                &live_tokens,
+            ),
+            other => panic!("expected CustomPaint::Dynamic, got {other:?}"),
+        };
+        assert!(matches!(
+            items.as_slice(),
+            [SceneItem::Rect { rgba, .. }] if *rgba == [12, 200, 140, 255]
+        ));
     }
 }
