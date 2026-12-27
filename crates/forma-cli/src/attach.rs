@@ -118,7 +118,12 @@ pub fn resolve_loopback(addr: &str) -> Result<SocketAddr, CliError> {
     Ok(socket)
 }
 
-fn post_mcp(addr: SocketAddr, host: &str, token: &str, body: &str) -> Result<(u16, String), CliError> {
+fn post_mcp(
+    addr: SocketAddr,
+    host: &str,
+    token: &str,
+    body: &str,
+) -> Result<(u16, String), CliError> {
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|err| CliError::new(EXIT_IO, format!("connect {addr}: {err}")))?;
     let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
@@ -161,10 +166,16 @@ pub fn run(config: &AttachConfig) -> Result<(String, i32), CliError> {
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
     )?;
     if init_status == 401 {
-        return Err(CliError::new(EXIT_AUTH, format!("unauthorized: {init_body}")));
+        return Err(CliError::new(
+            EXIT_AUTH,
+            format!("unauthorized: {init_body}"),
+        ));
     }
     if init_status == 403 {
-        return Err(CliError::new(EXIT_SECURITY, format!("forbidden: {init_body}")));
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("forbidden: {init_body}"),
+        ));
     }
     if init_status != 200 {
         return Err(CliError::new(

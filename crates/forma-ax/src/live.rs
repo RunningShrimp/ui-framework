@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use forma_kernel::FormaError;
 
-use crate::http::{MAX_BODY_BYTES, MAX_HEADER_BYTES, check_bearer, check_host, check_origin, parse_request, response};
+use crate::http::{
+    MAX_BODY_BYTES, MAX_HEADER_BYTES, check_bearer, check_host, check_origin, parse_request,
+    response,
+};
 use crate::{AxContext, AxServer, GovernedSession, SessionProfile};
 
 /// 单次 `poll_once` 最多处理的 HTTP 请求数(保护 UI 帧预算)。
@@ -100,7 +103,9 @@ impl LiveAxBridge {
     }
 
     fn handle_connection(&mut self, stream: &mut TcpStream, ctx: &mut AxContext<'_>) -> bool {
-        let max_total = MAX_HEADER_BYTES.saturating_add(MAX_BODY_BYTES).saturating_add(4);
+        let max_total = MAX_HEADER_BYTES
+            .saturating_add(MAX_BODY_BYTES)
+            .saturating_add(4);
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -126,20 +131,36 @@ impl LiveAxBridge {
         let req = match parse_request(&buf) {
             Ok(Some((req, _))) => req,
             _ => {
-                send_reply(stream, "400 Bad Request", br#"{"error":"invalid http request"}"#);
+                send_reply(
+                    stream,
+                    "400 Bad Request",
+                    br#"{"error":"invalid http request"}"#,
+                );
                 return false;
             }
         };
         if req.method != "POST" {
-            send_reply(stream, "405 Method Not Allowed", br#"{"error":"POST only"}"#);
+            send_reply(
+                stream,
+                "405 Method Not Allowed",
+                br#"{"error":"POST only"}"#,
+            );
             return false;
         }
         if !check_host(req.header("host")) {
-            send_reply(stream, "403 Forbidden", br#"{"error":"host must be loopback"}"#);
+            send_reply(
+                stream,
+                "403 Forbidden",
+                br#"{"error":"host must be loopback"}"#,
+            );
             return false;
         }
         if !check_origin(req.header("origin"), self.local_addr.port()) {
-            send_reply(stream, "403 Forbidden", br#"{"error":"origin not allowed"}"#);
+            send_reply(
+                stream,
+                "403 Forbidden",
+                br#"{"error":"origin not allowed"}"#,
+            );
             return false;
         }
         if !check_bearer(&self.bearer_token, req.header("authorization")) {
@@ -151,7 +172,11 @@ impl LiveAxBridge {
             return false;
         }
         let Ok(body_str) = std::str::from_utf8(&req.body) else {
-            send_reply(stream, "400 Bad Request", br#"{"error":"body must be UTF-8"}"#);
+            send_reply(
+                stream,
+                "400 Bad Request",
+                br#"{"error":"body must be UTF-8"}"#,
+            );
             return false;
         };
         let mut replies = Vec::new();

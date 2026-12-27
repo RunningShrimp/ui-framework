@@ -5,8 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use forma_design::NavigationMode;
 use forma_design::responsive::{ContainerSizeClass, FluidScale, ViewportMetrics};
-use forma_design::{NavigationMode};
 use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
@@ -208,12 +208,7 @@ impl AdaptiveShell {
         self.metrics.navigation_mode()
     }
 
-    fn push_nav_items(
-        &self,
-        mut container: Element,
-        compact: bool,
-        expand: bool,
-    ) -> Element {
+    fn push_nav_items(&self, mut container: Element, compact: bool, expand: bool) -> Element {
         let active = if self.nav_items.is_empty() {
             0
         } else {
@@ -286,7 +281,8 @@ impl AdaptiveShell {
     /// 展开为对应导航形态的语义化 [`Element`] 树。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let border_w = f32::from(crate::view::fallback_resolved_tokens().surface_border_width).max(1.0);
+        let border_w =
+            f32::from(crate::view::fallback_resolved_tokens().surface_border_width).max(1.0);
         let sa = self.metrics.safe_area;
         let nav_base = |role, suffix, dir, gap, pad, compact, expand| {
             let el = Element::new(role, format!("{} {suffix}", self.name))

@@ -404,14 +404,22 @@ impl DataTable {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([3.0; 4])
-                    .border_role(1.0, if is_selected { ColorRole::Accent } else { ColorRole::Border })
+                    .border_role(
+                        1.0,
+                        if is_selected {
+                            ColorRole::Accent
+                        } else {
+                            ColorRole::Border
+                        },
+                    )
                     .fill_role(if is_selected {
                         ColorRole::Accent
                     } else {
                         ColorRole::Background
                     });
                 if is_selected {
-                    let on_accent = crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
+                    let on_accent =
+                        crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
                     cb_box = cb_box.push(
                         Element::new(Role::Generic, "")
                             .width(12.0)

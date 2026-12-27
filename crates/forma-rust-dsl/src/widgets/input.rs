@@ -248,7 +248,14 @@ impl ColorPicker {
                     .height(24.0)
                     .radii([12.0; 4])
                     .fill(rgba)
-                    .border_role(if active { 2.0 } else { 1.0 }, if active { ColorRole::FocusRing } else { ColorRole::Border }),
+                    .border_role(
+                        if active { 2.0 } else { 1.0 },
+                        if active {
+                            ColorRole::FocusRing
+                        } else {
+                            ColorRole::Border
+                        },
+                    ),
             );
         }
         Element::new(Role::Generic, self.name.clone())

@@ -332,7 +332,14 @@ impl DockTabs {
                 } else {
                     ColorRole::Background
                 })
-                .border_role(1.0, if is_active { ColorRole::Accent } else { ColorRole::Border })
+                .border_role(
+                    1.0,
+                    if is_active {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Border
+                    },
+                )
                 .push(label_btn);
             if tab.closeable {
                 let mut close_btn = Element::new(Role::Button, format!("Close {}", tab.label))

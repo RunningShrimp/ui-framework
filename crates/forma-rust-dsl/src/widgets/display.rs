@@ -172,7 +172,14 @@ impl Chip {
             .radii([999.0; 4])
             .fill(bg)
             .fill_role(bg_role)
-            .border_role(1.0, if self.selected { bg_role } else { ColorRole::Border })
+            .border_role(
+                1.0,
+                if self.selected {
+                    bg_role
+                } else {
+                    ColorRole::Border
+                },
+            )
             .states(if self.selected {
                 AxStates::SELECTED
             } else {

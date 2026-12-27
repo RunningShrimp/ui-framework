@@ -276,7 +276,14 @@ impl OtpInput {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([8.0; 4])
-                    .border_role(if active { 2.0 } else { 1.0 }, if active { ColorRole::FocusRing } else { ColorRole::Border })
+                    .border_role(
+                        if active { 2.0 } else { 1.0 },
+                        if active {
+                            ColorRole::FocusRing
+                        } else {
+                            ColorRole::Border
+                        },
+                    )
                     .fill_role(if active {
                         ColorRole::Surface
                     } else {

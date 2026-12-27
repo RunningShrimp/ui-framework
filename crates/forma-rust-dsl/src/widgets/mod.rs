@@ -280,7 +280,10 @@ mod tests {
 
         let graph = forma_kernel::ReactiveGraph::new();
         engine.tick(&graph, mounted.root).unwrap();
-        assert_eq!(engine.border(mounted.root).unwrap().color, [220, 40, 80, 255]);
+        assert_eq!(
+            engine.border(mounted.root).unwrap().color,
+            [220, 40, 80, 255]
+        );
         let scene = engine.record_scene(mounted.root).unwrap();
         let has_themed_border = scene.items.iter().any(|item| {
             matches!(
@@ -291,6 +294,9 @@ mod tests {
                 } if stroke.color == [220, 40, 80, 255]
             )
         });
-        assert!(has_themed_border, "rendered border must follow ColorRole::Border");
+        assert!(
+            has_themed_border,
+            "rendered border must follow ColorRole::Border"
+        );
     }
 }

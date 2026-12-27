@@ -326,7 +326,14 @@ impl Pagination {
                 .key(format!("page-{page}"))
                 .padding_xy(8.0, 4.0)
                 .radii([6.0; 4])
-                .border_role(1.0, if active { ColorRole::Accent } else { ColorRole::Border })
+                .border_role(
+                    1.0,
+                    if active {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Border
+                    },
+                )
                 .fill_role(if active {
                     ColorRole::Accent
                 } else {
