@@ -13,3 +13,7 @@ Ejectable Tier-3 settings & onboarding recipe installed via `forma add settings-
 
 Import from `src/features/{{SLICE}}/mod.rs` and compose rows inside `SettingsSection::new(...)`.
 Bind `wiz:back`, `wiz:skip`, and `wiz:next` actions to `SettingsShellState::prev_step` / `next_step`.
+
+## Running Behavior Tests After Ejection
+
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.

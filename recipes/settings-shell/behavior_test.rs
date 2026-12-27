@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
+// `use <your_crate>::features::{{SLICE}}::{state, view};`.
 use super::state::SettingsShellState;
 use super::view::{SettingsRow, SettingsSection, Wizard};
 use forma_rust_dsl::prelude::{Button, Text, View};

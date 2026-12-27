@@ -4,6 +4,8 @@
 
 use forma_design::environment::WindowSizeClass;
 
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
+// `use <your_crate>::features::{{SLICE}}::{state, ...};`.
 use super::state::{MasterDetailItem, MasterDetailState};
 
 #[test]

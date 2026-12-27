@@ -13,6 +13,8 @@ use forma_runtime::{EngineInput, FrameEngine};
 use forma_rust_dsl::mount::{bind, mount, sync_semantics};
 use forma_rust_dsl::prelude::View;
 
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
+// `use <your_crate>::features::{{SLICE}}::HitlApprovalCard;`.
 use super::HitlApprovalCard;
 
 #[test]

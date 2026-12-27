@@ -13,3 +13,7 @@ Ejectable Tier-3 KPI & SCADA telemetry recipe installed via `forma add dashboard
 
 Compose `StatCard` entries in a responsive row above `AlarmBanner` and `PipelineGraph`.
 Bind `{prefix}:ack` and `{prefix}:mute` actions to `DashboardKpiState::toggle_ack` / `toggle_mute`.
+
+## Running Behavior Tests After Ejection
+
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.

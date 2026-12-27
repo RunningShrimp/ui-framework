@@ -11,3 +11,7 @@ Ejectable Tier-3 responsive master-detail recipe installed via `forma add master
 
 Pass the active `WindowSizeClass` into `MasterDetailView::new`.
 Bind `{prefix}:select:{idx}` to `MasterDetailState::select` and `{prefix}:back` to `MasterDetailState::back_to_list`.
+
+## Running Behavior Tests After Ejection
+
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.

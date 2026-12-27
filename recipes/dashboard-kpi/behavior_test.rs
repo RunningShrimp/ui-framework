@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
+// `use <your_crate>::features::{{SLICE}}::{state, view};`.
 use super::state::DashboardKpiState;
 use super::view::{AlarmBanner, PipelineGraph, StatCard, TopologyNode};
 use forma_rust_dsl::prelude::{BadgeTone, View};

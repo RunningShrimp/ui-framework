@@ -4,6 +4,8 @@
 
 use forma_design::FieldKind;
 
+// When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
+// `use <your_crate>::features::{{SLICE}}::{state, ...};`.
 use super::state::{AuthFormState, auth_form_schema};
 
 #[test]

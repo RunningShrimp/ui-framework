@@ -15,3 +15,7 @@ Ejectable Tier-3 AI-native chat & human-in-the-loop recipe installed via `forma 
 
 Always call `card.arm_shield(&mut engine, &mounted)` after mounting a `HitlApprovalCard` so
 `InputSource::Agent` synthetic clicks are rejected with `FormaError::SyntheticInputBlocked`.
+
+## Running Behavior Tests After Ejection
+
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.

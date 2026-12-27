@@ -49,7 +49,7 @@ impl CrudTableView {
         .remove_action_prefix(format!("{}:filter:remove", self.action_prefix))
         .add_action(format!("{}:filter:add", self.action_prefix));
 
-        let selected_count = self.state.selected_rows.len();
+        let selected_count = self.state.selected_ids.len();
         let copy_btn = Element::new(Role::Button, "Copy selected row")
             .direction(Direction::Row)
             .align(Align::Center)
@@ -100,6 +100,7 @@ impl CrudTableView {
                     .push(delete_btn),
             );
 
+        let visible_selected = self.state.page_selected_indices();
         let table = DataTable::new(
             &self.title,
             self.state.columns.clone(),
@@ -107,7 +108,7 @@ impl CrudTableView {
         )
         .sort_col(self.state.sort_col)
         .sticky_header(true)
-        .selectable(&self.state.selected_rows)
+        .selectable(&visible_selected)
         .sort_action_prefix(format!("{}:sort", self.action_prefix))
         .row_select_action_prefix(format!("{}:select", self.action_prefix));
 

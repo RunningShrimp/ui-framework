@@ -12,3 +12,7 @@ Ejectable Tier-3 schema-driven authentication recipe installed via `forma add au
 
 Create a `FormController::new(&cx, auth_form_schema(&state))` and pass it into `AuthFormView::new`.
 Bind `auth:password:toggle` and `auth:mfa:toggle` to mutate `AuthFormState` and rebuild the schema.
+
+## Running Behavior Tests After Ejection
+
+`forma add` ejects `behavior_test.rs` to `tests/{{SLICE}}_behavior.rs`. Replace `use super::` with `use <your_crate>::features::{{SLICE}}::` so the standalone integration test resolves your ejected module.
