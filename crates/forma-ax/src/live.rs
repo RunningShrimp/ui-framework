@@ -58,19 +58,31 @@ pub struct SemanticsEvent {
     pub diff: String,
 }
 
-/// Validate that a Unix socket path grants no group or other permissions (`mode & 0o077 == 0`).
+/// Validate that a Unix socket path is a non-symlink socket with no group or other
+/// permission bits set (`mode & 0o077 == 0`).
 ///
 /// # Errors
 ///
-/// Returns [`FormaError::CapabilityDenied`] if group/other permission bits are set, or
-/// [`FormaError::InvalidOperation`] if metadata cannot be read.
+/// Returns [`FormaError::CapabilityDenied`] if the path is a symlink, not a socket, or has
+/// group/other permission bits set; returns [`FormaError::InvalidOperation`] if metadata
+/// cannot be read.
 #[cfg(unix)]
 pub fn validate_unix_socket_mode(path: &Path) -> Result<(), FormaError> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 
     let meta = std::fs::symlink_metadata(path).map_err(|err| FormaError::InvalidOperation {
         reason: format!("stat unix socket {} failed: {err}", path.display()),
     })?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() || !file_type.is_socket() {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "unix socket path {} is not a non-symlink socket",
+                path.display()
+            ),
+        });
+    }
     let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         return Err(FormaError::CapabilityDenied {
@@ -484,6 +496,20 @@ impl LiveAxBridge {
         None
     }
 
+    fn prune_sse_clients(&mut self) {
+        self.sse_clients.retain_mut(|client| {
+            // Non-blocking read detects peer FIN (Ok(0)) or RST immediately without writing noise.
+            let mut probe = [0u8; 1];
+            match client.read(&mut probe) {
+                Ok(0) => return false,
+                Err(err) if err.kind() != std::io::ErrorKind::WouldBlock => return false,
+                Ok(_) | Err(_) => {}
+            }
+            // Also probe half-open connections via SSE comment keepalive.
+            client.write_all(b": keepalive\n\n").is_ok()
+        });
+    }
+
     fn handle_connection(&mut self, mut stream: ClientStream, ctx: &mut AxContext<'_>) -> bool {
         let max_total = MAX_HEADER_BYTES
             .saturating_add(MAX_BODY_BYTES)
@@ -525,6 +551,9 @@ impl LiveAxBridge {
             if let Some((status, body)) = self.check_request_guards(&stream, &req) {
                 send_reply(&mut stream, status, body);
                 return false;
+            }
+            if self.sse_clients.len() >= MAX_SSE_CLIENTS {
+                self.prune_sse_clients();
             }
             if self.sse_clients.len() >= MAX_SSE_CLIENTS {
                 send_reply(
@@ -598,32 +627,105 @@ fn send_reply(stream: &mut ClientStream, status: &str, body: &[u8]) {
 }
 
 #[cfg(unix)]
+fn probe_current_uid(dir: &Path) -> Result<u32, FormaError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(
+        ".forma-uid-probe-{}-{seq}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let probe = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&probe_path)
+        .map_err(|probe_err| FormaError::InvalidOperation {
+            reason: format!("verify ownership in {} failed: {probe_err}", dir.display()),
+        })?;
+    let uid = probe
+        .metadata()
+        .map(|m| m.uid())
+        .map_err(|err| FormaError::InvalidOperation {
+            reason: format!("stat ownership probe in {} failed: {err}", dir.display()),
+        });
+    drop(probe);
+    let _ = std::fs::remove_file(&probe_path);
+    uid
+}
+
+#[cfg(unix)]
 fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, FormaError> {
-    use std::os::unix::fs::{
-        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
-    };
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent
-        && !dir.exists()
-    {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|err| FormaError::InvalidOperation {
-                reason: format!("create unix socket dir {} failed: {err}", dir.display()),
-            })?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
-            FormaError::InvalidOperation {
-                reason: format!("chmod 0700 {} failed: {err}", dir.display()),
+    if let Some(dir) = parent {
+        match std::fs::symlink_metadata(dir) {
+            Ok(dir_meta) => {
+                let ft = dir_meta.file_type();
+                if ft.is_symlink() || !ft.is_dir() {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "ax".into(),
+                        reason: format!(
+                            "unix socket parent {} must be a real directory (not a symlink)",
+                            dir.display()
+                        ),
+                    });
+                }
+                let mode = dir_meta.permissions().mode();
+                if mode & 0o077 != 0 {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "ax".into(),
+                        reason: format!(
+                            "unix socket parent {} has overly permissive mode {mode:#o}; expected 0700",
+                            dir.display()
+                        ),
+                    });
+                }
+                let my_uid = probe_current_uid(dir)?;
+                if dir_meta.uid() != my_uid {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "ax".into(),
+                        reason: format!(
+                            "unix socket parent {} is not owned by current user",
+                            dir.display()
+                        ),
+                    });
+                }
             }
-        })?;
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|create_err| FormaError::InvalidOperation {
+                        reason: format!(
+                            "create unix socket dir {} failed: {create_err}",
+                            dir.display()
+                        ),
+                    })?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |chmod_err| FormaError::InvalidOperation {
+                        reason: format!("chmod 0700 {} failed: {chmod_err}", dir.display()),
+                    },
+                )?;
+            }
+            Err(err) => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("stat unix socket dir {} failed: {err}", dir.display()),
+                });
+            }
+        }
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
             return Err(FormaError::CapabilityDenied {
                 extension: "ax".into(),
                 reason: format!("refusing to replace non-socket path {}", path.display()),
@@ -636,35 +738,13 @@ fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, For
                     reason: format!("unix socket {} is already in use", path.display()),
                 });
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                ) =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Already vanished between stat and connect; proceed directly to bind.
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let dir = parent.unwrap_or_else(|| Path::new("."));
-                let probe_path = dir.join(format!(
-                    ".forma-uid-probe-{}-{}",
-                    std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_nanos())
-                ));
-                let probe = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&probe_path)
-                    .map_err(|probe_err| FormaError::InvalidOperation {
-                        reason: format!(
-                            "verify unix socket ownership for {} failed: {probe_err}",
-                            path.display()
-                        ),
-                    })?;
-                let probe_uid = probe.metadata().map(|m| m.uid()).ok();
-                drop(probe);
-                let _ = std::fs::remove_file(&probe_path);
-                if probe_uid != Some(meta.uid()) {
+                let my_uid = probe_current_uid(dir)?;
+                if my_uid != meta.uid() {
                     return Err(FormaError::CapabilityDenied {
                         extension: "ax".into(),
                         reason: format!(
@@ -956,14 +1036,14 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
-            "forma-ax-unix-test-{}-{}",
+            "fxu-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .subsec_nanos()
         ));
-        let sock_path = dir.join("ax.sock");
+        let sock_path = dir.join("a.sock");
         let cfg = LiveAxConfig {
             tcp_addr: None,
             unix_socket: Some(sock_path.clone()),
@@ -983,16 +1063,144 @@ mod tests {
         assert_eq!(mode & 0o077, 0, "expected 0600 mode, got {mode:#o}");
         assert!(validate_unix_socket_mode(&sock_path).is_ok());
 
-        let loose_file = dir.join("loose.sock");
-        std::fs::write(&loose_file, b"").unwrap();
-        std::fs::set_permissions(&loose_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loose_sock = dir.join("l.sock");
+        let _loose_listener = std::os::unix::net::UnixListener::bind(&loose_sock).unwrap();
+        std::fs::set_permissions(&loose_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(matches!(
-            validate_unix_socket_mode(&loose_file),
+            validate_unix_socket_mode(&loose_sock),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // 0600 regular file must also be rejected (not a socket).
+        let regular_file = dir.join("r.sock");
+        std::fs::write(&regular_file, b"").unwrap();
+        std::fs::set_permissions(&regular_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            validate_unix_socket_mode(&regular_file),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // Symlink to a valid 0600 socket must be rejected.
+        let link_path = dir.join("s.sock");
+        std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
+        assert!(matches!(
+            validate_unix_socket_mode(&link_path),
             Err(FormaError::CapabilityDenied { .. })
         ));
 
         drop(bridge);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_rejects_permissive_or_symlink_parent_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "fxp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let loose_dir = base.join("loose");
+        std::fs::create_dir_all(&loose_dir).unwrap();
+        std::fs::set_permissions(&loose_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            LiveAxBridge::from_config(LiveAxConfig {
+                tcp_addr: None,
+                unix_socket: Some(loose_dir.join("ax.sock")),
+                bearer_token: "unix-token".into(),
+                profile: SessionProfile::ReadOnly,
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let real_dir = base.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_dir = base.join("sym");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        assert!(matches!(
+            LiveAxBridge::from_config(LiveAxConfig {
+                tcp_addr: None,
+                unix_socket: Some(sym_dir.join("ax.sock")),
+                bearer_token: "unix-token".into(),
+                profile: SessionProfile::ReadOnly,
+            }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sse_prunes_closed_clients_so_ninth_succeeds() {
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "sse-slot-token",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap();
+        let addr = bridge.tcp_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let root = engine.create_node();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let req = format!(
+            "GET /events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer sse-slot-token\r\nAccept: text/event-stream\r\n\r\n"
+        );
+        let mut streams = Vec::new();
+        for _ in 0..MAX_SSE_CLIENTS {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            streams.push(s);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut served = 0;
+        while served < MAX_SSE_CLIENTS && std::time::Instant::now() < deadline {
+            served += bridge.poll_once(&mut ctx).unwrap();
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(served, MAX_SSE_CLIENTS);
+
+        // Close all 8 clients so slots must be pruned before accepting the 9th.
+        drop(streams);
+        thread::sleep(Duration::from_millis(20));
+
+        let mut ninth = TcpStream::connect(addr).unwrap();
+        ninth
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        ninth.write_all(req.as_bytes()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while bridge.poll_once(&mut ctx).unwrap() == 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let mut buf = [0u8; 256];
+        let n = ninth.read(&mut buf).unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(
+            head.contains("Content-Type: text/event-stream\r\n"),
+            "{head}"
+        );
     }
 
     #[test]

@@ -634,7 +634,16 @@ fn dispatch_resources_subscribe(server: &mut AxServer, params: &Value) -> Result
         .get("uri")
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(-32602, "invalid params: missing `uri`", None))?;
-    server.subscribe_resource(uri);
+    if !server.has_resource(uri) {
+        return Err(RpcError::new(
+            -32002,
+            format!("resource not found: {uri}"),
+            None,
+        ));
+    }
+    server
+        .subscribe_resource(uri)
+        .map_err(|err| RpcError::new(-32000, err.to_string(), None))?;
     Ok(json!({}))
 }
 
@@ -1416,5 +1425,59 @@ mod tests {
             .unwrap();
         assert_eq!(unsub["result"], json!({}));
         assert!(!server.is_subscribed("forma://tree/diff"));
+
+        let unknown = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":6,"method":"resources/subscribe","params":{"uri":"forma://unknown"}}"#,
+            )
+            .unwrap();
+        assert_eq!(unknown["error"]["code"], -32002);
+        assert!(!server.is_subscribed("forma://unknown"));
+
+        // Enforce MAX_SUBSCRIPTIONS cap while keeping re-subscribe idempotent.
+        for i in 0..crate::server::MAX_SUBSCRIPTIONS {
+            let uri = format!("ui://cap/{i}");
+            server.register_ui_resource(crate::UiResourceSpec {
+                uri: uri.clone(),
+                name: format!("Cap {i}"),
+                description: "cap test".to_owned(),
+                mime_type: "application/json".to_owned(),
+                payload: "{}".to_owned(),
+            });
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 100 + i,
+                "method": "resources/subscribe",
+                "params": { "uri": uri }
+            });
+            assert_eq!(
+                server.handle_line(&mut ctx, &req.to_string()).unwrap()["result"],
+                json!({})
+            );
+        }
+        let existing = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":200,"method":"resources/subscribe","params":{"uri":"ui://cap/0"}}"#,
+            )
+            .unwrap();
+        assert_eq!(existing["result"], json!({}));
+
+        server.register_ui_resource(crate::UiResourceSpec {
+            uri: "ui://cap/overflow".to_owned(),
+            name: "Overflow".to_owned(),
+            description: "overflow test".to_owned(),
+            mime_type: "application/json".to_owned(),
+            payload: "{}".to_owned(),
+        });
+        let overflow = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":201,"method":"resources/subscribe","params":{"uri":"ui://cap/overflow"}}"#,
+            )
+            .unwrap();
+        assert_eq!(overflow["error"]["code"], -32000);
+        assert!(!server.is_subscribed("ui://cap/overflow"));
     }
 }

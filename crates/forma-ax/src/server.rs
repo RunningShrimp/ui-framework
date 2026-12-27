@@ -19,6 +19,18 @@ use crate::{
     TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
 };
 
+/// Maximum number of concurrent resource URI subscriptions per [`AxServer`].
+pub const MAX_SUBSCRIPTIONS: usize = 64;
+
+/// Built-in MCP resource URIs exposed by [`AxServer`].
+pub(crate) const BUILTIN_RESOURCE_URIS: [&str; 5] = [
+    "forma://tree/compact",
+    "forma://tree/diff",
+    "forma://commands",
+    "forma://telemetry",
+    "forma://audit/ergonomics",
+];
+
 /// MCP `resources/list` 与 `resources/read` 可暴露的宿主 UI 资源(如 `ui://...`)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiResourceSpec {
@@ -90,9 +102,34 @@ impl AxServer {
         }
     }
 
+    /// Return whether `uri` matches a built-in or registered UI resource.
+    #[must_use]
+    pub fn has_resource(&self, uri: &str) -> bool {
+        BUILTIN_RESOURCE_URIS.contains(&uri) || self.ui_resources.iter().any(|spec| spec.uri == uri)
+    }
+
     /// Subscribe a resource URI for change notifications.
-    pub fn subscribe_resource(&mut self, uri: impl Into<String>) {
-        self.subscribed_resources.insert(uri.into());
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormaError::InvalidOperation`] if `uri` is unknown or
+    /// [`MAX_SUBSCRIPTIONS`] would be exceeded.
+    pub fn subscribe_resource(&mut self, uri: impl Into<String>) -> Result<(), FormaError> {
+        let uri = uri.into();
+        if !self.has_resource(&uri) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("resource not found: {uri}"),
+            });
+        }
+        if !self.subscribed_resources.contains(&uri)
+            && self.subscribed_resources.len() >= MAX_SUBSCRIPTIONS
+        {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("subscription limit reached (max {MAX_SUBSCRIPTIONS})"),
+            });
+        }
+        self.subscribed_resources.insert(uri);
+        Ok(())
     }
 
     /// Unsubscribe a resource URI; returns `true` if it was previously subscribed.

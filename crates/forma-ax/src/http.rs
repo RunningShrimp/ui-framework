@@ -165,25 +165,26 @@ pub fn sse_headers() -> Vec<u8> {
     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n".to_vec()
 }
 
-/// Format a single Server-Sent Events frame, escaping embedded newlines into `data:` lines.
+/// Format a single Server-Sent Events frame, normalizing CRLF/bare CR into `data:` lines.
 #[must_use]
 pub fn sse_frame(event: &str, data: &str) -> Vec<u8> {
     let mut out = String::new();
-    if !event.is_empty() {
+    // Strip CR/LF before checking emptiness so event="\r\n" emits no empty event field.
+    let clean_event: String = event
+        .chars()
+        .filter(|ch| *ch != '\r' && *ch != '\n')
+        .collect();
+    if !clean_event.is_empty() {
         out.push_str("event: ");
-        // Strip CR/LF so untrusted event names cannot inject extra SSE fields.
-        for ch in event.chars() {
-            if ch != '\r' && ch != '\n' {
-                out.push(ch);
-            }
-        }
+        out.push_str(&clean_event);
         out.push('\n');
     }
     if data.is_empty() {
         out.push_str("data: \n");
     } else {
-        for line in data.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
+        // Normalize CRLF first, then bare CR so no raw '\r' can smuggle an SSE field break.
+        let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+        for line in normalized.split('\n') {
             out.push_str("data: ");
             out.push_str(line);
             out.push('\n');
@@ -335,6 +336,15 @@ mod tests {
             sse_frame("semantics_diff", "line1\nline2"),
             b"event: semantics_diff\ndata: line1\ndata: line2\n\n"
         );
+        assert_eq!(
+            sse_frame("semantics_diff", "a\rb"),
+            b"event: semantics_diff\ndata: a\ndata: b\n\n"
+        );
+        assert_eq!(
+            sse_frame("semantics_diff", "a\r\r\nb"),
+            b"event: semantics_diff\ndata: a\ndata: \ndata: b\n\n"
+        );
+        assert_eq!(sse_frame("\r\n", "payload"), b"data: payload\n\n");
         let headers = String::from_utf8(sse_headers()).unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(headers.contains("Content-Type: text/event-stream\r\n"));
