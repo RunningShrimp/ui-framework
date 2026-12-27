@@ -15,6 +15,19 @@ use forma_runtime::CallbackId;
 
 type CallbackFn = Box<dyn FnMut()>;
 
+/// 已注册 Agent 动作的元数据快照(供宿主 / `CommandRegistry` 投影与 HITL 审批接入)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentActionMeta {
+    /// 由动作名经 FNV-1a 64-bit 派生的稳定命令标识。
+    pub id: CommandId,
+    /// 机器可读唯一动作名。
+    pub name: String,
+    /// 人类/AI 可读的动作描述。
+    pub description: String,
+    /// 风险分级(`RiskTier::Destructive` 必挂 HITL 审批闸门)。
+    pub risk: RiskTier,
+}
+
 struct ViewContextInner {
     owner: Owner,
     ctx: ReactiveContext,
@@ -24,6 +37,7 @@ struct ViewContextInner {
     render_callbacks: RefCell<BTreeMap<CallbackId, CallbackFn>>,
     persistent_callbacks: RefCell<BTreeMap<CallbackId, CallbackFn>>,
     command_handlers: RefCell<BTreeMap<CommandId, CallbackFn>>,
+    agent_actions: RefCell<BTreeMap<CommandId, AgentActionMeta>>,
     last_error: Rc<RefCell<Option<FormaError>>>,
     disposed: Cell<bool>,
 }
@@ -54,6 +68,7 @@ impl ViewContext {
                 render_callbacks: RefCell::new(BTreeMap::new()),
                 persistent_callbacks: RefCell::new(BTreeMap::new()),
                 command_handlers: RefCell::new(BTreeMap::new()),
+                agent_actions: RefCell::new(BTreeMap::new()),
                 last_error: Rc::new(RefCell::new(None)),
                 disposed: Cell::new(false),
             }),
@@ -213,9 +228,10 @@ impl ViewContext {
         false
     }
 
-    /// 注册 Agent 动作处理器并返回其确定性 [`CommandId`]。
+    /// 注册 Agent 动作处理器与元数据并返回其确定性 [`CommandId`]。
     ///
-    /// `description` 与 `risk` 供宿主 / `CommandRegistry` 投影与 HITL 审批接入。
+    /// 元数据跨重渲染保留直至 [`Self::dispose`],供宿主 / `CommandRegistry` 投影与
+    /// HITL 审批接入([`Self::agent_actions`])。
     pub fn register_agent_action(
         &self,
         name: impl Into<String>,
@@ -224,10 +240,32 @@ impl ViewContext {
         handler: impl FnMut() + 'static,
     ) -> CommandId {
         let name = name.into();
-        let _ = (description, risk);
+        let description = description.into();
         let id = CommandId::from_name(&name);
-        self.on_command(id, handler);
+        if !self.inner.disposed.get() {
+            self.inner.agent_actions.borrow_mut().insert(
+                id,
+                AgentActionMeta {
+                    id,
+                    name,
+                    description,
+                    risk,
+                },
+            );
+            self.on_command(id, handler);
+        }
         id
+    }
+
+    /// 返回当前已注册 Agent 动作的元数据快照(零借用生命周期,按 [`CommandId`] 排序)。
+    #[must_use]
+    pub fn agent_actions(&self) -> Vec<AgentActionMeta> {
+        self.inner
+            .agent_actions
+            .borrow()
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// 校验当前帧相位是否允许写入 Signal(直接委托内核 P3–P7 写守卫)。
@@ -255,6 +293,7 @@ impl ViewContext {
         self.inner.render_callbacks.borrow_mut().clear();
         self.inner.persistent_callbacks.borrow_mut().clear();
         self.inner.command_handlers.borrow_mut().clear();
+        self.inner.agent_actions.borrow_mut().clear();
         self.inner.owner.dispose()
     }
 }
@@ -430,10 +469,21 @@ mod tests {
         cx.on_command(c, move || ch.set(ch.get() + 1));
 
         let ah = Rc::clone(&agent_hits);
-        let a =
-            cx.register_agent_action("app.export", "Export view", RiskTier::ReadOnly, move || {
+        let a = cx.register_agent_action(
+            "app.delete",
+            "Delete selected record",
+            RiskTier::Destructive,
+            move || {
                 ah.set(ah.get() + 1);
-            });
+            },
+        );
+        let expected_meta = AgentActionMeta {
+            id: a,
+            name: "app.delete".to_string(),
+            description: "Delete selected record".to_string(),
+            risk: RiskTier::Destructive,
+        };
+        assert_eq!(cx.agent_actions(), vec![expected_meta.clone()]);
 
         assert!(cx.invoke_callback(r));
         assert!(cx.invoke_callback(p));
@@ -449,10 +499,26 @@ mod tests {
         assert!(cx.invoke_callback(p));
         assert!(cx.invoke_command(c));
         assert!(cx.invoke_command(a));
+        assert_eq!(cx.agent_actions(), vec![expected_meta]);
         assert_eq!(render_hits.get(), 1);
         assert_eq!(persist_hits.get(), 2);
         assert_eq!(cmd_hits.get(), 2);
         assert_eq!(agent_hits.get(), 2);
+
+        let cx_after = cx.clone();
+        cx.dispose().unwrap();
+        assert!(cx_after.agent_actions().is_empty());
+        assert!(!cx_after.invoke_command(a));
+        assert_eq!(
+            cx_after.register_agent_action(
+                "app.late",
+                "Should not register after dispose",
+                RiskTier::ReadOnly,
+                || {},
+            ),
+            CommandId::from_name("app.late")
+        );
+        assert!(cx_after.agent_actions().is_empty());
     }
 
     #[test]
