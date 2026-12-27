@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "settings-shell",
+    "version": "1.0.0",
+    "category": "shell",
+    "summary": "Grouped settings sections, adaptive rows, and multi-step onboarding wizard.",
+    "default_slice": "settings",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["AppScaffold", "ActionBar", "ActionTrigger", "Surface"],
+    "tier2_widgets": ["Button", "Card", "Divider", "Stepper"],
+    "icons": ["settings", "check"],
+    "tokens": [
+      "color.background",
+      "color.surface",
+      "color.text",
+      "color.text_muted",
+      "color.accent",
+      "color.border",
+      "spacing.sm",
+      "spacing.md"
+    ],
+    "commands": ["settings.wizard.back", "settings.wizard.skip", "settings.wizard.next"],
+    "requires_hitl": []
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/settings-shell/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}

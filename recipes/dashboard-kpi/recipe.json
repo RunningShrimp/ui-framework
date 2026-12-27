@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "dashboard-kpi",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Executive KPI StatCards combined with SCADA AlarmBanner and PipelineGraph telemetry topology.",
+    "default_slice": "dashboard",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["AppScaffold", "ActionTrigger", "Surface"],
+    "tier2_widgets": ["Alert", "Badge", "Card", "Sparkline", "StatCard"],
+    "icons": ["warning", "error", "success", "info"],
+    "tokens": [
+      "color.surface",
+      "color.elevated",
+      "color.text",
+      "color.text_muted",
+      "color.accent",
+      "color.on_accent",
+      "color.danger",
+      "color.warning",
+      "color.info",
+      "color.border"
+    ],
+    "commands": ["alarm.ack", "alarm.mute"],
+    "requires_hitl": []
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/dashboard-kpi/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}

@@ -1,4 +1,4 @@
-//! System Settings & Onboarding domain recipes (`SettingsSection`, `SettingsRow`, `Wizard`).
+//! View builders for the {{SLICE}} settings & onboarding shell recipe.
 
 use forma_design::TriggerIntent;
 use forma_kernel::{ColorRole, Role};

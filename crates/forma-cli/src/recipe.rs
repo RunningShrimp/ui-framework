@@ -1827,4 +1827,125 @@ mod tests {
         let _ = fs::remove_dir_all(catalog);
         let _ = fs::remove_dir_all(target);
     }
+
+    #[test]
+    fn starter_recipes_catalog_validates_and_installs_cleanly() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.join("../..");
+        let recipes_dir = repo_root.join("recipes");
+        let index_path = recipes_dir.join("index.json");
+
+        let raw_index = fs::read_to_string(&index_path).unwrap_or_else(|err| {
+            panic!("failed to read `{}`: {err}", index_path.display());
+        });
+        let index: Value = serde_json::from_str(&raw_index).expect("valid recipes/index.json");
+        let entries = index
+            .as_array()
+            .expect("recipes/index.json must be a JSON array");
+        let expected_ids: BTreeSet<&str> = [
+            "settings-shell",
+            "crud-table",
+            "ai-chat-stream",
+            "auth-form",
+            "master-detail",
+            "dashboard-kpi",
+        ]
+        .into_iter()
+        .collect();
+        let actual_ids: BTreeSet<&str> = entries
+            .iter()
+            .map(|entry| {
+                entry["id"]
+                    .as_str()
+                    .expect("each index entry must have string id")
+            })
+            .collect();
+        assert_eq!(entries.len(), 6, "expected exactly 6 starter recipes");
+        assert_eq!(actual_ids, expected_ids);
+
+        let cargo_original = "[package]\nname = \"sample-app\"\nversion = \"0.1.0\"\n";
+
+        for id in &expected_ids {
+            let target = temp_dir(&format!("starter-{id}"));
+            write_file(&target.join("Cargo.toml"), cargo_original);
+
+            let report = install_recipe(&RecipeInstallOptions {
+                recipe_id: (*id).to_owned(),
+                target_root: target.clone(),
+                slice_override: None,
+                catalog_dir: Some(recipes_dir.clone()),
+                dry_run: false,
+                overwrite: false,
+                verify_audit: false,
+                audit_target: None,
+                json: false,
+            })
+            .unwrap_or_else(|err| panic!("recipe `{id}` failed to install: {}", err.message));
+
+            assert!(
+                report.missing_tokens.is_empty(),
+                "recipe `{id}` missing tokens"
+            );
+            assert!(
+                report.missing_icons.is_empty(),
+                "recipe `{id}` missing icons"
+            );
+            assert!(
+                !report.audit_ran,
+                "recipe `{id}` should not run audit when disabled"
+            );
+            assert_eq!(
+                fs::read_to_string(target.join("Cargo.toml")).unwrap(),
+                cargo_original,
+                "recipe `{id}` must leave Cargo.toml untouched"
+            );
+
+            // Verify dry-run succeeds too and zero `crate::` references exist in recipe Rust files.
+            let dry_target = temp_dir(&format!("starter-dry-{id}"));
+            let dry_report = install_recipe(&RecipeInstallOptions {
+                recipe_id: (*id).to_owned(),
+                target_root: dry_target.clone(),
+                slice_override: None,
+                catalog_dir: Some(recipes_dir.clone()),
+                dry_run: true,
+                overwrite: false,
+                verify_audit: false,
+                audit_target: None,
+                json: true,
+            })
+            .unwrap_or_else(|err| panic!("recipe `{id}` dry-run failed: {}", err.message));
+            assert!(!dry_report.audit_ran);
+            let _ = fs::remove_dir_all(dry_target);
+
+            let recipe_folder = recipes_dir.join(id);
+            for rs in ["mod.rs", "view.rs", "state.rs", "behavior_test.rs"] {
+                let path = recipe_folder.join(rs);
+                let src = fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("missing `{}`: {err}", path.display()));
+                assert!(
+                    !src.contains("crate::"),
+                    "`{}` must not contain `crate::` references",
+                    path.display()
+                );
+            }
+
+            let _ = fs::remove_dir_all(target);
+        }
+
+        // Verify the migrated HITL test lives in `recipes/ai-chat-stream/behavior_test.rs`
+        // and is wired into `forma-workbench`'s `kits/mod.rs` under `#[cfg(test)]`.
+        let behavior_src = fs::read_to_string(recipes_dir.join("ai-chat-stream/behavior_test.rs"))
+            .expect("recipes/ai-chat-stream/behavior_test.rs");
+        assert!(
+            behavior_src.contains("fn hitl_approval_card_blocks_agent_allows_human()"),
+            "hitl_approval_card_blocks_agent_allows_human must live in recipes/ai-chat-stream/behavior_test.rs"
+        );
+        let kits_mod =
+            fs::read_to_string(repo_root.join("examples/forma-workbench/src/kits/mod.rs"))
+                .expect("examples/forma-workbench/src/kits/mod.rs");
+        assert!(
+            kits_mod.contains("recipes/ai-chat-stream/behavior_test.rs"),
+            "kits/mod.rs must wire recipes/ai-chat-stream/behavior_test.rs under #[cfg(test)]"
+        );
+    }
 }

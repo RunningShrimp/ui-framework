@@ -1,0 +1,38 @@
+[
+  {
+    "id": "settings-shell",
+    "version": "1.0.0",
+    "category": "shell",
+    "summary": "Grouped settings sections, adaptive rows, and multi-step onboarding wizard."
+  },
+  {
+    "id": "crud-table",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Filterable, paginated DataTable slice with multi-select and HITL delete confirmation."
+  },
+  {
+    "id": "ai-chat-stream",
+    "version": "1.0.0",
+    "category": "ai",
+    "summary": "AI agent chat transcript, reasoning disclosure, tool calls, composer, and HITL approval card."
+  },
+  {
+    "id": "auth-form",
+    "version": "1.0.0",
+    "category": "forms",
+    "summary": "Schema-driven AutoForm authentication flow with password visibility toggle and MFA/OTP step."
+  },
+  {
+    "id": "master-detail",
+    "version": "1.0.0",
+    "category": "layout",
+    "summary": "Responsive SplitPane master-detail workspace that collapses to a single-column stack at Compact width."
+  },
+  {
+    "id": "dashboard-kpi",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Executive KPI StatCards combined with SCADA AlarmBanner and PipelineGraph telemetry topology."
+  }
+]

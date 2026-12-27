@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "crud-table",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Filterable, paginated DataTable slice with multi-select and HITL delete confirmation.",
+    "default_slice": "items_table",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["CollectionView", "ActionBar", "ActionTrigger", "Surface"],
+    "tier2_widgets": ["Button", "Card", "DataTable", "FilterBar", "Pagination"],
+    "icons": ["copy", "trash", "search", "chevron-left", "chevron-right"],
+    "tokens": [
+      "color.background",
+      "color.surface",
+      "color.text",
+      "color.text_muted",
+      "color.accent",
+      "color.danger",
+      "color.border",
+      "spacing.sm",
+      "spacing.md"
+    ],
+    "commands": ["crud.filter.add", "crud.filter.remove", "crud.row.copy", "crud.row.delete"],
+    "requires_hitl": ["crud.row.delete"]
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/crud-table/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}

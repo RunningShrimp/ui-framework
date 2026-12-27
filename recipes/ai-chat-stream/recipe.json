@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "ai-chat-stream",
+    "version": "1.0.0",
+    "category": "ai",
+    "summary": "AI agent chat transcript, reasoning disclosure, tool calls, composer, and HITL approval card.",
+    "default_slice": "agent_chat",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["AppScaffold", "ActionTrigger", "TextField", "Surface"],
+    "tier2_widgets": ["Accordion", "Badge", "Button", "Card", "Chip", "CodeBlock", "HitlApprovalCard"],
+    "icons": ["info", "warning", "error", "success", "copy"],
+    "tokens": [
+      "color.background",
+      "color.surface",
+      "color.elevated",
+      "color.text",
+      "color.text_muted",
+      "color.accent",
+      "color.on_accent",
+      "color.danger",
+      "color.warning",
+      "color.success",
+      "color.info",
+      "color.border"
+    ],
+    "commands": ["agent.send", "agent.stop", "hitl.approve", "hitl.reject"],
+    "requires_hitl": ["hitl.approve"]
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/ai-chat-stream/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}
