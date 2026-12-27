@@ -26,7 +26,7 @@ fn find_role(engine: &FrameEngine, node: NodeId, want: Role) -> Option<NodeId> {
 }
 
 fn find_leaf(engine: &FrameEngine, node: NodeId) -> Option<NodeId> {
-    if engine.leaf_texts().contains_key(&node) {
+    if engine.leaf_texts().get(node).is_some() {
         return Some(node);
     }
     if let Ok(children) = engine.tree().children(node) {

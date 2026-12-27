@@ -142,18 +142,18 @@ fn nearest_anchor(snapshot: &CompactSnapshot, tree: &NodeArena, node: NodeId) ->
 fn apca_candidates(engine: &FrameEngine, crop: Option<CropRect>) -> Vec<ApcaCandidate> {
     let snapshot = snapshot_of(engine);
     let mut candidates: Vec<ApcaCandidate> = Vec::new();
-    for (&node, leaf) in engine.leaf_texts().iter() {
+    engine.leaf_texts().for_each(|node, leaf| {
         if leaf.content.is_empty() {
-            continue;
+            return;
         }
         let Some(text_color) = engine.node_color(node) else {
-            continue;
+            return;
         };
         let Some(rect) = engine.hit_rect(node) else {
-            continue;
+            return;
         };
         if crop.is_some_and(|crop| !crop.intersects(rect)) {
-            continue;
+            return;
         }
         candidates.push(ApcaCandidate {
             node,
@@ -162,7 +162,7 @@ fn apca_candidates(engine: &FrameEngine, crop: Option<CropRect>) -> Vec<ApcaCand
             text: leaf.content.chars().take(12).collect(),
             text_color,
         });
-    }
+    });
     candidates
 }
 

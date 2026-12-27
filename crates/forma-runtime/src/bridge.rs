@@ -4,9 +4,7 @@
 //! 向上闭环(ADR-005);叶子文本载荷表也在本层持有(详设 §4,等前端 DSL
 //! 落地后改由组合根注入)。
 
-use std::collections::BTreeMap;
-
-use forma_kernel::NodeId;
+use forma_kernel::{NodeId, NodeTable};
 use forma_layout::{LeafText, LeafTextBridge};
 use forma_text::{FontStack, TextEngine, TextSpanSpec, TextStyleSpec};
 
@@ -15,14 +13,14 @@ pub struct TextBridgeAdapter<'a> {
     /// 文本测量引擎(P1 后、P3 布局期独占借用)。
     text: &'a mut TextEngine,
     /// 引擎侧叶子文本载荷表(全 owned,详设 §4)。
-    texts: &'a BTreeMap<NodeId, LeafText>,
+    texts: &'a NodeTable<LeafText>,
     /// 动态字体倍率(platform-dlp §4.1 轴 4;AX-M17 详设 §2.3),默认 1.0。
     text_scale: f32,
 }
 
 impl<'a> TextBridgeAdapter<'a> {
     /// 组装桥:引擎 + 载荷表只读引用,倍率 1.0。
-    pub fn new(text: &'a mut TextEngine, texts: &'a BTreeMap<NodeId, LeafText>) -> Self {
+    pub fn new(text: &'a mut TextEngine, texts: &'a NodeTable<LeafText>) -> Self {
         Self {
             text,
             texts,
@@ -40,7 +38,7 @@ impl<'a> TextBridgeAdapter<'a> {
 
 impl LeafTextBridge for TextBridgeAdapter<'_> {
     fn leaf_text(&mut self, node: NodeId) -> Option<LeafText> {
-        self.texts.get(&node).cloned()
+        self.texts.get(node).cloned()
     }
 
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
@@ -151,7 +149,7 @@ mod tests {
     #[test]
     fn unconstrained_measure_keeps_mixed_text_on_single_line() {
         let mut engine = TextEngine::new();
-        let texts = BTreeMap::new();
+        let texts = NodeTable::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "FormaUI 网页端到端";
         let (w, _) = adapter.measure(&leaf(text, 20.0, 600), None);
@@ -173,7 +171,7 @@ mod tests {
     #[test]
     fn constrained_measure_pads_width_so_last_glyph_does_not_wrap() {
         let mut engine = TextEngine::new();
-        let texts = BTreeMap::new();
+        let texts = NodeTable::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "NSApplication event loop -> P0..P7 -> NSImageView";
         let (w, _) = adapter.measure(&leaf(text, 14.0, 400), Some(440.0));
@@ -191,7 +189,7 @@ mod tests {
     #[test]
     fn min_content_measure_is_narrower_and_wraps() {
         let mut engine = TextEngine::new();
-        let texts = BTreeMap::new();
+        let texts = NodeTable::new();
         let mut adapter = TextBridgeAdapter::new(&mut engine, &texts);
         let text = "这是一段很长的中文说明文字用来验证最小内容宽度与折行高度";
         let (natural_w, natural_h) = adapter.measure(&leaf(text, 14.0, 400), None);
@@ -203,7 +201,7 @@ mod tests {
     #[test]
     fn text_bridge_adapter_measures_via_text_engine() {
         let mut engine = TextEngine::new();
-        let mut texts = BTreeMap::new();
+        let mut texts = NodeTable::new();
         texts.insert(
             NodeId {
                 index: 1,
@@ -302,7 +300,7 @@ mod tests {
         engine.register_embedded_noto_sans();
         let mut item = leaf("hello", 16.0, 400);
         item.line_height_px = Some(20.0);
-        let texts = BTreeMap::new();
+        let texts = NodeTable::new();
         let (_, base_height) =
             TextBridgeAdapter::new(&mut engine, &texts).measure(&item, Some(400.0));
         let (width, height) = TextBridgeAdapter::new(&mut engine, &texts)

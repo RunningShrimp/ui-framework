@@ -2315,7 +2315,7 @@ mod tests {
             "checked checkbox must emit checkmark Path via ControlStyleDelegate"
         );
         assert!(!state.engine.ax().is_registered(marker));
-        assert!(state.engine.leaf_texts().contains_key(&label));
+        assert!(state.engine.leaf_texts().get(label).is_some());
 
         let second = state.create_node("radio", r#"{"name":"标准版","disabled":true}"#);
         let control = state.handles.get(&(second as u64)).copied().unwrap();

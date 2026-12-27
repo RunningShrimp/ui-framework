@@ -17,12 +17,14 @@ mod input;
 pub mod ir;
 mod motion;
 pub mod native;
+mod paint;
 pub mod platform;
 pub mod present;
 pub mod reactor;
 mod render;
 pub mod runtime;
 mod scene;
+mod state_store;
 pub mod surface;
 pub mod telemetry;
 mod text_edit;
@@ -53,6 +55,7 @@ pub use ir::{
     NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
 };
 pub use motion::{ScrollInertia, Spring, SpringSolver, SpringState};
+pub use paint::CustomPaint;
 pub use platform::{
     AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,
     OpaqueInputQueueHandle, OpaqueLayerHandle, OpaqueWindowHandle, PlatformCapabilities,
@@ -68,6 +71,7 @@ pub use reactor::{
 };
 pub use render::NullBackend;
 pub use runtime::{PumpReport, ShellRuntime};
+pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 pub use text_edit::MAX_EDIT_HISTORY;
 pub use visual::NodeTokenInfo;

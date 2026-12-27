@@ -1770,9 +1770,10 @@ fn text_scale_reflows_both_frontends_identically() {
     let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
-    let rs_body = *engine
+    let rs_body = engine
         .leaf_texts()
         .keys()
+        .into_iter()
         .next()
         .expect("DSL 文本叶子应存在");
 

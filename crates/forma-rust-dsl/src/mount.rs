@@ -1176,8 +1176,8 @@ mod tests {
         assert_eq!(engine.tree().child_count(root).unwrap(), 1);
         let children = engine.tree().children(mounted.root).unwrap();
         assert_eq!(children.len(), 2);
-        assert!(engine.leaf_texts().contains_key(&children[0]));
-        assert!(engine.leaf_texts().contains_key(&children[1]));
+        assert!(engine.leaf_texts().get(children[0]).is_some());
+        assert!(engine.leaf_texts().get(children[1]).is_some());
     }
 
     #[test]

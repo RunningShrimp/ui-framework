@@ -3,9 +3,9 @@
 //! 所有结构/样式/文本变更均经过本模块并精确置位 `DirtyFlags` 与布局/绘制脏标,
 //! 避免全表 FNV 指纹哈希。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use forma_kernel::{ActionIntent, DirtyFlags, FormaError, InsertPos, NodeArena, NodeId};
+use forma_kernel::{ActionIntent, DirtyFlags, FormaError, InsertPos, NodeArena, NodeId, NodeTable};
 use forma_layout::{LeafSpan, LeafText, Style, StyleTable};
 
 /// 场景图聚合根内部组件:独占节点树与挂载于节点的结构数据。
@@ -16,9 +16,9 @@ pub(crate) struct SceneGraph {
     /// 布局样式表(`NodeId → taffy::Style`)。
     pub(crate) styles: StyleTable,
     /// 叶子文本载荷表。
-    pub(crate) leaf_texts: BTreeMap<NodeId, LeafText>,
+    pub(crate) leaf_texts: NodeTable<LeafText>,
     /// 节点动作意图表(EI-07)。
-    pub(crate) action_intents: BTreeMap<NodeId, ActionIntent>,
+    pub(crate) action_intents: NodeTable<ActionIntent>,
     /// 需要全树重排(结构变更、视口/字体倍率变更、显式失效)。
     pub(crate) full_layout_dirty: bool,
     /// 需局部失效并向上传播至祖先链的布局脏节点。
@@ -90,8 +90,8 @@ impl SceneGraph {
     ) -> Result<(), FormaError> {
         for node in collected {
             self.styles.remove(*node);
-            self.leaf_texts.remove(node);
-            self.action_intents.remove(node);
+            self.leaf_texts.remove(*node);
+            self.action_intents.remove(*node);
             self.dirty_layout_nodes.remove(node);
         }
         let _ = self.tree.remove_subtree(root)?;
@@ -137,7 +137,7 @@ impl SceneGraph {
                 self.action_intents.insert(node, intent);
             }
             None => {
-                self.action_intents.remove(&node);
+                self.action_intents.remove(node);
             }
         }
         let _ = self.tree.set_flags(node, DirtyFlags::SEMANTICS);
@@ -146,7 +146,7 @@ impl SceneGraph {
 
     /// 设置叶子是否多行编辑(文本 M8.4:P0 Enter 插入硬换行而非激活)。
     pub(crate) fn set_leaf_multiline(&mut self, node: NodeId, multiline: bool) {
-        if let Some(leaf) = self.leaf_texts.get_mut(&node)
+        if let Some(leaf) = self.leaf_texts.get_mut(node)
             && leaf.multiline != multiline
         {
             leaf.multiline = multiline;
@@ -166,7 +166,7 @@ impl SceneGraph {
         line_height_px: Option<f32>,
         spans: Vec<LeafSpan>,
     ) -> bool {
-        let (content_changed, existing_multiline) = match self.leaf_texts.get(&node) {
+        let (content_changed, existing_multiline) = match self.leaf_texts.get(node) {
             Some(existing) => (existing.content != content, existing.multiline),
             None => (true, false),
         };

@@ -8,9 +8,7 @@
 //!
 //! 绘制、逆序命中测试、HitSlop、AccessKit v3 与 `hit_rect` 全部只读本索引。
 
-use std::collections::BTreeMap;
-
-use forma_kernel::{NodeArena, NodeId, Rect};
+use forma_kernel::{NodeArena, NodeId, NodeTable, Rect};
 use forma_layout::{Display, LayoutCacheTable, Overflow, StyleTable};
 
 use crate::motion::EnterFade;
@@ -35,7 +33,7 @@ pub(crate) struct GeometryEntry {
 /// 单一世界坐标几何索引:每帧单次遍历产出,5 大消费方只读。
 #[derive(Default)]
 pub(crate) struct GeometryIndex {
-    entries: BTreeMap<NodeId, GeometryEntry>,
+    entries: NodeTable<GeometryEntry>,
     /// 按 `paint_order` 升序排列的活节点(命中测试 `.iter().rev()` 即为绘制逆序)。
     paint_order: Vec<NodeId>,
 }
@@ -43,14 +41,14 @@ pub(crate) struct GeometryIndex {
 impl GeometryIndex {
     /// 移除单个节点条目(原子卸载用)。
     pub(crate) fn remove_node(&mut self, id: NodeId) {
-        self.entries.remove(&id);
+        self.entries.remove(id);
         self.paint_order.retain(|node| *node != id);
     }
 
     /// 查询节点的世界坐标几何快照。
     #[must_use]
     pub(crate) fn get(&self, id: NodeId) -> Option<&GeometryEntry> {
-        self.entries.get(&id)
+        self.entries.get(id)
     }
 
     /// 按绘制序升序返回节点切片(供绘制/字形刷新顺序遍历,命中测试逆序遍历)。
@@ -65,8 +63,8 @@ impl GeometryIndex {
         root: NodeId,
         styles: &StyleTable,
         cache: &LayoutCacheTable,
-        scroll: &BTreeMap<NodeId, f32>,
-        fades: &BTreeMap<NodeId, EnterFade>,
+        scroll: &NodeTable<f32>,
+        fades: &NodeTable<EnterFade>,
     ) {
         self.entries.clear();
         self.paint_order.clear();
@@ -97,7 +95,7 @@ impl GeometryIndex {
                 }
                 None => (origin_x, origin_y, 0.0, 0.0, 0.0, 0.0, 0.0),
             };
-            let (node_alpha, dy) = match fades.get(&node) {
+            let (node_alpha, dy) = match fades.get(node) {
                 Some(fade) => (alpha * fade.alpha(), fade.offset_y()),
                 None => (alpha, 0.0),
             };
@@ -142,7 +140,7 @@ impl GeometryIndex {
                     });
                 }
             }
-            let scroll_offset = scroll.get(&node).copied().unwrap_or(0.0);
+            let scroll_offset = scroll.get(node).copied().unwrap_or(0.0);
             if let Ok(mut children) = tree.children(node) {
                 // 逆序压栈以保证 DFS 先序(与绘制顺序严格一致:后绘制兄弟 paint_order 更大)。
                 children.reverse();

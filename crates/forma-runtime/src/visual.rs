@@ -1,13 +1,13 @@
 //! 视觉与主题服务(`VisualThemeService`, SPEC-02-R2.1):
 //! 令牌解析、颜色/角色/表面材质与自适应环境,所有变更精确标记绘制/布局脏位。
 
-use std::collections::BTreeMap;
-
 use forma_kernel::{
     AdaptiveEnvironment, BoxShadowSpec, ColorRole, EnvironmentSignal, FocusRingSpec, FormaError,
-    NodeArena, NodeId, ResolvedMaterial, ResolvedTokenSet, SCRIM_ALPHA, SceneItem, Stroke,
+    NodeArena, NodeId, NodeTable, ResolvedMaterial, ResolvedTokenSet, SCRIM_ALPHA, Stroke,
     SurfaceRole,
 };
+
+use crate::paint::CustomPaint;
 
 /// 节点级令牌解析事实(AX-M20)。
 #[derive(Clone, Copy, Debug)]
@@ -23,13 +23,13 @@ pub(crate) struct VisualThemeService {
     /// 自适应环境快照(platform-dlp §4.1;AX-M17 详设 §2.2)。
     pub(crate) adaptive_env: AdaptiveEnvironment,
     /// 背景字面色表(节点 → RGBA8)。
-    pub(crate) colors: BTreeMap<NodeId, [u8; 4]>,
+    pub(crate) colors: NodeTable<[u8; 4]>,
     /// 语义角色绑定表。
-    pub(crate) color_roles: BTreeMap<NodeId, ColorRole>,
+    pub(crate) color_roles: NodeTable<ColorRole>,
     /// 显式表面声明表。
-    pub(crate) surface_roles: BTreeMap<NodeId, SurfaceRole>,
+    pub(crate) surface_roles: NodeTable<SurfaceRole>,
     /// 组合根按当前环境解析出的表面材质。
-    pub(crate) surface_materials: BTreeMap<NodeId, ResolvedMaterial>,
+    pub(crate) surface_materials: NodeTable<ResolvedMaterial>,
     /// 当前解析令牌集(`None` = 未注入)。
     pub(crate) resolved: Option<ResolvedTokenSet>,
     /// 聚焦环颜色(设备 RGBA8)。
@@ -37,13 +37,13 @@ pub(crate) struct VisualThemeService {
     /// 焦点环渲染规格(SPEC-03-R3.5;默认 Ring/width=2/offset=0 保持像素对拍)。
     pub(crate) focus_ring_spec: FocusRingSpec,
     /// 节点圆角表(顺时针:左上/右上/右下/左下)。
-    pub(crate) corner_radii: BTreeMap<NodeId, [f32; 4]>,
+    pub(crate) corner_radii: NodeTable<[f32; 4]>,
     /// 节点描边表。
-    pub(crate) borders: BTreeMap<NodeId, Stroke>,
+    pub(crate) borders: NodeTable<Stroke>,
     /// 节点盒阴影表。
-    pub(crate) shadows: BTreeMap<NodeId, BoxShadowSpec>,
+    pub(crate) shadows: NodeTable<BoxShadowSpec>,
     /// 节点自定义控件绘制指令(源自 `ControlStyleDelegate`;节点局部坐标)。
-    pub(crate) custom_paint: BTreeMap<NodeId, Vec<SceneItem>>,
+    pub(crate) custom_paint: NodeTable<CustomPaint>,
     /// 光标颜色(预乘 RGBA)。
     pub(crate) caret_color: [u8; 4],
     /// 选区高亮色(预乘 RGBA)。
@@ -60,17 +60,17 @@ impl VisualThemeService {
     pub(crate) fn new() -> Self {
         Self {
             adaptive_env: AdaptiveEnvironment::default(),
-            colors: BTreeMap::new(),
-            color_roles: BTreeMap::new(),
-            surface_roles: BTreeMap::new(),
-            surface_materials: BTreeMap::new(),
+            colors: NodeTable::new(),
+            color_roles: NodeTable::new(),
+            surface_roles: NodeTable::new(),
+            surface_materials: NodeTable::new(),
             resolved: None,
             focus_ring_color: [24, 24, 27, 255],
             focus_ring_spec: FocusRingSpec::default(),
-            corner_radii: BTreeMap::new(),
-            borders: BTreeMap::new(),
-            shadows: BTreeMap::new(),
-            custom_paint: BTreeMap::new(),
+            corner_radii: NodeTable::new(),
+            borders: NodeTable::new(),
+            shadows: NodeTable::new(),
+            custom_paint: NodeTable::new(),
             caret_color: [24, 24, 27, 255],
             selection_color: [28, 61, 116, 120],
         }
@@ -78,21 +78,21 @@ impl VisualThemeService {
 
     /// 原子卸载单节点的视觉状态。
     pub(crate) fn remove_node(&mut self, node: NodeId) {
-        self.colors.remove(&node);
-        self.color_roles.remove(&node);
-        self.surface_roles.remove(&node);
-        self.surface_materials.remove(&node);
-        self.corner_radii.remove(&node);
-        self.borders.remove(&node);
-        self.shadows.remove(&node);
-        self.custom_paint.remove(&node);
+        self.colors.remove(node);
+        self.color_roles.remove(node);
+        self.surface_roles.remove(node);
+        self.surface_materials.remove(node);
+        self.corner_radii.remove(node);
+        self.borders.remove(node);
+        self.shadows.remove(node);
+        self.custom_paint.remove(node);
     }
 
     /// 设置节点圆角,返回是否变化。
     pub(crate) fn set_corner_radii(&mut self, node: NodeId, radii: Option<[f32; 4]>) -> bool {
         let prev = match radii {
             Some(r) => self.corner_radii.insert(node, r),
-            None => self.corner_radii.remove(&node),
+            None => self.corner_radii.remove(node),
         };
         prev != radii
     }
@@ -101,7 +101,7 @@ impl VisualThemeService {
     pub(crate) fn set_border(&mut self, node: NodeId, border: Option<Stroke>) -> bool {
         let prev = match border {
             Some(b) => self.borders.insert(node, b),
-            None => self.borders.remove(&node),
+            None => self.borders.remove(node),
         };
         prev != border
     }
@@ -110,20 +110,20 @@ impl VisualThemeService {
     pub(crate) fn set_shadow(&mut self, node: NodeId, shadow: Option<BoxShadowSpec>) -> bool {
         let prev = match shadow {
             Some(s) => self.shadows.insert(node, s),
-            None => self.shadows.remove(&node),
+            None => self.shadows.remove(node),
         };
         prev != shadow
     }
 
-    /// 设置节点自定义控件绘制指令(局部坐标),返回是否变化。
-    pub(crate) fn set_custom_paint(&mut self, node: NodeId, items: Option<Vec<SceneItem>>) -> bool {
-        match items {
-            Some(list) => {
-                let changed = self.custom_paint.get(&node) != Some(&list);
-                self.custom_paint.insert(node, list);
+    /// 设置节点自定义绘制载荷(静态或动态回调),返回是否变化。
+    pub(crate) fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) -> bool {
+        match paint {
+            Some(p) => {
+                let changed = self.custom_paint.get(node) != Some(&p);
+                self.custom_paint.insert(node, p);
                 changed
             }
-            None => self.custom_paint.remove(&node).is_some(),
+            None => self.custom_paint.remove(node).is_some(),
         }
     }
 
@@ -139,7 +139,7 @@ impl VisualThemeService {
     pub(crate) fn set_color(&mut self, node: NodeId, rgba: Option<[u8; 4]>) -> bool {
         let prev = match rgba {
             Some(c) => self.colors.insert(node, c),
-            None => self.colors.remove(&node),
+            None => self.colors.remove(node),
         };
         prev != rgba
     }
@@ -148,7 +148,7 @@ impl VisualThemeService {
     pub(crate) fn bind_color_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
         let prev = match role {
             Some(r) => self.color_roles.insert(node, r),
-            None => self.color_roles.remove(&node),
+            None => self.color_roles.remove(node),
         };
         prev != role
     }
@@ -157,7 +157,7 @@ impl VisualThemeService {
     pub(crate) fn bind_surface_role(&mut self, node: NodeId, role: Option<SurfaceRole>) -> bool {
         let prev = match role {
             Some(r) => self.surface_roles.insert(node, r),
-            None => self.surface_roles.remove(&node),
+            None => self.surface_roles.remove(node),
         };
         prev != role
     }
@@ -170,7 +170,7 @@ impl VisualThemeService {
     ) -> bool {
         let prev = match material {
             Some(m) => self.surface_materials.insert(node, m),
-            None => self.surface_materials.remove(&node),
+            None => self.surface_materials.remove(node),
         };
         prev != material
     }
@@ -204,7 +204,7 @@ impl VisualThemeService {
     /// 表面材质的填充透明度(规范 §6.2 跨平台降级总表 + §6.1 EI-02)。
     #[must_use]
     pub(crate) fn surface_fill_alpha(&self, node: NodeId) -> f32 {
-        match self.surface_roles.get(&node) {
+        match self.surface_roles.get(node) {
             Some(SurfaceRole::Scrim) => SCRIM_ALPHA,
             Some(SurfaceRole::Chrome | SurfaceRole::Transient) => {
                 let glass = self.adaptive_env.glass_opacity;
@@ -217,10 +217,10 @@ impl VisualThemeService {
     /// 节点当前生效的颜色:已绑角色且持有令牌集 → 令牌色;否则字面色。
     #[must_use]
     pub(crate) fn node_color(&self, node: NodeId) -> Option<[u8; 4]> {
-        if let (Some(tokens), Some(role)) = (self.resolved, self.color_roles.get(&node)) {
+        if let (Some(tokens), Some(role)) = (self.resolved, self.color_roles.get(node)) {
             return Some(tokens.get(*role));
         }
-        self.colors.get(&node).copied()
+        self.colors.get(node).copied()
     }
 
     /// 节点级令牌解析事实。
@@ -228,7 +228,7 @@ impl VisualThemeService {
     pub(crate) fn node_token_info(&self, node: NodeId) -> Option<NodeTokenInfo> {
         let color_rgba = self.node_color(node)?;
         Some(NodeTokenInfo {
-            color_role: self.color_roles.get(&node).copied(),
+            color_role: self.color_roles.get(node).copied(),
             color_rgba,
         })
     }

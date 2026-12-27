@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, BoxShadowSpec,
-    ColorRole, DirtyFlags, DispatchReport, EnvironmentSignal, EventBus, EventType, FocusKind,
-    FocusRingSpec, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, InsertPos, Key,
-    LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES, NodeArena, NodeId, Paint, PassOutcome,
-    Path, PathCommand, PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect,
-    RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke,
-    SurfaceRole, TreeUpdate, VirtualClock, is_anchor, run_layout_passes,
+    COLOR_ROLE_COUNT, ColorRole, DirtyFlags, DispatchReport, EnvironmentSignal, EventBus,
+    EventType, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameScheduler, FrameStats,
+    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES, NodeArena,
+    NodeId, NodeTable, Paint, PassOutcome, Path, PathCommand, PixelBuffer, PointerPrecision,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet,
+    Role, SCRIM_ALPHA, SceneItem, Stroke, SurfaceRole, TreeUpdate, VirtualClock, is_anchor,
+    run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafSpan, LeafText, Overflow, Point, Size, Style, StyleTable,
@@ -26,8 +27,10 @@ use crate::bridge::{TextBridgeAdapter, text_spans_at_scale, text_style_at_scale}
 use crate::geometry::GeometryIndex;
 use crate::input::{DragSession, InputRouter};
 use crate::motion::{EnterFade, MotionRuntime};
+use crate::paint::CustomPaint;
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
+use crate::state_store::NodeStateStore;
 use crate::telemetry::PhaseHistogram;
 use crate::text_edit::TextEditorService;
 use crate::visual::{NodeTokenInfo, VisualThemeService};
@@ -161,6 +164,22 @@ pub struct TableCounts {
     pub caret_rects: usize,
     /// `glyphs` 字形轮廓缓存条目数。
     pub glyphs: usize,
+    /// `corner_radii` 圆角表条目数。
+    pub corner_radii: usize,
+    /// `borders` 描边表条目数。
+    pub borders: usize,
+    /// `shadows` 盒阴影表条目数。
+    pub shadows: usize,
+    /// `custom_paint` 自定义绘制表条目数。
+    pub custom_paint: usize,
+    /// `glyph_colors` 富文本字形前景色表条目数。
+    pub glyph_colors: usize,
+    /// `text_backgrounds` 富文本背景高亮表条目数。
+    pub text_backgrounds: usize,
+    /// `text_underlines` 富文本下划线表条目数。
+    pub text_underlines: usize,
+    /// `state_store` 类型化节点状态总条目数。
+    pub state_store_entries: usize,
     /// `cache.final_layout` 条目数。
     pub cache_final: usize,
     /// `cache.unrounded` 条目数。
@@ -680,6 +699,7 @@ pub struct FrameEngine {
     editor: TextEditorService,
     visual: VisualThemeService,
     motion: MotionRuntime,
+    state_store: NodeStateStore,
     input: InputRouter,
     scheduler: FrameScheduler,
     bus: EventBus,
@@ -721,6 +741,7 @@ impl FrameEngine {
             editor: TextEditorService::new(),
             visual: VisualThemeService::new(),
             motion: MotionRuntime::new(),
+            state_store: NodeStateStore::new(),
             input: InputRouter::new(),
             scheduler: FrameScheduler::new(),
             bus: EventBus::new(),
@@ -811,84 +832,95 @@ impl FrameEngine {
         self.ax.focus()
     }
 
+    /// 只读访问类型化节点状态存储。
+    #[must_use]
+    pub fn state_store(&self) -> &NodeStateStore {
+        &self.state_store
+    }
+
+    /// 可变访问类型化节点状态存储。
+    pub fn state_store_mut(&mut self) -> &mut NodeStateStore {
+        &mut self.state_store
+    }
+
     /// 当前节点滚动偏移(垂直 px)。
     #[must_use]
     pub fn scroll_offset(&self, node: NodeId) -> f32 {
-        self.motion.scroll.get(&node).copied().unwrap_or(0.0)
+        self.motion.scroll.get(node).copied().unwrap_or(0.0)
     }
 
     /// 查询节点字面背景色。
     #[must_use]
     pub fn color(&self, node: NodeId) -> Option<[u8; 4]> {
-        self.visual.colors.get(&node).copied()
+        self.visual.colors.get(node).copied()
     }
 
     /// 查询节点动作意图。
     #[must_use]
     pub fn action_intent(&self, node: NodeId) -> Option<ActionIntent> {
-        self.scene.action_intents.get(&node).copied()
+        self.scene.action_intents.get(node).copied()
     }
 
     /// 查询全部非默认动作意图的 `(NodeId, ActionIntent)` 列表(无借用生命周期)。
     #[must_use]
     pub fn action_intent_entries(&self) -> Vec<(NodeId, ActionIntent)> {
+        let mut out = Vec::with_capacity(self.scene.action_intents.len());
         self.scene
             .action_intents
-            .iter()
-            .map(|(&node, &intent)| (node, intent))
-            .collect()
+            .for_each(|node, &intent| out.push((node, intent)));
+        out
     }
 
     /// 查询节点叶子文本载荷。
     #[must_use]
     pub fn leaf_text(&self, node: NodeId) -> Option<&LeafText> {
-        self.scene.leaf_texts.get(&node)
+        self.scene.leaf_texts.get(node)
     }
 
     /// 只读访问叶子文本载荷表。
     #[must_use]
-    pub fn leaf_texts(&self) -> &BTreeMap<NodeId, LeafText> {
+    pub fn leaf_texts(&self) -> &NodeTable<LeafText> {
         &self.scene.leaf_texts
     }
 
     /// 查询全部已绑定表面角色的 `(NodeId, SurfaceRole)` 列表(无借用生命周期)。
     #[must_use]
     pub fn surface_role_entries(&self) -> Vec<(NodeId, SurfaceRole)> {
+        let mut out = Vec::with_capacity(self.visual.surface_roles.len());
         self.visual
             .surface_roles
-            .iter()
-            .map(|(&node, &role)| (node, role))
-            .collect()
+            .for_each(|node, &role| out.push((node, role)));
+        out
     }
 
     /// 查询节点解析材质。
     #[must_use]
     pub fn surface_material(&self, node: NodeId) -> Option<ResolvedMaterial> {
-        self.visual.surface_materials.get(&node).copied()
+        self.visual.surface_materials.get(node).copied()
     }
 
     /// 查询节点光标字节索引。
     #[must_use]
     pub fn caret(&self, node: NodeId) -> Option<usize> {
-        self.editor.caret.get(&node).copied()
+        self.editor.caret.get(node).copied()
     }
 
     /// 查询节点文本选区字节区间。
     #[must_use]
     pub fn text_selection(&self, node: NodeId) -> Option<(usize, usize)> {
-        self.editor.selection.get(&node).copied()
+        self.editor.selection.get(node).copied()
     }
 
     /// 查询节点文本编辑锚点字节索引。
     #[must_use]
     pub fn text_edit_anchor(&self, node: NodeId) -> Option<usize> {
-        self.editor.text_edit_anchor.get(&node).copied()
+        self.editor.text_edit_anchor.get(node).copied()
     }
 
     /// 查询节点世界坐标光标矩形。
     #[must_use]
     pub fn caret_rect(&self, node: NodeId) -> Option<Rect> {
-        self.editor.caret_rects.get(&node).copied()
+        self.editor.caret_rects.get(node).copied()
     }
 
     /// 当前聚焦环默认色。
@@ -995,6 +1027,14 @@ impl FrameEngine {
             selection_rects: self.editor.selection_rects.len(),
             caret_rects: self.editor.caret_rects.len(),
             glyphs: self.editor.glyphs.len(),
+            corner_radii: self.visual.corner_radii.len(),
+            borders: self.visual.borders.len(),
+            shadows: self.visual.shadows.len(),
+            custom_paint: self.visual.custom_paint.len(),
+            glyph_colors: self.editor.glyph_colors.len(),
+            text_backgrounds: self.editor.text_backgrounds.len(),
+            text_underlines: self.editor.text_underlines.len(),
+            state_store_entries: self.state_store.total_entries(),
             cache_final: self.cache.len(),
             cache_unrounded: self.cache.unrounded_len(),
             cache_measure: self.cache.measure_len(),
@@ -1053,6 +1093,7 @@ impl FrameEngine {
             self.visual.remove_node(node);
             self.motion.remove_node(node);
             self.editor.remove_node(node);
+            self.state_store.remove_all_for_node(node);
             self.cache.remove_node(node);
             self.geometry.remove_node(node);
             let _ = self.ax.unregister(node);
@@ -1339,7 +1380,7 @@ impl FrameEngine {
     /// 查询节点圆角。
     #[must_use]
     pub fn corner_radii(&self, node: NodeId) -> Option<[f32; 4]> {
-        self.visual.corner_radii.get(&node).copied()
+        self.visual.corner_radii.get(node).copied()
     }
 
     /// 设置节点描边。
@@ -1352,7 +1393,7 @@ impl FrameEngine {
     /// 查询节点描边。
     #[must_use]
     pub fn border(&self, node: NodeId) -> Option<Stroke> {
-        self.visual.borders.get(&node).copied()
+        self.visual.borders.get(node).copied()
     }
 
     /// 设置节点盒阴影。
@@ -1365,12 +1406,17 @@ impl FrameEngine {
     /// 查询节点盒阴影。
     #[must_use]
     pub fn shadow(&self, node: NodeId) -> Option<BoxShadowSpec> {
-        self.visual.shadows.get(&node).copied()
+        self.visual.shadows.get(node).copied()
     }
 
     /// 设置节点自定义控件绘制指令(局部坐标,源自 `ControlStyleDelegate`)。
     pub fn set_custom_paint(&mut self, node: NodeId, items: Option<Vec<SceneItem>>) {
-        if self.visual.set_custom_paint(node, items) {
+        self.set_custom_paint_v2(node, items.map(CustomPaint::Static));
+    }
+
+    /// 设置节点自定义绘制载荷(静态指令或动态回调)。
+    pub fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) {
+        if self.visual.set_custom_paint_v2(node, paint) {
             self.scene.mark_paint_dirty();
         }
     }
@@ -1401,7 +1447,7 @@ impl FrameEngine {
     /// 节点绑定的颜色角色。
     #[must_use]
     pub fn color_role(&self, node: NodeId) -> Option<ColorRole> {
-        self.visual.color_roles.get(&node).copied()
+        self.visual.color_roles.get(node).copied()
     }
 
     /// 绑定节点的表面角色;`None` 解绑。
@@ -1414,7 +1460,7 @@ impl FrameEngine {
     /// 节点绑定的表面角色。
     #[must_use]
     pub fn surface_role(&self, node: NodeId) -> Option<SurfaceRole> {
-        self.visual.surface_roles.get(&node).copied()
+        self.visual.surface_roles.get(node).copied()
     }
 
     /// 绑定节点解析表面材质;`None` 解绑。
@@ -1734,7 +1780,7 @@ impl FrameEngine {
                 .is_some_and(|s| s.overflow.y != Overflow::Visible)
             {
                 let max = self.max_scroll(node);
-                let current = self.motion.scroll.get(&node).copied().unwrap_or(0.0);
+                let current = self.motion.scroll.get(node).copied().unwrap_or(0.0);
                 let next = (current + delta_y).clamp(0.0, max);
                 if (next - current).abs() < f32::EPSILON {
                     return Ok(false);
@@ -1786,7 +1832,7 @@ impl FrameEngine {
                 .is_some_and(|s| s.overflow.y == Overflow::Hidden)
             {
                 let max = self.max_scroll(node);
-                let current = self.motion.scroll.get(&node).copied().unwrap_or(0.0);
+                let current = self.motion.scroll.get(node).copied().unwrap_or(0.0);
                 let next = (current + delta_y).clamp(0.0, max);
                 if (next - current).abs() > 0.01 {
                     self.motion.scroll.insert(node, next);
@@ -1822,7 +1868,7 @@ impl FrameEngine {
             return;
         }
         if self.visual.adaptive_env.reduced_motion {
-            self.motion.scroll_inertia.remove(&node);
+            self.motion.scroll_inertia.remove(node);
             return;
         }
         let mut inertia = crate::motion::ScrollInertia::default();
@@ -1843,11 +1889,11 @@ impl FrameEngine {
     /// 推进所有滚动惯性与入场过渡,标记几何/绘制脏。
     pub fn step_motion(&mut self, dt_seconds: f32) -> usize {
         let mut moved = 0_usize;
-        let nodes: Vec<NodeId> = self.motion.scroll_inertia.keys().copied().collect();
+        let nodes: Vec<NodeId> = self.motion.scroll_inertia.keys();
         for node in nodes {
             let max = self.max_scroll(node);
-            let offset = self.motion.scroll.get(&node).copied().unwrap_or(0.0);
-            let Some(inertia) = self.motion.scroll_inertia.get_mut(&node) else {
+            let offset = self.motion.scroll.get(node).copied().unwrap_or(0.0);
+            let Some(inertia) = self.motion.scroll_inertia.get_mut(node) else {
                 continue;
             };
             let delta = inertia.step(dt_seconds, offset, max);
@@ -1861,14 +1907,14 @@ impl FrameEngine {
         self.motion
             .scroll_inertia
             .retain(|_, inertia| inertia.is_active());
-        let fading: Vec<NodeId> = self.motion.fades.keys().copied().collect();
+        let fading: Vec<NodeId> = self.motion.fades.keys();
         for node in fading {
-            let Some(fade) = self.motion.fades.get_mut(&node) else {
+            let Some(fade) = self.motion.fades.get_mut(node) else {
                 continue;
             };
             fade.step(dt_seconds);
             if fade.is_settled() {
-                self.motion.fades.remove(&node);
+                self.motion.fades.remove(node);
             }
             moved += 1;
         }
@@ -1938,7 +1984,7 @@ impl FrameEngine {
 
     /// 清除叶子文本载荷。
     pub fn clear_leaf_text(&mut self, node: NodeId) {
-        if self.scene.leaf_texts.remove(&node).is_some() {
+        if self.scene.leaf_texts.remove(node).is_some() {
             self.editor.remove_node(node);
             self.scene.mark_layout_node_dirty(node);
         }
@@ -1974,9 +2020,9 @@ impl FrameEngine {
     }
 
     fn needs_text_resettle(&mut self) -> bool {
-        let ids: Vec<NodeId> = self.scene.leaf_texts.keys().copied().collect();
+        let ids: Vec<NodeId> = self.scene.leaf_texts.keys();
         for node in ids {
-            let Some(leaf) = self.scene.leaf_texts.get(&node) else {
+            let Some(leaf) = self.scene.leaf_texts.get(node) else {
                 continue;
             };
             let Some(layout) = self.cache.final_layout(node) else {
@@ -2019,7 +2065,7 @@ impl FrameEngine {
         let text_scale = self.visual.adaptive_env.text_scale;
         let order: Vec<NodeId> = self.geometry.paint_order().to_vec();
         for node in order {
-            let Some(leaf) = self.scene.leaf_texts.get(&node) else {
+            let Some(leaf) = self.scene.leaf_texts.get(node) else {
                 continue;
             };
             let Some(geom) = self.geometry.get(node) else {
@@ -2068,7 +2114,7 @@ impl FrameEngine {
                     self.editor.text_underlines.insert(node, styled.underlines);
                 }
             }
-            if let Some(&(sel_start, sel_end)) = self.editor.selection.get(&node) {
+            if let Some(&(sel_start, sel_end)) = self.editor.selection.get(node) {
                 let rects = self.text.selection_rects(
                     &leaf.content,
                     &spec,
@@ -2090,7 +2136,7 @@ impl FrameEngine {
                     self.editor.selection_rects.insert(node, placed);
                 }
             }
-            if let Some(&index) = self.editor.caret.get(&node)
+            if let Some(&index) = self.editor.caret.get(node)
                 && let Some(r) =
                     self.text
                         .caret_rect(&leaf.content, &spec, &span_specs, Some(available), index)
@@ -2281,7 +2327,7 @@ impl FrameEngine {
             self.editor
                 .text_edit_target(&self.scene.tree, &self.ax, &self.scene, n)
         })?;
-        let rect = self.editor.caret_rects.get(&node).copied()?;
+        let rect = self.editor.caret_rects.get(node).copied()?;
         Some((node, rect))
     }
 
@@ -2399,17 +2445,17 @@ impl FrameEngine {
                     ) && self
                         .scene
                         .leaf_texts
-                        .get(&leaf)
+                        .get(leaf)
                         .is_some_and(|item| item.multiline)
                     {
-                        self.editor.last_edit.remove(&leaf);
+                        self.editor.last_edit.remove(leaf);
                         self.insert_text(leaf, "\n");
                         return Ok(());
                     }
                     if self
                         .scene
                         .action_intents
-                        .get(&focused)
+                        .get(focused)
                         .is_some_and(|intent| intent.is_destructive())
                     {
                         self.blocked_actions += 1;
@@ -2434,7 +2480,7 @@ impl FrameEngine {
                     if self
                         .scene
                         .action_intents
-                        .get(&focused)
+                        .get(focused)
                         .is_some_and(|intent| intent.is_destructive())
                     {
                         self.blocked_actions += 1;
@@ -2555,12 +2601,12 @@ impl FrameEngine {
         let height = node_rect.height;
         let node_alpha = entry.node_alpha;
         let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
-        let glyph_paths = self.editor.glyphs.get(&node);
-        let material = self.visual.surface_materials.get(&node);
-        let node_radii = self.visual.corner_radii.get(&node).copied();
-        let node_border = self.visual.borders.get(&node).copied();
-        let node_shadow = self.visual.shadows.get(&node).copied();
-        let custom_items = self.visual.custom_paint.get(&node);
+        let glyph_paths = self.editor.glyphs.get(node);
+        let material = self.visual.surface_materials.get(node);
+        let node_radii = self.visual.corner_radii.get(node).copied();
+        let node_border = self.visual.borders.get(node).copied();
+        let node_shadow = self.visual.shadows.get(node).copied();
+        let custom_items = self.visual.custom_paint.get(node);
         if width > 0.0
             && height > 0.0
             && let Some(shadow) = node_shadow
@@ -2577,8 +2623,26 @@ impl FrameEngine {
             });
         }
         if let Some(custom) = custom_items {
-            for item in custom {
-                items.push(translate_scene_item(item, node_rect.x, node_rect.y, clip));
+            match custom {
+                CustomPaint::Static(list) => {
+                    for item in list {
+                        items.push(translate_scene_item(item, node_rect.x, node_rect.y, clip));
+                    }
+                }
+                CustomPaint::Dynamic(cb) => {
+                    let local_rect = Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width,
+                        height,
+                    };
+                    let fallback =
+                        ResolvedTokenSet::from_colors([[0, 0, 0, 255]; COLOR_ROLE_COUNT]);
+                    let tokens = self.visual.resolved.as_ref().unwrap_or(&fallback);
+                    for item in cb(local_rect, tokens) {
+                        items.push(translate_scene_item(&item, node_rect.x, node_rect.y, clip));
+                    }
+                }
             }
         } else if glyph_paths.is_none()
             && width > 0.0
@@ -2636,7 +2700,7 @@ impl FrameEngine {
             }
         }
         if let Some(tokens) = self.visual.resolved
-            && self.visual.color_roles.get(&node) == Some(&ColorRole::Elevated)
+            && self.visual.color_roles.get(node) == Some(&ColorRole::Elevated)
             && tokens.surface_border_width > 0
         {
             let border = f32::from(tokens.surface_border_width);
@@ -2671,7 +2735,7 @@ impl FrameEngine {
                 clip,
             );
         }
-        if let Some(bgs) = self.editor.text_backgrounds.get(&node) {
+        if let Some(bgs) = self.editor.text_backgrounds.get(node) {
             for (rect, rgba) in bgs {
                 if rgba[3] > 0 {
                     items.push(SceneItem::Rect {
@@ -2684,7 +2748,7 @@ impl FrameEngine {
         }
         if let Some(paths) = glyph_paths {
             let default_rgba = self.visual.ink_color(node);
-            let colors = self.editor.glyph_colors.get(&node);
+            let colors = self.editor.glyph_colors.get(node);
             for (idx, path) in paths.iter().enumerate() {
                 let rgba = colors
                     .and_then(|c| c.get(idx))
@@ -2700,7 +2764,7 @@ impl FrameEngine {
                 }
             }
         }
-        if let Some(lines) = self.editor.text_underlines.get(&node) {
+        if let Some(lines) = self.editor.text_underlines.get(node) {
             for (rect, rgba) in lines {
                 if rgba[3] > 0 {
                     items.push(SceneItem::Rect {
@@ -2711,7 +2775,7 @@ impl FrameEngine {
                 }
             }
         }
-        if let Some(rects) = self.editor.selection_rects.get(&node) {
+        if let Some(rects) = self.editor.selection_rects.get(node) {
             for rect in rects {
                 items.push(SceneItem::Rect {
                     rect: *rect,
@@ -2720,7 +2784,7 @@ impl FrameEngine {
                 });
             }
         }
-        if let Some(rect) = self.editor.caret_rects.get(&node) {
+        if let Some(rect) = self.editor.caret_rects.get(node) {
             items.push(SceneItem::Rect {
                 rect: *rect,
                 rgba: self.visual.caret_color,
@@ -3282,7 +3346,11 @@ impl FrameEngine {
         // P7:语义同步与遥测(只读 GeometryIndex;不无条件 YAML 序列化)。
         self.scheduler
             .advance_to(FramePhase::SemanticSyncTelemetry)?;
-        self.ax.sync_action_intents(&self.scene.action_intents);
+        let mut intents_snapshot = BTreeMap::new();
+        self.scene.action_intents.for_each(|node, &intent| {
+            intents_snapshot.insert(node, intent);
+        });
+        self.ax.sync_action_intents(&intents_snapshot);
         {
             let geometry = &self.geometry;
             self.ax.sync_layout_rects(|node| {

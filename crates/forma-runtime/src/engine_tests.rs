@@ -1644,7 +1644,7 @@ fn scroll_offset_translates_glyph_paths() {
         let path = engine
             .editor
             .glyphs
-            .get(&row_a)
+            .get(row_a)
             .and_then(|paths| paths.first())
             .expect("row_a 应有字形路径");
         match path.commands.first() {
@@ -1676,10 +1676,10 @@ fn wheel_scrolls_container_and_clamps_to_extent() {
     engine.tick(&graph, root).unwrap();
     let at = Point { x: 50.0, y: 50.0 };
     assert!(engine.scroll_wheel(root, at, 100.0).unwrap());
-    assert_eq!(engine.motion.scroll.get(&list).copied(), Some(60.0));
+    assert_eq!(engine.motion.scroll.get(list).copied(), Some(60.0));
     assert!(!engine.scroll_wheel(root, at, 100.0).unwrap(), "已到边界");
     assert!(engine.scroll_wheel(root, at, -100.0).unwrap());
-    assert_eq!(engine.motion.scroll.get(&list).copied(), Some(0.0));
+    assert_eq!(engine.motion.scroll.get(list).copied(), Some(0.0));
 }
 
 // ADR-007 命中平移:滚动后命中按屏幕坐标映射;裁剪区外不命中子树。
@@ -1742,7 +1742,7 @@ fn tick_with_inputs_wheel_scrolls_container() {
             }],
         )
         .unwrap();
-    assert_eq!(engine.motion.scroll.get(&list).copied(), Some(60.0));
+    assert_eq!(engine.motion.scroll.get(list).copied(), Some(60.0));
     engine
         .tick_with_inputs(
             &graph,
@@ -1757,7 +1757,7 @@ fn tick_with_inputs_wheel_scrolls_container() {
             }],
         )
         .unwrap();
-    assert_eq!(engine.motion.scroll.get(&list).copied(), Some(0.0));
+    assert_eq!(engine.motion.scroll.get(list).copied(), Some(0.0));
 }
 
 // 文本 M8.2:可编辑文本叶子(注册为 TextInput 并聚焦),供编辑按键测试。
@@ -1864,7 +1864,7 @@ fn replacing_text_keeps_the_caret_on_a_utf8_boundary() {
     engine.set_leaf_text(node, "中", 14.0, 400, None);
 
     assert!(engine.insert_text(node, "x"));
-    assert_eq!(engine.scene.leaf_texts[&node].content, "x中");
+    assert_eq!(engine.scene.leaf_texts.get(node).unwrap().content, "x中");
 }
 
 #[test]
@@ -1875,7 +1875,7 @@ fn replacing_rich_text_keeps_selection_on_utf8_boundaries() {
     engine.set_leaf_rich_text(node, "中文", 14.0, 400, None, Vec::new());
 
     assert!(engine.backspace(node));
-    assert_eq!(engine.scene.leaf_texts[&node].content, "文");
+    assert_eq!(engine.scene.leaf_texts.get(node).unwrap().content, "文");
 }
 
 #[test]
@@ -1887,7 +1887,7 @@ fn replacing_text_discards_the_old_preedit_range() {
     engine.set_leaf_text(node, "中", 14.0, 400, None);
 
     assert!(!engine.commit_composition(node, "x"));
-    assert_eq!(engine.scene.leaf_texts[&node].content, "中");
+    assert_eq!(engine.scene.leaf_texts.get(node).unwrap().content, "中");
 }
 
 #[test]
@@ -2252,9 +2252,9 @@ fn rich_span_emits_background_colored_glyphs_and_underline_in_order() {
         "draw order: bg -> glyphs -> underline"
     );
     engine.unmount_subtree(text).unwrap();
-    assert!(!engine.editor.glyph_colors.contains_key(&text));
-    assert!(!engine.editor.text_backgrounds.contains_key(&text));
-    assert!(!engine.editor.text_underlines.contains_key(&text));
+    assert!(engine.editor.glyph_colors.get(text).is_none());
+    assert!(engine.editor.text_backgrounds.get(text).is_none());
+    assert!(engine.editor.text_underlines.get(text).is_none());
 }
 
 #[test]
@@ -2985,7 +2985,7 @@ fn line_height_fixture(line_height: Option<f32>) -> (FrameEngine, NodeId, NodeId
 /// 每个字形轮廓的最高点,按行聚类(同一行内字形顶点差 < 0.5px)后的行顶序列。
 fn glyph_line_tops(engine: &FrameEngine, text: NodeId) -> Vec<f32> {
     let mut tops: Vec<f32> = Vec::new();
-    if let Some(paths) = engine.editor.glyphs.get(&text) {
+    if let Some(paths) = engine.editor.glyphs.get(text) {
         for path in paths {
             let mut min_y = f32::MAX;
             for command in &path.commands {
@@ -3080,7 +3080,7 @@ fn focused_caret_rect_returns_focused_text_caret() {
     engine.set_focus(Some(text)).unwrap();
     engine.set_text_caret(text, 0);
     engine.tick(&ReactiveGraph::new(), root).unwrap();
-    let expected = engine.editor.caret_rects.get(&text).unwrap();
+    let expected = engine.editor.caret_rects.get(text).unwrap();
     let (node, rect) = engine.focused_caret_rect().unwrap();
     assert_eq!(node, text);
     assert_eq!(rect, *expected);
@@ -3093,7 +3093,7 @@ fn focused_caret_rect_is_none_without_text_focus() {
     // 不设焦点。
     engine.set_text_caret(text, 0);
     engine.tick(&ReactiveGraph::new(), root).unwrap();
-    assert!(engine.editor.caret_rects.contains_key(&text));
+    assert!(engine.editor.caret_rects.get(text).is_some());
     assert!(engine.focused_caret_rect().is_none());
 
     // 焦点落在非文本域节点上同样返回 None。
@@ -3123,11 +3123,11 @@ fn declared_line_height_spaces_caret_lines() {
     let (mut engine, root, text) = line_height_fixture(Some(30.0));
     engine.set_text_caret(text, 0);
     engine.tick(&ReactiveGraph::new(), root).unwrap();
-    let first = engine.editor.caret_rects.get(&text).unwrap().y;
+    let first = engine.editor.caret_rects.get(text).unwrap().y;
     // 第 2 行行首:14 个汉字 × 3 字节。
     engine.set_text_caret(text, 42);
     engine.tick(&ReactiveGraph::new(), root).unwrap();
-    let second = engine.editor.caret_rects.get(&text).unwrap().y;
+    let second = engine.editor.caret_rects.get(text).unwrap().y;
     assert!(
         ((second - first) - 30.0).abs() < 0.6,
         "光标换行应下移声明行高 30,实际 {}",
@@ -3274,7 +3274,7 @@ fn first_caret_line_tops(engine: &mut FrameEngine, root: NodeId, text: NodeId) -
     for (index, ch) in content.char_indices() {
         engine.set_text_caret(text, index + ch.len_utf8());
         engine.tick(&ReactiveGraph::new(), root).unwrap();
-        if let Some(r) = engine.editor.caret_rects.get(&text)
+        if let Some(r) = engine.editor.caret_rects.get(text)
             && !tops.iter().any(|t| (t - r.y).abs() < 0.5)
         {
             tops.push(r.y);
@@ -4811,4 +4811,138 @@ fn backspace_and_delete_keys_remove_full_uax29_grapheme_clusters() {
         )
         .unwrap();
     assert_eq!(engine.leaf_text(text).unwrap().content, "a");
+}
+
+#[test]
+fn node_table_rejects_stale_generation_and_unmount_clears_all() {
+    use forma_kernel::NodeStateKey;
+
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let baseline = engine.table_counts();
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    engine.set_corner_radii(child, Some([6.0; 4]));
+    engine.set_border(
+        child,
+        Some(Stroke {
+            width: 1.0,
+            color: [0, 0, 0, 255],
+        }),
+    );
+    engine.set_shadow(
+        child,
+        Some(BoxShadowSpec {
+            color: [0, 0, 0, 40],
+            blur: 4.0,
+            spread: 0.0,
+            offset: (0.0, 2.0),
+        }),
+    );
+    engine.set_custom_paint_v2(child, Some(CustomPaint::Static(vec![])));
+    static STATE_KEY: NodeStateKey<u64> = NodeStateKey::new("test.state");
+    *engine
+        .state_store_mut()
+        .get_or_insert_with(child, &STATE_KEY, || 0)
+        .unwrap() = 99;
+    let counts = engine.table_counts();
+    assert_eq!(
+        (
+            counts.corner_radii,
+            counts.borders,
+            counts.shadows,
+            counts.custom_paint,
+            counts.glyph_colors,
+            counts.text_backgrounds,
+            counts.text_underlines,
+            counts.state_store_entries,
+        ),
+        (1, 1, 1, 1, 0, 0, 0, 1)
+    );
+    engine.unmount_subtree(child).unwrap();
+    let after = engine.table_counts();
+    assert_eq!(
+        (
+            after.corner_radii,
+            after.borders,
+            after.shadows,
+            after.custom_paint,
+            after.glyph_colors,
+            after.text_backgrounds,
+            after.text_underlines,
+            after.state_store_entries,
+        ),
+        (0, 0, 0, 0, 0, 0, 0, 0)
+    );
+    let reused = engine.create_node();
+    assert_eq!(reused.index, child.index);
+    assert!(reused.generation > child.generation);
+    assert!(engine.state_store().get(child, &STATE_KEY).is_none());
+    *engine
+        .state_store_mut()
+        .get_or_insert_with(reused, &STATE_KEY, || 123)
+        .unwrap() = 123;
+    assert!(matches!(
+        engine
+            .state_store_mut()
+            .get_or_insert_with(child, &STATE_KEY, || 1),
+        Err(FormaError::StaleNode)
+    ));
+    assert_eq!(engine.state_store().get(reused, &STATE_KEY), Some(&123));
+    engine.unmount_subtree(reused).unwrap();
+    let _ = engine.unmount_subtree(root);
+    assert_eq!(engine.table_counts(), baseline);
+}
+
+#[test]
+fn custom_paint_dynamic_receives_resolved_rect_and_tokens() {
+    use std::sync::Arc;
+
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let child = engine.create_node();
+    let style = Style {
+        size: Size {
+            width: Dimension::length(80.0),
+            height: Dimension::length(40.0),
+        },
+        ..Style::default()
+    };
+    engine.set_style(child, style).unwrap();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    engine.set_custom_paint_v2(
+        child,
+        Some(CustomPaint::Dynamic(Arc::new(|rect, tokens| {
+            vec![SceneItem::Rect {
+                rect,
+                rgba: tokens.get(ColorRole::Accent),
+                clip: None,
+            }]
+        }))),
+    );
+    let mut colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
+    colors[ColorRole::Accent.index()] = [10, 200, 30, 255];
+    engine.set_resolved_tokens(ResolvedTokenSet::from_colors(colors));
+    engine.tick(&graph, root).unwrap();
+    let frame = engine.record_scene(root).unwrap();
+    let found = frame.items.iter().find_map(|item| match item {
+        SceneItem::Rect { rect, rgba, .. }
+            if *rgba == [10, 200, 30, 255] && rect.width == 80.0 && rect.height == 40.0 =>
+        {
+            Some((*rect, *rgba))
+        }
+        _ => None,
+    });
+    assert!(
+        found.is_some(),
+        "expected SceneItem::Rect 80x40 with Accent color, got {:?}",
+        frame.items
+    );
 }

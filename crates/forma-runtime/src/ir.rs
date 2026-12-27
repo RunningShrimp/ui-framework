@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use forma_kernel::{
     ActionIntent, AxStates, BoxShadowSpec, ColorRole, EventPhase, EventType, FormaError, InsertPos,
-    ListenerId, NodeId, ResolvedMaterial, Role, SceneItem, Stroke, SurfaceRole,
+    ListenerId, NodeId, NodeTable, ResolvedMaterial, Role, SceneItem, Stroke, SurfaceRole,
 };
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -333,12 +333,12 @@ type RustActionHandler = Rc<dyn Fn()>;
 /// 经 [`FrameEngine`] 封装命令落地并统一路由卸载与动作派发。
 pub struct UiCommandExecutor {
     nodes: BTreeMap<CommandNodeId, NodeId>,
-    reverse_nodes: BTreeMap<NodeId, CommandNodeId>,
+    reverse_nodes: NodeTable<CommandNodeId>,
     kinds: BTreeMap<CommandNodeId, NodeKind>,
     keys: BTreeMap<CommandNodeId, String>,
     text_metrics: BTreeMap<CommandNodeId, (f32, u16, Option<f32>)>,
     actions: BTreeMap<CommandNodeId, ActionId>,
-    listeners: BTreeMap<NodeId, ListenerId>,
+    listeners: NodeTable<ListenerId>,
     handlers: Rc<RefCell<BTreeMap<ActionId, RustActionHandler>>>,
     fired: Rc<RefCell<Vec<ActionId>>>,
     root: Option<CommandNodeId>,
@@ -358,12 +358,12 @@ impl UiCommandExecutor {
     pub fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
-            reverse_nodes: BTreeMap::new(),
+            reverse_nodes: NodeTable::new(),
             kinds: BTreeMap::new(),
             keys: BTreeMap::new(),
             text_metrics: BTreeMap::new(),
             actions: BTreeMap::new(),
-            listeners: BTreeMap::new(),
+            listeners: NodeTable::new(),
             handlers: Rc::new(RefCell::new(BTreeMap::new())),
             fired: Rc::new(RefCell::new(Vec::new())),
             root: None,
@@ -399,7 +399,7 @@ impl UiCommandExecutor {
     /// 查询活 [`NodeId`] 对应的客户端 ID。
     #[must_use]
     pub fn command_id_of(&self, node: NodeId) -> Option<CommandNodeId> {
-        self.reverse_nodes.get(&node).copied()
+        self.reverse_nodes.get(node).copied()
     }
 
     /// 查询节点种类。
@@ -560,8 +560,8 @@ impl UiCommandExecutor {
                 let collected = collect_live_subtree(engine, node);
                 engine.unmount_subtree(node)?;
                 for dead in collected {
-                    self.listeners.remove(&dead);
-                    if let Some(cmd_id) = self.reverse_nodes.remove(&dead) {
+                    self.listeners.remove(dead);
+                    if let Some(cmd_id) = self.reverse_nodes.remove(dead) {
                         self.nodes.remove(&cmd_id);
                         self.kinds.remove(&cmd_id);
                         self.keys.remove(&cmd_id);
@@ -576,7 +576,7 @@ impl UiCommandExecutor {
             }
             UiCommand::BindAction { id, action } => {
                 let node = self.require_node(id)?;
-                if let Some(old_listener) = self.listeners.remove(&node) {
+                if let Some(old_listener) = self.listeners.remove(node) {
                     engine.remove_listener(old_listener);
                 }
                 let fired = Rc::clone(&self.fired);

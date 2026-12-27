@@ -281,11 +281,11 @@ impl Default for EnterFade {
 #[derive(Default)]
 pub(crate) struct MotionRuntime {
     /// 滚动偏移表(节点 → 垂直偏移 px,ADR-007)。
-    pub(crate) scroll: std::collections::BTreeMap<forma_kernel::NodeId, f32>,
+    pub(crate) scroll: forma_kernel::NodeTable<f32>,
     /// 滚动惯性表(节点 → 速度状态)。
-    pub(crate) scroll_inertia: std::collections::BTreeMap<forma_kernel::NodeId, ScrollInertia>,
+    pub(crate) scroll_inertia: forma_kernel::NodeTable<ScrollInertia>,
     /// 入场过渡表(节点 → 透明度/位移弹簧)。
-    pub(crate) fades: std::collections::BTreeMap<forma_kernel::NodeId, EnterFade>,
+    pub(crate) fades: forma_kernel::NodeTable<EnterFade>,
 }
 
 impl MotionRuntime {
@@ -295,9 +295,9 @@ impl MotionRuntime {
 
     /// 原子卸载单节点的滚动、惯性与过渡状态。
     pub(crate) fn remove_node(&mut self, node: forma_kernel::NodeId) {
-        self.scroll.remove(&node);
-        self.scroll_inertia.remove(&node);
-        self.fades.remove(&node);
+        self.scroll.remove(node);
+        self.scroll_inertia.remove(node);
+        self.fades.remove(node);
     }
 
     /// 是否有未静止的动效(入场过渡或滚动惯性)。

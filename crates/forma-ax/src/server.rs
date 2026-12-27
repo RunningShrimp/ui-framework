@@ -580,7 +580,7 @@ mod tests {
         )]);
         assert!(server.call(&mut ctx, TOOL_PATCH_NODES, &payload).is_err());
         assert!(
-            !ctx.engine.leaf_texts().contains_key(&b),
+            ctx.engine.leaf_texts().get(b).is_none(),
             "整批拒绝,首条不得半生效"
         );
         assert!(ctx.engine.ax().states(b).unwrap().is_empty());
@@ -2692,7 +2692,7 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(engine.action_intent(b), Some(ActionIntent::Destructive));
-        assert!(!engine.leaf_texts().contains_key(&b));
+        assert!(engine.leaf_texts().get(b).is_none());
     }
 
     // AX-M15 §3.5:未知意图整批拒绝,排在前面的合法补丁也不落盘。
