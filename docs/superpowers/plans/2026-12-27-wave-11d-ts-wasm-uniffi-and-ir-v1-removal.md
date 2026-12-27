@@ -76,11 +76,11 @@
    - `BindCommand` order: spec says `(id, event: u8, command_id: u64)`; `ir_v2.rs:1945-1948,2056-2059` encodes `(id, command: u64, event: u8)`.
    - `MODIFIER_OP_TAGS`: spec lists `OnClick(0x30)/OnInput(0x31)/Gesture(0x32)/BindCommand(0x33)/Shortcut(0x34)/AgentAction(0x35)`; actual `ir_schema.rs:274-327` and `ir_v2.rs:60-104` implement **42** tags (`0x01..=0x0E`, `0x10..=0x17`, `0x20`, `0x30..=0x38`, `0x40`, `0x50..=0x56`, `0x60`, `0x70`).
    - **Resolution**: `ir_schema.rs` + `ir_v2.rs` are authoritative (Wave 11B SSOT); `codegen-ir` emits JS/TS matching `ir_v2.rs` byte-for-byte.
-2. **`ir_v2.rs` silent runtime gaps**:
-   - `ModifierOp::Foreground` is encoded/decoded (`ir_v2.rs:1433,1689`) and folded into `FoldedNode.foreground` (`modifier.rs:1421`), but `apply_folded_modifiers` (`ir_v2.rs:2880-3200`) never applies `folded.foreground`. Fixed in **Task 1**.
+2. **`ir_v2.rs` & `visual.rs` silent runtime gaps**:
+   - **Critical `Background`/`Foreground` clobber**: `VisualThemeService` (`crates/forma-runtime/src/visual.rs:25-28, 285`) stores only `colors` / `color_roles` and `ink_color()` falls back to `node_color(node)`. `ModifierOp::Foreground` is encoded/decoded (`ir_v2.rs:1433,1689`) and folded into `FoldedNode.foreground` (`modifier.rs:1421`), yet `apply_folded_modifiers` (`ir_v2.rs:2880-3200`) never applies `folded.foreground`. Simply writing `folded.foreground` to `colors`/`color_roles` would clobber `Background` on the same node (and `PaintLayerKind::Background(ColorSpecV2::Literal(_))` at `ir_v2.rs:3016` also omits `engine.bind_color_role(node, None)`). Fixed in **Task 1** via dedicated `ink_colors`/`ink_color_roles` tables in `VisualThemeService`.
    - `ModifierMode::Replace` clears `bind_surface_role(node, None)` (`ir_v2.rs:2892`) but does not clear `bind_surface_material(node, None)`. Fixed in **Task 1**.
    - `UiCommandExecutorV2` (`ir_v2.rs:2249-2290`) lacks `with_max_nodes(limit)`, `node_count()`, and `listener_count()` needed to preserve `MAX_JS_NODES = 4096`. Fixed in **Task 1**.
-   - `ir_v2.rs:2170` `text_role_metrics` uses `(32/700, 24/600, 18/600, 14/400, 13/500, 12/400, 13/400)` whereas `forma.js:87` used `title: [20, 600, 28], body: [14, 400, 20], caption: [12, 400, 17]`. Update TS tests/docs to expect `ir_v2.rs` metrics.
+   - `ir_v2.rs:2163` `text_role_metrics` maps `TextRole::Title` (discriminant `2`) to `(18.0, 600)`, disagreeing with `forma-design/src/typography.rs:195` (`(TextRole::Title, 20, 600)`) and `packages/forma-ts/src/forma.js:87` (`["title", [20, 600, 28]]`). Fixed in **Task 1** (`20.0`, matching `forma-design::typography` SSOT; verified in **Task 2**).
 3. **`ir_schema.rs` missing 4 shared layout/ID types**: `CommandNodeId`, `LayoutDirection`, `LayoutAlign`, `LayoutJustify` still reside in `ir.rs:35,103,125,151` and are not listed in `ir_schema.rs`. Promoted in **Task 1**.
 4. **UniFFI 0.33 foreign trait syntax**: `SPEC-V2-02` §4.5 writes `#[uniffi::export(callback_interface)]` + `Box<dyn FfiActionHandler>`; live repo (`uniffi 0.33.0`, `bindings/forma-uniffi/src/session.rs:32,550`) uses `#[uniffi::export(with_foreign)]` + `Option<Arc<dyn ...>>`. Follow the live `with_foreign` + `Option<Arc<dyn FfiActionHandler>>` convention.
 5. **`SignalSnapshot` name collision**: `crates/forma-runtime/src/attach.rs:9` (unused `Vec<(u64, String)>`) and `crates/forma-platform/src/macos/bridge.rs:42` both define `SignalSnapshot`, distinct from `SPEC-V2-05` §3.2.3's `{ schema_version: u32, entries: Vec<SignalEntry> }`. Place the hot-reload struct in `crates/forma-runtime-ts/src/hot_reload.rs` (`forma_runtime_ts::hot_reload::SignalSnapshot`), leaving `attach.rs` and `macos/bridge.rs` untouched (Wave 11E).
@@ -93,8 +93,10 @@
 
 | Action | File | Responsibility |
 | --- | --- | --- |
+| Modify | `crates/forma-runtime/src/visual.rs` | Add `ink_colors` / `ink_color_roles` `NodeTable`s (cleared in `remove_node`, consulted first in `ink_color()`) |
+| Modify | `crates/forma-runtime/src/engine.rs` | Expose `set_ink_color` / `clear_ink_color` / `bind_ink_color_role` / `node_ink_color` delegating to `VisualThemeService` |
 | Modify | `crates/forma-runtime/src/ir_schema.rs` | Own `CommandNodeId`, `LayoutDirection`, `LayoutAlign`, `LayoutJustify` + `LAYOUT_*_DISCRIMINANTS` + `encode/decode` helpers |
-| Modify | `crates/forma-runtime/src/ir_v2.rs` | Import shared types from `ir_schema`; add `with_max_nodes`/`node_count`/`listener_count`; apply `folded.foreground`; clear `surface_material` on `Replace` |
+| Modify | `crates/forma-runtime/src/ir_v2.rs` | Import shared types from `ir_schema`; add `with_max_nodes`/`node_count`/`listener_count`; align `Title` metric to `20.0`; route `folded.foreground` to `ink_color*`; bind `None` role on literal `Background`; clear `surface_material` & `ink_color*` on `Replace` |
 | Modify | `crates/forma-runtime/src/modifier.rs` | Import `Layout*` from `ir_schema` |
 | Modify | `crates/forma-runtime/src/ir.rs` | Task 1: re-export 4 promoted types from `ir_schema` (keeps compiling) |
 | Delete | `crates/forma-runtime/src/ir.rs` | Task 7: remove legacy `FUIC` v1 module completely (2,067 LOC) |
@@ -116,30 +118,36 @@
 | Modify | `bindings/forma-uniffi/src/types.rs` | Add `FfiAxRole` (27), `FfiColorRole` (13), `FfiSurfaceRole` (5), `FfiKey` (12), `FfiOverlayKind` (5), `FfiActionIntent` (3), `FfiRiskTier` (3), `FfiDragPhase`, `FfiCallbackEvent`, `FfiColorSpec`, `FfiModifierOp`, `FfiViewNodeKindV2` (7), `FfiViewNodeV2`, `FfiTreeDiffReport`, `FfiResolvedTokensV2` |
 | Modify | `bindings/forma-uniffi/src/session.rs` | Replace `UiCommandExecutor`/`decode_batch` with `UiCommandExecutorV2`/`decode_batch_v2`; add `FfiActionHandler`, `sync_tree`, `apply_fuic_v2`, `drain_events_v2`, `set_action_handler`, `resolve_tokens_v2`; remove v1 `apply_command_batch` |
 | Modify | `bindings/forma-uniffi/src/lib.rs` | Bump `forma_uniffi_version()` to `+fuic-v2`; export all v2 DTOs & `FfiActionHandler` |
+| Modify | `bindings/forma-uniffi/examples/{python_e2e.py,swift_e2e.swift,kotlin_sample.kt}` | Update `+fuic-v1` → `+fuic-v2` and `applyCommandBatch` → `applyFuicV2` |
 | Create | `bindings/forma-uniffi/tests/ir_parity.rs` | Assert 1:1 parity of UniFFI enums & `ALL_AX_STATES_MASK` against `forma_runtime::ir_schema` |
 | Modify | `bindings/forma-uniffi/tests/uniffi_e2e.rs` | Migrate `fuic_v1` test to `fuic_v2`; add `sync_tree`, keyed reorder, duplicate-key, `FfiActionHandler`, and malformed-input tests |
 
 ---
 
-### Task 1: Promote Shared IR Types to `ir_schema.rs` and Close `ir_v2.rs` Parity Gaps
+### Task 1: Promote Shared IR Types to `ir_schema.rs` and Close `ir_v2.rs` / `visual.rs` Parity Gaps
 
 **Files:**
+- Modify: `crates/forma-runtime/src/visual.rs` (`L21-92, L160-175, L235-290`)
+- Modify: `crates/forma-runtime/src/engine.rs` (near `set_color`/`bind_color_role` `L1403-1416, L1522`)
 - Modify: `crates/forma-runtime/src/ir_schema.rs`
-- Modify: `crates/forma-runtime/src/ir_v2.rs` (`L24`, `L636-688`, `L2249-2295`, `L2490-2505`, `L2698-2703`, `L2887-2901`, `L3012-3028`)
+- Modify: `crates/forma-runtime/src/ir_v2.rs` (`L24`, `L636-688`, `L2159-2172`, `L2249-2295`, `L2490-2505`, `L2698-2706`, `L2887-2901`, `L3012-3028`)
 - Modify: `crates/forma-runtime/src/modifier.rs` (`L13`)
 - Modify: `crates/forma-runtime/src/ir.rs` (`L35-175` replaced with `pub use crate::ir_schema::{...};`)
 - Modify: `crates/forma-runtime/src/lib.rs` (`L66-74`)
 
 **Interfaces:**
-- Consumes: existing `crates/forma-runtime/src/ir.rs`, `ir_schema.rs`, `ir_v2.rs`, `modifier.rs`.
+- Consumes: existing `crates/forma-runtime/src/visual.rs`, `engine.rs`, `ir.rs`, `ir_schema.rs`, `ir_v2.rs`, `modifier.rs`.
 - Produces:
+  - `VisualThemeService`: `ink_colors: NodeTable<[u8; 4]>`, `ink_color_roles: NodeTable<ColorRole>`, `set_ink_color`, `bind_ink_color_role`, `node_ink_color` (cleared in `remove_node`, consulted first in `ink_color()` at `visual.rs:285`).
+  - `FrameEngine`: `set_ink_color(node, rgba)`, `clear_ink_color(node)`, `bind_ink_color_role(node, role: Option<ColorRole>)`, `node_ink_color(node) -> Option<[u8; 4]>`.
   - `forma_runtime::ir_schema::{CommandNodeId, LayoutDirection, LayoutAlign, LayoutJustify}`
   - `forma_runtime::ir_schema::{LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS}`
   - `forma_runtime::ir_schema::{encode_layout_direction, decode_layout_direction, encode_layout_align, decode_layout_align, encode_layout_justify, decode_layout_justify}`
   - `UiCommandExecutorV2::with_max_nodes(max_nodes: usize) -> Self`
   - `UiCommandExecutorV2::node_count(&self) -> usize`
-  - `UiCommandExecutorV2::listener_count(&self) -> usize`
-  - Fixed `apply_folded_modifiers`: applies `folded.foreground` via `engine.set_color` / `engine.bind_color_role`, and clears `engine.bind_surface_material(node, None)` on `ModifierMode::Replace`.
+  - `UiCommandExecutorV2::listener_count(&self) -> usize` (counts total `ListenerId` entries by summing `vec.len()` via `self.listeners.for_each(|_, ids| total += ids.len())`; `NodeTable` in `crates/forma-kernel/src/table.rs` exposes `len()`/`for_each()`, **not** `.iter()`)
+  - Fixed `apply_folded_modifiers`: routes `folded.foreground` to `ink_colors`/`ink_color_roles` (never clobbering `colors`/`color_roles`), calls `engine.bind_color_role(node, None)` on `PaintLayerKind::Background(ColorSpecV2::Literal(_))`, clears `surface_material`, `ink_colors`, and `ink_color_roles` on `ModifierMode::Replace`.
+  - Aligned `text_role_metrics` `TextRole::Title` (`2`) → `(20.0, 600)` matching `forma-design/src/typography.rs:195`.
 
 - [ ] **Step 1: Write failing unit tests in `ir_schema.rs` and `ir_v2.rs`**
 
@@ -165,21 +173,26 @@ fn ir_schema_layout_discriminants_roundtrip_and_reject_invalid() {
 }
 ```
 Add to `crates/forma-runtime/src/ir_v2.rs` `#[cfg(test)] mod tests`:
-- `executor_v2_enforces_max_nodes_and_reclaims_on_remove_subtree`: create `UiCommandExecutorV2::with_max_nodes(2)`, apply 2 nodes + `Commit` (`node_count() == 2`), verify 3rd `CreateNode` returns `Err(FormaError::InvalidOperation { .. })` with `node_count() == 2`, remove 1 subtree (`node_count() == 1`), verify new `CreateNode` succeeds (`node_count() == 2`).
-- `executor_v2_applies_foreground_and_clears_surface_material_on_replace`: apply `ModifierOp::Foreground(ColorSpecV2::Literal([10, 20, 30, 255]))` and assert node color equals `[10, 20, 30, 255]`; bind a `surface_material` on the node, then apply `SetModifiers { mode: ModifierMode::Replace, ops: vec![] }` and assert `engine.surface_material(node)` is `None` (and `listener_count() == 0` when a callback was previously attached).
+- `executor_v2_enforces_max_nodes_and_reclaims_on_remove_subtree`: create `UiCommandExecutorV2::with_max_nodes(2)`, apply 2 nodes + `Commit` (`node_count() == 2`), verify duplicate `CreateNode` for existing ID returns duplicate error *before* limit check, verify 3rd fresh `CreateNode` returns `Err(FormaError::InvalidOperation { .. })` with `node_count() == 2`, remove 1 subtree (`node_count() == 1`), verify new `CreateNode` succeeds (`node_count() == 2`).
+- `executor_v2_keeps_background_and_foreground_independent_and_clears_on_replace`: on a **single** node, apply `ModifierOp::Background(ColorSpecV2::Role { role: ColorRole::Surface, fallback: None })` followed by `ModifierOp::Background(ColorSpecV2::Literal([240, 240, 245, 255]))` and `ModifierOp::Foreground(ColorSpecV2::Literal([10, 20, 30, 255]))`; assert background `engine.node_color(node)` is `[240, 240, 245, 255]` (previous `ColorRole::Surface` cleared!), `engine.node_ink_color(node)` is `Some([10, 20, 30, 255])`, and `visual.ink_color(node)` (used at `engine.rs:3097`) is `[10, 20, 30, 255]`. Bind a `surface_material`, then apply `SetModifiers { mode: ModifierMode::Replace, ops: vec![] }`; assert `engine.surface_material(node).is_none()`, `engine.node_color(node).is_none()`, `engine.node_ink_color(node).is_none()`, and `listener_count() == 0`.
+- `executor_v2_title_role_matches_design_typography_20px`: apply `SetText { role_discriminant: 2, .. }` and assert `leaf.font_size == 20.0` and `leaf.weight == 600`.
 
 - [ ] **Step 2: Run tests to confirm red baseline**
 
-Run: `cargo test -p forma-runtime -- ir_schema_layout_discriminants executor_v2_enforces_max_nodes executor_v2_applies_foreground`
-Expected: FAIL (missing `LAYOUT_*_DISCRIMINANTS`, `with_max_nodes`, `node_count`, `listener_count`).
+Run: `cargo test -p forma-runtime -- ir_schema_layout_discriminants executor_v2_enforces_max_nodes executor_v2_keeps_background executor_v2_title_role`
+Expected: FAIL (missing `LAYOUT_*_DISCRIMINANTS`, `ink_colors`, `with_max_nodes`, `node_count`, `listener_count`, and `Title` is `18.0`).
 
-- [ ] **Step 3: Promote shared types and patch `UiCommandExecutorV2`**
+- [ ] **Step 3: Add `ink_colors` table, promote shared types, and patch `UiCommandExecutorV2`**
 
+- In `crates/forma-runtime/src/visual.rs`: add `pub(crate) ink_colors: NodeTable<[u8; 4]>` and `pub(crate) ink_color_roles: NodeTable<ColorRole>`; initialize in `new()`; clear both in `remove_node()`; add `set_ink_color`, `bind_ink_color_role`, and `node_ink_color` (resolving `ink_color_roles` against `self.resolved`, else `ink_colors`); update `ink_color(node)` (`visual.rs:285`) to check `self.node_ink_color(node)` first, falling back to `self.node_color(node)` → `tokens.get(ColorRole::Text)` → `[0, 0, 0, 255]`. Mirror thin setters/getter on `FrameEngine` in `engine.rs` (marking paint dirty on change).
 - Move `CommandNodeId`, `LayoutDirection`, `LayoutAlign`, `LayoutJustify` into `crates/forma-runtime/src/ir_schema.rs`, add `LAYOUT_{DIRECTION,ALIGN,JUSTIFY}_DISCRIMINANTS` and `const fn encode_*` / `pub fn decode_*` helpers (matching `ir_v2.rs:636-688` bytes exactly: `Row=0, Column=1`; `Stretch=0, Start=1, Center=2, End=3`; `Start=0, Center=1, End=2, SpaceBetween=3, SpaceAround=4`).
 - Re-export them from `crates/forma-runtime/src/ir.rs` (`pub use crate::ir_schema::{CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify};`) and `crates/forma-runtime/src/lib.rs` (from `ir_schema`).
-- Update `ir_v2.rs:24` and `modifier.rs:13` to import from `crate::ir_schema`; replace private `encode_layout_*` / `decode_layout_*` in `ir_v2.rs:636-688` with the `ir_schema` functions.
-- On `UiCommandExecutorV2`: add `max_nodes: Option<usize>`, `pub fn with_max_nodes(max_nodes: usize) -> Self`, `pub fn node_count(&self) -> usize`, `pub fn listener_count(&self) -> usize`; enforce `max_nodes` inside `validate_batch` (`known.len() >= limit` before inserting a new `CommandNodeId`, returning `FormaError::InvalidOperation` so zero engine mutation occurs).
-- In `apply_folded_modifiers`: call `engine.bind_surface_material(node, None)` under `ModifierMode::Replace`; after `paint_layers`, apply `folded.foreground` (`Literal(rgba)` → `engine.set_color` + `bind_color_role(None)`, `Role { role, fallback }` → optional `set_color` + `bind_color_role(Some(role))`).
+- Update `ir_v2.rs:24` and `modifier.rs:13` to import from `crate::ir_schema`; replace private `encode_layout_*` / `decode_layout_*` in `ir_v2.rs:636-688` with the `ir_schema` functions; update `text_role_metrics` `2 => Ok((20.0, 600))` (`ir_v2.rs:2163`).
+- On `UiCommandExecutorV2`: add `max_nodes: Option<usize>`, `pub fn with_max_nodes(max_nodes: usize) -> Self`, `pub fn node_count(&self) -> usize` (`self.id_to_node.len()`), `pub fn listener_count(&self) -> usize` (sum `ids.len()` using `self.listeners.for_each(...)`, **no** `.iter()`). In `validate_batch`, check duplicate `CommandNodeId` (`known.contains(id)`) **before** checking `if let Some(limit) = self.max_nodes && known.len() >= limit` (returning `FormaError::InvalidOperation` so duplicate IDs always report `duplicate CommandNodeId` and zero engine mutation occurs).
+- In `apply_folded_modifiers`:
+  - Under `ModifierMode::Replace`, clear `engine.bind_surface_material(node, None)`, `engine.clear_ink_color(node)`, and `engine.bind_ink_color_role(node, None)`.
+  - On `PaintLayerKind::Background(ColorSpecV2::Literal(rgba))`, call `engine.set_color(node, *rgba); engine.bind_color_role(node, None);`.
+  - After `paint_layers`, apply `folded.foreground` to `engine.set_ink_color` / `engine.bind_ink_color_role` (literal clears `ink_color_role`; role sets optional fallback and binds `Some(role)`).
 
 - [ ] **Step 4: Run tests and verify green**
 
@@ -211,13 +224,13 @@ git commit -m "refactor(runtime): promote shared IR types to ir_schema and close
   - Generated JS global/module export `FormaIR`: frozen constant maps (`ROLE`, `COLOR_ROLE`, `SURFACE_ROLE`, `AX_STATE`, `ALL_AX_STATES_MASK`, `MAX_WHEN_STATE_DEPTH`, `ICON_CUSTOM_TAG`, `KEY`, `NODE_KIND`, `OVERLAY_KIND`, `ACTION_INTENT`, `RISK_TIER`, `TEXT_ROLE`, `PART_ID`, `ICON_ID`, `LAYOUT_DIRECTION`, `LAYOUT_ALIGN`, `LAYOUT_JUSTIFY`, `CMD_TAG`, `EVENT_TAG`, `MODIFIER_OP`), `FuicV2Batch` encoder, and `decodeEventsV2(buffer: ArrayBuffer): UiEventV2[]`.
   - Generated TS declarations in `packages/forma-ts/types/generated_ir.d.ts`: strict union types for all 27 `AxRoleName`, 13 `ColorRoleName` (plus camelCase aliases where already used), 5 `SurfaceRoleName`, 12 `KeyName`, 7 `NodeKindV2Name`, 5 `OverlayKindName`, 3 `ActionIntentName`, 3 `RiskTierName`, 7 `TextRoleName`, 32 `PartIdName`, 25 `IconIdName`, `AxStateBits`, `ModifierOpV2`, `UiEventV2`, `FuicV2Batch`.
 
-- [ ] **Step 1: Write failing unit tests in `crates/forma-cli/src/codegen_ir.rs` (and update `help_lists_commands` in `lib.rs`)**
+- [ ] **Step 1: Write failing unit tests in `crates/forma-cli/src/codegen_ir.rs` (and rename/update `help_lists_six_commands_and_unknown_exits_two` at `crates/forma-cli/src/lib.rs:431`)**
 
 Assert:
-- `design_parity_matches_ir_schema`: `verify_design_parity()` returns `Ok(())` — exhaustively matching every `TextRole` (7), `PartId` (32), and `IconId::BUILTINS` (25) variant name & index against `ir_schema::{TEXT_ROLE_DISCRIMINANTS, PART_ID_DISCRIMINANTS, ICON_ID_DISCRIMINANTS}` (compile-time exhaustive `match` guarantees new variants fail to compile until mirrored!).
+- `design_parity_matches_ir_schema`: `verify_design_parity()` returns `Ok(())` — exhaustively matching every `TextRole` (7), `PartId` (32), and `IconId::BUILTINS` (25) variant name & index against `ir_schema::{TEXT_ROLE_DISCRIMINANTS, PART_ID_DISCRIMINANTS, ICON_ID_DISCRIMINANTS}` (compile-time exhaustive `match` guarantees new variants fail to compile until mirrored!). Also note: UniFFI parity is verified directly in Rust via `bindings/forma-uniffi/tests/ir_parity.rs` (Task 6) rather than emitted text test vectors, strictly stronger than generated vectors because it checks real compiled UniFFI enum variants.
 - `codegen_ir_output_is_deterministic_and_complete`: two `render_artifacts()` calls return byte-identical `(js, dts)`; `js` contains header `// @generated by forma codegen-ir`, all 27 roles, all 13 color roles, all 14 `AX_STATE` bits (`0x3FFF`), all 12 keys, all 42 `MODIFIER_OP` tags, `FuicV2Batch`, `decodeEventsV2`; `dts` exports `AxRoleName`, `ColorRoleName`, `KeyName`, `TextRoleName`, `PartIdName`, `IconIdName`, `UiEventV2`.
 - `codegen_ir_check_rejects_missing_and_drifted_files_without_writing`: inside a temp dir, `--check` returns `EXIT_GATE (1)` when missing; after writing, `--check` returns `EXIT_OK (0)`; after appending `" "` to `generated_ir.js`, `--check` returns `EXIT_GATE (1)` and leaves the modified byte intact on disk.
-- Update `crates/forma-cli/src/lib.rs` test to include `"codegen-ir"` in `help_text()`.
+- Rename `help_lists_six_commands_and_unknown_exits_two` (`crates/forma-cli/src/lib.rs:431`) → `help_lists_all_commands_and_unknown_exits_two` and assert `"codegen-ir"` appears in `help_text()`.
 
 - [ ] **Step 2: Run tests to confirm red baseline**
 
@@ -235,7 +248,9 @@ Expected: FAIL (`codegen_ir` module/command does not exist).
   - `BindCommand`: `u8(0x09), u32(id), u64(command), u8(event)`.
   - `WhenState`: `u8(0x20), u8(selector), u32(sub_count), sub_ops...` (max depth `<= MAX_WHEN_STATE_DEPTH`).
   - `CustomPaint` static: `u8(0x70), u8(0), u32(item_count), items...` (and `DynamicRef`: `u8(0x70), u8(1), u32(cb_id)`).
-  - Use `DataView::setBigUint64` (or split `lo/hi u32 LE` fallback so QuickJS environments without `BigInt` handle `CommandId(u64)` safely without throwing!). **Prefer split `lo/hi u32 LE` accepting `number | bigint`** for universal QuickJS + browser compatibility.
+  - **64-bit integer portability (no unconditional `BigUint64` calls)**:
+    - Encoding `u64` (`FuicV2Batch`): write split `lo/hi u32 LE`, accepting `number | bigint`.
+    - Decoding `u64` (`decodeEventsV2`): read `lo = view.getUint32(pos, true)` and `hi = view.getUint32(pos + 4, true)`; if `hi === 0` or `hi * 0x100000000 + lo <= Number.MAX_SAFE_INTEGER`, return a JS `number`; otherwise return `BigInt` when `typeof BigInt === "function"` (or fallback `{ lo, hi }` error guard). Works identically in QuickJS and browsers regardless of `BigInt` support.
   - Export via UMD-style tail: attaches `globalThis.FormaIR = FormaIR;` and `if (typeof module === "object" && module.exports) module.exports = FormaIR;`.
 - Wire `CommandSpec { name: "codegen-ir", summary: "codegen-ir   Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)", handler: cmd_codegen_ir }` into `crates/forma-cli/src/lib.rs` (update doc comment line 1 to note table-driven CLI).
 
@@ -279,10 +294,11 @@ Check with: `command -v node || echo "node absent; verified via QuickJS in Task 
 - [ ] **Step 2: Rewrite `packages/forma-ts/src/forma.js` on top of `globalThis.FormaIR`**
 
 - Delete: `TAG_*`, `NODE_KIND`, `DIR_BYTE`, `ALIGN_BYTE`, `JUSTIFY_BYTE`, `SURFACE_BYTE`, `INTENT_BYTE`, `ROLE_BYTE`, `COLOR_ROLE_BYTE`, `TEXT_METRICS`, and v1 `CmdBatch`.
-- Require `globalThis.FormaIR` at boot (fail loudly with clear error if `generated_ir.js` wasn't loaded first).
+- Auto-load `generated_ir.js` in CommonJS environments when `!global.FormaIR && typeof require === "function"` via `require("./generated_ir.js")`; keep preloaded `globalThis.FormaIR` path for QuickJS (`bridge.rs`) and `<script>` browser load order (`generated_ir.js` before `forma.js`); throw a clear error if `global.FormaIR` is still absent.
 - Implement `Modifier` value builder (`Modifier.new()`) emitting pure-data ops across all 8 categories (layout, visual, `whenState`, input/command/shortcut/drag/gesture/agentAction, transition, AX role/name/states/live/focus, `envOverride`, `customPaint`).
 - Implement `emitCreateSubtree` / `emitPatchNode` emitting `FuicV2Batch` (`CreateNode`, `SetModifiers { mode: Replace }`, `SetText` with `u16` `TextRole` discriminant from `FormaIR.TEXT_ROLE`, `InsertChild`, `RemoveSubtree`, `OverlayOp`, `DragOp`, `SetEnv`, `BindCommand`, `Commit`).
-  - Always attach `AxRole` + non-empty `AxName` for interactive controls (`button`/`input`/`checkbox`/`radio`) and explicit `AxRole: "Text"` + `AxName` on `text` nodes (because `ir_v2.rs` `SetText` does not auto-register AX).
+  - Register `AxRole: "Text"` + `AxName: text` on `text` nodes (matching `forma-rust-dsl/src/mount.rs:1438-1439`, which registers `(id, Role::Text, text.content.clone(), AxStates::default())`; empty text remains legal because `Role::Text` is non-interactive), and always attach `AxRole` + non-empty `AxName` for interactive controls (`button`/`input`/`checkbox`/`radio`).
+  - Preserve `app.mount()` / `defineView().mount()` return contract: returns `rootHandle >= 0` on success and `-1` on error (recording `forma.lastError()`), matching `examples/forma-workbench/src/catalog.rs:316`, `examples/forma-demo-ts`, and `tests/parity/tests/parity_high_level.rs:80`.
   - Support both `props.background` / `props.color` (`0..=12` role index, snake_case/camelCase `ColorRoleName`, or `[r, g, b, a]`), `props.justify: "space_around"`, `props.axStates` (14-bit mask validated against `ALL_AX_STATES_MASK`), `props.role` (all 27 roles), `props.border`, `props.cornerRadius`, `props.shadow`, `props.opacity`, `props.clip`, `props.modifier`, `props.onTrigger`.
   - Keep `Map`/`Set` keyed reconciliation (prototype-safe for `"toString"` / `"constructor"`), duplicate-key fallback to index diff, and subtree callback cleanup on `RemoveSubtree`.
 - Implement `forma.dispatchEvents()` (and alias `forma.dispatchActions()`): call `forma.drainEvents()`, decode via `FormaIR.decodeEventsV2(buf)`, and dispatch `Callback(id)` / `Command(id)` / `KeyShortcut(id)` / `Drag` / `OverlayClosed` handlers.
@@ -292,8 +308,8 @@ Check with: `command -v node || echo "node absent; verified via QuickJS in Task 
 - [ ] **Step 3: Update `packages/forma-ts/types/forma-ts.d.ts`, `package.json`, `README.md`**
 
 - Replace hand-coded `ColorRoleName`, untyped `role?: string`, `justify`, and legacy `FormaHost` methods (`createNode`..`pollActions`, `PollAction`) with re-exports from `./generated_ir` and `submitBatch(buffer: ArrayBuffer): number` + `drainEvents(): ArrayBuffer`.
-- Update `packages/forma-ts/package.json` `files` to include `"src/generated_ir.js"` and `"types/generated_ir.d.ts"`.
-- Update `packages/forma-ts/README.md` to document `generated_ir.js` + `FUIC` v2 + browser `wasm32` native mode.
+- Update `packages/forma-ts/package.json`: include `"src/generated_ir.js"` and `"types/generated_ir.d.ts"` in `"files"`, and add `"./ir": { "types": "./types/generated_ir.d.ts", "default": "./src/generated_ir.js" }` to `"exports"`.
+- Update `packages/forma-ts/README.md` to document `generated_ir.js`, browser `<script>` load order (`generated_ir.js` before `forma.js`), `FUIC` v2, and browser `wasm32` native mode.
 
 - [ ] **Step 4: Verify `generated_ir.js` / `forma.js` syntax (and `node` mock round-trip if present)**
 
@@ -329,7 +345,7 @@ git commit -m "feat(forma-ts): migrate runtime and typings to generated FUIC v2 
   - `TsRuntime::dispatch_events(&self) -> Result<usize, FormaError>` (plus `dispatch_actions` forwarding to it)
   - `TsRuntime::snapshot_signals(&self) -> Result<SignalSnapshot, FormaError>`
   - `TsRuntime::restore_signals(&self, snapshot: &SignalSnapshot) -> Result<usize, FormaError>`
-  - `TsRuntime::reload_script(&self, script: &str) -> Result<ReloadReport, FormaError>`
+  - `TsRuntime::reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError>` (takes `&mut self` so `self.state` and `self.ctx` swap atomically with zero `Rc` closure-aliasing splits while keeping `engine(&self) -> Ref<'_, FrameEngine>`)
   - Removed: `struct Props`, `submit_commands`, `create_node`, `update_node`, `set_text`, `set_accessible`, `append_child`, `remove_node`, `insert_before`, `finish`, `poll_actions`, `__pollActionsRaw`, `palette_role` `% 8`, `action_nodes`, all `ir.rs` v1 imports.
 
 - [ ] **Step 1: Write failing tests for v2 bridge, `MAX_JS_NODES`, and `hot_reload::SignalSnapshot`**
@@ -340,7 +356,10 @@ In `crates/forma-runtime-ts/src/bridge.rs` / `lib.rs` tests:
 - `fuic_v2_max_nodes_rejects_overflow_and_reclaims_removed`: verifies `MAX_JS_NODES` rejection and recovery after `RemoveSubtree`.
 - `hot_reload_preserves_matching_signals_and_skips_type_mismatch`: set keyed signals `count = 42` (`number`) and `label = "ok"` (`string`), call `reload_script` changing static title and changing `label` type to `number` → asserts `count == 42` restored, `label` skipped (`report.skipped == 1`), rendered frame updated.
 - `hot_reload_keeps_previous_healthy_frame_on_syntax_error`: render frame A, call `reload_script("throw new Error('bad');")` → returns `Err`, previous rendered RGBA pixels and signal values remain byte-identical!
-- Keep and migrate `forma_ts_supports_all_27_roles_and_13_color_roles`, `keyed_prototype_keys_do_not_collide`, `js_reactive_*`, `js_keyed_*`, `js_duplicate_keys_*`, `js_destructive_*`, `owner_dispose_blocks_signal_reads_and_writes`, `window_flush_loop_updates_state_and_pixels` (replacing `poll_actions()` with `dispatch_events()` / `dispatch_actions()`).
+- **Migrate/remove internal legacy v1 unit tests in `crates/forma-runtime-ts/src/bridge.rs:2047-2665`** (29 `#[test]` functions):
+  - **Delete** tests solely covering removed legacy JSON/poll methods (`create_node_returns_monotonic_handles`, `invalid_json_returns_minus_one_with_error`, `unknown_kind_is_rejected`, `anonymous_view_is_not_registered` if covered by v2 equivalent).
+  - **Migrate to `FormaTS.h`/`mount`/`Modifier`/`submitBatch`/`drainEvents`**: `embedded_runtime_matches_npm_package_ssot`, `typescript_source_runs_after_type_strip`, `set_accessible_turns_anonymous_view_into_anchor`, `surface_prop_binds_material_and_rejects_unknown_role`, `create_node_accepts_selected_prop`, `append_child_links_handles`, `set_text_applies_role_font_size` (expect `Title == 20.0`, `weight == 600`), `update_node_rewrites_text_and_role`, `update_node_style_change_relayouts`, `tick_advances_frame_after_finish`, `approval_roundtrip_is_single_use`, `unknown_approval_fails_closed`, `render_requires_finish`, `selection_controls_carry_a_marker_before_the_label`, `palette_colors_follow_resolved_tokens`, `multiselectable_requires_list_role`, `finish_keeps_first_selected_item_in_single_select_lists`, `update_node_selection_follows_list_mode`, `bridge_mutations_reject_during_write_guard`, `enter_on_focused_button_reports_action_with_handle_and_name`, `pointer_click_on_button_reports_action`, `removing_button_unregisters_action_listener`, `window_flush_loop_updates_state_and_pixels` (replacing `poll_actions()` with `dispatch_events()`/`dispatch_actions()`), `owner_dispose_blocks_signal_reads_and_writes`, `keyed_prototype_keys_do_not_collide`, `forma_ts_supports_all_27_roles_and_13_color_roles`.
+- Keep and migrate `crates/forma-runtime-ts/src/lib.rs` tests (`js_reactive_*`, `js_keyed_*`, `js_duplicate_keys_*`, `js_destructive_*`, and replace legacy `createNode`/`appendChild`/`insertBefore`/`removeNode`/`updateNode` tests with `FormaTS.h`/`mount` equivalents).
 
 - [ ] **Step 2: Run tests to confirm red baseline**
 
@@ -356,9 +375,13 @@ Expected: FAIL (`hot_reload`, `submit_batch`, `GENERATED_IR_JS` missing).
   - Hydrate `ColorSpecV2::Role` fallbacks / `SurfaceRole` material before calling `self.executor.apply_batch(&mut self.engine, &cmds)` (using `self.engine.resolved_tokens()` when set, so dark/HC themes never leak `DefaultPack`!).
   - Replace `forma.submitCommands` + legacy `createNode`/`appendChild`/`removeNode`/`insertBefore`/`setText`/`setAccessible`/`updateNode`/`finish`/`__pollActionsRaw`/`pollActions` with `forma.submitBatch(buf)` and `forma.drainEvents() -> ArrayBuffer`.
   - Keep `ReactiveBridge` (slimmed to `__rx*` kernel-backed ops), `hitl`, `requestApproval`, `confirmApproval`, `pendingApprovals`, `lastError`, `tick`.
-  - In `TsRuntime::reload_script`: capture `SignalSnapshot` + previous `Context` + previous `BridgeState` snapshot (or evaluate into a candidate fresh `Context`/`BridgeState` first; only swap into `self.ctx`/`self.state` when eval + `restore_signals` + initial batch commit succeed, preserving the previous healthy frame on any error!).
+  - In `TsRuntime::reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError>`:
+    1. Snapshot current signals via `self.snapshot_signals()?`.
+    2. Build a fresh `candidate_state = BridgeState::new(w, h)` copying the prior engine's viewport `(width, height)`, `adaptive_environment()`, `resolved_tokens()`, and `focus_ring_spec()` (plus `hitl` approval state if needed).
+    3. Create a fresh QuickJS `Runtime` + `Context` bound to `Rc::clone(&candidate_state)`, install `GENERATED_IR_JS` + `FORMA_JS`, eval `script`, restore compatible signals into `candidate_state`, and verify initial root/commit succeeded.
+    4. **Only on `Ok`**, atomically swap `self.state = candidate_state; self.ctx = RefCell::new(Some(candidate_ctx));`. On any `Err`, drop the candidate and leave `self.state` and `self.ctx` completely untouched (zero `Rc` aliasing splits, previous healthy frame preserved byte-for-byte!).
 - Migrate `crates/forma-runtime-ts/examples/{ts_demo,ts_host_demo,declarative_demo,window_demo}.rs` and `examples/forma-window-demo/src/main.ts` to `FormaTS.h` / `FormaTS.mount` / `Modifier` / `onTrigger` / `dispatchEvents`.
-- Migrate `tests/parity/tests/{parity.rs,parity_m4_text.rs,parity_high_level.rs}` JS scripts off legacy `forma.createNode`/`updateNode`/... onto `FormaTS.h` / `FormaTS.mount` (adjusting expected text metrics only where `ir_v2.rs:2170` differs from old `forma.js:87`).
+- Migrate `tests/parity/tests/{parity.rs,parity_m4_text.rs,parity_high_level.rs}` JS scripts off legacy `forma.createNode`/`updateNode`/... onto `FormaTS.h` / `FormaTS.mount` (reconciling `Title == 20.0` with Task 1's `forma-design::typography` SSOT alignment).
 
 - [ ] **Step 4: Run `forma-runtime-ts`, examples check, and `forma-parity` tests**
 
@@ -392,6 +415,7 @@ git commit -m "refactor(runtime-ts): migrate bridge to FUIC v2/FUEV v2, add Sign
   - `#[cfg(target_arch = "wasm32")]` `#[wasm_bindgen]` exports:
     - `pub fn init_fuic_web_host(width: u16, height: u16)`
     - `pub fn submit_fuic_v2(bytes: &[u8]) -> Result<u32, JsValue>`
+    - `pub fn tick_fuic_web_host() -> Result<(), JsValue>` (advances one P0–P7 tick on the hosted `FrameEngine` + drains gesture outcomes into `UiCommandExecutorV2`; browser `requestAnimationFrame` callers drive `tick_fuic_web_host()` between `submit_fuic_v2` and `drain_events_v2` when not paired with `WebSurface`)
     - `pub fn drain_events_v2() -> Result<Vec<u8>, JsValue>`
 
 - [ ] **Step 1: Write failing host unit tests in `crates/forma-platform/src/web/fuic_host.rs`**
@@ -435,6 +459,9 @@ git commit -m "feat(platform): add native wasm32 submit_fuic_v2 and drain_events
 - Modify: `bindings/forma-uniffi/src/types.rs`
 - Modify: `bindings/forma-uniffi/src/session.rs`
 - Modify: `bindings/forma-uniffi/src/lib.rs`
+- Modify: `bindings/forma-uniffi/examples/python_e2e.py` (`L59`: `+fuic-v1` → `+fuic-v2`)
+- Modify: `bindings/forma-uniffi/examples/swift_e2e.swift` (`L55`: `+fuic-v1` → `+fuic-v2`)
+- Modify: `bindings/forma-uniffi/examples/kotlin_sample.kt` (`L91`: `applyCommandBatch` → `applyFuicV2`)
 - Create: `bindings/forma-uniffi/tests/ir_parity.rs`
 - Modify: `bindings/forma-uniffi/tests/uniffi_e2e.rs`
 
@@ -468,25 +495,33 @@ Expected: FAIL (v2 types/methods missing).
 
 - [ ] **Step 3: Implement UniFFI v2 DTOs, `sync_tree` diff, and `UiCommandExecutorV2` wiring**
 
-- Keep existing `FfiResolvedTokens` (13/13) and `mount_view_tree` / `FfiActionListener` if desired or alias cleanly — do **not** break `FfiResolvedTokens` 13-role coverage! Add `pub type FfiResolvedTokensV2 = FfiResolvedTokens;`? (Wait: UniFFI 0.33 exports concrete `#[derive(uniffi::Record)]` structs cleanly; define `pub struct FfiResolvedTokensV2` with all 13 `ColorRole` fields + `corner_radius_{sm,md,lg}` and shared `from_resolved` helper to avoid drift.)
+- Keep existing `FfiResolvedTokens` (13/13) and `mount_view_tree` / `FfiActionListener` — do **not** break `FfiResolvedTokens` 13-role coverage! Define `pub struct FfiResolvedTokensV2` with all 13 `ColorRole` fields + `corner_radius_{sm,md,lg}` reusing a shared `from_resolved` helper to avoid drift.
+- **UniFFI 0.33 recursive enum check**: verify `FfiModifierOp::WhenState` compiles and generates bindings cleanly via `cargo check -p forma-uniffi --features cli --bin uniffi-bindgen` (if `uniffi 0.33` rejects recursive enum variants directly, flatten `WhenState` sub-ops into non-recursive `Vec<FfiSimpleModifierOp>` capped at `MAX_WHEN_STATE_DEPTH`).
+- **Explicit root-owner switching rules in `ActorState`**:
+  - Track active root owner enum `enum RootOwner { None, DslV1, SyncTreeV2, FuicBytesV2 }`.
+  - Switching between owners (e.g., `mount_view_tree` ↔ `sync_tree` ↔ `apply_fuic_v2`) **unmounts the prior root** and clears inactive owner state (`mounted = None`, `bound_listeners.clear()`, `action_nodes.clear()`, `prev_tree_v2 = None`, reset `cmd_executor_v2 = UiCommandExecutorV2::new()`, `pending_events_v2.clear()`, `self.root = None`) before installing the new root so stale nodes/listeners never linger or collide.
+- **Unambiguous `tick()` vs `drain_events_v2()` event contract**:
+  - Inside `ActorState::tick()`: always call `self.cmd_executor_v2.dispatch_gesture_outcomes(&self.engine.drain_gesture_outcomes())`, then call `let events = self.cmd_executor_v2.drain_events()`.
+  - If `action_handler` (`FfiActionHandler`) is registered: push every event to `action_handler` immediately during `tick()` and **consume** it (so `drain_events_v2()` never double-delivers pushed events).
+  - If `action_handler` is `None`: append `events` into `self.pending_events_v2: Vec<UiEventV2>`, which `drain_events_v2()` atomically drains and encodes as `FUEV` v2 bytes. Attaching a handler via `set_action_handler(Some(_))` retains any already-buffered `pending_events_v2` and flushes them in order to the handler on the next `tick()` before newly drained events, so zero events are ever silently dropped.
 - Remove `cmd_executor: UiCommandExecutor`, `SessionCmd::ApplyCommandBatch`, and `forma_runtime::decode_batch` completely.
 - Implement `sync_tree` reconciliation inside `ActorState` using the exact keyed-then-indexed rule shared by `forma-rust-dsl` and `forma-ts`:
   - Maintain `prev_tree_v2: Option<TreeNodeV2Snapshot>` storing `{ cmd_id: CommandNodeId, node: FfiViewNodeV2, children: Vec<TreeNodeV2Snapshot> }`.
   - All children have unique `Some(key)` → reuse by key, recurse patch, remove missing, reorder moved with `InsertChild { parent, child, index: Some(idx) }`, increment `moved`.
   - Otherwise → positional index diff when `kind` matches, replace mismatched `kind`, append extra, remove trailing.
   - Build minimal `Vec<UiCommandV2>` (`CreateNode`, `SetModifiers` with `ModifierMode::Replace`, `SetText`, `InsertChild`, `RemoveSubtree`, `BindCommand`, `Commit`), execute atomically via `cmd_executor_v2.apply_batch(&mut self.engine, &cmds)`, update `self.root` and `prev_tree_v2` **only after `apply_batch` succeeds**.
-- In `tick()`: call `self.cmd_executor_v2.drain_events()`, invoke `FfiActionHandler` for `Command`/`Callback`/`Drag`/`OverlayClosed`/`KeyShortcut` (pushing `Command(id)` as `format!("cmd:{id}")` into `fired_actions` only when needed for legacy reporting).
+- Update `bindings/forma-uniffi/examples/python_e2e.py:59` (`+fuic-v1` → `+fuic-v2`), `bindings/forma-uniffi/examples/swift_e2e.swift:55` (`+fuic-v1` → `+fuic-v2`), and `bindings/forma-uniffi/examples/kotlin_sample.kt:91` (`applyCommandBatch` → `applyFuicV2`).
 - Export all new types & `FfiActionHandler` in `bindings/forma-uniffi/src/lib.rs`, bump version to `+fuic-v2`.
 
-- [ ] **Step 4: Run `forma-uniffi` tests**
+- [ ] **Step 4: Run `forma-uniffi` tests and `uniffi-bindgen` smoke check**
 
-Run: `cargo test -p forma-uniffi`
-Expected: PASS (`ir_parity` + `uniffi_e2e`, zero v1 imports).
+Run: `cargo test -p forma-uniffi && cargo check -p forma-uniffi --features cli --bin uniffi-bindgen`
+Expected: PASS (`ir_parity` + `uniffi_e2e`, zero v1 imports, zero `uniffi` macro/recursion errors).
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add bindings/forma-uniffi/src/lib.rs bindings/forma-uniffi/src/types.rs bindings/forma-uniffi/src/session.rs bindings/forma-uniffi/tests/ir_parity.rs bindings/forma-uniffi/tests/uniffi_e2e.rs
+git add bindings/forma-uniffi/src/lib.rs bindings/forma-uniffi/src/types.rs bindings/forma-uniffi/src/session.rs bindings/forma-uniffi/examples/python_e2e.py bindings/forma-uniffi/examples/swift_e2e.swift bindings/forma-uniffi/examples/kotlin_sample.kt bindings/forma-uniffi/tests/ir_parity.rs bindings/forma-uniffi/tests/uniffi_e2e.rs
 git commit -m "feat(uniffi): upgrade to FUIC v2 sync_tree keyed diff, FfiActionHandler, and IR parity tests"
 ```
 
@@ -566,4 +601,4 @@ All Wave 11D deliverables pass when:
 2. **Step scan**: Every task follows exact Red → Verify Red → Minimal Implement → Verify Green → Commit steps with exact file paths, symbol names, wire formats verified against `ir_v2.rs`, and checkable commands. Zero `"TBD"` placeholders and zero full-body transcripts.
 3. **Type consistency**: `CommandNodeId`/`LayoutDirection`/`LayoutAlign`/`LayoutJustify` promoted once in Task 1 and reused by Tasks 2, 4, 6, 7; `FormaIR` constants generated in Task 2 match `ir_v2.rs` byte-for-byte and are consumed by Task 3/4; `submitBatch`/`drainEvents` match across `forma.js`, `forma-ts.d.ts`, and `bridge.rs`; `submit_fuic_v2`/`drain_events_v2` match across `fuic_host.rs` and `wasm_bindgen`; `FfiActionHandler` consistently uses `uniffi 0.33` `with_foreign` + `Option<Arc<dyn ...>>`.
 4. **Review Focus**: All 5 uncovered failure modes (drifted codegen, hostile wire frames, `MAX_JS_NODES` + reclaim, hot-reload rollback & `type_tag` mismatch, UniFFI `sync_tree` reorder/dup-key/handler-clear/nameless-interactive) are listed once and pinned to tests in Tasks 1, 2, 4, 5, and 6.
-5. **Proportion**: Concise architectural plan grounded directly in `ea67c5c`, ~570 lines covering 7 bite-sized tasks (far smaller than the specs and 13k+ LOC surface it coordinates) with zero redundant prose or Wave 11E scope creep.
+5. **Proportion**: Concise architectural plan grounded directly in `ea67c5c`, ~604 lines covering 7 bite-sized tasks (far smaller than the specs and 13k+ LOC surface it coordinates) with zero redundant prose or Wave 11E scope creep.
