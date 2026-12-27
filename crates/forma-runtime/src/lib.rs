@@ -76,8 +76,8 @@ pub use modifier::{
     ModifierOp, PaintLayer, RadiusSpec, SizeSpec, ViewModifier, fold_modifiers,
 };
 pub use motion::{
-    DEFAULT_PHYSICS, LayoutTransition, PresenceTransition, ScrollInertia, SharedElementKey,
-    SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
+    DEFAULT_PHYSICS, LayoutTransition, MotionProperty, PresenceTransition, ScrollInertia,
+    SharedElementKey, SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
 };
 pub use paint::{CustomPaint, CustomPaintFn};
 #[allow(deprecated)]

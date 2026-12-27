@@ -30,6 +30,25 @@ export function effect(fn: () => void): void;
 export function createRoot<T>(fn: (dispose: () => void) => T): T;
 export function dispatchActions(): number;
 
+/** 语义颜色角色名(与内核 `ColorRole` 0..=12 一一对应)。 */
+export type ColorRoleName =
+  | "background"
+  | "surface"
+  | "elevated"
+  | "text"
+  | "text_muted"
+  | "textMuted"
+  | "accent"
+  | "on_accent"
+  | "onAccent"
+  | "danger"
+  | "border"
+  | "focus_ring"
+  | "focusRing"
+  | "success"
+  | "warning"
+  | "info";
+
 /** 节点属性(与 `UiCommand` IR `NodePropPatch` 同构)。 */
 export interface VNodeProps {
   /** 键控差量身份(使用 `Map`/`Set`,无原型链键名碰撞)。 */
@@ -47,10 +66,10 @@ export interface VNodeProps {
   direction?: "row" | "column";
   align?: "stretch" | "start" | "center" | "end";
   justify?: "start" | "center" | "end" | "space_between";
-  /** 背景色索引(0..7,绑定语义 `ColorRole`)或 RGBA8 数组。 */
-  background?: number | [number, number, number, number];
-  /** 文字色索引(0..7,绑定语义 `ColorRole`)或 RGBA8 数组。 */
-  color?: number | [number, number, number, number];
+  /** 背景色索引(0..12)、语义 `ColorRoleName` 或 RGBA8 数组。 */
+  background?: number | ColorRoleName | [number, number, number, number];
+  /** 文字色索引(0..12)、语义 `ColorRoleName` 或 RGBA8 数组。 */
+  color?: number | ColorRoleName | [number, number, number, number];
   /** 表面角色(随 `AdaptiveEnvironment` 解析材质档位)。 */
   surface?: "canvas" | "elevated" | "chrome" | "transient" | "scrim";
   /** 语义角色:文本 title/body/caption;视图 list/listitem 等。 */

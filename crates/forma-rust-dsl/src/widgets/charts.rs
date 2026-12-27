@@ -4,8 +4,6 @@
 //! 全部基于闭环多边形 `SceneItem::Path`、`RoundedRect` 与 `Rect` 生成,
 //! 零第三方图表依赖,确保 CPU/GPU 双后端确定性光栅一致。
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
 use forma_kernel::{ColorRole, Paint, Path, Rect, Role, SceneItem, Stroke};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
@@ -144,7 +142,7 @@ impl Sparkline {
     /// 展开为 `custom_paint` 纯矢量元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let line_rgba = resolved.get(self.color_role);
         let fill_rgba = [line_rgba[0], line_rgba[1], line_rgba[2], 46];
         let mut items = Vec::new();
@@ -311,7 +309,7 @@ impl BarChart {
     /// 展开为圆角柱体图与底部标签行。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let bar_rgba = resolved.get(self.color_role);
         let grid_rgba = resolved.get(ColorRole::Border);
         let mut items = Vec::new();
@@ -443,7 +441,7 @@ impl LineChart {
     /// 展开为网格折线画布 + 图例行。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let grid_rgba = resolved.get(ColorRole::Border);
         let mut items = Vec::new();
         let pad = 6.0_f32;

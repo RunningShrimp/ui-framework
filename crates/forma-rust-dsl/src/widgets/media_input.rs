@@ -1,7 +1,5 @@
 //! 媒体进度寻址控件(`ADR-021` Tier 2 / Wave 8D):`SeekBar`。
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
 use forma_kernel::{ColorRole, Paint, Rect, Role, SceneItem, Stroke};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
@@ -99,8 +97,7 @@ impl SeekBar {
     /// 展开为三层矢量轨道 + 时间标签 + 可选快退/快进按钮。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
+        let resolved = crate::view::fallback_resolved_tokens();
         let played_ratio = (self.current_secs / self.duration_secs).clamp(0.0, 1.0);
         let buf_ratio = (self.buffered_secs / self.duration_secs).clamp(played_ratio, 1.0);
 
@@ -205,10 +202,7 @@ impl SeekBar {
                     .justify(Justify::Center)
                     .radii([6.0; 4])
                     .fill_role(ColorRole::Elevated)
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .action(format!("{prefix}:back"))
                     .push(Text::caption("-10").color_role(ColorRole::Text)),
             );
@@ -223,10 +217,7 @@ impl SeekBar {
                     .justify(Justify::Center)
                     .radii([6.0; 4])
                     .fill_role(ColorRole::Elevated)
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .action(format!("{prefix}:fwd"))
                     .push(Text::caption("+10").color_role(ColorRole::Text)),
             );

@@ -13,7 +13,7 @@ pub mod types;
 
 pub use error::FormaFfiError;
 pub use layout::{ForeignTextMeasurer, FormaLayoutEngine};
-pub use session::FormaSession;
+pub use session::{FfiActionListener, FormaSession};
 pub use types::{
     FfiAlign, FfiColor, FfiDisplay, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiFrameReport,
     FfiJustify, FfiLayoutBox, FfiLayoutStyle, FfiNodeLayout, FfiOverflow, FfiPixelBuffer,

@@ -1117,6 +1117,7 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
             w.u32(image.height);
             w.len_u32(image.rgba.len(), "image.rgba")?;
             w.buf.extend_from_slice(&image.rgba);
+            w.u64(image.content_id);
             w.u8(match fit {
                 ImageFit::Fill => 0,
                 ImageFit::Contain => 1,
@@ -1282,6 +1283,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
                 )));
             }
             let rgba = r.read_bytes(len)?.to_vec();
+            let content_id = r.u64()?;
             let fit = match r.u8()? {
                 0 => ImageFit::Fill,
                 1 => ImageFit::Contain,
@@ -1292,11 +1294,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             let clip = r.opt(decode_rect)?;
             Ok(SceneItem::Image {
                 rect,
-                image: ImageBuffer {
-                    width,
-                    height,
-                    rgba,
-                },
+                image: ImageBuffer::with_id(width, height, rgba, content_id),
                 fit,
                 radii,
                 clip,
@@ -3390,11 +3388,7 @@ mod tests {
             },
             SceneItem::Image {
                 rect,
-                image: ImageBuffer {
-                    width: 1,
-                    height: 1,
-                    rgba: vec![255, 128, 64, 255],
-                },
+                image: ImageBuffer::with_id(1, 1, vec![255, 128, 64, 255], 42),
                 fit: ImageFit::Cover,
                 radii: [1.0; 4],
                 clip: None,

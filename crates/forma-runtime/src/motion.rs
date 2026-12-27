@@ -341,6 +341,21 @@ impl ActiveTransition {
     }
 }
 
+/// 通用弹簧驱动的节点动效属性。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum MotionProperty {
+    /// 不透明度(`0.0..=1.0`)。
+    Opacity,
+    /// X 轴位移(px)。
+    OffsetX,
+    /// Y 轴位移(px)。
+    OffsetY,
+    /// 等比缩放倍率。
+    Scale,
+    /// 业务自定义数值轨道。
+    Custom(u16),
+}
+
 /// 统一过渡与滚动动效运行时(取代旧 `MotionRuntime` / `EnterFade`)。
 #[derive(Default)]
 pub struct TransitionRuntime {
@@ -350,6 +365,8 @@ pub struct TransitionRuntime {
     pub(crate) scroll_inertia: NodeTable<ScrollInertia>,
     /// 在途过渡表(节点 → 透明度/位移/缩放四轴弹簧)。
     transitions: NodeTable<ActiveTransition>,
+    /// 通用可中断弹簧轨道表(节点 → 属性 → 弹簧求解器)。
+    tracks: NodeTable<BTreeMap<MotionProperty, SpringSolver>>,
     /// 共享元素源矩形注册表。
     shared_elements: BTreeMap<u64, (SharedElementKey, Rect)>,
     /// 当前是否处于减少动效模式(EI-05)。
@@ -647,10 +664,80 @@ impl TransitionRuntime {
                 self.transitions.remove(node);
             }
         }
+        self.snap_all_tracks();
     }
 
-    /// 推进所有在途过渡一帧(`dt_seconds` 会被 [`MAX_STEP_SECONDS`] 钳制),
-    /// 回收已静止项,返回本帧推进的过渡数。
+    /// 启动或中途改写通用弹簧轨道(已有轨道时保留当前速度实现可中断过渡)。
+    pub fn set_track(
+        &mut self,
+        node: NodeId,
+        property: MotionProperty,
+        from: f32,
+        to: f32,
+        spring: SpringSpec,
+    ) {
+        let mut node_tracks = self.tracks.remove(node).unwrap_or_default();
+        if let Some(existing) = node_tracks.get_mut(&property) {
+            existing.set_spring(spring);
+            existing.retarget(to);
+        } else {
+            let mut solver = SpringSolver::new(spring, from);
+            solver.retarget(to);
+            node_tracks.insert(property, solver);
+        }
+        self.tracks.insert(node, node_tracks);
+    }
+
+    /// 减少动效模式:立即落位到目标值且速度归零。
+    pub fn snap_track(
+        &mut self,
+        node: NodeId,
+        property: MotionProperty,
+        value: f32,
+        spring: SpringSpec,
+    ) {
+        let mut node_tracks = self.tracks.remove(node).unwrap_or_default();
+        node_tracks.insert(property, SpringSolver::new(spring, value));
+        self.tracks.insert(node, node_tracks);
+    }
+
+    /// 读取指定属性轨道当前值。
+    #[must_use]
+    pub fn track_value(&self, node: NodeId, property: MotionProperty) -> Option<f32> {
+        self.tracks
+            .get(node)
+            .and_then(|map| map.get(&property))
+            .map(|solver| solver.state().value)
+    }
+
+    /// 推进所有尚未静止的通用弹簧轨道,收敛项精确落位到目标值。
+    pub(crate) fn step_tracks(&mut self, dt_seconds: f32) -> usize {
+        let mut moved = 0_usize;
+        self.tracks.for_each_mut(|_node, map| {
+            for solver in map.values_mut() {
+                if solver.is_settled(0.004) {
+                    continue;
+                }
+                solver.step(dt_seconds);
+                if solver.is_settled(0.004) {
+                    solver.snap_to(solver.target());
+                }
+                moved += 1;
+            }
+        });
+        moved
+    }
+
+    fn snap_all_tracks(&mut self) {
+        self.tracks.for_each_mut(|_node, map| {
+            for solver in map.values_mut() {
+                solver.snap_to(solver.target());
+            }
+        });
+    }
+
+    /// 推进所有在途过渡与通用弹簧轨道一帧(`dt_seconds` 会被 [`MAX_STEP_SECONDS`] 钳制),
+    /// 回收已静止项,返回本帧推进的条目数。
     pub fn step(&mut self, dt_seconds: f32) -> usize {
         let keys: Vec<NodeId> = self.transitions.keys();
         let mut stepped = 0_usize;
@@ -664,6 +751,7 @@ impl TransitionRuntime {
             }
             stepped += 1;
         }
+        stepped += self.step_tracks(dt_seconds);
         stepped
     }
 
@@ -673,29 +761,50 @@ impl TransitionRuntime {
         self.transitions.get(node).map(ActiveTransition::sample)
     }
 
-    /// 原子卸载单节点的滚动、惯性与过渡状态。
+    /// 原子卸载单节点的滚动、惯性、过渡与弹簧轨道状态。
     pub fn remove_node(&mut self, node: NodeId) {
         self.scroll.remove(node);
         self.scroll_inertia.remove(node);
         self.transitions.remove(node);
+        self.tracks.remove(node);
     }
 
-    /// 是否有未静止的动效(过渡或滚动惯性)。
+    /// 是否有未静止的动效(过渡、滚动惯性或未收敛弹簧轨道)。
     #[must_use]
     pub fn is_active(&self) -> bool {
-        !self.transitions.is_empty() || !self.scroll_inertia.is_empty()
+        if !self.transitions.is_empty() || !self.scroll_inertia.is_empty() {
+            return true;
+        }
+        let mut active_track = false;
+        self.tracks.for_each(|_node, map| {
+            if !active_track && map.values().any(|s| !s.is_settled(0.004)) {
+                active_track = true;
+            }
+        });
+        active_track
     }
 
-    /// 清空全部在途动效(减少动效立即清空路径用)。
+    /// 清空全部在途动效(减少动效立即清空路径用),已存在通用轨道直接落位到目标。
     pub(crate) fn clear_active(&mut self) {
         self.transitions.clear();
         self.scroll_inertia.clear();
+        self.snap_all_tracks();
     }
 
     /// 在途过渡条目数(供 `TableCounts.fades` 兼容报告)。
     #[must_use]
     pub(crate) fn active_transition_count(&self) -> usize {
         self.transitions.len()
+    }
+
+    /// 通用弹簧轨道总条目数(供 `TableCounts.motion_tracks` 泄漏验收)。
+    #[must_use]
+    pub(crate) fn track_count(&self) -> usize {
+        let mut total = 0_usize;
+        self.tracks.for_each(|_node, map| {
+            total += map.len();
+        });
+        total
     }
 }
 
@@ -931,5 +1040,52 @@ mod tests {
         let dst_vy_after = rt.transitions.get(dst).unwrap().dy.state().velocity;
         assert_eq!((dst_dx_after, dst_dy_after), (dst_dx_mid, dst_dy_mid));
         assert_eq!((dst_vx_after, dst_vy_after), (dst_vx_mid, dst_vy_mid));
+    }
+
+    #[test]
+    fn spring_tracks_converge_and_preserve_velocity_on_retarget() {
+        let node = NodeId {
+            index: 1,
+            generation: 0,
+        };
+        let mut rt = TransitionRuntime::new();
+        let spring = SpringSpec::from_milli(1000, 520);
+        rt.set_track(node, MotionProperty::OffsetX, 0.0, 100.0, spring);
+        assert!(rt.is_active());
+        for _ in 0..4 {
+            assert_eq!(rt.step(1.0 / 60.0), 1);
+        }
+        let mid = rt.track_value(node, MotionProperty::OffsetX).unwrap();
+        assert!(mid > 0.0 && mid < 100.0);
+        let vel_before = rt
+            .tracks
+            .get(node)
+            .unwrap()
+            .get(&MotionProperty::OffsetX)
+            .unwrap()
+            .state()
+            .velocity;
+        rt.set_track(node, MotionProperty::OffsetX, 0.0, 200.0, spring);
+        let vel_after = rt
+            .tracks
+            .get(node)
+            .unwrap()
+            .get(&MotionProperty::OffsetX)
+            .unwrap()
+            .state()
+            .velocity;
+        assert_eq!(vel_before, vel_after);
+
+        for _ in 0..600 {
+            if !rt.is_active() {
+                break;
+            }
+            rt.step(1.0 / 60.0);
+        }
+        assert!(!rt.is_active());
+        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), Some(200.0));
+
+        rt.remove_node(node);
+        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), None);
     }
 }

@@ -1,7 +1,6 @@
 //! 文本与代码视图控件:`SyntaxLang`、`CodeView`、`InlineEditableText`(ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 use forma_runtime::{
     DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, SyntaxTheme,
     find_matching_bracket_for_lang,
@@ -270,25 +269,37 @@ impl CodeView {
         }
     }
 
-    /// 展开为每可见行 1 个多 Span 富文本节点的虚拟化代码编辑器容器。
+    /// 展开为每可见行 1 个多 Span 富文本节点的虚拟化代码编辑器容器(内部构造临时缓存)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let mut cache = IncrementalHighlighter::new(self.language.to_highlight_lang());
+        self.to_element_with_cache(&mut cache)
+    }
+
+    /// 复用持久 [`IncrementalHighlighter`] 缓存展开代码视图:
+    /// 语言与行数未变时仅对变更行调用 `update_line`(O(1) 退出状态匹配早停),
+    /// 返回的 [`Element`] 与全量扫描结果逐字节一致。
+    #[must_use]
+    pub fn to_element_with_cache(&self, cache: &mut IncrementalHighlighter) -> Element {
         let all_lines: Vec<String> = self.code.lines().map(ToOwned::to_owned).collect();
         let total_lines = all_lines.len();
         let gutter_width = total_lines.max(1).to_string().len();
         let (caption_size, _, _) = TextKind::Caption.style();
         let default_fg = self.theme.style_for(forma_runtime::TokenKind::Plain).color;
+        let target_lang = self.language.to_highlight_lang();
 
-        let mut hl = IncrementalHighlighter::new(self.language.to_highlight_lang());
-        hl.set_document(self.language.to_highlight_lang(), all_lines.clone());
+        if cache.lang() == target_lang && cache.line_count() == total_lines {
+            for (idx, line) in all_lines.iter().enumerate() {
+                if cache.line_text(idx) != Some(line.as_str()) {
+                    cache.update_line(idx, line.clone());
+                }
+            }
+        } else {
+            cache.set_document(target_lang, all_lines.clone());
+        }
+        let hl = &*cache;
         let bracket_pair = self.cursor.and_then(|(line_idx, byte_col)| {
-            find_matching_bracket_for_lang(
-                self.language.to_highlight_lang(),
-                &all_lines,
-                line_idx,
-                byte_col,
-            )
+            find_matching_bracket_for_lang(target_lang, &all_lines, line_idx, byte_col)
         });
 
         let start = self.scroll_line.min(total_lines);
@@ -302,10 +313,7 @@ impl CodeView {
             .with_gap(2.0)
             .padding(10.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill(self.theme.editor_bg());
 
         for (idx, line_text) in all_lines.iter().enumerate().take(end).skip(start) {
@@ -582,5 +590,46 @@ mod tests {
         assert!(mounted.semantics.iter().any(|s| s.role == Role::TextInput));
         assert!(mounted.actions.iter().any(|a| a.name == "title:save"));
         assert!(mounted.actions.iter().any(|a| a.name == "title:cancel"));
+    }
+
+    #[test]
+    fn code_view_to_element_with_cache_matches_fresh_highlight_after_single_line_edit() {
+        let v1 = "fn alpha() {\n    let x = 1;\n    let y = 2;\n}";
+        let v2 = "fn alpha() {\n    let x = 42;\n    let y = 2;\n}";
+
+        let mut cache = IncrementalHighlighter::new(SyntaxLang::Rust.to_highlight_lang());
+        let first = CodeView::new("Cache", v1)
+            .language(SyntaxLang::Rust)
+            .to_element_with_cache(&mut cache);
+        assert_eq!(first.children.len(), 4);
+
+        let cached_el = CodeView::new("Cache", v2)
+            .language(SyntaxLang::Rust)
+            .to_element_with_cache(&mut cache);
+        let fresh_el = CodeView::new("Cache", v2)
+            .language(SyntaxLang::Rust)
+            .to_element();
+
+        assert_eq!(cached_el.children.len(), fresh_el.children.len());
+        for (a, b) in cached_el.children.iter().zip(fresh_el.children.iter()) {
+            match (a, b) {
+                (View::Text(ta), View::Text(tb)) => {
+                    assert_eq!(ta.content, tb.content);
+                    assert_eq!(ta.spans, tb.spans);
+                }
+                (View::Element(ra), View::Element(rb)) => {
+                    assert_eq!(ra.children.len(), rb.children.len());
+                    if let (Some(View::Text(ta)), Some(View::Text(tb))) =
+                        (ra.children.last(), rb.children.last())
+                    {
+                        assert_eq!(ta.content, tb.content);
+                        assert_eq!(ta.spans, tb.spans);
+                    } else {
+                        panic!("expected code text node");
+                    }
+                }
+                _ => panic!("mismatched line node variant"),
+            }
+        }
     }
 }

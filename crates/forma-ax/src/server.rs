@@ -17,12 +17,29 @@ use crate::{
     TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
 };
 
+/// MCP `resources/list` 与 `resources/read` 可暴露的宿主 UI 资源(如 `ui://...`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiResourceSpec {
+    /// 资源 URI(如 `ui://dashboard/main`)。
+    pub uri: String,
+    /// 可读名称。
+    pub name: String,
+    /// 简要说明。
+    pub description: String,
+    /// MIME 类型(如 `application/json`)。
+    pub mime_type: String,
+    /// 资源文本载荷。
+    pub payload: String,
+}
+
 /// L1 内嵌 MCP 工具面:静态目录 + 确定性分发 + 外部 provider 扩展(M-13)。
 pub struct AxServer {
     projector: CompactProjector,
     initialized: bool,
     /// 外部扩展 provider:目录追加进 [`AxServer::tools`],未知工具经此兜底分发。
     external: Vec<Box<dyn AgentToolProvider>>,
+    /// 宿主注册的 MCP Resources(`ui://...`)。
+    ui_resources: Vec<UiResourceSpec>,
 }
 
 /// 经治理门执行的结果:业务值 + 审计序号 + 事务检查点证据(AX-M6b)。
@@ -44,6 +61,7 @@ impl AxServer {
             projector: CompactProjector::default(),
             initialized: false,
             external: Vec::new(),
+            ui_resources: Vec::new(),
         }
     }
 
@@ -54,7 +72,23 @@ impl AxServer {
             projector: CompactProjector::default(),
             initialized: true,
             external: Vec::new(),
+            ui_resources: Vec::new(),
         }
+    }
+
+    /// 注册或覆盖一个 MCP UI 资源(`ui://...`)。
+    pub fn register_ui_resource(&mut self, spec: UiResourceSpec) {
+        if let Some(existing) = self.ui_resources.iter_mut().find(|r| r.uri == spec.uri) {
+            *existing = spec;
+        } else {
+            self.ui_resources.push(spec);
+        }
+    }
+
+    /// 只读访问已注册的 MCP UI 资源列表。
+    #[must_use]
+    pub fn ui_resources(&self) -> &[UiResourceSpec] {
+        &self.ui_resources
     }
 
     /// 挂载一个外部 `AgentToolProvider`(M-13):其目录追加进工具清单、

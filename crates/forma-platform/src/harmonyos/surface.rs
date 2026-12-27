@@ -13,6 +13,10 @@ use forma_runtime::{
 use crate::harmonyos::ffi;
 use crate::harmonyos::framebuffer::HarmonyFormFactor;
 use crate::harmonyos::keymap::map_harmonyos_key;
+use crate::harmonyos::stage::{
+    HarmonyAccessibilityBridge, HarmonyAvoidArea, HarmonyImeBridge, HarmonySafeInsets,
+    HarmonySurfaceHolder,
+};
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -27,6 +31,10 @@ pub struct HarmonyosSurface {
     scale_factor: f32,
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
+    holder: HarmonySurfaceHolder,
+    avoid_area: HarmonyAvoidArea,
+    ime: HarmonyImeBridge,
+    ax: HarmonyAccessibilityBridge,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -55,7 +63,37 @@ impl HarmonyosSurface {
             scale_factor: 1.0,
             pending_window: None,
             form_factor,
+            holder: HarmonySurfaceHolder::new(),
+            avoid_area: HarmonyAvoidArea::default(),
+            ime: HarmonyImeBridge::new(),
+            ax: HarmonyAccessibilityBridge::new(),
         }
+    }
+
+    /// 返回 SurfaceHolder 生命周期状态机可变引用。
+    pub fn surface_holder_mut(&mut self) -> &mut HarmonySurfaceHolder {
+        &mut self.holder
+    }
+
+    /// 更新当前窗口避让区快照。
+    pub fn set_avoid_area(&mut self, avoid_area: HarmonyAvoidArea) {
+        self.avoid_area = avoid_area;
+    }
+
+    /// 返回按当前形态合并后的安全区内边距。
+    #[must_use]
+    pub fn safe_insets(&self) -> HarmonySafeInsets {
+        self.avoid_area.resolved_insets(self.form_factor)
+    }
+
+    /// 返回输入法桥可变引用。
+    pub fn ime_mut(&mut self) -> &mut HarmonyImeBridge {
+        &mut self.ime
+    }
+
+    /// 返回无障碍 v3 桥可变引用。
+    pub fn ax_bridge_mut(&mut self) -> &mut HarmonyAccessibilityBridge {
+        &mut self.ax
     }
 
     /// 返回当前设备形态。

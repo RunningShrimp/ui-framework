@@ -660,6 +660,187 @@ impl Default for DrmKmsCapability {
     }
 }
 
+/// DRM/KMS 显示模式描述(分辨率、毫赫兹刷新率与像素布局)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmMode {
+    /// 水平像素数。
+    pub width: u32,
+    /// 垂直像素数。
+    pub height: u32,
+    /// 刷新率(mHz,例如 60000 表示 60Hz)。
+    pub refresh_mhz: u32,
+    /// 目标像素布局。
+    pub format: FbPixelLayout,
+}
+
+/// 待提交至内核 DRM/KMS 原子接口的事务描述。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrmAtomicCommit {
+    /// 绑定的帧缓冲对象 ID。
+    pub fb_id: u32,
+    /// 目标显示模式。
+    pub mode: DrmMode,
+    /// 局部脏矩形提示(`None` 表示全屏)。
+    pub damage: Option<Rect>,
+    /// 是否允许变更 CRTC 模式(modeset)。
+    pub allow_modeset: bool,
+}
+
+/// DRM/KMS 双缓冲翻页状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageFlipState {
+    /// 空闲,可发起下一帧原子提交。
+    Idle,
+    /// 正在等待内核 VBlank 完成事件。
+    Pending {
+        /// 递增翻页序号。
+        sequence: u64,
+        /// 本次提交的后备缓冲 ID。
+        fb_id: u32,
+    },
+}
+
+/// 纯安全 DRM/KMS 原子模式设置与双缓冲翻页状态机(零 `unsafe`,跨平台可测)。
+#[derive(Clone, Debug)]
+pub struct DrmKmsPipeline {
+    mode: DrmMode,
+    front_fb: u32,
+    back_fb: u32,
+    state: PageFlipState,
+    next_sequence: u64,
+    vblank_count: u64,
+}
+
+impl DrmKmsPipeline {
+    /// 创建双缓冲 DRM/KMS 管线(拒绝 0 分辨率或相同 front/back FB)。
+    ///
+    /// # Errors
+    /// 参数非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn new(mode: DrmMode, fb0: u32, fb1: u32) -> Result<Self, FormaError> {
+        if mode.width == 0 || mode.height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "DRM 模式分辨率必须大于 0".to_owned(),
+            });
+        }
+        if fb0 == fb1 {
+            return Err(FormaError::InvalidOperation {
+                reason: "DRM 双缓冲 front/back 帧缓冲 ID 必须不同".to_owned(),
+            });
+        }
+        Ok(Self {
+            mode,
+            front_fb: fb0,
+            back_fb: fb1,
+            state: PageFlipState::Idle,
+            next_sequence: 1,
+            vblank_count: 0,
+        })
+    }
+
+    /// 发起一次原子翻页提交(仅 `Idle` 状态允许)。
+    ///
+    /// # Errors
+    /// 已有未完成翻页时返回 [`FormaError::InvalidOperation`]。
+    pub fn begin_atomic_flip(
+        &mut self,
+        damage: Option<Rect>,
+    ) -> Result<DrmAtomicCommit, FormaError> {
+        if !matches!(self.state, PageFlipState::Idle) {
+            return Err(FormaError::InvalidOperation {
+                reason: "DRM 翻页仍在进行中,拒绝重叠原子提交".to_owned(),
+            });
+        }
+        let seq = self.next_sequence;
+        self.next_sequence += 1;
+        let fb_id = self.back_fb;
+        self.state = PageFlipState::Pending {
+            sequence: seq,
+            fb_id,
+        };
+        Ok(DrmAtomicCommit {
+            fb_id,
+            mode: self.mode,
+            damage,
+            allow_modeset: false,
+        })
+    }
+
+    /// 处理 VBlank 翻页完成事件,交换前/后缓冲并返回新前台 `fb_id`。
+    ///
+    /// # Errors
+    /// 无在途翻页或序号不匹配时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_vblank_complete(&mut self, sequence: u64) -> Result<u32, FormaError> {
+        match self.state {
+            PageFlipState::Pending {
+                sequence: pending_seq,
+                ..
+            } if pending_seq == sequence => {
+                core::mem::swap(&mut self.front_fb, &mut self.back_fb);
+                self.state = PageFlipState::Idle;
+                self.vblank_count += 1;
+                Ok(self.front_fb)
+            }
+            _ => Err(FormaError::InvalidOperation {
+                reason: format!("DRM VBlank 序号 {sequence} 与当前翻页状态不匹配"),
+            }),
+        }
+    }
+
+    /// 切换显示模式并生成带 `allow_modeset: true` 的原子提交。
+    ///
+    /// # Errors
+    /// 尺寸为 0 或翻页在途时返回 [`FormaError::InvalidOperation`]。
+    pub fn set_mode(&mut self, mode: DrmMode) -> Result<DrmAtomicCommit, FormaError> {
+        if mode.width == 0 || mode.height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "DRM 模式分辨率必须大于 0".to_owned(),
+            });
+        }
+        if !matches!(self.state, PageFlipState::Idle) {
+            return Err(FormaError::InvalidOperation {
+                reason: "DRM 翻页未完成,无法切换显示模式".to_owned(),
+            });
+        }
+        self.mode = mode;
+        Ok(DrmAtomicCommit {
+            fb_id: self.front_fb,
+            mode,
+            damage: None,
+            allow_modeset: true,
+        })
+    }
+
+    /// 当前显示模式。
+    #[must_use]
+    pub const fn mode(&self) -> DrmMode {
+        self.mode
+    }
+
+    /// 当前扫描输出的前台缓冲 ID。
+    #[must_use]
+    pub const fn front_fb(&self) -> u32 {
+        self.front_fb
+    }
+
+    /// 当前可绘制的后台缓冲 ID。
+    #[must_use]
+    pub const fn back_fb(&self) -> u32 {
+        self.back_fb
+    }
+
+    /// 当前翻页状态。
+    #[must_use]
+    pub const fn state(&self) -> PageFlipState {
+        self.state
+    }
+
+    /// 累计已完成的 VBlank 次数。
+    #[must_use]
+    pub const fn vblank_count(&self) -> u64 {
+        self.vblank_count
+    }
+}
+
 fn validate_geometry(
     width: u32,
     height: u32,
@@ -1058,5 +1239,42 @@ mod tests {
         assert!(!fb_cap.drm_kms_available);
         assert_eq!(fb_cap.backend_name, "fbdev");
         assert_eq!(fb_cap.preferred_format, FbPixelLayout::Rgb565);
+    }
+
+    #[test]
+    fn drm_kms_pipeline_enforces_double_buffer_flip_and_modeset() {
+        let mode = DrmMode {
+            width: 800,
+            height: 480,
+            refresh_mhz: 60_000,
+            format: FbPixelLayout::Xrgb8888,
+        };
+        assert!(DrmKmsPipeline::new(mode, 10, 10).is_err());
+        let mut pipe = DrmKmsPipeline::new(mode, 10, 11).unwrap();
+        assert_eq!(pipe.front_fb(), 10);
+        assert_eq!(pipe.back_fb(), 11);
+
+        let commit = pipe.begin_atomic_flip(None).unwrap();
+        assert_eq!(commit.fb_id, 11);
+        assert!(!commit.allow_modeset);
+        assert!(pipe.begin_atomic_flip(None).is_err());
+        assert!(pipe.on_vblank_complete(99).is_err());
+
+        let new_front = pipe.on_vblank_complete(1).unwrap();
+        assert_eq!(new_front, 11);
+        assert_eq!(pipe.front_fb(), 11);
+        assert_eq!(pipe.back_fb(), 10);
+        assert_eq!(pipe.vblank_count(), 1);
+        assert_eq!(pipe.state(), PageFlipState::Idle);
+
+        let hd = DrmMode {
+            width: 1280,
+            height: 720,
+            ..mode
+        };
+        let modeset = pipe.set_mode(hd).unwrap();
+        assert!(modeset.allow_modeset);
+        assert_eq!(modeset.fb_id, 11);
+        assert_eq!(pipe.mode(), hd);
     }
 }

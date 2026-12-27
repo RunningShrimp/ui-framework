@@ -53,6 +53,32 @@
     ["list", 14], ["List", 14],
     ["listitem", 15], ["ListItem", 15],
     ["navigation", 16], ["Navigation", 16],
+    ["progressbar", 17], ["progress_bar", 17], ["ProgressBar", 17],
+    ["alert", 18], ["Alert", 18],
+    ["menu", 19], ["Menu", 19],
+    ["menuitem", 20], ["menu_item", 20], ["MenuItem", 20],
+    ["tree", 21], ["Tree", 21],
+    ["grid", 22], ["Grid", 22],
+    ["combobox", 23], ["combo_box", 23], ["ComboBox", 23],
+    ["tooltip", 24], ["Tooltip", 24],
+    ["tablist", 25], ["tab_list", 25], ["TabList", 25],
+    ["status", 26], ["Status", 26],
+  ]);
+
+  const COLOR_ROLE_BYTE = new Map([
+    ["background", 0],
+    ["surface", 1],
+    ["elevated", 2],
+    ["text", 3],
+    ["text_muted", 4], ["textMuted", 4],
+    ["accent", 5],
+    ["on_accent", 6], ["onAccent", 6],
+    ["danger", 7],
+    ["border", 8],
+    ["focus_ring", 9], ["focusRing", 9],
+    ["success", 10],
+    ["warning", 11],
+    ["info", 12],
   ]);
 
   // 文本排版令牌(与 DefaultPack.tokens().type_scale 对齐)
@@ -235,8 +261,16 @@
         this.u8(spec[0]); this.u8(spec[1]); this.u8(spec[2]); this.u8(spec[3]);
         return;
       }
-      // 调色板索引 0..7 映射到语义 ColorRole(回退色由宿主按当前令牌集解析)。
-      const role = ((spec | 0) % 8 + 8) % 8;
+      if (typeof spec === "string") {
+        const rb = COLOR_ROLE_BYTE.get(spec);
+        if (rb === undefined) throw new Error("unknown color role '" + spec + "'");
+        this.u8(2);
+        this.u8(rb);
+        this.u8(0);
+        return;
+      }
+      // 调色板索引 0..12 映射到全部 13 个语义 ColorRole(回退色由宿主按当前令牌集解析)。
+      const role = ((spec | 0) % 13 + 13) % 13;
       this.u8(2);
       this.u8(role);
       this.u8(0);

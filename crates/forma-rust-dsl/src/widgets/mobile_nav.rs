@@ -1,8 +1,7 @@
 //! 移动端导航控件(`ADR-021` Tier 2 / Wave 8D):`NavigationHeader`、`BottomNavItem`、`BottomNavigationBar`。
 
 use forma_design::SafeAreaInsets;
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 use crate::widgets::display::{Badge, BadgeTone};
@@ -76,7 +75,6 @@ impl NavigationHeader {
     /// 展开为 `Role::Navigation` 顶栏容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let pad = EdgeInsets::only(
             self.safe_area.top + 10.0,
             self.safe_area.right + 12.0,
@@ -90,10 +88,7 @@ impl NavigationHeader {
             .with_gap(8.0)
             .padding_insets(pad)
             .fill_role(ColorRole::Elevated)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
 
         let mut leading = Element::row(8.0).align(Align::Center);
         if let Some(ref action) = self.back_action {
@@ -104,10 +99,7 @@ impl NavigationHeader {
                 .justify(Justify::Center)
                 .radii([8.0; 4])
                 .fill_role(ColorRole::Surface)
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .action(action.clone())
                 .push(Text::new("<").color_role(ColorRole::Text));
             leading = leading.push(back);
@@ -230,7 +222,6 @@ impl BottomNavigationBar {
     /// 展开为 `Role::TabList` 底部导航容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let pad = EdgeInsets::only(
             6.0,
             self.safe_area.right + 8.0,
@@ -244,10 +235,7 @@ impl BottomNavigationBar {
             .with_gap(4.0)
             .padding_insets(pad)
             .fill_role(ColorRole::Elevated)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
 
         for (idx, item) in self.items.iter().enumerate() {
             let is_active = idx == self.active;

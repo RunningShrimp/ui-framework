@@ -1,8 +1,7 @@
 //! 浮层命令面板(`CommandPalette`, ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::SurfaceRole;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::Badge;
@@ -132,7 +131,6 @@ impl CommandPalette {
     /// 展开为居中模态命令面板(`Role::Dialog` + `AxStates::MODAL`)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let filtered = self.filtered_items();
         let mut header = Element::row(8.0)
             .align(Align::Center)
@@ -206,10 +204,7 @@ impl CommandPalette {
             .width(self.width)
             .max_width(self.width)
             .radii([12.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 64],
                 blur: 20.0,

@@ -22,6 +22,14 @@ pub const KEYCODE_SPACE: i32 = 2050;
 pub const KEYCODE_ENTER: i32 = 2054;
 /// OHOS `KEYCODE_ESCAPE`。
 pub const KEYCODE_ESCAPE: i32 = 2070;
+/// OHOS `KEYCODE_DEL`(Backspace)。
+pub const KEYCODE_DEL: i32 = 2055;
+/// OHOS `KEYCODE_FORWARD_DEL`(Delete)。
+pub const KEYCODE_FORWARD_DEL: i32 = 2071;
+/// OHOS `KEYCODE_MOVE_HOME`(Home)。
+pub const KEYCODE_MOVE_HOME: i32 = 2081;
+/// OHOS `KEYCODE_MOVE_END`(End)。
+pub const KEYCODE_MOVE_END: i32 = 2082;
 
 /// 把 OHOS KeyCode 翻译为平台无关 `Option<NativeKey>`;未知按键返回 `None`。
 #[must_use]
@@ -35,6 +43,10 @@ pub fn map_harmonyos_key(key_code: i32) -> Option<NativeKey> {
         KEYCODE_ENTER => Some(NativeKey::Enter),
         KEYCODE_SPACE => Some(NativeKey::Space),
         KEYCODE_ESCAPE => Some(NativeKey::Escape),
+        KEYCODE_DEL => Some(NativeKey::Backspace),
+        KEYCODE_FORWARD_DEL => Some(NativeKey::Delete),
+        KEYCODE_MOVE_HOME => Some(NativeKey::Home),
+        KEYCODE_MOVE_END => Some(NativeKey::End),
         _ => None,
     }
 }
@@ -68,6 +80,13 @@ mod tests {
         assert_eq!(map_harmonyos_key(KEYCODE_ENTER), Some(NativeKey::Enter));
         assert_eq!(map_harmonyos_key(KEYCODE_SPACE), Some(NativeKey::Space));
         assert_eq!(map_harmonyos_key(KEYCODE_ESCAPE), Some(NativeKey::Escape));
+        assert_eq!(map_harmonyos_key(KEYCODE_DEL), Some(NativeKey::Backspace));
+        assert_eq!(
+            map_harmonyos_key(KEYCODE_FORWARD_DEL),
+            Some(NativeKey::Delete)
+        );
+        assert_eq!(map_harmonyos_key(KEYCODE_MOVE_HOME), Some(NativeKey::Home));
+        assert_eq!(map_harmonyos_key(KEYCODE_MOVE_END), Some(NativeKey::End));
     }
 
     #[test]

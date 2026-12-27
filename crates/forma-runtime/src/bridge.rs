@@ -78,6 +78,18 @@ impl LeafTextBridge for TextBridgeAdapter<'_> {
         };
         (min_width, wrapped.height)
     }
+
+    fn measure_baseline(&mut self, leaf: &LeafText, available: Option<f32>) -> Option<f32> {
+        let spec = text_style_at_scale(leaf, self.text_scale);
+        let m = if leaf.spans.is_empty() {
+            self.text.measure(&leaf.content, &spec, available)
+        } else {
+            let spans = text_spans_at_scale(leaf, self.text_scale);
+            self.text
+                .measure_rich(&leaf.content, &spec, &spans, available)
+        };
+        m.first_baseline
+    }
 }
 
 /// 叶子文本 → 文本层样式规格的唯一出口(E-M7 详设 §2.1)。

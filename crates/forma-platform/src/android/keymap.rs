@@ -22,6 +22,14 @@ pub const AKEYCODE_ENTER: i32 = 66;
 pub const AKEYCODE_SPACE: i32 = 62;
 /// `AKEYCODE_ESCAPE`。
 pub const AKEYCODE_ESCAPE: i32 = 111;
+/// `AKEYCODE_DEL`(Backspace)。
+pub const AKEYCODE_DEL: i32 = 67;
+/// `AKEYCODE_FORWARD_DEL`(Delete)。
+pub const AKEYCODE_FORWARD_DEL: i32 = 112;
+/// `AKEYCODE_MOVE_HOME`(Home)。
+pub const AKEYCODE_MOVE_HOME: i32 = 122;
+/// `AKEYCODE_MOVE_END`(End)。
+pub const AKEYCODE_MOVE_END: i32 = 123;
 
 /// 把 Android keycode 映射为 `Option<NativeKey>`;未知按键返回 `None`。
 #[must_use]
@@ -35,6 +43,10 @@ pub fn map_android_key(keycode: i32) -> Option<NativeKey> {
         AKEYCODE_DPAD_DOWN => Some(NativeKey::ArrowDown),
         AKEYCODE_DPAD_LEFT => Some(NativeKey::ArrowLeft),
         AKEYCODE_DPAD_RIGHT => Some(NativeKey::ArrowRight),
+        AKEYCODE_DEL => Some(NativeKey::Backspace),
+        AKEYCODE_FORWARD_DEL => Some(NativeKey::Delete),
+        AKEYCODE_MOVE_HOME => Some(NativeKey::Home),
+        AKEYCODE_MOVE_END => Some(NativeKey::End),
         _ => None,
     }
 }
@@ -69,6 +81,13 @@ mod tests {
         assert_eq!(map_android_key(AKEYCODE_ENTER), Some(NativeKey::Enter));
         assert_eq!(map_android_key(AKEYCODE_SPACE), Some(NativeKey::Space));
         assert_eq!(map_android_key(AKEYCODE_TAB), Some(NativeKey::Tab));
+        assert_eq!(map_android_key(AKEYCODE_DEL), Some(NativeKey::Backspace));
+        assert_eq!(
+            map_android_key(AKEYCODE_FORWARD_DEL),
+            Some(NativeKey::Delete)
+        );
+        assert_eq!(map_android_key(AKEYCODE_MOVE_HOME), Some(NativeKey::Home));
+        assert_eq!(map_android_key(AKEYCODE_MOVE_END), Some(NativeKey::End));
     }
 
     #[test]

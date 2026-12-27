@@ -310,6 +310,22 @@ impl<H: AppHandler> AppRunner<H> {
         }
         Ok(false)
     }
+
+    /// 驱动六阶段反应器一轮并将合并后的平台事件派发给 [`AppHandler`]。
+    ///
+    /// 返回 `(本轮统计, 是否请求退出事件循环)`。
+    ///
+    /// # Errors
+    /// 任一重绘失败时透传 [`FormaError`]。
+    pub fn run_reactor_step<W: crate::reactor::ReactorWaiter>(
+        &mut self,
+        reactor: &mut crate::reactor::Reactor<W>,
+        now_ns: u64,
+    ) -> Result<(crate::reactor::ReactorTickStats, bool), FormaError> {
+        let (stats, events) = reactor.run_once_collecting(now_ns, 0, None);
+        let exited = self.run_events(events)?;
+        Ok((stats, exited))
+    }
 }
 
 /// 平台窗口表项(`SPEC-04-R1.4` 共享基础结构)。
@@ -633,5 +649,40 @@ mod tests {
         table.remove(id);
         assert!(table.is_empty());
         assert!(!table.is_open(id));
+    }
+
+    #[test]
+    fn app_runner_drives_reactor_step_with_coalesced_pointer_moves_and_redraw() {
+        use crate::reactor::{Reactor, ReactorConfig, VirtualWaiter};
+
+        let mut reactor = Reactor::new(VirtualWaiter::new(0), ReactorConfig::default());
+        for i in 0..5 {
+            reactor.coalescer_mut().push(
+                WindowId(1),
+                PlatformEvent::Pointer {
+                    id: 1,
+                    kind: PointerKind::Move,
+                    button: 0,
+                    x: i as f32 * 10.0,
+                    y: 20.0,
+                    scale: 1.0,
+                },
+            );
+        }
+        reactor
+            .coalescer_mut()
+            .push(WindowId(1), PlatformEvent::Window(WindowEvent::Redraw));
+
+        let mut runner = AppRunner::new(RecordingHandler {
+            events: Vec::new(),
+            redraws: Vec::new(),
+            exit_on_close: true,
+        });
+        let (stats, exited) = runner.run_reactor_step(&mut reactor, 0).unwrap();
+        assert!(!exited);
+        assert_eq!(stats.events_in, 6);
+        assert_eq!(stats.events_after_coalesce, 2);
+        assert_eq!(runner.handler().events.len(), 2);
+        assert_eq!(runner.handler().redraws, vec![WindowId(1)]);
     }
 }

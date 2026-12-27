@@ -3,19 +3,19 @@
 
 本文件由 `scripts/one-shot-init.sh` 或 `scripts/init-existing.sh` 机械生成。全部产品决策初始标记为 `UNKNOWN`，等待四轮问卷与八道 Gate（G1 / **G1.5** / G2 / G3 / **G3.5** / G4 / G5 / **G5.5**，原编号不重排）的人工确认。
 
-PROJECT_CODE: SuperProject
-PROJECT_NAME: UNKNOWN
-INPUT_SOURCE: 现有项目一句话初始化指令 + 只读探测
+PROJECT_CODE: FormaUI
+PROJECT_NAME: FormaUI
+INPUT_SOURCE: 用户决策锁定（2026-12-27，`docs/research/FUTURE-DIRECTION-AND-ROADMAP.md`）+ 现有项目探测
 GEN_DATE: 2026-12-13T02:39:04Z
 
 ## 一、本次输入
 
 | 字段 | 值 | 来源 | 记录日期 |
 |---|---|---|---|
-| PROJECT_DESC | 用 SuperProject 初始化现有项目；目标目录 /Users/rs/Desktop/project/ui-framework | 现有项目一句话初始化指令 + 只读探测 | 2026-12-13T02:39:04Z |
-| PROJECT_NAME | UNKNOWN | 现有项目一句话初始化指令 + 只读探测（未显式给出则为 UNKNOWN） | 2026-12-13T02:39:04Z |
-| PROJECT_CODE | SuperProject | 模板固定值 | 2026-12-13T02:39:04Z |
-| INPUT_SOURCE | 现有项目一句话初始化指令 + 只读探测 | 本次运行参数 | 2026-12-13T02:39:04Z |
+| PROJECT_DESC | FormaUI：`<15k LOC` `no_std` Rust 微内核 + 双同构前端的跨端 UI 框架（MIT OR Apache-2.0） | 现有项目与战略路线图 | 2026-12-27 |
+| PROJECT_NAME | FormaUI | 用户确认（2026-12-27） | 2026-12-27 |
+| PROJECT_CODE | FormaUI | 用户确认（2026-12-27） | 2026-12-27 |
+| INPUT_SOURCE | 战略调研报告与对话框锁定决策 | `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` | 2026-12-27 |
 | GEN_DATE | 2026-12-13T02:39:04Z | 系统 UTC 时间 | 2026-12-13T02:39:04Z |
 
 一句话原文：用 SuperProject 初始化现有项目；目标目录 /Users/rs/Desktop/project/ui-framework
@@ -29,24 +29,28 @@ GEN_DATE: 2026-12-13T02:39:04Z
 - 已有测试：存在测试用例或目录（详见第七节；来源: find 探测；日期: 2026-12-13T02:39:04Z）
 - 已有门禁：存在 CI 配置（详见第七节；来源: 文件存在性探测；日期: 2026-12-13T02:39:04Z）
 - 上游状态：upstream/: 不存在；docs/upstream/merge-notes.md: 不存在（UPSTREAM_STATUS: pending）
-- build 命令：UNKNOWN（轮 3 必问；探测未发现明确命令）
-- test 命令：UNKNOWN（轮 3 必问；探测未发现明确命令）
-- lint 命令：UNKNOWN（轮 3 必问；探测未发现明确命令）
+- build 命令：`cargo build --workspace`（内核 `no_std`：`cargo build -p forma-kernel --no-default-features`）
+- test 命令：`cargo test --workspace`（双跑 macOS + Linux Podman `rust:1.99-trixie`）
+- lint 命令：`cargo fmt --all --check && cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo run -q -p forma-cli -- arch-lint`
 - 探索结论只是事实，不等于用户答案；问卷项仍为 UNKNOWN，八道 Gate（含 G1.5 / G3.5 / G5.5）仍为 pending，书单五矩阵仍为 UNKNOWN。
 - 明细报告：docs/discovery/superproject-discovery.md（请让 agent 读取后进入 bootstrap S-0E → S0 汇总 → S1 轮 1 问卷）。
 
 ## 二、决策总览
 
-**全部决策待定。** 一句话初始化不回答任何产品问题；不得把本文件中的 `UNKNOWN` 当作默认答案，也不得据此编写业务代码。
+已锁定三项战略决策（2026-12-27，详见 `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md`）：
+
+- **A1 主定位（三锚并行）**：AI 可操作桌面/工具 + 宽松协议（MIT OR Apache-2.0）Rust 嵌入式/边缘 HMI + 鸿蒙 NEXT（Mobile + PC `2in1`）差异化突破（iOS/Android 维持 Tier-2 Preview）。
+- **A2 语言策略**：Rust 微内核作为唯一真相源，通过 `ADR-019` UniFFI、HarmonyOS NAPI/Web 宿主桥与对齐的 `Forma-TS` 契约提供多语言 API。
+- **A3 切入顺序**：先收口 Wave 10（`ADR-023`），再按 Wave 11–14 依次补齐 P0–P2。
 
 ## 三、四轮问卷状态
 
 | 轮次 | 问卷文件 | 状态 | 值 | 来源 | 来源日期 | 记录日期 |
 |---|---|---|---|---|---|---|
-| 轮 1 项目定位 | questionnaires/01-project-positioning.md | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | 2026-12-13T02:39:04Z |
-| 轮 2 需求材料 | questionnaires/02-requirements.md | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | 2026-12-13T02:39:04Z |
-| 轮 3 技术约束 | questionnaires/03-tech-constraints.md | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | 2026-12-13T02:39:04Z |
-| 轮 4 质量档位 | questionnaires/04-quality-bar.md | UNKNOWN | UNKNOWN | UNKNOWN | UNKNOWN | 2026-12-13T02:39:04Z |
+| 轮 1 项目定位 | questionnaires/01-project-positioning.md | confirmed | 三锚并行（AI 桌面 / 嵌入式 HMI / 鸿蒙 NEXT） | 用户对话框确认 | 2026-12-27 | 2026-12-27 |
+| 轮 2 需求材料 | questionnaires/02-requirements.md | confirmed | `docs/research/FUTURE-DIRECTION-AND-ROADMAP.md` | 用户调研与确认 | 2026-12-27 | 2026-12-27 |
+| 轮 3 技术约束 | questionnaires/03-tech-constraints.md | confirmed | Rust `no_std` 微内核 + 11 crate L0–L4 DAG + 零外依内核 | `AGENTS.md` / `ADR-018` | 2026-12-27 | 2026-12-27 |
+| 轮 4 质量档位 | questionnaires/04-quality-bar.md | confirmed | macOS + Linux Podman 双跑、零 `unwrap/expect`、零未授权 `unsafe` | `AGENTS.md` | 2026-12-27 | 2026-12-27 |
 
 轮末得到用户"确认"后，才把对应行的状态、值、来源与来源日期改为真实记录；用户答"暂无/跳过"时保持 `UNKNOWN` 并补记来源与日期。
 

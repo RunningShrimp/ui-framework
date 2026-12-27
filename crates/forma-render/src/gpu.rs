@@ -196,11 +196,9 @@ pub(crate) fn encode_items_with_bounds(
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
 ) -> u32 {
-    use std::sync::Arc;
-
     use forma_kernel::{ImageFit, Paint, SceneItem};
     use vello::peniko::kurbo::{Affine, Rect as KRect, Stroke as KurboStroke};
-    use vello::peniko::{Blob, Brush, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+    use vello::peniko::{Brush, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 
     let viewport_rect = KRect::new(0.0, 0.0, viewport.0.max(1.0), viewport.1.max(1.0));
     let mut layer_depth = 0usize;
@@ -427,7 +425,7 @@ pub(crate) fn encode_items_with_bounds(
                     );
                 }
                 let img_data = ImageData {
-                    data: Blob::new(Arc::new(image.rgba.clone())),
+                    data: crate::common::shared_blob(&image.rgba),
                     format: ImageFormat::Rgba8,
                     alpha_type: ImageAlphaType::Alpha,
                     width: image.width,
@@ -984,13 +982,13 @@ mod tests {
         if !super::gpu_available() {
             return;
         }
-        let img = ImageBuffer {
-            width: 2,
-            height: 2,
-            rgba: vec![
+        let img = ImageBuffer::new(
+            2,
+            2,
+            vec![
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
             ],
-        };
+        );
         let frame = RecordedSceneFrame {
             frame_index: 0,
             items: vec![

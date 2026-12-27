@@ -399,3 +399,62 @@ fn session_applies_fuic_v1_binary_command_batch() {
     assert_eq!(rgba.rgba[2], 40);
     assert_eq!(rgba.rgba[3], 255);
 }
+
+#[test]
+fn resolved_tokens_expose_success_warning_and_info() {
+    let session = FormaSession::new(320, 240, FfiPlatform::MacOs).unwrap();
+    let tokens = session.resolve_tokens().unwrap();
+    assert_eq!(tokens.success.a, 255);
+    assert_eq!(tokens.warning.a, 255);
+    assert_eq!(tokens.info.a, 255);
+    assert_ne!(tokens.success, tokens.warning);
+}
+
+struct RecordingListener {
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl forma_uniffi::FfiActionListener for RecordingListener {
+    fn on_action(&self, action_name: String) {
+        self.events.lock().unwrap().push(action_name);
+    }
+}
+
+#[test]
+fn incremental_mount_preserves_root_dedupes_listeners_and_notifies_foreign_callback() {
+    let session = FormaSession::new(400, 300, FfiPlatform::MacOs).unwrap();
+    let pushed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    session
+        .set_action_listener(Some(Arc::new(RecordingListener {
+            events: Arc::clone(&pushed),
+        })))
+        .unwrap();
+
+    let tree_v1 = sample_view_tree();
+    let root1 = session.mount_view_tree(tree_v1).unwrap();
+    let _ = session.tick().unwrap();
+
+    let mut tree_v2 = sample_view_tree();
+    tree_v2.children[0].text = Some("FormaUI UniFFI Updated".into());
+    let root2 = session.mount_view_tree(tree_v2).unwrap();
+    assert_eq!(root1, root2, "incremental mount must reuse root node");
+    let _ = session.tick().unwrap();
+
+    let center = session
+        .action_center("submit".into())
+        .unwrap()
+        .expect("submit action center");
+    session
+        .dispatch_pointer(FfiPointerPhase::Down, center.x, center.y)
+        .unwrap();
+    session
+        .dispatch_pointer(FfiPointerPhase::Up, center.x, center.y)
+        .unwrap();
+    let report = session.tick().unwrap();
+    assert_eq!(
+        report.fired_actions,
+        vec!["submit".to_owned()],
+        "re-mount must not duplicate bound listeners"
+    );
+    assert_eq!(*pushed.lock().unwrap(), vec!["submit".to_owned()]);
+}

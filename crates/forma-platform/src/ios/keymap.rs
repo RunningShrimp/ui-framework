@@ -22,6 +22,14 @@ pub const HID_USAGE_DOWN_ARROW: u32 = 81;
 pub const HID_USAGE_LEFT_ARROW: u32 = 80;
 /// `UIKeyboardHIDUsage.keyboardRightArrow`。
 pub const HID_USAGE_RIGHT_ARROW: u32 = 79;
+/// `UIKeyboardHIDUsage.keyboardDeleteOrBackspace`。
+pub const HID_USAGE_DELETE_OR_BACKSPACE: u32 = 42;
+/// `UIKeyboardHIDUsage.keyboardDeleteForward`。
+pub const HID_USAGE_DELETE_FORWARD: u32 = 76;
+/// `UIKeyboardHIDUsage.keyboardHome`。
+pub const HID_USAGE_HOME: u32 = 74;
+/// `UIKeyboardHIDUsage.keyboardEnd`。
+pub const HID_USAGE_END: u32 = 77;
 
 /// 把 iOS HID usage code 映射为 `Option<NativeKey>`;未知按键返回 `None`。
 #[must_use]
@@ -35,6 +43,10 @@ pub fn map_ios_key(usage: u32) -> Option<NativeKey> {
         HID_USAGE_DOWN_ARROW => Some(NativeKey::ArrowDown),
         HID_USAGE_LEFT_ARROW => Some(NativeKey::ArrowLeft),
         HID_USAGE_RIGHT_ARROW => Some(NativeKey::ArrowRight),
+        HID_USAGE_DELETE_OR_BACKSPACE => Some(NativeKey::Backspace),
+        HID_USAGE_DELETE_FORWARD => Some(NativeKey::Delete),
+        HID_USAGE_HOME => Some(NativeKey::Home),
+        HID_USAGE_END => Some(NativeKey::End),
         _ => None,
     }
 }
@@ -72,6 +84,16 @@ mod tests {
         );
         assert_eq!(map_ios_key(HID_USAGE_SPACEBAR), Some(NativeKey::Space));
         assert_eq!(map_ios_key(HID_USAGE_TAB), Some(NativeKey::Tab));
+        assert_eq!(
+            map_ios_key(HID_USAGE_DELETE_OR_BACKSPACE),
+            Some(NativeKey::Backspace)
+        );
+        assert_eq!(
+            map_ios_key(HID_USAGE_DELETE_FORWARD),
+            Some(NativeKey::Delete)
+        );
+        assert_eq!(map_ios_key(HID_USAGE_HOME), Some(NativeKey::Home));
+        assert_eq!(map_ios_key(HID_USAGE_END), Some(NativeKey::End));
     }
 
     #[test]

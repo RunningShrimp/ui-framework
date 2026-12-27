@@ -93,6 +93,48 @@ pub(crate) fn migrate_spans(
     out
 }
 
+/// 位精确的富文本 Span 缓存键(避免 `f32` NaN 导致 `Eq` 不一致)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CachedSpanKey {
+    start: u32,
+    end: u32,
+    weight: u16,
+    size_bits: u32,
+    color: Option<[u8; 4]>,
+    italic: bool,
+    underline: bool,
+    background: Option<[u8; 4]>,
+}
+
+impl CachedSpanKey {
+    pub(crate) fn from_span(span: &LeafSpan) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
+            weight: span.weight,
+            size_bits: span.size.to_bits(),
+            color: span.color,
+            italic: span.italic,
+            underline: span.underline,
+            background: span.background,
+        }
+    }
+}
+
+/// 节点级字形轮廓缓存键(仅当任意影响轮廓或位置的参数变化时重塑)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GlyphCacheKey {
+    pub(crate) content: String,
+    pub(crate) font_size_bits: u32,
+    pub(crate) font_weight: u16,
+    pub(crate) line_height_bits: Option<u32>,
+    pub(crate) spans: Vec<CachedSpanKey>,
+    pub(crate) text_scale_bits: u32,
+    pub(crate) x_bits: u32,
+    pub(crate) y_bits: u32,
+    pub(crate) available_bits: u32,
+}
+
 /// 文本编辑与字形缓存服务。
 #[derive(Default)]
 pub(crate) struct TextEditorService {
@@ -114,6 +156,12 @@ pub(crate) struct TextEditorService {
     pub(crate) last_edit: NodeTable<(EditKind, usize)>,
     /// 输入法组合态。
     pub(crate) composition: NodeTable<CompositionState>,
+    /// 节点级字形轮廓缓存键。
+    pub(crate) glyph_keys: NodeTable<GlyphCacheKey>,
+    /// 字形轮廓缓存命中累计。
+    pub(crate) glyph_cache_hits: u64,
+    /// 字形轮廓缓存未命中(重塑)累计。
+    pub(crate) glyph_cache_misses: u64,
     /// 文本节点字形轮廓缓存(节点 → 世界坐标路径)。
     pub(crate) glyphs: NodeTable<Vec<Path>>,
     /// 富文本字形前景色覆盖(与 `glyphs` 等长;仅含 Span 颜色的节点存在)。
@@ -140,6 +188,7 @@ impl TextEditorService {
         self.text_redo.remove(node);
         self.last_edit.remove(node);
         self.composition.remove(node);
+        self.glyph_keys.remove(node);
         self.glyphs.remove(node);
         self.glyph_colors.remove(node);
         self.text_backgrounds.remove(node);

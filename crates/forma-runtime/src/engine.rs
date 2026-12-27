@@ -28,7 +28,7 @@ use crate::geometry::GeometryIndex;
 use crate::input::{
     DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, GestureBinding, GestureOutcome, InputRouter,
 };
-use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime, TransitionSpec};
+use crate::motion::{DEFAULT_PHYSICS, MotionProperty, TransitionRuntime, TransitionSpec};
 use crate::paint::CustomPaint;
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -146,6 +146,8 @@ pub struct TableCounts {
     pub scroll_inertia: usize,
     /// `fades` 入场过渡表条目数。
     pub fades: usize,
+    /// `motion_tracks` 通用弹簧轨道总条目数。
+    pub motion_tracks: usize,
     /// `caret` 光标请求表条目数。
     pub caret: usize,
     /// `selection` 选区表条目数。
@@ -166,10 +168,14 @@ pub struct TableCounts {
     pub caret_rects: usize,
     /// `glyphs` 字形轮廓缓存条目数。
     pub glyphs: usize,
+    /// `glyph_keys` 节点级字形轮廓缓存键条目数。
+    pub glyph_keys: usize,
     /// `corner_radii` 圆角表条目数。
     pub corner_radii: usize,
     /// `borders` 描边表条目数。
     pub borders: usize,
+    /// `border_roles` 描边语义颜色角色绑定表条目数。
+    pub border_roles: usize,
     /// `shadows` 盒阴影表条目数。
     pub shadows: usize,
     /// `custom_paint` 自定义绘制表条目数。
@@ -1025,6 +1031,7 @@ impl FrameEngine {
             scroll: self.motion.scroll.len(),
             scroll_inertia: self.motion.scroll_inertia.len(),
             fades: self.motion.active_transition_count(),
+            motion_tracks: self.motion.track_count(),
             caret: self.editor.caret.len(),
             selection: self.editor.selection.len(),
             text_edit_anchor: self.editor.text_edit_anchor.len(),
@@ -1035,8 +1042,10 @@ impl FrameEngine {
             selection_rects: self.editor.selection_rects.len(),
             caret_rects: self.editor.caret_rects.len(),
             glyphs: self.editor.glyphs.len(),
+            glyph_keys: self.editor.glyph_keys.len(),
             corner_radii: self.visual.corner_radii.len(),
             borders: self.visual.borders.len(),
+            border_roles: self.visual.border_roles.len(),
             shadows: self.visual.shadows.len(),
             custom_paint: self.visual.custom_paint.len(),
             glyph_colors: self.editor.glyph_colors.len(),
@@ -1405,6 +1414,12 @@ impl FrameEngine {
         self.visual.focus_ring_spec
     }
 
+    /// 返回最近一次成功录制场景帧对应的逻辑视口尺寸。
+    #[must_use]
+    pub const fn last_scene_viewport(&self) -> Size<f32> {
+        self.last_scene_viewport
+    }
+
     /// 设置节点圆角(顺时针:左上/右上/右下/左下)。
     pub fn set_corner_radii(&mut self, node: NodeId, radii: Option<[f32; 4]>) {
         if self.visual.set_corner_radii(node, radii) {
@@ -1425,10 +1440,17 @@ impl FrameEngine {
         }
     }
 
-    /// 查询节点描边。
+    /// 绑定节点描边语义颜色角色(DLP/暗色/高对比度切换时自动重解析)。
+    pub fn bind_border_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_border_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点当前生效描边(若绑定语义角色且已注入令牌集,返回重解析色)。
     #[must_use]
     pub fn border(&self, node: NodeId) -> Option<Stroke> {
-        self.visual.borders.get(node).copied()
+        self.visual.node_border(node)
     }
 
     /// 设置节点盒阴影。
@@ -2095,6 +2117,32 @@ impl FrameEngine {
         self.motion_physics = physics;
     }
 
+    /// 启动或中途改写节点的通用弹簧动效轨道(尊重 `reduced_motion` EI-05)。
+    pub fn animate_spring(
+        &mut self,
+        node: NodeId,
+        property: MotionProperty,
+        from: f32,
+        to: f32,
+        spring: forma_kernel::SpringSpec,
+    ) {
+        if self.scene.tree.children(node).is_err() {
+            return;
+        }
+        if self.visual.adaptive_env.reduced_motion {
+            self.motion.snap_track(node, property, to, spring);
+        } else {
+            self.motion.set_track(node, property, from, to, spring);
+        }
+        self.scene.mark_geometry_dirty();
+    }
+
+    /// 读取指定节点通用弹簧轨道当前值。
+    #[must_use]
+    pub fn spring_value(&self, node: NodeId, property: MotionProperty) -> Option<f32> {
+        self.motion.track_value(node, property)
+    }
+
     /// 启动指定规格的节点过渡(标记几何/绘制脏)。
     pub fn begin_transition(&mut self, node: NodeId, spec: TransitionSpec) {
         if self.visual.adaptive_env.reduced_motion || self.scene.tree.children(node).is_err() {
@@ -2235,16 +2283,33 @@ impl FrameEngine {
         false
     }
 
-    /// 刷新文本节点字形、选区与光标矩形(读取单一 `GeometryIndex`,仅在非复用帧调用)。
+    /// 返回节点级字形轮廓缓存统计 `(hits, misses)`。
+    #[must_use]
+    pub const fn glyph_outline_stats(&self) -> (u64, u64) {
+        (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
+    }
+
+    /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
     fn refresh_glyphs(&mut self) {
-        self.editor.glyphs.clear();
-        self.editor.glyph_colors.clear();
-        self.editor.text_backgrounds.clear();
-        self.editor.text_underlines.clear();
         self.editor.selection_rects.clear();
         self.editor.caret_rects.clear();
         let text_scale = self.visual.adaptive_env.text_scale;
         let order: Vec<NodeId> = self.geometry.paint_order().to_vec();
+        let active: BTreeSet<NodeId> = order
+            .iter()
+            .copied()
+            .filter(|n| self.scene.leaf_texts.get(*n).is_some() && self.geometry.get(*n).is_some())
+            .collect();
+        self.editor.glyph_keys.retain(|n, _| active.contains(&n));
+        self.editor.glyphs.retain(|n, _| active.contains(&n));
+        self.editor.glyph_colors.retain(|n, _| active.contains(&n));
+        self.editor
+            .text_backgrounds
+            .retain(|n, _| active.contains(&n));
+        self.editor
+            .text_underlines
+            .retain(|n, _| active.contains(&n));
+
         for node in order {
             let Some(leaf) = self.scene.leaf_texts.get(node) else {
                 continue;
@@ -2257,43 +2322,69 @@ impl FrameEngine {
             let available = geom.content_width;
             let spec = text_style_at_scale(leaf, text_scale);
             let span_specs = text_spans_at_scale(leaf, text_scale);
-            if leaf.spans.is_empty() {
-                let paths = self
-                    .text
-                    .outline(&leaf.content, &spec, Some(available), (x, y));
-                if !paths.is_empty() {
-                    self.editor.glyphs.insert(node, paths);
-                }
+            let key = crate::text_edit::GlyphCacheKey {
+                content: leaf.content.clone(),
+                font_size_bits: leaf.font_size.to_bits(),
+                font_weight: leaf.weight,
+                line_height_bits: leaf.line_height_px.map(f32::to_bits),
+                spans: leaf
+                    .spans
+                    .iter()
+                    .map(crate::text_edit::CachedSpanKey::from_span)
+                    .collect(),
+                text_scale_bits: text_scale.to_bits(),
+                x_bits: x.to_bits(),
+                y_bits: y.to_bits(),
+                available_bits: available.to_bits(),
+            };
+            let cache_hit = self.editor.glyph_keys.get(node) == Some(&key);
+            if cache_hit {
+                self.editor.glyph_cache_hits = self.editor.glyph_cache_hits.saturating_add(1);
             } else {
-                let styled = self.text.outline_styled(
-                    &leaf.content,
-                    &spec,
-                    &span_specs,
-                    Some(available),
-                    (x, y),
-                );
-                let mut paths = Vec::with_capacity(styled.glyphs.len());
-                let mut colors = Vec::with_capacity(styled.glyphs.len());
-                let mut has_custom_color = false;
-                for g in styled.glyphs {
-                    has_custom_color |= g.color.is_some();
-                    paths.push(g.path);
-                    colors.push(g.color);
-                }
-                if !paths.is_empty() {
-                    self.editor.glyphs.insert(node, paths);
-                    if has_custom_color {
-                        self.editor.glyph_colors.insert(node, colors);
+                self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
+                self.editor.glyphs.remove(node);
+                self.editor.glyph_colors.remove(node);
+                self.editor.text_backgrounds.remove(node);
+                self.editor.text_underlines.remove(node);
+                if leaf.spans.is_empty() {
+                    let paths = self
+                        .text
+                        .outline(&leaf.content, &spec, Some(available), (x, y));
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                    }
+                } else {
+                    let styled = self.text.outline_styled(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        (x, y),
+                    );
+                    let mut paths = Vec::with_capacity(styled.glyphs.len());
+                    let mut colors = Vec::with_capacity(styled.glyphs.len());
+                    let mut has_custom_color = false;
+                    for g in styled.glyphs {
+                        has_custom_color |= g.color.is_some();
+                        paths.push(g.path);
+                        colors.push(g.color);
+                    }
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                        if has_custom_color {
+                            self.editor.glyph_colors.insert(node, colors);
+                        }
+                    }
+                    if !styled.backgrounds.is_empty() {
+                        self.editor
+                            .text_backgrounds
+                            .insert(node, styled.backgrounds);
+                    }
+                    if !styled.underlines.is_empty() {
+                        self.editor.text_underlines.insert(node, styled.underlines);
                     }
                 }
-                if !styled.backgrounds.is_empty() {
-                    self.editor
-                        .text_backgrounds
-                        .insert(node, styled.backgrounds);
-                }
-                if !styled.underlines.is_empty() {
-                    self.editor.text_underlines.insert(node, styled.underlines);
-                }
+                self.editor.glyph_keys.insert(node, key);
             }
             if let Some(&(sel_start, sel_end)) = self.editor.selection.get(node) {
                 let rects = self.text.selection_rects(
@@ -2783,7 +2874,7 @@ impl FrameEngine {
         let glyph_paths = self.editor.glyphs.get(node);
         let material = self.visual.surface_materials.get(node);
         let node_radii = self.visual.corner_radii.get(node).copied();
-        let node_border = self.visual.borders.get(node).copied();
+        let node_border = self.visual.node_border(node);
         let node_shadow = self.visual.shadows.get(node).copied();
         let custom_items = self.visual.custom_paint.get(node);
         if width > 0.0
@@ -3241,6 +3332,33 @@ impl FrameEngine {
         graph.set_write_guard(None);
         self.scheduler.end_frame();
         result
+    }
+
+    /// 在 P0/P1 布局前按帧预算排空后台 [`crate::ComputeBridge`] 事件并提交到 UI 态,
+    /// 随后执行常规 [`Self::tick_with_inputs`]。
+    ///
+    /// 返回 `(帧报告, 本帧提交的新鲜计算事件数)`。
+    pub fn tick_with_compute<T, F>(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+        bridge: &mut crate::ComputeBridge<T>,
+        budget_ns: u64,
+        mut apply: F,
+    ) -> Result<(TickReport, usize), FormaError>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut Self, crate::ComputeEvent<T>),
+    {
+        let commit = bridge.drain_budgeted(budget_ns, |ev| {
+            apply(self, ev);
+        });
+        if commit.committed > 0 {
+            self.scene.mark_paint_dirty();
+        }
+        let report = self.tick_with_inputs(graph, root, inputs)?;
+        Ok((report, commit.committed))
     }
 
     fn run_frame(

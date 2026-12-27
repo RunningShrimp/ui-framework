@@ -40,6 +40,8 @@ pub(crate) struct VisualThemeService {
     pub(crate) corner_radii: NodeTable<[f32; 4]>,
     /// 节点描边表。
     pub(crate) borders: NodeTable<Stroke>,
+    /// 节点描边语义颜色角色绑定表(优先于字面描边色)。
+    pub(crate) border_roles: NodeTable<ColorRole>,
     /// 节点盒阴影表。
     pub(crate) shadows: NodeTable<BoxShadowSpec>,
     /// 节点自定义控件绘制指令(源自 `ControlStyleDelegate`;节点局部坐标)。
@@ -69,6 +71,7 @@ impl VisualThemeService {
             focus_ring_spec: FocusRingSpec::default(),
             corner_radii: NodeTable::new(),
             borders: NodeTable::new(),
+            border_roles: NodeTable::new(),
             shadows: NodeTable::new(),
             custom_paint: NodeTable::new(),
             caret_color: [24, 24, 27, 255],
@@ -84,6 +87,7 @@ impl VisualThemeService {
         self.surface_materials.remove(node);
         self.corner_radii.remove(node);
         self.borders.remove(node);
+        self.border_roles.remove(node);
         self.shadows.remove(node);
         self.custom_paint.remove(node);
     }
@@ -104,6 +108,25 @@ impl VisualThemeService {
             None => self.borders.remove(node),
         };
         prev != border
+    }
+
+    /// 绑定节点描边语义颜色角色,返回是否发生实际变化。
+    pub(crate) fn bind_border_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
+        let prev = match role {
+            Some(r) => self.border_roles.insert(node, r),
+            None => self.border_roles.remove(node),
+        };
+        prev != role
+    }
+
+    /// 节点当前生效的描边:若绑定了语义角色且持有令牌集,则使用令牌色覆盖字面色。
+    #[must_use]
+    pub(crate) fn node_border(&self, node: NodeId) -> Option<Stroke> {
+        let mut stroke = self.borders.get(node).copied()?;
+        if let (Some(tokens), Some(role)) = (self.resolved, self.border_roles.get(node)) {
+            stroke.color = tokens.get(*role);
+        }
+        Some(stroke)
     }
 
     /// 设置节点盒阴影,返回是否变化。

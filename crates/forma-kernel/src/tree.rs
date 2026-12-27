@@ -127,6 +127,11 @@ impl NodeArena {
         Ok(self.row(id)?.flags)
     }
 
+    /// 第一个直接子节点(供零分配兄弟链遍历)。
+    pub fn first_child(&self, id: NodeId) -> Result<Option<NodeId>, FormaError> {
+        Ok(self.row(id)?.first_child)
+    }
+
     /// 下一个兄弟节点。
     pub fn next_sibling(&self, id: NodeId) -> Result<Option<NodeId>, FormaError> {
         Ok(self.row(id)?.next)
@@ -685,5 +690,25 @@ mod tests {
             .semantic_children(root, |node| semantic.contains(&node))
             .unwrap();
         assert_eq!(children, vec![a, w1, w2, b]);
+    }
+
+    #[test]
+    fn first_child_and_next_sibling_traverse_without_alloc() {
+        let mut arena = NodeArena::new();
+        let root = arena.create_node();
+        assert_eq!(arena.first_child(root).unwrap(), None);
+        let a = arena.create_node();
+        let b = arena.create_node();
+        let c = arena.create_node();
+        for node in [a, b, c] {
+            arena.insert_child(root, node, InsertPos::Append).unwrap();
+        }
+        let mut visited = Vec::new();
+        let mut cur = arena.first_child(root).unwrap();
+        while let Some(id) = cur {
+            visited.push(id);
+            cur = arena.next_sibling(id).unwrap();
+        }
+        assert_eq!(visited, vec![a, b, c]);
     }
 }

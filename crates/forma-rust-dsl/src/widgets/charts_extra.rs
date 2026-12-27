@@ -3,8 +3,6 @@
 
 use core::f32::consts::PI;
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
 use forma_kernel::{ColorRole, Paint, Path, Rect, Role, SceneItem};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
@@ -113,7 +111,7 @@ impl DonutChart {
     /// 展开为环图画布与摘要图例。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let cx = self.size * 0.5;
         let cy = self.size * 0.5;
         let outer_r = (self.size * 0.5 - 4.0).max(8.0);
@@ -252,7 +250,7 @@ impl Gauge {
     /// 展开为阈值弧仪表盘 + 数值读数。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let height = self.width * 0.62;
         let cx = self.width * 0.5;
         let cy = height - 10.0;
@@ -480,7 +478,7 @@ impl WaveformView {
     /// 展开为双色振幅柱矢量画布。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let played_rgba = resolved.get(ColorRole::Accent);
         let unplayed_rgba = resolved.get(ColorRole::Border);
         let mut items = Vec::with_capacity(self.peaks.len());

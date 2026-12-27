@@ -1,11 +1,150 @@
 //! 轻量零外依 Markdown 块级渲染控件(`MarkdownView`, ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 
-use crate::view::{Direction, Element, Text, View};
+use crate::view::{Direction, Element, RichSpan, Text, View};
 use crate::widgets::display::BadgeTone;
 use crate::widgets::text_code::{CodeView, SyntaxLang};
+
+/// 解析后的行内 Markdown 结果(纯文本 + UTF-8 精确偏移 `RichSpan` + 超链接表)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedInline {
+    /// 剥离行内标记后的纯文本。
+    pub plain: String,
+    /// 行内样式 span 列表(字节偏移对齐 `plain`)。
+    pub spans: Vec<RichSpan>,
+    /// 提取出的 `(label, url)` 超链接列表。
+    pub links: Vec<(String, String)>,
+}
+
+/// 解析行内 Markdown(`**bold**`、`*italic*`、`` `code` ``、`[label](url)`)。
+///
+/// 未闭合分隔符按字面量保留,严禁在多字节 UTF-8 边界上越界切片。
+#[must_use]
+pub fn parse_inline_markdown(source: &str, base_size: f32) -> ParsedInline {
+    let mut plain = String::with_capacity(source.len());
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    let mut pos = 0_usize;
+
+    while pos < source.len() {
+        let rest = &source[pos..];
+        if let Some(after_open) = rest.strip_prefix("**")
+            && let Some(end_rel) = after_open.find("**")
+            && end_rel > 0
+        {
+            let content = &after_open[..end_rel];
+            let start = plain.len() as u32;
+            plain.push_str(content);
+            let end = plain.len() as u32;
+            spans.push(RichSpan {
+                start,
+                end,
+                weight: 700,
+                size: base_size,
+                color: None,
+                italic: false,
+                underline: false,
+                background: None,
+            });
+            pos += 2 + end_rel + 2;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('*')
+            && !after_open.starts_with('*')
+            && let Some(end_rel) = after_open.find('*')
+            && end_rel > 0
+        {
+            let content = &after_open[..end_rel];
+            let start = plain.len() as u32;
+            plain.push_str(content);
+            let end = plain.len() as u32;
+            spans.push(RichSpan {
+                start,
+                end,
+                weight: 400,
+                size: base_size,
+                color: None,
+                italic: true,
+                underline: false,
+                background: None,
+            });
+            pos += 1 + end_rel + 1;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('`')
+            && let Some(end_rel) = after_open.find('`')
+            && end_rel > 0
+        {
+            let content = &after_open[..end_rel];
+            let start = plain.len() as u32;
+            plain.push_str(content);
+            let end = plain.len() as u32;
+            spans.push(RichSpan {
+                start,
+                end,
+                weight: 500,
+                size: base_size,
+                color: None,
+                italic: false,
+                underline: false,
+                background: Some([229, 231, 235, 255]),
+            });
+            pos += 1 + end_rel + 1;
+            continue;
+        }
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some(mid_rel) = after_open.find("](")
+            && mid_rel > 0
+            && let Some(close_rel) = after_open[mid_rel + 2..].find(')')
+        {
+            let label = &after_open[..mid_rel];
+            let url = &after_open[mid_rel + 2..mid_rel + 2 + close_rel];
+            let start = plain.len() as u32;
+            plain.push_str(label);
+            let end = plain.len() as u32;
+            spans.push(RichSpan {
+                start,
+                end,
+                weight: 400,
+                size: base_size,
+                color: Some([29, 78, 216, 255]),
+                italic: false,
+                underline: true,
+                background: None,
+            });
+            links.push((label.to_owned(), url.to_owned()));
+            pos += 1 + mid_rel + 2 + close_rel + 1;
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            plain.push(ch);
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    ParsedInline {
+        plain,
+        spans,
+        links,
+    }
+}
+
+fn inline_text(source: &str, base_size: f32, caption: bool, color_role: ColorRole) -> Text {
+    let parsed = parse_inline_markdown(source, base_size);
+    let mut node = if caption {
+        Text::caption(parsed.plain)
+    } else {
+        Text::new(parsed.plain)
+    }
+    .color_role(color_role);
+    if !parsed.spans.is_empty() {
+        node = node.spans(parsed.spans);
+    }
+    node
+}
 
 /// 解析后的 Markdown 块级节点。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -162,7 +301,6 @@ impl MarkdownView {
     /// 展开为语义化 `Element` 纵排文档树(零硬编码反馈 RGB)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let blocks = parse_markdown_blocks(&self.source);
         let mut root = Element::new(Role::Generic, self.name.clone())
             .direction(Direction::Column)
@@ -177,10 +315,12 @@ impl MarkdownView {
                 .with_gap(3.0)
                 .padding_xy(8.0, 2.0);
             for item in items.drain(..) {
-                list = list.push(
-                    Element::new(Role::ListItem, item.clone())
-                        .push(Text::new(format!("- {item}")).color_role(ColorRole::Text)),
-                );
+                list = list.push(Element::new(Role::ListItem, item.clone()).push(inline_text(
+                    &format!("- {item}"),
+                    14.0,
+                    false,
+                    ColorRole::Text,
+                )));
             }
             *root = root.clone().push(list);
         };
@@ -216,7 +356,7 @@ impl MarkdownView {
                                     .width(3.0)
                                     .fill_role(ColorRole::Border),
                             )
-                            .push(Text::caption(text).color_role(ColorRole::TextMuted)),
+                            .push(inline_text(&text, 12.0, true, ColorRole::TextMuted)),
                     );
                 }
                 MarkdownBlock::Callout { kind, tone, body } => {
@@ -228,10 +368,7 @@ impl MarkdownView {
                             .padding(10.0)
                             .radii([6.0; 4])
                             .fill_role(ColorRole::Surface)
-                            .border(Stroke {
-                                width: 1.0,
-                                color: tokens.colors.border,
-                            })
+                            .border_role(1.0, ColorRole::Border)
                             .push(
                                 Element::new(Role::Generic, "")
                                     .width(4.0)
@@ -240,7 +377,7 @@ impl MarkdownView {
                             .push(
                                 Element::column(2.0)
                                     .push(Text::caption(kind).color_role(stripe_role))
-                                    .push(Text::caption(body).color_role(ColorRole::Text)),
+                                    .push(inline_text(&body, 12.0, true, ColorRole::Text)),
                             ),
                     );
                 }
@@ -252,7 +389,7 @@ impl MarkdownView {
                     );
                 }
                 MarkdownBlock::Paragraph(text) => {
-                    root = root.push(Text::new(text).color_role(ColorRole::Text));
+                    root = root.push(inline_text(&text, 14.0, false, ColorRole::Text));
                 }
             }
         }
@@ -321,5 +458,37 @@ fn run() {}
         assert!(roles.contains(&Role::List));
         assert!(roles.contains(&Role::ListItem));
         assert!(roles.contains(&Role::Alert));
+    }
+
+    #[test]
+    fn inline_markdown_parses_bold_italic_code_links_and_utf8_offsets() {
+        let src = "支持 **粗体**、*斜体*、`cargo test` 与 [文档](https://forma.ui) *未闭合";
+        let parsed = parse_inline_markdown(src, 14.0);
+        assert_eq!(parsed.plain, "支持 粗体、斜体、cargo test 与 文档 *未闭合");
+        assert_eq!(parsed.spans.len(), 4);
+        assert_eq!(
+            &parsed.plain[parsed.spans[0].start as usize..parsed.spans[0].end as usize],
+            "粗体"
+        );
+        assert_eq!(parsed.spans[0].weight, 700);
+        assert_eq!(
+            &parsed.plain[parsed.spans[1].start as usize..parsed.spans[1].end as usize],
+            "斜体"
+        );
+        assert!(parsed.spans[1].italic);
+        assert_eq!(
+            &parsed.plain[parsed.spans[2].start as usize..parsed.spans[2].end as usize],
+            "cargo test"
+        );
+        assert!(parsed.spans[2].background.is_some());
+        assert_eq!(
+            &parsed.plain[parsed.spans[3].start as usize..parsed.spans[3].end as usize],
+            "文档"
+        );
+        assert!(parsed.spans[3].underline);
+        assert_eq!(
+            parsed.links,
+            vec![("文档".to_owned(), "https://forma.ui".to_owned())]
+        );
     }
 }

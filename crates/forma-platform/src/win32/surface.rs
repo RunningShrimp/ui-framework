@@ -146,14 +146,18 @@ impl Win32Surface {
 /// 虚拟键码 → 内核键位(仅焦点/编辑所需键)。
 fn map_key(vk: u32) -> Option<NativeKey> {
     match vk {
+        0x08 => Some(NativeKey::Backspace),
         0x09 => Some(NativeKey::Tab),
         0x0D => Some(NativeKey::Enter),
-        0x20 => Some(NativeKey::Space),
         0x1B => Some(NativeKey::Escape),
+        0x20 => Some(NativeKey::Space),
+        0x23 => Some(NativeKey::End),
+        0x24 => Some(NativeKey::Home),
         0x25 => Some(NativeKey::ArrowLeft),
         0x26 => Some(NativeKey::ArrowUp),
         0x27 => Some(NativeKey::ArrowRight),
         0x28 => Some(NativeKey::ArrowDown),
+        0x2E => Some(NativeKey::Delete),
         _ => None,
     }
 }

@@ -1,8 +1,7 @@
 //! 侧滑与底部抽屉面板(ADR-021 Wave 8B):`DrawerSide`、`Drawer`、`SheetDetent`、`BottomSheet`。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::SurfaceRole;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 
@@ -78,7 +77,6 @@ impl Drawer {
     /// 展开为 Scrim 遮罩 + 侧靠 `Role::Dialog` 抽屉面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut header = Element::row(8.0)
             .align(Align::Center)
             .justify(Justify::SpaceBetween)
@@ -97,10 +95,7 @@ impl Drawer {
             .with_gap(10.0)
             .padding(16.0)
             .width(self.width)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 56],
                 blur: 24.0,
@@ -206,7 +201,6 @@ impl BottomSheet {
     /// 展开为带拖拽手柄的底部 `Role::Dialog` 面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let min_h = match self.detent {
             SheetDetent::Peek => 120.0,
             SheetDetent::Half => 220.0,
@@ -238,10 +232,7 @@ impl BottomSheet {
             .padding(14.0)
             .height(min_h)
             .radii([16.0, 16.0, 0.0, 0.0])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 56],
                 blur: 20.0,
