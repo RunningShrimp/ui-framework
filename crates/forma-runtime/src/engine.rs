@@ -1788,6 +1788,12 @@ impl FrameEngine {
         self.pop_overlay().is_some()
     }
 
+    /// 查询指定浮层节点当前是否启用了焦点陷阱。
+    #[must_use]
+    pub fn is_overlay_trapped(&self, node: NodeId) -> bool {
+        self.trapped_overlay_nodes.contains(&node)
+    }
+
     /// 当前活跃浮层数量。
     #[must_use]
     pub fn overlay_count(&self) -> usize {

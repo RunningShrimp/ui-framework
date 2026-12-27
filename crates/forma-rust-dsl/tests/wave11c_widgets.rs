@@ -789,3 +789,50 @@ fn uncontrolled_tabs_skip_spurious_refresh_and_sync_grown_label_count() {
         "growing labels must sync TabsState count so index 3 is selectable"
     );
 }
+
+#[test]
+fn sync_overlays_preserves_drawer_focus_trap_when_tooltip_evicted() {
+    let mut engine = test_engine();
+    let drawer_view: View = Drawer::new("Inspector", "Details")
+        .close_action("d:close")
+        .into();
+    let mut mounted = mount(
+        &mut engine,
+        None,
+        &Element::column(8.0)
+            .push(drawer_view.clone())
+            .push(Tooltip::new("Tip", "Hint").open(true))
+            .into(),
+    )
+    .unwrap();
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    let drawer_node = mounted
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Dialog && s.name == "Inspector")
+        .unwrap()
+        .node;
+    assert_eq!(engine.overlay_count(), 2);
+    assert!(engine.is_overlay_trapped(drawer_node));
+    assert_eq!(engine.active_focus_trap(), Some(drawer_node));
+
+    // Close Tooltip so sync_overlays pops & rebuilds the overlay stack.
+    let next_view: View = Element::column(8.0)
+        .push(drawer_view)
+        .push(Tooltip::new("Tip", "Hint").open(false))
+        .into();
+    forma_rust_dsl::update(&mut engine, &mut mounted, &next_view).unwrap();
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    assert_eq!(engine.overlay_count(), 1);
+    assert!(
+        engine.is_overlay_trapped(drawer_node),
+        "Drawer trap_focus must survive sibling overlay eviction"
+    );
+    assert_eq!(
+        engine.active_focus_trap(),
+        Some(drawer_node),
+        "active_focus_trap must remain bound to Drawer after Tooltip closes"
+    );
+}

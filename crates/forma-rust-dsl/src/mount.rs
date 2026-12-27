@@ -66,15 +66,16 @@ pub fn sync_overlays(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), 
         .filter(|node| mounted.executor.command_id_of(*node).is_some() && !desired.contains(node))
         .collect();
     if !stale.is_empty() {
-        let kept: Vec<OverlayEntry> = engine
+        let kept: Vec<(OverlayEntry, bool)> = engine
             .overlays()
             .iter()
             .copied()
             .filter(|entry| !stale.contains(&entry.node))
+            .map(|entry| (entry, engine.is_overlay_trapped(entry.node)))
             .collect();
         while engine.pop_overlay().is_some() {}
-        for entry in kept {
-            let _ = engine.push_overlay(entry);
+        for (entry, trapped) in kept {
+            let _ = engine.push_overlay_with_trap(entry, trapped);
         }
     }
     let existing: BTreeSet<NodeId> = engine.overlays().iter().map(|e| e.node).collect();
