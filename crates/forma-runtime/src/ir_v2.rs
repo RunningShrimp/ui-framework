@@ -2194,6 +2194,7 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
 pub struct UiCommandExecutorV2 {
     id_to_node: BTreeMap<CommandNodeId, NodeId>,
     node_to_id: NodeTable<CommandNodeId>,
+    node_kinds: BTreeMap<CommandNodeId, NodeKindV2>,
     listeners: NodeTable<Vec<ListenerId>>,
     gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
@@ -2220,6 +2221,7 @@ impl UiCommandExecutorV2 {
         Self {
             id_to_node: BTreeMap::new(),
             node_to_id: NodeTable::new(),
+            node_kinds: BTreeMap::new(),
             listeners: NodeTable::new(),
             gesture_dispatch: NodeTable::new(),
             hit_slop: NodeTable::new(),
@@ -2453,21 +2455,25 @@ impl UiCommandExecutorV2 {
 
         let fallback_root = self.last_root;
         let mut committed_root: Option<CommandNodeId> = None;
+        let mut created_in_batch: BTreeSet<CommandNodeId> = BTreeSet::new();
         for cmd in cmds {
             match cmd {
-                UiCommandV2::CreateNode { id, .. } => {
+                UiCommandV2::CreateNode { id, kind, .. } => {
                     let node = engine.create_node();
                     self.id_to_node.insert(*id, node);
                     self.node_to_id.insert(node, *id);
+                    self.node_kinds.insert(*id, *kind);
+                    created_in_batch.insert(*id);
                 }
                 UiCommandV2::SetModifiers { id, mode, ops } => {
+                    let existed_before = !created_in_batch.contains(id);
                     let node = self.require_node(*id)?;
                     let env = engine.adaptive_environment();
                     let min_hit = env.primary_pointer.min_hit_px();
                     let modifier = Modifier { ops: ops.clone() };
                     let folded =
                         fold_modifiers(node, &modifier, [0.0; 4], min_hit, env.reduced_motion)?;
-                    self.apply_folded_modifiers(engine, node, *mode, folded)?;
+                    self.apply_folded_modifiers(engine, node, *mode, folded, existed_before)?;
                 }
                 UiCommandV2::SetText {
                     id,
@@ -2622,6 +2628,7 @@ impl UiCommandExecutorV2 {
                     self.attach_command_listener(engine, node, *command, *event)?;
                 }
                 UiCommandV2::Commit { root } => {
+                    engine.normalize_selections()?;
                     self.last_root = Some(*root);
                     committed_root = Some(*root);
                 }
@@ -2658,13 +2665,15 @@ impl UiCommandExecutorV2 {
         let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
         let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
         let mut ax_names: BTreeMap<CommandNodeId, String> = BTreeMap::new();
+        let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
+        let mut pending_kinds: BTreeMap<CommandNodeId, NodeKindV2> = BTreeMap::new();
         let mut pending_children: BTreeMap<CommandNodeId, Vec<CommandNodeId>> = BTreeMap::new();
         let env = engine.adaptive_environment();
         let min_hit = env.primary_pointer.min_hit_px();
 
         for cmd in cmds {
             match cmd {
-                UiCommandV2::CreateNode { id, .. } => {
+                UiCommandV2::CreateNode { id, kind, .. } => {
                     if known.contains(id) {
                         return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
                     }
@@ -2677,6 +2686,7 @@ impl UiCommandExecutorV2 {
                         )));
                     }
                     known.insert(*id);
+                    pending_kinds.insert(*id, *kind);
                 }
                 UiCommandV2::SetModifiers { id, mode, ops } => {
                     if !known.contains(id) {
@@ -2717,6 +2727,27 @@ impl UiCommandExecutorV2 {
                         ax_names.insert(*id, name);
                     } else if *mode == ModifierMode::Replace {
                         ax_names.remove(id);
+                    }
+                    let effective_role = folded.ax_role.or_else(|| {
+                        pending_roles.get(id).copied().or_else(|| {
+                            self.id_to_node
+                                .get(id)
+                                .and_then(|&n| engine.ax().role(n).ok())
+                        })
+                    });
+                    if let Some(role) = folded.ax_role {
+                        pending_roles.insert(*id, role);
+                    }
+                    let effective_kind = pending_kinds
+                        .get(id)
+                        .copied()
+                        .or_else(|| self.node_kinds.get(id).copied());
+                    // `DataTable` 在 `Role::Grid` 上合法使用 `MULTISELECTABLE`。
+                    if folded.ax_states_set.intersects(AxStates::MULTISELECTABLE)
+                        && (!matches!(effective_role, Some(Role::List | Role::Grid))
+                            || effective_kind.is_some_and(|k| k != NodeKindV2::View))
+                    {
+                        return Err(invalid_v2("`multiselectable` requires role \"list\""));
                     }
                 }
                 UiCommandV2::SetText {
@@ -2760,6 +2791,8 @@ impl UiCommandExecutorV2 {
                         known.remove(&cur_cmd);
                         active_drags.remove(&cur_cmd);
                         ax_names.remove(&cur_cmd);
+                        pending_roles.remove(&cur_cmd);
+                        pending_kinds.remove(&cur_cmd);
                         if let Some(children) = pending_children.remove(&cur_cmd) {
                             cmd_stack.extend(children);
                         }
@@ -2861,6 +2894,7 @@ impl UiCommandExecutorV2 {
         node: NodeId,
         mode: ModifierMode,
         folded: FoldedNode,
+        existed_before: bool,
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
             self.clear_executor_listeners(engine, node);
@@ -3120,6 +3154,17 @@ impl UiCommandExecutorV2 {
                 .union(folded.ax_states_set)
                 .minus(folded.ax_states_clear);
             let _ = engine.set_ax_states(node, updated);
+            if existed_before
+                && engine.ax().is_registered(node)
+                && matches!(engine.selection_container(node), Ok(Some(_)))
+            {
+                // `fold_modifiers` 已保证 overlapping bit 上 clear 优先于 set。
+                if folded.ax_states_set.intersects(AxStates::SELECTED) {
+                    engine.set_selection(node, true)?;
+                } else if folded.ax_states_clear.intersects(AxStates::SELECTED) {
+                    engine.set_selection(node, false)?;
+                }
+            }
         }
 
         if folded.focus_trap {
@@ -3287,6 +3332,7 @@ impl UiCommandExecutorV2 {
             }
             if let Some(cmd_id) = self.node_to_id.remove(node) {
                 self.id_to_node.remove(&cmd_id);
+                self.node_kinds.remove(&cmd_id);
                 if self.last_root == Some(cmd_id) {
                     self.last_root = None;
                 }
@@ -4747,5 +4793,266 @@ mod tests {
         let leaf = engine.leaf_text(node).unwrap();
         assert_eq!(leaf.font_size, 20.0);
         assert_eq!(leaf.weight, 600);
+    }
+
+    #[test]
+    fn executor_v2_rejects_multiselectable_on_non_list_atomically() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        let btn = CommandNodeId(2);
+        let err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: root,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::SetModifiers {
+                        id: root,
+                        mode: ModifierMode::Replace,
+                        ops: vec![
+                            ModifierOp::AxRole(Role::ListItem),
+                            ModifierOp::AxName("item".into()),
+                            ModifierOp::AxStates {
+                                set: AxStates::MULTISELECTABLE,
+                                clear: AxStates::default(),
+                            },
+                        ],
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`multiselectable` requires role \"list\""),
+            "{err}"
+        );
+        assert_eq!(exec.node_count(), 0);
+
+        // Non-View CreateNode kind is also rejected even with AxRole(Role::List).
+        let err_kind = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: btn,
+                        kind: NodeKindV2::Button,
+                        key: None,
+                    },
+                    UiCommandV2::SetModifiers {
+                        id: btn,
+                        mode: ModifierMode::Replace,
+                        ops: vec![
+                            ModifierOp::AxRole(Role::List),
+                            ModifierOp::AxName("btn".into()),
+                            ModifierOp::AxStates {
+                                set: AxStates::MULTISELECTABLE,
+                                clear: AxStates::default(),
+                            },
+                        ],
+                    },
+                    UiCommandV2::Commit { root: btn },
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            err_kind
+                .to_string()
+                .contains("`multiselectable` requires role \"list\""),
+            "{err_kind}"
+        );
+        assert_eq!(exec.node_count(), 0);
+
+        // Live Role::List View accepts MULTISELECTABLE, then rejects downgrade to Generic with MULTISELECTABLE.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::List),
+                        ModifierOp::AxName("list".into()),
+                    ],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::AxStates {
+                        set: AxStates::MULTISELECTABLE,
+                        clear: AxStates::default(),
+                    }],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert!(
+            engine
+                .is_multiselectable(exec.node_id(root).unwrap())
+                .unwrap()
+        );
+
+        let err_live = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::SetModifiers {
+                        id: root,
+                        mode: ModifierMode::Replace,
+                        ops: vec![
+                            ModifierOp::AxRole(Role::Generic),
+                            ModifierOp::AxName("generic".into()),
+                            ModifierOp::AxStates {
+                                set: AxStates::MULTISELECTABLE,
+                                clear: AxStates::default(),
+                            },
+                        ],
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            err_live
+                .to_string()
+                .contains("`multiselectable` requires role \"list\""),
+            "{err_live}"
+        );
+        assert_eq!(
+            engine.ax().role(exec.node_id(root).unwrap()).unwrap(),
+            Role::List
+        );
+    }
+
+    #[test]
+    fn executor_v2_normalizes_and_switches_single_select_list_items() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let list = CommandNodeId(1);
+        let a = CommandNodeId(2);
+        let b = CommandNodeId(3);
+
+        // Initial commit with two selected items in a single-select list keeps only the first.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: list,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: list,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::List),
+                        ModifierOp::AxName("items".into()),
+                    ],
+                },
+                UiCommandV2::CreateNode {
+                    id: a,
+                    kind: NodeKindV2::View,
+                    key: Some("a".into()),
+                },
+                UiCommandV2::SetModifiers {
+                    id: a,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::ListItem),
+                        ModifierOp::AxName("A".into()),
+                        ModifierOp::AxStates {
+                            set: AxStates::SELECTED,
+                            clear: AxStates::default(),
+                        },
+                    ],
+                },
+                UiCommandV2::CreateNode {
+                    id: b,
+                    kind: NodeKindV2::View,
+                    key: Some("b".into()),
+                },
+                UiCommandV2::SetModifiers {
+                    id: b,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::ListItem),
+                        ModifierOp::AxName("B".into()),
+                        ModifierOp::AxStates {
+                            set: AxStates::SELECTED,
+                            clear: AxStates::default(),
+                        },
+                    ],
+                },
+                UiCommandV2::InsertChild {
+                    parent: list,
+                    child: a,
+                    index: None,
+                },
+                UiCommandV2::InsertChild {
+                    parent: list,
+                    child: b,
+                    index: None,
+                },
+                UiCommandV2::Commit { root: list },
+            ],
+        )
+        .unwrap();
+        let list_node = exec.node_id(list).unwrap();
+        let a_node = exec.node_id(a).unwrap();
+        let b_node = exec.node_id(b).unwrap();
+        assert_eq!(engine.selection(list_node).unwrap(), vec![a_node]);
+
+        // Selecting existing item B in single-select mode clears A.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: b,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::AxStates {
+                        set: AxStates::SELECTED,
+                        clear: AxStates::default(),
+                    }],
+                },
+                UiCommandV2::Commit { root: list },
+            ],
+        )
+        .unwrap();
+        assert_eq!(engine.selection(list_node).unwrap(), vec![b_node]);
+
+        // Overlapping set+clear SELECTED respects clear-wins precedence.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: b,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::AxStates {
+                        set: AxStates::SELECTED,
+                        clear: AxStates::SELECTED,
+                    }],
+                },
+                UiCommandV2::Commit { root: list },
+            ],
+        )
+        .unwrap();
+        assert!(engine.selection(list_node).unwrap().is_empty());
     }
 }

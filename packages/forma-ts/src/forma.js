@@ -898,21 +898,36 @@
     return last;
   }
 
-  function bindOrUpdateTrigger(handle, fn) {
+  function createTx() {
+    return { commits: [] };
+  }
+
+  function commitTx(tx) {
+    for (let i = 0; i < tx.commits.length; i += 1) {
+      tx.commits[i]();
+    }
+  }
+
+  function bindOrUpdateTrigger(handle, fn, tx) {
     if (typeof fn !== "function") {
       const stale = nodeTriggerIds.get(handle);
       if (stale !== undefined) {
-        nodeTriggerIds.delete(handle);
-        callbackHandlers.delete(stale);
+        tx.commits.push(function () {
+          nodeTriggerIds.delete(handle);
+          callbackHandlers.delete(stale);
+        });
       }
       return null;
     }
     let cbId = nodeTriggerIds.get(handle);
-    if (cbId === undefined) {
+    const isNew = cbId === undefined;
+    if (isNew) {
       cbId = nextCallbackId++;
-      nodeTriggerIds.set(handle, cbId);
     }
-    callbackHandlers.set(cbId, fn);
+    tx.commits.push(function () {
+      if (isNew) nodeTriggerIds.set(handle, cbId);
+      callbackHandlers.set(cbId, fn);
+    });
     return cbId;
   }
 
@@ -941,27 +956,36 @@
     }
   }
 
-  function resolveModifierBindings(handle, modifier, outOps) {
+  function stageClearNodeModifierBindings(handle, tx) {
+    tx.commits.push(function () {
+      clearNodeModifierBindings(handle);
+    });
+  }
+
+  function resolveModifierBindings(handle, modifier, outOps, tx) {
     if (!(modifier instanceof Modifier) || modifier._bindings.length === 0) return;
     const modCbs = [];
     const modDrags = [];
     const cmdKeys = [];
     const scKeys = [];
+    const pendingCallbacks = [];
+    const pendingCommands = [];
+    const pendingShortcuts = [];
     for (let i = 0; i < modifier._bindings.length; i += 1) {
       const b = modifier._bindings[i];
       if (b.kind === "callback") {
         const cbId = nextCallbackId++;
-        callbackHandlers.set(cbId, b.fn);
+        pendingCallbacks.push([cbId, b.fn]);
         modCbs.push(cbId);
         outOps.push({ op: "BindCallback", event: b.event, id: cbId });
       } else if (b.kind === "gesture") {
         const cbId = nextCallbackId++;
-        callbackHandlers.set(cbId, b.fn);
+        pendingCallbacks.push([cbId, b.fn]);
         modCbs.push(cbId);
         outOps.push(normalizeGestureOp(b.spec, cbId));
       } else if (b.kind === "drag") {
         const cbId = nextCallbackId++;
-        callbackHandlers.set(cbId, b.fn);
+        pendingCallbacks.push([cbId, b.fn]);
         modCbs.push(cbId);
         modDrags.push(b.fn);
         outOps.push({
@@ -973,18 +997,29 @@
         });
       } else if (b.kind === "command") {
         const ck = commandMapKey(b.id);
-        registerScopedHandler(commandHandlers, ck, handle, b.fn);
+        pendingCommands.push([ck, b.fn]);
         cmdKeys.push(ck);
       } else if (b.kind === "shortcut") {
         const sk = commandMapKey(b.id);
-        registerScopedHandler(shortcutHandlers, sk, handle, b.fn);
+        pendingShortcuts.push([sk, b.fn]);
         scKeys.push(sk);
       }
     }
-    if (modCbs.length > 0) nodeModifierCallbackIds.set(handle, modCbs);
-    if (modDrags.length > 0) modifierDragHandlers.set(handle, modDrags);
-    if (cmdKeys.length > 0) nodeCommandKeys.set(handle, cmdKeys);
-    if (scKeys.length > 0) nodeShortcutKeys.set(handle, scKeys);
+    tx.commits.push(function () {
+      for (let i = 0; i < pendingCallbacks.length; i += 1) {
+        callbackHandlers.set(pendingCallbacks[i][0], pendingCallbacks[i][1]);
+      }
+      for (let i = 0; i < pendingCommands.length; i += 1) {
+        registerScopedHandler(commandHandlers, pendingCommands[i][0], handle, pendingCommands[i][1]);
+      }
+      for (let i = 0; i < pendingShortcuts.length; i += 1) {
+        registerScopedHandler(shortcutHandlers, pendingShortcuts[i][0], handle, pendingShortcuts[i][1]);
+      }
+      if (modCbs.length > 0) nodeModifierCallbackIds.set(handle, modCbs);
+      if (modDrags.length > 0) modifierDragHandlers.set(handle, modDrags);
+      if (cmdKeys.length > 0) nodeCommandKeys.set(handle, cmdKeys);
+      if (scKeys.length > 0) nodeShortcutKeys.set(handle, scKeys);
+    });
   }
 
   function cleanupSubtreeHandlers(tree) {
@@ -999,6 +1034,25 @@
     overlayCloseHandlers.delete(h);
     for (let i = 0; i < tree.children.length; i += 1) {
       cleanupSubtreeHandlers(tree.children[i]);
+    }
+  }
+
+  function stageCleanupSubtreeHandlers(tree, tx) {
+    const h = tree.handle;
+    const triggerId = nodeTriggerIds.get(h);
+    if (triggerId !== undefined) {
+      tx.commits.push(function () {
+        nodeTriggerIds.delete(h);
+        callbackHandlers.delete(triggerId);
+      });
+    }
+    stageClearNodeModifierBindings(h, tx);
+    tx.commits.push(function () {
+      dragHandlers.delete(h);
+      overlayCloseHandlers.delete(h);
+    });
+    for (let i = 0; i < tree.children.length; i += 1) {
+      stageCleanupSubtreeHandlers(tree.children[i], tx);
     }
   }
 
@@ -1262,7 +1316,7 @@
     return { set: setBits, clear: clearBits };
   }
 
-  function buildCreateModifiers(handle, vnode) {
+  function buildCreateModifiers(handle, vnode, tx) {
     const p = vnode.props || {};
     const ops = [];
 
@@ -1406,41 +1460,42 @@
       ops.push({ op: "AxStates", set: axStateBits.set, clear: axStateBits.clear });
     }
 
-    clearNodeModifierBindings(handle);
+    // 事务暂存:仅在 flushBatch 成功后才提交到全局 handler map 与 tree,防止 Rust 拒绝后 JS 状态分叉。
+    stageClearNodeModifierBindings(handle, tx);
     if (p.modifier instanceof Modifier) {
       const modOps = p.modifier._ops;
       for (let i = 0; i < modOps.length; i += 1) {
         ops.push(modOps[i]);
       }
-      resolveModifierBindings(handle, p.modifier, ops);
+      resolveModifierBindings(handle, p.modifier, ops, tx);
     }
 
-    const triggerId = bindOrUpdateTrigger(handle, p.onTrigger);
+    const triggerId = bindOrUpdateTrigger(handle, p.onTrigger, tx);
     if (triggerId !== null) {
       ops.push({ op: "BindCallback", event: IR.CALLBACK_EVENT.Click, id: triggerId });
     }
 
     if (typeof p.onDrag === "function") {
-      dragHandlers.set(handle, p.onDrag);
+      tx.commits.push(function () { dragHandlers.set(handle, p.onDrag); });
     } else {
-      dragHandlers.delete(handle);
+      tx.commits.push(function () { dragHandlers.delete(handle); });
     }
     if (typeof p.onOverlayClose === "function") {
-      overlayCloseHandlers.set(handle, p.onOverlayClose);
+      tx.commits.push(function () { overlayCloseHandlers.set(handle, p.onOverlayClose); });
     } else {
-      overlayCloseHandlers.delete(handle);
+      tx.commits.push(function () { overlayCloseHandlers.delete(handle); });
     }
 
     return ops;
   }
 
-  function emitCreateSubtree(batch, vnode) {
+  function emitCreateSubtree(batch, vnode, tx) {
     const handle = nextNodeId++;
     const p = vnode.props || {};
     const key = p.key != null ? String(p.key) : null;
     const kindByte = resolveEnum(NODE_KIND_MAP, vnode.kind, "node kind");
     batch.createNode(handle, kindByte, key);
-    batch.setModifiers(handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(handle, vnode));
+    batch.setModifiers(handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(handle, vnode, tx));
     if (vnode.kind === "text") {
       batch.setText(
         handle,
@@ -1460,15 +1515,15 @@
     }
     const children = [];
     for (let i = 0; i < vnode.children.length; i += 1) {
-      const child = emitCreateSubtree(batch, vnode.children[i]);
+      const child = emitCreateSubtree(batch, vnode.children[i], tx);
       batch.insertChild(handle, child.handle, null);
       children.push(child);
     }
     return { vnode, handle, children };
   }
 
-  function emitRemoveSubtree(batch, tree) {
-    cleanupSubtreeHandlers(tree);
+  function emitRemoveSubtree(batch, tree, tx) {
+    stageCleanupSubtreeHandlers(tree, tx);
     if (tree.vnode.kind === "overlay") {
       batch.overlayClose(tree.handle);
     }
@@ -1492,31 +1547,31 @@
     return true;
   }
 
-  function emitPatchChildrenByIndex(batch, parentHandle, oldKids, newKids) {
+  function emitPatchChildrenByIndex(batch, parentHandle, oldKids, newKids, tx) {
     const next = [];
     const common = Math.min(oldKids.length, newKids.length);
     for (let i = 0; i < common; i += 1) {
       if (oldKids[i].vnode.kind === newKids[i].kind) {
-        next.push(emitPatchNode(batch, oldKids[i], newKids[i]));
+        next.push(emitPatchNode(batch, oldKids[i], newKids[i], tx));
       } else {
-        emitRemoveSubtree(batch, oldKids[i]);
-        const child = emitCreateSubtree(batch, newKids[i]);
+        emitRemoveSubtree(batch, oldKids[i], tx);
+        const child = emitCreateSubtree(batch, newKids[i], tx);
         batch.insertChild(parentHandle, child.handle, i);
         next.push(child);
       }
     }
     for (let j = common; j < oldKids.length; j += 1) {
-      emitRemoveSubtree(batch, oldKids[j]);
+      emitRemoveSubtree(batch, oldKids[j], tx);
     }
     for (let k = oldKids.length; k < newKids.length; k += 1) {
-      const child = emitCreateSubtree(batch, newKids[k]);
+      const child = emitCreateSubtree(batch, newKids[k], tx);
       batch.insertChild(parentHandle, child.handle, k);
       next.push(child);
     }
     return next;
   }
 
-  function emitPatchChildrenKeyed(batch, parentHandle, oldKids, newKids) {
+  function emitPatchChildrenKeyed(batch, parentHandle, oldKids, newKids, tx) {
     const byKey = new Map();
     for (let a = 0; a < oldKids.length; a += 1) {
       byKey.set(childKey(oldKids[a].vnode), oldKids[a]);
@@ -1530,22 +1585,22 @@
         byKey.delete(key);
         if (tree.vnode.kind === newKids[b].kind) {
           kept.add(tree.handle);
-          next.push(emitPatchNode(batch, tree, newKids[b]));
+          next.push(emitPatchNode(batch, tree, newKids[b], tx));
         } else {
-          emitRemoveSubtree(batch, tree);
-          const created = emitCreateSubtree(batch, newKids[b]);
+          emitRemoveSubtree(batch, tree, tx);
+          const created = emitCreateSubtree(batch, newKids[b], tx);
           batch.insertChild(parentHandle, created.handle, null);
           next.push(created);
         }
       } else {
-        const created = emitCreateSubtree(batch, newKids[b]);
+        const created = emitCreateSubtree(batch, newKids[b], tx);
         batch.insertChild(parentHandle, created.handle, null);
         next.push(created);
       }
     }
     for (let c = 0; c < oldKids.length; c += 1) {
       if (!kept.has(oldKids[c].handle)) {
-        emitRemoveSubtree(batch, oldKids[c]);
+        emitRemoveSubtree(batch, oldKids[c], tx);
       }
     }
     const current = [];
@@ -1563,12 +1618,12 @@
     return next;
   }
 
-  function emitPatchNode(batch, tree, vnode) {
+  function emitPatchNode(batch, tree, vnode, tx) {
     if (tree.vnode.kind !== vnode.kind) {
       throw new Error("cannot change node kind at runtime");
     }
     const p = vnode.props || {};
-    batch.setModifiers(tree.handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(tree.handle, vnode));
+    batch.setModifiers(tree.handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(tree.handle, vnode, tx));
     if (vnode.kind === "text") {
       batch.setText(
         tree.handle,
@@ -1584,34 +1639,43 @@
       newKids.length > 0 &&
       allKeyedUnique(oldKids.map(function (kid) { return kid.vnode; })) &&
       allKeyedUnique(newKids);
-    tree.children = keyed
-      ? emitPatchChildrenKeyed(batch, tree.handle, oldKids, newKids)
-      : emitPatchChildrenByIndex(batch, tree.handle, oldKids, newKids);
-    tree.vnode = vnode;
+    const nextChildren = keyed
+      ? emitPatchChildrenKeyed(batch, tree.handle, oldKids, newKids, tx)
+      : emitPatchChildrenByIndex(batch, tree.handle, oldKids, newKids, tx);
+    tx.commits.push(function () {
+      tree.children = nextChildren;
+      tree.vnode = vnode;
+    });
     return tree;
   }
 
   function mount(vnode, parent) {
+    const tx = createTx();
     const batch = new IR.FuicV2Batch();
-    const tree = emitCreateSubtree(batch, vnode);
+    const tree = emitCreateSubtree(batch, vnode, tx);
     if (parent != null && parent > 0) {
       batch.insertChild(parent, tree.handle, null);
     }
     batch.commit(tree.handle);
     flushBatch(batch);
+    commitTx(tx);
     return {
       root: tree.handle,
       patch: function (next) {
+        const patchTx = createTx();
         const patchBatch = new IR.FuicV2Batch();
-        const updated = emitPatchNode(patchBatch, tree, next);
+        const updated = emitPatchNode(patchBatch, tree, next, patchTx);
         patchBatch.commit(updated.handle);
         flushBatch(patchBatch);
+        commitTx(patchTx);
         return updated.handle;
       },
       unmount: function () {
+        const rmTx = createTx();
         const rmBatch = new IR.FuicV2Batch();
-        emitRemoveSubtree(rmBatch, tree);
+        emitRemoveSubtree(rmBatch, tree, rmTx);
         flushBatch(rmBatch);
+        commitTx(rmTx);
       },
     };
   }
@@ -1649,20 +1713,25 @@
             effect(function () {
               // 首帧与后续更新均在同一 effect 内单次执行 render(消除 defineView 双重渲染)。
               const nextVnode = def.render(vm);
+              const tx = createTx();
               const batch = new IR.FuicV2Batch();
               if (!mounted) {
-                tree = emitCreateSubtree(batch, nextVnode);
+                const nextTree = emitCreateSubtree(batch, nextVnode, tx);
                 if (parent != null && parent > 0) {
-                  batch.insertChild(parent, tree.handle, null);
+                  batch.insertChild(parent, nextTree.handle, null);
                 }
-                batch.commit(tree.handle);
+                batch.commit(nextTree.handle);
                 flushBatch(batch);
+                commitTx(tx);
+                tree = nextTree;
                 mounted = true;
                 rootHandle = tree.handle;
               } else {
-                tree = emitPatchNode(batch, tree, nextVnode);
-                batch.commit(tree.handle);
+                const nextTree = emitPatchNode(batch, tree, nextVnode, tx);
+                batch.commit(nextTree.handle);
                 flushBatch(batch);
+                commitTx(tx);
+                tree = nextTree;
               }
             });
             return dispose;
@@ -1684,10 +1753,13 @@
       },
       update: function () {
         if (!mounted || !tree) throw new Error("defineView.mount() first");
+        const tx = createTx();
         const batch = new IR.FuicV2Batch();
-        tree = emitPatchNode(batch, tree, def.render(vm));
-        batch.commit(tree.handle);
+        const nextTree = emitPatchNode(batch, tree, def.render(vm), tx);
+        batch.commit(nextTree.handle);
         flushBatch(batch);
+        commitTx(tx);
+        tree = nextTree;
       },
       unmount: function () {
         if (disposeView) {
@@ -1695,9 +1767,11 @@
           disposeView = null;
         }
         if (mounted && tree) {
+          const tx = createTx();
           const batch = new IR.FuicV2Batch();
-          emitRemoveSubtree(batch, tree);
+          emitRemoveSubtree(batch, tree, tx);
           flushBatch(batch);
+          commitTx(tx);
           tree = null;
           mounted = false;
         }

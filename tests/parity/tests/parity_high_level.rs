@@ -119,7 +119,7 @@ fn parity_dynamic_button_label_updates_text_and_ax_name() {
         named_preorder(&rs, mounted.root)
     );
 
-    // Trigger button via keyboard Tab + Enter -> ActionId invokes onTrigger directly!
+    // Trigger button via keyboard Tab + Enter -> CommandId invokes onTrigger directly!
     ts.tick_with_inputs(&[key_input(Key::Tab), key_input(Key::Enter)])
         .unwrap();
     assert_eq!(ts.dispatch_actions().unwrap(), 1);

@@ -15,7 +15,7 @@ use forma_design::{
 };
 use forma_kernel::{
     ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
-    MAX_REACTIVE_DEPTH, NodeId, Owner, PixelBuffer, ReactiveGraph, Rect, Role, Signal, Stroke,
+    MAX_REACTIVE_DEPTH, NodeId, Owner, PixelBuffer, ReactiveGraph, Rect, Signal, Stroke,
     SurfaceRole,
 };
 use forma_layout::Size;
@@ -558,8 +558,6 @@ struct ModifierPostHook {
     surface: Option<SurfaceRole>,
     has_corner_radius: bool,
     has_border: bool,
-    selected_update: Option<bool>,
-    existed_before: bool,
 }
 
 struct TextPostHook {
@@ -652,19 +650,10 @@ impl BridgeState {
     /// 解码并执行二进制 `FUIC` v2 批次(`ArrayBuffer` 单通道传输)。
     pub fn submit_batch(&mut self, bytes: &[u8]) -> Result<CommandNodeId, FormaError> {
         let mut commands = decode_batch_v2(bytes)?;
-        self.validate_multiselectable(&commands)?;
 
         let mut hooks = Vec::new();
         let mut text_hooks = Vec::new();
         let mut created_kinds = Vec::new();
-        let mut has_commit = false;
-        let created_ids: BTreeSet<CommandNodeId> = commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                UiCommandV2::CreateNode { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
 
         // 在执行前补齐语义角色默认回退色(优先使用当前 resolved_tokens,避免暗色/高对比主题泄漏 DefaultPack)。
         let resolved_palette = self
@@ -682,32 +671,20 @@ impl BridgeState {
                     let mut surface = None;
                     let mut has_corner_radius = false;
                     let mut has_border = false;
-                    let mut selected_update = None;
                     for op in ops.iter() {
                         match op {
                             ModifierOp::Surface(role) => surface = Some(*role),
                             ModifierOp::CornerRadius(_) => has_corner_radius = true,
                             ModifierOp::Border(_) => has_border = true,
-                            ModifierOp::AxStates { set, clear } => {
-                                if set.intersects(AxStates::SELECTED) {
-                                    selected_update = Some(true);
-                                } else if clear.intersects(AxStates::SELECTED) {
-                                    selected_update = Some(false);
-                                }
-                            }
                             _ => {}
                         }
                     }
-                    let existed_before =
-                        !created_ids.contains(id) && self.executor.node_id(*id).is_some();
                     hooks.push(ModifierPostHook {
                         id: *id,
                         mode: *mode,
                         surface,
                         has_corner_radius,
                         has_border,
-                        selected_update,
-                        existed_before,
                     });
                 }
                 UiCommandV2::SetText {
@@ -722,9 +699,6 @@ impl BridgeState {
                         role_discriminant: *role_discriminant,
                         multiline: *multiline,
                     });
-                }
-                UiCommandV2::Commit { .. } => {
-                    has_commit = true;
                 }
                 _ => {}
             }
@@ -777,12 +751,6 @@ impl BridgeState {
                 let design_role = design_surface_role(surface_role);
                 let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
                 self.engine.bind_surface_material(node, Some(material));
-            }
-            if hook.existed_before
-                && let Some(selected) = hook.selected_update
-                && matches!(self.engine.selection_container(node), Ok(Some(_)))
-            {
-                self.engine.set_selection(node, selected)?;
             }
         }
 
@@ -854,48 +822,11 @@ impl BridgeState {
             self.engine.set_leaf_multiline(node, text_hook.multiline);
         }
 
-        if has_commit {
-            self.engine.normalize_selections()?;
-        }
         self.root = self
             .executor
             .root_command_id()
             .and_then(|id| self.executor.node_id(id));
         Ok(root_cmd_id)
-    }
-
-    fn validate_multiselectable(&self, commands: &[UiCommandV2]) -> Result<(), FormaError> {
-        let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
-        for cmd in commands {
-            if let UiCommandV2::SetModifiers { id, ops, .. } = cmd {
-                let mut sets_multiselectable = false;
-                let mut effective_role = pending_roles.get(id).copied().or_else(|| {
-                    self.executor
-                        .node_id(*id)
-                        .and_then(|n| self.engine.ax().role(n).ok())
-                });
-                for op in ops {
-                    match op {
-                        ModifierOp::AxRole(role) => {
-                            effective_role = Some(*role);
-                            pending_roles.insert(*id, *role);
-                        }
-                        ModifierOp::AxStates { set, .. }
-                            if set.intersects(AxStates::MULTISELECTABLE) =>
-                        {
-                            sets_multiselectable = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if sets_multiselectable && effective_role != Some(Role::List) {
-                    return Err(FormaError::InvalidOperation {
-                        reason: "`multiselectable` requires role \"list\"".to_owned(),
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 
     /// 排干已触发的 `FUEV` v2 事件并编码为字节帧。
@@ -1547,7 +1478,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use forma_kernel::{AxStates, EventType};
+    use forma_kernel::{AxStates, EventType, Role};
     use forma_layout::{Dimension, Point};
     use forma_runtime::ir_schema::NodeKindV2;
 
