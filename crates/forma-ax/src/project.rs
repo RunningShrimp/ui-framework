@@ -1,24 +1,34 @@
-//! 多协议动作投影:从单一 [`UiActionRegistry`] 生成 MCP / WebMCP / HMAF / AppFunctions / App Intents。
+//! 多协议动作投影:从单一 [`CommandRegistry`] / [`UiActionRegistry`] 生成 MCP / WebMCP / HMAF / AppFunctions / App Intents。
 
-use forma_kernel::RiskTier;
+use forma_kernel::command::CommandRegistry;
+use forma_kernel::{AgentToolSpec, RiskTier};
 use serde_json::{Value, json};
 
 use crate::actions::UiActionRegistry;
 
+/// 从 [`CommandRegistry`] 投影为 MCP `tools/list` 兼容 JSON 对象。
+#[must_use]
+pub fn project_mcp_tools_for_commands(commands: &CommandRegistry) -> Value {
+    project_mcp_tools_specs(&commands.project_agent_tools())
+}
+
 /// 投影为 MCP `tools/list` 兼容 JSON 数组。
 #[must_use]
 pub fn project_mcp_tools(registry: &UiActionRegistry) -> Value {
-    let tools: Vec<Value> = registry
-        .catalog()
-        .into_iter()
-        .map(|(name, description, risk)| {
+    project_mcp_tools_for_commands(registry.commands())
+}
+
+fn project_mcp_tools_specs(specs: &[AgentToolSpec]) -> Value {
+    let tools: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
             json!({
-                "name": name,
-                "description": description,
+                "name": spec.name,
+                "description": spec.description,
                 "inputSchema": { "type": "object", "properties": {} },
                 "annotations": {
-                    "readOnlyHint": risk == RiskTier::ReadOnly,
-                    "destructiveHint": risk.requires_hitl(),
+                    "readOnlyHint": spec.risk_tier == RiskTier::ReadOnly,
+                    "destructiveHint": spec.risk_tier.requires_hitl(),
                 }
             })
         })
@@ -26,18 +36,28 @@ pub fn project_mcp_tools(registry: &UiActionRegistry) -> Value {
     json!({ "tools": tools })
 }
 
+/// 从 [`CommandRegistry`] 投影为 W3C WebMCP 注册脚本(`navigator.modelContext.registerTool(...)`)。
+#[must_use]
+pub fn project_webmcp_script_for_commands(commands: &CommandRegistry) -> String {
+    project_webmcp_script_specs(&commands.project_agent_tools())
+}
+
 /// 投影为 W3C WebMCP 注册脚本(`navigator.modelContext.registerTool(...)`)。
 #[must_use]
 pub fn project_webmcp_script(registry: &UiActionRegistry) -> String {
+    project_webmcp_script_for_commands(registry.commands())
+}
+
+fn project_webmcp_script_specs(specs: &[AgentToolSpec]) -> String {
     let mut out = String::new();
-    for (name, description, risk) in registry.catalog() {
+    for spec in specs {
         let entry = json!({
-            "name": name,
-            "description": description,
+            "name": spec.name,
+            "description": spec.description,
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": {
-                "readOnlyHint": risk == RiskTier::ReadOnly,
-                "destructiveHint": risk.requires_hitl(),
+                "readOnlyHint": spec.risk_tier == RiskTier::ReadOnly,
+                "destructiveHint": spec.risk_tier.requires_hitl(),
             }
         });
         let encoded = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_owned());
@@ -48,20 +68,32 @@ pub fn project_webmcp_script(registry: &UiActionRegistry) -> String {
     out
 }
 
+/// 从 [`CommandRegistry`] 投影为鸿蒙 NEXT HMAF `insight_intent.json` 声明清单。
+#[must_use]
+pub fn project_harmony_hmaf_intents_for_commands(
+    commands: &CommandRegistry,
+    bundle_name: &str,
+) -> Value {
+    project_harmony_hmaf_intents_specs(&commands.project_agent_tools(), bundle_name)
+}
+
 /// 投影为鸿蒙 NEXT HMAF `insight_intent.json` 声明清单。
 #[must_use]
 pub fn project_harmony_hmaf_intents(registry: &UiActionRegistry, bundle_name: &str) -> Value {
-    let intents: Vec<Value> = registry
-        .catalog()
-        .into_iter()
-        .map(|(name, description, risk)| {
+    project_harmony_hmaf_intents_for_commands(registry.commands(), bundle_name)
+}
+
+fn project_harmony_hmaf_intents_specs(specs: &[AgentToolSpec], bundle_name: &str) -> Value {
+    let intents: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
             json!({
-                "intentName": name,
+                "intentName": spec.name,
                 "domain": "FormaUI",
                 "intentVersion": "1.0.0",
-                "displayName": description,
+                "displayName": spec.description,
                 "srcEntry": format!("{bundle_name}/entry"),
-                "requiresUserConfirmation": risk.requires_hitl(),
+                "requiresUserConfirmation": spec.risk_tier.requires_hitl(),
             })
         })
         .collect();
@@ -71,19 +103,31 @@ pub fn project_harmony_hmaf_intents(registry: &UiActionRegistry, bundle_name: &s
     })
 }
 
+/// 从 [`CommandRegistry`] 投影为 Android AppFunctions 元数据 JSON。
+#[must_use]
+pub fn project_android_app_functions_for_commands(
+    commands: &CommandRegistry,
+    package_name: &str,
+) -> Value {
+    project_android_app_functions_specs(&commands.project_agent_tools(), package_name)
+}
+
 /// 投影为 Android AppFunctions 元数据 JSON。
 #[must_use]
 pub fn project_android_app_functions(registry: &UiActionRegistry, package_name: &str) -> Value {
-    let functions: Vec<Value> = registry
-        .catalog()
-        .into_iter()
-        .map(|(name, description, risk)| {
+    project_android_app_functions_for_commands(registry.commands(), package_name)
+}
+
+fn project_android_app_functions_specs(specs: &[AgentToolSpec], package_name: &str) -> Value {
+    let functions: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
             json!({
-                "functionId": format!("{package_name}.{name}"),
-                "description": description,
-                "isEnabledByDefault": !risk.requires_hitl(),
+                "functionId": format!("{package_name}.{}", spec.name),
+                "description": spec.description,
+                "isEnabledByDefault": !spec.risk_tier.requires_hitl(),
                 "parameters": [],
-                "riskTier": risk_label(risk),
+                "riskTier": risk_label(spec.risk_tier),
             })
         })
         .collect();
@@ -93,20 +137,29 @@ pub fn project_android_app_functions(registry: &UiActionRegistry, package_name: 
     })
 }
 
+/// 从 [`CommandRegistry`] 投影为 Apple App Intents 清单 JSON。
+#[must_use]
+pub fn project_apple_app_intents_for_commands(commands: &CommandRegistry, app_name: &str) -> Value {
+    project_apple_app_intents_specs(&commands.project_agent_tools(), app_name)
+}
+
 /// 投影为 Apple App Intents 清单 JSON。
 #[must_use]
 pub fn project_apple_app_intents(registry: &UiActionRegistry, app_name: &str) -> Value {
-    let intents: Vec<Value> = registry
-        .catalog()
-        .into_iter()
-        .map(|(name, description, risk)| {
+    project_apple_app_intents_for_commands(registry.commands(), app_name)
+}
+
+fn project_apple_app_intents_specs(specs: &[AgentToolSpec], app_name: &str) -> Value {
+    let intents: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
             json!({
-                "identifier": format!("{app_name}.{name}"),
-                "title": name,
-                "description": description,
+                "identifier": format!("{app_name}.{}", spec.name),
+                "title": spec.name,
+                "description": spec.description,
                 "openAppWhenRun": false,
-                "requiresConfirmation": risk.requires_hitl(),
-                "isReadOnly": risk == RiskTier::ReadOnly,
+                "requiresConfirmation": spec.risk_tier.requires_hitl(),
+                "isReadOnly": spec.risk_tier == RiskTier::ReadOnly,
             })
         })
         .collect();
@@ -191,6 +244,22 @@ mod tests {
             apple_intents.iter().find(|i| i["title"] == "wipe").unwrap()["requiresConfirmation"]
                 .as_bool()
                 .unwrap()
+        );
+
+        let commands = reg.commands();
+        assert_eq!(project_mcp_tools_for_commands(commands), mcp);
+        assert_eq!(project_webmcp_script_for_commands(commands), webmcp);
+        assert_eq!(
+            project_harmony_hmaf_intents_for_commands(commands, "com.forma.app"),
+            hmaf
+        );
+        assert_eq!(
+            project_android_app_functions_for_commands(commands, "com.forma.app"),
+            android
+        );
+        assert_eq!(
+            project_apple_app_intents_for_commands(commands, "FormaApp"),
+            apple
         );
     }
 }

@@ -245,8 +245,8 @@ pub const EI_STATUS_TABLE: &[EiStatus] = &[
     },
     EiStatus {
         invariant: "EI-07",
-        state: EiState::Exempted,
-        evidence: "no form default-submit concept (M5 :23, AX-M15 :140); destructive runtime guard E-M6 landed",
+        state: EiState::Implemented,
+        evidence: "CommandRegistry::invoke_with_ledger (HitlLedger::redeem), Modifier EI-07 shortcut guard, AutoForm destructive confirm, and genui A2uiHitlRule",
     },
 ];
 
@@ -403,6 +403,16 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
                 ),
             });
         }
+    }
+
+    // EI-08:手势绑定缺少键盘/无障碍动作替代。
+    for node in engine.gestures_missing_a11y_fallback() {
+        report.violations.push(ErgonomicsViolation {
+            invariant: "EI-08",
+            node,
+            message: "Gesture binding lacks GestureA11yFallback keyboard/action alternative"
+                .to_owned(),
+        });
     }
 
     report
@@ -656,7 +666,18 @@ mod tests {
         );
         assert!(
             json.contains("\"exempted\""),
-            "EI-06/07 必须标 exempted: {json}"
+            "EI-06 必须标 exempted: {json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let ei07 = parsed["ei_status"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["invariant"] == "EI-07")
+            .unwrap();
+        assert_eq!(
+            ei07["state"], "implemented",
+            "EI-07 必须标 implemented: {json}"
         );
     }
 
@@ -749,5 +770,57 @@ mod tests {
         let (mut plain_engine, _text) = engine_with_text(14.0, [0, 0, 0, 255]);
         let fresh = plain_engine.create_node();
         assert!(text_contrast(&plain_engine, fresh).is_none());
+    }
+
+    #[test]
+    fn ei_status_table_marks_ei07_implemented() {
+        assert_eq!(
+            EI_STATUS_TABLE
+                .iter()
+                .find(|s| s.invariant == "EI-07")
+                .unwrap()
+                .state,
+            EiState::Implemented
+        );
+    }
+
+    #[test]
+    fn audit_flags_drag_gesture_missing_a11y_fallback_as_ei08() {
+        use forma_runtime::{Gesture, GestureAxis, GestureBinding};
+
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let drag_node = engine.create_node();
+        engine
+            .insert_child(root, drag_node, forma_kernel::InsertPos::Append)
+            .unwrap();
+        engine.register_ax(root, Role::Generic, "Root").unwrap();
+        engine
+            .register_ax(drag_node, Role::Button, "Draggable")
+            .unwrap();
+        engine.register_gesture(
+            drag_node,
+            GestureBinding {
+                gesture: Gesture::Drag {
+                    axis: GestureAxis::Horizontal,
+                    threshold_dp: None,
+                },
+                fallback: None,
+            },
+        );
+        let graph = ReactiveGraph::new();
+        engine.tick(&graph, root).unwrap();
+
+        let report = audit(&engine);
+        assert!(
+            report
+                .violations
+                .iter()
+                .any(|v| v.invariant == "EI-08" && v.node == drag_node),
+            "drag node without GestureA11yFallback must violate EI-08: {report:?}"
+        );
     }
 }
