@@ -111,12 +111,12 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "new",
-        summary: "new          Scaffold a starter FormaUI app (forma new <name> [--dir <path>])",
+        summary: "new          Scaffold a starter FormaUI app (--template, --with-ts, --dir)",
         handler: cmd_new,
     },
     CommandSpec {
         name: "test",
-        summary: "test         Run headless semantic + EI-01..08 + APCA audit (--story, --json)",
+        summary: "test         Run headless semantic + EI-01..08 audit (--matrix-dlp, --scale, --attach, --json)",
         handler: cmd_test,
     },
     CommandSpec {
@@ -439,7 +439,13 @@ fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
             flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
                 push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
-            "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
+            "--matrix-dlp" => cfg.matrix_dlp = true,
+            "--include-web" => cfg.include_web = true,
+            "--include-hmi" => cfg.include_hmi = true,
+            "--include-hc" => cfg.include_hc = true,
+            "--scale" => {
+                cfg.scales = test_cmd::parse_scales_csv(next_val(args, &mut i, "--scale")?)?;
+            }
             "--min-target-px" => {
                 let raw = next_val(args, &mut i, "--min-target-px")?;
                 cfg.min_target_px = raw
@@ -458,7 +464,7 @@ fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
         i += 1;
     }
     if let Some(target) = resolve_optional_target(&target_args)? {
-        cfg.target = target;
+        cfg.target = Some(target);
     }
     test_cmd::validate(&cfg).map_err(CliError::usage)?;
     let outcome = test_cmd::run_test(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
