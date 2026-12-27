@@ -3,17 +3,243 @@
 //! 视图形状是纯数据(无回调、无借用生命周期):构建期零 IO,挂载期一次性
 //! 写入 `NodeArena`;事件与动态差量由引擎 M2 承接。
 
-use forma_design::dlp::DefaultPack;
+use std::sync::Arc;
+
+use forma_design::dlp::{DefaultPack, ShadowLevel, TypeScale};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
     ControlKind, ControlVisualState, DefaultStyleDelegate, ScrollOrientation, ScrollViewProps,
     TriggerIntent, VisualState, tokens_to_resolved,
 };
 use forma_kernel::{
-    ActionIntent, AxStates, BoxShadowSpec, ColorRole, Rect, ResolvedTokenSet, RiskTier, Role,
-    SceneItem, Stroke,
+    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, ResolvedTokenSet,
+    RiskTier, Role, SceneItem, Stroke,
 };
-use forma_runtime::OverlayKind;
+use forma_runtime::{
+    CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, GestureBinding, Insets, Modifier,
+    OverlayKind, RadiusSpec, SizeSpec,
+};
+
+use crate::context::ViewContext;
+
+const BASE_TYPE_SCALE: TypeScale = TypeScale {
+    display: 32,
+    headline: 24,
+    title: 20,
+    body: 14,
+    label: 13,
+    caption: 12,
+    mono: 13,
+    line_height_pct: 140,
+};
+
+/// 声明式 DSL v2 对外来 [`Modifier`] 的人体工学扩展 trait(`SPEC-V2-02` §4.2)。
+pub trait ModifierExt: Sized {
+    /// 绑定当前帧渲染期临时点击回调(重渲染前由 [`ViewContext::clear_render_callbacks`] 清空)。
+    #[must_use]
+    fn on_click(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self;
+    /// 绑定当前帧渲染期临时输入回调。
+    #[must_use]
+    fn on_input(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self;
+    /// 绑定持久点击回调(跨重渲染保留直至 [`ViewContext::dispose`])。
+    #[must_use]
+    fn on_click_persistent(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self;
+    /// 设置四边等值内边距(dp)。
+    #[must_use]
+    fn padding_all(self, dp: f32) -> Self;
+    /// 设置固定宽高(dp)。
+    #[must_use]
+    fn size_fixed(self, w: f32, h: f32) -> Self;
+    /// 设置语义颜色角色背景。
+    #[must_use]
+    fn background_role(self, role: ColorRole) -> Self;
+    /// 设置四角等值圆角半径(dp)。
+    #[must_use]
+    fn radius_all(self, r: f32) -> Self;
+}
+
+impl ModifierExt for Modifier {
+    fn on_click(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self {
+        let id = cx.register_render_callback(cb);
+        self.bind_callback(CallbackEvent::Click, id)
+    }
+
+    fn on_input(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self {
+        let id = cx.register_render_callback(cb);
+        self.bind_callback(CallbackEvent::Input, id)
+    }
+
+    fn on_click_persistent(self, cx: &ViewContext, cb: impl FnMut() + 'static) -> Self {
+        let id = cx.register_persistent_callback(cb);
+        self.bind_callback(CallbackEvent::Click, id)
+    }
+
+    fn padding_all(self, dp: f32) -> Self {
+        self.padding(Insets::all(dp))
+    }
+
+    fn size_fixed(self, w: f32, h: f32) -> Self {
+        self.width(SizeSpec::Fixed(w)).height(SizeSpec::Fixed(h))
+    }
+
+    fn background_role(self, role: ColorRole) -> Self {
+        self.background(ColorSpecV2::Role {
+            role,
+            fallback: None,
+        })
+    }
+
+    fn radius_all(self, r: f32) -> Self {
+        self.corner_radius(RadiusSpec::Explicit([r; 4]))
+    }
+}
+
+/// 将单视图、视图集合或元组展开为有序子视图列表(`SPEC-V2-02`)。
+pub trait IntoViews {
+    /// 转换为子视图 `Vec<View>`。
+    fn into_views(self) -> Vec<View>;
+}
+
+impl IntoViews for () {
+    fn into_views(self) -> Vec<View> {
+        Vec::new()
+    }
+}
+
+impl IntoViews for Vec<View> {
+    fn into_views(self) -> Vec<View> {
+        self
+    }
+}
+
+impl<const N: usize> IntoViews for [View; N] {
+    fn into_views(self) -> Vec<View> {
+        self.into_iter().collect()
+    }
+}
+
+impl IntoViews for View {
+    fn into_views(self) -> Vec<View> {
+        vec![self]
+    }
+}
+
+macro_rules! impl_into_views_for_view_type {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl IntoViews for $t {
+                fn into_views(self) -> Vec<View> {
+                    vec![self.into()]
+                }
+            }
+        )+
+    };
+}
+
+impl_into_views_for_view_type!(Element, Text, Button, ScrollView, Input, Checkbox, Radio);
+
+macro_rules! impl_into_views_tuple {
+    ($($name:ident),+ $(,)?) => {
+        impl<$($name: Into<View>),+> IntoViews for ($($name,)+) {
+            #[allow(non_snake_case)]
+            fn into_views(self) -> Vec<View> {
+                let ($($name,)+) = self;
+                vec![$($name.into()),+]
+            }
+        }
+    };
+}
+
+impl_into_views_tuple!(A, B);
+impl_into_views_tuple!(A, B, C);
+impl_into_views_tuple!(A, B, C, D);
+impl_into_views_tuple!(A, B, C, D, E);
+impl_into_views_tuple!(A, B, C, D, E, F);
+
+/// 自由构造函数:纵排容器(`View::Element`)。
+#[must_use]
+pub fn column(gap: f32, children: impl IntoViews) -> View {
+    let mut el = Element::column(gap);
+    el.children = children.into_views();
+    View::Element(el)
+}
+
+/// 自由构造函数:横排容器(`View::Element`)。
+#[must_use]
+pub fn row(gap: f32, children: impl IntoViews) -> View {
+    let mut el = Element::row(gap);
+    el.children = children.into_views();
+    View::Element(el)
+}
+
+/// 自由构造函数:堆叠容器(`View::Element`)。
+#[must_use]
+pub fn stack(children: impl IntoViews) -> View {
+    let mut el = Element::new(Role::Generic, "");
+    el.children = children.into_views();
+    View::Element(el)
+}
+
+/// 自由构造函数:垂直滚动容器(`View::ScrollView`)。
+#[must_use]
+pub fn scroll(name: impl Into<String>, height: f32, children: impl IntoViews) -> View {
+    let props = ScrollViewProps::new(ScrollOrientation::Vertical).with_name(name);
+    let mut sv = ScrollView::new(props, height);
+    sv.children = children.into_views();
+    View::ScrollView(sv)
+}
+
+/// 自由构造函数:正文文本(`View::Text`)。
+#[must_use]
+pub fn text(content: impl Into<String>) -> View {
+    View::Text(Text::new(content))
+}
+
+/// 自由构造函数:标题文本(`View::Text`)。
+#[must_use]
+pub fn title(content: impl Into<String>) -> View {
+    View::Text(Text::title(content))
+}
+
+/// 自由构造函数:说明文本(`View::Text`)。
+#[must_use]
+pub fn caption(content: impl Into<String>) -> View {
+    View::Text(Text::caption(content))
+}
+
+/// 自由构造函数:带正交 [`Modifier`] 的按钮(`View::Element`)。
+#[must_use]
+pub fn button(label: impl Into<String>, modifier: Modifier) -> View {
+    View::Element(Button::new(label).to_element().modifier(modifier))
+}
+
+/// 自由构造函数:带正交 [`Modifier`] 的输入框(`View::Element`)。
+#[must_use]
+pub fn input(name: impl Into<String>, value: impl Into<String>, modifier: Modifier) -> View {
+    View::Element(Input::new(name, value).to_element().modifier(modifier))
+}
+
+/// 自由构造函数:带正交 [`Modifier`] 的复选框(`View::Element`)。
+#[must_use]
+pub fn checkbox(label: impl Into<String>, checked: bool, modifier: Modifier) -> View {
+    View::Element(
+        Checkbox::new(label)
+            .checked(checked)
+            .to_element()
+            .modifier(modifier),
+    )
+}
+
+/// 自由构造函数:带正交 [`Modifier`] 的单选框(`View::Element`)。
+#[must_use]
+pub fn radio(label: impl Into<String>, checked: bool, modifier: Modifier) -> View {
+    View::Element(
+        Radio::new(label)
+            .checked(checked)
+            .to_element()
+            .modifier(modifier),
+    )
+}
 
 /// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -139,6 +365,7 @@ pub enum Direction {
 
 /// 视图形状。
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum View {
     /// 容器元素(布局 + 语义 + 可选底色)。
     Element(Element),
@@ -251,12 +478,20 @@ pub struct Element {
     pub border_role: Option<ColorRole>,
     /// 盒阴影规格。
     pub shadow: Option<BoxShadowSpec>,
+    /// 语义阴影阶梯(由挂载层对照活跃 `PaintTokens::shadows` 解析为 `engine.set_shadow`)。
+    pub shadow_level: Option<ShadowLevel>,
     /// 控件外观代理分发种类(供 `ControlStyleDelegate` 完整接管绘制,`SPEC-03-R3.5`)。
     pub control_kind: Option<ControlKind>,
     /// 控件外观代理交互态。
     pub control_state: ControlVisualState,
-    /// 直接附加的局部坐标绘制指令。
-    pub custom_paint: Option<Vec<SceneItem>>,
+    /// 直接附加的局部坐标绘制指令(静态指令或按实时令牌求值的动态闭包)。
+    pub custom_paint: Option<CustomPaint>,
+    /// 正交值语义修饰链(由 `mount` 经 `UiCommandExecutorV2` / `fold_modifiers` 折算)。
+    pub modifier: Modifier,
+    /// 直接注册的手势绑定(完整保留 `Option<GestureA11yFallback>`)。
+    pub gestures: Vec<(GestureBinding, Option<CommandId>, Option<CallbackId>)>,
+    /// 基于唯一 `Element.key` 的无障碍语义关系列表(后置解析,缺键/重键报错)。
+    pub ax_relations: Vec<(AxRelation, String)>,
     /// 固定宽度(px;`None` 由布局决定)。
     pub width: Option<f32>,
     /// 固定高度(px;`None` 由布局决定)。
@@ -309,9 +544,13 @@ impl Element {
             border: None,
             border_role: None,
             shadow: None,
+            shadow_level: None,
             control_kind: None,
             control_state: ControlVisualState::rest(),
             custom_paint: None,
+            modifier: Modifier::new(),
+            gestures: Vec::new(),
+            ax_relations: Vec::new(),
             width: None,
             height: None,
             min_width: None,
@@ -484,8 +723,10 @@ impl Element {
     /// 绑定语义描边颜色角色(随 DLP / 暗色 / 高对比度主题自动重解析)。
     #[must_use]
     pub fn border_role(mut self, width: f32, role: ColorRole) -> Self {
-        let color = fallback_resolved_tokens().get(role);
-        self.border = Some(Stroke { width, color });
+        self.border = Some(Stroke {
+            width,
+            color: [0, 0, 0, 0],
+        });
         self.border_role = Some(role);
         self
     }
@@ -497,6 +738,13 @@ impl Element {
         self
     }
 
+    /// 设置语义阴影阶梯(优先由挂载层按活跃 `PaintTokens::shadows` 解析)。
+    #[must_use]
+    pub fn shadow_level(mut self, level: ShadowLevel) -> Self {
+        self.shadow_level = Some(level);
+        self
+    }
+
     /// 绑定控件外观代理种类与交互态(`SPEC-03-R3.5`)。
     #[must_use]
     pub fn control_style(mut self, kind: ControlKind, state: ControlVisualState) -> Self {
@@ -505,10 +753,43 @@ impl Element {
         self
     }
 
-    /// 设置节点局部坐标自定义绘制指令。
+    /// 设置节点局部坐标静态自定义绘制指令。
     #[must_use]
     pub fn custom_paint(mut self, items: Vec<SceneItem>) -> Self {
-        self.custom_paint = Some(items);
+        self.custom_paint = Some(CustomPaint::Static(items));
+        self
+    }
+
+    /// 设置节点局部坐标自定义绘制载荷(支持 [`CustomPaint::Dynamic`])。
+    #[must_use]
+    pub fn custom_paint_v2(mut self, paint: CustomPaint) -> Self {
+        self.custom_paint = Some(paint);
+        self
+    }
+
+    /// 追加正交 [`Modifier`] 操作链。
+    #[must_use]
+    pub fn modifier(mut self, modifier: Modifier) -> Self {
+        self.modifier = self.modifier.then(modifier);
+        self
+    }
+
+    /// 绑定手势识别器及可选命令/回调(保留无障碍退路 `GestureA11yFallback`)。
+    #[must_use]
+    pub fn gesture(
+        mut self,
+        binding: GestureBinding,
+        command: Option<CommandId>,
+        callback: Option<CallbackId>,
+    ) -> Self {
+        self.gestures.push((binding, command, callback));
+        self
+    }
+
+    /// 声明指向唯一 `Element.key` 的无障碍语义关系。
+    #[must_use]
+    pub fn ax_relation(mut self, relation: AxRelation, target_key: impl Into<String>) -> Self {
+        self.ax_relations.push((relation, target_key.into()));
         self
     }
 
@@ -618,10 +899,10 @@ impl TextKind {
         }
     }
 
-    /// 字号、字重与行高(px):取默认 DLP 的排版令牌,与 Forma-TS 同源(对拍 M11)。
+    /// 字号、字重与行高(px):取基线排版阶梯,与 Forma-TS 同源(对拍 M11)。
     #[must_use]
     pub fn style(self) -> (f32, u16, f32) {
-        text_metrics(DefaultPack.tokens().type_scale, self.role())
+        text_metrics(BASE_TYPE_SCALE, self.role())
     }
 }
 
@@ -947,11 +1228,21 @@ mod tests {
             cb_marker.control_kind,
             Some(ControlKind::Checkbox { checked: true, .. })
         ));
+        let resolved = fallback_resolved_tokens();
+        let cb_items = match cb_marker.custom_paint.as_ref().unwrap() {
+            CustomPaint::Static(items) => items.clone(),
+            CustomPaint::Dynamic(cb) => cb(
+                forma_kernel::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                &resolved,
+            ),
+        };
         assert!(
-            cb_marker
-                .custom_paint
-                .as_ref()
-                .is_some_and(|items| items.iter().any(|i| matches!(i, SceneItem::Path { .. }))),
+            cb_items.iter().any(|i| matches!(i, SceneItem::Path { .. })),
             "checked Checkbox must include checkmark Path"
         );
 
@@ -967,14 +1258,24 @@ mod tests {
             rd_marker.control_kind,
             Some(ControlKind::Radio { selected: true })
         ));
+        let rd_items = match rd_marker.custom_paint.as_ref().unwrap() {
+            CustomPaint::Static(items) => items.clone(),
+            CustomPaint::Dynamic(cb) => cb(
+                forma_kernel::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 16.0,
+                    height: 16.0,
+                },
+                &resolved,
+            ),
+        };
         assert!(
-            rd_marker.custom_paint.as_ref().is_some_and(|items| {
-                items
-                    .iter()
-                    .filter(|i| matches!(i, SceneItem::RoundedRect { .. }))
-                    .count()
-                    >= 2
-            }),
+            rd_items
+                .iter()
+                .filter(|i| matches!(i, SceneItem::RoundedRect { .. }))
+                .count()
+                >= 2,
             "selected Radio must include outer ring + inner dot"
         );
     }
@@ -1073,6 +1374,18 @@ mod tests {
         let aligned = Element::column(8.0).align(Align::End).justify(Justify::End);
         assert_eq!(aligned.align, Align::End);
         assert_eq!(aligned.justify, Justify::End);
+    }
+
+    #[test]
+    fn public_dsl_api_has_zero_borrowed_lifetimes() {
+        fn assert_static<T: 'static>() {}
+        assert_static::<View>();
+        assert_static::<Element>();
+        assert_static::<forma_runtime::Modifier>();
+        assert_static::<crate::context::ViewContext>();
+        assert_static::<crate::context::SignalHandle<u32>>();
+        assert_static::<crate::context::MemoHandle<u32>>();
+        assert_static::<crate::app::MountedApp>();
     }
 }
 
@@ -1209,7 +1522,6 @@ impl Input {
         } else {
             ColorRole::Text
         };
-        let tokens = DefaultPack.tokens();
         let mut element = Element::new(Role::TextInput, self.name.clone())
             .key_opt_view(self.key.clone())
             .direction(Direction::Row)
@@ -1219,10 +1531,7 @@ impl Input {
             .width(200.0)
             .height(32.0)
             .radii([4.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .control_style(
                 ControlKind::TextInput {
                     focused: false,
@@ -1307,8 +1616,6 @@ impl Checkbox {
     #[must_use]
     pub fn to_element(&self) -> Element {
         use forma_design::ControlStyleDelegate;
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -1331,22 +1638,14 @@ impl Checkbox {
         };
         let delegate = DefaultStyleDelegate::default();
         let (mw, mh) = delegate.suggested_size(kind);
-        let custom = delegate.paint_control(
-            kind,
-            state,
-            &resolved,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: mw,
-                height: mh,
-            },
-        );
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+            delegate.paint_control(kind, state, resolved, rect)
+        }));
         let marker = Element::new(Role::Generic, "")
             .width(mw)
             .height(mh)
             .control_style(kind, state)
-            .custom_paint(custom);
+            .custom_paint_v2(paint);
         Element::new(Role::Checkbox, self.label.clone())
             .key_opt_view(self.key.clone())
             .direction(Direction::Row)
@@ -1413,8 +1712,6 @@ impl Radio {
     #[must_use]
     pub fn to_element(&self) -> Element {
         use forma_design::ControlStyleDelegate;
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -1436,22 +1733,14 @@ impl Radio {
         };
         let delegate = DefaultStyleDelegate::default();
         let (mw, mh) = delegate.suggested_size(kind);
-        let custom = delegate.paint_control(
-            kind,
-            state,
-            &resolved,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: mw,
-                height: mh,
-            },
-        );
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+            delegate.paint_control(kind, state, resolved, rect)
+        }));
         let marker = Element::new(Role::Generic, "")
             .width(mw)
             .height(mh)
             .control_style(kind, state)
-            .custom_paint(custom);
+            .custom_paint_v2(paint);
         Element::new(Role::Radio, self.label.clone())
             .key_opt_view(self.key.clone())
             .direction(Direction::Row)

@@ -4,16 +4,17 @@
 用 Rust 写 FormaUI 界面(声明式视图树+反应信号)时,先读本卡对齐 API 形状与挂载流程。
 
 ## Contract
-- `Scope` 包装 kernel Push-Pull 反应图:`signal`/`computed`/`effect` 与
-  Forma-TS 语义同构、API 形状不同;菱形依赖仅算一次、闭环写入熔断同内核不变量。
-- 视图树:`Element`(容器,`.column/.row/.direction`)/`Text`/`Button`;
-  交互节点必带 Role + 非空 AccessibleName(`Text::new(role, name)`);
-  列表键差量用 `.key(...)`(M5)。
-- 挂载流程:`mount` 一次性写入 NodeArena+样式表+叶子文本,返回语义登记表;
-  宿主经 `sync_semantics` 登记 AX,前端不直接依赖 L6;增量更新走 `update`,
-  事件回传走 `bind`(闭包经引擎 `tick_with_inputs` 派发)。
-- Flat Rust:公共句柄 Copy 代际,禁借用迭代器;错误统一 `FormaError`。
+- `ViewContext` 包装 kernel Push-Pull 反应图(零借用生命周期):提供 `signal`/`memo`/`effect`/`env_get`
+  与分离的临时渲染回调表/持久回调与命令处理器表;菱形依赖仅算一次、闭环写入熔断同内核不变量。
+- 视图树:7 变体 `View` 枚举(唯一容器承载 `View::Element`),配套自由构造函数
+  (`column`/`row`/`stack`/`scroll`/`text`/`title`/`caption`/`button`/`input`/`checkbox`/`radio`)、
+  正交 `Modifier` 与 `ModifierExt`(`.on_click`/`.on_input`/`.on_click_persistent`/`.padding_all`/`.background_role`);
+  交互节点必带 Role + 非空 AccessibleName;列表键差量用 `.key(...)`。
+- 挂载流程:统一 `mount`/`update`/`unmount` 经 `UiCommandExecutorV2` 写入引擎;
+  应用入口优先使用 `MountedApp::mount(engine, cx, build)` 自动清理过期渲染回调并分发事件与手势结果;
+  `sync_mounted`/`sync_overlays` 负责 AX 校验与 Portal 浮层栈同步。
+- Flat Rust:零借用生命周期公共 API;错误统一 `FormaError`。
 
 ## Commands
-- 测试:`cargo test -p forma-rust-dsl`
-- API 面:`grep -n 'pub fn' crates/forma-rust-dsl/src/{mount,view,scope}.rs`
+- 测试:`cargo test -p forma-rust-dsl --lib`
+- API 面:`grep -n 'pub fn' crates/forma-rust-dsl/src/{mount,view,context,app}.rs`

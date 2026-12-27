@@ -1,28 +1,31 @@
-//! 一次性挂载与增量更新:经统一 `UiCommand` IR 与 [`UiCommandExecutor`] 落到 `FrameEngine`。
+//! 一次性挂载与增量更新:经统一 `FUIC` v2 命令 IR 与 [`UiCommandExecutorV2`] 落到 `FrameEngine`。
 //!
-//! 语义登记表与行动表交给宿主(`sync_semantics` 做 AX 校验与选择联动收口),
-//! 所有节点创建/样式/文本/插入/重排/卸载统一通过命令批次执行(`SPEC-02-R4.1`)。
+//! 语义登记表、行动表与手势回调表交给宿主(`sync_semantics` 做 AX 校验与选择联动收口),
+//! 所有节点创建/修饰流/文本/插入/重排/卸载统一通过 [`UiCommandV2`] 批次执行(`SPEC-V2-02` §4.3)。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
 
-use forma_design::dlp::{DefaultPack, Tokens};
-use forma_design::{
-    ControlKind, FillBinding, StylePackage, fill_role_of_literal, ink_role_of_literal,
-    tokens_to_resolved,
-};
+use forma_design::FillBinding;
+use forma_design::dlp::ShadowLevel;
+use forma_design::primitives::MaterialTier;
 use forma_kernel::{
-    ActionIntent, AxStates, BoxShadowSpec, ColorRole, EventPhase, EventType, FocusRingSpec,
-    FormaError, InsertPos, ListenerId, NodeId, Paint, Rect, ResolvedTokenSet, RiskTier, Role,
-    SceneItem, Stroke,
+    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, EventPhase, EventType,
+    FormaError, InsertPos, ListenerId, NodeId, ResolvedMaterial, ResolvedTokenSet, RiskTier, Role,
+    SurfaceRole,
 };
 use forma_layout::Point;
+use forma_runtime::ir_schema::NodeKindV2;
+use forma_runtime::modifier::CustomPaintSpec;
 use forma_runtime::{
-    ColorSpec, CommandNodeId, FrameEngine, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
-    NodePropPatch, OverlayEntry, UiCommand, UiCommandExecutor,
+    BorderSpec, CallbackId, ColorSpecV2, CommandNodeId, CustomPaint, FrameEngine, Gesture,
+    GestureBinding, GestureOutcome, Insets, LayoutAlign, LayoutDirection, LayoutJustify,
+    ModifierMode, ModifierOp, OverlayEntry, RadiusSpec, SizeSpec, UiCommandExecutorV2, UiCommandV2,
+    UiEventV2,
 };
 
-use crate::view::{Align, Direction, Element, Justify, OverlaySpec, Text, View};
+use crate::view::{
+    Align, Direction, Element, Justify, OverlaySpec, Text, TextKind, View, fallback_resolved_tokens,
+};
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +34,7 @@ pub struct Semantic {
     pub node: NodeId,
     /// 无障碍角色。
     pub role: Role,
-    /// 无障碍名(交互节点的空名由 [`sync_semantics`] 在 P2 拒绝)。
+    /// 无障碍名(交互节点的空名由 [`sync_semantics`] / `UiCommandExecutorV2` 拒绝)。
     pub name: String,
     /// 无障碍状态位掩码(选中/禁用等;M8 表单元数据)。
     pub states: AxStates,
@@ -132,7 +135,46 @@ pub struct AgentActionRef {
     pub node: NodeId,
 }
 
-/// 挂载结果(保留视图快照与 [`UiCommandExecutor`] 供增量更新/原子卸载)。
+/// 已挂载的手势回调绑定记录(供 [`crate::app::MountedApp`] 分发 `drain_gesture_outcomes`)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GestureCallbackRef {
+    /// 目标节点。
+    pub node: NodeId,
+    /// 注册的手势定义。
+    pub gesture: Gesture,
+    /// 可选类型化命令 ID。
+    pub command: Option<CommandId>,
+    /// 可选宿主回调 ID。
+    pub callback: Option<CallbackId>,
+}
+
+impl GestureCallbackRef {
+    /// 判断该记录是否匹配给定手势识别结果。
+    #[must_use]
+    pub fn matches(&self, outcome: &GestureOutcome) -> bool {
+        let (node, same_kind) = match outcome {
+            GestureOutcome::Tap { node, .. } => (*node, matches!(self.gesture, Gesture::Tap)),
+            GestureOutcome::DoubleTap { node, .. } => {
+                (*node, matches!(self.gesture, Gesture::DoubleTap { .. }))
+            }
+            GestureOutcome::LongPress { node, .. } => {
+                (*node, matches!(self.gesture, Gesture::LongPress { .. }))
+            }
+            GestureOutcome::Drag { node, .. } => {
+                (*node, matches!(self.gesture, Gesture::Drag { .. }))
+            }
+            GestureOutcome::Pinch { node, .. } => (*node, matches!(self.gesture, Gesture::Pinch)),
+            GestureOutcome::Pan { node, .. } => (*node, matches!(self.gesture, Gesture::Pan)),
+            GestureOutcome::EdgeSwipe { node, edge, .. } => (
+                *node,
+                matches!(self.gesture, Gesture::EdgeSwipe { edge: expected, .. } if expected == *edge),
+            ),
+        };
+        self.node == node && same_kind
+    }
+}
+
+/// 挂载结果(保留视图快照与 [`UiCommandExecutorV2`] 供增量更新/原子卸载/事件排空)。
 pub struct Mounted {
     /// 挂载出的子树根。
     pub root: NodeId,
@@ -140,13 +182,18 @@ pub struct Mounted {
     pub semantics: Vec<Semantic>,
     /// 行动表(先父后子)。
     pub actions: Vec<ActionRef>,
-    /// UI-as-API 行动表(仅带 `agent_action` 声明的按钮;先父后子)。
+    /// UI-as-API 行动表(仅带 `agent_action` 声明的节点;先父后子)。
     pub agent_actions: Vec<AgentActionRef>,
     /// 声明式浮层表(先父后子;交由 [`sync_overlays`] 同步到引擎 Portal 栈)。
     pub overlays: Vec<(NodeId, OverlaySpec)>,
+    /// 直接注册的手势回调表(完整保留无障碍退路语义)。
+    pub gesture_callbacks: Vec<GestureCallbackRef>,
     view: View,
-    executor: UiCommandExecutor,
+    executor: UiCommandExecutorV2,
     cmd_root: CommandNodeId,
+    next_cmd_id: u32,
+    node_keys: BTreeMap<NodeId, String>,
+    tracked_count: usize,
 }
 
 impl std::fmt::Debug for Mounted {
@@ -158,6 +205,7 @@ impl std::fmt::Debug for Mounted {
             .field("actions", &self.actions)
             .field("agent_actions", &self.agent_actions)
             .field("overlays", &self.overlays)
+            .field("gesture_callbacks", &self.gesture_callbacks)
             .field("view", &self.view)
             .finish()
     }
@@ -167,155 +215,118 @@ impl Mounted {
     /// 查询节点挂载时记录的稳定 key(若有;供虚拟列表与诊断断言)。
     #[must_use]
     pub fn key_of_node(&self, node: NodeId) -> Option<&str> {
-        self.executor
-            .command_id_of(node)
-            .and_then(|id| self.executor.key_of(id))
+        self.node_keys.get(&node).map(String::as_str)
     }
 
     /// 返回当前由执行器追踪的存活节点数。
     #[must_use]
-    pub fn tracked_node_count(&self) -> usize {
-        self.executor.node_count()
+    pub const fn tracked_node_count(&self) -> usize {
+        self.tracked_count
+    }
+
+    /// 返回挂载根的 [`CommandNodeId`]。
+    #[must_use]
+    pub const fn root_command_id(&self) -> CommandNodeId {
+        self.cmd_root
+    }
+
+    /// 排空 [`UiCommandExecutorV2`] 中累积的待发 [`UiEventV2`]。
+    pub fn drain_events(&mut self) -> Vec<UiEventV2> {
+        self.executor.drain_events()
+    }
+
+    /// 将引擎手势识别结果路由至 [`UiCommandExecutorV2`] 的待发事件队列。
+    pub fn dispatch_gesture_outcomes(&mut self, outcomes: &[GestureOutcome]) {
+        self.executor.dispatch_gesture_outcomes(outcomes);
     }
 }
 
-/// 把视图树挂到 `parent` 之下(`None` 表示独立根);经 [`UiCommandExecutor`] 批量落地。
+/// 把视图树挂到 `parent` 之下(`None` 表示独立根);经 [`UiCommandExecutorV2`] 批量落地。
 pub fn mount(
     engine: &mut FrameEngine,
     parent: Option<NodeId>,
     view: &View,
 ) -> Result<Mounted, FormaError> {
-    mount_inner(engine, parent, view, None)
-}
-
-/// 使用显式 [`StylePackage`] 挂载视图树(完整接管控件外观代理、圆角、令牌与焦点环,`SPEC-03-R3.5`)。
-pub fn mount_with_style(
-    engine: &mut FrameEngine,
-    parent: Option<NodeId>,
-    view: &View,
-    style: &dyn StylePackage,
-) -> Result<Mounted, FormaError> {
-    mount_inner(engine, parent, view, Some(style))
-}
-
-fn mount_inner(
-    engine: &mut FrameEngine,
-    parent: Option<NodeId>,
-    view: &View,
-    style: Option<&dyn StylePackage>,
-) -> Result<Mounted, FormaError> {
-    if let Some(pkg) = style {
-        let env = engine.adaptive_environment();
-        let resolved = pkg.resolve_tokens(&env);
-        let focus = pkg.focus_style();
-        engine.set_resolved_tokens(resolved);
-        engine.set_focus_ring_spec(FocusRingSpec {
-            kind: focus.kind,
-            width: f32::from(focus.width),
-            offset: f32::from(focus.offset),
-            color: focus.color,
-        });
-    } else if engine.resolved_tokens().is_none() {
-        engine.set_resolved_tokens(tokens_to_resolved(&tokens()));
+    if engine.resolved_tokens().is_none() {
+        engine.set_resolved_tokens(fallback_resolved_tokens());
     }
-    let mut executor = UiCommandExecutor::new();
-    let mut draft = MountDraft::new(engine, style);
+    let mut executor = UiCommandExecutorV2::new();
+    let mut next_cmd_id = 1u32;
+    let mut draft = MountDraft::new(engine, &mut next_cmd_id);
     let mut ctx = EmitCtx::default();
-    let cmd_root = draft.emit_mount_view(&mut executor, None, view, FillBinding::None, &mut ctx)?;
-    draft.commands.push(UiCommand::Commit { root: cmd_root });
-    executor.execute_batch(engine, draft.commands)?;
-    apply_rich_texts(engine, &executor, &ctx.rich_texts);
+    let cmd_root = draft.emit_mount_view(None, view, FillBinding::None, &mut ctx)?;
+    draft.commands.push(UiCommandV2::Commit { root: cmd_root });
+    executor.apply_batch(engine, &draft.commands)?;
+    let finalized = apply_post_batch(engine, &executor, ctx, draft.resolved_tokens)?;
     let root = executor
-        .resolve(cmd_root)
+        .node_id(cmd_root)
         .ok_or_else(|| FormaError::InvalidOperation {
             reason: "mounted root CommandNodeId unresolved".into(),
         })?;
     if let Some(parent_node) = parent {
         engine.insert_child(parent_node, root, InsertPos::Append)?;
     }
-    let finalized = ctx.finalize(&executor)?;
     Ok(Mounted {
         root,
         semantics: finalized.semantics,
         actions: finalized.actions,
         agent_actions: finalized.agent_actions,
         overlays: finalized.overlays,
+        gesture_callbacks: finalized.gesture_callbacks,
         view: view.clone(),
         executor,
         cmd_root,
+        next_cmd_id,
+        node_keys: finalized.node_keys,
+        tracked_count: finalized.tracked_count,
     })
 }
 
-/// 增量更新:经 [`UiCommand`] IR 将已挂载子树就地差量更新为新视图。
+/// 增量更新:经 [`UiCommandV2`] IR 将已挂载子树就地差量更新为新视图。
 pub fn update(
     engine: &mut FrameEngine,
     mounted: &mut Mounted,
     view: &View,
 ) -> Result<(), FormaError> {
-    update_inner(engine, mounted, view, None)
-}
-
-/// 使用显式 [`StylePackage`] 增量更新已挂载子树。
-pub fn update_with_style(
-    engine: &mut FrameEngine,
-    mounted: &mut Mounted,
-    view: &View,
-    style: &dyn StylePackage,
-) -> Result<(), FormaError> {
-    update_inner(engine, mounted, view, Some(style))
-}
-
-fn update_inner(
-    engine: &mut FrameEngine,
-    mounted: &mut Mounted,
-    view: &View,
-    style: Option<&dyn StylePackage>,
-) -> Result<(), FormaError> {
-    if let Some(pkg) = style {
-        let env = engine.adaptive_environment();
-        let resolved = pkg.resolve_tokens(&env);
-        let focus = pkg.focus_style();
-        engine.set_resolved_tokens(resolved);
-        engine.set_focus_ring_spec(FocusRingSpec {
-            kind: focus.kind,
-            width: f32::from(focus.width),
-            offset: f32::from(focus.offset),
-            color: focus.color,
-        });
+    if engine.resolved_tokens().is_none() {
+        engine.set_resolved_tokens(fallback_resolved_tokens());
     }
     let mut ctx = EmitCtx::default();
-    let mut draft = MountDraft::new(engine, style);
+    let mut draft = MountDraft::new(engine, &mut mounted.next_cmd_id);
     draft.emit_diff_view(
         engine,
-        &mut mounted.executor,
+        &mounted.executor,
         &mounted.view,
         view,
         mounted.cmd_root,
         FillBinding::None,
         &mut ctx,
     )?;
-    draft.commands.push(UiCommand::Commit {
+    draft.commands.push(UiCommandV2::Commit {
         root: mounted.cmd_root,
     });
-    mounted.executor.execute_batch(engine, draft.commands)?;
-    apply_rich_texts(engine, &mounted.executor, &ctx.rich_texts);
-    let finalized = ctx.finalize(&mounted.executor)?;
+    mounted.executor.apply_batch(engine, &draft.commands)?;
+    let finalized = apply_post_batch(engine, &mounted.executor, ctx, draft.resolved_tokens)?;
     mounted.semantics = finalized.semantics;
     mounted.actions = finalized.actions;
     mounted.agent_actions = finalized.agent_actions;
     mounted.overlays = finalized.overlays;
+    mounted.gesture_callbacks = finalized.gesture_callbacks;
+    mounted.node_keys = finalized.node_keys;
+    mounted.tracked_count = finalized.tracked_count;
     mounted.view = view.clone();
     Ok(())
 }
 
-/// 原子卸载整棵已挂载子树(`UiCommand::RemoveSubtree` → `FrameEngine::unmount_subtree`)。
+/// 原子卸载整棵已挂载子树(`UiCommandV2::RemoveSubtree` → `FrameEngine::unmount_subtree`)。
 pub fn unmount(engine: &mut FrameEngine, mut mounted: Mounted) -> Result<(), FormaError> {
-    mounted.executor.execute(
+    mounted.executor.apply_batch(
         engine,
-        UiCommand::RemoveSubtree {
+        &[UiCommandV2::RemoveSubtree {
             id: mounted.cmd_root,
-        },
-    )
+        }],
+    )?;
+    Ok(())
 }
 
 /// 把行动名绑到点击(在容器冒泡相位执行;点击先命中子文本再冒泡)。
@@ -340,15 +351,28 @@ struct FinalizedCtx {
     actions: Vec<ActionRef>,
     agent_actions: Vec<AgentActionRef>,
     overlays: Vec<(NodeId, OverlaySpec)>,
+    gesture_callbacks: Vec<GestureCallbackRef>,
+    node_keys: BTreeMap<NodeId, String>,
+    tracked_count: usize,
 }
 
-struct PendingRichText {
+struct PendingTextPayload {
     id: CommandNodeId,
     content: String,
     font_size: f32,
     weight: u16,
-    line_height: Option<f32>,
+    line_height: f32,
     spans: Vec<forma_layout::LeafSpan>,
+    color: Option<ColorSpecV2>,
+}
+
+struct PendingElementExtras {
+    id: CommandNodeId,
+    surface_material: Option<ResolvedMaterial>,
+    shadow: Option<BoxShadowSpec>,
+    dynamic_paint: Option<CustomPaint>,
+    scroll_offset: Option<f32>,
+    gestures: Vec<(GestureBinding, Option<CommandId>, Option<CallbackId>)>,
 }
 
 #[derive(Default)]
@@ -357,30 +381,208 @@ struct EmitCtx {
     actions: Vec<(String, CommandNodeId)>,
     agent_actions: Vec<(String, String, RiskTier, CommandNodeId)>,
     overlays: Vec<(CommandNodeId, OverlaySpec)>,
-    rich_texts: Vec<PendingRichText>,
+    text_payloads: Vec<PendingTextPayload>,
+    element_extras: Vec<PendingElementExtras>,
+    element_keys: BTreeMap<String, CommandNodeId>,
+    duplicate_element_keys: BTreeSet<String>,
+    ax_relations: Vec<(CommandNodeId, AxRelation, String)>,
+    node_keys: Vec<(CommandNodeId, Option<String>)>,
 }
 
-fn apply_rich_texts(
+fn apply_post_batch(
     engine: &mut FrameEngine,
-    executor: &UiCommandExecutor,
-    rich_texts: &[PendingRichText],
-) {
-    for entry in rich_texts {
-        if let Some(node) = executor.resolve(entry.id) {
+    executor: &UiCommandExecutorV2,
+    ctx: EmitCtx,
+    resolved_tokens: ResolvedTokenSet,
+) -> Result<FinalizedCtx, FormaError> {
+    // 文本叶子精确排版(字号/字重/行高/富文本 span)与前景色绑定。
+    for entry in &ctx.text_payloads {
+        let Some(node) = executor.node_id(entry.id) else {
+            continue;
+        };
+        if entry.spans.is_empty() {
+            engine.set_leaf_text(
+                node,
+                &entry.content,
+                entry.font_size,
+                entry.weight,
+                Some(entry.line_height),
+            );
+        } else {
             engine.set_leaf_rich_text(
                 node,
                 entry.content.clone(),
                 entry.font_size,
                 entry.weight,
-                entry.line_height,
+                Some(entry.line_height),
                 entry.spans.clone(),
             );
         }
+        match entry.color {
+            Some(ColorSpecV2::Role { role, fallback }) => {
+                if let Some(rgba) = fallback {
+                    engine.set_color(node, rgba);
+                }
+                engine.bind_color_role(node, Some(role));
+            }
+            Some(ColorSpecV2::Literal(rgba)) => {
+                engine.bind_color_role(node, None);
+                engine.set_color(node, rgba);
+            }
+            None => {
+                engine.bind_color_role(node, None);
+                engine.clear_color(node);
+            }
+        }
     }
+
+    // 元素附加状态:材质、语义阴影阶梯、动态绘制闭包、滚动偏移与手势(保留无障碍退路)。
+    let mut gesture_callbacks = Vec::new();
+    for extra in ctx.element_extras {
+        let Some(node) = executor.node_id(extra.id) else {
+            continue;
+        };
+        if let Some(material) = extra.surface_material {
+            engine.bind_surface_material(node, Some(material));
+        } else {
+            engine.bind_surface_material(node, None);
+        }
+        if let Some(shadow) = extra.shadow {
+            engine.set_shadow(node, Some(shadow));
+        }
+        if let Some(paint) = extra.dynamic_paint {
+            engine.set_custom_paint_v2(node, Some(paint));
+        }
+        if let Some(offset) = extra.scroll_offset {
+            let _ = engine.set_scroll_offset(node, offset);
+        }
+        if !extra.gestures.is_empty() {
+            engine.clear_gestures(node);
+            for (binding, command, callback) in extra.gestures {
+                let gesture = binding.gesture.clone();
+                engine.register_gesture(node, binding);
+                gesture_callbacks.push(GestureCallbackRef {
+                    node,
+                    gesture,
+                    command,
+                    callback,
+                });
+            }
+        }
+    }
+
+    // 无障碍语义关系按唯一 Element.key 后置解析(禁按 AxName 匹配,重键/缺键显式报错)。
+    if !ctx.ax_relations.is_empty() {
+        if !ctx.duplicate_element_keys.is_empty() {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "duplicate Element key(s) while resolving ax_relations: {:?}",
+                    ctx.duplicate_element_keys
+                ),
+            });
+        }
+        for (src_id, rel, target_key) in ctx.ax_relations {
+            let src_node =
+                executor
+                    .node_id(src_id)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: format!("unresolved ax_relation source CommandNodeId {}", src_id.0),
+                    })?;
+            let target_id = ctx.element_keys.get(&target_key).copied().ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: format!("missing ax_relation target Element key `{target_key}`"),
+                }
+            })?;
+            let target_node =
+                executor
+                    .node_id(target_id)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: format!(
+                            "unresolved ax_relation target CommandNodeId {}",
+                            target_id.0
+                        ),
+                    })?;
+            engine.set_ax_relation(src_node, rel, Some(target_node))?;
+        }
+    }
+
+    let _ = resolved_tokens;
+
+    let mut semantics = Vec::with_capacity(ctx.semantics.len());
+    for (id, role, name, states) in ctx.semantics {
+        let node = executor
+            .node_id(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unresolved semantic CommandNodeId {}", id.0),
+            })?;
+        semantics.push(Semantic {
+            node,
+            role,
+            name,
+            states,
+        });
+    }
+    let mut actions = Vec::with_capacity(ctx.actions.len());
+    for (name, id) in ctx.actions {
+        let node = executor
+            .node_id(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unresolved action CommandNodeId {}", id.0),
+            })?;
+        actions.push(ActionRef { name, node });
+    }
+    let mut agent_actions = Vec::with_capacity(ctx.agent_actions.len());
+    for (name, description, risk, id) in ctx.agent_actions {
+        let node = executor
+            .node_id(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unresolved agent action CommandNodeId {}", id.0),
+            })?;
+        agent_actions.push(AgentActionRef {
+            name,
+            description,
+            risk,
+            node,
+        });
+    }
+    let mut overlays = Vec::with_capacity(ctx.overlays.len());
+    for (id, spec) in ctx.overlays {
+        let node = executor
+            .node_id(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unresolved overlay CommandNodeId {}", id.0),
+            })?;
+        overlays.push((node, spec));
+    }
+    let mut node_keys = BTreeMap::new();
+    let tracked_count = ctx.node_keys.len();
+    for (id, key) in ctx.node_keys {
+        if let (Some(node), Some(k)) = (executor.node_id(id), key) {
+            node_keys.insert(node, k);
+        }
+    }
+
+    Ok(FinalizedCtx {
+        semantics,
+        actions,
+        agent_actions,
+        overlays,
+        gesture_callbacks,
+        node_keys,
+        tracked_count,
+    })
 }
 
 impl EmitCtx {
     fn push_element(&mut self, id: CommandNodeId, element: &Element) {
+        if let Some(key) = &element.key
+            && self.element_keys.insert(key.clone(), id).is_some()
+        {
+            self.duplicate_element_keys.insert(key.clone());
+        }
+        for (rel, target_key) in &element.ax_relations {
+            self.ax_relations.push((id, *rel, target_key.clone()));
+        }
         if element.role.is_interactive() || !element.name.is_empty() {
             self.semantics
                 .push((id, element.role, element.name.clone(), element.states));
@@ -388,110 +590,59 @@ impl EmitCtx {
         if let Some(spec) = element.overlay {
             self.overlays.push((id, spec));
         }
-    }
-
-    fn finalize(self, executor: &UiCommandExecutor) -> Result<FinalizedCtx, FormaError> {
-        let mut semantics = Vec::with_capacity(self.semantics.len());
-        for (id, role, name, states) in self.semantics {
-            let node = executor
-                .resolve(id)
-                .ok_or_else(|| FormaError::InvalidOperation {
-                    reason: format!("unresolved semantic CommandNodeId {}", id.0),
-                })?;
-            semantics.push(Semantic {
-                node,
-                role,
-                name,
-                states,
-            });
-        }
-        let mut actions = Vec::with_capacity(self.actions.len());
-        for (name, id) in self.actions {
-            let node = executor
-                .resolve(id)
-                .ok_or_else(|| FormaError::InvalidOperation {
-                    reason: format!("unresolved action CommandNodeId {}", id.0),
-                })?;
-            actions.push(ActionRef { name, node });
-        }
-        let mut agent_actions = Vec::with_capacity(self.agent_actions.len());
-        for (name, description, risk, id) in self.agent_actions {
-            let node = executor
-                .resolve(id)
-                .ok_or_else(|| FormaError::InvalidOperation {
-                    reason: format!("unresolved agent action CommandNodeId {}", id.0),
-                })?;
-            agent_actions.push(AgentActionRef {
+        for op in &element.modifier.ops {
+            if let ModifierOp::AgentAction {
                 name,
                 description,
                 risk,
-                node,
-            });
+            } = op
+            {
+                self.agent_actions
+                    .push((name.clone(), description.clone(), *risk, id));
+            }
         }
-        let mut overlays = Vec::with_capacity(self.overlays.len());
-        for (id, spec) in self.overlays {
-            let node = executor
-                .resolve(id)
-                .ok_or_else(|| FormaError::InvalidOperation {
-                    reason: format!("unresolved overlay CommandNodeId {}", id.0),
-                })?;
-            overlays.push((node, spec));
-        }
-        Ok(FinalizedCtx {
-            semantics,
-            actions,
-            agent_actions,
-            overlays,
-        })
     }
 }
 
 struct MountDraft<'a> {
-    commands: Vec<UiCommand>,
-    material_tier: forma_design::primitives::MaterialTier,
-    style: Option<&'a dyn StylePackage>,
+    commands: Vec<UiCommandV2>,
+    material_tier: MaterialTier,
     resolved_tokens: ResolvedTokenSet,
-    next_alloc_guard: BTreeSet<CommandNodeId>,
+    next_cmd_id: &'a mut u32,
 }
 
 impl<'a> MountDraft<'a> {
-    fn new(engine: &FrameEngine, style: Option<&'a dyn StylePackage>) -> Self {
+    fn new(engine: &FrameEngine, next_cmd_id: &'a mut u32) -> Self {
         let env = engine.adaptive_environment();
-        let resolved_tokens = style
-            .map(|s| s.resolve_tokens(&env))
-            .or_else(|| engine.resolved_tokens())
-            .unwrap_or_else(|| tokens_to_resolved(&tokens()));
+        let resolved_tokens = engine
+            .resolved_tokens()
+            .unwrap_or_else(fallback_resolved_tokens);
         Self {
             commands: Vec::new(),
             material_tier: forma_design::material_tier(&env),
-            style,
             resolved_tokens,
-            next_alloc_guard: BTreeSet::new(),
+            next_cmd_id,
         }
     }
 
-    fn alloc_fresh(&mut self, executor: &mut UiCommandExecutor) -> CommandNodeId {
-        let mut id = executor.alloc_id();
-        while !self.next_alloc_guard.insert(id) {
-            id = executor.alloc_id();
-        }
-        id
+    fn alloc_fresh(&mut self) -> CommandNodeId {
+        let id = *self.next_cmd_id;
+        *self.next_cmd_id = self.next_cmd_id.saturating_add(1);
+        CommandNodeId(id)
     }
 
     fn emit_mount_view(
         &mut self,
-        executor: &mut UiCommandExecutor,
         parent: Option<CommandNodeId>,
         view: &View,
         backdrop: FillBinding,
         ctx: &mut EmitCtx,
     ) -> Result<CommandNodeId, FormaError> {
-        self.emit_mount_view_with_shrink(executor, parent, view, backdrop, None, ctx)
+        self.emit_mount_view_with_shrink(parent, view, backdrop, None, ctx)
     }
 
     fn emit_mount_view_with_shrink(
         &mut self,
-        executor: &mut UiCommandExecutor,
         parent: Option<CommandNodeId>,
         view: &View,
         backdrop: FillBinding,
@@ -500,36 +651,42 @@ impl<'a> MountDraft<'a> {
     ) -> Result<CommandNodeId, FormaError> {
         match view {
             View::Text(text) => {
-                let id = self.alloc_fresh(executor);
-                self.commands.push(UiCommand::CreateNode {
+                let id = self.alloc_fresh();
+                self.commands.push(UiCommandV2::CreateNode {
                     id,
-                    kind: NodeKind::Text,
+                    kind: NodeKindV2::Text,
                     key: text.key.clone(),
                 });
                 if let Some(parent_id) = parent {
-                    self.commands.push(UiCommand::InsertChild {
+                    self.commands.push(UiCommandV2::InsertChild {
                         parent: parent_id,
                         child: id,
                         index: None,
                     });
                 }
+                ctx.node_keys.push((id, text.key.clone()));
                 self.emit_text_update(id, text, backdrop, override_shrink, ctx);
                 Ok(id)
             }
-            View::Element(element) => self.emit_mount_element(
-                executor,
-                parent,
-                NodeKind::View,
-                element,
-                backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
+            View::Element(element) => {
+                let kind = if element.overlay.is_some() {
+                    NodeKindV2::Overlay
+                } else {
+                    NodeKindV2::View
+                };
+                self.emit_mount_element(
+                    parent,
+                    kind,
+                    element,
+                    backdrop,
+                    false,
+                    override_shrink,
+                    ctx,
+                )
+            }
             View::Input(input) => self.emit_mount_element(
-                executor,
                 parent,
-                NodeKind::Input,
+                NodeKindV2::Input,
                 &input.to_element(),
                 backdrop,
                 false,
@@ -537,9 +694,8 @@ impl<'a> MountDraft<'a> {
                 ctx,
             ),
             View::Checkbox(checkbox) => self.emit_mount_element(
-                executor,
                 parent,
-                NodeKind::Checkbox,
+                NodeKindV2::Checkbox,
                 &checkbox.to_element(),
                 backdrop,
                 false,
@@ -547,9 +703,8 @@ impl<'a> MountDraft<'a> {
                 ctx,
             ),
             View::Radio(radio) => self.emit_mount_element(
-                executor,
                 parent,
-                NodeKind::Radio,
+                NodeKindV2::Radio,
                 &radio.to_element(),
                 backdrop,
                 false,
@@ -557,9 +712,8 @@ impl<'a> MountDraft<'a> {
                 ctx,
             ),
             View::ScrollView(scroll) => self.emit_mount_element(
-                executor,
                 parent,
-                NodeKind::View,
+                NodeKindV2::View,
                 &scroll.to_element(),
                 backdrop,
                 true,
@@ -568,9 +722,8 @@ impl<'a> MountDraft<'a> {
             ),
             View::Button(button) => {
                 let id = self.emit_mount_element(
-                    executor,
                     parent,
-                    NodeKind::Button,
+                    NodeKindV2::Button,
                     &button.to_element(),
                     backdrop,
                     false,
@@ -596,43 +749,36 @@ impl<'a> MountDraft<'a> {
     #[allow(clippy::too_many_arguments)]
     fn emit_mount_element(
         &mut self,
-        executor: &mut UiCommandExecutor,
         parent: Option<CommandNodeId>,
-        kind: NodeKind,
+        kind: NodeKindV2,
         element: &Element,
         backdrop: FillBinding,
         pin_children: bool,
         override_shrink: Option<f32>,
         ctx: &mut EmitCtx,
     ) -> Result<CommandNodeId, FormaError> {
-        let id = self.alloc_fresh(executor);
-        self.commands.push(UiCommand::CreateNode {
+        let id = self.alloc_fresh();
+        self.commands.push(UiCommandV2::CreateNode {
             id,
             kind,
             key: element.key.clone(),
         });
         if let Some(parent_id) = parent {
-            self.commands.push(UiCommand::InsertChild {
+            self.commands.push(UiCommandV2::InsertChild {
                 parent: parent_id,
                 child: id,
                 index: None,
             });
         }
-        let next_backdrop = self.emit_element_patch(id, element, backdrop, override_shrink);
+        ctx.node_keys.push((id, element.key.clone()));
+        let next_backdrop = self.emit_element_patch(id, element, backdrop, override_shrink, ctx);
         ctx.push_element(id, element);
         if let Some(name) = &element.action {
             ctx.actions.push((name.clone(), id));
         }
         let child_shrink = pin_children.then_some(0.0);
         for child in &element.children {
-            self.emit_mount_view_with_shrink(
-                executor,
-                Some(id),
-                child,
-                next_backdrop,
-                child_shrink,
-                ctx,
-            )?;
+            self.emit_mount_view_with_shrink(Some(id), child, next_backdrop, child_shrink, ctx)?;
         }
         Ok(id)
     }
@@ -647,63 +793,74 @@ impl<'a> MountDraft<'a> {
     ) {
         let (size, weight, line_height) = text.kind.style();
         let color = if let Some(role) = text.color_role {
-            Some(ColorSpec::Role {
+            Some(ColorSpecV2::Role {
                 role,
                 fallback: text.color,
             })
         } else {
-            text.color.map(
-                |rgba| match ink_role_of_literal(&tokens(), rgba, backdrop) {
-                    Some(role) => ColorSpec::Role {
+            text.color.map(|rgba| {
+                match ink_role_from_resolved(&self.resolved_tokens, rgba, backdrop) {
+                    Some(role) => ColorSpecV2::Role {
                         role,
                         fallback: Some(rgba),
                     },
-                    None => ColorSpec::Literal(rgba),
-                },
-            )
+                    None => ColorSpecV2::Literal(rgba),
+                }
+            })
         };
-        self.commands.push(UiCommand::UpdateProps {
-            id,
-            patch: NodePropPatch {
-                font_size: Some(size),
-                font_weight: Some(weight),
-                line_height: Some(Some(line_height)),
-                color: Some(color),
-                flex_shrink: override_shrink,
-                ..NodePropPatch::default()
-            },
-        });
-        self.commands.push(UiCommand::SetText {
-            id,
-            text: text.content.clone(),
-            multiline: false,
-        });
-        if !text.spans.is_empty() {
-            let leaf_spans = text
-                .spans
-                .iter()
-                .map(|s| {
-                    forma_layout::LeafSpan::styled(
-                        s.start,
-                        s.end,
-                        s.weight,
-                        s.size,
-                        s.color,
-                        s.italic,
-                        s.underline,
-                        s.background,
-                    )
-                })
-                .collect();
-            ctx.rich_texts.push(PendingRichText {
-                id,
-                content: text.content.clone(),
-                font_size: size,
-                weight,
-                line_height: Some(line_height),
-                spans: leaf_spans,
+        let mut ops = Vec::with_capacity(2);
+        if let Some(shrink) = override_shrink {
+            ops.push(ModifierOp::Flex {
+                grow: None,
+                shrink: Some(shrink),
+                basis: None,
+                wrap: None,
             });
         }
+        if let Some(fg) = color {
+            ops.push(ModifierOp::Foreground(fg));
+        }
+        self.commands.push(UiCommandV2::SetModifiers {
+            id,
+            mode: ModifierMode::Replace,
+            ops,
+        });
+        let role_discriminant = match text.kind {
+            TextKind::Title => 2,
+            TextKind::Body => 3,
+            TextKind::Caption => 5,
+        };
+        self.commands.push(UiCommandV2::SetText {
+            id,
+            text: text.content.clone(),
+            role_discriminant,
+            multiline: false,
+        });
+        let spans = text
+            .spans
+            .iter()
+            .map(|s| {
+                forma_layout::LeafSpan::styled(
+                    s.start,
+                    s.end,
+                    s.weight,
+                    s.size,
+                    s.color,
+                    s.italic,
+                    s.underline,
+                    s.background,
+                )
+            })
+            .collect();
+        ctx.text_payloads.push(PendingTextPayload {
+            id,
+            content: text.content.clone(),
+            font_size: size,
+            weight,
+            line_height,
+            spans,
+            color,
+        });
         ctx.semantics
             .push((id, Role::Text, text.content.clone(), AxStates::default()));
     }
@@ -714,99 +871,15 @@ impl<'a> MountDraft<'a> {
         element: &Element,
         parent_backdrop: FillBinding,
         override_shrink: Option<f32>,
+        ctx: &mut EmitCtx,
     ) -> FillBinding {
-        let (surface, surface_material) = if let Some(role) = element.surface {
-            let pack_ref: &dyn forma_kernel::DesignLanguagePack = match self.style {
-                Some(s) => s,
-                None => &DefaultPack,
-            };
-            let material = forma_design::resolve_material(pack_ref, role, self.material_tier);
-            (Some(Some(role)), Some(Some(material)))
-        } else {
-            (Some(None), Some(None))
-        };
-        let (mut background, next_backdrop) = if let Some(role) = element.fill_role {
-            (
-                Some(Some(ColorSpec::Role {
-                    role,
-                    fallback: element.fill,
-                })),
-                FillBinding::Role(role),
-            )
-        } else {
-            match element.fill {
-                Some(fill) => match fill_role_of_literal(&tokens(), fill) {
-                    Some(role) => (
-                        Some(Some(ColorSpec::Role {
-                            role,
-                            fallback: Some(fill),
-                        })),
-                        FillBinding::Role(role),
-                    ),
-                    None => (Some(Some(ColorSpec::Literal(fill))), FillBinding::Custom),
-                },
-                None => (Some(None), parent_backdrop),
-            }
-        };
-        let mut custom_paint = if let Some(ref custom) = element.custom_paint {
-            Some(Some(custom.clone()))
-        } else {
-            Some(None)
-        };
-        let mut corner_radii = Some(element.corner_radii);
-        let mut border = Some(element.border);
-        let mut border_role = Some(if let Some(role) = element.border_role {
-            Some(role)
-        } else if let Some(stroke) = element.border
-            && stroke.color == tokens().colors.border
-        {
-            Some(ColorRole::Border)
-        } else {
-            None
-        });
-        let mut shadow = Some(element.shadow);
-        if let (Some(style), Some(kind)) = (self.style, element.control_kind) {
-            let (dw, dh) = style.delegate().suggested_size(kind);
-            let local = Rect {
-                x: 0.0,
-                y: 0.0,
-                width: element.width.unwrap_or(dw),
-                height: element.height.unwrap_or(dh),
-            };
-            let items = style.delegate().paint_control(
-                kind,
-                element.control_state,
-                &self.resolved_tokens,
-                local,
-            );
-            // Buttons size intrinsically from their label after layout, so baking
-            // suggested_size into custom_paint causes the pill to mismatch node_rect.
-            if matches!(kind, ControlKind::Button(_))
-                && let Some(box_style) = extract_box_style(&items, local)
-            {
-                background = Some(Some(ColorSpec::Literal(box_style.fill)));
-                corner_radii = Some(Some(box_style.radii));
-                border = Some(box_style.border);
-                border_role = Some(None);
-                shadow = Some(box_style.shadow);
-                custom_paint = Some(None);
-            } else {
-                custom_paint = Some(Some(items));
-                corner_radii = Some(Some([style.delegate().corner_radius(kind); 4]));
-            }
-        }
-        let intent = if element.intent == ActionIntent::Primary {
-            Some(None)
-        } else {
-            Some(Some(element.intent))
-        };
-        let patch = NodePropPatch {
-            ensure_flex: Some(true),
-            direction: Some(match element.direction {
-                Direction::Row => LayoutDirection::Row,
-                Direction::Column => LayoutDirection::Column,
-            }),
-            align: Some(match element.align {
+        let mut ops = Vec::new();
+        ops.push(ModifierOp::Direction(match element.direction {
+            Direction::Row => LayoutDirection::Row,
+            Direction::Column => LayoutDirection::Column,
+        }));
+        ops.push(ModifierOp::Align {
+            items: Some(match element.align {
                 Align::Stretch => LayoutAlign::Stretch,
                 Align::Start => LayoutAlign::Start,
                 Align::Center => LayoutAlign::Center,
@@ -819,31 +892,162 @@ impl<'a> MountDraft<'a> {
                 Justify::SpaceBetween => LayoutJustify::SpaceBetween,
                 Justify::SpaceAround => LayoutJustify::SpaceAround,
             }),
-            gap: Some(element.gap),
-            padding: Some(element.padding),
-            padding_insets: element.padding_insets.map(|insets| insets.to_array()),
-            width: Some(element.width),
-            height: Some(element.height),
-            min_width: Some(element.min_width),
-            max_width: Some(element.max_width),
-            max_height: Some(element.max_height),
-            overflow_hidden: Some(element.overflow_hidden),
-            flex_grow: Some(element.flex_grow.unwrap_or(0.0)),
-            flex_shrink: override_shrink.or(element.flex_shrink),
-            flex_wrap: Some(element.flex_wrap.unwrap_or(false)),
-            scroll_offset: element.scroll_offset,
-            background,
-            surface,
-            surface_material,
-            corner_radii,
-            border,
-            border_role,
-            shadow,
-            custom_paint,
-            intent,
-            ..NodePropPatch::default()
+            align_self: None,
+        });
+        if element.gap != 0.0 {
+            ops.push(ModifierOp::Gap(element.gap));
+        }
+        let padding = element.padding_insets.map_or_else(
+            || Insets::all(element.padding),
+            |insets| Insets {
+                top: insets.top,
+                right: insets.right,
+                bottom: insets.bottom,
+                left: insets.left,
+            },
+        );
+        if padding != Insets::zero() {
+            ops.push(ModifierOp::Padding(padding));
+        }
+        if let Some(w) = element.width {
+            ops.push(ModifierOp::Width(SizeSpec::Fixed(w)));
+        }
+        if let Some(h) = element.height {
+            ops.push(ModifierOp::Height(SizeSpec::Fixed(h)));
+        }
+        if let Some(mw) = element.min_width {
+            ops.push(ModifierOp::MinSize {
+                width: SizeSpec::Fixed(mw),
+                height: SizeSpec::Auto,
+            });
+        }
+        if element.max_width.is_some() || element.max_height.is_some() {
+            ops.push(ModifierOp::MaxSize {
+                width: element.max_width.map_or(SizeSpec::Auto, SizeSpec::Fixed),
+                height: element.max_height.map_or(SizeSpec::Auto, SizeSpec::Fixed),
+            });
+        }
+        ops.push(ModifierOp::Flex {
+            grow: Some(element.flex_grow.unwrap_or(0.0)),
+            shrink: override_shrink.or(element.flex_shrink),
+            basis: None,
+            wrap: Some(element.flex_wrap.unwrap_or(false)),
+        });
+
+        let surface_material = element.surface.map(|role| {
+            ops.push(ModifierOp::Surface(role));
+            surface_material_from_resolved(&self.resolved_tokens, role, self.material_tier)
+        });
+
+        let next_backdrop = if let Some(role) = element.fill_role {
+            ops.push(ModifierOp::Background(ColorSpecV2::Role {
+                role,
+                fallback: element.fill,
+            }));
+            FillBinding::Role(role)
+        } else if let Some(fill) = element.fill {
+            match fill_role_from_resolved(&self.resolved_tokens, fill) {
+                Some(role) => {
+                    ops.push(ModifierOp::Background(ColorSpecV2::Role {
+                        role,
+                        fallback: Some(fill),
+                    }));
+                    FillBinding::Role(role)
+                }
+                None => {
+                    ops.push(ModifierOp::Background(ColorSpecV2::Literal(fill)));
+                    FillBinding::Custom
+                }
+            }
+        } else {
+            parent_backdrop
         };
-        self.commands.push(UiCommand::UpdateProps { id, patch });
+
+        if let Some(radii) = element.corner_radii {
+            ops.push(ModifierOp::CornerRadius(RadiusSpec::Explicit(radii)));
+        }
+        if let Some(role) = element.border_role {
+            let width = element.border.map_or(1.0, |b| b.width);
+            ops.push(ModifierOp::Border(BorderSpec {
+                width,
+                color: ColorSpecV2::Role {
+                    role,
+                    fallback: None,
+                },
+            }));
+        } else if let Some(stroke) = element.border {
+            let color = if stroke.color == self.resolved_tokens.get(ColorRole::Border) {
+                ColorSpecV2::Role {
+                    role: ColorRole::Border,
+                    fallback: Some(stroke.color),
+                }
+            } else {
+                ColorSpecV2::Literal(stroke.color)
+            };
+            ops.push(ModifierOp::Border(BorderSpec {
+                width: stroke.width,
+                color,
+            }));
+        }
+
+        let resolved_shadow_level = element.shadow_level.and_then(shadow_level_to_box_shadow);
+        if let Some(shadow) = element.shadow {
+            ops.push(ModifierOp::Shadow(shadow));
+        }
+        if element.overflow_hidden {
+            ops.push(ModifierOp::Clip(forma_runtime::modifier::ClipShape::Rect));
+        }
+
+        let mut dynamic_paint = None;
+        if let Some(ref paint) = element.custom_paint {
+            match paint {
+                CustomPaint::Static(items) => {
+                    ops.push(ModifierOp::CustomPaint(CustomPaintSpec::Static(
+                        items.clone(),
+                    )));
+                }
+                CustomPaint::Dynamic(_) => {
+                    dynamic_paint = Some(paint.clone());
+                }
+            }
+        }
+
+        if element.intent != ActionIntent::Primary {
+            ops.push(ModifierOp::ActionIntent(element.intent));
+        }
+        if element.role.is_interactive() || !element.name.is_empty() {
+            ops.push(ModifierOp::AxRole(element.role));
+            ops.push(ModifierOp::AxName(element.name.clone()));
+        }
+        if !element.states.is_empty() {
+            ops.push(ModifierOp::AxStates {
+                set: element.states,
+                clear: AxStates::default(),
+            });
+        }
+
+        // 追加调用方正交 Modifier(左到右折算,允许覆盖或叠加以上字段)。
+        ops.extend(element.modifier.ops.iter().cloned());
+
+        self.commands.push(UiCommandV2::SetModifiers {
+            id,
+            mode: ModifierMode::Replace,
+            ops,
+        });
+
+        ctx.element_extras.push(PendingElementExtras {
+            id,
+            surface_material,
+            shadow: if element.shadow.is_none() {
+                resolved_shadow_level
+            } else {
+                None
+            },
+            dynamic_paint,
+            scroll_offset: element.scroll_offset,
+            gestures: element.gestures.clone(),
+        });
+
         next_backdrop
     }
 
@@ -851,7 +1055,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_view(
         &mut self,
         engine: &FrameEngine,
-        executor: &mut UiCommandExecutor,
+        executor: &UiCommandExecutorV2,
         old: &View,
         new: &View,
         id: CommandNodeId,
@@ -865,7 +1069,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_view_with_shrink(
         &mut self,
         engine: &FrameEngine,
-        executor: &mut UiCommandExecutor,
+        executor: &UiCommandExecutorV2,
         old: &View,
         new: &View,
         id: CommandNodeId,
@@ -875,6 +1079,7 @@ impl<'a> MountDraft<'a> {
     ) -> Result<(), FormaError> {
         match (old, new) {
             (View::Text(_), View::Text(new_text)) => {
+                ctx.node_keys.push((id, new_text.key.clone()));
                 self.emit_text_update(id, new_text, backdrop, override_shrink, ctx);
                 Ok(())
             }
@@ -968,7 +1173,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_element(
         &mut self,
         engine: &FrameEngine,
-        executor: &mut UiCommandExecutor,
+        executor: &UiCommandExecutorV2,
         old_element: &Element,
         new_element: &Element,
         id: CommandNodeId,
@@ -977,7 +1182,9 @@ impl<'a> MountDraft<'a> {
         override_shrink: Option<f32>,
         ctx: &mut EmitCtx,
     ) -> Result<(), FormaError> {
-        let next_backdrop = self.emit_element_patch(id, new_element, backdrop, override_shrink);
+        ctx.node_keys.push((id, new_element.key.clone()));
+        let next_backdrop =
+            self.emit_element_patch(id, new_element, backdrop, override_shrink, ctx);
         ctx.push_element(id, new_element);
         if let Some(name) = &new_element.action {
             ctx.actions.push((name.clone(), id));
@@ -985,7 +1192,7 @@ impl<'a> MountDraft<'a> {
         let child_shrink = pin_children.then_some(0.0);
 
         let node = executor
-            .resolve(id)
+            .node_id(id)
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: format!("invalid CommandNodeId {}", id.0),
             })?;
@@ -1031,17 +1238,10 @@ impl<'a> MountDraft<'a> {
         }
         for &stale_id in &old_child_ids[prefix..] {
             self.commands
-                .push(UiCommand::RemoveSubtree { id: stale_id });
+                .push(UiCommandV2::RemoveSubtree { id: stale_id });
         }
         for child in &new_element.children[prefix..] {
-            self.emit_mount_view_with_shrink(
-                executor,
-                Some(id),
-                child,
-                next_backdrop,
-                child_shrink,
-                ctx,
-            )?;
+            self.emit_mount_view_with_shrink(Some(id), child, next_backdrop, child_shrink, ctx)?;
         }
         Ok(())
     }
@@ -1050,7 +1250,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_element_keyed(
         &mut self,
         engine: &FrameEngine,
-        executor: &mut UiCommandExecutor,
+        executor: &UiCommandExecutorV2,
         old: &Element,
         new: &Element,
         parent_id: CommandNodeId,
@@ -1087,10 +1287,9 @@ impl<'a> MountDraft<'a> {
                         desired.push(child_id);
                     } else {
                         self.commands
-                            .push(UiCommand::RemoveSubtree { id: child_id });
+                            .push(UiCommandV2::RemoveSubtree { id: child_id });
                         order.retain(|&x| x != child_id);
                         let new_child = self.emit_mount_view_with_shrink(
-                            executor,
                             Some(parent_id),
                             view,
                             next_backdrop,
@@ -1103,7 +1302,6 @@ impl<'a> MountDraft<'a> {
                 }
                 None => {
                     let child_id = self.emit_mount_view_with_shrink(
-                        executor,
                         Some(parent_id),
                         view,
                         next_backdrop,
@@ -1117,17 +1315,20 @@ impl<'a> MountDraft<'a> {
         }
         for (stale_id, _) in by_key.values() {
             self.commands
-                .push(UiCommand::RemoveSubtree { id: *stale_id });
+                .push(UiCommandV2::RemoveSubtree { id: *stale_id });
             order.retain(|x| x != stale_id);
         }
         for (index, &want) in desired.iter().enumerate() {
             if order.get(index) == Some(&want) {
                 continue;
             }
-            self.commands.push(UiCommand::InsertChild {
+            let wire_index = u32::try_from(index).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("child index {index} exceeds u32::MAX"),
+            })?;
+            self.commands.push(UiCommandV2::InsertChild {
                 parent: parent_id,
                 child: want,
-                index: Some(index),
+                index: Some(wire_index),
             });
             if let Some(pos) = order.iter().position(|&c| c == want) {
                 order.remove(pos);
@@ -1138,60 +1339,83 @@ impl<'a> MountDraft<'a> {
     }
 }
 
-struct BoxStyle {
-    fill: [u8; 4],
-    radii: [f32; 4],
-    border: Option<Stroke>,
-    shadow: Option<BoxShadowSpec>,
+fn shadow_level_to_box_shadow(level: ShadowLevel) -> Option<BoxShadowSpec> {
+    if level == ShadowLevel::NONE {
+        return None;
+    }
+    Some(BoxShadowSpec {
+        color: level.color,
+        blur: level.blur,
+        spread: level.spread,
+        offset: (level.offset_x, level.offset_y),
+    })
 }
 
-/// Extract box-level fill/radii/border/shadow when a delegate emits only rects matching `local`.
-fn extract_box_style(items: &[SceneItem], local: Rect) -> Option<BoxStyle> {
-    let mut fill = None;
-    let mut radii = None;
-    let mut border = None;
-    let mut shadow = None;
-    for item in items {
-        match item {
-            SceneItem::BoxShadow {
-                rect,
-                radii: sr,
-                color,
-                blur,
-                spread,
-                offset,
-                clip: None,
-            } if *rect == local => {
-                shadow = Some(BoxShadowSpec {
-                    color: *color,
-                    blur: *blur,
-                    spread: *spread,
-                    offset: *offset,
-                });
-                if radii.is_none() {
-                    radii = Some(*sr);
-                }
-            }
-            SceneItem::RoundedRect {
-                rect,
-                radii: rr,
-                fill: Paint::Solid(rgba),
-                border: rb,
-                clip: None,
-            } if *rect == local && fill.is_none() => {
-                fill = Some(*rgba);
-                radii = Some(*rr);
-                border = *rb;
-            }
-            _ => return None,
-        }
+fn fill_role_from_resolved(tokens: &ResolvedTokenSet, rgba: [u8; 4]) -> Option<ColorRole> {
+    const CANDIDATES: [ColorRole; 8] = [
+        ColorRole::Accent,
+        ColorRole::Danger,
+        ColorRole::Surface,
+        ColorRole::Background,
+        ColorRole::Elevated,
+        ColorRole::Border,
+        ColorRole::OnAccent,
+        ColorRole::Text,
+    ];
+    CANDIDATES
+        .into_iter()
+        .find(|&role| tokens.get(role) == rgba)
+}
+
+fn ink_role_from_resolved(
+    tokens: &ResolvedTokenSet,
+    rgba: [u8; 4],
+    backdrop: FillBinding,
+) -> Option<ColorRole> {
+    if backdrop == FillBinding::Role(ColorRole::Accent) && tokens.get(ColorRole::OnAccent) == rgba {
+        return Some(ColorRole::OnAccent);
     }
-    Some(BoxStyle {
-        fill: fill?,
-        radii: radii.unwrap_or([0.0; 4]),
-        border,
-        shadow,
-    })
+    if tokens.get(ColorRole::Text) == rgba {
+        return Some(ColorRole::Text);
+    }
+    if tokens.get(ColorRole::TextMuted) == rgba {
+        return Some(ColorRole::TextMuted);
+    }
+    if tokens.get(ColorRole::Accent) == rgba {
+        return Some(ColorRole::Accent);
+    }
+    if tokens.get(ColorRole::Danger) == rgba {
+        return Some(ColorRole::Danger);
+    }
+    None
+}
+
+fn surface_material_from_resolved(
+    tokens: &ResolvedTokenSet,
+    role: SurfaceRole,
+    tier: MaterialTier,
+) -> ResolvedMaterial {
+    let mut color = match role {
+        SurfaceRole::Canvas => tokens.get(ColorRole::Background),
+        SurfaceRole::Elevated => tokens.get(ColorRole::Elevated),
+        SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => {
+            tokens.get(ColorRole::Surface)
+        }
+    };
+    let border = match (tier, role) {
+        (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
+            let mut b = tokens.get(ColorRole::Border);
+            b[3] = 255;
+            color[3] = 255;
+            Some(b)
+        }
+        (MaterialTier::HighContrast, _) => {
+            color[3] = 255;
+            None
+        }
+        _ => None,
+    };
+    ResolvedMaterial { color, border }
 }
 
 /// 键控路径判定:两侧子项全部带 key 且各自列表内 key 唯一。
@@ -1229,25 +1453,19 @@ fn same_kind(old: &View, new: &View) -> bool {
     )
 }
 
-/// 字面色推断所用的令牌表(默认包,与挂载时注入引擎的基线一致)。
-fn tokens() -> Tokens {
-    static TOKENS: OnceLock<Tokens> = OnceLock::new();
-    *TOKENS.get_or_init(|| DefaultPack.tokens())
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::view::{AgentActionTool, Button, Input, ScrollView, Text};
-    use forma_design::primitives::MaterialTier;
-    use forma_kernel::{ColorRole, InputSource, ReactiveGraph};
+    use crate::view::{AgentActionTool, Button, Input, ModifierExt, ScrollView, Text};
+    use forma_design::dlp::DefaultPack;
+    use forma_kernel::{COLOR_ROLE_COUNT, ColorRole, InputSource, Key, ReactiveGraph};
     use forma_layout::{
         AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Overflow, Point,
         Size,
     };
-    use forma_runtime::EngineInput;
+    use forma_runtime::{EngineInput, Modifier, fold_modifiers};
 
     fn engine() -> FrameEngine {
         FrameEngine::new(Size {
@@ -1284,10 +1502,8 @@ mod tests {
             engine.surface_role(mounted.root),
             Some(forma_kernel::SurfaceRole::Scrim)
         );
-        // Scrim 填充 alpha 是固定遮罩值,不随环境滑块。
         assert!((engine.surface_fill_alpha(mounted.root) - forma_kernel::SCRIM_ALPHA).abs() < 1e-4);
 
-        // 无 surface 声明的容器保持无绑定(回归)。
         let plain = mount(&mut engine, None, &View::Element(Element::row(0.0))).unwrap();
         assert_eq!(engine.surface_role(plain.root), None);
     }
@@ -1414,32 +1630,29 @@ mod tests {
         assert_eq!(mounted.semantics[0].role, Role::Button);
         assert_eq!(mounted.semantics[0].name, "运行");
         assert_eq!(mounted.semantics[0].node, mounted.root);
-        // 按钮子文本也被登记(先父后子)。
         assert_eq!(mounted.semantics.len(), 2);
         assert_eq!(mounted.semantics[1].role, Role::Text);
     }
 
     #[test]
-    fn semantic_sync_rejects_an_unnamed_button_after_mount() {
+    fn semantic_validation_rejects_an_unnamed_button_on_mount() {
         let mut engine = engine();
-        let mounted = mount(&mut engine, None, &Button::new("").into()).unwrap();
-        assert_eq!(
-            sync_semantics(&mut engine, &mounted.semantics),
-            Err(FormaError::MissingAccessibleName { node: mounted.root })
-        );
+        assert!(matches!(
+            mount(&mut engine, None, &Button::new("").into()),
+            Err(FormaError::MissingAccessibleName { .. })
+        ));
     }
 
     #[test]
-    fn semantic_sync_rejects_a_tab_name_cleared_by_update() {
+    fn semantic_validation_rejects_a_tab_name_cleared_by_update() {
         let mut engine = engine();
         let tab = |name| View::Element(Element::new(Role::Tab, name));
         let mut mounted = mount(&mut engine, None, &tab("预览")).unwrap();
         sync_semantics(&mut engine, &mounted.semantics).unwrap();
-        update(&mut engine, &mut mounted, &tab("")).unwrap();
-        assert_eq!(
-            sync_semantics(&mut engine, &mounted.semantics),
-            Err(FormaError::MissingAccessibleName { node: mounted.root })
-        );
+        assert!(matches!(
+            update(&mut engine, &mut mounted, &tab("")),
+            Err(FormaError::MissingAccessibleName { .. })
+        ));
     }
 
     #[test]
@@ -1459,7 +1672,6 @@ mod tests {
             engine.action_intent(mounted.root),
             Some(ActionIntent::Destructive)
         );
-        // 子文本是独立叶子:意图不沿子树扩散。
         assert_eq!(engine.action_intent_entries().len(), 1);
     }
 
@@ -1480,7 +1692,6 @@ mod tests {
         .unwrap();
         assert_eq!(engine.action_intent(node), Some(ActionIntent::Destructive));
 
-        // 复位为普通按钮:意图表必须同步移除,否则残留的拦截会误伤。
         update(
             &mut engine,
             &mut mounted,
@@ -1581,7 +1792,6 @@ mod tests {
         let hits = std::rc::Rc::new(std::cell::Cell::new(0u32));
         let hits_in = hits.clone();
         bind(&mut engine, &action, move || hits_in.set(hits_in.get() + 1)).unwrap();
-        // 首帧布局(命中测试依赖上一帧布局)。
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
         let layout = engine.cache().final_layout(action.node).unwrap();
@@ -1804,8 +2014,6 @@ mod tests {
         assert_eq!(engine.leaf_text(before[1]).unwrap().content, "b2");
     }
 
-    /// 对拍 M11(§2.4):挂载后对齐落到布局样式——输入框与按钮交叉轴居中,
-    /// 只有按钮主轴居中;值文本不再被拉伸填满输入框。
     #[test]
     fn mounted_controls_carry_alignment_into_layout_styles() {
         let mut engine = engine();
@@ -1825,7 +2033,6 @@ mod tests {
         assert_eq!(button.justify_content, Some(JustifyContent::Center));
     }
 
-    // AX-M19:语义接线面收口选择联动——单选列表只留文档序第一项。
     #[test]
     fn sync_semantics_keeps_one_selected_item_in_single_select_lists() {
         let mut engine = engine();
@@ -1870,7 +2077,6 @@ mod tests {
         );
     }
 
-    // AX-M19:多选容器声明后,子项选中位全部保留并按文档序回传。
     #[test]
     fn sync_semantics_accumulates_in_multiselectable_lists() {
         let mut engine = engine();
@@ -1930,7 +2136,7 @@ mod tests {
     }
 
     #[test]
-    fn button_with_style_matches_layout_rect_for_all_label_lengths() {
+    fn button_matches_layout_rect_for_all_label_lengths() {
         let mut engine = engine();
         let graph = ReactiveGraph::new();
         let view: View = Element::row(16.0)
@@ -1939,7 +2145,7 @@ mod tests {
             .push(Button::new("Delete").destructive().action("delete"))
             .push(Button::new("Very Long Action Label").action("long"))
             .into();
-        let mounted = mount_with_style(&mut engine, None, &view, &DefaultPack).unwrap();
+        let mounted = mount(&mut engine, None, &view).unwrap();
         sync_semantics(&mut engine, &mounted.semantics).unwrap();
         engine.tick(&graph, mounted.root).unwrap();
         let scene = engine.record_scene(mounted.root).unwrap();
@@ -1966,5 +2172,134 @@ mod tests {
                 "button `{label}` RoundedRect must match laid-out rect {btn_rect:?}"
             );
         }
+    }
+
+    #[test]
+    fn fold_modifiers_preserves_padding_background_order_and_single_node() {
+        let mut engine = engine();
+        let probe = engine.create_node();
+
+        let m_pad_then_bg = Modifier::new()
+            .padding_all(16.0)
+            .background_role(ColorRole::Accent);
+        let folded_pad_bg = fold_modifiers(probe, &m_pad_then_bg, [0.0; 4], 24.0, false).unwrap();
+        assert_eq!(folded_pad_bg.paint_layers[0].inset, Insets::all(16.0));
+
+        let m_bg_then_pad = Modifier::new()
+            .background_role(ColorRole::Accent)
+            .padding_all(16.0);
+        let folded_bg_pad = fold_modifiers(probe, &m_bg_then_pad, [0.0; 4], 24.0, false).unwrap();
+        assert_eq!(folded_bg_pad.paint_layers[0].inset, Insets::zero());
+
+        let view = View::Element(Element::new(Role::Generic, "card").modifier(m_pad_then_bg));
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        assert_eq!(mounted.tracked_node_count(), 1);
+    }
+
+    #[test]
+    fn ax_relations_resolve_by_unique_key_and_error_on_missing() {
+        let mut engine = engine();
+        let valid = View::Element(
+            Element::column(4.0)
+                .push(
+                    Element::new(Role::TextInput, "Email")
+                        .key("email")
+                        .ax_relation(AxRelation::ErrorMessage, "email-err"),
+                )
+                .push(Element::new(Role::Alert, "Invalid email").key("email-err")),
+        );
+        let mounted = mount(&mut engine, None, &valid).unwrap();
+        let input_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.name == "Email")
+            .unwrap()
+            .node;
+        let err_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.name == "Invalid email")
+            .unwrap()
+            .node;
+        assert_eq!(
+            engine.ax_relation(input_node, AxRelation::ErrorMessage),
+            Some(err_node)
+        );
+
+        let missing = View::Element(
+            Element::column(4.0).push(
+                Element::new(Role::TextInput, "Email")
+                    .key("email")
+                    .ax_relation(AxRelation::ErrorMessage, "nonexistent"),
+            ),
+        );
+        assert!(matches!(
+            mount(&mut engine, None, &missing),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let duplicate = View::Element(
+            Element::column(4.0)
+                .push(
+                    Element::new(Role::TextInput, "Email")
+                        .key("email")
+                        .ax_relation(AxRelation::ErrorMessage, "dup"),
+                )
+                .push(Element::new(Role::Alert, "Err 1").key("dup"))
+                .push(Element::new(Role::Alert, "Err 2").key("dup")),
+        );
+        assert!(matches!(
+            mount(&mut engine, None, &duplicate),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn destructive_shortcut_blocked_and_border_role_live() {
+        let mut engine = engine();
+        let view = View::Element(
+            Element::column(0.0).push(
+                Element::new(Role::Button, "Delete")
+                    .destructive()
+                    .border_role(2.0, ColorRole::Border),
+            ),
+        );
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        let btn = mounted
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::Button)
+            .unwrap()
+            .node;
+        engine.set_focus(Some(btn)).unwrap();
+        let graph = ReactiveGraph::new();
+        let report = engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[EngineInput {
+                    event_type: EventType::KeyDown,
+                    source: InputSource::Human,
+                    at: Point { x: 0.0, y: 0.0 },
+                    delta: 0.0,
+                    key: Some(Key::Enter),
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(report.blocked_actions, 1);
+
+        let before_tokens = engine.resolved_tokens().unwrap();
+        let before = engine.border(btn).unwrap().color;
+        let mut colors = [[0u8; 4]; COLOR_ROLE_COUNT];
+        for role in ColorRole::ALL {
+            colors[role.index()] = before_tokens.get(role);
+        }
+        colors[ColorRole::Border.index()] = [255, 0, 128, 255];
+        engine.set_resolved_tokens(ResolvedTokenSet::from_colors(colors));
+        let after = engine.border(btn).unwrap().color;
+        assert_ne!(before, after);
+        assert_eq!(after, [255, 0, 128, 255]);
     }
 }

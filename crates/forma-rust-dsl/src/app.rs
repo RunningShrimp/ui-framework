@@ -1,8 +1,8 @@
 //! 精简响应式应用壳层([`MountedApp`])与无头语义测试驱动([`TestApp`])。
 //!
 //! 消除手写 `mount`/`sync_mounted`/`bind`/`tick` 样板代码:
-//! - [`MountedApp`] 持有 `ReactiveGraph` + `FrameEngine` + `Mounted`,自动管理
-//!   监听器去重、动作回调分发与视图增量更新;
+//! - [`MountedApp`] 持有 [`ViewContext`] + `FrameEngine` + [`Mounted`],自动管理
+//!   渲染期回调清理、持久化命令/动作保留、手势结果分发与视图增量更新;
 //! - [`TestApp`] 在无头环境按语义标签驱动点击、文本录入与按键,用于快速验证 UI。
 
 use std::cell::RefCell;
@@ -13,15 +13,18 @@ use forma_kernel::{
     EventType, FormaError, InputSource, Key, ListenerId, NodeId, ReactiveGraph, Role,
 };
 use forma_layout::{Point, Size};
-use forma_runtime::{EngineInput, FrameEngine, TickReport};
+use forma_runtime::{EngineInput, FrameEngine, TickReport, UiEventV2};
 
+use crate::context::ViewContext;
 use crate::mount::{Mounted, bind, mount, sync_mounted, update};
 use crate::view::View;
 
 type ActionCallback = Rc<RefCell<dyn FnMut()>>;
+type ViewBuilder = Box<dyn FnMut() -> Result<View, FormaError>>;
 
-/// 精简响应式应用宿主:自动驱动挂载、增量更新、动作去重与 `tick`。
+/// 精简响应式应用宿主:自动驱动挂载、增量更新、动作去重、手势分发与 `tick`。
 pub struct MountedApp {
+    cx: ViewContext,
     graph: ReactiveGraph,
     engine: FrameEngine,
     mounted: Mounted,
@@ -29,11 +32,44 @@ pub struct MountedApp {
     fired_log: Rc<RefCell<Vec<String>>>,
     last_fired: Vec<String>,
     handlers: BTreeMap<String, ActionCallback>,
-    builder: Box<dyn FnMut() -> View>,
+    build: ViewBuilder,
 }
 
 impl MountedApp {
-    /// 构建并挂载一个响应式应用。
+    /// 构建并挂载 DSL v2 响应式应用(`SPEC-V2-02` §4.1)。
+    ///
+    /// # Errors
+    /// 首次构建、挂载、语义同步或首帧布局失败时返回 [`FormaError`]。
+    pub fn mount<F>(
+        mut engine: FrameEngine,
+        cx: ViewContext,
+        mut build: F,
+    ) -> Result<Self, FormaError>
+    where
+        F: FnMut() -> Result<View, FormaError> + 'static,
+    {
+        cx.clear_render_callbacks();
+        let initial_view = build()?;
+        let mounted = mount(&mut engine, None, &initial_view)?;
+        sync_mounted(&mut engine, &mounted)?;
+        let fired_log = Rc::new(RefCell::new(Vec::new()));
+        let bound_listeners = bind_actions(&mut engine, &mounted, &fired_log)?;
+        let graph = cx.graph();
+        let _ = engine.tick(&graph, mounted.root)?;
+        Ok(Self {
+            cx,
+            graph,
+            engine,
+            mounted,
+            bound_listeners,
+            fired_log,
+            last_fired: Vec::new(),
+            handlers: BTreeMap::new(),
+            build: Box::new(build),
+        })
+    }
+
+    /// 兼容旧签名的便捷构造器(内部委托至 [`Self::mount`])。
     ///
     /// # Errors
     /// 首次挂载或语义同步失败时返回 [`FormaError`]。
@@ -42,22 +78,9 @@ impl MountedApp {
         graph: ReactiveGraph,
         mut builder: impl FnMut() -> View + 'static,
     ) -> Result<Self, FormaError> {
-        let mut engine = FrameEngine::new(viewport);
-        let initial_view = builder();
-        let mounted = mount(&mut engine, None, &initial_view)?;
-        sync_mounted(&mut engine, &mounted)?;
-        let fired_log = Rc::new(RefCell::new(Vec::new()));
-        let bound_listeners = bind_actions(&mut engine, &mounted, &fired_log)?;
-        Ok(Self {
-            graph,
-            engine,
-            mounted,
-            bound_listeners,
-            fired_log,
-            last_fired: Vec::new(),
-            handlers: BTreeMap::new(),
-            builder: Box::new(builder),
-        })
+        let engine = FrameEngine::new(viewport);
+        let cx = ViewContext::new(graph);
+        Self::mount(engine, cx, move || Ok(builder()))
     }
 
     /// 注册命名动作回调;每次 `tick` 触发该动作时按触发顺序执行。
@@ -71,38 +94,77 @@ impl MountedApp {
         self
     }
 
-    /// 冲刷反应式图并按最新状态增量更新视图树(自动去重并重绑监听器)。
+    /// 冲刷反应式图、清空渲染期临时回调并增量更新视图树(保留持久回调与命令处理器)。
     ///
     /// # Errors
-    /// 图冲刷、增量更新或语义同步失败时返回 [`FormaError`]。
+    /// 图冲刷、视图构建、增量更新或语义同步失败时返回 [`FormaError`]。
     pub fn refresh(&mut self) -> Result<(), FormaError> {
-        self.graph.flush()?;
+        self.cx.flush()?;
         for lid in self.bound_listeners.drain(..) {
             self.engine.remove_listener(lid);
         }
-        let next_view = (self.builder)();
+        // 仅清空渲染期临时回调,绝不触碰持久回调/命令处理器/AgentActionMeta。
+        self.cx.clear_render_callbacks();
+        let next_view = (self.build)()?;
         update(&mut self.engine, &mut self.mounted, &next_view)?;
         sync_mounted(&mut self.engine, &self.mounted)?;
         self.bound_listeners = bind_actions(&mut self.engine, &self.mounted, &self.fired_log)?;
         Ok(())
     }
 
-    /// 推进一帧:派发输入、执行命中的动作回调,若产生动作则自动 `refresh` 并补跑一帧。
+    /// 推进一帧:派发输入、排空手势与 `UiEventV2`、执行回调/命令,若有变化则 `refresh` 并补跑一帧。
     ///
     /// # Errors
     /// 引擎帧推进或视图刷新失败时返回 [`FormaError`]。
     pub fn tick(&mut self, inputs: &[EngineInput]) -> Result<TickReport, FormaError> {
+        // FrameEngine 仅在 P3–P7 区间设置 ReactiveGraph::write_guard,此处无需伪造守卫。
         let mut report = self
             .engine
             .tick_with_inputs(&self.graph, self.mounted.root, inputs)?;
+        let mut dirty = false;
+
+        let outcomes = self.engine.drain_gesture_outcomes();
+        if !outcomes.is_empty() {
+            self.mounted.dispatch_gesture_outcomes(&outcomes);
+            for outcome in &outcomes {
+                for entry in &self.mounted.gesture_callbacks {
+                    if entry.matches(outcome) {
+                        if let Some(cmd) = entry.command {
+                            dirty |= self.cx.invoke_command(cmd);
+                        }
+                        if let Some(cb) = entry.callback {
+                            dirty |= self.cx.invoke_callback(cb);
+                        }
+                    }
+                }
+            }
+        }
+
+        let events = self.mounted.drain_events();
+        for event in events {
+            match event {
+                UiEventV2::Callback(cb_id) => {
+                    dirty |= self.cx.invoke_callback(cb_id);
+                }
+                UiEventV2::Command(cmd_id) | UiEventV2::KeyShortcut(cmd_id) => {
+                    dirty |= self.cx.invoke_command(cmd_id);
+                }
+                UiEventV2::Drag { .. } | UiEventV2::OverlayClosed(_) => {}
+            }
+        }
+
         self.last_fired = std::mem::take(&mut *self.fired_log.borrow_mut());
         if !self.last_fired.is_empty() {
             let fired_snapshot = self.last_fired.clone();
             for action in &fired_snapshot {
                 if let Some(cb) = self.handlers.get(action).cloned() {
                     cb.borrow_mut()();
+                    dirty = true;
                 }
             }
+        }
+
+        if dirty {
             self.refresh()?;
             report = self.engine.tick(&self.graph, self.mounted.root)?;
         }
@@ -124,6 +186,18 @@ impl MountedApp {
     #[must_use]
     pub const fn graph(&self) -> &ReactiveGraph {
         &self.graph
+    }
+
+    /// 只读访问应用绑定的 [`ViewContext`]。
+    #[must_use]
+    pub const fn context(&self) -> &ViewContext {
+        &self.cx
+    }
+
+    /// 只读访问当前挂载结果 [`Mounted`]。
+    #[must_use]
+    pub const fn mounted(&self) -> &Mounted {
+        &self.mounted
     }
 
     /// 返回当前挂载根节点。
@@ -336,14 +410,13 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::scope::Scope;
     use crate::view::{Button, Element, Input, Text};
 
     #[test]
     fn counter_test_app_updates_on_click_without_duplicate_listeners() {
         let graph = ReactiveGraph::new();
-        let scope = Scope::new(&graph);
-        let count = scope.signal(0_i32).unwrap();
+        let cx = ViewContext::new(graph.clone());
+        let count = cx.signal(0_i32).unwrap();
         let view_count = count.clone();
         let mut app = TestApp::new(
             Size {
@@ -424,5 +497,129 @@ mod tests {
         app.press_key(Key::Tab, false).unwrap();
         app.press_key(Key::Enter, false).unwrap();
         assert_eq!(*hits.borrow(), 1);
+    }
+
+    #[test]
+    fn counter_dsl_v2_increments_without_signal_reset_or_stale_callbacks() {
+        use crate::view::{ModifierExt, button, column, text, title};
+        use forma_kernel::CommandId;
+        use forma_runtime::{CallbackId, Modifier, ModifierOp};
+        use std::cell::Cell;
+
+        let graph = ReactiveGraph::new();
+        let cx = ViewContext::new(graph);
+        let cmd_hits = Rc::new(Cell::new(0u32));
+        let cmd_hits_in = Rc::clone(&cmd_hits);
+        let persist_cmd = CommandId::from_name("app.audit");
+        cx.on_command(persist_cmd, move || {
+            cmd_hits_in.set(cmd_hits_in.get() + 1);
+        });
+
+        let captured_cbs = Rc::new(RefCell::new(Vec::<CallbackId>::new()));
+        let captured_in = Rc::clone(&captured_cbs);
+        let count = cx.signal(0u32).unwrap();
+        let cx_build = cx.clone();
+        let view_fn = move || -> Result<View, FormaError> {
+            let inc = count.clone();
+            let mod_btn = Modifier::new().on_click(&cx_build, move || {
+                let next = inc.get().unwrap_or(0) + 1;
+                inc.set(next);
+            });
+            for op in &mod_btn.ops {
+                if let ModifierOp::BindCallback { id, .. } = op {
+                    captured_in.borrow_mut().push(*id);
+                }
+            }
+            Ok(column(
+                12.0,
+                (
+                    title("Counter"),
+                    text(format!("Count: {}", count.get()?)),
+                    button("Increment", mod_btn),
+                ),
+            ))
+        };
+
+        let engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let mut app = MountedApp::mount(engine, cx.clone(), view_fn).unwrap();
+        let btn_node_before = app
+            .engine()
+            .ax()
+            .entries()
+            .find(|(_, e)| e.role == Role::Button && e.name == "Increment")
+            .unwrap()
+            .0;
+        let frame1_cb = captured_cbs.borrow()[0];
+
+        let click_center = |app: &MountedApp| {
+            let rect = app.engine().world_rect(btn_node_before).unwrap();
+            Point {
+                x: rect.x + rect.width * 0.5,
+                y: rect.y + rect.height * 0.5,
+            }
+        };
+        let click_at = click_center(&app);
+        app.tick(&[EngineInput {
+            event_type: EventType::Click,
+            source: InputSource::Human,
+            at: click_at,
+            delta: 0.0,
+            key: None,
+            shift: false,
+        }])
+        .unwrap();
+
+        let btn_node_after_1 = app
+            .engine()
+            .ax()
+            .entries()
+            .find(|(_, e)| e.role == Role::Button && e.name == "Increment")
+            .unwrap()
+            .0;
+        assert_eq!(btn_node_before, btn_node_after_1);
+        assert!(
+            app.engine()
+                .ax()
+                .entries()
+                .any(|(_, e)| e.name == "Count: 1"),
+            "expected text to update to Count: 1"
+        );
+        assert!(
+            !cx.invoke_callback(frame1_cb),
+            "superseded render callback from frame 1 must be cleared"
+        );
+        assert!(cx.invoke_command(persist_cmd));
+        assert_eq!(cmd_hits.get(), 1);
+
+        let click_at = click_center(&app);
+        app.tick(&[EngineInput {
+            event_type: EventType::Click,
+            source: InputSource::Human,
+            at: click_at,
+            delta: 0.0,
+            key: None,
+            shift: false,
+        }])
+        .unwrap();
+        let btn_node_after_2 = app
+            .engine()
+            .ax()
+            .entries()
+            .find(|(_, e)| e.role == Role::Button && e.name == "Increment")
+            .unwrap()
+            .0;
+        assert_eq!(btn_node_before, btn_node_after_2);
+        assert!(
+            app.engine()
+                .ax()
+                .entries()
+                .any(|(_, e)| e.name == "Count: 2"),
+            "expected text to update to Count: 2"
+        );
+        assert!(cx.invoke_command(persist_cmd));
+        assert_eq!(cmd_hits.get(), 2);
     }
 }

@@ -6,14 +6,15 @@
 //! `catalog` 对拍 `PrimitiveKind` 全部变体可实例化(K6),
 //! `CollectionView` 按 scroll_offset/row_height 窗口化行(强制虚拟化回收)。
 
+use std::sync::Arc;
+
 use crate::view::{Align, Button, Checkbox, Direction, Element, Input, Justify, Text, View};
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::{PrimitiveKind, SurfaceRole};
 use forma_design::{
     ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, VisualState,
-    tokens_to_resolved,
 };
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Rect, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
+use forma_runtime::CustomPaint;
 
 /// 顶栏/标题 + 内容槽的顶级结构容器(`PrimitiveKind::AppScaffold`)。
 #[derive(Clone, Debug)]
@@ -195,8 +196,6 @@ impl DestinationSet {
     /// 展开为 Navigation 容器(子项 Tab,含可见标签与选中指示器,超 8 截断)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
         let delegate = DefaultStyleDelegate::default();
         let mut element = Element::new(Role::Navigation, self.name.clone())
             .key_opt(self.key.clone())
@@ -213,17 +212,9 @@ impl DestinationSet {
                 selected: is_selected,
             };
             let state = ControlVisualState::rest();
-            let custom = delegate.paint_control(
-                kind,
-                state,
-                &resolved,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 120.0,
-                    height: 28.0,
-                },
-            );
+            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+                delegate.paint_control(kind, state, resolved, rect)
+            }));
             element = element.push(
                 Element::new(Role::Tab, item.clone())
                     .key(format!("destination-{index}"))
@@ -232,7 +223,7 @@ impl DestinationSet {
                     .height(28.0)
                     .states(states)
                     .control_style(kind, state)
-                    .custom_paint(custom)
+                    .custom_paint_v2(paint)
                     .push(Text::new(item.clone()).color_role(if is_selected {
                         ColorRole::Accent
                     } else {
@@ -350,17 +341,13 @@ impl ModalPresentation {
     /// 展开为 Dialog 纵排容器(抬升面 + 圆角 + 描边 + 阴影 + 标题)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut element = Element::new(Role::Dialog, self.name.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Column)
             .with_gap(8.0)
             .padding(16.0)
             .radii([12.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 48],
                 blur: 24.0,
@@ -649,8 +636,6 @@ impl Toggle {
     /// 展开为「行容器 + 36×20 胶囊滑轨/圆滑块 + 标签」(Switch 角色)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -672,22 +657,14 @@ impl Toggle {
         };
         let delegate = DefaultStyleDelegate::default();
         let (mw, mh) = delegate.suggested_size(kind);
-        let custom = delegate.paint_control(
-            kind,
-            state,
-            &resolved,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: mw,
-                height: mh,
-            },
-        );
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+            delegate.paint_control(kind, state, resolved, rect)
+        }));
         let track = Element::new(Role::Generic, "")
             .width(mw)
             .height(mh)
             .control_style(kind, state)
-            .custom_paint(custom);
+            .custom_paint_v2(paint);
         Element::new(Role::Switch, self.label.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Row)
@@ -756,8 +733,6 @@ impl SegmentedSelection {
     /// 展开为横排分段容器(选中段带可见高亮指示器)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
         let delegate = DefaultStyleDelegate::default();
         let last = self.segments.len().saturating_sub(1);
         let selected = self.selected.min(last);
@@ -776,17 +751,9 @@ impl SegmentedSelection {
                 selected: is_selected,
             };
             let state = ControlVisualState::rest();
-            let custom = delegate.paint_control(
-                kind,
-                state,
-                &resolved,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 64.0,
-                    height: 28.0,
-                },
-            );
+            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+                delegate.paint_control(kind, state, resolved, rect)
+            }));
             element = element.push(
                 Element::new(Role::Radio, segment.clone())
                     .key(format!("segment-{index}"))
@@ -796,7 +763,7 @@ impl SegmentedSelection {
                     .height(28.0)
                     .states(states)
                     .control_style(kind, state)
-                    .custom_paint(custom)
+                    .custom_paint_v2(paint)
                     .push(Text::new(segment.clone()).color_role(if is_selected {
                         ColorRole::Accent
                     } else {

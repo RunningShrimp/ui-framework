@@ -547,23 +547,22 @@ mod tests {
     fn sparkline_handles_empty_single_and_nan_without_panic() {
         let empty = Sparkline::new("Empty", &[]).to_element();
         assert_eq!(empty.role, Role::Image);
-        assert!(empty.custom_paint.as_ref().is_some_and(Vec::is_empty));
+        assert!(matches!(
+            empty.custom_paint.as_ref(),
+            Some(forma_runtime::CustomPaint::Static(items)) if items.is_empty()
+        ));
 
         let single = Sparkline::new("Single", &[42.0]).to_element();
-        assert!(
-            single
-                .custom_paint
-                .as_ref()
-                .is_some_and(|items| !items.is_empty())
-        );
+        assert!(matches!(
+            single.custom_paint.as_ref(),
+            Some(forma_runtime::CustomPaint::Static(items)) if !items.is_empty()
+        ));
 
         let mixed = Sparkline::new("Mixed", &[1.0, f32::NAN, f32::INFINITY, 3.0, 2.0]).to_element();
-        assert!(
-            mixed
-                .custom_paint
-                .as_ref()
-                .is_some_and(|items| items.len() >= 3)
-        );
+        assert!(matches!(
+            mixed.custom_paint.as_ref(),
+            Some(forma_runtime::CustomPaint::Static(items)) if items.len() >= 3
+        ));
     }
 
     #[test]

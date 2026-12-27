@@ -557,10 +557,9 @@ mod tests {
 
         let wave = WaveformView::new("Audio", &[0.2, 0.8, f32::NAN, 0.5], 0.5).to_element();
         assert_eq!(wave.role, Role::Image);
-        assert!(
-            wave.custom_paint
-                .as_ref()
-                .is_some_and(|items| items.len() == 4)
-        );
+        assert!(matches!(
+            wave.custom_paint.as_ref(),
+            Some(forma_runtime::CustomPaint::Static(items)) if items.len() == 4
+        ));
     }
 }

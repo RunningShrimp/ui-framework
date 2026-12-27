@@ -4,7 +4,7 @@ use forma_design::primitives::SurfaceRole;
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, FormaError, NodeId, Role};
 use forma_runtime::{FrameEngine, OverlayKind};
 
-use crate::mount::{Mounted, mount_with_style, sync_overlays, sync_semantics};
+use crate::mount::{Mounted, mount, sync_overlays, sync_semantics};
 use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
 
 /// 下拉选择框(`Role::ComboBox`:触发按钮 + 展开浮层列表)。
@@ -201,10 +201,19 @@ impl ModalDialog {
         style: Option<&dyn forma_design::StylePackage>,
     ) -> Result<Mounted, FormaError> {
         let view = View::Element(self.to_element());
-        let mounted = match style {
-            Some(pkg) => mount_with_style(engine, parent, &view, pkg)?,
-            None => crate::mount::mount(engine, parent, &view)?,
-        };
+        if let Some(pkg) = style {
+            let env = engine.adaptive_environment();
+            let resolved = pkg.resolve_tokens(&env);
+            let focus = pkg.focus_style();
+            engine.set_resolved_tokens(resolved);
+            engine.set_focus_ring_spec(forma_kernel::FocusRingSpec {
+                kind: focus.kind,
+                width: f32::from(focus.width),
+                offset: f32::from(focus.offset),
+                color: focus.color,
+            });
+        }
+        let mounted = mount(engine, parent, &view)?;
         sync_semantics(engine, &mounted.semantics)?;
         sync_overlays(engine, &mounted)?;
         Ok(mounted)
