@@ -3,6 +3,7 @@
 //! Table-driven dispatch with deterministic exit codes `0..6`.
 
 pub mod arch_lint;
+pub mod attach;
 pub mod audit;
 pub mod bench;
 pub mod capture;
@@ -69,6 +70,11 @@ const COMMANDS: &[CommandSpec] = &[
         name: "mcp",
         summary: "mcp serve    Start stdio or loopback HTTP JSON-RPC MCP server",
         handler: cmd_mcp,
+    },
+    CommandSpec {
+        name: "attach",
+        summary: "attach       Attach to a running app LiveAxBridge over loopback HTTP MCP",
+        handler: cmd_attach,
     },
     CommandSpec {
         name: "inspect",
@@ -143,6 +149,11 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, CliError> {
     raw.parse::<usize>()
         .map_err(|_| CliError::usage(format!("{flag} expects a positive integer, got `{raw}`")))
+}
+
+fn cmd_attach(args: &[String]) -> Result<(String, i32), CliError> {
+    let cfg = attach::parse_args(args)?;
+    attach::run(&cfg)
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {

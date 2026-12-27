@@ -14,6 +14,7 @@ pub mod compact;
 pub mod governance;
 pub mod http;
 pub mod journal;
+pub mod live;
 mod overlay;
 pub mod server;
 pub mod transaction;
@@ -38,6 +39,7 @@ pub use journal::{
     AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
     SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
+pub use live::LiveAxBridge;
 pub use server::AxServer;
 pub use transaction::{
     MAX_TRANSACTION_RECORDS, TransactionHandle, TransactionLog, TransactionRecord, TxState,
