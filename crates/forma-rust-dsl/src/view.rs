@@ -263,8 +263,6 @@ pub(crate) enum LocalStateSpec {
         anchor: forma_design::VirtualAnchor,
         overscan: usize,
     },
-    /// 代码视图增量高亮缓存: 持久化 [`forma_runtime::IncrementalHighlighter`]。
-    CodeView { code: Box<crate::widgets::CodeView> },
 }
 
 /// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay_with_trap`)。

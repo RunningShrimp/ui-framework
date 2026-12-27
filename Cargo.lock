@@ -729,6 +729,7 @@ dependencies = [
  "forma-design",
  "forma-kernel",
  "forma-render",
+ "forma-render-embedded",
 ]
 
 [[package]]
@@ -787,6 +788,13 @@ dependencies = [
  "vello",
  "vello_cpu",
  "wgpu",
+]
+
+[[package]]
+name = "forma-render-embedded"
+version = "0.1.0"
+dependencies = [
+ "forma-kernel",
 ]
 
 [[package]]
@@ -850,12 +858,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-syntax"
+version = "0.1.0"
+
+[[package]]
 name = "forma-text"
 version = "0.1.0"
 dependencies = [
  "forma-kernel",
  "parley",
  "ttf-parser",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -886,6 +899,7 @@ dependencies = [
  "forma-runtime",
  "forma-runtime-ts",
  "forma-rust-dsl",
+ "forma-syntax",
  "forma-text",
  "serde_json",
 ]

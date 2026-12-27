@@ -8,6 +8,8 @@ members = [
     "examples/forma-embedded-demo",
     "examples/forma-shell-web-demo",
     "examples/forma-workbench",
+    "packages/forma-render-embedded",
+    "packages/forma-syntax",
     "tests/parity",
 ]
 

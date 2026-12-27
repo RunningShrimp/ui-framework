@@ -7,22 +7,7 @@
 //! 红线对齐:无 `unsafe`(wgpu 安全封装);错误统一 `FormaError`;依赖仅在
 //! `gpu` 特性下编译,默认特性零感知。
 
-use forma_kernel::{BackendKind, FormaError};
-
-/// 把阶梯层级映射为内核后端类型(extension.rs `BackendKind`,ADR-011 §决策 3)。
-///
-/// Level 0(合成器背景可控)与 Level 1(wgpu 直绘)→ `WgpuGpu`;
-/// Level 2/3 属 CPU 管线(vello_cpu),GPU 执行体不接管,返回
-/// `CapabilityDenied`(extension="render-gpu")供诊断,不 panic、不静默降级。
-pub fn backend_kind_for_level(level: u8) -> Result<BackendKind, FormaError> {
-    match level {
-        0 | 1 => Ok(BackendKind::WgpuGpu),
-        _ => Err(FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: format!("render level {level} belongs to the vello_cpu pipeline"),
-        }),
-    }
-}
+use forma_kernel::FormaError;
 
 /// GPU 后端就绪探针(M1):枚举主后端(Metal/Vulkan/GL)适配器,
 /// 有可用适配器才报告就绪——CI 无 GPU 环境如实返回 false,
@@ -33,140 +18,10 @@ pub fn gpu_available() -> bool {
     !pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY)).is_empty()
 }
 
-/// 适配器摘要(M2a 冒烟):主后端首个适配器的「name / backend」串;
-/// 无 GPU 返回 `None`。供诊断信封与阶梯决策日志使用,不承担任何绘制职责。
-#[must_use]
-pub fn gpu_adapter_summary() -> Option<String> {
-    let instance = crate::common::create_wgpu_instance();
-    pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
-        .into_iter()
-        .next()
-        .map(|adapter| {
-            let info = adapter.get_info();
-            format!("{} / {:?}", info.name, info.backend)
-        })
-}
-
-/// GPU 设备摘要(M2b):同步入口经 `pollster::block_on` 完成
-/// `request_adapter` + `request_device`,成功时返回「adapter / device?」
-/// 串;无 GPU 或请求失败返回 `None`(不 panic)。设备创建是 vello
-/// 渲染器(M2c)的前置条件。
-#[must_use]
-pub fn gpu_device_summary() -> Option<String> {
-    let instance = crate::common::create_wgpu_instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .ok()?;
-    let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("forma-gpu-probe"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults(),
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        memory_hints: wgpu::MemoryHints::default(),
-        trace: wgpu::Trace::Off,
-    }))
-    .ok()?;
-    drop(device);
-    let info = adapter.get_info();
-    Some(format!("{} / {:?}", info.name, info.backend))
-}
-
-/// vello 场景 GPU 渲染冒烟(M2c):64×64 offscreen 纹理上渲一个
-/// 实心矩形,回读像素断言「矩形区 ≠ 背景」——证明 Level 1 的
-/// wgpu+vello 执行体端到端可绘制。GPU 不承诺逐字节确定性
-/// (ADR-011),本函数只做「画上了」裁决,不进像素对拍。
-///
-/// # Errors
-/// 无 GPU / vello 渲染器创建失败 / GPU 管线错误时返回 `FormaError`。
-pub fn gpu_scene_smoke() -> Result<(), FormaError> {
-    use vello::peniko::Color;
-    use vello::peniko::kurbo::{Affine, Rect};
-    use vello::{AaConfig, RenderParams, Scene};
-
-    const SIZE: u32 = 64;
-
-    let instance = crate::common::create_wgpu_instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-    }))
-    .map_err(|e| FormaError::CapabilityDenied {
-        extension: String::from("render-gpu"),
-        reason: format!("adapter request failed: {e}"),
-    })?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("forma-gpu-smoke"),
-        required_features: wgpu::Features::empty(),
-        // vello 计算管线需要每着色阶段 ≥5 个 storage buffer,
-        // downlevel 档(=4)不够,冒烟按原生默认档请求。
-        required_limits: wgpu::Limits::default(),
-        experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        memory_hints: wgpu::MemoryHints::default(),
-        trace: wgpu::Trace::Off,
-    }))
-    .map_err(|e| FormaError::CapabilityDenied {
-        extension: String::from("render-gpu"),
-        reason: format!("device request failed: {e}"),
-    })?;
-
-    let mut renderer = crate::common::init_vello_renderer(&device, "render-gpu")?;
-
-    let mut scene = Scene::new();
-    scene.fill(
-        vello::peniko::Fill::NonZero,
-        Affine::IDENTITY,
-        Color::from_rgb8(255, 0, 0),
-        None,
-        &Rect::new(16.0, 16.0, 48.0, 48.0),
-    );
-
-    let texture =
-        crate::common::create_offscreen_texture(&device, SIZE, SIZE, "forma-gpu-smoke-target");
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    renderer
-        .render_to_texture(
-            &device,
-            &queue,
-            &scene,
-            &view,
-            &RenderParams {
-                base_color: Color::from_rgb8(0, 0, 0),
-                width: SIZE,
-                height: SIZE,
-                antialiasing_method: AaConfig::Area,
-            },
-        )
-        .map_err(|e| FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: format!("render failed: {e}"),
-        })?;
-
-    let readback =
-        crate::common::create_readback_buffer(&device, SIZE, SIZE, "forma-gpu-smoke-readback");
-    let rgba = crate::common::readback_texture(
-        &device,
-        &queue,
-        &texture,
-        SIZE,
-        SIZE,
-        &readback,
-        "render-gpu",
-    )?;
-    let pixel = |x: u32, y: u32| -> u8 { rgba[((y * SIZE + x) * 4) as usize] };
-    // 矩形中心应带红通道;左上角背景应为黑。
-    let inside_red = pixel(32, 32);
-    let outside_red = pixel(4, 4);
-    if inside_red == 0 && outside_red == 0 {
-        return Err(FormaError::CapabilityDenied {
-            extension: String::from("render-gpu"),
-            reason: "smoke rect produced no red pixels".to_string(),
-        });
-    }
-    Ok(())
+/// 惰性 GPU→CPU 回读缓存(`submit_frame` 仅置 `dirty`,避免同步 stall)。
+struct ReadbackCache {
+    dirty: bool,
+    latest: Option<forma_kernel::PixelBuffer>,
 }
 
 /// Level 0/1 执行体(ADR-011 M3):`RenderBackend` 的 GPU 适配器。
@@ -181,7 +36,7 @@ pub struct GpuBackend {
     height: u16,
     offscreen: Option<wgpu::Texture>,
     staging: Option<wgpu::Buffer>,
-    latest: Option<forma_kernel::PixelBuffer>,
+    readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
 }
 
@@ -527,13 +382,16 @@ impl GpuBackend {
             height,
             offscreen: None,
             staging: None,
-            latest: None,
+            readback: std::sync::Mutex::new(ReadbackCache {
+                dirty: false,
+                latest: None,
+            }),
             last_draw_calls: 0,
         })
     }
 
-    /// 渲染一帧并回读到 `latest`(复用同尺寸离屏纹理与 staging buffer)。
-    fn render_and_readback(
+    /// 渲染一帧到持久离屏纹理(仅置 `readback.dirty`,不在此阻塞回读)。
+    fn render_offscreen(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<(), FormaError> {
@@ -551,11 +409,12 @@ impl GpuBackend {
             &frame.items,
             (f64::from(width), f64::from(height)),
         );
-        self.last_draw_calls = draw_calls;
 
+        let mut reallocated = false;
         let texture = match self.offscreen.as_ref() {
             Some(t) if t.width() == width && t.height() == height => t.clone(),
             _ => {
+                reallocated = true;
                 let t = crate::common::create_offscreen_texture(
                     &self.device,
                     width,
@@ -566,19 +425,24 @@ impl GpuBackend {
                 t
             }
         };
-        let staging = match self.staging.as_ref() {
-            Some(b) if b.size() == staging_size => b.clone(),
-            _ => {
-                let b = crate::common::create_readback_buffer(
-                    &self.device,
-                    width,
-                    height,
-                    "forma-gpu-frame-readback",
-                );
-                self.staging = Some(b.clone());
-                b
-            }
-        };
+        if !matches!(self.staging.as_ref(), Some(b) if b.size() == staging_size) {
+            reallocated = true;
+            self.staging = Some(crate::common::create_readback_buffer(
+                &self.device,
+                width,
+                height,
+                "forma-gpu-frame-readback",
+            ));
+        }
+        if reallocated {
+            // Invalidate cached pixels before rendering so a failure cannot expose stale data from the old size.
+            let cache = self
+                .readback
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.dirty = true;
+            cache.latest = None;
+        }
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         {
@@ -607,22 +471,70 @@ impl GpuBackend {
                     reason: format!("render failed: {e}"),
                 })?;
         }
-        let rgba = crate::common::readback_texture(
-            &self.device,
-            &self.queue,
-            &texture,
-            width,
-            height,
-            &staging,
-            "render-gpu",
-        )?;
-        self.latest = Some(forma_kernel::PixelBuffer {
-            width,
-            height,
-            rgba,
-        });
         self.last_draw_calls = draw_calls;
+        // Defer GPU->CPU copy + poll(Wait) until readback_rgba/sample_luminance_stats.
+        let cache = self
+            .readback
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.dirty = true;
+        cache.latest = None;
         Ok(())
+    }
+
+    /// Ensures the CPU pixel buffer matches the latest submitted frame before invoking `f`.
+    fn with_readback<R>(
+        &self,
+        f: impl FnOnce(&forma_kernel::PixelBuffer) -> R,
+    ) -> Result<R, FormaError> {
+        let texture = self
+            .offscreen
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "no frame submitted".to_string(),
+            })?;
+        let staging = self
+            .staging
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "readback staging buffer missing".to_string(),
+            })?;
+        let mut cache = self
+            .readback
+            .lock()
+            .map_err(|_| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "readback mutex poisoned".to_string(),
+            })?;
+        if cache.dirty {
+            let width = u32::from(self.width);
+            let height = u32::from(self.height);
+            let rgba = crate::common::readback_texture(
+                &self.device,
+                &self.queue,
+                texture,
+                width,
+                height,
+                staging,
+                "render-gpu",
+            )?;
+            cache.latest = Some(forma_kernel::PixelBuffer {
+                width,
+                height,
+                rgba,
+            });
+            cache.dirty = false;
+        }
+        let buf = cache
+            .latest
+            .as_ref()
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu"),
+                reason: "no frame submitted".to_string(),
+            })?;
+        Ok(f(buf))
     }
 }
 
@@ -642,7 +554,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        self.render_and_readback(frame)?;
+        self.render_offscreen(frame)?;
         Ok(forma_kernel::FrameStats {
             raster_time_ns: 0,
             draw_calls: self.last_draw_calls,
@@ -663,35 +575,32 @@ impl forma_kernel::RenderBackend for GpuBackend {
         &mut self,
         region: Option<forma_kernel::Rect>,
     ) -> Result<forma_kernel::PixelBuffer, FormaError> {
-        let buf = self
-            .latest
-            .clone()
-            .ok_or_else(|| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: "no frame submitted".to_string(),
-            })?;
-        let Some(r) = region else { return Ok(buf) };
-        let x0 = r.x.max(0.0) as u32;
-        let y0 = r.y.max(0.0) as u32;
-        let x1 = ((r.x + r.width).max(0.0) as u32).min(buf.width);
-        let y1 = ((r.y + r.height).max(0.0) as u32).min(buf.height);
-        if x1 <= x0 || y1 <= y0 {
-            return Err(FormaError::CapabilityDenied {
-                extension: String::from("render-gpu"),
-                reason: "empty readback region".to_string(),
-            });
-        }
-        let mut rgba = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
-        for y in y0..y1 {
-            let row = ((y * buf.width + x0) * 4) as usize;
-            let take = ((x1 - x0) * 4) as usize;
-            rgba.extend_from_slice(&buf.rgba[row..row + take]);
-        }
-        Ok(forma_kernel::PixelBuffer {
-            width: x1 - x0,
-            height: y1 - y0,
-            rgba,
-        })
+        self.with_readback(|buf| {
+            let Some(r) = region else {
+                return Ok(buf.clone());
+            };
+            let x0 = r.x.max(0.0) as u32;
+            let y0 = r.y.max(0.0) as u32;
+            let x1 = ((r.x + r.width).max(0.0) as u32).min(buf.width);
+            let y1 = ((r.y + r.height).max(0.0) as u32).min(buf.height);
+            if x1 <= x0 || y1 <= y0 {
+                return Err(FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu"),
+                    reason: "empty readback region".to_string(),
+                });
+            }
+            let mut rgba = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+            for y in y0..y1 {
+                let row = ((y * buf.width + x0) * 4) as usize;
+                let take = ((x1 - x0) * 4) as usize;
+                rgba.extend_from_slice(&buf.rgba[row..row + take]);
+            }
+            Ok(forma_kernel::PixelBuffer {
+                width: x1 - x0,
+                height: y1 - y0,
+                rgba,
+            })
+        })?
     }
 
     fn on_resize(&mut self, width: u16, height: u16) {
@@ -700,7 +609,12 @@ impl forma_kernel::RenderBackend for GpuBackend {
             self.height = height;
             self.offscreen = None;
             self.staging = None;
-            self.latest = None;
+            let cache = self
+                .readback
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.dirty = false;
+            cache.latest = None;
         }
     }
 
@@ -708,8 +622,11 @@ impl forma_kernel::RenderBackend for GpuBackend {
         &self,
         region: forma_kernel::Rect,
     ) -> Option<forma_kernel::LuminanceStats> {
-        let buf = self.latest.as_ref()?;
-        crate::common::sample_luminance_stats_rgba(&buf.rgba, buf.width, buf.height, region)
+        self.with_readback(|buf| {
+            crate::common::sample_luminance_stats_rgba(&buf.rgba, buf.width, buf.height, region)
+        })
+        .ok()
+        .flatten()
     }
 }
 
@@ -717,29 +634,8 @@ impl forma_kernel::RenderBackend for GpuBackend {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use super::{
-        backend_kind_for_level, gpu_adapter_summary, gpu_available, gpu_device_summary,
-        gpu_scene_smoke,
-    };
+    use super::gpu_available;
     use forma_kernel::{BackendKind, FormaError, RenderBackend};
-
-    #[test]
-    fn level_zero_and_one_map_to_wgpu_backend() {
-        assert_eq!(backend_kind_for_level(0).unwrap(), BackendKind::WgpuGpu);
-        assert_eq!(backend_kind_for_level(1).unwrap(), BackendKind::WgpuGpu);
-    }
-
-    #[test]
-    fn cpu_levels_reject_gpu_execution_body() {
-        for level in [2_u8, 3] {
-            match backend_kind_for_level(level) {
-                Err(FormaError::CapabilityDenied { extension, .. }) => {
-                    assert_eq!(extension, "render-gpu");
-                }
-                other => panic!("level {level} should be denied, got {other:?}"),
-            }
-        }
-    }
 
     #[test]
     fn m1_probe_reports_truth_per_environment() {
@@ -750,31 +646,6 @@ mod tests {
         assert!(ready, "macOS gate machine must expose a Metal adapter");
         #[cfg(not(target_os = "macos"))]
         let _ = ready;
-    }
-
-    #[test]
-    fn m2c_scene_smoke_draws_rect_on_gpu_machines() {
-        // macOS 门禁机必有 Metal:冒烟必须成功画出矩形;
-        // 无 GPU 环境如实跳过(冒烟只在真 GPU 上执行)。
-        if gpu_available() {
-            gpu_scene_smoke().expect("scene smoke must render");
-        }
-    }
-
-    #[test]
-    fn m2b_device_summary_matches_adapter_summary() {
-        // 设备摘要与适配器摘要同真同假:能选适配器就应能开设备
-        // (mac Metal 门禁机两端都必真)。
-        let adapter = gpu_adapter_summary();
-        let device = gpu_device_summary();
-        assert_eq!(adapter.is_some(), device.is_some());
-        #[cfg(target_os = "macos")]
-        {
-            let d = device.expect("macOS must open a device");
-            assert!(d.contains("Metal"));
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = device;
     }
 
     #[test]
@@ -953,23 +824,46 @@ mod tests {
     }
 
     #[test]
-    fn m4_env_parse_is_pure() {
-        // 解析语义:1/true 请求,0/其他不请求。
-        assert!(crate::parse_gpu_flag("1"));
-        assert!(crate::parse_gpu_flag("TRUE"));
-        assert!(!crate::parse_gpu_flag("0"));
-        assert!(!crate::parse_gpu_flag("off"));
-        assert!(!crate::parse_gpu_flag(""));
-    }
+    fn gpu_submit_frame_defers_readback_until_requested() {
+        use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-    #[test]
-    fn m2a_adapter_summary_consistent_with_probe() {
-        // 摘要与探针必须同真同假:有适配器就有摘要,反之亦然(mac 必有)。
-        let ready = gpu_available();
-        let summary = gpu_adapter_summary();
-        assert_eq!(ready, summary.is_some());
-        #[cfg(target_os = "macos")]
-        assert!(summary.is_some_and(|s| s.contains("Metal")));
+        if !super::gpu_available() {
+            return;
+        }
+        let mut backend = super::GpuBackend::new(32, 32).expect("device");
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![SceneItem::Rect {
+                rect: Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 24.0,
+                    height: 24.0,
+                },
+                rgba: [12, 200, 90, 255],
+                clip: None,
+            }],
+        };
+        backend.submit_frame(&frame).expect("submit");
+        {
+            let cache = backend.readback.get_mut().unwrap();
+            assert!(cache.dirty, "submit_frame must defer GPU->CPU readback");
+            assert!(cache.latest.is_none());
+        }
+        let px = backend
+            .readback_rgba(Some(Rect {
+                x: 16.0,
+                y: 16.0,
+                width: 1.0,
+                height: 1.0,
+            }))
+            .expect("readback");
+        assert!(px.rgba[1] > 180, "expected green center, got {:?}", px.rgba);
+        {
+            let cache = backend.readback.get_mut().unwrap();
+            assert!(!cache.dirty);
+            assert!(cache.latest.is_some());
+        }
     }
 
     #[test]

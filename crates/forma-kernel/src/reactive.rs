@@ -28,9 +28,19 @@ use crate::MAX_REACTIVE_DEPTH;
 use crate::error::FormaError;
 use crate::schedule::FramePhase;
 
-type ComputeFn = Box<dyn FnMut(&ReactiveContext) -> Result<Box<dyn Any>, FormaError> + 'static>;
-type EqFn = Box<dyn Fn(&dyn Any, &dyn Any) -> bool + 'static>;
+type ComputeFn = Box<
+    dyn FnMut(
+            &ReactiveContext,
+            Option<&dyn Any>,
+        ) -> Result<(bool, Option<Box<dyn Any>>), FormaError>
+        + 'static,
+>;
+type EqFn = fn(&dyn Any, &dyn Any) -> bool;
 type NodeRef = Rc<RefCell<SlotNode>>;
+
+fn eq_typed<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
+    a.downcast_ref::<T>() == b.downcast_ref::<T>()
+}
 
 struct FlushUndoEntry {
     key: Rid,
@@ -67,7 +77,11 @@ struct SlotNode {
     owner_depth: u32,
     creation_seq: u64,
     disposed: bool,
+    in_dirty_queue: bool,
     compute: Option<ComputeFn>,
+    /// Plain function pointer (no heap allocation) used only by `Signal::set`,
+    /// because `forma-rust-dsl::SignalHandle<T>` requires `T: Clone + 'static`
+    /// without `PartialEq`. `Memo` compares `T: PartialEq` directly in its closure.
     eq_fn: Option<EqFn>,
     value: Option<Box<dyn Any>>,
 }
@@ -84,26 +98,36 @@ struct Slot {
     node: Option<NodeRef>,
 }
 
-struct GraphCore {
-    slots: RefCell<Vec<Slot>>,
-    free: RefCell<Vec<u32>>,
+struct GraphTopo {
+    slots: Vec<Slot>,
+    free: Vec<u32>,
     /// 按槽索引并行的依赖边表:`deps[i]` = 节点 i 读取的上游列表。
-    deps: RefCell<Vec<Vec<DepEdge>>>,
+    deps: Vec<Vec<DepEdge>>,
     /// 按槽索引并行的订阅边表:`subs[i]` = 订阅节点 i 的下游列表。
-    subs: RefCell<Vec<Vec<Rid>>>,
-    /// 正在求值的节点(依赖自动记录目标)。
-    current: RefCell<Option<Rid>>,
+    subs: Vec<Vec<Rid>>,
+    /// Pending dirty Effect queue (deduplicated via `SlotNode::in_dirty_queue`).
+    dirty_effects: Vec<Rid>,
+}
+
+struct GraphState {
     /// 在算栈:递归重算的节点链,熔断时快照为依赖环路径(core-engine §4.2)。
-    path: RefCell<Vec<Rid>>,
+    path: Vec<Rid>,
     /// 标记期因求值守卫占用而延迟的下游节点(core-engine §5:标记不得静默丢失,
     /// 由最外层 `pull` 收尾时冲销)。
-    pending: RefCell<Vec<Rid>>,
+    pending: Vec<Rid>,
+    errors: Vec<FormaError>,
+    /// Pre-flush Signal snapshots recorded on first write per `Rid` during `flush()`.
+    flush_undo: Vec<FlushUndoEntry>,
+}
+
+struct GraphCore {
+    topo: RefCell<GraphTopo>,
+    state: RefCell<GraphState>,
+    /// 正在求值的节点(依赖自动记录目标)。
+    current: Cell<Option<Rid>>,
     depth: Cell<u32>,
-    errors: RefCell<Vec<FormaError>>,
     write_guard: Cell<Option<FramePhase>>,
     flushing: Cell<bool>,
-    /// Pre-flush Signal snapshots recorded on first write per `Rid` during `flush()`.
-    flush_undo: RefCell<Vec<FlushUndoEntry>>,
     /// Monotonic creation counter so slot reuse never inverts Effect execution order.
     next_seq: Cell<u64>,
 }
@@ -111,18 +135,23 @@ struct GraphCore {
 impl GraphCore {
     fn new() -> Self {
         Self {
-            slots: RefCell::new(Vec::new()),
-            free: RefCell::new(Vec::new()),
-            deps: RefCell::new(Vec::new()),
-            subs: RefCell::new(Vec::new()),
-            current: RefCell::new(None),
-            path: RefCell::new(Vec::new()),
-            pending: RefCell::new(Vec::new()),
+            topo: RefCell::new(GraphTopo {
+                slots: Vec::new(),
+                free: Vec::new(),
+                deps: Vec::new(),
+                subs: Vec::new(),
+                dirty_effects: Vec::new(),
+            }),
+            state: RefCell::new(GraphState {
+                path: Vec::new(),
+                pending: Vec::new(),
+                errors: Vec::new(),
+                flush_undo: Vec::new(),
+            }),
+            current: Cell::new(None),
             depth: Cell::new(0),
-            errors: RefCell::new(Vec::new()),
             write_guard: Cell::new(None),
             flushing: Cell::new(false),
-            flush_undo: RefCell::new(Vec::new()),
             next_seq: Cell::new(0),
         }
     }
@@ -147,8 +176,9 @@ impl GraphCore {
             return 0;
         }
         let dep_keys: Vec<Rid> = self
-            .deps
+            .topo
             .borrow()
+            .deps
             .get(key.index as usize)
             .map(|list| list.iter().map(|d| d.key).collect())
             .unwrap_or_default();
@@ -164,9 +194,10 @@ impl GraphCore {
         max_d
     }
 
-    /// Restore all Signal values written during the aborted flush and reset dirty effects.
-    fn rollback_flush(&self, last_dirty: &[u32]) {
-        let entries = core::mem::take(&mut *self.flush_undo.borrow_mut());
+    /// Restore all Signal values written during the aborted flush and reset only the
+    /// matching generational Effect handles in `rolled_back`.
+    fn rollback_flush(&self, rolled_back: &[Rid]) {
+        let entries = core::mem::take(&mut self.state.borrow_mut().flush_undo);
         for entry in entries.into_iter().rev() {
             let Ok(rc) = self.slot_rc(entry.key) else {
                 continue;
@@ -179,22 +210,50 @@ impl GraphCore {
             }
             self.mark_check_downstream(entry.key);
         }
-        self.pending.borrow_mut().clear();
-        let slots = self.slots.borrow();
-        for &slot_idx in last_dirty {
-            if let Some(rc) = slots.get(slot_idx as usize).and_then(|s| s.node.as_ref())
-                && let Ok(mut node) = rc.try_borrow_mut()
+        self.state.borrow_mut().pending.clear();
+        let to_clean: Vec<NodeRef> = {
+            let mut topo = self.topo.borrow_mut();
+            topo.dirty_effects.retain(|rid| !rolled_back.contains(rid));
+            rolled_back
+                .iter()
+                .filter_map(|&rid| {
+                    topo.slots
+                        .get(rid.index as usize)
+                        .filter(|slot| slot.generation == rid.generation)
+                        .and_then(|s| s.node.clone())
+                })
+                .collect()
+        };
+        for rc in to_clean {
+            if let Ok(mut node) = rc.try_borrow_mut()
                 && !node.disposed
                 && node.tag == NodeTag::Effect
             {
                 node.state = NodeState::Clean;
+                node.in_dirty_queue = false;
+            }
+        }
+    }
+
+    /// Re-queue unpulled dirty effects so an early abort never drops sibling work.
+    fn requeue_effects(&self, effects: &[NodeRef]) {
+        let mut topo = self.topo.borrow_mut();
+        for rem in effects {
+            if let Ok(mut node) = rem.try_borrow_mut()
+                && !node.disposed
+                && node.tag == NodeTag::Effect
+                && node.state != NodeState::Clean
+                && !node.in_dirty_queue
+            {
+                node.in_dirty_queue = true;
+                topo.dirty_effects.push(node.key);
             }
         }
     }
 
     fn slot_rc(&self, key: Rid) -> Result<NodeRef, FormaError> {
-        let slots = self.slots.borrow();
-        match slots.get(key.index as usize) {
+        let topo = self.topo.borrow();
+        match topo.slots.get(key.index as usize) {
             Some(slot) if slot.generation == key.generation => {
                 slot.node.clone().ok_or(FormaError::Disposed)
             }
@@ -203,89 +262,101 @@ impl GraphCore {
     }
 
     fn alloc_slot(&self, node: SlotNode) -> Rid {
+        let is_dirty_effect = node.tag == NodeTag::Effect && node.state != NodeState::Clean;
         let rc = Rc::new(RefCell::new(node));
-        let mut slots = self.slots.borrow_mut();
-        let key = if let Some(index) = self.free.borrow_mut().pop() {
-            let index = index as usize;
-            slots[index].generation += 1;
-            slots[index].node = Some(rc.clone());
-            Rid {
-                index: index as u32,
-                generation: slots[index].generation,
+        let key = {
+            let mut topo = self.topo.borrow_mut();
+            let key = if let Some(index) = topo.free.pop() {
+                let index = index as usize;
+                topo.slots[index].generation += 1;
+                topo.slots[index].node = Some(rc.clone());
+                Rid {
+                    index: index as u32,
+                    generation: topo.slots[index].generation,
+                }
+            } else {
+                let index = topo.slots.len() as u32;
+                topo.slots.push(Slot {
+                    generation: 0,
+                    node: Some(rc.clone()),
+                });
+                topo.deps.push(Vec::new());
+                topo.subs.push(Vec::new());
+                Rid {
+                    index,
+                    generation: 0,
+                }
+            };
+            if is_dirty_effect {
+                topo.dirty_effects.push(key);
             }
-        } else {
-            let index = slots.len() as u32;
-            slots.push(Slot {
-                generation: 0,
-                node: Some(rc.clone()),
-            });
-            self.deps.borrow_mut().push(Vec::new());
-            self.subs.borrow_mut().push(Vec::new());
-            Rid {
-                index,
-                generation: 0,
-            }
+            key
         };
-        drop(slots);
         rc.borrow_mut().key = key;
         key
     }
 
     fn free_slot(&self, key: Rid) {
         self.detach_all_edges(key);
-        let mut slots = self.slots.borrow_mut();
-        if let Some(slot) = slots
+        let mut topo = self.topo.borrow_mut();
+        if let Some(slot) = topo
+            .slots
             .get_mut(key.index as usize)
             .filter(|slot| slot.generation == key.generation)
         {
             slot.node = None;
-            self.free.borrow_mut().push(key.index);
+            topo.free.push(key.index);
         }
     }
 
     /// 双向摘除 `key` 的全部边(dispose 用)。
     fn detach_all_edges(&self, key: Rid) {
-        let dep_keys: Vec<Rid> = self.deps.borrow()[key.index as usize]
-            .iter()
+        let mut topo = self.topo.borrow_mut();
+        let dep_keys: Vec<Rid> = topo.deps[key.index as usize]
+            .drain(..)
             .map(|d| d.key)
             .collect();
         for dk in dep_keys {
-            if let Some(list) = self.subs.borrow_mut().get_mut(dk.index as usize) {
+            if let Some(list) = topo.subs.get_mut(dk.index as usize) {
                 list.retain(|&s| s != key);
             }
         }
-        let sub_keys: Vec<Rid> = self.subs.borrow()[key.index as usize].clone();
+        let sub_keys: Vec<Rid> = core::mem::take(&mut topo.subs[key.index as usize]);
         for sk in sub_keys {
-            if let Some(list) = self.deps.borrow_mut().get_mut(sk.index as usize) {
+            if let Some(list) = topo.deps.get_mut(sk.index as usize) {
                 list.retain(|d| d.key != key);
             }
         }
-        self.deps.borrow_mut()[key.index as usize].clear();
-        self.subs.borrow_mut()[key.index as usize].clear();
     }
 
     /// 断开 `key` 的全部出边(重算前调用;重录由闭包内 `get` 完成)。
     fn detach_deps(&self, key: Rid) {
-        let dep_keys: Vec<Rid> = self.deps.borrow()[key.index as usize]
-            .iter()
+        let mut topo = self.topo.borrow_mut();
+        let dep_keys: Vec<Rid> = topo.deps[key.index as usize]
+            .drain(..)
             .map(|d| d.key)
             .collect();
         for dk in dep_keys {
-            if let Some(list) = self.subs.borrow_mut().get_mut(dk.index as usize) {
+            if let Some(list) = topo.subs.get_mut(dk.index as usize) {
                 list.retain(|&s| s != key);
             }
         }
-        self.deps.borrow_mut()[key.index as usize].clear();
     }
 
     fn record_error(&self, e: FormaError) {
-        self.errors.borrow_mut().push(e);
+        self.state.borrow_mut().errors.push(e);
     }
 
     /// 在算栈快照(加可选环尖节点)构造带完整依赖环节点链的熔断错误
     /// (core-engine §4.2:熔断必须输出完整依赖环路径;§6.1 同)。
     fn cycle_error(&self, tip: Option<Rid>) -> FormaError {
-        let mut cycle: Vec<u32> = self.path.borrow().iter().map(|rid| rid.index).collect();
+        let mut cycle: Vec<u32> = self
+            .state
+            .borrow()
+            .path
+            .iter()
+            .map(|rid| rid.index)
+            .collect();
         if let Some(t) = tip {
             cycle.push(t.index);
         }
@@ -294,7 +365,7 @@ impl GraphCore {
 
     /// 记录 `current → target` 依赖边(读取时自动调用)。
     fn record_edge(&self, target: Rid) -> Result<(), FormaError> {
-        let Some(cur) = *self.current.borrow() else {
+        let Some(cur) = self.current.get() else {
             return Ok(());
         };
         if cur == target {
@@ -307,28 +378,23 @@ impl GraphCore {
                 .map_err(|_| self.cycle_error(Some(target)))?;
             node.version
         };
-        let already = {
-            let mut deps = self.deps.borrow_mut();
-            let list = &mut deps[cur.index as usize];
-            match list.iter_mut().find(|d| d.key == target) {
-                Some(d) => {
-                    d.version = version;
-                    true
-                }
-                None => {
-                    list.push(DepEdge {
-                        key: target,
-                        version,
-                    });
-                    false
-                }
+        let mut topo = self.topo.borrow_mut();
+        let list = &mut topo.deps[cur.index as usize];
+        let already = match list.iter_mut().find(|d| d.key == target) {
+            Some(d) => {
+                d.version = version;
+                true
+            }
+            None => {
+                list.push(DepEdge {
+                    key: target,
+                    version,
+                });
+                false
             }
         };
-        if !already {
-            let mut subs = self.subs.borrow_mut();
-            if let Some(list) = subs.get_mut(target.index as usize) {
-                list.push(cur);
-            }
+        if !already && let Some(sub_list) = topo.subs.get_mut(target.index as usize) {
+            sub_list.push(cur);
         }
         Ok(())
     }
@@ -336,18 +402,17 @@ impl GraphCore {
     /// Push 标记:Effect 与 Memo 均由 Clean 升 Check(不直接 Dirty),重算时经
     /// 上游版本验证裁决,输出未变的 Memo 不会拖动下游(core-engine §4 P1 剪枝)。
     fn mark_check_downstream(&self, key: Rid) {
-        let subs: Vec<Rid> = self.subs.borrow()[key.index as usize].clone();
+        let subs: Vec<Rid> = self.topo.borrow().subs[key.index as usize].clone();
         for sk in subs {
-            let sub_rc = match self.slot_rc(sk) {
-                Ok(rc) => rc,
-                Err(_) => continue,
+            let Ok(sub_rc) = self.slot_rc(sk) else {
+                continue;
             };
-            let recurse = {
+            let (recurse, enqueue) = {
                 let mut node = match sub_rc.try_borrow_mut() {
                     Ok(n) => n,
                     // 该节点正被求值(守卫占用):延迟冲销,不得丢弃标记。
                     Err(_) => {
-                        self.pending.borrow_mut().push(sk);
+                        self.state.borrow_mut().pending.push(sk);
                         continue;
                     }
                 };
@@ -355,16 +420,23 @@ impl GraphCore {
                     continue;
                 }
                 match node.tag {
-                    NodeTag::Source => false,
+                    NodeTag::Source => (false, false),
                     NodeTag::Effect | NodeTag::Memo => match node.state {
                         NodeState::Clean => {
                             node.state = NodeState::Check;
-                            true
+                            let eq = node.tag == NodeTag::Effect && !node.in_dirty_queue;
+                            if eq {
+                                node.in_dirty_queue = true;
+                            }
+                            (true, eq)
                         }
-                        _ => false,
+                        _ => (false, false),
                     },
                 }
             };
+            if enqueue {
+                self.topo.borrow_mut().dirty_effects.push(sk);
+            }
             if recurse {
                 self.mark_check_downstream(sk);
             }
@@ -373,22 +445,34 @@ impl GraphCore {
 
     /// 版本号已上跳:直接订阅者一律 Dirty(Memo 不再下传,等其重算裁决)。
     fn mark_dirty_downstream(&self, key: Rid) {
-        let subs: Vec<Rid> = self.subs.borrow()[key.index as usize].clone();
+        let subs: Vec<Rid> = self.topo.borrow().subs[key.index as usize].clone();
         for sk in subs {
-            let sub_rc = match self.slot_rc(sk) {
-                Ok(rc) => rc,
-                Err(_) => continue,
+            let Ok(sub_rc) = self.slot_rc(sk) else {
+                continue;
             };
-            let mut node = match sub_rc.try_borrow_mut() {
-                Ok(n) => n,
-                // 守卫占用:延迟冲销(降级为 Check 不损正确性,验证后仍会重算)。
-                Err(_) => {
-                    self.pending.borrow_mut().push(sk);
-                    continue;
+            let enqueue = {
+                let mut node = match sub_rc.try_borrow_mut() {
+                    Ok(n) => n,
+                    // 守卫占用:延迟冲销(降级为 Check 不损正确性,验证后仍会重算)。
+                    Err(_) => {
+                        self.state.borrow_mut().pending.push(sk);
+                        continue;
+                    }
+                };
+                if !node.disposed && node.tag != NodeTag::Source {
+                    node.state = NodeState::Dirty;
+                    if node.tag == NodeTag::Effect && !node.in_dirty_queue {
+                        node.in_dirty_queue = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
             };
-            if !node.disposed && node.tag != NodeTag::Source {
-                node.state = NodeState::Dirty;
+            if enqueue {
+                self.topo.borrow_mut().dirty_effects.push(sk);
             }
         }
     }
@@ -396,17 +480,16 @@ impl GraphCore {
     /// 冲销延迟标记:逐个按 Check 补标并下传。单次遍历,仍不可借者留在队列,
     /// 由下一次最外层 `pull` 收尾再冲销(标记终不丢失)。
     fn flush_pending(&self) {
-        let queued: Vec<Rid> = core::mem::take(&mut *self.pending.borrow_mut());
+        let queued: Vec<Rid> = core::mem::take(&mut self.state.borrow_mut().pending);
         for key in queued {
-            let rc = match self.slot_rc(key) {
-                Ok(rc) => rc,
-                Err(_) => continue,
+            let Ok(rc) = self.slot_rc(key) else {
+                continue;
             };
-            let recurse = {
+            let (recurse, enqueue) = {
                 let mut node = match rc.try_borrow_mut() {
                     Ok(n) => n,
                     Err(_) => {
-                        self.pending.borrow_mut().push(key);
+                        self.state.borrow_mut().pending.push(key);
                         continue;
                     }
                 };
@@ -414,16 +497,23 @@ impl GraphCore {
                     continue;
                 }
                 match node.tag {
-                    NodeTag::Source => false,
+                    NodeTag::Source => (false, false),
                     NodeTag::Effect | NodeTag::Memo => match node.state {
                         NodeState::Clean => {
                             node.state = NodeState::Check;
-                            true
+                            let eq = node.tag == NodeTag::Effect && !node.in_dirty_queue;
+                            if eq {
+                                node.in_dirty_queue = true;
+                            }
+                            (true, eq)
                         }
-                        _ => false,
+                        _ => (false, false),
                     },
                 }
             };
+            if enqueue {
+                self.topo.borrow_mut().dirty_effects.push(key);
+            }
             if recurse {
                 self.mark_check_downstream(key);
             }
@@ -435,18 +525,23 @@ impl GraphCore {
 
 /// compute 调用的统一出口:`Ok(内层)` 正常返回,`Err(payload)` 为 panic 隔离。
 #[cfg(feature = "std")]
-type ComputeOutcome = Result<Result<Box<dyn Any>, FormaError>, Box<dyn Any + Send>>;
+type ComputeOutcome = Result<Result<(bool, Option<Box<dyn Any>>), FormaError>, Box<dyn Any + Send>>;
 #[cfg(not(feature = "std"))]
-type ComputeOutcome = Result<Result<Box<dyn Any>, FormaError>, core::convert::Infallible>;
+type ComputeOutcome =
+    Result<Result<(bool, Option<Box<dyn Any>>), FormaError>, core::convert::Infallible>;
 
-fn run_compute(node: &mut SlotNode, ctx: &ReactiveContext) -> ComputeOutcome {
+fn run_compute(
+    node: &mut SlotNode,
+    old_value: Option<&dyn Any>,
+    ctx: &ReactiveContext,
+) -> ComputeOutcome {
     let Some(f) = node.compute.as_mut() else {
         return Ok(Err(FormaError::Disposed));
     };
     #[cfg(feature = "std")]
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx, old_value)));
     #[cfg(not(feature = "std"))]
-    let outcome = Ok(f(ctx));
+    let outcome = Ok(f(ctx, old_value));
     outcome
 }
 
@@ -458,7 +553,7 @@ fn context_of(core: &Rc<GraphCore>) -> ReactiveContext {
 
 /// 上游版本号回溯(Check 态剪枝依据):任一上游缺失或版本变化 → 需重算。
 fn deps_stale(core: &Rc<GraphCore>, key: Rid) -> Result<bool, FormaError> {
-    let snapshot: Vec<(Rid, u64)> = core.deps.borrow()[key.index as usize]
+    let snapshot: Vec<(Rid, u64)> = core.topo.borrow().deps[key.index as usize]
         .iter()
         .map(|d| (d.key, d.version))
         .collect();
@@ -519,20 +614,16 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<()
     }
     core.detach_deps(key);
     let prev = core.current.replace(Some(key));
-    core.path.borrow_mut().push(key);
+    core.state.borrow_mut().path.push(key);
     let old_value = node.value.take();
     let ctx = context_of(core);
-    let outcome = run_compute(&mut node, &ctx);
-    core.path.borrow_mut().pop();
-    core.current.replace(prev);
+    let outcome = run_compute(&mut node, old_value.as_deref(), &ctx);
+    core.state.borrow_mut().path.pop();
+    core.current.set(prev);
     match outcome {
-        Ok(Ok(new_value)) => {
-            let changed = match (node.eq_fn.as_ref(), old_value.as_ref()) {
-                (Some(eq), Some(old)) => !eq(old.as_ref(), new_value.as_ref()),
-                _ => true,
-            };
+        Ok(Ok((changed, new_value))) => {
             if changed {
-                node.value = Some(new_value);
+                node.value = new_value;
                 node.version += 1;
                 core.mark_dirty_downstream(key);
             } else {
@@ -578,7 +669,7 @@ struct FlushGuard<'a> {
 impl Drop for FlushGuard<'_> {
     fn drop(&mut self) {
         self.core.flushing.set(false);
-        self.core.flush_undo.borrow_mut().clear();
+        self.core.state.borrow_mut().flush_undo.clear();
     }
 }
 
@@ -617,77 +708,95 @@ impl ReactiveGraph {
     /// 递归先稳定上游;向上传播 Effect `pull` 错误;写循环超 64 轮熔断时将本帧写入的
     /// Signal 回滚至冲刷前状态,并以末轮仍脏的 Effect 槽位集合作为环路径输出(规范 §4.2)。
     pub fn flush(&self) -> Result<(), FormaError> {
-        self.core.flush_undo.borrow_mut().clear();
+        // Bail out before constructing FlushGuard so re-entrant flush() never clears
+        // the outer flush's `flushing` flag or `flush_undo` snapshots.
+        if self.core.flushing.get() {
+            let err = self.core.cycle_error(None);
+            self.core.record_error(err.clone());
+            return Err(err);
+        }
+        self.core.state.borrow_mut().flush_undo.clear();
         self.core.flushing.set(true);
         let _guard = FlushGuard { core: &self.core };
 
-        let mut last_dirty: Vec<u32> = Vec::new();
+        let mut last_dirty: Vec<Rid> = Vec::new();
         for _ in 0..MAX_REACTIVE_DEPTH {
-            let mut candidates: Vec<(u32, u64, Rid, NodeRef)> = {
-                let slots = self.core.slots.borrow();
-                let mut out = Vec::new();
-                for slot in slots.iter() {
-                    if let Some(rc) = slot.node.as_ref()
-                        && let Ok(node) = rc.try_borrow()
-                        && !node.disposed
+            let queued = core::mem::take(&mut self.core.topo.borrow_mut().dirty_effects);
+            if queued.is_empty() {
+                return Ok(());
+            }
+            let mut candidates: Vec<(u32, u64, Rid, NodeRef)> = Vec::new();
+            for key in queued {
+                let Ok(rc) = self.core.slot_rc(key) else {
+                    continue;
+                };
+                if let Ok(mut node) = rc.try_borrow_mut() {
+                    node.in_dirty_queue = false;
+                    if !node.disposed
                         && node.tag == NodeTag::Effect
                         && node.state != NodeState::Clean
                     {
-                        out.push((node.owner_depth, node.creation_seq, node.key, rc.clone()));
+                        candidates.push((
+                            node.owner_depth,
+                            node.creation_seq,
+                            node.key,
+                            rc.clone(),
+                        ));
                     }
+                } else {
+                    // Keep `key` queued while its borrow is busy so `in_dirty_queue` stays in sync.
+                    self.core.topo.borrow_mut().dirty_effects.push(key);
                 }
-                out
-            };
+            }
             if candidates.is_empty() {
                 return Ok(());
             }
-            let (dirty_keys, dirty): (Vec<u32>, Vec<NodeRef>) = if candidates.len() > 1 {
+            let (dirty_keys, dirty): (Vec<Rid>, Vec<NodeRef>) = if candidates.len() > 1 {
                 let mut memo = BTreeMap::new();
                 let mut visiting = BTreeSet::new();
-                let mut keyed: Vec<(u32, u32, u64, u32, NodeRef)> = candidates
+                let mut keyed: Vec<(u32, u32, u64, Rid, NodeRef)> = candidates
                     .drain(..)
                     .map(|(owner_depth, seq, key, rc)| {
                         let d_depth = self.core.dep_depth(key, &mut memo, &mut visiting);
-                        (owner_depth, d_depth, seq, key.index, rc)
+                        (owner_depth, d_depth, seq, key, rc)
                     })
                     .collect();
                 keyed.sort_by_key(|&(owner_d, dep_d, seq, _, _)| (owner_d, dep_d, seq));
                 keyed
                     .into_iter()
-                    .map(|(_, _, _, idx, rc)| (idx, rc))
+                    .map(|(_, _, _, rid, rc)| (rid, rc))
                     .unzip()
             } else {
                 candidates
                     .into_iter()
-                    .map(|(_, _, key, rc)| (key.index, rc))
+                    .map(|(_, _, key, rc)| (key, rc))
                     .unzip()
             };
             last_dirty = dirty_keys;
-            for rc in &dirty {
+            for (idx, rc) in dirty.iter().enumerate() {
                 if let Err(err) = pull(&self.core, rc, None) {
                     if matches!(err, FormaError::ReactiveCycleDetected { .. }) {
-                        self.core.rollback_flush(&last_dirty);
+                        // Roll back only effects reached so far; untouched pre-flush dirty
+                        // siblings stay queued for the next flush.
+                        self.core.rollback_flush(&last_dirty[..=idx]);
                     }
+                    self.core.requeue_effects(&dirty[idx + 1..]);
                     return Err(err);
                 }
             }
         }
         self.core.rollback_flush(&last_dirty);
-        let e = FormaError::ReactiveCycleDetected { cycle: last_dirty };
+        let e = FormaError::ReactiveCycleDetected {
+            cycle: last_dirty.iter().map(|rid| rid.index).collect(),
+        };
         self.core.record_error(e.clone());
         Err(e)
-    }
-
-    /// 批量写入窗口(设计注:M1 惰性模型下 Push 阶段本就不求值、标记幂等,
-    /// 合并语义天然成立,直接执行;M2 引入同步通知时再加批缓冲)。
-    pub fn batch<R>(&self, f: impl FnOnce() -> R) -> R {
-        f()
     }
 
     /// 取走累积错误(宿主在帧末消费)。
     #[must_use]
     pub fn drain_errors(&self) -> Vec<FormaError> {
-        core::mem::take(&mut *self.core.errors.borrow_mut())
+        core::mem::take(&mut self.core.state.borrow_mut().errors)
     }
 
     /// 置写守卫相位(`Some` 期内 `Signal::set` 被拒;由调度器在 P3 起同步)。
@@ -791,15 +900,15 @@ where
             if node.disposed {
                 return Err(FormaError::Disposed);
             }
-            let changed = match (node.eq_fn.as_ref(), node.value.as_ref()) {
-                (Some(eq), Some(old)) => !eq(old.as_ref(), &value),
+            let changed = match (node.eq_fn, node.value.as_deref()) {
+                (Some(eq), Some(old)) => !eq(old, &value),
                 _ => true,
             };
             if changed {
                 if core.flushing.get() {
-                    let mut undo = core.flush_undo.borrow_mut();
-                    if !undo.iter().any(|entry| entry.key == self.key) {
-                        undo.push(FlushUndoEntry {
+                    let mut state = core.state.borrow_mut();
+                    if !state.flush_undo.iter().any(|entry| entry.key == self.key) {
+                        state.flush_undo.push(FlushUndoEntry {
                             key: self.key,
                             value: node.value.take(),
                             version: node.version,
@@ -924,9 +1033,6 @@ impl Owner {
         if self.core.disposed.get() {
             return Err(FormaError::Disposed);
         }
-        let eq_fn: EqFn = Box::new(move |a: &dyn Any, b: &dyn Any| {
-            a.downcast_ref::<T>() == b.downcast_ref::<T>()
-        });
         let key = core.alloc_slot(SlotNode {
             key: Rid {
                 index: 0,
@@ -938,8 +1044,9 @@ impl Owner {
             owner_depth: self.core.depth,
             creation_seq: core.next_creation_seq(),
             disposed: false,
+            in_dirty_queue: false,
             compute: None,
-            eq_fn: Some(eq_fn),
+            eq_fn: Some(eq_typed::<T>),
             value: Some(Box::new(initial)),
         });
         self.core.nodes.borrow_mut().push(core.slot_rc(key)?);
@@ -960,12 +1067,18 @@ impl Owner {
         if self.core.disposed.get() {
             return Err(FormaError::Disposed);
         }
-        let eq_fn: EqFn = Box::new(move |a: &dyn Any, b: &dyn Any| {
-            a.downcast_ref::<T>() == b.downcast_ref::<T>()
-        });
-        let compute_fn: ComputeFn = Box::new(move |ctx: &ReactiveContext| {
-            compute(ctx).map(|v| Box::new(v) as Box<dyn Any>)
-        });
+        let compute_fn: ComputeFn =
+            Box::new(move |ctx: &ReactiveContext, old: Option<&dyn Any>| {
+                let new_value = compute(ctx)?;
+                let changed = old
+                    .and_then(|v| v.downcast_ref::<T>())
+                    .is_none_or(|prev| prev != &new_value);
+                if changed {
+                    Ok((true, Some(Box::new(new_value) as Box<dyn Any>)))
+                } else {
+                    Ok((false, None))
+                }
+            });
         let key = core.alloc_slot(SlotNode {
             key: Rid {
                 index: 0,
@@ -977,8 +1090,9 @@ impl Owner {
             owner_depth: self.core.depth,
             creation_seq: core.next_creation_seq(),
             disposed: false,
+            in_dirty_queue: false,
             compute: Some(compute_fn),
-            eq_fn: Some(eq_fn),
+            eq_fn: None,
             value: None,
         });
         self.core.nodes.borrow_mut().push(core.slot_rc(key)?);
@@ -998,10 +1112,11 @@ impl Owner {
         if self.core.disposed.get() {
             return Err(FormaError::Disposed);
         }
-        let compute_fn: ComputeFn = Box::new(move |ctx: &ReactiveContext| {
-            run(ctx)?;
-            Ok(Box::new(()) as Box<dyn Any>)
-        });
+        let compute_fn: ComputeFn =
+            Box::new(move |ctx: &ReactiveContext, _old: Option<&dyn Any>| {
+                run(ctx)?;
+                Ok((true, None))
+            });
         let key = core.alloc_slot(SlotNode {
             key: Rid {
                 index: 0,
@@ -1013,6 +1128,7 @@ impl Owner {
             owner_depth: self.core.depth,
             creation_seq: core.next_creation_seq(),
             disposed: false,
+            in_dirty_queue: true,
             compute: Some(compute_fn),
             eq_fn: None,
             value: None,
@@ -1047,6 +1163,7 @@ impl Owner {
                 {
                     let mut node = rc.borrow_mut();
                     node.disposed = true;
+                    node.in_dirty_queue = false;
                     node.state = NodeState::Clean;
                     node.compute = None;
                     node.eq_fn = None;
@@ -1067,9 +1184,6 @@ impl Owner {
         first_err.map_or(result, Err)
     }
 }
-
-// 作废说明(2026-12-09):原注释称「child() 未把子挂回父,级联不回收子树」,
-// 已被推翻——child() 现将子 OwnerCell 压入父 children,dispose 级联覆盖子树。
 
 #[cfg(test)]
 mod tests {
@@ -1200,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn batched_writes_trigger_single_flush_pass() {
+    fn multiple_writes_before_flush_trigger_single_pass() {
         let g = ReactiveGraph::new();
         let o = g.owner();
         let s = o.signal(0i32).unwrap();
@@ -1214,10 +1328,8 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        g.batch(|| {
-            s.set(1).unwrap();
-            s.set(2).unwrap();
-        });
+        s.set(1).unwrap();
+        s.set(2).unwrap();
         g.flush().unwrap();
         assert_eq!(ran.get(), 1, "两次写合并为一次冲刷");
         let ctx = g.context();
@@ -1402,6 +1514,152 @@ mod tests {
         bad_owner.dispose().unwrap();
         s.set(2).unwrap();
         assert!(g.flush().is_ok(), "图持续可用");
+    }
+
+    #[test]
+    fn reentrant_flush_bails_without_clearing_outer_flush_state() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let s = o.signal(0i32).unwrap();
+        let inner_err = Rc::new(RefCell::new(None::<FormaError>));
+        let outer_still_flushing = Rc::new(Cell::new(false));
+        let undo_kept = Rc::new(Cell::new(false));
+        let (g_inner, s_inner, err_slot, flushing_flag, undo_flag) = (
+            g.clone(),
+            s.clone(),
+            inner_err.clone(),
+            outer_still_flushing.clone(),
+            undo_kept.clone(),
+        );
+        let _eff = o
+            .effect(move |_| {
+                s_inner.set(42)?;
+                *err_slot.borrow_mut() = g_inner.flush().err();
+                flushing_flag.set(g_inner.core.flushing.get());
+                undo_flag.set(!g_inner.core.state.borrow().flush_undo.is_empty());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(g.flush(), Ok(()));
+        assert!(
+            matches!(
+                *inner_err.borrow(),
+                Some(FormaError::ReactiveCycleDetected { .. })
+            ),
+            "re-entrant flush must report ReactiveCycleDetected"
+        );
+        assert!(
+            outer_still_flushing.get(),
+            "outer flushing flag must remain true"
+        );
+        assert!(
+            undo_kept.get(),
+            "outer flush_undo snapshots must remain intact"
+        );
+        assert!(
+            !g.core.flushing.get(),
+            "outer FlushGuard clears flag on exit"
+        );
+    }
+
+    #[test]
+    fn cycle_rollback_preserves_unrelated_pre_flush_dirty_sibling() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let bad_owner = o.child().unwrap();
+        let sibling_owner = o.child().unwrap();
+
+        let cell: Rc<RefCell<Option<Memo<i32>>>> = Rc::new(RefCell::new(None));
+        let c2 = cell.clone();
+        let self_memo = bad_owner
+            .memo(move |ctx| {
+                let inner = c2.borrow().clone().ok_or(FormaError::Disposed)?;
+                inner.get(ctx)
+            })
+            .unwrap();
+        *cell.borrow_mut() = Some(self_memo.clone());
+
+        let sibling_ran = Rc::new(Cell::new(0u32));
+        let _bad = bad_owner
+            .effect(move |ctx| {
+                let _ = self_memo.get(ctx)?;
+                Ok(())
+            })
+            .unwrap();
+        let ran = sibling_ran.clone();
+        let _sibling = sibling_owner
+            .effect(move |_| {
+                ran.set(ran.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(matches_cycle(&g.flush().unwrap_err()));
+        assert_eq!(sibling_ran.get(), 0);
+
+        bad_owner.dispose().unwrap();
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(
+            sibling_ran.get(),
+            1,
+            "unrelated pre-flush dirty sibling must stay queued after cycle rollback"
+        );
+    }
+
+    #[test]
+    fn rollback_flush_matches_generational_rid_after_slot_reuse() {
+        let g = ReactiveGraph::new();
+        let o1 = g.owner();
+        let o2 = g.owner();
+        let eff1 = o1.effect(|_| Ok(())).unwrap();
+        let old_rid = eff1.key;
+        o1.dispose().unwrap();
+
+        let ran = Rc::new(Cell::new(0u32));
+        let r = ran.clone();
+        let eff2 = o2
+            .effect(move |_| {
+                r.set(r.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(eff2.key.index, old_rid.index);
+        assert_ne!(eff2.key.generation, old_rid.generation);
+
+        g.core.rollback_flush(&[old_rid]);
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(
+            ran.get(),
+            1,
+            "stale Rid must not clean or dequeue a reused slot's new Effect"
+        );
+    }
+
+    #[test]
+    fn failing_effect_preserves_sibling_dirty_effect_for_next_flush() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let bad_owner = o.child().unwrap();
+        let sibling_ran = Rc::new(Cell::new(0u32));
+        // Both siblings share `owner_depth`, so `_bad` (lower creation_seq) runs first.
+        let _bad = bad_owner
+            .effect(|_| Err(FormaError::ReactiveComputeFailed))
+            .unwrap();
+        let sibling_owner = o.child().unwrap();
+        let ran = sibling_ran.clone();
+        let _sibling = sibling_owner
+            .effect(move |_| {
+                ran.set(ran.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(g.flush(), Err(FormaError::ReactiveComputeFailed));
+        bad_owner.dispose().unwrap();
+        assert_eq!(sibling_ran.get(), 0);
+        assert_eq!(g.flush(), Ok(()));
+        assert_eq!(sibling_ran.get(), 1);
     }
 
     #[test]

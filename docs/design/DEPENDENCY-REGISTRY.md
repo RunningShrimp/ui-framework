@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | `parley` | forma-text | 文本塑形/断行(core-engine §4.4 文本栈 + §6.1 字形预算);`complex-scripts`(CJ 词典分词)为可选特性 `cjk-segmentation`,宿主默认开、wasm 关(省 3.08MB,见 PHASE-6-WASM-FEATURE-SPLIT) |
 | `ttf-parser` | forma-text | core-engine §4.4 文本栈:TrueType 字形轮廓提取(outline.rs 的 `Face::parse`/`OutlineBuilder`,无 std 依赖面),纯 Rust 无 FFI |
+| `unicode-segmentation` | forma-text | UAX #29 字素簇边界切分(`crates/forma-text/src/editing.rs`),纯 Rust 无 FFI(`Cargo.lock` v1.14.0) |
 | `pollster` | forma-render | ADR-011 M2b:wgpu `request_adapter/request_device` 是 async,测试与同步入口需 `pollster::block_on`(零依赖极简 executor);仅 `gpu` 特性编译,默认零感知 |
 | `wgpu` / `vello` | forma-render | core-engine §6.2 降级阶梯 Level 0/1 执行体 + ADR-011:GPU 2D 后端(vello 与 vello_cpu 同场景图语义,双后端行为对拍成本最低);均为可选依赖统一挂 `gpu` 特性,默认特性零感知 |
 | `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |

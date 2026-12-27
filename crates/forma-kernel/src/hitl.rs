@@ -25,15 +25,6 @@ pub const MAX_PENDING_APPROVALS: usize = 64;
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ApprovalRequestId(pub u64);
 
-/// 待决审批请求(审批盾展示:目标操作 + 工具名)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingApproval {
-    /// 请求内部分配序号(与证明 serial 同源单调)。
-    pub id: ApprovalRequestId,
-    /// 请求批准的工具名。
-    pub tool: String,
-}
-
 /// HITL 核销台账:签发仅限人类源,证明串绑工具,核销一次性。
 ///
 /// 不变量:

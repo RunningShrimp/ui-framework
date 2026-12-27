@@ -3,7 +3,7 @@ name = "forma-layout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI L3 布局引擎:Taffy 零拷贝适配 + ContentClamp(core-engine §4.4)"
+description = "FormaUI L1 布局引擎:Taffy 零拷贝适配(core-engine §4.4)"
 publish = false
 
 [dependencies]

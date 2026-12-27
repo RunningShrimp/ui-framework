@@ -31,6 +31,7 @@ pub mod schema;
 pub mod scroll;
 pub mod state;
 pub mod style;
+pub mod theme;
 pub mod typography;
 
 pub use dlp::{
@@ -54,19 +55,14 @@ pub use icons::{IconCmd, IconId, IconPath, IconRegistry};
 pub use meta::{BehaviorProbeMeta, ComponentMeta, PartMeta, PropKind, PropMeta, SlotMeta};
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs, duration_ms, sample};
 pub use platform::{Platform, PlatformProfile, WindowDecoration};
-pub use primitives::{
-    Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
-    TriggerIntent,
-};
+pub use primitives::{MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, TriggerIntent};
 pub use registry::DlpRegistry;
 pub use resolution::{
-    FillBinding, SCRIM_ALPHA_CEILING, backdrop_for_material, fill_role_of_literal,
-    ink_role_of_literal, material_tier, resolve_material, resolve_tokens, resolve_tokens_from,
-    scrim_alpha_for, scrim_alpha_from_stats, tokens_to_resolved,
+    FillBinding, SCRIM_ALPHA_CEILING, material_tier, resolve_material, resolve_tokens,
+    resolve_tokens_from, scrim_alpha_from_stats, tokens_to_resolved,
 };
 pub use responsive::{
-    AspectCategory, ContainerSizeClass, FluidScale, HeightSizeClass, Orientation, ResponsiveValue,
-    ViewportMetrics,
+    AspectCategory, ContainerSizeClass, FluidScale, HeightSizeClass, Orientation, ViewportMetrics,
 };
 pub use schema::{
     BoolWidgetStyle, CrossFieldCheckFn, CrossFieldRule, FieldKind, FieldSchema, FormSchema,
@@ -75,13 +71,12 @@ pub use schema::{
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
-    ActionPhase, ActionTriggerState, ComboboxState, DateRangeState, DragDropState, FieldState,
-    FieldValidation, FormState, MenuState, NumberInputState, OverlayState, PaginationState,
-    RangeSliderState, RouteEntry, RouterState, SegmentedSelectionState, SelectionControlState,
-    SliderState, StateChange, TabsState, TextFieldState, ToastEntry, ToastQueueState,
-    TransientFeedbackState, VirtualAnchor, VirtualWindow, VirtualWindowState,
+    ComboboxState, DateRangeState, DragDropState, FieldState, FieldValidation, FormState,
+    MenuState, NumberInputState, OverlayState, PaginationState, RangeSliderState, SliderState,
+    StateChange, TabsState, ToastEntry, ToastQueueState, VirtualAnchor, VirtualWindow,
+    VirtualWindowState,
 };
-pub use state::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
+pub use state::{SELECTION_MARKER_PX, selection_label_rgba};
 pub use style::{
     APCA_BODY_MIN_LC, BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate,
     ControlVisualState, DefaultStyleDelegate, PaintTokens, PartId, PartStyle, PartStyleDelegate,
@@ -89,4 +84,5 @@ pub use style::{
     emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target, guard_resolved_material,
     resolve_with_brand,
 };
+pub use theme::{ControlSkinSpec, Theme};
 pub use typography::{TextRole, role_weight, text_metrics};

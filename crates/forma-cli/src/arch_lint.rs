@@ -12,7 +12,11 @@ use serde_json::Value;
 const CRATE_RULES: &[(&str, &str, &str)] = &[
     ("forma-kernel", "", ""),
     ("forma-layout", "forma-kernel taffy", ""),
-    ("forma-text", "forma-kernel parley ttf-parser", ""),
+    (
+        "forma-text",
+        "forma-kernel parley ttf-parser unicode-segmentation",
+        "",
+    ),
     (
         "forma-render",
         "forma-kernel png pollster vello vello_cpu wgpu",
@@ -51,12 +55,14 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Registered non-core workspace packages under `examples/*`, `tests/*`, and `bindings/*`.
+/// Registered non-core workspace packages under `examples/*`, `packages/*`, `tests/*`, and `bindings/*`.
 const OUTER_MEMBERS: &[&str] = &[
     "forma-android-e2e",
     "forma-acceptance-app",
     "forma-embedded-demo",
+    "forma-render-embedded",
     "forma-shell-web-demo",
+    "forma-syntax",
     "forma-workbench",
     "forma-parity",
     "forma-uniffi",
@@ -190,6 +196,7 @@ fn lint_metadata_json_inner(
         if rel.starts_with("crates/") {
             core_names.insert(name.to_owned());
         } else if rel.starts_with("examples/")
+            || rel.starts_with("packages/")
             || rel.starts_with("tests/")
             || rel.starts_with("bindings/")
         {
@@ -223,6 +230,7 @@ fn lint_metadata_json_inner(
             && (rel.starts_with("crates/")
                 || rel.starts_with("bindings/")
                 || rel.starts_with("examples/")
+                || rel.starts_with("packages/")
                 || rel.starts_with("tests/"))
         {
             for dep in pkg
@@ -323,7 +331,7 @@ fn lint_metadata_json_inner(
     }
 
     detect_cycles(&graph, &mut violations);
-    for dir_name in ["crates", "examples", "tests", "bindings"] {
+    for dir_name in ["crates", "examples", "tests", "bindings", "packages"] {
         let mut files = Vec::new();
         collect_rs_files(&canon.join(dir_name), &mut files);
         files.sort();
@@ -1567,6 +1575,55 @@ mod tests {
         assert_eq!(
             report.violations[0].file,
             "docs/design/DEPENDENCY-REGISTRY.md"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_checks_registry_and_unsafe_under_packages() {
+        let root = temp_dir("packages-gates");
+        let reg_dir = root.join("docs/design");
+        let pkg_src = root.join("packages/forma-extra/src");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::create_dir_all(&pkg_src).unwrap();
+        std::fs::write(
+            reg_dir.join("DEPENDENCY-REGISTRY.md"),
+            concat!(
+                "| crate | 宿主 crate | 理由 |\n",
+                "| --- | --- | --- |\n",
+                "| `allowed-dep` | forma-extra | ok |\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(pkg_src.join("lib.rs"), "pub fn bad() { unsafe { } }\n").unwrap();
+        let meta = serde_json::json!({
+            "workspace_members": ["id-extra"],
+            "packages": [{
+                "id": "id-extra",
+                "name": "forma-extra",
+                "manifest_path": root.join("packages/forma-extra/Cargo.toml"),
+                "dependencies": [
+                    { "name": "allowed-dep", "kind": null },
+                    { "name": "rogue-dep", "kind": null }
+                ]
+            }]
+        });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        assert!(
+            report.violations.iter().any(|v| {
+                v.crate_name == "forma-extra"
+                    && v.rule == "unregistered-external-dep"
+                    && v.detail.contains("`rogue-dep`")
+            }),
+            "{:#?}",
+            report.violations
+        );
+        assert!(
+            report.violations.iter().any(|v| {
+                v.file == "packages/forma-extra/src/lib.rs" && v.rule == "unsafe-forbidden"
+            }),
+            "{:#?}",
+            report.violations
         );
         let _ = std::fs::remove_dir_all(&root);
     }

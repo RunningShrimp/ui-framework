@@ -61,17 +61,6 @@ pub struct Size<T> {
     pub height: T,
 }
 
-/// 布局可用空间(Taffy 同形语义)。
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub enum AvailableSpace {
-    /// 定值约束。
-    Definite(f32),
-    /// 由内容最小尺寸决定。
-    MinContent,
-    /// 由内容最大尺寸决定。
-    MaxContent,
-}
-
 // ---------------------------------------------------------------------------
 // 1. RenderBackend
 // ---------------------------------------------------------------------------
@@ -951,61 +940,12 @@ impl ResolvedTokenSet {
 /// EI-04 要求的焦点环最小对比度(规范 platform-design-languages §5.2:≥ 3:1)。
 pub const FOCUS_RING_MIN_CONTRAST: f32 = 3.0;
 
-/// sRGB 通道 → 线性光(WCAG 2.1 的线性化阈值 `0.04045`)。
-fn channel_linear(value: u8) -> f32 {
-    let s = f32::from(value) / 255.0;
-    if s <= 0.040_45 {
-        s / 12.92
-    } else {
-        pow_2_4((s + 0.055) / 1.055)
-    }
-}
-
-/// `value` 的平方根(`value >= 0`),牛顿迭代。
-///
-/// 为什么自己写:`f32::sqrt` 与 `f32::powf` 一样不在 `core` 里,
-/// 内核 no_std 线用不了。指数减半作初值,再迭代 5 次达到 f32 精度。
-fn sqrt(value: f32) -> f32 {
-    if value <= 0.0 {
-        return 0.0;
-    }
-    let mut y = f32::from_bits((value.to_bits() >> 1) + 0x1fc0_0000);
-    for _ in 0..5 {
-        y = 0.5 * (y + value / y);
-    }
-    y
-}
-
-/// `base` 的 2.4 次幂(sRGB 线性化指数),`base >= 0`。
-///
-/// 为什么不用 `powf`:`f32::powf` 不在 `core` 里,内核 no_std 线用不了。
-/// 2.4 的二进制展开是 `10.0110 0110 …`(小数部分 `0110` 循环),
-/// 逐位开方相乘 24 位即达到 f32 精度;对照测试见 `pow_2_4_matches_std_powf`。
-fn pow_2_4(base: f32) -> f32 {
-    let mut result = base * base;
-    let mut root = base;
-    for k in 1..=24 {
-        root = sqrt(root);
-        if k % 4 == 2 || k % 4 == 3 {
-            result *= root;
-        }
-    }
-    result
-}
-
 /// WCAG 2.x 相对亮度对比度(1..=21),忽略 alpha;与参数顺序无关。
 ///
-/// 规范出处:ai-native §5.2 的 EI-02 / EI-04 判定口径。全仓唯一实现,
-/// 设计层与审计侧都委托到这里,避免阈值各写一份后漂移。
+/// 规范出处:ai-native §5.2 的 EI-02 / EI-04 判定口径。委托至 [`crate::math::contrast_ratio`]。
 #[must_use]
 pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
-    let la = 0.212_6 * channel_linear(a[0])
-        + 0.715_2 * channel_linear(a[1])
-        + 0.072_2 * channel_linear(a[2]);
-    let lb = 0.212_6 * channel_linear(b[0])
-        + 0.715_2 * channel_linear(b[1])
-        + 0.072_2 * channel_linear(b[2]);
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    crate::math::contrast_ratio(a, b)
 }
 
 /// Scrim 遮罩的固定不透明度(规范 §6.2 "scrim 32% 不透明黑";不随玻璃
@@ -1305,38 +1245,6 @@ impl HitlApprovalProof {
     }
 }
 
-/// 能力令牌(规范 §5.1:最小权限凭证;字段私有,外部不可伪造)。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct CapabilityToken {
-    /// 授权批次 id。
-    grant_id: u64,
-    /// 签发时刻(虚拟时钟刻度,见 [`crate::determinism`])。
-    issued_tick_ns: u64,
-}
-
-impl CapabilityToken {
-    /// 构造能力令牌(仅限内核内部签发)。
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn new(grant_id: u64, issued_tick_ns: u64) -> Self {
-        Self {
-            grant_id,
-            issued_tick_ns,
-        }
-    }
-
-    /// 授权批次 id(只读)。
-    #[must_use]
-    pub const fn grant_id(&self) -> u64 {
-        self.grant_id
-    }
-
-    /// 签发时刻(纳秒,只读)。
-    #[must_use]
-    pub const fn issued_tick_ns(&self) -> u64 {
-        self.issued_tick_ns
-    }
-}
-
 /// 6. AI 工具与安全生成式 UI 契约(规范 §5.2:WebMCP UI-as-API + A2UI/AG-UI 沙箱)。
 pub trait AgentToolProvider: Send + Sync {
     /// 列出工具(含 name / description / input_schema / risk_tier)。
@@ -1404,13 +1312,6 @@ mod tests {
     fn proof_bound_to_another_tool_is_rejected() {
         let proof = HitlApprovalProof::new(7, String::from("delete_project"));
         assert!(require_hitl_approval(RiskTier::Destructive, "purge_cache", Some(&proof)).is_err());
-    }
-
-    #[test]
-    fn capability_token_exposes_read_only_getters() {
-        let token = CapabilityToken::new(3, 42);
-        assert_eq!(token.grant_id(), 3);
-        assert_eq!(token.issued_tick_ns(), 42);
     }
 
     #[test]
@@ -1535,37 +1436,6 @@ mod tests {
         assert!(contrast_ratio(focus_ring, background) >= FOCUS_RING_MIN_CONTRAST);
         // 没有背景:保持环令牌。
         assert_eq!(tokens.focus_ring_color_for(None), focus_ring);
-    }
-
-    // `pow_2_4` 是 `powf` 的 no_std 替身:std 线上逐点对照,防止展开位数不够。
-    #[cfg(feature = "std")]
-    #[test]
-    fn pow_2_4_matches_std_powf() {
-        for base in [
-            0.040_46_f32,
-            0.04,
-            0.1,
-            0.25,
-            0.5,
-            0.75,
-            0.9,
-            1.0,
-            1.054_0,
-            255.0,
-            1e-4,
-            65_536.0,
-        ] {
-            assert!((sqrt(base) - base.sqrt()).abs() <= base.sqrt() * 1e-6);
-        }
-        for base in [0.04_f32, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
-            let expected = base.powf(2.4);
-            assert!(
-                (pow_2_4(base) - expected).abs() <= expected * 1e-5,
-                "base={base}: {} vs {expected}",
-                pow_2_4(base)
-            );
-        }
-        assert_eq!(pow_2_4(0.0), 0.0);
     }
 
     #[test]

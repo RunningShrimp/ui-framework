@@ -9,6 +9,7 @@ description = "FormaUI no_std StripRenderer gallery across 4 authentic embedded 
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-render = { path = "../../crates/forma-render" }
+forma-render-embedded = { path = "../../packages/forma-render-embedded" }
 
 [lints]
 workspace = true

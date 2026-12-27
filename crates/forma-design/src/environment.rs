@@ -560,7 +560,7 @@ mod tests {
             platform: Platform::Windows,
             ..EnvironmentInput::default()
         });
-        assert_eq!(r.anatomy.button_order, ButtonOrder::PrimaryTrailing);
+        assert_eq!(r.anatomy.button_order, ButtonOrder::PrimaryLeading);
         assert_eq!(r.anatomy.primary_modifier, PrimaryModifier::Ctrl);
         assert_eq!(r.anatomy.scroll_physics, ScrollPhysics::Clamp);
         assert_eq!(r.focus_kind, FocusKind::DoubleRing);

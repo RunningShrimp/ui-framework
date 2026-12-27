@@ -2,7 +2,7 @@
 
 use forma_design::embedded_hmi_pack;
 use forma_kernel::{Rect, SceneItem, Stroke};
-use forma_render::embedded::font::{BitmapTextStyle, measure_bitmap_text};
+use forma_render_embedded::font::{BitmapTextStyle, measure_bitmap_text};
 
 use crate::gfx::{
     Rgba, annular_arc, card, circle, dashed_hline, deg_to_rad, gradient_arc, gradient_card,

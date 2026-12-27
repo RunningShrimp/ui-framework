@@ -1,13 +1,12 @@
 //! 零外部依赖内置矢量图标注册表(24×24 viewBox,闭合实心轮廓)。
 //!
-//! `forma-render` 对 `SceneItem::Path` 执行仅填充(`fill_path`)光栅化，因此全部
-//! 25 个内置图标均为 `filled: true` 的闭合轮廓；通过 [`IconRegistry::register`]
-//! 注册的 `filled: false` 自定义描边路径会在 [`IconRegistry::to_scene_item`] 中
-//! 将线段展开为宽度为 `stroke_width` 的闭合实心四边形。
+//! `forma-render` 对 `SceneItem::Path` 仅执行填充光栅化；全部 25 个内置图标均编码为
+//! 闭合轮廓，`filled: false` 的自定义描边路径在 [`IconRegistry::to_scene_item`] 中
+//! 展开为宽度为 `stroke_width` 的闭合四边形。
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
-
+use alloc::vec::Vec;
 use forma_kernel::{Path, Rect, SceneItem};
 
 use crate::math::sqrt_f32;
@@ -121,7 +120,7 @@ pub enum IconCmd {
 pub struct IconPath {
     /// 逻辑视口尺寸(内置图标统一为 `24.0`)。
     pub view_box: f32,
-    /// 命令序列(内置图标借用 `'static` 常量切片)。
+    /// 命令序列。
     pub commands: Cow<'static, [IconCmd]>,
     /// `true` 为闭合实心轮廓;`false` 为开放描边(展开为四边形)。
     pub filled: bool,
@@ -129,529 +128,132 @@ pub struct IconPath {
     pub stroke_width: f32,
 }
 
-// 4-segment cubic Bezier circle magic constant (4/3 * (sqrt(2) - 1)).
+// 4-segment cubic Bezier circle constant (4/3 * (sqrt(2) - 1)).
 const K: f32 = 0.552_284_8;
 
-// Normalized checkmark_polygon contour from style.rs scaled to 24x24.
-const CHECK_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(4.8, 12.48),
-    IconCmd::LineTo(10.08, 17.76),
-    IconCmd::LineTo(19.68, 7.2),
-    IconCmd::LineTo(17.52, 5.04),
-    IconCmd::LineTo(10.08, 13.44),
-    IconCmd::LineTo(6.96, 10.32),
-    IconCmd::Close,
-];
-
-const MINUS_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(4.0, 11.0),
-    IconCmd::LineTo(20.0, 11.0),
-    IconCmd::LineTo(20.0, 13.0),
-    IconCmd::LineTo(4.0, 13.0),
-    IconCmd::Close,
-];
-
-const PLUS_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(11.0, 4.0),
-    IconCmd::LineTo(13.0, 4.0),
-    IconCmd::LineTo(13.0, 11.0),
-    IconCmd::LineTo(20.0, 11.0),
-    IconCmd::LineTo(20.0, 13.0),
-    IconCmd::LineTo(13.0, 13.0),
-    IconCmd::LineTo(13.0, 20.0),
-    IconCmd::LineTo(11.0, 20.0),
-    IconCmd::LineTo(11.0, 13.0),
-    IconCmd::LineTo(4.0, 13.0),
-    IconCmd::LineTo(4.0, 11.0),
-    IconCmd::LineTo(11.0, 11.0),
-    IconCmd::Close,
-];
-
-const CLOSE_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(6.4, 5.0),
-    IconCmd::LineTo(19.0, 17.6),
-    IconCmd::LineTo(17.6, 19.0),
-    IconCmd::LineTo(5.0, 6.4),
-    IconCmd::Close,
-    IconCmd::MoveTo(17.6, 5.0),
-    IconCmd::LineTo(19.0, 6.4),
-    IconCmd::LineTo(6.4, 19.0),
-    IconCmd::LineTo(5.0, 17.6),
-    IconCmd::Close,
-];
-
-const CHEVRON_UP_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(5.0, 15.0),
-    IconCmd::LineTo(12.0, 8.0),
-    IconCmd::LineTo(19.0, 15.0),
-    IconCmd::LineTo(17.5, 16.5),
-    IconCmd::LineTo(12.0, 11.0),
-    IconCmd::LineTo(6.5, 16.5),
-    IconCmd::Close,
-];
-
-const CHEVRON_DOWN_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(5.0, 9.0),
-    IconCmd::LineTo(6.5, 7.5),
-    IconCmd::LineTo(12.0, 13.0),
-    IconCmd::LineTo(17.5, 7.5),
-    IconCmd::LineTo(19.0, 9.0),
-    IconCmd::LineTo(12.0, 16.0),
-    IconCmd::Close,
-];
-
-const CHEVRON_LEFT_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(15.0, 5.0),
-    IconCmd::LineTo(16.5, 6.5),
-    IconCmd::LineTo(11.0, 12.0),
-    IconCmd::LineTo(16.5, 17.5),
-    IconCmd::LineTo(15.0, 19.0),
-    IconCmd::LineTo(8.0, 12.0),
-    IconCmd::Close,
-];
-
-const CHEVRON_RIGHT_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(9.0, 5.0),
-    IconCmd::LineTo(16.0, 12.0),
-    IconCmd::LineTo(9.0, 19.0),
-    IconCmd::LineTo(7.5, 17.5),
-    IconCmd::LineTo(13.0, 12.0),
-    IconCmd::LineTo(7.5, 6.5),
-    IconCmd::Close,
-];
-
-const ARROW_UP_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(12.0, 4.0),
-    IconCmd::LineTo(19.0, 11.0),
-    IconCmd::LineTo(17.5, 12.5),
-    IconCmd::LineTo(13.0, 8.0),
-    IconCmd::LineTo(13.0, 20.0),
-    IconCmd::LineTo(11.0, 20.0),
-    IconCmd::LineTo(11.0, 8.0),
-    IconCmd::LineTo(6.5, 12.5),
-    IconCmd::LineTo(5.0, 11.0),
-    IconCmd::Close,
-];
-
-const ARROW_DOWN_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(11.0, 4.0),
-    IconCmd::LineTo(13.0, 4.0),
-    IconCmd::LineTo(13.0, 16.0),
-    IconCmd::LineTo(17.5, 11.5),
-    IconCmd::LineTo(19.0, 13.0),
-    IconCmd::LineTo(12.0, 20.0),
-    IconCmd::LineTo(5.0, 13.0),
-    IconCmd::LineTo(6.5, 11.5),
-    IconCmd::LineTo(11.0, 16.0),
-    IconCmd::Close,
-];
-
-// Outer circle CW (center 10.5, 10.5, r=7), inner hole CCW (r=5), plus handle quad.
-const SEARCH_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(10.5, 3.5),
-    IconCmd::CubicTo(10.5 + 7.0 * K, 3.5, 17.5, 10.5 - 7.0 * K, 17.5, 10.5),
-    IconCmd::CubicTo(17.5, 10.5 + 7.0 * K, 10.5 + 7.0 * K, 17.5, 10.5, 17.5),
-    IconCmd::CubicTo(10.5 - 7.0 * K, 17.5, 3.5, 10.5 + 7.0 * K, 3.5, 10.5),
-    IconCmd::CubicTo(3.5, 10.5 - 7.0 * K, 10.5 - 7.0 * K, 3.5, 10.5, 3.5),
-    IconCmd::Close,
-    IconCmd::MoveTo(10.5, 5.5),
-    IconCmd::CubicTo(10.5 - 5.0 * K, 5.5, 5.5, 10.5 - 5.0 * K, 5.5, 10.5),
-    IconCmd::CubicTo(5.5, 10.5 + 5.0 * K, 10.5 - 5.0 * K, 15.5, 10.5, 15.5),
-    IconCmd::CubicTo(10.5 + 5.0 * K, 15.5, 15.5, 10.5 + 5.0 * K, 15.5, 10.5),
-    IconCmd::CubicTo(15.5, 10.5 - 5.0 * K, 10.5 + 5.0 * K, 5.5, 10.5, 5.5),
-    IconCmd::Close,
-    IconCmd::MoveTo(16.0, 14.6),
-    IconCmd::LineTo(20.6, 19.2),
-    IconCmd::LineTo(19.2, 20.6),
-    IconCmd::LineTo(14.6, 16.0),
-    IconCmd::Close,
-];
-
-const MORE_HORIZONTAL_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(5.0, 10.0),
-    IconCmd::CubicTo(5.0 + 2.0 * K, 10.0, 7.0, 12.0 - 2.0 * K, 7.0, 12.0),
-    IconCmd::CubicTo(7.0, 12.0 + 2.0 * K, 5.0 + 2.0 * K, 14.0, 5.0, 14.0),
-    IconCmd::CubicTo(5.0 - 2.0 * K, 14.0, 3.0, 12.0 + 2.0 * K, 3.0, 12.0),
-    IconCmd::CubicTo(3.0, 12.0 - 2.0 * K, 5.0 - 2.0 * K, 10.0, 5.0, 10.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 10.0),
-    IconCmd::CubicTo(12.0 + 2.0 * K, 10.0, 14.0, 12.0 - 2.0 * K, 14.0, 12.0),
-    IconCmd::CubicTo(14.0, 12.0 + 2.0 * K, 12.0 + 2.0 * K, 14.0, 12.0, 14.0),
-    IconCmd::CubicTo(12.0 - 2.0 * K, 14.0, 10.0, 12.0 + 2.0 * K, 10.0, 12.0),
-    IconCmd::CubicTo(10.0, 12.0 - 2.0 * K, 12.0 - 2.0 * K, 10.0, 12.0, 10.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(19.0, 10.0),
-    IconCmd::CubicTo(19.0 + 2.0 * K, 10.0, 21.0, 12.0 - 2.0 * K, 21.0, 12.0),
-    IconCmd::CubicTo(21.0, 12.0 + 2.0 * K, 19.0 + 2.0 * K, 14.0, 19.0, 14.0),
-    IconCmd::CubicTo(19.0 - 2.0 * K, 14.0, 17.0, 12.0 + 2.0 * K, 17.0, 12.0),
-    IconCmd::CubicTo(17.0, 12.0 - 2.0 * K, 19.0 - 2.0 * K, 10.0, 19.0, 10.0),
-    IconCmd::Close,
-];
-
-const MORE_VERTICAL_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(12.0, 3.0),
-    IconCmd::CubicTo(12.0 + 2.0 * K, 3.0, 14.0, 5.0 - 2.0 * K, 14.0, 5.0),
-    IconCmd::CubicTo(14.0, 5.0 + 2.0 * K, 12.0 + 2.0 * K, 7.0, 12.0, 7.0),
-    IconCmd::CubicTo(12.0 - 2.0 * K, 7.0, 10.0, 5.0 + 2.0 * K, 10.0, 5.0),
-    IconCmd::CubicTo(10.0, 5.0 - 2.0 * K, 12.0 - 2.0 * K, 3.0, 12.0, 3.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 10.0),
-    IconCmd::CubicTo(12.0 + 2.0 * K, 10.0, 14.0, 12.0 - 2.0 * K, 14.0, 12.0),
-    IconCmd::CubicTo(14.0, 12.0 + 2.0 * K, 12.0 + 2.0 * K, 14.0, 12.0, 14.0),
-    IconCmd::CubicTo(12.0 - 2.0 * K, 14.0, 10.0, 12.0 + 2.0 * K, 10.0, 12.0),
-    IconCmd::CubicTo(10.0, 12.0 - 2.0 * K, 12.0 - 2.0 * K, 10.0, 12.0, 10.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 17.0),
-    IconCmd::CubicTo(12.0 + 2.0 * K, 17.0, 14.0, 19.0 - 2.0 * K, 14.0, 19.0),
-    IconCmd::CubicTo(14.0, 19.0 + 2.0 * K, 12.0 + 2.0 * K, 21.0, 12.0, 21.0),
-    IconCmd::CubicTo(12.0 - 2.0 * K, 21.0, 10.0, 19.0 + 2.0 * K, 10.0, 19.0),
-    IconCmd::CubicTo(10.0, 19.0 - 2.0 * K, 12.0 - 2.0 * K, 17.0, 12.0, 17.0),
-    IconCmd::Close,
-];
-
-const INFO_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(12.0, 2.0),
-    IconCmd::CubicTo(12.0 + 10.0 * K, 2.0, 22.0, 12.0 - 10.0 * K, 22.0, 12.0),
-    IconCmd::CubicTo(22.0, 12.0 + 10.0 * K, 12.0 + 10.0 * K, 22.0, 12.0, 22.0),
-    IconCmd::CubicTo(12.0 - 10.0 * K, 22.0, 2.0, 12.0 + 10.0 * K, 2.0, 12.0),
-    IconCmd::CubicTo(2.0, 12.0 - 10.0 * K, 12.0 - 10.0 * K, 2.0, 12.0, 2.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 4.0),
-    IconCmd::CubicTo(12.0 - 8.0 * K, 4.0, 4.0, 12.0 - 8.0 * K, 4.0, 12.0),
-    IconCmd::CubicTo(4.0, 12.0 + 8.0 * K, 12.0 - 8.0 * K, 20.0, 12.0, 20.0),
-    IconCmd::CubicTo(12.0 + 8.0 * K, 20.0, 20.0, 12.0 + 8.0 * K, 20.0, 12.0),
-    IconCmd::CubicTo(20.0, 12.0 - 8.0 * K, 12.0 + 8.0 * K, 4.0, 12.0, 4.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(11.0, 7.0),
-    IconCmd::LineTo(13.0, 7.0),
-    IconCmd::LineTo(13.0, 9.0),
-    IconCmd::LineTo(11.0, 9.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(11.0, 11.0),
-    IconCmd::LineTo(13.0, 11.0),
-    IconCmd::LineTo(13.0, 17.0),
-    IconCmd::LineTo(11.0, 17.0),
-    IconCmd::Close,
-];
-
-const WARNING_CMDS: &[IconCmd] = &[
-    // Outer triangle CW
-    IconCmd::MoveTo(12.0, 2.5),
-    IconCmd::LineTo(22.0, 20.5),
-    IconCmd::LineTo(2.0, 20.5),
-    IconCmd::Close,
-    // Inner cutout CCW
-    IconCmd::MoveTo(12.0, 6.2),
-    IconCmd::LineTo(5.2, 18.5),
-    IconCmd::LineTo(18.8, 18.5),
-    IconCmd::Close,
-    // Exclamation stem & dot
-    IconCmd::MoveTo(11.0, 9.5),
-    IconCmd::LineTo(13.0, 9.5),
-    IconCmd::LineTo(13.0, 14.2),
-    IconCmd::LineTo(11.0, 14.2),
-    IconCmd::Close,
-    IconCmd::MoveTo(11.0, 15.6),
-    IconCmd::LineTo(13.0, 15.6),
-    IconCmd::LineTo(13.0, 17.4),
-    IconCmd::LineTo(11.0, 17.4),
-    IconCmd::Close,
-];
-
-const ERROR_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(12.0, 2.0),
-    IconCmd::CubicTo(12.0 + 10.0 * K, 2.0, 22.0, 12.0 - 10.0 * K, 22.0, 12.0),
-    IconCmd::CubicTo(22.0, 12.0 + 10.0 * K, 12.0 + 10.0 * K, 22.0, 12.0, 22.0),
-    IconCmd::CubicTo(12.0 - 10.0 * K, 22.0, 2.0, 12.0 + 10.0 * K, 2.0, 12.0),
-    IconCmd::CubicTo(2.0, 12.0 - 10.0 * K, 12.0 - 10.0 * K, 2.0, 12.0, 2.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 4.0),
-    IconCmd::CubicTo(12.0 - 8.0 * K, 4.0, 4.0, 12.0 - 8.0 * K, 4.0, 12.0),
-    IconCmd::CubicTo(4.0, 12.0 + 8.0 * K, 12.0 - 8.0 * K, 20.0, 12.0, 20.0),
-    IconCmd::CubicTo(12.0 + 8.0 * K, 20.0, 20.0, 12.0 + 8.0 * K, 20.0, 12.0),
-    IconCmd::CubicTo(20.0, 12.0 - 8.0 * K, 12.0 + 8.0 * K, 4.0, 12.0, 4.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(8.8, 7.6),
-    IconCmd::LineTo(16.4, 15.2),
-    IconCmd::LineTo(15.2, 16.4),
-    IconCmd::LineTo(7.6, 8.8),
-    IconCmd::Close,
-    IconCmd::MoveTo(15.2, 7.6),
-    IconCmd::LineTo(16.4, 8.8),
-    IconCmd::LineTo(8.8, 16.4),
-    IconCmd::LineTo(7.6, 15.2),
-    IconCmd::Close,
-];
-
-const SUCCESS_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(12.0, 2.0),
-    IconCmd::CubicTo(12.0 + 10.0 * K, 2.0, 22.0, 12.0 - 10.0 * K, 22.0, 12.0),
-    IconCmd::CubicTo(22.0, 12.0 + 10.0 * K, 12.0 + 10.0 * K, 22.0, 12.0, 22.0),
-    IconCmd::CubicTo(12.0 - 10.0 * K, 22.0, 2.0, 12.0 + 10.0 * K, 2.0, 12.0),
-    IconCmd::CubicTo(2.0, 12.0 - 10.0 * K, 12.0 - 10.0 * K, 2.0, 12.0, 2.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 4.0),
-    IconCmd::CubicTo(12.0 - 8.0 * K, 4.0, 4.0, 12.0 - 8.0 * K, 4.0, 12.0),
-    IconCmd::CubicTo(4.0, 12.0 + 8.0 * K, 12.0 - 8.0 * K, 20.0, 12.0, 20.0),
-    IconCmd::CubicTo(12.0 + 8.0 * K, 20.0, 20.0, 12.0 + 8.0 * K, 20.0, 12.0),
-    IconCmd::CubicTo(20.0, 12.0 - 8.0 * K, 12.0 + 8.0 * K, 4.0, 12.0, 4.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(7.4, 12.2),
-    IconCmd::LineTo(10.6, 15.4),
-    IconCmd::LineTo(16.8, 8.8),
-    IconCmd::LineTo(15.4, 7.4),
-    IconCmd::LineTo(10.6, 12.6),
-    IconCmd::LineTo(8.8, 10.8),
-    IconCmd::Close,
-];
-
-const CALENDAR_CMDS: &[IconCmd] = &[
-    // Outer frame CW
-    IconCmd::MoveTo(3.0, 5.0),
-    IconCmd::LineTo(21.0, 5.0),
-    IconCmd::LineTo(21.0, 21.0),
-    IconCmd::LineTo(3.0, 21.0),
-    IconCmd::Close,
-    // Inner cutout CCW below header bar
-    IconCmd::MoveTo(5.0, 10.0),
-    IconCmd::LineTo(5.0, 19.0),
-    IconCmd::LineTo(19.0, 19.0),
-    IconCmd::LineTo(19.0, 10.0),
-    IconCmd::Close,
-    // Top rings
-    IconCmd::MoveTo(7.0, 2.5),
-    IconCmd::LineTo(9.0, 2.5),
-    IconCmd::LineTo(9.0, 5.5),
-    IconCmd::LineTo(7.0, 5.5),
-    IconCmd::Close,
-    IconCmd::MoveTo(15.0, 2.5),
-    IconCmd::LineTo(17.0, 2.5),
-    IconCmd::LineTo(17.0, 5.5),
-    IconCmd::LineTo(15.0, 5.5),
-    IconCmd::Close,
-];
-
-const FOLDER_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(2.0, 5.0),
-    IconCmd::LineTo(9.5, 5.0),
-    IconCmd::LineTo(11.5, 7.5),
-    IconCmd::LineTo(22.0, 7.5),
-    IconCmd::LineTo(22.0, 19.5),
-    IconCmd::LineTo(2.0, 19.5),
-    IconCmd::Close,
-];
-
-const FOLDER_OPEN_CMDS: &[IconCmd] = &[
-    // Back tab/wall
-    IconCmd::MoveTo(2.0, 5.0),
-    IconCmd::LineTo(9.5, 5.0),
-    IconCmd::LineTo(11.5, 7.5),
-    IconCmd::LineTo(20.0, 7.5),
-    IconCmd::LineTo(20.0, 10.0),
-    IconCmd::LineTo(4.0, 10.0),
-    IconCmd::LineTo(2.0, 18.0),
-    IconCmd::Close,
-    // Open front flap
-    IconCmd::MoveTo(5.0, 11.5),
-    IconCmd::LineTo(22.5, 11.5),
-    IconCmd::LineTo(20.0, 19.5),
-    IconCmd::LineTo(2.5, 19.5),
-    IconCmd::Close,
-];
-
-const FILE_CMDS: &[IconCmd] = &[
-    // Outer sheet CW
-    IconCmd::MoveTo(5.0, 2.0),
-    IconCmd::LineTo(14.5, 2.0),
-    IconCmd::LineTo(19.5, 7.0),
-    IconCmd::LineTo(19.5, 22.0),
-    IconCmd::LineTo(5.0, 22.0),
-    IconCmd::Close,
-    // Inner cutout CCW
-    IconCmd::MoveTo(7.0, 4.0),
-    IconCmd::LineTo(7.0, 20.0),
-    IconCmd::LineTo(17.5, 20.0),
-    IconCmd::LineTo(17.5, 8.0),
-    IconCmd::LineTo(13.5, 8.0),
-    IconCmd::LineTo(13.5, 4.0),
-    IconCmd::Close,
-];
-
-const COPY_CMDS: &[IconCmd] = &[
-    // Rear L-frame
-    IconCmd::MoveTo(3.0, 3.0),
-    IconCmd::LineTo(15.0, 3.0),
-    IconCmd::LineTo(15.0, 5.0),
-    IconCmd::LineTo(5.0, 5.0),
-    IconCmd::LineTo(5.0, 15.0),
-    IconCmd::LineTo(3.0, 15.0),
-    IconCmd::Close,
-    // Front frame CW + inner CCW
-    IconCmd::MoveTo(8.0, 8.0),
-    IconCmd::LineTo(21.0, 8.0),
-    IconCmd::LineTo(21.0, 21.0),
-    IconCmd::LineTo(8.0, 21.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(10.0, 10.0),
-    IconCmd::LineTo(10.0, 19.0),
-    IconCmd::LineTo(19.0, 19.0),
-    IconCmd::LineTo(19.0, 10.0),
-    IconCmd::Close,
-];
-
-const TRASH_CMDS: &[IconCmd] = &[
-    // Lid bar
-    IconCmd::MoveTo(3.0, 5.5),
-    IconCmd::LineTo(8.5, 5.5),
-    IconCmd::LineTo(9.5, 3.0),
-    IconCmd::LineTo(14.5, 3.0),
-    IconCmd::LineTo(15.5, 5.5),
-    IconCmd::LineTo(21.0, 5.5),
-    IconCmd::LineTo(21.0, 7.5),
-    IconCmd::LineTo(3.0, 7.5),
-    IconCmd::Close,
-    // Bin body CW
-    IconCmd::MoveTo(5.0, 9.0),
-    IconCmd::LineTo(19.0, 9.0),
-    IconCmd::LineTo(17.5, 21.0),
-    IconCmd::LineTo(6.5, 21.0),
-    IconCmd::Close,
-    // Inner cutout CCW
-    IconCmd::MoveTo(7.2, 11.0),
-    IconCmd::LineTo(8.3, 19.0),
-    IconCmd::LineTo(15.7, 19.0),
-    IconCmd::LineTo(16.8, 11.0),
-    IconCmd::Close,
-    // Inner slats
-    IconCmd::MoveTo(10.0, 12.2),
-    IconCmd::LineTo(11.3, 12.2),
-    IconCmd::LineTo(11.3, 17.8),
-    IconCmd::LineTo(10.0, 17.8),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.7, 12.2),
-    IconCmd::LineTo(14.0, 12.2),
-    IconCmd::LineTo(14.0, 17.8),
-    IconCmd::LineTo(12.7, 17.8),
-    IconCmd::Close,
-];
-
-// 8-tooth gear outer polygon (CW) + central bore (CCW).
-const SETTINGS_CMDS: &[IconCmd] = &[
-    IconCmd::MoveTo(10.0, 2.0),
-    IconCmd::LineTo(14.0, 2.0),
-    IconCmd::LineTo(14.6, 5.2),
-    IconCmd::LineTo(17.4, 3.8),
-    IconCmd::LineTo(20.2, 6.6),
-    IconCmd::LineTo(18.8, 9.4),
-    IconCmd::LineTo(22.0, 10.0),
-    IconCmd::LineTo(22.0, 14.0),
-    IconCmd::LineTo(18.8, 14.6),
-    IconCmd::LineTo(20.2, 17.4),
-    IconCmd::LineTo(17.4, 20.2),
-    IconCmd::LineTo(14.6, 18.8),
-    IconCmd::LineTo(14.0, 22.0),
-    IconCmd::LineTo(10.0, 22.0),
-    IconCmd::LineTo(9.4, 18.8),
-    IconCmd::LineTo(6.6, 20.2),
-    IconCmd::LineTo(3.8, 17.4),
-    IconCmd::LineTo(5.2, 14.6),
-    IconCmd::LineTo(2.0, 14.0),
-    IconCmd::LineTo(2.0, 10.0),
-    IconCmd::LineTo(5.2, 9.4),
-    IconCmd::LineTo(3.8, 6.6),
-    IconCmd::LineTo(6.6, 3.8),
-    IconCmd::LineTo(9.4, 5.2),
-    IconCmd::Close,
-    // Center hole CCW (r=3.5)
-    IconCmd::MoveTo(12.0, 8.5),
-    IconCmd::CubicTo(12.0 - 3.5 * K, 8.5, 8.5, 12.0 - 3.5 * K, 8.5, 12.0),
-    IconCmd::CubicTo(8.5, 12.0 + 3.5 * K, 12.0 - 3.5 * K, 15.5, 12.0, 15.5),
-    IconCmd::CubicTo(12.0 + 3.5 * K, 15.5, 15.5, 12.0 + 3.5 * K, 15.5, 12.0),
-    IconCmd::CubicTo(15.5, 12.0 - 3.5 * K, 12.0 + 3.5 * K, 8.5, 12.0, 8.5),
-    IconCmd::Close,
-];
-
-const GLOBE_CMDS: &[IconCmd] = &[
-    // Outer ring CW (r=10) + inner hole CCW (r=8)
-    IconCmd::MoveTo(12.0, 2.0),
-    IconCmd::CubicTo(12.0 + 10.0 * K, 2.0, 22.0, 12.0 - 10.0 * K, 22.0, 12.0),
-    IconCmd::CubicTo(22.0, 12.0 + 10.0 * K, 12.0 + 10.0 * K, 22.0, 12.0, 22.0),
-    IconCmd::CubicTo(12.0 - 10.0 * K, 22.0, 2.0, 12.0 + 10.0 * K, 2.0, 12.0),
-    IconCmd::CubicTo(2.0, 12.0 - 10.0 * K, 12.0 - 10.0 * K, 2.0, 12.0, 2.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 4.0),
-    IconCmd::CubicTo(12.0 - 8.0 * K, 4.0, 4.0, 12.0 - 8.0 * K, 4.0, 12.0),
-    IconCmd::CubicTo(4.0, 12.0 + 8.0 * K, 12.0 - 8.0 * K, 20.0, 12.0, 20.0),
-    IconCmd::CubicTo(12.0 + 8.0 * K, 20.0, 20.0, 12.0 + 8.0 * K, 20.0, 12.0),
-    IconCmd::CubicTo(20.0, 12.0 - 8.0 * K, 12.0 + 8.0 * K, 4.0, 12.0, 4.0),
-    IconCmd::Close,
-    // Equator bar
-    IconCmd::MoveTo(3.5, 11.2),
-    IconCmd::LineTo(20.5, 11.2),
-    IconCmd::LineTo(20.5, 12.8),
-    IconCmd::LineTo(3.5, 12.8),
-    IconCmd::Close,
-    // Central meridian ring (rx=4.5, ry=9 outer; rx=3.0, ry=8.5 inner)
-    IconCmd::MoveTo(12.0, 3.0),
-    IconCmd::CubicTo(12.0 + 4.5 * K, 3.0, 16.5, 12.0 - 9.0 * K, 16.5, 12.0),
-    IconCmd::CubicTo(16.5, 12.0 + 9.0 * K, 12.0 + 4.5 * K, 21.0, 12.0, 21.0),
-    IconCmd::CubicTo(12.0 - 4.5 * K, 21.0, 7.5, 12.0 + 9.0 * K, 7.5, 12.0),
-    IconCmd::CubicTo(7.5, 12.0 - 9.0 * K, 12.0 - 4.5 * K, 3.0, 12.0, 3.0),
-    IconCmd::Close,
-    IconCmd::MoveTo(12.0, 4.2),
-    IconCmd::CubicTo(12.0 - 3.0 * K, 4.2, 9.0, 12.0 - 7.8 * K, 9.0, 12.0),
-    IconCmd::CubicTo(9.0, 12.0 + 7.8 * K, 12.0 - 3.0 * K, 19.8, 12.0, 19.8),
-    IconCmd::CubicTo(12.0 + 3.0 * K, 19.8, 15.0, 12.0 + 7.8 * K, 15.0, 12.0),
-    IconCmd::CubicTo(15.0, 12.0 - 7.8 * K, 12.0 + 3.0 * K, 4.2, 12.0, 4.2),
-    IconCmd::Close,
-];
-
-fn builtin_icon(id: IconId) -> Option<IconPath> {
-    let cmds: &'static [IconCmd] = match id {
-        IconId::Check => CHECK_CMDS,
-        IconId::Minus => MINUS_CMDS,
-        IconId::Plus => PLUS_CMDS,
-        IconId::Close => CLOSE_CMDS,
-        IconId::ChevronUp => CHEVRON_UP_CMDS,
-        IconId::ChevronDown => CHEVRON_DOWN_CMDS,
-        IconId::ChevronLeft => CHEVRON_LEFT_CMDS,
-        IconId::ChevronRight => CHEVRON_RIGHT_CMDS,
-        IconId::ArrowUp => ARROW_UP_CMDS,
-        IconId::ArrowDown => ARROW_DOWN_CMDS,
-        IconId::Search => SEARCH_CMDS,
-        IconId::MoreHorizontal => MORE_HORIZONTAL_CMDS,
-        IconId::MoreVertical => MORE_VERTICAL_CMDS,
-        IconId::Info => INFO_CMDS,
-        IconId::Warning => WARNING_CMDS,
-        IconId::Error => ERROR_CMDS,
-        IconId::Success => SUCCESS_CMDS,
-        IconId::Calendar => CALENDAR_CMDS,
-        IconId::Folder => FOLDER_CMDS,
-        IconId::FolderOpen => FOLDER_OPEN_CMDS,
-        IconId::File => FILE_CMDS,
-        IconId::Copy => COPY_CMDS,
-        IconId::Trash => TRASH_CMDS,
-        IconId::Settings => SETTINGS_CMDS,
-        IconId::Globe => GLOBE_CMDS,
+// Compact DSL: `M x y ... Z` poly, `R`/`r` CW/CCW rect, `E`/`e` CW/CCW ellipse, `O` ring (r=10/8).
+fn icon_spec(id: IconId) -> Option<&'static str> {
+    Some(match id {
+        IconId::Check => "M 4.8 12.48 10.08 17.76 19.68 7.2 17.52 5.04 10.08 13.44 6.96 10.32 Z",
+        IconId::Minus => "R 4 11 20 13",
+        IconId::Plus => "M 11 4 13 4 13 11 20 11 20 13 13 13 13 20 11 20 11 13 4 13 4 11 11 11 Z",
+        IconId::Close => "M 6.4 5 19 17.6 17.6 19 5 6.4 Z M 17.6 5 19 6.4 6.4 19 5 17.6 Z",
+        IconId::ChevronUp => "M 5 15 12 8 19 15 17.5 16.5 12 11 6.5 16.5 Z",
+        IconId::ChevronDown => "M 5 9 6.5 7.5 12 13 17.5 7.5 19 9 12 16 Z",
+        IconId::ChevronLeft => "M 15 5 16.5 6.5 11 12 16.5 17.5 15 19 8 12 Z",
+        IconId::ChevronRight => "M 9 5 16 12 9 19 7.5 17.5 13 12 7.5 6.5 Z",
+        IconId::ArrowUp => "M 12 4 19 11 17.5 12.5 13 8 13 20 11 20 11 8 6.5 12.5 5 11 Z",
+        IconId::ArrowDown => "M 11 4 13 4 13 16 17.5 11.5 19 13 12 20 5 13 6.5 11.5 11 16 Z",
+        IconId::Search => "E 10.5 10.5 7 7 e 10.5 10.5 5 5 M 16 14.6 20.6 19.2 19.2 20.6 14.6 16 Z",
+        IconId::MoreHorizontal => "E 5 12 2 2 E 12 12 2 2 E 19 12 2 2",
+        IconId::MoreVertical => "E 12 5 2 2 E 12 12 2 2 E 12 19 2 2",
+        IconId::Info => "O R 11 7 13 9 R 11 11 13 17",
+        IconId::Warning => {
+            "M 12 2.5 22 20.5 2 20.5 Z M 12 6.2 5.2 18.5 18.8 18.5 Z R 11 9.5 13 14.2 R 11 15.6 13 17.4"
+        }
+        IconId::Error => {
+            "O M 8.8 7.6 16.4 15.2 15.2 16.4 7.6 8.8 Z M 15.2 7.6 16.4 8.8 8.8 16.4 7.6 15.2 Z"
+        }
+        IconId::Success => "O M 7.4 12.2 10.6 15.4 16.8 8.8 15.4 7.4 10.6 12.6 8.8 10.8 Z",
+        IconId::Calendar => "R 3 5 21 21 r 5 10 19 19 R 7 2.5 9 5.5 R 15 2.5 17 5.5",
+        IconId::Folder => "M 2 5 9.5 5 11.5 7.5 22 7.5 22 19.5 2 19.5 Z",
+        IconId::FolderOpen => {
+            "M 2 5 9.5 5 11.5 7.5 20 7.5 20 10 4 10 2 18 Z M 5 11.5 22.5 11.5 20 19.5 2.5 19.5 Z"
+        }
+        IconId::File => {
+            "M 5 2 14.5 2 19.5 7 19.5 22 5 22 Z M 7 4 7 20 17.5 20 17.5 8 13.5 8 13.5 4 Z"
+        }
+        IconId::Copy => "M 3 3 15 3 15 5 5 5 5 15 3 15 Z R 8 8 21 21 r 10 10 19 19",
+        IconId::Trash => {
+            "M 3 5.5 8.5 5.5 9.5 3 14.5 3 15.5 5.5 21 5.5 21 7.5 3 7.5 Z M 5 9 19 9 17.5 21 6.5 21 Z M 7.2 11 8.3 19 15.7 19 16.8 11 Z R 10 12.2 11.3 17.8 R 12.7 12.2 14 17.8"
+        }
+        IconId::Settings => {
+            "M 10 2 14 2 14.6 5.2 17.4 3.8 20.2 6.6 18.8 9.4 22 10 22 14 18.8 14.6 20.2 17.4 17.4 20.2 14.6 18.8 14 22 10 22 9.4 18.8 6.6 20.2 3.8 17.4 5.2 14.6 2 14 2 10 5.2 9.4 3.8 6.6 6.6 3.8 9.4 5.2 Z e 12 12 3.5 3.5"
+        }
+        IconId::Globe => "O R 3.5 11.2 20.5 12.8 E 12 12 4.5 9 e 12 12 3 7.8",
         IconId::Custom(_) => return None,
-    };
-    Some(IconPath {
-        view_box: 24.0,
-        commands: Cow::Borrowed(cmds),
-        filled: true,
-        stroke_width: 0.0,
     })
 }
 
-fn push_stroke_quad(path: &mut Path, p0: (f32, f32), p1: (f32, f32), half_w: f32) {
-    let dx = p1.0 - p0.0;
-    let dy = p1.1 - p0.1;
+fn push_ellipse(out: &mut Vec<IconCmd>, cx: f32, cy: f32, rx: f32, ry: f32, cw: bool) {
+    let sx = if cw { rx } else { -rx };
+    let (kx, ky, x0, x1, y0, y1) = (sx * K, ry * K, cx + sx, cx - sx, cy - ry, cy + ry);
+    out.extend([
+        IconCmd::MoveTo(cx, y0),
+        IconCmd::CubicTo(cx + kx, y0, x0, cy - ky, x0, cy),
+        IconCmd::CubicTo(x0, cy + ky, cx + kx, y1, cx, y1),
+        IconCmd::CubicTo(cx - kx, y1, x1, cy + ky, x1, cy),
+        IconCmd::CubicTo(x1, cy - ky, cx - kx, y0, cx, y0),
+        IconCmd::Close,
+    ]);
+}
+
+fn expand_spec(spec: &str) -> Vec<IconCmd> {
+    let toks: Vec<&str> = spec.split_ascii_whitespace().collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    let num = |idx: usize| toks.get(idx).and_then(|s| s.parse::<f32>().ok());
+    while let Some(&op) = toks.get(i) {
+        i += 1;
+        match op {
+            "M" => {
+                let mut first = true;
+                while let (Some(x), Some(y)) = (num(i), num(i + 1)) {
+                    out.push(if first {
+                        IconCmd::MoveTo(x, y)
+                    } else {
+                        IconCmd::LineTo(x, y)
+                    });
+                    first = false;
+                    i += 2;
+                }
+            }
+            "Z" => out.push(IconCmd::Close),
+            "R" | "r" => {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (num(i), num(i + 1), num(i + 2), num(i + 3))
+                {
+                    let (a, b) = if op == "R" {
+                        ((x1, y0), (x0, y1))
+                    } else {
+                        ((x0, y1), (x1, y0))
+                    };
+                    out.extend([
+                        IconCmd::MoveTo(x0, y0),
+                        IconCmd::LineTo(a.0, a.1),
+                        IconCmd::LineTo(x1, y1),
+                        IconCmd::LineTo(b.0, b.1),
+                        IconCmd::Close,
+                    ]);
+                    i += 4;
+                }
+            }
+            "E" | "e" => {
+                if let (Some(cx), Some(cy), Some(rx), Some(ry)) =
+                    (num(i), num(i + 1), num(i + 2), num(i + 3))
+                {
+                    push_ellipse(&mut out, cx, cy, rx, ry, op == "E");
+                    i += 4;
+                }
+            }
+            "O" => {
+                push_ellipse(&mut out, 12.0, 12.0, 10.0, 10.0, true);
+                push_ellipse(&mut out, 12.0, 12.0, 8.0, 8.0, false);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn step_quad(path: &mut Path, cur: &mut (f32, f32), p1: (f32, f32), hw: f32) {
+    let p0 = *cur;
+    *cur = p1;
+    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
     let len = sqrt_f32(dx * dx + dy * dy);
-    if len <= 1e-6 || half_w <= 0.0 {
+    if len <= 1e-6 || hw <= 0.0 {
         return;
     }
-    let nx = -dy / len * half_w;
-    let ny = dx / len * half_w;
+    let (nx, ny) = (-dy / len * hw, dx / len * hw);
     path.move_to(p0.0 + nx, p0.1 + ny);
     path.line_to(p1.0 + nx, p1.1 + ny);
     path.line_to(p1.0 - nx, p1.1 - ny);
@@ -682,7 +284,12 @@ impl IconRegistry {
     pub fn get(&self, id: IconId) -> Option<IconPath> {
         match id {
             IconId::Custom(cid) => self.custom.get(&cid).cloned(),
-            other => builtin_icon(other),
+            other => Some(IconPath {
+                view_box: 24.0,
+                commands: Cow::Owned(expand_spec(icon_spec(other)?)),
+                filled: true,
+                stroke_width: 0.0,
+            }),
         }
     }
 
@@ -696,97 +303,85 @@ impl IconRegistry {
         clip: Option<Rect>,
     ) -> Option<SceneItem> {
         let icon = self.get(id)?;
-        if !icon.view_box.is_finite() || icon.view_box <= 0.0 {
-            return None;
-        }
         let s = rect.width.min(rect.height);
-        if !s.is_finite() || s <= 0.0 {
+        if !icon.view_box.is_finite() || icon.view_box <= 0.0 || !s.is_finite() || s <= 0.0 {
             return None;
         }
-        let ox = rect.x + (rect.width - s) * 0.5;
-        let oy = rect.y + (rect.height - s) * 0.5;
+        let (ox, oy) = (
+            rect.x + (rect.width - s) * 0.5,
+            rect.y + (rect.height - s) * 0.5,
+        );
         let scale = s / icon.view_box;
         let pt = |x: f32, y: f32| (ox + x * scale, oy + y * scale);
-
         let mut path = Path::new();
-        if icon.filled {
-            for cmd in icon.commands.iter() {
+        let hw = (icon.stroke_width * 0.5 * scale).max(0.5);
+        let (mut cur, mut start) = ((ox, oy), (ox, oy));
+        for cmd in icon.commands.iter() {
+            if icon.filled {
                 match *cmd {
                     IconCmd::MoveTo(x, y) => {
-                        let (tx, ty) = pt(x, y);
-                        path.move_to(tx, ty);
+                        let p = pt(x, y);
+                        path.move_to(p.0, p.1);
                     }
                     IconCmd::LineTo(x, y) => {
-                        let (tx, ty) = pt(x, y);
-                        path.line_to(tx, ty);
+                        let p = pt(x, y);
+                        path.line_to(p.0, p.1);
                     }
                     IconCmd::QuadTo(cx, cy, x, y) => {
-                        let (tcx, tcy) = pt(cx, cy);
-                        let (tx, ty) = pt(x, y);
-                        path.quad_to(tcx, tcy, tx, ty);
+                        let (c, e) = (pt(cx, cy), pt(x, y));
+                        path.quad_to(c.0, c.1, e.0, e.1);
                     }
-                    IconCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                        let (t1x, t1y) = pt(c1x, c1y);
-                        let (t2x, t2y) = pt(c2x, c2y);
-                        let (tx, ty) = pt(x, y);
-                        path.cubic_to(t1x, t1y, t2x, t2y, tx, ty);
+                    IconCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                        let (a, b, e) = (pt(x1, y1), pt(x2, y2), pt(x, y));
+                        path.cubic_to(a.0, a.1, b.0, b.1, e.0, e.1);
                     }
                     IconCmd::Close => path.close(),
                 }
-            }
-        } else {
-            let half_w = (icon.stroke_width * 0.5 * scale).max(0.5);
-            let mut cur = (ox, oy);
-            let mut start = (ox, oy);
-            for cmd in icon.commands.iter() {
+            } else {
                 match *cmd {
                     IconCmd::MoveTo(x, y) => {
-                        let p = pt(x, y);
-                        cur = p;
-                        start = p;
+                        cur = pt(x, y);
+                        start = cur;
                     }
-                    IconCmd::LineTo(x, y) => {
-                        let p = pt(x, y);
-                        push_stroke_quad(&mut path, cur, p, half_w);
-                        cur = p;
-                    }
+                    IconCmd::LineTo(x, y) => step_quad(&mut path, &mut cur, pt(x, y), hw),
                     IconCmd::QuadTo(cx, cy, x, y) => {
-                        let c = pt(cx, cy);
-                        let end = pt(x, y);
-                        let p0 = cur;
-                        for step in 1..=6 {
-                            let t = step as f32 / 6.0;
-                            let mt = 1.0 - t;
-                            let nx = mt * mt * p0.0 + 2.0 * mt * t * c.0 + t * t * end.0;
-                            let ny = mt * mt * p0.1 + 2.0 * mt * t * c.1 + t * t * end.1;
-                            push_stroke_quad(&mut path, cur, (nx, ny), half_w);
-                            cur = (nx, ny);
+                        let (p0, c, e) = (cur, pt(cx, cy), pt(x, y));
+                        for k in 1..=6 {
+                            let (t, m) = (k as f32 / 6.0, 1.0 - k as f32 / 6.0);
+                            step_quad(
+                                &mut path,
+                                &mut cur,
+                                (
+                                    m * m * p0.0 + 2.0 * m * t * c.0 + t * t * e.0,
+                                    m * m * p0.1 + 2.0 * m * t * c.1 + t * t * e.1,
+                                ),
+                                hw,
+                            );
                         }
                     }
-                    IconCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
-                        let c1 = pt(c1x, c1y);
-                        let c2 = pt(c2x, c2y);
-                        let end = pt(x, y);
-                        let p0 = cur;
-                        for step in 1..=8 {
-                            let t = step as f32 / 8.0;
-                            let mt = 1.0 - t;
-                            let nx = mt * mt * mt * p0.0
-                                + 3.0 * mt * mt * t * c1.0
-                                + 3.0 * mt * t * t * c2.0
-                                + t * t * t * end.0;
-                            let ny = mt * mt * mt * p0.1
-                                + 3.0 * mt * mt * t * c1.1
-                                + 3.0 * mt * t * t * c2.1
-                                + t * t * t * end.1;
-                            push_stroke_quad(&mut path, cur, (nx, ny), half_w);
-                            cur = (nx, ny);
+                    IconCmd::CubicTo(x1, y1, x2, y2, x, y) => {
+                        let (p0, a, b, e) = (cur, pt(x1, y1), pt(x2, y2), pt(x, y));
+                        for k in 1..=8 {
+                            let (t, m) = (k as f32 / 8.0, 1.0 - k as f32 / 8.0);
+                            let (m2, t2) = (m * m, t * t);
+                            step_quad(
+                                &mut path,
+                                &mut cur,
+                                (
+                                    m2 * m * p0.0
+                                        + 3.0 * m2 * t * a.0
+                                        + 3.0 * m * t2 * b.0
+                                        + t2 * t * e.0,
+                                    m2 * m * p0.1
+                                        + 3.0 * m2 * t * a.1
+                                        + 3.0 * m * t2 * b.1
+                                        + t2 * t * e.1,
+                                ),
+                                hw,
+                            );
                         }
                     }
-                    IconCmd::Close => {
-                        push_stroke_quad(&mut path, cur, start, half_w);
-                        cur = start;
-                    }
+                    IconCmd::Close => step_quad(&mut path, &mut cur, start, hw),
                 }
             }
         }
@@ -878,6 +473,18 @@ mod tests {
                 IconCmd::Close,
             ]
         );
+
+        // Verify Globe inner ellipse matches exact original coordinates.
+        let globe = reg.get(IconId::Globe).unwrap();
+        assert!(globe.commands.contains(&IconCmd::MoveTo(12.0, 4.2)));
+        assert!(globe.commands.contains(&IconCmd::CubicTo(
+            12.0 + 3.0 * K,
+            19.8,
+            15.0,
+            12.0 + 7.8 * K,
+            15.0,
+            12.0
+        )));
 
         let custom = IconPath {
             view_box: 24.0,

@@ -165,13 +165,6 @@ impl UiEvent {
         }
     }
 
-    /// 设置指针标识(多点触控/手写笔区分,默认 `0`)。
-    #[must_use]
-    pub fn with_pointer_id(mut self, pointer_id: u32) -> Self {
-        self.pointer_id = pointer_id;
-        self
-    }
-
     /// 指针标识(默认 `0`)。
     #[must_use]
     pub const fn pointer_id(&self) -> u32 {
@@ -238,23 +231,23 @@ pub struct DispatchReport {
     pub stopped_at: Option<(NodeId, EventPhase)>,
 }
 
-/// 监听表单槽(SoA 分表的代龄列)。
-struct SlotState {
+/// 监听表代际槽。
+struct ListenerSlot {
+    node: NodeId,
+    phase: EventPhase,
+    event_type: EventType,
+    callback: Option<ListenerFn>,
     generation: u32,
     alive: bool,
 }
 
 /// 事件、焦点与手势仲裁总线(本切片:三段派发 + 传播控制 + 审批盾)。
 ///
-/// 监听表为 SoA 分表(红线 4:查询全量返回 `Copy` 值,无借用迭代器);
+/// 监听表为代际槽表(红线 4:查询全量返回 `Copy` 值,无借用迭代器);
 /// 派发按「收集匹配监听器快照 → 快照外逐个调用」两步走,监听器执行期间
 /// 表结构可变但本次派发不可见(快照语义,类 DOM)。
 pub struct EventBus {
-    node: Vec<NodeId>,
-    phase: Vec<EventPhase>,
-    event_type: Vec<EventType>,
-    callback: Vec<Option<ListenerFn>>,
-    slot: Vec<SlotState>,
+    slots: Vec<ListenerSlot>,
     free: Vec<usize>,
     /// 按 `NodeId` 索引的存活监听槽位(保注册顺序,派发 O(链深 × 节点监听数))。
     node_listeners: BTreeMap<NodeId, Vec<usize>>,
@@ -274,11 +267,7 @@ impl EventBus {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            node: Vec::new(),
-            phase: Vec::new(),
-            event_type: Vec::new(),
-            callback: Vec::new(),
-            slot: Vec::new(),
+            slots: Vec::new(),
             free: Vec::new(),
             node_listeners: BTreeMap::new(),
             live_count: 0,
@@ -309,12 +298,12 @@ impl EventBus {
         }
         let callback: ListenerFn = Rc::new(listener);
         let id = if let Some(index) = self.free.pop() {
-            let generation = self.slot[index].generation + 1;
-            self.node[index] = node;
-            self.phase[index] = phase;
-            self.event_type[index] = event_type;
-            self.callback[index] = Some(callback);
-            self.slot[index] = SlotState {
+            let generation = self.slots[index].generation + 1;
+            self.slots[index] = ListenerSlot {
+                node,
+                phase,
+                event_type,
+                callback: Some(callback),
                 generation,
                 alive: true,
             };
@@ -324,12 +313,12 @@ impl EventBus {
                 generation,
             }
         } else {
-            let index = self.node.len();
-            self.node.push(node);
-            self.phase.push(phase);
-            self.event_type.push(event_type);
-            self.callback.push(Some(callback));
-            self.slot.push(SlotState {
+            let index = self.slots.len();
+            self.slots.push(ListenerSlot {
+                node,
+                phase,
+                event_type,
+                callback: Some(callback),
                 generation: 1,
                 alive: true,
             });
@@ -347,17 +336,16 @@ impl EventBus {
     /// 属幂等取消订阅而非错误;命中返回 `true`。
     pub fn remove_listener(&mut self, id: ListenerId) -> bool {
         let index = id.index as usize;
-        if index >= self.slot.len() {
+        let Some(slot) = self.slots.get_mut(index) else {
             return false;
-        }
-        let slot = &mut self.slot[index];
+        };
         if !slot.alive || slot.generation != id.generation {
             return false;
         }
         slot.alive = false;
-        let owner_node = self.node[index];
+        let owner_node = slot.node;
         // Drop the closure immediately instead of keeping it alive until slot reuse.
-        let _ = self.callback[index].take();
+        let _ = slot.callback.take();
         if let Some(list) = self.node_listeners.get_mut(&owner_node) {
             list.retain(|&i| i != index);
             if list.is_empty() {
@@ -376,9 +364,9 @@ impl EventBus {
         };
         let mut removed = 0;
         for index in indices {
-            if self.slot[index].alive {
-                self.slot[index].alive = false;
-                let _ = self.callback[index].take();
+            if self.slots[index].alive {
+                self.slots[index].alive = false;
+                let _ = self.slots[index].callback.take();
                 self.free.push(index);
                 removed += 1;
             }
@@ -511,10 +499,11 @@ impl EventBus {
         };
         let mut snapshot = Vec::new();
         for &index in indices {
-            if self.slot[index].alive
-                && self.phase[index] == event.phase
-                && self.event_type[index] == event.event_type
-                && let Some(cb) = self.callback[index].as_ref()
+            let slot = &self.slots[index];
+            if slot.alive
+                && slot.phase == event.phase
+                && slot.event_type == event.event_type
+                && let Some(cb) = slot.callback.as_ref()
             {
                 snapshot.push(Rc::clone(cb));
             }
@@ -1172,11 +1161,8 @@ mod tests {
     }
 
     #[test]
-    fn ui_event_pointer_id_defaults_to_zero_and_roundtrips() {
+    fn ui_event_pointer_id_defaults_to_zero() {
         let default_ev = UiEvent::new(EventType::PointerDown, InputSource::Human);
         assert_eq!(default_ev.pointer_id(), 0);
-
-        let touch_ev = UiEvent::new(EventType::PointerMove, InputSource::Human).with_pointer_id(42);
-        assert_eq!(touch_ev.pointer_id(), 42);
     }
 }

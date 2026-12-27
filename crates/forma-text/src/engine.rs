@@ -42,6 +42,20 @@ pub struct StyledOutline {
 /// 下划线默认颜色(当 span 开启 `underline` 但未指定前景色时使用)。
 const DEFAULT_UNDERLINE_RGBA: [u8; 4] = [128, 128, 128, 255];
 
+/// `collect_outlines` 的输出目标(私有枚举,区分富文本装饰输出与轮廓元数据输出)。
+enum OutlineSink<'a> {
+    Styled(&'a mut StyledOutline),
+    Meta(&'a mut Vec<GlyphOutline>),
+}
+
+/// `layout_with_overflow_and_widths` 的返回值,避免四元组触发 `type_complexity`。
+struct OverflowLayout {
+    text: String,
+    layout: parley::Layout<[u8; 4]>,
+    truncated: bool,
+    content_widths: Option<(f32, f32)>,
+}
+
 /// 按 UTF-8 安全字节范围查找覆盖 `byte_offset` 的活动 span(后者覆盖前者)。
 #[inline]
 fn active_span_at(spans: &[TextSpanSpec], text: &str, byte_offset: usize) -> Option<TextSpanSpec> {
@@ -342,7 +356,7 @@ impl TextEngine {
         effective
     }
 
-    /// 无缓存度量:塑形 → 内容宽 → 折行/行数/省略号 → 等宽修正 → 读数。
+    /// 无缓存度量:单次构建布局 → 计算内容宽 → 折行/行数/省略号 → 等宽修正 → 读数。
     fn measure_uncached(
         &mut self,
         text: &str,
@@ -350,34 +364,35 @@ impl TextEngine {
         spans: &[TextSpanSpec],
         available_width: Option<f32>,
     ) -> (TextMeasurement, Option<parley::Layout<[u8; 4]>>) {
-        let natural = self.build_layout_spec_spans(text, spec, spans);
-        let widths = natural.calculate_content_widths();
-
-        let (effective_text, layout, truncated) =
-            self.layout_with_overflow(text, spec, spans, available_width);
+        let out = self.layout_with_overflow_and_widths(text, spec, spans, available_width, true);
+        let (nat_min, nat_max) = out.content_widths.unwrap_or((0.0, 0.0));
         let mono_adjusted = if spec.font_family == FontFamily::Monospace && !spec.embedded_noto {
-            self.measure_monospace_fallback(&effective_text, spec, &layout)
+            self.measure_monospace_fallback(&out.text, spec, &out.layout)
         } else {
             None
         };
 
         let (width, min_w, max_w) = match mono_adjusted {
-            Some(mw) => (mw, widths.min.min(mw), mw),
-            None => (layout.width(), widths.min, widths.max),
+            Some(mw) => (mw, nat_min.min(mw), mw),
+            None => (out.layout.width(), nat_min, nat_max),
         };
-        let height = layout.height();
-        let line_count = layout.len() as u32;
-        let first_baseline = layout.first_baseline();
+        let height = out.layout.height();
+        let line_count = out.layout.len() as u32;
+        let first_baseline = out.layout.first_baseline();
 
         let m = TextMeasurement {
             width,
             height,
             line_count,
-            min_content_width: if truncated { min_w.min(width) } else { min_w },
+            min_content_width: if out.truncated {
+                min_w.min(width)
+            } else {
+                min_w
+            },
             max_content_width: max_w,
             first_baseline,
         };
-        let layout_to_cache = (!truncated).then_some(layout);
+        let layout_to_cache = (!out.truncated).then_some(out.layout);
         (m, layout_to_cache)
     }
 
@@ -435,18 +450,41 @@ impl TextEngine {
         spans: &[TextSpanSpec],
         available_width: Option<f32>,
     ) -> (String, parley::Layout<[u8; 4]>, bool) {
+        let out = self.layout_with_overflow_and_widths(text, spec, spans, available_width, false);
+        (out.text, out.layout, out.truncated)
+    }
+
+    /// 复用单次构建的 Parley 布局完成可选内容宽计算与折行/截断,避免 `measure_uncached` 双倍塑形。
+    fn layout_with_overflow_and_widths(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        compute_widths: bool,
+    ) -> OverflowLayout {
         let scale = spec.effective_scale();
         let scaled_width = available_width
             .filter(|w| w.is_finite() && *w >= 0.0)
             .map(|w| w * scale);
 
         let mut layout = self.build_layout_spec_spans(text, spec, spans);
+        // 在 `break_all_lines` 前读取未折行自然内容宽,`calculate_content_widths` 为只读借用。
+        let content_widths = compute_widths.then(|| {
+            let widths = layout.calculate_content_widths();
+            (widths.min, widths.max)
+        });
         layout.set_alignment(to_parley_alignment(spec.align), AlignmentOptions::default());
 
         let max_lines = spec.max_lines;
         if let Some(0) = max_lines {
             let empty_layout = self.build_layout_spec_spans("", spec, &[]);
-            return (String::new(), empty_layout, !text.is_empty());
+            return OverflowLayout {
+                text: String::new(),
+                layout: empty_layout,
+                truncated: !text.is_empty(),
+                content_widths,
+            };
         }
 
         layout.break_all_lines(scaled_width);
@@ -456,7 +494,12 @@ impl TextEngine {
         let overflows = exceeds_lines || exceeds_width;
 
         if !overflows {
-            return (text.to_owned(), layout, false);
+            return OverflowLayout {
+                text: text.to_owned(),
+                layout,
+                truncated: false,
+                content_widths,
+            };
         }
 
         if spec.overflow == TextOverflow::Clip {
@@ -475,9 +518,19 @@ impl TextEngine {
                     }
                 }
                 breaker.finish();
-                return (text.to_owned(), clipped, true);
+                return OverflowLayout {
+                    text: text.to_owned(),
+                    layout: clipped,
+                    truncated: true,
+                    content_widths,
+                };
             }
-            return (text.to_owned(), layout, true);
+            return OverflowLayout {
+                text: text.to_owned(),
+                layout,
+                truncated: true,
+                content_widths,
+            };
         }
 
         // Ellipsis 截断:二分查找能在 allowed lines 与 scaled_width 内放下 `prefix + "…"` 的最大字素边界。
@@ -519,13 +572,23 @@ impl TextEngine {
         }
 
         if let Some((truncated_text, truncated_layout)) = best {
-            (truncated_text, truncated_layout, true)
+            OverflowLayout {
+                text: truncated_text,
+                layout: truncated_layout,
+                truncated: true,
+                content_widths,
+            }
         } else {
             let mut fallback_layout = self.build_layout_spec_spans(ELLIPSIS, spec, &[]);
             fallback_layout
                 .set_alignment(to_parley_alignment(spec.align), AlignmentOptions::default());
             fallback_layout.break_all_lines(scaled_width);
-            (ELLIPSIS.to_owned(), fallback_layout, true)
+            OverflowLayout {
+                text: ELLIPSIS.to_owned(),
+                layout: fallback_layout,
+                truncated: true,
+                content_widths,
+            }
         }
     }
 
@@ -656,8 +719,51 @@ impl TextEngine {
         available_width: Option<f32>,
         origin: (f32, f32),
     ) -> StyledOutline {
+        let mut out = StyledOutline::default();
+        self.collect_outlines(
+            text,
+            spec,
+            spans,
+            available_width,
+            origin,
+            OutlineSink::Styled(&mut out),
+        );
+        out
+    }
+
+    /// 以完整 [`TextSpec`] 提取带合成/可变轴元数据的字形轮廓列表(`SPEC-03-R2.2`)。
+    pub fn outline_spec_meta(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> Vec<GlyphOutline> {
+        let mut outlines = Vec::new();
+        self.collect_outlines(
+            text,
+            spec,
+            spans,
+            available_width,
+            origin,
+            OutlineSink::Meta(&mut outlines),
+        );
+        outlines
+    }
+
+    /// `outline_styled_spec` 与 `outline_spec_meta` 共享的字形轮廓提取实现。
+    fn collect_outlines(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+        mut sink: OutlineSink<'_>,
+    ) {
         if text.is_empty() {
-            return StyledOutline::default();
+            return;
         }
         let width_opt = available_width.or(spec.available_width);
         let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
@@ -673,7 +779,6 @@ impl TextEngine {
             };
         let scale = spec.effective_scale();
         let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
-        let mut out = StyledOutline::default();
 
         for line in layout.lines() {
             let lm = line.metrics();
@@ -738,8 +843,11 @@ impl TextEngine {
                 };
 
                 for cluster in run.visual_clusters() {
-                    let byte_start = cluster.text_range().start;
-                    let span = active_span_at(spans, &effective_text, byte_start);
+                    let span = if matches!(sink, OutlineSink::Styled(_)) {
+                        active_span_at(spans, &effective_text, cluster.text_range().start)
+                    } else {
+                        None
+                    };
                     let fg_color = span.and_then(|s| s.color);
                     let italic_skew = if base_italic_skew > 0.0 {
                         base_italic_skew
@@ -785,29 +893,31 @@ impl TextEngine {
                         (cx, cw, cx)
                     };
 
-                    if let Some(bg) = span.and_then(|s| s.background) {
-                        push_merged_rect(
-                            &mut out.backgrounds,
-                            forma_kernel::Rect {
-                                x: origin.0 + cluster_x,
-                                y: line_top,
-                                width: cluster_w,
-                                height: line_height,
-                            },
-                            bg,
-                        );
-                    }
-                    if span.is_some_and(|s| s.underline) {
-                        push_merged_rect(
-                            &mut out.underlines,
-                            forma_kernel::Rect {
-                                x: origin.0 + cluster_x,
-                                y: baseline_y + 2.0,
-                                width: cluster_w,
-                                height: 1.25,
-                            },
-                            fg_color.unwrap_or(DEFAULT_UNDERLINE_RGBA),
-                        );
+                    if let OutlineSink::Styled(out) = &mut sink {
+                        if let Some(bg) = span.and_then(|s| s.background) {
+                            push_merged_rect(
+                                &mut out.backgrounds,
+                                forma_kernel::Rect {
+                                    x: origin.0 + cluster_x,
+                                    y: line_top,
+                                    width: cluster_w,
+                                    height: line_height,
+                                },
+                                bg,
+                            );
+                        }
+                        if span.is_some_and(|s| s.underline) {
+                            push_merged_rect(
+                                &mut out.underlines,
+                                forma_kernel::Rect {
+                                    x: origin.0 + cluster_x,
+                                    y: baseline_y + 2.0,
+                                    width: cluster_w,
+                                    height: 1.25,
+                                },
+                                fg_color.unwrap_or(DEFAULT_UNDERLINE_RGBA),
+                            );
+                        }
                     }
 
                     let mut gx = glyph_base_x;
@@ -820,157 +930,21 @@ impl TextEngine {
                             baseline_y + glyph.y,
                             synthesis,
                         ) {
-                            out.glyphs.push(StyledGlyph {
-                                path,
-                                color: fg_color,
-                            });
+                            match &mut sink {
+                                OutlineSink::Styled(out) => out.glyphs.push(StyledGlyph {
+                                    path,
+                                    color: fg_color,
+                                }),
+                                OutlineSink::Meta(outlines) => {
+                                    outlines.push(GlyphOutline { path, synthesis });
+                                }
+                            }
                         }
                         gx += glyph.advance;
                     }
                 }
             }
         }
-        out
-    }
-
-    /// 以完整 [`TextSpec`] 提取带合成/可变轴元数据的字形轮廓列表(`SPEC-03-R2.2`)。
-    pub fn outline_spec_meta(
-        &mut self,
-        text: &str,
-        spec: &TextSpec,
-        spans: &[TextSpanSpec],
-        available_width: Option<f32>,
-        origin: (f32, f32),
-    ) -> Vec<GlyphOutline> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let width_opt = available_width.or(spec.available_width);
-        let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
-        let (effective_text, layout) =
-            if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
-                (text.to_owned(), cached)
-            } else {
-                let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
-                if !truncated {
-                    self.cache.store_layout(cache_key, width_opt, lay.clone());
-                }
-                (eff, lay)
-            };
-        let scale = spec.effective_scale();
-        let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
-
-        let mut outlines = Vec::new();
-        for line in layout.lines() {
-            let lm = line.metrics();
-            let baseline_y = origin.1 + lm.baseline;
-            // Iterate `line.runs()` so each shaped run is emitted once even when spans split styles.
-            let mut cursor_x = lm.offset + lm.inline_min_coord;
-            for run in line.runs() {
-                let font = run.font();
-                let Some(meta) = self.face_meta_for_font(font) else {
-                    cursor_x += run.advance();
-                    continue;
-                };
-                let Ok(mut face) = ttf_parser::Face::parse(font.data.as_ref(), font.index) else {
-                    cursor_x += run.advance();
-                    continue;
-                };
-                let size = run.font_size();
-                let parley_synth = run.synthesis();
-
-                let mut variable_weight_applied = false;
-                let mut variable_italic_applied = false;
-                if meta.is_variable {
-                    if meta.has_wght_axis
-                        && face
-                            .set_variation(Tag::from_bytes(b"wght"), f32::from(spec.weight))
-                            .is_some()
-                    {
-                        variable_weight_applied = true;
-                    }
-                    if spec.italic {
-                        let applied_ital = meta.has_ital_axis
-                            && face.set_variation(Tag::from_bytes(b"ital"), 1.0).is_some();
-                        let applied_slnt = !applied_ital
-                            && meta.has_slnt_axis
-                            && face
-                                .set_variation(Tag::from_bytes(b"slnt"), -12.0)
-                                .is_some();
-                        variable_italic_applied = applied_ital || applied_slnt;
-                    }
-                }
-
-                let italic_skew = if let Some(deg) = parley_synth.skew() {
-                    deg.to_radians().tan().abs().max(DEFAULT_ITALIC_SKEW * 0.5)
-                } else if spec.italic && !meta.is_italic && !variable_italic_applied {
-                    DEFAULT_ITALIC_SKEW
-                } else {
-                    0.0
-                };
-
-                let bold_offset_px = if parley_synth.embolden()
-                    || (spec.weight >= 600 && meta.weight < 600 && !variable_weight_applied)
-                {
-                    (size * 0.035).max(0.4)
-                } else {
-                    0.0
-                };
-
-                let synthesis = OutlineSynthesis {
-                    italic_skew,
-                    bold_offset_px,
-                    variable_weight_applied,
-                    variable_italic_applied,
-                    is_color_font: meta.is_color_font,
-                };
-
-                if force_mono && !meta.monospaced {
-                    let cell_advance = spec.effective_font_size() * MONO_CELL_EM * scale;
-                    for cluster in run.visual_clusters() {
-                        let units = effective_text
-                            .get(cluster.text_range())
-                            .map_or(1.0, mono_cell_units);
-                        let cell_w = units * cell_advance;
-                        let center_dx = (cell_w - cluster.advance()) * 0.5;
-                        let mut gx = cursor_x + center_dx;
-                        for glyph in cluster.glyphs() {
-                            if let Some(path) = crate::outline::glyph_path_with_synthesis(
-                                &face,
-                                glyph.id,
-                                size,
-                                origin.0 + gx + glyph.x,
-                                baseline_y + glyph.y,
-                                synthesis,
-                            ) {
-                                outlines.push(GlyphOutline { path, synthesis });
-                            }
-                            gx += glyph.advance;
-                        }
-                        cursor_x += cell_w;
-                    }
-                } else {
-                    for cluster in run.visual_clusters() {
-                        let mut gx = cursor_x;
-                        for glyph in cluster.glyphs() {
-                            if let Some(path) = crate::outline::glyph_path_with_synthesis(
-                                &face,
-                                glyph.id,
-                                size,
-                                origin.0 + gx + glyph.x,
-                                baseline_y + glyph.y,
-                                synthesis,
-                            ) {
-                                outlines.push(GlyphOutline { path, synthesis });
-                            }
-                            gx += glyph.advance;
-                        }
-                        cursor_x += cluster.advance();
-                    }
-                }
-            }
-        }
-        outlines
     }
 
     /// 计算选中字节区间的矩形(文本 M4b,布局空间)。
@@ -1011,7 +985,7 @@ impl TextEngine {
     ///
     /// `byte_index` 越界钳制到文本尾;非 UTF-8 边界由 parley 游标吸附到最近簇。
     /// 光标宽度固定 2px(逻辑像素),高度取所在行高;空文本返回 `None`
-    /// (空输入框请使用 [`Self::caret_rect_for_empty`] 或顶层函数)。
+    /// (空输入框请使用 [`Self::caret_rect_for_empty`])。
     pub fn caret_rect(
         &mut self,
         text: &str,
@@ -1036,9 +1010,23 @@ impl TextEngine {
         })
     }
 
-    /// 空输入框光标矩形(始终非空,`height > 0.0`)。
+    /// 空输入框光标矩形(始终非空,`height > 0.0`, `width > 0.0`)。
     pub fn caret_rect_for_empty(&self, spec: &TextSpec) -> forma_kernel::Rect {
-        crate::editing::caret_rect_for_empty(spec)
+        let scale = spec.effective_scale();
+        let font_size = spec.effective_font_size();
+        let line_height = spec.effective_line_height().unwrap_or(font_size * 1.2);
+        let width = 2.0 * scale;
+        let x = match (spec.align, spec.available_width) {
+            (TextAlign::Center, Some(w)) if w.is_finite() && w > 0.0 => (w * scale) * 0.5,
+            (TextAlign::End, Some(w)) if w.is_finite() && w > 0.0 => (w * scale - width).max(0.0),
+            _ => 0.0,
+        };
+        forma_kernel::Rect {
+            x,
+            y: 0.0,
+            width,
+            height: (line_height * scale).max(1.0),
+        }
     }
 
     /// 按逻辑坐标 `(x, y)` 命中测试光标位置,返回合法字素簇/UTF-8 边界。
@@ -1132,10 +1120,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::editing::{
-        caret_rect_for_empty, line_down, line_up, next_grapheme_boundary, point_to_caret,
-        prev_grapheme_boundary, word_boundaries,
-    };
+    use crate::editing::{next_grapheme_boundary, prev_grapheme_boundary};
     use crate::spec::TextStyleSpec;
 
     fn engine() -> TextEngine {
@@ -1613,41 +1598,36 @@ mod tests {
         let line1_start = 0;
         let line2_start = "first line\n".len();
         let line3_start = "first line\nsecond line\n".len();
-        let caret_end_l1 = point_to_caret(multi, &multi_spec, 250.0, 4.0);
+        let caret_end_l1 = e.point_to_caret(multi, &multi_spec, 250.0, 4.0);
         assert!(
             caret_end_l1 <= line2_start && multi.is_char_boundary(caret_end_l1),
             "首行点击应落在合法边界: {caret_end_l1}"
         );
-        let moved_down = line_down(multi, &multi_spec, line1_start + 3, None);
+        let moved_down = e.line_down(multi, &multi_spec, line1_start + 3, None);
         assert!(
             moved_down >= line2_start && moved_down < line3_start,
             "line_down 应落入第二行: {moved_down}"
         );
-        let moved_down2 = line_down(multi, &multi_spec, moved_down, None);
+        let moved_down2 = e.line_down(multi, &multi_spec, moved_down, None);
         assert!(
             moved_down2 >= line3_start && moved_down2 <= multi.len(),
             "第二次 line_down 应落入第三行: {moved_down2}"
         );
-        let moved_up = line_up(multi, &multi_spec, moved_down2, None);
+        let moved_up = e.line_up(multi, &multi_spec, moved_down2, None);
         assert!(
             moved_up >= line2_start && moved_up < line3_start,
             "line_up 应回到第二行: {moved_up}"
         );
 
         // 6. caret_rect_for_empty always returns a non-empty positive-height rect.
-        let empty_rect = caret_rect_for_empty(&TextSpec::body());
+        let empty_rect = e.caret_rect_for_empty(&TextSpec::body());
         assert!(empty_rect.width > 0.0 && empty_rect.height > 0.0);
-        let custom_rect = caret_rect_for_empty(&TextSpec::body().with_line_height(Some(28.0)));
+        let custom_rect = e.caret_rect_for_empty(&TextSpec::body().with_line_height(Some(28.0)));
         assert!((custom_rect.height - 28.0).abs() < 0.01);
     }
 
     #[test]
-    fn word_boundaries_and_scale_factor_behave_accurately() {
-        let text = "hello world_42!";
-        assert_eq!(word_boundaries(text, 1), (0, 5));
-        assert_eq!(word_boundaries(text, 7), (6, 14));
-        assert_eq!(word_boundaries(text, 14), (14, 15));
-
+    fn scale_factor_doubles_measured_dimensions() {
         let mut e = engine();
         let s1 = e.measure_spec("Scale", &TextSpec::body().with_scale_factor(1.0), None);
         let s2 = e.measure_spec("Scale", &TextSpec::body().with_scale_factor(2.0), None);

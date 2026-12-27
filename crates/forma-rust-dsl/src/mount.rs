@@ -533,7 +533,7 @@ fn resolve_view_states(
                             apply_virtual_spacers(&mut el, win.top_spacer, win.bottom_spacer);
                         }
                     }
-                    LocalStateSpec::Menu { .. } | LocalStateSpec::CodeView { .. } => {}
+                    LocalStateSpec::Menu { .. } => {}
                 }
             }
             if let Some(node) = executor.node_id(cmd_id)
@@ -1066,9 +1066,6 @@ fn apply_post_batch(
                         virtual_jump_triggers.push((btn, node));
                     }
                 }
-            }
-            LocalStateSpec::CodeView { code } => {
-                code.sync_highlighter_in_store(engine, node);
             }
         }
     }

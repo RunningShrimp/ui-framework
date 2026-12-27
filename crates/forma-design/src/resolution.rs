@@ -1,10 +1,6 @@
 //! 环境裁决 → 令牌/材质解析(core-engine §5.2 `resolve_tokens` / `resolve_material`
 //! 与 platform-design-languages §6.2 降级阶梯的落点)。
 //!
-//! 字面色绑定([`fill_role_of_literal`] / [`ink_role_of_literal`])是把既有字面色用法
-//! 接到语义角色上的迁移入口:前端写入字面色时顺带登记它对应的角色,引擎此后按
-//! 角色从当前令牌集取色(E-M8 详设 §2.2)。
-//!
 //! 规范契约的 `env` 形参在这里拆成两步:环境 → 材质档位 → 令牌集。档位有两条
 //! 阶梯——内核环境只承载对比度这一根轴 4 输入([`material_tier`]),设计层环境
 //! 输入承载完整四轴(`crate::environment::resolve`)——两条阶梯产出同一个
@@ -198,84 +194,31 @@ pub fn resolve_material(
     ResolvedMaterial { color, border }
 }
 
-/// 材质档位 → 系统合成器背景映射(平台规范 L246「OS 挂钩 + 引擎回退」、
-/// L487「失焦/节能→中性纯色;高对比→实色」)。Full/Balanced 走常驻底板
-/// `Mica`;Solid/HighContrast 回退实色即 `None`。`solid_supported == false`
-/// 表示宿主连实色回退都不可用(过渡帧),此时宁可无背景不可错背景。
-#[must_use]
-pub fn backdrop_for_material(
-    tier: MaterialTier,
-    solid_supported: bool,
-) -> forma_kernel::NativeBackdrop {
-    match (tier, solid_supported) {
-        (MaterialTier::Full | MaterialTier::Balanced, true) => forma_kernel::NativeBackdrop::Mica,
-        _ => forma_kernel::NativeBackdrop::None,
-    }
-}
-
 /// EI-02 自适应 Scrim 遮罩不透明度上限(实现护栏,非规范常量):
 /// 遮罩再浓也不能掩埋被保护的内容本身。
 pub const SCRIM_ALPHA_CEILING: f32 = 0.8;
 
 /// 采样桥接(EI02-LOOP-M1):把内核 `RenderBackend::sample_luminance_stats`
-/// 的实测对比度直接接入 scrim 决策,语义与 [`scrim_alpha_for`] 逐位一致
-/// (取 `stats.contrast` 为 measured Lc)。
+/// 的实测对比度直接接入 scrim 决策(取 `stats.contrast` 为 measured Lc)。
 ///
-/// # 参数
-/// - `stats`:渲染后端回读的区域亮度统计(EI-02 护栏数据源);
-/// - `target_lc` / `base_alpha`:语义同 [`scrim_alpha_for`]。
+/// - 达标 → 原样返回 `base_alpha.max(0.0)`,不加雾;
+/// - 未达标 → `base + (上限 - base) × deficit_ratio`,clamp 到 `[0, 上限]`;
+/// - 不可测(`contrast <= 0` 或 `target_lc <= 0`)→ 返回上限。
 #[must_use]
 pub fn scrim_alpha_from_stats(
     stats: forma_kernel::LuminanceStats,
     target_lc: f32,
     base_alpha: f32,
 ) -> f32 {
-    scrim_alpha_for(stats.contrast, target_lc, base_alpha)
-}
-
-/// 自适应 Scrim 决策(EI-02,platform §4 L352「按差额注入」):
-///
-/// - 达标 → 原样返回 `base_alpha`,不加雾;
-/// - 未达标 → `base + (上限 - base) × deficit_ratio`,clamp 到 `[0, 上限]`;
-/// - 对比度不可测(`measured_lc <= 0` 或 `target_lc <= 0`)→ 返回上限:
-///   EI-02 是可读性红线,不可测时宁可过保护;
-/// - `base_alpha < 0` 按 0 处理。纯函数、确定性;实测值采样见
-///   `RenderBackend::sample_luminance_stats`,桥接见 [`scrim_alpha_from_stats`]。
-#[must_use]
-pub fn scrim_alpha_for(measured_lc: f32, target_lc: f32, base_alpha: f32) -> f32 {
-    if measured_lc <= 0.0 || target_lc <= 0.0 {
+    if stats.contrast <= 0.0 || target_lc <= 0.0 {
         return SCRIM_ALPHA_CEILING;
     }
-    if measured_lc >= target_lc {
+    if stats.contrast >= target_lc {
         return base_alpha.max(0.0);
     }
-    let deficit_ratio = (target_lc - measured_lc) / target_lc;
+    let deficit_ratio = (target_lc - stats.contrast) / target_lc;
     let base = base_alpha.max(0.0);
     (base + (SCRIM_ALPHA_CEILING - base) * deficit_ratio).clamp(0.0, SCRIM_ALPHA_CEILING)
-}
-
-/// 字面色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
-/// 自定义字面色不等于任何令牌色,于是不会被绑定,也就不随环境切换而变。
-///
-/// 底色与墨色必须分开推断。同一个字节值可以同时等于两个令牌:默认包的
-/// `on_accent`、`surface`、`elevated` 同为纯白,纯白作底色时应绑表面、
-/// 作强调底上的墨色时应绑 `OnAccent`——单一顺序无法区分这两种用法。
-#[must_use]
-pub fn fill_role_of_literal(tokens: &Tokens, rgba: [u8; 4]) -> Option<ColorRole> {
-    const FILL_ORDER: [ColorRole; 8] = [
-        ColorRole::Background,
-        ColorRole::Surface,
-        ColorRole::Elevated,
-        ColorRole::Accent,
-        ColorRole::Danger,
-        ColorRole::Border,
-        ColorRole::FocusRing,
-        ColorRole::Text,
-    ];
-    let resolved = tokens_to_resolved(tokens);
-    FILL_ORDER
-        .into_iter()
-        .find(|role| resolved.get(*role) == rgba)
 }
 
 /// 墨色推断所在的底色上下文。
@@ -287,42 +230,6 @@ pub enum FillBinding {
     Role(ColorRole),
     /// 底色是自定义字面色:墨色不做推断。
     Custom,
-}
-
-/// 字面墨色对应的语义角色:仅当它与令牌表里某个颜色逐字节相等时才绑定。
-///
-/// 落在强调/危险底上的墨色先与 `on_accent` 比对(落在别的底上时纯白不推断,
-/// 因为无法判断它是不是「底色上的反色」);其余情况按正文 → 次要文字 … 的
-/// 顺序取首个匹配。底色是自定义字面色时不推断。
-#[must_use]
-pub fn ink_role_of_literal(
-    tokens: &Tokens,
-    rgba: [u8; 4],
-    on_fill: FillBinding,
-) -> Option<ColorRole> {
-    if on_fill == FillBinding::Custom {
-        return None;
-    }
-    let resolved = tokens_to_resolved(tokens);
-    if matches!(
-        on_fill,
-        FillBinding::Role(ColorRole::Accent | ColorRole::Danger)
-    ) && resolved.get(ColorRole::OnAccent) == rgba
-    {
-        return Some(ColorRole::OnAccent);
-    }
-    // 表面三角色是底色,墨色永不绑到它们:底色未知时的纯白保持字面值。
-    const INK_ORDER: [ColorRole; 6] = [
-        ColorRole::Text,
-        ColorRole::TextMuted,
-        ColorRole::Accent,
-        ColorRole::Danger,
-        ColorRole::Border,
-        ColorRole::FocusRing,
-    ];
-    INK_ORDER
-        .into_iter()
-        .find(|role| resolved.get(*role) == rgba)
 }
 
 #[cfg(test)]
@@ -372,45 +279,6 @@ mod tests {
         ext.info = [10, 20, 30, 255];
         let resolved = tokens_to_resolved_with_ext(&DefaultPack.tokens(), &ext);
         assert_eq!(resolved.get(ColorRole::Info), [10, 20, 30, 255]);
-    }
-
-    #[test]
-    fn full_and_balanced_tiers_map_to_mica_backdrop() {
-        use forma_kernel::NativeBackdrop;
-        assert_eq!(
-            backdrop_for_material(MaterialTier::Full, true),
-            NativeBackdrop::Mica
-        );
-        assert_eq!(
-            backdrop_for_material(MaterialTier::Balanced, true),
-            NativeBackdrop::Mica
-        );
-    }
-
-    #[test]
-    fn solid_and_high_contrast_tiers_fall_back_to_none() {
-        use forma_kernel::NativeBackdrop;
-        assert_eq!(
-            backdrop_for_material(MaterialTier::Solid, true),
-            NativeBackdrop::None
-        );
-        assert_eq!(
-            backdrop_for_material(MaterialTier::HighContrast, true),
-            NativeBackdrop::None
-        );
-    }
-
-    #[test]
-    fn missing_solid_fallback_suppresses_every_backdrop() {
-        use forma_kernel::NativeBackdrop;
-        assert_eq!(
-            backdrop_for_material(MaterialTier::Full, false),
-            NativeBackdrop::None
-        );
-        assert_eq!(
-            backdrop_for_material(MaterialTier::Balanced, false),
-            NativeBackdrop::None
-        );
     }
 
     #[test]
@@ -490,80 +358,6 @@ mod tests {
             )
             .color,
             [32, 32, 32, 255]
-        );
-    }
-
-    #[test]
-    fn fill_role_binds_surfaces_and_fills_before_inks() {
-        let t = DefaultPack.tokens();
-        assert_eq!(
-            fill_role_of_literal(&t, t.colors.accent),
-            Some(ColorRole::Accent)
-        );
-        assert_eq!(
-            fill_role_of_literal(&t, t.colors.danger),
-            Some(ColorRole::Danger)
-        );
-        assert_eq!(
-            fill_role_of_literal(&t, t.colors.background),
-            Some(ColorRole::Background)
-        );
-        // 表面与浮层同为纯白:取填充顺序里的首个。
-        assert_eq!(t.colors.surface, t.colors.elevated);
-        assert_eq!(
-            fill_role_of_literal(&t, [255, 255, 255, 255]),
-            Some(ColorRole::Surface)
-        );
-        assert_eq!(fill_role_of_literal(&t, [1, 2, 3, 255]), None);
-        assert_eq!(fill_role_of_literal(&t, [59, 130, 246, 254]), None);
-    }
-
-    #[test]
-    fn ink_role_separates_on_accent_from_surface_white() {
-        let t = DefaultPack.tokens();
-        // 同一个纯白:作底色是表面,作强调底上的墨色是 OnAccent。
-        assert_eq!(t.colors.on_accent, [255, 255, 255, 255]);
-        assert_eq!(
-            ink_role_of_literal(&t, t.colors.on_accent, FillBinding::Role(ColorRole::Accent)),
-            Some(ColorRole::OnAccent)
-        );
-        assert_eq!(
-            ink_role_of_literal(&t, t.colors.text, FillBinding::None),
-            Some(ColorRole::Text)
-        );
-        assert_eq!(
-            ink_role_of_literal(
-                &t,
-                t.colors.text_muted,
-                FillBinding::Role(ColorRole::Surface)
-            ),
-            Some(ColorRole::TextMuted)
-        );
-    }
-
-    #[test]
-    fn ink_role_is_not_inferred_without_a_known_fill() {
-        let t = DefaultPack.tokens();
-        // 自定义底色上的墨色不推断;底色未知时纯白也不推断。
-        assert_eq!(
-            ink_role_of_literal(&t, t.colors.text, FillBinding::Custom),
-            None
-        );
-        assert_eq!(
-            ink_role_of_literal(&t, [255, 255, 255, 255], FillBinding::None),
-            None
-        );
-        assert_eq!(
-            ink_role_of_literal(
-                &t,
-                [255, 255, 255, 255],
-                FillBinding::Role(ColorRole::Surface)
-            ),
-            None
-        );
-        assert_eq!(
-            ink_role_of_literal(&t, [1, 2, 3, 255], FillBinding::None),
-            None
         );
     }
 
@@ -675,21 +469,26 @@ mod tests {
 #[cfg(test)]
 mod scrim_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::{SCRIM_ALPHA_CEILING, scrim_alpha_for, scrim_alpha_from_stats};
+    use super::{SCRIM_ALPHA_CEILING, scrim_alpha_from_stats};
+
+    fn stats(contrast: f32) -> forma_kernel::LuminanceStats {
+        forma_kernel::LuminanceStats {
+            mean: 0.5,
+            contrast,
+        }
+    }
 
     #[test]
     fn meets_target_keeps_base_alpha() {
-        assert!((scrim_alpha_for(75.0, 75.0, 0.0) - 0.0).abs() < f32::EPSILON);
-        assert!((scrim_alpha_for(80.0, 75.0, 0.2) - 0.2).abs() < 1e-6);
+        assert!((scrim_alpha_from_stats(stats(75.0), 75.0, 0.0) - 0.0).abs() < f32::EPSILON);
+        assert!((scrim_alpha_from_stats(stats(80.0), 75.0, 0.2) - 0.2).abs() < 1e-6);
     }
 
     #[test]
     fn deficit_proportional_gain_l048_to_target075() {
-        // 样例(L320):实测 48、目标 75 → 明显加雾;60 的缺口小,雾更少。
-        let at48 = scrim_alpha_for(48.0, 75.0, 0.0);
-        let at60 = scrim_alpha_for(60.0, 75.0, 0.0);
+        let at48 = scrim_alpha_from_stats(stats(48.0), 75.0, 0.0);
+        let at60 = scrim_alpha_from_stats(stats(60.0), 75.0, 0.0);
         assert!(at48 > at60, "larger deficit must gain more scrim");
-        // 差额比例 27/75 → alpha ≈ 0.36(0.8 × deficit),并留精确值护栏。
         assert!((at48 - 0.8 * 27.0 / 75.0).abs() < 1e-4);
     }
 
@@ -697,7 +496,7 @@ mod scrim_tests {
     fn gain_monotonic_in_deficit_and_capped() {
         let mut prev = -1.0;
         for measured in [70.0, 60.0, 48.0, 20.0, 1.0] {
-            let a = scrim_alpha_for(measured, 75.0, 0.1);
+            let a = scrim_alpha_from_stats(stats(measured), 75.0, 0.1);
             assert!(a > prev, "monotonic in deficit at {measured}");
             assert!(a <= SCRIM_ALPHA_CEILING);
             prev = a;
@@ -705,22 +504,15 @@ mod scrim_tests {
     }
 
     #[test]
-    fn stats_bridge_matches_direct_decision() {
-        // 桥接必须与直接决策逐位一致(同一纯函数的不同入口)。
-        let s = forma_kernel::LuminanceStats {
-            mean: 0.5,
-            contrast: 48.0,
-        };
-        assert!(
-            (scrim_alpha_from_stats(s, 75.0, 0.2) - scrim_alpha_for(48.0, 75.0, 0.2)).abs() < 1e-6
-        );
-    }
-
-    #[test]
     fn unmeasurable_backdrop_falls_to_ceiling() {
-        assert!((scrim_alpha_for(0.0, 75.0, 0.0) - SCRIM_ALPHA_CEILING).abs() < f32::EPSILON);
-        assert!((scrim_alpha_for(48.0, 0.0, 0.0) - SCRIM_ALPHA_CEILING).abs() < f32::EPSILON);
-        // 负 base 按零处理:达标时返回 0 而不是负值。
-        assert!((scrim_alpha_for(90.0, 75.0, -0.3).abs()) < f32::EPSILON);
+        assert!(
+            (scrim_alpha_from_stats(stats(0.0), 75.0, 0.0) - SCRIM_ALPHA_CEILING).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (scrim_alpha_from_stats(stats(48.0), 0.0, 0.0) - SCRIM_ALPHA_CEILING).abs()
+                < f32::EPSILON
+        );
+        assert!((scrim_alpha_from_stats(stats(90.0), 75.0, -0.3)).abs() < f32::EPSILON);
     }
 }

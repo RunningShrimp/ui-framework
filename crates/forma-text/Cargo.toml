@@ -2,11 +2,12 @@
 name = "forma-text"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 
 [features]
 default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # CJK 词典分词(ICU4X complex scripts):宿主/桌面默认开启;
-# wasm 构建可经 forma-engine 关闭该特性,省 ~3MB 体积(行内折行退化为逐字符断行)。
+# wasm 构建可经 forma-runtime 关闭该特性,省 ~3MB 体积(行内折行退化为逐字符断行)。
 cjk-segmentation = ["parley/complex-scripts"]
 # 内嵌 Noto Sans 拉丁字体(~607 KiB,assets/NotoSans-Regular.ttf);关闭后回退至系统/动态字体。
 embedded-latin-font = []
@@ -18,6 +19,7 @@ forma-kernel = { path = "../forma-kernel" }
 # 说明:parley 0.14 的 complex-scripts 需显式开启(否则 ICU 缺 CJ 词典,告警 NotoSans 分词缺失)。
 parley = { version = "0.14.0" }
 ttf-parser = "0.25"
+unicode-segmentation = "1.14"
 
 [lints]
 workspace = true

@@ -129,37 +129,12 @@ impl TextContrast {
 
 /// APCA 对比度 `L_c`(0.0.98G-4g 常量;规范 L573 的 Lc 口径)。
 ///
-/// 校验值:黑字白底 `≈ 106`,白字黑底 `≈ -108`,同色为 `0`。
+/// 校验值:黑字白底 `≈ 106`,白字黑底 `≈ -108`,同色为 `0`;
+/// 实现委托 `forma_kernel::math::apca_lc` 以消除与内核/设计层的口径漂移。
 #[must_use]
+#[inline]
 pub fn apca_lc(text: [u8; 4], bg: [u8; 4]) -> f32 {
-    let (y_text, y_bg) = (apca_y(text), apca_y(bg));
-    if y_bg > y_text {
-        // 深色字浅色底。
-        let sapc = (y_bg.powf(0.56) - y_text.powf(0.57)) * 1.14;
-        if sapc < 0.027 {
-            return 0.0;
-        }
-        (sapc - 0.027) * 100.0
-    } else if y_text > y_bg {
-        // 浅色字深色底(结果为负)。
-        let sapc = (y_bg.powf(0.65) - y_text.powf(0.62)) * 1.14;
-        if sapc > -0.026 {
-            return 0.0;
-        }
-        (sapc + 0.026) * 100.0
-    } else {
-        0.0
-    }
-}
-
-/// APCA 感知亮度 Y(通道指数 2.4 + 暗端软钳位)。
-fn apca_y(rgba: [u8; 4]) -> f32 {
-    let lin = |c: u8| (f32::from(c) / 255.0).powf(2.4);
-    let mut y = 0.212_672_9 * lin(rgba[0]) + 0.715_152_2 * lin(rgba[1]) + 0.072_175 * lin(rgba[2]);
-    if y < 0.022 {
-        y += (0.022 - y).powf(1.414);
-    }
-    y
+    forma_kernel::math::apca_lc(text, bg)
 }
 
 /// 文本节点以最近带色祖先为底色的对比度实测(便捷形式);节点无叶文本、无文字色

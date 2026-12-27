@@ -2,16 +2,9 @@
 //! `SyntaxLang`、`CodeView`、`InlineEditableText`、
 //! `ParsedInline`、`MarkdownBlock`、`MarkdownView`、`parse_inline_markdown`、`parse_markdown_blocks`。
 
-use forma_kernel::{ColorRole, NodeId, Role};
-use forma_runtime::{
-    DiagnosticRange, DiagnosticSeverity, FrameEngine, HighlightLang, IncrementalHighlighter,
-    SyntaxTheme, find_matching_bracket_for_lang,
-};
+use forma_kernel::{ColorRole, Role};
 
-use crate::view::{
-    Align, Direction, Element, Input, LocalStateSpec, RichSpan, Text, TextKind, View,
-};
-use crate::widgets::CODE_HIGHLIGHTER_KEY;
+use crate::view::{Align, Direction, Element, Input, RichSpan, Text};
 use crate::widgets::display::BadgeTone;
 
 /// 轻量零外依语法高亮语言预设。
@@ -40,43 +33,40 @@ impl SyntaxLang {
     /// 由围栏代码块语言标识解析枚举。
     #[must_use]
     pub fn from_fence(tag: &str) -> Self {
-        Self::from_highlight_lang(HighlightLang::from_fence(tag))
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "rs" | "rust" => Self::Rust,
+            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "typescript" | "javascript" => {
+                Self::TypeScript
+            }
+            "py" | "pyi" | "python" => Self::Python,
+            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "c++" => Self::Cpp,
+            "go" | "golang" => Self::Go,
+            "json" | "jsonc" => Self::Json,
+            "toml" => Self::Toml,
+            _ => Self::Plain,
+        }
     }
-    /// 由文件扩展名解析枚举。
+    /// 由文件扩展名(可带或不带前导 `.`)解析枚举。
     #[must_use]
     pub fn from_extension(ext: &str) -> Self {
-        Self::from_highlight_lang(HighlightLang::from_extension(ext))
-    }
-    /// 转换为底层增量高亮语言枚举。
-    #[must_use]
-    pub const fn to_highlight_lang(self) -> HighlightLang {
-        match self {
-            Self::Plain => HighlightLang::Plain,
-            Self::Rust => HighlightLang::Rust,
-            Self::TypeScript => HighlightLang::TypeScript,
-            Self::Python => HighlightLang::Python,
-            Self::Cpp => HighlightLang::Cpp,
-            Self::Go => HighlightLang::Go,
-            Self::Json => HighlightLang::Json,
-            Self::Toml => HighlightLang::Toml,
-        }
-    }
-    const fn from_highlight_lang(lang: HighlightLang) -> Self {
-        match lang {
-            HighlightLang::Plain => Self::Plain,
-            HighlightLang::Rust => Self::Rust,
-            HighlightLang::TypeScript => Self::TypeScript,
-            HighlightLang::Python => Self::Python,
-            HighlightLang::Cpp => Self::Cpp,
-            HighlightLang::Go => Self::Go,
-            HighlightLang::Json => Self::Json,
-            HighlightLang::Toml => Self::Toml,
-        }
+        Self::from_fence(ext.trim().trim_start_matches('.'))
     }
 }
 
-/// 等宽代码/令牌视图(`CodeView`: `NodeStateStore` 持久增量高亮、虚拟化窗口、诊断与括号匹配)。
-#[derive(Clone, Debug, Eq, PartialEq)]
+fn diagnostic_priority(role: ColorRole) -> u8 {
+    match role {
+        ColorRole::Danger => 3,
+        ColorRole::Warning => 2,
+        ColorRole::Info | ColorRole::Accent => 1,
+        _ => 0,
+    }
+}
+
+/// 等宽代码/令牌视图(`CodeView`: 虚拟化窗口、行号槽、语义色回退与可选外部预高亮 `RichSpan`)。
+///
+/// 与词法高亮器完全解耦: 默认按 [`Self::line_color_role`] 使用语义 `ColorRole` 着色;
+/// 若宿主启用可选的 `forma-syntax`,可将预计算 span 经 [`Self::highlighted_lines`] 传入。
+#[derive(Clone, Debug, PartialEq)]
 pub struct CodeView {
     /// 无障碍名。
     pub name: String,
@@ -84,22 +74,26 @@ pub struct CodeView {
     pub code: String,
     /// 是否显示右对齐行号槽。
     pub line_numbers: bool,
-    /// 语法高亮语言。
+    /// 语法高亮语言(用于零外依行级语义着色回退)。
     pub language: SyntaxLang,
-    /// 语法高亮主题预设。
-    pub theme: SyntaxTheme,
     /// 虚拟化起始行(0-indexed)。
     pub scroll_line: usize,
     /// 虚拟化可见行数(`None` = 全量渲染)。
     pub viewport_lines: Option<usize>,
     /// 当前活动行(0-indexed)。
     pub active_line: Option<usize>,
-    /// 诊断信息列表。
-    pub diagnostics: Vec<DiagnosticRange>,
-    /// 搜索命中高亮查询词。
-    pub search_query: String,
-    /// 光标位置 `(line_idx, byte_col)`。
-    pub cursor: Option<(usize, usize)>,
+    /// 可选的外部预高亮行 span 列表(按 0-based 行号索引)。
+    pub highlighted_lines: Vec<Vec<RichSpan>>,
+    /// 可选的行级诊断圆点标记 `(line_idx, color_role)`。
+    pub line_diagnostics: Vec<(usize, ColorRole)>,
+    /// 可选容器背景色覆盖(`None` 时使用 `ColorRole::Surface`)。
+    pub background: Option<[u8; 4]>,
+    /// 可选活动行背景色覆盖(`None` 时使用 `ColorRole::Elevated`)。
+    pub active_line_bg: Option<[u8; 4]>,
+    /// 可选行号前景色覆盖(`None` 时使用 `ColorRole::TextMuted`)。
+    pub gutter_color: Option<[u8; 4]>,
+    /// 可选默认代码前景色覆盖(`None` 时按 `ColorRole` 渲染)。
+    pub text_color: Option<[u8; 4]>,
 }
 
 impl CodeView {
@@ -111,13 +105,15 @@ impl CodeView {
             code: code.into(),
             line_numbers: false,
             language: SyntaxLang::Plain,
-            theme: SyntaxTheme::DarkPlus,
             scroll_line: 0,
             viewport_lines: None,
             active_line: None,
-            diagnostics: Vec::new(),
-            search_query: String::new(),
-            cursor: None,
+            highlighted_lines: Vec::new(),
+            line_diagnostics: Vec::new(),
+            background: None,
+            active_line_bg: None,
+            gutter_color: None,
+            text_color: None,
         }
     }
     /// 是否显示右对齐行号槽。
@@ -130,12 +126,6 @@ impl CodeView {
     #[must_use]
     pub fn language(mut self, lang: SyntaxLang) -> Self {
         self.language = lang;
-        self
-    }
-    /// 设置语法高亮主题预设。
-    #[must_use]
-    pub fn theme(mut self, theme: SyntaxTheme) -> Self {
-        self.theme = theme;
         self
     }
     /// 设置虚拟化滚动起始行(0-indexed)。
@@ -156,22 +146,40 @@ impl CodeView {
         self.active_line = line;
         self
     }
-    /// 设置行内诊断信息。
+    /// 设置外部预高亮行 span(按 0-based 行索引对齐 `code.lines()`)。
     #[must_use]
-    pub fn diagnostics(mut self, diagnostics: Vec<DiagnosticRange>) -> Self {
-        self.diagnostics = diagnostics;
+    pub fn highlighted_lines(mut self, lines: Vec<Vec<RichSpan>>) -> Self {
+        self.highlighted_lines = lines;
         self
     }
-    /// 设置搜索命中高亮词。
+    /// 设置行号槽诊断圆点标记 `(line_idx, color_role)`。
     #[must_use]
-    pub fn search_query(mut self, query: impl Into<String>) -> Self {
-        self.search_query = query.into();
+    pub fn line_diagnostics(mut self, diagnostics: Vec<(usize, ColorRole)>) -> Self {
+        self.line_diagnostics = diagnostics;
         self
     }
-    /// 设置光标位置以启用匹配括号高亮。
+    /// 覆盖代码容器背景色(配合外部主题调色板使用)。
     #[must_use]
-    pub fn cursor(mut self, line_idx: usize, byte_col: usize) -> Self {
-        self.cursor = Some((line_idx, byte_col));
+    pub fn background(mut self, rgba: [u8; 4]) -> Self {
+        self.background = Some(rgba);
+        self
+    }
+    /// 覆盖活动行背景色。
+    #[must_use]
+    pub fn active_line_bg(mut self, rgba: [u8; 4]) -> Self {
+        self.active_line_bg = Some(rgba);
+        self
+    }
+    /// 覆盖行号槽前景色。
+    #[must_use]
+    pub fn gutter_color(mut self, rgba: [u8; 4]) -> Self {
+        self.gutter_color = Some(rgba);
+        self
+    }
+    /// 覆盖代码默认前景色。
+    #[must_use]
+    pub fn text_color(mut self, rgba: [u8; 4]) -> Self {
+        self.text_color = Some(rgba);
         self
     }
 
@@ -255,35 +263,12 @@ impl CodeView {
         }
     }
 
-    fn sync_cache(&self, cache: &mut IncrementalHighlighter, all_lines: &[String]) {
-        let target_lang = self.language.to_highlight_lang();
-        if cache.lang() == target_lang && cache.line_count() == all_lines.len() {
-            for (idx, line) in all_lines.iter().enumerate() {
-                if cache.line_text(idx) != Some(line.as_str()) {
-                    cache.update_line(idx, line.clone());
-                }
-            }
-        } else {
-            record_set_document();
-            cache.set_document(target_lang, all_lines.to_vec());
-        }
-    }
-
-    fn build_shell(
-        &self,
-        all_lines: &[String],
-        hl: Option<&IncrementalHighlighter>,
-        defer: bool,
-    ) -> Element {
+    /// 展开为每可见行 1 个语义着色或预高亮富文本节点的虚拟化代码容器。
+    #[must_use]
+    pub fn to_element(&self) -> Element {
+        let all_lines: Vec<&str> = self.code.lines().collect();
         let total = all_lines.len();
         let gutter_w = total.max(1).to_string().len();
-        let (caption_size, _, _) = TextKind::Caption.style();
-        let default_fg = self.theme.style_for(forma_runtime::TokenKind::Plain).color;
-        let target_lang = self.language.to_highlight_lang();
-        let bracket = hl.and_then(|_| {
-            self.cursor
-                .and_then(|(l, c)| find_matching_bracket_for_lang(target_lang, all_lines, l, c))
-        });
         let start = self.scroll_line.min(total);
         let end = self
             .viewport_lines
@@ -293,70 +278,59 @@ impl CodeView {
             .with_gap(2.0)
             .padding(10.0)
             .radii([6.0; 4])
-            .border_role(1.0, ColorRole::Border)
-            .fill(self.theme.editor_bg());
-        if defer {
-            box_el.local_state = Some(LocalStateSpec::CodeView {
-                code: Box::new(self.clone()),
-            });
-        }
-        for (idx, line_text) in all_lines.iter().enumerate().take(end).skip(start) {
-            let mut code_node = Text::caption(line_text.clone()).color(default_fg);
-            if let Some(h) = hl {
-                let spans = h
-                    .line_spans(
-                        idx,
-                        caption_size,
-                        self.theme,
-                        &self.diagnostics,
-                        &self.search_query,
-                        bracket,
-                    )
-                    .into_iter()
-                    .map(|s| RichSpan {
-                        start: s.start,
-                        end: s.end,
-                        weight: s.weight,
-                        size: s.size,
-                        color: s.color,
-                        italic: s.italic,
-                        underline: s.underline,
-                        background: s.background,
-                    })
-                    .collect();
-                code_node = code_node.spans(spans);
+            .border_role(1.0, ColorRole::Border);
+        box_el = match self.background {
+            Some(bg) => box_el.fill(bg),
+            None => box_el.fill_role(ColorRole::Surface),
+        };
+        for (idx, line_text) in all_lines.iter().copied().enumerate().take(end).skip(start) {
+            let mut code_node = Text::caption(line_text);
+            if let Some(spans) = self.highlighted_lines.get(idx) {
+                code_node = match self.text_color {
+                    Some(fg) => code_node.color(fg),
+                    None => code_node.color_role(ColorRole::Text),
+                };
+                if !spans.is_empty() {
+                    code_node = code_node.spans(spans.clone());
+                }
+            } else {
+                // 未提供外部预高亮 span 时回退到零外依行级语义颜色。
+                code_node = match self.text_color {
+                    Some(fg) => code_node.color(fg),
+                    None => code_node.color_role(self.line_color_role(line_text)),
+                };
             }
             let is_active = self.active_line == Some(idx);
             if self.line_numbers || is_active {
                 let mut row = Element::row(8.0).align(Align::Center);
                 if is_active {
-                    row = row.fill(self.theme.active_line_bg()).radii([3.0; 4]);
+                    row = match self.active_line_bg {
+                        Some(bg) => row.fill(bg),
+                        None => row.fill_role(ColorRole::Elevated),
+                    }
+                    .radii([3.0; 4]);
                 }
                 if self.line_numbers {
-                    if let Some(sev) = self
-                        .diagnostics
+                    if let Some((_, dot_role)) = self
+                        .line_diagnostics
                         .iter()
-                        .filter(|d| d.line == idx)
-                        .map(|d| d.severity)
-                        .max()
+                        .filter(|(line, _)| *line == idx)
+                        .max_by_key(|(_, role)| diagnostic_priority(*role))
                     {
-                        let dot_color = match sev {
-                            DiagnosticSeverity::Error => [244, 71, 71, 255],
-                            DiagnosticSeverity::Warning => [234, 179, 8, 255],
-                            DiagnosticSeverity::Info => [55, 148, 255, 255],
-                        };
                         row = row.push(
                             Element::new(Role::Generic, format!("Line {} diagnostic", idx + 1))
                                 .width(6.0)
                                 .height(6.0)
                                 .radii([3.0; 4])
-                                .fill(dot_color),
+                                .fill_role(*dot_role),
                         );
                     }
-                    row = row.push(
-                        Text::caption(format!("{:>width$}", idx + 1, width = gutter_w))
-                            .color(self.theme.gutter_fg()),
-                    );
+                    let gutter = Text::caption(format!("{:>width$}", idx + 1, width = gutter_w));
+                    let gutter = match self.gutter_color {
+                        Some(fg) => gutter.color(fg),
+                        None => gutter.color_role(ColorRole::TextMuted),
+                    };
+                    row = row.push(gutter);
                 }
                 box_el = box_el.push(row.push(code_node));
             } else {
@@ -364,107 +338,6 @@ impl CodeView {
             }
         }
         box_el
-    }
-
-    /// 展开为每可见行 1 个多 Span 富文本节点的虚拟化代码容器(同步构造临时缓存)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut cache = IncrementalHighlighter::new(self.language.to_highlight_lang());
-        self.to_element_with_cache(&mut cache)
-    }
-
-    /// 复用持久 [`IncrementalHighlighter`] 缓存展开代码视图(语言与行数未变时仅 `update_line`)。
-    #[must_use]
-    pub fn to_element_with_cache(&self, cache: &mut IncrementalHighlighter) -> Element {
-        let all_lines: Vec<String> = self.code.lines().map(ToOwned::to_owned).collect();
-        self.sync_cache(cache, &all_lines);
-        self.build_shell(&all_lines, Some(cache), false)
-    }
-
-    fn to_element_deferred(&self) -> Element {
-        let all_lines: Vec<String> = self.code.lines().map(ToOwned::to_owned).collect();
-        self.build_shell(&all_lines, None, true)
-    }
-
-    /// 由挂载管线调用:在 `NodeStateStore` 中持久化 [`IncrementalHighlighter`] 并增量更新富文本 span。
-    pub(crate) fn sync_highlighter_in_store(&self, engine: &mut FrameEngine, root: NodeId) {
-        let all_lines: Vec<String> = self.code.lines().map(ToOwned::to_owned).collect();
-        let target_lang = self.language.to_highlight_lang();
-        let (caption_size, caption_weight, caption_lh) = TextKind::Caption.style();
-        let Ok(cache) =
-            engine
-                .state_store_mut()
-                .get_or_insert_with(root, &CODE_HIGHLIGHTER_KEY, || {
-                    IncrementalHighlighter::new(target_lang)
-                })
-        else {
-            return;
-        };
-        self.sync_cache(cache, &all_lines);
-        let bracket = self
-            .cursor
-            .and_then(|(l, c)| find_matching_bracket_for_lang(target_lang, &all_lines, l, c));
-        let start = self.scroll_line.min(all_lines.len());
-        let end = self.viewport_lines.map_or(all_lines.len(), |c| {
-            start.saturating_add(c).min(all_lines.len())
-        });
-        let span_batches: Vec<(String, Vec<forma_layout::LeafSpan>)> = all_lines
-            .iter()
-            .enumerate()
-            .take(end)
-            .skip(start)
-            .map(|(idx, line)| {
-                let spans = cache
-                    .line_spans(
-                        idx,
-                        caption_size,
-                        self.theme,
-                        &self.diagnostics,
-                        &self.search_query,
-                        bracket,
-                    )
-                    .into_iter()
-                    .map(|s| {
-                        forma_layout::LeafSpan::styled(
-                            s.start,
-                            s.end,
-                            s.weight,
-                            s.size,
-                            s.color,
-                            s.italic,
-                            s.underline,
-                            s.background,
-                        )
-                    })
-                    .collect();
-                (line.clone(), spans)
-            })
-            .collect();
-        let Ok(children) = engine.tree().children(root) else {
-            return;
-        };
-        for (child, (text, spans)) in children.into_iter().zip(span_batches) {
-            let target = engine
-                .tree()
-                .children(child)
-                .ok()
-                .and_then(|sub| sub.last().copied())
-                .unwrap_or(child);
-            engine.set_leaf_rich_text(
-                target,
-                text,
-                caption_size,
-                caption_weight,
-                Some(caption_lh),
-                spans,
-            );
-        }
-    }
-}
-
-impl From<CodeView> for View {
-    fn from(value: CodeView) -> Self {
-        View::Element(value.to_element_deferred())
     }
 }
 
@@ -883,47 +756,22 @@ impl MarkdownView {
     }
 }
 
-impl_view_from!(InlineEditableText, MarkdownView);
-
-#[cfg(not(test))]
-#[inline]
-fn record_set_document() {}
-
-#[cfg(test)]
-static HIGHLIGHTER_SET_DOCUMENT_COUNT: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-#[inline]
-fn record_set_document() {
-    HIGHLIGHTER_SET_DOCUMENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// 测试专用: 返回 `CodeView` 调用 `IncrementalHighlighter::set_document` 的累计次数。
-#[cfg(test)]
-pub(crate) fn highlighter_set_document_count() -> usize {
-    HIGHLIGHTER_SET_DOCUMENT_COUNT.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// 测试专用: 重置 `CodeView` 的 `set_document` 调用计数器。
-#[cfg(test)]
-pub(crate) fn reset_highlighter_set_document_count() {
-    HIGHLIGHTER_SET_DOCUMENT_COUNT.store(0, std::sync::atomic::Ordering::SeqCst);
-}
+impl_view_from!(CodeView, InlineEditableText, MarkdownView);
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::mount::{mount, sync_semantics, unmount, update};
+    use crate::mount::{mount, sync_semantics, unmount};
+    use crate::view::View;
     use forma_layout::Size;
-
-    static COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use forma_runtime::FrameEngine;
 
     #[test]
     fn code_view_supports_line_numbers_and_zero_dep_syntax_colors() {
-        let _guard = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(SyntaxLang::from_fence("rs"), SyntaxLang::Rust);
+        assert_eq!(SyntaxLang::from_extension(".tsx"), SyntaxLang::TypeScript);
         let code = CodeView::new("Snippet", "// comment\nfn main() {\n    let s = \"ok\";\n}")
             .line_numbers(true)
             .language(SyntaxLang::Rust);
@@ -940,98 +788,68 @@ mod tests {
     }
 
     #[test]
-    fn code_view_virtualizes_and_emits_rich_spans_with_diagnostics_and_search() {
-        let _guard = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn code_view_virtualizes_and_renders_prehighlighted_spans_and_diagnostics() {
+        let search_bg = [100, 80, 20, 180];
+        let active_bg = [40, 44, 52, 255];
+        let prehighlighted = vec![
+            Vec::new(),
+            Vec::new(),
+            vec![RichSpan {
+                start: 8,
+                end: 11,
+                weight: 700,
+                size: 12.0,
+                color: Some([220, 220, 170, 255]),
+                italic: false,
+                underline: true,
+                background: Some(search_bg),
+            }],
+        ];
         let el = CodeView::new("IDE", "line 0\nfn demo() {\n    let foo = 1;\n}\nline 4")
             .language(SyntaxLang::Rust)
-            .theme(SyntaxTheme::LightPlus)
             .line_numbers(true)
             .scroll_line(1)
             .viewport_lines(Some(3))
             .active_line(Some(2))
-            .search_query("foo")
-            .cursor(1, 10)
-            .diagnostics(vec![DiagnosticRange {
-                line: 2,
-                start_col: 8,
-                end_col: 11,
-                severity: DiagnosticSeverity::Error,
-            }])
+            .active_line_bg(active_bg)
+            .highlighted_lines(prehighlighted)
+            .line_diagnostics(vec![(2, ColorRole::Warning), (2, ColorRole::Danger)])
             .to_element();
         assert_eq!(el.children.len(), 3);
         let View::Element(active_row) = &el.children[1] else {
             panic!("expected active row")
         };
-        assert_eq!(
-            active_row.fill,
-            Some(SyntaxTheme::LightPlus.active_line_bg())
-        );
-        assert!(active_row.children.iter().any(|c| matches!(c, View::Text(t) if t.spans.iter().any(|s| s.underline) && t.spans.iter().any(|s| s.background == Some(SyntaxTheme::LightPlus.search_match_bg())))));
+        assert_eq!(active_row.fill, Some(active_bg));
+        assert!(active_row.children.iter().any(|c| matches!(
+            c,
+            View::Element(dot) if dot.name == "Line 3 diagnostic" && dot.fill_role == Some(ColorRole::Danger)
+        )));
+        assert!(active_row.children.iter().any(|c| matches!(
+            c,
+            View::Text(t) if t.spans.iter().any(|s| s.underline) && t.spans.iter().any(|s| s.background == Some(search_bg))
+        )));
+        // Line index 3 is outside `highlighted_lines`, so it falls back cleanly without panicking.
+        let View::Element(fallback_row) = &el.children[2] else {
+            panic!("expected fallback row")
+        };
+        assert!(fallback_row.children.iter().any(|c| matches!(
+            c,
+            View::Text(t) if t.content == "}" && t.color_role == Some(ColorRole::Text) && t.spans.is_empty()
+        )));
     }
 
     #[test]
-    fn code_view_persists_incremental_highlighter_and_evicts_on_unmount() {
-        let _guard = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset_highlighter_set_document_count();
+    fn code_view_does_not_allocate_state_store_entries() {
         let mut engine = FrameEngine::new(Size {
             width: 800.0,
             height: 600.0,
         });
-        let lines_v1: Vec<String> = (0..500).map(|i| format!("let v{i} = {i};")).collect();
-        let mut lines_v2 = lines_v1.clone();
-        lines_v2[250] = "let v250 = 9999;".to_string();
-        let cv1 = CodeView::new("BigFile", lines_v1.join("\n"))
+        let lines: Vec<String> = (0..500).map(|i| format!("let v{i} = {i};")).collect();
+        let cv = CodeView::new("BigFile", lines.join("\n"))
             .language(SyntaxLang::Rust)
             .viewport_lines(Some(20));
-        let cv2 = CodeView::new("BigFile", lines_v2.join("\n"))
-            .language(SyntaxLang::Rust)
-            .viewport_lines(Some(20));
-        let mut mounted = mount(&mut engine, None, &View::from(cv1)).unwrap();
-        assert_eq!(highlighter_set_document_count(), 1);
-        assert!(engine.table_counts().state_store_entries > 0);
-        update(&mut engine, &mut mounted, &View::from(cv2)).unwrap();
-        assert_eq!(
-            highlighter_set_document_count(),
-            1,
-            "single-line edit must reuse cache via update_line"
-        );
-
-        // Verify edited line 250 spans on mounted node match a fresh highlight.
-        let cv1_at_250 = CodeView::new("EditParity", lines_v1.join("\n"))
-            .language(SyntaxLang::Rust)
-            .scroll_line(250)
-            .viewport_lines(Some(1));
-        let cv2_at_250 = CodeView::new("EditParity", lines_v2.join("\n"))
-            .language(SyntaxLang::Rust)
-            .scroll_line(250)
-            .viewport_lines(Some(1));
-        let mut parity_mounted = mount(&mut engine, None, &View::from(cv1_at_250)).unwrap();
-        assert_eq!(highlighter_set_document_count(), 2);
-        update(&mut engine, &mut parity_mounted, &View::from(cv2_at_250)).unwrap();
-        assert_eq!(
-            highlighter_set_document_count(),
-            2,
-            "editing line 250 must not call set_document"
-        );
-        let child_250 = engine.tree().children(parity_mounted.root).unwrap()[0];
-        let actual_leaf = engine.leaf_text(child_250).expect("line 250 leaf text");
-        let fresh_el = CodeView::new("FreshParity", lines_v2.join("\n"))
-            .language(SyntaxLang::Rust)
-            .scroll_line(250)
-            .viewport_lines(Some(1))
-            .to_element();
-        let View::Text(ref fresh_text) = fresh_el.children[0] else {
-            panic!("expected fresh text node");
-        };
-        assert_eq!(actual_leaf.content, fresh_text.content);
-        assert_eq!(actual_leaf.spans.len(), fresh_text.spans.len());
-        for (a, b) in actual_leaf.spans.iter().zip(fresh_text.spans.iter()) {
-            assert_eq!(
-                (a.start, a.end, a.weight, a.color),
-                (b.start, b.end, b.weight, b.color)
-            );
-        }
-        unmount(&mut engine, parity_mounted).unwrap();
+        let mounted = mount(&mut engine, None, &View::from(cv)).unwrap();
+        assert_eq!(engine.table_counts().state_store_entries, 0);
         unmount(&mut engine, mounted).unwrap();
         assert_eq!(engine.table_counts().state_store_entries, 0);
 
@@ -1054,7 +872,7 @@ mod tests {
             ))
             .into();
         let combo_mounted = mount(&mut engine, None, &combo).unwrap();
-        assert!(engine.table_counts().state_store_entries >= 3);
+        assert!(engine.table_counts().state_store_entries >= 2);
         unmount(&mut engine, combo_mounted).unwrap();
         assert_eq!(
             engine.table_counts().state_store_entries,
@@ -1065,7 +883,6 @@ mod tests {
 
     #[test]
     fn inline_editable_text_and_markdown_view_work() {
-        let _guard = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let view_mode = InlineEditableText::new("Doc Title", "Roadmap", false)
             .edit_action("title:edit")
             .to_element();

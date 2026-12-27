@@ -1,7 +1,7 @@
 //! 统一命令注册表与单源投影(Wave 11A L0 基元,SPEC-V2-01 §3.3.1 / SPEC-V2-05)。
 //!
-//! 将菜单栏([`CommandTree`])、命令面板([`CommandSummary`])、键盘快捷键([`KeyChord`])
-//! 与 Agent 工具([`AgentToolSpec`])收敛到单一 [`CommandRegistry`] 真相源;
+//! 将键盘快捷键元数据([`KeyChord`])与 Agent 工具([`AgentToolSpec`])收敛到
+//! 单一 [`CommandRegistry`] 真相源;
 //! `RiskTier::Destructive` 在 [`CommandRegistry::invoke`] 中无条件先于 `enabled` 校验
 //! 执行 HITL 闸门,避免未授权调用探测禁用状态。
 //!
@@ -12,13 +12,11 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::error::FormaError;
 use crate::events::{InputSource, Key};
 use crate::extension::{
-    AgentToolSpec, CommandItem, CommandTree, HitlApprovalProof, PayloadValue, RiskTier,
-    require_hitl_approval,
+    AgentToolSpec, HitlApprovalProof, PayloadValue, RiskTier, require_hitl_approval,
 };
 use crate::hitl::HitlLedger;
 use crate::id::NodeId;
@@ -113,49 +111,14 @@ pub struct CommandContext {
 pub enum CommandOutcome {
     /// 执行完成(不可撤销)。
     Done(PayloadValue),
-    /// 执行完成并推入撤销栈。
+    /// 执行完成(保留兼容枚举变体;当前注册表不维护撤销栈)。
     DoneUndoable(PayloadValue),
-}
-
-/// 命令面板投影摘要(纯值 DTO,无借用生命周期)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandSummary {
-    /// 命令标识。
-    pub id: CommandId,
-    /// 机器可读命令名。
-    pub name: String,
-    /// 人类可读标题。
-    pub title: String,
-    /// 可选分类名。
-    pub category: Option<String>,
-    /// 可选快捷键组合。
-    pub shortcut: Option<KeyChord>,
-    /// 当前是否可用。
-    pub enabled: bool,
-    /// 当前禁用原因(若禁用且已提供)。
-    pub disabled_reason: Option<String>,
-    /// 风险分级。
-    pub risk_tier: RiskTier,
 }
 
 /// 命令执行处理器契约。
 pub trait CommandHandler: 'static {
     /// 执行命令并返回结果。
     fn execute(&mut self, ctx: &CommandContext) -> Result<CommandOutcome, FormaError>;
-
-    /// 撤销最近一次可撤销执行。
-    fn undo(&mut self) -> Result<(), FormaError> {
-        Err(FormaError::InvalidOperation {
-            reason: String::from("undo not supported"),
-        })
-    }
-
-    /// 重做最近一次被撤销的执行。
-    fn redo(&mut self) -> Result<(), FormaError> {
-        Err(FormaError::InvalidOperation {
-            reason: String::from("redo not supported"),
-        })
-    }
 }
 
 struct CommandEntry {
@@ -163,12 +126,10 @@ struct CommandEntry {
     handler: Box<dyn CommandHandler>,
 }
 
-/// 统一命令注册表:集中管理命令元数据、HITL 闸门、撤销栈与多端投影。
+/// 统一命令注册表:集中管理命令元数据、HITL 闸门与 Agent 工具投影。
 pub struct CommandRegistry {
     entries: BTreeMap<CommandId, CommandEntry>,
     order: Vec<CommandId>,
-    undo_stack: Vec<CommandId>,
-    redo_stack: Vec<CommandId>,
 }
 
 // 手写 Default 委托 `Self::new()`,保持显式空表构造语义。
@@ -185,8 +146,6 @@ impl CommandRegistry {
         Self {
             entries: BTreeMap::new(),
             order: Vec::new(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
         }
     }
 
@@ -219,14 +178,12 @@ impl CommandRegistry {
         Ok(())
     }
 
-    /// 注销指定命令并清理其在投影顺序与撤销/重做栈中的记录。
+    /// 注销指定命令并清理其在投影顺序中的记录。
     pub fn unregister(&mut self, id: &CommandId) -> bool {
         if self.entries.remove(id).is_none() {
             return false;
         }
         self.order.retain(|existing| existing != id);
-        self.undo_stack.retain(|existing| existing != id);
-        self.redo_stack.retain(|existing| existing != id);
         true
     }
 
@@ -252,7 +209,7 @@ impl CommandRegistry {
     ///
     /// 校验顺序:查找条目 → `RiskTier::Destructive` 无条件执行 HITL 审批校验
     /// (**先于** `enabled` 判断,防止未授权调用探测禁用状态)→ 检查 `enabled` 备忘 →
-    /// 执行处理器。若返回 [`CommandOutcome::DoneUndoable`],将命令压入撤销栈并清空重做栈。
+    /// 执行处理器。
     pub fn invoke(
         &mut self,
         id: &CommandId,
@@ -270,7 +227,7 @@ impl CommandRegistry {
     ///    再原子执行 [`HitlLedger::redeem`](两者皆**先于** `enabled` 读取与处理器执行);
     ///    先做工具串绑校验可防止误传命令烧毁另一工具的有效批准;
     /// 3. 读取 `enabled` 响应式备忘;
-    /// 4. 执行处理器并在 [`CommandOutcome::DoneUndoable`] 时更新撤销/重做栈。
+    /// 4. 执行处理器。
     pub fn invoke_with_ledger(
         &mut self,
         id: &CommandId,
@@ -329,139 +286,8 @@ impl CommandRegistry {
         }
 
         match entry.handler.execute(&cmd_ctx)? {
-            CommandOutcome::Done(value) => Ok(value),
-            CommandOutcome::DoneUndoable(value) => {
-                self.undo_stack.push(*id);
-                self.redo_stack.clear();
-                Ok(value)
-            }
+            CommandOutcome::Done(value) | CommandOutcome::DoneUndoable(value) => Ok(value),
         }
-    }
-
-    /// 撤销栈顶命令;若栈为空返回 `Ok(false)`。
-    /// 若处理器返回 `Err`,保留栈顶命令以便后续重试。
-    pub fn undo(&mut self) -> Result<bool, FormaError> {
-        while let Some(&id) = self.undo_stack.last() {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.handler.undo()?;
-                self.undo_stack.pop();
-                self.redo_stack.push(id);
-                return Ok(true);
-            }
-            self.undo_stack.pop();
-        }
-        Ok(false)
-    }
-
-    /// 重做栈顶命令;若栈为空返回 `Ok(false)`。
-    /// 若处理器返回 `Err`,保留栈顶命令以便后续重试。
-    pub fn redo(&mut self) -> Result<bool, FormaError> {
-        while let Some(&id) = self.redo_stack.last() {
-            if let Some(entry) = self.entries.get_mut(&id) {
-                entry.handler.redo()?;
-                self.redo_stack.pop();
-                self.undo_stack.push(id);
-                return Ok(true);
-            }
-            self.redo_stack.pop();
-        }
-        Ok(false)
-    }
-
-    /// 查找绑定到指定快捷键的所有命令标识(按注册顺序)。
-    #[must_use]
-    pub fn match_shortcut(&self, chord: KeyChord) -> Vec<CommandId> {
-        self.order
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.entries
-                    .get(id)
-                    .is_some_and(|entry| entry.spec.shortcut == Some(chord))
-            })
-            .collect()
-    }
-
-    /// 投影为只读菜单树 [`CommandTree`],按 `category` 分组并保持首次出现顺序。
-    #[must_use]
-    pub fn project_menu_tree(&self, root_label: &str, ctx: &ReactiveContext) -> CommandTree {
-        let mut items: Vec<CommandItem> = Vec::new();
-        let mut group_indices: BTreeMap<&str, usize> = BTreeMap::new();
-
-        for id in &self.order {
-            let Some(entry) = self.entries.get(id) else {
-                continue;
-            };
-            let enabled = resolve_enabled(&entry.spec, ctx);
-            let leaf = CommandItem {
-                id: entry.spec.name.clone(),
-                label: entry.spec.title.clone(),
-                enabled,
-                shortcut: entry.spec.shortcut.map(format_key_chord),
-                children: Vec::new(),
-            };
-            match entry.spec.category.as_deref() {
-                Some(category) => {
-                    if let Some(&idx) = group_indices.get(category) {
-                        if let Some(group) = items.get_mut(idx) {
-                            group.children.push(leaf);
-                        }
-                    } else {
-                        let idx = items.len();
-                        group_indices.insert(category, idx);
-                        items.push(CommandItem::submenu(category, alloc::vec![leaf]));
-                    }
-                }
-                None => items.push(leaf),
-            }
-        }
-
-        CommandTree {
-            root_label: String::from(root_label),
-            items,
-        }
-    }
-
-    /// 投影为命令面板摘要列表,按 `title`/`name`/`category` 做大小写不敏感子串过滤。
-    #[must_use]
-    pub fn project_palette(&self, query: &str, ctx: &ReactiveContext) -> Vec<CommandSummary> {
-        let needle = query.to_lowercase();
-        let mut results = Vec::new();
-        for id in &self.order {
-            let Some(entry) = self.entries.get(id) else {
-                continue;
-            };
-            let spec = &entry.spec;
-            let matches = needle.is_empty()
-                || spec.title.to_lowercase().contains(&needle)
-                || spec.name.to_lowercase().contains(&needle)
-                || spec
-                    .category
-                    .as_deref()
-                    .is_some_and(|cat| cat.to_lowercase().contains(&needle));
-            if !matches {
-                continue;
-            }
-            let enabled = resolve_enabled(spec, ctx);
-            let disabled_reason = if enabled {
-                None
-            } else {
-                spec.disabled_reason
-                    .as_ref()
-                    .and_then(|memo| memo.get(ctx).ok().flatten())
-            };
-            results.push(CommandSummary {
-                id: spec.id,
-                name: spec.name.clone(),
-                title: spec.title.clone(),
-                category: spec.category.clone(),
-                shortcut: spec.shortcut,
-                enabled,
-                disabled_reason,
-                risk_tier: spec.risk_tier,
-            });
-        }
-        results
     }
 
     /// 投影为只读 Agent 工具规格列表(按注册顺序)。
@@ -484,65 +310,28 @@ impl CommandRegistry {
     }
 }
 
-fn resolve_enabled(spec: &CommandSpec, ctx: &ReactiveContext) -> bool {
-    match &spec.enabled {
-        Some(memo) => memo.get(ctx).unwrap_or(false),
-        None => true,
-    }
-}
-
-fn format_key_chord(chord: KeyChord) -> String {
-    let mut out = String::new();
-    if chord.primary {
-        out.push_str("Primary+");
-    }
-    if chord.shift {
-        out.push_str("Shift+");
-    }
-    if chord.alt {
-        out.push_str("Alt+");
-    }
-    let _ = write!(&mut out, "{:?}", chord.key);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use alloc::rc::Rc;
     use alloc::string::String;
-    use alloc::vec::Vec;
     use core::cell::Cell;
 
     use super::*;
     use crate::reactive::ReactiveGraph;
 
-    struct CounterUndoHandler {
+    struct CounterHandler {
         value: Rc<Cell<i32>>,
         delta: i32,
-        undoable: bool,
     }
 
-    impl CommandHandler for CounterUndoHandler {
+    impl CommandHandler for CounterHandler {
         fn execute(&mut self, _ctx: &CommandContext) -> Result<CommandOutcome, FormaError> {
             self.value.set(self.value.get() + self.delta);
-            let out = PayloadValue::Num(self.value.get() as f64);
-            if self.undoable {
-                Ok(CommandOutcome::DoneUndoable(out))
-            } else {
-                Ok(CommandOutcome::Done(out))
-            }
-        }
-
-        fn undo(&mut self) -> Result<(), FormaError> {
-            self.value.set(self.value.get() - self.delta);
-            Ok(())
-        }
-
-        fn redo(&mut self) -> Result<(), FormaError> {
-            self.value.set(self.value.get() + self.delta);
-            Ok(())
+            Ok(CommandOutcome::Done(PayloadValue::Num(
+                self.value.get() as f64
+            )))
         }
     }
 
@@ -612,10 +401,9 @@ mod tests {
                 disabled_reason: Some(disabled_reason),
                 supports_undo: false,
             },
-            CounterUndoHandler {
+            CounterHandler {
                 value: count.clone(),
                 delta: 1,
-                undoable: false,
             },
         )
         .unwrap();
@@ -623,57 +411,12 @@ mod tests {
         let ctx = g.context();
         assert_eq!(reg.is_enabled(&id, &ctx), Ok(true));
 
-        let tree = reg.project_menu_tree("App", &ctx);
-        assert_eq!(tree.root_label, "App");
-        assert_eq!(tree.items.len(), 1);
-        assert_eq!(tree.items[0].label, "File");
-        assert_eq!(tree.items[0].children.len(), 1);
-        let item = &tree.items[0].children[0];
-        assert_eq!(item.id, "file.save");
-        assert_eq!(item.label, "Save File");
-        assert!(item.enabled);
-        assert_eq!(item.shortcut.as_deref(), Some("Primary+Shift+Enter"));
-
-        let palette = reg.project_palette("", &ctx);
-        assert_eq!(palette.len(), 1);
-        assert_eq!(palette[0].name, "file.save");
-        assert_eq!(palette[0].title, "Save File");
-        assert_eq!(palette[0].risk_tier, RiskTier::ReversibleMutation);
-        assert!(palette[0].enabled);
-        assert_eq!(palette[0].disabled_reason, None);
-
         let tools = reg.project_agent_tools();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "file.save");
         assert_eq!(tools[0].description, "Save the active document");
         assert_eq!(tools[0].risk_tier, RiskTier::ReversibleMutation);
         assert_eq!(tools[0].input_schema, r#"{"type":"object"}"#);
-
-        // Case-insensitive filtering on title, name, category.
-        assert_eq!(reg.project_palette("SAVE", &ctx).len(), 1);
-        assert_eq!(reg.project_palette("FILE.", &ctx).len(), 1);
-        assert_eq!(reg.project_palette("file", &ctx).len(), 1);
-        assert!(reg.project_palette("missing", &ctx).is_empty());
-
-        // Shortcut matching.
-        assert_eq!(
-            reg.match_shortcut(KeyChord {
-                primary: true,
-                shift: true,
-                alt: false,
-                key: Key::Enter,
-            }),
-            alloc::vec![id]
-        );
-        assert!(
-            reg.match_shortcut(KeyChord {
-                primary: false,
-                shift: false,
-                alt: true,
-                key: Key::Escape,
-            })
-            .is_empty()
-        );
 
         // Flip enabled signal mid-session.
         can_save.set(false).unwrap();
@@ -686,15 +429,6 @@ mod tests {
             FormaError::InvalidOperation {
                 reason: String::from("document is clean"),
             }
-        );
-
-        let tree_after = reg.project_menu_tree("App", &ctx);
-        assert!(!tree_after.items[0].children[0].enabled);
-        let palette_after = reg.project_palette("", &ctx);
-        assert!(!palette_after[0].enabled);
-        assert_eq!(
-            palette_after[0].disabled_reason.as_deref(),
-            Some("document is clean")
         );
     }
 
@@ -727,10 +461,9 @@ mod tests {
                 disabled_reason: None,
                 supports_undo: false,
             },
-            CounterUndoHandler {
+            CounterHandler {
                 value: runs.clone(),
                 delta: 1,
-                undoable: false,
             },
         )
         .unwrap();
@@ -793,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn command_registry_supports_undo_redo_and_unregister() {
+    fn command_registry_rejects_duplicate_registration_and_unregisters() {
         let g = ReactiveGraph::new();
         let ctx = g.context();
         let id = CommandId::from_name("counter.inc");
@@ -812,12 +545,11 @@ mod tests {
                 risk_tier: RiskTier::ReversibleMutation,
                 enabled: None,
                 disabled_reason: None,
-                supports_undo: true,
+                supports_undo: false,
             },
-            CounterUndoHandler {
+            CounterHandler {
                 value: value.clone(),
                 delta: 5,
-                undoable: true,
             },
         )
         .unwrap();
@@ -838,17 +570,13 @@ mod tests {
                     disabled_reason: None,
                     supports_undo: false,
                 },
-                CounterUndoHandler {
+                CounterHandler {
                     value: value.clone(),
                     delta: 99,
-                    undoable: false,
                 },
             )
             .unwrap_err();
         assert!(matches!(dup_err, FormaError::InvalidOperation { .. }));
-
-        assert_eq!(reg.undo(), Ok(false));
-        assert_eq!(reg.redo(), Ok(false));
 
         let out = reg
             .invoke(&id, &ctx, base_ctx(InputSource::Human, None))
@@ -856,126 +584,9 @@ mod tests {
         assert_eq!(out, PayloadValue::Num(15.0));
         assert_eq!(value.get(), 15);
 
-        assert_eq!(reg.undo(), Ok(true));
-        assert_eq!(value.get(), 10);
-        assert_eq!(reg.undo(), Ok(false));
-
-        assert_eq!(reg.redo(), Ok(true));
-        assert_eq!(value.get(), 15);
-        assert_eq!(reg.redo(), Ok(false));
-
-        // New undoable invocation clears redo stack.
-        assert_eq!(reg.undo(), Ok(true));
-        assert_eq!(value.get(), 10);
-        let _ = reg
-            .invoke(&id, &ctx, base_ctx(InputSource::Human, None))
-            .unwrap();
-        assert_eq!(value.get(), 15);
-        assert_eq!(reg.redo(), Ok(false));
-
-        // Unregister removes from registry, stacks, and projections.
         assert!(reg.unregister(&id));
         assert!(!reg.unregister(&id));
-        assert_eq!(reg.undo(), Ok(false));
-        assert!(reg.project_palette("", &ctx).is_empty());
         assert!(reg.project_agent_tools().is_empty());
-        assert!(reg.project_menu_tree("App", &ctx).items.is_empty());
-        let _: Vec<CommandSummary> = reg.project_palette("", &ctx);
-    }
-
-    #[test]
-    fn command_registry_preserves_stack_on_transient_undo_redo_error() {
-        struct FlakyUndoHandler {
-            value: Rc<Cell<i32>>,
-            fail_undo: Rc<Cell<bool>>,
-            fail_redo: Rc<Cell<bool>>,
-        }
-
-        impl CommandHandler for FlakyUndoHandler {
-            fn execute(&mut self, _ctx: &CommandContext) -> Result<CommandOutcome, FormaError> {
-                self.value.set(self.value.get() + 1);
-                Ok(CommandOutcome::DoneUndoable(PayloadValue::Num(
-                    self.value.get() as f64,
-                )))
-            }
-
-            fn undo(&mut self) -> Result<(), FormaError> {
-                if self.fail_undo.get() {
-                    return Err(FormaError::InvalidOperation {
-                        reason: String::from("transient undo failure"),
-                    });
-                }
-                self.value.set(self.value.get() - 1);
-                Ok(())
-            }
-
-            fn redo(&mut self) -> Result<(), FormaError> {
-                if self.fail_redo.get() {
-                    return Err(FormaError::InvalidOperation {
-                        reason: String::from("transient redo failure"),
-                    });
-                }
-                self.value.set(self.value.get() + 1);
-                Ok(())
-            }
-        }
-
-        let g = ReactiveGraph::new();
-        let ctx = g.context();
-        let id = CommandId::from_name("flaky.op");
-        let value = Rc::new(Cell::new(0));
-        let fail_undo = Rc::new(Cell::new(false));
-        let fail_redo = Rc::new(Cell::new(false));
-        let mut reg = CommandRegistry::new();
-
-        reg.register(
-            CommandSpec {
-                id,
-                name: String::from("flaky.op"),
-                title: String::from("Flaky Op"),
-                description: String::from("Fails transiently on undo/redo"),
-                input_schema: None,
-                category: None,
-                shortcut: None,
-                risk_tier: RiskTier::ReversibleMutation,
-                enabled: None,
-                disabled_reason: None,
-                supports_undo: true,
-            },
-            FlakyUndoHandler {
-                value: value.clone(),
-                fail_undo: fail_undo.clone(),
-                fail_redo: fail_redo.clone(),
-            },
-        )
-        .unwrap();
-
-        reg.invoke(&id, &ctx, base_ctx(InputSource::Human, None))
-            .unwrap();
-        assert_eq!(value.get(), 1);
-
-        fail_undo.set(true);
-        assert!(matches!(
-            reg.undo(),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert_eq!(value.get(), 1);
-
-        fail_undo.set(false);
-        assert_eq!(reg.undo(), Ok(true));
-        assert_eq!(value.get(), 0);
-
-        fail_redo.set(true);
-        assert!(matches!(
-            reg.redo(),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert_eq!(value.get(), 0);
-
-        fail_redo.set(false);
-        assert_eq!(reg.redo(), Ok(true));
-        assert_eq!(value.get(), 1);
-        assert_eq!(reg.redo(), Ok(false));
     }
 
     #[test]
@@ -1007,10 +618,9 @@ mod tests {
                 disabled_reason: None,
                 supports_undo: false,
             },
-            CounterUndoHandler {
+            CounterHandler {
                 value: runs.clone(),
                 delta: 1,
-                undoable: false,
             },
         )
         .unwrap();

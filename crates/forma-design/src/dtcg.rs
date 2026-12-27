@@ -683,6 +683,23 @@ fn extract_ext_colors(
 /// JSON 非法、缺少包 ID、颜色/尺寸格式错误或别名引用循环时返回
 /// [`FormaError::InvalidOperation`]。
 pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
+    let base = crate::dlp::find_builtin_spec_owned("default").ok_or_else(|| {
+        FormaError::InvalidOperation {
+            reason: "missing built-in default PackSpec".to_string(),
+        }
+    })?;
+    apply_dtcg_json(base, input, true)
+}
+
+/// 将 W3C DTCG 2025.10 JSON 覆盖应用到指定基础 [`PackSpec`] 上。
+///
+/// `require_id = true` 用于注册表加载(防止匿名覆盖内置包);
+/// `require_id = false` 用于 [`crate::theme::Theme::with_dtcg_json`] 局部覆写。
+pub(crate) fn apply_dtcg_json(
+    mut base: PackSpec,
+    input: &str,
+    require_id: bool,
+) -> Result<PackSpec, FormaError> {
     let mut parser = Parser::new(input);
     let root_val = parser.parse_value()?;
     parser.skip_ws();
@@ -698,30 +715,42 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
     let mut flat = BTreeMap::new();
     flatten_tokens(&root_obj, "", &mut flat);
 
-    let id = root_obj
+    let parsed_id = root_obj
         .get("$id")
         .or_else(|| root_obj.get("id"))
         .and_then(|v| match v {
             JsonVal::Str(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
             _ => None,
-        })
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "DTCG JSON must declare non-empty top-level `id` or `$id`".to_string(),
-        })?;
-
-    let mut base = crate::dlp::find_builtin_spec_owned("default").ok_or_else(|| {
-        FormaError::InvalidOperation {
-            reason: "missing built-in default PackSpec".to_string(),
+        });
+    let id = match parsed_id {
+        Some(id) => id,
+        None if !require_id => base.id.clone(),
+        None => {
+            return Err(FormaError::InvalidOperation {
+                reason: "DTCG JSON must declare non-empty top-level `id` or `$id`".to_string(),
+            });
         }
-    })?;
+    };
 
     let mut light_colors = extract_colors(&flat, "", base.light.colors)?;
     light_colors = extract_colors(&flat, "light", light_colors)?;
-    let dark_colors = extract_colors(&flat, "dark", base.dark.colors)?;
+    // Partial overlays (`!require_id`) propagate top-level `color.*` into dark tokens
+    // before applying any `color.dark.*` overrides so dark themes receive shared edits.
+    let dark_base_colors = if require_id {
+        base.dark.colors
+    } else {
+        extract_colors(&flat, "", base.dark.colors)?
+    };
+    let mut dark_colors = extract_colors(&flat, "dark", dark_base_colors)?;
 
     let light_ext = extract_ext_colors(&flat, "", base.light_ext)?;
     let light_ext = extract_ext_colors(&flat, "light", light_ext)?;
-    let dark_ext = extract_ext_colors(&flat, "dark", base.dark_ext)?;
+    let dark_base_ext = if require_id {
+        base.dark_ext
+    } else {
+        extract_ext_colors(&flat, "", base.dark_ext)?
+    };
+    let dark_ext = extract_ext_colors(&flat, "dark", dark_base_ext)?;
 
     let spacing = SpacingScale {
         xs: lookup_dim_u16(&flat, &["spacing.xs"], base.light.spacing.xs)?,
@@ -790,19 +819,35 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         sm: lookup_dim_f32(
             &flat,
             &["radius.sm"],
-            f32::from(corner_radius.saturating_sub(2)),
+            if require_id {
+                f32::from(corner_radius.saturating_sub(2))
+            } else {
+                base.radii.sm
+            },
         )?,
         md: lookup_dim_f32(
             &flat,
             &["radius.md", "radius.default", "corner_radius"],
-            f32::from(corner_radius),
+            if require_id {
+                f32::from(corner_radius)
+            } else {
+                base.radii.md
+            },
         )?,
         lg: lookup_dim_f32(
             &flat,
             &["radius.lg"],
-            f32::from(corner_radius.saturating_add(4)),
+            if require_id {
+                f32::from(corner_radius.saturating_add(4))
+            } else {
+                base.radii.lg
+            },
         )?,
-        pill: lookup_dim_f32(&flat, &["radius.pill"], 999.0)?,
+        pill: lookup_dim_f32(
+            &flat,
+            &["radius.pill"],
+            if require_id { 999.0 } else { base.radii.pill },
+        )?,
     };
 
     let mut border_width = lookup_dim_u16(
@@ -818,7 +863,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
                 border_width = crate::math::round_f32(v).clamp(0.0, f32::from(u16::MAX)) as u16;
             }
             if let Some(c) = map.get("color") {
-                light_colors.border = parse_color_val(&flat, c, "border.default.color")?;
+                let border_color = parse_color_val(&flat, c, "border.default.color")?;
+                light_colors.border = border_color;
+                if !require_id && !flat.contains_key("color.dark.border") {
+                    dark_colors.border = border_color;
+                }
             }
         } else {
             return Err(FormaError::InvalidOperation {
@@ -865,7 +914,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         spacing,
         type_scale,
         motion: base.light.motion,
-        physics: MotionPhysicsTable::web(),
+        physics: if require_id {
+            MotionPhysicsTable::web()
+        } else {
+            base.light.physics
+        },
         corner_radius,
         border_width,
         focus_ring_width,
@@ -875,7 +928,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         spacing,
         type_scale,
         motion: base.dark.motion,
-        physics: MotionPhysicsTable::web(),
+        physics: if require_id {
+            MotionPhysicsTable::web()
+        } else {
+            base.dark.physics
+        },
         corner_radius,
         border_width,
         focus_ring_width,
@@ -884,7 +941,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
     let sm_shadow = lookup_shadow_level(&flat, "shadow.sm", base.shadows.sm)?;
     let md_default = ShadowLevel {
         blur: lookup_dim_f32(&flat, &["shadow.md.blur"], base.shadows.md.blur)?,
-        color: light_ext.shadow,
+        color: if require_id || light_ext.shadow != base.light_ext.shadow {
+            light_ext.shadow
+        } else {
+            base.shadows.md.color
+        },
         ..base.shadows.md
     };
     let md_shadow = lookup_shadow_level(&flat, "shadow.md", md_default)?;
@@ -896,6 +957,8 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         lg: lg_shadow,
     };
 
+    let prev_focus_color = base.focus_style.color;
+    let prev_light_focus = base.light.colors.focus_ring;
     base.id = id.clone();
     base.aliases.clear();
     base.light = light_tokens;
@@ -908,7 +971,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         kind: focus_kind,
         width: focus_ring_width,
         offset: base.focus_style.offset,
-        color: light_colors.focus_ring,
+        color: if require_id || light_colors.focus_ring != prev_light_focus {
+            light_colors.focus_ring
+        } else {
+            prev_focus_color
+        },
     };
     base.anatomy = Anatomy {
         button_order,

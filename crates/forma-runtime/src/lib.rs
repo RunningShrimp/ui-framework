@@ -50,11 +50,6 @@ pub use engine::{
     TelemetryClock, TickReport,
 };
 pub use forma_kernel::{RenderBackend, SpringSpec};
-pub use forma_text::{
-    DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, LexerState,
-    SyntaxTheme, TokenKind, TokenSpan, TokenStyle, find_matching_bracket,
-    find_matching_bracket_for_lang,
-};
 pub use headless::HeadlessShell;
 pub use host::{BridgeHandle, ComputeDrainHook, HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{

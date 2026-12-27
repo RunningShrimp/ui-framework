@@ -43,11 +43,34 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
-    /// 单父节点子节点列表缓冲:避免 `get_child_id(p, 0..n)` 产生 O(N²) `Vec` 分配。
-    children_cache: RefCell<Option<(NodeId, Vec<NodeId>)>>,
-    /// 遍历途中 `children()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
+    /// 单父节点兄弟链游标缓存:Taffy 按序调用 `get_child_id(p, 0..n)` 时保持 O(1) 且零堆分配。
+    child_cursor: RefCell<Option<(NodeId, usize, NodeId)>>,
+    /// 遍历途中 `first_child()/next_sibling()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
     /// `run_layout` 收口成 `Err(FormaError::StaleNode)`。
     broken: Cell<bool>,
+}
+
+/// 零分配兄弟链迭代器:直接沿 `NodeArena` 的 `first_child`/`next_sibling` 遍历。
+pub(crate) struct ChildIter<'a> {
+    tree: &'a NodeArena,
+    next: Option<NodeId>,
+    broken: &'a Cell<bool>,
+}
+
+impl Iterator for ChildIter<'_> {
+    type Item = TaffyNodeId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let cur = self.next?;
+        self.next = match self.tree.next_sibling(cur) {
+            Ok(next) => next,
+            Err(_) => {
+                self.broken.set(true);
+                None
+            }
+        };
+        Some(pack(cur))
+    }
 }
 
 impl LayoutWorld<'_, '_> {
@@ -61,36 +84,42 @@ impl LayoutWorld<'_, '_> {
     }
 
     fn child_id_at(&self, parent: NodeId, index: usize) -> Option<NodeId> {
-        let mut slot = self.children_cache.borrow_mut();
-        if let Some((cached_parent, children)) = slot.as_ref()
-            && *cached_parent == parent
-        {
-            return children.get(index).copied();
+        let mut slot = self.child_cursor.borrow_mut();
+        let (mut cur_idx, mut cur) = match *slot {
+            Some((cached_parent, cached_idx, cached_node))
+                if cached_parent == parent && cached_idx <= index =>
+            {
+                (cached_idx, cached_node)
+            }
+            _ => (0, self.tree.first_child(parent).ok()??),
+        };
+        while cur_idx < index {
+            cur = self.tree.next_sibling(cur).ok()??;
+            cur_idx += 1;
         }
-        let children = self.tree.children(parent).ok()?;
-        let found = children.get(index).copied();
-        *slot = Some((parent, children));
-        found
+        *slot = Some((parent, cur_idx, cur));
+        Some(cur)
     }
 }
 
 impl TraversePartialTree for LayoutWorld<'_, '_> {
     type ChildIter<'a>
-        = alloc::vec::IntoIter<TaffyNodeId>
+        = ChildIter<'a>
     where
         Self: 'a;
 
     fn child_ids(&self, parent_node_id: TaffyNodeId) -> Self::ChildIter<'_> {
-        match self.tree.children(self.kernel_id(parent_node_id)) {
-            Ok(children) => children
-                .into_iter()
-                .map(pack)
-                .collect::<Vec<_>>()
-                .into_iter(),
+        let next = match self.tree.first_child(self.kernel_id(parent_node_id)) {
+            Ok(first) => first,
             Err(_) => {
                 self.broken.set(true);
-                Vec::new().into_iter()
+                None
             }
+        };
+        ChildIter {
+            tree: self.tree,
+            next,
+            broken: &self.broken,
         }
     }
 
@@ -299,7 +328,9 @@ impl CacheTree for LayoutWorld<'_, '_> {
 impl RoundTree for LayoutWorld<'_, '_> {
     fn get_unrounded_layout(&self, node_id: TaffyNodeId) -> Layout {
         self.cache
-            .unrounded_layout(self.kernel_id(node_id))
+            .unrounded
+            .get(self.kernel_id(node_id))
+            .copied()
             .unwrap_or_default()
     }
 
@@ -321,8 +352,10 @@ fn collect_dirty_nodes(tree: &NodeArena, roots: &[NodeId]) -> BTreeSet<NodeId> {
         if !set.insert(id) {
             continue;
         }
-        if let Ok(children) = tree.children(id) {
-            stack.extend(children);
+        let mut child = tree.first_child(id).ok().flatten();
+        while let Some(c) = child {
+            stack.push(c);
+            child = tree.next_sibling(c).ok().flatten();
         }
     }
     // 向上传播至祖先链(含根):叶子尺寸变更可能影响祖先。
@@ -352,6 +385,97 @@ pub fn run_layout(
     run_layout_with_text(tree, root, viewport, styles, cache, None, None)
 }
 
+#[inline]
+fn round_f32(value: f32) -> f32 {
+    #[cfg(feature = "std")]
+    {
+        value.round()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // 与 Taffy no_std round() 口径保持一致,确保 --no-default-features 可编译。
+        let f = if value == 0.0 { 0.0 } else { value % 1.0 };
+        if f.is_nan() || f == 0.0 {
+            value
+        } else if value > 0.0 {
+            if f < 0.5 { value - f } else { value - f + 1.0 }
+        } else if -f < 0.5 {
+            value - f
+        } else {
+            value - f - 1.0
+        }
+    }
+}
+
+/// 按物理像素网格(`1.0 / scale_factor` dp)执行累计坐标取整。
+///
+/// 直接读取 `unrounded` 而非覆盖已取整结果,避免非整数 DPR 下的二次取整误差;
+/// 使用显式栈避免深树栈溢出。
+fn round_layout_scaled(world: &mut LayoutWorld<'_, '_>, root: NodeId, scale_factor: f32) {
+    let snap = |v: f32| round_f32(v * scale_factor) / scale_factor;
+    let diff = |hi: f32, lo: f32| {
+        (round_f32(hi * scale_factor) - round_f32(lo * scale_factor)) / scale_factor
+    };
+    let mut stack = alloc::vec![(root, 0.0_f32, 0.0_f32)];
+    while let Some((node_id, parent_x, parent_y)) = stack.pop() {
+        let unrounded = world
+            .cache
+            .unrounded
+            .get(node_id)
+            .copied()
+            .unwrap_or_default();
+        let mut layout = unrounded;
+        let cumulative_x = parent_x + unrounded.location.x;
+        let cumulative_y = parent_y + unrounded.location.y;
+
+        layout.location.x = snap(unrounded.location.x);
+        layout.location.y = snap(unrounded.location.y);
+        layout.size.width = diff(cumulative_x + unrounded.size.width, cumulative_x);
+        layout.size.height = diff(cumulative_y + unrounded.size.height, cumulative_y);
+        layout.scrollbar_size.width = snap(unrounded.scrollbar_size.width);
+        layout.scrollbar_size.height = snap(unrounded.scrollbar_size.height);
+        layout.border.left = diff(cumulative_x + unrounded.border.left, cumulative_x);
+        layout.border.right = diff(
+            cumulative_x + unrounded.size.width,
+            cumulative_x + unrounded.size.width - unrounded.border.right,
+        );
+        layout.border.top = diff(cumulative_y + unrounded.border.top, cumulative_y);
+        layout.border.bottom = diff(
+            cumulative_y + unrounded.size.height,
+            cumulative_y + unrounded.size.height - unrounded.border.bottom,
+        );
+        layout.padding.left = diff(cumulative_x + unrounded.padding.left, cumulative_x);
+        layout.padding.right = diff(
+            cumulative_x + unrounded.size.width,
+            cumulative_x + unrounded.size.width - unrounded.padding.right,
+        );
+        layout.padding.top = diff(cumulative_y + unrounded.padding.top, cumulative_y);
+        layout.padding.bottom = diff(
+            cumulative_y + unrounded.size.height,
+            cumulative_y + unrounded.size.height - unrounded.padding.bottom,
+        );
+        world.cache.final_layout.insert(node_id, layout);
+
+        let mut child = match world.tree.first_child(node_id) {
+            Ok(first) => first,
+            Err(_) => {
+                world.broken.set(true);
+                None
+            }
+        };
+        while let Some(c) = child {
+            stack.push((c, cumulative_x, cumulative_y));
+            child = match world.tree.next_sibling(c) {
+                Ok(next) => next,
+                Err(_) => {
+                    world.broken.set(true);
+                    None
+                }
+            };
+        }
+    }
+}
+
 /// 同 [`run_layout`],另注入叶子文本桥(L-M3)与 dirty 子树裁剪(详设 §6):
 /// `dirty_roots = Some(roots)` 时失效 roots 及其后代与祖先链,其余兄弟子树走 Taffy 缓存;
 /// `None` = 全树驱动(冷启动/测试)。
@@ -365,6 +489,34 @@ pub fn run_layout_with_text(
     cache: &mut LayoutCacheTable,
     leaf_bridge: Option<&mut dyn LeafTextBridge>,
     dirty_roots: Option<&[NodeId]>,
+) -> Result<(), FormaError> {
+    run_layout_with_text_dpr(
+        tree,
+        root,
+        viewport,
+        styles,
+        cache,
+        leaf_bridge,
+        dirty_roots,
+        1.0,
+    )
+}
+
+/// 同 [`run_layout_with_text`],另按 `scale_factor` 对最终布局执行 DPR 对齐取整。
+///
+/// `scale_factor > 0.0 && scale_factor.is_finite()` 时将位置与尺寸对齐至
+/// `1.0 / scale_factor` dp 物理像素网格;非法或等于 `1.0` 时走 Taffy `round_layout`。
+// 保持与 run_layout_with_text 对齐的扁平参数入口,避免引入额外包装结构体。
+#[allow(clippy::too_many_arguments)]
+pub fn run_layout_with_text_dpr(
+    tree: &NodeArena,
+    root: NodeId,
+    viewport: Size<f32>,
+    styles: &StyleTable,
+    cache: &mut LayoutCacheTable,
+    leaf_bridge: Option<&mut dyn LeafTextBridge>,
+    dirty_roots: Option<&[NodeId]>,
+    scale_factor: f32,
 ) -> Result<(), FormaError> {
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
@@ -386,7 +538,7 @@ pub fn run_layout_with_text(
         default_style: Style::default(),
         cache,
         leaf_bridge,
-        children_cache: RefCell::new(None),
+        child_cursor: RefCell::new(None),
         broken: Cell::new(false),
     };
     // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
@@ -399,7 +551,11 @@ pub fn run_layout_with_text(
             height: AvailableSpace::Definite(viewport.height),
         },
     );
-    round_layout(&mut world, pack(root));
+    if scale_factor > 0.0 && scale_factor.is_finite() && scale_factor != 1.0 {
+        round_layout_scaled(&mut world, root, scale_factor);
+    } else {
+        round_layout(&mut world, pack(root));
+    }
 
     if world.broken.get() {
         return Err(FormaError::StaleNode);
@@ -880,5 +1036,131 @@ mod tests {
             hits_after > hits_before,
             "expected intra-pass cache hits to increase ({hits_before} -> {hits_after})"
         );
+    }
+
+    #[test]
+    fn run_layout_with_text_dpr_snaps_to_half_dp_at_2x() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(60.0),
+                },
+                ..Style::default()
+            },
+        );
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let c = tree.create_node();
+            tree.insert_child(root, c, InsertPos::Append).unwrap();
+            styles.insert(
+                c,
+                Style {
+                    flex_grow: 1.0,
+                    margin: taffy::Rect {
+                        left: taffy::LengthPercentageAuto::length(0.0),
+                        right: taffy::LengthPercentageAuto::length(0.0),
+                        top: taffy::LengthPercentageAuto::length(10.3),
+                        bottom: taffy::LengthPercentageAuto::length(0.0),
+                    },
+                    size: Size {
+                        width: Dimension::auto(),
+                        height: Dimension::length(20.6),
+                    },
+                    ..Style::default()
+                },
+            );
+            children.push(c);
+        }
+
+        let viewport = Size {
+            width: 100.0,
+            height: 60.0,
+        };
+        let mut cache_2x = LayoutCacheTable::new();
+        run_layout_with_text_dpr(
+            &tree,
+            root,
+            viewport,
+            &styles,
+            &mut cache_2x,
+            None,
+            None,
+            2.0,
+        )
+        .unwrap();
+
+        let l0 = cache_2x.final_layout(children[0]).unwrap();
+        let l1 = cache_2x.final_layout(children[1]).unwrap();
+        let l2 = cache_2x.final_layout(children[2]).unwrap();
+        // 100 / 3 = 33.333... -> 0.5dp 网格: [0, 33.5], [33.5, 66.5], [66.5, 100.0]。
+        assert_eq!(l0.location.x, 0.0);
+        assert_eq!(l0.size.width, 33.5);
+        assert_eq!(l1.location.x, 33.5);
+        assert_eq!(l1.size.width, 33.0);
+        assert_eq!(l2.location.x, 66.5);
+        assert_eq!(l2.size.width, 33.5);
+        assert_eq!(l0.location.y, 10.5);
+        assert_eq!(l0.size.height, 20.5);
+        // 未取整布局保留小数真值,未遭 1.0dp 预先取整污染。
+        let u0 = cache_2x.unrounded.get(children[0]).unwrap();
+        assert!((u0.size.width - 100.0 / 3.0).abs() < 0.01);
+        assert!((u0.location.y - 10.3).abs() < 0.01);
+
+        // 非法 scale_factor 回退 1.0dp 整数像素网格。
+        for bad_scale in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            let mut cache = LayoutCacheTable::new();
+            run_layout_with_text_dpr(
+                &tree, root, viewport, &styles, &mut cache, None, None, bad_scale,
+            )
+            .unwrap();
+            let b0 = cache.final_layout(children[0]).unwrap();
+            assert_eq!(b0.size.width, 33.0);
+            assert_eq!(b0.location.y, 10.0);
+        }
+    }
+
+    #[test]
+    fn child_iter_and_cursor_traverse_siblings_in_order() {
+        let mut tree = NodeArena::new();
+        let root = tree.create_node();
+        let a = tree.create_node();
+        let b = tree.create_node();
+        let c = tree.create_node();
+        for node in [a, b, c] {
+            tree.insert_child(root, node, InsertPos::Append).unwrap();
+        }
+        let styles = StyleTable::new();
+        let mut cache = LayoutCacheTable::new();
+        let world = LayoutWorld {
+            tree: &tree,
+            styles: &styles,
+            default_style: Style::default(),
+            cache: &mut cache,
+            leaf_bridge: None,
+            child_cursor: RefCell::new(None),
+            broken: Cell::new(false),
+        };
+        let ids: Vec<_> = world.child_ids(pack(root)).map(unpack).collect();
+        assert_eq!(ids, alloc::vec![a, b, c]);
+        assert_eq!(unpack(world.get_child_id(pack(root), 0)), a);
+        assert_eq!(unpack(world.get_child_id(pack(root), 1)), b);
+        assert_eq!(unpack(world.get_child_id(pack(root), 1)), b);
+        assert_eq!(unpack(world.get_child_id(pack(root), 2)), c);
+        // 回跳重走 first_child,仍正确返回且未置 broken。
+        assert_eq!(unpack(world.get_child_id(pack(root), 0)), a);
+        assert!(!world.broken.get());
+        // 越界访问置 broken。
+        assert_eq!(
+            world.get_child_id(pack(root), 3),
+            TaffyNodeId::new(u64::MAX)
+        );
+        assert!(world.broken.get());
     }
 }

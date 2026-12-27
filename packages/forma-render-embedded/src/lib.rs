@@ -3,7 +3,10 @@
 //! Renders `forma_kernel::RecordedSceneFrame` using only a small horizontal
 //! strip buffer (`width x strip_height`), targeting SPI TFT (`RGB565`),
 //! monochrome OLED/e-ink (`Mono1Bpp` / `Mono1BppDither`), `Gray4`, and `RGBA8888`.
+#![no_std]
 #![deny(unsafe_code)]
+
+extern crate alloc;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -11,25 +14,19 @@ use alloc::vec::Vec;
 use forma_kernel::FormaError;
 
 pub mod font;
-pub mod input;
 pub(crate) mod math;
-pub mod pixel;
-pub mod raster;
+mod pixel;
+mod raster;
 mod raster_ops;
 
 #[cfg(test)]
 mod tests;
 
-pub use font::{
-    BitmapFont, BitmapGlyph, BitmapTextStyle, BuiltinFont5x7, FONT_5X7, GLYPH_HEIGHT, GLYPH_WIDTH,
-    glyph_columns, measure_bitmap_text, measure_with_font, push_bitmap_text, push_with_font,
-};
-pub use input::{EmbeddedAction, EmbeddedInputMapper, EmbeddedInputMode, KeypadKey, RotaryEvent};
-pub use pixel::{
-    PixelFormat, bytes_per_row, bytes_per_strip, decode_to_rgba, encode_row, pack_rgb565,
-    rgba_to_luma, unpack_rgb565, x_align,
-};
-pub use raster::{DirectStripRenderer, StripRenderer};
+pub use font::{BitmapTextStyle, measure_bitmap_text, push_bitmap_text};
+pub use pixel::PixelFormat;
+pub use raster::StripRenderer;
+
+use pixel::{bytes_per_row, decode_to_rgba};
 
 /// Configuration for [`StripRenderer`] and [`FramebufferSink`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

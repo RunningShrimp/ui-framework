@@ -1,0 +1,14 @@
+[package]
+name = "forma-render-embedded"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FormaUI optional low-resource strip/embedded renderer (extracted from forma-render)"
+publish = false
+
+[dependencies]
+forma-kernel = { path = "../../crates/forma-kernel" }
+
+[lints]
+workspace = true

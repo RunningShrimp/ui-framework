@@ -103,46 +103,6 @@ pub fn decide(inputs: &LadderInputs) -> LadderDecision {
     LadderDecision { level, reasons }
 }
 
-/// M-9c:GPU Device Lost 不可恢复时重建失败路径消费的固定降级输入
-/// (PHASE-8-FRAMELOOP-GUARDS-M1 §2.4):`gpu_device_lost_unrecoverable=true`
-/// 的阶梯决策——CPU 阶梯 + 可诊断原因;GPU 窗口执行体重建失败即取此值。
-#[must_use]
-pub fn device_lost_fallback() -> LadderDecision {
-    decide(&LadderInputs {
-        gpu_available: true,
-        gpu_device_lost_unrecoverable: true,
-        ..LadderInputs::default()
-    })
-}
-
-/// `wgpu::SurfaceError` 自愈裁决(§6.2 末段:Lost/OutOfMemory 自动重建设备)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HealAction {
-    /// 重建设备 + 恢复预编译管线缓存 + 标记根节点 `DirtyFlags::PAINT`。
-    RebuildDevice,
-    /// 非可自愈错误:上报调用方(错误即 Prompt)。
-    Report,
-}
-
-/// 表面错误类别(壳层把 `wgpu::SurfaceError` 映射进来;render 不依赖 wgpu)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceErrorKind {
-    /// Surface Lost。
-    Lost,
-    /// OutOfMemory。
-    OutOfMemory,
-    /// 其它不可自愈错误。
-    Other,
-}
-
-/// 错误 → 自愈动作。
-pub fn on_surface_error(kind: SurfaceErrorKind) -> HealAction {
-    match kind {
-        SurfaceErrorKind::Lost | SurfaceErrorKind::OutOfMemory => HealAction::RebuildDevice,
-        SurfaceErrorKind::Other => HealAction::Report,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -193,28 +153,5 @@ mod tests {
         let d = decide(&inputs);
         assert_eq!(d.level, RenderLevel::HighContrastSafe);
         assert_eq!(d.reasons, vec!["os forced colors"]);
-    }
-
-    #[test]
-    fn device_lost_maps_to_rebuild() {
-        assert_eq!(
-            on_surface_error(SurfaceErrorKind::Lost),
-            HealAction::RebuildDevice
-        );
-        assert_eq!(
-            on_surface_error(SurfaceErrorKind::OutOfMemory),
-            HealAction::RebuildDevice
-        );
-        assert_eq!(
-            on_surface_error(SurfaceErrorKind::Other),
-            HealAction::Report
-        );
-    }
-    // M-9c:重建失败路径消费的固定决策锁定 CPU 阶梯与可诊断原因。
-    #[test]
-    fn device_lost_fallback_lands_cpu_level_with_reason() {
-        let d = device_lost_fallback();
-        assert_eq!(d.level, RenderLevel::CpuSparseStrips);
-        assert!(d.reasons.contains(&"gpu device lost unrecoverable"));
     }
 }

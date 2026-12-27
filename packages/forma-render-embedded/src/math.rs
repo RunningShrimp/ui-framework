@@ -45,19 +45,7 @@ pub(crate) fn ceil_f32(x: f32) -> f32 {
 
 #[inline]
 pub(crate) fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return if x == 0.0 { 0.0 } else { f32::NAN };
-    }
-    if !x.is_finite() {
-        return x;
-    }
-    let xf = f64::from(x);
-    let mut g = f64::from_bits((xf.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
-    g = 0.5 * (g + xf / g);
-    g = 0.5 * (g + xf / g);
-    g = 0.5 * (g + xf / g);
-    g = 0.5 * (g + xf / g);
-    g as f32
+    forma_kernel::math::sqrt_f32(x)
 }
 
 #[inline]

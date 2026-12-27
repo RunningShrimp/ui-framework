@@ -8,7 +8,44 @@ use crate::highlight_lex::{
     lex_line, scan_block_comment, scan_raw_string, scan_raw_string_start, scan_template_string,
     scan_triple_string, skip_char_literal, skip_quoted,
 };
-use crate::spec::TextSpanSpec;
+
+/// 语法高亮合并后的富文本样式区间(UTF-8 字节闭开区间,零外部依赖)。
+///
+/// 字段与 `forma_text::TextSpanSpec` 一一对应,方便上层零成本映射。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SyntaxSpan {
+    /// 起点字节偏移。
+    pub start: u32,
+    /// 终点字节偏移(不含)。
+    pub end: u32,
+    /// 覆盖字重(100–900)。
+    pub weight: u16,
+    /// 覆盖字号(px)。
+    pub size: f32,
+    /// 可选前景色(RGBA8)。
+    pub color: Option<[u8; 4]>,
+    /// 是否斜体。
+    pub italic: bool,
+    /// 是否带下划线。
+    pub underline: bool,
+    /// 可选文本背景高亮色(RGBA8)。
+    pub background: Option<[u8; 4]>,
+}
+
+impl Default for SyntaxSpan {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            weight: 400,
+            size: 14.0,
+            color: None,
+            italic: false,
+            underline: false,
+            background: None,
+        }
+    }
+}
 
 /// 跨行词法扫描状态机。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -179,7 +216,7 @@ impl IncrementalHighlighter {
         self.lines.iter().map(|l| l.text.clone()).collect()
     }
 
-    /// 合并词法令牌、搜索命中、括号配对与诊断下划线为**有序、无重叠、UTF-8 安全**的 [`TextSpanSpec`]。
+    /// 合并词法令牌、搜索命中、括号配对与诊断下划线为**有序、无重叠、UTF-8 安全**的 [`SyntaxSpan`]。
     #[must_use]
     pub fn line_spans(
         &self,
@@ -189,7 +226,7 @@ impl IncrementalHighlighter {
         diagnostics: &[DiagnosticRange],
         search_query: &str,
         bracket_pair: Option<((usize, usize), (usize, usize))>,
-    ) -> Vec<TextSpanSpec> {
+    ) -> Vec<SyntaxSpan> {
         let Some(line) = self.lines.get(line_idx) else {
             return Vec::new();
         };
@@ -241,7 +278,7 @@ impl IncrementalHighlighter {
         cuts.sort_unstable();
         cuts.dedup();
 
-        let mut out: Vec<TextSpanSpec> = Vec::new();
+        let mut out: Vec<SyntaxSpan> = Vec::new();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
             if a >= b {
@@ -273,7 +310,7 @@ impl IncrementalHighlighter {
                     )
                 })
             };
-            let span = TextSpanSpec {
+            let span = SyntaxSpan {
                 start: a as u32,
                 end: b as u32,
                 weight: st.weight,

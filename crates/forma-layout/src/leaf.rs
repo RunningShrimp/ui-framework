@@ -103,7 +103,7 @@ pub trait LeafTextBridge {
 
     /// 最小内容宽度测量(§4.4 两遍测量):返回最窄可断行宽与其折行高度。
     ///
-    /// 默认退化为自然测量;真实适配器(forma-engine)按断行点精确实现,
+    /// 默认退化为自然测量;真实适配器(forma-runtime)按断行点精确实现,
     /// 让文本在紧凑的 row/flex 布局中可以被压缩并按最终宽度重新折行。
     fn measure_min_content(&mut self, leaf: &LeafText) -> (f32, f32) {
         self.measure(leaf, None)

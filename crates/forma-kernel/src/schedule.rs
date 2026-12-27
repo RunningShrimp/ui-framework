@@ -95,10 +95,10 @@ impl FrameScheduler {
 
     /// 开帧:进入 P0;已在帧内报 `PhaseSkipped`。
     pub fn begin_frame(&mut self) -> Result<FramePhase, FormaError> {
-        if self.current.is_some() {
+        if let Some(got) = self.current {
             return Err(FormaError::PhaseSkipped {
                 expected: FramePhase::InputEnvIngestion,
-                got: self.current.unwrap_or(FramePhase::InputEnvIngestion),
+                got,
             });
         }
         self.current = Some(FramePhase::InputEnvIngestion);

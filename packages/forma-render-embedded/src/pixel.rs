@@ -23,8 +23,7 @@ const BAYER_4X4: [u8; 16] = [
 ];
 
 /// Returns the horizontal pixel alignment required for partial dirty-rect flushes.
-#[must_use]
-pub const fn x_align(format: PixelFormat) -> u16 {
+pub(crate) const fn x_align(format: PixelFormat) -> u16 {
     match format {
         PixelFormat::Mono1Bpp | PixelFormat::Mono1BppDither => 8,
         PixelFormat::Gray4 => 2,
@@ -33,8 +32,7 @@ pub const fn x_align(format: PixelFormat) -> u16 {
 }
 
 /// Exact packed byte stride of a single row of `width` pixels in `format`.
-#[must_use]
-pub const fn bytes_per_row(width: u16, format: PixelFormat) -> usize {
+pub(crate) const fn bytes_per_row(width: u16, format: PixelFormat) -> usize {
     let w = width as usize;
     match format {
         PixelFormat::Mono1Bpp | PixelFormat::Mono1BppDither => w.div_ceil(8),
@@ -45,22 +43,19 @@ pub const fn bytes_per_row(width: u16, format: PixelFormat) -> usize {
 }
 
 /// Exact packed byte size of a strip of dimensions `width x strip_height`.
-#[must_use]
-pub const fn bytes_per_strip(width: u16, strip_height: u16, format: PixelFormat) -> usize {
+pub(crate) const fn bytes_per_strip(width: u16, strip_height: u16, format: PixelFormat) -> usize {
     bytes_per_row(width, format) * (strip_height as usize)
 }
 
 /// Packs 8-bit RGB channels into 16-bit RGB565 (`RRRRRGGG GGGBBBBB`).
-#[must_use]
 #[inline]
-pub const fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
+pub(crate) const fn pack_rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
 /// Unpacks a 16-bit RGB565 pixel back to 8-bit RGB with bit replication.
-#[must_use]
 #[inline]
-pub const fn unpack_rgb565(val: u16) -> [u8; 3] {
+pub(crate) const fn unpack_rgb565(val: u16) -> [u8; 3] {
     let r5 = ((val >> 11) & 0x1F) as u8;
     let g6 = ((val >> 5) & 0x3F) as u8;
     let b5 = (val & 0x1F) as u8;
@@ -72,16 +67,15 @@ pub const fn unpack_rgb565(val: u16) -> [u8; 3] {
 }
 
 /// Rec.601 integer luminance approximation (`0..=255`).
-#[must_use]
 #[inline]
-pub const fn rgba_to_luma(r: u8, g: u8, b: u8) -> u8 {
+const fn rgba_to_luma(r: u8, g: u8, b: u8) -> u8 {
     (((r as u32) * 77 + (g as u32) * 150 + (b as u32) * 29 + 128) >> 8) as u8
 }
 
 /// Encodes pixels `x0..(x0 + width)` from a full-width RGBA8 row into `out`.
 ///
 /// Returns the number of packed bytes written to `out`.
-pub fn encode_row(
+pub(crate) fn encode_row(
     rgba: &[u8],
     x0: u16,
     width: u16,
@@ -181,7 +175,13 @@ pub fn encode_row(
 }
 
 /// Decodes a packed framebuffer in `format` into non-premultiplied RGBA8 bytes.
-pub fn decode_to_rgba(src: &[u8], width: u16, height: u16, format: PixelFormat, out: &mut [u8]) {
+pub(crate) fn decode_to_rgba(
+    src: &[u8],
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    out: &mut [u8],
+) {
     let w = usize::from(width);
     let h = usize::from(height);
     let stride = bytes_per_row(width, format);

@@ -1,10 +1,10 @@
-//! Crisp vector and UI drawing helpers targeting `forma_render::embedded::StripRenderer`.
+//! Crisp vector and UI drawing helpers targeting `forma_render_embedded::StripRenderer`.
 
 use std::f32::consts::PI;
 use std::path::Path;
 
 use forma_kernel::{Paint, Path as ScenePath, Rect, SceneItem, Stroke};
-use forma_render::embedded::font::{BitmapTextStyle, measure_bitmap_text, push_bitmap_text};
+use forma_render_embedded::font::{BitmapTextStyle, measure_bitmap_text, push_bitmap_text};
 
 /// Non-premultiplied RGBA8 color alias.
 pub(crate) type Rgba = [u8; 4];

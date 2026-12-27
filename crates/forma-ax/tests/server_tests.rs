@@ -1349,7 +1349,7 @@ fn capture_frame_apca_samples_pixels_under_text() {
         serde_json::from_str(str(&out, "apca")).expect("apca 摘要应为 JSON 数组");
     assert_eq!(
         items,
-        serde_json::json!([{ "anchor": "@e1", "text": "压字", "lc": -69.7, "min": 75.0, "pass": false }])
+        serde_json::json!([{ "anchor": "@e1", "text": "压字", "lc": -69.6, "min": 75.0, "pass": false }])
     );
 }
 

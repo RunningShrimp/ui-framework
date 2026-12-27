@@ -1,8 +1,7 @@
 //! 多分辨率响应式原语(`no_std + alloc`,零外依)。
 //!
 //! 复用 [`crate::environment`] 的 [`WindowSizeClass`]、[`SafeAreaInsets`] 与
-//! [`NavigationMode`],提供高度/朝向/宽高比/容器查询档位、像素对齐、
-//! 流式缩放([`FluidScale`])与移动优先的 [`ResponsiveValue`]。
+//! [`NavigationMode`],提供高度/朝向/宽高比/容器查询档位、像素对齐与流式缩放([`FluidScale`])。
 
 use crate::environment::{NavigationMode, SafeAreaInsets, WindowSizeClass};
 use crate::math::{floor_f32, round_f32};
@@ -317,90 +316,6 @@ impl FluidScale {
     }
 }
 
-/// 移动优先的响应式值表(向较小档位确定性级联回退)。
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ResponsiveValue<T: Copy> {
-    compact: T,
-    medium: Option<T>,
-    expanded: Option<T>,
-    large: Option<T>,
-    xlarge: Option<T>,
-}
-
-impl<T: Copy> ResponsiveValue<T> {
-    /// 所有档位共用同一基准值。
-    #[must_use]
-    pub const fn uniform(value: T) -> Self {
-        Self {
-            compact: value,
-            medium: None,
-            expanded: None,
-            large: None,
-            xlarge: None,
-        }
-    }
-    /// 覆盖 `Compact` 档位值。
-    #[must_use]
-    pub const fn compact(mut self, value: T) -> Self {
-        self.compact = value;
-        self
-    }
-    /// 覆盖 `Medium` 档位值。
-    #[must_use]
-    pub const fn medium(mut self, value: T) -> Self {
-        self.medium = Some(value);
-        self
-    }
-    /// 覆盖 `Expanded` 档位值。
-    #[must_use]
-    pub const fn expanded(mut self, value: T) -> Self {
-        self.expanded = Some(value);
-        self
-    }
-    /// 覆盖 `Large` 档位值。
-    #[must_use]
-    pub const fn large(mut self, value: T) -> Self {
-        self.large = Some(value);
-        self
-    }
-    /// 覆盖 `XLarge` 档位值。
-    #[must_use]
-    pub const fn xlarge(mut self, value: T) -> Self {
-        self.xlarge = Some(value);
-        self
-    }
-
-    /// 按窗口宽度档位执行移动优先的向下回退解析。
-    #[must_use]
-    pub fn resolve(&self, class: WindowSizeClass) -> T {
-        let chain = [self.medium, self.expanded, self.large, self.xlarge];
-        let upto = match class {
-            WindowSizeClass::Compact => 0,
-            WindowSizeClass::Medium => 1,
-            WindowSizeClass::Expanded => 2,
-            WindowSizeClass::Large => 3,
-            WindowSizeClass::XLarge => 4,
-        };
-        chain[..upto]
-            .iter()
-            .rev()
-            .find_map(|v| *v)
-            .unwrap_or(self.compact)
-    }
-
-    /// 按容器宽度档位解析(`Xs`/`Sm`→`Compact`,`Md`→`Medium`,`Lg`→`Expanded`,`Xl`→`Large`)。
-    #[must_use]
-    pub fn resolve_container(&self, class: ContainerSizeClass) -> T {
-        let w = match class {
-            ContainerSizeClass::Xs | ContainerSizeClass::Sm => WindowSizeClass::Compact,
-            ContainerSizeClass::Md => WindowSizeClass::Medium,
-            ContainerSizeClass::Lg => WindowSizeClass::Expanded,
-            ContainerSizeClass::Xl => WindowSizeClass::Large,
-        };
-        self.resolve(w)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -504,13 +419,5 @@ mod tests {
         assert!((s.eval(1600.0) - 28.0).abs() < 1e-5);
         assert!((s.eval(f32::NAN) - 12.0).abs() < 1e-5);
         assert!((FluidScale::new(10.0, 30.0, 800.0, 800.0).eval(900.0) - 10.0).abs() < 1e-5);
-
-        let cols = ResponsiveValue::uniform(1usize).medium(2).large(4);
-        assert_eq!(cols.resolve(WindowSizeClass::Compact), 1);
-        assert_eq!(cols.resolve(WindowSizeClass::Expanded), 2);
-        assert_eq!(cols.resolve(WindowSizeClass::XLarge), 4);
-        assert_eq!(cols.resolve_container(ContainerSizeClass::Sm), 1);
-        assert_eq!(cols.resolve_container(ContainerSizeClass::Lg), 2);
-        assert_eq!(cols.resolve_container(ContainerSizeClass::Xl), 4);
     }
 }

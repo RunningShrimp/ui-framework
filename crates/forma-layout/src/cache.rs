@@ -20,7 +20,6 @@ pub struct LayoutCacheTable {
     pub(crate) final_layout: NodeTable<Layout>,
     measure: NodeTable<NodeMeasure>,
     cache_hits: Cell<u64>,
-    cache_misses: Cell<u64>,
 }
 
 impl LayoutCacheTable {
@@ -34,12 +33,6 @@ impl LayoutCacheTable {
     #[must_use]
     pub fn final_layout(&self, id: NodeId) -> Option<Layout> {
         self.final_layout.get(id).copied()
-    }
-
-    /// 未取整布局(动画插值、SSIM 对比等需要浮点真值的场合)。
-    #[must_use]
-    pub fn unrounded_layout(&self, id: NodeId) -> Option<Layout> {
-        self.unrounded.get(id).copied()
     }
 
     /// 遍历全部节点的取整布局(零分配、无借用生命周期)。
@@ -77,16 +70,9 @@ impl LayoutCacheTable {
         self.cache_hits.get()
     }
 
-    /// 累计 Taffy 测量缓存未命中次数。
-    #[must_use]
-    pub fn cache_misses(&self) -> u64 {
-        self.cache_misses.get()
-    }
-
-    /// 重置缓存命中/未命中统计计数器。
+    /// 重置缓存命中统计计数器。
     pub fn reset_stats(&mut self) {
         self.cache_hits.set(0);
-        self.cache_misses.set(0);
     }
 
     /// 移除单个节点的全部布局与测量缓存条目(原子卸载用)。
@@ -116,9 +102,6 @@ impl LayoutCacheTable {
             .and_then(|entry| entry.cache.get(known_dimensions, available_space, run_mode));
         if hit.is_some() {
             self.cache_hits.set(self.cache_hits.get().saturating_add(1));
-        } else {
-            self.cache_misses
-                .set(self.cache_misses.get().saturating_add(1));
         }
         hit
     }
@@ -185,7 +168,7 @@ mod tests {
         );
 
         assert!(cache.final_layout(gen_1).is_none());
-        assert!(cache.unrounded_layout(gen_1).is_none());
+        assert!(cache.unrounded.get(gen_1).is_none());
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.unrounded_len(), 1);
         assert_eq!(cache.measure_len(), 1);

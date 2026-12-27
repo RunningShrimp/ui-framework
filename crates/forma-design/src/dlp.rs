@@ -281,19 +281,6 @@ pub enum VisualState {
     Disabled,
 }
 
-impl VisualState {
-    /// 从动作相位映射(Idle 的 `hovered` 由调用方补充)。
-    #[must_use]
-    pub fn from_phase(phase: crate::state::ActionPhase, hovered: bool) -> Self {
-        match phase {
-            crate::state::ActionPhase::Pressed => Self::Pressed,
-            crate::state::ActionPhase::Hovered => Self::Hover,
-            crate::state::ActionPhase::Idle if hovered => Self::Hover,
-            crate::state::ActionPhase::Idle => Self::Rest,
-        }
-    }
-}
-
 /// 焦点外观(DLP 输出;平台适配器据此绘制)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FocusStyle {
@@ -406,7 +393,7 @@ pub struct PackSpec {
     /// 非主/非危险按钮是否用 `elevated` 底色(M3 / 高对比风格)。
     pub secondary_elevated: bool,
     /// 默认控件外观代理。
-    delegate: DefaultStyleDelegate,
+    pub(crate) delegate: DefaultStyleDelegate,
 }
 
 impl PackSpec {
@@ -680,19 +667,13 @@ fn make_spec(
     aliases: &[&str],
     light: Tokens,
     dark: Tokens,
+    radii: CornerRadii,
     focus_kind: FocusKind,
     focus_offset: u16,
     anatomy: Anatomy,
     force_focus_ring: bool,
     secondary_elevated: bool,
 ) -> PackSpec {
-    let r = f32::from(light.corner_radius);
-    let radii = CornerRadii {
-        sm: (r * 0.5).max(3.0),
-        md: r,
-        lg: r + 4.0,
-        pill: 999.0,
-    };
     let focus_style = FocusStyle {
         kind: focus_kind,
         width: light.focus_ring_width,
@@ -749,6 +730,13 @@ const CTRL_CLAMP: Anatomy = Anatomy {
     scroll_physics: ScrollPhysics::Clamp,
 };
 
+// Windows Fluent 2 places primary confirmation on the leading side (OK left, Cancel right).
+const FLUENT_ANATOMY: Anatomy = Anatomy {
+    button_order: ButtonOrder::PrimaryLeading,
+    primary_modifier: PrimaryModifier::Ctrl,
+    scroll_physics: ScrollPhysics::Clamp,
+};
+
 const APPLE_ANATOMY: Anatomy = Anatomy {
     button_order: ButtonOrder::PrimaryTrailing,
     primary_modifier: PrimaryModifier::Cmd,
@@ -766,6 +754,22 @@ const HIGH_CONTRAST_ANATOMY: Anatomy = Anatomy {
     primary_modifier: PrimaryModifier::Ctrl,
     scroll_physics: ScrollPhysics::Clamp,
 };
+
+fn spring_table(spatial: [(u16, u16); 3], effects: [(u16, u16); 3]) -> MotionPhysicsTable {
+    use forma_kernel::{SpringSpec, Springs};
+    MotionPhysicsTable {
+        spatial: Springs {
+            fast: SpringSpec::from_milli(spatial[0].0, spatial[0].1),
+            default: SpringSpec::from_milli(spatial[1].0, spatial[1].1),
+            slow: SpringSpec::from_milli(spatial[2].0, spatial[2].1),
+        },
+        effects: Springs {
+            fast: SpringSpec::from_milli(effects[0].0, effects[0].1),
+            default: SpringSpec::from_milli(effects[1].0, effects[1].1),
+            slow: SpringSpec::from_milli(effects[2].0, effects[2].1),
+        },
+    }
+}
 
 fn default_tokens() -> Tokens {
     Tokens {
@@ -879,17 +883,17 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             xs: 4,
             sm: 8,
             md: 16,
-            lg: 24,
+            lg: 28,
         },
         type_scale: TypeScale {
-            display: 34,
-            headline: 26,
+            display: 36,
+            headline: 24,
             title: 22,
-            body: 14,
-            label: 13,
+            body: 16,
+            label: 14,
             caption: 12,
-            mono: 13,
-            line_height_pct: 140,
+            mono: 14,
+            line_height_pct: 150,
         },
         motion: Motion {
             standard_ms: 200,
@@ -898,7 +902,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
         physics: MotionPhysicsTable::material3_expressive(),
         corner_radius: 20,
         border_width: 1,
-        focus_ring_width: 2,
+        focus_ring_width: 3,
     };
     let hc = high_contrast_tokens();
     let apple_mac = Tokens {
@@ -914,23 +918,30 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             border: [210, 210, 215, 255],
             focus_ring: [0, 122, 255, 255],
         },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 20,
+        },
         type_scale: TypeScale {
-            display: 34,
-            headline: 26,
-            title: 22,
-            body: 15,
-            label: 13,
-            caption: 12,
-            mono: 13,
-            line_height_pct: 140,
+            display: 30,
+            headline: 22,
+            title: 17,
+            body: 13,
+            label: 12,
+            caption: 11,
+            mono: 12,
+            line_height_pct: 135,
         },
         motion: Motion {
             standard_ms: 150,
             emphasized_ms: 220,
         },
         physics: MotionPhysicsTable::liquid_glass(),
-        corner_radius: 12,
-        ..def
+        corner_radius: 10,
+        border_width: 1,
+        focus_ring_width: 3,
     };
     let apple_ios = Tokens {
         spacing: SpacingScale {
@@ -939,6 +950,20 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             md: 16,
             lg: 24,
         },
+        type_scale: TypeScale {
+            display: 34,
+            headline: 28,
+            title: 22,
+            body: 17,
+            label: 15,
+            caption: 12,
+            mono: 14,
+            line_height_pct: 130,
+        },
+        physics: spring_table(
+            [(820, 560), (850, 400), (880, 280)],
+            [(1000, 620), (1000, 440), (1000, 320)],
+        ),
         corner_radius: 14,
         ..apple_mac
     };
@@ -955,13 +980,30 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             border: [224, 224, 224, 255],
             focus_ring: [0, 103, 192, 255],
         },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 16,
+        },
+        type_scale: TypeScale {
+            display: 40,
+            headline: 28,
+            title: 20,
+            body: 14,
+            label: 14,
+            caption: 12,
+            mono: 13,
+            line_height_pct: 143,
+        },
         motion: Motion {
             standard_ms: 150,
             emphasized_ms: 250,
         },
         physics: MotionPhysicsTable::fluent(),
-        corner_radius: 8,
-        ..def
+        corner_radius: 4,
+        border_width: 1,
+        focus_ring_width: 2,
     };
     let gnome = Tokens {
         colors: Colors {
@@ -976,13 +1018,33 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             border: [222, 221, 218, 255],
             focus_ring: [53, 132, 228, 255],
         },
+        spacing: SpacingScale {
+            xs: 6,
+            sm: 6,
+            md: 12,
+            lg: 18,
+        },
+        type_scale: TypeScale {
+            display: 26,
+            headline: 20,
+            title: 16,
+            body: 15,
+            label: 13,
+            caption: 11,
+            mono: 13,
+            line_height_pct: 133,
+        },
         motion: Motion {
             standard_ms: 150,
             emphasized_ms: 220,
         },
-        physics: MotionPhysicsTable::web(),
+        physics: spring_table(
+            [(980, 600), (1000, 420), (1000, 280)],
+            [(1000, 650), (1000, 460), (1000, 320)],
+        ),
         corner_radius: 6,
-        ..def
+        border_width: 1,
+        focus_ring_width: 2,
     };
     let harmony_pc = Tokens {
         colors: Colors {
@@ -997,22 +1059,57 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             border: [224, 224, 226, 255],
             focus_ring: [10, 89, 247, 255],
         },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 14,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            display: 38,
+            headline: 24,
+            title: 18,
+            body: 14,
+            label: 13,
+            caption: 11,
+            mono: 13,
+            line_height_pct: 145,
+        },
         motion: Motion {
             standard_ms: 180,
             emphasized_ms: 260,
         },
-        physics: MotionPhysicsTable::web(),
+        physics: spring_table(
+            [(880, 480), (920, 340), (960, 220)],
+            [(1000, 580), (1000, 400), (1000, 280)],
+        ),
         corner_radius: 12,
-        ..def
+        border_width: 1,
+        focus_ring_width: 2,
     };
     let harmony_mobile = Tokens {
         spacing: SpacingScale {
             xs: 4,
-            sm: 8,
+            sm: 12,
             md: 16,
             lg: 24,
         },
-        corner_radius: 16,
+        type_scale: TypeScale {
+            display: 38,
+            headline: 26,
+            title: 20,
+            body: 16,
+            label: 14,
+            caption: 12,
+            mono: 14,
+            line_height_pct: 140,
+        },
+        physics: spring_table(
+            [(850, 460), (890, 320), (930, 210)],
+            [(1000, 560), (1000, 380), (1000, 260)],
+        ),
+        corner_radius: 18,
+        focus_ring_width: 3,
         ..harmony_pc
     };
     let web = Tokens {
@@ -1028,23 +1125,37 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             border: [229, 231, 235, 255],
             focus_ring: [79, 70, 229, 255],
         },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 32,
+        },
         type_scale: TypeScale {
             display: 32,
             headline: 24,
             title: 20,
             body: 16,
-            label: 13,
+            label: 14,
             caption: 12,
             mono: 13,
-            line_height_pct: 150,
+            line_height_pct: 155,
         },
         motion: Motion {
             standard_ms: 150,
             emphasized_ms: 250,
         },
         physics: MotionPhysicsTable::web(),
-        corner_radius: 6,
-        ..def
+        corner_radius: 8,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+
+    let radii = |sm, md, lg| CornerRadii {
+        sm,
+        md,
+        lg,
+        pill: 999.0,
     };
 
     vec![
@@ -1059,6 +1170,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [39, 39, 42, 255],
                 [63, 63, 70, 255],
             ),
+            radii(4.0, 8.0, 12.0),
             FocusKind::Ring,
             2,
             CTRL_CLAMP,
@@ -1076,6 +1188,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [39, 39, 42, 255],
                 [63, 63, 70, 255],
             ),
+            radii(5.0, 10.0, 14.0),
             FocusKind::Ring,
             2,
             CTRL_CLAMP,
@@ -1093,6 +1206,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [43, 41, 48, 255],
                 [147, 143, 153, 255],
             ),
+            radii(8.0, 20.0, 28.0),
             FocusKind::DoubleRing,
             2,
             ANDROID_ANATOMY,
@@ -1104,6 +1218,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             &["dlp-high-contrast"],
             hc,
             hc,
+            radii(3.0, 4.0, 8.0),
             FocusKind::Ring,
             3,
             HIGH_CONTRAST_ANATOMY,
@@ -1121,8 +1236,9 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [58, 58, 60, 255],
                 [72, 72, 74, 255],
             ),
+            radii(5.0, 10.0, 14.0),
             FocusKind::Glow,
-            2,
+            1,
             APPLE_ANATOMY,
             false,
             false,
@@ -1138,6 +1254,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [44, 44, 46, 255],
                 [56, 56, 58, 255],
             ),
+            radii(8.0, 14.0, 22.0),
             FocusKind::Glow,
             2,
             APPLE_ANATOMY,
@@ -1155,9 +1272,10 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [54, 54, 54, 255],
                 [70, 70, 70, 255],
             ),
+            radii(2.0, 4.0, 8.0),
             FocusKind::DoubleRing,
-            2,
-            CTRL_CLAMP,
+            1,
+            FLUENT_ANATOMY,
             false,
             false,
         ),
@@ -1172,8 +1290,9 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [58, 58, 58, 255],
                 [75, 75, 75, 255],
             ),
+            radii(6.0, 6.0, 12.0),
             FocusKind::Ring,
-            2,
+            1,
             CTRL_CLAMP,
             false,
             false,
@@ -1189,8 +1308,9 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [46, 49, 54, 255],
                 [68, 71, 78, 255],
             ),
+            radii(6.0, 12.0, 20.0),
             FocusKind::Ring,
-            2,
+            3,
             CTRL_CLAMP,
             false,
             false,
@@ -1206,6 +1326,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [36, 38, 42, 255],
                 [64, 66, 72, 255],
             ),
+            radii(10.0, 18.0, 24.0),
             FocusKind::Ring,
             2,
             CTRL_CLAMP,
@@ -1223,6 +1344,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
                 [51, 65, 85, 255],
                 [71, 85, 105, 255],
             ),
+            radii(4.0, 8.0, 12.0),
             FocusKind::Ring,
             2,
             CTRL_CLAMP,
@@ -1657,22 +1779,6 @@ mod tests {
         let spec = DefaultPack.material(SurfaceRole::Elevated, MaterialTier::Solid);
         assert_eq!(spec.tier, MaterialTier::Solid);
         assert_eq!(spec.color, DefaultPack.tokens().colors.elevated);
-    }
-
-    #[test]
-    fn visual_state_maps_from_action_phase() {
-        assert_eq!(
-            VisualState::from_phase(crate::state::ActionPhase::Pressed, false),
-            VisualState::Pressed
-        );
-        assert_eq!(
-            VisualState::from_phase(crate::state::ActionPhase::Idle, true),
-            VisualState::Hover
-        );
-        assert_eq!(
-            VisualState::from_phase(crate::state::ActionPhase::Idle, false),
-            VisualState::Rest
-        );
     }
 
     #[test]

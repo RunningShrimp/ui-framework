@@ -1,10 +1,12 @@
 //! FormaUI 微内核(Phase 0 / M1,M2 前置基建起步)。
 //!
-//! 十二模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
-//! 帧调度状态机([`schedule`])、SoA 分表脏标记([`dirty`])、代际句柄([`id`])、
+//! 十六模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 帧调度状态机([`schedule`])、脏标记位掩码([`dirty`])、代际句柄([`id`])、
 //! 错误分类([`error`])、扩展契约([`extension`])、确定性基元([`determinism`])、
 //! 事件总线三段派发与审批盾([`events`])、无障碍语义树([`accesskit`])、
-//! HITL 审批核销台账([`hitl`])、矢量路径基元([`paint`])。
+//! HITL 审批核销台账([`hitl`])、矢量路径基元([`paint`])、
+//! 统一命令注册表([`command`])、环境作用域([`env`])、节点侧表([`table`])、
+//! 与纯 `core` 对比度数学([`math`])。
 //!
 //! 约束:零外部依赖(仅 `core` + `alloc`;`std` 特性只用于 panic 隔离,
 //! 见 core-engine §6);`unsafe_code = deny`;错误统一 [`FormaError`]。
@@ -25,6 +27,7 @@ pub mod events;
 pub mod extension;
 pub mod hitl;
 pub mod id;
+pub mod math;
 pub mod paint;
 pub mod reactive;
 pub mod schedule;
@@ -33,7 +36,7 @@ pub mod tree;
 
 pub use command::{
     CommandContext, CommandHandler, CommandId, CommandOutcome, CommandRegistry, CommandSpec,
-    CommandSummary, KeyChord,
+    KeyChord,
 };
 pub use dirty::DirtyFlags;
 pub use env::{
@@ -58,16 +61,16 @@ pub use events::{
 };
 pub use extension::{
     AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, AgentToolCall, AgentToolProvider,
-    AgentToolResult, AgentToolSpec, AvailableSpace, BackendKind, BoxShadowSpec, COARSE_MIN_HIT_DP,
-    COLOR_ROLE_COUNT, CapabilityToken, ColorRole, ColorScheme, CommandItem, CommandTree,
-    ContrastMode, DesignLanguagePack, EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP,
-    FOCUS_RING_MIN_CONTRAST, FilePickerRequest, FocusKind, FocusRingSpec, FrameStats,
-    HitlApprovalProof, ImageBuffer, ImageFit, LuminanceStats, MAX_MENU_DEPTH,
-    MAX_PENDING_ACCESSKIT_UPDATES, MotionPhysicsTable, NativeBackdrop, OsShellBridge, Paint,
-    PayloadValue, PickerFuture, PixelBuffer, PlatformIdioms, PointerPrecision, RecordedSceneFrame,
-    Rect, RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier,
-    RoundedClip, SCRIM_ALPHA, SceneItem, Size, SpringSpec, Springs, Stroke, SurfaceRole,
-    WindowChromeSpec, contrast_ratio, require_hitl_approval,
+    AgentToolResult, AgentToolSpec, BackendKind, BoxShadowSpec, COARSE_MIN_HIT_DP,
+    COLOR_ROLE_COUNT, ColorRole, ColorScheme, CommandItem, CommandTree, ContrastMode,
+    DesignLanguagePack, EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST,
+    FilePickerRequest, FocusKind, FocusRingSpec, FrameStats, HitlApprovalProof, ImageBuffer,
+    ImageFit, LuminanceStats, MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES, MotionPhysicsTable,
+    NativeBackdrop, OsShellBridge, Paint, PayloadValue, PickerFuture, PixelBuffer, PlatformIdioms,
+    PointerPrecision, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities,
+    ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA, SceneItem, Size,
+    SpringSpec, Springs, Stroke, SurfaceRole, WindowChromeSpec, contrast_ratio,
+    require_hitl_approval,
 };
 pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};
 

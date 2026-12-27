@@ -268,7 +268,7 @@ mod tests {
             ExpectedRow {
                 platform: Platform::Windows,
                 dlp_id: "dlp-windows-fluent2",
-                button_order: ButtonOrder::PrimaryTrailing,
+                button_order: ButtonOrder::PrimaryLeading,
                 modifier: PrimaryModifier::Ctrl,
                 scroll: ScrollPhysics::Clamp,
                 focus: FocusKind::DoubleRing,

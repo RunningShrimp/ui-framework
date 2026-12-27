@@ -21,8 +21,8 @@ pub use app::{MountedApp, TestApp};
 pub use context::{AgentActionMeta, Binding, MemoHandle, SignalHandle, ViewContext};
 pub use form::{AsyncFieldValidator, FieldBinding, FormController, FormMeta};
 pub use forma_runtime::{
-    CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, DiagnosticRange, DiagnosticSeverity,
-    Insets, Modifier, ModifierOp, RadiusSpec, SizeSpec, SyntaxTheme, ViewModifier,
+    CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, Insets, Modifier, ModifierOp, RadiusSpec,
+    SizeSpec, ViewModifier,
 };
 pub use mount::{
     ActionRef, AgentActionRef, GestureCallbackRef, Mounted, Semantic, active_drag_for_action, bind,
@@ -82,13 +82,13 @@ pub mod prelude {
     };
     pub use super::{
         ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, AsyncFieldValidator, Binding,
-        Button, CallbackEvent, CallbackId, Checkbox, ColorSpecV2, CustomPaint, DiagnosticRange,
-        DiagnosticSeverity, Direction, EdgeInsets, Element, FieldBinding, FormController, FormMeta,
-        GestureCallbackRef, Input, Insets, IntoViews, MemoHandle, Modifier, ModifierExt,
-        ModifierOp, Mounted, OverlaySpec, Radio, RadiusSpec, RichSpan, Semantic, SignalHandle,
-        SizeSpec, SyntaxTheme, Text, TextKind, View, ViewContext, ViewModifier,
-        active_drag_for_action, bind, button, caption, checkbox, column, input, mount, radio, row,
-        scroll, stack, sync_mounted, sync_overlays, sync_semantics, text, title, unmount, update,
+        Button, CallbackEvent, CallbackId, Checkbox, ColorSpecV2, CustomPaint, Direction,
+        EdgeInsets, Element, FieldBinding, FormController, FormMeta, GestureCallbackRef, Input,
+        Insets, IntoViews, MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec,
+        Radio, RadiusSpec, RichSpan, Semantic, SignalHandle, SizeSpec, Text, TextKind, View,
+        ViewContext, ViewModifier, active_drag_for_action, bind, button, caption, checkbox, column,
+        input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text,
+        title, unmount, update,
     };
     pub use forma_kernel::{FormaError, RiskTier, Role};
     pub use forma_runtime::FrameEngine;

@@ -8,6 +8,8 @@ use forma_kernel::{
     Stroke,
 };
 
+use super::font::{BitmapTextStyle, FONT_5X7, measure_bitmap_text, push_bitmap_text};
+use super::pixel::{bytes_per_row, decode_to_rgba, encode_row, pack_rgb565, unpack_rgb565};
 use super::*;
 
 fn px_at(rgba: &[u8], width: u16, x: u16, y: u16) -> [u8; 4] {
@@ -319,123 +321,4 @@ fn bitmap_font_rom_size_measure_and_coalesced_spans() {
         "expected span coalescing, got {}",
         items.len()
     );
-}
-
-#[test]
-fn rotary_and_keypad_mapper_transitions() {
-    let mut mapper = EmbeddedInputMapper::new();
-    assert_eq!(mapper.mode(), EmbeddedInputMode::FocusNavigation);
-    assert_eq!(mapper.on_rotary(RotaryEvent::Cw(0)), None);
-    assert_eq!(mapper.on_rotary(RotaryEvent::Release), None);
-    assert_eq!(
-        mapper.on_rotary(RotaryEvent::Cw(2)),
-        Some(EmbeddedAction::FocusNext)
-    );
-    assert_eq!(
-        mapper.on_rotary(RotaryEvent::Ccw(1)),
-        Some(EmbeddedAction::FocusPrev)
-    );
-    assert_eq!(
-        mapper.on_key(KeypadKey::Down),
-        Some(EmbeddedAction::FocusNext)
-    );
-    assert_eq!(
-        mapper.on_key(KeypadKey::Left),
-        Some(EmbeddedAction::FocusPrev)
-    );
-    assert_eq!(mapper.on_key(KeypadKey::Ok), Some(EmbeddedAction::Activate));
-
-    assert_eq!(
-        mapper.on_rotary(RotaryEvent::LongPress),
-        Some(EmbeddedAction::ToggleAdjustMode)
-    );
-    assert_eq!(mapper.mode(), EmbeddedInputMode::ValueAdjust);
-    assert_eq!(
-        mapper.on_rotary(RotaryEvent::Cw(3)),
-        Some(EmbeddedAction::Increment(3))
-    );
-    assert_eq!(
-        mapper.on_rotary(RotaryEvent::Ccw(2)),
-        Some(EmbeddedAction::Decrement(2))
-    );
-    assert_eq!(
-        mapper.on_key(KeypadKey::Right),
-        Some(EmbeddedAction::Increment(1))
-    );
-    assert_eq!(
-        mapper.on_key(KeypadKey::Up),
-        Some(EmbeddedAction::Decrement(1))
-    );
-    assert_eq!(mapper.on_key(KeypadKey::Back), Some(EmbeddedAction::Cancel));
-    assert_eq!(mapper.mode(), EmbeddedInputMode::FocusNavigation);
-}
-
-#[test]
-fn direct_strip_renderer_skips_rgba_buffer_and_renders_bitmap_font() {
-    let cfg_mono = StripConfig {
-        width: 64,
-        height: 16,
-        strip_height: 8,
-        format: PixelFormat::Mono1Bpp,
-    };
-    let mut mono = DirectStripRenderer::new(cfg_mono);
-    assert_eq!(
-        mono.working_ram_bytes(),
-        bytes_per_strip(64, 8, PixelFormat::Mono1Bpp)
-    );
-    assert_eq!(mono.working_ram_bytes(), 64);
-
-    let cfg_565 = StripConfig {
-        width: 64,
-        height: 16,
-        strip_height: 8,
-        format: PixelFormat::Rgb565Le,
-    };
-    let mut r565 = DirectStripRenderer::new(cfg_565);
-    assert_eq!(
-        r565.working_ram_bytes(),
-        bytes_per_strip(64, 8, PixelFormat::Rgb565Le)
-    );
-    assert_eq!(r565.working_ram_bytes(), 1024);
-
-    let mut items = Vec::new();
-    items.push(SceneItem::RoundedRect {
-        rect: Rect {
-            x: 2.0,
-            y: 2.0,
-            width: 60.0,
-            height: 12.0,
-        },
-        radii: [3.0; 4],
-        fill: Paint::Solid([0, 0, 255, 255]),
-        border: Some(Stroke {
-            width: 1.0,
-            color: [255, 255, 255, 255],
-        }),
-        clip: None,
-    });
-    let (tw, th) = measure_with_font(&BuiltinFont5x7, "OK", 1);
-    assert!(tw > 0 && th == 7);
-    push_with_font(
-        &mut items,
-        &BuiltinFont5x7,
-        8.0,
-        4.0,
-        "OK",
-        1,
-        [255, 255, 255, 255],
-    );
-
-    let mut mono_sink = FramebufferSink::new(64, 16, PixelFormat::Mono1Bpp);
-    let stats = mono
-        .render_items(&items, [0, 0, 0, 255], None, &mut mono_sink)
-        .unwrap();
-    assert_eq!(stats.strips_rendered, 2);
-    assert!(mono_sink.data().iter().any(|&b| b != 0));
-
-    let mut rgb_sink = FramebufferSink::new(64, 16, PixelFormat::Rgb565Le);
-    r565.render_items(&items, [0, 0, 0, 255], None, &mut rgb_sink)
-        .unwrap();
-    let rgba = rgb_sink.decode_rgba();
-    assert_ne!(&rgba[..], vec![0u8; rgba.len()].as_slice());
 }

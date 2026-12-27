@@ -13,10 +13,6 @@ pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
 
-// Zero-dependency `no_std + alloc` embedded strip/line-buffer renderer.
-#[cfg(feature = "embedded")]
-pub mod embedded;
-
 // ADR-011:GPU 后端(Level 0/1 执行体),仅 `gpu` 特性编译。
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -194,7 +190,6 @@ mod cpu_backend {
     pub struct CpuBackend {
         width: u16,
         height: u16,
-        num_threads: u16,
         pixmap: Pixmap,
         scratch: Mutex<CpuScratch>,
         frames: u64,
@@ -203,26 +198,12 @@ mod cpu_backend {
     impl CpuBackend {
         /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
         pub fn new(width: u16, height: u16) -> Self {
-            Self::new_with_threads(width, height, 0)
-        }
-
-        /// 创建指定尺寸与工作线程数的后端。
-        ///
-        /// 当未启用 `parallel` Cargo feature 时忽略 `num_threads` 并回退单线程确定性光栅;
-        /// 启用 `parallel` 时 `num_threads == 0` 仍保持单线程,`> 0` 启用 `vello_cpu` 多线程稀疏条带。
-        pub fn new_with_threads(width: u16, height: u16, num_threads: u16) -> Self {
-            let effective_threads = if cfg!(feature = "parallel") {
-                num_threads
-            } else {
-                0
-            };
             Self {
                 width,
                 height,
-                num_threads: effective_threads,
                 pixmap: Pixmap::new(width, height),
                 scratch: Mutex::new(CpuScratch {
-                    ctx: make_render_context(width, height, effective_threads),
+                    ctx: make_render_context(width, height, 0),
                     resources: Resources::new(),
                     damage_ctx: None,
                     damage_pixmap: None,
@@ -241,7 +222,7 @@ mod cpu_backend {
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            scratch.ctx = make_render_context(width, height, self.num_threads);
+            scratch.ctx = make_render_context(width, height, 0);
             scratch.damage_ctx = None;
             scratch.damage_pixmap = None;
         }
@@ -626,7 +607,7 @@ mod cpu_backend {
                         });
                         c
                     }
-                    None => d_ctx.insert(make_render_context(rw, rh, self.num_threads)),
+                    None => d_ctx.insert(make_render_context(rw, rh, 0)),
                 };
                 ctx.set_transform(Affine::translate((
                     -f64::from(x0 as u32),
@@ -1148,15 +1129,9 @@ mod cpu_backend {
     #[must_use]
     pub fn gpu_env_requested() -> bool {
         match std::env::var("FORMA_GPU") {
-            Ok(v) => parse_gpu_flag(&v),
+            Ok(v) => v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true"),
             Err(_) => false,
         }
-    }
-
-    /// `FORMA_GPU` 值解析(纯函数):`1`/`true`(大小写不敏感)为真,其余为假。
-    #[must_use]
-    pub fn parse_gpu_flag(value: &str) -> bool {
-        value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
     }
 
     /// 后端工厂(ADR-011 M4):`prefer_gpu` 且探针可用时尝试 GPU 后端,
@@ -2037,11 +2012,23 @@ mod cpu_backend {
                 items,
             };
 
-            let mut single = CpuBackend::new_with_threads(320, 240, 0);
+            let mut single = CpuBackend::new(320, 240);
             single.submit_frame(&frame).unwrap();
             let want = single.readback_rgba(None).unwrap();
 
-            let mut parallel = CpuBackend::new_with_threads(320, 240, 4);
+            let mut parallel = CpuBackend {
+                width: 320,
+                height: 240,
+                pixmap: Pixmap::new(320, 240),
+                scratch: Mutex::new(CpuScratch {
+                    ctx: make_render_context(320, 240, 4),
+                    resources: Resources::new(),
+                    damage_ctx: None,
+                    damage_pixmap: None,
+                    image_cache: ImageSourceCache::default(),
+                }),
+                frames: 0,
+            };
             parallel.submit_frame(&frame).unwrap();
             let got = parallel.readback_rgba(None).unwrap();
             assert_eq!(got, want, "parallel 模式输出必须与单线程逐字节一致");
@@ -2182,6 +2169,4 @@ mod cpu_backend {
 #[cfg(all(feature = "vello-cpu", feature = "png"))]
 pub use cpu_backend::encode_png;
 #[cfg(feature = "vello-cpu")]
-pub use cpu_backend::{
-    CpuBackend, gpu_env_requested, make_backend, make_backend_named, parse_gpu_flag,
-};
+pub use cpu_backend::{CpuBackend, gpu_env_requested, make_backend, make_backend_named};

@@ -18,15 +18,21 @@ use forma_design::{
     ColorScheme, ContainerSizeClass, DesignLanguagePack, FluidScale, SafeAreaInsets,
     ViewportMetrics,
 };
-use forma_kernel::{AdaptiveEnvironment, FormaError, PixelBuffer, ReactiveGraph, Role, Stroke};
+use forma_kernel::{
+    AdaptiveEnvironment, ColorRole, FormaError, PixelBuffer, ReactiveGraph, Role, Stroke,
+};
 use forma_layout::Size;
 use forma_render::{CpuBackend, encode_png};
-use forma_runtime::{DiagnosticRange, DiagnosticSeverity, FrameEngine, SyntaxTheme};
+use forma_runtime::FrameEngine;
 use forma_rust_dsl::prelude::{
     AdaptiveShell, CodeView, ContainerQueryBox, Direction, EdgeInsets, Element, ResponsiveGrid,
-    SyntaxLang, Text, View, mount, sync_semantics,
+    RichSpan, SyntaxLang, Text, TextKind, View, mount, sync_semantics,
 };
 use forma_rust_dsl::{Align, Justify};
+use forma_syntax::{
+    DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, SyntaxTheme,
+    TokenKind, find_matching_bracket_for_lang,
+};
 
 const OUT_DIR: &str = "/tmp/forma-wave10-gallery";
 
@@ -348,14 +354,59 @@ fn build_ide_view() -> Result<View, FormaError> {
             .push(Text::caption("Highlighted across view").color(fg_muted)),
     );
 
+    let lines: Vec<String> = RUST_SAMPLE.lines().map(ToOwned::to_owned).collect();
+    let mut highlighter = IncrementalHighlighter::new(HighlightLang::Rust);
+    highlighter.set_document(HighlightLang::Rust, lines.clone());
+    let bracket =
+        find_matching_bracket_for_lang(HighlightLang::Rust, &lines, cursor_pos.0, brace_col);
+    let caption_size = TextKind::Caption.style().0;
+    let highlighted_lines: Vec<Vec<RichSpan>> = (0..lines.len())
+        .map(|idx| {
+            highlighter
+                .line_spans(
+                    idx,
+                    caption_size,
+                    SyntaxTheme::DarkPlus,
+                    &diagnostics,
+                    "span",
+                    bracket,
+                )
+                .into_iter()
+                .map(|s| RichSpan {
+                    start: s.start,
+                    end: s.end,
+                    weight: s.weight,
+                    size: s.size,
+                    color: s.color,
+                    italic: s.italic,
+                    underline: s.underline,
+                    background: s.background,
+                })
+                .collect()
+        })
+        .collect();
+    let line_diagnostics = diagnostics
+        .iter()
+        .map(|d| {
+            let role = match d.severity {
+                DiagnosticSeverity::Error => ColorRole::Danger,
+                DiagnosticSeverity::Warning => ColorRole::Warning,
+                DiagnosticSeverity::Info => ColorRole::Info,
+            };
+            (d.line, role)
+        })
+        .collect();
+
     let code_view = CodeView::new("IDE Rust Editor", RUST_SAMPLE)
         .language(SyntaxLang::Rust)
-        .theme(SyntaxTheme::DarkPlus)
         .line_numbers(true)
         .active_line(Some(active_line))
-        .search_query("span")
-        .cursor(cursor_pos.0, brace_col)
-        .diagnostics(diagnostics);
+        .highlighted_lines(highlighted_lines)
+        .line_diagnostics(line_diagnostics)
+        .background(SyntaxTheme::DarkPlus.editor_bg())
+        .active_line_bg(SyntaxTheme::DarkPlus.active_line_bg())
+        .gutter_color(SyntaxTheme::DarkPlus.gutter_fg())
+        .text_color(SyntaxTheme::DarkPlus.style_for(TokenKind::Plain).color);
 
     let editor_pane = Element::new(Role::Generic, "Editor Pane")
         .direction(Direction::Column)

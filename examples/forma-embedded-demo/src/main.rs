@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use forma_kernel::SceneItem;
-use forma_render::embedded::{
+use forma_render_embedded::{
     FramebufferSink, PixelFormat, StripConfig, StripRenderStats, StripRenderer,
 };
 

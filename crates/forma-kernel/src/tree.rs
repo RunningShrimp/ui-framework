@@ -1,4 +1,4 @@
-//! SoA 保留节点树:代际槽 + 兄弟链表(规范 §4.3)。
+//! 代际槽保留节点树:代际槽 + 双向兄弟链表(规范 §4.3)。
 //!
 //! M1 落拓扑与脏标记分表;布局几何/渲染层/语义分表随 M2 对应 crate 落地。
 //! 森林模型:允许并存多棵树,唯一根包装由 UI 层在 M2 提供。
@@ -40,7 +40,7 @@ struct Slot {
     row: Option<NodeRow>,
 }
 
-/// SoA 保留节点树(拓扑 + 脏标记)。
+/// 代际槽保留节点树(拓扑 + 脏标记)。
 ///
 /// 复杂度:插入/摘除 O(k)(k = 定位插入时的走链步数),子树回收 O(子树规模),
 /// 脏标记上行 O(树高,含首次剪枝)。
@@ -158,19 +158,26 @@ impl NodeArena {
         parent: NodeId,
         mut is_semantic: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<NodeId>, FormaError> {
-        let _ = self.row(parent)?;
+        let first = self.row(parent)?.first_child;
         let mut out = Vec::new();
-        // 逆序入栈再弹栈 = 左右顺序;与紧凑投影此前的遍历一致。
-        let mut stack = self.children_raw(parent);
-        stack.reverse();
-        while let Some(child) = stack.pop() {
-            if is_semantic(child) {
-                out.push(child);
-                continue;
+        let mut stack = Vec::new();
+        let mut cur = first;
+        while let Some(node) = cur {
+            if is_semantic(node) {
+                out.push(node);
+                cur = self.next_sibling_raw(node);
+            } else if let Some(child_first) = self.row(node).ok().and_then(|r| r.first_child) {
+                // Save wrapper's next sibling to resume after descending into its children.
+                if let Some(next) = self.next_sibling_raw(node) {
+                    stack.push(next);
+                }
+                cur = Some(child_first);
+            } else {
+                cur = self.next_sibling_raw(node);
             }
-            let mut wrapped = self.children_raw(child);
-            wrapped.reverse();
-            stack.extend(wrapped);
+            if cur.is_none() {
+                cur = stack.pop();
+            }
         }
         Ok(out)
     }
@@ -650,7 +657,12 @@ mod tests {
         arena
             .propagate_dirty(leaf, DirtyFlags::TRANSFORM_ONLY)
             .unwrap();
-        assert!(arena.flags(leaf).unwrap().transform_only());
+        assert!(
+            arena
+                .flags(leaf)
+                .unwrap()
+                .intersects(DirtyFlags::TRANSFORM_ONLY)
+        );
         let root_flags = arena.flags(root).unwrap();
         assert!(root_flags.contains(DirtyFlags::SUBTREE_DIRTY));
         assert!(!root_flags.needs_layout(), "TRANSFORM_ONLY 不得上行布局位");
@@ -690,6 +702,31 @@ mod tests {
             .semantic_children(root, |node| semantic.contains(&node))
             .unwrap();
         assert_eq!(children, vec![a, w1, w2, b]);
+    }
+
+    #[test]
+    fn semantic_children_handles_nested_and_empty_wrappers() {
+        // root -> [empty_wrap, outer -> (inner -> (x), y), z]
+        let mut arena = NodeArena::new();
+        let root = arena.create_node();
+        let empty_wrap = arena.create_node();
+        let outer = arena.create_node();
+        let inner = arena.create_node();
+        let x = arena.create_node();
+        let y = arena.create_node();
+        let z = arena.create_node();
+        for node in [empty_wrap, outer, z] {
+            arena.insert_child(root, node, InsertPos::Append).unwrap();
+        }
+        for node in [inner, y] {
+            arena.insert_child(outer, node, InsertPos::Append).unwrap();
+        }
+        arena.insert_child(inner, x, InsertPos::Append).unwrap();
+        let semantic = [x, y, z];
+        let children = arena
+            .semantic_children(root, |node| semantic.contains(&node))
+            .unwrap();
+        assert_eq!(children, vec![x, y, z]);
     }
 
     #[test]

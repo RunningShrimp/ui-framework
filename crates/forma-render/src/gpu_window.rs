@@ -25,27 +25,10 @@ pub struct GpuSurfaceSource {
     pub calayer_ptr: u64,
 }
 
-/// `map_async` 异步回调共享槽位(`Send + Sync`,避免在呈现热路径阻塞等待)。
-type TimestampMapSlot =
-    std::sync::Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
-
-/// M8b/SPEC-03-R1.3 #3: 时间戳查询资源(独立 16 字节 resolve 与 readback 缓冲)。
-struct TimestampResources {
-    set: wgpu::QuerySet,
-    resolve: wgpu::Buffer,
-    readback: wgpu::Buffer,
-    /// 非阻塞回读挂起状态;挂起期间禁止向 `readback` 发起新的拷贝。
-    pending_readback: bool,
-    /// `map_async` 异步回调槽位。
-    map_result: Option<TimestampMapSlot>,
-}
-
 /// 真窗口 GPU 呈现后端(Level 0/1 的窗口执行体)。
 pub struct GpuWindowBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// M7d:保留适配器供 Device Lost 自愈重建(§6.2 RebuildDevice)。
-    adapter: wgpu::Adapter,
     renderer: std::sync::Mutex<vello::Renderer>,
     scene: vello::Scene,
     surface: wgpu::Surface<'static>,
@@ -54,26 +37,14 @@ pub struct GpuWindowBackend {
     offscreen: Option<wgpu::Texture>,
     /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
     damage_offscreen: Option<wgpu::Texture>,
-    /// 持久纹理显存水位(M7a):当前仅持久离屏一张。
-    persistent_texture_bytes: u64,
-    /// M8b:时间戳查询资源(支持时 Some,2 个查询点:帧前后)。
-    timestamp: Option<TimestampResources>,
-    /// §6.2 自愈降级标记(M7b):Lost/OutOfMemory 后置位,调用方回 CPU 阶梯。
-    degraded: bool,
 }
 
-/// M8b/M7d 共用:按适配器能力协商设备。第三位 = 时间戳支持与否。
-fn request_device_pair(
-    adapter: &wgpu::Adapter,
-) -> Result<(wgpu::Device, wgpu::Queue, bool), FormaError> {
-    let timestamp_supported = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+/// 按默认能力请求设备与队列。
+#[cfg(target_vendor = "apple")]
+fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), FormaError> {
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("forma-gpu-window"),
-        required_features: if timestamp_supported {
-            wgpu::Features::TIMESTAMP_QUERY
-        } else {
-            wgpu::Features::empty()
-        },
+        required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::default(),
@@ -82,71 +53,7 @@ fn request_device_pair(
     .map_err(|e| FormaError::CapabilityDenied {
         extension: String::from("render-gpu-window"),
         reason: format!("device request failed: {e}"),
-    })?;
-    Ok((device, queue, timestamp_supported))
-}
-
-/// M8b/SPEC-03-R1.3 #3: 分配 16 字节 `QUERY_RESOLVE | COPY_SRC` 解析缓冲与独立
-/// 16 字节 `COPY_DST | MAP_READ` 回读暂存缓冲(不支持时间戳时返回 `None`)。
-fn timestamp_resources(
-    device: &wgpu::Device,
-    timestamp_supported: bool,
-) -> Option<TimestampResources> {
-    timestamp_supported.then(|| {
-        let set = device.create_query_set(&wgpu::QuerySetDescriptor {
-            label: Some("forma-gpu-frame-ts"),
-            ty: wgpu::QueryType::Timestamp,
-            count: 2,
-        });
-        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forma-gpu-frame-ts-resolve"),
-            size: 16,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("forma-gpu-frame-ts-readback"),
-            size: 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        TimestampResources {
-            set,
-            resolve,
-            readback,
-            pending_readback: false,
-            map_result: None,
-        }
     })
-}
-
-/// 解析两个小端 u64 时间戳并计算差值 `ts1.saturating_sub(ts0)`。
-#[must_use]
-pub(crate) fn compute_timestamp_delta_ticks(bytes: &[u8]) -> Option<u64> {
-    if bytes.len() < 16 {
-        return None;
-    }
-    let mut b0 = [0u8; 8];
-    let mut b1 = [0u8; 8];
-    b0.copy_from_slice(&bytes[0..8]);
-    b1.copy_from_slice(&bytes[8..16]);
-    let ts0 = u64::from_le_bytes(b0);
-    let ts1 = u64::from_le_bytes(b1);
-    Some(ts1.saturating_sub(ts0))
-}
-
-/// 根据异步 `map_async` 状态决定是否完成回读(无 GPU 可测)。
-///
-/// 返回 `(done, delta_ticks)`:`done == false` 表示仍在途,调用方须保留挂起态且不得 `unmap`。
-fn resolve_timestamp_poll(
-    result: Option<Result<(), wgpu::BufferAsyncError>>,
-    read_delta: impl FnOnce() -> Option<u64>,
-) -> (bool, Option<u64>) {
-    match result {
-        None => (false, None),
-        Some(Ok(())) => (true, read_delta()),
-        Some(Err(_)) => (true, None),
-    }
 }
 
 /// 计算单条脏区的夹取拷贝矩形 `(x, y, rw, rh)`(SPEC-03-R1.3 #1)。
@@ -190,41 +97,6 @@ pub(crate) fn clipped_damage(
         .iter()
         .filter_map(|&r| damage_copy_origins(r, width, height))
         .collect()
-}
-
-/// 单张 RGBA8 纹理的字节数(u64 饱和运算,M7a 显存水位口径)。
-#[must_use]
-pub fn texture_bytes(width: u32, height: u32) -> u64 {
-    u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(4)
-}
-
-/// 取帧结果的 §6.2 恢复分类(M7b,wgpu 29 `CurrentSurfaceTexture` 口径):
-/// Outdated 重配置重试一次;Timeout/Occluded/Validation 跳帧重试;Lost 标降级交上层回 CPU 阶梯(core-engine §6.2 自愈段)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SurfaceRecovery {
-    /// 重配置交换链后可继续(Outdated:尺寸/模式变化)。
-    Reconfigure,
-    /// 瞬态跳帧后重试(Timeout/Occluded/Validation),无需任何恢复动作。
-    SkipFrame,
-    /// 重建设备级资源,当前实现标降级回 CPU 阶梯。
-    RebuildDevice,
-}
-
-/// 按 §6.2 决策表分类取帧结果。
-#[must_use]
-pub fn surface_recovery(result: &wgpu::CurrentSurfaceTexture) -> SurfaceRecovery {
-    match result {
-        wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => {
-            SurfaceRecovery::SkipFrame
-        }
-        wgpu::CurrentSurfaceTexture::Timeout
-        | wgpu::CurrentSurfaceTexture::Occluded
-        | wgpu::CurrentSurfaceTexture::Validation => SurfaceRecovery::SkipFrame,
-        wgpu::CurrentSurfaceTexture::Outdated => SurfaceRecovery::Reconfigure,
-        wgpu::CurrentSurfaceTexture::Lost => SurfaceRecovery::RebuildDevice,
-    }
 }
 
 /// 多矩形并集包围盒(M6b);空表返回 `None`。
@@ -316,8 +188,7 @@ impl GpuWindowBackend {
             extension: String::from("render-gpu-window"),
             reason: format!("adapter request failed: {e}"),
         })?;
-        // M8b:适配器支持时才请求时间戳查询,不支持如实降级(gpu_time_ns = 0)。
-        let (device, queue, timestamp_supported) = request_device_pair(&adapter)?;
+        let (device, queue) = request_device_pair(&adapter)?;
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -351,89 +222,33 @@ impl GpuWindowBackend {
             &device,
             "render-gpu-window",
         )?);
-        let timestamp = timestamp_resources(&device, timestamp_supported);
         Ok(Self {
             device,
             queue,
-            adapter,
             renderer,
             scene: vello::Scene::new(),
             surface,
             config,
             offscreen: None,
             damage_offscreen: None,
-            persistent_texture_bytes: 0,
-            degraded: false,
-            timestamp,
         })
     }
 
-    /// 把 CPU 位图上传为 GPU 纹理并呈现到窗口(M5c §2)。
-    ///
-    /// # Errors
-    /// 取帧(§6.2 自愈,M7b):Outdated/Timeout 重配置后重试一次;其余置降级标记
-    /// 并返回 `FormaError`(调用方应回 CPU 阶梯)。
+    /// 取帧:Outdated 重配置后重试一次;其余错误返回 `FormaError`(调用方回 CPU 阶梯)。
     fn acquire_presentable(&mut self) -> Result<wgpu::SurfaceTexture, FormaError> {
         let mut attempt = self.surface.get_current_texture();
-        if surface_recovery(&attempt) == SurfaceRecovery::Reconfigure {
+        if matches!(attempt, wgpu::CurrentSurfaceTexture::Outdated) {
             self.surface.configure(&self.device, &self.config);
             attempt = self.surface.get_current_texture();
         }
         match attempt {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Ok(t),
-            other => {
-                if surface_recovery(&other) == SurfaceRecovery::RebuildDevice {
-                    self.degraded = true;
-                }
-                Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("acquire failed: {other:?}"),
-                })
-            }
+            other => Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: format!("acquire failed: {other:?}"),
+            }),
         }
-    }
-
-    /// §6.2 自愈降级标记(M7b):置位后调用方应切换 CPU 阶梯。
-    #[must_use]
-    pub fn is_degraded(&self) -> bool {
-        self.degraded
-    }
-
-    /// §6.2 自愈 RebuildDevice(M7d):从保留的适配器重请求设备,重建渲染器/
-    /// 时间戳资源并重配置表面,复位降级标记。失败时保持降级并返回错误,
-    /// 调用方应切 CPU 阶梯(ladder::decide 的 RebuildDevice 分支)。
-    ///
-    /// # Errors
-    /// 设备重请求失败(适配器不可用等)时返回 `CapabilityDenied`。
-    pub fn rebuild_device(&mut self) -> Result<(), FormaError> {
-        let (device, queue, timestamp_supported) = match request_device_pair(&self.adapter) {
-            Ok(pair) => pair,
-            Err(err) => {
-                // M-9c:重建失败消费固定降级决策,原因并入返回错误供宿主切
-                // CPU 阶梯(PHASE-8 §2.4;ladder::decide 生产消费点)。
-                let decision = crate::ladder::device_lost_fallback();
-                return Err(FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu-window"),
-                    reason: format!("rebuild failed: {err:?}; ladder: {:?}", decision.reasons),
-                });
-            }
-        };
-        self.device = device;
-        self.queue = queue;
-        self.surface.configure(&self.device, &self.config);
-        // vello Renderer 绑定旧 device,整只换新;离屏纹理随旧设备失效即弃。
-        let renderer = crate::common::init_vello_renderer(&self.device, "render-gpu-window")?;
-        let _ = std::mem::replace(
-            &mut *self.renderer.lock().unwrap_or_else(|p| p.into_inner()),
-            renderer,
-        );
-        self.timestamp = timestamp_resources(&self.device, timestamp_supported);
-        self.offscreen = None;
-        self.damage_offscreen = None;
-        self.persistent_texture_bytes = 0;
-        self.degraded = false;
-        Ok(())
     }
 
     /// 位图尺寸与表面配置不符 / 取帧失败时返回 `FormaError`。
@@ -511,8 +326,6 @@ impl GpuWindowBackend {
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         use vello::peniko::Color;
 
-        // 先非阻塞收割上一帧挂起的时间戳回读,避免向仍在映射中的 readback 缓冲拷贝。
-        let prev_gpu_time_ns = self.read_timestamp_ns();
         let start = std::time::Instant::now();
         self.scene.reset();
         let draw_calls = super::gpu::encode_items(&mut self.scene, &frame.items);
@@ -522,7 +335,6 @@ impl GpuWindowBackend {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
             _ => {
                 let t = create_offscreen(&self.device, w, h);
-                self.persistent_texture_bytes = texture_bytes(w, h);
                 self.offscreen = Some(t.clone());
                 t
             }
@@ -558,148 +370,24 @@ impl GpuWindowBackend {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-blit"),
             });
-        // M8b/SPEC-03-R1.3 #3 & #4: 时间戳夹住 present 拷贝;
-        // 单层 2D RenderPass 设置 multiview_mask: None。
-        // 仅在无挂起回读时写入 readback 缓冲,避免 wgpu 映射冲突校验错误。
-        let ts_pair = self.timestamp.as_ref().and_then(|ts| {
-            (!ts.pending_readback)
-                .then(|| (ts.set.clone(), ts.resolve.clone(), ts.readback.clone()))
-        });
-        let submitted_ts = ts_pair.is_some();
-        if let Some((set, resolve, rb)) = ts_pair {
-            let view0 = frame_tex
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass0 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forma-gpu-ts-open"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view0,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass0.write_timestamp(&set, 0);
-            drop(pass0);
-            encoder.copy_texture_to_texture(
-                texture.as_image_copy(),
-                frame_tex.texture.as_image_copy(),
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let view1 = frame_tex
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass1 = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forma-gpu-ts-close"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view1,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass1.write_timestamp(&set, 1);
-            drop(pass1);
-            encoder.resolve_query_set(&set, 0..2, &resolve, 0);
-            encoder.copy_buffer_to_buffer(&resolve, 0, &rb, 0, 16);
-        } else {
-            encoder.copy_texture_to_texture(
-                texture.as_image_copy(),
-                frame_tex.texture.as_image_copy(),
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        encoder.copy_texture_to_texture(
+            texture.as_image_copy(),
+            frame_tex.texture.as_image_copy(),
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
         self.queue.submit([encoder.finish()]);
         frame_tex.present();
-        let gpu_time_ns = if submitted_ts {
-            self.begin_timestamp_readback();
-            prev_gpu_time_ns.or_else(|| self.read_timestamp_ns())
-        } else {
-            prev_gpu_time_ns
-        }
-        .unwrap_or(0);
         Ok(forma_kernel::FrameStats {
             raster_time_ns: u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
             draw_calls,
-            gpu_time_ns,
+            gpu_time_ns: 0,
         })
     }
 
-    /// 发起非阻塞时间戳回读(若已有在途回读则跳过)。
-    fn begin_timestamp_readback(&mut self) {
-        let Some(ts) = self.timestamp.as_mut() else {
-            return;
-        };
-        if ts.pending_readback {
-            return;
-        }
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let slot_cb = std::sync::Arc::clone(&slot);
-        ts.readback
-            .slice(..16)
-            .map_async(wgpu::MapMode::Read, move |r| {
-                *slot_cb
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
-            });
-        ts.pending_readback = true;
-        ts.map_result = Some(slot);
-    }
-
-    /// 非阻塞读取最近一次已就绪的时间戳并换算纳秒差(M8b/SPEC-03-R1.3 #3)。
-    ///
-    /// 使用 `PollType::Poll` 推进回调;仍在途则返回 `None`,不在 `present_frame` 中阻塞等待。
-    fn read_timestamp_ns(&mut self) -> Option<u64> {
-        let ts = self.timestamp.as_mut()?;
-        if !ts.pending_readback {
-            return None;
-        }
-        let _poll_status = self.device.poll(wgpu::PollType::Poll);
-        let result = ts.map_result.as_ref().and_then(|slot| {
-            slot.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-        });
-        let should_unmap = matches!(result, Some(Ok(())));
-        let (done, delta) = resolve_timestamp_poll(result, || {
-            let data = ts.readback.get_mapped_range(..16);
-            compute_timestamp_delta_ticks(&data)
-        });
-        if !done {
-            return None;
-        }
-        if should_unmap {
-            ts.readback.unmap();
-        }
-        ts.pending_readback = false;
-        ts.map_result = None;
-        let period = f64::from(self.queue.get_timestamp_period());
-        delta.map(|ticks| ((ticks as f64) * period) as u64)
-    }
-
-    /// 窗口尺寸变化时重建 surface 配置。
     /// 场景帧增量渲染(M6b):并集包围盒内重绘,持久离屏只更新脏区。
     ///
     /// 离屏缺失(首帧即增量)退化为整帧 [`Self::present_frame`];空脏区
@@ -815,34 +503,19 @@ impl GpuWindowBackend {
         })
     }
 
-    /// 持久纹理显存水位(M7a;当前口径 = 持久离屏一张,RGBA8)。
-    #[must_use]
-    pub fn approx_texture_bytes(&self) -> u64 {
-        self.persistent_texture_bytes
-    }
-
-    /// 交换链显存估算(M7c):RGBA8 × 当前尺寸 × `desired_maximum_frame_latency`
-    /// 张在途帧(wgpu 侧真实分配不暴露,此为诊断口径,标注 estimate)。
-    #[must_use]
-    pub fn approx_swapchain_bytes(&self) -> u64 {
-        swapchain_bytes(
-            self.config.width,
-            self.config.height,
-            u64::from(self.config.desired_maximum_frame_latency),
-        )
-    }
-
-    /// GPU 显存总水位(M7c)= 持久离屏 + 交换链估算(M7a 口径扩展)。
+    /// GPU 显存总水位(估算口径)= 持久离屏 + 交换链(`desired_maximum_frame_latency` 帧 RGBA8)。
     #[must_use]
     pub fn gpu_memory_bytes(&self) -> Option<u64> {
-        Some(self.approx_total_gpu_bytes())
-    }
-
-    /// 估算总计(M7a/M7c):持久离屏 + 交换链(estimate 口径,诊断透出标注)。
-    #[must_use]
-    pub fn approx_total_gpu_bytes(&self) -> u64 {
-        self.approx_texture_bytes()
-            .saturating_add(self.approx_swapchain_bytes())
+        let tex = self.offscreen.as_ref().map_or(0u64, |t| {
+            u64::from(t.width())
+                .saturating_mul(u64::from(t.height()))
+                .saturating_mul(4)
+        });
+        let swap = u64::from(self.config.width)
+            .saturating_mul(u64::from(self.config.height))
+            .saturating_mul(4)
+            .saturating_mul(u64::from(self.config.desired_maximum_frame_latency));
+        Some(tex.saturating_add(swap))
     }
 
     /// 重配置交换链尺寸并失效持久离屏(M6b)。
@@ -852,14 +525,7 @@ impl GpuWindowBackend {
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
         self.damage_offscreen = None;
-        self.persistent_texture_bytes = 0;
     }
-}
-
-/// 交换链显存估算(M7c):单帧 RGBA8 位深 × 在途帧数,饱和运算。
-#[must_use]
-pub fn swapchain_bytes(width: u32, height: u32, frames: u64) -> u64 {
-    texture_bytes(width, height).saturating_mul(frames)
 }
 
 /// 把 RGBA8 位图上传为 `Rgba8Unorm` 纹理(M5c §2;尺寸不符返回
@@ -988,7 +654,7 @@ pub(crate) fn upload_bitmap(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::{clipped_damage, swapchain_bytes, texture_bytes};
+    use super::clipped_damage;
 
     #[test]
     fn bitmap_upload_rejects_dimension_mismatch_without_device() {
@@ -1071,45 +737,6 @@ mod tests {
         );
     }
 
-    /// §6.2 决策表:Outdated 重配置,瞬态跳帧,Lost 重建(降级)。
-    #[test]
-    fn swapchain_estimate_scales_with_frame_latency() {
-        // M7c:交换链估算 = 单帧 × 在途帧数,且饱和不溢出。
-        assert_eq!(swapchain_bytes(800, 600, 2), texture_bytes(800, 600) * 2);
-        assert_eq!(swapchain_bytes(u32::MAX, u32::MAX, u64::MAX), u64::MAX);
-    }
-
-    #[test]
-    fn surface_recovery_follows_ladder_table() {
-        use wgpu::CurrentSurfaceTexture;
-        assert_eq!(
-            super::surface_recovery(&CurrentSurfaceTexture::Outdated),
-            super::SurfaceRecovery::Reconfigure
-        );
-        for transient in [
-            CurrentSurfaceTexture::Timeout,
-            CurrentSurfaceTexture::Occluded,
-            CurrentSurfaceTexture::Validation,
-        ] {
-            assert_eq!(
-                super::surface_recovery(&transient),
-                super::SurfaceRecovery::SkipFrame
-            );
-        }
-        assert_eq!(
-            super::surface_recovery(&CurrentSurfaceTexture::Lost),
-            super::SurfaceRecovery::RebuildDevice
-        );
-    }
-
-    /// 显存水位口径:宽高乘 4 字节,零尺寸为零。
-    #[test]
-    fn texture_bytes_matches_rgba8_stride() {
-        assert_eq!(super::texture_bytes(0, 0), 0);
-        assert_eq!(super::texture_bytes(4, 4), 64);
-        assert_eq!(super::texture_bytes(1_024, 768), 1_024 * 768 * 4);
-    }
-
     /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
     #[test]
     fn clipped_damage_rounds_and_clamps_to_frame() {
@@ -1161,51 +788,6 @@ mod tests {
             super::damage_copy_origins(r(0.0, 0.0, 0.0, 10.0), 100, 100),
             None
         );
-    }
-
-    #[test]
-    fn timestamp_delta_computes_ts1_minus_ts0_saturating() {
-        let mut buf = [0u8; 16];
-        buf[0..8].copy_from_slice(&1_000u64.to_le_bytes());
-        buf[8..16].copy_from_slice(&2_500u64.to_le_bytes());
-        assert_eq!(super::compute_timestamp_delta_ticks(&buf), Some(1_500));
-        // 若 ts1 < ts0 应饱和归零,不下溢。
-        buf[0..8].copy_from_slice(&3_000u64.to_le_bytes());
-        buf[8..16].copy_from_slice(&2_000u64.to_le_bytes());
-        assert_eq!(super::compute_timestamp_delta_ticks(&buf), Some(0));
-        // 短缓冲安全返回 None。
-        assert_eq!(super::compute_timestamp_delta_ticks(&buf[..8]), None);
-    }
-
-    #[test]
-    fn resolve_timestamp_poll_defers_while_pending_and_skips_read_on_error() {
-        // 仍在途:不得读取映射区,保持挂起。
-        let mut called = false;
-        assert_eq!(
-            super::resolve_timestamp_poll(None, || {
-                called = true;
-                Some(42)
-            }),
-            (false, None)
-        );
-        assert!(!called);
-
-        // 完成且成功:读取并返回结果。
-        assert_eq!(
-            super::resolve_timestamp_poll(Some(Ok(())), || Some(77)),
-            (true, Some(77))
-        );
-
-        // 完成但出错:清理挂起态,不读取映射区。
-        let mut err_called = false;
-        assert_eq!(
-            super::resolve_timestamp_poll(Some(Err(wgpu::BufferAsyncError)), || {
-                err_called = true;
-                Some(99)
-            }),
-            (true, None)
-        );
-        assert!(!err_called);
     }
 
     fn upload_bitmap_stub_probe(

@@ -98,22 +98,10 @@ impl DirtyFlags {
         self.intersects(Self::PAINT)
     }
 
-    /// 是否含变换级变更位(TRANSFORM_ONLY 零重排快路径判定)。
-    #[must_use]
-    pub const fn transform_only(self) -> bool {
-        self.intersects(Self::TRANSFORM_ONLY)
-    }
-
     /// 按给定掩码判定是否存在脏位。
     #[must_use]
     pub const fn is_dirty(self, mask: Self) -> bool {
         self.intersects(mask)
-    }
-
-    /// 上行传播掩码(§4.3:仅样式/布局/文本/绘制四类参与父链合并)。
-    #[must_use]
-    pub const fn update_flags(self) -> Self {
-        Self::UPDATE_FLAGS
     }
 }
 
@@ -161,7 +149,7 @@ mod tests {
     fn convenience_predicates_match_constituents() {
         let flags = DirtyFlags::STYLE | DirtyFlags::TRANSFORM_ONLY;
         assert!(flags.style_changed());
-        assert!(flags.transform_only());
+        assert!(flags.intersects(DirtyFlags::TRANSFORM_ONLY));
         assert!(!flags.needs_layout());
         assert!(!flags.needs_text_shaping());
         assert!(!flags.needs_repaint());

@@ -299,21 +299,13 @@ pub(crate) fn unpremultiply(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
     (scale(r), scale(g), scale(b))
 }
 
-/// sRGB 相对亮度(WCAG 2.x)。
+/// sRGB 相对亮度(WCAG 2.x;入参须为非预乘 RGB,委托 `forma_kernel::math::relative_luminance`)。
 #[inline]
 pub(crate) fn luminance(r: u8, g: u8, b: u8) -> f32 {
-    let lin = |c: u8| -> f32 {
-        let s = f32::from(c) / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    forma_kernel::math::relative_luminance([r, g, b, 255])
 }
 
-/// 采样非预乘 RGBA8 缓冲中指定区域的亮度均值与对比度(CPU/GPU 共用单一实现)。
+/// 采样预乘 RGBA8 缓冲中指定区域的亮度均值与对比度(内部经 `unpremultiply` 转为非预乘 RGB;CPU/GPU 共用单一实现)。
 pub(crate) fn sample_luminance_stats_rgba(
     rgba: &[u8],
     width: u32,

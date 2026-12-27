@@ -32,56 +32,14 @@ use crate::resolution::{
 /// EI-02 正文最小 APCA 对比度阈值(`|Lc| >= 75`)。
 pub const APCA_BODY_MIN_LC: f32 = 75.0;
 
-/// sRGB 通道转线性亮度(APCA-W3 2.4 次幂近似,仅 `core`/`std` 通用)。
-fn srgb_to_y_apca(rgba: [u8; 4]) -> f32 {
-    let ch = |v: u8| -> f32 {
-        let s = f32::from(v) / 255.0;
-        crate::math::powf_f32(s, 2.4)
-    };
-    0.212_672_9 * ch(rgba[0]) + 0.715_152_2 * ch(rgba[1]) + 0.072_175_0 * ch(rgba[2])
-}
-
 /// APCA-W3 0.0.98G-4g 亮度对比度(`Lc`,范围约 `-108..+106`;正值=深字浅底,负值=浅字深底)。
 ///
-/// 判定正文可读性时取绝对值 `|Lc| >= 75.0`(`SPEC-03-R3.4` / `EI-02`)。
+/// 判定正文可读性时取绝对值 `|Lc| >= 75.0`(`SPEC-03-R3.4` / `EI-02`);
+/// 实现委托 `forma_kernel::math::apca_lc` 以保持跨层口径一致。
 #[must_use]
+#[inline]
 pub fn apca_lc(text: [u8; 4], bg: [u8; 4]) -> f32 {
-    const NORM_BG: f32 = 0.56;
-    const NORM_TXT: f32 = 0.57;
-    const REV_TXT: f32 = 0.62;
-    const REV_BG: f32 = 0.65;
-    const SCALE_BOW: f32 = 1.14;
-    const SCALE_WOB: f32 = 1.14;
-    const LO_CLIP: f32 = 0.1;
-    const LO_OFFSET: f32 = 0.027;
-    const BLK_THRS: f32 = 0.022;
-    const BLK_CLAMP: f32 = 1.414;
-
-    let soft_clamp = |y: f32| -> f32 {
-        if y < BLK_THRS {
-            y + crate::math::powf_f32(BLK_THRS - y, BLK_CLAMP)
-        } else {
-            y
-        }
-    };
-
-    let y_txt = soft_clamp(srgb_to_y_apca(text));
-    let y_bg = soft_clamp(srgb_to_y_apca(bg));
-    if (y_bg - y_txt).abs() < 0.0005 {
-        return 0.0;
-    }
-    let sapc = if y_bg > y_txt {
-        (crate::math::powf_f32(y_bg, NORM_BG) - crate::math::powf_f32(y_txt, NORM_TXT)) * SCALE_BOW
-    } else {
-        (crate::math::powf_f32(y_bg, REV_BG) - crate::math::powf_f32(y_txt, REV_TXT)) * SCALE_WOB
-    };
-    if sapc.abs() < LO_CLIP {
-        0.0
-    } else if sapc > 0.0 {
-        (sapc - LO_OFFSET) * 100.0
-    } else {
-        (sapc + LO_OFFSET) * 100.0
-    }
+    forma_kernel::math::apca_lc(text, bg)
 }
 
 /// 控件种类(外观代理分发输入)。

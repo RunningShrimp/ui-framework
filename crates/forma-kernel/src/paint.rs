@@ -5,8 +5,6 @@
 //! kernel 不依赖任何字体/渲染库:`PathCommand` 由文本或矢量层产出,
 //! 后端按自身坐标约定解释(单位:逻辑像素,左上原点,y 向下)。
 
-#![allow(clippy::derive_partial_eq_without_eq)]
-
 use alloc::vec::Vec;
 
 /// 单条路径指令(绝对坐标,逻辑像素)。

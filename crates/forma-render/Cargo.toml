@@ -1,9 +1,10 @@
 [package]
 name = "forma-render"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI Vello CPU 无头渲染后端(L6;ADR-003/ADR-005,§5.2 契约实现)"
+license.workspace = true
+description = "FormaUI Vello CPU 无头渲染后端(L1;ADR-003/ADR-005,§5.2 契约实现)"
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel", default-features = false }
@@ -15,11 +16,10 @@ wgpu = { version = "29", optional = true, default-features = false, features = [
 vello = { version = "0.9", optional = true, default-features = false, features = ["wgpu"] }
 
 [features]
-default = ["std", "vello-cpu", "png", "embedded"]
+default = ["std", "vello-cpu", "png"]
 std = ["forma-kernel/std"]
 vello-cpu = ["std", "dep:vello_cpu"]
 png = ["std", "dep:png"]
-embedded = []
 gpu = ["std", "vello-cpu", "dep:wgpu", "dep:vello", "dep:pollster"]
 # 可选多线程稀疏条带光栅(默认关闭以保持依赖树精简与默认单线程确定性)。
 parallel = ["vello-cpu", "vello_cpu/multithreading"]
