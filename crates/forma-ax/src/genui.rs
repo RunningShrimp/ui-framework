@@ -125,13 +125,15 @@ pub struct A2uiHitlRule {
 }
 
 impl A2uiHitlRule {
-    /// 判断指定命令名是否命中本规则。
+    /// 判断指定命令名是否命中本规则(大小写不敏感且忽略首尾空白)。
     #[must_use]
     pub fn matches(&self, command: &str) -> bool {
-        if let Some(prefix) = self.command_pattern.strip_suffix('*') {
-            command.starts_with(prefix)
+        let pat = self.command_pattern.trim().to_ascii_lowercase();
+        let cmd = command.trim().to_ascii_lowercase();
+        if let Some(prefix) = pat.strip_suffix('*') {
+            cmd.starts_with(prefix)
         } else {
-            command == self.command_pattern
+            cmd == pat
         }
     }
 }
@@ -247,13 +249,18 @@ impl TrustCatalog {
         self
     }
 
-    /// 启用命令/动作白名单;未在集合中的 `action`/`command` 将被拒绝。
+    /// 启用命令/动作白名单;未在集合中的 `action`/`command` 将被拒绝(大小写不敏感)。
     #[must_use]
     pub fn with_allowed_commands(
         mut self,
         commands: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        self.allowed_commands = Some(commands.into_iter().map(Into::into).collect());
+        self.allowed_commands = Some(
+            commands
+                .into_iter()
+                .map(|c| c.into().trim().to_ascii_lowercase())
+                .collect(),
+        );
         self
     }
 
@@ -270,7 +277,7 @@ impl TrustCatalog {
                     forbid_default_submit: true,
                 });
             }
-            names.insert(tool.name);
+            names.insert(tool.name.trim().to_ascii_lowercase());
         }
         self.allowed_commands = Some(names);
         self
@@ -375,8 +382,9 @@ impl TrustCatalog {
         }
         if let Some(ref action) = node.action {
             reject_script_payload(action, "action")?;
+            let normalized_action = action.trim().to_ascii_lowercase();
             if let Some(ref allowed_cmds) = self.allowed_commands
-                && !allowed_cmds.contains(action)
+                && !allowed_cmds.contains(&normalized_action)
             {
                 return Err(denied(format!(
                     "GenUI command `{action}` is not in TrustCatalog allowed_commands"
@@ -759,12 +767,14 @@ impl A2uiCompiler {
             .and_then(Value::as_object)
         {
             for (k, v) in model {
+                reject_script_payload(k, "dataModel.key")?;
                 reject_script_in_value(v, k)?;
                 state.data_model.insert(k.clone(), v.clone());
             }
         } else if let Some(path) = obj.get("path").and_then(Value::as_str)
             && let Some(val) = obj.get("value")
         {
+            reject_script_payload(path, "dataModel.path")?;
             reject_script_in_value(val, path)?;
             state.data_model.insert(path.to_owned(), val.clone());
         }
@@ -807,6 +817,8 @@ pub fn compile_surface_to_ir(
     catalog: &TrustCatalog,
     start_id: u32,
 ) -> Result<A2uiCompileOutput, FormaError> {
+    reject_script_payload(&surface.surface_id, "surfaceId")?;
+    reject_script_payload(&surface.uri, "uri")?;
     let node_count = catalog.validate(&surface.root)?;
     let mut commands = Vec::with_capacity(node_count.saturating_mul(3).saturating_add(1));
     let mut actions = Vec::new();
@@ -844,7 +856,16 @@ pub fn parse_genui_json(raw: &str) -> Result<GenUiSurface, FormaError> {
     if trimmed.is_empty() {
         return Err(denied("empty GenUI payload"));
     }
-    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+    if !trimmed.contains('\n') && trimmed.len() > MAX_GENUI_JSONL_LINE_BYTES {
+        return Err(denied(format!(
+            "GenUI payload length {} exceeds max {} bytes",
+            trimmed.len(),
+            MAX_GENUI_JSONL_LINE_BYTES
+        )));
+    }
+    if trimmed.len() <= MAX_GENUI_JSONL_LINE_BYTES
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
         return parse_single_doc(&value);
     }
     // AG-UI JSONL event stream: last UI snapshot wins.
@@ -1126,6 +1147,7 @@ fn compile_node_to_ir(
     }
 
     if let Some(ref action_name) = spec.action {
+        let normalized_action = action_name.trim().to_ascii_lowercase();
         let (effective_risk, forbid_default_submit) =
             catalog.effective_risk(action_name, spec.risk);
         let requires_hitl = effective_risk.requires_hitl();
@@ -1133,8 +1155,11 @@ fn compile_node_to_ir(
             spec.default_submit && (forbid_default_submit || requires_hitl);
 
         if requires_hitl {
-            if !hitl_required_commands.iter().any(|c| c == action_name) {
-                hitl_required_commands.push(action_name.clone());
+            if !hitl_required_commands
+                .iter()
+                .any(|c| c.trim().to_ascii_lowercase() == normalized_action)
+            {
+                hitl_required_commands.push(normalized_action);
             }
             ops.push(ModifierOp::ActionIntent(ActionIntent::Destructive));
             let msg = if stripped_default_submit {
@@ -1250,8 +1275,11 @@ fn parse_single_doc(value: &Value) -> Result<GenUiSurface, FormaError> {
     } else {
         (GenUiProtocol::A2UiV1, format!("a2ui://{surface_id}"))
     };
+    reject_script_payload(&surface_id, "surfaceId")?;
+    reject_script_payload(&uri, "uri")?;
     let root = if let Some(root_val) = obj.get("root") {
-        parse_node(root_val)?
+        let mut count = 0_usize;
+        parse_node_bounded(root_val, 1, MAX_GENUI_DEPTH, MAX_GENUI_NODES, &mut count)?
     } else if let (Some(root_id), Some(components)) = (
         obj.get("rootId").and_then(Value::as_str),
         obj.get("components").and_then(Value::as_array),
@@ -1338,7 +1366,13 @@ fn resolve_flat_node(
                     count,
                 )?);
             } else {
-                node.children.push(parse_node(c)?);
+                node.children.push(parse_node_bounded(
+                    c,
+                    depth + 1,
+                    max_depth,
+                    max_nodes,
+                    count,
+                )?);
             }
         }
     }
@@ -1346,11 +1380,35 @@ fn resolve_flat_node(
     Ok(node)
 }
 
-fn parse_node(value: &Value) -> Result<GenUiNode, FormaError> {
+fn parse_node_bounded(
+    value: &Value,
+    depth: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    count: &mut usize,
+) -> Result<GenUiNode, FormaError> {
+    if depth > max_depth {
+        return Err(denied(format!(
+            "GenUI tree depth {depth} exceeds max {max_depth}"
+        )));
+    }
+    *count += 1;
+    if *count > max_nodes {
+        return Err(denied(format!(
+            "GenUI node count {} exceeds max {max_nodes}",
+            *count
+        )));
+    }
     let mut node = parse_node_fields(value)?;
     if let Some(children) = value.get("children").and_then(Value::as_array) {
         for child in children {
-            node.children.push(parse_node(child)?);
+            node.children.push(parse_node_bounded(
+                child,
+                depth + 1,
+                max_depth,
+                max_nodes,
+                count,
+            )?);
         }
     }
     Ok(node)
@@ -1385,12 +1443,23 @@ fn parse_node_fields(value: &Value) -> Result<GenUiNode, FormaError> {
         .or_else(|| obj.get("command"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let risk = match obj.get("risk").and_then(Value::as_str) {
-        Some("destructive" | "Destructive") => RiskTier::Destructive,
-        Some("reversible" | "reversible_mutation" | "ReversibleMutation") => {
-            RiskTier::ReversibleMutation
+    let risk = match obj.get("risk") {
+        None | Some(Value::Null) => RiskTier::ReadOnly,
+        Some(Value::String(raw_risk)) => match raw_risk.trim().to_ascii_lowercase().as_str() {
+            "readonly" | "read_only" => RiskTier::ReadOnly,
+            "reversible" | "reversible_mutation" | "state_mutating" => RiskTier::ReversibleMutation,
+            "destructive" => RiskTier::Destructive,
+            other => {
+                return Err(denied(format!(
+                    "GenUI node `{id}` has unknown risk tier `{other}`"
+                )));
+            }
+        },
+        Some(other) => {
+            return Err(denied(format!(
+                "GenUI node `{id}` risk tier must be a string, got `{other}`"
+            )));
         }
-        _ => RiskTier::ReadOnly,
     };
     let checked = obj.get("checked").and_then(Value::as_bool).unwrap_or(false);
     let disabled = obj
@@ -1438,13 +1507,198 @@ fn reject_script_in_value(value: &Value, field: &str) -> Result<(), FormaError> 
     }
 }
 
+const DANGEROUS_TAGS: &[&str] = &[
+    "<script", "<iframe", "<svg", "<object", "<embed", "<link", "<style",
+];
+
+const DANGEROUS_SCHEMES: &[&str] = &[
+    "javascript:",
+    "vbscript:",
+    "data:text/html",
+    "data:image/svg+xml",
+    "data:text/javascript",
+    "data:application/xhtml+xml",
+];
+
+const DANGEROUS_EVENT_ATTRS: &[&str] = &[
+    "onabort",
+    "onanimationend",
+    "onanimationstart",
+    "onauxclick",
+    "onbeforeinput",
+    "onblur",
+    "oncancel",
+    "oncanplay",
+    "onchange",
+    "onclick",
+    "oncontextmenu",
+    "oncopy",
+    "oncut",
+    "ondblclick",
+    "ondrag",
+    "ondrop",
+    "onerror",
+    "onfocus",
+    "onfocusin",
+    "onfocusout",
+    "oninput",
+    "oninvalid",
+    "onkeydown",
+    "onkeypress",
+    "onkeyup",
+    "onload",
+    "onloadeddata",
+    "onloadedmetadata",
+    "onmousedown",
+    "onmouseenter",
+    "onmouseleave",
+    "onmousemove",
+    "onmouseout",
+    "onmouseover",
+    "onmouseup",
+    "onpaste",
+    "onpointerdown",
+    "onpointerenter",
+    "onpointerleave",
+    "onpointermove",
+    "onpointerover",
+    "onpointerup",
+    "onreset",
+    "onresize",
+    "onscroll",
+    "onselect",
+    "onselectionchange",
+    "onsubmit",
+    "ontoggle",
+    "ontouchend",
+    "ontouchmove",
+    "ontouchstart",
+    "ontransitionend",
+    "onwheel",
+];
+
+fn is_zero_width_or_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}'
+    )
+}
+
+/// 单遍解码常见命名与数字 HTML 实体(防 `&#x6a;avascript:` / `&lt;script&gt;` 绕过)。
+fn decode_html_entities_once(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let mut consumed = 0_usize;
+        let decoded = if let Some(hex_body) = after
+            .strip_prefix("#x")
+            .or_else(|| after.strip_prefix("#X"))
+        {
+            let digits_len = hex_body
+                .bytes()
+                .take(8)
+                .take_while(u8::is_ascii_hexdigit)
+                .count();
+            if digits_len > 0 {
+                let has_semi = hex_body.as_bytes().get(digits_len) == Some(&b';');
+                let ch = u32::from_str_radix(&hex_body[..digits_len], 16)
+                    .ok()
+                    .and_then(char::from_u32);
+                ch.inspect(|_| {
+                    consumed = 2 + digits_len + usize::from(has_semi);
+                })
+            } else {
+                None
+            }
+        } else if let Some(dec_body) = after.strip_prefix('#') {
+            let digits_len = dec_body
+                .bytes()
+                .take(8)
+                .take_while(u8::is_ascii_digit)
+                .count();
+            if digits_len > 0 {
+                let has_semi = dec_body.as_bytes().get(digits_len) == Some(&b';');
+                let ch = dec_body[..digits_len]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32);
+                ch.inspect(|_| {
+                    consumed = 1 + digits_len + usize::from(has_semi);
+                })
+            } else {
+                None
+            }
+        } else {
+            let lower_prefix = after.get(..after.len().min(10)).unwrap_or(after);
+            let lp = lower_prefix.to_ascii_lowercase();
+            let named = [
+                ("lt;", '<'),
+                ("gt;", '>'),
+                ("amp;", '&'),
+                ("quot;", '"'),
+                ("apos;", '\''),
+                ("colon;", ':'),
+                ("tab;", '\t'),
+                ("newline;", '\n'),
+            ];
+            named.iter().find_map(|(pat, ch)| {
+                lp.starts_with(pat).then(|| {
+                    consumed = pat.len();
+                    *ch
+                })
+            })
+        };
+
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut cur = decode_html_entities_once(input);
+    for _ in 0..2 {
+        let next = decode_html_entities_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn normalize_for_security_scan(raw: &str) -> (String, String) {
+    let decoded = decode_html_entities(raw);
+    let mut cleaned = String::with_capacity(decoded.len());
+    let mut compact = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        if is_zero_width_or_bidi(c) {
+            continue;
+        }
+        let lc = c.to_ascii_lowercase();
+        cleaned.push(lc);
+        if !(lc.is_ascii_control() || lc.is_ascii_whitespace()) {
+            compact.push(lc);
+        }
+    }
+    (cleaned, compact)
+}
+
 fn reject_script_payload(raw: &str, field: &str) -> Result<(), FormaError> {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("<script")
-        || lower.contains("<iframe")
-        || lower.contains("javascript:")
-        || lower.contains("data:text/html")
-        || contains_inline_event_handler(&lower)
+    let (cleaned, compact) = normalize_for_security_scan(raw);
+    if DANGEROUS_TAGS.iter().any(|tag| compact.contains(tag))
+        || DANGEROUS_SCHEMES
+            .iter()
+            .any(|scheme| compact.contains(scheme))
+        || contains_inline_event_handler(&cleaned)
     {
         return Err(denied(format!(
             "GenUI field `{field}` contains forbidden HTML/script payload"
@@ -1453,24 +1707,41 @@ fn reject_script_payload(raw: &str, field: &str) -> Result<(), FormaError> {
     Ok(())
 }
 
-/// 检测大小写不敏感的内联 HTML 事件处理器(如 `onclick=`、`onerror =`)。
+/// 检测内联 HTML 事件处理器:在 `<...>` 标签上下文内拦截任意 `on[a-z]+=`,
+/// 标签外仅拦截已知 DOM 事件属性(避免误杀 `online=yes` / `only=true` / `one=1`)。
 fn contains_inline_event_handler(lower: &str) -> bool {
     let bytes = lower.as_bytes();
+    let mut in_tag = false;
     let mut i = 0;
-    while i + 3 < bytes.len() {
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'>' {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
         let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-        if !prev_is_ident && bytes[i] == b'o' && bytes[i + 1] == b'n' {
+        if !prev_is_ident && i + 3 < bytes.len() && bytes[i] == b'o' && bytes[i + 1] == b'n' {
             let mut j = i + 2;
             while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
                 j += 1;
             }
             if j > i + 2 {
                 let mut k = j;
-                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                while k < bytes.len()
+                    && (bytes[k].is_ascii_whitespace() || bytes[k].is_ascii_control())
+                {
                     k += 1;
                 }
                 if k < bytes.len() && bytes[k] == b'=' {
-                    return true;
+                    let attr = &lower[i..j];
+                    if in_tag || DANGEROUS_EVENT_ATTRS.contains(&attr) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1819,5 +2090,238 @@ mod tests {
                 action: "node.restart".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn a2ui_hitl_rule_matches_case_and_whitespace_variants() {
+        let catalog = TrustCatalog::default_a2ui()
+            .with_allowed_commands(["node.restart", "admin.delete"])
+            .with_hitl_rules([
+                A2uiHitlRule {
+                    command_pattern: "node.restart".to_owned(),
+                    min_risk: RiskTier::Destructive,
+                    forbid_default_submit: true,
+                },
+                A2uiHitlRule {
+                    command_pattern: "admin.*".to_owned(),
+                    min_risk: RiskTier::Destructive,
+                    forbid_default_submit: true,
+                },
+            ]);
+        for variant in [
+            "NODE.RESTART",
+            "Node.Restart",
+            " node.restart ",
+            "ADMIN.delete",
+        ] {
+            let mut compiler = A2uiCompiler::new(catalog.clone());
+            let _ = compiler
+                .compile_line(1, r#"{"createSurface":{"surfaceId":"s_case"}}"#)
+                .unwrap();
+            let update = format!(
+                r#"{{"updateComponents":{{"surfaceId":"s_case","rootId":"b","components":[
+                    {{"id":"b","component":"Button","label":"Execute","action":"{variant}","risk":"read_only","default_submit":true}}
+                ]}}}}"#
+            );
+            let out = compiler.compile_line(2, &update).unwrap();
+            assert_eq!(
+                out.hitl_required_commands,
+                vec![variant.trim().to_ascii_lowercase()],
+                "expected HITL escalation for {variant:?}"
+            );
+            assert!(
+                out.diagnostics
+                    .iter()
+                    .any(|d| d.code == DIAG_EI07_HITL_GATED),
+                "expected EI07_HITL_GATED for {variant:?}"
+            );
+            let has_destructive = out.commands.iter().any(|cmd| match cmd {
+                UiCommandV2::SetModifiers { ops, .. } => ops
+                    .iter()
+                    .any(|op| matches!(op, ModifierOp::ActionIntent(ActionIntent::Destructive))),
+                _ => false,
+            });
+            assert!(
+                has_destructive,
+                "expected Destructive intent for {variant:?}"
+            );
+            let has_confirm_shortcut = out.commands.iter().any(|cmd| match cmd {
+                UiCommandV2::SetModifiers { ops, .. } => ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        ModifierOp::Shortcut { chord, .. }
+                            if matches!(chord.key, Key::Enter | Key::Space)
+                    )
+                }),
+                _ => false,
+            });
+            assert!(
+                !has_confirm_shortcut,
+                "expected default_submit stripped for {variant:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a2ui_risk_tier_normalizes_and_fails_closed_on_unknown() {
+        for raw_risk in ["DESTRUCTIVE", " destructive "] {
+            let doc = format!(
+                r#"{{"surfaceId":"s_r","root":{{"id":"b","kind":"Button","label":"Go","action":"op","risk":"{raw_risk}"}}}}"#
+            );
+            let surface = parse_genui_json(&doc).unwrap();
+            assert_eq!(surface.root.risk, RiskTier::Destructive);
+        }
+        let rev_doc = r#"{"surfaceId":"s_rev","root":{"id":"b","kind":"Button","label":"Go","action":"op","risk":"state_mutating"}}"#;
+        assert_eq!(
+            parse_genui_json(rev_doc).unwrap().root.risk,
+            RiskTier::ReversibleMutation
+        );
+        let unknown_doc = r#"{"surfaceId":"s_u","root":{"id":"b","kind":"Button","label":"Go","action":"op","risk":"unknown_tier"}}"#;
+        assert!(matches!(
+            parse_genui_json(unknown_doc),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        let non_string_doc = r#"{"surfaceId":"s_n","root":{"id":"b","kind":"Button","label":"Go","action":"op","risk":42}}"#;
+        assert!(matches!(
+            parse_genui_json(non_string_doc),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn a2ui_script_filter_blocks_obfuscated_payloads_and_allows_benign_text() {
+        let payloads = [
+            "<svg>",
+            "<object data='evil'></object>",
+            "<embed src='evil'>",
+            "<link rel='stylesheet' href='x'>",
+            "<style>body{}</style>",
+            "vbscript:msgbox(1)",
+            "data:image/svg+xml,<svg/>",
+            "data:text/javascript,alert(1)",
+            "data:application/xhtml+xml,x",
+            "java\tscript:alert(1)",
+            "< script>alert(1)</script>",
+            "&#x6a;avascript:alert(1)",
+            "&lt;script&gt;alert(1)&lt;/script&gt;",
+            "java\u{200b}script:alert(1)",
+            "&amp;lt;script&amp;gt;",
+            "<div oncustom=alert(1)>",
+            "click onclick=alert(1)",
+        ];
+        for payload in payloads {
+            assert!(
+                matches!(
+                    reject_script_payload(payload, "text"),
+                    Err(FormaError::CapabilityDenied { .. })
+                ),
+                "expected payload to be rejected: {payload:?}"
+            );
+        }
+        // Benign text containing `on*=` words outside tags must NOT be rejected.
+        let benign = "online=yes, only=true, one=1";
+        assert!(reject_script_payload(benign, "text").is_ok());
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let _ = compiler
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_ok"}}"#)
+            .unwrap();
+        let update = format!(
+            r#"{{"updateComponents":{{"surfaceId":"s_ok","rootId":"t","components":[{{"id":"t","component":"Text","text":"{benign}"}}]}}}}"#
+        );
+        assert!(compiler.compile_line(2, &update).is_ok());
+    }
+
+    #[test]
+    fn a2ui_rejects_oversized_single_doc_and_nested_inline_child_bomb() {
+        // Single-doc JSON > 64 KiB rejected BEFORE serde_json parse.
+        let big_text = "x".repeat(MAX_GENUI_JSONL_LINE_BYTES);
+        let big_doc =
+            format!(r#"{{"surfaceId":"s","root":{{"id":"t","kind":"Text","text":"{big_text}"}}}}"#);
+        assert!(matches!(
+            parse_genui_json(&big_doc),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // Deeply nested inline child bomb inside flat `components`.
+        let mut inline_bomb = r#"{"id":"leaf","kind":"Text","text":"boom"}"#.to_owned();
+        for i in 0..17 {
+            inline_bomb =
+                format!(r#"{{"id":"in_{i}","kind":"Column","children":[{inline_bomb}]}}"#);
+        }
+        let flat_bomb = format!(
+            r#"{{"surfaceId":"s_bomb","rootId":"r","components":[{{"id":"r","kind":"Column","children":[{inline_bomb}]}}]}}"#
+        );
+        assert!(matches!(
+            parse_genui_json(&flat_bomb),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // > MAX_GENUI_NODES inline children inside flat `components`.
+        let inline_many: Vec<String> = (0..MAX_GENUI_NODES)
+            .map(|i| format!(r#"{{"id":"m{i}","kind":"Text","text":"x"}}"#))
+            .collect();
+        let flat_many = format!(
+            r#"{{"surfaceId":"s_many_inline","rootId":"r","components":[{{"id":"r","kind":"Column","children":[{}]}}]}}"#,
+            inline_many.join(",")
+        );
+        assert!(matches!(
+            parse_genui_json(&flat_many),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn a2ui_rejects_script_payloads_in_surface_id_uri_and_data_model_keys() {
+        // surfaceId in parse_genui_json
+        let bad_sid =
+            r#"{"surfaceId":"<script>x</script>","root":{"id":"t","kind":"Text","text":"ok"}}"#;
+        assert!(matches!(
+            parse_genui_json(bad_sid),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        // uri in parse_genui_json
+        let bad_uri = r#"{"surfaceId":"ok","uri":"javascript:alert(1)","root":{"id":"t","kind":"Text","text":"ok"}}"#;
+        assert!(matches!(
+            parse_genui_json(bad_uri),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        // Direct struct passed to compile_surface_to_ir
+        let forged = GenUiSurface {
+            surface_id: "ok".to_owned(),
+            uri: "data:text/html,<svg>".to_owned(),
+            protocol: GenUiProtocol::McpAppResource,
+            root: GenUiNode {
+                id: "t".to_owned(),
+                kind: GenUiComponentKind::Text,
+                label: "hi".to_owned(),
+                text: Some("hi".to_owned()),
+                action: None,
+                risk: RiskTier::ReadOnly,
+                checked: false,
+                disabled: false,
+                default_submit: false,
+                raw_props: BTreeSet::new(),
+                children: Vec::new(),
+            },
+        };
+        assert!(matches!(
+            compile_surface_to_ir(&forged, &TrustCatalog::default_a2ui(), 1),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        // dataModel key and path in handle_update_data_model
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let _ = compiler
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_dm"}}"#)
+            .unwrap();
+        let bad_dm_key = r#"{"updateDataModel":{"surfaceId":"s_dm","dataModel":{"<svg>":"safe"}}}"#;
+        assert!(matches!(
+            compiler.compile_line(2, bad_dm_key),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        let bad_dm_path = r#"{"updateDataModel":{"surfaceId":"s_dm","path":"javascript:alert(1)","value":"safe"}}"#;
+        assert!(matches!(
+            compiler.compile_line(3, bad_dm_path),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }
