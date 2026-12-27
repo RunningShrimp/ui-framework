@@ -5186,3 +5186,260 @@ fn frame_engine_forwards_ax_relation_and_clear_gestures() {
     engine.clear_gestures(node);
     assert!(!engine.gestures_missing_a11y_fallback().contains(&node));
 }
+
+#[test]
+fn resolve_gesture_target_respects_interactive_children_and_overlay_boundary() {
+    use crate::input::{Gesture, GestureA11yFallback, GestureAxis, GestureBinding};
+    use crate::{OverlayEntry, OverlayKind};
+    use forma_kernel::EventPhase;
+    use forma_layout::{Dimension, Size, Style};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 300.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    engine.set_style(root, fixed_style(400.0, 300.0)).unwrap();
+    engine
+        .register_ax(root, Role::Generic, "GestureRoot")
+        .unwrap();
+    engine.register_gesture(
+        root,
+        GestureBinding {
+            gesture: Gesture::Drag {
+                axis: GestureAxis::Free,
+                threshold_dp: None,
+            },
+            fallback: Some(GestureA11yFallback {
+                action_name: "move_root".into(),
+                shortcut_hint: None,
+            }),
+        },
+    );
+
+    // (a) Interactive child Button (and its label leaf) must NOT climb to gesture-bound root.
+    let child_btn = engine.create_node();
+    engine
+        .set_style(child_btn, fixed_style(120.0, 40.0))
+        .unwrap();
+    engine
+        .insert_child(root, child_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .register_ax(child_btn, Role::Button, "ChildBtn")
+        .unwrap();
+    let btn_label = engine.create_node();
+    engine
+        .set_style(btn_label, fixed_style(80.0, 20.0))
+        .unwrap();
+    engine
+        .insert_child(child_btn, btn_label, InsertPos::Append)
+        .unwrap();
+    engine.register_ax(btn_label, Role::Text, "Label").unwrap();
+
+    let clicks = Rc::new(Cell::new(0u32));
+    let clicks_in = Rc::clone(&clicks);
+    engine
+        .add_listener(child_btn, EventType::Click, EventPhase::Bubble, move |_| {
+            clicks_in.set(clicks_in.get() + 1)
+        })
+        .unwrap();
+
+    assert_eq!(
+        engine.resolve_gesture_target(Some(child_btn)),
+        Some(child_btn)
+    );
+    assert_eq!(
+        engine.resolve_gesture_target(Some(btn_label)),
+        Some(btn_label)
+    );
+
+    // Normal click (with tiny jitter < fine drag threshold) on the child button's label must
+    // fire the child button's click listener and never start a drag on the gesture-bound root.
+    engine.tick(&graph, root).unwrap();
+    let btn_rect = engine.world_rect(btn_label).unwrap();
+    let p0 = Point {
+        x: btn_rect.x + btn_rect.width * 0.5,
+        y: btn_rect.y + btn_rect.height * 0.5,
+    };
+    let p_jitter = Point {
+        x: p0.x + 2.0,
+        y: p0.y,
+    };
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                EngineInput {
+                    event_type: EventType::PointerDown,
+                    source: InputSource::Human,
+                    at: p0,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerMove,
+                    source: InputSource::Human,
+                    at: p_jitter,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerUp,
+                    source: InputSource::Human,
+                    at: p_jitter,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(engine.active_drag_delta(), None);
+    assert_eq!(clicks.get(), 1);
+    assert!(engine.drain_gesture_outcomes().is_empty());
+
+    // Even dragging past threshold on the child button must not lock onto the gesture-bound root.
+    let p_drag = Point {
+        x: p0.x + 12.0,
+        y: p0.y,
+    };
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                EngineInput {
+                    event_type: EventType::PointerDown,
+                    source: InputSource::Human,
+                    at: p0,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerMove,
+                    source: InputSource::Human,
+                    at: p_drag,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+            ],
+        )
+        .unwrap();
+    assert_ne!(engine.active_drag_delta().map(|(n, _)| n), Some(root));
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[EngineInput {
+                event_type: EventType::PointerUp,
+                source: InputSource::Human,
+                at: p_drag,
+                delta: 0.0,
+                key: None,
+                shift: false,
+            }],
+        )
+        .unwrap();
+    assert!(
+        engine.drain_gesture_outcomes().iter().all(
+            |o| !matches!(o, crate::input::GestureOutcome::Drag { node, .. } if *node == root)
+        )
+    );
+
+    // (c) Non-interactive grip inside a gesture-bound interactive sash resolves to the sash.
+    let sash = engine.create_node();
+    engine.set_style(sash, fixed_style(20.0, 100.0)).unwrap();
+    engine.insert_child(root, sash, InsertPos::Append).unwrap();
+    engine.register_ax(sash, Role::Button, "Resize").unwrap();
+    engine.register_gesture(
+        sash,
+        GestureBinding {
+            gesture: Gesture::Drag {
+                axis: GestureAxis::Horizontal,
+                threshold_dp: None,
+            },
+            fallback: Some(GestureA11yFallback {
+                action_name: "resize".into(),
+                shortcut_hint: None,
+            }),
+        },
+    );
+    let grip = engine.create_node();
+    engine.set_style(grip, fixed_style(4.0, 28.0)).unwrap();
+    engine.insert_child(sash, grip, InsertPos::Append).unwrap();
+    engine.register_ax(grip, Role::Generic, "Grip").unwrap();
+    assert_eq!(engine.resolve_gesture_target(Some(grip)), Some(sash));
+
+    // (b) Overlay mounted under gesture-bound root stops climbing at the overlay root.
+    let overlay_root = engine.create_node();
+    engine
+        .set_style(overlay_root, fixed_style(200.0, 120.0))
+        .unwrap();
+    engine
+        .insert_child(root, overlay_root, InsertPos::Append)
+        .unwrap();
+    engine
+        .register_ax(overlay_root, Role::Dialog, "Modal")
+        .unwrap();
+    let overlay_body = engine.create_node();
+    engine
+        .set_style(overlay_body, fixed_style(160.0, 60.0))
+        .unwrap();
+    engine
+        .insert_child(overlay_root, overlay_body, InsertPos::Append)
+        .unwrap();
+    engine
+        .register_ax(overlay_body, Role::Generic, "Body")
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay_root,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: true,
+        })
+        .unwrap();
+
+    assert_eq!(
+        engine.resolve_gesture_target(Some(overlay_body)),
+        Some(overlay_body)
+    );
+    assert_eq!(
+        engine.resolve_gesture_target(Some(overlay_root)),
+        Some(overlay_root)
+    );
+
+    // A binding ON the overlay root itself still resolves from its non-interactive child.
+    engine.register_gesture(
+        overlay_root,
+        GestureBinding {
+            gesture: Gesture::Tap,
+            fallback: Some(GestureA11yFallback {
+                action_name: "tap_modal".into(),
+                shortcut_hint: None,
+            }),
+        },
+    );
+    assert_eq!(
+        engine.resolve_gesture_target(Some(overlay_body)),
+        Some(overlay_root)
+    );
+}

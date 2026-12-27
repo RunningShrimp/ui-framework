@@ -1893,14 +1893,28 @@ impl FrameEngine {
     }
 
     fn resolve_gesture_target(&self, hit: Option<NodeId>) -> Option<NodeId> {
-        let mut cur = hit;
+        let hit_node = hit?;
+        if self.input.arena.has_bindings(hit_node) {
+            return Some(hit_node);
+        }
+        let top_overlay = self.overlay_stack.last().map(|o| o.node);
+        let mut cur = Some(hit_node);
         while let Some(node) = cur {
             if self.input.arena.has_bindings(node) {
                 return Some(node);
             }
+            // Stop at interactive controls (including their non-interactive label/icon leaves)
+            // so an ancestor gesture wrapper cannot hijack or suppress the child control's click.
+            if self.ax.role(node).is_ok_and(Role::is_interactive) {
+                return Some(hit_node);
+            }
+            // Never climb past the active top overlay root into underlying gesture bindings.
+            if Some(node) == top_overlay {
+                break;
+            }
             cur = self.scene.tree.parent(node).ok().flatten();
         }
-        hit
+        Some(hit_node)
     }
 
     /// 喂入多指针事件到统一手势竞技场(支持双指 `Pinch` / `Pan` 等)。
