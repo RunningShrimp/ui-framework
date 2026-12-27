@@ -222,6 +222,8 @@ where
         "ping" => Ok(json!({})),
         "tools/list" => Ok(server.tools_list_result(profile)),
         "tools/call" => dispatch_tools_call(server, ctx, &params, profile, call_tool),
+        "resources/list" => Ok(resources_list_result(server)),
+        "resources/read" => dispatch_resources_read(server, ctx, &params),
         other => Err(RpcError::new(
             -32601,
             format!("method not found: {other}"),
@@ -494,9 +496,97 @@ fn initialize_result(params: &Value) -> Value {
     };
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        },
         "serverInfo": { "name": "forma-ax", "version": env!("CARGO_PKG_VERSION") },
     })
+}
+
+fn resources_list_result(server: &AxServer) -> Value {
+    let mut resources = vec![
+        json!({
+            "uri": "forma://tree/compact",
+            "name": "Compact semantic tree",
+            "description": "Live @eN compact semantic snapshot of the active FormaUI scene.",
+            "mimeType": "text/plain",
+        }),
+        json!({
+            "uri": "forma://telemetry",
+            "name": "Frame telemetry",
+            "description": "Frame loop P0..P7 latency statistics and frame counter.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "forma://audit/ergonomics",
+            "name": "Ergonomics audit",
+            "description": "EI-01..08 invariants and APCA contrast report.",
+            "mimeType": "application/json",
+        }),
+    ];
+    for spec in server.ui_resources() {
+        resources.push(json!({
+            "uri": spec.uri,
+            "name": spec.name,
+            "description": spec.description,
+            "mimeType": spec.mime_type,
+        }));
+    }
+    json!({ "resources": resources })
+}
+
+fn dispatch_resources_read(
+    server: &AxServer,
+    ctx: &mut AxContext<'_>,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(-32602, "invalid params: missing `uri`", None))?;
+    let (mime_type, text) = match uri {
+        "forma://tree/compact" => (
+            "text/plain",
+            crate::render_compact(ctx.engine.ax()).render(),
+        ),
+        "forma://telemetry" => {
+            let stats = ctx.engine.telemetry();
+            let doc = json!({
+                "frames": stats.frames(),
+                "frame_last_ns": stats.frame_last_ns(),
+                "frame_mean_ns": stats.frame_mean_ns(),
+                "frame_max_ns": stats.frame_max_ns(),
+                "frame_p99_ns": stats.frame_p99_ns(),
+            });
+            (
+                "application/json",
+                serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_owned()),
+            )
+        }
+        "forma://audit/ergonomics" => (
+            "application/json",
+            crate::audit::audit(ctx.engine).to_json(),
+        ),
+        other => {
+            if let Some(spec) = server.ui_resources().iter().find(|r| r.uri == other) {
+                (spec.mime_type.as_str(), spec.payload.clone())
+            } else {
+                return Err(RpcError::new(
+                    -32002,
+                    format!("resource not found: {other}"),
+                    None,
+                ));
+            }
+        }
+    };
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime_type,
+            "text": text,
+        }]
+    }))
 }
 
 fn error_envelope(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
@@ -1087,5 +1177,81 @@ mod tests {
         let records = session.gate().audit().records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].verdict, AuditVerdict::Blocked);
+    }
+
+    #[test]
+    fn resources_list_and_read_cover_builtin_and_ui_uris() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        server.register_ui_resource(crate::UiResourceSpec {
+            uri: "ui://panel/status".to_owned(),
+            name: "Status Panel".to_owned(),
+            description: "MCP App declarative surface".to_owned(),
+            mime_type: "application/json".to_owned(),
+            payload: r#"{"uri":"ui://panel/status","root":{"id":"c","kind":"Status","text":"OK"}}"#
+                .to_owned(),
+        });
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let init = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            )
+            .unwrap();
+        assert!(init["result"]["capabilities"]["resources"].is_object());
+
+        let list = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+            )
+            .unwrap();
+        let uris: Vec<&str> = list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert!(uris.contains(&"forma://tree/compact"));
+        assert!(uris.contains(&"forma://telemetry"));
+        assert!(uris.contains(&"forma://audit/ergonomics"));
+        assert!(uris.contains(&"ui://panel/status"));
+
+        for uri in [
+            "forma://tree/compact",
+            "forma://telemetry",
+            "forma://audit/ergonomics",
+            "ui://panel/status",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            });
+            let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+            assert_eq!(resp["result"]["contents"][0]["uri"], uri);
+            assert!(resp["result"]["contents"][0]["text"].is_string());
+        }
+
+        let missing = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"forma://nope"}}"#,
+            )
+            .unwrap();
+        assert_eq!(missing["error"]["code"], -32002);
     }
 }
