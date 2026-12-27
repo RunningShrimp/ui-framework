@@ -156,7 +156,8 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                     .as_deref_mut()
                     .and_then(|bridge| bridge.leaf_text(kernel_id));
                 if let (Some(query), Some(bridge)) = (query, world.leaf_bridge.as_deref_mut()) {
-                    return compute_leaf_layout(
+                    let mut used_width = None;
+                    let mut out = compute_leaf_layout(
                         inputs,
                         style,
                         |_, _| 0.0,
@@ -166,6 +167,7 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                             let (w, h) = if known.width.is_none()
                                 && matches!(available.width, AvailableSpace::MinContent)
                             {
+                                used_width = None;
                                 bridge.measure_min_content(&query)
                             } else {
                                 let width = known
@@ -175,6 +177,7 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                                         _ => None,
                                     })
                                     .filter(|w| *w > 0.0);
+                                used_width = width;
                                 bridge.measure(&query, width)
                             };
                             Size {
@@ -183,6 +186,10 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
                             }
                         },
                     );
+                    if let Some(baseline_y) = bridge.measure_baseline(&query, used_width) {
+                        out.first_baselines.y = Some(baseline_y);
+                    }
+                    return out;
                 }
                 return compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO);
             }
@@ -707,5 +714,78 @@ mod tests {
         let layout = cache.final_layout(boxed).unwrap();
         assert!((layout.size.width - 80.0).abs() < 0.01);
         assert!((layout.size.height - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn flex_row_align_items_baseline_uses_bridge_first_baseline() {
+        struct BaselineBridge {
+            entries: alloc::collections::BTreeMap<NodeId, (f32, f32, f32)>,
+        }
+        impl crate::LeafTextBridge for BaselineBridge {
+            fn leaf_text(&mut self, node: NodeId) -> Option<crate::LeafText> {
+                self.entries.get(&node).map(|(fs, _, _)| crate::LeafText {
+                    content: "A".to_string(),
+                    font_size: *fs,
+                    weight: 400,
+                    line_height_px: None,
+                    spans: alloc::vec::Vec::new(),
+                    multiline: false,
+                })
+            }
+            fn measure(&mut self, leaf: &crate::LeafText, _available: Option<f32>) -> (f32, f32) {
+                (20.0, leaf.font_size * 1.2)
+            }
+            fn measure_baseline(
+                &mut self,
+                leaf: &crate::LeafText,
+                _available: Option<f32>,
+            ) -> Option<f32> {
+                Some(leaf.font_size * 0.9)
+            }
+        }
+
+        let mut tree = NodeArena::new();
+        let root = tree.create_node();
+        let tall = tree.create_node();
+        let short = tree.create_node();
+        tree.insert_child(root, tall, InsertPos::Append).unwrap();
+        tree.insert_child(root, short, InsertPos::Append).unwrap();
+
+        let mut styles = StyleTable::new();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: taffy::FlexDirection::Row,
+                align_items: Some(taffy::AlignItems::Baseline),
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        );
+        let mut entries = alloc::collections::BTreeMap::new();
+        entries.insert(tall, (30.0, 20.0, 27.0));
+        entries.insert(short, (10.0, 20.0, 9.0));
+        let mut bridge = BaselineBridge { entries };
+        let mut cache = LayoutCacheTable::new();
+        crate::run_layout_with_text(
+            &tree,
+            root,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+            &styles,
+            &mut cache,
+            Some(&mut bridge),
+            None,
+        )
+        .unwrap();
+
+        let lt = cache.final_layout(tall).unwrap();
+        let ls = cache.final_layout(short).unwrap();
+        assert!((ls.location.y - (lt.location.y + 18.0)).abs() < 0.5);
     }
 }

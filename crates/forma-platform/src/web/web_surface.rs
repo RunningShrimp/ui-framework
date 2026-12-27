@@ -544,6 +544,10 @@ fn map_key(key: &str) -> Option<Key> {
         "ArrowDown" => Some(Key::ArrowDown),
         "ArrowLeft" => Some(Key::ArrowLeft),
         "ArrowRight" => Some(Key::ArrowRight),
+        "Backspace" => Some(Key::Backspace),
+        "Delete" => Some(Key::Delete),
+        "Home" => Some(Key::Home),
+        "End" => Some(Key::End),
         _ => None,
     }
 }

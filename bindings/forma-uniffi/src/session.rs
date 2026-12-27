@@ -3,21 +3,22 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use forma_design::dlp::ColorScheme;
 use forma_design::{ContrastMode, DlpRegistry, Platform, resolve_tokens_from};
 use forma_kernel::{
-    AdaptiveEnvironment, AxStates, EventType, InputSource, Key, NodeId, ReactiveGraph, Role,
+    AdaptiveEnvironment, AxStates, EventType, InputSource, Key, ListenerId, NodeId, ReactiveGraph,
+    Role,
 };
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
 use forma_runtime::{EngineInput, FrameEngine, UiCommandExecutor, decode_batch};
 use forma_rust_dsl::{
     Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify, Mounted, Radio, Text,
-    View, bind, mount_with_style, sync_semantics, unmount,
+    View, bind, mount_with_style, sync_mounted, unmount, update_with_style,
 };
 use serde_json::json;
 
@@ -27,6 +28,13 @@ use crate::types::{
     FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiThemeMode, FfiViewNode,
     FfiViewNodeKind, pack_node_id, unpack_node_id,
 };
+
+/// Host-implemented listener invoked when UI actions fire during `FormaSession::tick`.
+#[uniffi::export(with_foreign)]
+pub trait FfiActionListener: Send + Sync {
+    /// Called once for each fired action name in dispatch order.
+    fn on_action(&self, action_name: String);
+}
 
 type Reply<T> = SyncSender<Result<T, FormaFfiError>>;
 
@@ -101,6 +109,10 @@ enum SessionCmd {
         action_name: String,
         reply: Reply<Option<crate::types::FfiPoint>>,
     },
+    SetActionListener {
+        listener: Option<Arc<dyn FfiActionListener>>,
+        reply: Reply<()>,
+    },
     Shutdown,
 }
 
@@ -112,9 +124,12 @@ struct ActorState {
     theme_mode: FfiThemeMode,
     active_dlp_id: String,
     mounted: Option<Mounted>,
+    mounted_root_kind: Option<FfiViewNodeKind>,
     cmd_executor: UiCommandExecutor,
     root: Option<NodeId>,
     action_nodes: BTreeMap<String, NodeId>,
+    bound_listeners: Vec<ListenerId>,
+    action_listener: Option<Arc<dyn FfiActionListener>>,
     fired_actions: Rc<RefCell<Vec<String>>>,
     pending_inputs: Vec<EngineInput>,
     last_pointer: Point<f32>,
@@ -140,9 +155,12 @@ impl ActorState {
             theme_mode: FfiThemeMode::Light,
             active_dlp_id,
             mounted: None,
+            mounted_root_kind: None,
             cmd_executor: UiCommandExecutor::new(),
             root: None,
             action_nodes: BTreeMap::new(),
+            bound_listeners: Vec::new(),
+            action_listener: None,
             fired_actions: Rc::new(RefCell::new(Vec::new())),
             pending_inputs: Vec::new(),
             last_pointer: Point { x: 0.0, y: 0.0 },
@@ -326,6 +344,10 @@ impl ActorState {
                     });
                 let _ = reply.send(Ok(pt));
             }
+            SessionCmd::SetActionListener { listener, reply } => {
+                self.action_listener = listener;
+                let _ = reply.send(Ok(()));
+            }
             SessionCmd::Shutdown => return false,
         }
         true
@@ -333,26 +355,44 @@ impl ActorState {
 
     fn mount_view_tree(&mut self, root: &FfiViewNode) -> Result<u64, FormaFfiError> {
         let view = convert_view_node(root)?;
-        if let Some(old) = self.mounted.take() {
-            unmount(&mut self.engine, old)?;
+        for lid in self.bound_listeners.drain(..) {
+            self.engine.remove_listener(lid);
         }
         let style = self.registry.resolve_style(&self.active_dlp_id)?;
-        let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
-        sync_semantics(&mut self.engine, &mounted.semantics)?;
+        let reuse = self.mounted.is_some() && self.mounted_root_kind == Some(root.kind);
+        if reuse {
+            if let Some(ref mut existing) = self.mounted {
+                update_with_style(&mut self.engine, existing, &view, style.as_ref())?;
+                sync_mounted(&mut self.engine, existing)?;
+            }
+        } else {
+            if let Some(old) = self.mounted.take() {
+                unmount(&mut self.engine, old)?;
+            }
+            let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+            sync_mounted(&mut self.engine, &mounted)?;
+            self.mounted = Some(mounted);
+            self.mounted_root_kind = Some(root.kind);
+        }
 
         self.action_nodes.clear();
         self.fired_actions.borrow_mut().clear();
+        let Some(ref mounted) = self.mounted else {
+            return Err(FormaFfiError::Internal {
+                message: "mounted view unexpectedly absent".into(),
+            });
+        };
         for action in &mounted.actions {
             let log = Rc::clone(&self.fired_actions);
             let name = action.name.clone();
-            bind(&mut self.engine, action, move || {
+            let lid = bind(&mut self.engine, action, move || {
                 log.borrow_mut().push(name.clone());
             })?;
+            self.bound_listeners.push(lid);
             self.action_nodes.insert(action.name.clone(), action.node);
         }
         let root_id = mounted.root;
         self.root = Some(root_id);
-        self.mounted = Some(mounted);
         Ok(pack_node_id(root_id))
     }
 
@@ -431,6 +471,11 @@ impl ActorState {
         let mut fired = std::mem::take(&mut *self.fired_actions.borrow_mut());
         for action_id in self.cmd_executor.drain_fired_actions() {
             fired.push(format!("action:{}", action_id.0));
+        }
+        if let Some(ref listener) = self.action_listener {
+            for name in &fired {
+                listener.on_action(name.clone());
+            }
         }
         Ok(FfiFrameReport {
             frame_index: report.frame,
@@ -630,6 +675,14 @@ impl FormaSession {
         action_name: String,
     ) -> Result<Option<crate::types::FfiPoint>, FormaFfiError> {
         self.call(|reply| SessionCmd::ActionCenter { action_name, reply })
+    }
+
+    /// Register or clear a foreign push callback listener invoked for every fired action.
+    pub fn set_action_listener(
+        &self,
+        listener: Option<Arc<dyn FfiActionListener>>,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetActionListener { listener, reply })
     }
 }
 

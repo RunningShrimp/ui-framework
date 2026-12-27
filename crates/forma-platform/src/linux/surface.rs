@@ -11,7 +11,7 @@ use forma_runtime::{
 };
 
 use crate::linux::ffi;
-use crate::linux::keymap::map_linux_key;
+use crate::linux::keymap::{map_linux_key, translate_raw_event};
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
@@ -21,6 +21,7 @@ pub struct LinuxSurface {
     windows: BaseWindowTable<ffi::GtkWindowHandles>,
     events: Vec<ShellEvent>,
     native: Vec<NativeEvent>,
+    last_pointer: (f32, f32),
     scale_factor: f32,
     pending_window: Option<OpaqueWindowHandle>,
     initialized: bool,
@@ -43,6 +44,7 @@ impl LinuxSurface {
             windows: BaseWindowTable::new(),
             events: Vec::new(),
             native: Vec::new(),
+            last_pointer: (0.0, 0.0),
             scale_factor: 1.0,
             pending_window: None,
             initialized: false,
@@ -73,6 +75,11 @@ impl LinuxSurface {
         for (id, entry) in self.windows.iter_mut() {
             if !entry.open {
                 continue;
+            }
+            for raw in entry.handle.drain_events() {
+                if let Some(ev) = translate_raw_event(id, raw, &mut self.last_pointer) {
+                    self.native.push(ev);
+                }
             }
             if !entry.handle.is_visible() {
                 entry.open = false;

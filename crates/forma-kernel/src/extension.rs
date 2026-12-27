@@ -174,15 +174,71 @@ pub enum ImageFit {
     Cover,
 }
 
-/// 内联 RGBA8 图片缓冲(SPEC-03-R1,`no_std` 无外部图像句柄依赖)。
+/// 内联 RGBA8 图片缓冲(SPEC-03-R1,`no_std` 无外部图像句柄依赖;零拷贝共享字节 + 单调内容 ID)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageBuffer {
     /// 图片宽(像素)。
     pub width: u32,
     /// 图片高(像素)。
     pub height: u32,
-    /// 非预乘 RGBA8 行主序像素字节(长度须为 `width * height * 4`)。
-    pub rgba: Vec<u8>,
+    /// 非预乘 RGBA8 行主序像素字节(长度须为 `width * height * 4`,零拷贝共享)。
+    pub rgba: alloc::sync::Arc<[u8]>,
+    /// 单调非零内容 ID(`0` 表示未分配,渲染器退回全字节哈希)。
+    pub content_id: u64,
+}
+
+impl ImageBuffer {
+    /// 构造带单调非零 `content_id` 的零拷贝 [`ImageBuffer`]。
+    #[must_use]
+    pub fn new(width: u32, height: u32, rgba: impl Into<alloc::sync::Arc<[u8]>>) -> Self {
+        Self {
+            width,
+            height,
+            rgba: rgba.into(),
+            content_id: next_image_content_id(),
+        }
+    }
+
+    /// 构造显式 `content_id` 的零拷贝 [`ImageBuffer`](传 `0` 强制渲染器按全字节哈希校验)。
+    #[must_use]
+    pub fn with_id(
+        width: u32,
+        height: u32,
+        rgba: impl Into<alloc::sync::Arc<[u8]>>,
+        content_id: u64,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba: rgba.into(),
+            content_id,
+        }
+    }
+}
+
+fn next_image_content_id() -> u64 {
+    #[cfg(target_has_atomic = "64")]
+    {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            id
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        let id = u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        if id == 0 {
+            u64::from(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+        } else {
+            id
+        }
+    }
 }
 
 /// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 Paint IR)。

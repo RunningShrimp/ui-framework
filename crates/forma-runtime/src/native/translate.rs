@@ -29,6 +29,14 @@ pub enum NativeKey {
     ArrowLeft,
     /// →。
     ArrowRight,
+    /// Backspace(向前删除)。
+    Backspace,
+    /// Delete(向后删除)。
+    Delete,
+    /// Home(行首)。
+    Home,
+    /// End(行尾)。
+    End,
 }
 
 impl NativeKey {
@@ -44,6 +52,10 @@ impl NativeKey {
             Self::ArrowDown => Key::ArrowDown,
             Self::ArrowLeft => Key::ArrowLeft,
             Self::ArrowRight => Key::ArrowRight,
+            Self::Backspace => Key::Backspace,
+            Self::Delete => Key::Delete,
+            Self::Home => Key::Home,
+            Self::End => Key::End,
         }
     }
 }
@@ -340,6 +352,34 @@ mod tests {
         assert_eq!(tab.event_type, EventType::KeyDown);
         assert_eq!(tab.key, Some(Key::Tab));
         assert!(!tab.shift, "普通 Tab 不应带 Shift");
+    }
+
+    #[test]
+    fn all_native_keys_map_to_kernel_and_engine_input() {
+        let pairs = [
+            (NativeKey::Tab, Key::Tab),
+            (NativeKey::Enter, Key::Enter),
+            (NativeKey::Space, Key::Space),
+            (NativeKey::Escape, Key::Escape),
+            (NativeKey::ArrowUp, Key::ArrowUp),
+            (NativeKey::ArrowDown, Key::ArrowDown),
+            (NativeKey::ArrowLeft, Key::ArrowLeft),
+            (NativeKey::ArrowRight, Key::ArrowRight),
+            (NativeKey::Backspace, Key::Backspace),
+            (NativeKey::Delete, Key::Delete),
+            (NativeKey::Home, Key::Home),
+            (NativeKey::End, Key::End),
+        ];
+        for (native, expected) in pairs {
+            assert_eq!(native.to_kernel(), expected);
+            let input = input_event(&NativeEvent::KeyPressed {
+                id: WindowId(1),
+                key: native,
+                shift: false,
+            })
+            .expect("键事件应翻译");
+            assert_eq!(input.key, Some(expected));
+        }
     }
 
     #[test]

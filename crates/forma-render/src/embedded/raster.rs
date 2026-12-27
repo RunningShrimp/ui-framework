@@ -597,3 +597,356 @@ impl StripRenderer {
         }
     }
 }
+
+/// Phase E2 direct-output strip renderer: allocates ONLY the packed target strip
+/// (`bytes_per_strip`), completely eliminating the 4× `rgba_strip` working buffer.
+pub struct DirectStripRenderer {
+    config: StripConfig,
+    encoded_strip: Vec<u8>,
+}
+
+impl DirectStripRenderer {
+    /// Constructs a direct-output strip renderer allocating only the target-format strip.
+    #[must_use]
+    pub fn new(config: StripConfig) -> Self {
+        let strip_h = config.strip_height.max(1);
+        let cfg = StripConfig {
+            strip_height: strip_h,
+            ..config
+        };
+        let encoded_len = bytes_per_strip(cfg.width, cfg.strip_height, cfg.format);
+        Self {
+            config: cfg,
+            encoded_strip: vec![0u8; encoded_len],
+        }
+    }
+
+    /// Returns the renderer configuration.
+    #[must_use]
+    pub const fn config(&self) -> StripConfig {
+        self.config
+    }
+
+    /// Returns exact working RAM allocated for pixel strips (zero `rgba_strip` overhead).
+    #[must_use]
+    pub fn working_ram_bytes(&self) -> usize {
+        self.encoded_strip.len()
+    }
+
+    /// Renders a [`RecordedSceneFrame`] directly into the packed target strip sink.
+    pub fn render_frame(
+        &mut self,
+        frame: &RecordedSceneFrame,
+        dirty_rect: Option<Rect>,
+        sink: &mut impl DisplaySink,
+    ) -> Result<StripRenderStats, FormaError> {
+        self.render_items(&frame.items, [0, 0, 0, 255], dirty_rect, sink)
+    }
+
+    /// Renders raw [`SceneItem`]s directly into the packed target strip sink.
+    pub fn render_items(
+        &mut self,
+        items: &[SceneItem],
+        clear_rgba: [u8; 4],
+        dirty_rect: Option<Rect>,
+        sink: &mut impl DisplaySink,
+    ) -> Result<StripRenderStats, FormaError> {
+        let mut stats = StripRenderStats::default();
+        let (w, h, strip_h) = (
+            self.config.width,
+            self.config.height,
+            self.config.strip_height,
+        );
+        if w == 0 || h == 0 || strip_h == 0 {
+            return Ok(stats);
+        }
+        let Some((dx0, dy0, dx1, dy1)) = self.compute_dirty_bounds(dirty_rect) else {
+            stats.strips_skipped = u32::from(h.div_ceil(strip_h));
+            return Ok(stats);
+        };
+        let flush_w = dx1 - dx0;
+        let row_bytes = bytes_per_row(flush_w, self.config.format);
+
+        let mut sy = 0u16;
+        while sy < h {
+            let sy_end = sy.saturating_add(strip_h).min(h);
+            if sy_end <= dy0 || sy >= dy1 {
+                stats.strips_skipped = stats.strips_skipped.saturating_add(1);
+                sy = sy_end;
+                continue;
+            }
+            let y0 = dy0.max(sy);
+            let y1 = dy1.min(sy_end);
+            let strip_rows = usize::from(y1 - y0);
+            let used = row_bytes.saturating_mul(strip_rows);
+            self.clear_packed_strip(dx0, y0, flush_w, y1 - y0, row_bytes, clear_rgba);
+
+            for item in items {
+                match item {
+                    SceneItem::Rect { rect, rgba, clip } => {
+                        if rgba[3] == 0 {
+                            continue;
+                        }
+                        if let Some((ix0, iy0, ix1, iy1)) =
+                            intersect_item_bounds(*rect, *clip, dx0, y0, dx1, y1)
+                        {
+                            stats.draw_calls = stats.draw_calls.saturating_add(1);
+                            for y in iy0..iy1 {
+                                let row_off = usize::from(y - y0) * row_bytes;
+                                for x in ix0..ix1 {
+                                    write_packed_pixel(
+                                        &mut self.encoded_strip[row_off..row_off + row_bytes],
+                                        x - dx0,
+                                        self.config.format,
+                                        *rgba,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    SceneItem::RoundedRect {
+                        rect,
+                        radii,
+                        fill,
+                        border,
+                        clip,
+                    } => {
+                        let Some((ix0, iy0, ix1, iy1)) =
+                            intersect_item_bounds(*rect, *clip, dx0, y0, dx1, y1)
+                        else {
+                            continue;
+                        };
+                        stats.draw_calls = stats.draw_calls.saturating_add(1);
+                        let fill_rgba = match fill {
+                            forma_kernel::Paint::Solid(c) => Some(*c),
+                            forma_kernel::Paint::LinearGradient { stops, .. }
+                            | forma_kernel::Paint::RadialGradient { stops, .. } => {
+                                stops.first().map(|(_, c)| *c)
+                            }
+                        };
+                        for y in iy0..iy1 {
+                            let py = f32::from(y) + 0.5;
+                            let row_off = usize::from(y - y0) * row_bytes;
+                            let row_buf = &mut self.encoded_strip[row_off..row_off + row_bytes];
+                            for x in ix0..ix1 {
+                                let px = f32::from(x) + 0.5;
+                                let d = rrect_sdf(px, py, *rect, *radii);
+                                if d <= 0.0
+                                    && let Some(c) = fill_rgba
+                                    && c[3] > 0
+                                {
+                                    write_packed_pixel(row_buf, x - dx0, self.config.format, c);
+                                }
+                                if let Some(stroke) = border
+                                    && d <= 0.0
+                                    && d >= -stroke.width
+                                    && stroke.color[3] > 0
+                                {
+                                    write_packed_pixel(
+                                        row_buf,
+                                        x - dx0,
+                                        self.config.format,
+                                        stroke.color,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            sink.flush_strip(dx0, y0, flush_w, y1 - y0, &self.encoded_strip[..used])?;
+            stats.strips_rendered = stats.strips_rendered.saturating_add(1);
+            stats.bytes_flushed = stats.bytes_flushed.saturating_add(used);
+            sy = sy_end;
+        }
+        Ok(stats)
+    }
+
+    fn compute_dirty_bounds(&self, dirty_rect: Option<Rect>) -> Option<(u16, u16, u16, u16)> {
+        let (w, h) = (self.config.width, self.config.height);
+        let (rx0, ry0, rx1, ry1) = match dirty_rect {
+            None => (0u16, 0u16, w, h),
+            Some(r) => {
+                if !valid_rect(r) {
+                    return None;
+                }
+                let x0 = clamp_f32(floor_f32(r.x), 0.0, f32::from(w)) as u16;
+                let y0 = clamp_f32(floor_f32(r.y), 0.0, f32::from(h)) as u16;
+                let x1 = clamp_f32(ceil_f32(r.x + r.width), 0.0, f32::from(w)) as u16;
+                let y1 = clamp_f32(ceil_f32(r.y + r.height), 0.0, f32::from(h)) as u16;
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                (x0, y0, x1, y1)
+            }
+        };
+        let align = x_align(self.config.format);
+        let ax0 = (rx0 / align) * align;
+        let ax1 = rx1.div_ceil(align).saturating_mul(align).min(w);
+        (ax1 > ax0).then_some((ax0, ry0, ax1, ry1))
+    }
+
+    fn clear_packed_strip(
+        &mut self,
+        _dx0: u16,
+        _y0: u16,
+        flush_w: u16,
+        rows: u16,
+        row_bytes: usize,
+        clear_rgba: [u8; 4],
+    ) {
+        use super::pixel::{PixelFormat, pack_rgb565, rgba_to_luma};
+        let fill_row = match self.config.format {
+            PixelFormat::Mono1Bpp | PixelFormat::Mono1BppDither => {
+                let on = rgba_to_luma(clear_rgba[0], clear_rgba[1], clear_rgba[2]) >= 128;
+                let byte = if on { 0xFF } else { 0x00 };
+                for r in 0..usize::from(rows) {
+                    let off = r * row_bytes;
+                    self.encoded_strip[off..off + row_bytes].fill(byte);
+                }
+                return;
+            }
+            PixelFormat::Gray4 => {
+                let g4 = rgba_to_luma(clear_rgba[0], clear_rgba[1], clear_rgba[2]) >> 4;
+                let byte = (g4 << 4) | g4;
+                for r in 0..usize::from(rows) {
+                    let off = r * row_bytes;
+                    self.encoded_strip[off..off + row_bytes].fill(byte);
+                }
+                return;
+            }
+            PixelFormat::Rgb565Le => pack_rgb565(clear_rgba[0], clear_rgba[1], clear_rgba[2])
+                .to_le_bytes()
+                .to_vec(),
+            PixelFormat::Rgb565Be => pack_rgb565(clear_rgba[0], clear_rgba[1], clear_rgba[2])
+                .to_be_bytes()
+                .to_vec(),
+            PixelFormat::Rgba8888 => clear_rgba.to_vec(),
+        };
+        let px_bytes = fill_row.len();
+        for r in 0..usize::from(rows) {
+            let off = r * row_bytes;
+            for x in 0..usize::from(flush_w) {
+                let p = off + x * px_bytes;
+                if p + px_bytes <= self.encoded_strip.len() {
+                    self.encoded_strip[p..p + px_bytes].copy_from_slice(&fill_row);
+                }
+            }
+        }
+    }
+}
+
+fn intersect_item_bounds(
+    rect: Rect,
+    clip: Option<Rect>,
+    dx0: u16,
+    y0: u16,
+    dx1: u16,
+    y1: u16,
+) -> Option<(u16, u16, u16, u16)> {
+    if !valid_rect(rect) {
+        return None;
+    }
+    let mut x0 = f32::from(dx0).max(rect.x);
+    let mut ry0 = f32::from(y0).max(rect.y);
+    let mut x1 = f32::from(dx1).min(rect.x + rect.width);
+    let mut ry1 = f32::from(y1).min(rect.y + rect.height);
+    if let Some(c) = clip {
+        if !valid_rect(c) {
+            return None;
+        }
+        x0 = x0.max(c.x);
+        ry0 = ry0.max(c.y);
+        x1 = x1.min(c.x + c.width);
+        ry1 = ry1.min(c.y + c.height);
+    }
+    let ix0 = clamp_f32(floor_f32(x0), f32::from(dx0), f32::from(dx1)) as u16;
+    let iy0 = clamp_f32(floor_f32(ry0), f32::from(y0), f32::from(y1)) as u16;
+    let ix1 = clamp_f32(ceil_f32(x1), f32::from(dx0), f32::from(dx1)) as u16;
+    let iy1 = clamp_f32(ceil_f32(ry1), f32::from(y0), f32::from(y1)) as u16;
+    (ix1 > ix0 && iy1 > iy0).then_some((ix0, iy0, ix1, iy1))
+}
+
+fn write_packed_pixel(row: &mut [u8], x: u16, format: super::pixel::PixelFormat, rgba: [u8; 4]) {
+    use super::pixel::{PixelFormat, pack_rgb565, rgba_to_luma, unpack_rgb565};
+    let idx = usize::from(x);
+    match format {
+        PixelFormat::Mono1Bpp | PixelFormat::Mono1BppDither => {
+            let byte_idx = idx / 8;
+            if byte_idx >= row.len() {
+                return;
+            }
+            let mask = 0x80u8 >> (idx & 7);
+            let on = rgba_to_luma(rgba[0], rgba[1], rgba[2]) >= 128;
+            if rgba[3] >= 128 {
+                if on {
+                    row[byte_idx] |= mask;
+                } else {
+                    row[byte_idx] &= !mask;
+                }
+            }
+        }
+        PixelFormat::Gray4 => {
+            let byte_idx = idx / 2;
+            if byte_idx >= row.len() {
+                return;
+            }
+            let g4 = rgba_to_luma(rgba[0], rgba[1], rgba[2]) >> 4;
+            if idx & 1 == 0 {
+                row[byte_idx] = (row[byte_idx] & 0x0F) | (g4 << 4);
+            } else {
+                row[byte_idx] = (row[byte_idx] & 0xF0) | g4;
+            }
+        }
+        PixelFormat::Rgb565Le | PixelFormat::Rgb565Be => {
+            let off = idx * 2;
+            if off + 1 >= row.len() {
+                return;
+            }
+            let blended = if rgba[3] == 255 {
+                [rgba[0], rgba[1], rgba[2]]
+            } else {
+                let raw = if format == PixelFormat::Rgb565Le {
+                    u16::from_le_bytes([row[off], row[off + 1]])
+                } else {
+                    u16::from_be_bytes([row[off], row[off + 1]])
+                };
+                let dst = unpack_rgb565(raw);
+                let a = u16::from(rgba[3]);
+                let inv = 255 - a;
+                [
+                    ((u16::from(rgba[0]) * a + u16::from(dst[0]) * inv + 127) / 255) as u8,
+                    ((u16::from(rgba[1]) * a + u16::from(dst[1]) * inv + 127) / 255) as u8,
+                    ((u16::from(rgba[2]) * a + u16::from(dst[2]) * inv + 127) / 255) as u8,
+                ]
+            };
+            let packed = pack_rgb565(blended[0], blended[1], blended[2]);
+            let bytes = if format == PixelFormat::Rgb565Le {
+                packed.to_le_bytes()
+            } else {
+                packed.to_be_bytes()
+            };
+            row[off] = bytes[0];
+            row[off + 1] = bytes[1];
+        }
+        PixelFormat::Rgba8888 => {
+            let off = idx * 4;
+            if off + 3 >= row.len() {
+                return;
+            }
+            if rgba[3] == 255 {
+                row[off..off + 4].copy_from_slice(&rgba);
+            } else {
+                let a = u16::from(rgba[3]);
+                let inv = 255 - a;
+                for c in 0..3 {
+                    row[off + c] = ((u16::from(rgba[c]) * a + u16::from(row[off + c]) * inv + 127)
+                        / 255) as u8;
+                }
+                row[off + 3] = 255;
+            }
+        }
+    }
+}

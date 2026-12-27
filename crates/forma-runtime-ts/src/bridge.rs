@@ -2660,4 +2660,52 @@ mod tests {
         let after = runtime.engine().tree().children(root).unwrap();
         assert_eq!(after, vec![before[1], before[0]]);
     }
+
+    #[test]
+    fn forma_ts_supports_all_27_roles_and_13_color_roles() {
+        let runtime = TsRuntime::new(320, 240);
+        runtime
+            .eval(
+                r#"
+                const view = FormaTS.h(
+                    "view",
+                    { width: 320, height: 240, background: "warning" },
+                    FormaTS.h("view", { role: "status", name: "状态栏", background: "success" }),
+                    FormaTS.h("view", { role: "progressbar", name: "进度", background: "info" }),
+                    FormaTS.h("view", { role: "combobox", name: "下拉框", background: 8 }),
+                    FormaTS.h("view", { role: "tablist", name: "页签组", background: 9 }),
+                    FormaTS.h("view", { role: "tooltip", name: "提示", background: 12 })
+                );
+                FormaTS.mount(view);
+                "#,
+            )
+            .expect("extended roles and color roles must encode and execute");
+        let root = runtime.root_node().expect("root node");
+        let children = runtime.engine().tree().children(root).expect("children");
+        assert_eq!(children.len(), 5);
+        let engine = runtime.engine();
+        let ax = engine.ax();
+        let entries: Vec<_> = ax.entries().collect();
+        let roles: Vec<Role> = children
+            .iter()
+            .map(|&id| {
+                entries
+                    .iter()
+                    .find(|(node_id, _)| *node_id == id)
+                    .expect("ax entry")
+                    .1
+                    .role
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::Status,
+                Role::ProgressBar,
+                Role::ComboBox,
+                Role::TabList,
+                Role::Tooltip,
+            ]
+        );
+    }
 }

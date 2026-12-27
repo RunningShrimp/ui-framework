@@ -3642,7 +3642,7 @@ fn rebinding_only_the_color_role_submits_the_new_color() {
     assert_eq!(report.layout_passes, 0);
     assert!(engine.last_frame_stats().is_some());
     assert!(matches!(
-        engine.prev_scene.as_slice(),
+        engine.prev_scene.items.as_slice(),
         [SceneItem::Rect { rgba, .. }] if *rgba == tokens.get(ColorRole::Danger)
     ));
 }
@@ -4811,4 +4811,159 @@ fn backspace_and_delete_keys_remove_full_uax29_grapheme_clusters() {
         )
         .unwrap();
     assert_eq!(engine.leaf_text(text).unwrap().content, "a");
+}
+
+#[test]
+fn tick_with_compute_drains_fresh_events_before_layout_and_drops_stale_epoch() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let label = engine.create_node();
+    engine.insert_child(root, label, InsertPos::Append).unwrap();
+    engine.set_leaf_text(label, "initial", 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+
+    let pool = crate::ComputePool::new(1, 8);
+    let mut bridge: crate::ComputeBridge<String> = crate::ComputeBridge::new(None);
+    bridge
+        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
+            "stale".to_owned()
+        })
+        .unwrap();
+    // Wait until stale job completes into the bridge queue, then advance epoch.
+    while bridge.pending_events() == 0 {
+        std::thread::yield_now();
+    }
+    bridge.advance_epoch();
+    bridge
+        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
+            "fresh".to_owned()
+        })
+        .unwrap();
+    while bridge.pending_events() < 2 {
+        std::thread::yield_now();
+    }
+
+    let (_report, committed) = engine
+        .tick_with_compute(&graph, root, &[], &mut bridge, 5_000_000, |eng, ev| {
+            if let crate::ComputeEvent::Completed { value, .. } = ev {
+                eng.set_leaf_text(label, &value, 14.0, 400, None);
+            }
+        })
+        .unwrap();
+    assert_eq!(committed, 1);
+    assert_eq!(engine.leaf_text(label).unwrap().content, "fresh");
+}
+
+#[test]
+fn refresh_glyphs_reuses_untouched_nodes_across_single_leaf_edit() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: forma_layout::Dimension::length(320.0),
+                    height: forma_layout::Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    let mut leaves = Vec::new();
+    for i in 0..20 {
+        let node = engine.create_node();
+        engine.insert_child(root, node, InsertPos::Append).unwrap();
+        engine.set_leaf_text(node, format!("row-{i:02}"), 14.0, 400, None);
+        leaves.push(node);
+    }
+    engine.tick(&graph, root).unwrap();
+    let (hits1, misses1) = engine.glyph_outline_stats();
+    assert_eq!(hits1, 0);
+    assert_eq!(misses1, 20);
+
+    // Mutate only leaf 5 with same-width text so sibling positions stay identical.
+    engine.set_leaf_text(leaves[5], "row-99", 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    let (hits2, misses2) = engine.glyph_outline_stats();
+    assert_eq!(hits2 - hits1, 19);
+    assert_eq!(misses2 - misses1, 1);
+}
+
+#[test]
+fn row_align_items_baseline_aligns_large_and_small_text_leaves() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Row,
+                align_items: Some(forma_layout::AlignItems::Baseline),
+                size: Size {
+                    width: forma_layout::Dimension::length(400.0),
+                    height: forma_layout::Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    let big = engine.create_node();
+    let small = engine.create_node();
+    engine.insert_child(root, big, InsertPos::Append).unwrap();
+    engine.insert_child(root, small, InsertPos::Append).unwrap();
+    engine.set_leaf_text(big, "Hg", 28.0, 400, None);
+    engine.set_leaf_text(small, "Hg", 12.0, 400, None);
+
+    engine.tick(&graph, root).unwrap();
+    let big_rect = engine.world_rect(big).unwrap();
+    let small_rect = engine.world_rect(small).unwrap();
+    assert!(
+        small_rect.y > big_rect.y + 4.0,
+        "smaller text must shift down to align baselines: big={big_rect:?}, small={small_rect:?}"
+    );
+}
+
+#[test]
+fn animate_spring_respects_reduced_motion_and_cleans_up_on_unmount() {
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
+    });
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    let spring = crate::Spring::new(1000, 520);
+
+    engine.animate_spring(child, crate::MotionProperty::Opacity, 0.0, 1.0, spring);
+    assert!(engine.motion_active());
+    assert!(engine.step_motion(1.0 / 60.0) >= 1);
+    let mid = engine
+        .spring_value(child, crate::MotionProperty::Opacity)
+        .unwrap();
+    assert!(mid > 0.0 && mid < 1.0);
+
+    let mut env = engine.adaptive_environment();
+    env.reduced_motion = true;
+    engine.set_adaptive_environment(env).unwrap();
+    engine.animate_spring(child, crate::MotionProperty::OffsetY, 40.0, 0.0, spring);
+    assert_eq!(
+        engine.spring_value(child, crate::MotionProperty::OffsetY),
+        Some(0.0)
+    );
+
+    engine.unmount_subtree(child).unwrap();
+    assert_eq!(
+        engine.spring_value(child, crate::MotionProperty::Opacity),
+        None
+    );
 }

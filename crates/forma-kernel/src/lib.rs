@@ -28,6 +28,7 @@ pub mod id;
 pub mod paint;
 pub mod reactive;
 pub mod schedule;
+pub mod secondary;
 pub mod table;
 pub mod tree;
 
@@ -45,6 +46,7 @@ pub use id::NodeId;
 pub use paint::{Path, PathCommand};
 pub use reactive::{Effect, Memo, Owner, ReactiveContext, ReactiveGraph, Signal};
 pub use schedule::{FramePhase, FrameScheduler, PassOutcome, run_layout_passes};
+pub use secondary::SecondaryTable;
 pub use table::{NodeStateKey, NodeTable};
 pub use tree::{InsertPos, NodeArena};
 

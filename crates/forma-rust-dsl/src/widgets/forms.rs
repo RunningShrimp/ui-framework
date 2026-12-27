@@ -1,10 +1,9 @@
 //! 复杂表单与区间输入控件(ADR-021 Wave 8B):
 //! `FormField`、`NumberInput`、`OtpInput`、`Combobox`(另重导出 `DatePicker`、`RangeSlider`)。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::SurfaceRole;
 use forma_design::{ComboboxState, ControlKind, ControlVisualState, NumberInputState};
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 
@@ -161,7 +160,6 @@ impl NumberInput {
     /// 展开为 `-` / 数值显示 / `+` 横排组合控件。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let prec = self.precision as usize;
         let formatted = format!(
             "{}{:.prec$}{}",
@@ -176,10 +174,7 @@ impl NumberInput {
                 .align(Align::Center)
                 .justify(Justify::Center)
                 .radii([6.0; 4])
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .fill_role(ColorRole::Surface)
                 .states(if self.disabled {
                     AxStates::DISABLED
@@ -202,10 +197,7 @@ impl NumberInput {
             .height(30.0)
             .padding_xy(8.0, 2.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
             .states(if self.disabled {
                 AxStates::DISABLED
@@ -267,7 +259,6 @@ impl OtpInput {
     /// 展开为 `Role::TextInput` 分格行。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let chars: Vec<char> = self.value.chars().collect();
         let mut row = Element::new(Role::TextInput, self.name.clone())
             .direction(Direction::Row)
@@ -285,14 +276,14 @@ impl OtpInput {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([8.0; 4])
-                    .border(Stroke {
-                        width: if active { 2.0 } else { 1.0 },
-                        color: if active {
-                            tokens.colors.focus_ring
+                    .border_role(
+                        if active { 2.0 } else { 1.0 },
+                        if active {
+                            ColorRole::FocusRing
                         } else {
-                            tokens.colors.border
+                            ColorRole::Border
                         },
-                    })
+                    )
                     .fill_role(if active {
                         ColorRole::Surface
                     } else {
@@ -373,7 +364,6 @@ impl Combobox {
     /// 展开为 `Role::ComboBox` 搜索框 + 过滤后下拉列表。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut states = AxStates::HAS_POPUP;
         if self.open {
             states = states.union(AxStates::EXPANDED);
@@ -391,10 +381,7 @@ impl Combobox {
             .min_width(180.0)
             .height(34.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .control_style(
                 ControlKind::TextInput {
@@ -425,10 +412,7 @@ impl Combobox {
                 .with_gap(2.0)
                 .padding(4.0)
                 .radii([8.0; 4])
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .shadow(BoxShadowSpec {
                     color: [0, 0, 0, 40],
                     blur: 12.0,

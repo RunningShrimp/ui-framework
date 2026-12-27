@@ -11,6 +11,7 @@
 
 pub mod framebuffer;
 pub mod keymap;
+pub mod stage;
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub mod ffi;
@@ -18,6 +19,11 @@ pub mod ffi;
 mod surface;
 
 pub use framebuffer::{HarmonyFormFactor, copy_rgba_rows_by_stride};
+pub use stage::{
+    HarmonyAccessibilityBridge, HarmonyAccessibilityNode, HarmonyAvoidArea,
+    HarmonyContinuityPacket, HarmonyImeBridge, HarmonySafeInsets, HarmonySurfaceHolder,
+    HarmonySurfaceHolderState, TitlebarAvoidRect,
+};
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use surface::{HarmonyosSurface, POLL_INTERVAL};

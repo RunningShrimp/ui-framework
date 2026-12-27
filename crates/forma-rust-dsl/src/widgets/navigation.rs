@@ -1,12 +1,10 @@
 //! 导航类控件:`Tabs`(ADR-021 升级为 `Role::TabList` 容器)、`SegmentedControl`。
 
 use forma_design::PaginationState;
-use forma_design::dlp::DefaultPack;
 use forma_design::{
     ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, TabsState,
-    tokens_to_resolved,
 };
-use forma_kernel::{AxStates, ColorRole, Rect, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Rect, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::checkmark_item;
@@ -52,8 +50,7 @@ impl Tabs {
     /// 展开为 `Role::TabList` 横排页签条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
+        let resolved = crate::view::fallback_resolved_tokens();
         let delegate = DefaultStyleDelegate::default();
         let mut bar = Element::new(Role::TabList, self.name.clone())
             .direction(Direction::Row)
@@ -149,16 +146,12 @@ impl SegmentedControl {
     /// 展开为横排分段胶囊条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut group = Element::new(Role::TabList, self.name.clone())
             .direction(Direction::Row)
             .with_gap(2.0)
             .padding(2.0)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background);
         for (i, option) in self.options.iter().enumerate() {
             let is_selected = i == self.selected;
@@ -301,7 +294,6 @@ impl Pagination {
     /// 展开为 `Role::Navigation` 分页条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut bar = Element::new(Role::Navigation, self.name.clone())
             .direction(Direction::Row)
             .flex_wrap(true)
@@ -311,10 +303,7 @@ impl Pagination {
         let mut prev = Element::new(Role::Button, format!("{} Previous page", self.name))
             .padding_xy(8.0, 4.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .states(if self.current_page <= 1 {
                 AxStates::DISABLED
@@ -337,14 +326,14 @@ impl Pagination {
                 .key(format!("page-{page}"))
                 .padding_xy(8.0, 4.0)
                 .radii([6.0; 4])
-                .border(Stroke {
-                    width: 1.0,
-                    color: if active {
-                        tokens.colors.accent
+                .border_role(
+                    1.0,
+                    if active {
+                        ColorRole::Accent
                     } else {
-                        tokens.colors.border
+                        ColorRole::Border
                     },
-                })
+                )
                 .fill_role(if active {
                     ColorRole::Accent
                 } else {
@@ -369,10 +358,7 @@ impl Pagination {
         let mut next = Element::new(Role::Button, format!("{} Next page", self.name))
             .padding_xy(8.0, 4.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .states(if self.current_page >= self.total_pages {
                 AxStates::DISABLED
@@ -391,10 +377,7 @@ impl Pagination {
                 .padding_xy(8.0, 2.0)
                 .radii([999.0; 4])
                 .fill_role(ColorRole::Surface)
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .push(
                     Text::caption(format!("{} items", self.total_items))
                         .color_role(ColorRole::TextMuted),
@@ -482,7 +465,7 @@ impl Stepper {
             if let Some(txt) = badge_txt {
                 dot = dot.push(Text::caption(txt).color_role(txt_role));
             } else {
-                let on_accent = tokens_to_resolved(&DefaultPack.tokens()).get(ColorRole::OnAccent);
+                let on_accent = crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
                 dot = dot.push(
                     Element::new(Role::Generic, "")
                         .width(12.0)

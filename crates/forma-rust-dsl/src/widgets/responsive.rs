@@ -5,10 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use forma_design::dlp::DefaultPack;
+use forma_design::NavigationMode;
 use forma_design::responsive::{ContainerSizeClass, FluidScale, ViewportMetrics};
-use forma_design::{NavigationMode, Tokens};
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 
@@ -209,13 +208,7 @@ impl AdaptiveShell {
         self.metrics.navigation_mode()
     }
 
-    fn push_nav_items(
-        &self,
-        mut container: Element,
-        compact: bool,
-        expand: bool,
-        tokens: &Tokens,
-    ) -> Element {
+    fn push_nav_items(&self, mut container: Element, compact: bool, expand: bool) -> Element {
         let active = if self.nav_items.is_empty() {
             0
         } else {
@@ -242,7 +235,7 @@ impl AdaptiveShell {
                 .align(Align::Center)
                 .justify(justify)
                 .padding_xy(px, 8.0)
-                .radii([f32::from(tokens.corner_radius); 4])
+                .radii([8.0; 4])
                 .states(state);
             if is_active {
                 item = item.fill_role(ColorRole::Accent);
@@ -288,21 +281,18 @@ impl AdaptiveShell {
     /// 展开为对应导航形态的语义化 [`Element`] 树。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let border_w =
+            f32::from(crate::view::fallback_resolved_tokens().surface_border_width).max(1.0);
         let sa = self.metrics.safe_area;
-        let border = Stroke {
-            width: f32::from(tokens.border_width).max(1.0),
-            color: tokens.colors.border,
-        };
         let nav_base = |role, suffix, dir, gap, pad, compact, expand| {
             let el = Element::new(role, format!("{} {suffix}", self.name))
                 .direction(dir)
                 .with_gap(gap)
                 .padding_insets(pad)
                 .fill_role(ColorRole::Elevated)
-                .border(border)
+                .border_role(border_w, ColorRole::Border)
                 .no_shrink();
-            self.push_nav_items(el, compact, expand, &tokens)
+            self.push_nav_items(el, compact, expand)
         };
         let root = |dir| {
             Element::new(Role::Generic, self.name.clone())
@@ -360,7 +350,7 @@ impl AdaptiveShell {
                             .width(dw)
                             .padding_insets(EdgeInsets::only(sa.top, sa.right, sa.bottom, 0.0))
                             .fill_role(ColorRole::Surface)
-                            .border(border)
+                            .border_role(border_w, ColorRole::Border)
                             .no_shrink()
                             .push(detail.clone()),
                     );

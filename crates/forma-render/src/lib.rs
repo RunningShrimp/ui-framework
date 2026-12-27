@@ -30,7 +30,7 @@ pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use crate::common;
     use forma_kernel::{
@@ -42,7 +42,7 @@ mod cpu_backend {
         RenderSettings, ResetOptions, Resources, TargetInit,
         color::{AlphaColor, PremulRgba8},
         kurbo::{Affine, Stroke as KurboStroke},
-        peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
+        peniko::{Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
     };
 
     /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
@@ -52,6 +52,7 @@ mod cpu_backend {
     struct CachedImage {
         width: u32,
         height: u32,
+        content_id: u64,
         hash: u64,
         source: ImageSource,
         last_used: u64,
@@ -65,19 +66,36 @@ mod cpu_backend {
 
     impl ImageSourceCache {
         fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
-            let hash = hash_rgba_bytes(image.width, image.height, &image.rgba);
             self.tick = self.tick.wrapping_add(1);
             let now = self.tick;
-            if let Some(entry) = self
-                .entries
-                .iter_mut()
-                .find(|e| e.width == image.width && e.height == image.height && e.hash == hash)
+            if image.content_id != 0
+                && let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.content_id == image.content_id
+                        && e.width == image.width
+                        && e.height == image.height
+                })
+            {
+                entry.last_used = now;
+                return entry.source.clone();
+            }
+            let hash = if image.content_id == 0 {
+                hash_rgba_bytes(image.width, image.height, &image.rgba)
+            } else {
+                0
+            };
+            if image.content_id == 0
+                && let Some(entry) = self.entries.iter_mut().find(|e| {
+                    e.content_id == 0
+                        && e.width == image.width
+                        && e.height == image.height
+                        && e.hash == hash
+                })
             {
                 entry.last_used = now;
                 return entry.source.clone();
             }
             let img_data = ImageData {
-                data: Blob::new(Arc::new(image.rgba.clone())),
+                data: crate::common::shared_blob(&image.rgba),
                 format: ImageFormat::Rgba8,
                 alpha_type: ImageAlphaType::Alpha,
                 width: image.width,
@@ -96,6 +114,7 @@ mod cpu_backend {
             self.entries.push(CachedImage {
                 width: image.width,
                 height: image.height,
+                content_id: image.content_id,
                 hash,
                 source: source.clone(),
                 last_used: now,
@@ -555,19 +574,9 @@ mod cpu_backend {
         ///
         /// 结果必须与 [`Self::draw`] 的整帧输出逐字节一致:每个脏区重建同尺寸
         /// `RenderContext` 并施加平移变换,只绘制「包围盒∩裁剪」与脏区相交的项。
-        /// 若帧含合成层或 `BackdropBlur`,直接回退整帧重绘以保持 100% 确定一致。
+        /// 仅当合成层或 `BackdropBlur` 的有效影响范围与任一脏区相交(或含无裁剪/
+        /// 变换层)时才回退整帧重绘,其余情形保持局部光栅快路径。
         fn draw_damaged(&mut self, frame: &RecordedSceneFrame, damage: &[Rect]) -> u32 {
-            let has_layer_or_blur = frame.items.iter().any(|item| {
-                matches!(
-                    item,
-                    SceneItem::PushLayer { .. }
-                        | SceneItem::PopLayer
-                        | SceneItem::BackdropBlur { .. }
-                )
-            });
-            if has_layer_or_blur {
-                return self.draw(frame);
-            }
             let mut regions: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(damage.len());
             for r in damage {
                 let x0 = (r.x.max(0.0).floor() as usize).min(usize::from(self.width));
@@ -585,6 +594,9 @@ mod cpu_backend {
                 .map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64)
                 .sum();
             if regions.is_empty() || dirty_area * 2 >= viewport_area || regions.len() > 32 {
+                return self.draw(frame);
+            }
+            if damage_touches_layer_or_blur(&frame.items, &regions) {
                 return self.draw(frame);
             }
             let scratch = self
@@ -620,7 +632,21 @@ mod cpu_backend {
                     -f64::from(x0 as u32),
                     -f64::from(y0 as u32),
                 )));
+                let mut skip_layer_depth = 0usize;
                 for item in &frame.items {
+                    match item {
+                        SceneItem::PushLayer { .. } => {
+                            skip_layer_depth = skip_layer_depth.saturating_add(1);
+                            continue;
+                        }
+                        SceneItem::PopLayer => {
+                            skip_layer_depth = skip_layer_depth.saturating_sub(1);
+                            continue;
+                        }
+                        SceneItem::BackdropBlur { .. } => continue,
+                        _ if skip_layer_depth > 0 => continue,
+                        _ => {}
+                    }
                     if !item_intersects(item, x0, y0, x1, y1) {
                         continue;
                     }
@@ -899,6 +925,69 @@ mod cpu_backend {
     }
 
     /// 场景项是否与给定像素区域相交(R-M5:局部重绘的项筛选)。
+    fn rect_intersects_any(rect: Rect, regions: &[(usize, usize, usize, usize)]) -> bool {
+        regions.iter().any(|&(x0, y0, x1, y1)| {
+            let (x0f, y0f, x1f, y1f) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+            rect.x < x1f && rect.x + rect.width > x0f && rect.y < y1f && rect.y + rect.height > y0f
+        })
+    }
+
+    /// 仅当 `PushLayer` / `BackdropBlur` 的有效影响区域与任一脏区相交(或存在无裁剪/变换层)
+    /// 时返回 `true`,指示 `draw_damaged` 保守回退整帧重绘。
+    fn damage_touches_layer_or_blur(
+        items: &[SceneItem],
+        regions: &[(usize, usize, usize, usize)],
+    ) -> bool {
+        let mut depth = 0usize;
+        for item in items {
+            match item {
+                SceneItem::PushLayer {
+                    clip, transform, ..
+                } => {
+                    if depth > 0 {
+                        depth = depth.saturating_add(1);
+                        continue;
+                    }
+                    if *transform != forma_kernel::Affine2D::IDENTITY {
+                        return true;
+                    }
+                    let Some(c) = clip else {
+                        return true;
+                    };
+                    if rect_intersects_any(c.rect, regions) {
+                        return true;
+                    }
+                    depth = 1;
+                }
+                SceneItem::PopLayer => {
+                    depth = depth.saturating_sub(1);
+                }
+                SceneItem::BackdropBlur {
+                    rect, sigma, clip, ..
+                } => {
+                    if depth > 0 {
+                        continue;
+                    }
+                    let pad = 3.0 * sigma.max(0.0);
+                    let expanded = Rect {
+                        x: rect.x - pad,
+                        y: rect.y - pad,
+                        width: rect.width + 2.0 * pad,
+                        height: rect.height + 2.0 * pad,
+                    };
+                    let effective = clip.map_or(Some(expanded), |c| expanded.intersect(c));
+                    if let Some(bounds) = effective
+                        && rect_intersects_any(bounds, regions)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn item_intersects(item: &SceneItem, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
         let Some((rect, clip)) = common::scene_item_region(item) else {
             return true;
@@ -1268,13 +1357,13 @@ mod cpu_backend {
             let mut backend = CpuBackend::new(256, 192);
 
             // 2x2 棋盘图:红、绿、蓝、黄。
-            let img = ImageBuffer {
-                width: 2,
-                height: 2,
-                rgba: vec![
+            let img = ImageBuffer::new(
+                2,
+                2,
+                vec![
                     255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
                 ],
-            };
+            );
 
             let frame = RecordedSceneFrame {
                 frame_index: 0,
@@ -1663,11 +1752,7 @@ mod cpu_backend {
                         width: 16.0,
                         height: 16.0,
                     },
-                    image: ImageBuffer {
-                        width: 16,
-                        height: 16,
-                        rgba: pixels,
-                    },
+                    image: ImageBuffer::with_id(16, 16, pixels, 0),
                     fit: ImageFit::Fill,
                     radii: [0.0; 4],
                     clip: None,
@@ -1714,11 +1799,7 @@ mod cpu_backend {
                             width: 4.0,
                             height: 4.0,
                         },
-                        image: ImageBuffer {
-                            width: 4,
-                            height: 4,
-                            rgba: img,
-                        },
+                        image: ImageBuffer::with_id(4, 4, img, 0),
                         fit: ImageFit::Fill,
                         radii: [0.0; 4],
                         clip: None,
@@ -1729,6 +1810,33 @@ mod cpu_backend {
             assert_eq!(
                 backend.scratch.get_mut().unwrap().image_cache.entries.len(),
                 IMAGE_CACHE_CAP
+            );
+        }
+
+        #[test]
+        fn image_cache_reuses_content_id_in_o1_without_hashing() {
+            let pixels = [40u8, 120, 240, 255].repeat(4);
+            let buf = ImageBuffer::new(2, 2, pixels);
+            assert_ne!(buf.content_id, 0);
+            let clone = buf.clone();
+            let mut cache = ImageSourceCache::default();
+            let _first = cache.get_or_insert(&buf);
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries[0].content_id, buf.content_id);
+            assert_eq!(
+                cache.entries[0].hash, 0,
+                "content_id path skips byte hashing"
+            );
+            let _second = cache.get_or_insert(&clone);
+            assert_eq!(cache.entries.len(), 1);
+
+            let zero_id = ImageBuffer::with_id(2, 2, [10u8, 20, 30, 255].repeat(4), 0);
+            let _third = cache.get_or_insert(&zero_id);
+            assert_eq!(cache.entries.len(), 2);
+            assert_eq!(cache.entries[1].content_id, 0);
+            assert_ne!(
+                cache.entries[1].hash, 0,
+                "content_id==0 falls back to byte hash"
             );
         }
 
@@ -1937,6 +2045,136 @@ mod cpu_backend {
             parallel.submit_frame(&frame).unwrap();
             let got = parallel.readback_rgba(None).unwrap();
             assert_eq!(got, want, "parallel 模式输出必须与单线程逐字节一致");
+        }
+
+        #[test]
+        fn draw_damaged_keeps_partial_path_for_disjoint_blur_and_layer() {
+            use forma_kernel::RoundedClip;
+
+            let bg = SceneItem::Rect {
+                rect: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 320.0,
+                    height: 160.0,
+                },
+                rgba: [240, 240, 245, 255],
+                clip: None,
+            };
+            let left_box = SceneItem::Rect {
+                rect: Rect {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 40.0,
+                },
+                rgba: [30, 120, 220, 255],
+                clip: None,
+            };
+            let right_blur = SceneItem::BackdropBlur {
+                rect: Rect {
+                    x: 200.0,
+                    y: 20.0,
+                    width: 100.0,
+                    height: 100.0,
+                },
+                radii: [8.0; 4],
+                sigma: 4.0,
+                tint: [255, 255, 255, 120],
+                clip: None,
+            };
+            let right_layer = SceneItem::PushLayer {
+                clip: Some(RoundedClip {
+                    rect: Rect {
+                        x: 210.0,
+                        y: 30.0,
+                        width: 80.0,
+                        height: 60.0,
+                    },
+                    radii: [6.0; 4],
+                }),
+                opacity: 0.6,
+                transform: forma_kernel::Affine2D::IDENTITY,
+            };
+            let layer_rect = SceneItem::Rect {
+                rect: Rect {
+                    x: 220.0,
+                    y: 40.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+                rgba: [220, 40, 80, 255],
+                clip: None,
+            };
+            let frame_v1 = RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![
+                    bg.clone(),
+                    left_box,
+                    right_blur.clone(),
+                    right_layer.clone(),
+                    layer_rect.clone(),
+                    SceneItem::PopLayer,
+                ],
+            };
+            let frame_v2 = RecordedSceneFrame {
+                frame_index: 2,
+                items: vec![
+                    bg,
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 10.0,
+                            y: 10.0,
+                            width: 40.0,
+                            height: 40.0,
+                        },
+                        rgba: [220, 90, 20, 255],
+                        clip: None,
+                    },
+                    right_blur,
+                    right_layer,
+                    layer_rect,
+                    SceneItem::PopLayer,
+                ],
+            };
+
+            // Disjoint damage on left side: takes fast partial path (draw_calls == 2) & matches full.
+            let mut full = CpuBackend::new(320, 160);
+            full.submit_frame(&frame_v2).unwrap();
+            let want = full.readback_rgba(None).unwrap();
+
+            let mut partial = CpuBackend::new(320, 160);
+            partial.submit_frame(&frame_v1).unwrap();
+            let stats = partial
+                .submit_frame_damaged(
+                    &frame_v2,
+                    &[Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 80.0,
+                        height: 80.0,
+                    }],
+                )
+                .unwrap();
+            assert_eq!(stats.draw_calls, 2, "only bg + left_box touch left damage");
+            assert_eq!(partial.readback_rgba(None).unwrap(), want);
+
+            // Overlapping damage touching blur: falls back to full & still matches byte-exact.
+            let mut overlap = CpuBackend::new(320, 160);
+            overlap.submit_frame(&frame_v1).unwrap();
+            let stats_ov = overlap
+                .submit_frame_damaged(
+                    &frame_v2,
+                    &[Rect {
+                        x: 180.0,
+                        y: 0.0,
+                        width: 120.0,
+                        height: 120.0,
+                    }],
+                )
+                .unwrap();
+            assert!(stats_ov.draw_calls >= 4);
+            assert_eq!(overlap.readback_rgba(None).unwrap(), want);
         }
     }
 }

@@ -651,18 +651,93 @@ impl PresentTarget for MacSurface {
         target.pending_damage = Some(damage.to_vec());
         self.blit(window, frame)
     }
+
+    #[cfg(feature = "gpu")]
+    fn supports_direct_scene(&self, window: WindowId) -> bool {
+        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
+            compositor_materials: true,
+            gpu_available: true,
+            ..Default::default()
+        });
+        matches!(
+            decision.level,
+            forma_render::ladder::RenderLevel::FullGpu
+                | forma_render::ladder::RenderLevel::VelloGpuFallback
+        ) && self
+            .windows
+            .get(&window.0)
+            .is_some_and(|w| w.open && w.gpu_layer.is_some())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn present_scene(
+        &mut self,
+        window: WindowId,
+        frame: &forma_kernel::RecordedSceneFrame,
+        damage: Option<&[forma_kernel::Rect]>,
+    ) -> Result<(), FormaError> {
+        let target = self
+            .windows
+            .get_mut(&window.0)
+            .filter(|w| w.open && w.gpu_layer.is_some())
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("window has no active CAMetalLayer"),
+            })?;
+        if target.gpu_backend.is_none() {
+            let source = forma_render::GpuSurfaceSource {
+                calayer_ptr: ffi::layer_ptr(target.gpu_layer.as_ref().ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: String::from("GPU 分派竞态:金属层已撤下"),
+                    }
+                })?),
+            };
+            let width = (target.width.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
+            let height = (target.height.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
+            target.gpu_backend = Some(forma_render::GpuWindowBackend::attach(
+                source, width, height,
+            )?);
+        }
+        let result = if let Some(backend) = target.gpu_backend.as_mut() {
+            match damage {
+                Some(rects) => backend.present_frame_damaged(frame, rects).map(|_| ()),
+                None => backend.present_frame(frame).map(|_| ()),
+            }
+        } else {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("GPU backend unavailable"),
+            });
+        };
+        if result.is_err() {
+            target.gpu_backend = None;
+        }
+        result
+    }
 }
 
 /// NSEvent → 内核键位。
 fn map_key(event: &objc2_app_kit::NSEvent) -> Option<NativeKey> {
-    match ffi::event_key_chars_unmodified(event).as_deref() {
+    map_macos_key_code(
+        ffi::event_key_chars_unmodified(event).as_deref(),
+        ffi::event_key_code(event),
+    )
+}
+
+/// 纯函数:macOS `charactersIgnoringModifiers` 与 keyCode → `Option<NativeKey>`。
+pub(crate) fn map_macos_key_code(chars: Option<&str>, key_code: u16) -> Option<NativeKey> {
+    match chars {
         Some("\t") => return Some(NativeKey::Tab),
         Some("\r") | Some("\n") => return Some(NativeKey::Enter),
         Some(" ") => return Some(NativeKey::Space),
         Some("\u{1b}") => return Some(NativeKey::Escape),
+        Some("\u{7f}") => return Some(NativeKey::Backspace),
+        Some("\u{f728}") => return Some(NativeKey::Delete),
+        Some("\u{f729}") => return Some(NativeKey::Home),
+        Some("\u{f72b}") => return Some(NativeKey::End),
         _ => {}
     }
-    match ffi::event_key_code(event) {
+    match key_code {
         123 => Some(NativeKey::ArrowLeft),
         124 => Some(NativeKey::ArrowRight),
         125 => Some(NativeKey::ArrowDown),
@@ -670,7 +745,11 @@ fn map_key(event: &objc2_app_kit::NSEvent) -> Option<NativeKey> {
         36 => Some(NativeKey::Enter),
         48 => Some(NativeKey::Tab),
         49 => Some(NativeKey::Space),
+        51 => Some(NativeKey::Backspace),
         53 => Some(NativeKey::Escape),
+        115 => Some(NativeKey::Home),
+        117 => Some(NativeKey::Delete),
+        119 => Some(NativeKey::End),
         _ => None,
     }
 }
@@ -858,5 +937,45 @@ mod tests {
             rgba: vec![64_u8; 64 * 64 * 4],
         };
         surface.blit(id, &frame).unwrap();
+    }
+
+    #[test]
+    fn macos_keymap_maps_all_navigation_and_editing_keys() {
+        use super::map_macos_key_code;
+        use forma_runtime::native::NativeKey;
+
+        assert_eq!(map_macos_key_code(Some("\t"), 0), Some(NativeKey::Tab));
+        assert_eq!(map_macos_key_code(Some("\r"), 0), Some(NativeKey::Enter));
+        assert_eq!(map_macos_key_code(Some(" "), 0), Some(NativeKey::Space));
+        assert_eq!(
+            map_macos_key_code(Some("\u{1b}"), 0),
+            Some(NativeKey::Escape)
+        );
+        assert_eq!(
+            map_macos_key_code(Some("\u{7f}"), 0),
+            Some(NativeKey::Backspace)
+        );
+        assert_eq!(
+            map_macos_key_code(Some("\u{f728}"), 0),
+            Some(NativeKey::Delete)
+        );
+        assert_eq!(
+            map_macos_key_code(Some("\u{f729}"), 0),
+            Some(NativeKey::Home)
+        );
+        assert_eq!(
+            map_macos_key_code(Some("\u{f72b}"), 0),
+            Some(NativeKey::End)
+        );
+
+        assert_eq!(map_macos_key_code(None, 123), Some(NativeKey::ArrowLeft));
+        assert_eq!(map_macos_key_code(None, 124), Some(NativeKey::ArrowRight));
+        assert_eq!(map_macos_key_code(None, 125), Some(NativeKey::ArrowDown));
+        assert_eq!(map_macos_key_code(None, 126), Some(NativeKey::ArrowUp));
+        assert_eq!(map_macos_key_code(None, 51), Some(NativeKey::Backspace));
+        assert_eq!(map_macos_key_code(None, 117), Some(NativeKey::Delete));
+        assert_eq!(map_macos_key_code(None, 115), Some(NativeKey::Home));
+        assert_eq!(map_macos_key_code(None, 119), Some(NativeKey::End));
+        assert_eq!(map_macos_key_code(None, 0), None);
     }
 }

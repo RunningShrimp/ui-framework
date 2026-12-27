@@ -1,8 +1,7 @@
 //! 占位、空态、状态点与头像展示控件(ADR-021 Wave 8B):
 //! `SkeletonShape`、`Skeleton`、`EmptyState`、`StatusDot`、`Avatar`、`AvatarGroup`。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 
 use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
 use crate::widgets::display::{Badge, BadgeTone};
@@ -116,7 +115,6 @@ impl EmptyState {
     /// 展开为居中空态容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut box_el = Element::new(Role::Generic, self.title.clone())
             .direction(Direction::Column)
             .align(Align::Center)
@@ -124,10 +122,7 @@ impl EmptyState {
             .with_gap(8.0)
             .padding(20.0)
             .radii([12.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .push(Text::title(self.title.clone()).color_role(ColorRole::Text))
             .push(Text::caption(self.description.clone()).color_role(ColorRole::TextMuted));

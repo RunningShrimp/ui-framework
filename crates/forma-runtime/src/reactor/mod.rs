@@ -330,6 +330,18 @@ impl<W: ReactorWaiter> Reactor<W> {
 
         stats
     }
+
+    /// 执行一轮六阶段事件循环并一并返回本轮排空后的合并事件(供 [`crate::AppRunner`] 派发)。
+    pub fn run_once_collecting(
+        &mut self,
+        now_ns: u64,
+        elapsed_in_frame_ns: u64,
+        vsync_deadline_ns: Option<u64>,
+    ) -> (ReactorTickStats, Vec<(WindowId, PlatformEvent)>) {
+        let stats = self.run_once(now_ns, elapsed_in_frame_ns, vsync_deadline_ns);
+        let events = std::mem::take(&mut self.last_events);
+        (stats, events)
+    }
 }
 
 #[cfg(test)]

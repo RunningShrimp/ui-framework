@@ -2,7 +2,7 @@
   "name": "forma-ts",
   "version": "0.1.0",
   "description": "FormaUI Forma-TS reactive core (signal/computed/effect/agentAction + h/mount/defineView) with host API type contract",
-  "license": "UNLICENSED",
+  "license": "MIT OR Apache-2.0",
   "main": "src/forma.js",
   "types": "types/forma-ts.d.ts",
   "exports": {

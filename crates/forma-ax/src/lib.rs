@@ -11,10 +11,13 @@
 pub mod actions;
 pub mod audit;
 pub mod compact;
+pub mod genui;
 pub mod governance;
 pub mod http;
 pub mod journal;
+pub mod live;
 mod overlay;
+pub mod project;
 pub mod server;
 pub mod transaction;
 pub mod transport;
@@ -30,6 +33,11 @@ pub use compact::{
     MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
     render_compact_from, render_compact_with, render_diff,
 };
+pub use genui::{
+    GenUiActionDecision, GenUiBoundAction, GenUiComponentKind, GenUiNode, GenUiProtocol,
+    GenUiRenderOutcome, GenUiSurface, MAX_GENUI_DEPTH, MAX_GENUI_NODES, TrustCatalog,
+    invoke_genui_action, parse_genui_json, render_genui_surface,
+};
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
     params_digest,
@@ -38,7 +46,12 @@ pub use journal::{
     AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
     SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
-pub use server::AxServer;
+pub use live::LiveAxBridge;
+pub use project::{
+    project_android_app_functions, project_apple_app_intents, project_harmony_hmaf_intents,
+    project_mcp_tools, project_webmcp_script,
+};
+pub use server::{AxServer, UiResourceSpec};
 pub use transaction::{
     MAX_TRANSACTION_RECORDS, TransactionHandle, TransactionLog, TransactionRecord, TxState,
 };

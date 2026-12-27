@@ -1,8 +1,7 @@
 //! 菜单控件(ADR-021 Wave 8C):`MenuBar`、`MenuEntry`、`ContextMenu`。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::SurfaceRole;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::Divider;
@@ -55,17 +54,13 @@ impl MenuBar {
     /// 展开为 `Role::Navigation` 横排菜单栏。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut bar = Element::new(Role::Navigation, self.name.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(4.0)
             .padding_xy(8.0, 4.0)
             .fill_role(ColorRole::Surface)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
         for (i, label) in self.items.iter().enumerate() {
             let is_active = self.active == Some(i);
             let mut item = Element::new(Role::MenuItem, label.clone())
@@ -197,17 +192,13 @@ impl ContextMenu {
     /// 展开为 `Role::Menu` 瞬态浮层容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut menu = Element::new(Role::Menu, self.name.clone())
             .direction(Direction::Column)
             .with_gap(2.0)
             .padding(6.0)
             .width(self.width)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 44],
                 blur: 14.0,

@@ -243,13 +243,13 @@ fn path_polygon_and_layer_transform_and_image_render() {
     tri.line_to(4.0, 38.0);
     tri.close();
 
-    let img = ImageBuffer {
-        width: 2,
-        height: 2,
-        rgba: vec![
+    let img = ImageBuffer::new(
+        2,
+        2,
+        vec![
             255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
         ],
-    };
+    );
 
     let items = vec![
         SceneItem::Path {
@@ -368,4 +368,74 @@ fn rotary_and_keypad_mapper_transitions() {
     );
     assert_eq!(mapper.on_key(KeypadKey::Back), Some(EmbeddedAction::Cancel));
     assert_eq!(mapper.mode(), EmbeddedInputMode::FocusNavigation);
+}
+
+#[test]
+fn direct_strip_renderer_skips_rgba_buffer_and_renders_bitmap_font() {
+    let cfg_mono = StripConfig {
+        width: 64,
+        height: 16,
+        strip_height: 8,
+        format: PixelFormat::Mono1Bpp,
+    };
+    let mut mono = DirectStripRenderer::new(cfg_mono);
+    assert_eq!(
+        mono.working_ram_bytes(),
+        bytes_per_strip(64, 8, PixelFormat::Mono1Bpp)
+    );
+    assert_eq!(mono.working_ram_bytes(), 64);
+
+    let cfg_565 = StripConfig {
+        width: 64,
+        height: 16,
+        strip_height: 8,
+        format: PixelFormat::Rgb565Le,
+    };
+    let mut r565 = DirectStripRenderer::new(cfg_565);
+    assert_eq!(
+        r565.working_ram_bytes(),
+        bytes_per_strip(64, 8, PixelFormat::Rgb565Le)
+    );
+    assert_eq!(r565.working_ram_bytes(), 1024);
+
+    let mut items = Vec::new();
+    items.push(SceneItem::RoundedRect {
+        rect: Rect {
+            x: 2.0,
+            y: 2.0,
+            width: 60.0,
+            height: 12.0,
+        },
+        radii: [3.0; 4],
+        fill: Paint::Solid([0, 0, 255, 255]),
+        border: Some(Stroke {
+            width: 1.0,
+            color: [255, 255, 255, 255],
+        }),
+        clip: None,
+    });
+    let (tw, th) = measure_with_font(&BuiltinFont5x7, "OK", 1);
+    assert!(tw > 0 && th == 7);
+    push_with_font(
+        &mut items,
+        &BuiltinFont5x7,
+        8.0,
+        4.0,
+        "OK",
+        1,
+        [255, 255, 255, 255],
+    );
+
+    let mut mono_sink = FramebufferSink::new(64, 16, PixelFormat::Mono1Bpp);
+    let stats = mono
+        .render_items(&items, [0, 0, 0, 255], None, &mut mono_sink)
+        .unwrap();
+    assert_eq!(stats.strips_rendered, 2);
+    assert!(mono_sink.data().iter().any(|&b| b != 0));
+
+    let mut rgb_sink = FramebufferSink::new(64, 16, PixelFormat::Rgb565Le);
+    r565.render_items(&items, [0, 0, 0, 255], None, &mut rgb_sink)
+        .unwrap();
+    let rgba = rgb_sink.decode_rgba();
+    assert_ne!(&rgba[..], vec![0u8; rgba.len()].as_slice());
 }

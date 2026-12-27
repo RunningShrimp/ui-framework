@@ -3,12 +3,15 @@
 //! Table-driven dispatch with deterministic exit codes `0..6`.
 
 pub mod arch_lint;
+pub mod attach;
 pub mod audit;
 pub mod bench;
 pub mod capture;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod scaffold;
 pub mod size_report;
+pub mod test_cmd;
 
 use std::path::PathBuf;
 
@@ -71,6 +74,11 @@ const COMMANDS: &[CommandSpec] = &[
         handler: cmd_mcp,
     },
     CommandSpec {
+        name: "attach",
+        summary: "attach       Attach to a running app LiveAxBridge over loopback HTTP MCP",
+        handler: cmd_attach,
+    },
+    CommandSpec {
         name: "inspect",
         summary: "inspect      Emit @eN compact semantic snapshot (--json, --diff, --scene)",
         handler: cmd_inspect,
@@ -99,6 +107,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "size-report",
         summary: "size-report  Report binary & embedded font sizes vs budgets (--path, --repo, --json)",
         handler: cmd_size_report,
+    },
+    CommandSpec {
+        name: "new",
+        summary: "new          Scaffold a starter FormaUI app (forma new <name> [--dir <path>])",
+        handler: cmd_new,
+    },
+    CommandSpec {
+        name: "test",
+        summary: "test         Run headless semantic + EI-01..08 + APCA audit (--json)",
+        handler: cmd_test,
     },
 ];
 
@@ -143,6 +161,11 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 fn parse_usize(raw: &str, flag: &str) -> Result<usize, CliError> {
     raw.parse::<usize>()
         .map_err(|_| CliError::usage(format!("{flag} expects a positive integer, got `{raw}`")))
+}
+
+fn cmd_attach(args: &[String]) -> Result<(String, i32), CliError> {
+    let cfg = attach::parse_args(args)?;
+    attach::run(&cfg)
 }
 
 fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
@@ -327,6 +350,45 @@ fn cmd_arch_lint(args: &[String]) -> Result<(String, i32), CliError> {
     Ok((text, code))
 }
 
+fn cmd_new(args: &[String]) -> Result<(String, i32), CliError> {
+    let cfg = scaffold::parse_args(args)?;
+    let out = scaffold::run_scaffold(&cfg)?;
+    Ok((out, EXIT_OK))
+}
+
+fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
+    let mut cfg = test_cmd::TestConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--scene" => {
+                cfg.scene =
+                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            }
+            "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
+            "--min-target-px" => {
+                let raw = next_val(args, &mut i, "--min-target-px")?;
+                cfg.min_target_px = raw
+                    .parse::<f32>()
+                    .map_err(|_| CliError::usage(format!("invalid --min-target-px `{raw}`")))?;
+            }
+            "--max-diagnostic-chars" => {
+                cfg.max_diagnostic_chars = parse_usize(
+                    next_val(args, &mut i, "--max-diagnostic-chars")?,
+                    "--max-diagnostic-chars",
+                )?;
+            }
+            "--json" => cfg.json = true,
+            other => return Err(CliError::usage(format!("unknown test flag `{other}`"))),
+        }
+        i += 1;
+    }
+    test_cmd::validate(&cfg).map_err(CliError::usage)?;
+    let outcome = test_cmd::run_test(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let code = if outcome.passed { EXIT_OK } else { EXIT_GATE };
+    Ok((format!("{}\n", outcome.text), code))
+}
+
 fn cmd_size_report(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = size_report::SizeReportConfig {
         path: None,
@@ -377,6 +439,8 @@ mod tests {
             "bench",
             "arch-lint",
             "size-report",
+            "new",
+            "test",
         ] {
             assert!(help.contains(cmd), "help missing `{cmd}`:\n{help}");
         }

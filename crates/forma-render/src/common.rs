@@ -7,6 +7,24 @@ use vello_cpu::{
     peniko::{Color, ColorStop, Gradient},
 };
 
+/// 将 `Arc<[u8]>` 零拷贝包装为 `peniko::Blob<u8>` 共享句柄(供 CPU/GPU 共用)。
+struct SharedBytes(std::sync::Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// 零拷贝构造 `peniko::Blob<u8>`,避免 `Vec<u8>` 深拷贝。
+#[inline]
+pub(crate) fn shared_blob(bytes: &std::sync::Arc<[u8]>) -> vello_cpu::peniko::Blob<u8> {
+    vello_cpu::peniko::Blob::new(std::sync::Arc::new(SharedBytes(std::sync::Arc::clone(
+        bytes,
+    ))))
+}
+
 /// 内核矩形 → `kurbo::Rect`(设备像素)。
 #[inline]
 pub(crate) fn to_kurbo_rect(rect: Rect) -> KurboRect {
