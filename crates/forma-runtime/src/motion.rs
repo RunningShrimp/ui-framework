@@ -517,18 +517,21 @@ impl TransitionRuntime {
         };
 
         if let Some(existing) = self.transitions.get_mut(node) {
-            // 保留现有速度,将当前值叠加偏移并重设目标为 0/1。
+            // 保留在途残留偏移与速度,确保视觉位置与动量连续无跳变。
+            let residual_dx = existing.dx.state().value;
+            let residual_dy = existing.dy.state().value;
             let vx = existing.dx.state().velocity;
             let vy = existing.dy.state().velocity;
+            let residual_scale = existing.scale.state().value;
             let vs = existing.scale.state().velocity;
-            existing.dx = SpringSolver::new(spatial, init_dx);
+            existing.dx = SpringSolver::new(spatial, residual_dx + init_dx);
             existing.dx.state.velocity = vx;
             existing.dx.retarget(0.0);
-            existing.dy = SpringSolver::new(spatial, init_dy);
+            existing.dy = SpringSolver::new(spatial, residual_dy + init_dy);
             existing.dy.state.velocity = vy;
             existing.dy.retarget(0.0);
             if spec.animate_size {
-                existing.scale = SpringSolver::new(spatial, init_scale);
+                existing.scale = SpringSolver::new(spatial, residual_scale * init_scale);
                 existing.scale.state.velocity = vs;
                 existing.scale.retarget(1.0);
             }
@@ -587,6 +590,21 @@ impl TransitionRuntime {
         };
         if reduced && !spec.fade {
             self.transitions.remove(dest);
+            return;
+        }
+        if let Some(existing) = self.transitions.get_mut(dest) {
+            existing.alpha.set_spring(effects);
+            existing.alpha.retarget(1.0);
+            existing.dx.set_spring(spatial);
+            existing.dy.set_spring(spatial);
+            existing.scale.set_spring(spatial);
+            if reduced {
+                existing.collapse_spatial();
+            } else {
+                existing.dx.retarget(0.0);
+                existing.dy.retarget(0.0);
+                existing.scale.retarget(1.0);
+            }
             return;
         }
         let start_alpha = if spec.fade { 0.0 } else { 1.0 };
@@ -853,7 +871,9 @@ mod tests {
         );
         rt.step(1.0 / 60.0);
         let (_, dx_mid, _, _) = rt.sample(src).unwrap();
+        let vel_mid = rt.transitions.get(src).unwrap().dx.state().velocity;
         assert!(dx_mid > -100.0 && dx_mid < 0.0);
+        assert!(vel_mid > 0.0, "expected positive mid-flight dx velocity");
         rt.begin_layout_move(
             src,
             Rect {
@@ -877,6 +897,39 @@ mod tests {
             false,
         );
         let (_, dx_after, _, _) = rt.sample(src).unwrap();
-        assert!((dx_after - (-100.0)).abs() < 0.01);
+        let vel_after = rt.transitions.get(src).unwrap().dx.state().velocity;
+        assert!(
+            (dx_after - (dx_mid - 100.0)).abs() < 0.01,
+            "layout retarget must preserve residual offset: dx_mid={dx_mid}, dx_after={dx_after}"
+        );
+        assert_eq!(
+            vel_after, vel_mid,
+            "layout retarget must preserve in-flight velocity"
+        );
+
+        // Retargeting shared morph preserves in-flight position and velocity.
+        rt.step(1.0 / 60.0);
+        let (_, dst_dx_mid, dst_dy_mid, _) = rt.sample(dst).unwrap();
+        let dst_vx_mid = rt.transitions.get(dst).unwrap().dx.state().velocity;
+        let dst_vy_mid = rt.transitions.get(dst).unwrap().dy.state().velocity;
+        assert!(dst_vx_mid > 0.0 && dst_vy_mid > 0.0);
+        rt.begin_shared_morph(
+            dst,
+            42,
+            Rect {
+                x: 200.0,
+                y: 100.0,
+                width: 80.0,
+                height: 80.0,
+            },
+            TransitionSpec::fade_rise(),
+            DEFAULT_PHYSICS,
+            false,
+        );
+        let (_, dst_dx_after, dst_dy_after, _) = rt.sample(dst).unwrap();
+        let dst_vx_after = rt.transitions.get(dst).unwrap().dx.state().velocity;
+        let dst_vy_after = rt.transitions.get(dst).unwrap().dy.state().velocity;
+        assert_eq!((dst_dx_after, dst_dy_after), (dst_dx_mid, dst_dy_mid));
+        assert_eq!((dst_vx_after, dst_vy_after), (dst_vx_mid, dst_vy_mid));
     }
 }

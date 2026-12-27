@@ -1738,6 +1738,9 @@ impl FrameEngine {
             None => None,
         };
         let threshold = self.current_drag_threshold();
+        self.input
+            .arena
+            .set_viewport(self.viewport.width, self.viewport.height);
         let (outcomes, _suppress) = self.input.arena.feed_pointer(
             pointer_id,
             event_type,
@@ -3119,6 +3122,9 @@ impl FrameEngine {
 
         // P0:输入派发(使用当前 GeometryIndex 逆绘制序命中;Wheel 单次命中)。
         let drag_threshold = self.current_drag_threshold();
+        self.input
+            .arena
+            .set_viewport(self.viewport.width, self.viewport.height);
         for input in inputs {
             let mut suppress_click = false;
             let (hit_target, dispatch_target) = match input.event_type {

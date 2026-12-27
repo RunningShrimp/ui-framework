@@ -20,6 +20,8 @@ pub const DOUBLE_TAP_WINDOW_NS: u64 = 300_000_000;
 pub const LONG_PRESS_DURATION_NS: u64 = 500_000_000;
 /// 边缘滑动热区宽度(dp)。
 pub const EDGE_SWIPE_ZONE_DP: f32 = 24.0;
+/// 双击两次抬起之间的最大位置偏移(dp)。
+const DOUBLE_TAP_MAX_SLOP_DP: f32 = 24.0;
 
 /// 边缘滑动方位。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -232,12 +234,19 @@ fn project_axis(dx: f32, dy: f32, axis: GestureAxis) -> (f32, Point<f32>) {
     }
 }
 
-fn in_edge_zone(start: Point<f32>, edge: Edge, zone_dp: f32, viewport_w: f32) -> bool {
+fn in_edge_zone(
+    start: Point<f32>,
+    edge: Edge,
+    zone_dp: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> bool {
+    let zone = zone_dp.max(0.0);
     match edge {
-        Edge::Leading => start.x <= zone_dp,
-        Edge::Trailing => start.x >= viewport_w - zone_dp,
-        Edge::Top => start.y <= zone_dp,
-        Edge::Bottom => start.y >= 0.0,
+        Edge::Leading => (0.0..=zone).contains(&start.x),
+        Edge::Trailing => ((viewport_w - zone).max(0.0)..=viewport_w).contains(&start.x),
+        Edge::Top => (0.0..=zone).contains(&start.y),
+        Edge::Bottom => ((viewport_h - zone).max(0.0)..=viewport_h).contains(&start.y),
     }
 }
 
@@ -248,6 +257,7 @@ pub struct GestureArena {
     pointers: BTreeMap<u32, PointerTrack>,
     last_tap: BTreeMap<NodeId, (u64, Point<f32>)>,
     pinch_state: Option<PinchState>,
+    viewport_h: f32,
 }
 
 impl GestureArena {
@@ -255,6 +265,11 @@ impl GestureArena {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 同步视口尺寸(供 `Edge::Bottom` 等边缘区判定使用)。
+    pub fn set_viewport(&mut self, _width: f32, height: f32) {
+        self.viewport_h = height.max(0.0);
     }
 
     /// 为节点登记一个手势绑定。
@@ -317,17 +332,26 @@ impl GestureArena {
                 (outcomes, false)
             }
             EventType::PointerMove => {
-                // 先更新当前指针基础位置与默认拖拽态。
+                // 先更新当前指针基础位置;仅当目标没有显式 Drag 绑定时才启用默认拖拽兜底。
                 let Some(track) = self.pointers.get_mut(&pointer_id) else {
                     return (outcomes, false);
                 };
                 track.last = at;
                 let dist = distance(track.start, at);
-                if !track.drag_active && dist >= track.threshold_dp && track.target.is_some() {
+                let target_node = track.target;
+                let threshold_dp = track.threshold_dp;
+                let has_explicit_drag = target_node
+                    .and_then(|node| self.bindings.get(&node))
+                    .is_some_and(|list| list.iter().any(|b| gesture_contains_drag(&b.gesture)));
+                if !has_explicit_drag
+                    && let Some(track) = self.pointers.get_mut(&pointer_id)
+                    && !track.drag_active
+                    && dist >= threshold_dp
+                    && track.target.is_some()
+                {
                     track.drag_active = true;
                     track.emitted_non_tap = true;
                 }
-                let target_node = track.target;
 
                 // 双指捏合检测。
                 if self.pointers.len() >= 2
@@ -358,6 +382,7 @@ impl GestureArena {
                 }
 
                 // 评估目标节点绑定的手势树。
+                let viewport_h = self.viewport_h;
                 if let Some(node) = target_node
                     && let Some(bindings) = self.bindings.get(&node).cloned()
                     && let Some(track) = self.pointers.get_mut(&pointer_id)
@@ -371,6 +396,7 @@ impl GestureArena {
                             track,
                             now_ns,
                             viewport_w,
+                            viewport_h,
                             &mut outcomes,
                         );
                     }
@@ -401,6 +427,10 @@ impl GestureArena {
                 if let Some(node) = track.target
                     && let Some(bindings) = self.bindings.get(&node).cloned()
                 {
+                    // 先快照上一次点击记录,避免同一 PointerUp 中 Tap 写入后被紧随的 DoubleTap 误判为双击。
+                    let prev_tap = self.last_tap.get(&node).copied();
+                    let mut tap_fired = false;
+                    let mut double_tap_fired = false;
                     for (idx, binding) in bindings.iter().enumerate() {
                         let mut path = vec![idx];
                         eval_gesture_up(
@@ -410,12 +440,24 @@ impl GestureArena {
                             &mut track,
                             now_ns,
                             suppress_click,
-                            &mut self.last_tap,
+                            prev_tap,
+                            &mut tap_fired,
+                            &mut double_tap_fired,
                             &mut outcomes,
                         );
                     }
                     if track.emitted_non_tap || track.long_press_fired || track.drag_active {
                         suppress_click = true;
+                    }
+                    if double_tap_fired {
+                        self.last_tap.remove(&node);
+                    } else if tap_fired
+                        || (!suppress_click
+                            && bindings
+                                .iter()
+                                .any(|b| gesture_contains_double_tap(&b.gesture)))
+                    {
+                        self.last_tap.insert(node, (now_ns, track.last));
                     }
                 }
                 (outcomes, suppress_click)
@@ -493,6 +535,23 @@ fn gesture_contains_pinch(gesture: &Gesture) -> bool {
     }
 }
 
+fn gesture_contains_drag(gesture: &Gesture) -> bool {
+    match gesture {
+        Gesture::Drag { .. } => true,
+        Gesture::Combine(_, children) => children.iter().any(gesture_contains_drag),
+        _ => false,
+    }
+}
+
+fn gesture_contains_double_tap(gesture: &Gesture) -> bool {
+    match gesture {
+        Gesture::DoubleTap { .. } => true,
+        Gesture::Combine(_, children) => children.iter().any(gesture_contains_double_tap),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_gesture_move(
     gesture: &Gesture,
     path: &mut Vec<usize>,
@@ -500,6 +559,7 @@ fn eval_gesture_move(
     track: &mut PointerTrack,
     now_ns: u64,
     viewport_w: f32,
+    viewport_h: f32,
     outcomes: &mut Vec<GestureOutcome>,
 ) -> bool {
     let dx = track.last.x - track.start.x;
@@ -575,7 +635,7 @@ fn eval_gesture_move(
             }
         }
         Gesture::EdgeSwipe { edge, zone_dp } => {
-            if !in_edge_zone(track.start, *edge, *zone_dp, viewport_w) {
+            if !in_edge_zone(track.start, *edge, *zone_dp, viewport_w, viewport_h) {
                 return false;
             }
             let state = track.node_states.entry(path.clone()).or_default();
@@ -607,7 +667,9 @@ fn eval_gesture_move(
             let mut any = false;
             for (i, child) in children.iter().enumerate() {
                 path.push(i);
-                any |= eval_gesture_move(child, path, node, track, now_ns, viewport_w, outcomes);
+                any |= eval_gesture_move(
+                    child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
+                );
                 path.pop();
             }
             any
@@ -617,8 +679,9 @@ fn eval_gesture_move(
             if let Some(idx) = winner {
                 if let Some(child) = children.get(idx) {
                     path.push(idx);
-                    let fired =
-                        eval_gesture_move(child, path, node, track, now_ns, viewport_w, outcomes);
+                    let fired = eval_gesture_move(
+                        child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
+                    );
                     path.pop();
                     return fired;
                 }
@@ -626,8 +689,9 @@ fn eval_gesture_move(
             }
             for (i, child) in children.iter().enumerate() {
                 path.push(i);
-                let fired =
-                    eval_gesture_move(child, path, node, track, now_ns, viewport_w, outcomes);
+                let fired = eval_gesture_move(
+                    child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
+                );
                 path.pop();
                 if fired {
                     track
@@ -650,7 +714,9 @@ fn eval_gesture_move(
                 return false;
             };
             path.push(stage);
-            let fired = eval_gesture_move(child, path, node, track, now_ns, viewport_w, outcomes);
+            let fired = eval_gesture_move(
+                child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
+            );
             path.pop();
             if fired && matches!(child, Gesture::LongPress { .. }) {
                 track.node_states.entry(path.clone()).or_default().seq_stage = stage + 1;
@@ -669,7 +735,9 @@ fn eval_gesture_up(
     track: &mut PointerTrack,
     now_ns: u64,
     suppress_tap: bool,
-    last_tap: &mut BTreeMap<NodeId, (u64, Point<f32>)>,
+    prev_tap: Option<(u64, Point<f32>)>,
+    tap_fired: &mut bool,
+    double_tap_fired: &mut bool,
     outcomes: &mut Vec<GestureOutcome>,
 ) -> bool {
     let dx = track.last.x - track.start.x;
@@ -738,17 +806,18 @@ fn eval_gesture_up(
             if suppress_tap {
                 return false;
             }
-            if let Some((prev_ns, _)) = last_tap.get(&node).copied()
+            let max_slop = (track.threshold_dp * 4.0).max(DOUBLE_TAP_MAX_SLOP_DP);
+            if let Some((prev_ns, prev_at)) = prev_tap
                 && now_ns.saturating_sub(prev_ns) <= *window_ns
+                && distance(prev_at, track.last) <= max_slop
             {
-                last_tap.remove(&node);
+                *double_tap_fired = true;
                 outcomes.push(GestureOutcome::DoubleTap {
                     node,
                     at: track.last,
                 });
                 true
             } else {
-                last_tap.insert(node, (now_ns, track.last));
                 false
             }
         }
@@ -756,7 +825,7 @@ fn eval_gesture_up(
             if suppress_tap {
                 return false;
             }
-            last_tap.insert(node, (now_ns, track.last));
+            *tap_fired = true;
             outcomes.push(GestureOutcome::Tap {
                 node,
                 at: track.last,
@@ -774,7 +843,9 @@ fn eval_gesture_up(
                     track,
                     now_ns,
                     suppress_tap,
-                    last_tap,
+                    prev_tap,
+                    tap_fired,
+                    double_tap_fired,
                     outcomes,
                 );
                 path.pop();
@@ -793,7 +864,9 @@ fn eval_gesture_up(
                         track,
                         now_ns,
                         suppress_tap,
-                        last_tap,
+                        prev_tap,
+                        tap_fired,
+                        double_tap_fired,
                         outcomes,
                     );
                     path.pop();
@@ -810,7 +883,9 @@ fn eval_gesture_up(
                     track,
                     now_ns,
                     suppress_tap,
-                    last_tap,
+                    prev_tap,
+                    tap_fired,
+                    double_tap_fired,
                     outcomes,
                 );
                 path.pop();
@@ -837,7 +912,9 @@ fn eval_gesture_up(
                 track,
                 now_ns,
                 suppress_tap,
-                last_tap,
+                prev_tap,
+                tap_fired,
+                double_tap_fired,
                 outcomes,
             );
             path.pop();
@@ -1528,5 +1605,379 @@ mod tests {
         );
         let missing = check_arena.bindings_missing_fallback(&ax);
         assert_eq!(missing, vec![n_interactive]);
+    }
+
+    #[test]
+    fn simultaneous_tap_and_double_tap_requires_two_nearby_taps_within_window() {
+        let mut arena = GestureArena::new();
+        let node = NodeId {
+            index: 10,
+            generation: 0,
+        };
+        arena.register(
+            node,
+            GestureBinding {
+                gesture: Gesture::Combine(
+                    GestureCombinator::Simultaneous,
+                    vec![
+                        Gesture::Tap,
+                        Gesture::DoubleTap {
+                            window_ns: DOUBLE_TAP_WINDOW_NS,
+                        },
+                    ],
+                ),
+                fallback: None,
+            },
+        );
+
+        // First single tap fires Tap only, never DoubleTap.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 50.0, y: 50.0 },
+            0,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (o1, _) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 50.0, y: 50.0 },
+            20_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            o1.iter()
+                .any(|o| matches!(o, GestureOutcome::Tap { node: n, .. } if *n == node))
+        );
+        assert!(
+            !o1.iter()
+                .any(|o| matches!(o, GestureOutcome::DoubleTap { .. })),
+            "single tap must not trigger DoubleTap, got {o1:?}"
+        );
+
+        // Second nearby tap within window fires DoubleTap.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 52.0, y: 51.0 },
+            120_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (o2, _) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 52.0, y: 51.0 },
+            140_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            o2.iter()
+                .any(|o| matches!(o, GestureOutcome::DoubleTap { node: n, .. } if *n == node)),
+            "nearby second tap within window must trigger DoubleTap, got {o2:?}"
+        );
+
+        // Third immediate tap must NOT double-fire DoubleTap.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 52.0, y: 51.0 },
+            200_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (o3, _) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 52.0, y: 51.0 },
+            220_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            !o3.iter()
+                .any(|o| matches!(o, GestureOutcome::DoubleTap { .. })),
+            "triple tap must not double-fire DoubleTap, got {o3:?}"
+        );
+
+        // Far-apart tap within window must NOT fire DoubleTap.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 150.0, y: 51.0 },
+            300_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (o4, _) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 150.0, y: 51.0 },
+            320_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            !o4.iter()
+                .any(|o| matches!(o, GestureOutcome::DoubleTap { .. })),
+            "far-apart tap must not trigger DoubleTap, got {o4:?}"
+        );
+
+        // Expired-window nearby tap must NOT fire DoubleTap.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 150.0, y: 51.0 },
+            800_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (o5, _) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 150.0, y: 51.0 },
+            820_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            !o5.iter()
+                .any(|o| matches!(o, GestureOutcome::DoubleTap { .. })),
+            "expired-window tap must not trigger DoubleTap, got {o5:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_drag_axis_and_threshold_block_implicit_drag_and_preserve_click() {
+        let mut arena = GestureArena::new();
+        let node = NodeId {
+            index: 11,
+            generation: 0,
+        };
+        arena.register(
+            node,
+            GestureBinding {
+                gesture: Gesture::Drag {
+                    axis: GestureAxis::Horizontal,
+                    threshold_dp: Some(20.0),
+                },
+                fallback: None,
+            },
+        );
+
+        // 5dp vertical move must NOT activate drag or suppress Click.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 100.0, y: 100.0 },
+            0,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (move_v, _) = arena.feed_pointer(
+            0,
+            EventType::PointerMove,
+            Some(node),
+            Point { x: 100.0, y: 105.0 },
+            16_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(move_v.is_empty());
+        assert!(!arena.is_dragging(node));
+        let (_, suppress_v) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 100.0, y: 105.0 },
+            32_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            !suppress_v,
+            "off-axis sub-threshold move must not suppress Click"
+        );
+
+        // 25dp horizontal move activates bound Drag and suppresses Click.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 100.0, y: 100.0 },
+            100_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (move_h, _) = arena.feed_pointer(
+            0,
+            EventType::PointerMove,
+            Some(node),
+            Point { x: 125.0, y: 100.0 },
+            116_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(move_h.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag {
+                node: n,
+                phase: GesturePhase::Began,
+                ..
+            } if *n == node
+        )));
+        assert!(arena.is_dragging(node));
+        let (_, suppress_h) = arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 125.0, y: 100.0 },
+            132_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(suppress_h, "activated explicit Drag must suppress Click");
+    }
+
+    #[test]
+    fn edge_swipe_bottom_and_negative_coords_respect_viewport_bounds() {
+        let mut arena = GestureArena::new();
+        arena.set_viewport(400.0, 600.0);
+        let bottom_node = NodeId {
+            index: 12,
+            generation: 0,
+        };
+        let lead_node = NodeId {
+            index: 13,
+            generation: 0,
+        };
+        arena.register(
+            bottom_node,
+            GestureBinding {
+                gesture: Gesture::EdgeSwipe {
+                    edge: Edge::Bottom,
+                    zone_dp: EDGE_SWIPE_ZONE_DP,
+                },
+                fallback: None,
+            },
+        );
+        arena.register(
+            lead_node,
+            GestureBinding {
+                gesture: Gesture::EdgeSwipe {
+                    edge: Edge::Leading,
+                    zone_dp: EDGE_SWIPE_ZONE_DP,
+                },
+                fallback: None,
+            },
+        );
+
+        // y = 100 in a 600-tall viewport must NOT trigger Edge::Bottom.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(bottom_node),
+            Point { x: 200.0, y: 100.0 },
+            0,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (mid_out, _) = arena.feed_pointer(
+            0,
+            EventType::PointerMove,
+            Some(bottom_node),
+            Point { x: 200.0, y: 60.0 },
+            16_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            mid_out.is_empty(),
+            "mid-viewport swipe must not trigger Edge::Bottom, got {mid_out:?}"
+        );
+        arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(bottom_node),
+            Point { x: 200.0, y: 60.0 },
+            32_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+
+        // y = 590 in a 600-tall viewport MUST trigger Edge::Bottom.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(bottom_node),
+            Point { x: 200.0, y: 590.0 },
+            100_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (bot_out, _) = arena.feed_pointer(
+            0,
+            EventType::PointerMove,
+            Some(bottom_node),
+            Point { x: 200.0, y: 550.0 },
+            116_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(bot_out.iter().any(|o| matches!(
+            o,
+            GestureOutcome::EdgeSwipe {
+                node: n,
+                edge: Edge::Bottom,
+                ..
+            } if *n == bottom_node
+        )));
+        arena.feed_pointer(
+            0,
+            EventType::PointerUp,
+            Some(bottom_node),
+            Point { x: 200.0, y: 550.0 },
+            132_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+
+        // Negative x coordinate outside viewport must NOT trigger Edge::Leading.
+        arena.feed_pointer(
+            0,
+            EventType::PointerDown,
+            Some(lead_node),
+            Point { x: -5.0, y: 100.0 },
+            200_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        let (neg_out, _) = arena.feed_pointer(
+            0,
+            EventType::PointerMove,
+            Some(lead_node),
+            Point { x: 30.0, y: 100.0 },
+            216_000_000,
+            DRAG_THRESHOLD_FINE_DP,
+            400.0,
+        );
+        assert!(
+            neg_out.is_empty(),
+            "negative coord must not trigger Edge::Leading, got {neg_out:?}"
+        );
     }
 }
