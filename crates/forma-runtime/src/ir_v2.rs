@@ -12,7 +12,7 @@ use std::rc::Rc;
 use forma_kernel::{
     Affine2D, AxStates, BoxShadowSpec, ColorScheme, CommandId, ContrastMode, Density, EventPhase,
     EventType, FormaError, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId,
-    NodeTable, Paint, Path, PathCommand, Rect, RoundedClip, SceneItem, SpringSpec, Stroke,
+    NodeTable, Paint, Path, PathCommand, Rect, Role, RoundedClip, SceneItem, SpringSpec, Stroke,
 };
 use forma_layout::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -101,6 +101,14 @@ const OP_ENV_OVERRIDE: u8 = 0x60;
 const OP_CUSTOM_PAINT: u8 = 0x70;
 
 const DRAG_NS_STEP: u64 = 16_000_000;
+const MIN_CMD_V2_BYTES: usize = 5;
+const MIN_EVT_V2_BYTES: usize = 5;
+const MIN_MODIFIER_OP_BYTES: usize = 2;
+const MAX_INITIAL_DECODE_CAP: usize = 64;
+
+fn capped_vec<T>(count: usize) -> Vec<T> {
+    Vec::with_capacity(count.min(MAX_INITIAL_DECODE_CAP))
+}
 
 /// 修饰流应用模式(`FUIC` v2 `SetModifiers`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -421,6 +429,7 @@ impl<'a> Reader<'a> {
         expected_magic: &[u8; 4],
         expected_version: u8,
         expected_flags: u8,
+        min_elem_bytes: usize,
         label: &str,
     ) -> Result<usize, FormaError> {
         let magic = self.read_bytes(4)?;
@@ -440,10 +449,10 @@ impl<'a> Reader<'a> {
             )));
         }
         let count = self.u32()? as usize;
-        if count > self.remaining() {
+        let max_possible = self.remaining() / min_elem_bytes.max(1);
+        if count > max_possible {
             return Err(invalid_v2(format!(
-                "{label} item count {count} exceeds remaining {} bytes",
-                self.remaining()
+                "{label} item count {count} exceeds remaining payload capacity {max_possible}"
             )));
         }
         Ok(count)
@@ -1199,7 +1208,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
                         require_finite(r.f32()?, "grad.end.y")?,
                     );
                     let count = r.read_count(8, "grad.stops")?;
-                    let mut stops = Vec::with_capacity(count);
+                    let mut stops = capped_vec(count);
                     for _ in 0..count {
                         stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
                     }
@@ -1212,7 +1221,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
                     );
                     let radius = require_non_neg_finite(r.f32()?, "grad.radius")?;
                     let count = r.read_count(8, "grad.stops")?;
-                    let mut stops = Vec::with_capacity(count);
+                    let mut stops = capped_vec(count);
                     for _ in 0..count {
                         stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
                     }
@@ -1263,6 +1272,15 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             let width = r.u32()?;
             let height = r.u32()?;
             let len = r.read_count(1, "image.rgba")?;
+            let expected_len = usize::try_from(width)
+                .ok()
+                .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4));
+            if expected_len != Some(len) {
+                return Err(invalid_v2(format!(
+                    "ImageBuffer size mismatch: {width}x{height} requires {expected_len:?} bytes, got {len}"
+                )));
+            }
             let rgba = r.read_bytes(len)?.to_vec();
             let fit = match r.u8()? {
                 0 => ImageFit::Fill,
@@ -1711,8 +1729,8 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
                 )));
             }
             let state = decode_visual_state(r.u8()?)?;
-            let count = r.read_count(1, "when_state.ops")?;
-            let mut ops = Vec::with_capacity(count);
+            let count = r.read_count(MIN_MODIFIER_OP_BYTES, "when_state.ops")?;
+            let mut ops = capped_vec(count);
             for _ in 0..count {
                 ops.push(decode_modifier_op(r, next_depth)?);
             }
@@ -1797,7 +1815,7 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
             let spec = match r.u8()? {
                 0 => {
                     let count = r.read_count(1, "custom_paint.items")?;
-                    let mut items = Vec::with_capacity(count);
+                    let mut items = capped_vec(count);
                     for _ in 0..count {
                         items.push(decode_scene_item(r)?);
                     }
@@ -1947,9 +1965,10 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
         FUIC_MAGIC,
         FUIC_VERSION_V2,
         FUIC_V2_FLAGS_DEFAULT,
+        MIN_CMD_V2_BYTES,
         "FUIC v2",
     )?;
-    let mut cmds = Vec::with_capacity(count);
+    let mut cmds = capped_vec(count);
     for _ in 0..count {
         let cmd = match r.u8()? {
             CMD_CREATE_NODE => UiCommandV2::CreateNode {
@@ -1964,8 +1983,8 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                     1 => ModifierMode::Append,
                     b => return Err(invalid_v2(format!("invalid ModifierMode byte {b}"))),
                 };
-                let op_count = r.read_count(1, "modifiers.ops")?;
-                let mut ops = Vec::with_capacity(op_count);
+                let op_count = r.read_count(MIN_MODIFIER_OP_BYTES, "modifiers.ops")?;
+                let mut ops = capped_vec(op_count);
                 for _ in 0..op_count {
                     ops.push(decode_modifier_op(&mut r, 0)?);
                 }
@@ -2030,7 +2049,7 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
             CMD_SET_ENV => {
                 let id = CommandNodeId(r.u32()?);
                 let ov_count = r.read_count(2, "env.overrides")?;
-                let mut overrides = Vec::with_capacity(ov_count);
+                let mut overrides = capped_vec(ov_count);
                 for _ in 0..ov_count {
                     overrides.push(decode_env_override(&mut r)?);
                 }
@@ -2105,9 +2124,10 @@ pub fn decode_events_v2(bytes: &[u8]) -> Result<Vec<UiEventV2>, FormaError> {
         FUEV_MAGIC,
         FUEV_VERSION_V2,
         FUEV_V2_FLAGS_DEFAULT,
+        MIN_EVT_V2_BYTES,
         "FUEV v2",
     )?;
-    let mut events = Vec::with_capacity(count);
+    let mut events = capped_vec(count);
     for _ in 0..count {
         let ev = match r.u8()? {
             EVT_COMMAND => UiEventV2::Command(CommandId(r.u64()?)),
@@ -2215,7 +2235,7 @@ pub struct UiCommandExecutorV2 {
     env_scopes: NodeTable<Vec<EnvOverride>>,
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
     custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
-    active_drags: BTreeMap<CommandNodeId, (f32, f32)>,
+    active_drags: BTreeMap<CommandNodeId, (f32, f32, f32, f32)>,
     pending_events: Rc<RefCell<Vec<UiEventV2>>>,
     last_root: Option<CommandNodeId>,
     next_drag_ns: u64,
@@ -2319,6 +2339,7 @@ impl UiCommandExecutorV2 {
     ) -> Result<CommandNodeId, FormaError> {
         self.validate_batch(engine, cmds)?;
 
+        let fallback_root = self.last_root;
         let mut committed_root: Option<CommandNodeId> = None;
         for cmd in cmds {
             match cmd {
@@ -2401,7 +2422,8 @@ impl UiCommandExecutorV2 {
                             pointer_x,
                             pointer_y,
                         } => {
-                            self.active_drags.insert(*id, (pointer_x, pointer_y));
+                            self.active_drags
+                                .insert(*id, (pointer_x, pointer_y, 0.0, 0.0));
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerDown,
@@ -2420,10 +2442,13 @@ impl UiCommandExecutorV2 {
                             });
                         }
                         DragCommand::Update { dx, dy } => {
-                            let (start_x, start_y) =
-                                self.active_drags.get(id).copied().ok_or_else(|| {
-                                    invalid_v2("DragOp::Update without active Begin")
-                                })?;
+                            let entry = self
+                                .active_drags
+                                .get_mut(id)
+                                .ok_or_else(|| invalid_v2("DragOp::Update without active Begin"))?;
+                            entry.2 = dx;
+                            entry.3 = dy;
+                            let (start_x, start_y) = (entry.0, entry.1);
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerMove,
@@ -2442,23 +2467,25 @@ impl UiCommandExecutorV2 {
                             });
                         }
                         DragCommand::End => {
-                            let (start_x, start_y) =
-                                self.active_drags.remove(id).unwrap_or((0.0, 0.0));
+                            let (start_x, start_y, last_dx, last_dy) = self
+                                .active_drags
+                                .remove(id)
+                                .ok_or_else(|| invalid_v2("DragOp::End without active Begin"))?;
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerUp,
                                 Some(node),
                                 Point {
-                                    x: start_x,
-                                    y: start_y,
+                                    x: start_x + last_dx,
+                                    y: start_y + last_dy,
                                 },
                                 now_ns,
                             );
                             self.pending_events.borrow_mut().push(UiEventV2::Drag {
                                 node: *id,
                                 phase: 2,
-                                dx: 0.0,
-                                dy: 0.0,
+                                dx: last_dx,
+                                dy: last_dy,
                             });
                         }
                         DragCommand::Cancel => {
@@ -2491,6 +2518,7 @@ impl UiCommandExecutorV2 {
 
         committed_root
             .or(self.last_root)
+            .or(fallback_root)
             .ok_or_else(|| invalid_v2("FUIC v2 batch missing Commit command"))
     }
 
@@ -2508,8 +2536,17 @@ impl UiCommandExecutorV2 {
             engine.check_tree_mutation()?;
         }
 
+        let has_commit = cmds
+            .iter()
+            .any(|cmd| matches!(cmd, UiCommandV2::Commit { .. }));
+        if !has_commit && self.last_root.is_none() {
+            return Err(invalid_v2("FUIC v2 batch missing Commit command"));
+        }
+
         let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
         let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
+        let mut ax_names: BTreeMap<CommandNodeId, String> = BTreeMap::new();
+        let mut pending_children: BTreeMap<CommandNodeId, Vec<CommandNodeId>> = BTreeMap::new();
         let env = engine.adaptive_environment();
         let min_hit = env.primary_pointer.min_hit_px();
 
@@ -2520,7 +2557,7 @@ impl UiCommandExecutorV2 {
                         return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
                     }
                 }
-                UiCommandV2::SetModifiers { id, ops, .. } => {
+                UiCommandV2::SetModifiers { id, mode, ops } => {
                     if !known.contains(id) {
                         return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
                     }
@@ -2530,13 +2567,36 @@ impl UiCommandExecutorV2 {
                         generation: 0,
                     });
                     let modifier = Modifier { ops: ops.clone() };
-                    let _ = fold_modifiers(
+                    let folded = fold_modifiers(
                         check_node,
                         &modifier,
                         [0.0; 4],
                         min_hit,
                         env.reduced_motion,
                     )?;
+                    let effective_name = folded.ax_name.clone().or_else(|| {
+                        if *mode == ModifierMode::Append {
+                            ax_names.get(id).cloned().or_else(|| {
+                                self.id_to_node
+                                    .get(id)
+                                    .and_then(|&n| engine.ax().name(n).ok())
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    if folded.ax_role.is_some_and(Role::is_interactive)
+                        && effective_name
+                            .as_deref()
+                            .is_none_or(|n| n.trim().is_empty())
+                    {
+                        return Err(FormaError::MissingAccessibleName { node: check_node });
+                    }
+                    if let Some(name) = effective_name {
+                        ax_names.insert(*id, name);
+                    } else if *mode == ModifierMode::Replace {
+                        ax_names.remove(id);
+                    }
                 }
                 UiCommandV2::SetText {
                     id,
@@ -2564,12 +2624,34 @@ impl UiCommandExecutorV2 {
                     if parent == child {
                         return Err(invalid_v2("cannot insert node as its own child"));
                     }
+                    pending_children.entry(*parent).or_default().push(*child);
                 }
                 UiCommandV2::RemoveSubtree { id } => {
                     if !known.remove(id) {
                         return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
                     }
-                    active_drags.remove(id);
+                    let mut cmd_stack = vec![*id];
+                    let mut visited_cmd = BTreeSet::new();
+                    while let Some(cur_cmd) = cmd_stack.pop() {
+                        if !visited_cmd.insert(cur_cmd) {
+                            continue;
+                        }
+                        known.remove(&cur_cmd);
+                        active_drags.remove(&cur_cmd);
+                        ax_names.remove(&cur_cmd);
+                        if let Some(children) = pending_children.remove(&cur_cmd) {
+                            cmd_stack.extend(children);
+                        }
+                        if let Some(&node) = self.id_to_node.get(&cur_cmd)
+                            && let Ok(children) = engine.tree().children(node)
+                        {
+                            for child in children {
+                                if let Some(&child_cmd_id) = self.node_to_id.get(child) {
+                                    cmd_stack.push(child_cmd_id);
+                                }
+                            }
+                        }
+                    }
                 }
                 UiCommandV2::OverlayOp { id, op } => {
                     if !known.contains(id) {
@@ -2607,7 +2689,12 @@ impl UiCommandExecutorV2 {
                                 return Err(invalid_v2("DragOp::Update without active Begin"));
                             }
                         }
-                        DragCommand::End | DragCommand::Cancel => {
+                        DragCommand::End => {
+                            if !active_drags.remove(id) {
+                                return Err(invalid_v2("DragOp::End without active Begin"));
+                            }
+                        }
+                        DragCommand::Cancel => {
                             active_drags.remove(id);
                         }
                     }
@@ -2865,7 +2952,13 @@ impl UiCommandExecutorV2 {
         }
 
         if let Some(role) = folded.ax_role {
-            let name = folded.ax_name.clone().unwrap_or_default();
+            let name = folded.ax_name.clone().unwrap_or_else(|| {
+                if mode == ModifierMode::Append {
+                    engine.ax().name(node).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            });
             engine.register_ax(node, role, name)?;
         } else if let Some(name) = folded.ax_name {
             let _ = engine.set_ax_name(node, name);
@@ -3030,6 +3123,9 @@ impl UiCommandExecutorV2 {
             }
             if let Some(cmd_id) = self.node_to_id.remove(node) {
                 self.id_to_node.remove(&cmd_id);
+                if self.last_root == Some(cmd_id) {
+                    self.last_root = None;
+                }
                 if self.active_drags.remove(&cmd_id).is_some() {
                     engine.cancel_pointer_event(cmd_id.0);
                 }
@@ -3889,5 +3985,230 @@ mod tests {
         let hit_rect = exec.effective_hit_rect(&engine, btn).unwrap();
         assert!(hit_rect.width >= min_hit);
         assert!(hit_rect.height >= min_hit);
+    }
+
+    #[test]
+    fn fuic_and_fuev_reject_oversized_counts_and_bad_image_dimensions() {
+        // Oversized FUIC count rejected without OOM/panic.
+        let mut bogus_fuic = vec![b'F', b'U', b'I', b'C', 2, 0];
+        bogus_fuic.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_batch_v2(&bogus_fuic),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // 4 bytes cannot hold 1 UiCommandV2 (min 5 bytes).
+        let mut short_fuic = vec![b'F', b'U', b'I', b'C', 2, 0];
+        short_fuic.extend_from_slice(&1u32.to_le_bytes());
+        short_fuic.extend_from_slice(&[CMD_COMMIT, 1, 0, 0]);
+        assert!(decode_batch_v2(&short_fuic).is_err());
+
+        // Oversized FUEV count & sub-5-byte event rejected.
+        let mut bogus_fuev = vec![b'F', b'U', b'E', b'V', 2, 0];
+        bogus_fuev.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_events_v2(&bogus_fuev).is_err());
+
+        let mut short_fuev = vec![b'F', b'U', b'E', b'V', 2, 0];
+        short_fuev.extend_from_slice(&1u32.to_le_bytes());
+        short_fuev.extend_from_slice(&[EVT_CALLBACK, 1, 0, 0]);
+        assert!(decode_events_v2(&short_fuev).is_err());
+
+        // ModifierOp count exceeding remaining / 2 rejected.
+        let mut bad_ops = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+        bad_ops.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]);
+        assert!(decode_batch_v2(&bad_ops).is_err());
+
+        // SceneItem::Image with u32::MAX x u32::MAX and empty rgba rejected.
+        let mut bad_img = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+        bad_img.extend_from_slice(&[
+            CMD_SET_MODIFIERS,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            OP_CUSTOM_PAINT,
+            0,
+            1,
+            0,
+            0,
+            0,
+            5, // SceneItem::Image
+        ]);
+        for v in [0.0f32, 0.0, 10.0, 10.0] {
+            bad_img.extend_from_slice(&v.to_le_bytes());
+        }
+        bad_img.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_img.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_img.extend_from_slice(&0u32.to_le_bytes()); // empty rgba
+        bad_img.push(0); // ImageFit::Fill
+        for v in [0.0f32; 4] {
+            bad_img.extend_from_slice(&v.to_le_bytes());
+        }
+        bad_img.push(0); // no clip
+        assert!(matches!(
+            decode_batch_v2(&bad_img),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn executor_v2_preflight_ax_name_subtree_remove_drag_end_and_last_root() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let baseline = engine.table_counts();
+
+        // 1. Interactive AxRole with omitted AxName fails in pre-flight leaving table_counts unchanged.
+        let omitted_name = vec![
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKindV2::Button,
+                key: None,
+            },
+            UiCommandV2::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::AxRole(Role::Button)],
+            },
+            UiCommandV2::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+        assert!(matches!(
+            exec.apply_batch(&mut engine, &omitted_name),
+            Err(FormaError::MissingAccessibleName { .. })
+        ));
+        assert_eq!(engine.table_counts(), baseline);
+
+        // Setup parent -> child tree.
+        let root = CommandNodeId(1);
+        let child = CommandNodeId(2);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: child,
+                    kind: NodeKindV2::Button,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: child,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("OK".into()),
+                    ],
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        // Append with interactive AxRole preserves existing AxName.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommandV2::SetModifiers {
+                id: child,
+                mode: ModifierMode::Append,
+                ops: vec![ModifierOp::AxRole(Role::Button)],
+            }],
+        )
+        .unwrap();
+
+        // 2. DragCommand::End without active Begin rejected; with Begin+Update emits final cumulative (dx, dy).
+        assert!(matches!(
+            exec.apply_batch(
+                &mut engine,
+                &[UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::End,
+                }],
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let _ = exec.drain_events();
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::Begin {
+                        pointer_x: 10.0,
+                        pointer_y: 20.0,
+                    },
+                },
+                UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::Update { dx: 15.0, dy: -6.0 },
+                },
+                UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::End,
+                },
+            ],
+        )
+        .unwrap();
+        let drag_events = exec.drain_events();
+        assert_eq!(
+            drag_events.last(),
+            Some(&UiEventV2::Drag {
+                node: child,
+                phase: 2,
+                dx: 15.0,
+                dy: -6.0,
+            })
+        );
+
+        // 3. [RemoveSubtree(root), SetModifiers(child, ...)] fails in pre-flight without unmounting root.
+        let before_failed_remove = engine.table_counts();
+        assert!(matches!(
+            exec.apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::RemoveSubtree { id: root },
+                    UiCommandV2::SetModifiers {
+                        id: child,
+                        mode: ModifierMode::Append,
+                        ops: vec![ModifierOp::Opacity(0.5)],
+                    },
+                ],
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(engine.table_counts(), before_failed_remove);
+        assert!(exec.node_id(root).is_some());
+        assert!(exec.node_id(child).is_some());
+
+        // 4. RemoveSubtree(last_root) clears last_root cleanly and subsequent Commit-less batch fails.
+        exec.apply_batch(&mut engine, &[UiCommandV2::RemoveSubtree { id: root }])
+            .unwrap();
+        assert_eq!(exec.last_root, None);
+        assert_eq!(engine.table_counts(), baseline);
+        assert!(matches!(
+            exec.apply_batch(
+                &mut engine,
+                &[UiCommandV2::CreateNode {
+                    id: CommandNodeId(9),
+                    kind: NodeKindV2::View,
+                    key: None,
+                }],
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(exec.node_id(CommandNodeId(9)), None);
     }
 }

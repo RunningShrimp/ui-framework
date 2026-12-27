@@ -358,17 +358,13 @@ impl<T: Send + 'static> ComputeBridge<T> {
         lock_unpoison(&self.events).len()
     }
 
-    /// 在指定线程池上提交绑定当前代际的计算任务,支持进度回调并自动唤醒 UI 线程。
-    ///
-    /// # Errors
-    /// 线程池队列满或已关闭时返回 [`FormaError::InvalidOperation`]。
-    pub fn submit_on(
+    fn submit_with_epoch(
         &mut self,
         pool: &ComputePool,
+        epoch: u64,
         priority: TaskPriority,
         task: impl FnOnce(&CancellationToken, &dyn Fn(u8, String)) -> T + Send + 'static,
     ) -> Result<JobHandle, FormaError> {
-        let epoch = self.current_epoch;
         let (ev_run, sig_run) = (Arc::clone(&self.events), self.signal.clone());
         let (ev_can, sig_can) = (Arc::clone(&self.events), self.signal.clone());
         let on_cancel = Box::new(move |id| {
@@ -378,7 +374,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 ComputeEvent::Cancelled { id, epoch },
             );
         });
-        let handle = pool.try_submit_internal(
+        pool.try_submit_internal(
             priority,
             epoch,
             move |id, token| {
@@ -401,21 +397,53 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 push_and_notify(&ev_run, sig_run.as_ref(), ev);
             },
             Some(on_cancel),
-        )?;
+        )
+    }
+
+    /// 在指定线程池上提交绑定当前代际的计算任务,支持进度回调并自动唤醒 UI 线程。
+    ///
+    /// # Errors
+    /// 线程池队列满或已关闭时返回 [`FormaError::InvalidOperation`]。
+    pub fn submit_on(
+        &mut self,
+        pool: &ComputePool,
+        priority: TaskPriority,
+        task: impl FnOnce(&CancellationToken, &dyn Fn(u8, String)) -> T + Send + 'static,
+    ) -> Result<JobHandle, FormaError> {
+        let handle = self.submit_with_epoch(pool, self.current_epoch, priority, task)?;
         self.active.push(handle.clone());
         Ok(handle)
     }
 
-    /// 按帧时间预算提交计算结果。
+    /// 仅在成功投递新代际任务后才推进 `current_epoch` 并取消旧在途任务。
     ///
-    /// **仅限 UI 线程调用**(推荐在 P0/P1 阶段、P3 布局前执行;禁止从工作线程变更
-    /// `FrameEngine` 或响应式 `Signal`)。自动丢弃 `epoch < current_epoch` 的陈旧结果;
-    /// 若 `budget_ns > 0`,至少提交 1 条新鲜事件以保证前向进度。
-    pub fn drain_budgeted(
+    /// # Errors
+    /// 线程池队列满或已关闭时返回 [`FormaError::InvalidOperation`],且不改变当前代际或取消旧任务。
+    pub fn try_advance_and_submit_on(
+        &mut self,
+        pool: &ComputePool,
+        priority: TaskPriority,
+        task: impl FnOnce(&CancellationToken, &dyn Fn(u8, String)) -> T + Send + 'static,
+    ) -> Result<JobHandle, FormaError> {
+        let next_epoch = self.current_epoch.wrapping_add(1);
+        let handle = self.submit_with_epoch(pool, next_epoch, priority, task)?;
+        self.current_epoch = next_epoch;
+        for old in self.active.drain(..) {
+            old.cancel();
+        }
+        self.active.push(handle.clone());
+        Ok(handle)
+    }
+
+    /// 按帧时间预算提交计算结果(可失败版本)。
+    ///
+    /// 若 `commit` 返回 `Err((event, err))`,当前事件及后续尚未处理的事件会按 FIFO 顺序
+    /// 放回队首并立即返回 `Err(err)`,确保绝不静默丢弃事件。
+    pub fn try_drain_budgeted<E>(
         &mut self,
         budget_ns: u64,
-        mut commit: impl FnMut(ComputeEvent<T>),
-    ) -> CommitReport {
+        mut commit: impl FnMut(ComputeEvent<T>) -> Result<(), (ComputeEvent<T>, E)>,
+    ) -> Result<CommitReport, E> {
         let start = Instant::now();
         let mut report = CommitReport::default();
         let mut finished_ids = BTreeSet::new();
@@ -440,10 +468,19 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 pending.push_front(ev);
                 break;
             }
+            if let Err((returned_ev, err)) = commit(ev) {
+                pending.push_front(returned_ev);
+                let mut guard = lock_unpoison(&self.events);
+                for rem in pending.into_iter().rev() {
+                    guard.push_front(rem);
+                }
+                self.active
+                    .retain(|h| !h.token.is_cancelled() && !finished_ids.contains(&h.id));
+                return Err(err);
+            }
             if let Some(id) = finished_id {
                 finished_ids.insert(id);
             }
-            commit(ev);
             report.committed += 1;
         }
         if !pending.is_empty() {
@@ -456,7 +493,26 @@ impl<T: Send + 'static> ComputeBridge<T> {
         self.active
             .retain(|h| !h.token.is_cancelled() && !finished_ids.contains(&h.id));
         report.elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-        report
+        Ok(report)
+    }
+
+    /// 按帧时间预算提交计算结果。
+    ///
+    /// **仅限 UI 线程调用**(推荐在 P0/P1 阶段、P3 布局前执行;禁止从工作线程变更
+    /// `FrameEngine` 或响应式 `Signal`)。自动丢弃 `epoch < current_epoch` 的陈旧结果;
+    /// 若 `budget_ns > 0`,至少提交 1 条新鲜事件以保证前向进度。
+    pub fn drain_budgeted(
+        &mut self,
+        budget_ns: u64,
+        mut commit: impl FnMut(ComputeEvent<T>),
+    ) -> CommitReport {
+        match self.try_drain_budgeted::<core::convert::Infallible>(budget_ns, |ev| {
+            commit(ev);
+            Ok(())
+        }) {
+            Ok(report) => report,
+            Err(never) => match never {},
+        }
     }
 }
 

@@ -139,14 +139,14 @@ impl<T: Clone + PartialEq + Send + 'static> OptimisticRollback<T> {
         if inner.bridge.current_epoch() != self.epoch {
             return Ok(());
         }
-        let restore = self.previous_state;
-        let busy = matches!(
-            &restore,
-            ResourceState::Pending { .. } | ResourceState::Stale(_)
-        );
+        let restore = match self.previous_state {
+            ResourceState::Pending { .. } => ResourceState::Idle,
+            ResourceState::Stale(v) => ResourceState::Ready(v),
+            other => other,
+        };
         let _ = inner.state.set(restore.clone())?;
         inner.current_state = restore;
-        inner.current_busy = busy;
+        inner.current_busy = false;
         inner.last_value = self.previous_last_value;
         Ok(())
     }
@@ -255,6 +255,8 @@ impl<T: Clone + PartialEq + Send + 'static> Resource<T> {
             inner.dispose();
             return Err(FormaError::Disposed);
         }
+        // Fail fast before advancing epoch or cancelling a valid prior in-flight job.
+        inner.state.check_writable()?;
         let next_state = match inner.last_value.clone() {
             Some(value) => ResourceState::Stale(value),
             None => ResourceState::Pending {
@@ -262,12 +264,12 @@ impl<T: Clone + PartialEq + Send + 'static> Resource<T> {
                 message: None,
             },
         };
-        inner.bridge.advance_epoch();
         let loader = Arc::clone(&inner.loader);
         let pool = Arc::clone(&inner.pool);
-        let handle = inner
-            .bridge
-            .submit_on(&pool, priority, move |tok, _progress| loader(tok))?;
+        let handle =
+            inner
+                .bridge
+                .try_advance_and_submit_on(&pool, priority, move |tok, _progress| loader(tok))?;
         if let Err(err) = inner.set_state(next_state) {
             handle.cancel();
             return Err(err);
@@ -343,52 +345,70 @@ impl<T: Clone + PartialEq + Send + 'static> Resource<T> {
 
     /// 在 UI 线程 P0/P1 阶段按时间预算排空计算结果并提交至响应式 `Signal`。
     ///
-    /// 自动丢弃 `epoch < current_epoch` 的陈旧结果;若所属 `Owner` 已释放,则取消全部在途任务
-    /// 并返回空 [`CommitReport`]。
-    pub fn drain_p0(&self, budget_ns: u64) -> CommitReport {
+    /// 自动丢弃 `epoch < current_epoch` 的陈旧结果;若所属 `Owner` 已释放或当前相位禁止写 Signal,
+    /// 会在出队前立即返回 `Err`,绝不静默丢弃事件。
+    ///
+    /// # Errors
+    /// 资源已释放、当前相位禁止写 Signal 或底层状态写入失败时返回 [`FormaError`]。
+    pub fn drain_p0(&self, budget_ns: u64) -> Result<CommitReport, FormaError> {
         let mut inner = self.inner.borrow_mut();
         if inner.is_disposed() {
             inner.dispose();
-            return CommitReport::default();
+            return Err(FormaError::Disposed);
         }
-        let mut events = Vec::new();
-        let report = inner.bridge.drain_budgeted(budget_ns, |ev| events.push(ev));
-        for ev in events {
-            match ev {
+        inner.state.check_writable()?;
+        let ResourceInner {
+            bridge,
+            state,
+            current_state,
+            last_value,
+            attempt,
+            current_busy,
+            ..
+        } = &mut *inner;
+        bridge.try_drain_budgeted(budget_ns, |ev| {
+            let next = match &ev {
                 ComputeEvent::Progress {
                     percent, message, ..
                 } => {
-                    if !matches!(inner.current_state, ResourceState::Stale(_)) {
-                        let _ = inner.set_state(ResourceState::Pending {
-                            progress: Some(percent),
-                            message: Some(message),
-                        });
+                    if matches!(current_state, ResourceState::Stale(_)) {
+                        return Ok(());
+                    }
+                    ResourceState::Pending {
+                        progress: Some(*percent),
+                        message: Some(message.clone()),
                     }
                 }
-                ComputeEvent::Completed { value: Ok(val), .. } => {
-                    let _ = inner.set_state(ResourceState::Ready(val));
-                }
+                ComputeEvent::Completed { value: Ok(val), .. } => ResourceState::Ready(val.clone()),
                 ComputeEvent::Completed {
                     value: Err(error), ..
-                } => {
-                    let last_value = inner.last_value.clone();
-                    let attempt = inner.attempt;
-                    let _ = inner.set_state(ResourceState::Error {
-                        error,
-                        last_value,
-                        attempt,
-                    });
-                }
-                ComputeEvent::Cancelled { .. } => {
-                    let next = match inner.last_value.clone() {
-                        Some(v) => ResourceState::Ready(v),
-                        None => ResourceState::Idle,
-                    };
-                    let _ = inner.set_state(next);
-                }
+                } => ResourceState::Error {
+                    error: error.clone(),
+                    last_value: last_value.clone(),
+                    attempt: *attempt,
+                },
+                ComputeEvent::Cancelled { .. } => match last_value.clone() {
+                    Some(v) => ResourceState::Ready(v),
+                    None => ResourceState::Idle,
+                },
+            };
+            let busy = matches!(
+                &next,
+                ResourceState::Pending { .. } | ResourceState::Stale(_)
+            );
+            let next_last_value = match &next {
+                ResourceState::Ready(v) | ResourceState::Stale(v) => Some(v.clone()),
+                ResourceState::Error { last_value, .. } => last_value.clone(),
+                ResourceState::Idle | ResourceState::Pending { .. } => last_value.clone(),
+            };
+            if let Err(err) = state.set(next.clone()) {
+                return Err((ev, err));
             }
-        }
-        report
+            *current_state = next;
+            *current_busy = busy;
+            *last_value = next_last_value;
+            Ok(())
+        })
     }
 
     /// 根据缓存忙碌位同步 `AsyncBoundarySpec::host_node` 的 `AxStates::BUSY` 与 `SEMANTICS` 脏位。
@@ -563,7 +583,7 @@ mod tests {
         gate2.release();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while res.state(&ctx).unwrap() != ResourceState::Ready(202) {
-            let _ = res.drain_p0(10_000_000);
+            let _ = res.drain_p0(10_000_000).unwrap();
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for epoch 2"
@@ -579,7 +599,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut total_dropped = 0usize;
         while total_dropped == 0 {
-            let report = res.drain_p0(10_000_000);
+            let report = res.drain_p0(10_000_000).unwrap();
             assert_eq!(report.committed, 0);
             total_dropped += report.dropped_stale;
             assert!(
@@ -641,7 +661,7 @@ mod tests {
         let _ = res.refetch(TaskPriority::Interactive).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while res.state(&ctx).unwrap() != ResourceState::Ready(1) {
-            let _ = res.drain_p0(10_000_000);
+            let _ = res.drain_p0(10_000_000).unwrap();
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -651,7 +671,7 @@ mod tests {
         assert_eq!(res.state(&ctx).unwrap(), ResourceState::Stale(1));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !matches!(res.state(&ctx).unwrap(), ResourceState::Error { .. }) {
-            let _ = res.drain_p0(10_000_000);
+            let _ = res.drain_p0(10_000_000).unwrap();
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -684,6 +704,133 @@ mod tests {
             res.refetch(TaskPriority::Normal).err(),
             Some(FormaError::Disposed)
         );
-        assert_eq!(res.drain_p0(10_000_000), CommitReport::default());
+        assert_eq!(res.drain_p0(10_000_000), Err(FormaError::Disposed));
+    }
+
+    #[test]
+    fn resource_rollback_settles_busy_states_and_failed_submit_preserves_prior_job() {
+        let graph = ReactiveGraph::new();
+        let owner = graph.owner();
+        let ctx = graph.context();
+        let pool = Arc::new(ComputePool::new(1, 1));
+        let gate = Gate::new();
+        let g = Arc::clone(&gate);
+
+        let res = Resource::new(&owner, Arc::clone(&pool), None, None, move |_| {
+            g.wait_for_release();
+            Ok(42u32)
+        })
+        .unwrap();
+
+        // Optimistic rollback from Pending settles to Idle with current_busy = false.
+        let h1 = res.refetch(TaskPriority::Normal).unwrap();
+        gate.wait_started();
+        assert!(res.is_busy(&ctx));
+        let rb = res.optimistic_update(99).unwrap();
+        rb.rollback().unwrap();
+        assert_eq!(res.state(&ctx).unwrap(), ResourceState::Idle);
+        assert!(!res.is_busy(&ctx));
+        assert!(!res.inner.borrow().current_busy);
+        gate.release();
+        drop(h1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while res.drain_p0(10_000_000).unwrap().dropped_stale == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Write guard active: submit_inner & drain_p0 fail without cancelling prior job or dropping events.
+        let gate2 = Gate::new();
+        let g2 = Arc::clone(&gate2);
+        let res2 = Resource::new(&owner, Arc::clone(&pool), None, None, move |_| {
+            g2.wait_for_release();
+            Ok(7u32)
+        })
+        .unwrap();
+        let active_job = res2.refetch(TaskPriority::Normal).unwrap();
+        gate2.wait_started();
+        let prior_epoch = res2.inner.borrow().bridge.current_epoch();
+
+        graph.set_write_guard(Some(forma_kernel::FramePhase::LayoutTextCoPass));
+        assert_eq!(
+            res2.refetch(TaskPriority::Normal).err(),
+            Some(FormaError::GuardViolation(
+                forma_kernel::FramePhase::LayoutTextCoPass
+            ))
+        );
+        assert!(!active_job.token.is_cancelled());
+        assert_eq!(res2.inner.borrow().bridge.current_epoch(), prior_epoch);
+
+        gate2.release();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while res2.inner.borrow().bridge.pending_events() == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            res2.drain_p0(10_000_000),
+            Err(FormaError::GuardViolation(
+                forma_kernel::FramePhase::LayoutTextCoPass
+            ))
+        );
+        // Event must remain queued until write guard lifts.
+        assert_eq!(res2.inner.borrow().bridge.pending_events(), 1);
+        graph.set_write_guard(None);
+        let report = res2.drain_p0(10_000_000).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(res2.state(&ctx).unwrap(), ResourceState::Ready(7));
+
+        // Optimistic rollback from Stale(7) settles to Ready(7) with current_busy = false.
+        let gate3 = Gate::new();
+        let g3 = Arc::clone(&gate3);
+        let res3 = Resource::new(&owner, Arc::clone(&pool), None, None, move |_| {
+            g3.wait_for_release();
+            Ok(10u32)
+        })
+        .unwrap();
+        let _ = res3.optimistic_update(7).unwrap();
+        let _h3 = res3.refetch(TaskPriority::Normal).unwrap();
+        gate3.wait_started();
+        assert_eq!(res3.state(&ctx).unwrap(), ResourceState::Stale(7));
+        let rb3 = res3.optimistic_update(88).unwrap();
+        rb3.rollback().unwrap();
+        assert_eq!(res3.state(&ctx).unwrap(), ResourceState::Ready(7));
+        assert!(!res3.is_busy(&ctx));
+        assert!(!res3.inner.borrow().current_busy);
+        gate3.release();
+    }
+
+    #[test]
+    fn resource_queue_full_submit_preserves_prior_job_and_epoch() {
+        let graph = ReactiveGraph::new();
+        let owner = graph.owner();
+        let ctx = graph.context();
+        let pool = Arc::new(ComputePool::new(1, 1));
+        let blocker_gate = Gate::new();
+        let bg = Arc::clone(&blocker_gate);
+        // Occupy the single worker thread and fill the 1-slot queue.
+        let res = Resource::new(&owner, Arc::clone(&pool), None, None, move |_| {
+            bg.wait_for_release();
+            Ok(1u32)
+        })
+        .unwrap();
+        let h1 = res.refetch(TaskPriority::Normal).unwrap();
+        blocker_gate.wait_started();
+        let _fill = pool
+            .try_submit(TaskPriority::Background, 0, |_| ())
+            .unwrap();
+        let prior_epoch = res.inner.borrow().bridge.current_epoch();
+        let err = res.refetch(TaskPriority::Normal).unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+        assert!(!h1.token.is_cancelled());
+        assert_eq!(res.inner.borrow().bridge.current_epoch(), prior_epoch);
+        assert_eq!(
+            res.state(&ctx).unwrap(),
+            ResourceState::Pending {
+                progress: None,
+                message: None
+            }
+        );
+        blocker_gate.release();
     }
 }

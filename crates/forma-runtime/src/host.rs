@@ -253,12 +253,10 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             .map(|interval| now_ns.saturating_add(interval));
         let reactor_stats = self.reactor.run_once(now_ns, 0, vsync_deadline_ns);
 
-        let mut exited = false;
         let mut closing: Vec<WindowId> = Vec::new();
         for (wid, event) in self.reactor.last_events() {
             match event {
                 PlatformEvent::Window(WindowEvent::CloseRequested) => {
-                    exited = true;
                     closing.push(*wid);
                 }
                 PlatformEvent::Window(WindowEvent::Resized {
@@ -375,12 +373,15 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             push_accesskit_update(bridge.as_ref(), &mut win.engine);
         }
 
-        // 延迟关闭窗口:本轮帧循环结束后再移除与回收表面。
+        // 延迟关闭窗口:本轮帧循环结束后再移除与回收表面(含未附着窗口)。
+        let closed_any = !closing.is_empty();
         for id in closing {
-            if self.windows.remove(&id).is_some() {
+            let _ = self.windows.remove(&id);
+            if self.surface.is_open(id) {
                 self.surface.close(id)?;
             }
         }
+        let exited = closed_any && self.windows.is_empty();
 
         Ok(HostTickReport {
             reactor: reactor_stats,
@@ -877,5 +878,54 @@ mod tests {
         // After unmounting modal, focus restores to root and root-only command resolves.
         engine.unmount_subtree(modal).unwrap();
         assert_eq!(engine.resolve_command_responder(cmd_root_only), Some(root));
+    }
+
+    #[test]
+    fn unified_host_loop_multi_window_and_unattached_close_requested() {
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+        let w1 = host.open_window(&WindowSpec::new("one", 100, 80)).unwrap();
+        let w2 = host.open_window(&WindowSpec::new("two", 100, 80)).unwrap();
+        let unattached = host
+            .open_window(&WindowSpec::new("unattached", 64, 64))
+            .unwrap();
+
+        for w in [w1, w2] {
+            let mut engine = FrameEngine::new(Size {
+                width: 100.0,
+                height: 80.0,
+            });
+            engine.set_backend(Box::new(FilledReadbackBackend {
+                width: 100,
+                height: 80,
+            }));
+            let root = engine.create_node();
+            let graph = ReactiveGraph::new();
+            let target = MemoryTarget::new(100, 80).with_window(w);
+            host.attach_window(w, engine, root, graph, Box::new(target))
+                .unwrap();
+        }
+
+        // Closing an unattached window closes the surface without exiting the loop.
+        host.surface
+            .push_event(ShellEvent::CloseRequested { id: unattached });
+        let r0 = host.step_once().unwrap();
+        assert!(!r0.exited);
+        assert!(!host.surface.is_open(unattached));
+
+        // Closing window 1 keeps window 2 running with exited == false.
+        host.surface
+            .push_event(ShellEvent::CloseRequested { id: w1 });
+        let r1 = host.step_once().unwrap();
+        assert!(!r1.exited);
+        assert!(!host.surface.is_open(w1));
+        assert!(host.surface.is_open(w2));
+
+        // Closing window 2 leaves no attached windows and exits the loop.
+        host.surface
+            .push_event(ShellEvent::CloseRequested { id: w2 });
+        let r2 = host.step_once().unwrap();
+        assert!(r2.exited);
+        assert!(!host.surface.is_open(w2));
     }
 }

@@ -760,6 +760,15 @@ where
         ctx.read(&self.core, self.key, NodeTag::Source)
     }
 
+    /// 校验信号所属图未释放且当前相位允许写入。
+    pub fn check_writable(&self) -> Result<(), FormaError> {
+        let core = self.core.upgrade().ok_or(FormaError::Disposed)?;
+        if let Some(phase) = core.write_guard.get() {
+            return Err(FormaError::GuardViolation(phase));
+        }
+        Ok(())
+    }
+
     /// 写值:先 `PartialEq` 判变;值变才上版本号并 Push 标记。返回是否变化。
     pub fn set(&self, value: T) -> Result<bool, FormaError> {
         let core = self.core.upgrade().ok_or(FormaError::Disposed)?;

@@ -1137,6 +1137,7 @@ impl FrameEngine {
         if self.last_scene_root.is_some_and(|r| collected.contains(&r)) {
             self.last_scene_root = None;
             self.has_valid_scene = false;
+            self.last_scene = None;
         }
         let top_trap_removed = self
             .focus_trap_stack

@@ -1482,8 +1482,10 @@ pub fn fold_modifiers(
             ModifierOp::AxRole(role) => out.ax_role = Some(*role),
             ModifierOp::AxName(name) => out.ax_name = Some(name.clone()),
             ModifierOp::AxStates { set, clear } => {
-                out.ax_states_set = out.ax_states_set.union(*set).minus(*clear);
-                out.ax_states_clear = out.ax_states_clear.union(*clear).minus(*set);
+                // `clear` wins deterministically on any overlapping bits.
+                let effective_set = set.minus(*clear);
+                out.ax_states_set = out.ax_states_set.union(effective_set).minus(*clear);
+                out.ax_states_clear = out.ax_states_clear.union(*clear).minus(effective_set);
             }
             ModifierOp::AxLive(region) => out.ax_live = Some(*region),
             ModifierOp::FocusOrder(order) => out.focus_order = Some(*order),
@@ -1790,5 +1792,25 @@ mod tests {
                 "EI-08 must reject empty/whitespace AxName: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn modifier_ax_states_overlap_clear_wins() {
+        let node = test_node();
+        let m = Modifier::new().ax_states(
+            AxStates::FOCUSED.union(AxStates::DISABLED),
+            AxStates::DISABLED,
+        );
+        let folded = fold_modifiers(node, &m, [0.0; 4], 44.0, false).unwrap();
+        assert_eq!(folded.ax_states_set, AxStates::FOCUSED);
+        assert_eq!(folded.ax_states_clear, AxStates::DISABLED);
+
+        // Prior set bit is also overridden by a later overlapping clear.
+        let m2 = Modifier::new()
+            .ax_states(AxStates::CHECKED, AxStates::default())
+            .ax_states(AxStates::CHECKED, AxStates::CHECKED);
+        let folded2 = fold_modifiers(node, &m2, [0.0; 4], 44.0, false).unwrap();
+        assert_eq!(folded2.ax_states_set, AxStates::default());
+        assert_eq!(folded2.ax_states_clear, AxStates::CHECKED);
     }
 }
