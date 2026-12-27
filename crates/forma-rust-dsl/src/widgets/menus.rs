@@ -1,19 +1,19 @@
 //! 菜单与命令面板控件:`MenuBar`、`MenuEntry`、`ContextMenu`、`CommandItem`、`CommandPalette`。
 //!
-//! 共用 `menu_popup` + [`PortalSpec`],并在 `NodeStateStore` 中持久化 [`MenuState`]。
+//! 共用 `overlay::portal_overlay` + [`PortalSpec`],并在 `NodeStateStore` 中持久化 [`MenuState`]。
 
 use forma_design::MenuState;
 use forma_design::primitives::SurfaceRole;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, FormaError, NodeId, Role};
+use forma_kernel::{AxStates, ColorRole, FormaError, NodeId, Role};
 use forma_runtime::{FrameEngine, OverlayKind};
 
-use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
-use crate::widgets::display::Badge;
-use crate::widgets::display::Divider;
+use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text};
+use crate::widgets::display::{Badge, Divider};
 use crate::widgets::input::SearchInput;
+use crate::widgets::overlay::portal_overlay;
 use crate::widgets::{MENU_STATE_KEY, PortalSpec, close_icon_button};
 
-/// 共享菜单浮层原语(挂 `SurfaceRole::Transient` + [`PortalSpec`] 到 `overlay_stack`)。
+/// 共享菜单浮层原语(委托至 [`portal_overlay`],完整保留 `trap_focus`)。
 pub(crate) fn menu_popup(
     name: impl Into<String>,
     role: Role,
@@ -25,30 +25,12 @@ pub(crate) fn menu_popup(
     } else {
         14.0
     };
-    Element::new(role, name)
+    portal_overlay(role, name, portal, SurfaceRole::Transient, blur)
         .direction(Direction::Column)
         .with_gap(2.0)
         .padding(6.0)
         .width(width)
         .radii([8.0; 4])
-        .border_role(1.0, ColorRole::Border)
-        .shadow(BoxShadowSpec {
-            color: [
-                0,
-                0,
-                0,
-                if portal.kind == OverlayKind::Modal {
-                    64
-                } else {
-                    44
-                },
-            ],
-            blur,
-            spread: 0.0,
-            offset: (0.0, 6.0),
-        })
-        .surface(SurfaceRole::Transient)
-        .overlay(portal.kind, portal.dismiss_on_outside, portal.modal_scrim)
 }
 
 /// 在 `NodeStateStore` 中初始化或读取指定菜单节点的 [`MenuState`]。
@@ -93,21 +75,18 @@ impl MenuBar {
             action_prefix: None,
         }
     }
-
     /// 设置当前激活菜单项下标。
     #[must_use]
     pub fn active(mut self, index: Option<usize>) -> Self {
         self.active = index;
         self
     }
-
     /// 设置菜单项点击行动前缀(发射 `"{prefix}:{index}"`)。
     #[must_use]
     pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.action_prefix = Some(prefix.into());
         self
     }
-
     /// 展开为 `Role::Navigation` 横排菜单栏(激活菜单时附带 `OverlayKind::Popover` Portal 规格)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -126,22 +105,22 @@ impl MenuBar {
             bar = bar.overlay(OverlayKind::Popover, true, false);
         }
         for (i, label) in self.items.iter().enumerate() {
-            let is_active = self.active == Some(i);
+            let active = self.active == Some(i);
             let mut item = Element::new(Role::MenuItem, label.clone())
                 .key(format!("menubar-{i}"))
                 .padding_xy(8.0, 4.0)
                 .radii([4.0; 4])
-                .states(if is_active {
+                .states(if active {
                     AxStates::EXPANDED.union(AxStates::HAS_POPUP)
                 } else {
                     AxStates::HAS_POPUP
                 })
-                .push(Text::caption(label.clone()).color_role(if is_active {
+                .push(Text::caption(label.clone()).color_role(if active {
                     ColorRole::Accent
                 } else {
                     ColorRole::Text
                 }));
-            if is_active {
+            if active {
                 item = item.fill_role(ColorRole::Elevated);
             }
             if let Some(ref prefix) = self.action_prefix {
@@ -150,12 +129,6 @@ impl MenuBar {
             bar = bar.push(item);
         }
         bar
-    }
-}
-
-impl From<MenuBar> for View {
-    fn from(v: MenuBar) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -186,7 +159,6 @@ impl MenuEntry {
             separator: false,
         }
     }
-
     /// 新建菜单分隔线。
     #[must_use]
     pub fn separator() -> Self {
@@ -198,14 +170,12 @@ impl MenuEntry {
             separator: true,
         }
     }
-
     /// 附加快捷键提示。
     #[must_use]
     pub fn shortcut(mut self, hint: impl Into<String>) -> Self {
         self.shortcut = Some(hint.into());
         self
     }
-
     /// 设置禁用态。
     #[must_use]
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -238,21 +208,18 @@ impl ContextMenu {
             width: 220.0,
         }
     }
-
     /// 设置菜单项行动前缀(发射 `"{prefix}:{id}"`)。
     #[must_use]
     pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.action_prefix = Some(prefix.into());
         self
     }
-
     /// 设置菜单宽度(dp)。
     #[must_use]
     pub fn width(mut self, width: f32) -> Self {
         self.width = width.max(120.0);
         self
     }
-
     /// 展开为 `Role::Menu` 瞬态浮层容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -274,7 +241,7 @@ impl ContextMenu {
                 menu = menu.push(Divider::horizontal());
                 continue;
             }
-            let text_role = if entry.disabled {
+            let fg = if entry.disabled {
                 ColorRole::TextMuted
             } else {
                 ColorRole::Text
@@ -291,7 +258,7 @@ impl ContextMenu {
                 } else {
                     AxStates::default()
                 })
-                .push(Text::caption(entry.label.clone()).color_role(text_role));
+                .push(Text::caption(entry.label.clone()).color_role(fg));
             if let Some(ref hint) = entry.shortcut {
                 row = row.push(Text::caption(hint.clone()).color_role(ColorRole::TextMuted));
             }
@@ -303,12 +270,6 @@ impl ContextMenu {
             menu = menu.push(row);
         }
         menu
-    }
-}
-
-impl From<ContextMenu> for View {
-    fn from(v: ContextMenu) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -336,14 +297,12 @@ impl CommandItem {
             category: None,
         }
     }
-
     /// 附加快捷键提示。
     #[must_use]
     pub fn shortcut(mut self, hint: impl Into<String>) -> Self {
         self.shortcut = Some(hint.into());
         self
     }
-
     /// 附加类别标签。
     #[must_use]
     pub fn category(mut self, category: impl Into<String>) -> Self {
@@ -385,35 +344,30 @@ impl CommandPalette {
             select_action_prefix: None,
         }
     }
-
     /// 设置当前高亮项下标。
     #[must_use]
     pub fn active_index(mut self, index: usize) -> Self {
         self.active_index = index;
         self
     }
-
     /// 设置面板宽度(dp)。
     #[must_use]
     pub fn width(mut self, width: f32) -> Self {
         self.width = width.max(240.0);
         self
     }
-
     /// 设置关闭按钮行动名。
     #[must_use]
     pub fn close_action(mut self, action: impl Into<String>) -> Self {
         self.close_action = Some(action.into());
         self
     }
-
     /// 设置命令选中行动前缀(发射 `"{prefix}:{id}"`)。
     #[must_use]
     pub fn select_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.select_action_prefix = Some(prefix.into());
         self
     }
-
     /// 返回按当前 `query`(大小写不敏感子串)过滤后的命令切片。
     #[must_use]
     pub fn filtered_items(&self) -> Vec<&CommandItem> {
@@ -433,6 +387,43 @@ impl CommandPalette {
             .collect()
     }
 
+    fn command_row(&self, item: &CommandItem, active: bool) -> Element {
+        let fg = if active {
+            ColorRole::Accent
+        } else {
+            ColorRole::Text
+        };
+        let mut left = Element::row(6.0)
+            .align(Align::Center)
+            .push(Text::caption(item.label.clone()).color_role(fg));
+        if let Some(ref cat) = item.category {
+            left = left.push(Badge::new(cat.clone()));
+        }
+        let mut row = Element::new(Role::MenuItem, item.label.clone())
+            .key(format!("cmd-{}", item.id))
+            .direction(Direction::Row)
+            .align(Align::Center)
+            .justify(Justify::SpaceBetween)
+            .padding_xy(8.0, 6.0)
+            .radii([6.0; 4])
+            .states(if active {
+                AxStates::SELECTED
+            } else {
+                AxStates::default()
+            })
+            .push(left);
+        if active {
+            row = row.fill_role(ColorRole::Surface);
+        }
+        if let Some(ref hint) = item.shortcut {
+            row = row.push(Text::caption(hint.clone()).color_role(ColorRole::TextMuted));
+        }
+        if let Some(ref prefix) = self.select_action_prefix {
+            row = row.action(format!("{prefix}:{}", item.id));
+        }
+        row
+    }
+
     /// 展开为居中模态命令面板(`Role::Dialog` + `AxStates::MODAL` + `OverlayKind::Modal`)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -448,7 +439,6 @@ impl CommandPalette {
                 format!("Close {}", self.name),
                 self.close_action.as_deref(),
             ));
-
         let mut list = Element::new(Role::Menu, format!("{} Results", self.name))
             .direction(Direction::Column)
             .with_gap(2.0);
@@ -460,43 +450,9 @@ impl CommandPalette {
             );
         } else {
             for (i, item) in filtered.iter().enumerate() {
-                let is_active = i == self.active_index;
-                let mut left = Element::row(6.0).align(Align::Center).push(
-                    Text::caption(item.label.clone()).color_role(if is_active {
-                        ColorRole::Accent
-                    } else {
-                        ColorRole::Text
-                    }),
-                );
-                if let Some(ref cat) = item.category {
-                    left = left.push(Badge::new(cat.clone()));
-                }
-                let mut row = Element::new(Role::MenuItem, item.label.clone())
-                    .key(format!("cmd-{}", item.id))
-                    .direction(Direction::Row)
-                    .align(Align::Center)
-                    .justify(Justify::SpaceBetween)
-                    .padding_xy(8.0, 6.0)
-                    .radii([6.0; 4])
-                    .states(if is_active {
-                        AxStates::SELECTED
-                    } else {
-                        AxStates::default()
-                    })
-                    .push(left);
-                if is_active {
-                    row = row.fill_role(ColorRole::Surface);
-                }
-                if let Some(ref hint) = item.shortcut {
-                    row = row.push(Text::caption(hint.clone()).color_role(ColorRole::TextMuted));
-                }
-                if let Some(ref prefix) = self.select_action_prefix {
-                    row = row.action(format!("{prefix}:{}", item.id));
-                }
-                list = list.push(row);
+                list = list.push(self.command_row(item, i == self.active_index));
             }
         }
-
         let portal = PortalSpec {
             kind: OverlayKind::Modal,
             anchor: None,
@@ -520,8 +476,4 @@ impl CommandPalette {
     }
 }
 
-impl From<CommandPalette> for View {
-    fn from(v: CommandPalette) -> Self {
-        View::Element(v.to_element())
-    }
-}
+impl_view_from!(MenuBar, ContextMenu, CommandPalette);

@@ -731,6 +731,7 @@ pub struct FrameEngine {
     protected_nodes: BTreeSet<NodeId>,
     focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
     overlay_stack: Vec<OverlayEntry>,
+    trapped_overlay_nodes: BTreeSet<NodeId>,
     command_handlers: NodeTable<Vec<CommandId>>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
@@ -776,6 +777,7 @@ impl FrameEngine {
             protected_nodes: BTreeSet::new(),
             focus_trap_stack: Vec::new(),
             overlay_stack: Vec::new(),
+            trapped_overlay_nodes: BTreeSet::new(),
             command_handlers: NodeTable::new(),
             telemetry: PhaseHistogram::default(),
             telemetry_clock: wall_clock_ns,
@@ -1177,6 +1179,8 @@ impl FrameEngine {
         }
         self.overlay_stack
             .retain(|entry| !collected.contains(&entry.node));
+        self.trapped_overlay_nodes
+            .retain(|node| !collected.contains(node));
         self.scene.remove_subtree_nodes(root, &collected)?;
         Ok(count)
     }
@@ -1744,22 +1748,35 @@ impl FrameEngine {
         None
     }
 
-    /// 压入顶层浮层(ADR-021:G3 Portal 栈);`Modal` 自动联动压入焦点陷阱。
+    /// 压入顶层浮层(ADR-021:G3 Portal 栈);`Modal` 默认联动压入焦点陷阱。
     pub fn push_overlay(&mut self, entry: OverlayEntry) -> Result<(), FormaError> {
+        self.push_overlay_with_trap(entry, entry.kind == OverlayKind::Modal)
+    }
+
+    /// 压入顶层浮层并显式指定是否联动焦点陷阱(供 `Sheet`/`Popover` 模态浮层使用)。
+    pub fn push_overlay_with_trap(
+        &mut self,
+        entry: OverlayEntry,
+        trap_focus: bool,
+    ) -> Result<(), FormaError> {
         self.scene.tree.flags(entry.node)?;
         self.overlay_stack.retain(|e| e.node != entry.node);
+        self.trapped_overlay_nodes.remove(&entry.node);
         self.overlay_stack.push(entry);
-        if entry.kind == OverlayKind::Modal {
+        if trap_focus {
+            self.trapped_overlay_nodes.insert(entry.node);
             self.push_focus_trap(entry.node)?;
         }
         self.scene.mark_paint_dirty();
         Ok(())
     }
 
-    /// 弹出栈顶浮层;`Modal` 自动联动弹出焦点陷阱并恢复打开前焦点。
+    /// 弹出栈顶浮层;若该浮层启用了焦点陷阱则联动弹出并恢复打开前焦点。
     pub fn pop_overlay(&mut self) -> Option<OverlayEntry> {
         let entry = self.overlay_stack.pop()?;
-        if entry.kind == OverlayKind::Modal && self.active_focus_trap() == Some(entry.node) {
+        let trapped =
+            self.trapped_overlay_nodes.remove(&entry.node) || entry.kind == OverlayKind::Modal;
+        if trapped && self.active_focus_trap() == Some(entry.node) {
             let _ = self.pop_focus_trap();
         }
         self.scene.mark_paint_dirty();

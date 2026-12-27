@@ -24,8 +24,8 @@ use forma_runtime::{
 };
 
 use crate::view::{
-    Align, Direction, EdgeInsets, Element, Justify, LocalStateSpec, OverlaySpec, Text, TextKind,
-    View, fallback_resolved_tokens,
+    Align, Direction, Element, Justify, LocalStateSpec, OverlaySpec, Text, TextKind, View,
+    fallback_resolved_tokens,
 };
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
@@ -80,13 +80,16 @@ pub fn sync_overlays(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), 
     let existing: BTreeSet<NodeId> = engine.overlays().iter().map(|e| e.node).collect();
     for &(node, spec) in &mounted.overlays {
         if !existing.contains(&node) {
-            engine.push_overlay(OverlayEntry {
-                node,
-                kind: spec.kind,
-                anchor: None,
-                dismiss_on_outside: spec.dismiss_on_outside,
-                modal_scrim: spec.modal_scrim,
-            })?;
+            engine.push_overlay_with_trap(
+                OverlayEntry {
+                    node,
+                    kind: spec.kind,
+                    anchor: None,
+                    dismiss_on_outside: spec.dismiss_on_outside,
+                    modal_scrim: spec.modal_scrim,
+                },
+                spec.trap_focus,
+            )?;
         }
     }
     Ok(())
@@ -455,13 +458,18 @@ fn resolve_view_states(
             let mut el = new_el.clone();
             if let (Some(node), Some(spec)) = (executor.node_id(cmd_id), &new_el.local_state) {
                 match spec {
-                    LocalStateSpec::Tabs { count, .. } => {
+                    LocalStateSpec::Tabs {
+                        count,
+                        custom_paint,
+                        custom_renderer,
+                        ..
+                    } => {
                         if let Some(st) = engine
                             .state_store()
                             .get(node, &crate::widgets::TABS_STATE_KEY)
                         {
                             let sel = st.selected().min(count.saturating_sub(1));
-                            apply_tabs_selected(&mut el, sel);
+                            apply_tabs_selected(&mut el, sel, *custom_paint, *custom_renderer);
                         }
                     }
                     LocalStateSpec::Accordion { body, .. } => {
@@ -505,7 +513,12 @@ fn resolve_view_states(
     }
 }
 
-fn apply_tabs_selected(bar: &mut Element, selected: usize) {
+fn apply_tabs_selected(
+    bar: &mut Element,
+    selected: usize,
+    custom_paint: bool,
+    custom_renderer: bool,
+) {
     for child in &mut bar.children {
         if let View::Element(tab) = child
             && tab.role == Role::Tab
@@ -516,28 +529,32 @@ fn apply_tabs_selected(bar: &mut Element, selected: usize) {
                 .and_then(|s| s.parse::<usize>().ok())
         {
             let active = idx == selected;
-            if active {
-                tab.states = tab.states.union(AxStates::SELECTED);
+            tab.states = if active {
+                tab.states.union(AxStates::SELECTED)
             } else {
-                tab.states = tab.states.minus(AxStates::SELECTED);
+                tab.states.minus(AxStates::SELECTED)
+            };
+            if !custom_paint {
+                let kind = forma_design::ControlKind::Tab { selected: active };
+                tab.control_kind = Some(kind);
+                let state = tab.control_state;
+                tab.custom_paint = Some(CustomPaint::Dynamic(std::sync::Arc::new(
+                    move |rect, resolved| {
+                        use forma_design::ControlStyleDelegate;
+                        forma_design::DefaultStyleDelegate::default()
+                            .paint_control(kind, state, resolved, rect)
+                    },
+                )));
             }
-            let kind = forma_design::ControlKind::Tab { selected: active };
-            tab.control_kind = Some(kind);
-            let state = tab.control_state;
-            tab.custom_paint = Some(CustomPaint::Dynamic(std::sync::Arc::new(
-                move |rect, resolved| {
-                    use forma_design::ControlStyleDelegate;
-                    forma_design::DefaultStyleDelegate::default()
-                        .paint_control(kind, state, resolved, rect)
-                },
-            )));
-            for inner in &mut tab.children {
-                if let View::Text(text) = inner {
-                    text.color_role = Some(if active {
-                        ColorRole::Accent
-                    } else {
-                        ColorRole::Text
-                    });
+            if !custom_renderer {
+                for inner in &mut tab.children {
+                    if let View::Text(text) = inner {
+                        text.color_role = Some(if active {
+                            ColorRole::Accent
+                        } else {
+                            ColorRole::Text
+                        });
+                    }
                 }
             }
         }
@@ -551,34 +568,25 @@ fn apply_accordion_open(root: &mut Element, open: bool, body: &[View]) {
         } else {
             header.states.minus(AxStates::EXPANDED)
         };
-        if let Some(View::Element(icon)) = header.children.first_mut()
-            && icon.width == Some(14.0)
-            && icon.height == Some(14.0)
+        if let Some(View::Element(icon)) = header
+            .children
+            .iter_mut()
+            .find(|c| matches!(c, View::Element(el) if el.key.as_deref() == Some("acc-chevron")))
         {
             let icon_id = if open {
                 forma_design::IconId::ChevronDown
             } else {
                 forma_design::IconId::ChevronRight
             };
-            icon.custom_paint = Some(
-                crate::widgets::Icon::new(icon_id)
-                    .size(14.0)
-                    .color_role(ColorRole::TextMuted)
-                    .to_element()
-                    .custom_paint
-                    .unwrap_or_else(|| CustomPaint::Static(Vec::new())),
-            );
+            icon.custom_paint = Some(crate::widgets::icon_paint(icon_id, ColorRole::TextMuted));
         }
     }
     root.children.truncate(1);
     if open {
         root.children
             .push(crate::widgets::Divider::horizontal().into());
-        let mut body_col = Element::column(6.0).padding_insets(EdgeInsets::all(12.0));
-        for child in body {
-            body_col = body_col.push(child.clone());
-        }
-        root.children.push(View::Element(body_col));
+        root.children
+            .push(crate::widgets::layout::accordion_body_column(body).into());
     }
 }
 
@@ -828,16 +836,37 @@ fn apply_post_batch(
             LocalStateSpec::Tabs {
                 count,
                 default_index,
+                ..
             } => {
-                let _ = engine.state_store_mut().get_or_insert_with(
-                    node,
-                    &crate::widgets::TABS_STATE_KEY,
-                    || {
-                        let mut st = forma_design::TabsState::new(count);
-                        let _ = st.select(default_index);
-                        st
-                    },
-                );
+                let prev_count = engine
+                    .state_store()
+                    .get(node, &crate::widgets::TABS_COUNT_KEY)
+                    .copied();
+                let prev_sel = engine
+                    .state_store()
+                    .get(node, &crate::widgets::TABS_STATE_KEY)
+                    .map(forma_design::TabsState::selected);
+                if prev_count != Some(count) || prev_sel.is_none() {
+                    let target = prev_sel
+                        .unwrap_or(default_index)
+                        .min(count.saturating_sub(1));
+                    let mut next = forma_design::TabsState::new(count);
+                    let _ = next.select(target);
+                    if let Ok(slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::TABS_STATE_KEY,
+                        || next.clone(),
+                    ) {
+                        *slot = next;
+                    }
+                    if let Ok(cnt_slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::TABS_COUNT_KEY,
+                        || count,
+                    ) {
+                        *cnt_slot = count;
+                    }
+                }
             }
             LocalStateSpec::Accordion { default_open, .. } => {
                 let _ = engine.state_store_mut().get_or_insert_with(
@@ -1619,8 +1648,15 @@ impl<'a> MountDraft<'a> {
             self.commands
                 .push(UiCommandV2::RemoveSubtree { id: stale_id });
         }
-        for child in &new_element.children[prefix..] {
-            self.emit_mount_view_with_shrink(Some(id), child, next_backdrop, child_shrink, ctx)?;
+        for (offset, child) in new_element.children[prefix..].iter().enumerate() {
+            let child_id = self.emit_mount_view_with_shrink(
+                Some(id),
+                child,
+                next_backdrop,
+                child_shrink,
+                ctx,
+            )?;
+            record_local_state_trigger(new_element, id, prefix + offset, child, child_id, ctx);
         }
         Ok(())
     }
@@ -1647,9 +1683,9 @@ impl<'a> MountDraft<'a> {
         }
         let mut desired: Vec<CommandNodeId> = Vec::with_capacity(new.children.len());
         let mut order: Vec<CommandNodeId> = old_child_ids.to_vec();
-        for view in &new.children {
+        for (new_idx, view) in new.children.iter().enumerate() {
             let key = view.key().unwrap_or_default();
-            match by_key.remove(key) {
+            let resolved_child = match by_key.remove(key) {
                 Some((child_id, old_index)) => {
                     let old_view = &old.children[old_index];
                     if same_kind(old_view, view) {
@@ -1664,6 +1700,7 @@ impl<'a> MountDraft<'a> {
                             ctx,
                         )?;
                         desired.push(child_id);
+                        child_id
                     } else {
                         self.commands
                             .push(UiCommandV2::RemoveSubtree { id: child_id });
@@ -1677,6 +1714,7 @@ impl<'a> MountDraft<'a> {
                         )?;
                         order.push(new_child);
                         desired.push(new_child);
+                        new_child
                     }
                 }
                 None => {
@@ -1689,8 +1727,10 @@ impl<'a> MountDraft<'a> {
                     )?;
                     order.push(child_id);
                     desired.push(child_id);
+                    child_id
                 }
-            }
+            };
+            record_local_state_trigger(new, parent_id, new_idx, view, resolved_child, ctx);
         }
         for (stale_id, _) in by_key.values() {
             self.commands

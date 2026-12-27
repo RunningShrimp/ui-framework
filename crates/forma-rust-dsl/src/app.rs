@@ -181,12 +181,41 @@ impl MountedApp {
                     count,
                     index,
                 } => {
+                    let prev_count = self
+                        .engine
+                        .state_store()
+                        .get(owner, &crate::widgets::TABS_COUNT_KEY)
+                        .copied();
+                    let prev_sel = self
+                        .engine
+                        .state_store()
+                        .get(owner, &crate::widgets::TABS_STATE_KEY)
+                        .map(forma_design::TabsState::selected)
+                        .unwrap_or(0);
+                    if prev_count != Some(count) {
+                        let mut next = forma_design::TabsState::new(count);
+                        let _ = next.select(prev_sel.min(count.saturating_sub(1)));
+                        if let Ok(slot) = self.engine.state_store_mut().get_or_insert_with(
+                            owner,
+                            &crate::widgets::TABS_STATE_KEY,
+                            || next.clone(),
+                        ) {
+                            *slot = next;
+                        }
+                        if let Ok(cnt_slot) = self.engine.state_store_mut().get_or_insert_with(
+                            owner,
+                            &crate::widgets::TABS_COUNT_KEY,
+                            || count,
+                        ) {
+                            *cnt_slot = count;
+                        }
+                    }
                     if let Ok(st) = self.engine.state_store_mut().get_or_insert_with(
                         owner,
                         &crate::widgets::TABS_STATE_KEY,
                         || forma_design::TabsState::new(count),
-                    ) {
-                        st.select(index);
+                    ) && st.select(index).is_some()
+                    {
                         dirty = true;
                     }
                 }

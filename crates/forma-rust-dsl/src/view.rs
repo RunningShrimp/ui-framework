@@ -245,22 +245,29 @@ pub fn radio(label: impl Into<String>, checked: bool, modifier: Modifier) -> Vie
 #[derive(Clone, Debug)]
 pub(crate) enum LocalStateSpec {
     /// 非受控 `Tabs`: 持久化 [`forma_design::TabsState`]。
-    Tabs { count: usize, default_index: usize },
+    Tabs {
+        count: usize,
+        default_index: usize,
+        custom_paint: bool,
+        custom_renderer: bool,
+    },
     /// 非受控 `Accordion`: 持久化 [`forma_design::OverlayState`] 与延迟展开体。
     Accordion { default_open: bool, body: Vec<View> },
     /// 非受控菜单: 持久化 [`forma_design::MenuState`]。
     Menu { count: usize, default_open: bool },
 }
 
-/// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay`)。
+/// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay_with_trap`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct OverlaySpec {
-    /// 浮层类别(`Modal` 自动联动焦点陷阱)。
+    /// 浮层类别(`Modal` 默认联动焦点陷阱)。
     pub kind: OverlayKind,
     /// 点击浮层外部是否自动关闭。
     pub dismiss_on_outside: bool,
     /// 是否显示阻断式模态遮罩。
     pub modal_scrim: bool,
+    /// 打开时是否捕获键盘焦点陷阱(`Esc` 恢复打开前焦点)。
+    pub trap_focus: bool,
 }
 
 /// 获取 `DefaultPack` 的默认已解析令牌集(仅作未注入宿主主题时的字面色回退,
@@ -601,7 +608,15 @@ impl Element {
             kind,
             dismiss_on_outside,
             modal_scrim,
+            trap_focus: kind == OverlayKind::Modal,
         });
+        self
+    }
+
+    /// 以完整 [`OverlaySpec`](含 `trap_focus`) 声明浮层挂载规格。
+    #[must_use]
+    pub fn overlay_spec(mut self, spec: OverlaySpec) -> Self {
+        self.overlay = Some(spec);
         self
     }
 

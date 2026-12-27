@@ -19,11 +19,76 @@ use crate::view::{Align, EdgeInsets, Element, Justify, OverlaySpec, View};
 
 /// 非受控 `Tabs` 在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
 pub static TABS_STATE_KEY: NodeStateKey<TabsState> = NodeStateKey::new("forma.widget.tabs");
+/// 非受控 `Tabs` 当前标签数量键(用于 `labels.len()` 动态增长时重建 `TabsState`)。
+pub static TABS_COUNT_KEY: NodeStateKey<usize> = NodeStateKey::new("forma.widget.tabs.count");
 /// 非受控 `Accordion` 在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
 pub static ACCORDION_STATE_KEY: NodeStateKey<OverlayState> =
     NodeStateKey::new("forma.widget.accordion");
 /// 非受控菜单在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
 pub static MENU_STATE_KEY: NodeStateKey<MenuState> = NodeStateKey::new("forma.widget.menu");
+
+/// 批量生成 `From<T> for View` 实现(委托至 `T::to_element`)。
+macro_rules! impl_view_from {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for crate::view::View {
+            fn from(v: $ty) -> Self {
+                Self::Element(v.to_element())
+            }
+        })+
+    };
+}
+
+/// 批量生成复合控件 `CompoundWidget` 实现(约定含 `parts`/`agent_action_id`/`extra_modifier`)。
+macro_rules! impl_compound_widget {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl crate::widgets::CompoundWidget for $ty {
+            fn part(mut self, id: forma_design::PartId, spec: impl Into<crate::widgets::PartOverride>) -> Self {
+                self.parts.insert(id, spec.into());
+                self
+            }
+            fn agent_action(mut self, id: impl Into<String>) -> Self {
+                self.agent_action_id = Some(id.into());
+                self
+            }
+            fn modifier(mut self, m: forma_runtime::Modifier) -> Self {
+                self.extra_modifier = self.extra_modifier.then(m);
+                self
+            }
+        })+
+    };
+}
+
+/// 附加可选 `AgentAction` 元数据与外层正交 [`Modifier`]。
+#[must_use]
+pub(crate) fn apply_agent_and_modifier(
+    mut el: Element,
+    agent_id: Option<&str>,
+    desc: &str,
+    extra: &Modifier,
+) -> Element {
+    if let Some(name) = agent_id {
+        el = el.modifier(Modifier {
+            ops: vec![ModifierOp::AgentAction {
+                name: name.to_string(),
+                description: desc.to_string(),
+                risk: forma_kernel::RiskTier::ReadOnly,
+            }],
+        });
+    }
+    el.modifier(extra.clone())
+}
+
+/// 生成主题响应矢量图标的 [`CustomPaint::Dynamic`] 载荷。
+#[must_use]
+pub(crate) fn icon_paint(id: IconId, color_role: ColorRole) -> CustomPaint {
+    CustomPaint::Dynamic(Arc::new(move |rect, tokens| {
+        let rgba = tokens.get(color_role);
+        IconRegistry::with_builtins()
+            .to_scene_item(id, rect, rgba, None)
+            .into_iter()
+            .collect()
+    }))
+}
 
 /// 共享关闭图标按钮(`IconId::Close`, 替代 Unicode `"×"` 字符避免缺失字形豆腐块)。
 pub(crate) fn close_icon_button(label: impl Into<String>, action: Option<&str>) -> Element {
@@ -194,6 +259,7 @@ impl From<PortalSpec> for OverlaySpec {
             kind: spec.kind,
             dismiss_on_outside: spec.dismiss_on_outside,
             modal_scrim: spec.modal_scrim,
+            trap_focus: spec.trap_focus,
         }
     }
 }
@@ -424,33 +490,20 @@ impl Icon {
     /// 投影为 [`Element`],绘制通过 `CustomPaint::Dynamic` 绑定实时令牌。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let id = self.id;
-        let color_role = self.color_role;
         let (role, name) = match self.label.as_deref() {
             Some(label) if !label.is_empty() => (Role::Image, label),
             _ => (Role::Generic, ""),
         };
-        let paint = CustomPaint::Dynamic(Arc::new(move |rect, tokens| {
-            let rgba = tokens.get(color_role);
-            IconRegistry::with_builtins()
-                .to_scene_item(id, rect, rgba, None)
-                .into_iter()
-                .collect()
-        }));
         Element::new(role, name)
             .width(self.size)
             .height(self.size)
             .no_shrink()
-            .custom_paint_v2(paint)
+            .custom_paint_v2(icon_paint(self.id, self.color_role))
             .modifier(self.modifier.clone())
     }
 }
 
-impl From<Icon> for View {
-    fn from(icon: Icon) -> Self {
-        Self::Element(icon.to_element())
-    }
-}
+impl_view_from!(Icon);
 
 /// 生成居中对齐的对勾矢量路径(`DataTable` 与 `Stepper` 共用,避免缺失字形豆腐块)。
 pub(crate) fn checkmark_item(size: f32, rgba: [u8; 4]) -> SceneItem {

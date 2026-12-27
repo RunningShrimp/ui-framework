@@ -6,9 +6,15 @@ use forma_design::ToastQueueState;
 use forma_kernel::{ColorRole, Role};
 use forma_runtime::OverlayKind;
 
-use crate::view::{Align, Direction, Element, Text, View};
+use crate::view::{Align, Direction, Element, Text};
 use crate::widgets::close_icon_button;
 use crate::widgets::display::BadgeTone;
+
+fn tone_stripe(tone: BadgeTone) -> Element {
+    Element::new(Role::Generic, "")
+        .width(4.0)
+        .fill_role(tone.stripe_role())
+}
 
 /// 进度条(`Role::ProgressBar`: 圆角轨道 + 填充条 + 可选百分比标签)。
 #[derive(Clone, Debug)]
@@ -37,46 +43,42 @@ impl ProgressBar {
             show_label: false,
         }
     }
-
     /// 设置轨道宽度(dp)。
     #[must_use]
     pub fn width(mut self, width: f32) -> Self {
         self.width = width.max(0.0);
         self
     }
-
     /// 设置轨道高度(dp)。
     #[must_use]
     pub fn height(mut self, height: f32) -> Self {
         self.height = height.max(1.0);
         self
     }
-
     /// 是否显示百分比文本标签。
     #[must_use]
     pub fn show_label(mut self, show: bool) -> Self {
         self.show_label = show;
         self
     }
-
     /// 展开为 `Role::ProgressBar` 轨道容器 + 填充条(+ 可选百分比文本)。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let clamped = self.ratio.clamp(0.0, 1.0);
         let pct = (clamped * 100.0).round() as u32;
-        let radius = self.height * 0.5;
+        let r = self.height * 0.5;
         let track = Element::new(Role::ProgressBar, format!("{}: {pct}%", self.name))
             .direction(Direction::Row)
             .width(self.width)
             .height(self.height)
-            .radii([radius; 4])
+            .radii([r; 4])
             .fill_role(ColorRole::Border)
             .clip()
             .push(
                 Element::new(Role::Generic, "")
                     .width((self.width * clamped).round())
                     .height(self.height)
-                    .radii([radius; 4])
+                    .radii([r; 4])
                     .fill_role(ColorRole::Accent),
             );
         if self.show_label {
@@ -87,12 +89,6 @@ impl ProgressBar {
         } else {
             track
         }
-    }
-}
-
-impl From<ProgressBar> for View {
-    fn from(v: ProgressBar) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -120,14 +116,12 @@ impl AlertBanner {
             dismiss_action: None,
         }
     }
-
     /// 设置关闭按钮行动名。
     #[must_use]
     pub fn dismiss_action(mut self, action: impl Into<String>) -> Self {
         self.dismiss_action = Some(action.into());
         self
     }
-
     /// 展开为带前导色条的 `Role::Alert` 横幅容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -138,11 +132,7 @@ impl AlertBanner {
             .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .clip()
-            .push(
-                Element::new(Role::Generic, "")
-                    .width(4.0)
-                    .fill_role(self.tone.stripe_role()),
-            )
+            .push(tone_stripe(self.tone))
             .push(
                 Element::column(2.0)
                     .flex_grow(1.0)
@@ -157,12 +147,6 @@ impl AlertBanner {
             ));
         }
         root
-    }
-}
-
-impl From<AlertBanner> for View {
-    fn from(v: AlertBanner) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -193,28 +177,24 @@ impl ToastStack {
             dismiss_action_prefix: None,
         }
     }
-
     /// 设置语义色调。
     #[must_use]
     pub fn tone(mut self, tone: BadgeTone) -> Self {
         self.tone = tone;
         self
     }
-
     /// 设置撤销按钮行动前缀。
     #[must_use]
     pub fn undo_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.undo_action_prefix = Some(prefix.into());
         self
     }
-
     /// 设置关闭按钮行动前缀。
     #[must_use]
     pub fn dismiss_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.dismiss_action_prefix = Some(prefix.into());
         self
     }
-
     /// 展开为 `Role::Status` 垂直堆栈(`OverlayKind::Toast` Portal)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -232,11 +212,7 @@ impl ToastStack {
                 .border_role(1.0, ColorRole::Border)
                 .fill_role(ColorRole::Elevated)
                 .clip()
-                .push(
-                    Element::new(Role::Generic, "")
-                        .width(4.0)
-                        .fill_role(self.tone.stripe_role()),
-                )
+                .push(tone_stripe(self.tone))
                 .push(
                     Element::column(2.0)
                         .flex_grow(1.0)
@@ -266,8 +242,4 @@ impl ToastStack {
     }
 }
 
-impl From<ToastStack> for View {
-    fn from(v: ToastStack) -> Self {
-        View::Element(v.to_element())
-    }
-}
+impl_view_from!(ProgressBar, AlertBanner, ToastStack);

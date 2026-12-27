@@ -1,7 +1,7 @@
 //! 浮层与弹出选择控件:`Select`、`ModalDialog`、`Popover`、`Tooltip`、
 //! `ConfirmPopover`、`DrawerSide`、`Drawer`、`SheetDetent`、`BottomSheet`。
 //!
-//! 统一通过 `portal_overlay` 接入 `FrameEngine::overlay_stack`(`OverlaySpec`),
+//! 统一通过 `portal_overlay` 接入 `FrameEngine::overlay_stack`(保留 `trap_focus`),
 //! 所有关闭与下拉图标采用 [`IconId`] 矢量绘制(零 ASCII/Unicode 伪图标)。
 
 use std::collections::BTreeMap;
@@ -10,18 +10,18 @@ use std::sync::Arc;
 use forma_design::primitives::SurfaceRole;
 use forma_design::{ControlKind, ControlVisualState, IconId, PartId, TriggerIntent};
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
-use forma_runtime::{Modifier, ModifierOp, OverlayKind};
+use forma_runtime::{Modifier, OverlayKind};
 
 use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
 use crate::widgets::{
-    CompoundWidget, Controllable, Icon, PartOverride, PortalSpec, Slot, close_icon_button,
-    merge_default_part,
+    Controllable, Icon, PartOverride, PortalSpec, Slot, apply_agent_and_modifier,
+    close_icon_button, merge_default_part,
 };
 
 /// 自定义列表项渲染闭包(`(index, label, selected) -> View`)。
 pub type SelectItemRenderer = Arc<dyn Fn(usize, &str, bool) -> View + Send + Sync>;
 
-/// 统一 Portal 浮层原语(挂 `SurfaceRole`、`border_role`、阴影与 [`PortalSpec`])。
+/// 统一 Portal 浮层原语(挂 `SurfaceRole`、`border_role`、阴影与完整 [`PortalSpec`])。
 pub(crate) fn portal_overlay(
     role: Role,
     name: impl Into<String>,
@@ -38,20 +38,19 @@ pub(crate) fn portal_overlay(
             offset: (0.0, if portal.modal_scrim { 8.0 } else { 4.0 }),
         })
         .surface(surface)
-        .overlay(portal.kind, portal.dismiss_on_outside, portal.modal_scrim)
+        .overlay_spec(portal.into())
 }
 
-fn apply_agent_action(el: Element, id: Option<&str>, desc: &str) -> Element {
-    match id {
-        Some(name) => el.modifier(Modifier {
-            ops: vec![ModifierOp::AgentAction {
-                name: name.to_string(),
-                description: desc.to_string(),
-                risk: forma_kernel::RiskTier::ReadOnly,
-            }],
-        }),
-        None => el,
+/// `ModalDialog`、`Drawer`、`BottomSheet` 共用标题栏(+ 可选 `IconId::Close` 关闭按钮)。
+fn sheet_header(title: &str, close_action: Option<&str>) -> Element {
+    let mut header = Element::row(8.0)
+        .align(Align::Center)
+        .justify(Justify::SpaceBetween)
+        .push(Text::title(title).color_role(ColorRole::Text));
+    if close_action.is_some() {
+        header = header.push(close_icon_button(format!("Close {title}"), close_action));
     }
+    header
 }
 
 /// 复合下拉选择框(`Role::ComboBox`: 双态 [`Controllable`]、插槽与 `PartOverride`)。
@@ -128,7 +127,6 @@ impl Select {
             extra_modifier: Modifier::new(),
         }
     }
-
     /// 设置展开态。
     #[must_use]
     pub fn open(mut self, open: bool) -> Self {
@@ -136,7 +134,6 @@ impl Select {
         self.open_state = Controllable::default_value(open);
         self
     }
-
     /// 绑定双态选中状态([`Controllable<Option<usize>>`])。
     #[must_use]
     pub fn selected_controllable(mut self, state: Controllable<Option<usize>>) -> Self {
@@ -146,7 +143,6 @@ impl Select {
         self.selected_state = state;
         self
     }
-
     /// 绑定双态展开状态([`Controllable<bool>`])。
     #[must_use]
     pub fn open_controllable(mut self, state: Controllable<bool>) -> Self {
@@ -154,47 +150,123 @@ impl Select {
         self.open_state = state;
         self
     }
-
     /// 设置触发器前导插槽。
     #[must_use]
     pub fn leading(mut self, slot: Slot) -> Self {
         self.leading_slot = Some(slot);
         self
     }
-
     /// 设置触发器尾随插槽。
     #[must_use]
     pub fn trailing(mut self, slot: Slot) -> Self {
         self.trailing_slot = Some(slot);
         self
     }
-
     /// 设置空选项插槽。
     #[must_use]
     pub fn empty(mut self, slot: Slot) -> Self {
         self.empty_slot = Some(slot);
         self
     }
-
     /// 设置弹层头部插槽。
     #[must_use]
     pub fn header(mut self, slot: Slot) -> Self {
         self.header_slot = Some(slot);
         self
     }
-
     /// 设置弹层底部插槽。
     #[must_use]
     pub fn footer(mut self, slot: Slot) -> Self {
         self.footer_slot = Some(slot);
         self
     }
-
     /// 设置自定义选项渲染器。
     #[must_use]
     pub fn item_renderer(mut self, renderer: SelectItemRenderer) -> Self {
         self.renderer = Some(renderer);
         self
+    }
+
+    fn build_popup(&self, sel_idx: Option<usize>) -> Element {
+        let control = ControlKind::Button(TriggerIntent::Secondary);
+        let state = ControlVisualState::rest();
+        let portal = PortalSpec {
+            kind: OverlayKind::Popover,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+            trap_focus: false,
+        };
+        let popup_base = portal_overlay(
+            Role::List,
+            format!("{} options", self.name),
+            portal,
+            SurfaceRole::Transient,
+            12.0,
+        )
+        .direction(Direction::Column)
+        .padding(4.0)
+        .radii([8.0; 4]);
+        let mut popup = merge_default_part(
+            popup_base,
+            control,
+            PartId::Popup,
+            state,
+            self.parts.get(&PartId::Popup),
+        );
+        if let Some(ref hdr) = self.header_slot {
+            popup = popup.push(hdr.clone().into_view());
+        }
+        if self.options.is_empty() {
+            let empty_view = self
+                .empty_slot
+                .clone()
+                .map_or_else(|| Text::caption("No options").into(), Slot::into_view);
+            popup = popup.push(empty_view);
+        } else {
+            for (i, opt) in self.options.iter().enumerate() {
+                let is_sel = sel_idx == Some(i);
+                let content = match &self.renderer {
+                    Some(r) => r(i, opt, is_sel),
+                    None => Text::new(opt.clone())
+                        .color_role(if is_sel {
+                            ColorRole::Accent
+                        } else {
+                            ColorRole::Text
+                        })
+                        .into(),
+                };
+                let mut item_base = Element::new(Role::ListItem, opt.clone())
+                    .key(format!("opt-{i}"))
+                    .padding(6.0)
+                    .action(format!("{}:select:{i}", self.name))
+                    .states(if is_sel {
+                        AxStates::SELECTED
+                    } else {
+                        AxStates::default()
+                    })
+                    .push(content);
+                if is_sel {
+                    item_base = item_base.fill_role(ColorRole::Background);
+                }
+                let part_id = if is_sel {
+                    PartId::ItemActive
+                } else {
+                    PartId::Item
+                };
+                popup = popup.push(merge_default_part(
+                    item_base,
+                    control,
+                    part_id,
+                    state,
+                    self.parts.get(&part_id),
+                ));
+            }
+        }
+        if let Some(ref ftr) = self.footer_slot {
+            popup = popup.push(ftr.clone().into_view());
+        }
+        popup
     }
 
     /// 展开为 `Role::ComboBox` 触发容器 + 可选 `OverlayKind::Popover` 浮层列表。
@@ -245,12 +317,11 @@ impl Select {
             state,
             self.parts.get(&PartId::Trigger),
         );
-
         let root_base = Element::new(Role::ComboBox, self.name.clone())
             .direction(Direction::Column)
             .with_gap(4.0)
             .states(states);
-        let mut root = merge_default_part(
+        let root = merge_default_part(
             root_base,
             control,
             PartId::Root,
@@ -258,112 +329,16 @@ impl Select {
             self.parts.get(&PartId::Root),
         )
         .push(trigger);
-        root = apply_agent_action(root, self.agent_action_id.as_deref(), &self.name);
-        root = root.modifier(self.extra_modifier.clone());
-
+        let mut root = apply_agent_and_modifier(
+            root,
+            self.agent_action_id.as_deref(),
+            &self.name,
+            &self.extra_modifier,
+        );
         if is_open {
-            let portal = PortalSpec {
-                kind: OverlayKind::Popover,
-                anchor: None,
-                dismiss_on_outside: true,
-                modal_scrim: false,
-                trap_focus: false,
-            };
-            let popup_base = portal_overlay(
-                Role::List,
-                format!("{} options", self.name),
-                portal,
-                SurfaceRole::Transient,
-                12.0,
-            )
-            .direction(Direction::Column)
-            .padding(4.0)
-            .radii([8.0; 4]);
-            let mut popup = merge_default_part(
-                popup_base,
-                control,
-                PartId::Popup,
-                state,
-                self.parts.get(&PartId::Popup),
-            );
-            if let Some(ref hdr) = self.header_slot {
-                popup = popup.push(hdr.clone().into_view());
-            }
-            if self.options.is_empty() {
-                let empty_view = self
-                    .empty_slot
-                    .clone()
-                    .map_or_else(|| Text::caption("No options").into(), Slot::into_view);
-                popup = popup.push(empty_view);
-            } else {
-                for (i, opt) in self.options.iter().enumerate() {
-                    let is_sel = sel_idx == Some(i);
-                    let content = match &self.renderer {
-                        Some(r) => r(i, opt, is_sel),
-                        None => Text::new(opt.clone())
-                            .color_role(if is_sel {
-                                ColorRole::Accent
-                            } else {
-                                ColorRole::Text
-                            })
-                            .into(),
-                    };
-                    let mut item_base = Element::new(Role::ListItem, opt.clone())
-                        .key(format!("opt-{i}"))
-                        .padding(6.0)
-                        .action(format!("{}:select:{i}", self.name))
-                        .states(if is_sel {
-                            AxStates::SELECTED
-                        } else {
-                            AxStates::default()
-                        })
-                        .push(content);
-                    if is_sel {
-                        item_base = item_base.fill_role(ColorRole::Background);
-                    }
-                    let part_id = if is_sel {
-                        PartId::ItemActive
-                    } else {
-                        PartId::Item
-                    };
-                    popup = popup.push(merge_default_part(
-                        item_base,
-                        control,
-                        part_id,
-                        state,
-                        self.parts.get(&part_id),
-                    ));
-                }
-            }
-            if let Some(ref ftr) = self.footer_slot {
-                popup = popup.push(ftr.clone().into_view());
-            }
-            root = root.push(popup);
+            root = root.push(self.build_popup(sel_idx));
         }
         root
-    }
-}
-
-impl CompoundWidget for Select {
-    fn part(mut self, id: PartId, spec: impl Into<PartOverride>) -> Self {
-        self.parts.insert(id, spec.into());
-        self
-    }
-
-    fn agent_action(mut self, id: impl Into<String>) -> Self {
-        self.agent_action_id = Some(id.into());
-        self
-    }
-
-    fn modifier(mut self, m: Modifier) -> Self {
-        self.extra_modifier = self.extra_modifier.then(m);
-        self
-    }
-}
-
-impl From<Select> for View {
-    fn from(v: Select) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -400,33 +375,27 @@ impl ModalDialog {
             extra_modifier: Modifier::new(),
         }
     }
-
     /// 追加内容子项。
     #[must_use]
     pub fn push(mut self, child: impl Into<View>) -> Self {
         self.children.push(child.into());
         self
     }
-
     /// 追加操作按钮。
     #[must_use]
     pub fn action(mut self, button: Button) -> Self {
         self.actions.push(button);
         self
     }
-
     /// 设置右上角关闭按钮行动名。
     #[must_use]
     pub fn close_action(mut self, action: impl Into<String>) -> Self {
         self.close_action = Some(action.into());
         self
     }
-
     /// 展开为「全屏 Scrim 遮罩 + 居中抬升 `Role::Dialog` 面板」。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let control = ControlKind::Button(TriggerIntent::Secondary);
-        let state = ControlVisualState::rest();
         let portal = PortalSpec {
             kind: OverlayKind::Modal,
             anchor: None,
@@ -434,16 +403,6 @@ impl ModalDialog {
             modal_scrim: true,
             trap_focus: true,
         };
-        let mut header = Element::row(8.0)
-            .align(Align::Center)
-            .justify(Justify::SpaceBetween)
-            .push(Text::title(self.title.clone()));
-        if self.close_action.is_some() {
-            header = header.push(close_icon_button(
-                format!("Close {}", self.title),
-                self.close_action.as_deref(),
-            ));
-        }
         let dialog_base = portal_overlay(
             Role::Dialog,
             self.name.clone(),
@@ -457,19 +416,21 @@ impl ModalDialog {
         .width(360.0)
         .radii([12.0; 4])
         .states(AxStates::MODAL)
-        .push(header);
-        let mut dialog = merge_default_part(
+        .push(sheet_header(&self.title, self.close_action.as_deref()));
+        let dialog = merge_default_part(
             dialog_base,
-            control,
+            ControlKind::Button(TriggerIntent::Secondary),
             PartId::Root,
-            state,
+            ControlVisualState::rest(),
             self.parts.get(&PartId::Root),
         );
-        dialog = apply_agent_action(dialog, self.agent_action_id.as_deref(), &self.name);
-        dialog = dialog.modifier(self.extra_modifier.clone());
-        for child in &self.children {
-            dialog = dialog.push(child.clone());
-        }
+        let mut dialog = apply_agent_and_modifier(
+            dialog,
+            self.agent_action_id.as_deref(),
+            &self.name,
+            &self.extra_modifier,
+        );
+        dialog.children.extend(self.children.iter().cloned());
         if !self.actions.is_empty() {
             let mut bar = Element::row(8.0).justify(Justify::End);
             for btn in &self.actions {
@@ -483,29 +444,6 @@ impl ModalDialog {
             .justify(Justify::Center)
             .surface(SurfaceRole::Scrim)
             .push(dialog)
-    }
-}
-
-impl CompoundWidget for ModalDialog {
-    fn part(mut self, id: PartId, spec: impl Into<PartOverride>) -> Self {
-        self.parts.insert(id, spec.into());
-        self
-    }
-
-    fn agent_action(mut self, id: impl Into<String>) -> Self {
-        self.agent_action_id = Some(id.into());
-        self
-    }
-
-    fn modifier(mut self, m: Modifier) -> Self {
-        self.extra_modifier = self.extra_modifier.then(m);
-        self
-    }
-}
-
-impl From<ModalDialog> for View {
-    fn from(v: ModalDialog) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -527,7 +465,6 @@ impl Popover {
             content: content.into(),
         }
     }
-
     /// 展开为浮层容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -548,12 +485,6 @@ impl Popover {
         .padding(8.0)
         .radii([8.0; 4])
         .push(Text::caption(self.content.clone()).color_role(ColorRole::Text))
-    }
-}
-
-impl From<Popover> for View {
-    fn from(v: Popover) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -578,14 +509,12 @@ impl Tooltip {
             open: true,
         }
     }
-
     /// 设置可见性。
     #[must_use]
     pub fn open(mut self, open: bool) -> Self {
         self.open = open;
         self
     }
-
     /// 展开为锚点容器 + `Role::Tooltip` 紧凑气泡。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -617,12 +546,6 @@ impl Tooltip {
     }
 }
 
-impl From<Tooltip> for View {
-    fn from(v: Tooltip) -> Self {
-        View::Element(v.to_element())
-    }
-}
-
 /// 就地二次确认气泡(`OverlayKind::Popover` Portal + EI-07 破坏性安全意图)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfirmPopover {
@@ -640,7 +563,7 @@ pub struct ConfirmPopover {
     pub cancel_action: Option<String>,
     /// 确认行动名。
     pub confirm_action: Option<String>,
-    /// 是否标记 `AxStates::MODAL`。
+    /// 是否标记 `AxStates::MODAL` 并启用焦点陷阱。
     pub modal: bool,
     /// 是否为破坏性确认(EI-07 屏蔽默认回车误触发)。
     pub destructive: bool,
@@ -666,7 +589,6 @@ impl ConfirmPopover {
             destructive: false,
         }
     }
-
     /// 设置取消/确认文案。
     #[must_use]
     pub fn labels(mut self, cancel: impl Into<String>, confirm: impl Into<String>) -> Self {
@@ -674,35 +596,30 @@ impl ConfirmPopover {
         self.confirm_label = confirm.into();
         self
     }
-
     /// 设置取消行动名。
     #[must_use]
     pub fn cancel_action(mut self, action: impl Into<String>) -> Self {
         self.cancel_action = Some(action.into());
         self
     }
-
     /// 设置确认行动名。
     #[must_use]
     pub fn confirm_action(mut self, action: impl Into<String>) -> Self {
         self.confirm_action = Some(action.into());
         self
     }
-
-    /// 设置是否声明 `AxStates::MODAL`。
+    /// 设置是否声明 `AxStates::MODAL` 与焦点陷阱。
     #[must_use]
     pub fn modal(mut self, modal: bool) -> Self {
         self.modal = modal;
         self
     }
-
     /// 标记为破坏性确认(EI-07)。
     #[must_use]
     pub fn destructive(mut self, destructive: bool) -> Self {
         self.destructive = destructive;
         self
     }
-
     /// 展开为确认气泡容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -754,12 +671,6 @@ impl ConfirmPopover {
     }
 }
 
-impl From<ConfirmPopover> for View {
-    fn from(v: ConfirmPopover) -> Self {
-        View::Element(v.to_element())
-    }
-}
-
 /// 侧滑抽屉停靠边。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum DrawerSide {
@@ -770,7 +681,7 @@ pub enum DrawerSide {
     Right,
 }
 
-/// 侧滑抽屉面板(`OverlayKind::Sheet` Portal + `IconId::Close` + Scrim 遮罩)。
+/// 侧滑抽屉面板(`OverlayKind::Sheet` Portal + 焦点陷阱 + `IconId::Close` + Scrim 遮罩)。
 #[derive(Clone, Debug)]
 pub struct Drawer {
     /// 无障碍名。
@@ -800,48 +711,33 @@ impl Drawer {
             children: Vec::new(),
         }
     }
-
     /// 设置停靠边。
     #[must_use]
     pub fn side(mut self, side: DrawerSide) -> Self {
         self.side = side;
         self
     }
-
     /// 设置宽度(dp)。
     #[must_use]
     pub fn width(mut self, width: f32) -> Self {
         self.width = width.max(120.0);
         self
     }
-
     /// 设置关闭按钮行动名。
     #[must_use]
     pub fn close_action(mut self, action: impl Into<String>) -> Self {
         self.close_action = Some(action.into());
         self
     }
-
     /// 追加主体子视图。
     #[must_use]
     pub fn push(mut self, child: impl Into<View>) -> Self {
         self.children.push(child.into());
         self
     }
-
     /// 展开为 Scrim 遮罩 + 侧靠 `Role::Dialog` 抽屉面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let mut header = Element::row(8.0)
-            .align(Align::Center)
-            .justify(Justify::SpaceBetween)
-            .push(Text::title(self.title.clone()).color_role(ColorRole::Text));
-        if self.close_action.is_some() {
-            header = header.push(close_icon_button(
-                format!("Close {}", self.title),
-                self.close_action.as_deref(),
-            ));
-        }
         let portal = PortalSpec {
             kind: OverlayKind::Sheet,
             anchor: None,
@@ -861,10 +757,8 @@ impl Drawer {
         .padding(16.0)
         .width(self.width)
         .states(AxStates::MODAL)
-        .push(header);
-        for child in &self.children {
-            panel = panel.push(child.clone());
-        }
+        .push(sheet_header(&self.title, self.close_action.as_deref()));
+        panel.children.extend(self.children.iter().cloned());
         let justify = match self.side {
             DrawerSide::Left => Justify::Start,
             DrawerSide::Right => Justify::End,
@@ -875,12 +769,6 @@ impl Drawer {
             .align(Align::Stretch)
             .surface(SurfaceRole::Scrim)
             .push(panel)
-    }
-}
-
-impl From<Drawer> for View {
-    fn from(v: Drawer) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -905,7 +793,7 @@ pub struct BottomSheet {
     pub title: String,
     /// 高度档位。
     pub detent: SheetDetent,
-    /// 是否声明 `AxStates::MODAL`。
+    /// 是否声明 `AxStates::MODAL` 与焦点陷阱。
     pub modal: bool,
     /// 可选关闭行动名。
     pub close_action: Option<String>,
@@ -926,35 +814,30 @@ impl BottomSheet {
             children: Vec::new(),
         }
     }
-
     /// 设置高度档位。
     #[must_use]
     pub fn detent(mut self, detent: SheetDetent) -> Self {
         self.detent = detent;
         self
     }
-
     /// 设置是否模态。
     #[must_use]
     pub fn modal(mut self, modal: bool) -> Self {
         self.modal = modal;
         self
     }
-
     /// 设置关闭行动名。
     #[must_use]
     pub fn close_action(mut self, action: impl Into<String>) -> Self {
         self.close_action = Some(action.into());
         self
     }
-
     /// 追加主体子视图。
     #[must_use]
     pub fn push(mut self, child: impl Into<View>) -> Self {
         self.children.push(child.into());
         self
     }
-
     /// 展开为带拖拽手柄的底部 `Role::Dialog` 面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -970,16 +853,6 @@ impl BottomSheet {
                 .radii([2.0; 4])
                 .fill_role(ColorRole::Border),
         );
-        let mut header = Element::row(8.0)
-            .align(Align::Center)
-            .justify(Justify::SpaceBetween)
-            .push(Text::title(self.title.clone()).color_role(ColorRole::Text));
-        if self.close_action.is_some() {
-            header = header.push(close_icon_button(
-                format!("Close {}", self.title),
-                self.close_action.as_deref(),
-            ));
-        }
         let portal = PortalSpec {
             kind: OverlayKind::Sheet,
             anchor: None,
@@ -1005,16 +878,19 @@ impl BottomSheet {
             AxStates::default()
         })
         .push(handle)
-        .push(header);
-        for child in &self.children {
-            sheet = sheet.push(child.clone());
-        }
+        .push(sheet_header(&self.title, self.close_action.as_deref()));
+        sheet.children.extend(self.children.iter().cloned());
         sheet
     }
 }
 
-impl From<BottomSheet> for View {
-    fn from(v: BottomSheet) -> Self {
-        View::Element(v.to_element())
-    }
-}
+impl_compound_widget!(Select, ModalDialog);
+impl_view_from!(
+    Select,
+    ModalDialog,
+    Popover,
+    Tooltip,
+    ConfirmPopover,
+    Drawer,
+    BottomSheet
+);

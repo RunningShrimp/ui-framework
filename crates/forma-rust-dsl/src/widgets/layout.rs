@@ -12,13 +12,22 @@ use forma_design::{
 };
 use forma_kernel::{AxStates, ColorRole, NodeId, Role};
 use forma_runtime::{
-    Gesture, GestureA11yFallback, GestureAxis, GestureBinding, GestureOutcome, Modifier, ModifierOp,
+    Gesture, GestureA11yFallback, GestureAxis, GestureBinding, GestureOutcome, Modifier,
 };
 
 use crate::context::Binding;
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::Divider;
-use crate::widgets::{CompoundWidget, Controllable, Icon, PartOverride, merge_default_part};
+use crate::widgets::{
+    Controllable, Icon, PartOverride, apply_agent_and_modifier, merge_default_part,
+};
+
+/// `Accordion` 展开主体容器(供 `Accordion::to_element` 与 `mount::apply_accordion_open` 共用)。
+pub(crate) fn accordion_body_column(body: &[View]) -> Element {
+    let mut col = Element::column(6.0).padding_insets(EdgeInsets::all(12.0));
+    col.children.extend(body.iter().cloned());
+    col
+}
 
 /// 可调整宽度的分栏容器(支持水平/垂直分割、百分比比例与 `Gesture::Drag` 握把)。
 #[derive(Clone, Debug)]
@@ -64,33 +73,28 @@ impl SplitPane {
             trailing: trailing.into(),
         }
     }
-
     /// 设置归一化分割比例(自动夹取到 `0.1..=0.9`)。
     #[must_use]
     pub fn ratio(mut self, ratio: f32) -> Self {
         self.ratio = Some(ratio.clamp(0.1, 0.9));
         self
     }
-
     /// 切换水平(`false`)或垂直(`true`)分割方向。
     #[must_use]
     pub fn vertical(mut self, vertical: bool) -> Self {
         self.vertical = vertical;
         self
     }
-
     /// 绑定分隔条拖拽/调整行动前缀。
     #[must_use]
     pub fn handle_action(mut self, prefix: impl Into<String>) -> Self {
         self.handle_action = Some(prefix.into());
         self
     }
-
     /// 按约束调整分栏位置(px)。
     pub fn set_split(&mut self, px: f32) {
         self.split_px = px.clamp(self.min_px, self.max_px);
     }
-
     /// 按位移增量调整分栏比例(`0.1..=0.9`)或像素宽度。
     pub fn apply_drag_delta(&mut self, delta: forma_layout::Point<f32>, total_extent: f32) {
         let axis = if self.vertical { delta.y } else { delta.x };
@@ -105,7 +109,6 @@ impl SplitPane {
             self.set_split(self.split_px + axis);
         }
     }
-
     /// 处理手势竞技场产出的 [`GestureOutcome::Drag`],匹配 `target` 时应用增量并夹取至 `[0.1, 0.9]`。
     pub fn apply_drag_outcome(
         &mut self,
@@ -121,7 +124,6 @@ impl SplitPane {
         }
         false
     }
-
     /// 展开为「前导栏 + `Gesture::Drag` 握把分隔条 + 尾随栏」容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -144,28 +146,50 @@ impl SplitPane {
                 shortcut_hint: Some(String::from("Arrow")),
             }),
         };
-        let mut grip = Element::new(Role::Generic, format!("{} Grip", self.name))
+        let (gw, gh, sw, sh, sdir, dir) = if self.vertical {
+            (
+                28.0,
+                3.0,
+                None,
+                Some(8.0),
+                Direction::Row,
+                Direction::Column,
+            )
+        } else {
+            (
+                3.0,
+                28.0,
+                Some(8.0),
+                None,
+                Direction::Column,
+                Direction::Row,
+            )
+        };
+        let grip = Element::new(Role::Generic, format!("{} Grip", self.name))
+            .width(gw)
+            .height(gh)
             .radii([999.0; 4])
             .fill_role(ColorRole::TextMuted);
         let mut sash = Element::new(Role::Button, format!("Resize {}", self.name))
+            .direction(sdir)
             .align(Align::Center)
             .justify(Justify::Center)
             .fill_role(ColorRole::Border)
-            .gesture(binding, None, None);
-        if self.vertical {
-            grip = grip.width(28.0).height(3.0);
-            sash = sash.height(8.0).direction(Direction::Row);
-        } else {
-            grip = grip.width(3.0).height(28.0);
-            sash = sash.width(8.0).direction(Direction::Column);
+            .gesture(binding, None, None)
+            .push(grip);
+        if let Some(w) = sw {
+            sash = sash.width(w);
         }
-        sash = sash.push(grip);
+        if let Some(h) = sh {
+            sash = sash.height(h);
+        }
         if self.handle_action.is_some() {
             sash = sash.action(fallback_action);
         }
-
-        let mut leading = Element::new(Role::Generic, "").push(self.leading.clone());
-        let mut trailing = Element::new(Role::Generic, "").push(self.trailing.clone());
+        let (mut leading, mut trailing) = (
+            Element::new(Role::Generic, "").push(self.leading.clone()),
+            Element::new(Role::Generic, "").push(self.trailing.clone()),
+        );
         if let Some(r) = self.ratio {
             let clamped = r.clamp(0.1, 0.9);
             leading = leading.flex_grow(clamped);
@@ -179,22 +203,11 @@ impl SplitPane {
             };
             trailing = trailing.flex_grow(1.0);
         }
-        let dir = if self.vertical {
-            Direction::Column
-        } else {
-            Direction::Row
-        };
         Element::new(Role::Generic, self.name.clone())
             .direction(dir)
             .push(leading)
             .push(sash)
             .push(trailing)
-    }
-}
-
-impl From<SplitPane> for View {
-    fn from(v: SplitPane) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -217,80 +230,77 @@ pub struct Accordion {
 }
 
 impl Accordion {
-    /// 新建手风琴面板(兼容既有快照构造)。
-    #[must_use]
-    pub fn new(title: impl Into<String>, expanded: bool) -> Self {
+    fn with_state(
+        title: impl Into<String>,
+        expanded: bool,
+        open_state: Controllable<bool>,
+        persist_local: bool,
+    ) -> Self {
         Self {
             title: title.into(),
             expanded,
             action: None,
             children: Vec::new(),
-            open_state: Controllable::default_value(expanded),
-            persist_local: false,
+            open_state,
+            persist_local,
             parts: BTreeMap::new(),
             agent_action_id: None,
             extra_modifier: Modifier::new(),
         }
     }
-
+    /// 新建手风琴面板(兼容既有快照构造)。
+    #[must_use]
+    pub fn new(title: impl Into<String>, expanded: bool) -> Self {
+        Self::with_state(
+            title,
+            expanded,
+            Controllable::default_value(expanded),
+            false,
+        )
+    }
     /// 新建非受控手风琴面板(在 `NodeStateStore` 中按 `NodeId` 持久化 `OverlayState`)。
     #[must_use]
     pub fn uncontrolled(title: impl Into<String>, default_expanded: bool) -> Self {
-        Self {
-            title: title.into(),
-            expanded: default_expanded,
-            action: None,
-            children: Vec::new(),
-            open_state: Controllable::default_value(default_expanded),
-            persist_local: true,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
-        }
+        Self::with_state(
+            title,
+            default_expanded,
+            Controllable::default_value(default_expanded),
+            true,
+        )
     }
-
     /// 新建受控手风琴面板(绑定外部 [`Binding<bool>`])。
     #[must_use]
     pub fn controlled(title: impl Into<String>, binding: Binding<bool>) -> Self {
         let expanded = binding.get().unwrap_or(false);
-        Self {
-            title: title.into(),
-            expanded,
-            action: None,
-            children: Vec::new(),
-            open_state: Controllable::bound(binding),
-            persist_local: false,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
-        }
+        Self::with_state(title, expanded, Controllable::bound(binding), false)
     }
-
     /// 绑定头部展开/折叠行动名。
     #[must_use]
     pub fn action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
         self
     }
-
     /// 追加内容子视图(仅展开态显示)。
     #[must_use]
     pub fn push(mut self, child: impl Into<View>) -> Self {
         self.children.push(child.into());
         self
     }
-
     /// 展开为标题按钮 + 可选内容容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let control = ControlKind::Button(TriggerIntent::Secondary);
         let state = ControlVisualState::rest();
         let expanded = self.open_state.resolve_with(|| self.expanded);
-        let chevron = if expanded {
+        let chevron = Icon::new(if expanded {
             IconId::ChevronDown
         } else {
             IconId::ChevronRight
-        };
+        })
+        .size(14.0)
+        .color_role(ColorRole::TextMuted)
+        .to_element()
+        .key("acc-chevron");
         let mut header_base = Element::new(Role::Button, self.title.clone())
             .direction(Direction::Row)
             .align(Align::Center)
@@ -302,11 +312,7 @@ impl Accordion {
             } else {
                 AxStates::default()
             })
-            .push(
-                Icon::new(chevron)
-                    .size(14.0)
-                    .color_role(ColorRole::TextMuted),
-            )
+            .push(chevron)
             .push(Text::new(self.title.clone()).color_role(ColorRole::Text));
         if let Some(ref action) = self.action {
             header_base = header_base.action(action.clone());
@@ -318,15 +324,14 @@ impl Accordion {
             state,
             self.parts.get(&PartId::Header),
         );
-        let root_base = Element::new(Role::Generic, format!("{} Accordion", self.title))
-            .direction(Direction::Column)
-            .radii([8.0; 4])
-            .border_role(1.0, ColorRole::Border)
-            .fill_role(ColorRole::Background)
-            .clip()
-            .push(header);
         let mut root = merge_default_part(
-            root_base,
+            Element::new(Role::Generic, format!("{} Accordion", self.title))
+                .direction(Direction::Column)
+                .radii([8.0; 4])
+                .border_role(1.0, ColorRole::Border)
+                .fill_role(ColorRole::Background)
+                .clip()
+                .push(header),
             control,
             PartId::Root,
             state,
@@ -339,45 +344,16 @@ impl Accordion {
             });
         }
         if expanded {
-            let mut body = Element::column(6.0).padding_insets(EdgeInsets::all(12.0));
-            for child in &self.children {
-                body = body.push(child.clone());
-            }
-            root = root.push(Divider::horizontal()).push(body);
+            root = root
+                .push(Divider::horizontal())
+                .push(accordion_body_column(&self.children));
         }
-        if let Some(ref id) = self.agent_action_id {
-            root = root.modifier(Modifier {
-                ops: vec![ModifierOp::AgentAction {
-                    name: id.clone(),
-                    description: self.title.clone(),
-                    risk: forma_kernel::RiskTier::ReadOnly,
-                }],
-            });
-        }
-        root.modifier(self.extra_modifier.clone())
-    }
-}
-
-impl CompoundWidget for Accordion {
-    fn part(mut self, id: PartId, spec: impl Into<PartOverride>) -> Self {
-        self.parts.insert(id, spec.into());
-        self
-    }
-
-    fn agent_action(mut self, id: impl Into<String>) -> Self {
-        self.agent_action_id = Some(id.into());
-        self
-    }
-
-    fn modifier(mut self, m: Modifier) -> Self {
-        self.extra_modifier = self.extra_modifier.then(m);
-        self
-    }
-}
-
-impl From<Accordion> for View {
-    fn from(v: Accordion) -> Self {
-        View::Element(v.to_element())
+        apply_agent_and_modifier(
+            root,
+            self.agent_action_id.as_deref(),
+            &self.title,
+            &self.extra_modifier,
+        )
     }
 }
 
@@ -408,47 +384,40 @@ impl ResponsiveGrid {
             gap_override: None,
         }
     }
-
     /// 从视口度量创建的语义别名。
     #[must_use]
     pub fn from_viewport(name: impl Into<String>, metrics: ViewportMetrics) -> Self {
         Self::new(name, metrics)
     }
-
     /// 仅按容器宽度(dp)创建响应式网格。
     #[must_use]
     pub fn for_container_width(name: impl Into<String>, width_dp: f32) -> Self {
         Self::new(name, ViewportMetrics::new(width_dp, 720.0, 1.0))
     }
-
     /// 追加单个子项。
     #[must_use]
     pub fn item(mut self, el: impl Into<View>) -> Self {
         self.items.push(el.into());
         self
     }
-
     /// 批量追加子项。
     #[must_use]
     pub fn items(mut self, iter: impl IntoIterator<Item = impl Into<View>>) -> Self {
         self.items.extend(iter.into_iter().map(Into::into));
         self
     }
-
     /// 覆盖列数(钳制至少 `1`)。
     #[must_use]
     pub fn columns(mut self, cols: usize) -> Self {
         self.columns_override = Some(cols.max(1));
         self
     }
-
     /// 覆盖间距(dp)。
     #[must_use]
     pub fn gap(mut self, gap_dp: f32) -> Self {
         self.gap_override = Some(gap_dp.max(0.0));
         self
     }
-
     /// 返回当前生效列数。
     #[must_use]
     pub fn resolved_columns(&self) -> usize {
@@ -456,7 +425,6 @@ impl ResponsiveGrid {
             .unwrap_or_else(|| self.metrics.recommended_columns())
             .max(1)
     }
-
     /// 返回像素对齐后的生效间距(dp)。
     #[must_use]
     pub fn resolved_gap_dp(&self) -> f32 {
@@ -465,7 +433,6 @@ impl ResponsiveGrid {
             .unwrap_or_else(|| self.metrics.recommended_gutter_dp());
         self.metrics.snap_dp(raw.max(0.0))
     }
-
     /// 展开为按行切分的 [`Element`] 树。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -493,10 +460,14 @@ impl ResponsiveGrid {
     }
 }
 
-impl From<ResponsiveGrid> for View {
-    fn from(v: ResponsiveGrid) -> Self {
-        View::Element(v.to_element())
-    }
+struct NavCfg {
+    role: Role,
+    suffix: &'static str,
+    dir: Direction,
+    gap: f32,
+    pad: EdgeInsets,
+    compact: bool,
+    expand: bool,
 }
 
 /// 自适应应用外壳(按 [`ViewportMetrics::navigation_mode`] 切换底栏/导轨/侧栏与详情分栏)。
@@ -535,7 +506,6 @@ impl AdaptiveShell {
             action_prefix: None,
         }
     }
-
     /// 设置导航目的地列表。
     #[must_use]
     pub fn nav_items(mut self, items: Vec<String>) -> Self {
@@ -578,27 +548,17 @@ impl AdaptiveShell {
         self.metrics.navigation_mode()
     }
 
-    fn nav_container(
-        &self,
-        role: Role,
-        suffix: &str,
-        dir: Direction,
-        gap: f32,
-        pad: EdgeInsets,
-        (compact, expand): (bool, bool),
-    ) -> Element {
-        let mut el = Element::new(role, format!("{} {suffix}", self.name))
-            .direction(dir)
-            .with_gap(gap)
-            .padding_insets(pad)
+    fn build_nav(&self, cfg: NavCfg) -> Element {
+        let mut el = Element::new(cfg.role, format!("{} {}", self.name, cfg.suffix))
+            .direction(cfg.dir)
+            .with_gap(cfg.gap)
+            .padding_insets(cfg.pad)
             .fill_role(ColorRole::Elevated)
             .border_role(1.0, ColorRole::Border)
             .no_shrink();
-        let active = if self.nav_items.is_empty() {
-            0
-        } else {
-            self.active_index.min(self.nav_items.len() - 1)
-        };
+        let active = self
+            .active_index
+            .min(self.nav_items.len().saturating_sub(1));
         for (i, label) in self.nav_items.iter().enumerate() {
             let is_active = i == active;
             let name = if label.trim().is_empty() {
@@ -608,12 +568,12 @@ impl AdaptiveShell {
             };
             let mut item = Element::new(Role::Tab, name.clone())
                 .align(Align::Center)
-                .justify(if compact {
+                .justify(if cfg.compact {
                     Justify::Center
                 } else {
                     Justify::Start
                 })
-                .padding_xy(if compact { 6.0 } else { 12.0 }, 8.0)
+                .padding_xy(if cfg.compact { 6.0 } else { 12.0 }, 8.0)
                 .radii([8.0; 4])
                 .states(if is_active {
                     AxStates::SELECTED
@@ -623,7 +583,7 @@ impl AdaptiveShell {
             if is_active {
                 item = item.fill_role(ColorRole::Accent);
             }
-            if expand {
+            if cfg.expand {
                 item = item.flex_grow(1.0);
             }
             let fg = if is_active {
@@ -631,7 +591,7 @@ impl AdaptiveShell {
             } else {
                 ColorRole::TextMuted
             };
-            let txt = if compact {
+            let txt = if cfg.compact {
                 Text::caption(name)
             } else {
                 Text::new(name)
@@ -672,35 +632,37 @@ impl AdaptiveShell {
         };
         match self.navigation_mode() {
             NavigationMode::BottomTabs | NavigationMode::Collapsed => {
-                let pad = EdgeInsets::only(6.0, sa.right + 8.0, sa.bottom + 8.0, sa.left + 8.0);
                 let bar = self
-                    .nav_container(
-                        Role::TabList,
-                        "Tabs",
-                        Direction::Row,
-                        4.0,
-                        pad,
-                        (true, true),
-                    )
+                    .build_nav(NavCfg {
+                        role: Role::TabList,
+                        suffix: "Tabs",
+                        dir: Direction::Row,
+                        gap: 4.0,
+                        pad: EdgeInsets::only(6.0, sa.right + 8.0, sa.bottom + 8.0, sa.left + 8.0),
+                        compact: true,
+                        expand: true,
+                    })
                     .align(Align::Center)
                     .justify(Justify::SpaceAround);
-                let main = self.main_column(EdgeInsets::only(sa.top, sa.right, 0.0, sa.left));
-                root(Direction::Column).push(main).push(bar)
+                root(Direction::Column)
+                    .push(self.main_column(EdgeInsets::only(sa.top, sa.right, 0.0, sa.left)))
+                    .push(bar)
             }
             NavigationMode::Rail => {
-                let pad = EdgeInsets::only(sa.top + 8.0, 6.0, sa.bottom + 8.0, sa.left + 6.0);
                 let rail = self
-                    .nav_container(
-                        Role::TabList,
-                        "Rail",
-                        Direction::Column,
-                        6.0,
-                        pad,
-                        (true, false),
-                    )
+                    .build_nav(NavCfg {
+                        role: Role::TabList,
+                        suffix: "Rail",
+                        dir: Direction::Column,
+                        gap: 6.0,
+                        pad: EdgeInsets::only(sa.top + 8.0, 6.0, sa.bottom + 8.0, sa.left + 6.0),
+                        compact: true,
+                        expand: false,
+                    })
                     .width(64.0);
-                let main = self.main_column(EdgeInsets::only(sa.top, sa.right, sa.bottom, 0.0));
-                root(Direction::Row).push(rail).push(main)
+                root(Direction::Row)
+                    .push(rail)
+                    .push(self.main_column(EdgeInsets::only(sa.top, sa.right, sa.bottom, 0.0)))
             }
             NavigationMode::Sidebar => {
                 let sw = self.metrics.snap_dp(
@@ -709,19 +671,25 @@ impl AdaptiveShell {
                 let dw = self.metrics.snap_dp(
                     FluidScale::new(280.0, 360.0, 840.0, 1920.0).eval(self.metrics.width_dp),
                 );
-                let pad = EdgeInsets::only(sa.top + 12.0, 10.0, sa.bottom + 12.0, sa.left + 10.0);
                 let sb = self
-                    .nav_container(
-                        Role::Navigation,
-                        "Sidebar",
-                        Direction::Column,
-                        4.0,
-                        pad,
-                        (false, false),
-                    )
+                    .build_nav(NavCfg {
+                        role: Role::Navigation,
+                        suffix: "Sidebar",
+                        dir: Direction::Column,
+                        gap: 4.0,
+                        pad: EdgeInsets::only(
+                            sa.top + 12.0,
+                            10.0,
+                            sa.bottom + 12.0,
+                            sa.left + 10.0,
+                        ),
+                        compact: false,
+                        expand: false,
+                    })
                     .width(sw);
-                let main = self.main_column(EdgeInsets::only(sa.top, 0.0, sa.bottom, 0.0));
-                let mut shell = root(Direction::Row).push(sb).push(main);
+                let mut shell = root(Direction::Row)
+                    .push(sb)
+                    .push(self.main_column(EdgeInsets::only(sa.top, 0.0, sa.bottom, 0.0)));
                 if let Some(ref detail) = self.detail_pane {
                     shell = shell.push(
                         Element::new(Role::Generic, format!("{} Detail", self.name))
@@ -736,12 +704,6 @@ impl AdaptiveShell {
                 shell
             }
         }
-    }
-}
-
-impl From<AdaptiveShell> for View {
-    fn from(v: AdaptiveShell) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -778,19 +740,16 @@ impl ContainerQueryBox {
             content: builder(class, w),
         }
     }
-
     /// 返回当前容器宽度档位。
     #[must_use]
     pub fn class(&self) -> ContainerSizeClass {
         self.class
     }
-
     /// 返回净化后的容器宽度(dp)。
     #[must_use]
     pub fn width_dp(&self) -> f32 {
         self.width_dp
     }
-
     /// 展开为包裹生成内容的容器元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -798,8 +757,11 @@ impl ContainerQueryBox {
     }
 }
 
-impl From<ContainerQueryBox> for View {
-    fn from(v: ContainerQueryBox) -> Self {
-        View::Element(v.to_element())
-    }
-}
+impl_compound_widget!(Accordion);
+impl_view_from!(
+    SplitPane,
+    Accordion,
+    ResponsiveGrid,
+    AdaptiveShell,
+    ContainerQueryBox
+);

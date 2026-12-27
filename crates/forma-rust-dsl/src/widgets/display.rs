@@ -5,12 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use forma_design::{ControlKind, PartId, TriggerIntent};
+use forma_design::{ControlKind, ControlVisualState, PartId, TriggerIntent};
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
-use forma_runtime::{Modifier, ModifierOp};
+use forma_runtime::Modifier;
 
 use crate::view::{Align, Button, Direction, EdgeInsets, Element, Justify, Text, View};
-use crate::widgets::{CompoundWidget, PartOverride, merge_default_part};
+use crate::widgets::{PartOverride, apply_agent_and_modifier, merge_default_part};
 
 /// 徽章/标签/横幅的语义色调(映射至 [`ColorRole`],零硬编码反馈 RGB)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -62,17 +62,14 @@ pub(crate) fn pill(
     border: Option<ColorRole>,
 ) -> Element {
     let text = label.into();
-    let mut el = Element::new(role, text.clone())
+    let el = Element::new(role, text.clone())
         .align(Align::Center)
         .justify(Justify::Center)
         .padding_xy(px, py)
         .radii([999.0; 4])
         .fill_role(bg)
         .push(Text::caption(text).color_role(fg));
-    if let Some(b) = border {
-        el = el.border_role(1.0, b);
-    }
-    el
+    border.map_or(el.clone(), |b| el.border_role(1.0, b))
 }
 
 /// 紧凑状态徽章(胶囊外观 + 语义色调)。
@@ -93,26 +90,18 @@ impl Badge {
             tone: BadgeTone::Neutral,
         }
     }
-
     /// 设置语义色调。
     #[must_use]
     pub fn tone(mut self, tone: BadgeTone) -> Self {
         self.tone = tone;
         self
     }
-
     /// 展开为胶囊容器元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (bg, fg) = self.tone.color_roles();
         let border = (self.tone == BadgeTone::Neutral).then_some(ColorRole::Border);
         pill(Role::Generic, self.label.clone(), 8.0, 2.0, bg, fg, border)
-    }
-}
-
-impl From<Badge> for View {
-    fn from(v: Badge) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -140,28 +129,24 @@ impl Chip {
             action: None,
         }
     }
-
     /// 设置选中态。
     #[must_use]
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
         self
     }
-
     /// 设置语义色调。
     #[must_use]
     pub fn tone(mut self, tone: BadgeTone) -> Self {
         self.tone = tone;
         self
     }
-
     /// 绑定点击行动名。
     #[must_use]
     pub fn action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
         self
     }
-
     /// 展开为 `Role::Button` 胶囊元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -176,7 +161,7 @@ impl Chip {
                 AxStates::default(),
             )
         };
-        let mut el = pill(
+        let el = pill(
             Role::Button,
             self.label.clone(),
             10.0,
@@ -186,16 +171,7 @@ impl Chip {
             Some(border),
         )
         .states(states);
-        if let Some(ref action) = self.action {
-            el = el.action(action.clone());
-        }
-        el
-    }
-}
-
-impl From<Chip> for View {
-    fn from(v: Chip) -> Self {
-        View::Element(v.to_element())
+        self.action.as_ref().map_or(el.clone(), |a| el.action(a))
     }
 }
 
@@ -211,26 +187,23 @@ pub struct Divider {
 }
 
 impl Divider {
+    fn new(vertical: bool) -> Self {
+        Self {
+            vertical,
+            color: None,
+            color_role: Some(ColorRole::Border),
+        }
+    }
     /// 水平分隔线(`1dp` 高)。
     #[must_use]
     pub fn horizontal() -> Self {
-        Self {
-            vertical: false,
-            color: None,
-            color_role: Some(ColorRole::Border),
-        }
+        Self::new(false)
     }
-
     /// 垂直分隔线(`1dp` 宽)。
     #[must_use]
     pub fn vertical() -> Self {
-        Self {
-            vertical: true,
-            color: None,
-            color_role: Some(ColorRole::Border),
-        }
+        Self::new(true)
     }
-
     /// 设置字面分隔线颜色(清除角色绑定)。
     #[must_use]
     pub fn color(mut self, rgba: [u8; 4]) -> Self {
@@ -238,14 +211,12 @@ impl Divider {
         self.color_role = None;
         self
     }
-
     /// 设置分隔线语义颜色角色。
     #[must_use]
     pub fn color_role(mut self, role: ColorRole) -> Self {
         self.color_role = Some(role);
         self
     }
-
     /// 展开为 `1dp` 分隔元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -261,12 +232,6 @@ impl Divider {
             el = el.fill_role(role);
         }
         el
-    }
-}
-
-impl From<Divider> for View {
-    fn from(v: Divider) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -315,14 +280,12 @@ impl Card {
             extra_modifier: Modifier::new(),
         }
     }
-
     /// 设置四边独立内边距。
     #[must_use]
     pub fn padding_insets(mut self, insets: EdgeInsets) -> Self {
         self.padding_insets = insets;
         self
     }
-
     /// 设置字面描边(禁用默认 `border_role`)。
     #[must_use]
     pub fn border(mut self, stroke: Stroke) -> Self {
@@ -330,49 +293,42 @@ impl Card {
         self.accent_border = false;
         self
     }
-
     /// 切换强调色描边。
     #[must_use]
     pub fn accent_border(mut self, enabled: bool) -> Self {
         self.accent_border = enabled;
         self
     }
-
     /// 设置四角圆角。
     #[must_use]
     pub fn radii(mut self, radii: [f32; 4]) -> Self {
         self.radii = radii;
         self
     }
-
     /// 设置盒阴影。
     #[must_use]
     pub fn shadow(mut self, shadow: BoxShadowSpec) -> Self {
         self.shadow = Some(shadow);
         self
     }
-
     /// 设置背景语义颜色角色。
     #[must_use]
     pub fn fill_role(mut self, role: ColorRole) -> Self {
         self.fill_role = role;
         self
     }
-
     /// 追加子视图。
     #[must_use]
     pub fn push(mut self, child: impl Into<View>) -> Self {
         self.children.push(child.into());
         self
     }
-
     /// 绑定点击行动名(同时设为 `Role::Button`)。
     #[must_use]
     pub fn action(mut self, action: impl Into<String>) -> Self {
         self.action = Some(action.into());
         self
     }
-
     /// 展开为卡片容器元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -387,63 +343,34 @@ impl Card {
             .padding_insets(self.padding_insets)
             .radii(self.radii)
             .fill_role(self.fill_role);
-        if self.accent_border {
-            base = base.border_role(1.5, ColorRole::Accent);
+        base = if self.accent_border {
+            base.border_role(1.5, ColorRole::Accent)
         } else if let Some(stroke) = self.border {
-            base = base.border(stroke);
+            base.border(stroke)
         } else {
-            base = base.border_role(1.0, ColorRole::Border);
-        }
+            base.border_role(1.0, ColorRole::Border)
+        };
         if let Some(shadow) = self.shadow {
             base = base.shadow(shadow);
         }
         if let Some(ref action) = self.action {
             base = base.action(action.clone());
         }
-        let mut el = merge_default_part(
+        let el = merge_default_part(
             base,
             ControlKind::Button(TriggerIntent::Secondary),
             PartId::Root,
-            forma_design::ControlVisualState::rest(),
+            ControlVisualState::rest(),
             self.parts.get(&PartId::Root),
         );
-        if let Some(ref id) = self.agent_action_id {
-            el = el.modifier(Modifier {
-                ops: vec![ModifierOp::AgentAction {
-                    name: id.clone(),
-                    description: self.name.clone(),
-                    risk: forma_kernel::RiskTier::ReadOnly,
-                }],
-            });
-        }
-        el = el.modifier(self.extra_modifier.clone());
-        for child in &self.children {
-            el = el.push(child.clone());
-        }
+        let mut el = apply_agent_and_modifier(
+            el,
+            self.agent_action_id.as_deref(),
+            &self.name,
+            &self.extra_modifier,
+        );
+        el.children.extend(self.children.iter().cloned());
         el
-    }
-}
-
-impl CompoundWidget for Card {
-    fn part(mut self, id: PartId, spec: impl Into<PartOverride>) -> Self {
-        self.parts.insert(id, spec.into());
-        self
-    }
-
-    fn agent_action(mut self, id: impl Into<String>) -> Self {
-        self.agent_action_id = Some(id.into());
-        self
-    }
-
-    fn modifier(mut self, m: Modifier) -> Self {
-        self.extra_modifier = self.extra_modifier.then(m);
-        self
-    }
-}
-
-impl From<Card> for View {
-    fn from(v: Card) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -483,29 +410,25 @@ impl Skeleton {
             height: height.max(4.0),
         }
     }
-
     /// 横条骨架占位。
     #[must_use]
     pub fn bar(width: f32, height: f32) -> Self {
         Self::new("Loading", SkeletonShape::Bar, width, height)
     }
-
     /// 圆形骨架占位。
     #[must_use]
     pub fn circle(size: f32) -> Self {
         Self::new("Loading avatar", SkeletonShape::Circle, size, size)
     }
-
     /// 卡片骨架占位。
     #[must_use]
     pub fn card(width: f32, height: f32) -> Self {
         Self::new("Loading card", SkeletonShape::Card, width, height)
     }
-
     /// 展开为静音表面占位元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let radius = match self.shape {
+        let r = match self.shape {
             SkeletonShape::Bar => self.height * 0.5,
             SkeletonShape::Circle => self.width.min(self.height) * 0.5,
             SkeletonShape::Card => 10.0,
@@ -513,14 +436,8 @@ impl Skeleton {
         Element::new(Role::Generic, self.name.clone())
             .width(self.width)
             .height(self.height)
-            .radii([radius; 4])
+            .radii([r; 4])
             .fill_role(ColorRole::Border)
-    }
-}
-
-impl From<Skeleton> for View {
-    fn from(v: Skeleton) -> Self {
-        View::Element(v.to_element())
     }
 }
 
@@ -545,18 +462,16 @@ impl EmptyState {
             cta: None,
         }
     }
-
     /// 设置可选行动按钮。
     #[must_use]
     pub fn cta(mut self, button: Button) -> Self {
         self.cta = Some(button);
         self
     }
-
     /// 展开为居中空态容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let mut el = Element::new(Role::Generic, self.title.clone())
+        let el = Element::new(Role::Generic, self.title.clone())
             .direction(Direction::Column)
             .align(Align::Center)
             .justify(Justify::Center)
@@ -567,16 +482,7 @@ impl EmptyState {
             .fill_role(ColorRole::Surface)
             .push(Text::title(self.title.clone()).color_role(ColorRole::Text))
             .push(Text::caption(self.description.clone()).color_role(ColorRole::TextMuted));
-        if let Some(ref btn) = self.cta {
-            el = el.push(btn.clone());
-        }
-        el
-    }
-}
-
-impl From<EmptyState> for View {
-    fn from(v: EmptyState) -> Self {
-        View::Element(v.to_element())
+        self.cta.as_ref().map_or(el.clone(), |b| el.push(b.clone()))
     }
 }
 
@@ -601,21 +507,18 @@ impl StatusDot {
             size: 8.0,
         }
     }
-
     /// 附带状态标签。
     #[must_use]
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
     }
-
     /// 设置圆点直径(dp)。
     #[must_use]
     pub fn size(mut self, size: f32) -> Self {
         self.size = size.max(4.0);
         self
     }
-
     /// 展开为语义圆点(+ 可选标签)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -628,21 +531,14 @@ impl StatusDot {
             .height(self.size)
             .radii([self.size * 0.5; 4])
             .fill_role(self.tone.stripe_role());
-        match &self.label {
-            Some(text) => Element::new(Role::Status, name)
+        self.label.as_ref().map_or(dot.clone(), |t| {
+            Element::new(Role::Status, name)
                 .direction(Direction::Row)
                 .align(Align::Center)
                 .with_gap(6.0)
                 .push(dot)
-                .push(Text::caption(text.clone()).color_role(ColorRole::Text)),
-            None => dot,
-        }
-    }
-}
-
-impl From<StatusDot> for View {
-    fn from(v: StatusDot) -> Self {
-        View::Element(v.to_element())
+                .push(Text::caption(t.clone()).color_role(ColorRole::Text))
+        })
     }
 }
 
@@ -670,40 +566,35 @@ impl Avatar {
             .take(2)
             .flat_map(char::to_uppercase)
             .collect();
-        let initials = if initials.is_empty() {
-            String::from("?")
-        } else {
-            initials
-        };
         Self {
             name,
-            initials,
+            initials: if initials.is_empty() {
+                String::from("?")
+            } else {
+                initials
+            },
             size: 32.0,
             status: None,
         }
     }
-
     /// 显式指定缩写文本。
     #[must_use]
     pub fn initials(mut self, initials: impl Into<String>) -> Self {
         self.initials = initials.into();
         self
     }
-
     /// 设置头像直径(dp)。
     #[must_use]
     pub fn size(mut self, size: f32) -> Self {
         self.size = size.max(16.0);
         self
     }
-
     /// 附带状态圆点。
     #[must_use]
     pub fn status(mut self, tone: BadgeTone) -> Self {
         self.status = Some(tone);
         self
     }
-
     /// 展开为圆形头像(+ 可选状态点)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -715,19 +606,12 @@ impl Avatar {
             .radii([self.size * 0.5; 4])
             .fill_role(ColorRole::Accent)
             .push(Text::caption(self.initials.clone()).color_role(ColorRole::OnAccent));
-        match self.status {
-            Some(tone) => Element::row(2.0)
+        self.status.map_or(circle.clone(), |t| {
+            Element::row(2.0)
                 .align(Align::End)
                 .push(circle)
-                .push(StatusDot::new(tone).size(8.0)),
-            None => circle,
-        }
-    }
-}
-
-impl From<Avatar> for View {
-    fn from(v: Avatar) -> Self {
-        View::Element(v.to_element())
+                .push(StatusDot::new(t).size(8.0))
+        })
     }
 }
 
@@ -752,7 +636,6 @@ impl AvatarGroup {
             max_visible: max_visible.max(1),
         }
     }
-
     /// 展开为横向头像行 + 溢出 `+N` 徽章。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -765,14 +648,21 @@ impl AvatarGroup {
         }
         let overflow = self.avatars.len().saturating_sub(self.max_visible);
         if overflow > 0 {
-            row = row.push(Badge::new(format!("+{overflow}")).tone(BadgeTone::Neutral));
+            row = row.push(Badge::new(format!("+{overflow}")));
         }
         row
     }
 }
 
-impl From<AvatarGroup> for View {
-    fn from(v: AvatarGroup) -> Self {
-        View::Element(v.to_element())
-    }
-}
+impl_compound_widget!(Card);
+impl_view_from!(
+    Badge,
+    Chip,
+    Divider,
+    Card,
+    Skeleton,
+    EmptyState,
+    StatusDot,
+    Avatar,
+    AvatarGroup
+);

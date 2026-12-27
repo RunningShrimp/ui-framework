@@ -517,3 +517,275 @@ fn batch1_merged_widgets_smoke() {
             .any(|s| s.role == Role::ProgressBar)
     );
 }
+
+#[test]
+fn uncontrolled_tabs_repeated_clicks_keep_listeners_after_refresh() {
+    let graph = ReactiveGraph::new();
+    let mut app = MountedApp::new(
+        Size {
+            width: 800.0,
+            height: 600.0,
+        },
+        graph,
+        || Tabs::uncontrolled("RepeatTabs", ["Alpha", "Beta", "Gamma"], 0).into(),
+    )
+    .unwrap();
+
+    for (label, expected) in [("Beta", 1usize), ("Gamma", 2usize)] {
+        let node = app
+            .mounted()
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::Tab && s.name == label)
+            .unwrap()
+            .node;
+        let rect = app.engine().world_rect(node).unwrap();
+        app.tick(&click_at(Point {
+            x: rect.x + rect.width * 0.5,
+            y: rect.y + rect.height * 0.5,
+        }))
+        .unwrap();
+        app.refresh().unwrap();
+        app.tick(&[]).unwrap();
+
+        let root = app
+            .mounted()
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::TabList && s.name == "RepeatTabs")
+            .unwrap()
+            .node;
+        let saved = app
+            .engine()
+            .state_store()
+            .get(root, &TABS_STATE_KEY)
+            .unwrap();
+        assert_eq!(saved.selected(), expected, "click on {label} must persist");
+    }
+}
+
+#[test]
+fn trap_focus_activates_for_drawer_modal_sheet_and_modal_confirm_popover() {
+    let cases: Vec<(&str, View, bool)> = vec![
+        (
+            "Drawer",
+            Drawer::new("D", "Inspector").close_action("d:x").into(),
+            true,
+        ),
+        (
+            "ModalBottomSheet",
+            BottomSheet::new("BS", "Filters").modal(true).into(),
+            true,
+        ),
+        (
+            "NonModalBottomSheet",
+            BottomSheet::new("BS2", "Filters").modal(false).into(),
+            false,
+        ),
+        (
+            "ModalConfirmPopover",
+            ConfirmPopover::new("CP", "Delete?", "Sure?")
+                .modal(true)
+                .into(),
+            true,
+        ),
+        (
+            "NonModalConfirmPopover",
+            ConfirmPopover::new("CP2", "Delete?", "Sure?")
+                .modal(false)
+                .into(),
+            false,
+        ),
+    ];
+
+    for (label, view, expect_trap) in cases {
+        let mut engine = test_engine();
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        sync_mounted(&mut engine, &mounted).unwrap();
+        assert_eq!(
+            engine.active_focus_trap().is_some(),
+            expect_trap,
+            "{label} trap_focus mismatch"
+        );
+        assert!(engine.pop_overlay().is_some());
+        assert!(
+            engine.active_focus_trap().is_none(),
+            "{label} focus trap must release on pop_overlay"
+        );
+    }
+}
+
+#[test]
+fn tabs_delegate_and_custom_renderer_preserved_on_update() {
+    use forma_design::{ControlKind, ControlStyleDelegate, ControlVisualState, FocusKind};
+    use forma_kernel::FocusRingSpec;
+
+    struct CustomTabDelegate;
+    impl ControlStyleDelegate for CustomTabDelegate {
+        fn paint_control(
+            &self,
+            _kind: ControlKind,
+            _state: ControlVisualState,
+            _tokens: &ResolvedTokenSet,
+            rect: forma_kernel::Rect,
+        ) -> Vec<SceneItem> {
+            vec![SceneItem::Rect {
+                rect,
+                rgba: [12, 234, 156, 255],
+                clip: None,
+            }]
+        }
+        fn suggested_size(&self, _kind: ControlKind) -> (f32, f32) {
+            (80.0, 32.0)
+        }
+        fn focus_ring_spec(&self, tokens: &ResolvedTokenSet) -> FocusRingSpec {
+            FocusRingSpec {
+                kind: FocusKind::Ring,
+                width: 2.0,
+                offset: 2.0,
+                color: tokens.get(ColorRole::FocusRing),
+            }
+        }
+        fn corner_radius(&self, _kind: ControlKind) -> f32 {
+            4.0
+        }
+    }
+
+    let graph = ReactiveGraph::new();
+    let mut app = MountedApp::new(
+        Size {
+            width: 800.0,
+            height: 600.0,
+        },
+        graph,
+        || {
+            Tabs::uncontrolled("StyledTabs", ["First", "Second"], 0)
+                .part(
+                    PartId::Tab,
+                    PartOverride::Delegate(Arc::new(CustomTabDelegate)),
+                )
+                .tab_renderer(Arc::new(|_i, label, _sel| {
+                    Text::new(label).color_role(ColorRole::Danger).into()
+                }))
+                .into()
+        },
+    )
+    .unwrap();
+
+    let second = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Tab && s.name == "Second")
+        .unwrap()
+        .node;
+    let rect = app.engine().world_rect(second).unwrap();
+    app.tick(&click_at(Point {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+    }))
+    .unwrap();
+
+    let scene = app.engine().record_scene(app.root()).unwrap();
+    assert!(
+        scene.items.iter().any(|item| matches!(
+            item,
+            SceneItem::Rect { rgba, .. } if *rgba == [12, 234, 156, 255]
+        )),
+        "PartOverride::Delegate paint on PartId::Tab must not be overwritten"
+    );
+    let second_after = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Tab && s.name == "Second")
+        .unwrap()
+        .node;
+    let child_text = app.engine().tree().children(second_after).unwrap()[0];
+    assert_eq!(
+        app.engine().color_role(child_text),
+        Some(ColorRole::Danger),
+        "custom tab_renderer text color_role must not be overwritten"
+    );
+}
+
+#[test]
+fn uncontrolled_tabs_skip_spurious_refresh_and_sync_grown_label_count() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let builds = Rc::new(AtomicUsize::new(0));
+    let labels = Rc::new(RefCell::new(vec!["A", "B"]));
+    let builds_cl = Rc::clone(&builds);
+    let labels_cl = Rc::clone(&labels);
+    let graph = ReactiveGraph::new();
+    let mut app = MountedApp::new(
+        Size {
+            width: 800.0,
+            height: 600.0,
+        },
+        graph,
+        move || {
+            builds_cl.fetch_add(1, Ordering::SeqCst);
+            let cur = labels_cl.borrow().clone();
+            Tabs::uncontrolled("GrowTabs", cur, 0).into()
+        },
+    )
+    .unwrap();
+
+    let after_mount = builds.load(Ordering::SeqCst);
+    let tab_a = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Tab && s.name == "A")
+        .unwrap()
+        .node;
+    let rect_a = app.engine().world_rect(tab_a).unwrap();
+    app.tick(&click_at(Point {
+        x: rect_a.x + rect_a.width * 0.5,
+        y: rect_a.y + rect_a.height * 0.5,
+    }))
+    .unwrap();
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        after_mount,
+        "re-clicking already selected tab must not trigger spurious refresh"
+    );
+
+    *labels.borrow_mut() = vec!["A", "B", "C", "D"];
+    app.refresh().unwrap();
+    app.tick(&[]).unwrap();
+
+    let tab_d = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Tab && s.name == "D")
+        .unwrap()
+        .node;
+    let rect_d = app.engine().world_rect(tab_d).unwrap();
+    app.tick(&click_at(Point {
+        x: rect_d.x + rect_d.width * 0.5,
+        y: rect_d.y + rect_d.height * 0.5,
+    }))
+    .unwrap();
+
+    let root = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::TabList && s.name == "GrowTabs")
+        .unwrap()
+        .node;
+    let saved = app
+        .engine()
+        .state_store()
+        .get(root, &TABS_STATE_KEY)
+        .unwrap();
+    assert_eq!(
+        saved.selected(),
+        3,
+        "growing labels must sync TabsState count so index 3 is selectable"
+    );
+}
