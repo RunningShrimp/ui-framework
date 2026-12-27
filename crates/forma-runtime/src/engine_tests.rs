@@ -4812,3 +4812,45 @@ fn backspace_and_delete_keys_remove_full_uax29_grapheme_clusters() {
         .unwrap();
     assert_eq!(engine.leaf_text(text).unwrap().content, "a");
 }
+
+#[test]
+fn tick_with_compute_drains_fresh_events_before_layout_and_drops_stale_epoch() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let label = engine.create_node();
+    engine.insert_child(root, label, InsertPos::Append).unwrap();
+    engine.set_leaf_text(label, "initial", 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+
+    let pool = crate::ComputePool::new(1, 8);
+    let mut bridge: crate::ComputeBridge<String> = crate::ComputeBridge::new(None);
+    bridge
+        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
+            "stale".to_owned()
+        })
+        .unwrap();
+    // Wait until stale job completes into the bridge queue, then advance epoch.
+    while bridge.pending_events() == 0 {
+        std::thread::yield_now();
+    }
+    bridge.advance_epoch();
+    bridge
+        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
+            "fresh".to_owned()
+        })
+        .unwrap();
+    while bridge.pending_events() < 2 {
+        std::thread::yield_now();
+    }
+
+    let (_report, committed) = engine
+        .tick_with_compute(&graph, root, &[], &mut bridge, 5_000_000, |eng, ev| {
+            if let crate::ComputeEvent::Completed { value, .. } = ev {
+                eng.set_leaf_text(label, &value, 14.0, 400, None);
+            }
+        })
+        .unwrap();
+    assert_eq!(committed, 1);
+    assert_eq!(engine.leaf_text(label).unwrap().content, "fresh");
+}

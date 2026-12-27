@@ -2991,6 +2991,33 @@ impl FrameEngine {
         result
     }
 
+    /// 在 P0/P1 布局前按帧预算排空后台 [`crate::ComputeBridge`] 事件并提交到 UI 态,
+    /// 随后执行常规 [`Self::tick_with_inputs`]。
+    ///
+    /// 返回 `(帧报告, 本帧提交的新鲜计算事件数)`。
+    pub fn tick_with_compute<T, F>(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+        bridge: &mut crate::ComputeBridge<T>,
+        budget_ns: u64,
+        mut apply: F,
+    ) -> Result<(TickReport, usize), FormaError>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut Self, crate::ComputeEvent<T>),
+    {
+        let commit = bridge.drain_budgeted(budget_ns, |ev| {
+            apply(self, ev);
+        });
+        if commit.committed > 0 {
+            self.scene.mark_paint_dirty();
+        }
+        let report = self.tick_with_inputs(graph, root, inputs)?;
+        Ok((report, commit.committed))
+    }
+
     fn run_frame(
         &mut self,
         graph: &ReactiveGraph,
