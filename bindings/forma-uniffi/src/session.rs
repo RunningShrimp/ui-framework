@@ -466,14 +466,39 @@ impl ActorState {
         true
     }
 
+    fn staging_engine(&self) -> Result<FrameEngine, FormaFfiError> {
+        let mut staging = FrameEngine::new(self.engine.viewport());
+        staging.set_adaptive_environment(self.engine.adaptive_environment())?;
+        if let Some(tokens) = self.engine.resolved_tokens() {
+            staging.set_resolved_tokens(tokens);
+        }
+        staging.set_focus_ring_spec(self.engine.focus_ring_spec());
+        Ok(staging)
+    }
+
+    fn prevalidate_batch_v2(&self, cmds: &[UiCommandV2]) -> Result<(), FormaFfiError> {
+        let mut staging = self.staging_engine()?;
+        let mut executor = UiCommandExecutorV2::new();
+        let _ = executor.apply_batch(&mut staging, cmds)?;
+        Ok(())
+    }
+
+    fn prevalidate_dsl_v1(
+        &self,
+        view: &View,
+        resolved: forma_kernel::ResolvedTokenSet,
+        focus: forma_kernel::FocusRingSpec,
+    ) -> Result<(), FormaFfiError> {
+        let mut staging = self.staging_engine()?;
+        staging.set_resolved_tokens(resolved);
+        staging.set_focus_ring_spec(focus);
+        let mounted = mount(&mut staging, None, view)?;
+        sync_mounted(&mut staging, &mounted)?;
+        Ok(())
+    }
+
     fn mount_view_tree(&mut self, root: &FfiViewNode) -> Result<u64, FormaFfiError> {
         let view = convert_view_node(root)?;
-        if self.root_owner != RootOwner::None && self.root_owner != RootOwner::DslV1 {
-            self.reset_active_root()?;
-        }
-        for lid in self.bound_listeners.drain(..) {
-            self.engine.remove_listener(lid);
-        }
         let style = self.registry.resolve_style(&self.active_dlp_id)?;
         let (color_scheme, tier) = match self.theme_mode {
             FfiThemeMode::Dark => (ColorScheme::Dark, forma_design::MaterialTier::Full),
@@ -483,15 +508,23 @@ impl ActorState {
             }
         };
         let resolved = resolve_tokens_from(&style.tokens_for(color_scheme), tier);
-        self.engine.set_resolved_tokens(resolved);
         let focus = style.focus_style();
-        self.engine
-            .set_focus_ring_spec(forma_kernel::FocusRingSpec {
-                kind: focus.kind,
-                width: f32::from(focus.width),
-                offset: f32::from(focus.offset),
-                color: focus.color,
-            });
+        let focus_spec = forma_kernel::FocusRingSpec {
+            kind: focus.kind,
+            width: f32::from(focus.width),
+            offset: f32::from(focus.offset),
+            color: focus.color,
+        };
+        if self.root_owner != RootOwner::None && self.root_owner != RootOwner::DslV1 {
+            // Validate on a staging engine before tearing down the live root and buffered events.
+            self.prevalidate_dsl_v1(&view, resolved, focus_spec)?;
+            self.reset_active_root()?;
+        }
+        for lid in self.bound_listeners.drain(..) {
+            self.engine.remove_listener(lid);
+        }
+        self.engine.set_resolved_tokens(resolved);
+        self.engine.set_focus_ring_spec(focus_spec);
         let reuse = self.mounted.is_some() && self.mounted_root_kind == Some(root.kind);
         if reuse {
             if let Some(ref mut existing) = self.mounted {
@@ -566,6 +599,8 @@ impl ActorState {
         });
 
         if switching_owner {
+            // Dry-run the entire batch on a staging engine before destroying the active owner.
+            self.prevalidate_batch_v2(&cmds)?;
             self.reset_active_root()?;
         }
 
@@ -587,6 +622,8 @@ impl ActorState {
     fn apply_fuic_v2(&mut self, bytes: &[u8]) -> Result<u64, FormaFfiError> {
         let cmds = decode_batch_v2(bytes)?;
         if self.root_owner != RootOwner::None && self.root_owner != RootOwner::FuicBytesV2 {
+            // Dry-run before tearing down the live root and buffered events.
+            self.prevalidate_batch_v2(&cmds)?;
             self.reset_active_root()?;
         }
         let root_cmd_id = self.cmd_executor_v2.apply_batch(&mut self.engine, &cmds)?;
@@ -595,6 +632,7 @@ impl ActorState {
             self.root = Some(root);
             Ok(pack_node_id(root))
         } else {
+            self.root = None;
             Ok(0)
         }
     }

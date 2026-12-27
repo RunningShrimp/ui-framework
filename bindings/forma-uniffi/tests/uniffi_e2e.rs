@@ -788,3 +788,102 @@ fn uniffi_sync_tree_rejects_bad_ax_bits_and_nameless_button() {
         vec![UiEventV2::Command(forma_kernel::CommandId(42))]
     );
 }
+
+#[test]
+fn rejected_cross_owner_switches_preserve_live_root_and_buffered_events() {
+    let session = FormaSession::new(400, 300, FfiPlatform::MacOs).unwrap();
+
+    // 1. DslV1 -> invalid SyncTreeV2 (nameless interactive button) preserves DslV1 root.
+    let dsl_root = session.mount_view_tree(sample_view_tree()).unwrap();
+    let _ = session.tick().unwrap();
+
+    let mut bad_v2 = five_node_keyed_tree("BadSwitch");
+    bad_v2.children[1].accessible_name = String::new();
+    assert!(session.sync_tree(bad_v2).is_err());
+
+    assert!(session.node_world_rect(dsl_root).unwrap().is_some());
+    assert!(session.action_center("submit".into()).unwrap().is_some());
+
+    // Valid switch DslV1 -> SyncTreeV2 succeeds cleanly.
+    let v2_report = session.sync_tree(five_node_keyed_tree("LiveV2")).unwrap();
+    let _ = session.tick().unwrap();
+    // Queue a buffered v2 command event while action_handler is None.
+    session
+        .dispatch_pointer(FfiPointerPhase::Down, 80.0, 48.0)
+        .unwrap();
+    session
+        .dispatch_pointer(FfiPointerPhase::Up, 80.0, 48.0)
+        .unwrap();
+    let _ = session.tick().unwrap();
+
+    // 2. SyncTreeV2 -> invalid FuicBytesV2 (missing Commit) preserves SyncTreeV2 root + buffered event.
+    let missing_commit_bytes = encode_batch_v2(&[UiCommandV2::CreateNode {
+        id: CommandNodeId(1),
+        kind: NodeKindV2::View,
+        key: Some("orphan".into()),
+    }])
+    .unwrap();
+    assert!(session.apply_fuic_v2(missing_commit_bytes).is_err());
+    assert!(
+        session
+            .node_world_rect(v2_report.root_node_id)
+            .unwrap()
+            .is_some()
+    );
+    let drained_after_bad_fuic = decode_events_v2(&session.drain_events_v2().unwrap()).unwrap();
+    assert_eq!(
+        drained_after_bad_fuic,
+        vec![UiEventV2::Command(forma_kernel::CommandId(42))]
+    );
+
+    // Valid switch SyncTreeV2 -> FuicBytesV2 succeeds cleanly.
+    let fuic_cmds = vec![
+        UiCommandV2::CreateNode {
+            id: CommandNodeId(1),
+            kind: NodeKindV2::View,
+            key: Some("fuic-live".into()),
+        },
+        UiCommandV2::SetModifiers {
+            id: CommandNodeId(1),
+            mode: forma_runtime::ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(400.0)),
+                ModifierOp::Height(SizeSpec::Fixed(300.0)),
+                ModifierOp::Background(ColorSpecV2::Literal([10, 20, 30, 255])),
+            ],
+        },
+        UiCommandV2::Commit {
+            root: CommandNodeId(1),
+        },
+    ];
+    let fuic_root = session
+        .apply_fuic_v2(encode_batch_v2(&fuic_cmds).unwrap())
+        .unwrap();
+    let _ = session.tick().unwrap();
+
+    // 3. FuicBytesV2 -> invalid DslV1 (nameless interactive button) preserves FuicBytesV2 root.
+    let bad_dsl = FfiViewNode {
+        kind: FfiViewNodeKind::Button,
+        key: Some("bad-btn".into()),
+        text: None,
+        role: Some("button".into()),
+        accessible_name: String::new(),
+        action_name: None,
+        style: default_style(),
+        background: None,
+        foreground: None,
+        disabled: false,
+        checked: false,
+        selected: false,
+        children: Vec::new(),
+    };
+    assert!(session.mount_view_tree(bad_dsl).is_err());
+    assert!(session.node_world_rect(fuic_root).unwrap().is_some());
+    let rgba = session.render_rgba().unwrap();
+    assert_eq!(&rgba.rgba[..4], &[10, 20, 30, 255]);
+
+    // Valid switch FuicBytesV2 -> DslV1 succeeds cleanly.
+    let next_dsl_root = session.mount_view_tree(sample_view_tree()).unwrap();
+    let _ = session.tick().unwrap();
+    assert!(session.node_world_rect(next_dsl_root).unwrap().is_some());
+}
