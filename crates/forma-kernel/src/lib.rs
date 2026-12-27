@@ -16,6 +16,7 @@
 extern crate alloc;
 
 pub mod accesskit;
+pub mod command;
 pub mod determinism;
 pub mod dirty;
 pub mod env;
@@ -30,6 +31,10 @@ pub mod schedule;
 pub mod table;
 pub mod tree;
 
+pub use command::{
+    CommandContext, CommandHandler, CommandId, CommandOutcome, CommandRegistry, CommandSpec,
+    CommandSummary, KeyChord,
+};
 pub use dirty::DirtyFlags;
 pub use env::{
     Density, ENV_DENSITY, ENV_DISABLED, ENV_LOCALE, ENV_RESOLVED_TOKENS, EnvKey, EnvKeyId,
