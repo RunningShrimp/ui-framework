@@ -7,15 +7,31 @@
 
 use crate::dlp::TypeScale;
 
-/// 文本语义角色(与 [`TypeScale`] 三档一一对应)。
+/// 文本语义角色(与 [`TypeScale`] 七档一一对应)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextRole {
+    /// 展示级大标题(Hero/大数字)。
+    Display,
+    /// 区块主标题。
+    Headline,
     /// 标题(页面/卡片级)。
     Title,
     /// 正文(默认阅读文本)。
     Body,
+    /// 标签/按钮/控件文案。
+    Label,
     /// 说明/脚注(次要信息)。
     Caption,
+    /// 等宽代码/数据文本。
+    Mono,
+}
+
+impl TextRole {
+    /// 是否为等宽字体角色(仅 [`TextRole::Mono`] 为 `true`)。
+    #[must_use]
+    pub const fn is_monospace(self) -> bool {
+        matches!(self, Self::Mono)
+    }
 }
 
 impl TypeScale {
@@ -23,9 +39,13 @@ impl TypeScale {
     #[must_use]
     pub const fn font_size(self, role: TextRole) -> u16 {
         match role {
+            TextRole::Display => self.display,
+            TextRole::Headline => self.headline,
             TextRole::Title => self.title,
             TextRole::Body => self.body,
+            TextRole::Label => self.label,
             TextRole::Caption => self.caption,
+            TextRole::Mono => self.mono,
         }
     }
 
@@ -37,12 +57,14 @@ impl TypeScale {
     }
 }
 
-/// 语义角色的字重(platform-dlp §3.3:标题取 semibold 600,正文与说明取 regular 400)。
+/// 语义角色的字重(`Display=700`, `Headline/Title=600`, `Label=500`, 其余 `400`)。
 #[must_use]
 pub const fn role_weight(role: TextRole) -> u16 {
     match role {
-        TextRole::Title => 600,
-        TextRole::Body | TextRole::Caption => 400,
+        TextRole::Display => 700,
+        TextRole::Headline | TextRole::Title => 600,
+        TextRole::Label => 500,
+        TextRole::Body | TextRole::Caption | TextRole::Mono => 400,
     }
 }
 
@@ -65,9 +87,13 @@ mod tests {
 
     fn scale() -> TypeScale {
         TypeScale {
-            body: 16,
+            display: 40,
+            headline: 32,
             title: 28,
+            body: 16,
+            label: 13,
             caption: 12,
+            mono: 13,
             line_height_pct: 150,
         }
     }
@@ -90,9 +116,13 @@ mod tests {
     #[test]
     fn line_height_handles_100_pct() {
         let s = TypeScale {
-            body: 10,
+            display: 32,
+            headline: 24,
             title: 20,
+            body: 10,
+            label: 9,
             caption: 8,
+            mono: 9,
             line_height_pct: 100,
         };
         assert!((s.line_height_px(TextRole::Caption) - 8.0).abs() < f32::EPSILON);
@@ -117,13 +147,65 @@ mod tests {
     #[test]
     fn text_metrics_changes_with_scale() {
         let bigger = TypeScale {
-            body: 20,
+            display: 44,
+            headline: 36,
             title: 32,
+            body: 20,
+            label: 15,
             caption: 14,
+            mono: 15,
             line_height_pct: 150,
         };
         let body = text_metrics(bigger, TextRole::Body);
         assert!(body.0 > text_metrics(scale(), TextRole::Body).0);
         assert!((body.2 - 30.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn text_role_seven_tiers_are_monotonic_and_mono_flagged() {
+        let s = TypeScale {
+            display: 32,
+            headline: 24,
+            title: 20,
+            body: 14,
+            label: 13,
+            caption: 12,
+            mono: 13,
+            line_height_pct: 140,
+        };
+        assert!(s.font_size(TextRole::Display) > s.font_size(TextRole::Headline));
+        assert!(s.font_size(TextRole::Headline) > s.font_size(TextRole::Title));
+        assert!(s.font_size(TextRole::Title) > s.font_size(TextRole::Body));
+        assert!(s.font_size(TextRole::Body) >= s.font_size(TextRole::Label));
+        assert!(s.font_size(TextRole::Label) >= s.font_size(TextRole::Caption));
+
+        assert!(TextRole::Mono.is_monospace());
+        for role in [
+            TextRole::Display,
+            TextRole::Headline,
+            TextRole::Title,
+            TextRole::Body,
+            TextRole::Label,
+            TextRole::Caption,
+        ] {
+            assert!(!role.is_monospace(), "{role:?} must not be monospace");
+        }
+
+        let expected = [
+            (TextRole::Display, 32u16, 700u16),
+            (TextRole::Headline, 24, 600),
+            (TextRole::Title, 20, 600),
+            (TextRole::Body, 14, 400),
+            (TextRole::Label, 13, 500),
+            (TextRole::Caption, 12, 400),
+            (TextRole::Mono, 13, 400),
+        ];
+        for (role, size, weight) in expected {
+            let (actual_size, actual_weight, actual_lh) = text_metrics(s, role);
+            assert_eq!(actual_size, f32::from(size));
+            assert_eq!(actual_weight, weight);
+            let expected_lh = f32::from(size) * 140.0 / 100.0;
+            assert!((actual_lh - expected_lh).abs() < f32::EPSILON);
+        }
     }
 }

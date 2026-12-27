@@ -15,14 +15,15 @@ use alloc::vec::Vec;
 
 use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, ColorRole, ColorScheme, ContrastMode, DesignLanguagePack,
-    FocusKind, FocusRingSpec, MotionPhysicsTable, Paint, Path, PointerPrecision, Rect,
-    ResolvedMaterial, ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
+    FocusKind, FocusRingSpec, MotionPhysicsTable, Paint, PointerPrecision, Rect, ResolvedMaterial,
+    ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
 };
 
 use crate::dlp::{
-    Anatomy, CornerRadii, ExtendedColors, FocusStyle, MaterialSpec, PackSpec, ShadowScale,
-    SlotDirective, Tokens, TypeScale, VisualState,
+    Anatomy, CornerRadii, ExtendedColors, FocusStyle, MaterialSpec, PackSpec, ShadowLevel,
+    ShadowScale, SlotDirective, SpacingScale, Tokens, TypeScale, VisualState,
 };
+use crate::icons::{IconId, IconRegistry};
 use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
 use crate::resolution::{
     enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
@@ -172,6 +173,142 @@ impl ControlVisualState {
     }
 }
 
+/// 绘制/解析期由活跃 `ResolvedBrand` 注入的只读令牌快照(`SPEC-V2-03` §4.1)。
+#[derive(Copy, Clone, Debug)]
+pub struct PaintTokens {
+    /// 已解析颜色与边框令牌。
+    pub tokens: ResolvedTokenSet,
+    /// 圆角阶梯。
+    pub radii: CornerRadii,
+    /// 阴影阶梯。
+    pub shadows: ShadowScale,
+    /// 焦点外观。
+    pub focus_style: FocusStyle,
+    /// 七档字阶。
+    pub type_scale: TypeScale,
+    /// 间距阶梯。
+    pub spacing: SpacingScale,
+    /// 平台解剖规则。
+    pub anatomy: Anatomy,
+    /// 材质档位。
+    pub material_tier: MaterialTier,
+    /// 是否强制高对比描边。
+    pub forced_high_contrast: bool,
+    /// 生效触控热区下限(dp)。
+    pub min_hit_target_dp: f32,
+}
+
+/// 复合控件子部件规范标识(`SPEC-V2-03` §4.3)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+#[non_exhaustive]
+pub enum PartId {
+    /// 根容器。
+    Root,
+    /// 头部区域。
+    Header,
+    /// 标题文本。
+    Title,
+    /// 副标题文本。
+    Subtitle,
+    /// 主体内容区域。
+    Body,
+    /// 底部区域。
+    Footer,
+    /// 前置插槽。
+    Leading,
+    /// 后置插槽。
+    Trailing,
+    /// 触发按钮/控件。
+    Trigger,
+    /// 状态指示器(如勾选框、徽标)。
+    Indicator,
+    /// 关闭按钮。
+    CloseButton,
+    /// 弹层容器。
+    Popup,
+    /// 遮罩背景。
+    Scrim,
+    /// 列表/菜单项。
+    Item,
+    /// 激活态列表/菜单项。
+    ItemActive,
+    /// 空状态插槽。
+    Empty,
+    /// 轨道背景。
+    Track,
+    /// 缓冲轨道。
+    BufferTrack,
+    /// 已填充轨道。
+    FillTrack,
+    /// 滑块拇指。
+    Thumb,
+    /// 拖拽分隔手柄。
+    Handle,
+    /// 表格行。
+    Row,
+    /// 选中态表格行。
+    RowSelected,
+    /// 表格单元格。
+    Cell,
+    /// 表头单元格。
+    HeaderCell,
+    /// 边栏/行号槽。
+    Gutter,
+    /// 标签栏列表。
+    TabList,
+    /// 单个标签项。
+    Tab,
+    /// 标签内容面板。
+    TabPanel,
+    /// 折叠/展开箭头。
+    Chevron,
+    /// 搜索输入框。
+    SearchInput,
+    /// 分隔线。
+    Separator,
+}
+
+/// 纯数据单部件样式覆盖指令(`SPEC-V2-03` §4.3)。
+///
+/// 阴影字段暂用 [`ShadowLevel`](`crate::dlp`),因为 `ShadowToken` 尚未在
+/// `forma-design` 定义。
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PartStyle {
+    /// 背景填充色角色。
+    pub fill: Option<ColorRole>,
+    /// 前景/文本色角色。
+    pub foreground: Option<ColorRole>,
+    /// 描边色角色。
+    pub border_role: Option<ColorRole>,
+    /// 描边宽度(dp)。
+    pub border_width: Option<f32>,
+    /// 圆角半径(dp)。
+    pub radius: Option<f32>,
+    /// 水平内边距(dp)。
+    pub padding_x: Option<f32>,
+    /// 垂直内边距(dp)。
+    pub padding_y: Option<f32>,
+    /// 阴影等级(暂以 `dlp::ShadowLevel` 对齐,待 `ShadowToken` 落地)。
+    pub shadow: Option<ShadowLevel>,
+}
+
+/// 控件子部件外观代理扩展(`SPEC-V2-03` §4.3)。
+pub trait PartStyleDelegate: ControlStyleDelegate {
+    /// 解析指定复合控件子部件的可选样式覆盖;默认返回 `None`。
+    fn resolve_part(
+        &self,
+        control: ControlKind,
+        part: PartId,
+        state: ControlVisualState,
+        tokens: &ResolvedTokenSet,
+    ) -> Option<PartStyle> {
+        let _ = (control, part, state, tokens);
+        None
+    }
+}
+
+impl PartStyleDelegate for DefaultStyleDelegate {}
+
 /// 控件外观代理(对标 Qt Quick Controls 2 Style Delegates;SPEC-03-R3.5)。
 ///
 /// 仅负责将 `(control_kind, visual_state, tokens, rect)` 投影为 `Vec<SceneItem>`,
@@ -232,29 +369,6 @@ impl DefaultStyleDelegate {
             focus_offset: f32::from(spec.focus_style.offset),
         }
     }
-}
-
-/// 生成实心勾选对勾多边形(因为渲染后端对 `SceneItem::Path` 执行 `fill_path`)。
-fn checkmark_polygon(rect: Rect) -> Path {
-    let s = rect.width.min(rect.height);
-    let ox = rect.x + (rect.width - s) * 0.5;
-    let oy = rect.y + (rect.height - s) * 0.5;
-    let pt = |nx: f32, ny: f32| (ox + nx * s, oy + ny * s);
-    let mut path = Path::new();
-    let (x0, y0) = pt(0.20, 0.52);
-    path.move_to(x0, y0);
-    for (nx, ny) in [
-        (0.42, 0.74),
-        (0.82, 0.30),
-        (0.73, 0.21),
-        (0.42, 0.56),
-        (0.29, 0.43),
-    ] {
-        let (x, y) = pt(nx, ny);
-        path.line_to(x, y);
-    }
-    path.close();
-    path
 }
 
 /// 生成矩形环绕的 4 条边线(用于 `DoubleRing`/`Dashed` 焦点环)。
@@ -499,11 +613,14 @@ impl ControlStyleDelegate for DefaultStyleDelegate {
                     clip: None,
                 });
                 if checked {
-                    items.push(SceneItem::Path {
-                        path: checkmark_polygon(rect),
-                        rgba: on_accent,
-                        clip: None,
-                    });
+                    if let Some(check) = IconRegistry::with_builtins().to_scene_item(
+                        IconId::Check,
+                        rect,
+                        on_accent,
+                        None,
+                    ) {
+                        items.push(check);
+                    }
                 } else if indeterminate {
                     let bar_h = (rect.height * 0.16).max(2.0);
                     let bar_w = rect.width * 0.54;
@@ -1153,5 +1270,44 @@ pub fn guard_resolved_material(
     ResolvedMaterial {
         color,
         border: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use crate::icons::{IconId, IconRegistry};
+
+    #[test]
+    fn part_style_delegate_default_returns_none_and_checkbox_uses_icon_registry() {
+        let delegate = DefaultStyleDelegate::default();
+        let tokens =
+            ResolvedTokenSet::from_colors([[128, 128, 128, 255]; forma_kernel::COLOR_ROLE_COUNT]);
+        let kind = ControlKind::Checkbox {
+            checked: true,
+            indeterminate: false,
+        };
+        let state = ControlVisualState::rest();
+        assert_eq!(
+            PartStyleDelegate::resolve_part(&delegate, kind, PartId::Indicator, state, &tokens),
+            None
+        );
+
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 16.0,
+            height: 16.0,
+        };
+        let painted = delegate.paint_control(kind, state, &tokens, rect);
+        let expected_check = IconRegistry::with_builtins()
+            .to_scene_item(IconId::Check, rect, tokens.get(ColorRole::OnAccent), None)
+            .expect("IconId::Check must exist in builtins");
+        assert!(
+            painted.iter().any(|item| item == &expected_check),
+            "checkbox checkmark must match IconRegistry::to_scene_item(IconId::Check, ...)"
+        );
     }
 }

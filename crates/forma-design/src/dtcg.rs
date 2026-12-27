@@ -730,20 +730,40 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         lg: lookup_dim_u16(&flat, &["spacing.lg"], base.light.spacing.lg)?,
     };
 
-    let (body_size, body_lh) = lookup_typography(
+    let (display_size, _) = lookup_typography(
         &flat,
-        &["typography.body", "font.size.body"],
-        base.light.type_scale.body,
+        &["typography.display", "font.size.display"],
+        base.light.type_scale.display,
+    )?;
+    let (headline_size, _) = lookup_typography(
+        &flat,
+        &["typography.headline", "font.size.headline"],
+        base.light.type_scale.headline,
     )?;
     let (title_size, _) = lookup_typography(
         &flat,
         &["typography.title", "font.size.title"],
         base.light.type_scale.title,
     )?;
+    let (body_size, body_lh) = lookup_typography(
+        &flat,
+        &["typography.body", "font.size.body"],
+        base.light.type_scale.body,
+    )?;
+    let (label_size, _) = lookup_typography(
+        &flat,
+        &["typography.label", "font.size.label"],
+        base.light.type_scale.label,
+    )?;
     let (caption_size, _) = lookup_typography(
         &flat,
         &["typography.caption", "font.size.caption"],
         base.light.type_scale.caption,
+    )?;
+    let (mono_size, _) = lookup_typography(
+        &flat,
+        &["typography.mono", "font.size.mono"],
+        base.light.type_scale.mono,
     )?;
     let line_height_pct = lookup_dim_u16(
         &flat,
@@ -751,9 +771,13 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         body_lh.unwrap_or(base.light.type_scale.line_height_pct),
     )?;
     let type_scale = TypeScale {
-        body: body_size,
+        display: display_size,
+        headline: headline_size,
         title: title_size,
+        body: body_size,
+        label: label_size,
         caption: caption_size,
+        mono: mono_size,
         line_height_pct,
     };
 
@@ -929,6 +953,20 @@ mod tests {
                 }
             },
             "typography": {
+                "display": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontSize": "34px",
+                        "fontWeight": 700
+                    }
+                },
+                "headline": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontSize": "26px",
+                        "fontWeight": 600
+                    }
+                },
                 "title": {
                     "$type": "typography",
                     "$value": {
@@ -948,10 +986,23 @@ mod tests {
                         "lineHeight": 1.5
                     }
                 },
+                "label": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontSize": "13px",
+                        "fontWeight": 500
+                    }
+                },
                 "caption": {
                     "$type": "typography",
                     "$value": {
                         "fontSize": "11px"
+                    }
+                },
+                "mono": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontSize": "12px"
                     }
                 }
             },
@@ -1013,9 +1064,13 @@ mod tests {
         assert!(spec.light.colors.surface[0] > spec.light.colors.surface[1]);
         assert_eq!(spec.light_ext.info, [0x11, 0x22, 0x33, 255]);
         assert_eq!(spec.dark_ext.info, [0x44, 0x55, 0x66, 255]);
+        assert_eq!(spec.light.type_scale.display, 34);
+        assert_eq!(spec.light.type_scale.headline, 26);
         assert_eq!(spec.light.type_scale.title, 22);
         assert_eq!(spec.light.type_scale.body, 15);
+        assert_eq!(spec.light.type_scale.label, 13);
         assert_eq!(spec.light.type_scale.caption, 11);
+        assert_eq!(spec.light.type_scale.mono, 12);
         assert_eq!(spec.light.type_scale.line_height_pct, 150);
         assert_eq!(spec.shadows.sm.blur, 4.0);
         assert_eq!(spec.shadows.sm.offset_y, 2.0);

@@ -20,6 +20,7 @@ pub mod dtcg;
 pub mod environment;
 pub mod icons;
 pub(crate) mod math;
+pub mod meta;
 pub mod motion;
 pub mod platform;
 pub mod primitives;
@@ -49,7 +50,8 @@ pub use environment::{
     PointerPrecision, SafeAreaInsets, WindowSizeClass, resolve,
 };
 pub use icons::{IconCmd, IconId, IconPath, IconRegistry};
-pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
+pub use meta::{BehaviorProbeMeta, ComponentMeta, PartMeta, PropKind, PropMeta, SlotMeta};
+pub use motion::{MotionPhysicsTable, SpringSpec, Springs, duration_ms, sample};
 pub use platform::{Platform, PlatformProfile, WindowDecoration};
 pub use primitives::{
     Family, FocusPolicy, MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, SurfaceSpec,
@@ -75,8 +77,9 @@ pub use state::{
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba, selection_marker_rgba};
 pub use style::{
     APCA_BODY_MIN_LC, BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate,
-    ControlVisualState, DefaultStyleDelegate, ResolvedBrand, StylePackage, allows_default_submit,
-    apca_lc, default_delegate_for, emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target,
-    guard_resolved_material, resolve_with_brand,
+    ControlVisualState, DefaultStyleDelegate, PaintTokens, PartId, PartStyle, PartStyleDelegate,
+    ResolvedBrand, StylePackage, allows_default_submit, apca_lc, default_delegate_for,
+    emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target, guard_resolved_material,
+    resolve_with_brand,
 };
 pub use typography::{TextRole, role_weight, text_metrics};

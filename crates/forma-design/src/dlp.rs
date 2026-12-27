@@ -220,12 +220,20 @@ pub struct SpacingScale {
 /// 字号阶梯(文本引擎消费;行高由文本层按 DLP 的 `line_height_pct` 统一计算)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypeScale {
-    /// 正文字号。
-    pub body: u16,
+    /// 展示级大标题字号(Hero/大数字)。
+    pub display: u16,
+    /// 区块主标题字号。
+    pub headline: u16,
     /// 标题字号。
     pub title: u16,
+    /// 正文字号。
+    pub body: u16,
+    /// 标签/按钮/控件文案字号。
+    pub label: u16,
     /// 说明字号。
     pub caption: u16,
+    /// 等宽代码/数据字号。
+    pub mono: u16,
     /// 行高倍数(百分比,100 = 1.0 倍)。
     pub line_height_pct: u16,
 }
@@ -725,9 +733,13 @@ const DEFAULT_SPACING: SpacingScale = SpacingScale {
 };
 
 const DEFAULT_TYPE: TypeScale = TypeScale {
-    body: 14,
+    display: 32,
+    headline: 24,
     title: 20,
+    body: 14,
+    label: 13,
     caption: 12,
+    mono: 13,
     line_height_pct: 140,
 };
 
@@ -803,9 +815,13 @@ pub(crate) fn high_contrast_tokens() -> Tokens {
             lg: 24,
         },
         type_scale: TypeScale {
-            body: 16,
+            display: 36,
+            headline: 28,
             title: 24,
+            body: 16,
+            label: 15,
             caption: 14,
+            mono: 15,
             line_height_pct: 150,
         },
         motion: Motion {
@@ -830,9 +846,13 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             lg: 28,
         },
         type_scale: TypeScale {
-            body: 15,
+            display: 34,
+            headline: 26,
             title: 22,
+            body: 15,
+            label: 14,
             caption: 13,
+            mono: 14,
             line_height_pct: 160,
         },
         motion: Motion {
@@ -862,9 +882,13 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             lg: 24,
         },
         type_scale: TypeScale {
-            body: 14,
+            display: 34,
+            headline: 26,
             title: 22,
+            body: 14,
+            label: 13,
             caption: 12,
+            mono: 13,
             line_height_pct: 140,
         },
         motion: Motion {
@@ -891,9 +915,13 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             focus_ring: [0, 122, 255, 255],
         },
         type_scale: TypeScale {
-            body: 15,
+            display: 34,
+            headline: 26,
             title: 22,
+            body: 15,
+            label: 13,
             caption: 12,
+            mono: 13,
             line_height_pct: 140,
         },
         motion: Motion {
@@ -1001,9 +1029,13 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             focus_ring: [79, 70, 229, 255],
         },
         type_scale: TypeScale {
-            body: 16,
+            display: 32,
+            headline: 24,
             title: 20,
+            body: 16,
+            label: 13,
             caption: 12,
+            mono: 13,
             line_height_pct: 150,
         },
         motion: Motion {
@@ -1273,9 +1305,13 @@ pub fn embedded_hmi_pack() -> PackSpec {
             lg: 20,
         },
         type_scale: TypeScale {
-            body: 14,
+            display: 32,
+            headline: 24,
             title: 20,
+            body: 14,
+            label: 13,
             caption: 12,
+            mono: 13,
             line_height_pct: 140,
         },
         motion: Motion {
