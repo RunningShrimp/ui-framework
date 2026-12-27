@@ -386,6 +386,21 @@ impl<S: Surface> ShellRuntime<S> {
             .as_ref()
             .map(|report| report.damage.clone())
             .unwrap_or_default();
+        // R-M6:每窗独立规划器只决策一次(避免 SceneDirect 失败回退 CpuPixels 时重复变更状态与统计)。
+        let planned_damage = match window
+            .planner
+            .decide((u32::from(width), u32::from(height)), &damage)
+        {
+            PresentDecision::Skip => {
+                return Ok(PresentReport {
+                    window: id,
+                    width,
+                    height,
+                });
+            }
+            PresentDecision::Full => Vec::new(),
+            PresentDecision::Partial(rects) => rects,
+        };
         // 零回读 GPU 场景直通快路径:目标声明支持且视口匹配时跳过 CPU 光栅与回读。
         // 若 `present_frame(SceneDirect)` 返回错误(如设备丢失或该窗口无金属层),无缝回退下方 CPU 像素呈现路径。
         if target.supports_scene_direct()
@@ -399,35 +414,18 @@ impl<S: Surface> ShellRuntime<S> {
                     width: f32::from(width),
                     height: f32::from(height),
                 };
-                let direct_ok = match window
-                    .planner
-                    .decide((u32::from(width), u32::from(height)), &damage)
+                if target
+                    .present_frame(
+                        id,
+                        PresentFrame::SceneDirect {
+                            scene,
+                            damage: planned_damage.clone(),
+                            viewport,
+                            scale_factor: 1.0,
+                        },
+                    )
+                    .is_ok()
                 {
-                    PresentDecision::Skip => true,
-                    PresentDecision::Full => target
-                        .present_frame(
-                            id,
-                            PresentFrame::SceneDirect {
-                                scene,
-                                damage: Vec::new(),
-                                viewport,
-                                scale_factor: 1.0,
-                            },
-                        )
-                        .is_ok(),
-                    PresentDecision::Partial(rects) => target
-                        .present_frame(
-                            id,
-                            PresentFrame::SceneDirect {
-                                scene,
-                                damage: rects,
-                                viewport,
-                                scale_factor: 1.0,
-                            },
-                        )
-                        .is_ok(),
-                };
-                if direct_ok {
                     return Ok(PresentReport {
                         window: id,
                         width,
@@ -463,31 +461,13 @@ impl<S: Surface> ShellRuntime<S> {
             window.last_scrim = Some(decision);
         }
         let pixels = Arc::new(frame);
-        // R-M6:每窗独立规划器;静态帧跳过上屏,首帧/尺寸变化/大脏区整帧,其余局部。
-        match window
-            .planner
-            .decide((u32::from(width), u32::from(height)), &damage)
-        {
-            PresentDecision::Skip => {}
-            PresentDecision::Full => {
-                let _ = target.present_frame(
-                    id,
-                    PresentFrame::CpuPixels {
-                        pixels,
-                        damage: Vec::new(),
-                    },
-                )?;
-            }
-            PresentDecision::Partial(rects) => {
-                let _ = target.present_frame(
-                    id,
-                    PresentFrame::CpuPixels {
-                        pixels,
-                        damage: rects,
-                    },
-                )?;
-            }
-        }
+        let _ = target.present_frame(
+            id,
+            PresentFrame::CpuPixels {
+                pixels,
+                damage: planned_damage,
+            },
+        )?;
         Ok(PresentReport {
             window: id,
             width,
@@ -2269,5 +2249,111 @@ mod tests {
         runtime.present(id, &mut target).unwrap();
         assert_eq!(target.scene_calls, 2);
         assert_eq!(target.pixel_calls, 1, "falls back cleanly to CPU present");
+        let stats = runtime.window_present_stats(id).unwrap();
+        assert_eq!(
+            stats.frames, 2,
+            "planner must count fallback frame only once"
+        );
+    }
+
+    #[test]
+    fn scene_direct_fallback_on_first_frame_decides_once_and_presents_full() {
+        struct FailingFirstFrameDirectTarget {
+            width: u16,
+            height: u16,
+            scene_calls: usize,
+            pixel_calls: usize,
+            last_pixel_damage_empty: Option<bool>,
+        }
+        impl PresentTarget for FailingFirstFrameDirectTarget {
+            fn size(&self, _window: WindowId) -> Option<Size<f32>> {
+                Some(Size {
+                    width: f32::from(self.width),
+                    height: f32::from(self.height),
+                })
+            }
+            fn supports_scene_direct(&self) -> bool {
+                true
+            }
+            fn present_frame(
+                &mut self,
+                _window: WindowId,
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                match frame {
+                    PresentFrame::SceneDirect { .. } => {
+                        self.scene_calls += 1;
+                        Err(FormaError::CapabilityDenied {
+                            extension: "gpu".into(),
+                            reason: "device lost".into(),
+                        })
+                    }
+                    PresentFrame::CpuPixels { damage, .. } => {
+                        self.pixel_calls += 1;
+                        self.last_pixel_damage_empty = Some(damage.is_empty());
+                        if damage.is_empty() {
+                            Ok(PresentOutcome::PresentedFull)
+                        } else {
+                            Ok(PresentOutcome::PresentedPartial {
+                                rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        engine.set_backend(Box::new(FilledBackend {
+            frame: PixelBuffer {
+                width: 480,
+                height: 320,
+                rgba: vec![255; 480 * 320 * 4],
+            },
+        }));
+        let root = engine.create_node();
+        runtime.attach(id, engine, root).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        assert!(
+            runtime
+                .engine(id)
+                .unwrap()
+                .last_report()
+                .unwrap()
+                .damage
+                .is_empty(),
+            "first frame has empty damage for empty scene"
+        );
+
+        let mut target = FailingFirstFrameDirectTarget {
+            width: 480,
+            height: 320,
+            scene_calls: 0,
+            pixel_calls: 0,
+            last_pixel_damage_empty: None,
+        };
+        runtime.present(id, &mut target).unwrap();
+        assert_eq!(target.scene_calls, 1);
+        assert_eq!(
+            target.pixel_calls, 1,
+            "first-frame fallback must not be skipped"
+        );
+        assert_eq!(
+            target.last_pixel_damage_empty,
+            Some(true),
+            "first-frame fallback must present Full"
+        );
+        let stats = runtime.window_present_stats(id).unwrap();
+        assert_eq!(stats.frames, 1);
+        assert_eq!(stats.full, 1);
+        assert_eq!(stats.skipped, 0);
     }
 }

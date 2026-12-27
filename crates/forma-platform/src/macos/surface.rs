@@ -57,7 +57,7 @@ pub struct MacWindow {
     pub focused: bool,
     /// 是否打开。
     pub open: bool,
-    /// 待消费脏区(M6a §7):`present_damaged` 写入、`blit` 取走一次;
+    /// 待消费脏区(M6a §7):`present_frame` 写入、`blit` 取走一次;
     /// `None` = 整帧上屏。
     pub pending_damage: Option<Vec<forma_kernel::Rect>>,
 }
