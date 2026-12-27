@@ -5,6 +5,7 @@
 //! `JND = 0.02`)后编码为非预乘 RGBA8。
 
 use alloc::format;
+use alloc::string::String;
 
 use forma_kernel::FormaError;
 
@@ -14,6 +15,10 @@ use crate::math::{atan2_f32, cbrt_f32, cos_f32, powf_f32, round_f32, sin_f32, sq
 const JND: f32 = 0.02;
 /// CSS Color 4 binary-search termination epsilon.
 const EPSILON: f32 = 0.001;
+/// Safe finite chroma ceiling preventing overflow in cubic OKLab-to-RGB expansion.
+const MAX_CHROMA: f32 = 2.0;
+/// Hard iteration cap ensuring binary search always terminates.
+const MAX_GAMUT_ITERATIONS: usize = 32;
 
 #[inline]
 fn srgb_to_linear(c: f32) -> f32 {
@@ -86,11 +91,10 @@ fn in_srgb_gamut(rgb: [f32; 3]) -> bool {
 
 #[inline]
 fn clip_rgb(rgb: [f32; 3]) -> [f32; 3] {
-    [
-        rgb[0].clamp(0.0, 1.0),
-        rgb[1].clamp(0.0, 1.0),
-        rgb[2].clamp(0.0, 1.0),
-    ]
+    let clip = |v: f32| {
+        if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+    };
+    [clip(rgb[0]), clip(rgb[1]), clip(rgb[2])]
 }
 
 #[inline]
@@ -102,19 +106,29 @@ fn delta_e_ok(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 /// CSS Color 4 binary-search chroma reduction from OKLCH into linear sRGB gamut.
-fn gamut_map_oklch_to_linear_srgb(l: f32, c: f32, h_rad: f32) -> [f32; 3] {
+fn gamut_map_oklch_to_linear_srgb(l: f32, c: f32, h_rad: f32) -> Result<[f32; 3], FormaError> {
+    if !l.is_finite() || !c.is_finite() || !h_rad.is_finite() {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("DTCG color produced non-finite OKLCH intermediate"),
+        });
+    }
     if l >= 1.0 {
-        return [1.0, 1.0, 1.0];
+        return Ok([1.0, 1.0, 1.0]);
     }
     if l <= 0.0 {
-        return [0.0, 0.0, 0.0];
+        return Ok([0.0, 0.0, 0.0]);
     }
     let cos_h = cos_f32(h_rad);
     let sin_h = sin_f32(h_rad);
-    let chroma_max = c.max(0.0);
+    let chroma_max = c.clamp(0.0, MAX_CHROMA);
     let initial = oklab_to_linear_srgb(l, chroma_max * cos_h, chroma_max * sin_h);
+    if initial.iter().any(|v| !v.is_finite()) {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("DTCG color produced non-finite linear RGB intermediate"),
+        });
+    }
     if in_srgb_gamut(initial) {
-        return initial;
+        return Ok(initial);
     }
 
     let mut min = 0.0_f32;
@@ -122,10 +136,17 @@ fn gamut_map_oklch_to_linear_srgb(l: f32, c: f32, h_rad: f32) -> [f32; 3] {
     let mut min_in_gamut = true;
     let mut clipped = clip_rgb(initial);
 
-    while max - min > EPSILON {
+    for _ in 0..MAX_GAMUT_ITERATIONS {
+        if max - min <= EPSILON {
+            break;
+        }
         let chroma = (min + max) * 0.5;
         let cur_ok = [l, chroma * cos_h, chroma * sin_h];
         let current = oklab_to_linear_srgb(cur_ok[0], cur_ok[1], cur_ok[2]);
+        if current.iter().any(|v| !v.is_finite()) {
+            max = chroma;
+            continue;
+        }
         if min_in_gamut && in_srgb_gamut(current) {
             min = chroma;
             continue;
@@ -137,7 +158,7 @@ fn gamut_map_oklch_to_linear_srgb(l: f32, c: f32, h_rad: f32) -> [f32; 3] {
         );
         if e < JND {
             if JND - e < EPSILON {
-                return clipped;
+                return Ok(clipped);
             }
             min_in_gamut = false;
             min = chroma;
@@ -145,12 +166,17 @@ fn gamut_map_oklch_to_linear_srgb(l: f32, c: f32, h_rad: f32) -> [f32; 3] {
             max = chroma;
         }
     }
-    clipped
+    Ok(clipped)
 }
 
-fn gamut_map_linear_srgb(rgb: [f32; 3]) -> [f32; 3] {
+fn gamut_map_linear_srgb(rgb: [f32; 3]) -> Result<[f32; 3], FormaError> {
+    if rgb.iter().any(|v| !v.is_finite()) {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("DTCG color produced non-finite linear RGB intermediate"),
+        });
+    }
     if in_srgb_gamut(rgb) {
-        return rgb;
+        return Ok(rgb);
     }
     let ok = linear_srgb_to_oklab(rgb[0], rgb[1], rgb[2]);
     let c = sqrt_f32(ok[1] * ok[1] + ok[2] * ok[2]);
@@ -197,7 +223,7 @@ pub fn parse_dtcg_color_space(
             linear_to_srgb(c2.clamp(0.0, 1.0)),
         ],
         "display-p3" => {
-            let lin = gamut_map_linear_srgb(display_p3_to_linear_srgb(c0, c1, c2));
+            let lin = gamut_map_linear_srgb(display_p3_to_linear_srgb(c0, c1, c2))?;
             [
                 linear_to_srgb(lin[0]),
                 linear_to_srgb(lin[1]),
@@ -207,7 +233,7 @@ pub fn parse_dtcg_color_space(
         "oklab" => {
             let c = sqrt_f32(c1 * c1 + c2 * c2);
             let h = atan2_f32(c2, c1);
-            let lin = gamut_map_oklch_to_linear_srgb(c0, c, h);
+            let lin = gamut_map_oklch_to_linear_srgb(c0, c, h)?;
             [
                 linear_to_srgb(lin[0]),
                 linear_to_srgb(lin[1]),
@@ -215,7 +241,7 @@ pub fn parse_dtcg_color_space(
             ]
         }
         "oklch" => {
-            let lin = gamut_map_oklch_to_linear_srgb(c0, c1, c2.to_radians());
+            let lin = gamut_map_oklch_to_linear_srgb(c0, c1, c2.to_radians())?;
             [
                 linear_to_srgb(lin[0]),
                 linear_to_srgb(lin[1]),
@@ -228,6 +254,12 @@ pub fn parse_dtcg_color_space(
             });
         }
     };
+
+    if srgb.iter().any(|v| !v.is_finite()) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("DTCG color `{color_space}` produced non-finite sRGB output"),
+        });
+    }
 
     Ok([
         encode_u8(srgb[0]),
@@ -287,5 +319,34 @@ mod tests {
             parse_dtcg_color_space("srgb", &[f32::NAN, 0.0, 0.0], 1.0),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn extreme_finite_inputs_terminate_without_hanging_or_silent_black() {
+        let oklab_extreme = parse_dtcg_color_space("oklab", &[0.5, 1e20, 1e20], 1.0);
+        assert!(matches!(
+            oklab_extreme,
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        let p3_extreme = parse_dtcg_color_space("display-p3", &[1e20, 0.0, 0.0], 1.0);
+        match p3_extreme {
+            Err(FormaError::InvalidOperation { .. }) => {}
+            Ok(rgba) => {
+                assert_ne!(
+                    rgba,
+                    [0, 0, 0, 255],
+                    "display-p3 extreme red must not silently become black"
+                );
+            }
+            Err(other) => panic!("unexpected error variant: {other:?}"),
+        }
+
+        let oklch_extreme = parse_dtcg_color_space("oklch", &[0.5, f32::MAX, 255.0], 1.0);
+        match oklch_extreme {
+            Err(FormaError::InvalidOperation { .. }) => {}
+            Ok(rgba) => assert_eq!(rgba[3], 255),
+            Err(other) => panic!("unexpected error variant: {other:?}"),
+        }
     }
 }

@@ -293,25 +293,31 @@ impl CommandRegistry {
     }
 
     /// 撤销栈顶命令;若栈为空返回 `Ok(false)`。
+    /// 若处理器返回 `Err`,保留栈顶命令以便后续重试。
     pub fn undo(&mut self) -> Result<bool, FormaError> {
-        while let Some(id) = self.undo_stack.pop() {
+        while let Some(&id) = self.undo_stack.last() {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.handler.undo()?;
+                self.undo_stack.pop();
                 self.redo_stack.push(id);
                 return Ok(true);
             }
+            self.undo_stack.pop();
         }
         Ok(false)
     }
 
     /// 重做栈顶命令;若栈为空返回 `Ok(false)`。
+    /// 若处理器返回 `Err`,保留栈顶命令以便后续重试。
     pub fn redo(&mut self) -> Result<bool, FormaError> {
-        while let Some(id) = self.redo_stack.pop() {
+        while let Some(&id) = self.redo_stack.last() {
             if let Some(entry) = self.entries.get_mut(&id) {
                 entry.handler.redo()?;
+                self.redo_stack.pop();
                 self.undo_stack.push(id);
                 return Ok(true);
             }
+            self.redo_stack.pop();
         }
         Ok(false)
     }
@@ -830,5 +836,100 @@ mod tests {
         assert!(reg.project_agent_tools().is_empty());
         assert!(reg.project_menu_tree("App", &ctx).items.is_empty());
         let _: Vec<CommandSummary> = reg.project_palette("", &ctx);
+    }
+
+    #[test]
+    fn command_registry_preserves_stack_on_transient_undo_redo_error() {
+        struct FlakyUndoHandler {
+            value: Rc<Cell<i32>>,
+            fail_undo: Rc<Cell<bool>>,
+            fail_redo: Rc<Cell<bool>>,
+        }
+
+        impl CommandHandler for FlakyUndoHandler {
+            fn execute(&mut self, _ctx: &CommandContext) -> Result<CommandOutcome, FormaError> {
+                self.value.set(self.value.get() + 1);
+                Ok(CommandOutcome::DoneUndoable(PayloadValue::Num(
+                    self.value.get() as f64,
+                )))
+            }
+
+            fn undo(&mut self) -> Result<(), FormaError> {
+                if self.fail_undo.get() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("transient undo failure"),
+                    });
+                }
+                self.value.set(self.value.get() - 1);
+                Ok(())
+            }
+
+            fn redo(&mut self) -> Result<(), FormaError> {
+                if self.fail_redo.get() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: String::from("transient redo failure"),
+                    });
+                }
+                self.value.set(self.value.get() + 1);
+                Ok(())
+            }
+        }
+
+        let g = ReactiveGraph::new();
+        let ctx = g.context();
+        let id = CommandId::from_name("flaky.op");
+        let value = Rc::new(Cell::new(0));
+        let fail_undo = Rc::new(Cell::new(false));
+        let fail_redo = Rc::new(Cell::new(false));
+        let mut reg = CommandRegistry::new();
+
+        reg.register(
+            CommandSpec {
+                id,
+                name: String::from("flaky.op"),
+                title: String::from("Flaky Op"),
+                description: String::from("Fails transiently on undo/redo"),
+                input_schema: None,
+                category: None,
+                shortcut: None,
+                risk_tier: RiskTier::ReversibleMutation,
+                enabled: None,
+                disabled_reason: None,
+                supports_undo: true,
+            },
+            FlakyUndoHandler {
+                value: value.clone(),
+                fail_undo: fail_undo.clone(),
+                fail_redo: fail_redo.clone(),
+            },
+        )
+        .unwrap();
+
+        reg.invoke(&id, &ctx, base_ctx(InputSource::Human, None))
+            .unwrap();
+        assert_eq!(value.get(), 1);
+
+        fail_undo.set(true);
+        assert!(matches!(
+            reg.undo(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(value.get(), 1);
+
+        fail_undo.set(false);
+        assert_eq!(reg.undo(), Ok(true));
+        assert_eq!(value.get(), 0);
+
+        fail_redo.set(true);
+        assert!(matches!(
+            reg.redo(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(value.get(), 0);
+
+        fail_redo.set(false);
+        assert_eq!(reg.redo(), Ok(true));
+        assert_eq!(value.get(), 1);
+        assert_eq!(reg.redo(), Ok(false));
     }
 }

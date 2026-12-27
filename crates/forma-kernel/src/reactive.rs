@@ -1008,17 +1008,22 @@ impl Owner {
     }
 
     /// 递归释放:子 Owner 先行;节点逐个双向摘边、清载荷、槽位回收。
+    /// 图已释放时仍继续释放全部子 Owner 并清空各级 `env_slots`,最后返回首个错误。
     pub fn dispose(&self) -> Result<(), FormaError> {
         if self.core.disposed.get() {
             return Ok(());
         }
         self.core.disposed.set(true);
         let children: Vec<Rc<OwnerCell>> = self.core.children.borrow().clone();
+        let mut first_err: Option<FormaError> = None;
         for child in children {
-            Owner { core: child }.dispose()?;
+            if let Err(err) = (Owner { core: child }).dispose()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
-        let core = self.core.graph.upgrade();
-        if let Some(core) = core {
+        let result = if let Some(core) = self.core.graph.upgrade() {
             let nodes: Vec<NodeRef> = self.core.nodes.borrow_mut().drain(..).collect();
             for rc in nodes {
                 let key = rc.borrow().key;
@@ -1032,12 +1037,12 @@ impl Owner {
                 }
                 core.free_slot(key);
             }
-            self.core.env_slots.borrow_mut().clear();
             Ok(())
         } else {
-            self.core.env_slots.borrow_mut().clear();
             Err(FormaError::Disposed)
-        }
+        };
+        self.core.env_slots.borrow_mut().clear();
+        first_err.map_or(result, Err)
     }
 }
 
@@ -1499,5 +1504,35 @@ mod tests {
         b.set(50).unwrap();
         assert_eq!(m.get(&ctx).unwrap(), 50);
         assert_eq!(mc.get(), 3);
+    }
+
+    #[test]
+    fn dispose_after_graph_drop_disposes_all_children_and_clears_env_slots() {
+        let g = ReactiveGraph::new();
+        let parent = g.owner();
+        let child_a = parent.child().unwrap();
+        let child_b = parent.child().unwrap();
+        let _ = parent
+            .env()
+            .provide(&crate::env::ENV_DENSITY, crate::env::Density::Compact)
+            .unwrap();
+        let _ = child_a
+            .env()
+            .provide(&crate::env::ENV_DENSITY, crate::env::Density::Spacious)
+            .unwrap();
+        let _ = child_b
+            .env()
+            .provide(&crate::env::ENV_DENSITY, crate::env::Density::Comfortable)
+            .unwrap();
+
+        drop(g);
+
+        assert_eq!(parent.dispose(), Err(FormaError::Disposed));
+        assert!(parent.is_disposed());
+        assert!(child_a.is_disposed());
+        assert!(child_b.is_disposed());
+        assert!(parent.core.env_slots.borrow().is_empty());
+        assert!(child_a.core.env_slots.borrow().is_empty());
+        assert!(child_b.core.env_slots.borrow().is_empty());
     }
 }

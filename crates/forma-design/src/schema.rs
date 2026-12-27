@@ -488,15 +488,6 @@ fn insert_object_fields(schema: &FormSchema, obj: &mut BTreeMap<&'static str, St
     }
 }
 
-fn form_object_schema(schema: &FormSchema) -> String {
-    let mut obj = BTreeMap::new();
-    if let Some(title) = &schema.title {
-        obj.insert("title", json_string(title));
-    }
-    insert_object_fields(schema, &mut obj);
-    encode_object_static(&obj)
-}
-
 fn field_to_json_schema(field: &FieldSchema) -> String {
     let mut obj = BTreeMap::new();
     let is_array_kind = matches!(
@@ -629,7 +620,11 @@ fn field_to_json_schema(field: &FieldSchema) -> String {
             }
         }
         FieldKind::Nested(sub_schema) => {
-            return form_object_schema(sub_schema);
+            if let Some(title) = &sub_schema.title {
+                obj.insert("title", json_string(title));
+            }
+            insert_object_fields(sub_schema, &mut obj);
+            return encode_object_static(&obj);
         }
         FieldKind::Array {
             item,
@@ -1124,5 +1119,40 @@ mod tests {
         };
         assert_eq!(x1, x2);
         assert!(format!("{x1:?}").contains("<closure>"));
+    }
+
+    #[test]
+    fn nested_field_helper_emits_description_and_preserves_title() {
+        let sub = FormSchema {
+            id: "addr".into(),
+            title: Some("Address".into()),
+            fields: alloc::vec![FieldSchema::text("city", "City")],
+            cross_rules: alloc::vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "OK".into(),
+            require_confirm_phrase: None,
+        };
+        let root = FormSchema {
+            id: "order".into(),
+            title: Some("Order".into()),
+            fields: alloc::vec![FieldSchema {
+                path: "shipping".into(),
+                label: "Shipping".into(),
+                helper: Some("Shipping address".into()),
+                kind: FieldKind::Nested(sub),
+                default_value: FormValue::Object(BTreeMap::new()),
+                rules: alloc::vec![],
+                async_check_id: None,
+            }],
+            cross_rules: alloc::vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Submit".into(),
+            require_confirm_phrase: None,
+        };
+
+        let json = export_json_schema(&root);
+        assert!(json.contains("\"description\":\"Shipping address\""));
+        assert!(json.contains("\"title\":\"Address\""));
+        assert!(json.contains("\"city\":{\"type\":\"string\"}"));
     }
 }
