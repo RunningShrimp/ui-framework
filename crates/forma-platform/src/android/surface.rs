@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use forma_kernel::{FormaError, PixelBuffer, Rect};
+use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
