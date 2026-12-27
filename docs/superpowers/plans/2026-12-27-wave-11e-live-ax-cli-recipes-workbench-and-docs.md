@@ -27,7 +27,7 @@ These gaps between the spec draft and HEAD `9acf57f` govern the re-scoped tasks 
 1. **`forma-cli` command count**: `crates/forma-cli/src/lib.rs` (498 LOC; crate total 6,282 LOC) already registers **11** commands (`mcp`, `attach`, `inspect`, `audit`, `capture`, `bench`, `arch-lint`, `size-report`, `new`, `test`, `codegen-ir`), not 6. Adding `dev` and `add` yields **13** entries if top-level `forma attach` is kept for backwards compatibility with `crates/forma-cli/src/attach.rs` tests (vs 12 in `SPEC-V2-05`, which omitted top-level `attach`). Plan keeps `forma attach` as a thin client over `AttachTarget` (13 commands total) and documents the exact count.
 2. **`crates/forma-ax/src/genui.rs` (713 LOC) already exists** (no separate `a2ui.rs`): it parses A2UI/AG-UI/`ui://`, validates `TrustCatalog`, and runs `HitlLedger`, but `materialize_node` (`genui.rs:425`) calls `FrameEngine` directly instead of `UiCommandV2`/`UiCommandExecutorV2`, `MAX_GENUI_NODES` is `128` (vs spec `150`), `genui.rs:487` silently falls back to `spec.id` instead of rejecting nameless interactive controls (`EI-08`), and it lacks `allowed_props`, `allowed_commands`, `A2uiHitlRule`, `default_submit` ban (`EI-07`), and `max_jsonl_line_bytes` (64 KiB). Plan upgrades `genui.rs` in place.
 3. **`crates/forma-ax/src/live.rs` (332 LOC) already exists**: non-blocking loopback TCP `LiveAxBridge` with constant-time Bearer/Host/Origin checks and `poll_once`. Missing: `LiveAxConfig`, `#[cfg(unix)]` `0600` Unix socket, `SemanticsEvent`, `Reactor::create_async_signal` wakeup, `resources/subscribe`, and 30 Hz SSE `GET /events` (`http.rs:4-5` only builds `Connection: close` JSON replies).
-4. **`crates/forma-ax/src/server.rs` (3,867 LOC)**: `#[cfg(test)]` starts at line **`283`** (not `249` as spec cited), totaling **3,585 lines / 81 `#[test]` functions**, with 46 references to private `crate::use_cases::*` helpers (`UI_STATE_BOUNDARY`, `CaptureRequest`, `parse_rss_bytes`, etc.). Plan splits public-API tests into `crates/forma-ax/tests/server_tests.rs` and private-helper unit tests into `crates/forma-ax/src/use_cases/tests.rs` (zero deleted assertions).
+4. **`crates/forma-ax/src/server.rs` (3,867 LOC)**: `#[cfg(test)]` starts at line **`283`** (not `249` as spec cited), totaling **3,585 lines / 81 `#[test]` functions**, with **49 lines** referencing `pub(crate)` helpers (`crate::use_cases::*` such as `UI_STATE_BOUNDARY`, `CaptureRequest`, `parse_rss_bytes`, plus `crate::governance::payload_to_json` at `governance.rs:352` / `server.rs:3464`). Plan splits public-API tests into `crates/forma-ax/tests/server_tests.rs` and private-helper unit tests (including `query_telemetry_stays_within_token_budget`) into `crates/forma-ax/src/use_cases/tests.rs` (zero deleted assertions).
 5. **`crates/forma-ax/src/transport.rs` (1,257 LOC)**: `resources/list` and `resources/read` **already exist** for `forma://tree/compact`, `forma://telemetry`, `forma://audit/ergonomics`, and `ui_resources`. Missing: `forma://tree/diff`, `forma://commands`, `resources/subscribe` (`capabilities.resources.subscribe` is `false` at `transport.rs:497`), and `"boundary": "ui-state-not-instructions"` on `resources/read`.
 6. **`UiActionRegistry` callers & `CommandRegistry` location**: `crates/forma-ax/src/actions.rs` is referenced by `crates/forma-ax/src/project.rs`, `crates/forma-cli/src/mcp_serve.rs:131`, and `crates/forma-rust-dsl/examples/agent_host_demo.rs:56`. `CommandRegistry` lives at `crates/forma-kernel/src/command.rs` and already implements `invoke_with_ledger` (HITL check before `enabled`, then `HitlLedger::redeem`). Plan backs `UiActionRegistry` with `CommandRegistry` + `HitlLedger` (zero duplicate registry) and adds `CommandRegistry`-native `project_*` helpers.
 7. **Three duplicate `SignalSnapshot` definitions**: `crates/forma-runtime/src/attach.rs:9`, `crates/forma-runtime-ts/src/hot_reload.rs:13`, and `crates/forma-platform/src/macos/bridge.rs:42`. `TsRuntime::reload_script` / `snapshot_signals` / `restore_signals` already exist (`crates/forma-runtime-ts/src/bridge.rs:1002-1021`). Plan uses `hot_reload.rs`'s wire schema (`schema_version`, `scope_id`, `key`, `value_json`, `type_tag`) in `AttachProtocol` without adding a `forma-cli -> forma-runtime-ts` edge.
@@ -82,8 +82,10 @@ These gaps between the spec draft and HEAD `9acf57f` govern the re-scoped tasks 
 | Create | `recipes/index.json` + 6 starter recipe dirs | `settings-shell`, `crud-table`, `ai-chat-stream`, `auth-form`, `master-detail`, `dashboard-kpi` (each with `recipe.json`, `mod.rs`, `view.rs`, `state.rs`, `behavior_test.rs`, `SKILL.md`) |
 | Modify | `examples/forma-workbench/src/kits/` + `preview_wave8{b,c,d}.rs` + `tests/spec04_workbench.rs` | Remove migrated `admin.rs`, `agent.rs`, `iot.rs`, `settings.rs`; keep `{collab, forms, ide, media, mobile}.rs`; re-export migrated items from `recipes/` via `#[path]` (zero duplication) |
 | Modify | `examples/forma-workbench/src/addons.rs` | Upgrade `CyberpunkControlDelegate` (`PartStyleDelegate`) & `CyberpunkWorkbenchStyle::delegate()`; add `voronoi`, `apca`, `ax_tags` to `InspectorFlags` (keeping 4/6-bit decode compat) |
+| Modify | `examples/forma-workbench/src/main.rs` | Update `InspectorFlags` struct literal (`lines 228-235`); add `--export-llms <dir>` flag |
 | Modify | `examples/forma-workbench/src/catalog.rs` | Derive core widget story metadata, props, slots, parts, probes, and snippets from `forma_rust_dsl::widgets::CORE_WIDGET_META` |
-| Modify | `examples/forma-workbench/src/ui.rs` + `preview.rs` + `main.rs` | Wire live `EI-01..08` overlays (`#[cfg(not(target_arch = "wasm32"))]`), Attach inspector tab, and `--export-llms <dir>` |
+| Modify | `examples/forma-workbench/src/ui.rs` + `preview.rs` | Wire live `EI-01..08` overlays (`#[cfg(not(target_arch = "wasm32"))]`) and Attach inspector tab |
+| Modify | `examples/forma-workbench/tests/spec04_workbench.rs` | Update `InspectorFlags` literal (`lines 197-204`) and router hash assertion (`line 219`: `overlay=110111000`); add meta/overlay/export tests |
 | Modify | `AGENTS.md`, `docs/sdd/README.md`, `docs/design/COMPONENT-EXPLORER.md`, `docs/architecture/FORMAUI-ARCHITECTURE-MASTER.md` | Sync living documentation (`AGENTS.md` strictly `<= 3000` chars) |
 
 ---
@@ -135,7 +137,7 @@ Expected: FAIL — `records_for` returns `impl Iterator<Item = &'a AuditRecord>`
    ```
 2. Move all 81 `#[test]` functions from `crates/forma-ax/src/server.rs:283-3867`:
    - Tests using only public `forma_ax::*` APIs go into `crates/forma-ax/tests/server_tests.rs`.
-   - Tests touching `pub(crate)` items (`UI_STATE_BOUNDARY`, `CAPTURE_SUMMARY_MAX_ITEMS`, `CaptureRequest`, `CapturedPixels`, `capture_pixels`, `node_for_eid`, `escalate_to_human`, `parse_rss_bytes`, `snapshot_of`) go into `crates/forma-ax/src/use_cases/tests.rs`, wired via `#[cfg(test)] mod tests;` in `crates/forma-ax/src/use_cases/mod.rs`.
+   - Tests touching `pub(crate)` items (`UI_STATE_BOUNDARY`, `CAPTURE_SUMMARY_MAX_ITEMS`, `CaptureRequest`, `CapturedPixels`, `capture_pixels`, `node_for_eid`, `escalate_to_human`, `parse_rss_bytes`, `snapshot_of`, and `crate::governance::payload_to_json` at `governance.rs:352` — notably `query_telemetry_stays_within_token_budget` at `server.rs:3455-3467`) go into `crates/forma-ax/src/use_cases/tests.rs`, wired via `#[cfg(test)] mod tests;` in `crates/forma-ax/src/use_cases/mod.rs`.
    - Delete lines `283..=3867` from `crates/forma-ax/src/server.rs`; verify zero deleted tests (`81` before == sum of `#[test]` across the two new files).
 
 - [ ] **Step 4: Run tests and line-count check**
@@ -190,6 +192,7 @@ Expected: FAIL — `invoke_with_proof` / `from_commands` missing; `EI-07` is `Ex
 2. In `crates/forma-ax/src/project.rs`: extract internal `project_*(specs: &[AgentToolSpec], ...)` helpers; expose `project_*_for_commands(&CommandRegistry, ...)` and have `project_*(&UiActionRegistry, ...)` pass `registry.commands().project_agent_tools()`.
 3. In `crates/forma-ax/src/audit.rs`:
    - Change `EI-07` in `EI_STATUS_TABLE` to `EiState::Implemented` citing `CommandRegistry::invoke_with_ledger (HitlLedger::redeem), Modifier EI-07 shortcut guard, AutoForm destructive confirm, and genui A2uiHitlRule`.
+   - Update the stale test assertion message at `crates/forma-ax/src/audit.rs:658-659` from `"EI-06/07 必须标 exempted"` to `"EI-06 必须标 exempted"`, and explicitly assert the `EI-07` JSON entry has `"state":"implemented"`.
    - At the end of `audit_with` (after EI-04), iterate `engine.gestures_missing_a11y_fallback()` and push `ErgonomicsViolation { invariant: "EI-08", node, message: "Gesture binding lacks GestureA11yFallback keyboard/action alternative".to_owned() }`.
 4. Note in `crates/forma-ax/src/use_cases/mutate.rs:410-445`: keep HITL suspension path intact (`requires_hitl()` requests approval via `ctx.hitl.request_approval(action)`).
 
@@ -241,9 +244,9 @@ Expected: FAIL — `A2uiCompiler`, `A2uiHitlRule`, `EI-08` strict rejection, and
 2. Extend `TrustCatalog` with `allowed_props: BTreeMap<GenUiComponentKind, BTreeSet<String>>`, `allowed_commands: Option<BTreeSet<String>>`, `hitl_rules: Vec<A2uiHitlRule>`, `max_jsonl_line_bytes: usize`; provide `TrustCatalog::default()` preserving existing constructors (`with_allowed`) and add `with_allowed_commands` / `with_hitl_rules`.
 3. Harden `reject_script_payload` to reject `<script`, `<iframe`, `javascript:`, `data:text/html`, and inline `on*=` HTML event handlers (case-insensitive).
 4. Remove the `spec.id.as_str()` fallback for interactive controls (`Button`, `Input`, `Checkbox`); fail closed with `FormaError::CapabilityDenied` (`EI-08`) when both `label` and `text` are empty.
-5. Add `compile_surface_to_ir(surface: &GenUiSurface, catalog: &TrustCatalog, start_id: u32) -> Result<A2uiCompileOutput, FormaError>` emitting `UiCommandV2::{CreateNode, SetModifiers, SetText, InsertChild, Commit}` (mapping `GenUiComponentKind` → `NodeKindV2` and `ModifierOp::{Direction, Padding, Gap, MinSize, Background, AxRole, AxName, AxStates, ActionIntent, AgentAction}`), enforcing `A2uiHitlRule` (never downgrading `RiskTier`, stripping `default_submit` and emitting `"EI07_HITL_GATED"` diagnostic).
+5. Add `compile_surface_to_ir(surface: &GenUiSurface, catalog: &TrustCatalog, start_id: u32) -> Result<A2uiCompileOutput, FormaError>` emitting `UiCommandV2::{CreateNode, SetModifiers, SetText, InsertChild, Commit}` using manual `serde_json::Value` parsing (**do NOT add `serde` to `forma-ax`**, since `crates/forma-cli/src/arch_lint.rs:42-46` locks `forma-ax` to `serde_json` only). Map all 10 `GenUiComponentKind` variants onto the 7-variant `NodeKindV2`: `Column`/`Row`/`Card`/`Divider` → `NodeKindV2::View`; `Text`/`Badge`/`Status` → `NodeKindV2::Text` (emitting `ModifierOp::AxRole(Role::Status)` for `Status` and `ModifierOp::AxRole(Role::Text)` for `Text`/`Badge`); `Button` → `NodeKindV2::Button`; `Input` → `NodeKindV2::Input`; `Checkbox` → `NodeKindV2::Checkbox` (`NodeKindV2::Radio` and `NodeKindV2::Overlay` remain unused for baseline A2UI kinds). Emit `ModifierOp::{Direction, Padding, Gap, MinSize, Background, AxRole, AxName, AxStates, ActionIntent, AgentAction}` and enforce `A2uiHitlRule` (never downgrading `RiskTier`, stripping `default_submit` and emitting `"EI07_HITL_GATED"` diagnostic).
 6. Implement `A2uiCompiler::compile_line` supporting A2UI 1.0 `createSurface`, `updateComponents`, `updateDataModel`, `deleteSurface` plus `drop_surface(&mut self, surface_id: &str)`, enforcing `max_jsonl_line_bytes` and per-surface bounded node count.
-7. Rewrite `render_genui_surface` to call `compile_surface_to_ir`, execute via `UiCommandExecutorV2::new().apply_batch(engine, &out.commands)`, call `engine.tick(graph, root)?`, and run `audit(engine)`. Delete `materialize_node`.
+7. Rewrite `render_genui_surface` to call `compile_surface_to_ir`, create `let mut exec = UiCommandExecutorV2::new();`, call `let root_cmd = exec.apply_batch(engine, &out.commands)?;` (`apply_batch` returns `Result<CommandNodeId, FormaError>`, not `NodeId`), resolve `NodeId` handles via `exec.node_id(cmd_id)` (`crates/forma-runtime/src/ir_v2.rs:2268`) to populate `GenUiRenderOutcome::root` and each `GenUiBoundAction::node`, call `engine.tick(graph, root)?`, and run `audit(engine)`. Delete `materialize_node`.
 
 - [ ] **Step 4: Run tests and confirm zero direct `materialize_node` remains**
 
@@ -326,8 +329,8 @@ git commit -m "feat(forma-ax): add voronoi, focus_order, and ax_tags non-mutatin
 - Produces:
   - `http.rs`: `pub fn sse_headers() -> Vec<u8>`, `pub fn sse_frame(event: &str, data: &str) -> Vec<u8>`
   - `transport.rs`: `resources/list` adds `forma://tree/diff` and `forma://commands`; `resources/read` includes `"boundary": "ui-state-not-instructions"`; `resources/subscribe` and `resources/unsubscribe` supported; `initialize` reports `"resources": { "subscribe": true, "listChanged": false }`
-  - `live.rs`: `pub const SSE_MIN_INTERVAL_NS: u64 = 33_333_333;` (30 Hz cap), `pub struct LiveAxConfig`, `pub struct SemanticsEvent`, `LiveAxBridge::from_config(cfg: LiveAxConfig) -> Result<Self, FormaError>`, `LiveAxBridge::with_async_signal(self, signal: AsyncSignal) -> Self`, `LiveAxBridge::emit_semantics_if_changed(&mut self, engine: &FrameEngine, frame_seq: u64, now_ns: u64) -> Option<SemanticsEvent>`, `LiveAxBridge::unix_socket_path(&self) -> Option<PathBuf>`, `pub fn validate_unix_socket_mode(path: &Path) -> Result<(), FormaError>` (`#[cfg(unix)]`, rejects group/other bits `mode & 0o077 != 0`)
-  - Keep existing `LiveAxBridge::bind(addr, bearer_token, profile)` intact so `crates/forma-cli/src/attach.rs` continues passing while migrating!
+  - `live.rs`: `pub const SSE_MIN_INTERVAL_NS: u64 = 33_333_333;` (30 Hz cap), `pub struct LiveAxConfig`, `pub struct SemanticsEvent`, `LiveAxBridge::from_config(cfg: LiveAxConfig) -> Result<Self, FormaError>`, `LiveAxBridge::with_async_signal(self, signal: AsyncSignal) -> Self`, `LiveAxBridge::emit_semantics_if_changed(&mut self, engine: &FrameEngine, frame_seq: u64, now_ns: u64) -> Option<SemanticsEvent>`, `LiveAxBridge::tcp_addr(&self) -> Option<SocketAddr>`, `LiveAxBridge::unix_socket_path(&self) -> Option<PathBuf>`, `pub fn validate_unix_socket_mode(path: &Path) -> Result<(), FormaError>` (`#[cfg(unix)]`, rejects group/other bits `mode & 0o077 != 0`)
+  - Keep existing `LiveAxBridge::bind(addr, bearer_token, profile)` and `local_addr(&self) -> SocketAddr` intact for TCP callers (`crates/forma-cli/src/attach.rs`); document that for Unix-only `LiveAxConfig` instances (no TCP listener), callers should use `tcp_addr() -> Option<SocketAddr>` + `unix_socket_path() -> Option<PathBuf>` rather than `local_addr()` (which is only valid when TCP is bound).
 
 - [ ] **Step 1: Write failing tests covering Review Focus #3 (SSE, `resources/subscribe`, `0600` Unix socket, 30 Hz coalesce)**
 
@@ -357,7 +360,7 @@ Expected: FAIL — missing helpers, `subscribe: false`, no Unix socket or SSE ro
    - Enforce `validate_unix_socket_mode` on `#[cfg(unix)]` (`mode & 0o077 == 0`); set `0o700` on created parent dir if needed and `0o600` on socket file before serving; remove stale socket file only if owned and unused.
    - Maintain a bounded list of active non-blocking SSE client streams (`MAX_SSE_CLIENTS = 8`) authenticated via `check_host` + `check_origin` + `check_bearer` on `GET /events`.
    - Track `projector: CompactProjector`, `semantics_gen: u64`, `last_sse_emit_ns: Option<u64>` inside `LiveAxBridge`. `emit_semantics_if_changed` snapshots `engine`, emits only when `diff` is non-empty AND `now_ns.saturating_sub(last) >= SSE_MIN_INTERVAL_NS`, updates `server.set_last_diff(...)`, and broadcasts `sse_frame("semantics_diff", json)` to live SSE clients (dropping broken pipes).
-   - Provide `poll_wakeup(&mut self)` (peeks/accepts readiness non-blockingly and calls `AsyncSignal::fire()` — zero `AxContext<'a>` stored!).
+   - Provide `poll_wakeup(&mut self)` (peeks/accepts readiness non-blockingly and calls `AsyncSignal::send()` — verified at `crates/forma-runtime/src/reactor/waiter.rs:248`; zero `AxContext<'a>` stored!).
 
 - [ ] **Step 4: Run tests**
 
@@ -432,7 +435,7 @@ git commit -m "feat(forma-design): upgrade StylePackage::delegate to PartStyleDe
   - `pub enum AttachTarget { UnixSocket { path: PathBuf, token: Option<String> }, LoopbackTcp { addr: String, token_env: String }, HeadlessDriver { binary: PathBuf, args: Vec<String> }, Story { id: String, driver: Option<PathBuf> } }`
   - `pub fn parse_target_args(args: &[String]) -> Result<AttachTarget, CliError>` (handles `--attach unix://<path> | tcp://<host:port>`, `--bin <path>`, `--story <id>`, `--token-env <VAR>`)
   - `pub fn send_protocol_op(target: &AttachTarget, op: &str, params: Value) -> Result<Value, CliError>` (NDJSON v1 envelope, 1 MiB cap, `0600` Unix check, loopback + Bearer check, `EXIT_SECURITY=6` on non-loopback / bad perms, `EXIT_AUTH=4` on empty/missing token)
-  - `pub fn send_protocol_batch` / `SignalSnapshotWire` matching `forma-runtime-ts/src/hot_reload.rs` (`schema_version`, `entries: Vec<SignalEntryWire>`)
+  - `pub fn send_protocol_batch` / `SignalSnapshotWire` + `SignalEntryWire` matching `crates/forma-runtime-ts/src/hot_reload.rs:13-71` (`schema_version`, `entries: Vec<SignalEntryWire>`, mirroring `deserialize_scope_id` so numeric `scope_id`s emitted by `forma.js` deserialize identically to string `scope_id`s)
   - **Removed**: `SceneKind::{Demo, List}`, `build_demo_scene`, `build_list_scene`, fake `engine.set_ax_states(item, AxStates::CHECKED)` in `inspect.rs:241`, per-POST `run_session()` rebuild bug in `mcp_serve.rs:236`
   - **Retained**: top-level `forma attach` command delegating through `AttachTarget::LoopbackTcp`
 
@@ -451,9 +454,9 @@ Expected: FAIL — `AttachTarget` missing, `mcp_serve` still rebuilds engine per
 
 - [ ] **Step 3: Implement `AttachTarget`, persistent HTTP MCP + SSE, and delete `SceneKind`**
 
-1. `crates/forma-cli/src/attach.rs`: add `AttachTarget`, `parse_target_args`, `send_protocol_op`, `SignalSnapshotWire`, `SignalEntryWire`. Keep `AttachConfig`/`run` working for top-level `forma attach`.
+1. `crates/forma-cli/src/attach.rs`: add `AttachTarget`, `parse_target_args`, `send_protocol_op`, `SignalSnapshotWire`, `SignalEntryWire` (with `deserialize_scope_id` accepting string, `u64`, and `i64`, mirroring `crates/forma-runtime-ts/src/hot_reload.rs:54-71`). Keep `AttachConfig`/`run` working for top-level `forma attach`.
 2. `crates/forma-cli/src/mcp_serve.rs`:
-   - Hold a single persistent `Mutex<LiveMcpSession>` (`graph`, `engine`, `root`, `hitl`, `actions: UiActionRegistry`, `session: GovernedSession`) shared across all HTTP requests in `run_http` (fixes `mcp_serve.rs:236`!).
+   - `LiveMcpSession` (`graph`, `engine`, `root`, `hitl`, `actions: UiActionRegistry`, `session: GovernedSession`) is **`!Send`/`!Sync`** (`ReactiveGraph` holds `Rc`, `ActionHandler` is `Rc<RefCell<...>>`, `CommandRegistry` holds non-`Send` `Box<dyn CommandHandler>`). Do **NOT** wrap it in `Arc<Mutex<...>>` for `thread::spawn`! Pin `LiveMcpSession` to a **single dedicated owner thread** consuming typed requests over `std::sync::mpsc::Sender<McpRequest>` (each carrying a `std::sync::mpsc::SyncSender<Result<String, CliError>>` one-shot reply channel, or use a single-threaded non-blocking accept/poll loop matching `LiveAxBridge`), while I/O threads only perform socket read/write, HTTP parsing, Bearer/Host/Origin guards, and SSE byte flushing (fixes `mcp_serve.rs:236`!).
    - Support `--attach` (proxies/bridges to `AttachTarget`), `--bin` (spawns headless driver speaking `AttachProtocol` over stdio/temp `0600` socket), or `--story <id>` (builds story scene inside persistent session).
    - Add `GET /events` SSE handler using `forma_ax::http::{check_bearer, check_host, check_origin, sse_headers, sse_frame}` flushing diffs when semantics change.
    - Check `addr.ip().is_loopback()` **before** binding (or reject with `EXIT_USAGE (2)`).
@@ -535,7 +538,7 @@ git commit -m "feat(forma-cli): add scaffold templates/DTCG stub and forma test 
 **Interfaces:**
 - Consumes: `serde` / `serde_json` (existing deps only), `forma_design::{IconId, IconRegistry, load_dtcg_json, pack_spec}`, `crate::attach::{AttachTarget, SignalSnapshotWire, send_protocol_op}`, `crate::audit`
 - Produces:
-  - `recipe.rs`: `RECIPE_SCHEMA_VERSION = 1`, `RecipeManifest`, `RecipeHeader`, `RecipeDeps`, `RecipeFile`, `RecipeFileKind`, `RecipeAuditConfig`, `RecipeInstallOptions`, `RecipeInstallReport`, `parse_icon_id(&str) -> Option<IconId>` (covering all 25 `IconId::BUILTINS`), `install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport, CliError>`
+  - `recipe.rs`: `RECIPE_SCHEMA_VERSION = 1`, `RecipeManifest`, `RecipeHeader`, `RecipeDeps`, `RecipeFile`, `RecipeFileKind`, `RecipeAuditConfig`, `RecipeInstallOptions { ..., audit_target: Option<AttachTarget>, verify_audit: bool }`, `RecipeInstallReport`, `parse_icon_id(&str) -> Option<IconId>` (covering all 25 `IconId::BUILTINS`), `install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport, CliError>`
   - `dev.rs`: `DevConfig { watch_dirs: Vec<PathBuf>, attach: Option<AttachTarget>, attach_port: Option<u16>, mcp: bool, workbench: bool, poll_interval_ms: u64, export_llms: Option<PathBuf> }`, `MtimeSnapshot`, `FileChange { path: PathBuf, kind: ChangeKind }` (`TsScript | Tokens | RustSource`), `poll_changes(prev: &mut MtimeSnapshot, dirs: &[PathBuf]) -> Vec<FileChange>`, `reload_ts_via_attach(target: &AttachTarget, script_path: &Path) -> Result<ReloadSummary, CliError>`
   - `COMMANDS` in `crates/forma-cli/src/lib.rs`: 13 entries (`mcp`, `attach`, `inspect`, `audit`, `capture`, `bench`, `arch-lint`, `size-report`, `new`, `dev`, `add`, `test`, `codegen-ir`)
 
@@ -544,7 +547,7 @@ git commit -m "feat(forma-cli): add scaffold templates/DTCG stub and forma test 
 In `crates/forma-cli/src/recipe.rs`:
 - `recipe_rejects_path_traversal_absolute_and_symlink_escape`: test `recipe_id = "../escape"`, `file.dest = "../outside.rs"`, `file.src = "/etc/passwd"`, and (`#[cfg(unix)]`) symlink inside `target_root/src/features` pointing to `/tmp/outside`; assert all return `EXIT_SECURITY (6)` and write **0** files.
 - `recipe_missing_token_or_icon_exits_gate_without_writing`: recipe declaring `"color.nonexistent"` or icon `"nonexistent-icon"` returns `EXIT_GATE (1)` naming the exact missing key and writes 0 files.
-- `recipe_install_copies_files_substitutes_slice_and_runs_audit`: valid temp recipe with `{{SLICE}}` placeholder installs into `src/features/orders/`, `tests/`, `.forma/llms-cache/recipes/<id>/SKILL.md`; `Cargo.toml` unchanged; collision without `--overwrite` exits `EXIT_IO (3)`; `--dry-run` writes 0 files; JSON report matches `RecipeInstallReport`.
+- `recipe_install_copies_files_substitutes_slice_and_runs_audit`: valid temp recipe with `{{SLICE}}` placeholder (in `recipe.json` / `SKILL.md` / comments only — valid Rust syntax in `.rs` files!) installs into `src/features/orders/`, `tests/`, `.forma/llms-cache/recipes/<id>/SKILL.md`; `Cargo.toml` unchanged; collision without `--overwrite` exits `EXIT_IO (3)`; `--dry-run` writes 0 files; when `audit_target` is `None`, report records `audit_ran: false` with an explicit diagnostic note (never fabricating `audit_violations: 0`); when `audit_target` points to an explicit loopback `LiveAxBridge` test host, `verify_audit: true` calls `audit` over `AttachProtocol` and records `audit_ran: true, audit_violations: 0`.
 
 In `crates/forma-cli/src/dev.rs`:
 - `mtime_watcher_detects_ts_token_and_rust_changes_without_deps`: create temp `.ts`, `.dtcg.json`, and `.rs` files, take initial snapshot, modify each with bumped mtime, assert `poll_changes` classifies `TsScript`, `Tokens`, and `RustSource` accurately.
@@ -560,7 +563,7 @@ Expected: FAIL — `recipe.rs` and `dev.rs` not yet created/registered.
 1. `crates/forma-cli/src/recipe.rs`:
    - Canonicalize `target_root` and catalog dir; reject any `..`, `Component::RootDir`, `Component::Prefix`, or symlink resolving outside `target_root` with `EXIT_SECURITY (6)`.
    - Validate `schema_version == 1`. Validate `deps.icons` via `parse_icon_id` (25 `IconId::BUILTINS` kebab-case slugs); validate `deps.tokens` against `target_root/tokens.dtcg.json` (if present) or `forma_design::pack_spec("default")`; validate `deps.tier1_primitives` / `deps.tier2_widgets` against known allowlist. Missing deps → `EXIT_GATE (1)` with zero writes.
-   - Replace `{{SLICE}}` with sanitized Rust identifier (`-` → `_`). Run post-install `forma audit` unless `--no-verify`.
+   - Replace `{{SLICE}}` only inside `recipe.json`, `SKILL.md`, and comments (never bare Rust tokens in `mod.rs`/`view.rs`/`state.rs`). For post-install audit when `verify_audit == true`: if `audit_target` is `Some(target)`, invoke `audit` over `AttachProtocol` and propagate violations as `EXIT_GATE (1)`; if `audit_target` is `None`, return `audit_ran: false` with an explicit note naming `--attach` (never run a hidden demo scene or report fake `audit_violations: 0`).
 2. `crates/forma-cli/src/dev.rs`:
    - Zero-dep recursive mtime polling (`std::fs::metadata().modified()`, default `200 ms`).
    - `TsScript` / `Tokens` change → `hot_reload.snapshot_signals` → `hot_reload.reload` (keeps previous healthy frame on error and logs diagnostic, never exits loop).
@@ -593,7 +596,7 @@ git commit -m "feat(forma-cli): add zero-new-dep forma add (recipe.json) and for
 - Create: `recipes/auth-form/{recipe.json,mod.rs,view.rs,state.rs,behavior_test.rs,SKILL.md}` (new: `FieldSchema` + `AutoForm` + password toggle + MFA/OTP)
 - Create: `recipes/master-detail/{recipe.json,mod.rs,view.rs,state.rs,behavior_test.rs,SKILL.md}` (new: `SplitPane` collapsing to stack at `Compact`)
 - Delete: `examples/forma-workbench/src/kits/{admin.rs,agent.rs,iot.rs,settings.rs}`
-- Modify: `examples/forma-workbench/src/kits/mod.rs` (keep `{collab, forms, ide, media, mobile}.rs`; mount migrated 4 recipes cleanly via `#[path = "../../../../recipes/.../mod.rs"]` or thin re-export so `preview_wave8{b,c,d}.rs` and `tests/spec04_workbench.rs:830` compile with zero duplicated code!)
+- Modify: `examples/forma-workbench/src/kits/mod.rs` (remove `pub mod {admin,agent,iot,settings}` and deleted files; keep `{collab, forms, ide, media, mobile}.rs`; mount migrated 4 recipes via private `#[path = "../../../../recipes/.../mod.rs"] mod ...;` plus explicit `pub use` re-exports so `preview_wave8{b,c,d}.rs` and `tests/spec04_workbench.rs:830` compile with zero duplicated code!)
 
 **Interfaces:**
 - Consumes: `forma_design::schema::{FieldSchema, FormSchema}`, `forma_rust_dsl::widgets::*`, `crates/forma-cli/src/recipe.rs` (`RecipeManifest`, `install_recipe`)
@@ -603,7 +606,8 @@ git commit -m "feat(forma-cli): add zero-new-dep forma add (recipe.json) and for
 
 Add test `starter_recipes_catalog_validates_and_installs_cleanly` in `crates/forma-cli/src/recipe.rs`:
 - Read `../../recipes/index.json` relative to `CARGO_MANIFEST_DIR`; assert exactly 6 entries: `settings-shell`, `crud-table`, `ai-chat-stream`, `auth-form`, `master-detail`, `dashboard-kpi`.
-- For each entry, run `install_recipe` with `target_root = temp_dir`, `catalog_dir = Some(repo_root.join("recipes"))`, `verify_audit = true`; assert `missing_tokens.is_empty()`, `missing_icons.is_empty()`, `audit_violations == 0`, and `Cargo.toml` is untouched.
+- For each entry, run `install_recipe` with `target_root = temp_dir`, `catalog_dir = Some(repo_root.join("recipes"))`, `audit_target = None`, `verify_audit = false`; assert `missing_tokens.is_empty()`, `missing_icons.is_empty()`, `!audit_ran`, and `Cargo.toml` is untouched.
+- Verify the migrated `hitl_approval_card_blocks_agent_allows_human` test (`examples/forma-workbench/src/kits/agent.rs:701-702`) lives in `recipes/ai-chat-stream/behavior_test.rs` and is wired into `cargo test -p forma-workbench` so it keeps running automatically.
 
 - [ ] **Step 2: Run test to verify it fails**
 
@@ -613,9 +617,9 @@ Expected: FAIL — `recipes/index.json` does not exist yet.
 - [ ] **Step 3: Create `recipes/` catalog and migrate the 4 kits from `examples/forma-workbench/src/kits/`**
 
 1. Create `recipes/index.json` listing all 6 starter recipes with `{ id, version, category, summary }`.
-2. Ensure every `recipes/<id>/` module uses relative `pub mod view; pub mod state;` imports only (zero `crate::` references!) so files compile identically both when ejected into `src/features/<slice>/` and when included by `examples/forma-workbench/src/kits/mod.rs` via `#[path]`.
-3. Every `recipe.json` specifies `schema_version: 1`, real `IconId::BUILTINS` names, real semantic token keys, valid `files` (`mod.rs`, `view.rs`, `state.rs`, `behavior_test.rs` → `tests/<slice>_behavior.rs`, `SKILL.md` → `.forma/llms-cache/recipes/<id>/SKILL.md`), and `audit.verify_dlps`.
-4. Delete `examples/forma-workbench/src/kits/{admin,agent,iot,settings}.rs`; re-export migrated types from `kits/mod.rs` (`#[path = "../../../../recipes/ai-chat-stream/mod.rs"] mod ai_chat_stream_recipe; pub use ai_chat_stream_recipe::*;` etc.). Verify `crates/forma-cli/src/arch_lint.rs` passes cleanly and root `Cargo.toml` is untouched.
+2. Ensure every `recipes/<id>/` module uses relative `pub mod view; pub mod state;` imports only (zero `crate::` references!), and restrict `{{SLICE}}` placeholders strictly to `recipe.json`, `SKILL.md`, and comments (never bare Rust tokens inside `mod.rs`/`view.rs`/`state.rs`) so files compile identically both when ejected into `src/features/<slice>/` and when mounted by `examples/forma-workbench/src/kits/mod.rs` via `#[path]`.
+3. Every `recipe.json` specifies `schema_version: 1`, real `IconId::BUILTINS` names, real semantic token keys, valid `files` (`mod.rs`, `view.rs`, `state.rs`, `behavior_test.rs` → `tests/<slice>_behavior.rs`, `SKILL.md` → `.forma/llms-cache/recipes/<id>/SKILL.md`), and `audit.verify_dlps`. Move `hitl_approval_card_blocks_agent_allows_human` (`examples/forma-workbench/src/kits/agent.rs:701-702`) into `recipes/ai-chat-stream/behavior_test.rs` and include it under `#[cfg(test)]` in `recipes/ai-chat-stream/mod.rs` (or `spec04_workbench.rs`) so `cargo test -p forma-workbench` executes it.
+4. Delete `examples/forma-workbench/src/kits/{admin,agent,iot,settings}.rs` and remove `pub mod admin; pub mod agent; pub mod iot; pub mod settings;` from `kits/mod.rs`; mount the 4 migrated recipes via private `#[path = "../../../../recipes/<id>/mod.rs"] mod <ident>;` blocks with explicit `pub use` re-exports of existing public types (`StatCard`, `HitlApprovalCard`, `SettingsRow`, `AlarmBanner`, etc.) so all existing `kits::*` imports keep compiling with zero duplicated code. Verify `crates/forma-cli/src/arch_lint.rs` passes cleanly and root `Cargo.toml` is untouched.
 
 - [ ] **Step 4: Run tests across `forma-cli` and `forma-workbench`**
 
@@ -635,12 +639,12 @@ git commit -m "feat(recipes): migrate 4 workbench kits and add 6 ejectable Tier-
 
 **Files:**
 - Modify: `examples/forma-workbench/src/addons.rs` (extend `InspectorFlags` with `voronoi`, `apca`, `ax_tags`; keep legacy 4-bit/6-bit `decode()` compatibility)
+- Modify: `examples/forma-workbench/src/main.rs` (update `InspectorFlags` struct literal at `lines 228-235`; add `--export-llms <dir>` writing `llms-api.md` + `components/<id>/SKILL.md` from `CORE_WIDGET_META`)
 - Modify: `examples/forma-workbench/src/catalog.rs` (derive core widget story entries, snippets, props/slots/parts/probes from `forma_rust_dsl::widgets::CORE_WIDGET_META`)
 - Modify: `examples/forma-workbench/src/preview.rs` (render non-mutating post-frame `EI-01..08` overlays using `forma_ax::overlay` under `#[cfg(not(target_arch = "wasm32"))]`)
 - Modify: `examples/forma-workbench/src/ui.rs` (expose overlay toggles + 300% font-scale preset + Attach inspector tab calling `AttachProtocol` loopback endpoint)
-- Modify: `examples/forma-workbench/src/main.rs` (add `--export-llms <dir>` writing `llms-api.md` + `components/<id>/SKILL.md` from `CORE_WIDGET_META`)
 - Modify: `examples/forma-workbench/src/lib.rs` (re-export `export_llms_cache`)
-- Modify: `examples/forma-workbench/tests/spec04_workbench.rs`
+- Modify: `examples/forma-workbench/tests/spec04_workbench.rs` (update `InspectorFlags` struct literal at `lines 197-204` and router hash assertion at `line 219` to `"overlay=110111000"`)
 
 **Interfaces:**
 - Consumes: `forma_rust_dsl::widgets::CORE_WIDGET_META`, `forma_design::meta::ComponentMeta`, `forma_ax::overlay::{paint_voronoi_overlay, paint_focus_order_overlay, paint_ax_tags_overlay}` (`#[cfg(not(target_arch = "wasm32"))]`), `forma_design::dlp::pack_spec`
@@ -663,7 +667,7 @@ Expected: FAIL — `voronoi`/`apca`/`ax_tags` missing, `CORE_WIDGET_META` not wi
 
 - [ ] **Step 3: Implement Live DX Workbench upgrades**
 
-1. `examples/forma-workbench/src/addons.rs`: add `voronoi`, `apca`, `ax_tags` to `InspectorFlags`; update `encode()` (9 bits) and `decode()` (4/6/9-bit safe).
+1. `examples/forma-workbench/src/addons.rs`: add `voronoi`, `apca`, `ax_tags` to `InspectorFlags`; update `encode()` (9 bits) and `decode()` (4/6/9-bit safe). Update the two existing struct literals at `examples/forma-workbench/src/main.rs:228-235` and `examples/forma-workbench/tests/spec04_workbench.rs:197-204` (`voronoi: false, apca: false, ax_tags: false` or `..InspectorFlags::default()`), and update `examples/forma-workbench/tests/spec04_workbench.rs:219` hash assertion from `"overlay=110111"` to exact `"overlay=110111000"`.
 2. `examples/forma-workbench/src/catalog.rs`: build core widget story metadata (`source_snippet`, `knobs`, tags) directly from `CORE_WIDGET_META` via a small `entry_from_meta(meta: &ComponentMeta) -> UseCaseEntry` helper (eliminating duplicated snippets/knobs for those 7 core widgets).
 3. `examples/forma-workbench/src/preview.rs`: gate overlay pixel pass with `#[cfg(not(target_arch = "wasm32"))]` calling `forma_ax::overlay::{paint_voronoi_overlay, paint_focus_order_overlay, paint_ax_tags_overlay}` on the readback `PixelBuffer` copy (never mutating the underlying scene frame).
 4. `examples/forma-workbench/src/ui.rs`: add overlay toggle chips (`Voronoi`, `APCA`, `@eN`), `300%` text-scale quick preset alongside existing `0.8..3.0` clamp, and a lightweight `Attach` inspector tab storing `(endpoint, status, last_snapshot)` (`#[cfg(not(target_arch = "wasm32"))]`).
