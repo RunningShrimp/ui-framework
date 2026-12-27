@@ -32,11 +32,11 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(target_os = "linux", target_env = 
 mod stub {
     use std::time::Duration;
 
-    use forma_kernel::{FormaError, PixelBuffer};
+    use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueWindowHandle, PlatformCapabilities, PresentTarget, ShellEvent, Surface, WindowId,
-        WindowSpec, capability_denied,
+        OpaqueWindowHandle, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
+        ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
     };
 
     use crate::harmonyos::framebuffer::HarmonyFormFactor;
@@ -121,7 +121,11 @@ mod stub {
             None
         }
 
-        fn present(&mut self, _window: WindowId, _frame: &PixelBuffer) -> Result<(), FormaError> {
+        fn present_frame(
+            &mut self,
+            _window: WindowId,
+            _frame: PresentFrame,
+        ) -> Result<PresentOutcome, FormaError> {
             Err(capability_denied(EXT, REASON))
         }
     }
@@ -138,7 +142,9 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{OpaqueWindowHandle, PresentTarget, Surface, WindowId, WindowSpec};
+        use forma_runtime::{
+            OpaqueWindowHandle, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
+        };
 
         let mut s = crate::harmonyos::HarmonyosSurface::new();
         assert!(s.capabilities().is_empty());
@@ -169,7 +175,13 @@ mod tests {
             rgba: vec![0; 4],
         };
         assert!(matches!(
-            s.present(WindowId(1), &buf),
+            s.present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(buf),
+                    damage: Vec::new(),
+                },
+            ),
             Err(FormaError::CapabilityDenied { .. })
         ));
     }

@@ -6,8 +6,8 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, OpaqueBufferHandle, OpaqueLayerHandle, PlatformCapabilities, PresentTarget,
-    ShellEvent, Surface, WindowId, WindowSpec,
+    BaseWindowTable, OpaqueBufferHandle, OpaqueLayerHandle, PlatformCapabilities, PresentFrame,
+    PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
 };
 
 use crate::ios::ffi;
@@ -229,7 +229,20 @@ impl PresentTarget for IosSurface {
         self.windows.size(window)
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let pixels = match frame {
+            PresentFrame::CpuPixels { pixels, .. } => pixels,
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.ios".to_owned(),
+                    reason: "IosSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         if !self.windows.get(window).is_some_and(|w| w.open) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("iOS 窗口 {window:?} 未打开或已关闭"),
@@ -240,12 +253,12 @@ impl PresentTarget for IosSurface {
                 reason: format!("iOS 单缓冲目标不匹配窗口 {window:?}"),
             });
         }
-        if frame.width != self.buffer_width || frame.height != self.buffer_height {
-            self.ensure_buffer(frame.width, frame.height)?;
+        if pixels.width != self.buffer_width || pixels.height != self.buffer_height {
+            self.ensure_buffer(pixels.width, pixels.height)?;
         }
         self.bgra.clear();
-        self.bgra.reserve(frame.rgba.len());
-        for px in frame.rgba.as_chunks::<4>().0 {
+        self.bgra.reserve(pixels.rgba.len());
+        for px in pixels.rgba.as_chunks::<4>().0 {
             self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
         }
         let buf = self
@@ -254,6 +267,7 @@ impl PresentTarget for IosSurface {
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: "CVPixelBuffer 未初始化".to_owned(),
             })?;
-        buf.blit_bgra(&self.bgra, frame.width, frame.height)
+        buf.blit_bgra(&self.bgra, pixels.width, pixels.height)?;
+        Ok(PresentOutcome::PresentedFull)
     }
 }

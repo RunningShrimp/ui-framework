@@ -23,7 +23,7 @@ use forma_platform::android::{
     AndroidSurface, LifecycleAction, POLL_INTERVAL, WindowLifecycleState,
 };
 use forma_runtime::native::{NativeEvent, input_event};
-use forma_runtime::{EngineInput, PresentTarget, Surface, WindowId, WindowSpec};
+use forma_runtime::{EngineInput, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
 /// Logical window id used by the E2E host (matches `surface.open` returning 1).
@@ -317,7 +317,13 @@ unsafe fn run_host(app: *mut AndroidApp) -> Result<(), FormaError> {
             let sig = StateSignature::from_app(&host.app);
             let changed = sig != host.last_signature;
             let frame = host.app.render_frame()?;
-            host.surface.present(host.window_id, &frame)?;
+            host.surface.present_frame(
+                host.window_id,
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            )?;
             host.last_present = Instant::now();
             if changed {
                 host.last_signature = sig;
@@ -325,7 +331,13 @@ unsafe fn run_host(app: *mut AndroidApp) -> Result<(), FormaError> {
             }
         } else if host.last_present.elapsed() >= HEARTBEAT_PRESENT_INTERVAL {
             let frame = host.app.render_frame()?;
-            host.surface.present(host.window_id, &frame)?;
+            host.surface.present_frame(
+                host.window_id,
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            )?;
             host.last_present = Instant::now();
         }
         if host.started.elapsed() > E2E_DURATION {
@@ -375,7 +387,13 @@ fn boot(window: *mut ffi::ANativeWindow) -> Result<HostState, FormaError> {
         safe_area,
     )?;
     let frame = app.render_frame()?;
-    surface.present(window_id, &frame)?;
+    surface.present_frame(
+        window_id,
+        PresentFrame::CpuPixels {
+            pixels: std::sync::Arc::new(frame),
+            damage: Vec::new(),
+        },
+    )?;
 
     let last_signature = StateSignature::from_app(&app);
     let now = Instant::now();

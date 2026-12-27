@@ -10,7 +10,8 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    WindowId, WindowSpec,
 };
 
 use crate::win32::ffi;
@@ -239,18 +240,32 @@ impl PresentTarget for Win32Surface {
         })
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let pixels = match frame {
+            PresentFrame::CpuPixels { pixels, .. } => pixels,
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.win32".to_owned(),
+                    reason: "Win32Surface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         let Some(target) = self.windows.get(&window.0).filter(|w| w.open) else {
             return Err(FormaError::InvalidOperation {
                 reason: format!("Win32 窗口 {window:?} 未打开或已关闭"),
             });
         };
         self.bgra.clear();
-        self.bgra.reserve(frame.rgba.len());
-        for px in frame.rgba.as_chunks::<4>().0 {
+        self.bgra.reserve(pixels.rgba.len());
+        for px in pixels.rgba.as_chunks::<4>().0 {
             self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
         }
-        ffi::present_bgra(target.hwnd, &self.bgra, frame.width, frame.height)
-            .map_err(|reason| FormaError::InvalidOperation { reason })
+        ffi::present_bgra(target.hwnd, &self.bgra, pixels.width, pixels.height)
+            .map_err(|reason| FormaError::InvalidOperation { reason })?;
+        Ok(PresentOutcome::PresentedFull)
     }
 }

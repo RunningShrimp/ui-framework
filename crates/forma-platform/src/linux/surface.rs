@@ -6,8 +6,8 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, OpaqueWindowHandle, PlatformCapabilities, PresentTarget, ShellEvent, Surface,
-    WindowId, WindowSpec,
+    BaseWindowTable, OpaqueWindowHandle, PlatformCapabilities, PresentFrame, PresentOutcome,
+    PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
 };
 
 use crate::linux::ffi;
@@ -245,30 +245,44 @@ impl PresentTarget for LinuxSurface {
         self.windows.size(window)
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let pixels = match frame {
+            PresentFrame::CpuPixels { pixels, .. } => pixels,
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.linux".to_owned(),
+                    reason: "LinuxSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         let target = self.windows.get(window).filter(|w| w.open).ok_or_else(|| {
             FormaError::InvalidOperation {
                 reason: format!("Linux 窗口 {window:?} 未打开或已关闭"),
             }
         })?;
         let stride =
-            (frame.width as usize)
+            (pixels.width as usize)
                 .checked_mul(4)
                 .ok_or_else(|| FormaError::InvalidOperation {
                     reason: "Linux 帧 stride 溢出".to_owned(),
                 })?;
-        let expected = stride.checked_mul(frame.height as usize).ok_or_else(|| {
+        let expected = stride.checked_mul(pixels.height as usize).ok_or_else(|| {
             FormaError::InvalidOperation {
                 reason: "Linux 帧尺寸溢出".to_owned(),
             }
         })?;
-        if frame.width == 0 || frame.height == 0 || frame.rgba.len() < expected {
+        if pixels.width == 0 || pixels.height == 0 || pixels.rgba.len() < expected {
             return Err(FormaError::InvalidOperation {
                 reason: "Linux 帧缓冲尺寸不匹配".to_owned(),
             });
         }
         target
             .handle
-            .present_rgba(&frame.rgba, frame.width, frame.height, stride, expected)
+            .present_rgba(&pixels.rgba, pixels.width, pixels.height, stride, expected)?;
+        Ok(PresentOutcome::PresentedFull)
     }
 }

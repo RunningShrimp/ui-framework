@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod accesskit_decode;
+pub mod attach;
 mod bridge;
 pub mod compute;
 mod engine;
@@ -22,6 +23,7 @@ pub mod platform;
 pub mod present;
 pub mod reactor;
 mod render;
+pub mod resource;
 pub mod runtime;
 mod scene;
 mod state_store;
@@ -34,6 +36,7 @@ pub use accesskit_decode::{
     AccessKitDecoder, DecodedNodeV2, DecodedTreeUpdate, DecodedTreeUpdateV2, DecodedUpdate,
     decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3, merge_ax_update,
 };
+pub use attach::{AttachHost, SignalSnapshot};
 pub use bridge::TextBridgeAdapter;
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
@@ -64,20 +67,23 @@ pub use motion::{
     SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
 };
 pub use paint::CustomPaint;
+#[allow(deprecated)]
 pub use platform::{
     AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,
     OpaqueInputQueueHandle, OpaqueLayerHandle, OpaqueWindowHandle, PlatformCapabilities,
     PlatformEvent, PointerKind, WindowEntry, WindowEvent, capability_denied,
 };
 pub use present::{
-    MemoryTarget, PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
-    ScrimDecision, decide_scrim,
+    MemoryTarget, PresentDecision, PresentFrame, PresentOutcome, PresentPlanner, PresentReport,
+    PresentStats, PresentTarget, ScrimDecision, decide_scrim,
 };
 pub use reactor::{
     AsyncSignal, CoalesceStats, CondvarWaiter, EventCoalescer, LoopPhase, Reactor, ReactorConfig,
     ReactorTickStats, ReactorWaiter, ReactorWaker, TimerHeap, TimerId, VirtualWaiter, WakeReason,
 };
 pub use render::NullBackend;
+pub use resource::{AsyncBoundarySpec, OptimisticRollback, Resource, ResourceState, RetryPolicy};
+#[allow(deprecated)]
 pub use runtime::{PumpReport, ShellRuntime};
 pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};

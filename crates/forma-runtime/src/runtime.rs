@@ -17,7 +17,7 @@ use forma_kernel::{
 };
 
 use crate::present::{
-    PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
+    PresentDecision, PresentFrame, PresentPlanner, PresentReport, PresentStats, PresentTarget,
     SCRIM_TARGET_LUMINANCE, ScrimDecision, apply_scrim_overlay, decide_scrim,
 };
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
@@ -49,6 +49,7 @@ struct WindowRuntime {
 }
 
 /// 事件泵运行时:`Surface` + 窗口 → 引擎 的映射与驱动。
+#[deprecated(note = "use UnifiedHostLoop (Wave 11B/11E)")]
 pub struct ShellRuntime<S: Surface> {
     shell: S,
     windows: BTreeMap<WindowId, WindowRuntime>,
@@ -62,6 +63,7 @@ pub struct ShellRuntime<S: Surface> {
     env_signals_subscribed: bool,
 }
 
+#[allow(deprecated)]
 impl<S: Surface> ShellRuntime<S> {
     /// 以平台表面构造运行时(尚未打开窗口)。
     #[must_use]
@@ -366,16 +368,67 @@ impl<S: Surface> ShellRuntime<S> {
         Ok(report)
     }
 
-    /// 唯一呈现路径(SPEC-02-R2.5):回读、尺寸校验、EI-02 亮度采样与 scrim 合成、
-    /// 每窗独立 `PresentPlanner` 决策、显式带 `WindowId` 提交。
+    /// 唯一呈现路径(SPEC-02-R2.5):
+    /// - 当 `target.supports_scene_direct()` 且引擎持有已录制场景帧时,直接提交
+    ///   [`PresentFrame::SceneDirect`](零拷贝、零像素回读);
+    /// - 否则执行回读、尺寸校验、EI-02 亮度采样与 scrim 合成、每窗独立 `PresentPlanner`
+    ///   决策、显式带 `WindowId` 提交 [`PresentFrame::CpuPixels`]。
     fn present_window_to(
         window: &mut WindowRuntime,
         id: WindowId,
         target_size: (u16, u16),
         target: &mut dyn PresentTarget,
     ) -> Result<PresentReport, FormaError> {
-        let mut frame = window.engine.capture_rgba()?;
         let (width, height) = target_size;
+        let damage = window
+            .engine
+            .last_report()
+            .as_ref()
+            .map(|report| report.damage.clone())
+            .unwrap_or_default();
+        if target.supports_scene_direct()
+            && let Some(scene) = window.engine.last_recorded_scene()
+        {
+            let viewport = forma_layout::Size {
+                width: f32::from(width),
+                height: f32::from(height),
+            };
+            match window
+                .planner
+                .decide((u32::from(width), u32::from(height)), &damage)
+            {
+                PresentDecision::Skip => {}
+                PresentDecision::Full => {
+                    let _ = target.present_frame(
+                        id,
+                        PresentFrame::SceneDirect {
+                            scene,
+                            damage: Vec::new(),
+                            viewport,
+                            scale_factor: 1.0,
+                        },
+                    )?;
+                }
+                PresentDecision::Partial(rects) => {
+                    let _ = target.present_frame(
+                        id,
+                        PresentFrame::SceneDirect {
+                            scene,
+                            damage: rects,
+                            viewport,
+                            scale_factor: 1.0,
+                        },
+                    )?;
+                }
+            }
+            return Ok(PresentReport {
+                window: id,
+                width,
+                height,
+            });
+        }
+
+        let mut frame = window.engine.capture_rgba()?;
         if frame.width != u32::from(width) || frame.height != u32::from(height) {
             return Err(FormaError::CapabilityDenied {
                 extension: "shell".to_owned(),
@@ -385,12 +438,6 @@ impl<S: Surface> ShellRuntime<S> {
                 ),
             });
         }
-        let damage = window
-            .engine
-            .last_report()
-            .as_ref()
-            .map(|report| report.damage.clone())
-            .unwrap_or_default();
         // EI-02:呈现期全帧亮度采样 → 遮罩决策;采样失败保持上一次决策。
         let frame_rect = Rect {
             x: 0.0,
@@ -406,14 +453,31 @@ impl<S: Surface> ShellRuntime<S> {
             }
             window.last_scrim = Some(decision);
         }
+        let pixels = Arc::new(frame);
         // R-M6:每窗独立规划器;静态帧跳过上屏,首帧/尺寸变化/大脏区整帧,其余局部。
         match window
             .planner
             .decide((u32::from(width), u32::from(height)), &damage)
         {
             PresentDecision::Skip => {}
-            PresentDecision::Full => target.present(id, &frame)?,
-            PresentDecision::Partial(rects) => target.present_damaged(id, &frame, &rects)?,
+            PresentDecision::Full => {
+                let _ = target.present_frame(
+                    id,
+                    PresentFrame::CpuPixels {
+                        pixels,
+                        damage: Vec::new(),
+                    },
+                )?;
+            }
+            PresentDecision::Partial(rects) => {
+                let _ = target.present_frame(
+                    id,
+                    PresentFrame::CpuPixels {
+                        pixels,
+                        damage: rects,
+                    },
+                )?;
+            }
         }
         Ok(PresentReport {
             window: id,
@@ -559,9 +623,10 @@ fn event_id(event: &ShellEvent) -> WindowId {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 
     use super::*;
+    use crate::present::PresentOutcome;
     use forma_kernel::{
         BackendKind, FrameStats, InsertPos, LuminanceStats, PixelBuffer, RecordedSceneFrame, Rect,
         RenderBackend, RenderCapabilities,
@@ -1313,22 +1378,25 @@ mod tests {
                     height: 320.0,
                 })
             }
-            fn present(
+            fn present_frame(
                 &mut self,
                 _window: WindowId,
-                _frame: &PixelBuffer,
-            ) -> Result<(), FormaError> {
-                *self.full.lock().unwrap() += 1;
-                Ok(())
-            }
-            fn present_damaged(
-                &mut self,
-                _window: WindowId,
-                _frame: &PixelBuffer,
-                damage: &[Rect],
-            ) -> Result<(), FormaError> {
-                self.damaged.lock().unwrap().push(damage.to_vec());
-                Ok(())
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                match frame {
+                    PresentFrame::CpuPixels { damage, .. } if damage.is_empty() => {
+                        *self.full.lock().unwrap() += 1;
+                        Ok(PresentOutcome::PresentedFull)
+                    }
+                    PresentFrame::CpuPixels { damage, .. } => {
+                        let rects = damage.len() as u32;
+                        self.damaged.lock().unwrap().push(damage);
+                        Ok(PresentOutcome::PresentedPartial { rects })
+                    }
+                    PresentFrame::SceneDirect { .. } => Err(FormaError::InvalidOperation {
+                        reason: "DamageTarget only accepts CpuPixels".to_owned(),
+                    }),
+                }
             }
         }
 
@@ -1425,38 +1493,43 @@ mod tests {
                 })
             }
 
-            fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-                self.buffers.insert(window, frame.clone());
-                self.history.entry(window).or_default().push(frame.clone());
-                Ok(())
-            }
-
-            fn present_damaged(
+            fn present_frame(
                 &mut self,
                 window: WindowId,
-                frame: &PixelBuffer,
-                damage: &[Rect],
-            ) -> Result<(), FormaError> {
-                let entry = self.buffers.entry(window).or_insert_with(|| frame.clone());
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                let (pixels, damage) = match frame {
+                    PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+                    PresentFrame::SceneDirect { .. } => {
+                        return Err(FormaError::InvalidOperation {
+                            reason: "MultiWindowTarget only accepts CpuPixels".to_owned(),
+                        });
+                    }
+                };
+                let frame = (*pixels).clone();
                 if damage.is_empty() {
-                    *entry = frame.clone();
-                } else {
-                    let width = usize::try_from(frame.width).unwrap_or(0);
-                    let height = usize::try_from(frame.height).unwrap_or(0);
-                    for rect in damage {
-                        let x0 = (rect.x.max(0.0) as usize).min(width);
-                        let y0 = (rect.y.max(0.0) as usize).min(height);
-                        let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
-                        let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
-                        for y in y0..y1 {
-                            let start = (y * width + x0) * 4;
-                            let end = (y * width + x1) * 4;
-                            entry.rgba[start..end].copy_from_slice(&frame.rgba[start..end]);
-                        }
+                    self.buffers.insert(window, frame.clone());
+                    self.history.entry(window).or_default().push(frame);
+                    return Ok(PresentOutcome::PresentedFull);
+                }
+                let entry = self.buffers.entry(window).or_insert_with(|| frame.clone());
+                let width = usize::try_from(frame.width).unwrap_or(0);
+                let height = usize::try_from(frame.height).unwrap_or(0);
+                for rect in &damage {
+                    let x0 = (rect.x.max(0.0) as usize).min(width);
+                    let y0 = (rect.y.max(0.0) as usize).min(height);
+                    let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
+                    let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
+                    for y in y0..y1 {
+                        let start = (y * width + x0) * 4;
+                        let end = (y * width + x1) * 4;
+                        entry.rgba[start..end].copy_from_slice(&frame.rgba[start..end]);
                     }
                 }
-                self.history.entry(window).or_default().push(frame.clone());
-                Ok(())
+                self.history.entry(window).or_default().push(frame);
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: damage.len() as u32,
+                })
             }
         }
 
@@ -1652,10 +1725,21 @@ mod tests {
                     height: 320.0,
                 })
             }
-            fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-                self.last_window = Some(window);
-                self.last_frame = Some(frame.clone());
-                Ok(())
+            fn present_frame(
+                &mut self,
+                window: WindowId,
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                match frame {
+                    PresentFrame::CpuPixels { pixels, .. } => {
+                        self.last_window = Some(window);
+                        self.last_frame = Some((*pixels).clone());
+                        Ok(PresentOutcome::PresentedFull)
+                    }
+                    PresentFrame::SceneDirect { .. } => Err(FormaError::InvalidOperation {
+                        reason: "ScrimShell only accepts CpuPixels".to_owned(),
+                    }),
+                }
             }
         }
 

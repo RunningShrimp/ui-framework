@@ -18,7 +18,8 @@ use forma_runtime::accesskit_decode::{
 };
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    WindowId, WindowSpec,
 };
 use objc2::AnyThread;
 use objc2::MainThreadMarker;
@@ -628,18 +629,23 @@ impl PresentTarget for MacSurface {
         })
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-        self.blit(window, frame)
-    }
-
-    fn present_damaged(
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[forma_kernel::Rect],
-    ) -> Result<(), FormaError> {
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.macos".to_owned(),
+                    reason: "MacSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         if damage.is_empty() {
-            return Ok(());
+            self.blit(window, &pixels)?;
+            return Ok(PresentOutcome::PresentedFull);
         }
         let target = self
             .windows
@@ -648,8 +654,10 @@ impl PresentTarget for MacSurface {
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: "窗口未打开或已关闭".to_owned(),
             })?;
-        target.pending_damage = Some(damage.to_vec());
-        self.blit(window, frame)
+        let rects = u32::try_from(damage.len()).unwrap_or(u32::MAX);
+        target.pending_damage = Some(damage);
+        self.blit(window, &pixels)?;
+        Ok(PresentOutcome::PresentedPartial { rects })
     }
 }
 

@@ -11,8 +11,8 @@
 use forma_kernel::{FormaError, Key, PixelBuffer, Rect};
 use forma_layout::Size;
 use forma_runtime::{
-    Modifiers, PlatformCapabilities, PlatformEvent, PointerKind, PresentTarget, ShellEvent,
-    Surface, WindowId, WindowSpec, capability_denied,
+    Modifiers, PlatformCapabilities, PlatformEvent, PointerKind, PresentFrame, PresentOutcome,
+    PresentTarget, ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
 };
 
 const EXT: &str = "shell.linux.fbdev";
@@ -425,33 +425,35 @@ impl PresentTarget for FbdevSurface {
         self.size_for(window)
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-        if window != self.window_id || !self.open {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("fbdev 窗口 {window:?} 未打开或已关闭"),
-            });
-        }
-        self.present_region(frame, None)
-    }
-
-    fn present_damaged(
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: EXT.to_owned(),
+                    reason: "FbdevSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         if window != self.window_id || !self.open {
             return Err(FormaError::InvalidOperation {
                 reason: format!("fbdev 窗口 {window:?} 未打开或已关闭"),
             });
         }
         if damage.is_empty() {
-            return Ok(());
+            self.present_region(&pixels, None)?;
+            return Ok(PresentOutcome::PresentedFull);
         }
-        for rect in damage {
-            self.present_region(frame, Some(*rect))?;
+        for rect in &damage {
+            self.present_region(&pixels, Some(*rect))?;
         }
-        Ok(())
+        Ok(PresentOutcome::PresentedPartial {
+            rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+        })
     }
 }
 
@@ -865,7 +867,14 @@ mod tests {
         // 宽度 4px XRGB8888 = 16B，故意设 stride=24B 以验证行尾 padding 不被踩踏。
         let mut fb = FbdevSurface::from_memory(4, 3, 24, FbPixelLayout::Xrgb8888).unwrap();
         let base = solid_frame(4, 3, [10, 20, 30, 128]);
-        fb.present(WindowId(1), &base).unwrap();
+        fb.present_frame(
+            WindowId(1),
+            PresentFrame::CpuPixels {
+                pixels: std::sync::Arc::new(base),
+                damage: Vec::new(),
+            },
+        )
+        .unwrap();
 
         let mem = fb.memory().unwrap();
         assert_eq!(&mem[0..4], &[30, 20, 10, 0xFF]);

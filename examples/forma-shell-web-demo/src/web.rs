@@ -13,7 +13,7 @@ use std::rc::Rc;
 use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::FormaError;
 use forma_platform::web::{CanvasTarget, WebSurface};
-use forma_runtime::{PresentTarget, ShellEvent, WindowId};
+use forma_runtime::{PresentFrame, PresentTarget, ShellEvent, WindowId};
 use forma_workbench::WorkbenchApp;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
@@ -106,7 +106,13 @@ impl Demo {
         if self.dirty || state_changed {
             self.dirty = false;
             let frame = self.app.render_frame()?;
-            self.target.present(WindowId(1), &frame)?;
+            self.target.present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            )?;
             self.stage_ctx.set_image_smoothing_enabled(false);
             self.stage_ctx
                 .draw_image_with_html_canvas_element_and_dw_and_dh(

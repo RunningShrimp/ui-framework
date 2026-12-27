@@ -6,8 +6,8 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, OpaqueWindowHandle, PlatformCapabilities, PresentTarget, ShellEvent, Surface,
-    WindowId, WindowSpec,
+    BaseWindowTable, OpaqueWindowHandle, PlatformCapabilities, PresentFrame, PresentOutcome,
+    PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
 };
 
 use crate::harmonyos::ffi;
@@ -212,7 +212,20 @@ impl PresentTarget for HarmonyosSurface {
         self.windows.size(window)
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let pixels = match frame {
+            PresentFrame::CpuPixels { pixels, .. } => pixels,
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.harmonyos".to_owned(),
+                    reason: "HarmonyosSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
         let native_window = self
             .windows
             .get(window)
@@ -221,6 +234,7 @@ impl PresentTarget for HarmonyosSurface {
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: format!("鸿蒙窗口 {window:?} 未打开或已关闭"),
             })?;
-        ffi::flush_frame(native_window, frame, FENCE_WAIT_TIMEOUT_MS)
+        ffi::flush_frame(native_window, &pixels, FENCE_WAIT_TIMEOUT_MS)?;
+        Ok(PresentOutcome::PresentedFull)
     }
 }

@@ -330,7 +330,13 @@ mod host {
                 write_bytes(path, &png)?;
                 snapshot_saved = true;
             }
-            let _ = surface.present(win, &frame);
+            let _ = surface.present_frame(
+                win,
+                forma_runtime::PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            );
             if started.elapsed() >= Duration::from_secs(smoke_secs) {
                 break;
             }
@@ -389,7 +395,13 @@ mod host {
                 write_bytes(path, &png)?;
                 snapshot_saved = true;
             }
-            let _ = surface.present(win, &frame);
+            let _ = surface.present_frame(
+                win,
+                forma_runtime::PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            );
             if started.elapsed() >= Duration::from_secs(smoke_secs) {
                 break;
             }
@@ -447,7 +459,13 @@ mod host {
                 write_bytes(path, &png)?;
                 snapshot_saved = true;
             }
-            let _ = surface.present(win, &frame);
+            let _ = surface.present_frame(
+                win,
+                forma_runtime::PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(frame),
+                    damage: Vec::new(),
+                },
+            );
             if started.elapsed() >= Duration::from_secs(smoke_secs) {
                 break;
             }

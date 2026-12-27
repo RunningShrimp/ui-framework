@@ -4,7 +4,7 @@
 //! 只读查询接口访问。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use forma_kernel::{
@@ -716,7 +716,7 @@ pub struct FrameEngine {
     last_report: Option<TickReport>,
     last_frame_stats: Option<FrameStats>,
     last_reactive_errors: Vec<FormaError>,
-    prev_scene: Vec<SceneItem>,
+    last_scene: Option<Arc<RecordedSceneFrame>>,
     last_layout_root: Option<NodeId>,
     last_geometry_root: Option<NodeId>,
     last_scene_root: Option<NodeId>,
@@ -760,7 +760,7 @@ impl FrameEngine {
             last_report: None,
             last_frame_stats: None,
             last_reactive_errors: Vec::new(),
-            prev_scene: Vec::new(),
+            last_scene: None,
             last_layout_root: None,
             last_geometry_root: None,
             last_scene_root: None,
@@ -3075,6 +3075,12 @@ impl FrameEngine {
         self.telemetry.clone()
     }
 
+    /// 最近一次录制的场景帧(零拷贝共享,供 `PresentFrame::SceneDirect` 使用)。
+    #[must_use]
+    pub fn last_recorded_scene(&self) -> Option<Arc<RecordedSceneFrame>> {
+        self.last_scene.as_ref().map(Arc::clone)
+    }
+
     /// 结构性内存水位。
     #[must_use]
     pub fn memory_watermark(&self) -> MemoryWatermark {
@@ -3082,7 +3088,10 @@ impl FrameEngine {
         let height = self.viewport.height.max(0.0);
         MemoryWatermark {
             pixel_buffer_bytes: (width * height * 4.0).ceil() as u64,
-            retained_scene_bytes: std::mem::size_of_val(self.prev_scene.as_slice()) as u64,
+            retained_scene_bytes: self
+                .last_scene
+                .as_ref()
+                .map_or(0, |s| std::mem::size_of_val(s.items.as_slice()) as u64),
             backend: self.backend.backend_kind(),
         }
     }
@@ -3384,14 +3393,22 @@ impl FrameEngine {
             && self.last_scene_root == Some(root);
 
         let (scene_items, scene_changed_count, damage, frame_stats) = if scene_reused {
-            // SPEC-02-R2.4:复用帧不刷新字形、不克隆 prev_scene。
+            // SPEC-02-R2.4:复用帧不刷新字形、不克隆场景。
             stamps[6] = (self.telemetry_clock)();
             self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
-            (self.prev_scene.len() as u32, 0u32, Vec::new(), None)
+            let count = self
+                .last_scene
+                .as_ref()
+                .map_or(0, |scene| scene.items.len() as u32);
+            (count, 0u32, Vec::new(), None)
         } else {
             self.refresh_glyphs();
             let scene = self.record_scene(root)?;
-            let changed = scene_changed(&self.prev_scene, &scene.items) as u32;
+            let prev_items = self
+                .last_scene
+                .as_ref()
+                .map_or(&[][..], |prev| prev.items.as_slice());
+            let changed = scene_changed(prev_items, &scene.items) as u32;
             let viewport_rect = Rect {
                 x: 0.0,
                 y: 0.0,
@@ -3401,7 +3418,7 @@ impl FrameEngine {
             let damage = if resized {
                 vec![viewport_rect]
             } else {
-                damage_between(&self.prev_scene, &scene.items, viewport_rect)
+                damage_between(prev_items, &scene.items, viewport_rect)
             };
             let count = scene.items.len() as u32;
 
@@ -3414,7 +3431,7 @@ impl FrameEngine {
             } else {
                 None
             };
-            self.prev_scene = scene.items;
+            self.last_scene = Some(Arc::new(scene));
             self.has_valid_scene = true;
             self.last_scene_root = Some(root);
             self.last_scene_viewport = self.viewport;

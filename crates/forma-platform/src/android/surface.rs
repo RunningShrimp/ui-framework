@@ -13,7 +13,7 @@ use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
     BaseWindowTable, OpaqueInputQueueHandle, OpaqueWindowHandle, PlatformCapabilities,
-    PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+    PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
 };
 
 use crate::android::damage::rows_for_damage;
@@ -244,19 +244,32 @@ impl PresentTarget for AndroidSurface {
         self.windows.size(window)
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-        self.present_rows(window, frame, 0, frame.height)
-    }
-
-    fn present_damaged(
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
-        match rows_for_damage(damage, frame.height) {
-            Some((y0, y1)) => self.present_rows(window, frame, y0, y1),
-            None => Ok(()),
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.android".to_owned(),
+                    reason: "AndroidSurface does not support SceneDirect".to_owned(),
+                });
+            }
+        };
+        if damage.is_empty() {
+            self.present_rows(window, &pixels, 0, pixels.height)?;
+            return Ok(PresentOutcome::PresentedFull);
+        }
+        match rows_for_damage(&damage, pixels.height) {
+            Some((y0, y1)) => {
+                self.present_rows(window, &pixels, y0, y1)?;
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                })
+            }
+            None => Ok(PresentOutcome::SkippedStatic),
         }
     }
 }

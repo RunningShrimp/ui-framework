@@ -8,43 +8,75 @@
 //! 的内存实现(`MemoryTarget`,供 CI 截图/测试)。真实窗口(Cocoa/Win32/Android/
 //! Web Canvas)由宿主侧实现该 trait 把 RGBA8 帧交给平台合成器;壳层不引入平台 SDK。
 
+use std::sync::Arc;
+
 use crate::surface::WindowId;
-use forma_kernel::{FormaError, PixelBuffer, Rect};
+use forma_kernel::{FormaError, PixelBuffer, RecordedSceneFrame, Rect};
 use forma_layout::Size;
 
-/// 呈现目标:接收整帧 RGBA8 像素(行主序、未预乘、左上原点)。
+/// 提交给 [`PresentTarget`] 的帧载荷(零拷贝场景直通或 CPU 像素回退)。
+#[derive(Clone, Debug)]
+pub enum PresentFrame {
+    /// 零拷贝已录制场景帧(避免像素回读;仅当 [`PresentTarget::supports_scene_direct`] 为真时使用)。
+    SceneDirect {
+        /// 共享的已录制场景帧。
+        scene: Arc<RecordedSceneFrame>,
+        /// 本帧脏矩形列表(为空表示整帧或无增量提示)。
+        damage: Vec<Rect>,
+        /// 逻辑/设备视口尺寸。
+        viewport: Size<f32>,
+        /// 缩放因子。
+        scale_factor: f32,
+    },
+    /// CPU RGBA8 像素帧(光栅化回退路径)。
+    CpuPixels {
+        /// 共享的 RGBA8 像素缓冲。
+        pixels: Arc<PixelBuffer>,
+        /// 本帧脏矩形列表(为空表示整帧)。
+        damage: Vec<Rect>,
+    },
+}
+
+/// 单次呈现提交结果。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PresentOutcome {
+    /// 已完成整帧提交。
+    PresentedFull,
+    /// 已完成脏矩形局部提交。
+    PresentedPartial {
+        /// 本次提交的脏矩形数量。
+        rects: u32,
+    },
+    /// 静态帧被跳过,未执行实际提交。
+    SkippedStatic,
+}
+
+/// 呈现目标:接收 [`PresentFrame::SceneDirect`] 或 [`PresentFrame::CpuPixels`]。
 ///
 /// 真实后端实现要点(契约):
-/// - `size` 返回**设备像素**尺寸;与引擎视口不一致时 `present` 应拒绝而非缩放。
-/// - `present` 必须是纯拷贝(不修改帧),允许在任意线程调用(调度由宿主决定)。
+/// - `size` 返回**设备像素**尺寸;与引擎视口不一致时 `present_frame` 应拒绝而非缩放。
+/// - `present_frame` 允许在任意线程调用(调度由宿主决定)。
 /// - 每窗一实例;窗口尺寸变化后宿主负责重建目标(或按 `size` 拒绝)。
 pub trait PresentTarget {
     /// 目标窗口逻辑/设备像素尺寸;窗口未绑定或未知时返回 `None`。
     fn size(&self, window: WindowId) -> Option<Size<f32>>;
-    /// 提交一帧到指定窗口;尺寸与 [`PresentTarget::size`] 不一致时报
-    /// [`FormaError::CapabilityDenied`],窗口不匹配或未打开时报
+
+    /// 是否支持零拷贝 [`PresentFrame::SceneDirect`] 直通提交。
+    fn supports_scene_direct(&self) -> bool {
+        false
+    }
+
+    /// 提交一帧载荷到指定窗口;尺寸与 [`PresentTarget::size`] 不一致或载荷变体不支持时
+    /// 报 [`FormaError::CapabilityDenied`],窗口不匹配或未打开时报
     /// [`FormaError::InvalidOperation`]。
     ///
     /// # Errors
-    /// 窗口不匹配/未打开、尺寸不匹配或平台拷贝失败(由实现者决定错误)。
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError>;
-
-    /// 按脏矩形提交一帧到指定窗口(R-M5):只更新 `damage` 覆盖的区域。
-    ///
-    /// 默认实现退回整帧 [`PresentTarget::present`];平台后端可覆盖为局部贴图。
-    /// 与整帧提交一样,窗口不匹配或尺寸不符必须拒绝而不是缩放。
-    ///
-    /// # Errors
-    /// 窗口不匹配/未打开、尺寸不匹配或平台局部拷贝失败。
-    fn present_damaged(
+    /// 窗口不匹配/未打开、载荷变体不支持、尺寸不匹配或平台提交失败。
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
-        let _ = damage;
-        self.present(window, frame)
-    }
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError>;
 }
 
 /// 一次呈现的决策。
@@ -300,48 +332,50 @@ impl PresentTarget for MemoryTarget {
         })
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-        self.validate_window_and_size(window, frame)?;
-        self.window = Some(window);
-        self.last = Some(frame.clone());
-        self.presents += 1;
-        Ok(())
-    }
-
-    fn present_damaged(
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
-        self.validate_window_and_size(window, frame)?;
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "shell".to_owned(),
+                    reason: "MemoryTarget does not support SceneDirect".to_owned(),
+                });
+            }
+        };
+        self.validate_window_and_size(window, &pixels)?;
         self.window = Some(window);
         // 首次提交(无基准帧)必须整帧,否则未覆盖区域会残留空白。
         if damage.is_empty() || self.last.is_none() {
-            self.last = Some(frame.clone());
+            self.last = Some((*pixels).clone());
             self.presents += 1;
-            return Ok(());
+            return Ok(PresentOutcome::PresentedFull);
         }
-        let mut last = self.last.take().unwrap_or_else(|| frame.clone());
-        let width = usize::try_from(frame.width).unwrap_or(0);
-        for rect in damage {
+        let mut last = self.last.take().unwrap_or_else(|| (*pixels).clone());
+        let width = usize::try_from(pixels.width).unwrap_or(0);
+        let height = usize::try_from(pixels.height).unwrap_or(0);
+        for rect in &damage {
             let x0 = (rect.x.max(0.0) as usize).min(width);
-            let y0 = (rect.y.max(0.0) as usize).min(usize::try_from(frame.height).unwrap_or(0));
+            let y0 = (rect.y.max(0.0) as usize).min(height);
             let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
-            let y1 = ((rect.y + rect.height).max(0.0) as usize)
-                .min(usize::try_from(frame.height).unwrap_or(0));
+            let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
             for y in y0..y1 {
                 let start = (y * width + x0) * 4;
                 let end = (y * width + x1) * 4;
-                last.rgba[start..end].copy_from_slice(&frame.rgba[start..end]);
+                last.rgba[start..end].copy_from_slice(&pixels.rgba[start..end]);
             }
         }
         self.last = Some(last);
         self.presents += 1;
-        Ok(())
+        Ok(PresentOutcome::PresentedPartial {
+            rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+        })
     }
 }
 
@@ -440,7 +474,18 @@ mod tests {
             height: 2,
             rgba: vec![10u8; 4 * 2 * 4],
         };
-        target.present(WindowId(1), &v1).unwrap();
+        assert_eq!(
+            target
+                .present_frame(
+                    WindowId(1),
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(v1.clone()),
+                        damage: Vec::new(),
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedFull
+        );
 
         for y in 0..2usize {
             let i = (y * 4 + 3) * 4;
@@ -448,13 +493,24 @@ mod tests {
             v1.rgba[i + 1] = 0;
             v1.rgba[i + 2] = 0;
         }
-        let damage = [Rect {
+        let damage = vec![Rect {
             x: 3.0,
             y: 0.0,
             width: 1.0,
             height: 2.0,
         }];
-        target.present_damaged(WindowId(1), &v1, &damage).unwrap();
+        assert_eq!(
+            target
+                .present_frame(
+                    WindowId(1),
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(v1.clone()),
+                        damage,
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedPartial { rects: 1 }
+        );
 
         assert_eq!(target.last_frame().unwrap().rgba, v1.rgba);
         assert_eq!(target.presents(), 2);
@@ -469,15 +525,24 @@ mod tests {
             height: 2,
             rgba: vec![7u8; 2 * 2 * 4],
         };
-        let damage = [Rect {
+        let damage = vec![Rect {
             x: 0.0,
             y: 0.0,
             width: 1.0,
             height: 1.0,
         }];
-        target
-            .present_damaged(WindowId(1), &frame, &damage)
-            .unwrap();
+        assert_eq!(
+            target
+                .present_frame(
+                    WindowId(1),
+                    PresentFrame::CpuPixels {
+                        pixels: Arc::new(frame.clone()),
+                        damage,
+                    },
+                )
+                .unwrap(),
+            PresentOutcome::PresentedFull
+        );
         assert_eq!(target.last_frame().unwrap().rgba, frame.rgba);
     }
 
@@ -533,5 +598,151 @@ mod tests {
         let u = decide_scrim(dark, 75.0, 0.0);
         assert!(u.apply);
         assert!((u.alpha - SCRIM_ALPHA_CEILING).abs() < 1e-6);
+    }
+
+    #[test]
+    fn present_target_falls_back_to_cpu_pixels_when_direct_unsupported() {
+        let mut target = MemoryTarget::new(2, 2);
+        assert!(!target.supports_scene_direct());
+        let pixels = std::sync::Arc::new(PixelBuffer {
+            width: 2,
+            height: 2,
+            rgba: vec![42u8; 2 * 2 * 4],
+        });
+        let full = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::clone(&pixels),
+                    damage: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(full, PresentOutcome::PresentedFull);
+        assert_eq!(target.last_frame().unwrap().rgba, pixels.rgba);
+
+        let partial = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels,
+                    damage: vec![rect(0.0, 0.0, 1.0, 1.0)],
+                },
+            )
+            .unwrap();
+        assert_eq!(partial, PresentOutcome::PresentedPartial { rects: 1 });
+    }
+
+    #[test]
+    fn present_target_accepts_scene_direct_without_pixel_readback() {
+        use forma_kernel::{
+            BackendKind, FrameStats, ReactiveGraph, RecordedSceneFrame, RenderBackend,
+            RenderCapabilities,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingBackend {
+            readbacks: Arc<AtomicUsize>,
+        }
+        impl RenderBackend for CountingBackend {
+            fn backend_kind(&self) -> BackendKind {
+                BackendKind::VelloCpuHeadless
+            }
+            fn capabilities(&self) -> RenderCapabilities {
+                RenderCapabilities {
+                    supports_readback: true,
+                    max_layers: 1,
+                }
+            }
+            fn submit_frame(
+                &mut self,
+                frame: &RecordedSceneFrame,
+            ) -> Result<FrameStats, FormaError> {
+                Ok(FrameStats {
+                    raster_time_ns: 0,
+                    draw_calls: frame.items.len() as u32,
+                    gpu_time_ns: 0,
+                })
+            }
+            fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+                self.readbacks.fetch_add(1, Ordering::Relaxed);
+                Ok(PixelBuffer {
+                    width: 4,
+                    height: 4,
+                    rgba: vec![0u8; 4 * 4 * 4],
+                })
+            }
+            fn sample_luminance_stats(
+                &self,
+                _region: Rect,
+            ) -> Option<forma_kernel::LuminanceStats> {
+                None
+            }
+        }
+
+        struct DirectTarget {
+            got_scene_direct: bool,
+        }
+        impl PresentTarget for DirectTarget {
+            fn size(&self, _window: WindowId) -> Option<Size<f32>> {
+                Some(Size {
+                    width: 4.0,
+                    height: 4.0,
+                })
+            }
+            fn supports_scene_direct(&self) -> bool {
+                true
+            }
+            fn present_frame(
+                &mut self,
+                _window: WindowId,
+                frame: PresentFrame,
+            ) -> Result<PresentOutcome, FormaError> {
+                match frame {
+                    PresentFrame::SceneDirect { .. } => {
+                        self.got_scene_direct = true;
+                        Ok(PresentOutcome::PresentedFull)
+                    }
+                    PresentFrame::CpuPixels { .. } => Err(FormaError::InvalidOperation {
+                        reason: "expected SceneDirect".to_owned(),
+                    }),
+                }
+            }
+        }
+
+        let readbacks = Arc::new(AtomicUsize::new(0));
+        let mut engine = crate::FrameEngine::new(Size {
+            width: 4.0,
+            height: 4.0,
+        });
+        engine.set_backend(Box::new(CountingBackend {
+            readbacks: Arc::clone(&readbacks),
+        }));
+        let graph = ReactiveGraph::new();
+        let root = engine.create_node();
+        engine.tick(&graph, root).unwrap();
+
+        let scene = engine.last_recorded_scene().unwrap();
+        let mut target = DirectTarget {
+            got_scene_direct: false,
+        };
+        let outcome = target
+            .present_frame(
+                WindowId(1),
+                PresentFrame::SceneDirect {
+                    scene,
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 4.0,
+                        height: 4.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert!(target.got_scene_direct);
+        assert_eq!(readbacks.load(Ordering::Relaxed), 0);
     }
 }

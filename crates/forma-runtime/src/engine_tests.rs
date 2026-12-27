@@ -3642,8 +3642,8 @@ fn rebinding_only_the_color_role_submits_the_new_color() {
     assert_eq!(report.layout_passes, 0);
     assert!(engine.last_frame_stats().is_some());
     assert!(matches!(
-        engine.prev_scene.as_slice(),
-        [SceneItem::Rect { rgba, .. }] if *rgba == tokens.get(ColorRole::Danger)
+        engine.last_recorded_scene().as_deref().map(|s| s.items.as_slice()),
+        Some([SceneItem::Rect { rgba, .. }]) if *rgba == tokens.get(ColorRole::Danger)
     ));
 }
 

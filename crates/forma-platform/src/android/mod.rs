@@ -37,11 +37,12 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "android");
 mod stub {
     use std::time::Duration;
 
-    use forma_kernel::{FormaError, PixelBuffer};
+    use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueInputQueueHandle, OpaqueWindowHandle, PlatformCapabilities, PresentTarget,
-        ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
+        OpaqueInputQueueHandle, OpaqueWindowHandle, PlatformCapabilities, PresentFrame,
+        PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+        capability_denied,
     };
 
     const EXT: &str = "shell.android";
@@ -121,7 +122,11 @@ mod stub {
             None
         }
 
-        fn present(&mut self, _window: WindowId, _frame: &PixelBuffer) -> Result<(), FormaError> {
+        fn present_frame(
+            &mut self,
+            _window: WindowId,
+            _frame: PresentFrame,
+        ) -> Result<PresentOutcome, FormaError> {
             Err(capability_denied(EXT, REASON))
         }
     }
@@ -139,8 +144,8 @@ mod tests {
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
         use forma_runtime::{
-            OpaqueInputQueueHandle, OpaqueWindowHandle, PresentTarget, Surface, WindowId,
-            WindowSpec,
+            OpaqueInputQueueHandle, OpaqueWindowHandle, PresentFrame, PresentTarget, Surface,
+            WindowId, WindowSpec,
         };
 
         let mut s = crate::android::AndroidSurface::new();
@@ -177,7 +182,13 @@ mod tests {
             rgba: vec![0; 4],
         };
         assert!(matches!(
-            s.present(WindowId(1), &buf),
+            s.present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(buf),
+                    damage: Vec::new(),
+                },
+            ),
             Err(FormaError::CapabilityDenied { .. })
         ));
     }

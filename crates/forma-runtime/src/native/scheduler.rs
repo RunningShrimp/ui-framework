@@ -5,6 +5,8 @@
 //! 由 `RedrawRequested` 驱动对应窗口 tick。指针/键输入经
 //! [`crate::ShellRuntime::tick_with_inputs`] 在宿主线程顺序投递。
 
+#![allow(deprecated)]
+
 use forma_kernel::{FormaError, ReactiveGraph};
 
 use crate::{ShellRuntime, Surface};

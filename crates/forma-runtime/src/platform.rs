@@ -250,10 +250,12 @@ pub trait AppHandler {
 ///
 /// 持有应用处理器 [`AppHandler`],将平台投递的 [`PlatformEvent`] 派发至应用。
 #[derive(Debug)]
+#[deprecated(note = "use UnifiedHostLoop (Wave 11B/11E)")]
 pub struct AppRunner<H> {
     handler: H,
 }
 
+#[allow(deprecated)]
 impl<H: AppHandler> AppRunner<H> {
     /// 以应用处理器构造运行器。
     #[must_use]
@@ -537,7 +539,7 @@ impl OpaqueBufferHandle {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
 
     use super::*;
 

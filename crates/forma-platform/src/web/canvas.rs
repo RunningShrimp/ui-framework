@@ -3,10 +3,10 @@
 //! 把 [`PixelBuffer`] 以 `ImageData` 提交到页面 `<canvas>` 的 2D 上下文。
 //! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
 
-use forma_kernel::{FormaError, PixelBuffer, Rect};
+use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::WindowId;
-use forma_runtime::present::PresentTarget;
+use forma_runtime::present::{PresentFrame, PresentOutcome, PresentTarget};
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 
@@ -108,39 +108,41 @@ impl PresentTarget for CanvasTarget {
         Some(Size { width, height })
     }
 
-    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
-        self.validate_window_and_size(window, frame)?;
-        self.window = Some(window);
-        let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
-            Clamped(frame.rgba.as_slice()),
-            frame.width,
-            frame.height,
-        )
-        .map_err(|_| FormaError::InvalidOperation {
-            reason: String::from("ImageData 创建失败:rgba 长度须为 width*height*4"),
-        })?;
-        self.ctx
-            .put_image_data(&image, 0.0, 0.0)
-            .map_err(|_| FormaError::InvalidOperation {
-                reason: String::from("putImageData 失败"),
-            })?;
-        Ok(())
-    }
-
-    fn present_damaged(
+    fn present_frame(
         &mut self,
         window: WindowId,
-        frame: &PixelBuffer,
-        damage: &[Rect],
-    ) -> Result<(), FormaError> {
-        self.validate_window_and_size(window, frame)?;
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "platform.web".to_owned(),
+                    reason: "CanvasTarget does not support SceneDirect".to_owned(),
+                });
+            }
+        };
+        self.validate_window_and_size(window, &pixels)?;
         self.window = Some(window);
         if damage.is_empty() {
-            return self.present(window, frame);
+            let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+                Clamped(pixels.rgba.as_slice()),
+                pixels.width,
+                pixels.height,
+            )
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: String::from("ImageData 创建失败:rgba 长度须为 width*height*4"),
+            })?;
+            self.ctx.put_image_data(&image, 0.0, 0.0).map_err(|_| {
+                FormaError::InvalidOperation {
+                    reason: String::from("putImageData 失败"),
+                }
+            })?;
+            return Ok(PresentOutcome::PresentedFull);
         }
-        let width = usize::try_from(frame.width).unwrap_or(0);
-        let height = usize::try_from(frame.height).unwrap_or(0);
-        for rect in damage {
+        let width = usize::try_from(pixels.width).unwrap_or(0);
+        let height = usize::try_from(pixels.height).unwrap_or(0);
+        for rect in &damage {
             let x0 = (rect.x.max(0.0) as usize).min(width);
             let y0 = (rect.y.max(0.0) as usize).min(height);
             let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
@@ -154,7 +156,7 @@ impl PresentTarget for CanvasTarget {
             for y in y0..y1 {
                 let start = (y * width + x0) * 4;
                 let end = (y * width + x1) * 4;
-                region.extend_from_slice(&frame.rgba[start..end]);
+                region.extend_from_slice(&pixels.rgba[start..end]);
             }
             let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
                 Clamped(region.as_slice()),
@@ -170,6 +172,8 @@ impl PresentTarget for CanvasTarget {
                     reason: String::from("putImageData(脏区)失败"),
                 })?;
         }
-        Ok(())
+        Ok(PresentOutcome::PresentedPartial {
+            rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+        })
     }
 }

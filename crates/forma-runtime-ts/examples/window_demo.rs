@@ -127,8 +127,14 @@ fn main() -> Result<(), forma_kernel::FormaError> {
             snapshot_saved = true;
         }
         // PresentTarget 直提交(尺寸契约:窗口逻辑尺寸 == 帧尺寸,无缩放)。
-        use forma_runtime::PresentTarget;
-        surface.present(id, &frame)?;
+        use forma_runtime::{PresentFrame, PresentTarget};
+        surface.present_frame(
+            id,
+            PresentFrame::CpuPixels {
+                pixels: std::sync::Arc::new(frame),
+                damage: Vec::new(),
+            },
+        )?;
         if started.elapsed() > Duration::from_secs(30) {
             break;
         }

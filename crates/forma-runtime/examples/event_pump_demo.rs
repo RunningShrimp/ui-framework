@@ -3,6 +3,8 @@
 //! 运行:`cargo run -p forma-runtime --example event_pump_demo`
 //! 演示链路:open → attach → 注入 Resized/Redraw/CloseRequested → pump 逐帧。
 
+#![allow(deprecated)]
+
 use forma_kernel::{InsertPos, ReactiveGraph};
 use forma_layout::{Dimension, Size, Style};
 use forma_runtime::FrameEngine;

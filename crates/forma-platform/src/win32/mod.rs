@@ -31,8 +31,8 @@ mod stub {
     use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        PlatformCapabilities, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
-        capability_denied,
+        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+        WindowId, WindowSpec, capability_denied,
     };
 
     const EXT: &str = "shell.win32";
@@ -95,11 +95,11 @@ mod stub {
             None
         }
 
-        fn present(
+        fn present_frame(
             &mut self,
             _window: WindowId,
-            _frame: &forma_kernel::PixelBuffer,
-        ) -> Result<(), FormaError> {
+            _frame: PresentFrame,
+        ) -> Result<PresentOutcome, FormaError> {
             Err(capability_denied(EXT, REASON))
         }
     }
@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{PresentTarget, Surface, WindowId, WindowSpec};
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
 
         assert!(matches!(
             crate::win32::Win32Surface::new(),
@@ -146,7 +146,13 @@ mod tests {
             rgba: vec![0; 4],
         };
         assert!(matches!(
-            s.present(WindowId(1), &buf),
+            s.present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: std::sync::Arc::new(buf),
+                    damage: Vec::new(),
+                },
+            ),
             Err(FormaError::CapabilityDenied { .. })
         ));
     }

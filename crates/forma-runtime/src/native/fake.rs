@@ -3,6 +3,8 @@
 //! 与 Web 的 `index.html` 循环、原生后端的 Cocoa 循环同构:
 //! 平台事件 → [`super::NativeEvent`] → 壳层事件入队 / 引擎输入 → 帧。
 
+#![allow(deprecated)]
+
 use crate::EngineInput;
 use forma_kernel::{FormaError, ReactiveGraph};
 
