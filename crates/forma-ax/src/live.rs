@@ -511,12 +511,23 @@ impl LiveAxBridge {
     }
 
     fn handle_connection(&mut self, mut stream: ClientStream, ctx: &mut AxContext<'_>) -> bool {
+        let deadline = std::time::Instant::now() + IO_TIMEOUT;
         let max_total = MAX_HEADER_BYTES
             .saturating_add(MAX_BODY_BYTES)
             .saturating_add(4);
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                send_reply(
+                    &mut stream,
+                    "408 Request Timeout",
+                    br#"{"error":"request timed out"}"#,
+                );
+                return false;
+            }
+            let _ = stream.set_read_timeout(Some(remaining));
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -532,6 +543,19 @@ impl LiveAxBridge {
                     if matches!(parse_request(&buf), Ok(Some(_)) | Err(_)) {
                         break;
                     }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    send_reply(
+                        &mut stream,
+                        "408 Request Timeout",
+                        br#"{"error":"request timed out"}"#,
+                    );
+                    return false;
                 }
                 Err(_) => return false,
             }
@@ -1284,5 +1308,69 @@ mod tests {
         assert_eq!(bridge.poll_once(&mut ctx).unwrap(), 1);
         let resp = client.join().unwrap();
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    }
+
+    #[test]
+    fn slow_drip_client_hits_total_read_deadline() {
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "drip-token",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap();
+        let addr = bridge.local_addr();
+
+        let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connected_tx = std::sync::Arc::clone(&connected);
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            connected_tx.store(true, std::sync::atomic::Ordering::Release);
+            // Send 1 byte every 60ms (< 200ms per-read timeout) for ~600ms total.
+            let payload = b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+            for byte in payload.iter().take(10) {
+                if stream.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            resp
+        });
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let root = engine.create_node();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        while !connected.load(std::sync::atomic::Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        // Let the kernel queue the loopback connection before calling poll_once once.
+        thread::sleep(Duration::from_millis(10));
+        let start = std::time::Instant::now();
+        assert_eq!(bridge.poll_once(&mut ctx).unwrap(), 0);
+        let elapsed = start.elapsed();
+        let resp = client.join().unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 408 Request Timeout"),
+            "expected 408 after slow-drip, got {resp:?} (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_millis(550),
+            "slow-drip stalled poll_once for {elapsed:?}"
+        );
     }
 }

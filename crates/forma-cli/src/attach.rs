@@ -890,6 +890,12 @@ fn post_mcp(
     token: &str,
     body: &str,
 ) -> Result<(u16, String), CliError> {
+    if token.contains('\r') || token.contains('\n') {
+        return Err(CliError::new(
+            EXIT_AUTH,
+            "bearer token must not contain CR or LF characters",
+        ));
+    }
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
         .map_err(|err| CliError::new(EXIT_IO, format!("connect {addr}: {err}")))?;
     let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
@@ -901,10 +907,20 @@ fn post_mcp(
     stream
         .write_all(req.as_bytes())
         .map_err(|err| CliError::new(EXIT_IO, format!("write {addr}: {err}")))?;
+    let max_reply_bytes = forma_ax::http::MAX_HEADER_BYTES
+        .saturating_add(forma_ax::http::MAX_BODY_BYTES)
+        .saturating_add(4);
     let mut raw = String::new();
-    stream
+    let n = stream
+        .take(max_reply_bytes.saturating_add(1) as u64)
         .read_to_string(&mut raw)
         .map_err(|err| CliError::new(EXIT_IO, format!("read {addr}: {err}")))?;
+    if n > max_reply_bytes {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("HTTP response exceeded {max_reply_bytes} bytes"),
+        ));
+    }
     let (head, body_out) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| CliError::new(EXIT_IO, "malformed HTTP response"))?;
@@ -1195,5 +1211,45 @@ done
             "{}",
             after_err.message
         );
+    }
+
+    #[test]
+    fn post_mcp_rejects_crlf_in_token() {
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        for bad in ["tok\r\nX-Injected: 1", "tok\n", "tok\r"] {
+            let err = post_mcp(addr, "127.0.0.1:9", bad, "{}").unwrap_err();
+            assert_eq!(err.code, EXIT_AUTH, "{bad:?}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn post_mcp_rejects_oversized_http_reply() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let body_len = forma_ax::http::MAX_HEADER_BYTES + forma_ax::http::MAX_BODY_BYTES + 64;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let chunk = vec![b'a'; 8192];
+            let mut written = 0usize;
+            while written < body_len {
+                let to_write = chunk.len().min(body_len - written);
+                if stream.write_all(&chunk[..to_write]).is_err() {
+                    break;
+                }
+                written += to_write;
+            }
+        });
+        let err = post_mcp(addr, &host, "secret", "{}").unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.code, EXIT_SECURITY, "{err:?}");
     }
 }

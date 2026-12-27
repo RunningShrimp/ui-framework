@@ -28,6 +28,10 @@ pub const MAX_GENUI_DEPTH: usize = 16;
 pub const MAX_GENUI_NODES: usize = 150;
 /// 单条 JSONL 行最大字节数(64 KiB,防载荷放大/内存 DoS)。
 pub const MAX_GENUI_JSONL_LINE_BYTES: usize = 64 * 1024;
+/// 单个编译器追踪的最大活跃界面数量(防内存 DoS)。
+pub const MAX_GENUI_SURFACES: usize = 16;
+/// 单张界面 `data_model` 最大条目数(防内存 DoS)。
+pub const MAX_GENUI_DATA_MODEL_ENTRIES: usize = 256;
 
 /// 诊断码:`EI-07` HITL 门控升级或剥离 `default_submit`。
 pub const DIAG_EI07_HITL_GATED: &str = "EI07_HITL_GATED";
@@ -283,10 +287,10 @@ impl TrustCatalog {
         self
     }
 
-    /// 设置 A2UI `EI-07` HITL 风险升级与默认提交禁止规则。
+    /// 追加 A2UI `EI-07` HITL 风险升级与默认提交禁止规则(保留既有规则)。
     #[must_use]
     pub fn with_hitl_rules(mut self, rules: impl IntoIterator<Item = A2uiHitlRule>) -> Self {
-        self.hitl_rules = rules.into_iter().collect();
+        self.hitl_rules.extend(rules);
         self
     }
 
@@ -600,16 +604,36 @@ impl A2uiCompiler {
             .map_or_else(|| format!("a2ui://{surface_id}"), str::to_owned);
         reject_script_payload(&uri, "uri")?;
 
+        let existed = self.surfaces.contains_key(&surface_id);
+        if !existed && self.surfaces.len() >= MAX_GENUI_SURFACES {
+            return Err(denied(format!(
+                "line {line_no}: active GenUI surface count reached max {MAX_GENUI_SURFACES}"
+            )));
+        }
         let state = SurfaceState {
             uri,
             root_id: obj.get("rootId").and_then(Value::as_str).map(str::to_owned),
             components: BTreeMap::new(),
             data_model: BTreeMap::new(),
         };
-        self.surfaces.insert(surface_id.clone(), state);
+        let previous = self.surfaces.insert(surface_id.clone(), state);
 
         if let Some(components) = obj.get("components").and_then(Value::as_array) {
-            return self.apply_components_and_compile(line_no, &surface_id, None, components);
+            match self.apply_components_and_compile(line_no, &surface_id, None, components) {
+                Ok(out) => return Ok(out),
+                Err(err) => {
+                    // Roll back newly inserted or replaced surface so failed inline creation leaves no orphan.
+                    match previous {
+                        Some(prev) => {
+                            self.surfaces.insert(surface_id, prev);
+                        }
+                        None => {
+                            self.surfaces.remove(&surface_id);
+                        }
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(A2uiCompileOutput::empty())
     }
@@ -766,9 +790,20 @@ impl A2uiCompiler {
             .or_else(|| obj.get("data"))
             .and_then(Value::as_object)
         {
+            let mut new_entries = 0_usize;
             for (k, v) in model {
                 reject_script_payload(k, "dataModel.key")?;
                 reject_script_in_value(v, k)?;
+                if !state.data_model.contains_key(k) {
+                    new_entries += 1;
+                }
+            }
+            if state.data_model.len().saturating_add(new_entries) > MAX_GENUI_DATA_MODEL_ENTRIES {
+                return Err(denied(format!(
+                    "line {line_no}: surface `{surface_id}` data_model entries exceed max {MAX_GENUI_DATA_MODEL_ENTRIES}"
+                )));
+            }
+            for (k, v) in model {
                 state.data_model.insert(k.clone(), v.clone());
             }
         } else if let Some(path) = obj.get("path").and_then(Value::as_str)
@@ -776,6 +811,13 @@ impl A2uiCompiler {
         {
             reject_script_payload(path, "dataModel.path")?;
             reject_script_in_value(val, path)?;
+            if !state.data_model.contains_key(path)
+                && state.data_model.len() >= MAX_GENUI_DATA_MODEL_ENTRIES
+            {
+                return Err(denied(format!(
+                    "line {line_no}: surface `{surface_id}` data_model entries exceed max {MAX_GENUI_DATA_MODEL_ENTRIES}"
+                )));
+            }
             state.data_model.insert(path.to_owned(), val.clone());
         }
         Ok(A2uiCompileOutput::empty())
@@ -2334,5 +2376,121 @@ mod tests {
         let flood = "&aaaaaaaa中".repeat(4_500);
         assert!(flood.len() < MAX_GENUI_JSONL_LINE_BYTES);
         assert!(reject_script_payload(&flood, "text").is_ok());
+    }
+
+    #[test]
+    fn a2ui_enforces_surface_and_data_model_caps_and_allows_updates_at_cap() {
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        for i in 0..MAX_GENUI_SURFACES {
+            let line = format!(r#"{{"createSurface":{{"surfaceId":"s_{i}"}}}}"#);
+            assert!(compiler.compile_line(i + 1, &line).is_ok());
+        }
+        assert_eq!(compiler.surface_count(), MAX_GENUI_SURFACES);
+
+        // New surface past cap must fail closed.
+        let overflow = r#"{"createSurface":{"surfaceId":"s_overflow"}}"#;
+        assert!(matches!(
+            compiler.compile_line(MAX_GENUI_SURFACES + 1, overflow),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(compiler.surface_count(), MAX_GENUI_SURFACES);
+
+        // Updating an existing surface id at cap must remain allowed.
+        let replace_existing = r#"{"createSurface":{"surfaceId":"s_0"}}"#;
+        assert!(
+            compiler
+                .compile_line(MAX_GENUI_SURFACES + 2, replace_existing)
+                .is_ok()
+        );
+
+        // Fill data_model to cap on s_0.
+        for i in 0..MAX_GENUI_DATA_MODEL_ENTRIES {
+            let line = format!(
+                r#"{{"updateDataModel":{{"surfaceId":"s_0","path":"k_{i}","value":"v_{i}"}}}}"#
+            );
+            assert!(compiler.compile_line(i + 100, &line).is_ok());
+        }
+
+        // Updating an existing key at cap must succeed.
+        let update_existing =
+            r#"{"updateDataModel":{"surfaceId":"s_0","path":"k_0","value":"updated"}}"#;
+        assert!(compiler.compile_line(900, update_existing).is_ok());
+        let update_existing_map =
+            r#"{"updateDataModel":{"surfaceId":"s_0","dataModel":{"k_1":"updated_map"}}}"#;
+        assert!(compiler.compile_line(901, update_existing_map).is_ok());
+
+        // Inserting a new key past cap must fail closed for both path and object forms.
+        let overflow_path = r#"{"updateDataModel":{"surfaceId":"s_0","path":"k_new","value":"x"}}"#;
+        assert!(matches!(
+            compiler.compile_line(902, overflow_path),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        let overflow_map =
+            r#"{"updateDataModel":{"surfaceId":"s_0","dataModel":{"k_0":"ok","k_extra":"nope"}}}"#;
+        assert!(matches!(
+            compiler.compile_line(903, overflow_map),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn a2ui_create_surface_leaves_no_orphan_on_invalid_inline_components() {
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let bad = r#"{"createSurface":{"surfaceId":"s_bad","components":[{"id":"x","component":"ScriptTag","label":"bad"}]}}"#;
+        assert!(matches!(
+            compiler.compile_line(1, bad),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert_eq!(compiler.surface_count(), 0);
+    }
+
+    #[test]
+    fn trust_catalog_with_hitl_rules_preserves_command_registry_rules() {
+        use forma_kernel::command::{CommandContext, CommandHandler, CommandOutcome, CommandSpec};
+
+        struct NoopHandler;
+        impl CommandHandler for NoopHandler {
+            fn execute(&mut self, _ctx: &CommandContext) -> Result<CommandOutcome, FormaError> {
+                Ok(CommandOutcome::Done(forma_kernel::PayloadValue::Str(
+                    "ok".into(),
+                )))
+            }
+        }
+
+        let mut reg = CommandRegistry::new();
+        reg.register(
+            CommandSpec {
+                id: CommandId::from_name("db.drop"),
+                name: "db.drop".to_owned(),
+                title: "Drop DB".to_owned(),
+                description: "Drops database".to_owned(),
+                input_schema: None,
+                category: None,
+                shortcut: None,
+                risk_tier: RiskTier::Destructive,
+                enabled: None,
+                disabled_reason: None,
+                supports_undo: false,
+            },
+            NoopHandler,
+        )
+        .unwrap();
+
+        let catalog = TrustCatalog::default_a2ui()
+            .with_command_registry(&reg)
+            .with_hitl_rules([A2uiHitlRule {
+                command_pattern: "deploy.prod".to_owned(),
+                min_risk: RiskTier::Destructive,
+                forbid_default_submit: true,
+            }]);
+
+        assert_eq!(
+            catalog.effective_risk("db.drop", RiskTier::ReadOnly),
+            (RiskTier::Destructive, true)
+        );
+        assert_eq!(
+            catalog.effective_risk("deploy.prod", RiskTier::ReadOnly),
+            (RiskTier::Destructive, true)
+        );
     }
 }

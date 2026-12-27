@@ -273,13 +273,23 @@ impl LiveMcpSession {
     }
 }
 
+const READONLY_PROXY_TOOLS: &[&str] = &[
+    forma_ax::TOOL_INSPECT_TREE,
+    forma_ax::TOOL_INSPECT_NODE,
+    forma_ax::TOOL_QUERY_TELEMETRY,
+    forma_ax::TOOL_CAPTURE_FRAME,
+    forma_ax::TOOL_AUDIT_ERGONOMICS,
+    forma_ax::TOOL_ESCALATE_TO_HUMAN,
+];
+
 struct ProxySession {
     target: AttachTarget,
+    profile: SessionProfile,
     driver: Option<PersistentDriver>,
 }
 
 impl ProxySession {
-    fn open(target: AttachTarget) -> Result<Self, CliError> {
+    fn open(target: AttachTarget, profile: SessionProfile) -> Result<Self, CliError> {
         let driver = match &target {
             AttachTarget::HeadlessDriver { binary, args } => {
                 Some(PersistentDriver::spawn(binary, args)?)
@@ -295,7 +305,11 @@ impl ProxySession {
             | AttachTarget::LoopbackTcp { .. }
             | AttachTarget::Story { driver: None, .. } => None,
         };
-        Ok(Self { target, driver })
+        Ok(Self {
+            target,
+            profile,
+            driver,
+        })
     }
 
     fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
@@ -344,6 +358,20 @@ impl ProxySession {
             "initialize" => ("hello", json!({}), None),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                if self.profile == SessionProfile::ReadOnly && !READONLY_PROXY_TOOLS.contains(&name)
+                {
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("tool blocked by session profile (readonly): {name}"),
+                            },
+                        })
+                        .to_string(),
+                    );
+                }
                 let args = params
                     .get("arguments")
                     .cloned()
@@ -398,6 +426,7 @@ impl ProxySession {
                             "uri": uri,
                             "mimeType": mime_type,
                             "text": text,
+                            "boundary": UI_STATE_BOUNDARY,
                         }]
                     })
                 } else if method == "tools/call" {
@@ -429,10 +458,11 @@ impl ProxySession {
 
 fn run_stdio_proxy<R: BufRead, W: Write>(
     target: &AttachTarget,
+    profile: SessionProfile,
     mut reader: R,
     mut writer: W,
 ) -> Result<i32, CliError> {
-    let mut proxy = ProxySession::open(target.clone())?;
+    let mut proxy = ProxySession::open(target.clone(), profile)?;
     let mut line = String::new();
     loop {
         line.clear();
@@ -480,7 +510,12 @@ pub fn run_stdio<R: BufRead, W: Write>(
                 .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
             Ok(EXIT_OK)
         }
-        external => run_stdio_proxy(external, reader, writer),
+        external => run_stdio_proxy(
+            external,
+            config.profile.unwrap_or(SessionProfile::Sandbox),
+            reader,
+            writer,
+        ),
     }
 }
 
@@ -543,7 +578,10 @@ fn owner_loop(
                 }
             }
         }
-        other => match ProxySession::open(other.clone()) {
+        other => match ProxySession::open(
+            other.clone(),
+            config.profile.unwrap_or(SessionProfile::Sandbox),
+        ) {
             Ok(p) => OwnerBackend::Proxy(Box::new(p)),
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
@@ -1212,7 +1250,7 @@ done
             binary: PathBuf::from("/bin/sh"),
             args: vec!["-c".into(), script.into()],
         };
-        let mut proxy = ProxySession::open(target).unwrap();
+        let mut proxy = ProxySession::open(target, SessionProfile::Sandbox).unwrap();
         assert!(
             proxy
                 .handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
@@ -1229,6 +1267,10 @@ done
             "forma://tree/compact"
         );
         assert_eq!(res_json["result"]["contents"][0]["text"], "@e1 button Save");
+        assert_eq!(
+            res_json["result"]["contents"][0]["boundary"],
+            UI_STATE_BOUNDARY
+        );
 
         let tool_reply = proxy
             .handle_json_rpc_line(
@@ -1247,6 +1289,66 @@ done
             err.message.contains("already terminated"),
             "{}",
             err.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_readonly_profile_blocks_mutations_and_unknown_tools() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '{"v":1,"id":1,"ok":true,"result":{"snapshot":"@e1 button Save"}}\n'
+      ;;
+    *)
+      printf '{"v":1,"id":99,"ok":true,"result":{"unexpected":true}}\n'
+      ;;
+  esac
+done
+"#;
+        let target = AttachTarget::HeadlessDriver {
+            binary: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+        };
+        let mut proxy = ProxySession::open(target, SessionProfile::ReadOnly).unwrap();
+
+        for (id, tool) in [
+            (2, "forma/patch_nodes"),
+            (3, "forma/invoke_agent_action"),
+            (4, "forma/dispatch_input"),
+            (5, "forma/unknown_tool"),
+            (6, "unknown_tool"),
+        ] {
+            let req = format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#
+            );
+            let reply = proxy.handle_json_rpc_line(&req).unwrap();
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(parsed["error"]["code"], -32000, "{tool}: {reply}");
+            assert!(
+                parsed["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("blocked by session profile (readonly)"),
+                "{tool}: {reply}"
+            );
+        }
+
+        // Read-only tool remains allowed and reaches the driver.
+        let ok_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+            )
+            .unwrap();
+        let ok_json: Value = serde_json::from_str(&ok_reply).unwrap();
+        assert_eq!(ok_json["result"]["isError"], false, "{ok_reply}");
+        assert!(
+            ok_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("@e1 button Save"),
+            "{ok_reply}"
         );
     }
 }

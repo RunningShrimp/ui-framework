@@ -36,9 +36,10 @@ pub use compact::{
 pub use genui::{
     A2uiCompileOutput, A2uiCompiler, A2uiDiagnostic, A2uiHitlRule, DIAG_EI07_HITL_GATED,
     GenUiActionDecision, GenUiBoundAction, GenUiComponentKind, GenUiNode, GenUiProtocol,
-    GenUiRenderOutcome, GenUiSurface, MAX_GENUI_DEPTH, MAX_GENUI_JSONL_LINE_BYTES, MAX_GENUI_NODES,
-    TrustCatalog, TrustedComponentRule, compile_surface_to_ir, invoke_genui_action,
-    parse_genui_json, render_genui_surface,
+    GenUiRenderOutcome, GenUiSurface, MAX_GENUI_DATA_MODEL_ENTRIES, MAX_GENUI_DEPTH,
+    MAX_GENUI_JSONL_LINE_BYTES, MAX_GENUI_NODES, MAX_GENUI_SURFACES, TrustCatalog,
+    TrustedComponentRule, compile_surface_to_ir, invoke_genui_action, parse_genui_json,
+    render_genui_surface,
 };
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,

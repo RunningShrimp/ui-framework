@@ -278,11 +278,13 @@ pub fn reload_ts_via_attach(
     ) {
         Ok(reply) => reply,
         Err(err) => {
-            return Ok(failed_reload(
-                script_path,
-                snapshot.entries.len(),
-                err.message,
-            ));
+            return Ok(ReloadSummary {
+                script_path: script_path.to_path_buf(),
+                restored: 0,
+                skipped: snapshot.entries.len(),
+                kept_previous_frame: false,
+                error: Some(err.message),
+            });
         }
     };
 
@@ -488,8 +490,13 @@ pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
                     if let Some(target) = &cfg.attach {
                         let summary = reload_ts_via_attach(target, &change.path)?;
                         if let Some(err) = summary.error {
+                            let frame_note = if summary.kept_previous_frame {
+                                "kept previous frame"
+                            } else {
+                                "previous frame NOT kept"
+                            };
                             eprintln!(
-                                "forma dev: reload failed for {} (kept previous frame): {err}",
+                                "forma dev: reload failed for {} ({frame_note}): {err}",
                                 summary.script_path.display()
                             );
                         } else {
@@ -747,6 +754,82 @@ mod tests {
             err_summary.error
         );
         assert_eq!(err_summary.restored, 0);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reload_ts_via_attach_marks_frame_not_kept_when_restore_fails() {
+        let dir = temp_dir("reload-restore-fail");
+        let script = dir.join("app.ts");
+        fs::write(&script, "export function render() { return null; }\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for expected_id in 1..=3_u64 {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["id"].as_u64(), Some(expected_id));
+                let op = req["op"].as_str().unwrap_or("");
+                let reply = match op {
+                    "hot_reload.snapshot_signals" => json!({
+                        "v": 1,
+                        "id": req["id"],
+                        "ok": true,
+                        "result": {
+                            "schema_version": 1,
+                            "entries": [
+                                { "scope_id": "s", "key": "a", "value_json": "1", "type_tag": "number" },
+                                { "scope_id": "s", "key": "b", "value_json": "2", "type_tag": "number" }
+                            ]
+                        }
+                    }),
+                    "hot_reload.reload" => json!({
+                        "v": 1,
+                        "id": req["id"],
+                        "ok": true,
+                        "result": { "reloaded": true }
+                    }),
+                    "hot_reload.restore_signals" => json!({
+                        "v": 1,
+                        "id": req["id"],
+                        "ok": false,
+                        "error": "restore failed: type mismatch"
+                    }),
+                    other => json!({
+                        "v": 1,
+                        "id": req["id"],
+                        "ok": false,
+                        "error": format!("unexpected op {other}")
+                    }),
+                };
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let target = AttachTarget::LoopbackTcp {
+            addr,
+            token_env: "PATH".into(),
+        };
+        let summary = reload_ts_via_attach(&target, &script).unwrap();
+        server.join().unwrap();
+        assert!(!summary.kept_previous_frame, "{summary:?}");
+        assert_eq!(summary.restored, 0);
+        assert_eq!(summary.skipped, 2);
+        assert!(
+            summary
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("restore failed"),
+            "{:?}",
+            summary.error
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

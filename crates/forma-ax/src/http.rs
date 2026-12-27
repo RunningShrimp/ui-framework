@@ -121,7 +121,13 @@ pub fn check_host(host: Option<&str>) -> bool {
     // 去端口:IPv6 括号形态 `[::1]:8080`,其余取最后一个 `:` 之后为端口。
     let bare = if let Some(rest) = host.strip_prefix('[') {
         match rest.split_once(']') {
-            Some((inner, _port)) => return inner == "::1",
+            Some((inner, port)) => {
+                let valid_port = port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                return inner == "::1" && valid_port;
+            }
             None => return false,
         }
     } else {
@@ -289,7 +295,12 @@ mod tests {
         assert!(check_host(Some("127.0.0.1:9345")));
         assert!(check_host(Some("localhost:9345")));
         assert!(check_host(Some("127.0.0.1")));
+        assert!(check_host(Some("[::1]")));
+        assert!(check_host(Some("[::1]:8080")));
         assert!(check_host(Some("[::1]:9345")));
+        assert!(!check_host(Some("[::1]evil.com")));
+        assert!(!check_host(Some("[::1]:abc")));
+        assert!(!check_host(Some("[::1]:")));
         assert!(!check_host(Some("evil.example.com:9345")));
         assert!(!check_host(Some("192.168.1.10:9345")));
         assert!(!check_host(None));
