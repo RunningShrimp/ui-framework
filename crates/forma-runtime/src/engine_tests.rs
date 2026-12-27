@@ -5442,4 +5442,30 @@ fn resolve_gesture_target_respects_interactive_children_and_overlay_boundary() {
         engine.resolve_gesture_target(Some(overlay_body)),
         Some(overlay_root)
     );
+
+    // A non-top stacked overlay root also blocks climbing into base-tree gesture bindings.
+    engine.clear_gestures(overlay_root);
+    let top_toast = engine.create_node();
+    engine
+        .set_style(top_toast, fixed_style(120.0, 40.0))
+        .unwrap();
+    engine
+        .insert_child(root, top_toast, InsertPos::Append)
+        .unwrap();
+    engine
+        .register_ax(top_toast, Role::Status, "Toast")
+        .unwrap();
+    engine
+        .push_overlay(OverlayEntry {
+            node: top_toast,
+            kind: OverlayKind::Toast,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: false,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.resolve_gesture_target(Some(overlay_body)),
+        Some(overlay_body)
+    );
 }

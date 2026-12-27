@@ -381,7 +381,8 @@ impl FormController {
                         updates.push(value);
                     }
                     ComputeEvent::Cancelled { .. } => {
-                        updates.push(None);
+                        // Fail closed: cancelling a current-epoch check must not mark the field valid.
+                        updates.push(Some("async validation cancelled".to_string()));
                     }
                     ComputeEvent::Progress { .. } => {}
                 }),
@@ -1030,5 +1031,68 @@ mod tests {
         assert_eq!(ctrl.confirm_phrase(), None);
         assert_eq!(ctrl.poll_async(10_000_000), CommitReport::default());
         graph.set_write_guard(None);
+    }
+
+    #[test]
+    fn form_controller_current_epoch_cancellation_fails_closed() {
+        let schema = FormSchema {
+            id: "signup_cancel".into(),
+            title: None,
+            fields: vec![FieldSchema {
+                path: "username".into(),
+                label: "Username".into(),
+                helper: None,
+                kind: FieldKind::Text {
+                    multiline: false,
+                    secret: false,
+                    placeholder: None,
+                },
+                default_value: FormValue::Text(String::new()),
+                rules: vec![SyncRule::Required],
+                async_check_id: Some("check_username".into()),
+            }],
+            cross_rules: vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Save".into(),
+            require_confirm_phrase: None,
+        };
+
+        let graph = ReactiveGraph::new();
+        let cx = ViewContext::new(graph);
+        let ctrl = FormController::new(&cx, schema).unwrap();
+        let pool = ComputePool::new(1, 4);
+
+        // Self-cancelling within the active epoch emits a current-epoch ComputeEvent::Cancelled.
+        ctrl.register_async_validator(
+            "check_username",
+            Arc::new(|_val, _all, tok| {
+                tok.cancel();
+                None
+            }),
+        );
+
+        ctrl.set_value("username", FormValue::Text("alice".into()), Some(&pool))
+            .unwrap();
+        assert_eq!(
+            ctrl.field("username").unwrap().validation,
+            FieldValidation::Pending
+        );
+        wait_for_events(&ctrl, 1);
+
+        let report = ctrl.poll_async(10_000_000);
+        assert_eq!(report.dropped_stale, 0);
+        assert_eq!(report.committed, 1);
+        let fb = ctrl.field("username").unwrap();
+        assert!(
+            matches!(
+                fb.validation,
+                FieldValidation::Invalid { ref message, .. }
+                    if message == "async validation cancelled"
+            ),
+            "expected cancelled current-epoch check to fail closed as Invalid, got {:?}",
+            fb.validation
+        );
+        assert!(!ctrl.meta().valid);
+        assert!(!ctrl.meta().submit_allowed);
     }
 }

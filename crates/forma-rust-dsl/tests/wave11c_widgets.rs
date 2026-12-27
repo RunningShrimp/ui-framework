@@ -1859,3 +1859,116 @@ fn mounted_app_dispatches_gesture_outcomes_and_keeps_ei08_fallbacks() {
     .unwrap();
     assert!(active_drag_for_action(app.engine(), app.mounted(), "split:drag").is_none());
 }
+
+#[test]
+fn form_field_mounts_and_updates_alongside_duplicate_unreferenced_accordion_keys() {
+    use forma_kernel::AxRelation;
+    use forma_rust_dsl::widgets::FormField;
+    use forma_rust_dsl::{Input, update};
+
+    let build = |helper: &str, error: &str| -> View {
+        Element::column(8.0)
+            .push(
+                FormField::new("Email", Input::new("Email", "alice@example.com"))
+                    .field_key("email")
+                    .helper(helper)
+                    .error(Some(error)),
+            )
+            .push(Accordion::new("Section One", false).push(Text::new("Body 1")))
+            .push(Accordion::new("Section Two", false).push(Text::new("Body 2")))
+            .into()
+    };
+
+    let mut engine = test_engine();
+    let v1 = build("Work email", "Invalid domain");
+    let mut mounted =
+        mount(&mut engine, None, &v1).expect("mount must ignore unreferenced dup keys");
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    let input_node = mounted
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::TextInput && s.name == "Email")
+        .expect("email input")
+        .node;
+    let helper_node = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Work email")
+        .expect("helper node")
+        .node;
+    let error_node = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Invalid domain")
+        .expect("error node")
+        .node;
+    assert_eq!(
+        engine.ax_relation(input_node, AxRelation::DescribedBy),
+        Some(helper_node)
+    );
+    assert_eq!(
+        engine.ax_relation(input_node, AxRelation::ErrorMessage),
+        Some(error_node)
+    );
+
+    let v2 = build("Company email", "Domain blocked");
+    update(&mut engine, &mut mounted, &v2).expect("update must ignore unreferenced dup keys");
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    let input_node_2 = mounted
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::TextInput && s.name == "Email")
+        .expect("email input after update")
+        .node;
+    let helper_node_2 = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Company email")
+        .expect("helper node after update")
+        .node;
+    let error_node_2 = mounted
+        .semantics
+        .iter()
+        .find(|s| s.name == "Domain blocked")
+        .expect("error node after update")
+        .node;
+    assert_eq!(
+        engine.ax_relation(input_node_2, AxRelation::DescribedBy),
+        Some(helper_node_2)
+    );
+    assert_eq!(
+        engine.ax_relation(input_node_2, AxRelation::ErrorMessage),
+        Some(error_node_2)
+    );
+}
+
+#[test]
+fn ax_relations_reject_duplicate_referenced_target_key_atomically() {
+    use forma_kernel::{AxRelation, FormaError};
+
+    let mut engine = test_engine();
+    let baseline = engine.table_counts();
+
+    let view: View = Element::column(4.0)
+        .push(
+            Element::new(Role::TextInput, "Username")
+                .key("username")
+                .ax_relation(AxRelation::ErrorMessage, "shared-err"),
+        )
+        .push(Element::new(Role::Alert, "Error A").key("shared-err"))
+        .push(Element::new(Role::Alert, "Error B").key("shared-err"))
+        .into();
+
+    let err = mount(&mut engine, None, &view).expect_err("duplicate referenced target must fail");
+    assert!(
+        matches!(err, FormaError::InvalidOperation { ref reason } if reason.contains("shared-err")),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        engine.table_counts(),
+        baseline,
+        "failed mount on duplicate referenced ax_relation target must not leak nodes"
+    );
+}

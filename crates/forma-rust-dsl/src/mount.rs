@@ -718,15 +718,14 @@ fn validate_ax_relations(ctx: &EmitCtx) -> Result<(), FormaError> {
     if ctx.ax_relations.is_empty() {
         return Ok(());
     }
-    if !ctx.duplicate_element_keys.is_empty() {
-        return Err(FormaError::InvalidOperation {
-            reason: format!(
-                "duplicate Element key(s) while resolving ax_relations: {:?}",
-                ctx.duplicate_element_keys
-            ),
-        });
-    }
     for (_, _, target_key) in &ctx.ax_relations {
+        if ctx.duplicate_element_keys.contains(target_key) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "duplicate Element key `{target_key}` while resolving ax_relations"
+                ),
+            });
+        }
         if !ctx.element_keys.contains_key(target_key) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("missing ax_relation target Element key `{target_key}`"),

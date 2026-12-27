@@ -1897,7 +1897,6 @@ impl FrameEngine {
         if self.input.arena.has_bindings(hit_node) {
             return Some(hit_node);
         }
-        let top_overlay = self.overlay_stack.last().map(|o| o.node);
         let mut cur = Some(hit_node);
         while let Some(node) = cur {
             if self.input.arena.has_bindings(node) {
@@ -1908,8 +1907,8 @@ impl FrameEngine {
             if self.ax.role(node).is_ok_and(Role::is_interactive) {
                 return Some(hit_node);
             }
-            // Never climb past the active top overlay root into underlying gesture bindings.
-            if Some(node) == top_overlay {
+            // Never climb past any stacked overlay root into underlying gesture bindings.
+            if self.overlay_stack.iter().any(|o| o.node == node) {
                 break;
             }
             cur = self.scene.tree.parent(node).ok().flatten();
