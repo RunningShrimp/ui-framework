@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use forma_kernel::{InsertPos, NodeArena, NodeId};
+use forma_kernel::{InsertPos, NodeArena, NodeId, NodeTable};
 use forma_layout::{
     Layout, LayoutCacheTable, LeafText, LeafTextBridge, Size, StyleTable, run_layout_with_text,
 };
@@ -26,12 +26,12 @@ pub trait ForeignTextMeasurer: Send + Sync {
 
 struct ForeignBridge<'a> {
     measurer: &'a dyn ForeignTextMeasurer,
-    texts: &'a BTreeMap<NodeId, LeafText>,
+    texts: &'a NodeTable<LeafText>,
 }
 
 impl LeafTextBridge for ForeignBridge<'_> {
     fn leaf_text(&mut self, node: NodeId) -> Option<LeafText> {
-        self.texts.get(&node).cloned()
+        self.texts.get(node).cloned()
     }
 
     fn measure(&mut self, leaf: &LeafText, available: Option<f32>) -> (f32, f32) {
@@ -47,7 +47,7 @@ struct LayoutEngineInner {
     /// Stored as flat `FfiLayoutStyle` because `taffy::Style` carries a non-`Send` raw pointer (`CompactLengthInner`).
     styles: BTreeMap<NodeId, FfiLayoutStyle>,
     cache: LayoutCacheTable,
-    texts: BTreeMap<NodeId, LeafText>,
+    texts: NodeTable<LeafText>,
     live_nodes: BTreeSet<NodeId>,
     text_engine: Option<TextEngine>,
     foreign_measurer: Option<Arc<dyn ForeignTextMeasurer>>,
@@ -61,7 +61,7 @@ impl LayoutEngineInner {
             tree: NodeArena::new(),
             styles: BTreeMap::new(),
             cache: LayoutCacheTable::new(),
-            texts: BTreeMap::new(),
+            texts: NodeTable::new(),
             live_nodes: BTreeSet::new(),
             text_engine,
             foreign_measurer: None,
@@ -368,7 +368,7 @@ impl FormaLayoutEngine {
         let removed = inner.tree.remove_subtree(id)?;
         for node in to_remove {
             inner.styles.remove(&node);
-            inner.texts.remove(&node);
+            inner.texts.remove(node);
             inner.cache.remove_node(node);
             inner.live_nodes.remove(&node);
         }

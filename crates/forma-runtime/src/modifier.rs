@@ -1256,6 +1256,69 @@ fn collapse_transition(
     }
 }
 
+fn collapse_when_state_ops(ops: &[ModifierOp], reduced_motion: bool) -> Vec<ModifierOp> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            ModifierOp::Transition(spec) => {
+                if let Some(kept) = collapse_transition(*spec, reduced_motion) {
+                    out.push(ModifierOp::Transition(kept));
+                }
+            }
+            ModifierOp::WhenState { state, ops: inner } => {
+                out.push(ModifierOp::WhenState {
+                    state: *state,
+                    ops: collapse_when_state_ops(inner, reduced_motion),
+                });
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+fn validate_when_state_invariants(
+    node: NodeId,
+    ops: &[ModifierOp],
+    inherited_intent: Option<ActionIntent>,
+    inherited_confirm_shortcut: bool,
+    inherited_role: Option<Role>,
+    inherited_name: Option<&str>,
+) -> Result<(), FormaError> {
+    let mut intent = inherited_intent;
+    let mut confirm_shortcut = inherited_confirm_shortcut;
+    let mut role = inherited_role;
+    let mut name = inherited_name;
+    let mut nested = Vec::new();
+
+    for op in ops {
+        match op {
+            ModifierOp::ActionIntent(next) => intent = Some(*next),
+            ModifierOp::Shortcut { chord, .. } if matches!(chord.key, Key::Enter | Key::Space) => {
+                confirm_shortcut = true;
+            }
+            ModifierOp::AxRole(next) => role = Some(*next),
+            ModifierOp::AxName(next) => name = Some(next.as_str()),
+            ModifierOp::WhenState { ops: inner, .. } => nested.push(inner.as_slice()),
+            _ => {}
+        }
+    }
+
+    if intent == Some(ActionIntent::Destructive) && confirm_shortcut {
+        return Err(invalid_mod(
+            "destructive ActionIntent cannot bind Enter or Space shortcut inside WhenState (EI-07)",
+        ));
+    }
+    if role.is_some_and(Role::is_interactive) && name.is_some_and(|n| n.trim().is_empty()) {
+        return Err(FormaError::MissingAccessibleName { node });
+    }
+
+    for inner in nested {
+        validate_when_state_invariants(node, inner, intent, confirm_shortcut, role, name)?;
+    }
+    Ok(())
+}
+
 /// 按声明序(左到右,由外向内)折算 [`Modifier`] 并强制校验 `EI-01..08` 不变式。
 ///
 /// `node` 用于在 `EI-08` 违规时携带真实节点句柄返回
@@ -1388,7 +1451,8 @@ pub fn fold_modifiers(
                 kind: PaintLayerKind::Clip(*shape),
             }),
             ModifierOp::WhenState { state, ops } => {
-                out.when_state.push((*state, ops.clone()));
+                out.when_state
+                    .push((*state, collapse_when_state_ops(ops, reduced_motion)));
             }
             ModifierOp::Command(id) => out.commands.push(*id),
             ModifierOp::BindCallback { event, id } => out.callbacks.push((*event, *id)),
@@ -1435,23 +1499,34 @@ pub fn fold_modifiers(
     }
 
     // EI-07:破坏性意图禁止绑定 Enter / Space 快捷键(防误触确认)。
-    if out.action_intent == Some(ActionIntent::Destructive)
-        && out
-            .shortcuts
-            .iter()
-            .any(|(chord, _)| matches!(chord.key, Key::Enter | Key::Space))
-    {
+    let top_confirm_shortcut = out
+        .shortcuts
+        .iter()
+        .any(|(chord, _)| matches!(chord.key, Key::Enter | Key::Space));
+    if out.action_intent == Some(ActionIntent::Destructive) && top_confirm_shortcut {
         return Err(invalid_mod(
             "destructive ActionIntent cannot bind Enter or Space shortcut (EI-07)",
         ));
     }
 
-    // EI-08:交互角色显式设置了空名称时直接拒绝。
+    // EI-08:交互角色显式设置了空名称或纯空白名称时直接拒绝。
     if let Some(role) = out.ax_role
         && role.is_interactive()
-        && out.ax_name.as_deref() == Some("")
+        && out.ax_name.as_deref().is_some_and(|n| n.trim().is_empty())
     {
         return Err(FormaError::MissingAccessibleName { node });
+    }
+
+    // WhenState 内外组合均须满足 EI-07 与 EI-08。
+    for (_, ops) in &out.when_state {
+        validate_when_state_invariants(
+            node,
+            ops,
+            out.action_intent,
+            top_confirm_shortcut,
+            out.ax_role,
+            out.ax_name.as_deref(),
+        )?;
     }
 
     // 零包装快路径:至多 1 层绘制层且内缩为零。
@@ -1615,5 +1690,105 @@ mod tests {
             m.when_state(VisualStateSelector::Focused, |m| m.opacity(0.8))
         });
         assert!(fold_modifiers(node, &ok_depth2, [0.0; 4], 44.0, false).is_ok());
+    }
+
+    #[test]
+    fn modifier_when_state_closes_ei05_ei07_and_ei08_gaps() {
+        let node = test_node();
+
+        // EI-05: reduced_motion collapses spatial transitions inside WhenState (including depth 2).
+        let spatial_only = ModifierTransition::Spring {
+            property_mask: TRANSITION_TRANSLATE | TRANSITION_SCALE,
+            spec: SpringSpec::from_milli(840, 300),
+        };
+        let mixed = ModifierTransition::LinearMs {
+            property_mask: TRANSITION_SCALE | TRANSITION_OPACITY,
+            duration_ms: 150,
+        };
+        let m_motion = Modifier::new().when_state(VisualStateSelector::Hovered, |m| {
+            m.transition(spatial_only)
+                .transition(mixed)
+                .when_state(VisualStateSelector::Focused, |inner| {
+                    inner.transition(spatial_only)
+                })
+        });
+        let reduced = fold_modifiers(node, &m_motion, [0.0; 4], 44.0, true).unwrap();
+        let (_, hovered_ops) = &reduced.when_state[0];
+        assert_eq!(hovered_ops.len(), 2);
+        assert_eq!(
+            hovered_ops[0],
+            ModifierOp::Transition(ModifierTransition::LinearMs {
+                property_mask: TRANSITION_OPACITY,
+                duration_ms: 150,
+            })
+        );
+        match &hovered_ops[1] {
+            ModifierOp::WhenState { ops, .. } => assert!(
+                ops.is_empty(),
+                "depth-2 spatial transition must collapse under reduced_motion"
+            ),
+            other => panic!("expected nested WhenState, got {other:?}"),
+        }
+
+        // EI-07: destructive ActionIntent + Enter/Space shortcut inside WhenState and cross-scope.
+        for key in [Key::Enter, Key::Space] {
+            let chord = KeyChord {
+                primary: false,
+                shift: false,
+                alt: false,
+                key,
+            };
+            let cmd = CommandId::from_name("danger");
+            let both_inner = Modifier::new().when_state(VisualStateSelector::Hovered, |m| {
+                m.action_intent(ActionIntent::Destructive)
+                    .shortcut(chord, cmd)
+            });
+            assert!(
+                fold_modifiers(node, &both_inner, [0.0; 4], 44.0, false).is_err(),
+                "EI-07 must reject destructive + {key:?} inside WhenState"
+            );
+            let outer_intent = Modifier::new()
+                .action_intent(ActionIntent::Destructive)
+                .when_state(VisualStateSelector::Focused, |m| m.shortcut(chord, cmd));
+            assert!(
+                fold_modifiers(node, &outer_intent, [0.0; 4], 44.0, false).is_err(),
+                "EI-07 must reject outer destructive + inner {key:?}"
+            );
+            let outer_shortcut = Modifier::new()
+                .shortcut(chord, cmd)
+                .when_state(VisualStateSelector::Pressed, |m| {
+                    m.action_intent(ActionIntent::Destructive)
+                });
+            assert!(
+                fold_modifiers(node, &outer_shortcut, [0.0; 4], 44.0, false).is_err(),
+                "EI-07 must reject outer {key:?} + inner destructive"
+            );
+        }
+
+        // EI-08: whitespace-only AxName on interactive role (top-level, inner, and cross-scope).
+        for bad in [
+            Modifier::new().ax_role(Role::Button).ax_name("   \t\n"),
+            Modifier::new().when_state(VisualStateSelector::Hovered, |m| {
+                m.ax_role(Role::Button).ax_name("   ")
+            }),
+            Modifier::new()
+                .ax_role(Role::Button)
+                .when_state(VisualStateSelector::Focused, |m| m.ax_name("  ")),
+            Modifier::new()
+                .ax_name("\t ")
+                .when_state(VisualStateSelector::Pressed, |m| m.ax_role(Role::Link)),
+            Modifier::new().when_state(VisualStateSelector::Hovered, |m| {
+                m.ax_role(Role::Button)
+                    .when_state(VisualStateSelector::Focused, |inner| inner.ax_name(""))
+            }),
+        ] {
+            assert!(
+                matches!(
+                    fold_modifiers(node, &bad, [0.0; 4], 44.0, false),
+                    Err(FormaError::MissingAccessibleName { node: err_node }) if err_node == node
+                ),
+                "EI-08 must reject empty/whitespace AxName: {bad:?}"
+            );
+        }
     }
 }

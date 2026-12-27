@@ -18,6 +18,7 @@ pub mod host;
 mod input;
 pub mod ir;
 pub mod ir_schema;
+pub mod ir_v2;
 pub mod modifier;
 mod motion;
 pub mod native;
@@ -66,6 +67,10 @@ pub use ir::{
     ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
     NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
 };
+pub use ir_v2::{
+    DragCommand, ModifierMode, OverlayCommand, UiCommandExecutorV2, UiCommandV2, UiEventV2,
+    decode_batch_v2, decode_events_v2, encode_batch_v2, encode_events_v2,
+};
 pub use modifier::{
     BorderSpec, CallbackEvent, CallbackId, ColorSpecV2, EnvOverride, FoldedNode, Insets, Modifier,
     ModifierOp, PaintLayer, RadiusSpec, SizeSpec, ViewModifier, fold_modifiers,
@@ -74,7 +79,7 @@ pub use motion::{
     DEFAULT_PHYSICS, LayoutTransition, PresenceTransition, ScrollInertia, SharedElementKey,
     SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
 };
-pub use paint::CustomPaint;
+pub use paint::{CustomPaint, CustomPaintFn};
 #[allow(deprecated)]
 pub use platform::{
     AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,

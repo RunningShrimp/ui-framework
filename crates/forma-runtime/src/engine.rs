@@ -1846,6 +1846,37 @@ impl FrameEngine {
         Ok(outcomes)
     }
 
+    /// 定向喂入单指针事件到统一手势竞技场(供 `UiCommandExecutorV2::DragOp` 复用)。
+    pub(crate) fn feed_targeted_pointer_event(
+        &mut self,
+        pointer_id: u32,
+        event_type: EventType,
+        target: Option<NodeId>,
+        at: Point<f32>,
+        now_ns: u64,
+    ) -> Vec<GestureOutcome> {
+        let threshold = self.current_drag_threshold();
+        self.input
+            .arena
+            .set_viewport(self.viewport.width, self.viewport.height);
+        let (outcomes, _suppress) = self.input.arena.feed_pointer(
+            pointer_id,
+            event_type,
+            target,
+            at,
+            now_ns,
+            threshold,
+            self.viewport.width,
+        );
+        self.pending_gesture_outcomes.extend(outcomes.clone());
+        outcomes
+    }
+
+    /// 取消指定指针跟踪(供 `UiCommandExecutorV2::DragOp::Cancel` 复用)。
+    pub(crate) fn cancel_pointer_event(&mut self, pointer_id: u32) {
+        self.input.arena.cancel_pointer(pointer_id);
+    }
+
     /// 取走自上次读取以来积攒的全部手势结果。
     pub fn drain_gesture_outcomes(&mut self) -> Vec<GestureOutcome> {
         std::mem::take(&mut self.pending_gesture_outcomes)

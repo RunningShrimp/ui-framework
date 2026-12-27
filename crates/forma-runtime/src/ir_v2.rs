@@ -1,0 +1,3893 @@
+//! `FUIC` v2 / `FUEV` v2 命令与事件线协议编解码器及执行器(`SPEC-V2-02` §4.3)。
+//!
+//! 保留旧版 [`crate::ir`] (`FUIC` v1) 不动直至 Wave 11D 统一切换。
+//! 所有解码路径严格校验 10 字节头(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)、
+//! 枚举字节范围、`AxStates` 保留位、`WhenState` 嵌套深度、有限非负尺寸与尾随字节,
+//! 并在 [`UiCommandExecutorV2::apply_batch`] 中于任何引擎变更前完成整批预检与 P3 守卫校验。
+
+use core::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use forma_kernel::{
+    Affine2D, AxStates, BoxShadowSpec, ColorScheme, CommandId, ContrastMode, Density, EventPhase,
+    EventType, FormaError, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId,
+    NodeTable, Paint, Path, PathCommand, Rect, RoundedClip, SceneItem, SpringSpec, Stroke,
+};
+use forma_layout::{
+    AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
+    LengthPercentageAuto, Overflow, Point, Rect as LayoutRect, Size, Style,
+};
+
+use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
+use crate::input::{Edge, Gesture, GestureAxis, GestureBinding};
+use crate::ir::{CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify};
+use crate::ir_schema::{
+    FUEV_MAGIC, FUEV_V2_FLAGS_DEFAULT, FUEV_VERSION_V2, FUIC_MAGIC, FUIC_V2_FLAGS_DEFAULT,
+    FUIC_V2_HEADER_LEN, FUIC_VERSION_V2, MAX_WHEN_STATE_DEPTH, NodeKindV2, TEXT_ROLE_DISCRIMINANTS,
+    decode_action_intent, decode_ax_states, decode_color_role, decode_key, decode_node_kind_v2,
+    decode_overlay_kind, decode_risk_tier, decode_role, decode_surface_role, encode_action_intent,
+    encode_ax_states, encode_color_role, encode_key, encode_node_kind_v2, encode_overlay_kind,
+    encode_risk_tier, encode_role, encode_surface_role,
+};
+use crate::modifier::{
+    BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpecV2, CursorKind, CustomPaintSpec,
+    EnvOverride, FoldedNode, GestureKind, Insets, LiveRegion, Modifier, ModifierOp,
+    ModifierTransition, PaintLayerKind, RadiusSpec, ScrollAxis, SizeSpec, VisualStateSelector,
+    fold_modifiers,
+};
+use crate::paint::{CustomPaint, CustomPaintFn};
+
+// ── 线协议命令/事件标签(对齐 `ir_schema.rs`) ────────────────────────────────
+const CMD_CREATE_NODE: u8 = 0x01;
+const CMD_SET_MODIFIERS: u8 = 0x02;
+const CMD_SET_TEXT: u8 = 0x03;
+const CMD_INSERT_CHILD: u8 = 0x04;
+const CMD_REMOVE_SUBTREE: u8 = 0x05;
+const CMD_OVERLAY_OP: u8 = 0x06;
+const CMD_DRAG_OP: u8 = 0x07;
+const CMD_SET_ENV: u8 = 0x08;
+const CMD_BIND_COMMAND: u8 = 0x09;
+const CMD_COMMIT: u8 = 0x0A;
+
+const EVT_COMMAND: u8 = 0x01;
+const EVT_CALLBACK: u8 = 0x02;
+const EVT_DRAG: u8 = 0x03;
+const EVT_OVERLAY_CLOSED: u8 = 0x04;
+const EVT_KEY_SHORTCUT: u8 = 0x05;
+
+// ── `ModifierOp` 线标签(对齐 `ir_schema::MODIFIER_OP_TAGS`) ──────────────────
+const OP_WIDTH: u8 = 0x01;
+const OP_HEIGHT: u8 = 0x02;
+const OP_MIN_SIZE: u8 = 0x03;
+const OP_MAX_SIZE: u8 = 0x04;
+const OP_ASPECT_RATIO: u8 = 0x05;
+const OP_PADDING: u8 = 0x06;
+const OP_MARGIN: u8 = 0x07;
+const OP_GAP: u8 = 0x08;
+const OP_DIRECTION: u8 = 0x09;
+const OP_FLEX: u8 = 0x0A;
+const OP_ALIGN: u8 = 0x0B;
+const OP_SCROLL: u8 = 0x0C;
+const OP_Z_INDEX: u8 = 0x0D;
+const OP_CONTENT_CLAMP: u8 = 0x0E;
+const OP_BACKGROUND: u8 = 0x10;
+const OP_FOREGROUND: u8 = 0x11;
+const OP_SURFACE: u8 = 0x12;
+const OP_BORDER: u8 = 0x13;
+const OP_CORNER_RADIUS: u8 = 0x14;
+const OP_SHADOW: u8 = 0x15;
+const OP_OPACITY: u8 = 0x16;
+const OP_CLIP: u8 = 0x17;
+const OP_WHEN_STATE: u8 = 0x20;
+const OP_COMMAND: u8 = 0x30;
+const OP_BIND_CALLBACK: u8 = 0x31;
+const OP_DRAG: u8 = 0x32;
+const OP_GESTURE: u8 = 0x33;
+const OP_SHORTCUT: u8 = 0x34;
+const OP_ACTION_INTENT: u8 = 0x35;
+const OP_AGENT_ACTION: u8 = 0x36;
+const OP_CURSOR: u8 = 0x37;
+const OP_HIT_SLOP: u8 = 0x38;
+const OP_TRANSITION: u8 = 0x40;
+const OP_AX_ROLE: u8 = 0x50;
+const OP_AX_NAME: u8 = 0x51;
+const OP_AX_STATES: u8 = 0x52;
+const OP_AX_LIVE: u8 = 0x53;
+const OP_FOCUS_ORDER: u8 = 0x54;
+const OP_FOCUSABLE: u8 = 0x55;
+const OP_FOCUS_TRAP: u8 = 0x56;
+const OP_ENV_OVERRIDE: u8 = 0x60;
+const OP_CUSTOM_PAINT: u8 = 0x70;
+
+const DRAG_NS_STEP: u64 = 16_000_000;
+
+/// 修饰流应用模式(`FUIC` v2 `SetModifiers`)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ModifierMode {
+    /// 替换节点既有由 `SetModifiers` 托管的属性。
+    Replace = 0,
+    /// 在节点既有属性之上追加合并。
+    Append = 1,
+}
+
+/// 顶层浮层操作指令(`SPEC-V2-02` §4.3)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum OverlayCommand {
+    /// 打开或置顶浮层门户(`Modal` 自动压入焦点陷阱)。
+    Open {
+        /// 浮层类别。
+        kind: OverlayKind,
+        /// 可选锚点节点。
+        anchor: Option<CommandNodeId>,
+        /// 点击外部是否关闭浮层。
+        dismiss_on_outside: bool,
+        /// 是否绘制模态遮罩层。
+        modal_scrim: bool,
+    },
+    /// 关闭指定浮层并回传 `UiEventV2::OverlayClosed`。
+    Close,
+}
+
+/// 拖拽会话控制指令(`SPEC-V2-02` §4.3)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum DragCommand {
+    /// 开始拖拽并记录起始坐标。
+    Begin {
+        /// 起始指针 X 坐标(dp)。
+        pointer_x: f32,
+        /// 起始指针 Y 坐标(dp)。
+        pointer_y: f32,
+    },
+    /// 更新拖拽累计偏移 `(dx, dy)`。
+    Update {
+        /// 相对起始点的 X 累计偏移(dp)。
+        dx: f32,
+        /// 相对起始点的 Y 累计偏移(dp)。
+        dy: f32,
+    },
+    /// 正常结束拖拽会话。
+    End,
+    /// 取消拖拽会话。
+    Cancel,
+}
+
+/// `FUIC` v2 单条前端命令(`SPEC-V2-02` §4.3)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiCommandV2 {
+    /// 创建节点。
+    CreateNode {
+        /// 客户端节点 ID。
+        id: CommandNodeId,
+        /// 节点种类。
+        kind: NodeKindV2,
+        /// 可选稳定协调键。
+        key: Option<String>,
+    },
+    /// 设置或追加节点修饰流。
+    SetModifiers {
+        /// 目标节点 ID。
+        id: CommandNodeId,
+        /// 替换或追加模式。
+        mode: ModifierMode,
+        /// 有序修饰操作序列。
+        ops: Vec<ModifierOp>,
+    },
+    /// 设置文本叶子载荷(`role_discriminant` 对齐 `TEXT_ROLE_DISCRIMINANTS`)。
+    SetText {
+        /// 目标节点 ID。
+        id: CommandNodeId,
+        /// 文本内容。
+        text: String,
+        /// 文本角色 `u16` 鉴别值(`0..=6`)。
+        role_discriminant: u16,
+        /// 是否多行输入。
+        multiline: bool,
+    },
+    /// 插入子节点。
+    InsertChild {
+        /// 父节点 ID。
+        parent: CommandNodeId,
+        /// 子节点 ID。
+        child: CommandNodeId,
+        /// 可选插入索引(`None` 表示追加到末尾)。
+        index: Option<u32>,
+    },
+    /// 原子卸载整棵子树。
+    RemoveSubtree {
+        /// 子树根节点 ID。
+        id: CommandNodeId,
+    },
+    /// 操作浮层门户栈。
+    OverlayOp {
+        /// 浮层节点 ID。
+        id: CommandNodeId,
+        /// 浮层操作。
+        op: OverlayCommand,
+    },
+    /// 驱动节点拖拽会话。
+    DragOp {
+        /// 拖拽节点 ID。
+        id: CommandNodeId,
+        /// 拖拽操作。
+        op: DragCommand,
+    },
+    /// 覆盖节点子树环境。
+    SetEnv {
+        /// 目标节点 ID。
+        id: CommandNodeId,
+        /// 环境覆盖列表。
+        overrides: Vec<EnvOverride>,
+    },
+    /// 绑定类型化命令处理器与触发事件。
+    BindCommand {
+        /// 目标节点 ID。
+        id: CommandNodeId,
+        /// 类型化命令 ID。
+        command: CommandId,
+        /// 触发事件类别。
+        event: CallbackEvent,
+    },
+    /// 提交帧批次并指定根节点。
+    Commit {
+        /// 根节点 ID。
+        root: CommandNodeId,
+    },
+}
+
+/// `FUEV` v2 宿主回传事件帧(`SPEC-V2-02` §4.3)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiEventV2 {
+    /// 命令被触发。
+    Command(CommandId),
+    /// 宿主局部回调被触发。
+    Callback(CallbackId),
+    /// 拖拽生命周期事件(`phase`: 0=Begin, 1=Update, 2=End, 3=Cancel)。
+    Drag {
+        /// 拖拽节点 ID。
+        node: CommandNodeId,
+        /// 拖拽阶段字节。
+        phase: u8,
+        /// 累计 X 偏移(dp)。
+        dx: f32,
+        /// 累计 Y 偏移(dp)。
+        dy: f32,
+    },
+    /// 浮层已关闭。
+    OverlayClosed(CommandNodeId),
+    /// 键盘快捷键命中的命令。
+    KeyShortcut(CommandId),
+}
+
+fn invalid_v2(reason: impl Into<String>) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: reason.into(),
+    }
+}
+
+fn require_non_neg_finite(value: f32, field: &str) -> Result<f32, FormaError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(invalid_v2(format!(
+            "{field} must be finite and non-negative, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+fn require_pos_finite(value: f32, field: &str) -> Result<f32, FormaError> {
+    if !value.is_finite() || value <= 0.0 {
+        return Err(invalid_v2(format!(
+            "{field} must be finite and positive, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
+fn require_finite(value: f32, field: &str) -> Result<f32, FormaError> {
+    if !value.is_finite() {
+        return Err(invalid_v2(format!("{field} must be finite, got {value}")));
+    }
+    Ok(value)
+}
+
+fn require_finite_f64(value: f64, field: &str) -> Result<f64, FormaError> {
+    if !value.is_finite() {
+        return Err(invalid_v2(format!("{field} must be finite, got {value}")));
+    }
+    Ok(value)
+}
+
+// ── 确定性小端二进制读写器 ───────────────────────────────────────────────────
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn with_header(
+        magic: &[u8; 4],
+        version: u8,
+        flags: u8,
+        count: usize,
+    ) -> Result<Self, FormaError> {
+        let count_u32 = u32::try_from(count)
+            .map_err(|_| invalid_v2(format!("frame item count {count} exceeds u32::MAX")))?;
+        let mut buf = Vec::with_capacity(FUIC_V2_HEADER_LEN + count.saturating_mul(8));
+        buf.extend_from_slice(magic);
+        buf.push(version);
+        buf.push(flags);
+        buf.extend_from_slice(&count_u32.to_le_bytes());
+        Ok(Self { buf })
+    }
+
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+
+    fn i16(&mut self, v: i16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn bytes4(&mut self, v: [u8; 4]) {
+        self.buf.extend_from_slice(&v);
+    }
+
+    fn str(&mut self, s: &str) -> Result<(), FormaError> {
+        let len = u32::try_from(s.len())
+            .map_err(|_| invalid_v2(format!("string length {} exceeds u32::MAX", s.len())))?;
+        self.u32(len);
+        self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn opt<T>(
+        &mut self,
+        opt: Option<T>,
+        f: impl FnOnce(&mut Self, T) -> Result<(), FormaError>,
+    ) -> Result<(), FormaError> {
+        match opt {
+            None => {
+                self.u8(0);
+                Ok(())
+            }
+            Some(v) => {
+                self.u8(1);
+                f(self, v)
+            }
+        }
+    }
+
+    fn len_u32(&mut self, len: usize, label: &str) -> Result<(), FormaError> {
+        let n = u32::try_from(len)
+            .map_err(|_| invalid_v2(format!("{label} count {len} exceeds u32::MAX")))?;
+        self.u32(n);
+        Ok(())
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], FormaError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| invalid_v2("wire cursor overflow"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or_else(|| invalid_v2("unexpected end of FUIC/FUEV v2 frame"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_header(
+        &mut self,
+        expected_magic: &[u8; 4],
+        expected_version: u8,
+        expected_flags: u8,
+        label: &str,
+    ) -> Result<usize, FormaError> {
+        let magic = self.read_bytes(4)?;
+        if magic != expected_magic {
+            return Err(invalid_v2(format!("invalid {label} magic")));
+        }
+        let version = self.u8()?;
+        if version != expected_version {
+            return Err(invalid_v2(format!(
+                "unsupported {label} version {version}, expected {expected_version}"
+            )));
+        }
+        let flags = self.u8()?;
+        if flags != expected_flags {
+            return Err(invalid_v2(format!(
+                "unsupported {label} flags 0x{flags:02X}"
+            )));
+        }
+        let count = self.u32()? as usize;
+        if count > self.remaining() {
+            return Err(invalid_v2(format!(
+                "{label} item count {count} exceeds remaining {} bytes",
+                self.remaining()
+            )));
+        }
+        Ok(count)
+    }
+
+    fn finish(&self, label: &str) -> Result<(), FormaError> {
+        if self.pos != self.bytes.len() {
+            return Err(invalid_v2(format!(
+                "trailing bytes in {label}: {}",
+                self.bytes.len().saturating_sub(self.pos)
+            )));
+        }
+        Ok(())
+    }
+
+    fn u8(&mut self) -> Result<u8, FormaError> {
+        Ok(self.read_bytes(1)?[0])
+    }
+
+    fn bool(&mut self) -> Result<bool, FormaError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(invalid_v2(format!("invalid bool wire byte {b}"))),
+        }
+    }
+
+    fn i16(&mut self) -> Result<i16, FormaError> {
+        let s = self.read_bytes(2)?;
+        Ok(i16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn u16(&mut self) -> Result<u16, FormaError> {
+        let s = self.read_bytes(2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+
+    fn u32(&mut self) -> Result<u32, FormaError> {
+        let s = self.read_bytes(4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64, FormaError> {
+        let s = self.read_bytes(8)?;
+        Ok(u64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn f32(&mut self) -> Result<f32, FormaError> {
+        let s = self.read_bytes(4)?;
+        Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn f64(&mut self) -> Result<f64, FormaError> {
+        let s = self.read_bytes(8)?;
+        Ok(f64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn bytes4(&mut self) -> Result<[u8; 4], FormaError> {
+        let s = self.read_bytes(4)?;
+        Ok([s[0], s[1], s[2], s[3]])
+    }
+
+    fn str(&mut self) -> Result<String, FormaError> {
+        let len = self.u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| invalid_v2("invalid UTF-8 string in FUIC/FUEV v2 frame"))
+    }
+
+    fn opt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, FormaError>,
+    ) -> Result<Option<T>, FormaError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(f(self)?)),
+            b => Err(invalid_v2(format!("invalid Option tag byte {b}"))),
+        }
+    }
+
+    fn read_count(&mut self, min_elem_bytes: usize, label: &str) -> Result<usize, FormaError> {
+        let count = self.u32()? as usize;
+        let max_possible = self
+            .remaining()
+            .checked_div(min_elem_bytes)
+            .unwrap_or_else(|| self.remaining());
+        if count > max_possible {
+            return Err(invalid_v2(format!(
+                "{label} count {count} exceeds remaining payload capacity {max_possible}"
+            )));
+        }
+        Ok(count)
+    }
+}
+
+// ── 辅助值类型编解码 ─────────────────────────────────────────────────────────
+fn encode_insets(w: &mut Writer, insets: Insets) -> Result<(), FormaError> {
+    w.f32(require_non_neg_finite(insets.top, "insets.top")?);
+    w.f32(require_non_neg_finite(insets.right, "insets.right")?);
+    w.f32(require_non_neg_finite(insets.bottom, "insets.bottom")?);
+    w.f32(require_non_neg_finite(insets.left, "insets.left")?);
+    Ok(())
+}
+
+fn decode_insets(r: &mut Reader<'_>) -> Result<Insets, FormaError> {
+    Ok(Insets {
+        top: require_non_neg_finite(r.f32()?, "insets.top")?,
+        right: require_non_neg_finite(r.f32()?, "insets.right")?,
+        bottom: require_non_neg_finite(r.f32()?, "insets.bottom")?,
+        left: require_non_neg_finite(r.f32()?, "insets.left")?,
+    })
+}
+
+fn encode_size_spec(w: &mut Writer, spec: SizeSpec) -> Result<(), FormaError> {
+    match spec {
+        SizeSpec::Fixed(v) => {
+            w.u8(0);
+            w.f32(require_non_neg_finite(v, "size.fixed")?);
+        }
+        SizeSpec::Percent(v) => {
+            w.u8(1);
+            w.f32(require_non_neg_finite(v, "size.percent")?);
+        }
+        SizeSpec::Auto => w.u8(2),
+    }
+    Ok(())
+}
+
+fn decode_size_spec(r: &mut Reader<'_>) -> Result<SizeSpec, FormaError> {
+    match r.u8()? {
+        0 => Ok(SizeSpec::Fixed(require_non_neg_finite(
+            r.f32()?,
+            "size.fixed",
+        )?)),
+        1 => Ok(SizeSpec::Percent(require_non_neg_finite(
+            r.f32()?,
+            "size.percent",
+        )?)),
+        2 => Ok(SizeSpec::Auto),
+        b => Err(invalid_v2(format!("invalid SizeSpec tag {b}"))),
+    }
+}
+
+fn encode_color_v2(w: &mut Writer, color: ColorSpecV2) {
+    match color {
+        ColorSpecV2::Literal(rgba) => {
+            w.u8(0);
+            w.bytes4(rgba);
+        }
+        ColorSpecV2::Role { role, fallback } => {
+            w.u8(1);
+            w.u8(encode_color_role(role));
+            match fallback {
+                None => w.u8(0),
+                Some(rgba) => {
+                    w.u8(1);
+                    w.bytes4(rgba);
+                }
+            }
+        }
+    }
+}
+
+fn decode_color_v2(r: &mut Reader<'_>) -> Result<ColorSpecV2, FormaError> {
+    match r.u8()? {
+        0 => Ok(ColorSpecV2::Literal(r.bytes4()?)),
+        1 => {
+            let role = decode_color_role(r.u8()?)?;
+            let fallback = r.opt(Reader::bytes4)?;
+            Ok(ColorSpecV2::Role { role, fallback })
+        }
+        b => Err(invalid_v2(format!("invalid ColorSpecV2 tag {b}"))),
+    }
+}
+
+fn encode_layout_direction(dir: LayoutDirection) -> u8 {
+    match dir {
+        LayoutDirection::Row => 0,
+        LayoutDirection::Column => 1,
+    }
+}
+
+fn decode_layout_direction(b: u8) -> Result<LayoutDirection, FormaError> {
+    match b {
+        0 => Ok(LayoutDirection::Row),
+        1 => Ok(LayoutDirection::Column),
+        _ => Err(invalid_v2(format!("invalid LayoutDirection byte {b}"))),
+    }
+}
+
+fn encode_layout_align(a: LayoutAlign) -> u8 {
+    match a {
+        LayoutAlign::Stretch => 0,
+        LayoutAlign::Start => 1,
+        LayoutAlign::Center => 2,
+        LayoutAlign::End => 3,
+    }
+}
+
+fn decode_layout_align(b: u8) -> Result<LayoutAlign, FormaError> {
+    match b {
+        0 => Ok(LayoutAlign::Stretch),
+        1 => Ok(LayoutAlign::Start),
+        2 => Ok(LayoutAlign::Center),
+        3 => Ok(LayoutAlign::End),
+        _ => Err(invalid_v2(format!("invalid LayoutAlign byte {b}"))),
+    }
+}
+
+fn encode_layout_justify(j: LayoutJustify) -> u8 {
+    match j {
+        LayoutJustify::Start => 0,
+        LayoutJustify::Center => 1,
+        LayoutJustify::End => 2,
+        LayoutJustify::SpaceBetween => 3,
+        LayoutJustify::SpaceAround => 4,
+    }
+}
+
+fn decode_layout_justify(b: u8) -> Result<LayoutJustify, FormaError> {
+    match b {
+        0 => Ok(LayoutJustify::Start),
+        1 => Ok(LayoutJustify::Center),
+        2 => Ok(LayoutJustify::End),
+        3 => Ok(LayoutJustify::SpaceBetween),
+        4 => Ok(LayoutJustify::SpaceAround),
+        _ => Err(invalid_v2(format!("invalid LayoutJustify byte {b}"))),
+    }
+}
+
+fn encode_scroll_axis(axis: ScrollAxis) -> u8 {
+    match axis {
+        ScrollAxis::None => 0,
+        ScrollAxis::Vertical => 1,
+        ScrollAxis::Horizontal => 2,
+        ScrollAxis::Both => 3,
+    }
+}
+
+fn decode_scroll_axis(b: u8) -> Result<ScrollAxis, FormaError> {
+    match b {
+        0 => Ok(ScrollAxis::None),
+        1 => Ok(ScrollAxis::Vertical),
+        2 => Ok(ScrollAxis::Horizontal),
+        3 => Ok(ScrollAxis::Both),
+        _ => Err(invalid_v2(format!("invalid ScrollAxis byte {b}"))),
+    }
+}
+
+fn encode_clip_shape(shape: ClipShape) -> u8 {
+    match shape {
+        ClipShape::None => 0,
+        ClipShape::Rect => 1,
+        ClipShape::RoundedRect => 2,
+        ClipShape::Circle => 3,
+    }
+}
+
+fn decode_clip_shape(b: u8) -> Result<ClipShape, FormaError> {
+    match b {
+        0 => Ok(ClipShape::None),
+        1 => Ok(ClipShape::Rect),
+        2 => Ok(ClipShape::RoundedRect),
+        3 => Ok(ClipShape::Circle),
+        _ => Err(invalid_v2(format!("invalid ClipShape byte {b}"))),
+    }
+}
+
+fn encode_visual_state(state: VisualStateSelector) -> u8 {
+    match state {
+        VisualStateSelector::Hovered => 0,
+        VisualStateSelector::Pressed => 1,
+        VisualStateSelector::Focused => 2,
+        VisualStateSelector::Disabled => 3,
+        VisualStateSelector::Error => 4,
+        VisualStateSelector::Selected => 5,
+        VisualStateSelector::Checked => 6,
+    }
+}
+
+fn decode_visual_state(b: u8) -> Result<VisualStateSelector, FormaError> {
+    match b {
+        0 => Ok(VisualStateSelector::Hovered),
+        1 => Ok(VisualStateSelector::Pressed),
+        2 => Ok(VisualStateSelector::Focused),
+        3 => Ok(VisualStateSelector::Disabled),
+        4 => Ok(VisualStateSelector::Error),
+        5 => Ok(VisualStateSelector::Selected),
+        6 => Ok(VisualStateSelector::Checked),
+        _ => Err(invalid_v2(format!("invalid VisualStateSelector byte {b}"))),
+    }
+}
+
+fn encode_callback_event(ev: CallbackEvent) -> u8 {
+    match ev {
+        CallbackEvent::Click => 0,
+        CallbackEvent::DoubleClick => 1,
+        CallbackEvent::LongPress => 2,
+        CallbackEvent::Input => 3,
+        CallbackEvent::Submit => 4,
+        CallbackEvent::Focus => 5,
+        CallbackEvent::Blur => 6,
+        CallbackEvent::HoverEnter => 7,
+        CallbackEvent::HoverLeave => 8,
+        CallbackEvent::Drag => 9,
+    }
+}
+
+fn decode_callback_event(b: u8) -> Result<CallbackEvent, FormaError> {
+    match b {
+        0 => Ok(CallbackEvent::Click),
+        1 => Ok(CallbackEvent::DoubleClick),
+        2 => Ok(CallbackEvent::LongPress),
+        3 => Ok(CallbackEvent::Input),
+        4 => Ok(CallbackEvent::Submit),
+        5 => Ok(CallbackEvent::Focus),
+        6 => Ok(CallbackEvent::Blur),
+        7 => Ok(CallbackEvent::HoverEnter),
+        8 => Ok(CallbackEvent::HoverLeave),
+        9 => Ok(CallbackEvent::Drag),
+        _ => Err(invalid_v2(format!("invalid CallbackEvent byte {b}"))),
+    }
+}
+
+fn encode_gesture_axis(axis: GestureAxis) -> u8 {
+    match axis {
+        GestureAxis::Free => 0,
+        GestureAxis::Horizontal => 1,
+        GestureAxis::Vertical => 2,
+    }
+}
+
+fn decode_gesture_axis(b: u8) -> Result<GestureAxis, FormaError> {
+    match b {
+        0 => Ok(GestureAxis::Free),
+        1 => Ok(GestureAxis::Horizontal),
+        2 => Ok(GestureAxis::Vertical),
+        _ => Err(invalid_v2(format!("invalid GestureAxis byte {b}"))),
+    }
+}
+
+fn encode_edge(edge: Edge) -> u8 {
+    match edge {
+        Edge::Leading => 0,
+        Edge::Trailing => 1,
+        Edge::Top => 2,
+        Edge::Bottom => 3,
+    }
+}
+
+fn decode_edge(b: u8) -> Result<Edge, FormaError> {
+    match b {
+        0 => Ok(Edge::Leading),
+        1 => Ok(Edge::Trailing),
+        2 => Ok(Edge::Top),
+        3 => Ok(Edge::Bottom),
+        _ => Err(invalid_v2(format!("invalid Edge byte {b}"))),
+    }
+}
+
+fn encode_cursor_kind(kind: CursorKind) -> u8 {
+    match kind {
+        CursorKind::Default => 0,
+        CursorKind::Pointer => 1,
+        CursorKind::Text => 2,
+        CursorKind::Move => 3,
+        CursorKind::Grab => 4,
+        CursorKind::Grabbing => 5,
+        CursorKind::NotAllowed => 6,
+        CursorKind::ResizeHorizontal => 7,
+        CursorKind::ResizeVertical => 8,
+    }
+}
+
+fn decode_cursor_kind(b: u8) -> Result<CursorKind, FormaError> {
+    match b {
+        0 => Ok(CursorKind::Default),
+        1 => Ok(CursorKind::Pointer),
+        2 => Ok(CursorKind::Text),
+        3 => Ok(CursorKind::Move),
+        4 => Ok(CursorKind::Grab),
+        5 => Ok(CursorKind::Grabbing),
+        6 => Ok(CursorKind::NotAllowed),
+        7 => Ok(CursorKind::ResizeHorizontal),
+        8 => Ok(CursorKind::ResizeVertical),
+        _ => Err(invalid_v2(format!("invalid CursorKind byte {b}"))),
+    }
+}
+
+fn encode_live_region(region: LiveRegion) -> u8 {
+    match region {
+        LiveRegion::Off => 0,
+        LiveRegion::Polite => 1,
+        LiveRegion::Assertive => 2,
+    }
+}
+
+fn decode_live_region(b: u8) -> Result<LiveRegion, FormaError> {
+    match b {
+        0 => Ok(LiveRegion::Off),
+        1 => Ok(LiveRegion::Polite),
+        2 => Ok(LiveRegion::Assertive),
+        _ => Err(invalid_v2(format!("invalid LiveRegion byte {b}"))),
+    }
+}
+
+fn encode_env_override(w: &mut Writer, ov: &EnvOverride) -> Result<(), FormaError> {
+    match ov {
+        EnvOverride::ColorScheme(scheme) => {
+            w.u8(0);
+            w.u8(match scheme {
+                ColorScheme::Light => 0,
+                ColorScheme::Dark => 1,
+            });
+        }
+        EnvOverride::ContrastMode(mode) => {
+            w.u8(1);
+            w.u8(match mode {
+                ContrastMode::Standard => 0,
+                ContrastMode::High => 1,
+                ContrastMode::ForcedColors => 2,
+            });
+        }
+        EnvOverride::Density(density) => {
+            w.u8(2);
+            w.u8(match density {
+                Density::Compact => 0,
+                Density::Comfortable => 1,
+                Density::Spacious => 2,
+            });
+        }
+        EnvOverride::StylePackageId(id) => {
+            w.u8(3);
+            w.str(id)?;
+        }
+        EnvOverride::TextScale(scale) => {
+            w.u8(4);
+            w.f32(require_pos_finite(*scale, "env.text_scale")?);
+        }
+        EnvOverride::Locale(locale) => {
+            w.u8(5);
+            w.str(locale)?;
+        }
+        EnvOverride::Custom { key, value } => {
+            w.u8(6);
+            w.str(key)?;
+            w.str(value)?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_env_override(r: &mut Reader<'_>) -> Result<EnvOverride, FormaError> {
+    match r.u8()? {
+        0 => Ok(EnvOverride::ColorScheme(match r.u8()? {
+            0 => ColorScheme::Light,
+            1 => ColorScheme::Dark,
+            b => return Err(invalid_v2(format!("invalid ColorScheme byte {b}"))),
+        })),
+        1 => Ok(EnvOverride::ContrastMode(match r.u8()? {
+            0 => ContrastMode::Standard,
+            1 => ContrastMode::High,
+            2 => ContrastMode::ForcedColors,
+            b => return Err(invalid_v2(format!("invalid ContrastMode byte {b}"))),
+        })),
+        2 => Ok(EnvOverride::Density(match r.u8()? {
+            0 => Density::Compact,
+            1 => Density::Comfortable,
+            2 => Density::Spacious,
+            b => return Err(invalid_v2(format!("invalid Density byte {b}"))),
+        })),
+        3 => Ok(EnvOverride::StylePackageId(r.str()?)),
+        4 => Ok(EnvOverride::TextScale(require_pos_finite(
+            r.f32()?,
+            "env.text_scale",
+        )?)),
+        5 => Ok(EnvOverride::Locale(r.str()?)),
+        6 => Ok(EnvOverride::Custom {
+            key: r.str()?,
+            value: r.str()?,
+        }),
+        b => Err(invalid_v2(format!("invalid EnvOverride tag {b}"))),
+    }
+}
+
+fn encode_rect(w: &mut Writer, rect: Rect) -> Result<(), FormaError> {
+    w.f32(require_finite(rect.x, "rect.x")?);
+    w.f32(require_finite(rect.y, "rect.y")?);
+    w.f32(require_non_neg_finite(rect.width, "rect.width")?);
+    w.f32(require_non_neg_finite(rect.height, "rect.height")?);
+    Ok(())
+}
+
+fn decode_rect(r: &mut Reader<'_>) -> Result<Rect, FormaError> {
+    Ok(Rect {
+        x: require_finite(r.f32()?, "rect.x")?,
+        y: require_finite(r.f32()?, "rect.y")?,
+        width: require_non_neg_finite(r.f32()?, "rect.width")?,
+        height: require_non_neg_finite(r.f32()?, "rect.height")?,
+    })
+}
+
+fn encode_radii(w: &mut Writer, radii: [f32; 4]) -> Result<(), FormaError> {
+    for rad in radii {
+        w.f32(require_non_neg_finite(rad, "radii")?);
+    }
+    Ok(())
+}
+
+fn decode_radii(r: &mut Reader<'_>) -> Result<[f32; 4], FormaError> {
+    Ok([
+        require_non_neg_finite(r.f32()?, "radii[0]")?,
+        require_non_neg_finite(r.f32()?, "radii[1]")?,
+        require_non_neg_finite(r.f32()?, "radii[2]")?,
+        require_non_neg_finite(r.f32()?, "radii[3]")?,
+    ])
+}
+
+fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError> {
+    match item {
+        SceneItem::Rect { rect, rgba, clip } => {
+            w.u8(0);
+            encode_rect(w, *rect)?;
+            w.bytes4(*rgba);
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::Path { path, rgba, clip } => {
+            w.u8(1);
+            w.len_u32(path.commands.len(), "path.commands")?;
+            for cmd in &path.commands {
+                match *cmd {
+                    PathCommand::MoveTo(x, y) => {
+                        w.u8(0);
+                        w.f32(require_finite(x, "path.x")?);
+                        w.f32(require_finite(y, "path.y")?);
+                    }
+                    PathCommand::LineTo(x, y) => {
+                        w.u8(1);
+                        w.f32(require_finite(x, "path.x")?);
+                        w.f32(require_finite(y, "path.y")?);
+                    }
+                    PathCommand::QuadTo(cx, cy, x, y) => {
+                        w.u8(2);
+                        w.f32(require_finite(cx, "path.cx")?);
+                        w.f32(require_finite(cy, "path.cy")?);
+                        w.f32(require_finite(x, "path.x")?);
+                        w.f32(require_finite(y, "path.y")?);
+                    }
+                    PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                        w.u8(3);
+                        w.f32(require_finite(c1x, "path.c1x")?);
+                        w.f32(require_finite(c1y, "path.c1y")?);
+                        w.f32(require_finite(c2x, "path.c2x")?);
+                        w.f32(require_finite(c2y, "path.c2y")?);
+                        w.f32(require_finite(x, "path.x")?);
+                        w.f32(require_finite(y, "path.y")?);
+                    }
+                    PathCommand::Close => w.u8(4),
+                }
+            }
+            w.bytes4(*rgba);
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::RoundedRect {
+            rect,
+            radii,
+            fill,
+            border,
+            clip,
+        } => {
+            w.u8(2);
+            encode_rect(w, *rect)?;
+            encode_radii(w, *radii)?;
+            match fill {
+                Paint::Solid(rgba) => {
+                    w.u8(0);
+                    w.bytes4(*rgba);
+                }
+                Paint::LinearGradient { start, end, stops } => {
+                    w.u8(1);
+                    w.f32(require_finite(start.0, "grad.start.x")?);
+                    w.f32(require_finite(start.1, "grad.start.y")?);
+                    w.f32(require_finite(end.0, "grad.end.x")?);
+                    w.f32(require_finite(end.1, "grad.end.y")?);
+                    w.len_u32(stops.len(), "grad.stops")?;
+                    for (off, rgba) in stops {
+                        w.f32(require_finite(*off, "grad.stop")?);
+                        w.bytes4(*rgba);
+                    }
+                }
+                Paint::RadialGradient {
+                    center,
+                    radius,
+                    stops,
+                } => {
+                    w.u8(2);
+                    w.f32(require_finite(center.0, "grad.center.x")?);
+                    w.f32(require_finite(center.1, "grad.center.y")?);
+                    w.f32(require_non_neg_finite(*radius, "grad.radius")?);
+                    w.len_u32(stops.len(), "grad.stops")?;
+                    for (off, rgba) in stops {
+                        w.f32(require_finite(*off, "grad.stop")?);
+                        w.bytes4(*rgba);
+                    }
+                }
+            }
+            w.opt(*border, |w, b| {
+                w.f32(require_non_neg_finite(b.width, "stroke.width")?);
+                w.bytes4(b.color);
+                Ok(())
+            })?;
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::BoxShadow {
+            rect,
+            radii,
+            color,
+            blur,
+            spread,
+            offset,
+            clip,
+        } => {
+            w.u8(3);
+            encode_rect(w, *rect)?;
+            encode_radii(w, *radii)?;
+            w.bytes4(*color);
+            w.f32(require_non_neg_finite(*blur, "shadow.blur")?);
+            w.f32(require_finite(*spread, "shadow.spread")?);
+            w.f32(require_finite(offset.0, "shadow.offset.x")?);
+            w.f32(require_finite(offset.1, "shadow.offset.y")?);
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::BackdropBlur {
+            rect,
+            radii,
+            sigma,
+            tint,
+            clip,
+        } => {
+            w.u8(4);
+            encode_rect(w, *rect)?;
+            encode_radii(w, *radii)?;
+            w.f32(require_non_neg_finite(*sigma, "blur.sigma")?);
+            w.bytes4(*tint);
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::Image {
+            rect,
+            image,
+            fit,
+            radii,
+            clip,
+        } => {
+            w.u8(5);
+            encode_rect(w, *rect)?;
+            w.u32(image.width);
+            w.u32(image.height);
+            w.len_u32(image.rgba.len(), "image.rgba")?;
+            w.buf.extend_from_slice(&image.rgba);
+            w.u8(match fit {
+                ImageFit::Fill => 0,
+                ImageFit::Contain => 1,
+                ImageFit::Cover => 2,
+            });
+            encode_radii(w, *radii)?;
+            w.opt(*clip, encode_rect)?;
+        }
+        SceneItem::PushLayer {
+            clip,
+            opacity,
+            transform,
+        } => {
+            w.u8(6);
+            w.opt(*clip, |w, c| {
+                encode_rect(w, c.rect)?;
+                encode_radii(w, c.radii)?;
+                Ok(())
+            })?;
+            if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+                return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
+            }
+            w.f32(*opacity);
+            for coeff in transform.0 {
+                w.f64(require_finite_f64(coeff, "transform")?);
+            }
+        }
+        SceneItem::PopLayer => w.u8(7),
+    }
+    Ok(())
+}
+
+fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
+    match r.u8()? {
+        0 => Ok(SceneItem::Rect {
+            rect: decode_rect(r)?,
+            rgba: r.bytes4()?,
+            clip: r.opt(decode_rect)?,
+        }),
+        1 => {
+            let count = r.read_count(1, "path.commands")?;
+            let mut path = Path::new();
+            for _ in 0..count {
+                match r.u8()? {
+                    0 => path.push(PathCommand::MoveTo(
+                        require_finite(r.f32()?, "path.x")?,
+                        require_finite(r.f32()?, "path.y")?,
+                    )),
+                    1 => path.push(PathCommand::LineTo(
+                        require_finite(r.f32()?, "path.x")?,
+                        require_finite(r.f32()?, "path.y")?,
+                    )),
+                    2 => path.push(PathCommand::QuadTo(
+                        require_finite(r.f32()?, "path.cx")?,
+                        require_finite(r.f32()?, "path.cy")?,
+                        require_finite(r.f32()?, "path.x")?,
+                        require_finite(r.f32()?, "path.y")?,
+                    )),
+                    3 => path.push(PathCommand::CubicTo(
+                        require_finite(r.f32()?, "path.c1x")?,
+                        require_finite(r.f32()?, "path.c1y")?,
+                        require_finite(r.f32()?, "path.c2x")?,
+                        require_finite(r.f32()?, "path.c2y")?,
+                        require_finite(r.f32()?, "path.x")?,
+                        require_finite(r.f32()?, "path.y")?,
+                    )),
+                    4 => path.push(PathCommand::Close),
+                    b => return Err(invalid_v2(format!("invalid PathCommand tag {b}"))),
+                }
+            }
+            Ok(SceneItem::Path {
+                path,
+                rgba: r.bytes4()?,
+                clip: r.opt(decode_rect)?,
+            })
+        }
+        2 => {
+            let rect = decode_rect(r)?;
+            let radii = decode_radii(r)?;
+            let fill = match r.u8()? {
+                0 => Paint::Solid(r.bytes4()?),
+                1 => {
+                    let start = (
+                        require_finite(r.f32()?, "grad.start.x")?,
+                        require_finite(r.f32()?, "grad.start.y")?,
+                    );
+                    let end = (
+                        require_finite(r.f32()?, "grad.end.x")?,
+                        require_finite(r.f32()?, "grad.end.y")?,
+                    );
+                    let count = r.read_count(8, "grad.stops")?;
+                    let mut stops = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
+                    }
+                    Paint::LinearGradient { start, end, stops }
+                }
+                2 => {
+                    let center = (
+                        require_finite(r.f32()?, "grad.center.x")?,
+                        require_finite(r.f32()?, "grad.center.y")?,
+                    );
+                    let radius = require_non_neg_finite(r.f32()?, "grad.radius")?;
+                    let count = r.read_count(8, "grad.stops")?;
+                    let mut stops = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
+                    }
+                    Paint::RadialGradient {
+                        center,
+                        radius,
+                        stops,
+                    }
+                }
+                b => return Err(invalid_v2(format!("invalid Paint tag {b}"))),
+            };
+            let border = r.opt(|r| {
+                Ok(Stroke {
+                    width: require_non_neg_finite(r.f32()?, "stroke.width")?,
+                    color: r.bytes4()?,
+                })
+            })?;
+            let clip = r.opt(decode_rect)?;
+            Ok(SceneItem::RoundedRect {
+                rect,
+                radii,
+                fill,
+                border,
+                clip,
+            })
+        }
+        3 => Ok(SceneItem::BoxShadow {
+            rect: decode_rect(r)?,
+            radii: decode_radii(r)?,
+            color: r.bytes4()?,
+            blur: require_non_neg_finite(r.f32()?, "shadow.blur")?,
+            spread: require_finite(r.f32()?, "shadow.spread")?,
+            offset: (
+                require_finite(r.f32()?, "shadow.offset.x")?,
+                require_finite(r.f32()?, "shadow.offset.y")?,
+            ),
+            clip: r.opt(decode_rect)?,
+        }),
+        4 => Ok(SceneItem::BackdropBlur {
+            rect: decode_rect(r)?,
+            radii: decode_radii(r)?,
+            sigma: require_non_neg_finite(r.f32()?, "blur.sigma")?,
+            tint: r.bytes4()?,
+            clip: r.opt(decode_rect)?,
+        }),
+        5 => {
+            let rect = decode_rect(r)?;
+            let width = r.u32()?;
+            let height = r.u32()?;
+            let len = r.read_count(1, "image.rgba")?;
+            let rgba = r.read_bytes(len)?.to_vec();
+            let fit = match r.u8()? {
+                0 => ImageFit::Fill,
+                1 => ImageFit::Contain,
+                2 => ImageFit::Cover,
+                b => return Err(invalid_v2(format!("invalid ImageFit byte {b}"))),
+            };
+            let radii = decode_radii(r)?;
+            let clip = r.opt(decode_rect)?;
+            Ok(SceneItem::Image {
+                rect,
+                image: ImageBuffer {
+                    width,
+                    height,
+                    rgba,
+                },
+                fit,
+                radii,
+                clip,
+            })
+        }
+        6 => {
+            let clip = r.opt(|r| {
+                Ok(RoundedClip {
+                    rect: decode_rect(r)?,
+                    radii: decode_radii(r)?,
+                })
+            })?;
+            let opacity = r.f32()?;
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
+            }
+            let transform = Affine2D([
+                require_finite_f64(r.f64()?, "transform[0]")?,
+                require_finite_f64(r.f64()?, "transform[1]")?,
+                require_finite_f64(r.f64()?, "transform[2]")?,
+                require_finite_f64(r.f64()?, "transform[3]")?,
+                require_finite_f64(r.f64()?, "transform[4]")?,
+                require_finite_f64(r.f64()?, "transform[5]")?,
+            ]);
+            Ok(SceneItem::PushLayer {
+                clip,
+                opacity,
+                transform,
+            })
+        }
+        7 => Ok(SceneItem::PopLayer),
+        b => Err(invalid_v2(format!("invalid SceneItem tag {b}"))),
+    }
+}
+
+fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(), FormaError> {
+    match op {
+        ModifierOp::Width(s) => {
+            w.u8(OP_WIDTH);
+            encode_size_spec(w, *s)?;
+        }
+        ModifierOp::Height(s) => {
+            w.u8(OP_HEIGHT);
+            encode_size_spec(w, *s)?;
+        }
+        ModifierOp::MinSize { width, height } => {
+            w.u8(OP_MIN_SIZE);
+            encode_size_spec(w, *width)?;
+            encode_size_spec(w, *height)?;
+        }
+        ModifierOp::MaxSize { width, height } => {
+            w.u8(OP_MAX_SIZE);
+            encode_size_spec(w, *width)?;
+            encode_size_spec(w, *height)?;
+        }
+        ModifierOp::AspectRatio(ratio) => {
+            w.u8(OP_ASPECT_RATIO);
+            w.f32(require_pos_finite(*ratio, "aspect_ratio")?);
+        }
+        ModifierOp::Padding(insets) => {
+            w.u8(OP_PADDING);
+            encode_insets(w, *insets)?;
+        }
+        ModifierOp::Margin(insets) => {
+            w.u8(OP_MARGIN);
+            encode_insets(w, *insets)?;
+        }
+        ModifierOp::Gap(gap) => {
+            w.u8(OP_GAP);
+            w.f32(require_non_neg_finite(*gap, "gap")?);
+        }
+        ModifierOp::Direction(dir) => {
+            w.u8(OP_DIRECTION);
+            w.u8(encode_layout_direction(*dir));
+        }
+        ModifierOp::Flex {
+            grow,
+            shrink,
+            basis,
+            wrap,
+        } => {
+            w.u8(OP_FLEX);
+            w.opt(*grow, |w, v| {
+                w.f32(require_non_neg_finite(v, "flex_grow")?);
+                Ok(())
+            })?;
+            w.opt(*shrink, |w, v| {
+                w.f32(require_non_neg_finite(v, "flex_shrink")?);
+                Ok(())
+            })?;
+            w.opt(*basis, encode_size_spec)?;
+            w.opt(*wrap, |w, v| {
+                w.bool(v);
+                Ok(())
+            })?;
+        }
+        ModifierOp::Align {
+            items,
+            justify,
+            align_self,
+        } => {
+            w.u8(OP_ALIGN);
+            w.opt(*items, |w, v| {
+                w.u8(encode_layout_align(v));
+                Ok(())
+            })?;
+            w.opt(*justify, |w, v| {
+                w.u8(encode_layout_justify(v));
+                Ok(())
+            })?;
+            w.opt(*align_self, |w, v| {
+                w.u8(encode_layout_align(v));
+                Ok(())
+            })?;
+        }
+        ModifierOp::Scroll { axis, offset } => {
+            w.u8(OP_SCROLL);
+            w.u8(encode_scroll_axis(*axis));
+            w.opt(*offset, |w, v| {
+                w.f32(require_finite(v, "scroll.offset")?);
+                Ok(())
+            })?;
+        }
+        ModifierOp::ZIndex(z) => {
+            w.u8(OP_Z_INDEX);
+            w.i16(*z);
+        }
+        ModifierOp::ContentClamp { max_ch } => {
+            w.u8(OP_CONTENT_CLAMP);
+            w.u16(*max_ch);
+        }
+        ModifierOp::Background(color) => {
+            w.u8(OP_BACKGROUND);
+            encode_color_v2(w, *color);
+        }
+        ModifierOp::Foreground(color) => {
+            w.u8(OP_FOREGROUND);
+            encode_color_v2(w, *color);
+        }
+        ModifierOp::Surface(role) => {
+            w.u8(OP_SURFACE);
+            w.u8(encode_surface_role(*role));
+        }
+        ModifierOp::Border(spec) => {
+            w.u8(OP_BORDER);
+            w.f32(require_non_neg_finite(spec.width, "border.width")?);
+            encode_color_v2(w, spec.color);
+        }
+        ModifierOp::CornerRadius(radius) => {
+            w.u8(OP_CORNER_RADIUS);
+            match *radius {
+                RadiusSpec::Explicit(radii) => {
+                    w.u8(0);
+                    encode_radii(w, radii)?;
+                }
+                RadiusSpec::Concentric { min_radius } => {
+                    w.u8(1);
+                    w.f32(require_non_neg_finite(min_radius, "concentric.min_radius")?);
+                }
+            }
+        }
+        ModifierOp::Shadow(spec) => {
+            w.u8(OP_SHADOW);
+            w.bytes4(spec.color);
+            w.f32(require_non_neg_finite(spec.blur, "shadow.blur")?);
+            w.f32(require_non_neg_finite(spec.spread, "shadow.spread")?);
+            w.f32(require_finite(spec.offset.0, "shadow.offset.x")?);
+            w.f32(require_finite(spec.offset.1, "shadow.offset.y")?);
+        }
+        ModifierOp::Opacity(opacity) => {
+            w.u8(OP_OPACITY);
+            if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
+                return Err(invalid_v2(format!("opacity out of range: {opacity}")));
+            }
+            w.f32(*opacity);
+        }
+        ModifierOp::Clip(shape) => {
+            w.u8(OP_CLIP);
+            w.u8(encode_clip_shape(*shape));
+        }
+        ModifierOp::WhenState { state, ops } => {
+            let next_depth = depth + 1;
+            if next_depth > MAX_WHEN_STATE_DEPTH {
+                return Err(invalid_v2(format!(
+                    "WhenState nesting depth {next_depth} exceeds MAX_WHEN_STATE_DEPTH ({MAX_WHEN_STATE_DEPTH})"
+                )));
+            }
+            w.u8(OP_WHEN_STATE);
+            w.u8(encode_visual_state(*state));
+            w.len_u32(ops.len(), "when_state.ops")?;
+            for inner in ops {
+                encode_modifier_op(w, inner, next_depth)?;
+            }
+        }
+        ModifierOp::Command(id) => {
+            w.u8(OP_COMMAND);
+            w.u64(id.0);
+        }
+        ModifierOp::BindCallback { event, id } => {
+            w.u8(OP_BIND_CALLBACK);
+            w.u8(encode_callback_event(*event));
+            w.u32(id.0);
+        }
+        ModifierOp::Drag {
+            axis,
+            threshold_dp,
+            command,
+            callback,
+        } => {
+            w.u8(OP_DRAG);
+            w.u8(encode_gesture_axis(*axis));
+            w.f32(require_non_neg_finite(*threshold_dp, "drag.threshold_dp")?);
+            w.opt(*command, |w, c| {
+                w.u64(c.0);
+                Ok(())
+            })?;
+            w.opt(*callback, |w, cb| {
+                w.u32(cb.0);
+                Ok(())
+            })?;
+        }
+        ModifierOp::Gesture { kind, callback } => {
+            w.u8(OP_GESTURE);
+            match *kind {
+                GestureKind::Tap => w.u8(0),
+                GestureKind::DoubleTap => w.u8(1),
+                GestureKind::LongPress => w.u8(2),
+                GestureKind::Drag { axis, threshold_dp } => {
+                    w.u8(3);
+                    w.u8(encode_gesture_axis(axis));
+                    w.f32(require_non_neg_finite(
+                        threshold_dp,
+                        "gesture.drag.threshold_dp",
+                    )?);
+                }
+                GestureKind::EdgeSwipe { edge, zone_dp } => {
+                    w.u8(4);
+                    w.u8(encode_edge(edge));
+                    w.f32(require_non_neg_finite(
+                        zone_dp,
+                        "gesture.edge_swipe.zone_dp",
+                    )?);
+                }
+                GestureKind::Pinch => w.u8(5),
+                GestureKind::Pan => w.u8(6),
+            }
+            w.u32(callback.0);
+        }
+        ModifierOp::Shortcut { chord, command } => {
+            w.u8(OP_SHORTCUT);
+            w.bool(chord.primary);
+            w.bool(chord.shift);
+            w.bool(chord.alt);
+            w.u8(encode_key(chord.key));
+            w.u64(command.0);
+        }
+        ModifierOp::ActionIntent(intent) => {
+            w.u8(OP_ACTION_INTENT);
+            w.u8(encode_action_intent(*intent));
+        }
+        ModifierOp::AgentAction {
+            name,
+            description,
+            risk,
+        } => {
+            w.u8(OP_AGENT_ACTION);
+            w.str(name)?;
+            w.str(description)?;
+            w.u8(encode_risk_tier(*risk));
+        }
+        ModifierOp::Cursor(kind) => {
+            w.u8(OP_CURSOR);
+            w.u8(encode_cursor_kind(*kind));
+        }
+        ModifierOp::HitSlop(insets) => {
+            w.u8(OP_HIT_SLOP);
+            encode_insets(w, *insets)?;
+        }
+        ModifierOp::Transition(spec) => {
+            w.u8(OP_TRANSITION);
+            match *spec {
+                ModifierTransition::Spring {
+                    property_mask,
+                    spec,
+                } => {
+                    w.u8(0);
+                    w.u16(property_mask);
+                    w.u16(spec.damping_milli);
+                    w.u16(spec.stiffness);
+                }
+                ModifierTransition::LinearMs {
+                    property_mask,
+                    duration_ms,
+                } => {
+                    w.u8(1);
+                    w.u16(property_mask);
+                    w.u16(duration_ms);
+                }
+            }
+        }
+        ModifierOp::AxRole(role) => {
+            w.u8(OP_AX_ROLE);
+            w.u8(encode_role(*role));
+        }
+        ModifierOp::AxName(name) => {
+            w.u8(OP_AX_NAME);
+            w.str(name)?;
+        }
+        ModifierOp::AxStates { set, clear } => {
+            w.u8(OP_AX_STATES);
+            w.u16(encode_ax_states(*set));
+            w.u16(encode_ax_states(*clear));
+        }
+        ModifierOp::AxLive(region) => {
+            w.u8(OP_AX_LIVE);
+            w.u8(encode_live_region(*region));
+        }
+        ModifierOp::FocusOrder(order) => {
+            w.u8(OP_FOCUS_ORDER);
+            w.i16(*order);
+        }
+        ModifierOp::Focusable(focusable) => {
+            w.u8(OP_FOCUSABLE);
+            w.bool(*focusable);
+        }
+        ModifierOp::FocusTrap(trap) => {
+            w.u8(OP_FOCUS_TRAP);
+            w.bool(*trap);
+        }
+        ModifierOp::EnvOverride(ov) => {
+            w.u8(OP_ENV_OVERRIDE);
+            encode_env_override(w, ov)?;
+        }
+        ModifierOp::CustomPaint(spec) => {
+            w.u8(OP_CUSTOM_PAINT);
+            match spec {
+                CustomPaintSpec::Static(items) => {
+                    w.u8(0);
+                    w.len_u32(items.len(), "custom_paint.items")?;
+                    for item in items {
+                        encode_scene_item(w, item)?;
+                    }
+                }
+                CustomPaintSpec::DynamicRef(cb) => {
+                    w.u8(1);
+                    w.u32(cb.0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, FormaError> {
+    match r.u8()? {
+        OP_WIDTH => Ok(ModifierOp::Width(decode_size_spec(r)?)),
+        OP_HEIGHT => Ok(ModifierOp::Height(decode_size_spec(r)?)),
+        OP_MIN_SIZE => Ok(ModifierOp::MinSize {
+            width: decode_size_spec(r)?,
+            height: decode_size_spec(r)?,
+        }),
+        OP_MAX_SIZE => Ok(ModifierOp::MaxSize {
+            width: decode_size_spec(r)?,
+            height: decode_size_spec(r)?,
+        }),
+        OP_ASPECT_RATIO => Ok(ModifierOp::AspectRatio(require_pos_finite(
+            r.f32()?,
+            "aspect_ratio",
+        )?)),
+        OP_PADDING => Ok(ModifierOp::Padding(decode_insets(r)?)),
+        OP_MARGIN => Ok(ModifierOp::Margin(decode_insets(r)?)),
+        OP_GAP => Ok(ModifierOp::Gap(require_non_neg_finite(r.f32()?, "gap")?)),
+        OP_DIRECTION => Ok(ModifierOp::Direction(decode_layout_direction(r.u8()?)?)),
+        OP_FLEX => Ok(ModifierOp::Flex {
+            grow: r.opt(|r| require_non_neg_finite(r.f32()?, "flex_grow"))?,
+            shrink: r.opt(|r| require_non_neg_finite(r.f32()?, "flex_shrink"))?,
+            basis: r.opt(decode_size_spec)?,
+            wrap: r.opt(Reader::bool)?,
+        }),
+        OP_ALIGN => Ok(ModifierOp::Align {
+            items: r.opt(|r| decode_layout_align(r.u8()?))?,
+            justify: r.opt(|r| decode_layout_justify(r.u8()?))?,
+            align_self: r.opt(|r| decode_layout_align(r.u8()?))?,
+        }),
+        OP_SCROLL => Ok(ModifierOp::Scroll {
+            axis: decode_scroll_axis(r.u8()?)?,
+            offset: r.opt(|r| require_finite(r.f32()?, "scroll.offset"))?,
+        }),
+        OP_Z_INDEX => Ok(ModifierOp::ZIndex(r.i16()?)),
+        OP_CONTENT_CLAMP => Ok(ModifierOp::ContentClamp { max_ch: r.u16()? }),
+        OP_BACKGROUND => Ok(ModifierOp::Background(decode_color_v2(r)?)),
+        OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color_v2(r)?)),
+        OP_SURFACE => Ok(ModifierOp::Surface(decode_surface_role(r.u8()?)?)),
+        OP_BORDER => Ok(ModifierOp::Border(BorderSpec {
+            width: require_non_neg_finite(r.f32()?, "border.width")?,
+            color: decode_color_v2(r)?,
+        })),
+        OP_CORNER_RADIUS => {
+            let kind = match r.u8()? {
+                0 => RadiusSpec::Explicit(decode_radii(r)?),
+                1 => RadiusSpec::Concentric {
+                    min_radius: require_non_neg_finite(r.f32()?, "concentric.min_radius")?,
+                },
+                b => return Err(invalid_v2(format!("invalid RadiusSpec tag {b}"))),
+            };
+            Ok(ModifierOp::CornerRadius(kind))
+        }
+        OP_SHADOW => Ok(ModifierOp::Shadow(BoxShadowSpec {
+            color: r.bytes4()?,
+            blur: require_non_neg_finite(r.f32()?, "shadow.blur")?,
+            spread: require_non_neg_finite(r.f32()?, "shadow.spread")?,
+            offset: (
+                require_finite(r.f32()?, "shadow.offset.x")?,
+                require_finite(r.f32()?, "shadow.offset.y")?,
+            ),
+        })),
+        OP_OPACITY => {
+            let opacity = r.f32()?;
+            if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+                return Err(invalid_v2(format!("opacity out of range: {opacity}")));
+            }
+            Ok(ModifierOp::Opacity(opacity))
+        }
+        OP_CLIP => Ok(ModifierOp::Clip(decode_clip_shape(r.u8()?)?)),
+        OP_WHEN_STATE => {
+            let next_depth = depth + 1;
+            if next_depth > MAX_WHEN_STATE_DEPTH {
+                return Err(invalid_v2(format!(
+                    "WhenState nesting depth {next_depth} exceeds MAX_WHEN_STATE_DEPTH ({MAX_WHEN_STATE_DEPTH})"
+                )));
+            }
+            let state = decode_visual_state(r.u8()?)?;
+            let count = r.read_count(1, "when_state.ops")?;
+            let mut ops = Vec::with_capacity(count);
+            for _ in 0..count {
+                ops.push(decode_modifier_op(r, next_depth)?);
+            }
+            Ok(ModifierOp::WhenState { state, ops })
+        }
+        OP_COMMAND => Ok(ModifierOp::Command(CommandId(r.u64()?))),
+        OP_BIND_CALLBACK => Ok(ModifierOp::BindCallback {
+            event: decode_callback_event(r.u8()?)?,
+            id: CallbackId(r.u32()?),
+        }),
+        OP_DRAG => Ok(ModifierOp::Drag {
+            axis: decode_gesture_axis(r.u8()?)?,
+            threshold_dp: require_non_neg_finite(r.f32()?, "drag.threshold_dp")?,
+            command: r.opt(|r| Ok(CommandId(r.u64()?)))?,
+            callback: r.opt(|r| Ok(CallbackId(r.u32()?)))?,
+        }),
+        OP_GESTURE => {
+            let kind = match r.u8()? {
+                0 => GestureKind::Tap,
+                1 => GestureKind::DoubleTap,
+                2 => GestureKind::LongPress,
+                3 => GestureKind::Drag {
+                    axis: decode_gesture_axis(r.u8()?)?,
+                    threshold_dp: require_non_neg_finite(r.f32()?, "gesture.drag.threshold_dp")?,
+                },
+                4 => GestureKind::EdgeSwipe {
+                    edge: decode_edge(r.u8()?)?,
+                    zone_dp: require_non_neg_finite(r.f32()?, "gesture.edge_swipe.zone_dp")?,
+                },
+                5 => GestureKind::Pinch,
+                6 => GestureKind::Pan,
+                b => return Err(invalid_v2(format!("invalid GestureKind tag {b}"))),
+            };
+            Ok(ModifierOp::Gesture {
+                kind,
+                callback: CallbackId(r.u32()?),
+            })
+        }
+        OP_SHORTCUT => Ok(ModifierOp::Shortcut {
+            chord: KeyChord {
+                primary: r.bool()?,
+                shift: r.bool()?,
+                alt: r.bool()?,
+                key: decode_key(r.u8()?)?,
+            },
+            command: CommandId(r.u64()?),
+        }),
+        OP_ACTION_INTENT => Ok(ModifierOp::ActionIntent(decode_action_intent(r.u8()?)?)),
+        OP_AGENT_ACTION => Ok(ModifierOp::AgentAction {
+            name: r.str()?,
+            description: r.str()?,
+            risk: decode_risk_tier(r.u8()?)?,
+        }),
+        OP_CURSOR => Ok(ModifierOp::Cursor(decode_cursor_kind(r.u8()?)?)),
+        OP_HIT_SLOP => Ok(ModifierOp::HitSlop(decode_insets(r)?)),
+        OP_TRANSITION => {
+            let spec = match r.u8()? {
+                0 => ModifierTransition::Spring {
+                    property_mask: r.u16()?,
+                    spec: SpringSpec::from_milli(r.u16()?, r.u16()?),
+                },
+                1 => ModifierTransition::LinearMs {
+                    property_mask: r.u16()?,
+                    duration_ms: r.u16()?,
+                },
+                b => return Err(invalid_v2(format!("invalid ModifierTransition tag {b}"))),
+            };
+            Ok(ModifierOp::Transition(spec))
+        }
+        OP_AX_ROLE => Ok(ModifierOp::AxRole(decode_role(r.u8()?)?)),
+        OP_AX_NAME => Ok(ModifierOp::AxName(r.str()?)),
+        OP_AX_STATES => Ok(ModifierOp::AxStates {
+            set: decode_ax_states(r.u16()?)?,
+            clear: decode_ax_states(r.u16()?)?,
+        }),
+        OP_AX_LIVE => Ok(ModifierOp::AxLive(decode_live_region(r.u8()?)?)),
+        OP_FOCUS_ORDER => Ok(ModifierOp::FocusOrder(r.i16()?)),
+        OP_FOCUSABLE => Ok(ModifierOp::Focusable(r.bool()?)),
+        OP_FOCUS_TRAP => Ok(ModifierOp::FocusTrap(r.bool()?)),
+        OP_ENV_OVERRIDE => Ok(ModifierOp::EnvOverride(decode_env_override(r)?)),
+        OP_CUSTOM_PAINT => {
+            let spec = match r.u8()? {
+                0 => {
+                    let count = r.read_count(1, "custom_paint.items")?;
+                    let mut items = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        items.push(decode_scene_item(r)?);
+                    }
+                    CustomPaintSpec::Static(items)
+                }
+                1 => CustomPaintSpec::DynamicRef(CallbackId(r.u32()?)),
+                b => return Err(invalid_v2(format!("invalid CustomPaintSpec tag {b}"))),
+            };
+            Ok(ModifierOp::CustomPaint(spec))
+        }
+        tag => Err(invalid_v2(format!("unknown ModifierOp tag 0x{tag:02X}"))),
+    }
+}
+
+/// 将 [`UiCommandV2`] 批次编码为确定性小端 `FUIC` v2 字节帧。
+pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
+    let mut w = Writer::with_header(
+        FUIC_MAGIC,
+        FUIC_VERSION_V2,
+        FUIC_V2_FLAGS_DEFAULT,
+        cmds.len(),
+    )?;
+    for cmd in cmds {
+        match cmd {
+            UiCommandV2::CreateNode { id, kind, key } => {
+                w.u8(CMD_CREATE_NODE);
+                w.u32(id.0);
+                w.u8(encode_node_kind_v2(*kind));
+                w.opt(key.as_deref(), Writer::str)?;
+            }
+            UiCommandV2::SetModifiers { id, mode, ops } => {
+                w.u8(CMD_SET_MODIFIERS);
+                w.u32(id.0);
+                w.u8(match mode {
+                    ModifierMode::Replace => 0,
+                    ModifierMode::Append => 1,
+                });
+                w.len_u32(ops.len(), "modifiers.ops")?;
+                for op in ops {
+                    encode_modifier_op(&mut w, op, 0)?;
+                }
+            }
+            UiCommandV2::SetText {
+                id,
+                text,
+                role_discriminant,
+                multiline,
+            } => {
+                if usize::from(*role_discriminant) >= TEXT_ROLE_DISCRIMINANTS.len() {
+                    return Err(invalid_v2(format!(
+                        "invalid TextRole discriminant {role_discriminant}"
+                    )));
+                }
+                w.u8(CMD_SET_TEXT);
+                w.u32(id.0);
+                w.str(text)?;
+                w.u16(*role_discriminant);
+                w.bool(*multiline);
+            }
+            UiCommandV2::InsertChild {
+                parent,
+                child,
+                index,
+            } => {
+                w.u8(CMD_INSERT_CHILD);
+                w.u32(parent.0);
+                w.u32(child.0);
+                w.opt(*index, |w, idx| {
+                    w.u32(idx);
+                    Ok(())
+                })?;
+            }
+            UiCommandV2::RemoveSubtree { id } => {
+                w.u8(CMD_REMOVE_SUBTREE);
+                w.u32(id.0);
+            }
+            UiCommandV2::OverlayOp { id, op } => {
+                w.u8(CMD_OVERLAY_OP);
+                w.u32(id.0);
+                match *op {
+                    OverlayCommand::Open {
+                        kind,
+                        anchor,
+                        dismiss_on_outside,
+                        modal_scrim,
+                    } => {
+                        w.u8(0);
+                        w.u8(encode_overlay_kind(kind));
+                        w.opt(anchor, |w, a| {
+                            w.u32(a.0);
+                            Ok(())
+                        })?;
+                        w.bool(dismiss_on_outside);
+                        w.bool(modal_scrim);
+                    }
+                    OverlayCommand::Close => w.u8(1),
+                }
+            }
+            UiCommandV2::DragOp { id, op } => {
+                w.u8(CMD_DRAG_OP);
+                w.u32(id.0);
+                match *op {
+                    DragCommand::Begin {
+                        pointer_x,
+                        pointer_y,
+                    } => {
+                        w.u8(0);
+                        w.f32(require_finite(pointer_x, "drag.pointer_x")?);
+                        w.f32(require_finite(pointer_y, "drag.pointer_y")?);
+                    }
+                    DragCommand::Update { dx, dy } => {
+                        w.u8(1);
+                        w.f32(require_finite(dx, "drag.dx")?);
+                        w.f32(require_finite(dy, "drag.dy")?);
+                    }
+                    DragCommand::End => w.u8(2),
+                    DragCommand::Cancel => w.u8(3),
+                }
+            }
+            UiCommandV2::SetEnv { id, overrides } => {
+                w.u8(CMD_SET_ENV);
+                w.u32(id.0);
+                w.len_u32(overrides.len(), "env.overrides")?;
+                for ov in overrides {
+                    encode_env_override(&mut w, ov)?;
+                }
+            }
+            UiCommandV2::BindCommand { id, command, event } => {
+                w.u8(CMD_BIND_COMMAND);
+                w.u32(id.0);
+                w.u64(command.0);
+                w.u8(encode_callback_event(*event));
+            }
+            UiCommandV2::Commit { root } => {
+                w.u8(CMD_COMMIT);
+                w.u32(root.0);
+            }
+        }
+    }
+    Ok(w.buf)
+}
+
+/// 从确定性小端 `FUIC` v2 字节帧解码命令批次(严格拒绝 v1 与任何畸形/尾随字节)。
+pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
+    let mut r = Reader::new(bytes);
+    let count = r.read_header(
+        FUIC_MAGIC,
+        FUIC_VERSION_V2,
+        FUIC_V2_FLAGS_DEFAULT,
+        "FUIC v2",
+    )?;
+    let mut cmds = Vec::with_capacity(count);
+    for _ in 0..count {
+        let cmd = match r.u8()? {
+            CMD_CREATE_NODE => UiCommandV2::CreateNode {
+                id: CommandNodeId(r.u32()?),
+                kind: decode_node_kind_v2(r.u8()?)?,
+                key: r.opt(Reader::str)?,
+            },
+            CMD_SET_MODIFIERS => {
+                let id = CommandNodeId(r.u32()?);
+                let mode = match r.u8()? {
+                    0 => ModifierMode::Replace,
+                    1 => ModifierMode::Append,
+                    b => return Err(invalid_v2(format!("invalid ModifierMode byte {b}"))),
+                };
+                let op_count = r.read_count(1, "modifiers.ops")?;
+                let mut ops = Vec::with_capacity(op_count);
+                for _ in 0..op_count {
+                    ops.push(decode_modifier_op(&mut r, 0)?);
+                }
+                UiCommandV2::SetModifiers { id, mode, ops }
+            }
+            CMD_SET_TEXT => {
+                let id = CommandNodeId(r.u32()?);
+                let text = r.str()?;
+                let role_discriminant = r.u16()?;
+                if usize::from(role_discriminant) >= TEXT_ROLE_DISCRIMINANTS.len() {
+                    return Err(invalid_v2(format!(
+                        "invalid TextRole discriminant {role_discriminant}"
+                    )));
+                }
+                let multiline = r.bool()?;
+                UiCommandV2::SetText {
+                    id,
+                    text,
+                    role_discriminant,
+                    multiline,
+                }
+            }
+            CMD_INSERT_CHILD => UiCommandV2::InsertChild {
+                parent: CommandNodeId(r.u32()?),
+                child: CommandNodeId(r.u32()?),
+                index: r.opt(Reader::u32)?,
+            },
+            CMD_REMOVE_SUBTREE => UiCommandV2::RemoveSubtree {
+                id: CommandNodeId(r.u32()?),
+            },
+            CMD_OVERLAY_OP => {
+                let id = CommandNodeId(r.u32()?);
+                let op = match r.u8()? {
+                    0 => OverlayCommand::Open {
+                        kind: decode_overlay_kind(r.u8()?)?,
+                        anchor: r.opt(|r| Ok(CommandNodeId(r.u32()?)))?,
+                        dismiss_on_outside: r.bool()?,
+                        modal_scrim: r.bool()?,
+                    },
+                    1 => OverlayCommand::Close,
+                    b => return Err(invalid_v2(format!("invalid OverlayCommand tag {b}"))),
+                };
+                UiCommandV2::OverlayOp { id, op }
+            }
+            CMD_DRAG_OP => {
+                let id = CommandNodeId(r.u32()?);
+                let op = match r.u8()? {
+                    0 => DragCommand::Begin {
+                        pointer_x: require_finite(r.f32()?, "drag.pointer_x")?,
+                        pointer_y: require_finite(r.f32()?, "drag.pointer_y")?,
+                    },
+                    1 => DragCommand::Update {
+                        dx: require_finite(r.f32()?, "drag.dx")?,
+                        dy: require_finite(r.f32()?, "drag.dy")?,
+                    },
+                    2 => DragCommand::End,
+                    3 => DragCommand::Cancel,
+                    b => return Err(invalid_v2(format!("invalid DragCommand tag {b}"))),
+                };
+                UiCommandV2::DragOp { id, op }
+            }
+            CMD_SET_ENV => {
+                let id = CommandNodeId(r.u32()?);
+                let ov_count = r.read_count(2, "env.overrides")?;
+                let mut overrides = Vec::with_capacity(ov_count);
+                for _ in 0..ov_count {
+                    overrides.push(decode_env_override(&mut r)?);
+                }
+                UiCommandV2::SetEnv { id, overrides }
+            }
+            CMD_BIND_COMMAND => UiCommandV2::BindCommand {
+                id: CommandNodeId(r.u32()?),
+                command: CommandId(r.u64()?),
+                event: decode_callback_event(r.u8()?)?,
+            },
+            CMD_COMMIT => UiCommandV2::Commit {
+                root: CommandNodeId(r.u32()?),
+            },
+            tag => return Err(invalid_v2(format!("unknown UiCommandV2 tag 0x{tag:02X}"))),
+        };
+        cmds.push(cmd);
+    }
+    r.finish("FUIC v2")?;
+    Ok(cmds)
+}
+
+/// 将 [`UiEventV2`] 批次编码为确定性小端 `FUEV` v2 字节帧。
+pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
+    let mut w = Writer::with_header(
+        FUEV_MAGIC,
+        FUEV_VERSION_V2,
+        FUEV_V2_FLAGS_DEFAULT,
+        events.len(),
+    )?;
+    for event in events {
+        match event {
+            UiEventV2::Command(id) => {
+                w.u8(EVT_COMMAND);
+                w.u64(id.0);
+            }
+            UiEventV2::Callback(id) => {
+                w.u8(EVT_CALLBACK);
+                w.u32(id.0);
+            }
+            UiEventV2::Drag {
+                node,
+                phase,
+                dx,
+                dy,
+            } => {
+                if *phase > 3 {
+                    return Err(invalid_v2(format!("invalid Drag event phase {phase}")));
+                }
+                w.u8(EVT_DRAG);
+                w.u32(node.0);
+                w.u8(*phase);
+                w.f32(require_finite(*dx, "drag.event.dx")?);
+                w.f32(require_finite(*dy, "drag.event.dy")?);
+            }
+            UiEventV2::OverlayClosed(id) => {
+                w.u8(EVT_OVERLAY_CLOSED);
+                w.u32(id.0);
+            }
+            UiEventV2::KeyShortcut(id) => {
+                w.u8(EVT_KEY_SHORTCUT);
+                w.u64(id.0);
+            }
+        }
+    }
+    Ok(w.buf)
+}
+
+/// 从确定性小端 `FUEV` v2 字节帧解码宿主事件批次。
+pub fn decode_events_v2(bytes: &[u8]) -> Result<Vec<UiEventV2>, FormaError> {
+    let mut r = Reader::new(bytes);
+    let count = r.read_header(
+        FUEV_MAGIC,
+        FUEV_VERSION_V2,
+        FUEV_V2_FLAGS_DEFAULT,
+        "FUEV v2",
+    )?;
+    let mut events = Vec::with_capacity(count);
+    for _ in 0..count {
+        let ev = match r.u8()? {
+            EVT_COMMAND => UiEventV2::Command(CommandId(r.u64()?)),
+            EVT_CALLBACK => UiEventV2::Callback(CallbackId(r.u32()?)),
+            EVT_DRAG => {
+                let node = CommandNodeId(r.u32()?);
+                let phase = r.u8()?;
+                if phase > 3 {
+                    return Err(invalid_v2(format!("invalid Drag event phase {phase}")));
+                }
+                let dx = require_finite(r.f32()?, "drag.event.dx")?;
+                let dy = require_finite(r.f32()?, "drag.event.dy")?;
+                UiEventV2::Drag {
+                    node,
+                    phase,
+                    dx,
+                    dy,
+                }
+            }
+            EVT_OVERLAY_CLOSED => UiEventV2::OverlayClosed(CommandNodeId(r.u32()?)),
+            EVT_KEY_SHORTCUT => UiEventV2::KeyShortcut(CommandId(r.u64()?)),
+            tag => return Err(invalid_v2(format!("unknown UiEventV2 tag 0x{tag:02X}"))),
+        };
+        events.push(ev);
+    }
+    r.finish("FUEV v2")?;
+    Ok(events)
+}
+
+// ── 辅助映射函数 ─────────────────────────────────────────────────────────────
+fn text_role_metrics(role_discriminant: u16) -> Result<(f32, u16), FormaError> {
+    match role_discriminant {
+        0 => Ok((32.0, 700)), // Display
+        1 => Ok((24.0, 600)), // Headline
+        2 => Ok((18.0, 600)), // Title
+        3 => Ok((14.0, 400)), // Body
+        4 => Ok((13.0, 500)), // Label
+        5 => Ok((12.0, 400)), // Caption
+        6 => Ok((13.0, 400)), // Mono
+        _ => Err(invalid_v2(format!(
+            "invalid TextRole discriminant {role_discriminant}"
+        ))),
+    }
+}
+
+fn size_spec_to_dimension(spec: SizeSpec) -> Dimension {
+    match spec {
+        SizeSpec::Fixed(v) => Dimension::length(v),
+        SizeSpec::Percent(v) => Dimension::percent(v),
+        SizeSpec::Auto => Dimension::auto(),
+    }
+}
+
+fn callback_event_to_engine_event(event: CallbackEvent) -> Option<EventType> {
+    match event {
+        CallbackEvent::Click | CallbackEvent::DoubleClick | CallbackEvent::LongPress => {
+            Some(EventType::Click)
+        }
+        CallbackEvent::Input | CallbackEvent::Submit => Some(EventType::Input),
+        CallbackEvent::HoverEnter | CallbackEvent::HoverLeave | CallbackEvent::Drag => {
+            Some(EventType::PointerMove)
+        }
+        CallbackEvent::Focus | CallbackEvent::Blur => None,
+    }
+}
+
+fn map_layout_align(a: LayoutAlign) -> AlignItems {
+    match a {
+        LayoutAlign::Stretch => AlignItems::Stretch,
+        LayoutAlign::Start => AlignItems::Start,
+        LayoutAlign::Center => AlignItems::Center,
+        LayoutAlign::End => AlignItems::End,
+    }
+}
+
+fn check_dynamic_paint_callbacks(
+    ops: &[ModifierOp],
+    callbacks: &BTreeMap<CallbackId, CustomPaintFn>,
+) -> Result<(), FormaError> {
+    for op in ops {
+        match op {
+            ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
+                if !callbacks.contains_key(cb_id) {
+                    return Err(invalid_v2(format!(
+                        "unbound CustomPaintSpec::DynamicRef({})",
+                        cb_id.0
+                    )));
+                }
+            }
+            ModifierOp::WhenState { ops: inner, .. } => {
+                check_dynamic_paint_callbacks(inner, callbacks)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
+pub struct UiCommandExecutorV2 {
+    id_to_node: BTreeMap<CommandNodeId, NodeId>,
+    node_to_id: NodeTable<CommandNodeId>,
+    listeners: NodeTable<Vec<ListenerId>>,
+    hit_slop: NodeTable<Insets>,
+    env_scopes: NodeTable<Vec<EnvOverride>>,
+    command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
+    custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
+    active_drags: BTreeMap<CommandNodeId, (f32, f32)>,
+    pending_events: Rc<RefCell<Vec<UiEventV2>>>,
+    last_root: Option<CommandNodeId>,
+    next_drag_ns: u64,
+}
+
+impl Default for UiCommandExecutorV2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiCommandExecutorV2 {
+    /// 创建空的 `FUIC` v2 命令执行器。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            id_to_node: BTreeMap::new(),
+            node_to_id: NodeTable::new(),
+            listeners: NodeTable::new(),
+            hit_slop: NodeTable::new(),
+            env_scopes: NodeTable::new(),
+            command_bindings: NodeTable::new(),
+            custom_paint_callbacks: BTreeMap::new(),
+            active_drags: BTreeMap::new(),
+            pending_events: Rc::new(RefCell::new(Vec::new())),
+            last_root: None,
+            next_drag_ns: DRAG_NS_STEP,
+        }
+    }
+
+    /// 注册宿主动态自定义绘制回调(`CustomPaintSpec::DynamicRef` 引用键)。
+    pub fn register_custom_paint_callback(&mut self, id: CallbackId, cb: CustomPaintFn) {
+        self.custom_paint_callbacks.insert(id, cb);
+    }
+
+    /// 查询客户端 [`CommandNodeId`] 对应的活跃内核 [`NodeId`]。
+    #[must_use]
+    pub fn node_id(&self, cmd_id: CommandNodeId) -> Option<NodeId> {
+        self.id_to_node.get(&cmd_id).copied()
+    }
+
+    /// 查询节点的环境覆盖快照。
+    #[must_use]
+    pub fn env_overrides(&self, cmd_id: CommandNodeId) -> Option<Vec<EnvOverride>> {
+        let node = self.node_id(cmd_id)?;
+        self.env_scopes.get(node).cloned()
+    }
+
+    /// 计算强制满足 `EI-01` 最小点击目标下限的有效命中矩形:
+    /// `max(rect_dim + slop, min_hit_floor_px)`(中心对齐补齐)。
+    #[must_use]
+    pub fn effective_hit_rect(&self, engine: &FrameEngine, cmd_id: CommandNodeId) -> Option<Rect> {
+        let node = self.node_id(cmd_id)?;
+        let rect = engine.world_rect(node)?;
+        let slop = self
+            .hit_slop
+            .get(node)
+            .copied()
+            .unwrap_or_else(Insets::zero);
+        let floor = engine.adaptive_environment().primary_pointer.min_hit_px();
+        let expanded_w = rect.width + slop.left + slop.right;
+        let expanded_h = rect.height + slop.top + slop.bottom;
+        let target_w = expanded_w.max(floor);
+        let target_h = expanded_h.max(floor);
+        let extra_x = (target_w - expanded_w) / 2.0;
+        let extra_y = (target_h - expanded_h) / 2.0;
+        Some(Rect {
+            x: rect.x - slop.left - extra_x,
+            y: rect.y - slop.top - extra_y,
+            width: target_w,
+            height: target_h,
+        })
+    }
+
+    /// 取走自上次调用以来记录的全部 [`UiEventV2`]。
+    pub fn drain_events(&mut self) -> Vec<UiEventV2> {
+        std::mem::take(&mut *self.pending_events.borrow_mut())
+    }
+
+    /// 取走全部待发事件并编码为 `FUEV` v2 字节帧。
+    pub fn drain_events_bytes(&mut self) -> Result<Vec<u8>, FormaError> {
+        let events = self.drain_events();
+        encode_events_v2(&events)
+    }
+
+    /// 解码 `FUIC` v2 字节帧并原子预检执行。
+    pub fn apply_bytes(
+        &mut self,
+        engine: &mut FrameEngine,
+        bytes: &[u8],
+    ) -> Result<CommandNodeId, FormaError> {
+        let cmds = decode_batch_v2(bytes)?;
+        self.apply_batch(engine, &cmds)
+    }
+
+    /// 在任何引擎变更前完成整批预检与 P3 守卫校验,全部通过后执行命令批次。
+    pub fn apply_batch(
+        &mut self,
+        engine: &mut FrameEngine,
+        cmds: &[UiCommandV2],
+    ) -> Result<CommandNodeId, FormaError> {
+        self.validate_batch(engine, cmds)?;
+
+        let mut committed_root: Option<CommandNodeId> = None;
+        for cmd in cmds {
+            match cmd {
+                UiCommandV2::CreateNode { id, .. } => {
+                    let node = engine.create_node();
+                    self.id_to_node.insert(*id, node);
+                    self.node_to_id.insert(node, *id);
+                }
+                UiCommandV2::SetModifiers { id, mode, ops } => {
+                    let node = self.require_node(*id)?;
+                    let env = engine.adaptive_environment();
+                    let min_hit = env.primary_pointer.min_hit_px();
+                    let modifier = Modifier { ops: ops.clone() };
+                    let folded =
+                        fold_modifiers(node, &modifier, [0.0; 4], min_hit, env.reduced_motion)?;
+                    self.apply_folded_modifiers(engine, node, *mode, folded)?;
+                }
+                UiCommandV2::SetText {
+                    id,
+                    text,
+                    role_discriminant,
+                    multiline,
+                } => {
+                    let node = self.require_node(*id)?;
+                    let (font_size, weight) = text_role_metrics(*role_discriminant)?;
+                    engine.set_leaf_text(node, text.as_str(), font_size, weight, None);
+                    engine.set_leaf_multiline(node, *multiline);
+                }
+                UiCommandV2::InsertChild {
+                    parent,
+                    child,
+                    index,
+                } => {
+                    let parent_node = self.require_node(*parent)?;
+                    let child_node = self.require_node(*child)?;
+                    let pos = index.map_or(InsertPos::Append, InsertPos::At);
+                    engine.insert_child(parent_node, child_node, pos)?;
+                }
+                UiCommandV2::RemoveSubtree { id } => {
+                    let node = self.require_node(*id)?;
+                    self.remove_subtree_state(engine, node)?;
+                    engine.unmount_subtree(node)?;
+                }
+                UiCommandV2::OverlayOp { id, op } => {
+                    let node = self.require_node(*id)?;
+                    match *op {
+                        OverlayCommand::Open {
+                            kind,
+                            anchor,
+                            dismiss_on_outside,
+                            modal_scrim,
+                        } => {
+                            let anchor_node = match anchor {
+                                Some(a) => Some(self.require_node(a)?),
+                                None => None,
+                            };
+                            engine.push_overlay(OverlayEntry {
+                                node,
+                                kind,
+                                anchor: anchor_node,
+                                dismiss_on_outside,
+                                modal_scrim,
+                            })?;
+                        }
+                        OverlayCommand::Close => {
+                            if self.close_overlay_node(engine, node)? {
+                                self.pending_events
+                                    .borrow_mut()
+                                    .push(UiEventV2::OverlayClosed(*id));
+                            }
+                        }
+                    }
+                }
+                UiCommandV2::DragOp { id, op } => {
+                    let node = self.require_node(*id)?;
+                    let now_ns = self.next_drag_ns;
+                    self.next_drag_ns = self.next_drag_ns.saturating_add(DRAG_NS_STEP);
+                    match *op {
+                        DragCommand::Begin {
+                            pointer_x,
+                            pointer_y,
+                        } => {
+                            self.active_drags.insert(*id, (pointer_x, pointer_y));
+                            let _ = engine.feed_targeted_pointer_event(
+                                id.0,
+                                EventType::PointerDown,
+                                Some(node),
+                                Point {
+                                    x: pointer_x,
+                                    y: pointer_y,
+                                },
+                                now_ns,
+                            );
+                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                                node: *id,
+                                phase: 0,
+                                dx: 0.0,
+                                dy: 0.0,
+                            });
+                        }
+                        DragCommand::Update { dx, dy } => {
+                            let (start_x, start_y) =
+                                self.active_drags.get(id).copied().ok_or_else(|| {
+                                    invalid_v2("DragOp::Update without active Begin")
+                                })?;
+                            let _ = engine.feed_targeted_pointer_event(
+                                id.0,
+                                EventType::PointerMove,
+                                Some(node),
+                                Point {
+                                    x: start_x + dx,
+                                    y: start_y + dy,
+                                },
+                                now_ns,
+                            );
+                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                                node: *id,
+                                phase: 1,
+                                dx,
+                                dy,
+                            });
+                        }
+                        DragCommand::End => {
+                            let (start_x, start_y) =
+                                self.active_drags.remove(id).unwrap_or((0.0, 0.0));
+                            let _ = engine.feed_targeted_pointer_event(
+                                id.0,
+                                EventType::PointerUp,
+                                Some(node),
+                                Point {
+                                    x: start_x,
+                                    y: start_y,
+                                },
+                                now_ns,
+                            );
+                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                                node: *id,
+                                phase: 2,
+                                dx: 0.0,
+                                dy: 0.0,
+                            });
+                        }
+                        DragCommand::Cancel => {
+                            self.active_drags.remove(id);
+                            engine.cancel_pointer_event(id.0);
+                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                                node: *id,
+                                phase: 3,
+                                dx: 0.0,
+                                dy: 0.0,
+                            });
+                        }
+                    }
+                }
+                UiCommandV2::SetEnv { id, overrides } => {
+                    let node = self.require_node(*id)?;
+                    self.env_scopes.insert(node, overrides.clone());
+                }
+                UiCommandV2::BindCommand { id, command, event } => {
+                    let node = self.require_node(*id)?;
+                    engine.bind_command_handler(node, *command)?;
+                    self.attach_command_listener(engine, node, *command, *event)?;
+                }
+                UiCommandV2::Commit { root } => {
+                    self.last_root = Some(*root);
+                    committed_root = Some(*root);
+                }
+            }
+        }
+
+        committed_root
+            .or(self.last_root)
+            .ok_or_else(|| invalid_v2("FUIC v2 batch missing Commit command"))
+    }
+
+    fn validate_batch(&self, engine: &FrameEngine, cmds: &[UiCommandV2]) -> Result<(), FormaError> {
+        let has_structural = cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                UiCommandV2::CreateNode { .. }
+                    | UiCommandV2::InsertChild { .. }
+                    | UiCommandV2::RemoveSubtree { .. }
+                    | UiCommandV2::OverlayOp { .. }
+            )
+        });
+        if has_structural {
+            engine.check_tree_mutation()?;
+        }
+
+        let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
+        let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
+        let env = engine.adaptive_environment();
+        let min_hit = env.primary_pointer.min_hit_px();
+
+        for cmd in cmds {
+            match cmd {
+                UiCommandV2::CreateNode { id, .. } => {
+                    if !known.insert(*id) {
+                        return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
+                    }
+                }
+                UiCommandV2::SetModifiers { id, ops, .. } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    check_dynamic_paint_callbacks(ops, &self.custom_paint_callbacks)?;
+                    let check_node = self.id_to_node.get(id).copied().unwrap_or(NodeId {
+                        index: id.0,
+                        generation: 0,
+                    });
+                    let modifier = Modifier { ops: ops.clone() };
+                    let _ = fold_modifiers(
+                        check_node,
+                        &modifier,
+                        [0.0; 4],
+                        min_hit,
+                        env.reduced_motion,
+                    )?;
+                }
+                UiCommandV2::SetText {
+                    id,
+                    role_discriminant,
+                    ..
+                } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    let _ = text_role_metrics(*role_discriminant)?;
+                }
+                UiCommandV2::InsertChild { parent, child, .. } => {
+                    if !known.contains(parent) {
+                        return Err(invalid_v2(format!(
+                            "unknown parent CommandNodeId {}",
+                            parent.0
+                        )));
+                    }
+                    if !known.contains(child) {
+                        return Err(invalid_v2(format!(
+                            "unknown child CommandNodeId {}",
+                            child.0
+                        )));
+                    }
+                    if parent == child {
+                        return Err(invalid_v2("cannot insert node as its own child"));
+                    }
+                }
+                UiCommandV2::RemoveSubtree { id } => {
+                    if !known.remove(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    active_drags.remove(id);
+                }
+                UiCommandV2::OverlayOp { id, op } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    if let OverlayCommand::Open {
+                        anchor: Some(anchor),
+                        ..
+                    } = op
+                        && !known.contains(anchor)
+                    {
+                        return Err(invalid_v2(format!(
+                            "unknown overlay anchor CommandNodeId {}",
+                            anchor.0
+                        )));
+                    }
+                }
+                UiCommandV2::DragOp { id, op } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    match *op {
+                        DragCommand::Begin {
+                            pointer_x,
+                            pointer_y,
+                        } => {
+                            require_finite(pointer_x, "drag.pointer_x")?;
+                            require_finite(pointer_y, "drag.pointer_y")?;
+                            active_drags.insert(*id);
+                        }
+                        DragCommand::Update { dx, dy } => {
+                            require_finite(dx, "drag.dx")?;
+                            require_finite(dy, "drag.dy")?;
+                            if !active_drags.contains(id) {
+                                return Err(invalid_v2("DragOp::Update without active Begin"));
+                            }
+                        }
+                        DragCommand::End | DragCommand::Cancel => {
+                            active_drags.remove(id);
+                        }
+                    }
+                }
+                UiCommandV2::SetEnv { id, overrides } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    for ov in overrides {
+                        if let EnvOverride::TextScale(scale) = ov {
+                            require_pos_finite(*scale, "env.text_scale")?;
+                        }
+                    }
+                }
+                UiCommandV2::BindCommand { id, .. } => {
+                    if !known.contains(id) {
+                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                }
+                UiCommandV2::Commit { root } => {
+                    if !known.contains(root) {
+                        return Err(invalid_v2(format!(
+                            "unknown Commit root CommandNodeId {}",
+                            root.0
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_node(&self, id: CommandNodeId) -> Result<NodeId, FormaError> {
+        self.id_to_node
+            .get(&id)
+            .copied()
+            .ok_or_else(|| invalid_v2(format!("unknown CommandNodeId {}", id.0)))
+    }
+
+    fn apply_folded_modifiers(
+        &mut self,
+        engine: &mut FrameEngine,
+        node: NodeId,
+        mode: ModifierMode,
+        folded: FoldedNode,
+    ) -> Result<(), FormaError> {
+        let mut style = if mode == ModifierMode::Replace {
+            self.clear_executor_listeners(engine, node);
+            engine.clear_color(node);
+            engine.bind_color_role(node, None);
+            engine.bind_surface_role(node, None);
+            engine.set_corner_radii(node, None);
+            engine.set_border(node, None);
+            engine.set_shadow(node, None);
+            engine.set_custom_paint_v2(node, None);
+            engine.set_action_intent(node, None)?;
+            self.hit_slop.remove(node);
+            Style::default()
+        } else {
+            engine.style(node).unwrap_or_default()
+        };
+
+        if let Some(w) = folded.width {
+            style.size.width = size_spec_to_dimension(w);
+        }
+        if let Some(h) = folded.height {
+            style.size.height = size_spec_to_dimension(h);
+        }
+        if let Some(mw) = folded.min_width {
+            style.min_size.width = size_spec_to_dimension(mw);
+        }
+        if let Some(mh) = folded.min_height {
+            style.min_size.height = size_spec_to_dimension(mh);
+        }
+        if let Some(mw) = folded.max_width {
+            style.max_size.width = size_spec_to_dimension(mw);
+        }
+        if let Some(mh) = folded.max_height {
+            style.max_size.height = size_spec_to_dimension(mh);
+        }
+        if let Some(ratio) = folded.aspect_ratio {
+            style.aspect_ratio = Some(ratio);
+        }
+        if folded.padding != Insets::zero() || mode == ModifierMode::Replace {
+            style.padding = LayoutRect {
+                top: LengthPercentage::length(folded.padding.top),
+                right: LengthPercentage::length(folded.padding.right),
+                bottom: LengthPercentage::length(folded.padding.bottom),
+                left: LengthPercentage::length(folded.padding.left),
+            };
+        }
+        if folded.margin != Insets::zero() || mode == ModifierMode::Replace {
+            style.margin = LayoutRect {
+                top: LengthPercentageAuto::length(folded.margin.top),
+                right: LengthPercentageAuto::length(folded.margin.right),
+                bottom: LengthPercentageAuto::length(folded.margin.bottom),
+                left: LengthPercentageAuto::length(folded.margin.left),
+            };
+        }
+        if let Some(gap) = folded.gap {
+            let g = LengthPercentage::length(gap);
+            style.gap = Size {
+                width: g,
+                height: g,
+            };
+        }
+        if let Some(dir) = folded.direction {
+            style.flex_direction = match dir {
+                LayoutDirection::Row => FlexDirection::Row,
+                LayoutDirection::Column => FlexDirection::Column,
+            };
+        }
+        if let Some(grow) = folded.flex_grow {
+            style.flex_grow = grow;
+        }
+        if let Some(shrink) = folded.flex_shrink {
+            style.flex_shrink = shrink;
+        }
+        if let Some(basis) = folded.flex_basis {
+            style.flex_basis = size_spec_to_dimension(basis);
+        }
+        if let Some(wrap) = folded.flex_wrap {
+            style.flex_wrap = if wrap {
+                FlexWrap::Wrap
+            } else {
+                FlexWrap::NoWrap
+            };
+        }
+        if let Some(items) = folded.align_items {
+            style.align_items = Some(map_layout_align(items));
+        }
+        if let Some(justify) = folded.justify_content {
+            style.justify_content = match justify {
+                LayoutJustify::Start => None,
+                LayoutJustify::Center => Some(JustifyContent::Center),
+                LayoutJustify::End => Some(JustifyContent::End),
+                LayoutJustify::SpaceBetween => Some(JustifyContent::SpaceBetween),
+                LayoutJustify::SpaceAround => Some(JustifyContent::SpaceAround),
+            };
+        }
+        if let Some(align_self) = folded.align_self {
+            style.align_self = Some(map_layout_align(align_self));
+        }
+        if let Some(axis) = folded.scroll_axis {
+            style.overflow = match axis {
+                ScrollAxis::None => Point::default(),
+                ScrollAxis::Vertical => Point {
+                    x: Overflow::Visible,
+                    y: Overflow::Scroll,
+                },
+                ScrollAxis::Horizontal => Point {
+                    x: Overflow::Scroll,
+                    y: Overflow::Visible,
+                },
+                ScrollAxis::Both => Point {
+                    x: Overflow::Scroll,
+                    y: Overflow::Scroll,
+                },
+            };
+        }
+        engine.set_style(node, style)?;
+
+        if let Some(offset) = folded.scroll_offset {
+            engine.set_scroll_offset(node, offset)?;
+        }
+
+        if folded.resolved_radii != [0.0; 4] {
+            engine.set_corner_radii(node, Some(folded.resolved_radii));
+        }
+
+        for layer in &folded.paint_layers {
+            match &layer.kind {
+                PaintLayerKind::Background(ColorSpecV2::Literal(rgba)) => {
+                    engine.set_color(node, *rgba);
+                }
+                PaintLayerKind::Background(ColorSpecV2::Role { role, fallback }) => {
+                    if let Some(fb) = fallback {
+                        engine.set_color(node, *fb);
+                    }
+                    engine.bind_color_role(node, Some(*role));
+                }
+                PaintLayerKind::Surface(role) => {
+                    engine.bind_surface_role(node, Some(*role));
+                }
+                PaintLayerKind::Border(spec) => {
+                    let color = match spec.color {
+                        ColorSpecV2::Literal(rgba) => rgba,
+                        ColorSpecV2::Role { role, fallback } => engine
+                            .resolved_tokens()
+                            .map(|t| t.get(role))
+                            .or(fallback)
+                            .unwrap_or([0, 0, 0, 255]),
+                    };
+                    engine.set_border(
+                        node,
+                        Some(Stroke {
+                            width: spec.width,
+                            color,
+                        }),
+                    );
+                }
+                PaintLayerKind::Shadow(spec) => {
+                    engine.set_shadow(node, Some(*spec));
+                }
+                PaintLayerKind::Clip(shape) => {
+                    let clip = *shape != ClipShape::None;
+                    if clip {
+                        engine.set_style_mut(node, |s| {
+                            s.overflow = Point {
+                                x: Overflow::Hidden,
+                                y: Overflow::Hidden,
+                            };
+                        })?;
+                    }
+                }
+                PaintLayerKind::CustomPaint(CustomPaintSpec::Static(items)) => {
+                    engine.set_custom_paint_v2(node, Some(CustomPaint::Static(items.clone())));
+                }
+                PaintLayerKind::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
+                    let cb = self
+                        .custom_paint_callbacks
+                        .get(cb_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            invalid_v2(format!("unbound CustomPaintSpec::DynamicRef({})", cb_id.0))
+                        })?;
+                    engine.set_custom_paint_v2(node, Some(CustomPaint::Dynamic(cb)));
+                }
+            }
+        }
+
+        if let Some(intent) = folded.action_intent {
+            engine.set_action_intent(node, Some(intent))?;
+        }
+
+        if folded.effective_hit_slop != Insets::zero() || mode == ModifierMode::Append {
+            let prev = self
+                .hit_slop
+                .get(node)
+                .copied()
+                .unwrap_or_else(Insets::zero);
+            let next = if mode == ModifierMode::Replace {
+                folded.effective_hit_slop
+            } else {
+                Insets {
+                    top: prev.top.max(folded.effective_hit_slop.top),
+                    right: prev.right.max(folded.effective_hit_slop.right),
+                    bottom: prev.bottom.max(folded.effective_hit_slop.bottom),
+                    left: prev.left.max(folded.effective_hit_slop.left),
+                }
+            };
+            if next != Insets::zero() {
+                self.hit_slop.insert(node, next);
+            }
+        }
+
+        if let Some(role) = folded.ax_role {
+            let name = folded.ax_name.clone().unwrap_or_default();
+            engine.register_ax(node, role, name)?;
+        } else if let Some(name) = folded.ax_name {
+            let _ = engine.set_ax_name(node, name);
+        }
+
+        if folded.ax_states_set != AxStates::default()
+            || folded.ax_states_clear != AxStates::default()
+        {
+            let current = engine.ax().states(node).unwrap_or_default();
+            let updated = current
+                .union(folded.ax_states_set)
+                .minus(folded.ax_states_clear);
+            let _ = engine.set_ax_states(node, updated);
+        }
+
+        if folded.focus_trap {
+            engine.push_focus_trap(node)?;
+        }
+
+        for command in folded.commands {
+            engine.bind_command_handler(node, command)?;
+            self.attach_command_listener(engine, node, command, CallbackEvent::Click)?;
+        }
+
+        for (event, cb_id) in folded.callbacks {
+            self.attach_callback_listener(engine, node, cb_id, event)?;
+        }
+
+        for (axis, threshold_dp, _command, _callback) in folded.drags {
+            engine.register_gesture(
+                node,
+                GestureBinding {
+                    gesture: Gesture::Drag {
+                        axis,
+                        threshold_dp: Some(threshold_dp),
+                    },
+                    fallback: None,
+                },
+            );
+        }
+
+        for (kind, _cb_id) in folded.gestures {
+            let gesture = match kind {
+                GestureKind::Tap => Gesture::Tap,
+                GestureKind::DoubleTap => Gesture::DoubleTap {
+                    window_ns: crate::input::DOUBLE_TAP_WINDOW_NS,
+                },
+                GestureKind::LongPress => Gesture::LongPress {
+                    duration_ns: crate::input::LONG_PRESS_DURATION_NS,
+                },
+                GestureKind::Drag { axis, threshold_dp } => Gesture::Drag {
+                    axis,
+                    threshold_dp: Some(threshold_dp),
+                },
+                GestureKind::EdgeSwipe { edge, zone_dp } => Gesture::EdgeSwipe { edge, zone_dp },
+                GestureKind::Pinch => Gesture::Pinch,
+                GestureKind::Pan => Gesture::Pan,
+            };
+            engine.register_gesture(
+                node,
+                GestureBinding {
+                    gesture,
+                    fallback: None,
+                },
+            );
+        }
+
+        if !folded.env_overrides.is_empty() {
+            self.env_scopes.insert(node, folded.env_overrides);
+        }
+
+        Ok(())
+    }
+
+    fn clear_executor_listeners(&mut self, engine: &mut FrameEngine, node: NodeId) {
+        if let Some(ids) = self.listeners.remove(node) {
+            for listener in ids {
+                engine.remove_listener(listener);
+            }
+        }
+        self.command_bindings.remove(node);
+    }
+
+    fn attach_command_listener(
+        &mut self,
+        engine: &mut FrameEngine,
+        node: NodeId,
+        command: CommandId,
+        event: CallbackEvent,
+    ) -> Result<(), FormaError> {
+        if let Some(ev_type) = callback_event_to_engine_event(event) {
+            let events = Rc::clone(&self.pending_events);
+            let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
+                events.borrow_mut().push(UiEventV2::Command(command));
+            })?;
+            if let Some(list) = self.listeners.get_mut(node) {
+                list.push(listener);
+            } else {
+                self.listeners.insert(node, vec![listener]);
+            }
+        }
+        if let Some(list) = self.command_bindings.get_mut(node) {
+            list.push((command, event));
+        } else {
+            self.command_bindings.insert(node, vec![(command, event)]);
+        }
+        Ok(())
+    }
+
+    fn attach_callback_listener(
+        &mut self,
+        engine: &mut FrameEngine,
+        node: NodeId,
+        cb_id: CallbackId,
+        event: CallbackEvent,
+    ) -> Result<(), FormaError> {
+        if let Some(ev_type) = callback_event_to_engine_event(event) {
+            let events = Rc::clone(&self.pending_events);
+            let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
+                events.borrow_mut().push(UiEventV2::Callback(cb_id));
+            })?;
+            if let Some(list) = self.listeners.get_mut(node) {
+                list.push(listener);
+            } else {
+                self.listeners.insert(node, vec![listener]);
+            }
+        }
+        Ok(())
+    }
+
+    fn close_overlay_node(
+        &mut self,
+        engine: &mut FrameEngine,
+        target: NodeId,
+    ) -> Result<bool, FormaError> {
+        let mut above = Vec::new();
+        let mut closed = false;
+        while let Some(entry) = engine.pop_overlay() {
+            if entry.node == target {
+                closed = true;
+                break;
+            }
+            above.push(entry);
+        }
+        for entry in above.into_iter().rev() {
+            engine.push_overlay(entry)?;
+        }
+        Ok(closed)
+    }
+
+    fn remove_subtree_state(
+        &mut self,
+        engine: &mut FrameEngine,
+        root: NodeId,
+    ) -> Result<(), FormaError> {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if let Ok(children) = engine.tree().children(node) {
+                for child in children {
+                    stack.push(child);
+                }
+            }
+            if let Some(cmd_id) = self.node_to_id.remove(node) {
+                self.id_to_node.remove(&cmd_id);
+                if self.active_drags.remove(&cmd_id).is_some() {
+                    engine.cancel_pointer_event(cmd_id.0);
+                }
+            }
+            self.listeners.remove(node);
+            self.hit_slop.remove(node);
+            self.env_scopes.remove(node);
+            self.command_bindings.remove(node);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Arc;
+
+    use forma_kernel::{ActionIntent, ColorRole, Key, ReactiveGraph, RiskTier, Role, SurfaceRole};
+
+    use super::*;
+    use crate::modifier::TRANSITION_OPACITY;
+
+    fn test_engine() -> FrameEngine {
+        FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        })
+    }
+
+    #[test]
+    fn fuic_v2_roundtrip_all_kernel_enums_and_bits() {
+        let mut ops = Vec::new();
+        for b in 0u8..=26 {
+            ops.push(ModifierOp::AxRole(decode_role(b).unwrap()));
+        }
+        for b in 0u8..=12 {
+            ops.push(ModifierOp::Background(ColorSpecV2::Role {
+                role: decode_color_role(b).unwrap(),
+                fallback: Some([b, 10, 20, 255]),
+            }));
+        }
+        for b in 0u8..=4 {
+            ops.push(ModifierOp::Surface(decode_surface_role(b).unwrap()));
+        }
+        ops.push(ModifierOp::AxStates {
+            set: decode_ax_states(0x3FFF).unwrap(),
+            clear: AxStates::INVALID.union(AxStates::MODAL),
+        });
+        for b in 0u8..=11 {
+            ops.push(ModifierOp::Shortcut {
+                chord: KeyChord {
+                    primary: b % 2 == 0,
+                    shift: b % 3 == 0,
+                    alt: b % 5 == 0,
+                    key: decode_key(b).unwrap(),
+                },
+                command: CommandId(100 + u64::from(b)),
+            });
+        }
+        ops.push(ModifierOp::Border(BorderSpec::role(1.5, ColorRole::Border)));
+        ops.push(ModifierOp::CornerRadius(RadiusSpec::Explicit([
+            4.0, 6.0, 8.0, 10.0,
+        ])));
+        ops.push(ModifierOp::CornerRadius(RadiusSpec::Concentric {
+            min_radius: 2.0,
+        }));
+        ops.push(ModifierOp::Shadow(BoxShadowSpec {
+            color: [0, 0, 0, 64],
+            blur: 12.0,
+            spread: 2.0,
+            offset: (1.0, -3.0),
+        }));
+        ops.push(ModifierOp::Opacity(0.75));
+        ops.push(ModifierOp::Clip(ClipShape::RoundedRect));
+        ops.push(ModifierOp::WhenState {
+            state: VisualStateSelector::Hovered,
+            ops: vec![ModifierOp::WhenState {
+                state: VisualStateSelector::Focused,
+                ops: vec![ModifierOp::Opacity(0.5)],
+            }],
+        });
+
+        let cmds = vec![
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKindV2::View,
+                key: Some("root".into()),
+            },
+            UiCommandV2::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops,
+            },
+            UiCommandV2::SetText {
+                id: CommandNodeId(1),
+                text: "Hello v2".into(),
+                role_discriminant: 6,
+                multiline: true,
+            },
+            UiCommandV2::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: Some(0),
+            },
+            UiCommandV2::OverlayOp {
+                id: CommandNodeId(2),
+                op: OverlayCommand::Open {
+                    kind: OverlayKind::Modal,
+                    anchor: Some(CommandNodeId(1)),
+                    dismiss_on_outside: true,
+                    modal_scrim: true,
+                },
+            },
+            UiCommandV2::OverlayOp {
+                id: CommandNodeId(2),
+                op: OverlayCommand::Close,
+            },
+            UiCommandV2::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::Begin {
+                    pointer_x: 10.0,
+                    pointer_y: 20.0,
+                },
+            },
+            UiCommandV2::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::Update { dx: 12.0, dy: 4.0 },
+            },
+            UiCommandV2::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::End,
+            },
+            UiCommandV2::DragOp {
+                id: CommandNodeId(2),
+                op: DragCommand::Cancel,
+            },
+            UiCommandV2::SetEnv {
+                id: CommandNodeId(1),
+                overrides: vec![
+                    EnvOverride::ColorScheme(ColorScheme::Dark),
+                    EnvOverride::ContrastMode(ContrastMode::High),
+                    EnvOverride::Density(Density::Compact),
+                    EnvOverride::StylePackageId("fluent".into()),
+                    EnvOverride::TextScale(1.25),
+                    EnvOverride::Locale("zh-CN".into()),
+                    EnvOverride::Custom {
+                        key: "k".into(),
+                        value: "v".into(),
+                    },
+                ],
+            },
+            UiCommandV2::BindCommand {
+                id: CommandNodeId(1),
+                command: CommandId::from_name("app.save"),
+                event: CallbackEvent::Click,
+            },
+            UiCommandV2::RemoveSubtree {
+                id: CommandNodeId(2),
+            },
+            UiCommandV2::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+
+        let encoded = encode_batch_v2(&cmds).unwrap();
+        assert_eq!(&encoded[0..4], b"FUIC");
+        assert_eq!(encoded[4], 2);
+        assert_eq!(encoded[5], 0);
+        assert_eq!(
+            u32::from_le_bytes([encoded[6], encoded[7], encoded[8], encoded[9]]) as usize,
+            cmds.len()
+        );
+        let decoded = decode_batch_v2(&encoded).unwrap();
+        assert_eq!(decoded, cmds);
+
+        // Verify FUEV v2 round-trip for all 5 UiEventV2 variants.
+        let events = vec![
+            UiEventV2::Command(CommandId::from_name("cmd.a")),
+            UiEventV2::Callback(CallbackId(7)),
+            UiEventV2::Drag {
+                node: CommandNodeId(2),
+                phase: 1,
+                dx: 12.0,
+                dy: -4.5,
+            },
+            UiEventV2::OverlayClosed(CommandNodeId(2)),
+            UiEventV2::KeyShortcut(CommandId::from_name("cmd.key")),
+        ];
+        let ev_bytes = encode_events_v2(&events).unwrap();
+        assert_eq!(&ev_bytes[0..4], b"FUEV");
+        assert_eq!(ev_bytes[4], 2);
+        assert_eq!(ev_bytes[5], 0);
+        assert_eq!(decode_events_v2(&ev_bytes).unwrap(), events);
+    }
+
+    #[test]
+    fn fuic_v2_roundtrip_all_42_modifier_op_variants_and_scene_items() {
+        let mut path = Path::new();
+        path.move_to(0.0, 0.0);
+        path.line_to(10.0, 0.0);
+        path.quad_to(12.0, 5.0, 10.0, 10.0);
+        path.cubic_to(8.0, 12.0, 2.0, 12.0, 0.0, 10.0);
+        path.close();
+        let rect = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 20.0,
+            height: 15.0,
+        };
+        let scene_items = vec![
+            SceneItem::Rect {
+                rect,
+                rgba: [1, 2, 3, 255],
+                clip: Some(rect),
+            },
+            SceneItem::Path {
+                path,
+                rgba: [4, 5, 6, 255],
+                clip: None,
+            },
+            SceneItem::RoundedRect {
+                rect,
+                radii: [2.0; 4],
+                fill: Paint::LinearGradient {
+                    start: (0.0, 0.0),
+                    end: (20.0, 15.0),
+                    stops: vec![(0.0, [255, 0, 0, 255]), (1.0, [0, 0, 255, 255])],
+                },
+                border: Some(Stroke {
+                    width: 1.0,
+                    color: [255, 255, 255, 255],
+                }),
+                clip: None,
+            },
+            SceneItem::RoundedRect {
+                rect,
+                radii: [3.0; 4],
+                fill: Paint::RadialGradient {
+                    center: (10.0, 7.0),
+                    radius: 8.0,
+                    stops: vec![(0.0, [255, 255, 0, 255]), (1.0, [0, 0, 0, 0])],
+                },
+                border: None,
+                clip: None,
+            },
+            SceneItem::BoxShadow {
+                rect,
+                radii: [4.0; 4],
+                color: [0, 0, 0, 100],
+                blur: 6.0,
+                spread: -1.0,
+                offset: (0.0, 2.0),
+                clip: None,
+            },
+            SceneItem::BackdropBlur {
+                rect,
+                radii: [4.0; 4],
+                sigma: 8.0,
+                tint: [255, 255, 255, 40],
+                clip: None,
+            },
+            SceneItem::Image {
+                rect,
+                image: ImageBuffer {
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 128, 64, 255],
+                },
+                fit: ImageFit::Cover,
+                radii: [1.0; 4],
+                clip: None,
+            },
+            SceneItem::PushLayer {
+                clip: Some(RoundedClip {
+                    rect,
+                    radii: [2.0; 4],
+                }),
+                opacity: 0.9,
+                transform: Affine2D::IDENTITY,
+            },
+            SceneItem::PopLayer,
+        ];
+
+        let all_ops = vec![
+            ModifierOp::Width(SizeSpec::Fixed(100.0)),
+            ModifierOp::Height(SizeSpec::Percent(0.5)),
+            ModifierOp::MinSize {
+                width: SizeSpec::Fixed(20.0),
+                height: SizeSpec::Auto,
+            },
+            ModifierOp::MaxSize {
+                width: SizeSpec::Fixed(400.0),
+                height: SizeSpec::Fixed(300.0),
+            },
+            ModifierOp::AspectRatio(1.5),
+            ModifierOp::Padding(Insets::all(8.0)),
+            ModifierOp::Margin(Insets::symmetric(4.0, 2.0)),
+            ModifierOp::Gap(6.0),
+            ModifierOp::Direction(LayoutDirection::Column),
+            ModifierOp::Flex {
+                grow: Some(1.0),
+                shrink: Some(0.0),
+                basis: Some(SizeSpec::Auto),
+                wrap: Some(true),
+            },
+            ModifierOp::Align {
+                items: Some(LayoutAlign::Center),
+                justify: Some(LayoutJustify::SpaceBetween),
+                align_self: Some(LayoutAlign::End),
+            },
+            ModifierOp::Scroll {
+                axis: ScrollAxis::Vertical,
+                offset: Some(12.5),
+            },
+            ModifierOp::ZIndex(-3),
+            ModifierOp::ContentClamp { max_ch: 68 },
+            ModifierOp::Background(ColorSpecV2::Literal([10, 20, 30, 255])),
+            ModifierOp::Foreground(ColorSpecV2::Role {
+                role: ColorRole::Text,
+                fallback: None,
+            }),
+            ModifierOp::Surface(SurfaceRole::Elevated),
+            ModifierOp::Border(BorderSpec::literal(1.0, [255, 255, 255, 255])),
+            ModifierOp::CornerRadius(RadiusSpec::Explicit([2.0, 4.0, 6.0, 8.0])),
+            ModifierOp::Shadow(BoxShadowSpec {
+                color: [0, 0, 0, 80],
+                blur: 8.0,
+                spread: 1.0,
+                offset: (0.0, 4.0),
+            }),
+            ModifierOp::Opacity(0.85),
+            ModifierOp::Clip(ClipShape::Circle),
+            ModifierOp::WhenState {
+                state: VisualStateSelector::Pressed,
+                ops: vec![ModifierOp::Opacity(0.6)],
+            },
+            ModifierOp::Command(CommandId(42)),
+            ModifierOp::BindCallback {
+                event: CallbackEvent::DoubleClick,
+                id: CallbackId(9),
+            },
+            ModifierOp::Drag {
+                axis: GestureAxis::Horizontal,
+                threshold_dp: 8.0,
+                command: Some(CommandId(7)),
+                callback: Some(CallbackId(3)),
+            },
+            ModifierOp::Gesture {
+                kind: GestureKind::EdgeSwipe {
+                    edge: Edge::Leading,
+                    zone_dp: 24.0,
+                },
+                callback: CallbackId(11),
+            },
+            ModifierOp::Shortcut {
+                chord: KeyChord {
+                    primary: true,
+                    shift: false,
+                    alt: false,
+                    key: Key::Enter,
+                },
+                command: CommandId(55),
+            },
+            ModifierOp::ActionIntent(ActionIntent::Primary),
+            ModifierOp::AgentAction {
+                name: "submit".into(),
+                description: "Submit form".into(),
+                risk: RiskTier::ReversibleMutation,
+            },
+            ModifierOp::Cursor(CursorKind::Pointer),
+            ModifierOp::HitSlop(Insets::all(6.0)),
+            ModifierOp::Transition(ModifierTransition::Spring {
+                property_mask: TRANSITION_OPACITY,
+                spec: SpringSpec::from_milli(840, 300),
+            }),
+            ModifierOp::AxRole(Role::Button),
+            ModifierOp::AxName("Save".into()),
+            ModifierOp::AxStates {
+                set: AxStates::FOCUSED,
+                clear: AxStates::DISABLED,
+            },
+            ModifierOp::AxLive(LiveRegion::Polite),
+            ModifierOp::FocusOrder(2),
+            ModifierOp::Focusable(true),
+            ModifierOp::FocusTrap(false),
+            ModifierOp::EnvOverride(EnvOverride::Density(Density::Spacious)),
+            ModifierOp::CustomPaint(CustomPaintSpec::Static(scene_items)),
+        ];
+        assert_eq!(all_ops.len(), 42);
+        let cmds = vec![UiCommandV2::SetModifiers {
+            id: CommandNodeId(1),
+            mode: ModifierMode::Append,
+            ops: all_ops,
+        }];
+        let bytes = encode_batch_v2(&cmds).unwrap();
+        assert_eq!(decode_batch_v2(&bytes).unwrap(), cmds);
+    }
+
+    #[test]
+    fn fuic_v2_rejects_malformed_and_v1_frames() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let baseline = engine.table_counts();
+
+        // v1 header
+        let v1 = [b'F', b'U', b'I', b'C', 1, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            exec.apply_bytes(&mut engine, &v1),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // trailing byte
+        let trailing = [b'F', b'U', b'I', b'C', 2, 0, 0, 0, 0, 0, 0xFF];
+        assert!(decode_batch_v2(&trailing).is_err());
+
+        // reserved AxStates bit (1 << 14)
+        let mut bad_ax_bits = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+        bad_ax_bits.extend_from_slice(&[
+            CMD_SET_MODIFIERS,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            OP_AX_STATES,
+        ]);
+        bad_ax_bits.extend_from_slice(&(1u16 << 14).to_le_bytes());
+        bad_ax_bits.extend_from_slice(&0u16.to_le_bytes());
+        assert!(decode_batch_v2(&bad_ax_bits).is_err());
+
+        // Role byte 27
+        let mut bad_role = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+        bad_role.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 1, 0, 0, 0, OP_AX_ROLE, 27]);
+        assert!(decode_batch_v2(&bad_role).is_err());
+
+        // Key byte 12
+        let mut bad_key = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+        bad_key.extend_from_slice(&[
+            CMD_SET_MODIFIERS,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            OP_SHORTCUT,
+            0,
+            0,
+            0,
+            12,
+        ]);
+        bad_key.extend_from_slice(&1u64.to_le_bytes());
+        assert!(decode_batch_v2(&bad_key).is_err());
+
+        // NaN and negative width
+        for bad_w in [f32::NAN, -1.0] {
+            let mut buf = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
+            buf.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 1, 0, 0, 0, OP_WIDTH, 0]);
+            buf.extend_from_slice(&bad_w.to_le_bytes());
+            assert!(decode_batch_v2(&buf).is_err());
+        }
+
+        // WhenState depth 3
+        let deep = vec![UiCommandV2::SetModifiers {
+            id: CommandNodeId(1),
+            mode: ModifierMode::Replace,
+            ops: vec![ModifierOp::WhenState {
+                state: VisualStateSelector::Hovered,
+                ops: vec![ModifierOp::WhenState {
+                    state: VisualStateSelector::Focused,
+                    ops: vec![ModifierOp::WhenState {
+                        state: VisualStateSelector::Pressed,
+                        ops: vec![ModifierOp::Opacity(0.5)],
+                    }],
+                }],
+            }],
+        }];
+        assert!(encode_batch_v2(&deep).is_err());
+
+        // Interactive Role::Button with empty AxName leaves engine untouched.
+        let invalid_ax = vec![
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKindV2::Button,
+                key: None,
+            },
+            UiCommandV2::SetModifiers {
+                id: CommandNodeId(1),
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::AxRole(Role::Button),
+                    ModifierOp::AxName("".into()),
+                ],
+            },
+            UiCommandV2::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+        assert!(matches!(
+            exec.apply_batch(&mut engine, &invalid_ax),
+            Err(FormaError::MissingAccessibleName { .. })
+        ));
+        assert_eq!(engine.table_counts(), baseline);
+    }
+
+    #[test]
+    fn overlay_portal_and_drag_session_wired() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        let modal = CommandNodeId(2);
+        let draggable = CommandNodeId(3);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: modal,
+                    kind: NodeKindV2::Overlay,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: draggable,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child: draggable,
+                    index: None,
+                },
+                UiCommandV2::OverlayOp {
+                    id: modal,
+                    op: OverlayCommand::Open {
+                        kind: OverlayKind::Modal,
+                        anchor: None,
+                        dismiss_on_outside: true,
+                        modal_scrim: true,
+                    },
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let modal_node = exec.node_id(modal).unwrap();
+        assert_eq!(engine.overlay_count(), 1);
+        assert_eq!(engine.active_focus_trap(), Some(modal_node));
+
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommandV2::OverlayOp {
+                id: modal,
+                op: OverlayCommand::Close,
+            }],
+        )
+        .unwrap();
+        assert_eq!(engine.overlay_count(), 0);
+        assert_eq!(engine.active_focus_trap(), None);
+        assert!(
+            exec.drain_events()
+                .contains(&UiEventV2::OverlayClosed(modal))
+        );
+
+        // DragOp Begin -> Update(12.0, 4.0) -> End
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::DragOp {
+                    id: draggable,
+                    op: DragCommand::Begin {
+                        pointer_x: 50.0,
+                        pointer_y: 60.0,
+                    },
+                },
+                UiCommandV2::DragOp {
+                    id: draggable,
+                    op: DragCommand::Update { dx: 12.0, dy: 4.0 },
+                },
+            ],
+        )
+        .unwrap();
+        let drag_node = exec.node_id(draggable).unwrap();
+        assert_eq!(
+            engine.active_drag_delta(),
+            Some((drag_node, Point { x: 12.0, y: 4.0 }))
+        );
+
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommandV2::DragOp {
+                id: draggable,
+                op: DragCommand::End,
+            }],
+        )
+        .unwrap();
+        assert_eq!(engine.active_drag_delta(), None);
+    }
+
+    #[test]
+    fn executor_v2_rejects_structural_mutation_during_p3_guard() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let baseline = engine.table_counts();
+
+        engine.begin_frame_guard().unwrap();
+        engine
+            .advance_phase_guard(forma_kernel::FramePhase::ReactiveFlush)
+            .unwrap();
+        engine
+            .advance_phase_guard(forma_kernel::FramePhase::TreeAdaptiveResolve)
+            .unwrap();
+        engine
+            .advance_phase_guard(forma_kernel::FramePhase::LayoutTextCoPass)
+            .unwrap();
+
+        let err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: CommandNodeId(1),
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::Commit {
+                        root: CommandNodeId(1),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::GuardViolation(forma_kernel::FramePhase::LayoutTextCoPass)
+        ));
+        assert_eq!(engine.table_counts(), baseline);
+        assert_eq!(exec.node_id(CommandNodeId(1)), None);
+        engine.end_frame_guard();
+    }
+
+    #[test]
+    fn executor_v2_env_bind_command_drag_cancel_and_unmount_cleanly() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let baseline = engine.table_counts();
+        let root = CommandNodeId(1);
+        let child = CommandNodeId(2);
+        let save_cmd = CommandId::from_name("doc.save");
+        let cb_id = CallbackId(5);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: Some("root".into()),
+                },
+                UiCommandV2::CreateNode {
+                    id: child,
+                    kind: NodeKindV2::Button,
+                    key: None,
+                },
+                UiCommandV2::SetEnv {
+                    id: root,
+                    overrides: vec![EnvOverride::ColorScheme(ColorScheme::Dark)],
+                },
+                UiCommandV2::SetModifiers {
+                    id: child,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("Save".into()),
+                        ModifierOp::BindCallback {
+                            event: CallbackEvent::Click,
+                            id: cb_id,
+                        },
+                    ],
+                },
+                UiCommandV2::BindCommand {
+                    id: child,
+                    command: save_cmd,
+                    event: CallbackEvent::Click,
+                },
+                UiCommandV2::SetText {
+                    id: child,
+                    text: "Save".into(),
+                    role_discriminant: 4,
+                    multiline: false,
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            exec.env_overrides(root),
+            Some(vec![EnvOverride::ColorScheme(ColorScheme::Dark)])
+        );
+
+        let child_node = exec.node_id(child).unwrap();
+        engine
+            .dispatch_event(
+                EventType::Click,
+                forma_kernel::InputSource::Human,
+                child_node,
+            )
+            .unwrap();
+        let ev_bytes = exec.drain_events_bytes().unwrap();
+        let decoded_evs = decode_events_v2(&ev_bytes).unwrap();
+        assert!(decoded_evs.contains(&UiEventV2::Callback(cb_id)));
+        assert!(decoded_evs.contains(&UiEventV2::Command(save_cmd)));
+
+        // DragOp Begin -> Update -> Cancel clears active drag.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::Begin {
+                        pointer_x: 10.0,
+                        pointer_y: 10.0,
+                    },
+                },
+                UiCommandV2::DragOp {
+                    id: child,
+                    op: DragCommand::Update { dx: 10.0, dy: 0.0 },
+                },
+            ],
+        )
+        .unwrap();
+        assert!(engine.active_drag_delta().is_some());
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommandV2::DragOp {
+                id: child,
+                op: DragCommand::Cancel,
+            }],
+        )
+        .unwrap();
+        assert_eq!(engine.active_drag_delta(), None);
+
+        // Atomic unmount returns all engine tables to baseline.
+        exec.apply_batch(&mut engine, &[UiCommandV2::RemoveSubtree { id: root }])
+            .unwrap();
+        assert_eq!(engine.table_counts(), baseline);
+        assert_eq!(exec.node_id(root), None);
+        assert_eq!(exec.node_id(child), None);
+    }
+
+    #[test]
+    fn executor_v2_custom_paint_callback_and_ei01_floor() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let cb_id = CallbackId(77);
+        let root = CommandNodeId(1);
+        let btn = CommandNodeId(2);
+
+        // Unbound DynamicRef MUST fail before mutating engine.
+        let baseline = engine.table_counts();
+        assert!(matches!(
+            exec.apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: root,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::SetModifiers {
+                        id: root,
+                        mode: ModifierMode::Replace,
+                        ops: vec![ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id))],
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(engine.table_counts(), baseline);
+
+        // Register dynamic callback and apply with small button + HitSlop.
+        let paint_cb: CustomPaintFn = Arc::new(|rect, tokens| {
+            vec![SceneItem::Rect {
+                rect,
+                rgba: tokens.get(ColorRole::Accent),
+                clip: None,
+            }]
+        });
+        exec.register_custom_paint_callback(cb_id, paint_cb);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: btn,
+                    kind: NodeKindV2::Button,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(200.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(200.0)),
+                        ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)),
+                    ],
+                },
+                UiCommandV2::SetModifiers {
+                    id: btn,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Width(SizeSpec::Fixed(16.0)),
+                        ModifierOp::Height(SizeSpec::Fixed(16.0)),
+                        ModifierOp::HitSlop(Insets::all(2.0)),
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("Icon".into()),
+                    ],
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child: btn,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let graph = ReactiveGraph::new();
+        let root_node = exec.node_id(root).unwrap();
+        engine.tick(&graph, root_node).unwrap();
+
+        let min_hit = engine.adaptive_environment().primary_pointer.min_hit_px();
+        let hit_rect = exec.effective_hit_rect(&engine, btn).unwrap();
+        assert!(hit_rect.width >= min_hit);
+        assert!(hit_rect.height >= min_hit);
+    }
+}

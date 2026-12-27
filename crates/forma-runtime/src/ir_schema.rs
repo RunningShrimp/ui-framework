@@ -273,25 +273,24 @@ pub const FUEV_V2_EVENT_TAGS: &[(u8, &str)] = &[
     (0x05, "KeyShortcut"),
 ];
 
-/// `ModifierOp` 线标签表(`SPEC-V2-02` §4.3)。
+/// `ModifierOp` 线标签表(覆盖全部 42 个 `ModifierOp` 变体,`SPEC-V2-02` §4.3)。
 pub const MODIFIER_OP_TAGS: &[(u8, &str)] = &[
-    // Layout (0x01..=0x0F)
+    // Layout / Box Model (0x01..=0x0E)
     (0x01, "Width"),
     (0x02, "Height"),
-    (0x03, "MinWidth"),
-    (0x04, "MaxWidth"),
-    (0x05, "MinHeight"),
+    (0x03, "MinSize"),
+    (0x04, "MaxSize"),
+    (0x05, "AspectRatio"),
     (0x06, "Padding"),
     (0x07, "Margin"),
     (0x08, "Gap"),
-    (0x09, "FlexGrow"),
-    (0x0A, "FlexShrink"),
+    (0x09, "Direction"),
+    (0x0A, "Flex"),
     (0x0B, "Align"),
-    (0x0C, "Justify"),
-    (0x0D, "FlexWrap"),
-    (0x0E, "AspectRatio"),
-    (0x0F, "Overflow"),
-    // Visual (0x10..=0x17)
+    (0x0C, "Scroll"),
+    (0x0D, "ZIndex"),
+    (0x0E, "ContentClamp"),
+    // Visual / Surface (0x10..=0x17)
     (0x10, "Background"),
     (0x11, "Foreground"),
     (0x12, "Surface"),
@@ -302,13 +301,16 @@ pub const MODIFIER_OP_TAGS: &[(u8, &str)] = &[
     (0x17, "Clip"),
     // State (0x20)
     (0x20, "WhenState"),
-    // Input / Command (0x30..=0x35)
-    (0x30, "OnClick"),
-    (0x31, "OnInput"),
-    (0x32, "Gesture"),
-    (0x33, "BindCommand"),
+    // Input / Command / Gesture / Shortcut (0x30..=0x38)
+    (0x30, "Command"),
+    (0x31, "BindCallback"),
+    (0x32, "Drag"),
+    (0x33, "Gesture"),
     (0x34, "Shortcut"),
-    (0x35, "AgentAction"),
+    (0x35, "ActionIntent"),
+    (0x36, "AgentAction"),
+    (0x37, "Cursor"),
+    (0x38, "HitSlop"),
     // Motion (0x40)
     (0x40, "Transition"),
     // AX (0x50..=0x56)
@@ -322,7 +324,7 @@ pub const MODIFIER_OP_TAGS: &[(u8, &str)] = &[
     // Env (0x60)
     (0x60, "EnvOverride"),
     // Paint (0x70)
-    (0x70, "CustomPaintStatic"),
+    (0x70, "CustomPaint"),
 ];
 
 /// `FUIC` v2 节点种类(`0..=6`)。
@@ -692,6 +694,7 @@ mod tests {
         assert_unique_u8_tags(FUEV_V2_EVENT_TAGS, "FUEV_V2_EVENT_TAGS");
         assert_eq!(FUEV_V2_EVENT_TAGS.len(), 5);
         assert_unique_u8_tags(MODIFIER_OP_TAGS, "MODIFIER_OP_TAGS");
+        assert_eq!(MODIFIER_OP_TAGS.len(), 42);
 
         for b in 0u8..=26 {
             let role = decode_role(b).unwrap();
