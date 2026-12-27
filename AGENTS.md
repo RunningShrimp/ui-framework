@@ -1,7 +1,7 @@
 # FormaUI Repository Agent Contract (≤ 3,000 chars)
 
 FormaUI: `<15k LOC` Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨端 UI 框架。
-真相源: `docs/architecture/` + `docs/adr/` (分层/OS 版本现行 SSOT 为 `ADR-018`); 规格: `docs/sdd/`、`docs/design/`。
+真相源: `docs/architecture/` + `docs/adr/` (分层/OS SSOT: `ADR-018`; v2 人体工学架构: `ADR-024`); 规格: `docs/sdd/`(含 `v2/`)、`docs/design/`。
 改本文件或规范常量须先改 `docs/architecture/` 并走 ADR。
 
 ## 1. Mandatory 4-Step Workflow
@@ -34,12 +34,13 @@ FormaUI: `<15k LOC` Rust 微内核 + 双同构前端(Forma-TS/Forma-Rust)的跨�
 - Linux: `podman run --rm -v "$PWD:/work" -w /work docker.io/library/rust:1.99-trixie cargo test --workspace`
 - GPU(ADR-011): `cargo check -p forma-render --features gpu`
 - Web(wasm32): `cargo build -p forma-platform --target wasm32-unknown-unknown`
-- 架构门(`cargo metadata`): `cargo run -q -p forma-cli -- arch-lint`
+- 架构/IR 门: `cargo run -q -p forma-cli -- arch-lint` / `codegen-ir --check`
+- DX v2 CLI: `forma {new,add,dev,test --matrix-dlp}`
 - 预算门: `test $(wc -m < AGENTS.md) -le 3000`
 
 ## 4. Local Docs
 
-- `docs/architecture/` + `docs/adr/` (`ADR-018` 为分层/OS 版本 SSOT)
-- `docs/sdd/`: 重构规格与波次计划
+- `docs/architecture/` + `docs/adr/` (`ADR-018` 分层/OS SSOT; `ADR-024` v2)
+- `docs/sdd/`: 重构规格(`v2/` 为 `SPEC-V2-01..05` 与 Wave 11A–11E)
 - `docs/design/`: 活索引(`DEPENDENCY-REGISTRY.md` 等); 历史 `PHASE-*.md` 归档于 `docs/archive/design-phases/`
 - 风格: 公共项 `///` 标注规范出处; `//` 只写"为什么"。

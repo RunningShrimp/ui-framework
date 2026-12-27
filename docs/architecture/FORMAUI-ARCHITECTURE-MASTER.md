@@ -7,7 +7,7 @@
 > - 前序竞品全景调研：[2026 主流跨平台 UI 框架体系深度调研与 AI 友好度评估报告](../research/ui-frameworks-survey-report.md)
 > - AI 友好理论基准：[AI 大模型与 Agent 时代：开发工具框架核心特征](file:///Users/rs/Desktop/AI%E5%8F%8B%E5%A5%BD%E5%9E%8B%E5%BC%80%E5%8F%91%E6%A1%86%E6%9E%B6%E7%89%B9%E5%BE%81.md)
 
-> **现行 SSOT 对账说明（ADR-018，2026-12-26）**：下文保留原始六层概念设计（L1–L6）与早期路线图供历史溯源。**当前唯一有效的工程分层、Crate 收敛拓扑（23 → 11 核心 crate，统一 L0–L4 向内单向依赖：L0 `forma-kernel` / L1 `layout`+`text`+`render` / L2 `design` / L3 `runtime`+`platform`+`rust-dsl`+`runtime-ts` / L4 `ax`+`cli`；`examples/` 与 `tests/` 移出 `crates/`）以及 8 端 OS 最低版本矩阵，均以 [ADR-018](../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) 与 [docs/sdd/](../sdd/README.md) 为准。**
+> **现行 SSOT 对账说明（ADR-018 / ADR-024，2026-12-27）**：下文保留原始六层概念设计（L1–L6）与早期路线图供历史溯源。**当前唯一有效的工程分层、Crate 收敛拓扑（23 → 11 核心 crate，统一 L0–L4 向内单向依赖：L0 `forma-kernel` / L1 `layout`+`text`+`render` / L2 `design` / L3 `runtime`+`platform`+`rust-dsl`+`runtime-ts` / L4 `ax`+`cli`；`examples/`、`tests/` 与 `recipes/` 置于 `crates/` 外）以及 8 端 OS 最低版本矩阵，均以 [ADR-018](../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)、[ADR-024](../adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md) 与 [docs/sdd/v2/](../sdd/v2/README.md) 为准。**
 
 ---
 
@@ -266,3 +266,17 @@ FormaUI 将《AI 友好型开发框架特征》中的五大支柱与 `Constrain 
 当前已完成从竞品全景调研、理论基线对齐到总体架构、四份专题规范及四份核心 ADR 的完整全场景预编码设计。进入工程实现阶段建议立即执行：
 1. **确认核心 ADR 拍板**：审阅 [`ADR-001`](../adr/ADR-001-microkernel-and-dual-isomorphic-languages.md)（Rust 微内核 + Forma-TS/Forma-Rust 双前端）、[`ADR-002`](../adr/ADR-002-semantic-primitives-and-platform-dlp.md)（语义原语 × DLP × 八大人体工学不变量）、[`ADR-003`](../adr/ADR-003-ai-native-harness-and-behavior-first-verification.md)（AI Harness 与行为优先门禁）与 [`ADR-004`](../adr/ADR-004-mobile-and-harmonyos-all-scenario-architecture.md)（移动端零 JIT/16KB 合规与鸿蒙移动/PC 全场景架构）。
 2. **启动 Phase 0 仓库初始化**：落盘项目根 `AGENTS.md`（≤3,000 字符）、Rust Cargo Workspace 分层骨架、`forma-arch-lint` 边界守卫脚本与 `forma-kernel` 最小 Signals + 保留树原型。
+
+---
+
+## 8. v2 架构收敛完成状态（ADR-024 / Wave 11A–11E）
+
+随着 [SDD v2](../sdd/v2/README.md)（Wave 11A–11E）落地，核心架构已从纸面蓝图收敛为经跨端与无头门禁验证的统一底座：
+
+- **`UnifiedHostLoop<S, W>`**（`crates/forma-runtime/src/host.rs`）：统一宿主事件循环、异步状态提交与 `PresentFrame::SceneDirect(Arc<...>)`，取代旧式多套轮询循环。
+- **`CommandRegistry`**（`crates/forma-kernel/src/command.rs`）：作为控件、快捷键、`UiActionRegistry` 与多协议 MCP 投影的单一真相源；破坏性命令统一经 `HitlLedger::redeem` 强制人工放行。
+- **`UiCommandV2` 与 `FUIC` v2 / `FUEV` v2**（`crates/forma-runtime/src/ir_v2.rs`）：删除旧 `ir.rs` v1，并通过 `forma codegen-ir --check` 保证 `Forma-TS`、`wasm32`（零 `rquickjs`）与 `Forma-UniFFI` 三端契约一致。
+- **零 iframe A2UI 1.0 编译**（`crates/forma-ax/src/genui.rs`）：默认拒绝的 `TrustCatalog` + `A2uiHitlRule` 直接将声明式组件树编译为 `UiCommandV2`，拒绝 `<script` / `<iframe` 及未授权组件/属性/命令，并在 `EI-08` 下拒绝缺失无障碍名的交互节点。
+- **`EI-07` 状态升级为 `implemented`**：`crates/forma-ax/src/audit.rs` 现以 `CommandRegistry::invoke_with_ledger`、`Modifier` 快捷键守卫、`AutoForm` 破坏性确认与 `genui` `A2uiHitlRule` 为证据标记 `EI-07` 为 `implemented`。
+- **13 命令 `forma-cli`**：命令表统一提供 `mcp`、`attach`、`inspect`、`audit`、`capture`、`bench`、`arch-lint`、`size-report`、`new`、`dev`、`add`、`test`、`codegen-ir`（12 条 SDD v2 规格命令 + 保留的 `attach`）。
+- **外置 `recipes/` 与 Live DX Workbench**：根级 `recipes/` 托管 6 份可弹射 Tier-3 配方（`settings-shell`、`crud-table`、`ai-chat-stream`、`auth-form`、`master-detail`、`dashboard-kpi`）；`examples/forma-workbench` 基于 `CORE_WIDGET_META`（7 项）提供 `EI-01..08` 诊断叠层、`300%` 字号、回环 `Attach` 标签与 `--export-llms` 文档缓存生成，详见 [COMPONENT-EXPLORER.md](../design/COMPONENT-EXPLORER.md)。

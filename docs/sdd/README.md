@@ -28,6 +28,18 @@
 | [SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md](./SPEC-03-RENDER-TEXT-AND-DESIGN-SYSTEM.md) | Wave 3A | Render / Text / Design | 现代 2D `PaintCommand` IR、修 5 处 `gpu_window.rs` Bug、生产级 `forma-text`、动态 `DlpRegistry`/DTCG/三档品牌/`ControlStyleDelegate`、真实交互控件 | `SPEC-03-AC1`..`AC8` |
 | [SPEC-04-8-PLATFORM-PAL-AND-WIDGETBOOK.md](./SPEC-04-8-PLATFORM-PAL-AND-WIDGETBOOK.md) | Wave 3B–4 | Platform & Product | 事件驱动 `PlatformHost` PAL、8 端内存/ABI/真像素修复、自举 8 端 Widgetbook（`forma-workbench`）、诚实发布证据规范 | `SPEC-04-AC1`..`AC9` |
 
+### SDD v2（[ADR-024](../adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md)）— Wave 11A–11E 完成状态
+
+总览见 [v2/README.md](./v2/README.md) 与 [v2/IMPLEMENTATION-ROADMAP.md](./v2/IMPLEMENTATION-ROADMAP.md)。
+
+| 波次 | 对应规格 | 交付范围 | 状态 |
+| --- | --- | --- | --- |
+| Wave 11A | [SPEC-V2-01](./v2/SPEC-V2-01-KERNEL-ENVIRONMENT-AND-UNIFIED-HOST.md)、[SPEC-V2-03](./v2/SPEC-V2-03-COMPOUND-WIDGETS-SLOTS-AND-DTCG.md)、[SPEC-V2-04](./v2/SPEC-V2-04-FORMS-MOTION-AND-ESCAPE-HATCHES.md) | L0 `NodeTable`/`EnvKey`/`CommandRegistry`/`SpringSpec`/`AxRelation`、L1 `CustomLayout`、L2 `DTCG 2025.10`/`IconRegistry`/`PartStyle`/`FormSchema`/`ComponentMeta` | ✅ Completed (`b0eeaec`) |
+| Wave 11B | [SPEC-V2-01](./v2/SPEC-V2-01-KERNEL-ENVIRONMENT-AND-UNIFIED-HOST.md)、[SPEC-V2-02](./v2/SPEC-V2-02-MODIFIER-PIPELINE-AND-VIEW-DSL-V2.md)、[SPEC-V2-04](./v2/SPEC-V2-04-FORMS-MOTION-AND-ESCAPE-HATCHES.md) | `UnifiedHostLoop<S, W>`、`NodeStateStore`、`Resource<T>`、`GestureArena`、`TransitionRuntime`、`Modifier`、`ir_schema` / `UiCommandV2` / `FUIC` v2 | ✅ Completed (`b82850b`) |
+| Wave 11C | [SPEC-V2-02](./v2/SPEC-V2-02-MODIFIER-PIPELINE-AND-VIEW-DSL-V2.md)、[SPEC-V2-03](./v2/SPEC-V2-03-COMPOUND-WIDGETS-SLOTS-AND-DTCG.md)、[SPEC-V2-04](./v2/SPEC-V2-04-FORMS-MOTION-AND-ESCAPE-HATCHES.md) | 零 `<'a>` DSL v2、`Controllable`/`Slot`/`PartOverride`/`CORE_WIDGET_META`（7 项）、四大孤岛闭环、`FormController` + `AutoForm` | ✅ Completed (`ea67c5c`) |
+| Wave 11D | [SPEC-V2-02](./v2/SPEC-V2-02-MODIFIER-PIPELINE-AND-VIEW-DSL-V2.md)、[SPEC-V2-04](./v2/SPEC-V2-04-FORMS-MOTION-AND-ESCAPE-HATCHES.md)、[SPEC-V2-05](./v2/SPEC-V2-05-CLI-RECIPES-WORKBENCH-AND-LIVE-AX.md) | `forma codegen-ir [--check]`、`Forma-TS` 原生 `FUIC` v2 + `SignalSnapshot` 热重载、无 `rquickjs` 的 `wasm32` 宿主、UniFFI `sync_tree`、删除旧 `ir.rs` v1 | ✅ Completed (`9acf57f`) |
+| Wave 11E | [SPEC-V2-05](./v2/SPEC-V2-05-CLI-RECIPES-WORKBENCH-AND-LIVE-AX.md) | `LiveAxBridge`（Unix `0600` + `resources/subscribe` + 30 Hz SSE）、`CommandRegistry` 单源 `UiActionRegistry`、零 iframe A2UI 1.0 → `UiCommandV2`（`EI-07` `implemented`）、13 命令 `forma-cli`（12 规格命令 + 保留 `attach`）、6 份 `recipes/`、Live DX Workbench（`CORE_WIDGET_META` / `EI-01..08` 叠层 / `Attach` 标签 / `--export-llms`） | ✅ Completed (`966a027` + 本次文档同步) |
+
 ---
 
 ## 3. 编号与措辞规范

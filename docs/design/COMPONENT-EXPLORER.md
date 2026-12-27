@@ -47,3 +47,17 @@ print(sys.argv[1], align)
 sys.exit(0 if align and min(align) >= 16384 else 1)' "$mode"
 done
 ```
+
+## Live DX Workbench 升级（SDD v2 Wave 11E / `SPEC-V2-05-R5`）
+
+`examples/forma-workbench` 保持零 HTML/CSS/JS、由 `forma-rust-dsl` 真实控件自举，现已接入 v2 单一真相源与实时诊断能力：
+
+| 能力 | 实现入口与契约 |
+| --- | --- |
+| **`CORE_WIDGET_META` 单一真相源** | 消费 `forma_rust_dsl::widgets::CORE_WIDGET_META`（共 **7** 项：`select`、`data-table`、`modal-dialog`、`tabs`、`accordion`、`card`、`auto-form`），自动对齐 Workbench 用例、属性旋钮（Knobs）与导出文档。 |
+| **8 平台 / 7 套官方 DLP + 扩展风格** | `ALL_PLATFORMS` 覆盖 macOS、Windows、Linux GNOME、iOS、Android、HarmonyOS Mobile、HarmonyOS PC、Web，经 `platform_dlp_id()` 映射至 7 套官方 DLP，并附带第三方风格包演示（`CyberpunkWorkbenchStyle`、`SUNSET_DTCG_JSON` / `load_sunset_dtcg_pack`）。 |
+| **300% 动态字号** | `TextScaleAddon` 支持 `0.8x`–`3.0x`（最高 `300%`）连续缩放并驱动 `AdaptiveEnvironment::text_scale`。 |
+| **`EI-01..08` 实时诊断叠层** | `InspectorFlags` 提供 `bounds`、`hit_rects`、`focus_order`、`ax_roles`、`grid`、`safe_area`、`voronoi`、`apca`、`ax_tags` 开关（无副作用诊断叠层，不篡改场景语义）。 |
+| **回环 `Attach` 检查器标签** | 右侧面板提供 `Knobs / Addons / Tokens / Log / Attach` 五个标签；`Attach` 仅允许回环地址（`127.0.0.1:7777` / `[::1]:7777`），发送有界读取的 NDJSON `AttachProtocol` v1 `inspect` 请求并展示状态与最新快照；`wasm32` 目标隐藏并禁用该标签。 |
+| **`--export-llms` → `.forma/llms-cache/`** | `forma-workbench --export-llms <dir>`（也可由 `forma dev --workbench --export-llms` 调用）由 `export_llms_cache` 确定性生成 `llms-api.md` 与 `components/<id>/SKILL.md`。 |
+| **外置 `recipes/` 可弹射配方库** | 仓库根 `recipes/`（独立于 `crates/` 与 `examples/`）通过 `recipes/index.json` 索引 **6** 份 Tier-3 初始配方：`settings-shell`、`crud-table`、`ai-chat-stream`、`auth-form`、`master-detail`、`dashboard-kpi`，由 `forma add <recipe>` 校验安全边界后弹射并自动缓存对应 `SKILL.md` 至 `.forma/llms-cache/`。 |
