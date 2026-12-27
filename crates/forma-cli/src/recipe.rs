@@ -1,0 +1,1476 @@
+//! `forma add <recipe>`: ejectable Tier-3 recipe installer (`SPEC-V2-05-R1`, `ADR-024`).
+//!
+//! Uses only existing `serde` / `serde_json` dependencies (`recipe.json` v1).
+//! Enforces strict path/symlink traversal guards (`EXIT_SECURITY = 6`), pre-flight
+//! token/icon/catalog validation (`EXIT_GATE = 1`), and explicit `AttachTarget`
+//! post-install audit verification (never fakes `audit_violations: 0` or runs a hidden demo scene).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use forma_design::{IconId, load_dtcg_json, pack_spec};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::attach::{self, AttachTarget};
+use crate::audit::{self, AuditConfig};
+use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK, EXIT_SECURITY};
+
+/// Current supported `recipe.json` schema version.
+pub const RECIPE_SCHEMA_VERSION: u32 = 1;
+
+/// Parsed `recipe.json` manifest (owned types only, zero `<'a>` lifetimes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecipeManifest {
+    /// Manifest schema version (must equal [`RECIPE_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// Recipe identity and display metadata.
+    pub recipe: RecipeHeader,
+    /// Required Tier-1 primitives, Tier-2 widgets, icons, tokens, and commands.
+    pub deps: RecipeDeps,
+    /// Files copied into the target application on install.
+    pub files: Vec<RecipeFile>,
+    /// Post-install ergonomics/APCA audit settings.
+    #[serde(default)]
+    pub audit: RecipeAuditConfig,
+}
+
+/// Header block inside [`RecipeManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeHeader {
+    /// Unique recipe identifier (kebab-case).
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Catalog category (e.g. `shell`, `data`, `forms`, `ai`).
+    pub category: String,
+    /// One-line summary of what the recipe provides.
+    pub summary: String,
+    /// Default destination module name under `src/features/<slice>/`.
+    pub default_slice: String,
+    /// Compatible frontends (e.g. `["rust", "ts"]`).
+    pub frontends: Vec<String>,
+}
+
+/// Dependency declarations checked before any file is written.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeDeps {
+    /// Required Tier-1 semantic primitive names.
+    #[serde(default)]
+    pub tier1_primitives: Vec<String>,
+    /// Required Tier-2 widget names.
+    #[serde(default)]
+    pub tier2_widgets: Vec<String>,
+    /// Required builtin icon slugs (`IconId::BUILTINS`).
+    #[serde(default)]
+    pub icons: Vec<String>,
+    /// Required semantic/DTCG token keys.
+    #[serde(default)]
+    pub tokens: Vec<String>,
+    /// Optional command IDs registered by the recipe.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Optional command IDs requiring HITL confirmation (`EI-07`).
+    #[serde(default)]
+    pub requires_hitl: Vec<String>,
+}
+
+/// Single file mapping declared in [`RecipeManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeFile {
+    /// Relative source path inside the recipe directory.
+    pub src: String,
+    /// Relative destination path inside the target app root.
+    pub dest: String,
+    /// File classification controlling `{{SLICE}}` substitution rules.
+    pub kind: RecipeFileKind,
+}
+
+/// Kind of file emitted by a recipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecipeFileKind {
+    /// Rust or TS feature source module.
+    Source,
+    /// Integration/behavior test file.
+    Test,
+    /// Agent/developer `SKILL.md` guide cached under `.forma/llms-cache/`.
+    Skill,
+    /// Static asset or manifest file.
+    Asset,
+}
+
+/// Post-install audit configuration inside [`RecipeManifest`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecipeAuditConfig {
+    /// EI-01 minimum hit target floor in logical px.
+    pub min_target_px: f32,
+    /// DLP IDs to audit against when a live host target is provided.
+    pub verify_dlps: Vec<String>,
+}
+
+impl Default for RecipeAuditConfig {
+    fn default() -> Self {
+        Self {
+            min_target_px: 24.0,
+            verify_dlps: vec!["default".into()],
+        }
+    }
+}
+
+/// Installation request for `forma add <recipe>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecipeInstallOptions {
+    /// Recipe identifier inside the catalog directory.
+    pub recipe_id: String,
+    /// Target application root directory.
+    pub target_root: PathBuf,
+    /// Optional override for `recipe.default_slice`.
+    pub slice_override: Option<String>,
+    /// Optional explicit recipes catalog root (`--registry <dir>`).
+    pub catalog_dir: Option<PathBuf>,
+    /// Validate and report planned writes without modifying disk.
+    pub dry_run: bool,
+    /// Allow overwriting existing destination files.
+    pub overwrite: bool,
+    /// Run post-install `forma audit` when `audit_target` is provided.
+    pub verify_audit: bool,
+    /// Explicit live app target for post-install `audit` over `AttachProtocol`.
+    pub audit_target: Option<AttachTarget>,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Structured result emitted by `forma add <recipe>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RecipeInstallReport {
+    /// Installed recipe identifier.
+    pub recipe_id: String,
+    /// Installed recipe version.
+    pub version: String,
+    /// Destination feature slice path (relative to `target_root`).
+    pub slice_path: String,
+    /// Relative destination paths written (or planned in `--dry-run`).
+    pub written_files: Vec<String>,
+    /// Missing token keys detected during pre-flight (empty on success).
+    pub missing_tokens: Vec<String>,
+    /// Missing icon slugs detected during pre-flight (empty on success).
+    pub missing_icons: Vec<String>,
+    /// `true` only when `audit` actually ran against an explicit `audit_target`.
+    pub audit_ran: bool,
+    /// Violation count reported by `audit` (`0` is meaningful only when `audit_ran` is `true`).
+    pub audit_violations: usize,
+    /// Explicit diagnostic notes (e.g. why audit was skipped or dry-run status).
+    pub notes: Vec<String>,
+}
+
+/// Known Tier-1 semantic primitive names (`forma_design::PrimitiveKind::ALL`).
+const KNOWN_TIER1_PRIMITIVES: &[&str] = &[
+    "AppScaffold",
+    "SplitNavigation",
+    "DestinationSet",
+    "CommandSurface",
+    "ModalPresentation",
+    "AnchoredOverlay",
+    "TransientFeedback",
+    "ActionTrigger",
+    "ActionBar",
+    "SplitAction",
+    "SelectionControl",
+    "SegmentedSelection",
+    "TextField",
+    "RichEditor",
+    "CollectionView",
+    "Surface",
+];
+
+/// Known Tier-2 widget names accepted by recipe pre-flight validation.
+const KNOWN_TIER2_WIDGETS: &[&str] = &[
+    "Accordion",
+    "Alert",
+    "AutoForm",
+    "Avatar",
+    "Badge",
+    "Breadcrumb",
+    "Button",
+    "Card",
+    "Chart",
+    "Checkbox",
+    "Chip",
+    "CodeBlock",
+    "ColorPicker",
+    "Combobox",
+    "ContextMenu",
+    "DataTable",
+    "DatePicker",
+    "Divider",
+    "Drawer",
+    "EmptyState",
+    "FilterBar",
+    "Form",
+    "HitlApprovalCard",
+    "IconButton",
+    "KpiCard",
+    "List",
+    "LogViewer",
+    "Menu",
+    "ModalDialog",
+    "NumberInput",
+    "Pagination",
+    "Popover",
+    "Progress",
+    "Radio",
+    "SearchInput",
+    "Select",
+    "Sheet",
+    "Sidebar",
+    "Skeleton",
+    "Slider",
+    "Snackbar",
+    "Sparkline",
+    "Spinner",
+    "SplitPane",
+    "StatCard",
+    "StatusBar",
+    "Stepper",
+    "Switch",
+    "Tabs",
+    "Tag",
+    "TextArea",
+    "TextInput",
+    "Toast",
+    "Toolbar",
+    "Tooltip",
+    "TreeView",
+];
+
+/// Map a kebab-case builtin icon slug to [`IconId`] (covers all 25 [`IconId::BUILTINS`]).
+#[must_use]
+pub fn parse_icon_id(slug: &str) -> Option<IconId> {
+    match slug {
+        "check" => Some(IconId::Check),
+        "minus" => Some(IconId::Minus),
+        "plus" => Some(IconId::Plus),
+        "close" => Some(IconId::Close),
+        "chevron-up" => Some(IconId::ChevronUp),
+        "chevron-down" => Some(IconId::ChevronDown),
+        "chevron-left" => Some(IconId::ChevronLeft),
+        "chevron-right" => Some(IconId::ChevronRight),
+        "arrow-up" => Some(IconId::ArrowUp),
+        "arrow-down" => Some(IconId::ArrowDown),
+        "search" => Some(IconId::Search),
+        "more-horizontal" => Some(IconId::MoreHorizontal),
+        "more-vertical" => Some(IconId::MoreVertical),
+        "info" => Some(IconId::Info),
+        "warning" => Some(IconId::Warning),
+        "error" => Some(IconId::Error),
+        "success" => Some(IconId::Success),
+        "calendar" => Some(IconId::Calendar),
+        "folder" => Some(IconId::Folder),
+        "folder-open" => Some(IconId::FolderOpen),
+        "file" => Some(IconId::File),
+        "copy" => Some(IconId::Copy),
+        "trash" => Some(IconId::Trash),
+        "settings" => Some(IconId::Settings),
+        "globe" => Some(IconId::Globe),
+        _ => None,
+    }
+}
+
+/// Validate a single identifier segment (`recipe_id` or `slice`), rejecting traversal with `EXIT_SECURITY (6)`.
+fn validate_identifier(raw: &str, label: &str) -> Result<(), CliError> {
+    if raw.is_empty() {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} must not be empty"),
+        ));
+    }
+    if raw.contains('\0')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+        || raw.contains(':')
+    {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` contains forbidden path characters"),
+        ));
+    }
+    let valid_chars = raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_chars || raw.starts_with('-') || raw.starts_with('.') {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` contains invalid identifier characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a relative path string, rejecting absolute paths, drive prefixes, backslashes, null bytes, and `..`.
+fn validate_rel_path(raw: &str, label: &str) -> Result<PathBuf, CliError> {
+    if raw.is_empty() {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} must not be empty"),
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` contains null byte"),
+        ));
+    }
+    if raw.contains('\\') || raw.starts_with('/') {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` must be a relative POSIX path"),
+        ));
+    }
+    // Reject Windows drive prefixes (e.g. `C:foo` or `C:/foo`) on all platforms.
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` must not contain a drive prefix"),
+        ));
+    }
+
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CliError::new(
+                    EXIT_SECURITY,
+                    format!("{label} `{raw}` escapes allowed root"),
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!("{label} `{raw}` resolves to empty path"),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Check every existing ancestor and the target itself via `symlink_metadata` + `canonicalize`,
+/// guaranteeing containment inside `root_canon`.
+fn ensure_contained(root_canon: &Path, rel: &Path, label: &str) -> Result<PathBuf, CliError> {
+    let mut current = root_canon.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(CliError::new(
+                EXIT_SECURITY,
+                format!("{label} `{}` contains non-normal component", rel.display()),
+            ));
+        };
+        current.push(seg);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                let is_symlink = meta.file_type().is_symlink();
+                let resolved = fs::canonicalize(&current).map_err(|err| {
+                    // Fail closed on dangling symlinks: target containment cannot be verified.
+                    let code = if is_symlink { EXIT_SECURITY } else { EXIT_IO };
+                    CliError::new(
+                        code,
+                        format!("{label} `{}` cannot be resolved: {err}", current.display()),
+                    )
+                })?;
+                if !resolved.starts_with(root_canon) {
+                    return Err(CliError::new(
+                        EXIT_SECURITY,
+                        format!(
+                            "{label} `{}` resolves outside root `{}` (symlink escape blocked)",
+                            current.display(),
+                            root_canon.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Remaining segments do not exist yet; ancestors up to here are verified contained.
+            }
+            Err(err) => {
+                return Err(CliError::new(
+                    EXIT_IO,
+                    format!("inspect {label} `{}`: {err}", current.display()),
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn known_token_keys(target_root: &Path) -> Result<BTreeSet<String>, CliError> {
+    let mut keys = BTreeSet::new();
+
+    // Ensure the default built-in PackSpec is loaded as the semantic token baseline.
+    let _default_pack = pack_spec("default").ok_or_else(|| {
+        CliError::new(EXIT_IO, "missing built-in default PackSpec in forma-design")
+    })?;
+
+    for key in [
+        "color.background",
+        "color.bg",
+        "color.surface",
+        "color.elevated",
+        "color.surface-elevated",
+        "color.surface_container",
+        "color.surface-container",
+        "color.text",
+        "color.foreground",
+        "color.text_muted",
+        "color.text-muted",
+        "color.accent",
+        "color.primary",
+        "color.on_accent",
+        "color.on-accent",
+        "color.danger",
+        "color.error",
+        "color.warning",
+        "color.success",
+        "color.info",
+        "color.border",
+        "color.outline",
+        "color.focus_ring",
+        "color.focus-ring",
+        "color.scrim",
+        "color.shadow",
+        "spacing.xs",
+        "spacing.sm",
+        "spacing.md",
+        "spacing.lg",
+        "radius.sm",
+        "radius.md",
+        "radius.lg",
+        "radius.default",
+        "corner_radius",
+        "typography.display",
+        "typography.headline",
+        "typography.title",
+        "typography.body",
+        "typography.label",
+        "typography.caption",
+        "typography.mono",
+        "typography.line_height_pct",
+        "shadow.none",
+        "shadow.sm",
+        "shadow.md",
+        "shadow.lg",
+        "shadow.xl",
+        "focus.style",
+        "anatomy.button_order",
+    ] {
+        keys.insert(key.to_owned());
+    }
+
+    // Load project-local DTCG overrides/extensions when `tokens.dtcg.json` is present.
+    let dtcg_path = target_root.join("tokens.dtcg.json");
+    if dtcg_path.exists() {
+        let raw = fs::read_to_string(&dtcg_path).map_err(|err| {
+            CliError::new(EXIT_IO, format!("read `{}`: {err}", dtcg_path.display()))
+        })?;
+        // Validate DTCG grammar using `forma_design::load_dtcg_json`.
+        let _spec = load_dtcg_json(&raw).map_err(|err| {
+            CliError::new(
+                EXIT_GATE,
+                format!("invalid `{}`: {err}", dtcg_path.display()),
+            )
+        })?;
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+            flatten_dtcg_keys(&map, "", &mut keys);
+        }
+    }
+
+    Ok(keys)
+}
+
+fn flatten_dtcg_keys(
+    obj: &serde_json::Map<String, Value>,
+    prefix: &str,
+    out: &mut BTreeSet<String>,
+) {
+    for (k, v) in obj {
+        if k.starts_with('$') {
+            continue;
+        }
+        let path = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if let Value::Object(child) = v {
+            if child.contains_key("$value") {
+                out.insert(path);
+            } else {
+                flatten_dtcg_keys(child, &path, out);
+            }
+        }
+    }
+}
+
+fn normalize_catalog_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn check_deps(
+    manifest: &RecipeManifest,
+    target_root: &Path,
+) -> Result<(Vec<String>, Vec<String>), CliError> {
+    let available_tokens = known_token_keys(target_root)?;
+    let missing_tokens: Vec<String> = manifest
+        .deps
+        .tokens
+        .iter()
+        .filter(|key| !available_tokens.contains(key.as_str()))
+        .cloned()
+        .collect();
+
+    let missing_icons: Vec<String> = manifest
+        .deps
+        .icons
+        .iter()
+        .filter(|slug| parse_icon_id(slug).is_none())
+        .cloned()
+        .collect();
+
+    let tier1_set: BTreeSet<String> = KNOWN_TIER1_PRIMITIVES
+        .iter()
+        .map(|name| normalize_catalog_token(name))
+        .collect();
+    let missing_primitives: Vec<String> = manifest
+        .deps
+        .tier1_primitives
+        .iter()
+        .filter(|name| !tier1_set.contains(&normalize_catalog_token(name)))
+        .cloned()
+        .collect();
+
+    let tier2_set: BTreeSet<String> = KNOWN_TIER2_WIDGETS
+        .iter()
+        .map(|name| normalize_catalog_token(name))
+        .collect();
+    let missing_widgets: Vec<String> = manifest
+        .deps
+        .tier2_widgets
+        .iter()
+        .filter(|name| !tier2_set.contains(&normalize_catalog_token(name)))
+        .cloned()
+        .collect();
+
+    let mut problems = Vec::new();
+    if !missing_tokens.is_empty() {
+        problems.push(format!("missing tokens: {}", missing_tokens.join(", ")));
+    }
+    if !missing_icons.is_empty() {
+        problems.push(format!("missing icons: {}", missing_icons.join(", ")));
+    }
+    if !missing_primitives.is_empty() {
+        problems.push(format!(
+            "missing tier1 primitives: {}",
+            missing_primitives.join(", ")
+        ));
+    }
+    if !missing_widgets.is_empty() {
+        problems.push(format!(
+            "missing tier2 widgets: {}",
+            missing_widgets.join(", ")
+        ));
+    }
+
+    if !problems.is_empty() {
+        return Err(CliError::new(
+            EXIT_GATE,
+            format!(
+                "recipe `{}` pre-flight dependency check failed: {}",
+                manifest.recipe.id,
+                problems.join("; ")
+            ),
+        ));
+    }
+
+    Ok((missing_tokens, missing_icons))
+}
+
+/// Replace `{{SLICE}}` placeholders only in `SKILL.md`, JSON manifests, Markdown docs,
+/// and comment lines/spans in Rust source files (never bare Rust tokens).
+fn substitute_slice_safely(
+    content: &str,
+    kind: RecipeFileKind,
+    path: &Path,
+    slice: &str,
+) -> String {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if kind == RecipeFileKind::Skill
+        || ext.eq_ignore_ascii_case("json")
+        || ext.eq_ignore_ascii_case("md")
+    {
+        return content.replace("{{SLICE}}", slice);
+    }
+    if !ext.eq_ignore_ascii_case("rs") {
+        return content.to_owned();
+    }
+
+    let mut out = String::with_capacity(content.len());
+    let mut in_block_comment = false;
+
+    for chunk in content.split_inclusive('\n') {
+        if in_block_comment {
+            if let Some(end_idx) = chunk.find("*/") {
+                let (comment_part, rest) = chunk.split_at(end_idx + 2);
+                out.push_str(&comment_part.replace("{{SLICE}}", slice));
+                out.push_str(rest);
+                in_block_comment = false;
+            } else {
+                out.push_str(&chunk.replace("{{SLICE}}", slice));
+            }
+            continue;
+        }
+
+        let trimmed = chunk.trim_start();
+        if trimmed.starts_with("//") {
+            out.push_str(&chunk.replace("{{SLICE}}", slice));
+            continue;
+        }
+
+        // Check for inline `//` or `/* ... */` comments without touching bare code tokens.
+        if let Some(pos) = chunk.find("/*") {
+            let (code_part, comment_tail) = chunk.split_at(pos);
+            out.push_str(code_part);
+            if let Some(end_idx) = comment_tail.find("*/") {
+                let (comment_part, rest) = comment_tail.split_at(end_idx + 2);
+                out.push_str(&comment_part.replace("{{SLICE}}", slice));
+                out.push_str(rest);
+            } else {
+                out.push_str(&comment_tail.replace("{{SLICE}}", slice));
+                in_block_comment = true;
+            }
+            continue;
+        }
+
+        if let Some(pos) = chunk.find("//") {
+            let (code_part, comment_part) = chunk.split_at(pos);
+            out.push_str(code_part);
+            out.push_str(&comment_part.replace("{{SLICE}}", slice));
+            continue;
+        }
+
+        out.push_str(chunk);
+    }
+
+    out
+}
+
+fn resolve_catalog_dir(opts: &RecipeInstallOptions) -> Result<PathBuf, CliError> {
+    if let Some(dir) = &opts.catalog_dir {
+        return fs::canonicalize(dir).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("resolve recipes catalog `{}`: {err}", dir.display()),
+            )
+        });
+    }
+    let local = opts.target_root.join("recipes");
+    if local.is_dir() {
+        return fs::canonicalize(local).map_err(|err| {
+            CliError::new(EXIT_IO, format!("resolve local recipes catalog: {err}"))
+        });
+    }
+    let cwd_recipes = PathBuf::from("recipes");
+    if cwd_recipes.is_dir() {
+        return fs::canonicalize(cwd_recipes)
+            .map_err(|err| CliError::new(EXIT_IO, format!("resolve recipes catalog: {err}")));
+    }
+    Err(CliError::new(
+        EXIT_IO,
+        "recipes catalog not found (pass --registry <dir>)",
+    ))
+}
+
+fn sanitize_rust_slice(raw: &str) -> String {
+    raw.replace('-', "_")
+}
+
+/// Install a validated `recipe.json` v1 recipe into `opts.target_root`.
+pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport, CliError> {
+    validate_identifier(&opts.recipe_id, "recipe_id")?;
+
+    let target_canon = fs::canonicalize(&opts.target_root).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!(
+                "resolve target root `{}`: {err}",
+                opts.target_root.display()
+            ),
+        )
+    })?;
+    let catalog_canon = resolve_catalog_dir(opts)?;
+
+    let recipe_rel = Path::new(&opts.recipe_id);
+    let recipe_dir = ensure_contained(&catalog_canon, recipe_rel, "recipe directory")?;
+    let manifest_rel = validate_rel_path("recipe.json", "manifest")?;
+    let manifest_path = ensure_contained(&recipe_dir, &manifest_rel, "recipe manifest")?;
+
+    let raw_manifest = fs::read_to_string(&manifest_path).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!("read recipe manifest `{}`: {err}", manifest_path.display()),
+        )
+    })?;
+    let manifest: RecipeManifest = serde_json::from_str(&raw_manifest).map_err(|err| {
+        CliError::new(
+            EXIT_GATE,
+            format!("invalid recipe.json `{}`: {err}", manifest_path.display()),
+        )
+    })?;
+
+    if manifest.schema_version != RECIPE_SCHEMA_VERSION {
+        return Err(CliError::new(
+            EXIT_GATE,
+            format!(
+                "unsupported recipe schema_version {} (expected {RECIPE_SCHEMA_VERSION})",
+                manifest.schema_version
+            ),
+        ));
+    }
+    validate_identifier(&manifest.recipe.id, "manifest recipe.id")?;
+    if manifest.recipe.id != opts.recipe_id {
+        return Err(CliError::new(
+            EXIT_SECURITY,
+            format!(
+                "manifest recipe.id `{}` does not match requested `{}`",
+                manifest.recipe.id, opts.recipe_id
+            ),
+        ));
+    }
+
+    let raw_slice = opts
+        .slice_override
+        .as_deref()
+        .unwrap_or(&manifest.recipe.default_slice);
+    validate_identifier(raw_slice, "slice")?;
+    let slice = sanitize_rust_slice(raw_slice);
+
+    let (missing_tokens, missing_icons) = check_deps(&manifest, &target_canon)?;
+
+    let recipe_dir_canon = fs::canonicalize(&recipe_dir).map_err(|err| {
+        CliError::new(
+            EXIT_IO,
+            format!("resolve recipe dir `{}`: {err}", recipe_dir.display()),
+        )
+    })?;
+
+    // Validate all source/dest paths and check collisions before writing any byte.
+    let mut planned: Vec<(PathBuf, PathBuf, String, RecipeFileKind)> =
+        Vec::with_capacity(manifest.files.len());
+    let mut written_files = Vec::with_capacity(manifest.files.len());
+
+    for file in &manifest.files {
+        let src_rel = validate_rel_path(&file.src, "file.src")?;
+        let src_path = ensure_contained(&recipe_dir_canon, &src_rel, "file.src")?;
+        let src_canon = fs::canonicalize(&src_path).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("resolve source file `{}`: {err}", src_path.display()),
+            )
+        })?;
+        if !src_canon.starts_with(&recipe_dir_canon) {
+            return Err(CliError::new(
+                EXIT_SECURITY,
+                format!("file.src `{}` escapes recipe directory", file.src),
+            ));
+        }
+
+        let substituted_dest = file.dest.replace("{{SLICE}}", &slice);
+        let dest_rel = validate_rel_path(&substituted_dest, "file.dest")?;
+        let dest_path = ensure_contained(&target_canon, &dest_rel, "file.dest")?;
+
+        if dest_path.exists() && !opts.overwrite {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!(
+                    "destination `{}` already exists (pass --overwrite to replace)",
+                    dest_rel.display()
+                ),
+            ));
+        }
+
+        written_files.push(dest_rel.display().to_string());
+        planned.push((src_canon, dest_path, substituted_dest, file.kind));
+    }
+
+    let slice_path = format!("src/features/{slice}");
+    let mut notes = Vec::new();
+
+    if opts.dry_run {
+        notes.push("dry-run: 0 files written; audit skipped".to_owned());
+        return Ok(RecipeInstallReport {
+            recipe_id: manifest.recipe.id,
+            version: manifest.recipe.version,
+            slice_path,
+            written_files,
+            missing_tokens,
+            missing_icons,
+            audit_ran: false,
+            audit_violations: 0,
+            notes,
+        });
+    }
+
+    for (src_canon, dest_path, _dest_str, kind) in &planned {
+        let content = fs::read_to_string(src_canon).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("read recipe file `{}`: {err}", src_canon.display()),
+            )
+        })?;
+        let transformed = substitute_slice_safely(&content, *kind, src_canon, &slice);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                CliError::new(
+                    EXIT_IO,
+                    format!("create parent directory `{}`: {err}", parent.display()),
+                )
+            })?;
+        }
+        fs::write(dest_path, transformed).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("write recipe file `{}`: {err}", dest_path.display()),
+            )
+        })?;
+    }
+
+    let mut audit_ran = false;
+    let mut audit_violations = 0usize;
+
+    if !opts.verify_audit {
+        notes.push("audit skipped (--no-verify)".to_owned());
+    } else if let Some(target) = &opts.audit_target {
+        if matches!(target, AttachTarget::Story { driver: None, .. }) {
+            return Err(CliError::usage(
+                "recipe audit requires a live --attach <unix://|tcp://> or --bin <path> target",
+            ));
+        }
+        let dlps: Vec<Option<String>> = if manifest.audit.verify_dlps.is_empty() {
+            vec![None]
+        } else {
+            manifest
+                .audit
+                .verify_dlps
+                .iter()
+                .map(|id| Some(id.clone()))
+                .collect()
+        };
+        let mut details = Vec::new();
+        for dlp in dlps {
+            let cfg = AuditConfig {
+                target: target.clone(),
+                items: 4,
+                min_target_px: manifest.audit.min_target_px,
+                dlp,
+                json: false,
+            };
+            audit::validate(&cfg).map_err(CliError::usage)?;
+            let outcome = audit::run_audit(&cfg)?;
+            audit_violations = audit_violations.saturating_add(outcome.violations);
+            if outcome.violations > 0 {
+                details.push(outcome.text);
+            }
+        }
+        audit_ran = true;
+        if audit_violations > 0 {
+            return Err(CliError::new(
+                EXIT_GATE,
+                format!(
+                    "recipe `{}` installed but audit failed with {audit_violations} violations:\n{}",
+                    manifest.recipe.id,
+                    details.join("\n")
+                ),
+            ));
+        }
+    } else {
+        notes.push(
+            "audit not run: pass --attach <unix://|tcp://> or --bin <path> to verify against a live host"
+                .to_owned(),
+        );
+    }
+
+    Ok(RecipeInstallReport {
+        recipe_id: manifest.recipe.id,
+        version: manifest.recipe.version,
+        slice_path,
+        written_files,
+        missing_tokens,
+        missing_icons,
+        audit_ran,
+        audit_violations,
+        notes,
+    })
+}
+
+/// Parse CLI arguments for `forma add <recipe> [options]`.
+pub fn parse_args(args: &[String]) -> Result<RecipeInstallOptions, CliError> {
+    let Some(recipe_id) = args.first().cloned() else {
+        return Err(CliError::usage(
+            "usage: forma add <recipe> [--slice <name>] [--registry <dir>] [--target <dir>] [--dry-run] [--overwrite] [--no-verify] [--attach <uri> | --bin <path>] [--token-env <VAR>] [--json]",
+        ));
+    };
+    if recipe_id.starts_with('-') {
+        return Err(CliError::usage(format!(
+            "expected recipe id before flag `{recipe_id}`"
+        )));
+    }
+
+    let mut slice_override = None;
+    let mut catalog_dir = None;
+    let mut target_root = PathBuf::from(".");
+    let mut dry_run = false;
+    let mut overwrite = false;
+    let mut verify_audit = true;
+    let mut json = false;
+    let mut target_args = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slice" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--slice requires a value"))?;
+                slice_override = Some(val.clone());
+            }
+            "--registry" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--registry requires a directory path"))?;
+                catalog_dir = Some(PathBuf::from(val));
+            }
+            "--target" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage("--target requires a directory path"))?;
+                target_root = PathBuf::from(val);
+            }
+            "--dry-run" => dry_run = true,
+            "--overwrite" => overwrite = true,
+            "--no-verify" => verify_audit = false,
+            "--json" => json = true,
+            flag @ ("--attach" | "--bin" | "--token-env" | "--arg") => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
+                target_args.push(flag.to_owned());
+                target_args.push(val.clone());
+            }
+            other => return Err(CliError::usage(format!("unknown add flag `{other}`"))),
+        }
+        i += 1;
+    }
+
+    let audit_target = if target_args.is_empty() {
+        None
+    } else {
+        Some(attach::parse_target_args(&target_args)?)
+    };
+
+    Ok(RecipeInstallOptions {
+        recipe_id,
+        target_root,
+        slice_override,
+        catalog_dir,
+        dry_run,
+        overwrite,
+        verify_audit,
+        audit_target,
+        json,
+    })
+}
+
+/// Execute `forma add` and format stdout output.
+pub fn run_add(opts: &RecipeInstallOptions) -> Result<(String, i32), CliError> {
+    let report = install_recipe(opts)?;
+    let text = if opts.json {
+        let encoded = serde_json::to_string_pretty(&report)
+            .map_err(|err| CliError::new(EXIT_IO, format!("serialize recipe report: {err}")))?;
+        format!("{encoded}\n")
+    } else {
+        let mut out = format!(
+            "added {} v{} -> {} ({} files)\n",
+            report.recipe_id,
+            report.version,
+            report.slice_path,
+            report.written_files.len()
+        );
+        for file in &report.written_files {
+            out.push_str(&format!("  + {file}\n"));
+        }
+        if report.audit_ran {
+            out.push_str(&format!(
+                "audit: clean ({} violations)\n",
+                report.audit_violations
+            ));
+        } else {
+            out.push_str("audit: not run\n");
+        }
+        for note in &report.notes {
+            out.push_str(&format!("note: {note}\n"));
+        }
+        out
+    };
+    Ok((text, EXIT_OK))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use forma_ax::audit::audit_with;
+
+    static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("forma-recipe-{prefix}-{id}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn write_basic_recipe(catalog: &Path, id: &str, manifest: &RecipeManifest) {
+        let dir = catalog.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        write_file(
+            &dir.join("recipe.json"),
+            &serde_json::to_string_pretty(manifest).unwrap(),
+        );
+        write_file(
+            &dir.join("mod.rs"),
+            "// Feature module {{SLICE}}\npub mod view;\npub mod state;\n",
+        );
+        write_file(
+            &dir.join("view.rs"),
+            "//! View for {{SLICE}}\npub fn label() -> &'static str { \"ok\" }\n",
+        );
+        write_file(
+            &dir.join("state.rs"),
+            "// State for {{SLICE}}\n#[derive(Default)]\npub struct SliceState;\n",
+        );
+        write_file(
+            &dir.join("behavior_test.rs"),
+            "// Behavior test for {{SLICE}}\n#[test]\nfn smoke() { assert!(true); }\n",
+        );
+        write_file(
+            &dir.join("SKILL.md"),
+            "# {{SLICE}} Recipe\n\nInstalled from recipe catalog.\n",
+        );
+    }
+
+    fn valid_manifest(id: &str) -> RecipeManifest {
+        RecipeManifest {
+            schema_version: RECIPE_SCHEMA_VERSION,
+            recipe: RecipeHeader {
+                id: id.into(),
+                version: "1.0.0".into(),
+                category: "data".into(),
+                summary: "Sample table slice".into(),
+                default_slice: "items".into(),
+                frontends: vec!["rust".into()],
+            },
+            deps: RecipeDeps {
+                tier1_primitives: vec!["CollectionView".into(), "ActionBar".into()],
+                tier2_widgets: vec!["DataTable".into(), "FilterBar".into()],
+                icons: vec!["copy".into(), "search".into()],
+                tokens: vec![
+                    "color.surface".into(),
+                    "color.text".into(),
+                    "spacing.md".into(),
+                ],
+                commands: vec![],
+                requires_hitl: vec![],
+            },
+            files: vec![
+                RecipeFile {
+                    src: "mod.rs".into(),
+                    dest: "src/features/{{SLICE}}/mod.rs".into(),
+                    kind: RecipeFileKind::Source,
+                },
+                RecipeFile {
+                    src: "view.rs".into(),
+                    dest: "src/features/{{SLICE}}/view.rs".into(),
+                    kind: RecipeFileKind::Source,
+                },
+                RecipeFile {
+                    src: "state.rs".into(),
+                    dest: "src/features/{{SLICE}}/state.rs".into(),
+                    kind: RecipeFileKind::Source,
+                },
+                RecipeFile {
+                    src: "behavior_test.rs".into(),
+                    dest: "tests/{{SLICE}}_behavior.rs".into(),
+                    kind: RecipeFileKind::Test,
+                },
+                RecipeFile {
+                    src: "SKILL.md".into(),
+                    dest: ".forma/llms-cache/recipes/crud-sample/SKILL.md".into(),
+                    kind: RecipeFileKind::Skill,
+                },
+            ],
+            audit: RecipeAuditConfig {
+                min_target_px: 24.0,
+                verify_dlps: vec!["default".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn parse_icon_id_covers_all_25_builtins() {
+        let slugs = [
+            "check",
+            "minus",
+            "plus",
+            "close",
+            "chevron-up",
+            "chevron-down",
+            "chevron-left",
+            "chevron-right",
+            "arrow-up",
+            "arrow-down",
+            "search",
+            "more-horizontal",
+            "more-vertical",
+            "info",
+            "warning",
+            "error",
+            "success",
+            "calendar",
+            "folder",
+            "folder-open",
+            "file",
+            "copy",
+            "trash",
+            "settings",
+            "globe",
+        ];
+        assert_eq!(slugs.len(), IconId::BUILTINS.len());
+        let mut seen = BTreeSet::new();
+        for slug in slugs {
+            let id = parse_icon_id(slug).unwrap_or_else(|| panic!("missing icon `{slug}`"));
+            assert!(IconId::BUILTINS.contains(&id));
+            assert!(seen.insert(id));
+        }
+        assert_eq!(seen.len(), 25);
+        assert!(parse_icon_id("nonexistent-icon").is_none());
+    }
+
+    #[test]
+    fn recipe_rejects_path_traversal_absolute_and_symlink_escape() {
+        let catalog = temp_dir("sec-cat");
+        let target = temp_dir("sec-tgt");
+        let outside = temp_dir("sec-out");
+
+        // 1. recipe_id = "../escape"
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "../escape".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+
+        // 2. file.dest = "../outside.rs"
+        let mut bad_dest = valid_manifest("bad-dest");
+        bad_dest.files[0].dest = "../outside.rs".into();
+        write_basic_recipe(&catalog, "bad-dest", &bad_dest);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "bad-dest".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+
+        // 3. file.src = "/etc/passwd"
+        let mut bad_src = valid_manifest("bad-src");
+        bad_src.files[0].src = "/etc/passwd".into();
+        write_basic_recipe(&catalog, "bad-src", &bad_src);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "bad-src".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+
+        // 4. Symlink inside target_root/src/features pointing outside target_root.
+        #[cfg(unix)]
+        {
+            let good = valid_manifest("sym-check");
+            write_basic_recipe(&catalog, "sym-check", &good);
+            let features_dir = target.join("src").join("features");
+            fs::create_dir_all(&features_dir).unwrap();
+            let link_path = features_dir.join("items");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+
+            let err = install_recipe(&RecipeInstallOptions {
+                recipe_id: "sym-check".into(),
+                target_root: target.clone(),
+                slice_override: None,
+                catalog_dir: Some(catalog.clone()),
+                dry_run: false,
+                overwrite: false,
+                verify_audit: false,
+                audit_target: None,
+                json: false,
+            })
+            .unwrap_err();
+            assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        }
+
+        // Assert zero files were created in outside or target/tests.
+        assert!(!target.join("tests").exists());
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn recipe_missing_token_or_icon_exits_gate_without_writing() {
+        let catalog = temp_dir("gate-cat");
+        let target = temp_dir("gate-tgt");
+
+        let mut missing_tok = valid_manifest("missing-tok");
+        missing_tok.deps.tokens.push("color.nonexistent".into());
+        write_basic_recipe(&catalog, "missing-tok", &missing_tok);
+
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "missing-tok".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_GATE, "{}", err.message);
+        assert!(err.message.contains("color.nonexistent"), "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        let mut missing_icon = valid_manifest("missing-icon");
+        missing_icon.deps.icons.push("nonexistent-icon".into());
+        write_basic_recipe(&catalog, "missing-icon", &missing_icon);
+
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "missing-icon".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_GATE, "{}", err.message);
+        assert!(err.message.contains("nonexistent-icon"), "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn recipe_install_copies_files_substitutes_slice_and_runs_audit() {
+        let catalog = temp_dir("ok-cat");
+        let target = temp_dir("ok-tgt");
+        let manifest = valid_manifest("crud-sample");
+        write_basic_recipe(&catalog, "crud-sample", &manifest);
+
+        let cargo_original = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+        write_file(&target.join("Cargo.toml"), cargo_original);
+
+        // 1. Dry run writes zero files.
+        let dry_report = install_recipe(&RecipeInstallOptions {
+            recipe_id: "crud-sample".into(),
+            target_root: target.clone(),
+            slice_override: Some("orders".into()),
+            catalog_dir: Some(catalog.clone()),
+            dry_run: true,
+            overwrite: false,
+            verify_audit: true,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap();
+        assert!(!dry_report.audit_ran);
+        assert!(!target.join("src").exists());
+
+        // 2. Install without audit_target reports audit_ran: false explicitly.
+        let no_audit_report = install_recipe(&RecipeInstallOptions {
+            recipe_id: "crud-sample".into(),
+            target_root: target.clone(),
+            slice_override: Some("orders".into()),
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: true,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap();
+        assert!(!no_audit_report.audit_ran);
+        assert!(
+            no_audit_report.notes.iter().any(|n| n.contains("--attach")),
+            "{:?}",
+            no_audit_report.notes
+        );
+        assert_eq!(no_audit_report.slice_path, "src/features/orders");
+        assert!(target.join("src/features/orders/mod.rs").exists());
+        assert!(target.join("tests/orders_behavior.rs").exists());
+        assert!(
+            target
+                .join(".forma/llms-cache/recipes/crud-sample/SKILL.md")
+                .exists()
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("Cargo.toml")).unwrap(),
+            cargo_original
+        );
+        let mod_rs = fs::read_to_string(target.join("src/features/orders/mod.rs")).unwrap();
+        assert!(mod_rs.contains("Feature module orders"), "{mod_rs}");
+        let skill_md =
+            fs::read_to_string(target.join(".forma/llms-cache/recipes/crud-sample/SKILL.md"))
+                .unwrap();
+        assert!(skill_md.contains("# orders Recipe"), "{skill_md}");
+
+        // 3. Collision without --overwrite exits EXIT_IO (3).
+        let collision_err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "crud-sample".into(),
+            target_root: target.clone(),
+            slice_override: Some("orders".into()),
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(collision_err.code, EXIT_IO, "{}", collision_err.message);
+
+        // 4. With --overwrite and an explicit loopback AttachProtocol host running real audit_with.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["op"], "audit");
+            let min_px = req["params"]["min_target_px"].as_f64().unwrap_or(24.0) as f32;
+
+            let (engine, _root) =
+                crate::inspect::build_story(crate::inspect::DEFAULT_STORY, 4).unwrap();
+            let report = audit_with(&engine, min_px);
+            let result: Value = serde_json::from_str(&report.to_json()).unwrap();
+            let reply = serde_json::json!({
+                "v": 1,
+                "id": req["id"],
+                "ok": true,
+                "result": result,
+            });
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let audited_report = install_recipe(&RecipeInstallOptions {
+            recipe_id: "crud-sample".into(),
+            target_root: target.clone(),
+            slice_override: Some("orders".into()),
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: true,
+            verify_audit: true,
+            audit_target: Some(AttachTarget::LoopbackTcp {
+                addr,
+                token_env: "PATH".into(),
+            }),
+            json: false,
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert!(audited_report.audit_ran);
+        assert_eq!(audited_report.audit_violations, 0);
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn substitute_slice_never_rewrites_bare_rust_tokens() {
+        let src = "pub mod {{SLICE}};\n// comment {{SLICE}}\n/* block {{SLICE}} */\nlet x = \"{{SLICE}}\"; // trail {{SLICE}}\n";
+        let out =
+            substitute_slice_safely(src, RecipeFileKind::Source, Path::new("mod.rs"), "orders");
+        assert!(out.contains("pub mod {{SLICE}};"), "{out}");
+        assert!(out.contains("// comment orders"), "{out}");
+        assert!(out.contains("/* block orders */"), "{out}");
+        assert!(
+            out.contains("let x = \"{{SLICE}}\"; // trail orders"),
+            "{out}"
+        );
+    }
+}

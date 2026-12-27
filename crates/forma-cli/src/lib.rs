@@ -1,4 +1,4 @@
-//! `forma-cli`: lean table-driven developer & agent CLI (`SPEC-01-R3`, `ADR-024`).
+//! `forma-cli`: lean table-driven developer & agent CLI (`ADR-024`, `SPEC-V2-05` 12 + retained `attach` = 13 commands).
 //!
 //! Table-driven dispatch with deterministic exit codes `0..6`.
 
@@ -8,8 +8,10 @@ pub mod audit;
 pub mod bench;
 pub mod capture;
 pub mod codegen_ir;
+pub mod dev;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod recipe;
 pub mod scaffold;
 pub mod size_report;
 pub mod test_cmd;
@@ -113,6 +115,16 @@ const COMMANDS: &[CommandSpec] = &[
         name: "new",
         summary: "new          Scaffold a starter FormaUI app (--template, --with-ts, --dir)",
         handler: cmd_new,
+    },
+    CommandSpec {
+        name: "dev",
+        summary: "dev          Watch sources, hot-reload Forma-TS, or launch workbench (--attach-port, --workbench)",
+        handler: cmd_dev,
+    },
+    CommandSpec {
+        name: "add",
+        summary: "add          Eject a Tier-3 recipe.json v1 slice (--slice, --registry, --dry-run, --json)",
+        handler: cmd_add,
     },
     CommandSpec {
         name: "test",
@@ -430,6 +442,15 @@ fn cmd_new(args: &[String]) -> Result<(String, i32), CliError> {
     Ok((out, EXIT_OK))
 }
 
+fn cmd_dev(args: &[String]) -> Result<(String, i32), CliError> {
+    dev::run_from_args(args)
+}
+
+fn cmd_add(args: &[String]) -> Result<(String, i32), CliError> {
+    let opts = recipe::parse_args(args)?;
+    recipe::run_add(&opts)
+}
+
 fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = test_cmd::TestConfig::default();
     let mut target_args = Vec::new();
@@ -531,6 +552,7 @@ mod tests {
 
     #[test]
     fn help_lists_all_commands_and_unknown_exits_two() {
+        assert_eq!(COMMANDS.len(), 13);
         let (help, code) = run_with_status(&["--help".into()]).unwrap();
         assert_eq!(code, EXIT_OK);
         for cmd in [
@@ -543,6 +565,8 @@ mod tests {
             "arch-lint",
             "size-report",
             "new",
+            "dev",
+            "add",
             "test",
             "codegen-ir",
         ] {
