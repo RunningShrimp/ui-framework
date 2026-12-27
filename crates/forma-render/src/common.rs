@@ -20,7 +20,9 @@ impl AsRef<[u8]> for SharedBytes {
 /// 零拷贝构造 `peniko::Blob<u8>`,避免 `Vec<u8>` 深拷贝。
 #[inline]
 pub(crate) fn shared_blob(bytes: &std::sync::Arc<[u8]>) -> vello_cpu::peniko::Blob<u8> {
-    vello_cpu::peniko::Blob::new(std::sync::Arc::new(SharedBytes(std::sync::Arc::clone(bytes))))
+    vello_cpu::peniko::Blob::new(std::sync::Arc::new(SharedBytes(std::sync::Arc::clone(
+        bytes,
+    ))))
 }
 
 /// 内核矩形 → `kurbo::Rect`(设备像素)。

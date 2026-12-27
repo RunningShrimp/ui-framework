@@ -928,10 +928,7 @@ mod cpu_backend {
     fn rect_intersects_any(rect: Rect, regions: &[(usize, usize, usize, usize)]) -> bool {
         regions.iter().any(|&(x0, y0, x1, y1)| {
             let (x0f, y0f, x1f, y1f) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
-            rect.x < x1f
-                && rect.x + rect.width > x0f
-                && rect.y < y1f
-                && rect.y + rect.height > y0f
+            rect.x < x1f && rect.x + rect.width > x0f && rect.y < y1f && rect.y + rect.height > y0f
         })
     }
 
@@ -1826,7 +1823,10 @@ mod cpu_backend {
             let _first = cache.get_or_insert(&buf);
             assert_eq!(cache.entries.len(), 1);
             assert_eq!(cache.entries[0].content_id, buf.content_id);
-            assert_eq!(cache.entries[0].hash, 0, "content_id path skips byte hashing");
+            assert_eq!(
+                cache.entries[0].hash, 0,
+                "content_id path skips byte hashing"
+            );
             let _second = cache.get_or_insert(&clone);
             assert_eq!(cache.entries.len(), 1);
 
@@ -1834,7 +1834,10 @@ mod cpu_backend {
             let _third = cache.get_or_insert(&zero_id);
             assert_eq!(cache.entries.len(), 2);
             assert_eq!(cache.entries[1].content_id, 0);
-            assert_ne!(cache.entries[1].hash, 0, "content_id==0 falls back to byte hash");
+            assert_ne!(
+                cache.entries[1].hash, 0,
+                "content_id==0 falls back to byte hash"
+            );
         }
 
         #[test]
