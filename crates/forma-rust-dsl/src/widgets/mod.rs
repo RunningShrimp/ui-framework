@@ -51,6 +51,7 @@ pub mod mobile_nav;
 pub mod navigation;
 pub mod overlay;
 pub mod pickers;
+pub mod responsive;
 pub mod sheets;
 pub mod text_code;
 
@@ -76,6 +77,7 @@ pub use mobile_nav::{BottomNavItem, BottomNavigationBar, NavigationHeader};
 pub use navigation::{Breadcrumb, Pagination, SegmentedControl, Stepper, Tabs};
 pub use overlay::{ConfirmPopover, ModalDialog, Popover, Select, Tooltip};
 pub use pickers::{DatePicker, RangeSlider};
+pub use responsive::{AdaptiveShell, ContainerQueryBox, ResponsiveGrid};
 pub use sheets::{BottomSheet, Drawer, DrawerSide, SheetDetent};
 pub use text_code::{CodeView, InlineEditableText, SyntaxLang};
 

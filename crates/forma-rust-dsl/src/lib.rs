@@ -23,6 +23,7 @@ pub mod scope;
 pub mod view;
 pub mod widgets;
 
+pub use forma_runtime::{DiagnosticRange, DiagnosticSeverity, SyntaxTheme};
 pub use mount::{
     ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, mount_with_style, sync_semantics,
     unmount, update, update_with_style,
@@ -35,21 +36,22 @@ pub use primitives::{
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{
     AgentActionTool, Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify,
-    Radio, Text, TextKind, View,
+    Radio, RichSpan, Text, TextKind, View,
 };
 pub use widgets::{
-    Accordion, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart, BottomNavItem,
-    BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card, Carousel,
-    Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, ConfirmPopover,
-    ContextMenu, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment,
-    Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField,
-    Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile, LogEntry, LogLevel,
-    LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader,
-    NumberInput, OtpInput, Pagination, Popover, ProgressBar, PullToRefresh, RangeSlider, Rating,
-    RealtimeSparkline, SearchInput, SeekBar, SegmentedControl, Select, SheetDetent,
-    ShortcutRecorder, Skeleton, SkeletonShape, Slider, Sparkline, SplitPane, StatusBar, StatusDot,
-    Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip,
-    TreeNode, TreeView, WaveformView, parse_markdown_blocks,
+    Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart,
+    BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card,
+    Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, ConfirmPopover,
+    ContainerQueryBox, ContextMenu, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart,
+    DonutSegment, Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar,
+    FloatingActionButton, FormField, Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries,
+    ListTile, LogEntry, LogLevel, LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry,
+    ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
+    PullToRefresh, RangeSlider, Rating, RealtimeSparkline, ResponsiveGrid, SearchInput, SeekBar,
+    SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider,
+    Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs,
+    TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView,
+    parse_markdown_blocks,
 };
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
@@ -60,24 +62,25 @@ pub mod prelude {
         TransientFeedback,
     };
     pub use super::widgets::{
-        Accordion, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart, BottomNavItem,
-        BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card, Carousel,
-        Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, ConfirmPopover,
-        ContextMenu, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment,
-        Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton,
-        FormField, Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile,
-        LogEntry, LogLevel, LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry,
-        ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
-        PullToRefresh, RangeSlider, Rating, RealtimeSparkline, SearchInput, SeekBar,
-        SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider,
-        Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs,
-        TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView,
-        parse_markdown_blocks,
+        Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart,
+        BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView,
+        Card, Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette,
+        ConfirmPopover, ContainerQueryBox, ContextMenu, DataTable, DatePicker, Divider, DockTab,
+        DockTabs, DonutChart, DonutSegment, Drawer, DrawerSide, EmptyState, FileUploadDropzone,
+        FilterBar, FloatingActionButton, FormField, Gauge, InlineEditableText, LevelMeter,
+        LineChart, LineSeries, ListTile, LogEntry, LogLevel, LogViewer, MarkdownBlock,
+        MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader, NumberInput, OtpInput,
+        Pagination, Popover, ProgressBar, PullToRefresh, RangeSlider, Rating, RealtimeSparkline,
+        ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select, SheetDetent,
+        ShortcutRecorder, Skeleton, SkeletonShape, Slider, Sparkline, SplitPane, StatusBar,
+        StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar,
+        ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView, parse_markdown_blocks,
     };
     pub use super::{
-        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction,
-        EdgeInsets, Element, Input, MemoBinding, Mounted, Radio, Scope, Semantic, Text, TextKind,
-        View, bind, mount, mount_with_style, sync_semantics, unmount, update, update_with_style,
+        ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, DiagnosticRange,
+        DiagnosticSeverity, Direction, EdgeInsets, Element, Input, MemoBinding, Mounted, Radio,
+        RichSpan, Scope, Semantic, SyntaxTheme, Text, TextKind, View, bind, mount,
+        mount_with_style, sync_semantics, unmount, update, update_with_style,
     };
     pub use forma_kernel::{FormaError, RiskTier, Role};
     pub use forma_runtime::FrameEngine;

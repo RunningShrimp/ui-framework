@@ -7,7 +7,7 @@ use std::sync::Arc;
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily as ParleyFontFamily, FontStyle,
     GenericFamily, LayoutContext, LineHeight, StyleProperty,
-    fontique::{Blob, FallbackKey, FontWeight, Script},
+    fontique::{Blob, FontWeight},
 };
 use ttf_parser::Tag;
 
@@ -18,6 +18,74 @@ use crate::spec::{
     FontFamily, MAX_SHAPE_CACHE_ENTRIES, TextAlign, TextCacheKey, TextOverflow, TextSpanSpec,
     TextSpec, TextStyleSpec,
 };
+
+/// 单个带前景色的字形轮廓(ADR-021 多 Span 富文本)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledGlyph {
+    /// 字形矢量轮廓(已平移至 `origin` 空间)。
+    pub path: forma_kernel::Path,
+    /// 可选前景色(RGBA8);`None` 表示回退节点默认文本色。
+    pub color: Option<[u8; 4]>,
+}
+
+/// 多 Span 富文本塑形输出:字形前景色、背景高亮与下划线矩形(ADR-021)。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StyledOutline {
+    /// 带可选前景色的字形轮廓序列。
+    pub glyphs: Vec<StyledGlyph>,
+    /// 连续 Span 背景高亮矩形与颜色(RGBA8)。
+    pub backgrounds: Vec<(forma_kernel::Rect, [u8; 4])>,
+    /// 连续 Span 下划线矩形与颜色(RGBA8)。
+    pub underlines: Vec<(forma_kernel::Rect, [u8; 4])>,
+}
+
+/// 下划线默认颜色(当 span 开启 `underline` 但未指定前景色时使用)。
+const DEFAULT_UNDERLINE_RGBA: [u8; 4] = [128, 128, 128, 255];
+
+/// 按 UTF-8 安全字节范围查找覆盖 `byte_offset` 的活动 span(后者覆盖前者)。
+#[inline]
+fn active_span_at(spans: &[TextSpanSpec], text: &str, byte_offset: usize) -> Option<TextSpanSpec> {
+    if spans.is_empty() || text.is_empty() {
+        return None;
+    }
+    let clamped = byte_offset.min(text.len());
+    let mut found = None;
+    for &span in spans {
+        let start = (span.start as usize).min(text.len());
+        let end = (span.end as usize).min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if clamped >= start && clamped < end {
+            found = Some(span);
+        }
+    }
+    found
+}
+
+/// 合并同一行内相邻且同色的水平矩形(减少绘制调用数)。
+#[inline]
+fn push_merged_rect(
+    out: &mut Vec<(forma_kernel::Rect, [u8; 4])>,
+    rect: forma_kernel::Rect,
+    rgba: [u8; 4],
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 || rgba[3] == 0 {
+        return;
+    }
+    if let Some((last_rect, last_color)) = out.last_mut()
+        && *last_color == rgba
+        && (last_rect.y - rect.y).abs() < 0.01
+        && (last_rect.height - rect.height).abs() < 0.01
+        && rect.x >= last_rect.x
+        && rect.x <= last_rect.x + last_rect.width + 1.0
+    {
+        let right = (last_rect.x + last_rect.width).max(rect.x + rect.width);
+        last_rect.width = right - last_rect.x;
+        return;
+    }
+    out.push((rect, rgba));
+}
 
 /// 内嵌 Noto Sans Regular 的字体族名。
 const EMBEDDED_FAMILY: &str = "Noto Sans";
@@ -123,42 +191,52 @@ impl TextEngine {
     /// 的回退族(OFL 1.1,`assets/NotoSans-Regular.ttf` 与
     /// `assets/NotoSansSC-Regular.otf`)。
     ///
+    /// 受 `embedded-latin-font` 与 `embedded-cjk-font` feature 门控:
+    /// 关闭对应 feature 时跳过内嵌二进制与注册,回退至系统/fontique 字体解析。
     /// 同时将内嵌 Noto Sans 追加为通用族(`SansSerif`/`Serif`/`Monospace`/`SystemUi`)
     /// 的尾部回退,确保无系统字体的最小化 Linux 容器或 wasm 宿主也能正常塑形。
     pub fn register_embedded_noto_sans(&mut self) {
-        const LATIN_TTF: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
-        let latin: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(LATIN_TTF);
-        let registered = self
-            .font_ctx
-            .collection
-            .register_fonts(Blob::new(latin), None);
-        debug_assert!(!registered.is_empty(), "内嵌字体必须可注册");
-        if let Some((latin_family, _)) = registered.first() {
-            for generic in [
-                GenericFamily::SansSerif,
-                GenericFamily::Serif,
-                GenericFamily::Monospace,
-                GenericFamily::SystemUi,
-            ] {
-                self.font_ctx
-                    .collection
-                    .append_generic_families(generic, core::iter::once(*latin_family));
+        #[cfg(feature = "embedded-latin-font")]
+        {
+            const LATIN_TTF: &[u8] = include_bytes!("../assets/NotoSans-Regular.ttf");
+            let latin: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(LATIN_TTF);
+            let registered = self
+                .font_ctx
+                .collection
+                .register_fonts(Blob::new(latin), None);
+            debug_assert!(!registered.is_empty(), "内嵌字体必须可注册");
+            if let Some((latin_family, _)) = registered.first() {
+                for generic in [
+                    GenericFamily::SansSerif,
+                    GenericFamily::Serif,
+                    GenericFamily::Monospace,
+                    GenericFamily::SystemUi,
+                ] {
+                    self.font_ctx
+                        .collection
+                        .append_generic_families(generic, core::iter::once(*latin_family));
+                }
             }
         }
 
-        const CJK_OTF: &[u8] = include_bytes!("../assets/NotoSansSC-Regular.otf");
-        let cjk: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(CJK_OTF);
-        let cjk_registered = self
-            .font_ctx
-            .collection
-            .register_fonts(Blob::new(cjk), None);
-        debug_assert!(!cjk_registered.is_empty(), "内嵌 CJK 字体必须可注册");
-        if let Some((family, _)) = cjk_registered.first() {
-            let key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
-            let _ = self
+        #[cfg(feature = "embedded-cjk-font")]
+        {
+            use parley::fontique::{FallbackKey, Script};
+
+            const CJK_OTF: &[u8] = include_bytes!("../assets/NotoSansSC-Regular.otf");
+            let cjk: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(CJK_OTF);
+            let cjk_registered = self
                 .font_ctx
                 .collection
-                .set_fallbacks(key, core::iter::once(*family));
+                .register_fonts(Blob::new(cjk), None);
+            debug_assert!(!cjk_registered.is_empty(), "内嵌 CJK 字体必须可注册");
+            if let Some((family, _)) = cjk_registered.first() {
+                let key = FallbackKey::new(Script::from_bytes(*b"Hani"), None);
+                let _ = self
+                    .font_ctx
+                    .collection
+                    .set_fallbacks(key, core::iter::once(*family));
+            }
         }
     }
 
@@ -225,29 +303,28 @@ impl TextEngine {
             return TextMeasurement::EMPTY;
         }
         let width_opt = available_width.or(spec.available_width);
-        let use_cache = spans.is_empty();
-        let cache_key = use_cache.then(|| TextCacheKey::from_spec(text, spec));
-        if let Some(ref key) = cache_key {
-            match width_opt {
-                None => {
-                    if let Some(m) = self.cache.unconstrained(key) {
-                        return m;
-                    }
+        let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
+        match width_opt {
+            None => {
+                if let Some(m) = self.cache.unconstrained(&cache_key) {
+                    return m;
                 }
-                Some(w) => {
-                    if let Some(m) = self.cache.constrained(key, w) {
-                        return m;
-                    }
+            }
+            Some(w) => {
+                if let Some(m) = self.cache.constrained(&cache_key, w) {
+                    return m;
                 }
             }
         }
 
         let (m, layout_to_store) = self.measure_uncached(text, spec, spans, width_opt);
-        if let Some(key) = cache_key {
-            match width_opt {
-                None => self.cache.store_unconstrained(key, m, layout_to_store),
-                Some(w) => self.cache.store_constrained(key, w, m, layout_to_store),
-            }
+        match width_opt {
+            None => self
+                .cache
+                .store_unconstrained(cache_key, m, layout_to_store),
+            Some(w) => self
+                .cache
+                .store_constrained(cache_key, w, m, layout_to_store),
         }
         m
     }
@@ -555,6 +632,207 @@ impl TextEngine {
             .collect()
     }
 
+    /// 提取多 Span 富文本的带色字形轮廓、背景高亮与下划线矩形(ADR-021)。
+    ///
+    /// 使用包含 `spans` 的 [`TextCacheKey`] 命中 O(1) 布局缓存,
+    /// 滚动长代码/富文本视图时避免重复塑形。
+    pub fn outline_styled(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> StyledOutline {
+        self.outline_styled_spec(text, &TextSpec::from(spec), spans, available_width, origin)
+    }
+
+    /// 以完整 [`TextSpec`] 提取多 Span 富文本带色字形、背景与下划线(ADR-021)。
+    pub fn outline_styled_spec(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> StyledOutline {
+        if text.is_empty() {
+            return StyledOutline::default();
+        }
+        let width_opt = available_width.or(spec.available_width);
+        let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
+        let (effective_text, layout) =
+            if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
+                (text.to_owned(), cached)
+            } else {
+                let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
+                if !truncated {
+                    self.cache.store_layout(cache_key, width_opt, lay.clone());
+                }
+                (eff, lay)
+            };
+        let scale = spec.effective_scale();
+        let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
+        let mut out = StyledOutline::default();
+
+        for line in layout.lines() {
+            let lm = line.metrics();
+            let line_top = origin.1 + lm.block_min_coord;
+            let line_height =
+                (lm.block_max_coord - lm.block_min_coord).max(spec.effective_font_size());
+            let baseline_y = origin.1 + lm.baseline;
+            // Iterate `line.runs()` rather than `line.items()`: parley splits a single shaped
+            // `Run` into multiple `GlyphRun` items when spans differ only in style/brush, so
+            // walking `run.run().clusters()` per `GlyphRun` would re-emit the entire run once
+            // per span.
+            let mut cursor_x = lm.offset + lm.inline_min_coord;
+
+            for run in line.runs() {
+                let font = run.font();
+                let Some(meta) = self.face_meta_for_font(font) else {
+                    cursor_x += run.advance();
+                    continue;
+                };
+                let Ok(mut face) = ttf_parser::Face::parse(font.data.as_ref(), font.index) else {
+                    cursor_x += run.advance();
+                    continue;
+                };
+                let size = run.font_size();
+                let parley_synth = run.synthesis();
+
+                let mut variable_weight_applied = false;
+                let mut variable_italic_applied = false;
+                if meta.is_variable {
+                    if meta.has_wght_axis
+                        && face
+                            .set_variation(Tag::from_bytes(b"wght"), f32::from(spec.weight))
+                            .is_some()
+                    {
+                        variable_weight_applied = true;
+                    }
+                    if spec.italic {
+                        let applied_ital = meta.has_ital_axis
+                            && face.set_variation(Tag::from_bytes(b"ital"), 1.0).is_some();
+                        let applied_slnt = !applied_ital
+                            && meta.has_slnt_axis
+                            && face
+                                .set_variation(Tag::from_bytes(b"slnt"), -12.0)
+                                .is_some();
+                        variable_italic_applied = applied_ital || applied_slnt;
+                    }
+                }
+
+                let base_italic_skew = if let Some(deg) = parley_synth.skew() {
+                    deg.to_radians().tan().abs().max(DEFAULT_ITALIC_SKEW * 0.5)
+                } else if spec.italic && !meta.is_italic && !variable_italic_applied {
+                    DEFAULT_ITALIC_SKEW
+                } else {
+                    0.0
+                };
+                let base_bold_offset = if parley_synth.embolden()
+                    || (spec.weight >= 600 && meta.weight < 600 && !variable_weight_applied)
+                {
+                    (size * 0.035).max(0.4)
+                } else {
+                    0.0
+                };
+
+                for cluster in run.visual_clusters() {
+                    let byte_start = cluster.text_range().start;
+                    let span = active_span_at(spans, &effective_text, byte_start);
+                    let fg_color = span.and_then(|s| s.color);
+                    let italic_skew = if base_italic_skew > 0.0 {
+                        base_italic_skew
+                    } else if span.is_some_and(|s| s.italic)
+                        && !meta.is_italic
+                        && !variable_italic_applied
+                    {
+                        DEFAULT_ITALIC_SKEW
+                    } else {
+                        0.0
+                    };
+                    let bold_offset_px = if base_bold_offset > 0.0 {
+                        base_bold_offset
+                    } else if span.is_some_and(|s| s.weight >= 600)
+                        && meta.weight < 600
+                        && !variable_weight_applied
+                    {
+                        (size * 0.035).max(0.4)
+                    } else {
+                        0.0
+                    };
+                    let synthesis = OutlineSynthesis {
+                        italic_skew,
+                        bold_offset_px,
+                        variable_weight_applied,
+                        variable_italic_applied,
+                        is_color_font: meta.is_color_font,
+                    };
+
+                    let (cluster_x, cluster_w, glyph_base_x) = if force_mono && !meta.monospaced {
+                        let cell_advance = spec.effective_font_size() * MONO_CELL_EM * scale;
+                        let units = effective_text
+                            .get(cluster.text_range())
+                            .map_or(1.0, mono_cell_units);
+                        let cell_w = units * cell_advance;
+                        let cx = cursor_x;
+                        cursor_x += cell_w;
+                        (cx, cell_w, cx + (cell_w - cluster.advance()) * 0.5)
+                    } else {
+                        let cx = cursor_x;
+                        let cw = cluster.advance();
+                        cursor_x += cw;
+                        (cx, cw, cx)
+                    };
+
+                    if let Some(bg) = span.and_then(|s| s.background) {
+                        push_merged_rect(
+                            &mut out.backgrounds,
+                            forma_kernel::Rect {
+                                x: origin.0 + cluster_x,
+                                y: line_top,
+                                width: cluster_w,
+                                height: line_height,
+                            },
+                            bg,
+                        );
+                    }
+                    if span.is_some_and(|s| s.underline) {
+                        push_merged_rect(
+                            &mut out.underlines,
+                            forma_kernel::Rect {
+                                x: origin.0 + cluster_x,
+                                y: baseline_y + 2.0,
+                                width: cluster_w,
+                                height: 1.25,
+                            },
+                            fg_color.unwrap_or(DEFAULT_UNDERLINE_RGBA),
+                        );
+                    }
+
+                    let mut gx = glyph_base_x;
+                    for glyph in cluster.glyphs() {
+                        if let Some(path) = crate::outline::glyph_path_with_synthesis(
+                            &face,
+                            glyph.id,
+                            size,
+                            origin.0 + gx + glyph.x,
+                            baseline_y + glyph.y,
+                            synthesis,
+                        ) {
+                            out.glyphs.push(StyledGlyph {
+                                path,
+                                color: fg_color,
+                            });
+                        }
+                        gx += glyph.advance;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// 以完整 [`TextSpec`] 提取带合成/可变轴元数据的字形轮廓列表(`SPEC-03-R2.2`)。
     pub fn outline_spec_meta(
         &mut self,
@@ -568,40 +846,38 @@ impl TextEngine {
             return Vec::new();
         }
         let width_opt = available_width.or(spec.available_width);
-        let use_layout_cache = spans.is_empty();
-        let cache_key = use_layout_cache.then(|| TextCacheKey::from_spec(text, spec));
-        let (effective_text, layout) = if let Some(ref key) = cache_key
-            && let Some(cached) = self.cache.layout(key, width_opt)
-        {
-            (text.to_owned(), cached)
-        } else {
-            let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
-            if let Some(key) = cache_key
-                && !truncated
-            {
-                self.cache.store_layout(key, width_opt, lay.clone());
-            }
-            (eff, lay)
-        };
+        let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
+        let (effective_text, layout) =
+            if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
+                (text.to_owned(), cached)
+            } else {
+                let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
+                if !truncated {
+                    self.cache.store_layout(cache_key, width_opt, lay.clone());
+                }
+                (eff, lay)
+            };
         let scale = spec.effective_scale();
         let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
 
         let mut outlines = Vec::new();
         for line in layout.lines() {
-            let mut mono_cursor_x = line.metrics().offset + line.metrics().inline_min_coord;
-            for item in line.items() {
-                let parley::layout::PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
-                };
-                let font = run.run().font();
+            let lm = line.metrics();
+            let baseline_y = origin.1 + lm.baseline;
+            // Iterate `line.runs()` so each shaped run is emitted once even when spans split styles.
+            let mut cursor_x = lm.offset + lm.inline_min_coord;
+            for run in line.runs() {
+                let font = run.font();
                 let Some(meta) = self.face_meta_for_font(font) else {
+                    cursor_x += run.advance();
                     continue;
                 };
                 let Ok(mut face) = ttf_parser::Face::parse(font.data.as_ref(), font.index) else {
+                    cursor_x += run.advance();
                     continue;
                 };
-                let size = run.run().font_size();
-                let parley_synth = run.run().synthesis();
+                let size = run.font_size();
+                let parley_synth = run.synthesis();
 
                 let mut variable_weight_applied = false;
                 let mut variable_italic_applied = false;
@@ -651,14 +927,13 @@ impl TextEngine {
 
                 if force_mono && !meta.monospaced {
                     let cell_advance = spec.effective_font_size() * MONO_CELL_EM * scale;
-                    let baseline_y = origin.1 + line.metrics().baseline;
-                    for cluster in run.run().clusters() {
+                    for cluster in run.visual_clusters() {
                         let units = effective_text
                             .get(cluster.text_range())
                             .map_or(1.0, mono_cell_units);
                         let cell_w = units * cell_advance;
                         let center_dx = (cell_w - cluster.advance()) * 0.5;
-                        let mut gx = mono_cursor_x + center_dx;
+                        let mut gx = cursor_x + center_dx;
                         for glyph in cluster.glyphs() {
                             if let Some(path) = crate::outline::glyph_path_with_synthesis(
                                 &face,
@@ -672,22 +947,26 @@ impl TextEngine {
                             }
                             gx += glyph.advance;
                         }
-                        mono_cursor_x += cell_w;
+                        cursor_x += cell_w;
                     }
                 } else {
-                    for glyph in run.positioned_glyphs() {
-                        if let Some(path) = crate::outline::glyph_path_with_synthesis(
-                            &face,
-                            glyph.id,
-                            size,
-                            origin.0 + glyph.x,
-                            origin.1 + glyph.y,
-                            synthesis,
-                        ) {
-                            outlines.push(GlyphOutline { path, synthesis });
+                    for cluster in run.visual_clusters() {
+                        let mut gx = cursor_x;
+                        for glyph in cluster.glyphs() {
+                            if let Some(path) = crate::outline::glyph_path_with_synthesis(
+                                &face,
+                                glyph.id,
+                                size,
+                                origin.0 + gx + glyph.x,
+                                baseline_y + glyph.y,
+                                synthesis,
+                            ) {
+                                outlines.push(GlyphOutline { path, synthesis });
+                            }
+                            gx += glyph.advance;
                         }
+                        cursor_x += cluster.advance();
                     }
-                    mono_cursor_x += run.run().advance();
                 }
             }
         }
@@ -1025,6 +1304,154 @@ mod tests {
     }
 
     #[test]
+    fn outline_styled_propagates_colors_backgrounds_underlines_and_caches() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let text = "fn 中文()";
+        let fn_color = [86, 156, 214, 255];
+        let bg_color = [234, 179, 8, 96];
+        let cjk_color = [206, 145, 120, 255];
+        let cjk_start = text.find("中文").unwrap() as u32;
+        let cjk_end = cjk_start + "中文".len() as u32;
+        let spans = [
+            TextSpanSpec {
+                start: 0,
+                end: 2,
+                weight: 700,
+                size: spec.font_size,
+                color: Some(fn_color),
+                italic: false,
+                underline: true,
+                background: Some(bg_color),
+            },
+            TextSpanSpec {
+                start: cjk_start,
+                end: cjk_end,
+                weight: 400,
+                size: spec.font_size,
+                color: Some(cjk_color),
+                italic: true,
+                underline: false,
+                background: None,
+            },
+        ];
+        let out = e.outline_styled(text, &spec, &spans, Some(400.0), (10.0, 20.0));
+        assert!(!out.glyphs.is_empty());
+        assert!(out.glyphs.iter().any(|g| g.color == Some(fn_color)));
+        assert!(out.glyphs.iter().any(|g| g.color == Some(cjk_color)));
+        assert_eq!(out.backgrounds.len(), 1);
+        assert_eq!(out.backgrounds[0].1, bg_color);
+        assert_eq!(out.underlines.len(), 1);
+        assert_eq!(out.underlines[0].1, fn_color);
+        assert!((out.underlines[0].0.height - 1.25).abs() < 0.01);
+        // Second call hits the layout cache and yields identical styled output.
+        let out2 = e.outline_styled(text, &spec, &spans, Some(400.0), (10.0, 20.0));
+        assert_eq!(out.glyphs.len(), out2.glyphs.len());
+        assert_eq!(out.backgrounds, out2.backgrounds);
+        assert_eq!(out.underlines, out2.underlines);
+    }
+
+    #[test]
+    fn outline_styled_does_not_duplicate_glyphs_across_same_font_color_spans() {
+        let mut e = engine();
+        let spec = TextStyleSpec::body();
+        let line = "pub struct SpanSummary<'a> {";
+        let kw_blue = [86, 156, 214, 255];
+        let type_teal = [78, 201, 176, 255];
+        let punct_gray = [212, 212, 212, 255];
+        let lifetime_orange = [206, 145, 120, 255];
+        let brace_gold = [255, 215, 0, 255];
+        let find_bg = [234, 179, 8, 96];
+
+        let span = |needle: &str, color: [u8; 4], underline: bool, bg: Option<[u8; 4]>| {
+            let start = line.find(needle).unwrap() as u32;
+            let end = start + needle.len() as u32;
+            TextSpanSpec {
+                start,
+                end,
+                weight: 400,
+                size: spec.font_size,
+                color: Some(color),
+                italic: false,
+                underline,
+                background: bg,
+            }
+        };
+
+        let spans = [
+            span("pub", kw_blue, false, None),
+            span("struct", kw_blue, false, None),
+            span("SpanSummary", type_teal, true, Some(find_bg)),
+            span("<", punct_gray, false, None),
+            span("'a", lifetime_orange, false, None),
+            span(">", punct_gray, false, None),
+            span("{", brace_gold, false, None),
+        ];
+
+        let plain = e.outline(line, &spec, Some(600.0), (12.0, 24.0));
+        let styled = e.outline_styled(line, &spec, &spans, Some(600.0), (12.0, 24.0));
+
+        assert_eq!(
+            styled.glyphs.len(),
+            plain.len(),
+            "styled glyph count ({}) must match plain single-span count ({}) — zero duplicated glyphs",
+            styled.glyphs.len(),
+            plain.len()
+        );
+
+        let distinct_colors: std::collections::HashSet<[u8; 4]> =
+            styled.glyphs.iter().filter_map(|g| g.color).collect();
+        assert!(
+            distinct_colors.len() >= 5,
+            "expected at least 5 distinct glyph colors, got {distinct_colors:?}"
+        );
+
+        // Background and underline must cover only "SpanSummary", not duplicate across the line.
+        let total_w = e.measure(line, &spec, Some(600.0)).width;
+        assert_eq!(
+            styled.backgrounds.len(),
+            1,
+            "single contiguous background rect expected"
+        );
+        assert_eq!(
+            styled.underlines.len(),
+            1,
+            "single contiguous underline rect expected"
+        );
+        let bg = styled.backgrounds[0].0;
+        let ul = styled.underlines[0].0;
+        assert_eq!(styled.backgrounds[0].1, find_bg);
+        assert_eq!(styled.underlines[0].1, type_teal);
+        assert!(
+            bg.x > 12.0,
+            "background must start after 'pub struct ', got x={}",
+            bg.x
+        );
+        assert!(
+            bg.width < total_w * 0.75,
+            "background width {} must cover only 'SpanSummary', not full line {}",
+            bg.width,
+            total_w
+        );
+        assert!(
+            (ul.x - bg.x).abs() < 0.01 && (ul.width - bg.width).abs() < 0.01,
+            "underline {ul:?} must align with background {bg:?}"
+        );
+
+        // Also ensure outline_spec_meta under Monospace fallback does not duplicate across spans.
+        let mono_spec = TextSpec::from(&spec).with_family(FontFamily::Monospace);
+        let mono_plain = e.outline_spec_meta(line, &mono_spec, &[], Some(600.0), (12.0, 24.0));
+        let mono_styled = e.outline_spec_meta(line, &mono_spec, &spans, Some(600.0), (12.0, 24.0));
+        assert_eq!(
+            mono_styled.len(),
+            mono_plain.len(),
+            "outline_spec_meta mono glyph count ({}) must match plain count ({})",
+            mono_styled.len(),
+            mono_plain.len()
+        );
+    }
+
+    #[test]
     fn cjk_text_measures_with_embedded_fallback_font() {
         let mut e = engine();
         let spec = TextStyleSpec::body();
@@ -1148,13 +1575,19 @@ mod tests {
             reg_out[0].path.commands, bld_out[0].path.commands,
             "Bold 轮廓应不同于 Regular"
         );
-        assert!(
-            ita_out[0].synthesis.italic_skew > 0.0 || ita_out[0].synthesis.variable_italic_applied
-        );
-        assert!(
-            bld_out[0].synthesis.bold_offset_px > 0.0
-                || bld_out[0].synthesis.variable_weight_applied
-        );
+        // When embedded Noto Sans Regular is absent, system fonts may supply true italic/bold faces
+        // rather than triggering synthetic skew/embolden or variable-axis overrides.
+        #[cfg(feature = "embedded-latin-font")]
+        {
+            assert!(
+                ita_out[0].synthesis.italic_skew > 0.0
+                    || ita_out[0].synthesis.variable_italic_applied
+            );
+            assert!(
+                bld_out[0].synthesis.bold_offset_px > 0.0
+                    || bld_out[0].synthesis.variable_weight_applied
+            );
+        }
 
         // 4. Over-wide text with TextOverflow::Ellipsis truncates cleanly with '…'.
         let ellipsis_spec = TextSpec::body()

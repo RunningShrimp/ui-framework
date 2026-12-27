@@ -63,6 +63,10 @@ pub(crate) fn migrate_spans(
                     end,
                     weight: span.weight,
                     size: span.size,
+                    color: span.color,
+                    italic: span.italic,
+                    underline: span.underline,
+                    background: span.background,
                 });
             }
             continue;
@@ -79,6 +83,10 @@ pub(crate) fn migrate_spans(
                 end: right as u32,
                 weight: span.weight,
                 size: span.size,
+                color: span.color,
+                italic: span.italic,
+                underline: span.underline,
+                background: span.background,
             });
         }
     }
@@ -108,6 +116,12 @@ pub(crate) struct TextEditorService {
     pub(crate) composition: BTreeMap<NodeId, CompositionState>,
     /// 文本节点字形轮廓缓存(节点 → 世界坐标路径)。
     pub(crate) glyphs: BTreeMap<NodeId, Vec<Path>>,
+    /// 富文本字形前景色覆盖(与 `glyphs` 等长;仅含 Span 颜色的节点存在)。
+    pub(crate) glyph_colors: BTreeMap<NodeId, Vec<Option<[u8; 4]>>>,
+    /// 富文本 Span 背景高亮矩形(节点 → 世界坐标矩形与 RGBA8)。
+    pub(crate) text_backgrounds: BTreeMap<NodeId, Vec<(Rect, [u8; 4])>>,
+    /// 富文本 Span 下划线矩形(节点 → 世界坐标矩形与 RGBA8)。
+    pub(crate) text_underlines: BTreeMap<NodeId, Vec<(Rect, [u8; 4])>>,
 }
 
 impl TextEditorService {
@@ -127,6 +141,9 @@ impl TextEditorService {
         self.last_edit.remove(&node);
         self.composition.remove(&node);
         self.glyphs.remove(&node);
+        self.glyph_colors.remove(&node);
+        self.text_backgrounds.remove(&node);
+        self.text_underlines.remove(&node);
     }
 
     /// 文本内容变更时将光标/选区对齐新 UTF-8 边界,清理过期预编辑与合并锚点。

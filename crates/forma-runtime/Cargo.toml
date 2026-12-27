@@ -7,9 +7,13 @@ description = "FormaUI runtime orchestrator (ADR-018): 合并帧循环总编与�
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["cjk-segmentation"]
+default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # 透传 forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-text/cjk-segmentation"]
+# 透传 forma-text 的内嵌 Noto Sans 拉丁字体(~607 KiB)。
+embedded-latin-font = ["forma-text/embedded-latin-font"]
+# 透传 forma-text 的内嵌 Noto Sans SC 中日韩回退字体(~1.74 MiB)。
+embedded-cjk-font = ["forma-text/embedded-cjk-font"]
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }

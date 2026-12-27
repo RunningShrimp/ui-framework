@@ -1,4 +1,4 @@
-//! `forma-cli`: lean 6-command developer & agent CLI (`SPEC-01-R3`).
+//! `forma-cli`: lean 7-command developer & agent CLI (`SPEC-01-R3`).
 //!
 //! Table-driven dispatch with deterministic exit codes `0..6`.
 
@@ -8,6 +8,7 @@ pub mod bench;
 pub mod capture;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod size_report;
 
 use std::path::PathBuf;
 
@@ -94,9 +95,14 @@ const COMMANDS: &[CommandSpec] = &[
         summary: "arch-lint    Validate cargo metadata deps, cycles, and unsafe rules (--json)",
         handler: cmd_arch_lint,
     },
+    CommandSpec {
+        name: "size-report",
+        summary: "size-report  Report binary & embedded font sizes vs budgets (--path, --repo, --json)",
+        handler: cmd_size_report,
+    },
 ];
 
-/// Render `--help` listing the 6 supported commands and exit codes.
+/// Render `--help` listing the supported commands and exit codes.
 #[must_use]
 pub fn help_text() -> String {
     let mut out = String::from("Usage: forma <command> [options]\n\nCommands:\n");
@@ -321,6 +327,39 @@ fn cmd_arch_lint(args: &[String]) -> Result<(String, i32), CliError> {
     Ok((text, code))
 }
 
+fn cmd_size_report(args: &[String]) -> Result<(String, i32), CliError> {
+    let mut cfg = size_report::SizeReportConfig {
+        path: None,
+        repo_root: PathBuf::from("."),
+        json: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--path" => cfg.path = Some(PathBuf::from(next_val(args, &mut i, "--path")?)),
+            "--repo" => cfg.repo_root = PathBuf::from(next_val(args, &mut i, "--repo")?),
+            "--json" => cfg.json = true,
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown size-report flag `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    let report =
+        size_report::run_size_report(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let text = if cfg.json {
+        format!(
+            "{}\n",
+            size_report::render_json(&report).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
+        )
+    } else {
+        size_report::render_text(&report)
+    };
+    Ok((text, EXIT_OK))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -337,6 +376,7 @@ mod tests {
             "capture",
             "bench",
             "arch-lint",
+            "size-report",
         ] {
             assert!(help.contains(cmd), "help missing `{cmd}`:\n{help}");
         }

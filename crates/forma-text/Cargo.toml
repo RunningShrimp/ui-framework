@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["cjk-segmentation"]
+default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # CJK 词典分词(ICU4X complex scripts):宿主/桌面默认开启;
 # wasm 构建可经 forma-engine 关闭该特性,省 ~3MB 体积(行内折行退化为逐字符断行)。
 cjk-segmentation = ["parley/complex-scripts"]
+# 内嵌 Noto Sans 拉丁字体(~607 KiB,assets/NotoSans-Regular.ttf);关闭后回退至系统/动态字体。
+embedded-latin-font = []
+# 内嵌 Noto Sans SC 中日韩回退字体(~1.74 MiB,assets/NotoSansSC-Regular.otf);关闭后回退至系统/动态字体。
+embedded-cjk-font = []
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }

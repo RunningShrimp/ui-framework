@@ -23,6 +23,7 @@ pub mod platform;
 pub mod primitives;
 pub mod registry;
 pub mod resolution;
+pub mod responsive;
 pub mod scroll;
 pub mod state;
 pub mod style;
@@ -56,6 +57,10 @@ pub use resolution::{
     FillBinding, SCRIM_ALPHA_CEILING, backdrop_for_material, fill_role_of_literal,
     ink_role_of_literal, material_tier, resolve_material, resolve_tokens, resolve_tokens_from,
     scrim_alpha_for, scrim_alpha_from_stats, tokens_to_resolved,
+};
+pub use responsive::{
+    AspectCategory, ContainerSizeClass, FluidScale, HeightSizeClass, Orientation, ResponsiveValue,
+    ViewportMetrics,
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{

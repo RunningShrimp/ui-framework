@@ -2192,12 +2192,7 @@ fn rich_editable(
 }
 
 fn span(start: u32, end: u32) -> forma_layout::LeafSpan {
-    forma_layout::LeafSpan {
-        start,
-        end,
-        weight: 700,
-        size: 14.0,
-    }
+    forma_layout::LeafSpan::plain(start, end, 700, 14.0)
 }
 
 #[test]
@@ -2210,6 +2205,56 @@ fn insert_before_span_shifts_offsets() {
     assert_eq!(leaf.content, "Xhello world");
     assert_eq!(leaf.spans.len(), 1);
     assert_eq!((leaf.spans[0].start, leaf.spans[0].end), (7, 12));
+}
+
+#[test]
+fn rich_span_emits_background_colored_glyphs_and_underline_in_order() {
+    let mut engine = FrameEngine::new(Size {
+        width: 480.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append).unwrap();
+    engine.set_color(text, [20, 20, 20, 255]);
+    let fg = [86, 156, 214, 255];
+    let bg = [234, 179, 8, 96];
+    let spans = vec![forma_layout::LeafSpan::styled(
+        0,
+        2,
+        700,
+        14.0,
+        Some(fg),
+        false,
+        true,
+        Some(bg),
+    )];
+    engine.set_leaf_rich_text(text, "fn main", 14.0, 400, None, spans);
+    engine.tick(&ReactiveGraph::new(), root).unwrap();
+    let frame = engine.record_scene(root).unwrap();
+    let bg_pos = frame
+        .items
+        .iter()
+        .position(|it| matches!(it, SceneItem::Rect { rgba, .. } if rgba == &bg))
+        .expect("background highlight rect emitted");
+    let fg_pos = frame
+        .items
+        .iter()
+        .position(|it| matches!(it, SceneItem::Path { rgba, .. } if rgba == &fg))
+        .expect("colored glyph path emitted");
+    let ul_pos = frame
+        .items
+        .iter()
+        .rposition(|it| matches!(it, SceneItem::Rect { rect, rgba, .. } if rgba == &fg && (rect.height - 1.25).abs() < 0.01))
+        .expect("underline rect emitted");
+    assert!(
+        bg_pos < fg_pos && fg_pos < ul_pos,
+        "draw order: bg -> glyphs -> underline"
+    );
+    engine.unmount_subtree(text).unwrap();
+    assert!(!engine.editor.glyph_colors.contains_key(&text));
+    assert!(!engine.editor.text_backgrounds.contains_key(&text));
+    assert!(!engine.editor.text_underlines.contains_key(&text));
 }
 
 #[test]
@@ -3124,12 +3169,7 @@ fn line_height_only_change_triggers_relayout() {
 
 /// 首组 `HHHH` 的粗体 span(字节区间 [0, 4))。
 fn rich_span() -> forma_layout::LeafSpan {
-    forma_layout::LeafSpan {
-        start: 0,
-        end: 4,
-        weight: 700,
-        size: 14.0,
-    }
+    forma_layout::LeafSpan::plain(0, 4, 700, 14.0)
 }
 
 /// 60px 宽的富文本叶子:`HHHH HHHH HHHH HHHH` 折成 4 行,首组为粗体 span。

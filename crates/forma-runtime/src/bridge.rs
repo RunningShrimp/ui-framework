@@ -123,7 +123,10 @@ pub(crate) fn text_spans_at_scale(leaf: &LeafText, text_scale: f32) -> Vec<TextS
             end: s.end,
             weight: s.weight,
             size: s.size * scale,
-            ..TextSpanSpec::default()
+            color: s.color,
+            italic: s.italic,
+            underline: s.underline,
+            background: s.background,
         })
         .collect()
 }
@@ -273,12 +276,8 @@ mod tests {
     fn text_scale_scales_font_line_height_and_spans_together() {
         let mut item = leaf("x", 14.0, 400);
         item.line_height_px = Some(20.0);
-        item.spans.push(forma_layout::LeafSpan {
-            start: 0,
-            end: 1,
-            weight: 700,
-            size: 28.0,
-        });
+        item.spans
+            .push(forma_layout::LeafSpan::plain(0, 1, 700, 28.0));
         let spec = text_style_at_scale(&item, 1.5);
         assert_eq!(spec.font_size, 21.0);
         assert_eq!(spec.line_height_px, Some(30.0));

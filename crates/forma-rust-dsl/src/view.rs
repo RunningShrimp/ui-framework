@@ -573,6 +573,27 @@ impl TextKind {
     }
 }
 
+/// 富文本 Span 覆盖(字节闭开区间,支持字重/字号/前景色/斜体/下划线/背景高亮)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RichSpan {
+    /// 起点字节偏移。
+    pub start: u32,
+    /// 终点字节偏移(不含)。
+    pub end: u32,
+    /// 覆盖字重(100–900)。
+    pub weight: u16,
+    /// 覆盖字号(px)。
+    pub size: f32,
+    /// 可选前景色(RGBA8)。
+    pub color: Option<[u8; 4]>,
+    /// 是否斜体。
+    pub italic: bool,
+    /// 是否下划线。
+    pub underline: bool,
+    /// 可选背景高亮色(RGBA8)。
+    pub background: Option<[u8; 4]>,
+}
+
 /// 文本叶子。
 #[derive(Clone, Debug)]
 pub struct Text {
@@ -586,6 +607,8 @@ pub struct Text {
     pub color: Option<[u8; 4]>,
     /// 显式语义文字色角色(`SPEC-03-R3.6`)。
     pub color_role: Option<ColorRole>,
+    /// 可选富文本 Span 列表(空 = 单一基础样式)。
+    pub spans: Vec<RichSpan>,
 }
 
 impl Text {
@@ -598,6 +621,7 @@ impl Text {
             content: content.into(),
             color: None,
             color_role: None,
+            spans: Vec::new(),
         }
     }
 
@@ -630,6 +654,13 @@ impl Text {
     #[must_use]
     pub fn color_role(mut self, role: ColorRole) -> Self {
         self.color_role = Some(role);
+        self
+    }
+
+    /// 设置富文本 Span 覆盖列表(用于语法高亮、搜索高亮、诊断下划线等)。
+    #[must_use]
+    pub fn spans(mut self, spans: Vec<RichSpan>) -> Self {
+        self.spans = spans;
         self
     }
 

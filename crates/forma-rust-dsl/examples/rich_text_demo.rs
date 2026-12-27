@@ -70,12 +70,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         14.0,
         400,
         None,
-        vec![LeafSpan {
+        vec![LeafSpan::plain(
             start,
-            end: start + needle.len() as u32,
-            weight: 700,
-            size: 28.0,
-        }],
+            start + needle.len() as u32,
+            700,
+            28.0,
+        )],
     );
     engine.set_color(mixed, [24, 24, 27, 255]);
 

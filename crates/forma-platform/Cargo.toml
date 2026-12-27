@@ -9,7 +9,7 @@ description = "FormaUI 统一跨平台壳层后端(ADR-018):合并 macOS/Win32/L
 crate-type = ["rlib"]
 
 [features]
-default = ["cpu", "cjk-segmentation"]
+default = ["cpu", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
 # CPU 位图呈现(默认);gpu 开启 ADR-011 M5d 窗口 GPU 呈现代理。
 cpu = ["dep:forma-render"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
@@ -19,6 +19,10 @@ gtk = ["gtk-ffi"]
 fbdev = []
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
+# 透传 forma-runtime/forma-text 的内嵌 Noto Sans 拉丁字体(~607 KiB)。
+embedded-latin-font = ["forma-runtime/embedded-latin-font"]
+# 透传 forma-runtime/forma-text 的内嵌 Noto Sans SC 中日韩回退字体(~1.74 MiB)。
+embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }

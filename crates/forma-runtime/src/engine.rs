@@ -2011,6 +2011,9 @@ impl FrameEngine {
     /// 刷新文本节点字形、选区与光标矩形(读取单一 `GeometryIndex`,仅在非复用帧调用)。
     fn refresh_glyphs(&mut self) {
         self.editor.glyphs.clear();
+        self.editor.glyph_colors.clear();
+        self.editor.text_backgrounds.clear();
+        self.editor.text_underlines.clear();
         self.editor.selection_rects.clear();
         self.editor.caret_rects.clear();
         let text_scale = self.visual.adaptive_env.text_scale;
@@ -2027,15 +2030,43 @@ impl FrameEngine {
             let available = geom.content_width;
             let spec = text_style_at_scale(leaf, text_scale);
             let span_specs = text_spans_at_scale(leaf, text_scale);
-            let paths = if leaf.spans.is_empty() {
-                self.text
-                    .outline(&leaf.content, &spec, Some(available), (x, y))
+            if leaf.spans.is_empty() {
+                let paths = self
+                    .text
+                    .outline(&leaf.content, &spec, Some(available), (x, y));
+                if !paths.is_empty() {
+                    self.editor.glyphs.insert(node, paths);
+                }
             } else {
-                self.text
-                    .outline_rich(&leaf.content, &spec, &span_specs, Some(available), (x, y))
-            };
-            if !paths.is_empty() {
-                self.editor.glyphs.insert(node, paths);
+                let styled = self.text.outline_styled(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    (x, y),
+                );
+                let mut paths = Vec::with_capacity(styled.glyphs.len());
+                let mut colors = Vec::with_capacity(styled.glyphs.len());
+                let mut has_custom_color = false;
+                for g in styled.glyphs {
+                    has_custom_color |= g.color.is_some();
+                    paths.push(g.path);
+                    colors.push(g.color);
+                }
+                if !paths.is_empty() {
+                    self.editor.glyphs.insert(node, paths);
+                    if has_custom_color {
+                        self.editor.glyph_colors.insert(node, colors);
+                    }
+                }
+                if !styled.backgrounds.is_empty() {
+                    self.editor
+                        .text_backgrounds
+                        .insert(node, styled.backgrounds);
+                }
+                if !styled.underlines.is_empty() {
+                    self.editor.text_underlines.insert(node, styled.underlines);
+                }
             }
             if let Some(&(sel_start, sel_end)) = self.editor.selection.get(&node) {
                 let rects = self.text.selection_rects(
@@ -2640,13 +2671,41 @@ impl FrameEngine {
                 clip,
             );
         }
+        if let Some(bgs) = self.editor.text_backgrounds.get(&node) {
+            for (rect, rgba) in bgs {
+                if rgba[3] > 0 {
+                    items.push(SceneItem::Rect {
+                        rect: *rect,
+                        rgba: with_alpha(*rgba, node_alpha),
+                        clip,
+                    });
+                }
+            }
+        }
         if let Some(paths) = glyph_paths {
-            let rgba = self.visual.ink_color(node);
-            if rgba[3] > 0 {
-                for path in paths {
+            let default_rgba = self.visual.ink_color(node);
+            let colors = self.editor.glyph_colors.get(&node);
+            for (idx, path) in paths.iter().enumerate() {
+                let rgba = colors
+                    .and_then(|c| c.get(idx))
+                    .copied()
+                    .flatten()
+                    .unwrap_or(default_rgba);
+                if rgba[3] > 0 {
                     items.push(SceneItem::Path {
                         path: path.clone(),
                         rgba: with_alpha(rgba, node_alpha),
+                        clip,
+                    });
+                }
+            }
+        }
+        if let Some(lines) = self.editor.text_underlines.get(&node) {
+            for (rect, rgba) in lines {
+                if rgba[3] > 0 {
+                    items.push(SceneItem::Rect {
+                        rect: *rect,
+                        rgba: with_alpha(*rgba, node_alpha),
                         clip,
                     });
                 }

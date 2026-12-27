@@ -40,6 +40,56 @@ pub struct LeafSpan {
     pub weight: u16,
     /// 覆盖字号(px)。
     pub size: f32,
+    /// 可选前景色(RGBA8,ADR-021)。
+    pub color: Option<[u8; 4]>,
+    /// 是否斜体(ADR-021)。
+    pub italic: bool,
+    /// 是否带下划线(ADR-021)。
+    pub underline: bool,
+    /// 可选文本背景高亮色(RGBA8,ADR-021)。
+    pub background: Option<[u8; 4]>,
+}
+
+impl LeafSpan {
+    /// 构造仅覆盖字重与字号的普通富文本 span。
+    #[must_use]
+    pub const fn plain(start: u32, end: u32, weight: u16, size: f32) -> Self {
+        Self {
+            start,
+            end,
+            weight,
+            size,
+            color: None,
+            italic: false,
+            underline: false,
+            background: None,
+        }
+    }
+
+    /// 构造完整样式覆盖 span(前景色/斜体/下划线/背景高亮)。
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn styled(
+        start: u32,
+        end: u32,
+        weight: u16,
+        size: f32,
+        color: Option<[u8; 4]>,
+        italic: bool,
+        underline: bool,
+        background: Option<[u8; 4]>,
+    ) -> Self {
+        Self {
+            start,
+            end,
+            weight,
+            size,
+            color,
+            italic,
+            underline,
+            background,
+        }
+    }
 }
 
 /// 调度层注入的叶子文本桥:内容查询 + 测量,两步分离。

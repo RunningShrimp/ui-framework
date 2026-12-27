@@ -304,6 +304,34 @@ fn canonical_f32_bits(value: f32) -> u32 {
     }
 }
 
+/// 完整值相等的富文本 span 缓存键项(零哈希碰撞,ADR-021)。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TextSpanKey {
+    start: u32,
+    end: u32,
+    weight: u16,
+    size_bits: u32,
+    color: Option<[u8; 4]>,
+    italic: bool,
+    underline: bool,
+    background: Option<[u8; 4]>,
+}
+
+impl From<&TextSpanSpec> for TextSpanKey {
+    fn from(span: &TextSpanSpec) -> Self {
+        Self {
+            start: span.start,
+            end: span.end,
+            weight: span.weight,
+            size_bits: canonical_f32_bits(span.size),
+            color: span.color,
+            italic: span.italic,
+            underline: span.underline,
+            background: span.background,
+        }
+    }
+}
+
 /// 完整值相等的 O(1) LRU 文本缓存键(`SPEC-03-R2.1`)。
 ///
 /// 直接持有文本与全部样式字段(零 64-bit 裸哈希碰撞风险)。
@@ -320,11 +348,51 @@ pub struct TextCacheKey {
     max_lines: Option<usize>,
     overflow: TextOverflow,
     scale_factor_bits: u32,
+    spans_hash: u64,
+    spans: Vec<TextSpanKey>,
 }
 
 impl TextCacheKey {
     /// 从文本与 [`TextSpec`] 构造完整值相等缓存键。
     pub fn from_spec(text: &str, spec: &TextSpec) -> Self {
+        Self::from_spec_with_spans(text, spec, &[])
+    }
+
+    /// 从文本、[`TextSpec`] 与富文本 span 切片构造完整值相等缓存键(ADR-021)。
+    ///
+    /// `spans` 为空时零堆分配;非空时确定性计算 `spans_hash` 并保留精确值比较。
+    pub fn from_spec_with_spans(text: &str, spec: &TextSpec, spans: &[TextSpanSpec]) -> Self {
+        let (spans_hash, span_keys) = if spans.is_empty() {
+            (0, Vec::new())
+        } else {
+            let mut h = Fnv1a::new();
+            let mut keys = Vec::with_capacity(spans.len());
+            for span in spans {
+                let k = TextSpanKey::from(span);
+                h.write_u32(k.start);
+                h.write_u32(k.end);
+                h.write_u32(u32::from(k.weight));
+                h.write_u32(k.size_bits);
+                match k.color {
+                    Some(c) => {
+                        h.write_u8(1);
+                        h.write(&c);
+                    }
+                    None => h.write_u8(0),
+                }
+                h.write_u8(u8::from(k.italic));
+                h.write_u8(u8::from(k.underline));
+                match k.background {
+                    Some(b) => {
+                        h.write_u8(1);
+                        h.write(&b);
+                    }
+                    None => h.write_u8(0),
+                }
+                keys.push(k);
+            }
+            (h.finish(), keys)
+        };
         Self {
             text: text.to_owned(),
             font_family: spec.font_family.clone(),
@@ -337,6 +405,8 @@ impl TextCacheKey {
             max_lines: spec.max_lines,
             overflow: spec.overflow,
             scale_factor_bits: canonical_f32_bits(spec.effective_scale()),
+            spans_hash,
+            spans: span_keys,
         }
     }
 

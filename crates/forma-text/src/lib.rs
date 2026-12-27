@@ -13,6 +13,9 @@
 pub mod cache;
 pub mod editing;
 pub mod engine;
+pub mod highlight;
+pub mod highlight_langs;
+mod highlight_lex;
 pub mod outline;
 pub mod spec;
 
@@ -21,7 +24,12 @@ pub use editing::{
     caret_rect_for_empty, line_down, line_up, next_grapheme_boundary, point_to_caret,
     prev_grapheme_boundary, word_boundaries,
 };
-pub use engine::TextEngine;
+pub use engine::{StyledGlyph, StyledOutline, TextEngine};
+pub use highlight::{
+    DiagnosticRange, DiagnosticSeverity, IncrementalHighlighter, LexerState, TokenSpan,
+    find_matching_bracket, find_matching_bracket_for_lang,
+};
+pub use highlight_langs::{HighlightLang, SyntaxTheme, TokenKind, TokenStyle};
 pub use outline::{
     DEFAULT_ITALIC_SKEW, FontFaceMeta, GlyphOutline, OutlineSynthesis, glyph_path,
     glyph_path_with_synthesis, path_is_finite,

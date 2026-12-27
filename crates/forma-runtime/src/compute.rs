@@ -1,0 +1,731 @@
+//! UI / 计算分离运行时(`ComputePool` + `ComputeBridge`)。
+//!
+//! 契约:工作线程仅执行纯计算并投递 [`ComputeEvent`],经 [`AsyncSignal`] 唤醒 UI 线程;
+//! [`ComputeBridge::drain_budgeted`] **必须在 UI 线程调用**(P0/P1 阶段,P3 布局前),
+//! 严禁从工作线程直接变更 `FrameEngine` 或响应式 `Signal`。
+
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use forma_kernel::FormaError;
+
+use crate::reactor::AsyncSignal;
+
+/// 计算任务优先级(数值越大越优先调度)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TaskPriority {
+    /// 低优先级后台任务。
+    Background = 0,
+    /// 普通任务。
+    Normal = 1,
+    /// 交互关键路径任务(最高优先级)。
+    Interactive = 2,
+}
+
+/// 计算任务唯一标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JobId(pub u64);
+
+/// 协作式取消令牌(`Clone`,无锁原子标志)。
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// 创建未取消的令牌。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// 请求取消关联任务。
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    /// 查询是否已被请求取消。
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// 已提交任务的句柄(含代际号与取消令牌)。
+#[derive(Clone, Debug)]
+pub struct JobHandle {
+    /// 任务唯一标识。
+    pub id: JobId,
+    /// 任务所属代际号。
+    pub epoch: u64,
+    /// 协作式取消令牌。
+    pub token: CancellationToken,
+}
+
+impl JobHandle {
+    /// 请求取消该任务。
+    pub fn cancel(&self) {
+        self.token.cancel();
+    }
+}
+
+/// 从计算线程发回 UI 线程的事件信封。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComputeEvent<T> {
+    /// 进度报告。
+    Progress {
+        /// 任务 ID。
+        id: JobId,
+        /// 任务代际。
+        epoch: u64,
+        /// 进度百分比(0..=100)。
+        percent: u8,
+        /// 可读进度说明。
+        message: String,
+    },
+    /// 任务正常完成。
+    Completed {
+        /// 任务 ID。
+        id: JobId,
+        /// 任务代际。
+        epoch: u64,
+        /// 计算结果。
+        value: T,
+    },
+    /// 任务已取消(排队期跳过或执行中退出)。
+    Cancelled {
+        /// 任务 ID。
+        id: JobId,
+        /// 任务代际。
+        epoch: u64,
+    },
+}
+
+impl<T> ComputeEvent<T> {
+    /// 返回事件所属任务 ID。
+    #[must_use]
+    pub const fn id(&self) -> JobId {
+        match self {
+            Self::Progress { id, .. } | Self::Completed { id, .. } | Self::Cancelled { id, .. } => {
+                *id
+            }
+        }
+    }
+    /// 返回事件所属代际号。
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        match self {
+            Self::Progress { epoch, .. }
+            | Self::Completed { epoch, .. }
+            | Self::Cancelled { epoch, .. } => *epoch,
+        }
+    }
+}
+
+/// [`ComputeBridge::drain_budgeted`] 单帧提交报告。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitReport {
+    /// 本帧已提交的新鲜事件数。
+    pub committed: usize,
+    /// 因代际过期被丢弃的旧事件数。
+    pub dropped_stale: usize,
+    /// 因预算耗尽顺延到下一帧的事件数。
+    pub deferred: usize,
+    /// 本次排空耗时(纳秒)。
+    pub elapsed_ns: u64,
+}
+
+type CancelHook = Box<dyn FnOnce() + Send + 'static>;
+type JobTask = Box<dyn FnOnce(&CancellationToken) + Send + 'static>;
+
+struct QueuedJob {
+    token: CancellationToken,
+    run: JobTask,
+    on_cancel: Option<CancelHook>,
+}
+
+#[derive(Default)]
+struct PoolQueues {
+    interactive: VecDeque<QueuedJob>,
+    normal: VecDeque<QueuedJob>,
+    background: VecDeque<QueuedJob>,
+    shutdown: bool,
+}
+
+impl PoolQueues {
+    fn len(&self) -> usize {
+        self.interactive.len() + self.normal.len() + self.background.len()
+    }
+    fn pop_highest(&mut self) -> Option<QueuedJob> {
+        self.interactive
+            .pop_front()
+            .or_else(|| self.normal.pop_front())
+            .or_else(|| self.background.pop_front())
+    }
+}
+
+struct PoolShared {
+    queues: Mutex<PoolQueues>,
+    cond: Condvar,
+}
+
+fn lock_unpoison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 有界三级优先级计算线程池。
+///
+/// 队列满时通过 [`FormaError::InvalidOperation`] 施加背压;`Drop` 时优雅 `join` 全部线程。
+pub struct ComputePool {
+    shared: Arc<PoolShared>,
+    queue_capacity: usize,
+    next_id: AtomicU64,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ComputePool {
+    /// 创建计算线程池(`worker_count` 钳制至 `1..=16`,`queue_capacity` 至少为 `1`)。
+    #[must_use]
+    pub fn new(worker_count: usize, queue_capacity: usize) -> Self {
+        let count = worker_count.clamp(1, 16);
+        let shared = Arc::new(PoolShared {
+            queues: Mutex::new(PoolQueues::default()),
+            cond: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let s = Arc::clone(&shared);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("forma-compute-{idx}"))
+                .spawn(move || worker_loop(s))
+            {
+                workers.push(h);
+            }
+        }
+        Self {
+            shared,
+            queue_capacity: queue_capacity.max(1),
+            next_id: AtomicU64::new(1),
+            workers,
+        }
+    }
+
+    /// 实际启动的工作线程数。
+    #[must_use]
+    pub fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// 队列容量上限。
+    #[must_use]
+    pub const fn queue_capacity(&self) -> usize {
+        self.queue_capacity
+    }
+
+    /// 当前待执行任务总数。
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        lock_unpoison(&self.shared.queues).len()
+    }
+
+    /// 尝试提交计算任务;队列已满或正在关闭时返回 [`FormaError::InvalidOperation`]。
+    ///
+    /// # Errors
+    /// 队列达到容量上限或正在关闭时返回错误。
+    pub fn try_submit(
+        &self,
+        priority: TaskPriority,
+        epoch: u64,
+        task: impl FnOnce(&CancellationToken) + Send + 'static,
+    ) -> Result<JobHandle, FormaError> {
+        self.try_submit_internal(priority, epoch, move |_, tok| task(tok), None)
+    }
+
+    fn try_submit_internal(
+        &self,
+        priority: TaskPriority,
+        epoch: u64,
+        task: impl FnOnce(JobId, &CancellationToken) + Send + 'static,
+        on_cancel: Option<Box<dyn FnOnce(JobId) + Send + 'static>>,
+    ) -> Result<JobHandle, FormaError> {
+        let id = JobId(self.next_id.fetch_add(1, Ordering::Relaxed));
+        let token = CancellationToken::new();
+        let job = QueuedJob {
+            token: token.clone(),
+            run: Box::new(move |tok| task(id, tok)),
+            on_cancel: on_cancel.map(|f| -> CancelHook { Box::new(move || f(id)) }),
+        };
+        let mut queues = lock_unpoison(&self.shared.queues);
+        if queues.shutdown {
+            return Err(FormaError::InvalidOperation {
+                reason: "compute pool is shutting down".into(),
+            });
+        }
+        if queues.len() >= self.queue_capacity {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("compute queue full (capacity={})", self.queue_capacity),
+            });
+        }
+        match priority {
+            TaskPriority::Interactive => queues.interactive.push_back(job),
+            TaskPriority::Normal => queues.normal.push_back(job),
+            TaskPriority::Background => queues.background.push_back(job),
+        }
+        drop(queues);
+        self.shared.cond.notify_one();
+        Ok(JobHandle { id, epoch, token })
+    }
+}
+
+impl Drop for ComputePool {
+    fn drop(&mut self) {
+        lock_unpoison(&self.shared.queues).shutdown = true;
+        self.shared.cond.notify_all();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker_loop(shared: Arc<PoolShared>) {
+    loop {
+        let job = {
+            let mut queues = lock_unpoison(&shared.queues);
+            while queues.len() == 0 && !queues.shutdown {
+                queues = shared
+                    .cond
+                    .wait(queues)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if queues.shutdown && queues.len() == 0 {
+                return;
+            }
+            queues.pop_highest()
+        };
+        let Some(job) = job else { continue };
+        if job.token.is_cancelled() {
+            if let Some(on_cancel) = job.on_cancel {
+                on_cancel();
+            }
+            continue;
+        }
+        (job.run)(&job.token);
+    }
+}
+
+/// UI 线程与 [`ComputePool`] 之间的代际结果桥。
+///
+/// 工作线程仅向通道投递 [`ComputeEvent<T>`] 并触发可选 [`AsyncSignal`];
+/// 所有状态提交集中于 UI 线程的 [`Self::drain_budgeted`]。
+pub struct ComputeBridge<T: Send + 'static> {
+    events: Arc<Mutex<VecDeque<ComputeEvent<T>>>>,
+    signal: Option<AsyncSignal>,
+    current_epoch: u64,
+    active: Vec<JobHandle>,
+}
+
+impl<T: Send + 'static> ComputeBridge<T> {
+    /// 构造结果桥;传入 `Some(signal)` 可在结果到达时即时唤醒反应器。
+    #[must_use]
+    pub fn new(signal: Option<AsyncSignal>) -> Self {
+        Self {
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            signal,
+            current_epoch: 0,
+            active: Vec::new(),
+        }
+    }
+
+    /// 返回当前代际号。
+    #[must_use]
+    pub const fn current_epoch(&self) -> u64 {
+        self.current_epoch
+    }
+
+    /// 推进代际号并取消全部旧代际在途任务。
+    pub fn advance_epoch(&mut self) -> u64 {
+        self.current_epoch = self.current_epoch.wrapping_add(1);
+        for handle in self.active.drain(..) {
+            handle.cancel();
+        }
+        self.current_epoch
+    }
+
+    /// 当前待排空事件数。
+    #[must_use]
+    pub fn pending_events(&self) -> usize {
+        lock_unpoison(&self.events).len()
+    }
+
+    /// 在指定线程池上提交绑定当前代际的计算任务,支持进度回调并自动唤醒 UI 线程。
+    ///
+    /// # Errors
+    /// 线程池队列满或已关闭时返回 [`FormaError::InvalidOperation`]。
+    pub fn submit_on(
+        &mut self,
+        pool: &ComputePool,
+        priority: TaskPriority,
+        task: impl FnOnce(&CancellationToken, &dyn Fn(u8, String)) -> T + Send + 'static,
+    ) -> Result<JobHandle, FormaError> {
+        let epoch = self.current_epoch;
+        let (ev_run, sig_run) = (Arc::clone(&self.events), self.signal.clone());
+        let (ev_can, sig_can) = (Arc::clone(&self.events), self.signal.clone());
+        let on_cancel = Box::new(move |id| {
+            push_and_notify(
+                &ev_can,
+                sig_can.as_ref(),
+                ComputeEvent::Cancelled { id, epoch },
+            );
+        });
+        let handle = pool.try_submit_internal(
+            priority,
+            epoch,
+            move |id, token| {
+                let progress = |percent: u8, message: String| {
+                    let p = percent.min(100);
+                    let ev = ComputeEvent::Progress {
+                        id,
+                        epoch,
+                        percent: p,
+                        message,
+                    };
+                    push_and_notify(&ev_run, sig_run.as_ref(), ev);
+                };
+                let value = task(token, &progress);
+                let ev = if token.is_cancelled() {
+                    ComputeEvent::Cancelled { id, epoch }
+                } else {
+                    ComputeEvent::Completed { id, epoch, value }
+                };
+                push_and_notify(&ev_run, sig_run.as_ref(), ev);
+            },
+            Some(on_cancel),
+        )?;
+        self.active.push(handle.clone());
+        Ok(handle)
+    }
+
+    /// 按帧时间预算提交计算结果。
+    ///
+    /// **仅限 UI 线程调用**(推荐在 P0/P1 阶段、P3 布局前执行;禁止从工作线程变更
+    /// `FrameEngine` 或响应式 `Signal`)。自动丢弃 `epoch < current_epoch` 的陈旧结果;
+    /// 若 `budget_ns > 0`,至少提交 1 条新鲜事件以保证前向进度。
+    pub fn drain_budgeted(
+        &mut self,
+        budget_ns: u64,
+        mut commit: impl FnMut(ComputeEvent<T>),
+    ) -> CommitReport {
+        let start = Instant::now();
+        let mut report = CommitReport::default();
+        let mut finished_ids = BTreeSet::new();
+        let mut pending = std::mem::take(&mut *lock_unpoison(&self.events));
+
+        while let Some(ev) = pending.pop_front() {
+            let finished_id = match &ev {
+                ComputeEvent::Completed { id, .. } | ComputeEvent::Cancelled { id, .. } => {
+                    Some(*id)
+                }
+                ComputeEvent::Progress { .. } => None,
+            };
+            if ev.epoch() < self.current_epoch {
+                if let Some(id) = finished_id {
+                    finished_ids.insert(id);
+                }
+                report.dropped_stale += 1;
+                continue;
+            }
+            let over = start.elapsed().as_nanos() >= u128::from(budget_ns);
+            if over && (budget_ns == 0 || report.committed > 0) {
+                pending.push_front(ev);
+                break;
+            }
+            if let Some(id) = finished_id {
+                finished_ids.insert(id);
+            }
+            commit(ev);
+            report.committed += 1;
+        }
+        if !pending.is_empty() {
+            report.deferred = pending.len();
+            let mut guard = lock_unpoison(&self.events);
+            for ev in pending.into_iter().rev() {
+                guard.push_front(ev);
+            }
+        }
+        self.active
+            .retain(|h| !h.token.is_cancelled() && !finished_ids.contains(&h.id));
+        report.elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        report
+    }
+}
+
+fn push_and_notify<T>(
+    events: &Mutex<VecDeque<ComputeEvent<T>>>,
+    signal: Option<&AsyncSignal>,
+    event: ComputeEvent<T>,
+) {
+    lock_unpoison(events).push_back(event);
+    if let Some(sig) = signal {
+        sig.send();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::time::Duration;
+
+    use super::*;
+    use crate::reactor::{CondvarWaiter, Reactor, ReactorConfig};
+
+    struct TestGate {
+        started: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+    impl ReleaseOnDrop {
+        fn release(&self) {
+            let (lock, cv) = &*self.0;
+            *lock_unpoison(lock) = true;
+            cv.notify_all();
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    impl TestGate {
+        fn new() -> (Self, ReleaseOnDrop) {
+            let started = Arc::new((Mutex::new(false), Condvar::new()));
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let guard = ReleaseOnDrop(Arc::clone(&release));
+            (Self { started, release }, guard)
+        }
+
+        fn block_worker(&self) {
+            let (slock, scv) = &*self.started;
+            *lock_unpoison(slock) = true;
+            scv.notify_all();
+
+            let (rlock, rcv) = &*self.release;
+            let mut released = lock_unpoison(rlock);
+            while !*released {
+                released = rcv.wait(released).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        fn wait_started(&self) {
+            let (slock, scv) = &*self.started;
+            let mut started = lock_unpoison(slock);
+            while !*started {
+                let (guard, timeout) = scv
+                    .wait_timeout(started, Duration::from_secs(2))
+                    .unwrap_or_else(|e| e.into_inner());
+                started = guard;
+                assert!(!timeout.timed_out(), "worker did not start blocking task");
+            }
+        }
+    }
+
+    #[test]
+    fn dispatches_interactive_before_background_on_single_worker() {
+        let pool = ComputePool::new(1, 8);
+        // Declared after `pool` so unwinding releases the worker before `pool` joins.
+        let (gate, release) = TestGate::new();
+        let gate = Arc::new(gate);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let g = Arc::clone(&gate);
+        pool.try_submit(TaskPriority::Normal, 0, move |_| {
+            g.block_worker();
+        })
+        .unwrap();
+        gate.wait_started();
+        let (o1, o2) = (Arc::clone(&order), Arc::clone(&order));
+        pool.try_submit(TaskPriority::Background, 0, move |_| {
+            o1.lock().unwrap().push("bg")
+        })
+        .unwrap();
+        pool.try_submit(TaskPriority::Interactive, 0, move |_| {
+            o2.lock().unwrap().push("interactive")
+        })
+        .unwrap();
+        release.release();
+        drop(pool);
+        assert_eq!(*order.lock().unwrap(), vec!["interactive", "bg"]);
+    }
+
+    #[test]
+    fn enforces_bounded_queue_backpressure() {
+        let pool = ComputePool::new(1, 2);
+        // Declared after `pool` so unwinding releases the worker before `pool` joins.
+        let (gate, release) = TestGate::new();
+        let gate = Arc::new(gate);
+        let g = Arc::clone(&gate);
+        pool.try_submit(TaskPriority::Normal, 0, move |_| {
+            g.block_worker();
+        })
+        .unwrap();
+        gate.wait_started();
+        for _ in 0..2 {
+            pool.try_submit(TaskPriority::Normal, 0, |_| {}).unwrap();
+        }
+        assert!(matches!(
+            pool.try_submit(TaskPriority::Normal, 0, |_| {})
+                .unwrap_err(),
+            FormaError::InvalidOperation { .. }
+        ));
+        release.release();
+        drop(pool);
+    }
+
+    #[test]
+    fn advance_epoch_cancels_old_jobs_and_discards_stale_results() {
+        let pool = ComputePool::new(2, 8);
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        let old = bridge
+            .submit_on(&pool, TaskPriority::Normal, |tok, _| {
+                while !tok.is_cancelled() {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                111
+            })
+            .unwrap();
+        assert_eq!(bridge.advance_epoch(), 1);
+        assert!(old.token.is_cancelled());
+        bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, progress| {
+                progress(50, "half".into());
+                222
+            })
+            .unwrap();
+        drop(pool);
+        let mut committed = Vec::new();
+        let report = bridge.drain_budgeted(10_000_000, |ev| committed.push(ev));
+        assert!(report.dropped_stale >= 1);
+        assert_eq!(committed.len(), 2);
+        assert!(matches!(
+            committed[0],
+            ComputeEvent::Progress {
+                epoch: 1,
+                percent: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            committed[1],
+            ComputeEvent::Completed {
+                epoch: 1,
+                value: 222,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn drain_budgeted_defers_remaining_items_and_preserves_order() {
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        let mut guard = bridge.events.lock().unwrap();
+        for v in 1..=3 {
+            guard.push_back(ComputeEvent::Completed {
+                id: JobId(v as u64),
+                epoch: 0,
+                value: v,
+            });
+        }
+        drop(guard);
+        let mut seen = Vec::new();
+        let first = bridge.drain_budgeted(1_000_000, |ev| {
+            thread::sleep(Duration::from_millis(3));
+            if let ComputeEvent::Completed { value, .. } = ev {
+                seen.push(value);
+            }
+        });
+        assert_eq!((first.committed, first.deferred), (1, 2));
+        assert_eq!(seen, vec![1]);
+        let second = bridge.drain_budgeted(50_000_000, |ev| {
+            if let ComputeEvent::Completed { value, .. } = ev {
+                seen.push(value);
+            }
+        });
+        assert_eq!((second.committed, second.deferred), (2, 0));
+        assert_eq!(seen, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn end_to_end_pool_bridge_wakes_condvar_reactor_immediately() {
+        let mut reactor = Reactor::new(CondvarWaiter::new(), ReactorConfig::default());
+        let wake_hits = Arc::new(AtomicU64::new(0));
+        let hits = Arc::clone(&wake_hits);
+        let signal = reactor.create_async_signal(move || {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        let pool = ComputePool::new(1, 4);
+        let mut bridge = ComputeBridge::<&'static str>::new(Some(signal));
+        bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, _| {
+                thread::sleep(Duration::from_millis(15));
+                "ready"
+            })
+            .unwrap();
+        let start = Instant::now();
+        let timer_id = reactor.timers_mut().schedule_once(2_000_000_000, 1);
+        let _ = reactor.run_once(0, 0, None);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let _ = reactor.timers_mut().cancel(timer_id);
+        let _ = reactor.run_once(0, 0, Some(0));
+        assert!(wake_hits.load(Ordering::Relaxed) >= 1);
+        let mut results = Vec::new();
+        assert_eq!(
+            bridge
+                .drain_budgeted(10_000_000, |ev| results.push(ev))
+                .committed,
+            1
+        );
+        assert!(matches!(
+            results[0],
+            ComputeEvent::Completed { value: "ready", .. }
+        ));
+    }
+
+    #[test]
+    fn drain_budgeted_removes_completed_handles_without_advance_epoch() {
+        let pool = ComputePool::new(1, 4);
+        let mut bridge = ComputeBridge::<u32>::new(None);
+        let h1 = bridge
+            .submit_on(&pool, TaskPriority::Interactive, |_, progress| {
+                progress(50, "working".into());
+                1
+            })
+            .unwrap();
+        let h2 = bridge
+            .submit_on(&pool, TaskPriority::Normal, |_, _| 2)
+            .unwrap();
+        assert_eq!(bridge.active.len(), 2);
+        drop(pool);
+
+        // Drain only the first Progress event; neither handle should be removed yet.
+        let mut first = Vec::new();
+        let r1 = bridge.drain_budgeted(1_000_000, |ev| {
+            thread::sleep(Duration::from_millis(2));
+            first.push(ev);
+        });
+        assert_eq!(r1.committed, 1);
+        assert!(matches!(first[0], ComputeEvent::Progress { .. }));
+        assert_eq!(bridge.active.len(), 2);
+
+        // Commit all remaining events without calling advance_epoch().
+        let mut committed = Vec::new();
+        let r2 = bridge.drain_budgeted(10_000_000, |ev| committed.push(ev));
+        assert_eq!(r2.committed, 2);
+        assert_eq!(r2.deferred, 0);
+        assert!(!h1.token.is_cancelled() && !h2.token.is_cancelled());
+        assert_eq!(bridge.active.len(), 0);
+    }
+}

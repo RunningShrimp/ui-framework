@@ -9,6 +9,7 @@
 
 pub mod accesskit_decode;
 mod bridge;
+pub mod compute;
 mod engine;
 mod geometry;
 pub mod headless;
@@ -18,6 +19,7 @@ mod motion;
 pub mod native;
 pub mod platform;
 pub mod present;
+pub mod reactor;
 mod render;
 pub mod runtime;
 mod scene;
@@ -31,11 +33,20 @@ pub use accesskit_decode::{
     decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3, merge_ax_update,
 };
 pub use bridge::TextBridgeAdapter;
+pub use compute::{
+    CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
+    TaskPriority,
+};
 pub use engine::{
     EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
     TelemetryClock, TickReport,
 };
 pub use forma_kernel::RenderBackend;
+pub use forma_text::{
+    DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, LexerState,
+    SyntaxTheme, TokenKind, TokenSpan, TokenStyle, find_matching_bracket,
+    find_matching_bracket_for_lang,
+};
 pub use headless::HeadlessShell;
 pub use ir::{
     ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
@@ -50,6 +61,10 @@ pub use platform::{
 pub use present::{
     MemoryTarget, PresentDecision, PresentPlanner, PresentReport, PresentStats, PresentTarget,
     ScrimDecision, decide_scrim,
+};
+pub use reactor::{
+    AsyncSignal, CoalesceStats, CondvarWaiter, EventCoalescer, LoopPhase, Reactor, ReactorConfig,
+    ReactorTickStats, ReactorWaiter, ReactorWaker, TimerHeap, TimerId, VirtualWaiter, WakeReason,
 };
 pub use render::NullBackend;
 pub use runtime::{PumpReport, ShellRuntime};

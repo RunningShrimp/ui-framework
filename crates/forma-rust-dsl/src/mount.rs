@@ -159,6 +159,7 @@ fn mount_inner(
     let cmd_root = draft.emit_mount_view(&mut executor, None, view, FillBinding::None, &mut ctx)?;
     draft.commands.push(UiCommand::Commit { root: cmd_root });
     executor.execute_batch(engine, draft.commands)?;
+    apply_rich_texts(engine, &executor, &ctx.rich_texts);
     let root = executor
         .resolve(cmd_root)
         .ok_or_else(|| FormaError::InvalidOperation {
@@ -231,6 +232,7 @@ fn update_inner(
         root: mounted.cmd_root,
     });
     mounted.executor.execute_batch(engine, draft.commands)?;
+    apply_rich_texts(engine, &mounted.executor, &ctx.rich_texts);
     let finalized = ctx.finalize(&mounted.executor)?;
     mounted.semantics = finalized.semantics;
     mounted.actions = finalized.actions;
@@ -272,11 +274,40 @@ struct FinalizedCtx {
     agent_actions: Vec<AgentActionRef>,
 }
 
+struct PendingRichText {
+    id: CommandNodeId,
+    content: String,
+    font_size: f32,
+    weight: u16,
+    line_height: Option<f32>,
+    spans: Vec<forma_layout::LeafSpan>,
+}
+
 #[derive(Default)]
 struct EmitCtx {
     semantics: Vec<(CommandNodeId, Role, String, AxStates)>,
     actions: Vec<(String, CommandNodeId)>,
     agent_actions: Vec<(String, String, RiskTier, CommandNodeId)>,
+    rich_texts: Vec<PendingRichText>,
+}
+
+fn apply_rich_texts(
+    engine: &mut FrameEngine,
+    executor: &UiCommandExecutor,
+    rich_texts: &[PendingRichText],
+) {
+    for entry in rich_texts {
+        if let Some(node) = executor.resolve(entry.id) {
+            engine.set_leaf_rich_text(
+                node,
+                entry.content.clone(),
+                entry.font_size,
+                entry.weight,
+                entry.line_height,
+                entry.spans.clone(),
+            );
+        }
+    }
 }
 
 impl EmitCtx {
@@ -565,6 +596,32 @@ impl<'a> MountDraft<'a> {
             text: text.content.clone(),
             multiline: false,
         });
+        if !text.spans.is_empty() {
+            let leaf_spans = text
+                .spans
+                .iter()
+                .map(|s| {
+                    forma_layout::LeafSpan::styled(
+                        s.start,
+                        s.end,
+                        s.weight,
+                        s.size,
+                        s.color,
+                        s.italic,
+                        s.underline,
+                        s.background,
+                    )
+                })
+                .collect();
+            ctx.rich_texts.push(PendingRichText {
+                id,
+                content: text.content.clone(),
+                font_size: size,
+                weight,
+                line_height: Some(line_height),
+                spans: leaf_spans,
+            });
+        }
         ctx.semantics
             .push((id, Role::Text, text.content.clone(), AxStates::default()));
     }

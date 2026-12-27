@@ -27,3 +27,11 @@ expect_used = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
