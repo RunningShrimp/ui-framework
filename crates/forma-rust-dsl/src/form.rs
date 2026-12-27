@@ -113,15 +113,18 @@ struct FormControllerInner {
 }
 
 impl FormControllerInner {
-    fn bump_revision(&mut self) {
-        self.revision_seq = self.revision_seq.wrapping_add(1);
-        let _ = self.revision.try_set(self.revision_seq);
+    fn bump_revision(&mut self) -> Result<(), FormaError> {
+        let next = self.revision_seq.wrapping_add(1);
+        self.revision.try_set(next)?;
+        self.revision_seq = next;
+        Ok(())
     }
 
-    fn sync_signal(&self, path: &str) {
+    fn sync_signal(&self, path: &str) -> Result<(), FormaError> {
         if let (Some(sig), Some(field)) = (self.signals.get(path), self.state.field(path)) {
-            let _ = sig.try_set(field.value.clone());
+            sig.try_set(field.value.clone())?;
         }
+        Ok(())
     }
 }
 
@@ -259,35 +262,42 @@ impl FormController {
             });
         }
 
-        // Capture async validator info before mutating state so a full ComputePool can fail cleanly.
+        // Capture async validator and submit BEFORE mutating state/signals so a full ComputePool
+        // leaves state, signal, and any prior-epoch async status untouched.
         let async_spec = inner
             .state
             .field_schema(path)
             .and_then(|s| s.async_check_id.as_ref())
             .and_then(|id| inner.async_validators.get(id).cloned());
 
-        inner.state.set_value(path, value.clone());
-        inner.sync_signal(path);
-
-        if let (Some(validator), Some(compute_pool)) = (async_spec, pool) {
-            let values_snapshot = inner.state.values();
+        let has_async_job = if let (Some(validator), Some(compute_pool)) = (async_spec, pool) {
+            let mut values_snapshot = inner.state.values();
+            values_snapshot.insert(path.to_owned(), value.clone());
+            let val_for_job = value.clone();
             let bridge = inner
                 .bridges
                 .entry(path.to_owned())
                 .or_insert_with(|| ComputeBridge::new(None));
-            let val_for_job = value;
             let _ = bridge.try_advance_and_submit_on(
                 compute_pool,
                 TaskPriority::Interactive,
                 move |token, _progress| validator(&val_for_job, &values_snapshot, token),
             )?;
-            let _ = inner.state.set_pending(path);
-        } else if let Some(bridge) = inner.bridges.get_mut(path) {
-            // Cancel any obsolete check for this field if updated without a pool.
-            let _ = bridge.advance_epoch();
-        }
+            true
+        } else {
+            if let Some(bridge) = inner.bridges.get_mut(path) {
+                // Cancel any obsolete check for this field if updated without a pool.
+                let _ = bridge.advance_epoch();
+            }
+            false
+        };
 
-        inner.bump_revision();
+        inner.state.set_value(path, value);
+        if has_async_job {
+            let _ = inner.state.set_pending(path);
+        }
+        inner.sync_signal(path)?;
+        inner.bump_revision()?;
         Ok(())
     }
 
@@ -300,7 +310,7 @@ impl FormController {
         inner.cx.check_signal_write()?;
         let ok = inner.state.mark_touched(path);
         if ok {
-            inner.bump_revision();
+            inner.bump_revision()?;
         }
         Ok(ok)
     }
@@ -317,8 +327,8 @@ impl FormController {
         let mut inner = self.inner.borrow_mut();
         inner.cx.check_signal_write()?;
         let len = inner.state.push_array_item(path, value)?;
-        inner.sync_signal(path);
-        inner.bump_revision();
+        inner.sync_signal(path)?;
+        inner.bump_revision()?;
         Ok(len)
     }
 
@@ -330,8 +340,8 @@ impl FormController {
         let mut inner = self.inner.borrow_mut();
         inner.cx.check_signal_write()?;
         let removed = inner.state.remove_array_item(path, index)?;
-        inner.sync_signal(path);
-        inner.bump_revision();
+        inner.sync_signal(path)?;
+        inner.bump_revision()?;
         Ok(removed)
     }
 
@@ -351,6 +361,9 @@ impl FormController {
         let start = Instant::now();
         let mut total = CommitReport::default();
         let mut inner = self.inner.borrow_mut();
+        if inner.cx.check_signal_write().is_err() {
+            return total;
+        }
         let paths: Vec<String> = inner.bridges.keys().cloned().collect();
         let mut any_committed = false;
 
@@ -388,17 +401,20 @@ impl FormController {
         }
 
         if any_committed {
-            inner.bump_revision();
+            let _ = inner.bump_revision();
         }
         total.elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
         total
     }
 
-    /// 记录或清除破坏性操作确认短语(与 `try_submit` 协同)。
+    /// 记录或清除破坏性操作确认短语(与 `try_submit` 协同;P3–P7 帧相位下忽略)。
     pub fn set_confirm_phrase(&self, phrase: Option<String>) {
         let mut inner = self.inner.borrow_mut();
+        if inner.cx.check_signal_write().is_err() {
+            return;
+        }
         inner.confirm_phrase = phrase;
-        inner.bump_revision();
+        let _ = inner.bump_revision();
     }
 
     /// 执行 EI-07 护卫 + 全量校验并提交。
@@ -406,38 +422,43 @@ impl FormController {
     /// 若 `confirm_phrase` 为 `None`,回退读取 [`Self::set_confirm_phrase`] 存储值。
     ///
     /// # Errors
-    /// 同 [`FormState::try_submit`]。
+    /// 写守卫拒绝或同 [`FormState::try_submit`]。
     pub fn try_submit(
         &self,
         source: InputSource,
         confirm_phrase: Option<&str>,
     ) -> Result<BTreeMap<String, FormValue>, FormaError> {
         let mut inner = self.inner.borrow_mut();
+        inner.cx.check_signal_write()?;
         let stored = inner.confirm_phrase.clone();
         let effective = confirm_phrase.or(stored.as_deref());
         let res = inner.state.try_submit(source, effective);
-        inner.bump_revision();
+        inner.bump_revision()?;
         res
     }
 
     /// 设置破坏性提交人工确认状态(EI-07: 非人类来源置 `true` 一律拒绝)。
     ///
     /// # Errors
-    /// 同 [`FormState::set_destructive_confirmed`]。
+    /// 写守卫拒绝或同 [`FormState::set_destructive_confirmed`]。
     pub fn set_destructive_confirmed(
         &self,
         confirmed: bool,
         source: InputSource,
     ) -> Result<(), FormaError> {
         let mut inner = self.inner.borrow_mut();
+        inner.cx.check_signal_write()?;
         inner.state.set_destructive_confirmed(confirmed, source)?;
-        inner.bump_revision();
+        inner.bump_revision()?;
         Ok(())
     }
 
-    /// 取消全部在途异步校验并重置表单状态、确认短语及底层信号。
+    /// 取消全部在途异步校验并重置表单状态、确认短语及底层信号(P3–P7 帧相位下忽略)。
     pub fn reset(&self) {
         let mut inner = self.inner.borrow_mut();
+        if inner.cx.check_signal_write().is_err() {
+            return;
+        }
         for bridge in inner.bridges.values_mut() {
             let _ = bridge.advance_epoch();
         }
@@ -446,9 +467,9 @@ impl FormController {
         inner.submitting = false;
         let paths = inner.state.field_paths();
         for path in paths {
-            inner.sync_signal(&path);
+            let _ = inner.sync_signal(&path);
         }
-        inner.bump_revision();
+        let _ = inner.bump_revision();
     }
 
     /// 导出当前表单的规范 Draft 2020-12 JSON Schema。
@@ -459,16 +480,20 @@ impl FormController {
 
     /// 按当前 schema 无副作用校验外部 [`PayloadValue`] 映射(如 MCP 工具调用载荷)。
     ///
+    /// 递归展开 [`FieldKind::Nested`] 嵌套对象至规范点分路径,并拒绝未知字段或类型不匹配的嵌套对象。
+    ///
     /// # Errors
-    /// 任意字段校验失败时返回 [`FormaError::InvalidOperation`]。
+    /// 出现未知字段、嵌套对象类型不匹配或任意字段校验失败时返回 [`FormaError::InvalidOperation`]。
     pub fn validate_payload(
         &self,
         payload: &BTreeMap<String, PayloadValue>,
     ) -> Result<BTreeMap<String, FormValue>, FormaError> {
         let schema = self.schema();
+        let mut flattened = BTreeMap::new();
+        flatten_payload_object(&schema.fields, "", payload, &mut flattened)?;
         let mut probe = FormState::new(schema);
-        for (path, val) in payload {
-            let _ = probe.set_value(path, payload_to_form_value(val));
+        for (path, val) in flattened {
+            let _ = probe.set_value(&path, val);
         }
         if !probe.is_valid() {
             let first = probe
@@ -484,6 +509,47 @@ impl FormController {
             });
         }
         Ok(probe.values())
+    }
+}
+
+fn flatten_payload_object(
+    schema_fields: &[forma_design::FieldSchema],
+    prefix: &str,
+    map: &BTreeMap<String, PayloadValue>,
+    out: &mut BTreeMap<String, FormValue>,
+) -> Result<(), FormaError> {
+    let by_path: BTreeMap<&str, &forma_design::FieldSchema> =
+        schema_fields.iter().map(|f| (f.path.as_str(), f)).collect();
+    for (key, value) in map {
+        let full_path = join_payload_path(prefix, key);
+        let Some(field_schema) = by_path.get(key.as_str()) else {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("unknown payload field '{full_path}'"),
+            });
+        };
+        if let forma_design::FieldKind::Nested(sub_schema) = &field_schema.kind {
+            let PayloadValue::Map(nested_map) = value else {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("payload field '{full_path}' expects an object"),
+                });
+            };
+            flatten_payload_object(&sub_schema.fields, &full_path, nested_map, out)?;
+        } else {
+            out.insert(full_path, payload_to_form_value(value));
+        }
+    }
+    Ok(())
+}
+
+fn join_payload_path(prefix: &str, path: &str) -> String {
+    if prefix.is_empty()
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        path.to_owned()
+    } else {
+        format!("{prefix}.{path}")
     }
 }
 
@@ -786,5 +852,183 @@ mod tests {
         bad_payload.insert("email".into(), PayloadValue::Str("nope".into()));
         assert!(ctrl.validate_payload(&bad_payload).is_err());
         assert!(ctrl.meta().valid);
+    }
+
+    #[test]
+    fn form_controller_full_compute_pool_leaves_state_signal_and_pending_unchanged() {
+        let schema = FormSchema {
+            id: "signup_full_pool".into(),
+            title: None,
+            fields: vec![FieldSchema {
+                path: "username".into(),
+                label: "Username".into(),
+                helper: None,
+                kind: FieldKind::Text {
+                    multiline: false,
+                    secret: false,
+                    placeholder: None,
+                },
+                default_value: FormValue::Text("initial".into()),
+                rules: vec![SyncRule::Required],
+                async_check_id: Some("check_username".into()),
+            }],
+            cross_rules: vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Save".into(),
+            require_confirm_phrase: None,
+        };
+
+        let graph = ReactiveGraph::new();
+        let cx = ViewContext::new(graph);
+        let ctrl = FormController::new(&cx, schema).unwrap();
+        let pool = ComputePool::new(1, 1);
+
+        let blocker_entered = Arc::new(Barrier::new(2));
+        let blocker_release = Arc::new(Barrier::new(2));
+        let (be, br) = (Arc::clone(&blocker_entered), Arc::clone(&blocker_release));
+        let (done_tx, done_rx) = mpsc::channel::<&'static str>();
+
+        ctrl.register_async_validator(
+            "check_username",
+            Arc::new(move |val, _all, _tok| match val {
+                FormValue::Text(s) if s == "first" => {
+                    be.wait();
+                    br.wait();
+                    let _ = done_tx.send("first");
+                    Some("first-err".into())
+                }
+                _ => {
+                    let _ = done_tx.send("other");
+                    None
+                }
+            }),
+        );
+
+        // Occupy the single worker thread with epoch 1 ("first").
+        ctrl.set_value("username", FormValue::Text("first".into()), Some(&pool))
+            .unwrap();
+        blocker_entered.wait();
+        // Fill the capacity-1 queue with a dummy job so the next submission hits backpressure.
+        pool.try_submit(TaskPriority::Background, 0, |_| {})
+            .unwrap();
+
+        // Attempting to set "second" must fail cleanly without mutating state/signal/BUSY.
+        let err = ctrl.set_value("username", FormValue::Text("second".into()), Some(&pool));
+        assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+
+        let fb = ctrl.field("username").unwrap();
+        assert_eq!(fb.value, FormValue::Text("first".into()));
+        assert_eq!(fb.binding.get().unwrap(), FormValue::Text("first".into()));
+        assert_eq!(fb.validation, FieldValidation::Pending);
+        assert!(fb.ax_states().intersects(AxStates::BUSY));
+
+        // Release epoch 1 and verify its result commits cleanly against "first".
+        blocker_release.wait();
+        assert_eq!(done_rx.recv().unwrap(), "first");
+        wait_for_events(&ctrl, 1);
+        let report = ctrl.poll_async(10_000_000);
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.dropped_stale, 0);
+        assert_eq!(
+            ctrl.field("username").unwrap().error_text().as_deref(),
+            Some("first-err")
+        );
+    }
+
+    #[test]
+    fn form_controller_validate_payload_flattens_nested_and_rejects_unknown_keys() {
+        let address_schema = FormSchema {
+            id: "address".into(),
+            title: Some("Address".into()),
+            fields: vec![FieldSchema {
+                path: "city".into(),
+                label: "City".into(),
+                helper: None,
+                kind: FieldKind::Text {
+                    multiline: false,
+                    secret: false,
+                    placeholder: None,
+                },
+                default_value: FormValue::Text(String::new()),
+                rules: vec![SyncRule::Required],
+                async_check_id: None,
+            }],
+            cross_rules: vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Save".into(),
+            require_confirm_phrase: None,
+        };
+        let schema = FormSchema {
+            id: "profile".into(),
+            title: None,
+            fields: vec![FieldSchema {
+                path: "address".into(),
+                label: "Address".into(),
+                helper: None,
+                kind: FieldKind::Nested(address_schema),
+                default_value: FormValue::Object(BTreeMap::new()),
+                rules: vec![],
+                async_check_id: None,
+            }],
+            cross_rules: vec![],
+            submit_intent: ActionIntent::Primary,
+            submit_label: "Save".into(),
+            require_confirm_phrase: None,
+        };
+
+        let graph = ReactiveGraph::new();
+        let cx = ViewContext::new(graph.clone());
+        let ctrl = FormController::new(&cx, schema).unwrap();
+
+        // Nested empty city triggers required error on flattened "address.city".
+        let mut nested_bad = BTreeMap::new();
+        nested_bad.insert("city".into(), PayloadValue::Str(String::new()));
+        let mut payload_bad = BTreeMap::new();
+        payload_bad.insert("address".into(), PayloadValue::Map(nested_bad));
+        let err = ctrl.validate_payload(&payload_bad).unwrap_err();
+        assert!(
+            matches!(err, FormaError::InvalidOperation { ref reason } if reason.contains("address.city")),
+            "expected error on address.city, got {err:?}"
+        );
+
+        // Non-map value for nested field is rejected.
+        let mut payload_wrong_type = BTreeMap::new();
+        payload_wrong_type.insert("address".into(), PayloadValue::Str("123 Main".into()));
+        assert!(ctrl.validate_payload(&payload_wrong_type).is_err());
+
+        // Unknown top-level key is rejected.
+        let mut payload_unknown = BTreeMap::new();
+        payload_unknown.insert("extra".into(), PayloadValue::Str("nope".into()));
+        let err = ctrl.validate_payload(&payload_unknown).unwrap_err();
+        assert!(
+            matches!(err, FormaError::InvalidOperation { ref reason } if reason.contains("extra")),
+            "expected unknown field error on extra, got {err:?}"
+        );
+
+        // Valid nested object succeeds and returns flattened dot-path value.
+        let mut nested_ok = BTreeMap::new();
+        nested_ok.insert("city".into(), PayloadValue::Str("Tokyo".into()));
+        let mut payload_ok = BTreeMap::new();
+        payload_ok.insert("address".into(), PayloadValue::Map(nested_ok));
+        let values = ctrl.validate_payload(&payload_ok).unwrap();
+        assert_eq!(
+            values.get("address.city"),
+            Some(&FormValue::Text("Tokyo".into()))
+        );
+
+        // P3–P7 write guard blocks try_submit, set_destructive_confirmed, set_confirm_phrase, reset, poll_async.
+        graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
+        assert_eq!(
+            ctrl.try_submit(InputSource::Human, None),
+            Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+        );
+        assert_eq!(
+            ctrl.set_destructive_confirmed(true, InputSource::Human),
+            Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+        );
+        ctrl.set_confirm_phrase(Some("YES".into()));
+        assert_eq!(ctrl.confirm_phrase(), None);
+        assert_eq!(ctrl.poll_async(10_000_000), CommitReport::default());
+        graph.set_write_guard(None);
     }
 }
