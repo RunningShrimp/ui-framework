@@ -4854,3 +4854,42 @@ fn tick_with_compute_drains_fresh_events_before_layout_and_drops_stale_epoch() {
     assert_eq!(committed, 1);
     assert_eq!(engine.leaf_text(label).unwrap().content, "fresh");
 }
+
+#[test]
+fn refresh_glyphs_reuses_untouched_nodes_across_single_leaf_edit() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                display: forma_layout::Display::Flex,
+                flex_direction: forma_layout::FlexDirection::Column,
+                size: Size {
+                    width: forma_layout::Dimension::length(320.0),
+                    height: forma_layout::Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    let mut leaves = Vec::new();
+    for i in 0..20 {
+        let node = engine.create_node();
+        engine.insert_child(root, node, InsertPos::Append).unwrap();
+        engine.set_leaf_text(node, format!("row-{i:02}"), 14.0, 400, None);
+        leaves.push(node);
+    }
+    engine.tick(&graph, root).unwrap();
+    let (hits1, misses1) = engine.glyph_outline_stats();
+    assert_eq!(hits1, 0);
+    assert_eq!(misses1, 20);
+
+    // Mutate only leaf 5 with same-width text so sibling positions stay identical.
+    engine.set_leaf_text(leaves[5], "row-99", 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    let (hits2, misses2) = engine.glyph_outline_stats();
+    assert_eq!(hits2 - hits1, 19);
+    assert_eq!(misses2 - misses1, 1);
+}

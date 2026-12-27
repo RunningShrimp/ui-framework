@@ -2015,16 +2015,33 @@ impl FrameEngine {
         false
     }
 
-    /// 刷新文本节点字形、选区与光标矩形(读取单一 `GeometryIndex`,仅在非复用帧调用)。
+    /// 返回节点级字形轮廓缓存统计 `(hits, misses)`。
+    #[must_use]
+    pub const fn glyph_outline_stats(&self) -> (u64, u64) {
+        (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
+    }
+
+    /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
     fn refresh_glyphs(&mut self) {
-        self.editor.glyphs.clear();
-        self.editor.glyph_colors.clear();
-        self.editor.text_backgrounds.clear();
-        self.editor.text_underlines.clear();
         self.editor.selection_rects.clear();
         self.editor.caret_rects.clear();
         let text_scale = self.visual.adaptive_env.text_scale;
         let order: Vec<NodeId> = self.geometry.paint_order().to_vec();
+        let active: BTreeSet<NodeId> = order
+            .iter()
+            .copied()
+            .filter(|n| self.scene.leaf_texts.contains_key(n) && self.geometry.get(*n).is_some())
+            .collect();
+        self.editor.glyph_keys.retain(|n, _| active.contains(n));
+        self.editor.glyphs.retain(|n, _| active.contains(n));
+        self.editor.glyph_colors.retain(|n, _| active.contains(n));
+        self.editor
+            .text_backgrounds
+            .retain(|n, _| active.contains(n));
+        self.editor
+            .text_underlines
+            .retain(|n, _| active.contains(n));
+
         for node in order {
             let Some(leaf) = self.scene.leaf_texts.get(&node) else {
                 continue;
@@ -2037,43 +2054,69 @@ impl FrameEngine {
             let available = geom.content_width;
             let spec = text_style_at_scale(leaf, text_scale);
             let span_specs = text_spans_at_scale(leaf, text_scale);
-            if leaf.spans.is_empty() {
-                let paths = self
-                    .text
-                    .outline(&leaf.content, &spec, Some(available), (x, y));
-                if !paths.is_empty() {
-                    self.editor.glyphs.insert(node, paths);
-                }
+            let key = crate::text_edit::GlyphCacheKey {
+                content: leaf.content.clone(),
+                font_size_bits: leaf.font_size.to_bits(),
+                font_weight: leaf.weight,
+                line_height_bits: leaf.line_height_px.map(f32::to_bits),
+                spans: leaf
+                    .spans
+                    .iter()
+                    .map(crate::text_edit::CachedSpanKey::from_span)
+                    .collect(),
+                text_scale_bits: text_scale.to_bits(),
+                x_bits: x.to_bits(),
+                y_bits: y.to_bits(),
+                available_bits: available.to_bits(),
+            };
+            let cache_hit = self.editor.glyph_keys.get(&node) == Some(&key);
+            if cache_hit {
+                self.editor.glyph_cache_hits = self.editor.glyph_cache_hits.saturating_add(1);
             } else {
-                let styled = self.text.outline_styled(
-                    &leaf.content,
-                    &spec,
-                    &span_specs,
-                    Some(available),
-                    (x, y),
-                );
-                let mut paths = Vec::with_capacity(styled.glyphs.len());
-                let mut colors = Vec::with_capacity(styled.glyphs.len());
-                let mut has_custom_color = false;
-                for g in styled.glyphs {
-                    has_custom_color |= g.color.is_some();
-                    paths.push(g.path);
-                    colors.push(g.color);
-                }
-                if !paths.is_empty() {
-                    self.editor.glyphs.insert(node, paths);
-                    if has_custom_color {
-                        self.editor.glyph_colors.insert(node, colors);
+                self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
+                self.editor.glyphs.remove(&node);
+                self.editor.glyph_colors.remove(&node);
+                self.editor.text_backgrounds.remove(&node);
+                self.editor.text_underlines.remove(&node);
+                if leaf.spans.is_empty() {
+                    let paths = self
+                        .text
+                        .outline(&leaf.content, &spec, Some(available), (x, y));
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                    }
+                } else {
+                    let styled = self.text.outline_styled(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        (x, y),
+                    );
+                    let mut paths = Vec::with_capacity(styled.glyphs.len());
+                    let mut colors = Vec::with_capacity(styled.glyphs.len());
+                    let mut has_custom_color = false;
+                    for g in styled.glyphs {
+                        has_custom_color |= g.color.is_some();
+                        paths.push(g.path);
+                        colors.push(g.color);
+                    }
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                        if has_custom_color {
+                            self.editor.glyph_colors.insert(node, colors);
+                        }
+                    }
+                    if !styled.backgrounds.is_empty() {
+                        self.editor
+                            .text_backgrounds
+                            .insert(node, styled.backgrounds);
+                    }
+                    if !styled.underlines.is_empty() {
+                        self.editor.text_underlines.insert(node, styled.underlines);
                     }
                 }
-                if !styled.backgrounds.is_empty() {
-                    self.editor
-                        .text_backgrounds
-                        .insert(node, styled.backgrounds);
-                }
-                if !styled.underlines.is_empty() {
-                    self.editor.text_underlines.insert(node, styled.underlines);
-                }
+                self.editor.glyph_keys.insert(node, key);
             }
             if let Some(&(sel_start, sel_end)) = self.editor.selection.get(&node) {
                 let rects = self.text.selection_rects(
