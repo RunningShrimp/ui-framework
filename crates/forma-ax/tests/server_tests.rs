@@ -1425,7 +1425,7 @@ fn capture_frame_rejects_unknown_overlay_and_format() {
             &mut server,
             &[("overlay", PayloadValue::Str("hit_rects,foo".into()))]
         )),
-        "unknown overlay `foo` (expected hit_rects, apca)"
+        "unknown overlay `foo` (expected hit_rects, voronoi, apca, focus_order, ax_tags)"
     );
     assert_eq!(
         denied_reason(call(&mut server, &[("overlay", PayloadValue::Num(1.0))])),

@@ -15,8 +15,11 @@ pub(crate) const CAPTURE_SUMMARY_MAX_ITEMS: usize = 8;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct CaptureRequest {
     region: Option<u32>,
-    hit_rects: bool,
-    apca: bool,
+    pub(crate) hit_rects: bool,
+    pub(crate) voronoi: bool,
+    pub(crate) apca: bool,
+    pub(crate) focus_order: bool,
+    pub(crate) ax_tags: bool,
 }
 
 impl CaptureRequest {
@@ -43,10 +46,13 @@ impl CaptureRequest {
                     match token {
                         "" => {}
                         "hit_rects" => request.hit_rects = true,
+                        "voronoi" => request.voronoi = true,
                         "apca" => request.apca = true,
+                        "focus_order" => request.focus_order = true,
+                        "ax_tags" => request.ax_tags = true,
                         other => {
                             return Err(denied(format!(
-                                "unknown overlay `{other}` (expected hit_rects, apca)"
+                                "unknown overlay `{other}` (expected hit_rects, voronoi, apca, focus_order, ax_tags)"
                             )));
                         }
                     }
@@ -206,14 +212,25 @@ fn resolve_apca_marks(
     marks
 }
 
+struct OverlayInputs {
+    hit_rects: Vec<[i32; 4]>,
+    voronoi_rects: Vec<[i32; 4]>,
+    focus_rects: Vec<[i32; 4]>,
+    ax_tags: Vec<(String, [i32; 4], bool)>,
+}
+
 fn paint_overlay(
     buffer: &mut PixelBuffer,
     crop: Option<CropRect>,
-    hit_rects: &[[i32; 4]],
+    inputs: &OverlayInputs,
     marks: &[ApcaMark],
 ) {
-    let (origin_x, origin_y) = crop.map_or((0, 0), |crop| (crop.x, crop.y));
-    for [x, y, w, h] in hit_rects {
+    let origin = crop.map_or((0, 0), |crop| (crop.x, crop.y));
+    let (origin_x, origin_y) = origin;
+    if !inputs.voronoi_rects.is_empty() {
+        crate::overlay::paint_voronoi_overlay(buffer, &inputs.voronoi_rects, origin);
+    }
+    for [x, y, w, h] in &inputs.hit_rects {
         crate::overlay::stroke_rect(
             buffer,
             x - origin_x,
@@ -241,6 +258,12 @@ fn paint_overlay(
             &format!("{}", mark.contrast.lc.round() as i32),
         );
     }
+    if !inputs.focus_rects.is_empty() {
+        crate::overlay::paint_focus_order_overlay(buffer, &inputs.focus_rects, origin);
+    }
+    if !inputs.ax_tags.is_empty() {
+        crate::overlay::paint_ax_tags_overlay(buffer, &inputs.ax_tags, origin);
+    }
 }
 
 pub(crate) fn capture_pixels(
@@ -254,17 +277,41 @@ pub(crate) fn capture_pixels(
         Some(eid) => Some(crop_rect(engine, node_for_eid(engine, eid)?, eid)?),
         None => None,
     };
-    let hit_rects: Vec<[i32; 4]> = if request.hit_rects {
-        snapshot_of(engine)
-            .nodes
-            .iter()
-            .filter(|entry| entry.role.is_interactive())
-            .filter_map(|entry| entry.hit_rect)
-            .filter(|rect| crop.is_none_or(|crop| crop.intersects(*rect)))
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let need_snapshot =
+        request.hit_rects || request.voronoi || request.focus_order || request.ax_tags;
+    let mut hit_rects = Vec::new();
+    let mut voronoi_rects = Vec::new();
+    let mut focus_rects = Vec::new();
+    let mut ax_tags = Vec::new();
+    if need_snapshot {
+        let snapshot = snapshot_of(engine);
+        for entry in &snapshot.nodes {
+            let Some(rect) = entry.hit_rect else {
+                continue;
+            };
+            if crop.is_some_and(|crop| !crop.intersects(rect)) {
+                continue;
+            }
+            if entry.role.is_interactive() {
+                if request.hit_rects {
+                    hit_rects.push(rect);
+                }
+                if request.voronoi {
+                    voronoi_rects.push(rect);
+                }
+            }
+            if request.focus_order && entry.focusable {
+                focus_rects.push(rect);
+            }
+            if request.ax_tags {
+                ax_tags.push((
+                    format!("@e{}", entry.eid),
+                    rect,
+                    entry.name.trim().is_empty(),
+                ));
+            }
+        }
+    }
     let apca_candidates = if request.apca {
         apca_candidates(engine, crop)
     } else {
@@ -282,10 +329,16 @@ pub(crate) fn capture_pixels(
     });
     let mut buffer = backend.readback_rgba(region)?;
     let marks = resolve_apca_marks(engine, &buffer, crop, apca_candidates);
-    paint_overlay(&mut buffer, crop, &hit_rects, &marks);
+    let overlay_inputs = OverlayInputs {
+        hit_rects,
+        voronoi_rects,
+        focus_rects,
+        ax_tags,
+    };
+    paint_overlay(&mut buffer, crop, &overlay_inputs, &marks);
     Ok(CapturedPixels {
         buffer,
-        hit_rects,
+        hit_rects: overlay_inputs.hit_rects,
         marks,
     })
 }
@@ -319,15 +372,18 @@ pub(crate) fn capture_frame(
     if let Some(eid) = request.region {
         out.insert("region".into(), PayloadValue::Str(format!("@e{eid}")));
     }
-    if request.hit_rects || request.apca {
-        let names: Vec<&str> = [
-            request.hit_rects.then_some("hit_rects"),
-            request.apca.then_some("apca"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        out.insert("overlay".into(), PayloadValue::Str(names.join(",")));
+    let overlay_names: Vec<&str> = [
+        request.hit_rects.then_some("hit_rects"),
+        request.voronoi.then_some("voronoi"),
+        request.apca.then_some("apca"),
+        request.focus_order.then_some("focus_order"),
+        request.ax_tags.then_some("ax_tags"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !overlay_names.is_empty() {
+        out.insert("overlay".into(), PayloadValue::Str(overlay_names.join(",")));
     }
     if request.hit_rects {
         out.insert(

@@ -16,7 +16,7 @@ pub mod governance;
 pub mod http;
 pub mod journal;
 pub mod live;
-mod overlay;
+pub mod overlay;
 pub mod project;
 pub mod server;
 pub mod transaction;

@@ -1009,3 +1009,24 @@ fn query_telemetry_stays_within_token_budget() {
     let tokens = encoded.chars().count().div_ceil(4);
     assert!(tokens <= 600, "遥测输出超出规范 600 token 预算:{tokens}");
 }
+
+#[test]
+fn capture_request_parses_all_five_overlay_layers() {
+    let payload = BTreeMap::from([(
+        "overlay".to_string(),
+        PayloadValue::Str("hit_rects,voronoi,apca,focus_order,ax_tags".into()),
+    )]);
+    let req = CaptureRequest::parse(&payload).unwrap();
+    assert!(req.hit_rects);
+    assert!(req.voronoi);
+    assert!(req.apca);
+    assert!(req.focus_order);
+    assert!(req.ax_tags);
+
+    let bad = BTreeMap::from([("overlay".to_string(), PayloadValue::Str("blur".into()))]);
+    let err = CaptureRequest::parse(&bad).unwrap_err();
+    assert!(
+        matches!(err, FormaError::CapabilityDenied { .. }),
+        "expected CapabilityDenied, got {err:?}"
+    );
+}
