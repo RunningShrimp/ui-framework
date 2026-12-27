@@ -14,9 +14,11 @@
 
 extern crate alloc;
 
+pub mod color;
 pub mod dlp;
 pub mod dtcg;
 pub mod environment;
+pub mod icons;
 pub(crate) mod math;
 pub mod motion;
 pub mod platform;
@@ -46,6 +48,7 @@ pub use environment::{
     ActiveInputMode, AdaptiveResolution, ContrastMode, EnvironmentInput, GpuTier, NavigationMode,
     PointerPrecision, SafeAreaInsets, WindowSizeClass, resolve,
 };
+pub use icons::{IconCmd, IconId, IconPath, IconRegistry};
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs};
 pub use platform::{Platform, PlatformProfile, WindowDecoration};
 pub use primitives::{

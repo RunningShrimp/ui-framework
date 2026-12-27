@@ -24,7 +24,9 @@ use crate::dlp::{
     SlotDirective, Tokens, TypeScale, VisualState,
 };
 use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
-use crate::resolution::{enforce_level3, material_tier, tokens_to_resolved};
+use crate::resolution::{
+    enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
+};
 
 /// EI-02 正文最小 APCA 对比度阈值(`|Lc| >= 75`)。
 pub const APCA_BODY_MIN_LC: f32 = 75.0;
@@ -835,6 +837,12 @@ pub struct BrandOverlay {
     pub border: Option<[u8; 4]>,
     /// 焦点环色覆盖。
     pub focus_ring: Option<[u8; 4]>,
+    /// 成功反馈色覆盖。
+    pub success: Option<[u8; 4]>,
+    /// 警告反馈色覆盖。
+    pub warning: Option<[u8; 4]>,
+    /// 信息反馈色覆盖。
+    pub info: Option<[u8; 4]>,
     /// 圆角覆盖。
     pub corner_radii: Option<CornerRadii>,
     /// 字阶覆盖。
@@ -983,6 +991,19 @@ fn apply_overlay(base: &Tokens, overlay: &BrandOverlay) -> Tokens {
     t
 }
 
+fn apply_ext_overlay(mut base: ExtendedColors, overlay: &BrandOverlay) -> ExtendedColors {
+    if let Some(v) = overlay.success {
+        base.success = v;
+    }
+    if let Some(v) = overlay.warning {
+        base.warning = v;
+    }
+    if let Some(v) = overlay.info {
+        base.info = v;
+    }
+    base
+}
+
 fn motion_ms_for(table: MotionPhysicsTable, reduced_motion: bool) -> u32 {
     if reduced_motion {
         0
@@ -1007,9 +1028,10 @@ pub fn resolve_with_brand(
     let (raw_tokens, mut radii, focus_style, anatomy, motion_ms) = match strategy {
         BrandStrategy::NativeFirst => {
             let t = host_base.tokens_for(env.color_scheme);
+            let ext = host_base.extended_colors(env.color_scheme);
             let m = motion_ms_for(host_base.motion_table(env), env.reduced_motion);
             (
-                tokens_to_resolved(&t),
+                tokens_to_resolved_with_ext(&t, &ext),
                 host_base.radii(),
                 host_base.focus_style(),
                 host_base.anatomy(),
@@ -1019,9 +1041,10 @@ pub fn resolve_with_brand(
         BrandStrategy::BrandAdaptive(overlay) => {
             let base_t = host_base.tokens_for(env.color_scheme);
             let merged = apply_overlay(&base_t, overlay);
+            let ext = apply_ext_overlay(host_base.extended_colors(env.color_scheme), overlay);
             let m = motion_ms_for(host_base.motion_table(env), env.reduced_motion);
             (
-                tokens_to_resolved(&merged),
+                tokens_to_resolved_with_ext(&merged, &ext),
                 overlay.corner_radii.unwrap_or_else(|| host_base.radii()),
                 // BrandAdaptive preserves host OS focus style and anatomy.
                 host_base.focus_style(),
@@ -1031,9 +1054,10 @@ pub fn resolve_with_brand(
         }
         BrandStrategy::CustomStyle(custom) => {
             let t = custom.tokens_for(env.color_scheme);
+            let ext = custom.extended_colors(env.color_scheme);
             let m = motion_ms_for(custom.motion_table(env), env.reduced_motion);
             (
-                tokens_to_resolved(&t),
+                tokens_to_resolved_with_ext(&t, &ext),
                 custom.radii(),
                 custom.focus_style(),
                 custom.anatomy(),

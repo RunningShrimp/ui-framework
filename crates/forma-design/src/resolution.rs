@@ -15,11 +15,6 @@ use crate::primitives::MaterialTier;
 use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
 use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet, SurfaceRole};
 
-/// 浅色主题默认信息反馈色(ADR-021)。
-const INFO_LIGHT: [u8; 4] = [2, 132, 199, 255];
-/// 深色主题默认信息反馈色(ADR-021)。
-const INFO_DARK: [u8; 4] = [56, 189, 248, 255];
-
 fn is_dark_background(bg: [u8; 4]) -> bool {
     let luma = 0.2126 * f32::from(bg[0]) + 0.7152 * f32::from(bg[1]) + 0.0722 * f32::from(bg[2]);
     luma < 128.0
@@ -29,11 +24,6 @@ fn is_dark_background(bg: [u8; 4]) -> bool {
 #[must_use]
 pub fn tokens_to_resolved_with_ext(tokens: &Tokens, ext: &ExtendedColors) -> ResolvedTokenSet {
     let c = tokens.colors;
-    let info = if is_dark_background(c.background) {
-        INFO_DARK
-    } else {
-        INFO_LIGHT
-    };
     ResolvedTokenSet::from_colors([
         c.background,
         c.surface,
@@ -47,7 +37,7 @@ pub fn tokens_to_resolved_with_ext(tokens: &Tokens, ext: &ExtendedColors) -> Res
         c.focus_ring,
         ext.success,
         ext.warning,
-        info,
+        ext.info,
     ])
 }
 
@@ -369,8 +359,19 @@ mod tests {
             resolved.get(ColorRole::Warning),
             ExtendedColors::light_default().warning
         );
-        assert_eq!(resolved.get(ColorRole::Info), INFO_LIGHT);
+        assert_eq!(
+            resolved.get(ColorRole::Info),
+            ExtendedColors::light_default().info
+        );
         assert_eq!(resolved.surface_border_width, 0);
+    }
+
+    #[test]
+    fn tokens_to_resolved_with_ext_uses_ext_info() {
+        let mut ext = ExtendedColors::light_default();
+        ext.info = [10, 20, 30, 255];
+        let resolved = tokens_to_resolved_with_ext(&DefaultPack.tokens(), &ext);
+        assert_eq!(resolved.get(ColorRole::Info), [10, 20, 30, 255]);
     }
 
     #[test]

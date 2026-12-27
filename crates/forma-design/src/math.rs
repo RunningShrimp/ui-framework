@@ -198,3 +198,106 @@ pub(crate) fn sin_f32(x: f32) -> f32 {
 pub(crate) fn cos_f32(x: f32) -> f32 {
     sin_f32(x + core::f32::consts::FRAC_PI_2)
 }
+
+#[inline]
+pub(crate) fn cbrt_f32(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let neg = x < 0.0;
+    let mut ax = f64::from(x.abs());
+    let mut scale_back = 1.0_f64;
+    if ax < f64::MIN_POSITIVE {
+        // Normalize subnormals by 2^54 (exact cube: 2^18).
+        ax *= 18_014_398_509_481_984.0;
+        scale_back = 1.0 / 262_144.0;
+    }
+    let mut g = f64::from_bits(ax.to_bits() / 3 + 0x2aa0_0000_0000_0000);
+    // 5 Newton steps achieve full f64 precision from the exponent-based guess.
+    g = (2.0 * g + ax / (g * g)) / 3.0;
+    g = (2.0 * g + ax / (g * g)) / 3.0;
+    g = (2.0 * g + ax / (g * g)) / 3.0;
+    g = (2.0 * g + ax / (g * g)) / 3.0;
+    g = (2.0 * g + ax / (g * g)) / 3.0;
+    let res = (g * scale_back) as f32;
+    if neg { -res } else { res }
+}
+
+#[inline]
+pub(crate) fn atan2_f32(y: f32, x: f32) -> f32 {
+    if y.is_nan() || x.is_nan() {
+        return f32::NAN;
+    }
+    if x == 0.0 {
+        return if y > 0.0 {
+            core::f32::consts::FRAC_PI_2
+        } else if y < 0.0 {
+            -core::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
+    }
+    if y == 0.0 {
+        return if x.is_sign_negative() {
+            core::f32::consts::PI
+        } else {
+            0.0
+        };
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return match (y.is_infinite(), x.is_infinite()) {
+            (true, true) => {
+                let q = if x.is_sign_negative() {
+                    3.0 * core::f32::consts::FRAC_PI_4
+                } else {
+                    core::f32::consts::FRAC_PI_4
+                };
+                if y.is_sign_negative() { -q } else { q }
+            }
+            (true, false) => {
+                if y.is_sign_negative() {
+                    -core::f32::consts::FRAC_PI_2
+                } else {
+                    core::f32::consts::FRAC_PI_2
+                }
+            }
+            (false, true) => {
+                let q = if x.is_sign_negative() {
+                    core::f32::consts::PI
+                } else {
+                    0.0
+                };
+                if y.is_sign_negative() { -q } else { q }
+            }
+            (false, false) => 0.0,
+        };
+    }
+    let ay = f64::from(y.abs());
+    let ax = f64::from(x.abs());
+    let swap = ay > ax;
+    let t = if swap { ax / ay } else { ay / ax };
+    // Reduce [0, 1] via pi/6 shift so |u| <= tan(pi/12) ≈ 0.268.
+    const TAN_PI_12: f64 = 0.267_949_192_431_122_7;
+    const SQRT_3: f64 = 1.732_050_807_568_877_2;
+    const FRAC_PI_6: f64 = core::f64::consts::FRAC_PI_6;
+    let (u, offset) = if t > TAN_PI_12 {
+        ((SQRT_3 * t - 1.0) / (SQRT_3 + t), FRAC_PI_6)
+    } else {
+        (t, 0.0)
+    };
+    let u2 = u * u;
+    let mut a = offset
+        + u * (1.0
+            + u2 * (-1.0 / 3.0
+                + u2 * (1.0 / 5.0 + u2 * (-1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (-1.0 / 11.0))))));
+    if swap {
+        a = core::f64::consts::FRAC_PI_2 - a;
+    }
+    if x < 0.0 {
+        a = core::f64::consts::PI - a;
+    }
+    if y < 0.0 {
+        a = -a;
+    }
+    a as f32
+}

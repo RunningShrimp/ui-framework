@@ -7,6 +7,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 use forma_kernel::FormaError;
 
@@ -26,7 +27,7 @@ enum JsonVal {
     Bool,
     Num(f64),
     Str(String),
-    Arr,
+    Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
 }
 
@@ -123,19 +124,18 @@ impl<'a> Parser<'a> {
 
     fn parse_array(&mut self) -> Result<JsonVal, FormaError> {
         self.expect_byte(b'[')?;
-        let mut _count = 0usize;
+        let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonVal::Arr);
+            return Ok(JsonVal::Arr(items));
         }
         loop {
-            let _ = self.parse_value()?;
-            _count += 1;
+            items.push(self.parse_value()?);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    return Ok(JsonVal::Arr);
+                    return Ok(JsonVal::Arr(items));
                 }
                 _ => return Err(self.err("expected ',' or ']' in array")),
             }
@@ -386,6 +386,67 @@ fn parse_dimension(val: &JsonVal) -> Result<f32, FormaError> {
     }
 }
 
+fn parse_color_val(
+    tokens: &BTreeMap<String, FlatToken>,
+    val: &JsonVal,
+    key: &str,
+) -> Result<[u8; 4], FormaError> {
+    let resolved = resolve_alias(tokens, val, 0)?;
+    match resolved {
+        JsonVal::Str(s) => parse_hex_color(s),
+        JsonVal::Obj(map) => {
+            if let Some(cs_val) = map.get("colorSpace") {
+                let JsonVal::Str(cs) = cs_val else {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!("DTCG color `{key}` colorSpace must be a string"),
+                    });
+                };
+                let Some(JsonVal::Arr(comp_vals)) = map.get("components") else {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!("DTCG color `{key}` requires `components` array"),
+                    });
+                };
+                let mut comps = Vec::with_capacity(comp_vals.len());
+                for item in comp_vals {
+                    match item {
+                        JsonVal::Num(n) if n.is_finite() => comps.push(*n as f32),
+                        JsonVal::Null => comps.push(0.0),
+                        JsonVal::Str(s) if s == "none" => comps.push(0.0),
+                        _ => {
+                            return Err(FormaError::InvalidOperation {
+                                reason: format!(
+                                    "DTCG color `{key}` component must be number or 'none'"
+                                ),
+                            });
+                        }
+                    }
+                }
+                let alpha = match map.get("alpha") {
+                    Some(JsonVal::Num(a)) if a.is_finite() => *a as f32,
+                    Some(_) => {
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!("DTCG color `{key}` alpha must be a finite number"),
+                        });
+                    }
+                    None => 1.0,
+                };
+                crate::color::parse_dtcg_color_space(cs, &comps, alpha)
+            } else if let Some(JsonVal::Str(hex)) = map.get("hex") {
+                parse_hex_color(hex)
+            } else {
+                Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "DTCG color object `{key}` requires `colorSpace`+`components` or `hex`"
+                    ),
+                })
+            }
+        }
+        _ => Err(FormaError::InvalidOperation {
+            reason: format!("DTCG color token `{key}` must be a hex string or color object"),
+        }),
+    }
+}
+
 fn lookup_color(
     tokens: &BTreeMap<String, FlatToken>,
     keys: &[&str],
@@ -393,16 +454,112 @@ fn lookup_color(
 ) -> Result<[u8; 4], FormaError> {
     for key in keys {
         if let Some(tok) = tokens.get(*key) {
-            let resolved = resolve_alias(tokens, &tok.value, 0)?;
-            return match resolved {
-                JsonVal::Str(s) => parse_hex_color(s),
-                _ => Err(FormaError::InvalidOperation {
-                    reason: format!("DTCG color token `{key}` must be a hex string"),
-                }),
-            };
+            return parse_color_val(tokens, &tok.value, key);
         }
     }
     Ok(default)
+}
+
+fn lookup_typography(
+    tokens: &BTreeMap<String, FlatToken>,
+    keys: &[&str],
+    default_size: u16,
+) -> Result<(u16, Option<u16>), FormaError> {
+    for key in keys {
+        if let Some(tok) = tokens.get(*key) {
+            let resolved = resolve_alias(tokens, &tok.value, 0)?;
+            return match resolved {
+                JsonVal::Obj(map) => {
+                    let size = if let Some(fs) = map.get("fontSize") {
+                        let v = parse_dimension(resolve_alias(tokens, fs, 0)?)?;
+                        crate::math::round_f32(v).clamp(0.0, f32::from(u16::MAX)) as u16
+                    } else {
+                        default_size
+                    };
+                    if let Some(ff) = map.get("fontFamily")
+                        && !matches!(ff, JsonVal::Str(_) | JsonVal::Arr(_))
+                    {
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!(
+                                "DTCG typography `{key}` fontFamily must be string or array"
+                            ),
+                        });
+                    }
+                    if let Some(fw) = map.get("fontWeight")
+                        && !matches!(fw, JsonVal::Num(_) | JsonVal::Str(_))
+                    {
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!(
+                                "DTCG typography `{key}` fontWeight must be number or string"
+                            ),
+                        });
+                    }
+                    if let Some(ls) = map.get("letterSpacing") {
+                        let _ = parse_dimension(resolve_alias(tokens, ls, 0)?)?;
+                    }
+                    let line_height_pct = if let Some(lh) = map.get("lineHeight") {
+                        let raw = parse_dimension(resolve_alias(tokens, lh, 0)?)?;
+                        let pct = if raw <= 10.0 { raw * 100.0 } else { raw };
+                        Some(crate::math::round_f32(pct).clamp(0.0, f32::from(u16::MAX)) as u16)
+                    } else {
+                        None
+                    };
+                    Ok((size, line_height_pct))
+                }
+                other => {
+                    let v = parse_dimension(other)?;
+                    let size = crate::math::round_f32(v).clamp(0.0, f32::from(u16::MAX)) as u16;
+                    Ok((size, None))
+                }
+            };
+        }
+    }
+    Ok((default_size, None))
+}
+
+fn lookup_shadow_level(
+    tokens: &BTreeMap<String, FlatToken>,
+    key: &str,
+    default: ShadowLevel,
+) -> Result<ShadowLevel, FormaError> {
+    let Some(tok) = tokens.get(key) else {
+        return Ok(default);
+    };
+    let resolved = resolve_alias(tokens, &tok.value, 0)?;
+    let layer = match resolved {
+        JsonVal::Obj(map) => map,
+        JsonVal::Arr(items) => match items.first() {
+            Some(JsonVal::Obj(map)) => map,
+            Some(_) => {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("DTCG shadow `{key}` array entries must be objects"),
+                });
+            }
+            None => return Ok(ShadowLevel::NONE),
+        },
+        _ => {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("DTCG shadow `{key}` must be an object or array"),
+            });
+        }
+    };
+    let dim = |field: &str, fallback: f32| -> Result<f32, FormaError> {
+        match layer.get(field) {
+            Some(v) => parse_dimension(resolve_alias(tokens, v, 0)?),
+            None => Ok(fallback),
+        }
+    };
+    let color = match layer.get("color") {
+        Some(v) => parse_color_val(tokens, v, key)?,
+        None => default.color,
+    };
+    Ok(ShadowLevel {
+        offset_x: dim("offsetX", default.offset_x)?,
+        offset_y: dim("offsetY", default.offset_y)?,
+        blur: dim("blur", default.blur)?,
+        spread: dim("spread", default.spread)?,
+        color,
+    })
 }
 
 fn lookup_dim_u16(
@@ -509,6 +666,7 @@ fn extract_ext_colors(
         outline: lookup_color(tokens, &[&k("outline"), &k("border")], base.outline)?,
         warning: lookup_color(tokens, &[&k("warning")], base.warning)?,
         success: lookup_color(tokens, &[&k("success")], base.success)?,
+        info: lookup_color(tokens, &[&k("info")], base.info)?,
         scrim: lookup_color(tokens, &[&k("scrim")], base.scrim)?,
         shadow: lookup_color(tokens, &[&k("shadow")], base.shadow)?,
     })
@@ -557,8 +715,8 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         }
     })?;
 
-    let light_colors = extract_colors(&flat, "", base.light.colors)?;
-    let light_colors = extract_colors(&flat, "light", light_colors)?;
+    let mut light_colors = extract_colors(&flat, "", base.light.colors)?;
+    light_colors = extract_colors(&flat, "light", light_colors)?;
     let dark_colors = extract_colors(&flat, "dark", base.dark.colors)?;
 
     let light_ext = extract_ext_colors(&flat, "", base.light_ext)?;
@@ -572,27 +730,31 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         lg: lookup_dim_u16(&flat, &["spacing.lg"], base.light.spacing.lg)?,
     };
 
+    let (body_size, body_lh) = lookup_typography(
+        &flat,
+        &["typography.body", "font.size.body"],
+        base.light.type_scale.body,
+    )?;
+    let (title_size, _) = lookup_typography(
+        &flat,
+        &["typography.title", "font.size.title"],
+        base.light.type_scale.title,
+    )?;
+    let (caption_size, _) = lookup_typography(
+        &flat,
+        &["typography.caption", "font.size.caption"],
+        base.light.type_scale.caption,
+    )?;
+    let line_height_pct = lookup_dim_u16(
+        &flat,
+        &["typography.line_height_pct"],
+        body_lh.unwrap_or(base.light.type_scale.line_height_pct),
+    )?;
     let type_scale = TypeScale {
-        body: lookup_dim_u16(
-            &flat,
-            &["typography.body", "font.size.body"],
-            base.light.type_scale.body,
-        )?,
-        title: lookup_dim_u16(
-            &flat,
-            &["typography.title", "font.size.title"],
-            base.light.type_scale.title,
-        )?,
-        caption: lookup_dim_u16(
-            &flat,
-            &["typography.caption", "font.size.caption"],
-            base.light.type_scale.caption,
-        )?,
-        line_height_pct: lookup_dim_u16(
-            &flat,
-            &["typography.line_height_pct"],
-            base.light.type_scale.line_height_pct,
-        )?,
+        body: body_size,
+        title: title_size,
+        caption: caption_size,
+        line_height_pct,
     };
 
     let corner_radius = lookup_dim_u16(
@@ -619,11 +781,27 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         pill: lookup_dim_f32(&flat, &["radius.pill"], 999.0)?,
     };
 
-    let border_width = lookup_dim_u16(
+    let mut border_width = lookup_dim_u16(
         &flat,
         &["border.width", "borderWidth"],
         base.light.border_width,
     )?;
+    if let Some(border_tok) = flat.get("border.default") {
+        let resolved = resolve_alias(&flat, &border_tok.value, 0)?;
+        if let JsonVal::Obj(map) = resolved {
+            if let Some(w) = map.get("width") {
+                let v = parse_dimension(resolve_alias(&flat, w, 0)?)?;
+                border_width = crate::math::round_f32(v).clamp(0.0, f32::from(u16::MAX)) as u16;
+            }
+            if let Some(c) = map.get("color") {
+                light_colors.border = parse_color_val(&flat, c, "border.default.color")?;
+            }
+        } else {
+            return Err(FormaError::InvalidOperation {
+                reason: "DTCG border.default must be a composite object".to_string(),
+            });
+        }
+    }
     let focus_ring_width = lookup_dim_u16(
         &flat,
         &["focus.width", "focusRingWidth"],
@@ -679,16 +857,19 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
         focus_ring_width,
     };
 
-    let shadow_blur = lookup_dim_f32(&flat, &["shadow.md.blur"], base.shadows.md.blur)?;
+    let sm_shadow = lookup_shadow_level(&flat, "shadow.sm", base.shadows.sm)?;
+    let md_default = ShadowLevel {
+        blur: lookup_dim_f32(&flat, &["shadow.md.blur"], base.shadows.md.blur)?,
+        color: light_ext.shadow,
+        ..base.shadows.md
+    };
+    let md_shadow = lookup_shadow_level(&flat, "shadow.md", md_default)?;
+    let lg_shadow = lookup_shadow_level(&flat, "shadow.lg", base.shadows.lg)?;
     let shadows = ShadowScale {
         none: ShadowLevel::NONE,
-        sm: base.shadows.sm,
-        md: ShadowLevel {
-            blur: shadow_blur,
-            color: light_ext.shadow,
-            ..base.shadows.md
-        },
-        lg: base.shadows.lg,
+        sm: sm_shadow,
+        md: md_shadow,
+        lg: lg_shadow,
     };
 
     base.id = id.clone();
@@ -712,4 +893,155 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
     };
     base.idiom_pack = id;
     Ok(base)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn dtcg_2025_10_parses_structured_colors_composites_and_info() {
+        let json = r##"{
+            "$id": "dtcg-2025-10-test",
+            "color": {
+                "accent": {
+                    "$type": "color",
+                    "$value": {
+                        "colorSpace": "oklch",
+                        "components": [0.62, 0.40, 255.0],
+                        "alpha": 1.0,
+                        "hex": "#0000ff"
+                    }
+                },
+                "surface": {
+                    "$type": "color",
+                    "$value": {
+                        "colorSpace": "display-p3",
+                        "components": [1.0, 0.0, 0.0],
+                        "alpha": 1.0
+                    }
+                },
+                "info": { "$value": "#112233" },
+                "dark": {
+                    "info": { "$value": "#445566" }
+                }
+            },
+            "typography": {
+                "title": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontFamily": "Inter",
+                        "fontSize": "22px",
+                        "fontWeight": 600,
+                        "letterSpacing": "-0.2px",
+                        "lineHeight": 1.3
+                    }
+                },
+                "body": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontFamily": "Inter",
+                        "fontSize": "15px",
+                        "fontWeight": 400,
+                        "lineHeight": 1.5
+                    }
+                },
+                "caption": {
+                    "$type": "typography",
+                    "$value": {
+                        "fontSize": "11px"
+                    }
+                }
+            },
+            "shadow": {
+                "sm": {
+                    "$type": "shadow",
+                    "$value": {
+                        "color": "#00000022",
+                        "offsetX": "0px",
+                        "offsetY": "2px",
+                        "blur": "4px",
+                        "spread": "1px"
+                    }
+                },
+                "md": {
+                    "$type": "shadow",
+                    "$value": [
+                        {
+                            "color": "#00000044",
+                            "offsetX": "1px",
+                            "offsetY": "6px",
+                            "blur": "12px",
+                            "spread": "2px"
+                        },
+                        {
+                            "color": "#00000011",
+                            "offsetX": "0px",
+                            "offsetY": "1px",
+                            "blur": "2px",
+                            "spread": "0px"
+                        }
+                    ]
+                },
+                "lg": {
+                    "$type": "shadow",
+                    "$value": {
+                        "color": { "colorSpace": "srgb", "components": [0.0, 0.0, 0.0], "alpha": 0.5 },
+                        "offsetX": "0px",
+                        "offsetY": "16px",
+                        "blur": "32px",
+                        "spread": "0px"
+                    }
+                }
+            },
+            "border": {
+                "default": {
+                    "$type": "border",
+                    "$value": {
+                        "color": "#abcdef",
+                        "width": "2px",
+                        "style": "solid"
+                    }
+                }
+            }
+        }"##;
+
+        let spec = load_dtcg_json(json).expect("valid DTCG 2025.10 JSON must parse");
+        assert!(spec.light.colors.accent[2] > spec.light.colors.accent[0]);
+        assert!(spec.light.colors.surface[0] > spec.light.colors.surface[1]);
+        assert_eq!(spec.light_ext.info, [0x11, 0x22, 0x33, 255]);
+        assert_eq!(spec.dark_ext.info, [0x44, 0x55, 0x66, 255]);
+        assert_eq!(spec.light.type_scale.title, 22);
+        assert_eq!(spec.light.type_scale.body, 15);
+        assert_eq!(spec.light.type_scale.caption, 11);
+        assert_eq!(spec.light.type_scale.line_height_pct, 150);
+        assert_eq!(spec.shadows.sm.blur, 4.0);
+        assert_eq!(spec.shadows.sm.offset_y, 2.0);
+        assert_eq!(spec.shadows.sm.spread, 1.0);
+        assert_eq!(spec.shadows.sm.color, [0, 0, 0, 0x22]);
+        assert_eq!(spec.shadows.md.offset_x, 1.0);
+        assert_eq!(spec.shadows.md.offset_y, 6.0);
+        assert_eq!(spec.shadows.md.blur, 12.0);
+        assert_eq!(spec.shadows.md.spread, 2.0);
+        assert_eq!(spec.shadows.md.color, [0, 0, 0, 0x44]);
+        assert_eq!(spec.shadows.lg.blur, 32.0);
+        assert_eq!(spec.shadows.lg.color[3], 128);
+        assert_eq!(spec.light.border_width, 2);
+        assert_eq!(spec.light.colors.border, [0xab, 0xcd, 0xef, 255]);
+
+        let cycle = r#"{
+            "$id": "cycle",
+            "color": {
+                "a": { "$value": "{color.b}" },
+                "b": { "$value": "{color.a}" },
+                "accent": { "$value": "{color.a}" }
+            }
+        }"#;
+        assert!(matches!(
+            load_dtcg_json(cycle),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
 }
