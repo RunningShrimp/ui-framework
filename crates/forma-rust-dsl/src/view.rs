@@ -5,15 +5,15 @@
 
 use std::sync::Arc;
 
-use forma_design::dlp::{DefaultPack, ShadowLevel, TypeScale};
+use forma_design::dlp::{ShadowLevel, TypeScale};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
     ControlKind, ControlVisualState, DefaultStyleDelegate, ScrollOrientation, ScrollViewProps,
-    TriggerIntent, VisualState, tokens_to_resolved,
+    TriggerIntent, VisualState,
 };
 use forma_kernel::{
-    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, ResolvedTokenSet,
-    RiskTier, Role, SceneItem, Stroke,
+    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, RiskTier, Role,
+    SceneItem, Stroke,
 };
 use forma_runtime::{
     CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, GestureBinding, Insets, Modifier,
@@ -255,6 +255,16 @@ pub(crate) enum LocalStateSpec {
     Accordion { default_open: bool, body: Vec<View> },
     /// 非受控菜单: 持久化 [`forma_design::MenuState`]。
     Menu { count: usize, default_open: bool },
+    /// 虚拟化滚动列表: 持久化 [`forma_design::VirtualWindowState`]。
+    VirtualList {
+        item_count: usize,
+        row_height: f32,
+        viewport_height: f32,
+        anchor: forma_design::VirtualAnchor,
+        overscan: usize,
+    },
+    /// 代码视图增量高亮缓存: 持久化 [`forma_runtime::IncrementalHighlighter`]。
+    CodeView { code: Box<crate::widgets::CodeView> },
 }
 
 /// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay_with_trap`)。
@@ -268,13 +278,6 @@ pub struct OverlaySpec {
     pub modal_scrim: bool,
     /// 打开时是否捕获键盘焦点陷阱(`Esc` 恢复打开前焦点)。
     pub trap_focus: bool,
-}
-
-/// 获取 `DefaultPack` 的默认已解析令牌集(仅作未注入宿主主题时的字面色回退,
-/// 供 `widgets` 中 `SceneItem` 矢量自定义绘制共用)。
-#[must_use]
-pub(crate) fn fallback_resolved_tokens() -> ResolvedTokenSet {
-    tokens_to_resolved(&DefaultPack.tokens())
 }
 
 /// 交叉轴对齐(子项在容器交叉轴上的落位;对拍 M11)。
@@ -1241,6 +1244,8 @@ impl Element {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use forma_design::{dlp::DefaultPack, tokens_to_resolved};
+
     use super::*;
 
     #[test]
@@ -1257,7 +1262,7 @@ mod tests {
             cb_marker.control_kind,
             Some(ControlKind::Checkbox { checked: true, .. })
         ));
-        let resolved = fallback_resolved_tokens();
+        let resolved = tokens_to_resolved(&DefaultPack.tokens());
         let cb_items = match cb_marker.custom_paint.as_ref().unwrap() {
             CustomPaint::Static(items) => items.clone(),
             CustomPaint::Dynamic(cb) => cb(

@@ -1,13 +1,105 @@
-//! 数据展示控件:`TreeNode`、`TreeView`(ADR-021 `Role::Tree`)、`DataTable`(ADR-021 `Role::Grid`)。
+//! 数据展示控件(`SPEC-V2-03-AC8`): `VirtualList` 持久化虚拟化内核、
+//! `TreeNode`、`TreeView`(`Role::Tree`)、`DataTable`(`Role::Grid`)。
 
 use std::collections::BTreeSet;
 
-use forma_design::VirtualWindow;
-use forma_kernel::{AxStates, ColorRole, Role};
+use forma_design::{IconId, VirtualAnchor, VirtualWindow};
+use forma_kernel::{AxStates, ColorRole, NodeId, Role};
+use forma_runtime::FrameEngine;
 
-use crate::view::{Align, Direction, Element, Justify, Text, View};
-use crate::widgets::checkmark_item;
+use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::Divider;
+use crate::widgets::{Icon, VIRTUAL_WINDOW_STATE_KEY};
+
+/// 持久化虚拟列表内核(`DataTable` 与 `LogViewer` 共用):
+/// 状态存储于 `FrameEngine::state_store_mut()`,卸载时自动逐出。
+pub(crate) struct VirtualList;
+
+impl VirtualList {
+    /// 构造挂载时自动初始化/同步 `VirtualWindowState` 的 [`LocalStateSpec`]。
+    pub(crate) fn local_state_spec(
+        item_count: usize,
+        row_height: f32,
+        viewport_height: f32,
+        anchor: VirtualAnchor,
+        overscan: usize,
+    ) -> LocalStateSpec {
+        LocalStateSpec::VirtualList {
+            item_count,
+            row_height,
+            viewport_height,
+            anchor,
+            overscan,
+        }
+    }
+
+    /// 按 [`VirtualWindow`] 裁剪行区间并返回 `(start, end, top_spacer, bottom_spacer)`。
+    pub(crate) fn clamp_window(len: usize, win: Option<VirtualWindow>) -> (usize, usize, f32, f32) {
+        match win {
+            Some(w) => (
+                w.start.min(len),
+                w.end.min(len),
+                w.top_spacer.max(0.0),
+                w.bottom_spacer.max(0.0),
+            ),
+            None => (0, len, 0.0, 0.0),
+        }
+    }
+
+    /// 向容器插入顶部或底部占位节点(仅高度 `> 0` 时插入,或 `always = true` 显式保留)。
+    pub(crate) fn push_spacer(
+        el: Element,
+        key: &str,
+        name: &str,
+        height: f32,
+        always: bool,
+    ) -> Element {
+        if always || height > 0.0 {
+            el.push(
+                Element::new(Role::Generic, name)
+                    .key(key)
+                    .height(height.max(0.0)),
+            )
+        } else {
+            el
+        }
+    }
+
+    /// 将持久化虚拟列表滚动到底部并恢复贴底粘滞(`BottomSticky`)。
+    pub(crate) fn scroll_to_bottom(engine: &mut FrameEngine, node: NodeId) -> bool {
+        if let Some(st) = engine
+            .state_store_mut()
+            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)
+        {
+            st.scroll_to_bottom();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 按增量调整持久化虚拟列表滚动偏移(dp)。
+    pub(crate) fn scroll_by(engine: &mut FrameEngine, node: NodeId, dy: f32) -> Option<f32> {
+        let st = engine
+            .state_store_mut()
+            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+        st.set_scroll_offset(st.scroll_offset() + dy);
+        Some(st.scroll_offset())
+    }
+
+    /// 更新持久化虚拟列表总行数(`BottomSticky` 且贴底时自动滚动至新底部)。
+    pub(crate) fn set_item_count(
+        engine: &mut FrameEngine,
+        node: NodeId,
+        count: usize,
+    ) -> Option<bool> {
+        let st = engine
+            .state_store_mut()
+            .get_mut(node, &VIRTUAL_WINDOW_STATE_KEY)?;
+        st.set_item_count(count);
+        Some(st.is_stuck_to_bottom())
+    }
+}
 
 /// 树视图节点。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,7 +122,6 @@ impl TreeNode {
             children: Vec::new(),
         }
     }
-
     /// 追加子节点。
     #[must_use]
     pub fn push(mut self, child: TreeNode) -> Self {
@@ -39,7 +130,7 @@ impl TreeNode {
     }
 }
 
-/// 层级树视图(`Role::Tree`:支持展开/折叠与选中高亮)。
+/// 层级树视图(`Role::Tree`:支持展开/折叠与选中高亮,使用 `IconId::ChevronDown`/`ChevronRight`)。
 #[derive(Clone, Debug)]
 pub struct TreeView {
     /// 无障碍名。
@@ -69,28 +160,24 @@ impl TreeView {
             toggle_action_prefix: None,
         }
     }
-
-    /// 设置节点选中行动前缀(发射 `"{prefix}:{node_id}"`)。
+    /// 设置节点选中行动前缀。
     #[must_use]
     pub fn select_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.select_action_prefix = Some(prefix.into());
         self
     }
-
-    /// 设置展开/折叠指示器行动前缀(发射 `"{prefix}:{node_id}"`)。
+    /// 设置展开/折叠指示器行动前缀。
     #[must_use]
     pub fn toggle_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.toggle_action_prefix = Some(prefix.into());
         self
     }
-
     /// 展开/折叠节点。
     pub fn toggle_expanded(&mut self, id: &str) {
         if !self.expanded.remove(id) {
             self.expanded.insert(id.to_owned());
         }
     }
-
     /// 展开为扁平缩进的 `Role::Tree` 元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -102,19 +189,10 @@ impl TreeView {
         }
         list
     }
-
     fn emit_node(&self, list: &mut Element, node: &TreeNode, depth: usize) {
         let is_expanded = self.expanded.contains(&node.id);
         let is_selected = self.selected.as_deref() == Some(node.id.as_str());
         let has_children = !node.children.is_empty();
-        let chevron = if !has_children {
-            "  "
-        } else if is_expanded {
-            "v "
-        } else {
-            "> "
-        };
-        let indent = "  ".repeat(depth);
         let mut states = AxStates::default();
         if is_selected {
             states = states.union(AxStates::SELECTED);
@@ -131,8 +209,31 @@ impl TreeView {
             .key(format!("tree-{}", node.id))
             .direction(Direction::Row)
             .align(Align::Center)
+            .with_gap(4.0)
             .padding(4.0)
             .states(states);
+        if depth > 0 {
+            row = row.push(
+                Element::new(Role::Generic, "")
+                    .width(depth as f32 * 14.0)
+                    .height(1.0),
+            );
+        }
+        let indicator: View = if has_children {
+            Icon::new(if is_expanded {
+                IconId::ChevronDown
+            } else {
+                IconId::ChevronRight
+            })
+            .size(12.0)
+            .color_role(ColorRole::TextMuted)
+            .into()
+        } else {
+            Element::new(Role::Generic, "")
+                .width(12.0)
+                .height(12.0)
+                .into()
+        };
         if let Some(ref toggle_prefix) = self.toggle_action_prefix
             && has_children
         {
@@ -140,7 +241,7 @@ impl TreeView {
                 .align(Align::Center)
                 .justify(Justify::Center)
                 .action(format!("{toggle_prefix}:{}", node.id))
-                .push(Text::new(format!("{indent}{chevron}")).color_role(ColorRole::TextMuted));
+                .push(indicator);
             let mut label_el = Element::row(0.0)
                 .align(Align::Center)
                 .flex_grow(1.0)
@@ -150,9 +251,9 @@ impl TreeView {
             }
             row = row.push(toggle_btn).push(label_el);
         } else {
-            row = row.push(
-                Text::new(format!("{indent}{chevron}{}", node.label)).color_role(label_color),
-            );
+            row = row
+                .push(indicator)
+                .push(Text::new(node.label.clone()).color_role(label_color));
             if let Some(ref select_prefix) = self.select_action_prefix {
                 row = row.action(format!("{select_prefix}:{}", node.id));
             }
@@ -166,12 +267,6 @@ impl TreeView {
                 self.emit_node(list, child, depth + 1);
             }
         }
-    }
-}
-
-impl From<TreeView> for View {
-    fn from(value: TreeView) -> Self {
-        View::Element(value.to_element())
     }
 }
 
@@ -224,68 +319,62 @@ impl DataTable {
             sticky_header: false,
         }
     }
-
     /// 设置当前排序列及是否升序。
     #[must_use]
     pub fn sort_col(mut self, sort: Option<(usize, bool)>) -> Self {
         self.sort_col = sort;
         self
     }
-
     /// 切换紧凑行高模式。
     #[must_use]
     pub fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
         self
     }
-
-    /// 设置表头排序行动前缀(各列表头发射 `"{prefix}:{col}"`)。
+    /// 设置表头排序行动前缀。
     #[must_use]
     pub fn sort_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.sort_action_prefix = Some(prefix.into());
         self
     }
-
-    /// 设置行点击行动前缀(各行发射 `"{prefix}:{row}"`)。
+    /// 设置行点击行动前缀。
     #[must_use]
     pub fn row_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.row_action_prefix = Some(prefix.into());
         self
     }
-
-    /// 启用行虚拟化窗口(仅渲染 `window.start..window.end` 切片与占位高度)。
+    /// 启用行虚拟化窗口。
     #[must_use]
     pub fn virtual_window(mut self, window: &VirtualWindow) -> Self {
         self.virtual_window = Some(*window);
         self
     }
-
     /// 启用行多选复选框列并设置已选行集合。
     #[must_use]
     pub fn selectable(mut self, selected_rows: &BTreeSet<usize>) -> Self {
         self.selected_rows = Some(selected_rows.clone());
         self
     }
-
-    /// 设置行复选框点击行动前缀(`"{prefix}:{row}"`)。
+    /// 设置行复选框点击行动前缀。
     #[must_use]
     pub fn row_select_action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.row_select_action_prefix = Some(prefix.into());
         self
     }
-
     /// 切换固定表头视觉分隔样式。
     #[must_use]
     pub fn sticky_header(mut self, sticky: bool) -> Self {
         self.sticky_header = sticky;
         self
     }
-
-    /// 展开为 `Role::Grid` 表格容器。
+    /// 展开为 `Role::Grid` 表格容器(`IconId::Check` 复选标记,实时主题响应)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let row_h = if self.compact { 28.0 } else { 36.0 };
-        let cell_py = if self.compact { 4.0 } else { 8.0 };
+        let (row_h, cell_py) = if self.compact {
+            (28.0, 4.0)
+        } else {
+            (36.0, 8.0)
+        };
         let selectable = self.selected_rows.is_some();
         let mut table = Element::new(Role::Grid, self.name.clone())
             .direction(Direction::Column)
@@ -298,7 +387,6 @@ impl DataTable {
                 AxStates::default()
             })
             .clip();
-
         let mut header = Element::row(0.0)
             .height(row_h)
             .align(Align::Center)
@@ -323,9 +411,9 @@ impl DataTable {
             );
         }
         for (col_idx, col_name) in self.columns.iter().enumerate() {
-            let indicator = match self.sort_col {
-                Some((idx, true)) if idx == col_idx => " ↑",
-                Some((idx, false)) if idx == col_idx => " ↓",
+            let ind = match self.sort_col {
+                Some((i, true)) if i == col_idx => " ↑",
+                Some((i, false)) if i == col_idx => " ↓",
                 _ => "",
             };
             let mut h_cell = Element::new(Role::Button, format!("Sort {col_name}"))
@@ -336,7 +424,7 @@ impl DataTable {
                 .min_width(0.0)
                 .flex_grow(1.0)
                 .padding_xy(10.0, cell_py)
-                .push(Text::caption(format!("{col_name}{indicator}")).color_role(ColorRole::Text));
+                .push(Text::caption(format!("{col_name}{ind}")).color_role(ColorRole::Text));
             if let Some(ref prefix) = self.sort_action_prefix {
                 h_cell = h_cell.action(format!("{prefix}:{col_idx}"));
             }
@@ -349,50 +437,36 @@ impl DataTable {
         } else {
             Divider::horizontal().to_element()
         });
-
-        let (start, end, top_spacer, bottom_spacer) = match self.virtual_window {
-            Some(win) => (
-                win.start.min(self.rows.len()),
-                win.end.min(self.rows.len()),
-                win.top_spacer.max(0.0),
-                win.bottom_spacer.max(0.0),
-            ),
-            None => (0, self.rows.len(), 0.0, 0.0),
-        };
-        if top_spacer > 0.0 {
-            table = table.push(
-                Element::new(Role::Generic, "TopSpacer")
-                    .key("top-spacer")
-                    .height(top_spacer),
-            );
-        }
+        let (start, end, top_spacer, bottom_spacer) =
+            VirtualList::clamp_window(self.rows.len(), self.virtual_window);
+        table = VirtualList::push_spacer(table, "top-spacer", "TopSpacer", top_spacer, false);
         for row_idx in start..end {
             let Some(cells) = self.rows.get(row_idx) else {
                 continue;
             };
-            let is_selected = self
+            let is_sel = self
                 .selected_rows
                 .as_ref()
                 .is_some_and(|set| set.contains(&row_idx));
-            let row_label = cells.join(" ");
-            let row_name = if row_label.is_empty() {
+            let joined = cells.join(" ");
+            let row_name = if joined.is_empty() {
                 format!("{} row {}", self.name, row_idx + 1)
             } else {
-                row_label
+                joined
             };
             let mut row = Element::new(Role::ListItem, row_name)
                 .key(format!("row-{row_idx}"))
                 .direction(Direction::Row)
                 .align(Align::Center)
                 .height(row_h)
-                .fill_role(if is_selected {
+                .fill_role(if is_sel {
                     ColorRole::Info
                 } else if row_idx % 2 == 1 {
                     ColorRole::Surface
                 } else {
                     ColorRole::Background
                 })
-                .states(if is_selected {
+                .states(if is_sel {
                     AxStates::SELECTED
                 } else {
                     AxStates::default()
@@ -406,25 +480,22 @@ impl DataTable {
                     .radii([3.0; 4])
                     .border_role(
                         1.0,
-                        if is_selected {
+                        if is_sel {
                             ColorRole::Accent
                         } else {
                             ColorRole::Border
                         },
                     )
-                    .fill_role(if is_selected {
+                    .fill_role(if is_sel {
                         ColorRole::Accent
                     } else {
                         ColorRole::Background
                     });
-                if is_selected {
-                    let on_accent =
-                        crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
+                if is_sel {
                     cb_box = cb_box.push(
-                        Element::new(Role::Generic, "")
-                            .width(12.0)
-                            .height(12.0)
-                            .custom_paint(vec![checkmark_item(12.0, on_accent)]),
+                        Icon::new(IconId::Check)
+                            .size(11.0)
+                            .color_role(ColorRole::OnAccent),
                     );
                 }
                 let mut cb = Element::new(Role::Checkbox, format!("Select row {}", row_idx + 1))
@@ -432,7 +503,7 @@ impl DataTable {
                     .height(row_h)
                     .align(Align::Center)
                     .justify(Justify::Center)
-                    .states(if is_selected {
+                    .states(if is_sel {
                         AxStates::CHECKED
                     } else {
                         AxStates::default()
@@ -446,7 +517,7 @@ impl DataTable {
             if let Some(ref prefix) = self.row_action_prefix {
                 row = row.action(format!("{prefix}:{row_idx}"));
             }
-            let text_role = if is_selected {
+            let fg = if is_sel {
                 ColorRole::OnAccent
             } else {
                 ColorRole::Text
@@ -459,27 +530,16 @@ impl DataTable {
                         .min_width(0.0)
                         .flex_grow(1.0)
                         .padding_xy(10.0, cell_py)
-                        .push(Text::caption(cell_text.clone()).color_role(text_role)),
+                        .push(Text::caption(cell_text.clone()).color_role(fg)),
                 );
             }
             table = table.push(row);
         }
-        if bottom_spacer > 0.0 {
-            table = table.push(
-                Element::new(Role::Generic, "BottomSpacer")
-                    .key("bottom-spacer")
-                    .height(bottom_spacer),
-            );
-        }
-        table
+        VirtualList::push_spacer(table, "bottom-spacer", "BottomSpacer", bottom_spacer, false)
     }
 }
 
-impl From<DataTable> for View {
-    fn from(value: DataTable) -> Self {
-        View::Element(value.to_element())
-    }
-}
+impl_view_from!(TreeView, DataTable);
 
 #[cfg(test)]
 mod tests {
@@ -487,17 +547,15 @@ mod tests {
 
     use super::*;
     use crate::mount::{mount, sync_semantics};
-    use forma_design::VirtualWindowState;
     use forma_layout::Size;
-    use forma_runtime::FrameEngine;
 
     #[test]
     fn datatable_virtual_window_and_multiselect_emit_bounded_rows_and_ax() {
         let rows: Vec<Vec<String>> = (0..1000)
             .map(|i| vec![format!("Row {i}"), format!("{}ms", i % 99)])
             .collect();
-        let vw = VirtualWindowState::new(rows.len(), 28.0, 140.0).with_overscan(1);
-        let mut state = vw;
+        let mut state =
+            forma_design::VirtualWindowState::new(rows.len(), 28.0, 140.0).with_overscan(1);
         state.set_scroll_offset(560.0);
         let win = state.window();
         let mut selected = BTreeSet::new();
@@ -515,25 +573,30 @@ mod tests {
         });
         let mounted = mount(&mut engine, None, &view).unwrap();
         sync_semantics(&mut engine, &mounted.semantics).unwrap();
-        let grid = mounted
-            .semantics
-            .iter()
-            .find(|s| s.role == Role::Grid)
-            .unwrap();
-        assert!(grid.states.intersects(AxStates::MULTISELECTABLE));
-        let rendered_rows = mounted
+        assert!(
+            mounted
+                .semantics
+                .iter()
+                .find(|s| s.role == Role::Grid)
+                .unwrap()
+                .states
+                .intersects(AxStates::MULTISELECTABLE)
+        );
+        let rendered = mounted
             .semantics
             .iter()
             .filter(|s| s.role == Role::ListItem)
             .count();
-        assert_eq!(rendered_rows, win.end - win.start);
-        assert!(rendered_rows < 20);
-        let checked_boxes = mounted
-            .semantics
-            .iter()
-            .filter(|s| s.role == Role::Checkbox && s.states.intersects(AxStates::CHECKED))
-            .count();
-        assert_eq!(checked_boxes, 1);
+        assert_eq!(rendered, win.end - win.start);
+        assert!(rendered < 20);
+        assert_eq!(
+            mounted
+                .semantics
+                .iter()
+                .filter(|s| s.role == Role::Checkbox && s.states.intersects(AxStates::CHECKED))
+                .count(),
+            1
+        );
         assert!(
             mounted
                 .actions

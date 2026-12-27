@@ -1,19 +1,40 @@
-//! 复杂表单与区间输入控件(ADR-021 Wave 8B):
+//! 复杂表单与区间输入控件(ADR-021 Wave 8B / `SPEC-V2-03`):
 //! `FormField`、`NumberInput`、`OtpInput`、`Combobox`(另重导出 `DatePicker`、`RangeSlider`)。
 
 use forma_design::primitives::SurfaceRole;
-use forma_design::{ComboboxState, ControlKind, ControlVisualState, NumberInputState};
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
+use forma_design::{ComboboxState, ControlKind, ControlVisualState, IconId, NumberInputState};
+use forma_kernel::{AxRelation, AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
+use crate::widgets::Icon;
+use crate::widgets::input::step_button;
 
 pub use super::pickers::{DatePicker, RangeSlider};
 
-/// 表单字段包装器(统一标签、必填 `*` 指示、说明文本、错误提示及 `REQUIRED`/`INVALID` 状态)。
+fn field_key_slug(label: &str) -> String {
+    let mut s = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            s.push(ch.to_ascii_lowercase());
+        } else if !s.ends_with('-') && !s.is_empty() {
+            s.push('-');
+        }
+    }
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() {
+        String::from("field")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 表单字段包装器(统一标签、必填 `*`、说明/错误文本及键控 `AxRelation::DescribedBy`/`ErrorMessage`)。
 #[derive(Clone, Debug)]
 pub struct FormField {
     /// 字段标签(同时作为无障碍名)。
     pub label: String,
+    /// 可选唯一关系键前缀(默认由 `label` 规范化生成)。
+    pub field_key: Option<String>,
     /// 是否必填(设置 `AxStates::REQUIRED`)。
     pub required: bool,
     /// 可选帮助说明文本。
@@ -30,35 +51,38 @@ impl FormField {
     pub fn new(label: impl Into<String>, child: impl Into<View>) -> Self {
         Self {
             label: label.into(),
+            field_key: None,
             required: false,
             helper: None,
             error: None,
             child: Box::new(child.into()),
         }
     }
-
+    /// 设置唯一关系键前缀(用于 `AxRelation` 目标解析)。
+    #[must_use]
+    pub fn field_key(mut self, key: impl Into<String>) -> Self {
+        self.field_key = Some(key.into());
+        self
+    }
     /// 设置必填标记(`AxStates::REQUIRED`)。
     #[must_use]
     pub fn required(mut self, required: bool) -> Self {
         self.required = required;
         self
     }
-
     /// 设置帮助说明文本。
     #[must_use]
     pub fn helper(mut self, helper: impl Into<String>) -> Self {
         self.helper = Some(helper.into());
         self
     }
-
     /// 设置错误提示文本(非空时声明 `AxStates::INVALID`)。
     #[must_use]
     pub fn error(mut self, error: Option<impl Into<String>>) -> Self {
         self.error = error.map(Into::into).filter(|s| !s.is_empty());
         self
     }
-
-    /// 展开为带标签、状态位与提示文本的纵排字段容器。
+    /// 展开为带标签、状态位、键控 `AxRelation` 与提示文本的纵排字段容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let mut states = AxStates::default();
@@ -68,6 +92,43 @@ impl FormField {
         if self.error.is_some() {
             states = states.union(AxStates::INVALID);
         }
+        let base_key = self
+            .field_key
+            .clone()
+            .unwrap_or_else(|| field_key_slug(&self.label));
+        let err_key = format!("{base_key}:error");
+        let help_key = format!("{base_key}:helper");
+
+        let mut child_view = (*self.child).clone();
+        if self.error.is_some() || self.helper.is_some() {
+            let mut el = match child_view {
+                View::Element(el) => el,
+                View::Input(inp) => inp.to_element(),
+                View::Button(b) => b.to_element(),
+                View::Checkbox(c) => c.to_element(),
+                View::Radio(r) => r.to_element(),
+                other => {
+                    child_view = other;
+                    return self.build_field_root(states, child_view, &err_key, &help_key);
+                }
+            };
+            if self.error.is_some() {
+                el = el.ax_relation(AxRelation::ErrorMessage, &err_key);
+            } else if self.helper.is_some() {
+                el = el.ax_relation(AxRelation::DescribedBy, &help_key);
+            }
+            child_view = View::Element(el);
+        }
+        self.build_field_root(states, child_view, &err_key, &help_key)
+    }
+
+    fn build_field_root(
+        &self,
+        states: AxStates,
+        child_view: View,
+        err_key: &str,
+        help_key: &str,
+    ) -> Element {
         let mut label_row = Element::row(4.0)
             .align(Align::Center)
             .push(Text::caption(self.label.clone()).color_role(ColorRole::Text));
@@ -79,19 +140,21 @@ impl FormField {
             .with_gap(4.0)
             .states(states)
             .push(label_row)
-            .push((*self.child).clone());
+            .push(child_view);
         if let Some(ref err) = self.error {
-            field = field.push(Text::caption(err.clone()).color_role(ColorRole::Danger));
+            field = field.push(
+                Element::new(Role::Generic, err.clone())
+                    .key(err_key)
+                    .push(Text::caption(err.clone()).color_role(ColorRole::Danger)),
+            );
         } else if let Some(ref help) = self.helper {
-            field = field.push(Text::caption(help.clone()).color_role(ColorRole::TextMuted));
+            field = field.push(
+                Element::new(Role::Generic, help.clone())
+                    .key(help_key)
+                    .push(Text::caption(help.clone()).color_role(ColorRole::TextMuted)),
+            );
         }
         field
-    }
-}
-
-impl From<FormField> for View {
-    fn from(value: FormField) -> Self {
-        View::Element(value.to_element())
     }
 }
 
@@ -128,35 +191,30 @@ impl NumberInput {
             disabled: false,
         }
     }
-
     /// 设置前缀文本。
     #[must_use]
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
         self.prefix = Some(prefix.into());
         self
     }
-
     /// 设置后缀文本。
     #[must_use]
     pub fn suffix(mut self, suffix: impl Into<String>) -> Self {
         self.suffix = Some(suffix.into());
         self
     }
-
     /// 设置 `-`/`+` 步进行动前缀。
     #[must_use]
     pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.action_prefix = Some(prefix.into());
         self
     }
-
     /// 设置禁用态。
     #[must_use]
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
-
     /// 展开为 `-` / 数值显示 / `+` 横排组合控件。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -165,29 +223,18 @@ impl NumberInput {
             "{}{:.prec$}{}",
             self.prefix.as_deref().unwrap_or(""),
             self.value,
-            self.suffix.as_deref().unwrap_or(""),
+            self.suffix.as_deref().unwrap_or("")
         );
-        let step_btn = |sym: &str, label: String, suffix: &str| {
-            let mut btn = Element::new(Role::Button, label)
-                .width(28.0)
-                .height(30.0)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .radii([6.0; 4])
-                .border_role(1.0, ColorRole::Border)
-                .fill_role(ColorRole::Surface)
-                .states(if self.disabled {
-                    AxStates::DISABLED
-                } else {
-                    AxStates::default()
-                })
-                .push(Text::caption(sym).color_role(ColorRole::Text));
-            if !self.disabled
-                && let Some(ref prefix) = self.action_prefix
-            {
-                btn = btn.action(format!("{prefix}:{suffix}"));
-            }
-            btn
+        let st = if self.disabled {
+            AxStates::DISABLED
+        } else {
+            AxStates::default()
+        };
+        let act = |suffix: &str| {
+            (!self.disabled)
+                .then_some(self.action_prefix.as_ref())
+                .flatten()
+                .map(|p| format!("{p}:{suffix}"))
         };
         let readout = Element::new(Role::TextInput, format!("{}: {formatted}", self.name))
             .direction(Direction::Row)
@@ -199,25 +246,15 @@ impl NumberInput {
             .radii([6.0; 4])
             .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
-            .states(if self.disabled {
-                AxStates::DISABLED
-            } else {
-                AxStates::default()
-            })
+            .states(st)
             .push(Text::new(formatted).color_role(ColorRole::Text));
         Element::new(Role::Generic, self.name.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(6.0)
-            .push(step_btn("−", format!("Decrease {}", self.name), "dec"))
+            .push(step_button("−", format!("Decrease {}", self.name), 28.0, act("dec")).states(st))
             .push(readout)
-            .push(step_btn("+", format!("Increase {}", self.name), "inc"))
-    }
-}
-
-impl From<NumberInput> for View {
-    fn from(value: NumberInput) -> Self {
-        View::Element(value.to_element())
+            .push(step_button("+", format!("Increase {}", self.name), 28.0, act("inc")).states(st))
     }
 }
 
@@ -248,14 +285,12 @@ impl OtpInput {
             active_index,
         }
     }
-
     /// 设置当前聚焦格下标。
     #[must_use]
     pub fn active_index(mut self, idx: usize) -> Self {
         self.active_index = idx.min(self.digits.saturating_sub(1));
         self
     }
-
     /// 展开为 `Role::TextInput` 分格行。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -266,7 +301,6 @@ impl OtpInput {
             .with_gap(6.0);
         for i in 0..self.digits {
             let ch = chars.get(i).map_or(String::from("•"), char::to_string);
-            let filled = i < chars.len();
             let active = i == self.active_index;
             row = row.push(
                 Element::new(Role::Generic, format!("{} digit {}", self.name, i + 1))
@@ -289,7 +323,7 @@ impl OtpInput {
                     } else {
                         ColorRole::Background
                     })
-                    .push(Text::new(ch).color_role(if filled {
+                    .push(Text::new(ch).color_role(if i < chars.len() {
                         ColorRole::Text
                     } else {
                         ColorRole::TextMuted
@@ -297,12 +331,6 @@ impl OtpInput {
             );
         }
         row
-    }
-}
-
-impl From<OtpInput> for View {
-    fn from(value: OtpInput) -> Self {
-        View::Element(value.to_element())
     }
 }
 
@@ -346,22 +374,19 @@ impl Combobox {
             toggle_action: None,
         }
     }
-
     /// 设置选项点击行动前缀。
     #[must_use]
     pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.action_prefix = Some(prefix.into());
         self
     }
-
     /// 设置展开切换按钮行动名。
     #[must_use]
     pub fn toggle_action(mut self, action: impl Into<String>) -> Self {
         self.toggle_action = Some(action.into());
         self
     }
-
-    /// 展开为 `Role::ComboBox` 搜索框 + 过滤后下拉列表。
+    /// 展开为 `Role::ComboBox` 搜索框 + 过滤后下拉列表(`IconId::{ChevronUp, ChevronDown}`)。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let mut states = AxStates::HAS_POPUP;
@@ -396,7 +421,13 @@ impl Combobox {
                 ColorRole::Text
             }))
             .push(
-                Text::caption(if self.open { "^" } else { "v" }).color_role(ColorRole::TextMuted),
+                Icon::new(if self.open {
+                    IconId::ChevronUp
+                } else {
+                    IconId::ChevronDown
+                })
+                .size(14.0)
+                .color_role(ColorRole::TextMuted),
             );
         if let Some(ref toggle) = self.toggle_action {
             trigger = trigger.action(toggle.clone());
@@ -455,11 +486,7 @@ impl Combobox {
     }
 }
 
-impl From<Combobox> for View {
-    fn from(value: Combobox) -> Self {
-        View::Element(value.to_element())
-    }
-}
+impl_view_from!(FormField, NumberInput, OtpInput, Combobox);
 
 #[cfg(test)]
 mod tests {
@@ -473,7 +500,7 @@ mod tests {
     use forma_runtime::FrameEngine;
 
     #[test]
-    fn form_field_sets_required_and_invalid_ax_bits() {
+    fn form_field_sets_required_invalid_and_error_relation() {
         let field: View = FormField::new("Email", Input::new("Email", "bad"))
             .required(true)
             .error(Some("Invalid email format"))
@@ -491,6 +518,17 @@ mod tests {
             .unwrap();
         assert!(wrapper.states.intersects(AxStates::REQUIRED));
         assert!(wrapper.states.intersects(AxStates::INVALID));
+        let input_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::TextInput)
+            .unwrap()
+            .node;
+        assert!(
+            engine
+                .ax_relation(input_node, AxRelation::ErrorMessage)
+                .is_some()
+        );
     }
 
     #[test]
@@ -504,7 +542,6 @@ mod tests {
         let mut rs = RangeSliderState::new(0.0, 100.0, 10.0, 10.0);
         rs.set_low(20.0);
         rs.set_high(80.0);
-
         let view: View = Element::column(8.0)
             .push(NumberInput::from_state("Qty", &num, 0).action_prefix("qty"))
             .push(OtpInput::new("PIN", "42", 4))

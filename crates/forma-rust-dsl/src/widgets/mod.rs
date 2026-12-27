@@ -1,18 +1,22 @@
-//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2 / `ADR-024`):模块化核心控件目录。
+//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2 / `ADR-024`):16 模块核心控件目录。
 //!
-//! Batch 1 已合并 `display_extra`→`display`、`command_palette`→`menus`、`sheets`→`overlay`、`responsive`→`layout`。
+//! 已合并 `display_extra`→`display`、`command_palette`→`menus`、`sheets`→`overlay`、
+//! `responsive`→`layout`、`calendar`→`pickers`、`charts_extra`→`charts`、
+//! `input_advanced`+`media_input`→`input`、`markdown`→`text_code`、`mobile_layout`+`mobile_nav`→`mobile`。
 //! 所有既有公有符号均在本模块统一重导出,保持向后兼容。
 
 use std::sync::Arc;
 
 use forma_design::{
     ControlKind, ControlStyleDelegate, ControlVisualState, IconId, IconRegistry, MenuState,
-    OverlayState, PaintTokens, PartId, PartStyle, PartStyleDelegate, TabsState,
+    OverlayState, PaintTokens, PartId, PartStyle, PartStyleDelegate, TabsState, VirtualWindowState,
 };
 use forma_kernel::{
-    ColorRole, NodeId, NodeStateKey, Path, Rect, ResolvedTokenSet, Role, SceneItem, Stroke,
+    ColorRole, NodeId, NodeStateKey, Rect, ResolvedTokenSet, Role, SceneItem, Stroke,
 };
-use forma_runtime::{ColorSpecV2, CustomPaint, Modifier, ModifierOp, OverlayKind};
+use forma_runtime::{
+    ColorSpecV2, CustomPaint, IncrementalHighlighter, Modifier, ModifierOp, OverlayKind,
+};
 
 use crate::context::Binding;
 use crate::view::{Align, EdgeInsets, Element, Justify, OverlaySpec, View};
@@ -26,6 +30,12 @@ pub static ACCORDION_STATE_KEY: NodeStateKey<OverlayState> =
     NodeStateKey::new("forma.widget.accordion");
 /// 非受控菜单在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
 pub static MENU_STATE_KEY: NodeStateKey<MenuState> = NodeStateKey::new("forma.widget.menu");
+/// 虚拟化滚动列表在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03-AC8`)。
+pub static VIRTUAL_WINDOW_STATE_KEY: NodeStateKey<VirtualWindowState> =
+    NodeStateKey::new("forma.widget.virtual_window");
+/// 代码视图增量高亮器在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03-AC9`)。
+pub static CODE_HIGHLIGHTER_KEY: NodeStateKey<IncrementalHighlighter> =
+    NodeStateKey::new("forma.widget.code_highlighter");
 
 /// 批量生成 `From<T> for View` 实现(委托至 `T::to_element`)。
 macro_rules! impl_view_from {
@@ -92,16 +102,23 @@ pub(crate) fn icon_paint(id: IconId, color_role: ColorRole) -> CustomPaint {
 
 /// 共享关闭图标按钮(`IconId::Close`, 替代 Unicode `"×"` 字符避免缺失字形豆腐块)。
 pub(crate) fn close_icon_button(label: impl Into<String>, action: Option<&str>) -> Element {
+    icon_button(IconId::Close, label, 14.0, ColorRole::TextMuted, action)
+}
+
+/// 共享紧凑矢量图标按钮(`IconId` + `CustomPaint::Dynamic` + 可选行动名)。
+pub(crate) fn icon_button(
+    id: IconId,
+    label: impl Into<String>,
+    size: f32,
+    role: ColorRole,
+    action: Option<&str>,
+) -> Element {
     let mut btn = Element::new(Role::Button, label)
         .align(Align::Center)
         .justify(Justify::Center)
-        .padding_xy(8.0, 4.0)
+        .padding_xy(6.0, 4.0)
         .radii([6.0; 4])
-        .push(
-            Icon::new(IconId::Close)
-                .size(14.0)
-                .color_role(ColorRole::TextMuted),
-        );
+        .push(Icon::new(id).size(size).color_role(role));
     if let Some(act) = action {
         btn = btn.action(act);
     }
@@ -274,8 +291,6 @@ pub type PaintHook =
 /// 将 [`PaintHook`] 适配为挂载管线使用的 [`CustomPaint::Dynamic`]。
 ///
 /// 每次 P5 记录时把实时 `resolved` 注入 `PaintTokens.tokens`,保证主题覆写即时生效。
-// 供 Wave 11C Tasks 5-6 复合控件与自定义绘制钩子消费。
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn adapt_paint_hook(
     hook: PaintHook,
@@ -505,56 +520,27 @@ impl Icon {
 
 impl_view_from!(Icon);
 
-/// 生成居中对齐的对勾矢量路径(`DataTable` 与 `Stepper` 共用,避免缺失字形豆腐块)。
-pub(crate) fn checkmark_item(size: f32, rgba: [u8; 4]) -> SceneItem {
-    let pt = |nx: f32, ny: f32| (nx * size, ny * size);
-    let mut path = Path::new();
-    let (x0, y0) = pt(0.18, 0.52);
-    path.move_to(x0, y0);
-    for (nx, ny) in [
-        (0.42, 0.76),
-        (0.84, 0.28),
-        (0.74, 0.18),
-        (0.42, 0.56),
-        (0.28, 0.42),
-    ] {
-        let (x, y) = pt(nx, ny);
-        path.line_to(x, y);
-    }
-    path.close();
-    SceneItem::Path {
-        path,
-        rgba,
-        clip: None,
-    }
-}
-
 pub mod bars;
-pub mod calendar;
 pub mod charts;
-pub mod charts_extra;
 pub mod data;
 pub mod display;
 pub mod feedback;
 pub mod forms;
 pub mod input;
-pub mod input_advanced;
 pub mod layout;
 pub mod log_viewer;
-pub mod markdown;
-pub mod media_input;
 pub mod menus;
-pub mod mobile_layout;
-pub mod mobile_nav;
+pub mod mobile;
 pub mod navigation;
 pub mod overlay;
 pub mod pickers;
 pub mod text_code;
 
 pub use bars::{DockTab, DockTabs, StatusBar, ToolBar, ToolBarItem};
-pub use calendar::{CalendarEvent, CalendarView};
-pub use charts::{BarChart, LineChart, LineSeries, RealtimeSparkline, Sparkline};
-pub use charts_extra::{DonutChart, DonutSegment, Gauge, LevelMeter, WaveformView};
+pub use charts::{
+    BarChart, DonutChart, DonutSegment, Gauge, LevelMeter, LineChart, LineSeries,
+    RealtimeSparkline, Sparkline, WaveformView,
+};
 pub use data::{DataTable, TreeNode, TreeView};
 pub use display::{
     Avatar, AvatarGroup, Badge, BadgeTone, Card, Chip, Divider, EmptyState, Skeleton,
@@ -562,24 +548,27 @@ pub use display::{
 };
 pub use feedback::{AlertBanner, ProgressBar, ToastStack};
 pub use forms::{Combobox, FormField, NumberInput, OtpInput};
-pub use input::{ColorPicker, SearchInput, Slider};
-pub use input_advanced::{FileUploadDropzone, FilterBar, Rating, ShortcutRecorder, TagInput};
+pub use input::{
+    ColorPicker, FileUploadDropzone, FilterBar, Rating, SearchInput, SeekBar, ShortcutRecorder,
+    Slider, TagInput,
+};
 pub use layout::{Accordion, AdaptiveShell, ContainerQueryBox, ResponsiveGrid, SplitPane};
 pub use log_viewer::{LogEntry, LogLevel, LogViewer};
-pub use markdown::{
-    MarkdownBlock, MarkdownView, ParsedInline, parse_inline_markdown, parse_markdown_blocks,
-};
-pub use media_input::SeekBar;
 pub use menus::{CommandItem, CommandPalette, ContextMenu, MenuBar, MenuEntry};
-pub use mobile_layout::{Carousel, FloatingActionButton, ListTile, PullToRefresh, SwipeActionRow};
-pub use mobile_nav::{BottomNavItem, BottomNavigationBar, NavigationHeader};
+pub use mobile::{
+    BottomNavItem, BottomNavigationBar, Carousel, FloatingActionButton, ListTile, NavigationHeader,
+    PullToRefresh, SwipeActionRow,
+};
 pub use navigation::{Breadcrumb, Pagination, SegmentedControl, Stepper, Tabs};
 pub use overlay::{
     BottomSheet, ConfirmPopover, Drawer, DrawerSide, ModalDialog, Popover, Select, SheetDetent,
     Tooltip,
 };
-pub use pickers::{DatePicker, RangeSlider};
-pub use text_code::{CodeView, InlineEditableText, SyntaxLang};
+pub use pickers::{CalendarEvent, CalendarView, DatePicker, RangeSlider};
+pub use text_code::{
+    CodeView, InlineEditableText, MarkdownBlock, MarkdownView, ParsedInline, SyntaxLang,
+    parse_inline_markdown, parse_markdown_blocks,
+};
 
 #[cfg(test)]
 mod tests {
@@ -847,7 +836,9 @@ mod tests {
     #[test]
     fn adapt_paint_hook_receives_live_resolved_tokens() {
         let initial_tokens = PaintTokens {
-            tokens: crate::view::fallback_resolved_tokens(),
+            tokens: ResolvedTokenSet::from_colors(
+                [[37, 99, 235, 255]; forma_kernel::COLOR_ROLE_COUNT],
+            ),
             radii: forma_design::CornerRadii::default(),
             shadows: forma_design::ShadowScale::standard([0, 0, 0, 32]),
             focus_style: forma_design::FocusStyle {
@@ -958,7 +949,8 @@ mod tests {
             }
         }
 
-        let tokens = crate::view::fallback_resolved_tokens();
+        let tokens =
+            ResolvedTokenSet::from_colors([[37, 99, 235, 255]; forma_kernel::COLOR_ROLE_COUNT]);
         let shadow = forma_design::ShadowLevel {
             blur: 12.0,
             spread: 2.0,
@@ -1077,7 +1069,8 @@ mod tests {
             }
         }
 
-        let tokens = crate::view::fallback_resolved_tokens();
+        let tokens =
+            ResolvedTokenSet::from_colors([[37, 99, 235, 255]; forma_kernel::COLOR_ROLE_COUNT]);
         let control = ControlKind::Button(forma_design::TriggerIntent::Secondary);
         let state = ControlVisualState::rest();
         let mod_shadow = forma_kernel::BoxShadowSpec {

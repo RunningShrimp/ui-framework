@@ -1,10 +1,12 @@
 //! 工具栏、状态栏与可关闭页签控件(ADR-021 Wave 8C):
 //! `ToolBarItem`、`ToolBar`、`StatusBar`、`DockTab`、`DockTabs`。
 
+use forma_design::IconId;
 use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 use crate::widgets::display::Divider;
+use crate::widgets::{Icon, icon_button};
 
 /// 工具栏按钮项。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,21 +35,18 @@ impl ToolBarItem {
             action: None,
         }
     }
-
     /// 设置图标字符/短标。
     #[must_use]
     pub fn icon(mut self, icon: impl Into<String>) -> Self {
         self.icon = Some(icon.into());
         self
     }
-
     /// 设置禁用态。
     #[must_use]
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
     }
-
     /// 绑定点击行动名。
     #[must_use]
     pub fn action(mut self, action: impl Into<String>) -> Self {
@@ -63,7 +62,7 @@ pub struct ToolBar {
     pub name: String,
     /// 动作分组(组间绘制垂直分隔线)。
     pub groups: Vec<Vec<ToolBarItem>>,
-    /// 可选溢出菜单触发行动名(`"..."`)。
+    /// 可选溢出菜单触发行动名(`IconId::MoreHorizontal`)。
     pub overflow_action: Option<String>,
 }
 
@@ -77,21 +76,18 @@ impl ToolBar {
             overflow_action: None,
         }
     }
-
     /// 追加一组工具按钮。
     #[must_use]
     pub fn group(mut self, items: Vec<ToolBarItem>) -> Self {
         self.groups.push(items);
         self
     }
-
-    /// 设置溢出指示按钮(`"..."`)行动名。
+    /// 设置溢出指示按钮(`IconId::MoreHorizontal`)行动名。
     #[must_use]
     pub fn overflow_action(mut self, action: impl Into<String>) -> Self {
         self.overflow_action = Some(action.into());
         self
     }
-
     /// 展开为紧凑横向 `Role::Navigation` 工具栏。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -113,21 +109,18 @@ impl ToolBar {
                     Some(icon) if !icon.is_empty() => format!("{icon} {}", item.label),
                     _ => item.label.clone(),
                 };
+                let (fg, st) = if item.disabled {
+                    (ColorRole::TextMuted, AxStates::DISABLED)
+                } else {
+                    (ColorRole::Text, AxStates::default())
+                };
                 let mut btn = Element::new(Role::Button, item.label.clone())
                     .key(format!("tb-{gi}-{}", item.id))
                     .padding_xy(8.0, 4.0)
                     .radii([4.0; 4])
                     .fill_role(ColorRole::Background)
-                    .states(if item.disabled {
-                        AxStates::DISABLED
-                    } else {
-                        AxStates::default()
-                    })
-                    .push(Text::caption(text).color_role(if item.disabled {
-                        ColorRole::TextMuted
-                    } else {
-                        ColorRole::Text
-                    }));
+                    .states(st)
+                    .push(Text::caption(text).color_role(fg));
                 if !item.disabled
                     && let Some(ref action) = item.action
                 {
@@ -143,16 +136,14 @@ impl ToolBar {
                     .radii([4.0; 4])
                     .states(AxStates::HAS_POPUP)
                     .action(action.clone())
-                    .push(Text::caption("...").color_role(ColorRole::TextMuted)),
+                    .push(
+                        Icon::new(IconId::MoreHorizontal)
+                            .size(14.0)
+                            .color_role(ColorRole::TextMuted),
+                    ),
             );
         }
         bar
-    }
-}
-
-impl From<ToolBar> for View {
-    fn from(value: ToolBar) -> Self {
-        View::Element(value.to_element())
     }
 }
 
@@ -177,32 +168,28 @@ impl StatusBar {
             trailing: Vec::new(),
         }
     }
-
     /// 追加左侧诊断项。
     #[must_use]
     pub fn leading(mut self, item: impl Into<View>) -> Self {
         self.leading.push(item.into());
         self
     }
-
     /// 追加右侧诊断项。
     #[must_use]
     pub fn trailing(mut self, item: impl Into<View>) -> Self {
         self.trailing.push(item.into());
         self
     }
-
     /// 展开为 `Role::Status` 底部状态条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let mut left = Element::row(10.0).align(Align::Center);
-        for item in &self.leading {
-            left = left.push(item.clone());
-        }
-        let mut right = Element::row(10.0).align(Align::Center);
-        for item in &self.trailing {
-            right = right.push(item.clone());
-        }
+        let slot = |items: &[View]| {
+            items
+                .iter()
+                .fold(Element::row(10.0).align(Align::Center), |r, v| {
+                    r.push(v.clone())
+                })
+        };
         Element::new(Role::Status, self.name.clone())
             .direction(Direction::Row)
             .align(Align::Center)
@@ -211,14 +198,8 @@ impl StatusBar {
             .padding_insets(EdgeInsets::symmetric(10.0, 4.0))
             .fill_role(ColorRole::Surface)
             .border_role(1.0, ColorRole::Border)
-            .push(left)
-            .push(right)
-    }
-}
-
-impl From<StatusBar> for View {
-    fn from(value: StatusBar) -> Self {
-        View::Element(value.to_element())
+            .push(slot(&self.leading))
+            .push(slot(&self.trailing))
     }
 }
 
@@ -243,7 +224,6 @@ impl DockTab {
             closeable: true,
         }
     }
-
     /// 设置是否显示关闭按钮。
     #[must_use]
     pub fn closeable(mut self, closeable: bool) -> Self {
@@ -279,21 +259,18 @@ impl DockTabs {
             close_prefix: None,
         }
     }
-
     /// 设置选中页签行动前缀。
     #[must_use]
     pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.action_prefix = Some(prefix.into());
         self
     }
-
     /// 设置关闭按钮行动前缀。
     #[must_use]
     pub fn close_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.close_prefix = Some(prefix.into());
         self
     }
-
     /// 展开为 `Role::TabList` 页签条。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -306,19 +283,26 @@ impl DockTabs {
             .fill_role(ColorRole::Surface)
             .border_role(1.0, ColorRole::Border);
         for tab in &self.tabs {
-            let is_active = tab.id == self.active_id;
+            let active = tab.id == self.active_id;
+            let (fg, bg, border, st) = if active {
+                (
+                    ColorRole::Accent,
+                    ColorRole::Elevated,
+                    ColorRole::Accent,
+                    AxStates::SELECTED,
+                )
+            } else {
+                (
+                    ColorRole::TextMuted,
+                    ColorRole::Background,
+                    ColorRole::Border,
+                    AxStates::default(),
+                )
+            };
             let mut label_btn = Element::new(Role::Tab, tab.label.clone())
                 .padding_xy(6.0, 2.0)
-                .states(if is_active {
-                    AxStates::SELECTED
-                } else {
-                    AxStates::default()
-                })
-                .push(Text::caption(tab.label.clone()).color_role(if is_active {
-                    ColorRole::Accent
-                } else {
-                    ColorRole::TextMuted
-                }));
+                .states(st)
+                .push(Text::caption(tab.label.clone()).color_role(fg));
             if let Some(ref prefix) = self.action_prefix {
                 label_btn = label_btn.action(format!("{prefix}:{}", tab.id));
             }
@@ -327,29 +311,21 @@ impl DockTabs {
                 .align(Align::Center)
                 .padding_xy(4.0, 2.0)
                 .radii([6.0; 4])
-                .fill_role(if is_active {
-                    ColorRole::Elevated
-                } else {
-                    ColorRole::Background
-                })
-                .border_role(
-                    1.0,
-                    if is_active {
-                        ColorRole::Accent
-                    } else {
-                        ColorRole::Border
-                    },
-                )
+                .fill_role(bg)
+                .border_role(1.0, border)
                 .push(label_btn);
             if tab.closeable {
-                let mut close_btn = Element::new(Role::Button, format!("Close {}", tab.label))
-                    .padding_xy(4.0, 2.0)
-                    .radii([4.0; 4])
-                    .push(Text::caption("x").color_role(ColorRole::TextMuted));
-                if let Some(ref prefix) = self.close_prefix {
-                    close_btn = close_btn.action(format!("{prefix}:{}", tab.id));
-                }
-                pill = pill.push(close_btn);
+                let act = self
+                    .close_prefix
+                    .as_ref()
+                    .map(|p| format!("{p}:{}", tab.id));
+                pill = pill.push(icon_button(
+                    IconId::Close,
+                    format!("Close {}", tab.label),
+                    12.0,
+                    ColorRole::TextMuted,
+                    act.as_deref(),
+                ));
             }
             bar = bar.push(pill);
         }
@@ -357,11 +333,7 @@ impl DockTabs {
     }
 }
 
-impl From<DockTabs> for View {
-    fn from(value: DockTabs) -> Self {
-        View::Element(value.to_element())
-    }
-}
+impl_view_from!(ToolBar, StatusBar, DockTabs);
 
 #[cfg(test)]
 mod tests {
@@ -399,14 +371,12 @@ mod tests {
                     .trailing(Text::caption("Ln 12, Col 4")),
             )
             .into();
-
         let mut engine = FrameEngine::new(Size {
             width: 800.0,
             height: 600.0,
         });
         let mounted = mount(&mut engine, None, &view).unwrap();
         sync_semantics(&mut engine, &mounted.semantics).unwrap();
-
         let roles: Vec<Role> = mounted.semantics.iter().map(|s| s.role).collect();
         for expected in [Role::Navigation, Role::TabList, Role::Tab, Role::Status] {
             assert!(roles.contains(&expected), "missing role {expected:?}");

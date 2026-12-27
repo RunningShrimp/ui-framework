@@ -836,3 +836,310 @@ fn sync_overlays_preserves_drawer_focus_trap_when_tooltip_evicted() {
         "active_focus_trap must remain bound to Drawer after Tooltip closes"
     );
 }
+
+#[test]
+fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
+    use forma_design::RangeSliderState;
+    use forma_rust_dsl::{RangeSlider, SeekBar, Slider};
+
+    let rs_state = RangeSliderState::new(0.0, 100.0, 10.0, 10.0);
+    let mut engine = test_engine();
+    let env = AdaptiveEnvironment {
+        primary_pointer: PointerPrecision::Coarse,
+        ..Default::default()
+    };
+    engine.set_adaptive_environment(env).unwrap();
+
+    let slider = Slider::new("Volume", 0.25)
+        .width(200.0)
+        .action_prefix("vol");
+    let range = RangeSlider::from_state("Price", &rs_state)
+        .width(200.0)
+        .action_prefix("price");
+    let seek = SeekBar::new("Playback", 30.0, 60.0, 120.0)
+        .width(200.0)
+        .action_prefix("seek");
+
+    let view: View = Element::column(12.0)
+        .push(slider)
+        .push(range)
+        .push(seek)
+        .into();
+    let mounted = mount(&mut engine, None, &view).unwrap();
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    let sliders: Vec<_> = mounted
+        .semantics
+        .iter()
+        .filter(|s| s.role == Role::Slider)
+        .map(|s| s.node)
+        .collect();
+    assert_eq!(sliders.len(), 3, "expected Slider, RangeSlider, SeekBar");
+
+    for &node in &sliders {
+        assert!(
+            mounted.gesture_callbacks.iter().any(|g| g.node == node),
+            "slider node {node:?} must register Gesture::Drag with EI-08 fallback"
+        );
+    }
+    assert!(
+        engine.gestures_missing_a11y_fallback().is_empty(),
+        "every Gesture::Drag must expose GestureA11yFallback (EI-08)"
+    );
+
+    // Dispatch PointerDown -> PointerMove (> DRAG_THRESHOLD_COARSE_DP 8.0) -> PointerUp on Slider.
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, mounted.root).unwrap();
+    let rect = engine.world_rect(sliders[0]).unwrap();
+    let start = Point {
+        x: rect.x + rect.width * 0.25,
+        y: rect.y + rect.height * 0.5,
+    };
+    let moved_begin = Point {
+        x: start.x + 16.0,
+        y: start.y,
+    };
+    let moved = Point {
+        x: start.x + 40.0,
+        y: start.y,
+    };
+    engine
+        .tick_with_inputs(
+            &graph,
+            mounted.root,
+            &[
+                EngineInput {
+                    event_type: EventType::PointerDown,
+                    source: InputSource::Human,
+                    at: start,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerMove,
+                    source: InputSource::Human,
+                    at: moved_begin,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerMove,
+                    source: InputSource::Human,
+                    at: moved,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+                EngineInput {
+                    event_type: EventType::PointerUp,
+                    source: InputSource::Human,
+                    at: moved,
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                },
+            ],
+        )
+        .unwrap();
+    let outcomes = engine.drain_gesture_outcomes();
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag { node, phase: GesturePhase::Changed, .. } if *node == sliders[0]
+        )),
+        "expected GesturePhase::Changed drag outcome on Slider, got {outcomes:?}"
+    );
+    assert!(
+        outcomes.iter().any(|o| matches!(
+            o,
+            GestureOutcome::Drag { node, phase: GesturePhase::Ended, .. } if *node == sliders[0]
+        )),
+        "expected GesturePhase::Ended drag outcome on Slider, got {outcomes:?}"
+    );
+
+    // Controlled Slider: Changed previews without committing; Ended commits to Binding<f64>.
+    let cx = forma_rust_dsl::ViewContext::new(ReactiveGraph::new());
+    let vol_sig = cx.signal(0.25_f64).unwrap();
+    let mut ctrl_slider = Slider::new("VolCtrl", 0.25)
+        .width(200.0)
+        .binding(vol_sig.clone());
+    let changed = GestureOutcome::Drag {
+        node: sliders[0],
+        phase: GesturePhase::Changed,
+        delta: Point { x: 50.0, y: 0.0 },
+    };
+    let (ph, preview) = ctrl_slider
+        .apply_drag_outcome(&changed, sliders[0])
+        .unwrap();
+    assert_eq!(ph, GesturePhase::Changed);
+    assert!((preview - 0.5).abs() < 1e-4);
+    assert!(
+        (vol_sig.get().unwrap() - 0.25).abs() < 1e-6,
+        "Changed phase must preview without committing Binding"
+    );
+    let ended = GestureOutcome::Drag {
+        node: sliders[0],
+        phase: GesturePhase::Ended,
+        delta: Point { x: 20.0, y: 0.0 },
+    };
+    ctrl_slider.apply_drag_outcome(&ended, sliders[0]).unwrap();
+    assert!(
+        (vol_sig.get().unwrap() - 0.6).abs() < 1e-4,
+        "Ended phase must commit Binding"
+    );
+
+    // RangeSlider: dragging low thumb past high must clamp to high - min_gap (zero crossover).
+    let mut rs = RangeSliderState::new(0.0, 100.0, 10.0, 10.0);
+    rs.set_low(20.0);
+    rs.set_high(60.0);
+    let mut range_w = RangeSlider::from_state("PriceClamp", &rs).width(200.0);
+    let cross = GestureOutcome::Drag {
+        node: sliders[1],
+        phase: GesturePhase::Ended,
+        delta: Point { x: 180.0, y: 0.0 },
+    };
+    range_w.apply_thumb_drag(true, &cross, sliders[1]).unwrap();
+    assert!(
+        range_w.low <= range_w.high - 10.0 + 1e-6,
+        "low thumb must not cross high - min_gap: low={}, high={}",
+        range_w.low,
+        range_w.high
+    );
+
+    // SeekBar: drag updates current_secs cleanly within duration.
+    let mut seek_w = SeekBar::new("SeekDrag", 30.0, 60.0, 120.0).width(200.0);
+    let (sph, secs) = seek_w
+        .apply_drag_outcome(
+            &GestureOutcome::Drag {
+                node: sliders[2],
+                phase: GesturePhase::Ended,
+                delta: Point { x: 100.0, y: 0.0 },
+            },
+            sliders[2],
+        )
+        .unwrap();
+    assert_eq!(sph, GesturePhase::Ended);
+    assert!((secs - 90.0).abs() < 1e-3);
+}
+
+#[test]
+fn log_viewer_persists_bottom_sticky_and_emits_spacers() {
+    use forma_rust_dsl::{LogEntry, LogLevel, LogViewer};
+
+    let entries: Vec<LogEntry> = (0..10_000)
+        .map(|i| LogEntry::new("12:00:00", LogLevel::Info, "core", format!("line #{i}")))
+        .collect();
+    let viewer = LogViewer::new("Stream", entries)
+        .viewport_height(180.0)
+        .sticky_bottom(true);
+    let mut engine = test_engine();
+    let mounted = mount(&mut engine, None, &View::from(viewer)).unwrap();
+    sync_mounted(&mut engine, &mounted).unwrap();
+
+    let rendered_rows = mounted
+        .semantics
+        .iter()
+        .filter(|s| s.role == Role::ListItem)
+        .count();
+    assert!(
+        rendered_rows < 25,
+        "virtualized LogViewer must render < 25 rows for 10k entries, got {rendered_rows}"
+    );
+    assert!(
+        mounted
+            .semantics
+            .iter()
+            .any(|s| s.role == Role::Button && s.name.contains("Jump to latest")),
+        "LogViewer must expose 'Jump to latest' button"
+    );
+    assert!(
+        engine.table_counts().state_store_entries > 0,
+        "LogViewer must persist VirtualWindowState in NodeStateStore"
+    );
+}
+
+#[test]
+fn charts_and_rating_track_runtime_theme_changes() {
+    use forma_rust_dsl::{
+        BarChart, DonutChart, DonutSegment, Gauge, LineChart, LineSeries, Rating, Sparkline,
+        WaveformView,
+    };
+
+    let light = token_set(
+        [200, 205, 215, 255],
+        [37, 99, 235, 255],
+        [250, 250, 252, 255],
+    );
+    let dark = token_set([60, 68, 82, 255], [244, 114, 182, 255], [24, 26, 32, 255]);
+
+    let view: View = Element::column(6.0)
+        .push(Sparkline::new("CPU", &[1.0, 4.0, 2.0, 6.0]))
+        .push(BarChart::new("Sales", [("Q1", 10.0), ("Q2", 25.0)]))
+        .push(LineChart::new(
+            "Traffic",
+            vec![LineSeries::new("RPS", &[5.0, 9.0, 7.0], ColorRole::Accent)],
+        ))
+        .push(DonutChart::new(
+            "Share",
+            vec![DonutSegment::new("A", 60.0, ColorRole::Accent)],
+        ))
+        .push(Gauge::new("Load", 50.0, 0.0, 100.0))
+        .push(WaveformView::new("Audio", &[0.3, 0.9, 0.5], 0.5))
+        .push(Rating::new("Score", 3, 5))
+        .into();
+
+    let mut engine = test_engine();
+    let mounted = mount(&mut engine, None, &view).unwrap();
+    sync_mounted(&mut engine, &mounted).unwrap();
+    let graph = ReactiveGraph::new();
+
+    engine.set_resolved_tokens(light);
+    engine.tick(&graph, mounted.root).unwrap();
+    let light_scene = engine.record_scene(mounted.root).unwrap();
+    let light_accent = light.get(ColorRole::Accent);
+
+    engine.set_resolved_tokens(dark);
+    engine.tick(&graph, mounted.root).unwrap();
+    let dark_scene = engine.record_scene(mounted.root).unwrap();
+    let dark_accent = dark.get(ColorRole::Accent);
+
+    let has_path_or_rect_color = |items: &[SceneItem], target: [u8; 4]| {
+        items
+            .iter()
+            .filter(|item| matches!(item, SceneItem::Path { rgba, .. } if *rgba == target))
+            .count()
+    };
+    assert!(
+        has_path_or_rect_color(&light_scene.items, light_accent) >= 3,
+        "expected >= 3 Path items (Sparkline/LineChart/DonutChart) using light accent {light_accent:?}"
+    );
+    assert!(
+        has_path_or_rect_color(&dark_scene.items, dark_accent) >= 3,
+        "expected >= 3 Path items (Sparkline/LineChart/DonutChart) updating to dark accent {dark_accent:?} without rebuild"
+    );
+    assert_eq!(
+        has_path_or_rect_color(&dark_scene.items, light_accent),
+        0,
+        "no stale light accent Paths may remain after switching to dark tokens"
+    );
+}
+
+#[test]
+fn markdown_inline_spans_preserved() {
+    use forma_rust_dsl::parse_inline_markdown;
+
+    let src = "Use **bold**, *italic*, `code`, and [Forma](https://forma.ui).";
+    let parsed = parse_inline_markdown(src, 14.0);
+    assert_eq!(parsed.plain, "Use bold, italic, code, and Forma.");
+    assert_eq!(parsed.spans.len(), 4);
+    assert_eq!(parsed.spans[0].weight, 700);
+    assert!(parsed.spans[1].italic);
+    assert!(parsed.spans[2].background.is_some());
+    assert!(parsed.spans[3].underline);
+    assert_eq!(
+        parsed.links,
+        vec![("Forma".to_owned(), "https://forma.ui".to_owned())]
+    );
+}

@@ -25,8 +25,11 @@ use forma_runtime::{
 
 use crate::view::{
     Align, Direction, Element, Justify, LocalStateSpec, OverlaySpec, Text, TextKind, View,
-    fallback_resolved_tokens,
 };
+
+fn default_resolved_tokens() -> ResolvedTokenSet {
+    forma_design::tokens_to_resolved(&forma_design::dlp::DefaultPack.tokens())
+}
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -270,7 +273,7 @@ pub fn mount(
     view: &View,
 ) -> Result<Mounted, FormaError> {
     if engine.resolved_tokens().is_none() {
-        engine.set_resolved_tokens(fallback_resolved_tokens());
+        engine.set_resolved_tokens(default_resolved_tokens());
     }
     let mut executor = UiCommandExecutorV2::new();
     let mut next_cmd_id = 1u32;
@@ -314,7 +317,7 @@ pub fn update(
     view: &View,
 ) -> Result<(), FormaError> {
     if engine.resolved_tokens().is_none() {
-        engine.set_resolved_tokens(fallback_resolved_tokens());
+        engine.set_resolved_tokens(default_resolved_tokens());
     }
     let resolved_view = resolve_view_states(
         engine,
@@ -481,7 +484,9 @@ fn resolve_view_states(
                             apply_accordion_open(&mut el, st.is_open(), body);
                         }
                     }
-                    LocalStateSpec::Menu { .. } => {}
+                    LocalStateSpec::Menu { .. }
+                    | LocalStateSpec::VirtualList { .. }
+                    | LocalStateSpec::CodeView { .. } => {}
                 }
             }
             if let Some(node) = executor.node_id(cmd_id)
@@ -898,6 +903,33 @@ fn apply_post_batch(
                     },
                 );
             }
+            LocalStateSpec::VirtualList {
+                item_count,
+                row_height,
+                viewport_height,
+                anchor,
+                overscan,
+            } => {
+                if let Ok(st) = engine.state_store_mut().get_or_insert_with(
+                    node,
+                    &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
+                    || {
+                        forma_design::VirtualWindowState::new(
+                            item_count,
+                            row_height,
+                            viewport_height,
+                        )
+                        .with_anchor(anchor)
+                        .with_overscan(overscan)
+                    },
+                ) {
+                    st.set_viewport_height(viewport_height);
+                    st.set_item_count(item_count);
+                }
+            }
+            LocalStateSpec::CodeView { code } => {
+                code.sync_highlighter_in_store(engine, node);
+            }
         }
     }
     let mut local_state_bindings = Vec::with_capacity(ctx.local_state_triggers.len());
@@ -1004,7 +1036,7 @@ impl<'a> MountDraft<'a> {
         let env = engine.adaptive_environment();
         let resolved_tokens = engine
             .resolved_tokens()
-            .unwrap_or_else(fallback_resolved_tokens);
+            .unwrap_or_else(default_resolved_tokens);
         Self {
             commands: Vec::new(),
             material_tier: forma_design::material_tier(&env),
