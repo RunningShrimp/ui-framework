@@ -1,27 +1,38 @@
 //! 零 iframe 原生生成式 UI 渲染器:A2UI 1.0 / AG-UI JSONL / MCP Apps(`ui://`)。
 //!
-//! 严格按宿主 [`TrustCatalog`] 白名单解析声明式组件树(拒绝任何 `<script` / `javascript:` /
-//! 未注册组件),直接物化为 `FrameEngine` 原生节点,自动运行 EI-01..08 人机工学审计,
-//! 破坏性动作经 [`HitlLedger`] 挂起/核销审批证明。
+//! 严格按宿主 [`TrustCatalog`] 白名单解析声明式组件树(拒绝任何 `<script` / `<iframe` /
+//! `javascript:` / `data:text/html` / 内联 `on*=` 事件处理器 / 未注册组件或属性),
+//! 编译为 [`UiCommandV2`] 命令批次并经 [`UiCommandExecutorV2`] 物化为 `FrameEngine`
+//! 原生节点,自动运行 EI-01..08 人机工学审计,破坏性动作经 [`HitlLedger`] 挂起/核销审批证明。
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use forma_kernel::command::CommandRegistry;
 use forma_kernel::{
-    ActionIntent, ApprovalRequestId, AxStates, FormaError, HitlApprovalProof, HitlLedger,
-    InsertPos, NodeId, ReactiveGraph, RiskTier, Role,
-};
-use forma_layout::{
-    AlignItems, Dimension, Display, FlexDirection, LengthPercentage, Rect, Size, Style,
+    ActionIntent, ApprovalRequestId, AxStates, CommandId, FormaError, HitlApprovalProof,
+    HitlLedger, Key, KeyChord, NodeId, ReactiveGraph, RiskTier, Role,
 };
 use forma_runtime::FrameEngine;
+use forma_runtime::ir_schema::{
+    CommandNodeId, LayoutAlign, LayoutDirection, NodeKindV2, TEXT_ROLE_DISCRIMINANTS,
+};
+use forma_runtime::ir_v2::{ModifierMode, UiCommandExecutorV2, UiCommandV2};
+use forma_runtime::modifier::{ColorSpecV2, Insets, ModifierOp, SizeSpec};
 use serde_json::Value;
 
 use crate::audit::{ErgonomicsReport, audit};
 
 /// 最大生成式组件树深度(防栈溢出/递归炸弹)。
 pub const MAX_GENUI_DEPTH: usize = 16;
-/// 单张生成式界面最大节点数(防渲染 DoS)。
-pub const MAX_GENUI_NODES: usize = 128;
+/// 单张生成式界面最大节点数(对齐 `MAX_COMPACT_NODES`,防渲染 DoS)。
+pub const MAX_GENUI_NODES: usize = 150;
+/// 单条 JSONL 行最大字节数(64 KiB,防载荷放大/内存 DoS)。
+pub const MAX_GENUI_JSONL_LINE_BYTES: usize = 64 * 1024;
+
+/// 诊断码:`EI-07` HITL 门控升级或剥离 `default_submit`。
+pub const DIAG_EI07_HITL_GATED: &str = "EI07_HITL_GATED";
+
+const BODY_TEXT_ROLE_DISCRIMINANT: u16 = 3;
 
 /// 生成式 UI 协议来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,53 +90,243 @@ impl GenUiComponentKind {
     }
 }
 
-/// 宿主信任目录:控制允许的组件集合、最大深度与最大节点预算。
-#[derive(Clone, Debug)]
-pub struct TrustCatalog {
-    allowed: BTreeSet<GenUiComponentKind>,
-    max_depth: usize,
-    max_nodes: usize,
+/// 单个受信任组件规则:声明组件类型与允许的 JSON 属性白名单。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedComponentRule {
+    /// 允许的组件类型。
+    pub kind: GenUiComponentKind,
+    /// 允许的属性名白名单。
+    pub allowed_props: BTreeSet<String>,
 }
 
-impl Default for TrustCatalog {
-    fn default() -> Self {
-        use GenUiComponentKind as K;
+impl TrustedComponentRule {
+    /// 以组件类型与属性名集合构造规则。
+    #[must_use]
+    pub fn new(
+        kind: GenUiComponentKind,
+        props: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self {
-            allowed: [
-                K::Column,
-                K::Row,
-                K::Card,
-                K::Text,
-                K::Button,
-                K::Badge,
-                K::Input,
-                K::Checkbox,
-                K::Divider,
-                K::Status,
-            ]
-            .into_iter()
-            .collect(),
-            max_depth: MAX_GENUI_DEPTH,
-            max_nodes: MAX_GENUI_NODES,
+            kind,
+            allowed_props: props.into_iter().map(Into::into).collect(),
         }
     }
 }
 
+/// A2UI 动作 HITL 风险升级与默认提交禁止规则(`EI-07`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A2uiHitlRule {
+    /// 匹配的命令/动作名模式(精确匹配或以 `*` 结尾的前缀通配)。
+    pub command_pattern: String,
+    /// 强制最低风险分级(绝不降级节点声明的更高风险)。
+    pub min_risk: RiskTier,
+    /// 是否禁止 `default_submit`(命中时剥离并记录 `EI07_HITL_GATED` 诊断)。
+    pub forbid_default_submit: bool,
+}
+
+impl A2uiHitlRule {
+    /// 判断指定命令名是否命中本规则。
+    #[must_use]
+    pub fn matches(&self, command: &str) -> bool {
+        if let Some(prefix) = self.command_pattern.strip_suffix('*') {
+            command.starts_with(prefix)
+        } else {
+            command == self.command_pattern
+        }
+    }
+}
+
+/// A2UI 编译期诊断条目(例如 `EI07_HITL_GATED`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct A2uiDiagnostic {
+    /// 稳定诊断码。
+    pub code: String,
+    /// 可读说明。
+    pub message: String,
+    /// 关联的源节点 ID(可选)。
+    pub node_id: Option<String>,
+}
+
+/// A2UI → `UiCommandV2` 编译输出。
+#[derive(Clone, Debug, PartialEq)]
+pub struct A2uiCompileOutput {
+    /// 编译生成的 `FUIC` v2 命令批次(非空树以 `Commit` 结尾)。
+    pub commands: Vec<UiCommandV2>,
+    /// 根节点对应的 [`CommandNodeId`]。
+    pub root: CommandNodeId,
+    /// 编译的节点总数。
+    pub node_count: usize,
+    /// 已绑定的动作元数据 `(CommandNodeId, action, effective_risk)`。
+    pub actions: Vec<(CommandNodeId, String, RiskTier)>,
+    /// 命中 HITL 强制审批的命令名列表(去重保序)。
+    pub hitl_required_commands: Vec<String>,
+    /// 编译期诊断列表。
+    pub diagnostics: Vec<A2uiDiagnostic>,
+}
+
+impl A2uiCompileOutput {
+    fn empty() -> Self {
+        Self {
+            commands: Vec::new(),
+            root: CommandNodeId(0),
+            node_count: 0,
+            actions: Vec::new(),
+            hitl_required_commands: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+/// 宿主信任目录:控制允许的组件集合、属性白名单、命令白名单、HITL 规则与资源预算。
+#[derive(Clone, Debug)]
+pub struct TrustCatalog {
+    allowed: BTreeSet<GenUiComponentKind>,
+    allowed_props: BTreeMap<GenUiComponentKind, BTreeSet<String>>,
+    allowed_commands: Option<BTreeSet<String>>,
+    hitl_rules: Vec<A2uiHitlRule>,
+    max_depth: usize,
+    max_nodes: usize,
+    max_jsonl_line_bytes: usize,
+}
+
+impl Default for TrustCatalog {
+    fn default() -> Self {
+        Self::default_a2ui()
+    }
+}
+
 impl TrustCatalog {
-    /// 以指定组件白名单构造信任目录(保留默认深度与节点上限)。
+    /// 构造默认 A2UI 1.0 信任目录(开放 10 个基础安全组件及其标准属性白名单)。
+    #[must_use]
+    pub fn default_a2ui() -> Self {
+        use GenUiComponentKind as K;
+        let all_kinds = [
+            K::Column,
+            K::Row,
+            K::Card,
+            K::Text,
+            K::Button,
+            K::Badge,
+            K::Input,
+            K::Checkbox,
+            K::Divider,
+            K::Status,
+        ];
+        Self::with_allowed(all_kinds)
+    }
+
+    /// 以指定组件白名单构造信任目录(保留默认属性白名单、深度、节点数与行字节上限)。
     #[must_use]
     pub fn with_allowed(allowed: impl IntoIterator<Item = GenUiComponentKind>) -> Self {
+        let allowed_set: BTreeSet<GenUiComponentKind> = allowed.into_iter().collect();
+        let mut allowed_props = BTreeMap::new();
+        for &kind in &allowed_set {
+            allowed_props.insert(kind, default_props_for(kind));
+        }
         Self {
-            allowed: allowed.into_iter().collect(),
+            allowed: allowed_set,
+            allowed_props,
+            allowed_commands: None,
+            hitl_rules: Vec::new(),
             max_depth: MAX_GENUI_DEPTH,
             max_nodes: MAX_GENUI_NODES,
+            max_jsonl_line_bytes: MAX_GENUI_JSONL_LINE_BYTES,
         }
+    }
+
+    /// 覆盖指定组件的允许属性白名单。
+    #[must_use]
+    pub fn with_allowed_props(
+        mut self,
+        rules: impl IntoIterator<Item = TrustedComponentRule>,
+    ) -> Self {
+        for rule in rules {
+            self.allowed.insert(rule.kind);
+            self.allowed_props.insert(rule.kind, rule.allowed_props);
+        }
+        self
+    }
+
+    /// 启用命令/动作白名单;未在集合中的 `action`/`command` 将被拒绝。
+    #[must_use]
+    pub fn with_allowed_commands(
+        mut self,
+        commands: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_commands = Some(commands.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// 从 [`CommandRegistry`] 同步允许的命令白名单并为破坏性命令附加 `EI-07` HITL 规则。
+    #[must_use]
+    pub fn with_command_registry(mut self, registry: &CommandRegistry) -> Self {
+        let tools = registry.project_agent_tools();
+        let mut names = BTreeSet::new();
+        for tool in tools {
+            if tool.risk_tier.requires_hitl() {
+                self.hitl_rules.push(A2uiHitlRule {
+                    command_pattern: tool.name.clone(),
+                    min_risk: RiskTier::Destructive,
+                    forbid_default_submit: true,
+                });
+            }
+            names.insert(tool.name);
+        }
+        self.allowed_commands = Some(names);
+        self
+    }
+
+    /// 设置 A2UI `EI-07` HITL 风险升级与默认提交禁止规则。
+    #[must_use]
+    pub fn with_hitl_rules(mut self, rules: impl IntoIterator<Item = A2uiHitlRule>) -> Self {
+        self.hitl_rules = rules.into_iter().collect();
+        self
+    }
+
+    /// 设置最大树深度预算。
+    #[must_use]
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// 设置单张界面最大节点数预算。
+    #[must_use]
+    pub fn with_max_nodes(mut self, max_nodes: usize) -> Self {
+        self.max_nodes = max_nodes;
+        self
+    }
+
+    /// 设置单条 JSONL 行最大字节数预算。
+    #[must_use]
+    pub fn with_max_jsonl_line_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_jsonl_line_bytes = max_bytes;
+        self
+    }
+
+    /// 计算命令经 [`A2uiHitlRule`] 升格后的有效风险级别与是否禁止 `default_submit`。
+    ///
+    /// 绝不降级调用方声明的更高 `RiskTier`。
+    #[must_use]
+    pub fn effective_risk(&self, command: &str, declared: RiskTier) -> (RiskTier, bool) {
+        let mut risk = declared;
+        let mut forbid_default_submit = false;
+        for rule in &self.hitl_rules {
+            if rule.matches(command) {
+                if risk_rank(rule.min_risk) > risk_rank(risk) {
+                    risk = rule.min_risk;
+                }
+                forbid_default_submit |= rule.forbid_default_submit;
+            }
+        }
+        (risk, forbid_default_submit)
     }
 
     /// 校验整棵生成式组件树并返回节点总数。
     ///
     /// # Errors
-    /// 命中未授权组件、超深、超节点预算或包含脚本载荷时返回 [`FormaError::CapabilityDenied`]。
+    /// 命中未授权组件、未知属性、未授权命令、缺失无障碍名(`EI-08`)、超深、
+    /// 超节点预算或包含脚本/HTML 载荷时返回 [`FormaError::CapabilityDenied`]。
     pub fn validate(&self, root: &GenUiNode) -> Result<usize, FormaError> {
         let mut count = 0_usize;
         self.validate_node(root, 1, &mut count)?;
@@ -157,13 +358,32 @@ impl TrustCatalog {
                 node.kind
             )));
         }
+        if let Some(allowed_props) = self.allowed_props.get(&node.kind) {
+            for prop in &node.raw_props {
+                if !allowed_props.contains(prop) {
+                    return Err(denied(format!(
+                        "GenUI property `{prop}` disallowed for component `{:?}`",
+                        node.kind
+                    )));
+                }
+            }
+        }
+        reject_script_payload(&node.id, "id")?;
         reject_script_payload(&node.label, "label")?;
         if let Some(ref text) = node.text {
             reject_script_payload(text, "text")?;
         }
         if let Some(ref action) = node.action {
             reject_script_payload(action, "action")?;
+            if let Some(ref allowed_cmds) = self.allowed_commands
+                && !allowed_cmds.contains(action)
+            {
+                return Err(denied(format!(
+                    "GenUI command `{action}` is not in TrustCatalog allowed_commands"
+                )));
+            }
         }
+        let _ = resolve_ax_name(node)?;
         for child in &node.children {
             self.validate_node(child, depth + 1, count)?;
         }
@@ -182,7 +402,7 @@ pub struct GenUiNode {
     pub label: String,
     /// 可选正文文本。
     pub text: Option<String>,
-    /// 可选绑定动作名。
+    /// 可选绑定动作/命令名。
     pub action: Option<String>,
     /// 动作风险级别(`Destructive` 必须走 HITL 审批)。
     pub risk: RiskTier,
@@ -190,6 +410,10 @@ pub struct GenUiNode {
     pub checked: bool,
     /// 是否禁用。
     pub disabled: bool,
+    /// 是否声明为默认回车提交(`EI-07` 下对破坏性/受控命令自动剥离)。
+    pub default_submit: bool,
+    /// 解析时记录的原始 JSON 属性键集合(供 `TrustCatalog::allowed_props` 校验)。
+    pub raw_props: BTreeSet<String>,
     /// 子节点列表。
     pub children: Vec<GenUiNode>,
 }
@@ -250,10 +474,371 @@ pub enum GenUiActionDecision {
     },
 }
 
+#[derive(Clone, Debug)]
+struct SurfaceState {
+    uri: String,
+    root_id: Option<String>,
+    components: BTreeMap<String, Value>,
+    data_model: BTreeMap<String, Value>,
+}
+
+/// 增量 A2UI 1.0 JSONL 流式编译器。
+///
+/// 支持 `createSurface`、`updateComponents`、`updateDataModel`、`deleteSurface`
+/// 四类信封(兼顾单键对象与 `type` 字段形态),强制执行 `max_jsonl_line_bytes`、
+/// 每界面节点上限与 [`TrustCatalog`] 白名单/EI-07/EI-08 约束。
+#[derive(Clone, Debug)]
+pub struct A2uiCompiler {
+    catalog: TrustCatalog,
+    surfaces: BTreeMap<String, SurfaceState>,
+    next_id: u32,
+}
+
+impl Default for A2uiCompiler {
+    fn default() -> Self {
+        Self::new(TrustCatalog::default_a2ui())
+    }
+}
+
+impl A2uiCompiler {
+    /// 以指定 [`TrustCatalog`] 构造增量编译器。
+    #[must_use]
+    pub fn new(catalog: TrustCatalog) -> Self {
+        Self {
+            catalog,
+            surfaces: BTreeMap::new(),
+            next_id: 1,
+        }
+    }
+
+    /// 丢弃指定界面状态并返回该界面此前是否存在。
+    pub fn drop_surface(&mut self, surface_id: &str) -> bool {
+        self.surfaces.remove(surface_id).is_some()
+    }
+
+    /// 当前追踪的活跃界面数量。
+    #[must_use]
+    pub fn surface_count(&self) -> usize {
+        self.surfaces.len()
+    }
+
+    /// 编译单行 A2UI 1.0 JSONL 指令并返回 [`A2uiCompileOutput`]。
+    ///
+    /// # Errors
+    /// 行超长、JSON 非法、消息未知、界面不存在或命中信任目录/EI-07/EI-08 违例时返回
+    /// [`FormaError::CapabilityDenied`]。
+    pub fn compile_line(
+        &mut self,
+        line_no: usize,
+        jsonl_line: &str,
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        if jsonl_line.len() > self.catalog.max_jsonl_line_bytes {
+            return Err(denied(format!(
+                "line {line_no}: JSONL line length {} exceeds max {} bytes",
+                jsonl_line.len(),
+                self.catalog.max_jsonl_line_bytes
+            )));
+        }
+        let trimmed = jsonl_line.trim();
+        if trimmed.is_empty() {
+            return Err(denied(format!("line {line_no}: empty A2UI JSONL line")));
+        }
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|e| denied(format!("line {line_no}: invalid A2UI JSONL: {e}")))?;
+        let obj = value.as_object().ok_or_else(|| {
+            denied(format!(
+                "line {line_no}: A2UI message must be a JSON object"
+            ))
+        })?;
+
+        if let Some(payload) = obj.get("createSurface") {
+            return self.handle_create_surface(line_no, payload);
+        }
+        if let Some(payload) = obj.get("updateComponents") {
+            return self.handle_update_components(line_no, payload);
+        }
+        if let Some(payload) = obj.get("updateDataModel") {
+            return self.handle_update_data_model(line_no, payload);
+        }
+        if let Some(payload) = obj.get("deleteSurface") {
+            return self.handle_delete_surface(line_no, payload);
+        }
+
+        match obj.get("type").and_then(Value::as_str) {
+            Some("createSurface") => self.handle_create_surface(line_no, &value),
+            Some("updateComponents") => self.handle_update_components(line_no, &value),
+            Some("updateDataModel") => self.handle_update_data_model(line_no, &value),
+            Some("deleteSurface") => self.handle_delete_surface(line_no, &value),
+            _ => Err(denied(format!(
+                "line {line_no}: unsupported A2UI message type"
+            ))),
+        }
+    }
+
+    fn handle_create_surface(
+        &mut self,
+        line_no: usize,
+        payload: &Value,
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        let obj = payload.as_object().ok_or_else(|| {
+            denied(format!(
+                "line {line_no}: createSurface payload must be an object"
+            ))
+        })?;
+        let surface_id = required_surface_id(line_no, obj)?;
+        let uri = obj
+            .get("uri")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("a2ui://{surface_id}"), str::to_owned);
+        reject_script_payload(&uri, "uri")?;
+
+        let state = SurfaceState {
+            uri,
+            root_id: obj.get("rootId").and_then(Value::as_str).map(str::to_owned),
+            components: BTreeMap::new(),
+            data_model: BTreeMap::new(),
+        };
+        self.surfaces.insert(surface_id.clone(), state);
+
+        if let Some(components) = obj.get("components").and_then(Value::as_array) {
+            return self.apply_components_and_compile(line_no, &surface_id, None, components);
+        }
+        Ok(A2uiCompileOutput::empty())
+    }
+
+    fn handle_update_components(
+        &mut self,
+        line_no: usize,
+        payload: &Value,
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        let obj = payload.as_object().ok_or_else(|| {
+            denied(format!(
+                "line {line_no}: updateComponents payload must be an object"
+            ))
+        })?;
+        let surface_id = required_surface_id(line_no, obj)?;
+        let root_id_override = obj.get("rootId").and_then(Value::as_str);
+        let components = obj
+            .get("components")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                denied(format!(
+                    "line {line_no}: updateComponents missing `components` array"
+                ))
+            })?;
+        self.apply_components_and_compile(line_no, &surface_id, root_id_override, components)
+    }
+
+    fn apply_components_and_compile(
+        &mut self,
+        line_no: usize,
+        surface_id: &str,
+        root_id_override: Option<&str>,
+        components: &[Value],
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        if !self.surfaces.contains_key(surface_id) {
+            return Err(denied(format!(
+                "line {line_no}: unknown surface `{surface_id}`"
+            )));
+        }
+        if components.len() > self.catalog.max_nodes {
+            return Err(denied(format!(
+                "line {line_no}: GenUI node count {} exceeds max {}",
+                components.len(),
+                self.catalog.max_nodes
+            )));
+        }
+
+        // 先对本批全部组件做结构与预算预检,避免失败后污染表面状态。
+        let mut staged: Vec<(String, Value)> = Vec::with_capacity(components.len());
+        for item in components {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| denied(format!("line {line_no}: A2UI component missing `id`")))?;
+            reject_script_payload(id, "id")?;
+            let parsed = parse_node_fields(item)?;
+            if !self.catalog.allowed.contains(&parsed.kind) {
+                return Err(denied(format!(
+                    "line {line_no}: GenUI component `{:?}` disallowed by TrustCatalog",
+                    parsed.kind
+                )));
+            }
+            if let Some(allowed_props) = self.catalog.allowed_props.get(&parsed.kind) {
+                for prop in &parsed.raw_props {
+                    if !allowed_props.contains(prop) {
+                        return Err(denied(format!(
+                            "line {line_no}: GenUI property `{prop}` disallowed for component `{:?}`",
+                            parsed.kind
+                        )));
+                    }
+                }
+            }
+            staged.push((id.to_owned(), item.clone()));
+        }
+
+        let Some(state) = self.surfaces.get(surface_id) else {
+            return Err(denied(format!(
+                "line {line_no}: unknown surface `{surface_id}`"
+            )));
+        };
+        let mut next_components = state.components.clone();
+        for (id, val) in staged {
+            next_components.insert(id, val);
+            if next_components.len() > self.catalog.max_nodes {
+                return Err(denied(format!(
+                    "line {line_no}: surface `{surface_id}` node count {} exceeds max {}",
+                    next_components.len(),
+                    self.catalog.max_nodes
+                )));
+            }
+        }
+        let effective_root_id = root_id_override
+            .map(str::to_owned)
+            .or_else(|| state.root_id.clone())
+            .or_else(|| {
+                components
+                    .first()
+                    .and_then(|c| c.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| {
+                denied(format!(
+                    "line {line_no}: surface `{surface_id}` missing root component id"
+                ))
+            })?;
+        let uri = state.uri.clone();
+
+        let root = build_flat_tree_bounded(
+            &effective_root_id,
+            &next_components,
+            self.catalog.max_depth,
+            self.catalog.max_nodes,
+        )?;
+        let surface = GenUiSurface {
+            surface_id: surface_id.to_owned(),
+            uri,
+            protocol: GenUiProtocol::A2UiV1,
+            root,
+        };
+        let out = compile_surface_to_ir(&surface, &self.catalog, self.next_id)?;
+        let span = u32::try_from(out.node_count)
+            .map_err(|_| denied("GenUI node count overflowed CommandNodeId space"))?;
+        self.next_id = self
+            .next_id
+            .checked_add(span)
+            .ok_or_else(|| denied("CommandNodeId space exhausted"))?;
+
+        if let Some(state_mut) = self.surfaces.get_mut(surface_id) {
+            state_mut.root_id = Some(effective_root_id);
+            state_mut.components = next_components;
+        }
+        Ok(out)
+    }
+
+    fn handle_update_data_model(
+        &mut self,
+        line_no: usize,
+        payload: &Value,
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        let obj = payload.as_object().ok_or_else(|| {
+            denied(format!(
+                "line {line_no}: updateDataModel payload must be an object"
+            ))
+        })?;
+        let surface_id = required_surface_id(line_no, obj)?;
+        let Some(state) = self.surfaces.get_mut(&surface_id) else {
+            return Err(denied(format!(
+                "line {line_no}: unknown surface `{surface_id}`"
+            )));
+        };
+        if let Some(model) = obj
+            .get("dataModel")
+            .or_else(|| obj.get("data"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in model {
+                reject_script_in_value(v, k)?;
+                state.data_model.insert(k.clone(), v.clone());
+            }
+        } else if let Some(path) = obj.get("path").and_then(Value::as_str)
+            && let Some(val) = obj.get("value")
+        {
+            reject_script_in_value(val, path)?;
+            state.data_model.insert(path.to_owned(), val.clone());
+        }
+        Ok(A2uiCompileOutput::empty())
+    }
+
+    fn handle_delete_surface(
+        &mut self,
+        line_no: usize,
+        payload: &Value,
+    ) -> Result<A2uiCompileOutput, FormaError> {
+        let obj = payload.as_object().ok_or_else(|| {
+            denied(format!(
+                "line {line_no}: deleteSurface payload must be an object"
+            ))
+        })?;
+        let surface_id = required_surface_id(line_no, obj)?;
+        let _ = self.drop_surface(&surface_id);
+        Ok(A2uiCompileOutput::empty())
+    }
+}
+
+/// 将已解析的 [`GenUiSurface`] 编译为经过校验的 `UiCommandV2` 命令批次。
+///
+/// 10 → 7 [`NodeKindV2`] 映射:
+/// - `Column` / `Row` / `Card` / `Divider` → [`NodeKindV2::View`] (`Role::Generic`)
+/// - `Text` / `Badge` → [`NodeKindV2::Text`] (`Role::Text`)
+/// - `Status` → [`NodeKindV2::Text`] (`Role::Status`)
+/// - `Button` → [`NodeKindV2::Button`] (`Role::Button`)
+/// - `Input` → [`NodeKindV2::Input`] (`Role::TextInput`)
+/// - `Checkbox` → [`NodeKindV2::Checkbox`] (`Role::Checkbox`)
+///
+/// `NodeKindV2::Radio` 与 `NodeKindV2::Overlay` 在基线 A2UI 组件集中保留不用。
+///
+/// # Errors
+/// 命中未授权组件、未知属性、未授权命令、缺失交互无障碍名(`EI-08`)、超预算或
+/// 脚本载荷时返回 [`FormaError::CapabilityDenied`]。
+pub fn compile_surface_to_ir(
+    surface: &GenUiSurface,
+    catalog: &TrustCatalog,
+    start_id: u32,
+) -> Result<A2uiCompileOutput, FormaError> {
+    let node_count = catalog.validate(&surface.root)?;
+    let mut commands = Vec::with_capacity(node_count.saturating_mul(3).saturating_add(1));
+    let mut actions = Vec::new();
+    let mut hitl_required_commands: Vec<String> = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut next_id = start_id;
+
+    let root = compile_node_to_ir(
+        &surface.root,
+        true,
+        catalog,
+        &mut next_id,
+        &mut commands,
+        &mut actions,
+        &mut hitl_required_commands,
+        &mut diagnostics,
+    )?;
+    commands.push(UiCommandV2::Commit { root });
+    Ok(A2uiCompileOutput {
+        commands,
+        root,
+        node_count,
+        actions,
+        hitl_required_commands,
+        diagnostics,
+    })
+}
+
 /// 解析 A2UI 1.0 JSON、AG-UI JSONL 事件流或 MCP Apps(`ui://`)描述符。
 ///
 /// # Errors
-/// 载荷非法、协议未知或包含非白名单组件时返回 [`FormaError`]。
+/// 载荷非法、协议未知、单行超长或包含非白名单组件时返回 [`FormaError`]。
 pub fn parse_genui_json(raw: &str) -> Result<GenUiSurface, FormaError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -265,6 +850,13 @@ pub fn parse_genui_json(raw: &str) -> Result<GenUiSurface, FormaError> {
     // AG-UI JSONL event stream: last UI snapshot wins.
     let mut last_ui: Option<Value> = None;
     for line in trimmed.lines() {
+        if line.len() > MAX_GENUI_JSONL_LINE_BYTES {
+            return Err(denied(format!(
+                "AG-UI JSONL line length {} exceeds max {} bytes",
+                line.len(),
+                MAX_GENUI_JSONL_LINE_BYTES
+            )));
+        }
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -295,24 +887,35 @@ pub fn parse_genui_json(raw: &str) -> Result<GenUiSurface, FormaError> {
     Ok(surface)
 }
 
-/// 将已解析的 [`GenUiSurface`] 原生渲染到 `FrameEngine` 并自动运行 EI-01..08 审计。
+/// 将已解析的 [`GenUiSurface`] 编译为 [`UiCommandV2`],经 [`UiCommandExecutorV2`]
+/// 渲染到 `FrameEngine` 并自动运行 EI-01..08 审计。
 ///
 /// # Errors
-/// 校验失败、节点创建失败或帧循环出错时返回 [`FormaError`]。
+/// 校验失败、命令执行失败或帧循环出错时返回 [`FormaError`]。
 pub fn render_genui_surface(
     engine: &mut FrameEngine,
     graph: &ReactiveGraph,
     surface: &GenUiSurface,
     catalog: &TrustCatalog,
 ) -> Result<GenUiRenderOutcome, FormaError> {
-    let node_count = catalog.validate(&surface.root)?;
-    let mut actions = Vec::new();
-    let root = materialize_node(engine, &surface.root, true, &mut actions)?;
+    let out = compile_surface_to_ir(surface, catalog, 1)?;
+    let mut exec = UiCommandExecutorV2::new();
+    let root_cmd = exec.apply_batch(engine, &out.commands)?;
+    let root = exec
+        .node_id(root_cmd)
+        .ok_or_else(|| denied("compiled root CommandNodeId missing from executor"))?;
+    let mut actions = Vec::with_capacity(out.actions.len());
+    for (cmd_id, action, risk) in out.actions {
+        let node = exec
+            .node_id(cmd_id)
+            .ok_or_else(|| denied("compiled action CommandNodeId missing from executor"))?;
+        actions.push(GenUiBoundAction { node, action, risk });
+    }
     engine.tick(graph, root)?;
     let report = audit(engine);
     Ok(GenUiRenderOutcome {
         root,
-        node_count,
+        node_count: out.node_count,
         actions,
         audit: report,
         uri: surface.uri.clone(),
@@ -351,6 +954,286 @@ pub fn invoke_genui_action(
     })
 }
 
+fn default_props_for(kind: GenUiComponentKind) -> BTreeSet<String> {
+    use GenUiComponentKind as K;
+    let mut props: BTreeSet<String> = [
+        "id",
+        "component",
+        "kind",
+        "type",
+        "label",
+        "accessibleName",
+        "children",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    match kind {
+        K::Column | K::Row | K::Card | K::Divider => {}
+        K::Text | K::Badge | K::Status => {
+            props.insert("text".to_owned());
+        }
+        K::Button | K::Input => {
+            for p in [
+                "text",
+                "action",
+                "command",
+                "risk",
+                "disabled",
+                "default_submit",
+                "defaultSubmit",
+            ] {
+                props.insert(p.to_owned());
+            }
+        }
+        K::Checkbox => {
+            for p in ["text", "action", "command", "risk", "checked", "disabled"] {
+                props.insert(p.to_owned());
+            }
+        }
+    }
+    props
+}
+
+fn risk_rank(tier: RiskTier) -> u8 {
+    match tier {
+        RiskTier::ReadOnly => 0,
+        RiskTier::ReversibleMutation => 1,
+        RiskTier::Destructive => 2,
+    }
+}
+
+fn component_kind_mapping(kind: GenUiComponentKind) -> (NodeKindV2, Role, bool) {
+    use GenUiComponentKind as K;
+    match kind {
+        K::Column | K::Row | K::Card | K::Divider => (NodeKindV2::View, Role::Generic, false),
+        K::Text | K::Badge => (NodeKindV2::Text, Role::Text, false),
+        K::Status => (NodeKindV2::Text, Role::Status, false),
+        K::Button => (NodeKindV2::Button, Role::Button, true),
+        K::Input => (NodeKindV2::Input, Role::TextInput, true),
+        K::Checkbox => (NodeKindV2::Checkbox, Role::Checkbox, true),
+    }
+}
+
+fn body_text_role_discriminant() -> u16 {
+    TEXT_ROLE_DISCRIMINANTS
+        .iter()
+        .find_map(|(id, name)| (*name == "Body").then_some(*id))
+        .unwrap_or(BODY_TEXT_ROLE_DISCRIMINANT)
+}
+
+fn resolve_ax_name(spec: &GenUiNode) -> Result<&str, FormaError> {
+    let trimmed_label = spec.label.trim();
+    if !trimmed_label.is_empty() {
+        return Ok(trimmed_label);
+    }
+    if let Some(ref t) = spec.text {
+        let trimmed_text = t.trim();
+        if !trimmed_text.is_empty() {
+            return Ok(trimmed_text);
+        }
+    }
+    let (_, _, is_interactive) = component_kind_mapping(spec.kind);
+    if is_interactive {
+        return Err(denied(format!(
+            "EI-08: interactive component `{}` ({:?}) requires non-empty label or text",
+            spec.id, spec.kind
+        )));
+    }
+    Ok("")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_node_to_ir(
+    spec: &GenUiNode,
+    is_root: bool,
+    catalog: &TrustCatalog,
+    next_id: &mut u32,
+    commands: &mut Vec<UiCommandV2>,
+    actions: &mut Vec<(CommandNodeId, String, RiskTier)>,
+    hitl_required_commands: &mut Vec<String>,
+    diagnostics: &mut Vec<A2uiDiagnostic>,
+) -> Result<CommandNodeId, FormaError> {
+    use GenUiComponentKind as K;
+    let id = CommandNodeId(*next_id);
+    *next_id = next_id
+        .checked_add(1)
+        .ok_or_else(|| denied("CommandNodeId space exhausted"))?;
+
+    let (node_kind, role, is_interactive) = component_kind_mapping(spec.kind);
+    let ax_name = resolve_ax_name(spec)?;
+
+    commands.push(UiCommandV2::CreateNode {
+        id,
+        kind: node_kind,
+        key: Some(spec.id.clone()),
+    });
+
+    let mut ops = Vec::with_capacity(10);
+    ops.push(ModifierOp::Direction(match spec.kind {
+        K::Row => LayoutDirection::Row,
+        _ => LayoutDirection::Column,
+    }));
+    ops.push(ModifierOp::Align {
+        items: Some(LayoutAlign::Stretch),
+        justify: None,
+        align_self: None,
+    });
+    ops.push(ModifierOp::Gap(8.0));
+
+    if is_root {
+        ops.push(ModifierOp::Padding(Insets::all(12.0)));
+        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+            255, 255, 255, 255,
+        ])));
+    } else if spec.kind == K::Card {
+        ops.push(ModifierOp::Padding(Insets::all(12.0)));
+        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+            244, 246, 248, 255,
+        ])));
+    } else if spec.kind == K::Divider {
+        ops.push(ModifierOp::Height(SizeSpec::Fixed(1.0)));
+        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+            209, 213, 219, 255,
+        ])));
+    } else if is_interactive {
+        ops.push(ModifierOp::MinSize {
+            width: SizeSpec::Fixed(64.0),
+            height: SizeSpec::Fixed(36.0),
+        });
+        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+            17, 24, 39, 255,
+        ])));
+    }
+
+    ops.push(ModifierOp::AxRole(role));
+    if !ax_name.is_empty() {
+        ops.push(ModifierOp::AxName(ax_name.to_owned()));
+    }
+
+    let mut states = AxStates::default();
+    if spec.checked {
+        states = states.union(AxStates::CHECKED);
+    }
+    if spec.disabled {
+        states = states.union(AxStates::DISABLED);
+    }
+    if states != AxStates::default() {
+        ops.push(ModifierOp::AxStates {
+            set: states,
+            clear: AxStates::default(),
+        });
+    }
+
+    if let Some(ref action_name) = spec.action {
+        let (effective_risk, forbid_default_submit) =
+            catalog.effective_risk(action_name, spec.risk);
+        let requires_hitl = effective_risk.requires_hitl();
+        let stripped_default_submit =
+            spec.default_submit && (forbid_default_submit || requires_hitl);
+
+        if requires_hitl {
+            if !hitl_required_commands.iter().any(|c| c == action_name) {
+                hitl_required_commands.push(action_name.clone());
+            }
+            ops.push(ModifierOp::ActionIntent(ActionIntent::Destructive));
+            let msg = if stripped_default_submit {
+                format!(
+                    "command `{action_name}` escalated/gated for HITL and default_submit stripped"
+                )
+            } else {
+                format!("command `{action_name}` requires human HITL approval before execution")
+            };
+            diagnostics.push(A2uiDiagnostic {
+                code: DIAG_EI07_HITL_GATED.to_owned(),
+                message: msg,
+                node_id: Some(spec.id.clone()),
+            });
+        } else if stripped_default_submit {
+            diagnostics.push(A2uiDiagnostic {
+                code: DIAG_EI07_HITL_GATED.to_owned(),
+                message: format!("default_submit stripped for gated command `{action_name}`"),
+                node_id: Some(spec.id.clone()),
+            });
+        } else if spec.default_submit {
+            ops.push(ModifierOp::Shortcut {
+                chord: KeyChord {
+                    primary: false,
+                    shift: false,
+                    alt: false,
+                    key: Key::Enter,
+                },
+                command: CommandId::from_name(action_name),
+            });
+        }
+
+        ops.push(ModifierOp::AgentAction {
+            name: action_name.clone(),
+            description: ax_name.to_owned(),
+            risk: effective_risk,
+        });
+        actions.push((id, action_name.clone(), effective_risk));
+    }
+
+    commands.push(UiCommandV2::SetModifiers {
+        id,
+        mode: ModifierMode::Replace,
+        ops,
+    });
+
+    let text_content = spec
+        .text
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .or((!spec.label.is_empty()).then_some(spec.label.as_str()));
+    if matches!(
+        spec.kind,
+        K::Text | K::Badge | K::Status | K::Button | K::Input | K::Checkbox
+    ) && let Some(content) = text_content
+    {
+        commands.push(UiCommandV2::SetText {
+            id,
+            text: content.to_owned(),
+            role_discriminant: body_text_role_discriminant(),
+            multiline: false,
+        });
+    }
+
+    for child in &spec.children {
+        let child_id = compile_node_to_ir(
+            child,
+            false,
+            catalog,
+            next_id,
+            commands,
+            actions,
+            hitl_required_commands,
+            diagnostics,
+        )?;
+        commands.push(UiCommandV2::InsertChild {
+            parent: id,
+            child: child_id,
+            index: None,
+        });
+    }
+
+    Ok(id)
+}
+
+fn required_surface_id(
+    line_no: usize,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<String, FormaError> {
+    let surface_id = obj
+        .get("surfaceId")
+        .or_else(|| obj.get("surface_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| denied(format!("line {line_no}: missing `surfaceId`")))?;
+    reject_script_payload(surface_id, "surfaceId")?;
+    Ok(surface_id.to_owned())
+}
+
 fn parse_single_doc(value: &Value) -> Result<GenUiSurface, FormaError> {
     let obj = value
         .as_object()
@@ -373,7 +1256,15 @@ fn parse_single_doc(value: &Value) -> Result<GenUiSurface, FormaError> {
         obj.get("rootId").and_then(Value::as_str),
         obj.get("components").and_then(Value::as_array),
     ) {
-        build_flat_tree(root_id, components)?
+        let mut map = BTreeMap::new();
+        for item in components {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| denied("A2UI flat component missing `id`"))?;
+            map.insert(id.to_owned(), item.clone());
+        }
+        build_flat_tree_bounded(root_id, &map, MAX_GENUI_DEPTH, MAX_GENUI_NODES)?
     } else {
         return Err(denied(
             "GenUI document missing `root` or `rootId`+`components`",
@@ -387,17 +1278,23 @@ fn parse_single_doc(value: &Value) -> Result<GenUiSurface, FormaError> {
     })
 }
 
-fn build_flat_tree(root_id: &str, components: &[Value]) -> Result<GenUiNode, FormaError> {
-    let mut map: BTreeMap<String, Value> = BTreeMap::new();
-    for item in components {
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| denied("A2UI flat component missing `id`"))?;
-        map.insert(id.to_owned(), item.clone());
-    }
+fn build_flat_tree_bounded(
+    root_id: &str,
+    map: &BTreeMap<String, Value>,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<GenUiNode, FormaError> {
     let mut visiting = BTreeSet::new();
-    resolve_flat_node(root_id, &map, &mut visiting, 1)
+    let mut count = 0_usize;
+    resolve_flat_node(
+        root_id,
+        map,
+        &mut visiting,
+        1,
+        max_depth,
+        max_nodes,
+        &mut count,
+    )
 }
 
 fn resolve_flat_node(
@@ -405,9 +1302,21 @@ fn resolve_flat_node(
     map: &BTreeMap<String, Value>,
     visiting: &mut BTreeSet<String>,
     depth: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    count: &mut usize,
 ) -> Result<GenUiNode, FormaError> {
-    if depth > MAX_GENUI_DEPTH {
-        return Err(denied("A2UI flat component graph exceeds max depth"));
+    if depth > max_depth {
+        return Err(denied(format!(
+            "A2UI flat component graph depth {depth} exceeds max {max_depth}"
+        )));
+    }
+    *count += 1;
+    if *count > max_nodes {
+        return Err(denied(format!(
+            "A2UI flat component graph node count {} exceeds max {max_nodes}",
+            *count
+        )));
     }
     if !visiting.insert(id.to_owned()) {
         return Err(denied(format!("A2UI flat component cycle at `{id}`")));
@@ -419,8 +1328,15 @@ fn resolve_flat_node(
     if let Some(child_ids) = raw.get("children").and_then(Value::as_array) {
         for c in child_ids {
             if let Some(cid) = c.as_str() {
-                node.children
-                    .push(resolve_flat_node(cid, map, visiting, depth + 1)?);
+                node.children.push(resolve_flat_node(
+                    cid,
+                    map,
+                    visiting,
+                    depth + 1,
+                    max_depth,
+                    max_nodes,
+                    count,
+                )?);
             } else {
                 node.children.push(parse_node(c)?);
             }
@@ -464,10 +1380,14 @@ fn parse_node_fields(value: &Value) -> Result<GenUiNode, FormaError> {
         .unwrap_or("")
         .to_owned();
     let text = obj.get("text").and_then(Value::as_str).map(str::to_owned);
-    let action = obj.get("action").and_then(Value::as_str).map(str::to_owned);
+    let action = obj
+        .get("action")
+        .or_else(|| obj.get("command"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let risk = match obj.get("risk").and_then(Value::as_str) {
-        Some("destructive") | Some("Destructive") => RiskTier::Destructive,
-        Some("reversible") | Some("reversible_mutation") | Some("ReversibleMutation") => {
+        Some("destructive" | "Destructive") => RiskTier::Destructive,
+        Some("reversible" | "reversible_mutation" | "ReversibleMutation") => {
             RiskTier::ReversibleMutation
         }
         _ => RiskTier::ReadOnly,
@@ -477,6 +1397,12 @@ fn parse_node_fields(value: &Value) -> Result<GenUiNode, FormaError> {
         .get("disabled")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let default_submit = obj
+        .get("default_submit")
+        .or_else(|| obj.get("defaultSubmit"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let raw_props = obj.keys().cloned().collect();
     Ok(GenUiNode {
         id,
         kind,
@@ -486,131 +1412,71 @@ fn parse_node_fields(value: &Value) -> Result<GenUiNode, FormaError> {
         risk,
         checked,
         disabled,
+        default_submit,
+        raw_props,
         children: Vec::new(),
     })
 }
 
-fn materialize_node(
-    engine: &mut FrameEngine,
-    spec: &GenUiNode,
-    is_root: bool,
-    actions: &mut Vec<GenUiBoundAction>,
-) -> Result<NodeId, FormaError> {
-    use GenUiComponentKind as K;
-    let node = engine.create_node();
-    let (role, is_interactive) = match spec.kind {
-        K::Column | K::Row | K::Card | K::Divider => (Role::Generic, false),
-        K::Text | K::Badge => (Role::Text, false),
-        K::Status => (Role::Status, false),
-        K::Button => (Role::Button, true),
-        K::Input => (Role::TextInput, true),
-        K::Checkbox => (Role::Checkbox, true),
-    };
-    let mut style = Style {
-        display: Display::Flex,
-        flex_direction: match spec.kind {
-            K::Row => FlexDirection::Row,
-            _ => FlexDirection::Column,
-        },
-        align_items: Some(AlignItems::Stretch),
-        gap: Size {
-            width: LengthPercentage::length(8.0),
-            height: LengthPercentage::length(8.0),
-        },
-        ..Style::default()
-    };
-    if is_root {
-        let vp = engine.viewport();
-        style.size = Size {
-            width: Dimension::length(vp.width),
-            height: Dimension::length(vp.height),
-        };
-        style.padding = Rect {
-            top: LengthPercentage::length(12.0),
-            right: LengthPercentage::length(12.0),
-            bottom: LengthPercentage::length(12.0),
-            left: LengthPercentage::length(12.0),
-        };
-        engine.set_color(node, [255, 255, 255, 255]);
-    } else if spec.kind == K::Card {
-        style.padding = Rect {
-            top: LengthPercentage::length(12.0),
-            right: LengthPercentage::length(12.0),
-            bottom: LengthPercentage::length(12.0),
-            left: LengthPercentage::length(12.0),
-        };
-        engine.set_color(node, [244, 246, 248, 255]);
-    } else if spec.kind == K::Divider {
-        style.size.height = Dimension::length(1.0);
-        engine.set_color(node, [209, 213, 219, 255]);
-    } else if is_interactive {
-        style.min_size = Size {
-            width: Dimension::length(64.0),
-            height: Dimension::length(36.0),
-        };
-        engine.set_color(node, [17, 24, 39, 255]);
+fn reject_script_in_value(value: &Value, field: &str) -> Result<(), FormaError> {
+    match value {
+        Value::String(s) => reject_script_payload(s, field),
+        Value::Array(items) => {
+            for item in items {
+                reject_script_in_value(item, field)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                reject_script_payload(k, field)?;
+                reject_script_in_value(v, k)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
-    engine.set_style(node, style)?;
-
-    let ax_name = if !spec.label.is_empty() {
-        spec.label.as_str()
-    } else if let Some(ref t) = spec.text
-        && !t.is_empty()
-    {
-        t.as_str()
-    } else {
-        spec.id.as_str()
-    };
-    engine.register_ax(node, role, ax_name)?;
-    let mut states = AxStates::default();
-    if spec.checked {
-        states = states.union(AxStates::CHECKED);
-    }
-    if spec.disabled {
-        states = states.union(AxStates::DISABLED);
-    }
-    if states != AxStates::default() {
-        engine.set_ax_states(node, states)?;
-    }
-    if spec.risk == RiskTier::Destructive {
-        engine.set_action_intent(node, Some(ActionIntent::Destructive))?;
-    }
-
-    let text_content = spec
-        .text
-        .as_deref()
-        .or((!spec.label.is_empty()).then_some(spec.label.as_str()));
-    if matches!(
-        spec.kind,
-        K::Text | K::Badge | K::Status | K::Button | K::Input | K::Checkbox
-    ) && let Some(content) = text_content
-    {
-        engine.set_leaf_text(node, content, 14.0, 400, None);
-    }
-
-    if let Some(ref action_name) = spec.action {
-        actions.push(GenUiBoundAction {
-            node,
-            action: action_name.clone(),
-            risk: spec.risk,
-        });
-    }
-
-    for child in &spec.children {
-        let child_id = materialize_node(engine, child, false, actions)?;
-        engine.insert_child(node, child_id, InsertPos::Append)?;
-    }
-    Ok(node)
 }
 
 fn reject_script_payload(raw: &str, field: &str) -> Result<(), FormaError> {
     let lower = raw.to_ascii_lowercase();
-    if lower.contains("<script") || lower.contains("javascript:") {
+    if lower.contains("<script")
+        || lower.contains("<iframe")
+        || lower.contains("javascript:")
+        || lower.contains("data:text/html")
+        || contains_inline_event_handler(&lower)
+    {
         return Err(denied(format!(
-            "GenUI field `{field}` contains forbidden script payload"
+            "GenUI field `{field}` contains forbidden HTML/script payload"
         )));
     }
     Ok(())
+}
+
+/// 检测大小写不敏感的内联 HTML 事件处理器(如 `onclick=`、`onerror =`)。
+fn contains_inline_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let prev_is_ident = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+        if !prev_is_ident && bytes[i] == b'o' && bytes[i + 1] == b'n' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j > i + 2 {
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'=' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn denied(reason: impl Into<String>) -> FormaError {
@@ -625,6 +1491,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use forma_kernel::InputSource;
+    use forma_layout::Size;
 
     use super::*;
 
@@ -707,6 +1574,249 @@ mod tests {
             executed,
             GenUiActionDecision::Executed {
                 action: "delete_all".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a2ui_compiles_surface_to_ui_command_v2_and_executes() {
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let create = r#"{"createSurface":{"surfaceId":"s1"}}"#;
+        let _ = compiler.compile_line(1, create).unwrap();
+        let update = r#"{"updateComponents":{"surfaceId":"s1","rootId":"root","components":[
+            {"id":"root","component":"Column","children":["t1","b1"]},
+            {"id":"t1","component":"Text","text":"System healthy"},
+            {"id":"b1","component":"Button","label":"Refresh","action":"system.refresh","risk":"read_only"}
+        ]}}"#;
+        let out = compiler.compile_line(2, update).unwrap();
+        assert!(!out.commands.is_empty());
+        assert_eq!(out.node_count, 3);
+        assert!(out.hitl_required_commands.is_empty());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 360.0,
+            height: 240.0,
+        });
+        let mut exec = UiCommandExecutorV2::new();
+        let root_cmd = exec.apply_batch(&mut engine, &out.commands).unwrap();
+        let root = exec.node_id(root_cmd).unwrap();
+        engine.tick(&graph, root).unwrap();
+        let report = audit(&engine);
+        assert!(
+            report.violations.is_empty(),
+            "unexpected violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn a2ui_rejects_oversized_line_unknown_prop_html_and_budget_breach() {
+        let mut compiler =
+            A2uiCompiler::new(TrustCatalog::default_a2ui().with_allowed_commands(["allowed.cmd"]));
+        // (a) Line > 64 KiB
+        let big = "a".repeat(MAX_GENUI_JSONL_LINE_BYTES + 1);
+        assert!(matches!(
+            compiler.compile_line(1, &big),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // (b) Unknown prop "onclick"
+        let _ = compiler
+            .compile_line(2, r#"{"createSurface":{"surfaceId":"s_prop"}}"#)
+            .unwrap();
+        let onclick = r#"{"updateComponents":{"surfaceId":"s_prop","rootId":"b","components":[
+            {"id":"b","component":"Button","label":"Click","onclick":"alert(1)"}
+        ]}}"#;
+        assert!(matches!(
+            compiler.compile_line(3, onclick),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // (c) Expanded HTML/script filter
+        for payload in [
+            "<iframe src='https://evil.example'></iframe>",
+            "data:text/html,<svg onload=alert(1)>",
+            "javascript:alert(1)",
+            "<script>alert(1)</script>",
+            "hello onerror=alert(1)",
+        ] {
+            let mut c = A2uiCompiler::new(TrustCatalog::default_a2ui());
+            let _ = c
+                .compile_line(1, r#"{"createSurface":{"surfaceId":"s_xss"}}"#)
+                .unwrap();
+            let msg = format!(
+                r#"{{"updateComponents":{{"surfaceId":"s_xss","rootId":"t","components":[{{"id":"t","component":"Text","text":"{payload}"}}]}}}}"#
+            );
+            assert!(
+                matches!(
+                    c.compile_line(2, &msg),
+                    Err(FormaError::CapabilityDenied { .. })
+                ),
+                "expected payload to be rejected: {payload}"
+            );
+        }
+
+        // (d) 151 nodes (> MAX_GENUI_NODES = 150)
+        assert_eq!(MAX_GENUI_NODES, 150);
+        let mut children = Vec::with_capacity(MAX_GENUI_NODES);
+        let mut comps = Vec::with_capacity(MAX_GENUI_NODES + 1);
+        for i in 0..MAX_GENUI_NODES {
+            let id = format!("t{i}");
+            children.push(format!(r#""{id}""#));
+            comps.push(format!(
+                r#"{{"id":"{id}","component":"Text","text":"item {i}"}}"#
+            ));
+        }
+        comps.push(format!(
+            r#"{{"id":"r","component":"Column","children":[{}]}}"#,
+            children.join(",")
+        ));
+        let too_many = format!(
+            r#"{{"updateComponents":{{"surfaceId":"s_many","rootId":"r","components":[{}]}}}}"#,
+            comps.join(",")
+        );
+        let mut c_many = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let _ = c_many
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_many"}}"#)
+            .unwrap();
+        assert!(matches!(
+            c_many.compile_line(2, &too_many),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // (e) Depth 17 (> MAX_GENUI_DEPTH = 16)
+        let mut depth_comps = Vec::with_capacity(17);
+        for d in 0..17 {
+            if d < 16 {
+                depth_comps.push(format!(
+                    r#"{{"id":"d{d}","component":"Column","children":["d{}"]}}"#,
+                    d + 1
+                ));
+            } else {
+                depth_comps.push(format!(
+                    r#"{{"id":"d{d}","component":"Text","text":"deep"}}"#
+                ));
+            }
+        }
+        let too_deep = format!(
+            r#"{{"updateComponents":{{"surfaceId":"s_deep","rootId":"d0","components":[{}]}}}}"#,
+            depth_comps.join(",")
+        );
+        let mut c_deep = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let _ = c_deep
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_deep"}}"#)
+            .unwrap();
+        assert!(matches!(
+            c_deep.compile_line(2, &too_deep),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // (f) Unregistered command when allowed_commands is enforced
+        let _ = compiler
+            .compile_line(4, r#"{"createSurface":{"surfaceId":"s_cmd"}}"#)
+            .unwrap();
+        let bad_cmd = r#"{"updateComponents":{"surfaceId":"s_cmd","rootId":"b","components":[
+            {"id":"b","component":"Button","label":"Run","action":"evil.exec"}
+        ]}}"#;
+        assert!(matches!(
+            compiler.compile_line(5, bad_cmd),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn a2ui_rejects_nameless_interactive_button_ei08() {
+        let mut compiler = A2uiCompiler::new(TrustCatalog::default_a2ui());
+        let _ = compiler
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_ei08"}}"#)
+            .unwrap();
+        let nameless = r#"{"updateComponents":{"surfaceId":"s_ei08","rootId":"btn_1","components":[
+            {"id":"btn_1","component":"Button","label":"","text":"","action":"noop"}
+        ]}}"#;
+        let err = compiler.compile_line(2, nameless).unwrap_err();
+        match err {
+            FormaError::CapabilityDenied { reason, .. } => {
+                assert!(
+                    reason.contains("EI-08"),
+                    "expected EI-08 in error: {reason}"
+                );
+            }
+            other => panic!("expected CapabilityDenied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a2ui_destructive_command_strips_default_submit_and_requires_hitl_ei07() {
+        let catalog = TrustCatalog::default_a2ui().with_hitl_rules([A2uiHitlRule {
+            command_pattern: "node.restart".to_owned(),
+            min_risk: RiskTier::Destructive,
+            forbid_default_submit: true,
+        }]);
+        let mut compiler = A2uiCompiler::new(catalog.clone());
+        let _ = compiler
+            .compile_line(1, r#"{"createSurface":{"surfaceId":"s_ei07"}}"#)
+            .unwrap();
+        let update = r#"{"updateComponents":{"surfaceId":"s_ei07","rootId":"r","components":[
+            {"id":"r","component":"Column","children":["b"]},
+            {"id":"b","component":"Button","label":"Restart Node","action":"node.restart","risk":"read_only","default_submit":true}
+        ]}}"#;
+        let out = compiler.compile_line(2, update).unwrap();
+        assert_eq!(out.hitl_required_commands, vec!["node.restart".to_owned()]);
+        assert!(
+            out.diagnostics.iter().any(|d| d.code == "EI07_HITL_GATED"),
+            "expected EI07_HITL_GATED diagnostic, got {:?}",
+            out.diagnostics
+        );
+        let has_destructive_intent = out.commands.iter().any(|cmd| match cmd {
+            UiCommandV2::SetModifiers { ops, .. } => ops
+                .iter()
+                .any(|op| matches!(op, ModifierOp::ActionIntent(ActionIntent::Destructive))),
+            _ => false,
+        });
+        assert!(has_destructive_intent, "expected ActionIntent::Destructive");
+        let has_confirm_shortcut = out.commands.iter().any(|cmd| match cmd {
+            UiCommandV2::SetModifiers { ops, .. } => ops.iter().any(|op| {
+                matches!(
+                    op,
+                    ModifierOp::Shortcut { chord, .. }
+                        if matches!(chord.key, forma_kernel::Key::Enter | forma_kernel::Key::Space)
+                )
+            }),
+            _ => false,
+        });
+        assert!(
+            !has_confirm_shortcut,
+            "default_submit Enter/Space shortcut must be stripped"
+        );
+
+        let surface = parse_genui_json(
+            r#"{"surfaceId":"s_ei07","rootId":"r","components":[
+                {"id":"r","component":"Column","children":["b"]},
+                {"id":"b","component":"Button","label":"Restart Node","action":"node.restart","risk":"read_only","default_submit":true}
+            ]}"#,
+        )
+        .unwrap();
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 360.0,
+            height: 240.0,
+        });
+        let outcome = render_genui_surface(&mut engine, &graph, &surface, &catalog).unwrap();
+        assert_eq!(outcome.actions.len(), 1);
+        assert_eq!(outcome.actions[0].risk, RiskTier::Destructive);
+
+        let mut hitl = HitlLedger::new();
+        let decision = invoke_genui_action(&outcome.actions[0], &mut hitl, None).unwrap();
+        let GenUiActionDecision::PendingApproval { request_id, .. } = decision else {
+            panic!("expected PendingApproval without HITL proof");
+        };
+        let proof = hitl.confirm(request_id, InputSource::Human).unwrap();
+        let executed = invoke_genui_action(&outcome.actions[0], &mut hitl, Some(proof)).unwrap();
+        assert_eq!(
+            executed,
+            GenUiActionDecision::Executed {
+                action: "node.restart".to_owned()
             }
         );
     }
