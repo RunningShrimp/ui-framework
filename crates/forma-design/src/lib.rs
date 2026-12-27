@@ -27,6 +27,7 @@ pub mod primitives;
 pub mod registry;
 pub mod resolution;
 pub mod responsive;
+pub mod schema;
 pub mod scroll;
 pub mod state;
 pub mod style;
@@ -66,6 +67,11 @@ pub use resolution::{
 pub use responsive::{
     AspectCategory, ContainerSizeClass, FluidScale, HeightSizeClass, Orientation, ResponsiveValue,
     ViewportMetrics,
+};
+pub use schema::{
+    BoolWidgetStyle, CrossFieldCheckFn, CrossFieldRule, FieldKind, FieldSchema, FormSchema,
+    FormValue, SelectOption, SyncCheckFn, SyncRule, TextFormat, export_json_schema,
+    validate_text_format,
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
