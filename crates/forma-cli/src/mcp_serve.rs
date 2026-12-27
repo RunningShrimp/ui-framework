@@ -282,6 +282,22 @@ const READONLY_PROXY_TOOLS: &[&str] = &[
     forma_ax::TOOL_ESCALATE_TO_HUMAN,
 ];
 
+const READONLY_PROXY_METHODS: &[&str] = &[
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/subscribe",
+    "resources/unsubscribe",
+    "ping",
+    "hello",
+    "inspect",
+    "inspect_node",
+    "diff_since",
+    "audit",
+    "capture",
+    "commands.list",
+];
+
 struct ProxySession {
     target: AttachTarget,
     profile: SessionProfile,
@@ -397,7 +413,24 @@ impl ProxySession {
                 };
                 (mapped, args, Some(uri.to_owned()))
             }
-            other => (other, params, None),
+            other => {
+                if self.profile == SessionProfile::ReadOnly
+                    && !READONLY_PROXY_METHODS.contains(&other)
+                {
+                    return Some(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": -32000,
+                                "message": format!("method blocked by session profile (readonly): {other}"),
+                            },
+                        })
+                        .to_string(),
+                    );
+                }
+                (other, params, None)
+            }
         };
         let reply = match self.send_op(op, op_params) {
             Ok(result) => {
@@ -1301,6 +1334,12 @@ while IFS= read -r line; do
     *'"id":1'*)
       printf '{"v":1,"id":1,"ok":true,"result":{"snapshot":"@e1 button Save"}}\n'
       ;;
+    *'"id":2'*)
+      printf '{"v":1,"id":2,"ok":true,"result":{"tools":[]}}\n'
+      ;;
+    *'"id":3'*)
+      printf '{"v":1,"id":3,"ok":true,"result":{"commands":[]}}\n'
+      ;;
     *)
       printf '{"v":1,"id":99,"ok":true,"result":{"unexpected":true}}\n'
       ;;
@@ -1335,7 +1374,28 @@ done
             );
         }
 
-        // Read-only tool remains allowed and reaches the driver.
+        // Direct non-allowlisted JSON-RPC methods must fail closed before reaching the driver.
+        for (id, method) in [
+            (7, "commands.invoke"),
+            (8, "env.set"),
+            (9, "hot_reload.reload"),
+            (10, "hot_reload.restore_signals"),
+            (11, "unknown.op"),
+        ] {
+            let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{}}}}"#);
+            let reply = proxy.handle_json_rpc_line(&req).unwrap();
+            let parsed: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(parsed["error"]["code"], -32000, "{method}: {reply}");
+            assert!(
+                parsed["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("method blocked by session profile (readonly)"),
+                "{method}: {reply}"
+            );
+        }
+
+        // Read-only tool remains allowed and reaches the driver as id=1.
         let ok_reply = proxy
             .handle_json_rpc_line(
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
@@ -1350,5 +1410,20 @@ done
                 .contains("@e1 button Save"),
             "{ok_reply}"
         );
+
+        // Allowlisted read-only direct methods remain allowed and reach the driver (id=2, id=3).
+        let tools_reply = proxy
+            .handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}"#)
+            .unwrap();
+        let tools_json: Value = serde_json::from_str(&tools_reply).unwrap();
+        assert_eq!(tools_json["result"]["tools"], json!([]), "{tools_reply}");
+
+        let cmds_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":13,"method":"commands.list","params":{}}"#,
+            )
+            .unwrap();
+        let cmds_json: Value = serde_json::from_str(&cmds_reply).unwrap();
+        assert_eq!(cmds_json["result"]["commands"], json!([]), "{cmds_reply}");
     }
 }

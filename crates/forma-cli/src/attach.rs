@@ -910,17 +910,19 @@ fn post_mcp(
     let max_reply_bytes = forma_ax::http::MAX_HEADER_BYTES
         .saturating_add(forma_ax::http::MAX_BODY_BYTES)
         .saturating_add(4);
-    let mut raw = String::new();
-    let n = stream
+    let mut raw_bytes = Vec::new();
+    stream
         .take(max_reply_bytes.saturating_add(1) as u64)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut raw_bytes)
         .map_err(|err| CliError::new(EXIT_IO, format!("read {addr}: {err}")))?;
-    if n > max_reply_bytes {
+    if raw_bytes.len() > max_reply_bytes {
         return Err(CliError::new(
             EXIT_SECURITY,
             format!("HTTP response exceeded {max_reply_bytes} bytes"),
         ));
     }
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|err| CliError::new(EXIT_IO, format!("read {addr}: {err}")))?;
     let (head, body_out) = raw
         .split_once("\r\n\r\n")
         .ok_or_else(|| CliError::new(EXIT_IO, "malformed HTTP response"))?;
@@ -1226,6 +1228,10 @@ done
     fn post_mcp_rejects_oversized_http_reply() {
         use std::net::TcpListener;
 
+        let max_reply_bytes = forma_ax::http::MAX_HEADER_BYTES
+            .saturating_add(forma_ax::http::MAX_BODY_BYTES)
+            .saturating_add(4);
+
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let host = format!("127.0.0.1:{}", addr.port());
@@ -1233,7 +1239,7 @@ done
             let (mut stream, _) = listener.accept().unwrap();
             let mut req_buf = [0u8; 512];
             let _ = stream.read(&mut req_buf);
-            let body_len = forma_ax::http::MAX_HEADER_BYTES + forma_ax::http::MAX_BODY_BYTES + 64;
+            let body_len = max_reply_bytes + 64;
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
             );
@@ -1251,5 +1257,39 @@ done
         let err = post_mcp(addr, &host, "secret", "{}").unwrap_err();
         server.join().unwrap();
         assert_eq!(err.code, EXIT_SECURITY, "{err:?}");
+
+        // A multi-byte UTF-8 sequence split across max_reply_bytes + 1 must still report EXIT_SECURITY.
+        let listener_utf8 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_utf8 = listener_utf8.local_addr().unwrap();
+        let host_utf8 = format!("127.0.0.1:{}", addr_utf8.port());
+        let server_utf8 = thread::spawn(move || {
+            let (mut stream, _) = listener_utf8.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            // Compute prefix length so the 3-byte char '中' straddles the cap boundary.
+            let sample_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {max_reply_bytes}\r\nConnection: close\r\n\r\n"
+            );
+            let prefix_len = max_reply_bytes - sample_hdr.len() - 1;
+            let body_len = prefix_len + "中".len();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            assert_eq!(header.len(), sample_hdr.len());
+            let _ = stream.write_all(header.as_bytes());
+            let chunk = vec![b'a'; 8192];
+            let mut written = 0usize;
+            while written < prefix_len {
+                let to_write = chunk.len().min(prefix_len - written);
+                if stream.write_all(&chunk[..to_write]).is_err() {
+                    return;
+                }
+                written += to_write;
+            }
+            let _ = stream.write_all("中".as_bytes());
+        });
+        let err_utf8 = post_mcp(addr_utf8, &host_utf8, "secret", "{}").unwrap_err();
+        server_utf8.join().unwrap();
+        assert_eq!(err_utf8.code, EXIT_SECURITY, "{err_utf8:?}");
     }
 }
