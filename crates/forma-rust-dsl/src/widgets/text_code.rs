@@ -995,6 +995,43 @@ mod tests {
             1,
             "single-line edit must reuse cache via update_line"
         );
+
+        // Verify edited line 250 spans on mounted node match a fresh highlight.
+        let cv1_at_250 = CodeView::new("EditParity", lines_v1.join("\n"))
+            .language(SyntaxLang::Rust)
+            .scroll_line(250)
+            .viewport_lines(Some(1));
+        let cv2_at_250 = CodeView::new("EditParity", lines_v2.join("\n"))
+            .language(SyntaxLang::Rust)
+            .scroll_line(250)
+            .viewport_lines(Some(1));
+        let mut parity_mounted = mount(&mut engine, None, &View::from(cv1_at_250)).unwrap();
+        assert_eq!(highlighter_set_document_count(), 2);
+        update(&mut engine, &mut parity_mounted, &View::from(cv2_at_250)).unwrap();
+        assert_eq!(
+            highlighter_set_document_count(),
+            2,
+            "editing line 250 must not call set_document"
+        );
+        let child_250 = engine.tree().children(parity_mounted.root).unwrap()[0];
+        let actual_leaf = engine.leaf_text(child_250).expect("line 250 leaf text");
+        let fresh_el = CodeView::new("FreshParity", lines_v2.join("\n"))
+            .language(SyntaxLang::Rust)
+            .scroll_line(250)
+            .viewport_lines(Some(1))
+            .to_element();
+        let View::Text(ref fresh_text) = fresh_el.children[0] else {
+            panic!("expected fresh text node");
+        };
+        assert_eq!(actual_leaf.content, fresh_text.content);
+        assert_eq!(actual_leaf.spans.len(), fresh_text.spans.len());
+        for (a, b) in actual_leaf.spans.iter().zip(fresh_text.spans.iter()) {
+            assert_eq!(
+                (a.start, a.end, a.weight, a.color),
+                (b.start, b.end, b.weight, b.color)
+            );
+        }
+        unmount(&mut engine, parity_mounted).unwrap();
         unmount(&mut engine, mounted).unwrap();
         assert_eq!(engine.table_counts().state_store_entries, 0);
 
@@ -1028,6 +1065,7 @@ mod tests {
 
     #[test]
     fn inline_editable_text_and_markdown_view_work() {
+        let _guard = COUNTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let view_mode = InlineEditableText::new("Doc Title", "Roadmap", false)
             .edit_action("title:edit")
             .to_element();

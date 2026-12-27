@@ -352,6 +352,8 @@ pub struct RangeSlider {
     /// 可选步进按钮行动前缀(`low_dec`/`low_inc`/`high_dec`/`high_inc`/`drag`)。
     pub action_prefix: Option<String>,
     state: RangeSliderState,
+    drag_origin: Option<f32>,
+    drag_origin_val: Option<f64>,
 }
 
 impl RangeSlider {
@@ -367,6 +369,8 @@ impl RangeSlider {
             width: 180.0,
             action_prefix: None,
             state: state.clone(),
+            drag_origin: None,
+            drag_origin_val: None,
         }
     }
     /// 设置轨道宽度(dp)。
@@ -381,29 +385,52 @@ impl RangeSlider {
         self.action_prefix = Some(prefix.into());
         self
     }
-    /// 应用手势拖拽至左(`is_low = true`)或右拇指,严格钳制 `min_gap` 禁止交叉。
+    /// 应用累计手势拖拽至左(`is_low = true`)或右拇指,严格钳制 `min_gap` 禁止交叉,
+    /// `Cancelled` 回退至拖拽起点值。
     pub fn apply_thumb_drag(
         &mut self,
         is_low: bool,
         outcome: &GestureOutcome,
         target: NodeId,
     ) -> Option<(GesturePhase, f64)> {
-        let base = if is_low { self.ratios.0 } else { self.ratios.1 };
-        let (phase, next_ratio) = DragTrack::resolve_ratio(outcome, target, base, self.width)?;
-        let (l0, h0) = self.state.ratios();
-        let span_ratio = (h0 - l0).abs();
-        let (min, max) = if span_ratio > 1e-9 {
-            let span = (self.state.high() - self.state.low()).abs() / span_ratio;
-            let min = self.state.low() - l0 * span;
-            (min, min + span)
+        let (base, cur_val) = if is_low {
+            (self.ratios.0, self.state.low())
         } else {
-            (self.state.low(), self.state.high())
+            (self.ratios.1, self.state.high())
         };
-        let raw_val = min + f64::from(next_ratio) * (max - min);
-        if is_low {
-            let _ = self.state.set_low(raw_val);
+        let (phase, next_ratio) = DragTrack::resolve_cumulative(
+            &mut self.drag_origin,
+            outcome,
+            target,
+            base,
+            self.width,
+        )?;
+        let origin_val = match phase {
+            GesturePhase::Began | GesturePhase::Changed => {
+                *self.drag_origin_val.get_or_insert(cur_val)
+            }
+            GesturePhase::Ended | GesturePhase::Cancelled => {
+                self.drag_origin_val.take().unwrap_or(cur_val)
+            }
+        };
+        let target_val = if phase == GesturePhase::Cancelled {
+            origin_val
         } else {
-            let _ = self.state.set_high(raw_val);
+            let (l0, h0) = self.state.ratios();
+            let span_ratio = (h0 - l0).abs();
+            let (min, max) = if span_ratio > 1e-9 {
+                let span = (self.state.high() - self.state.low()).abs() / span_ratio;
+                let min = self.state.low() - l0 * span;
+                (min, min + span)
+            } else {
+                (self.state.low(), self.state.high())
+            };
+            min + f64::from(next_ratio) * (max - min)
+        };
+        if is_low {
+            let _ = self.state.set_low(target_val);
+        } else {
+            let _ = self.state.set_high(target_val);
         }
         self.low = self.state.low();
         self.high = self.state.high();

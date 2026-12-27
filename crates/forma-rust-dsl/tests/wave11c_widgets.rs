@@ -895,12 +895,12 @@ fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
         x: rect.x + rect.width * 0.25,
         y: rect.y + rect.height * 0.5,
     };
-    let moved_begin = Point {
-        x: start.x + 16.0,
+    let moved_40 = Point {
+        x: start.x + 40.0,
         y: start.y,
     };
-    let moved = Point {
-        x: start.x + 40.0,
+    let moved_60 = Point {
+        x: start.x + 60.0,
         y: start.y,
     };
     engine
@@ -919,7 +919,7 @@ fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
                 EngineInput {
                     event_type: EventType::PointerMove,
                     source: InputSource::Human,
-                    at: moved_begin,
+                    at: moved_40,
                     delta: 0.0,
                     key: None,
                     shift: false,
@@ -927,7 +927,7 @@ fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
                 EngineInput {
                     event_type: EventType::PointerMove,
                     source: InputSource::Human,
-                    at: moved,
+                    at: moved_60,
                     delta: 0.0,
                     key: None,
                     shift: false,
@@ -935,7 +935,7 @@ fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
                 EngineInput {
                     event_type: EventType::PointerUp,
                     source: InputSource::Human,
-                    at: moved,
+                    at: moved_60,
                     delta: 0.0,
                     key: None,
                     shift: false,
@@ -959,86 +959,205 @@ fn drag_arena_drives_slider_range_slider_and_seekbar_without_crossover() {
         "expected GesturePhase::Ended drag outcome on Slider, got {outcomes:?}"
     );
 
-    // Controlled Slider: Changed previews without committing; Ended commits to Binding<f64>.
+    // Controlled Slider fed real cumulative GestureArena outcomes:
+    // 0.25 -> +40dp (0.45) -> +60dp (0.55) -> Ended +60dp (0.55); no exponential overshoot.
     let cx = forma_rust_dsl::ViewContext::new(ReactiveGraph::new());
     let vol_sig = cx.signal(0.25_f64).unwrap();
     let mut ctrl_slider = Slider::new("VolCtrl", 0.25)
         .width(200.0)
         .binding(vol_sig.clone());
-    let changed = GestureOutcome::Drag {
-        node: sliders[0],
-        phase: GesturePhase::Changed,
-        delta: Point { x: 50.0, y: 0.0 },
+    let slider_ratio_in_el = |s: &Slider| match s.to_element().control_kind {
+        Some(forma_design::ControlKind::Slider { ratio }) => ratio,
+        other => panic!("expected Slider control_kind, got {other:?}"),
     };
-    let (ph, preview) = ctrl_slider
-        .apply_drag_outcome(&changed, sliders[0])
-        .unwrap();
-    assert_eq!(ph, GesturePhase::Changed);
-    assert!((preview - 0.5).abs() < 1e-4);
+    let mut last_preview = 0.25_f32;
+    for outcome in &outcomes {
+        if let Some((phase, val)) = ctrl_slider.apply_drag_outcome(outcome, sliders[0]) {
+            last_preview = val;
+            if matches!(phase, GesturePhase::Began | GesturePhase::Changed) {
+                assert!(
+                    (vol_sig.get().unwrap() - 0.25).abs() < 1e-6,
+                    "Began/Changed must preview without committing Binding"
+                );
+                assert!(
+                    (slider_ratio_in_el(&ctrl_slider) - val).abs() < 1e-4,
+                    "Controlled Slider to_element() must reflect live drag preview"
+                );
+            }
+        }
+    }
     assert!(
-        (vol_sig.get().unwrap() - 0.25).abs() < 1e-6,
-        "Changed phase must preview without committing Binding"
+        (last_preview - 0.55).abs() < 1e-3,
+        "cumulative +40dp/+60dp on 200dp track from 0.25 must land at 0.55, got {last_preview}"
     );
-    let ended = GestureOutcome::Drag {
-        node: sliders[0],
-        phase: GesturePhase::Ended,
-        delta: Point { x: 20.0, y: 0.0 },
-    };
-    ctrl_slider.apply_drag_outcome(&ended, sliders[0]).unwrap();
     assert!(
-        (vol_sig.get().unwrap() - 0.6).abs() < 1e-4,
-        "Ended phase must commit Binding"
+        (vol_sig.get().unwrap() - 0.55).abs() < 1e-3,
+        "Ended phase must commit cumulative ratio 0.55 to Binding"
     );
 
-    // RangeSlider: dragging low thumb past high must clamp to high - min_gap (zero crossover).
+    // Cancelled drag must clear preview and revert to drag origin without committing.
+    ctrl_slider
+        .apply_drag_outcome(
+            &GestureOutcome::Drag {
+                node: sliders[0],
+                phase: GesturePhase::Began,
+                delta: Point { x: 20.0, y: 0.0 },
+            },
+            sliders[0],
+        )
+        .unwrap();
+    assert!((slider_ratio_in_el(&ctrl_slider) - 0.65).abs() < 1e-3);
+    let (cph, reverted) = ctrl_slider
+        .apply_drag_outcome(
+            &GestureOutcome::Drag {
+                node: sliders[0],
+                phase: GesturePhase::Cancelled,
+                delta: Point { x: 40.0, y: 0.0 },
+            },
+            sliders[0],
+        )
+        .unwrap();
+    assert_eq!(cph, GesturePhase::Cancelled);
+    assert!((reverted - 0.55).abs() < 1e-3);
+    assert!((slider_ratio_in_el(&ctrl_slider) - 0.55).abs() < 1e-3);
+    assert!((vol_sig.get().unwrap() - 0.55).abs() < 1e-3);
+
+    // Disabled Slider must ignore drag outcomes.
+    let mut disabled_slider = Slider::new("DisabledVol", 0.3).width(200.0).disabled(true);
+    assert!(
+        disabled_slider
+            .apply_drag_outcome(
+                &GestureOutcome::Drag {
+                    node: sliders[0],
+                    phase: GesturePhase::Changed,
+                    delta: Point { x: 80.0, y: 0.0 },
+                },
+                sliders[0],
+            )
+            .is_none()
+    );
+    assert!((disabled_slider.ratio - 0.3).abs() < 1e-6);
+
+    // RangeSlider: cumulative drag clamps low thumb to high - min_gap and Cancelled reverts.
     let mut rs = RangeSliderState::new(0.0, 100.0, 10.0, 10.0);
     rs.set_low(20.0);
     rs.set_high(60.0);
     let mut range_w = RangeSlider::from_state("PriceClamp", &rs).width(200.0);
-    let cross = GestureOutcome::Drag {
-        node: sliders[1],
-        phase: GesturePhase::Ended,
-        delta: Point { x: 180.0, y: 0.0 },
-    };
-    range_w.apply_thumb_drag(true, &cross, sliders[1]).unwrap();
+    range_w
+        .apply_thumb_drag(
+            true,
+            &GestureOutcome::Drag {
+                node: sliders[1],
+                phase: GesturePhase::Began,
+                delta: Point { x: 20.0, y: 0.0 },
+            },
+            sliders[1],
+        )
+        .unwrap();
+    range_w
+        .apply_thumb_drag(
+            true,
+            &GestureOutcome::Drag {
+                node: sliders[1],
+                phase: GesturePhase::Changed,
+                delta: Point { x: 180.0, y: 0.0 },
+            },
+            sliders[1],
+        )
+        .unwrap();
     assert!(
         range_w.low <= range_w.high - 10.0 + 1e-6,
         "low thumb must not cross high - min_gap: low={}, high={}",
         range_w.low,
         range_w.high
     );
+    range_w
+        .apply_thumb_drag(
+            true,
+            &GestureOutcome::Drag {
+                node: sliders[1],
+                phase: GesturePhase::Cancelled,
+                delta: Point { x: 180.0, y: 0.0 },
+            },
+            sliders[1],
+        )
+        .unwrap();
+    assert!((range_w.low - 20.0).abs() < 1e-6);
 
-    // SeekBar: drag updates current_secs cleanly within duration.
+    // SeekBar: cumulative deltas must not overshoot (30s + 40/200*120s = 54s, +60/200*120s = 66s).
     let mut seek_w = SeekBar::new("SeekDrag", 30.0, 60.0, 120.0).width(200.0);
-    let (sph, secs) = seek_w
+    seek_w
+        .apply_drag_outcome(
+            &GestureOutcome::Drag {
+                node: sliders[2],
+                phase: GesturePhase::Began,
+                delta: Point { x: 40.0, y: 0.0 },
+            },
+            sliders[2],
+        )
+        .unwrap();
+    let (_, secs_mid) = seek_w
+        .apply_drag_outcome(
+            &GestureOutcome::Drag {
+                node: sliders[2],
+                phase: GesturePhase::Changed,
+                delta: Point { x: 60.0, y: 0.0 },
+            },
+            sliders[2],
+        )
+        .unwrap();
+    assert!(
+        (secs_mid - 66.0).abs() < 1e-3,
+        "expected 66.0s, got {secs_mid}"
+    );
+    let (sph, secs_end) = seek_w
         .apply_drag_outcome(
             &GestureOutcome::Drag {
                 node: sliders[2],
                 phase: GesturePhase::Ended,
-                delta: Point { x: 100.0, y: 0.0 },
+                delta: Point { x: 60.0, y: 0.0 },
             },
             sliders[2],
         )
         .unwrap();
     assert_eq!(sph, GesturePhase::Ended);
-    assert!((secs - 90.0).abs() < 1e-3);
+    assert!(
+        (secs_end - 66.0).abs() < 1e-3,
+        "expected 66.0s, got {secs_end}"
+    );
 }
 
 #[test]
 fn log_viewer_persists_bottom_sticky_and_emits_spacers() {
+    use forma_rust_dsl::widgets::VIRTUAL_WINDOW_STATE_KEY;
     use forma_rust_dsl::{LogEntry, LogLevel, LogViewer};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
-    let entries: Vec<LogEntry> = (0..10_000)
-        .map(|i| LogEntry::new("12:00:00", LogLevel::Info, "core", format!("line #{i}")))
-        .collect();
-    let viewer = LogViewer::new("Stream", entries)
-        .viewport_height(180.0)
-        .sticky_bottom(true);
-    let mut engine = test_engine();
-    let mounted = mount(&mut engine, None, &View::from(viewer)).unwrap();
-    sync_mounted(&mut engine, &mounted).unwrap();
+    let count = Rc::new(RefCell::new(10_000_usize));
+    let count_cl = Rc::clone(&count);
+    let graph = ReactiveGraph::new();
+    let mut app = MountedApp::new(
+        Size {
+            width: 800.0,
+            height: 600.0,
+        },
+        graph,
+        move || {
+            let n = *count_cl.borrow();
+            let entries: Vec<LogEntry> = (0..n)
+                .map(|i| LogEntry::new("12:00:00", LogLevel::Info, "core", format!("line #{i}")))
+                .collect();
+            LogViewer::new("Stream", entries)
+                .viewport_height(180.0)
+                .sticky_bottom(true)
+                .into()
+        },
+    )
+    .unwrap();
 
-    let rendered_rows = mounted
+    let rendered_rows = app
+        .mounted()
         .semantics
         .iter()
         .filter(|s| s.role == Role::ListItem)
@@ -1047,16 +1166,84 @@ fn log_viewer_persists_bottom_sticky_and_emits_spacers() {
         rendered_rows < 25,
         "virtualized LogViewer must render < 25 rows for 10k entries, got {rendered_rows}"
     );
+    let list_node = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::List)
+        .unwrap()
+        .node;
+    let init_st = app
+        .engine()
+        .state_store()
+        .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+        .unwrap();
     assert!(
-        mounted
-            .semantics
-            .iter()
-            .any(|s| s.role == Role::Button && s.name.contains("Jump to latest")),
-        "LogViewer must expose 'Jump to latest' button"
+        init_st.window().top_spacer > 0.0,
+        "expected non-zero top_spacer at bottom of 10k log"
     );
+    assert!(init_st.is_stuck_to_bottom());
+
+    // Append 50 -> stays pinned at bottom.
+    *count.borrow_mut() = 10_050;
+    app.refresh().unwrap();
     assert!(
-        engine.table_counts().state_store_entries > 0,
-        "LogViewer must persist VirtualWindowState in NodeStateStore"
+        app.engine()
+            .state_store()
+            .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap()
+            .is_stuck_to_bottom()
+    );
+
+    // Scroll up 200dp -> unpinned; both top_spacer and bottom_spacer non-zero.
+    LogViewer::scroll_by(app.engine_mut(), list_node, -200.0);
+    let mid_win = app
+        .engine()
+        .state_store()
+        .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+        .unwrap()
+        .window();
+    assert!(mid_win.top_spacer > 0.0 && mid_win.bottom_spacer > 0.0);
+    assert!(
+        !app.engine()
+            .state_store()
+            .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap()
+            .is_stuck_to_bottom()
+    );
+
+    // Append 50 while scrolled up -> stays unpinned.
+    *count.borrow_mut() = 10_100;
+    app.refresh().unwrap();
+    assert!(
+        !app.engine()
+            .state_store()
+            .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap()
+            .is_stuck_to_bottom()
+    );
+
+    // Click "Jump to latest" -> internal LocalStateBinding re-pins to bottom.
+    let jump_node = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Button && s.name == "Jump to latest")
+        .expect("Jump to latest button")
+        .node;
+    let rect = app.engine().world_rect(jump_node).unwrap();
+    app.tick(&click_at(Point {
+        x: rect.x + rect.width * 0.5,
+        y: rect.y + rect.height * 0.5,
+    }))
+    .unwrap();
+    assert!(
+        app.engine()
+            .state_store()
+            .get(list_node, &VIRTUAL_WINDOW_STATE_KEY)
+            .unwrap()
+            .is_stuck_to_bottom(),
+        "clicking 'Jump to latest' must re-pin LogViewer to bottom"
     );
 }
 
@@ -1124,6 +1311,15 @@ fn charts_and_rating_track_runtime_theme_changes() {
         0,
         "no stale light accent Paths may remain after switching to dark tokens"
     );
+    let count_rrect_fill = |items: &[SceneItem], target: [u8; 4]| {
+        items
+            .iter()
+            .filter(|item| matches!(item, SceneItem::RoundedRect { fill: Paint::Solid(rgba), .. } if *rgba == target))
+            .count()
+    };
+    assert!(count_rrect_fill(&light_scene.items, light_accent) >= 2);
+    assert!(count_rrect_fill(&dark_scene.items, dark_accent) >= 2);
+    assert_eq!(count_rrect_fill(&dark_scene.items, light_accent), 0);
 }
 
 #[test]

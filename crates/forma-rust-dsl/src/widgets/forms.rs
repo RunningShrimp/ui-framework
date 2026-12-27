@@ -21,11 +21,17 @@ fn field_key_slug(label: &str) -> String {
         }
     }
     let trimmed = s.trim_matches('-');
-    if trimmed.is_empty() {
-        String::from("field")
-    } else {
-        trimmed.to_owned()
+    if label.is_ascii() && !trimmed.is_empty() {
+        return trimmed.to_owned();
     }
+    // FNV-1a 64-bit deterministic hash avoids duplicate keys for distinct non-ASCII labels.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in label.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let prefix = if trimmed.is_empty() { "field" } else { trimmed };
+    format!("{prefix}-{hash:016x}")
 }
 
 /// 表单字段包装器(统一标签、必填 `*`、说明/错误文本及键控 `AxRelation::DescribedBy`/`ErrorMessage`)。
@@ -529,6 +535,34 @@ mod tests {
                 .ax_relation(input_node, AxRelation::ErrorMessage)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn form_field_non_ascii_labels_produce_distinct_relation_keys() {
+        let view: View = Element::column(8.0)
+            .push(FormField::new("用户名", Input::new("用户名", "")).helper("3-16 characters"))
+            .push(FormField::new("密码", Input::new("密码", "x")).error(Some("Too short")))
+            .into();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 240.0,
+        });
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        let inputs: Vec<_> = mounted
+            .semantics
+            .iter()
+            .filter(|s| s.role == Role::TextInput)
+            .map(|s| s.node)
+            .collect();
+        assert_eq!(inputs.len(), 2);
+        let desc = engine
+            .ax_relation(inputs[0], AxRelation::DescribedBy)
+            .expect("username helper relation");
+        let err = engine
+            .ax_relation(inputs[1], AxRelation::ErrorMessage)
+            .expect("password error relation");
+        assert_ne!(desc, err);
     }
 
     #[test]

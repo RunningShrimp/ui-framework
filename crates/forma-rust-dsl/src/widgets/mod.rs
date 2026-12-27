@@ -33,6 +33,9 @@ pub static MENU_STATE_KEY: NodeStateKey<MenuState> = NodeStateKey::new("forma.wi
 /// 虚拟化滚动列表在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03-AC8`)。
 pub static VIRTUAL_WINDOW_STATE_KEY: NodeStateKey<VirtualWindowState> =
     NodeStateKey::new("forma.widget.virtual_window");
+/// 虚拟化滚动列表的配置元信息键(用于在 `row_height`/`anchor`/`overscan` 变更时重建窗口)。
+pub(crate) static VIRTUAL_LIST_META_KEY: NodeStateKey<(f32, forma_design::VirtualAnchor, usize)> =
+    NodeStateKey::new("forma.widget.virtual_window.meta");
 /// 代码视图增量高亮器在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03-AC9`)。
 pub static CODE_HIGHLIGHTER_KEY: NodeStateKey<IncrementalHighlighter> =
     NodeStateKey::new("forma.widget.code_highlighter");

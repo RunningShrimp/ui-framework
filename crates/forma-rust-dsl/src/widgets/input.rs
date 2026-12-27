@@ -47,26 +47,37 @@ impl DragTrack {
         }
     }
 
-    /// 解析拖拽事件并按轨道宽度量化为新比例 `[0.0, 1.0]`(`Changed` 预览 / `Ended` 提交)。
-    pub(crate) fn resolve_ratio(
+    /// 解析**累计**拖拽位移(`GestureArena` 产出 `last - start`):
+    /// 在 `Began` 捕获 `origin`(缺失时惰性捕获),`Changed`/`Ended` 计算 `origin + delta.x / width`,
+    /// `Cancelled` 回退至 `origin` 并清空状态。
+    pub(crate) fn resolve_cumulative(
+        origin: &mut Option<f32>,
         outcome: &GestureOutcome,
         target: NodeId,
         base_ratio: f32,
         track_width: f32,
     ) -> Option<(GesturePhase, f32)> {
-        if !track_width.is_finite() || track_width <= 0.0 {
-            return None;
-        }
         match *outcome {
-            GestureOutcome::Drag { node, phase, delta }
-                if node == target
-                    && matches!(phase, GesturePhase::Changed | GesturePhase::Ended) =>
-            {
-                if !delta.x.is_finite() {
-                    return None;
+            GestureOutcome::Drag { node, phase, delta } if node == target => match phase {
+                GesturePhase::Began | GesturePhase::Changed => {
+                    if !track_width.is_finite() || track_width <= 0.0 || !delta.x.is_finite() {
+                        return None;
+                    }
+                    let start = *origin.get_or_insert(base_ratio.clamp(0.0, 1.0));
+                    Some((phase, (start + delta.x / track_width).clamp(0.0, 1.0)))
                 }
-                Some((phase, (base_ratio + delta.x / track_width).clamp(0.0, 1.0)))
-            }
+                GesturePhase::Ended => {
+                    let start = origin.take().unwrap_or(base_ratio).clamp(0.0, 1.0);
+                    if !track_width.is_finite() || track_width <= 0.0 || !delta.x.is_finite() {
+                        return Some((phase, start));
+                    }
+                    Some((phase, (start + delta.x / track_width).clamp(0.0, 1.0)))
+                }
+                GesturePhase::Cancelled => {
+                    let start = origin.take().unwrap_or(base_ratio).clamp(0.0, 1.0);
+                    Some((phase, start))
+                }
+            },
             _ => None,
         }
     }
@@ -109,6 +120,8 @@ pub struct Slider {
     /// 微调步进按钮行动前缀(`"{p}:dec"` / `"{p}:inc"` / `"{p}:drag"`)。
     pub action_prefix: Option<String>,
     value: Controllable<f64>,
+    drag_origin: Option<f32>,
+    preview_ratio: Option<f32>,
 }
 
 impl Slider {
@@ -129,6 +142,8 @@ impl Slider {
             disabled: false,
             action_prefix: None,
             value: Controllable::default_value(f64::from(clamped)),
+            drag_origin: None,
+            preview_ratio: None,
         }
     }
     /// 绑定受控响应式句柄(`Controllable::Controlled`)。
@@ -156,32 +171,58 @@ impl Slider {
         self.action_prefix = Some(prefix.into());
         self
     }
-    /// 按拖拽水平位移增量更新滑杆比例(钳制于 `[0.0, 1.0]`)。
+    /// 按拖拽水平位移增量更新滑杆比例(钳制于 `[0.0, 1.0]`,禁用态忽略)。
     pub fn apply_drag_delta(&mut self, dx: f32, track_width: f32) {
-        if !dx.is_finite() || !track_width.is_finite() || track_width <= 0.0 {
+        if self.disabled || !dx.is_finite() || !track_width.is_finite() || track_width <= 0.0 {
             return;
         }
         self.ratio = (self.ratio + dx / track_width).clamp(0.0, 1.0);
     }
-    /// 应用手势竞技场拖拽结果:`Changed` 预览、`Ended` 提交至受控绑定。
+    /// 应用手势竞技场累计拖拽结果:
+    /// `Began`/`Changed` 写入可见预览(`preview_ratio`)而不提交受控绑定,
+    /// `Ended` 清空预览并提交,`Cancelled` 回退至拖拽起点;禁用态忽略。
     pub fn apply_drag_outcome(
         &mut self,
         outcome: &GestureOutcome,
         target: NodeId,
     ) -> Option<(GesturePhase, f32)> {
-        let (phase, next) = DragTrack::resolve_ratio(outcome, target, self.ratio, self.width)?;
-        self.ratio = next;
-        if phase == GesturePhase::Ended
-            && let Controllable::Controlled { ref binding } = self.value
-        {
-            binding.set(f64::from(next));
+        if self.disabled {
+            return None;
+        }
+        let base = (self.value.resolve_with(|| f64::from(self.ratio)) as f32).clamp(0.0, 1.0);
+        let (phase, next) = DragTrack::resolve_cumulative(
+            &mut self.drag_origin,
+            outcome,
+            target,
+            base,
+            self.width,
+        )?;
+        match phase {
+            GesturePhase::Began | GesturePhase::Changed => {
+                self.preview_ratio = Some(next);
+                self.ratio = next;
+            }
+            GesturePhase::Ended => {
+                self.preview_ratio = None;
+                self.ratio = next;
+                if let Controllable::Controlled { ref binding } = self.value {
+                    binding.set(f64::from(next));
+                }
+            }
+            GesturePhase::Cancelled => {
+                self.preview_ratio = None;
+                self.ratio = next;
+            }
         }
         Some((phase, next))
     }
     /// 展开为 `Role::Slider` 元素(含 `DragTrack` 与主题响应 `CustomPaint::Dynamic`)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let ratio = (self.value.resolve_with(|| f64::from(self.ratio)) as f32).clamp(0.0, 1.0);
+        let ratio = self
+            .preview_ratio
+            .unwrap_or_else(|| self.value.resolve_with(|| f64::from(self.ratio)) as f32)
+            .clamp(0.0, 1.0);
         let kind = ControlKind::Slider { ratio };
         let state = if self.disabled {
             ControlVisualState::disabled()
@@ -253,6 +294,7 @@ pub struct SeekBar {
     pub chapters: Vec<f32>,
     /// 可选行动前缀(`"{prefix}:back"` / `"{prefix}:fwd"` / `"{prefix}:drag"`)。
     pub action_prefix: Option<String>,
+    drag_origin: Option<f32>,
 }
 
 impl SeekBar {
@@ -285,6 +327,7 @@ impl SeekBar {
             width: 280.0,
             chapters: Vec::new(),
             action_prefix: None,
+            drag_origin: None,
         }
     }
     /// 设置轨道宽度(dp)。
@@ -309,14 +352,20 @@ impl SeekBar {
         self.action_prefix = Some(prefix.into());
         self
     }
-    /// 应用手势拖拽结果:`Changed` 预览、`Ended` 提交并返回 `(phase, new_secs)`。
+    /// 应用手势累计拖拽结果:`Began`/`Changed` 预览、`Ended` 提交、`Cancelled` 回退至起点。
     pub fn apply_drag_outcome(
         &mut self,
         outcome: &GestureOutcome,
         target: NodeId,
     ) -> Option<(GesturePhase, f32)> {
         let base = (self.current_secs / self.duration_secs).clamp(0.0, 1.0);
-        let (phase, next_ratio) = DragTrack::resolve_ratio(outcome, target, base, self.width)?;
+        let (phase, next_ratio) = DragTrack::resolve_cumulative(
+            &mut self.drag_origin,
+            outcome,
+            target,
+            base,
+            self.width,
+        )?;
         let secs = next_ratio * self.duration_secs;
         self.current_secs = secs;
         Some((phase, secs))

@@ -32,6 +32,9 @@ enum LocalStateEvent {
     ToggleAccordion {
         owner: NodeId,
     },
+    VirtualJumpLatest {
+        owner: NodeId,
+    },
 }
 
 /// 精简响应式应用宿主:自动驱动挂载、增量更新、动作去重、手势分发与 `tick`。
@@ -233,6 +236,11 @@ impl MountedApp {
                         dirty = true;
                     }
                 }
+                LocalStateEvent::VirtualJumpLatest { owner } => {
+                    if crate::widgets::LogViewer::scroll_to_bottom(&mut self.engine, owner) {
+                        dirty = true;
+                    }
+                }
             }
         }
 
@@ -329,6 +337,9 @@ fn bind_actions(
             ),
             LocalStateBinding::AccordionHeader { node, owner } => {
                 (node, LocalStateEvent::ToggleAccordion { owner })
+            }
+            LocalStateBinding::VirtualJumpLatest { node, owner } => {
+                (node, LocalStateEvent::VirtualJumpLatest { owner })
             }
         };
         let lid = engine.add_listener(

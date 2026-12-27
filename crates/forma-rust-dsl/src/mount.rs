@@ -195,6 +195,10 @@ pub(crate) enum LocalStateBinding {
         node: NodeId,
         owner: NodeId,
     },
+    VirtualJumpLatest {
+        node: NodeId,
+        owner: NodeId,
+    },
 }
 
 /// 挂载结果(保留视图快照与 [`UiCommandExecutorV2`] 供增量更新/原子卸载/事件排空)。
@@ -484,9 +488,44 @@ fn resolve_view_states(
                             apply_accordion_open(&mut el, st.is_open(), body);
                         }
                     }
-                    LocalStateSpec::Menu { .. }
-                    | LocalStateSpec::VirtualList { .. }
-                    | LocalStateSpec::CodeView { .. } => {}
+                    LocalStateSpec::VirtualList {
+                        item_count,
+                        row_height,
+                        viewport_height,
+                        anchor,
+                        overscan,
+                    } => {
+                        if let Some(st) = engine
+                            .state_store()
+                            .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
+                        {
+                            let mut snap = if engine
+                                .state_store()
+                                .get(node, &crate::widgets::VIRTUAL_LIST_META_KEY)
+                                .copied()
+                                == Some((*row_height, *anchor, *overscan))
+                            {
+                                st.clone()
+                            } else {
+                                let mut rebuilt = forma_design::VirtualWindowState::new(
+                                    *item_count,
+                                    *row_height,
+                                    *viewport_height,
+                                )
+                                .with_anchor(*anchor)
+                                .with_overscan(*overscan);
+                                if st.anchor() == *anchor && !st.is_stuck_to_bottom() {
+                                    rebuilt.set_scroll_offset(st.scroll_offset());
+                                }
+                                rebuilt
+                            };
+                            snap.set_viewport_height(*viewport_height);
+                            snap.set_item_count(*item_count);
+                            let win = snap.window();
+                            apply_virtual_spacers(&mut el, win.top_spacer, win.bottom_spacer);
+                        }
+                    }
+                    LocalStateSpec::Menu { .. } | LocalStateSpec::CodeView { .. } => {}
                 }
             }
             if let Some(node) = executor.node_id(cmd_id)
@@ -563,6 +602,37 @@ fn apply_tabs_selected(
                     }
                 }
             }
+        }
+    }
+}
+
+fn apply_virtual_spacers(el: &mut Element, top_spacer: f32, bottom_spacer: f32) {
+    let top_h = top_spacer.max(0.0);
+    let bot_h = bottom_spacer.max(0.0);
+    for child in &mut el.children {
+        if let View::Element(c) = child {
+            match c.key.as_deref() {
+                Some("top-spacer") => c.height = Some(top_h),
+                Some("bottom-spacer") => c.height = Some(bot_h),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn find_jump_latest_in_subtree(
+    engine: &FrameEngine,
+    root: NodeId,
+    candidates: &BTreeSet<NodeId>,
+    out: &mut Vec<NodeId>,
+) {
+    if candidates.contains(&root) {
+        out.push(root);
+        return;
+    }
+    if let Ok(children) = engine.tree().children(root) {
+        for child in children {
+            find_jump_latest_in_subtree(engine, child, candidates, out);
         }
     }
 }
@@ -833,6 +903,12 @@ fn apply_post_batch(
         }
     }
 
+    let jump_latest_candidates: BTreeSet<NodeId> = semantics
+        .iter()
+        .filter(|s| s.role == Role::Button && s.name == "Jump to latest")
+        .map(|s| s.node)
+        .collect();
+    let mut virtual_jump_triggers: Vec<(NodeId, NodeId)> = Vec::new();
     // 初始化非受控复合控件的 `NodeStateStore` 状态机,并解析交互触发节点。
     for (cmd_id, spec) in ctx.local_states {
         let Some(node) = executor.node_id(cmd_id) else {
@@ -910,7 +986,44 @@ fn apply_post_batch(
                 anchor,
                 overscan,
             } => {
-                if let Ok(st) = engine.state_store_mut().get_or_insert_with(
+                let prev_meta = engine
+                    .state_store()
+                    .get(node, &crate::widgets::VIRTUAL_LIST_META_KEY)
+                    .copied();
+                let target_meta = (row_height, anchor, overscan);
+                if prev_meta != Some(target_meta) {
+                    let prev_scroll = engine
+                        .state_store()
+                        .get(node, &crate::widgets::VIRTUAL_WINDOW_STATE_KEY)
+                        .and_then(|s| {
+                            (s.anchor() == anchor && !s.is_stuck_to_bottom())
+                                .then_some(s.scroll_offset())
+                        });
+                    let mut next = forma_design::VirtualWindowState::new(
+                        item_count,
+                        row_height,
+                        viewport_height,
+                    )
+                    .with_anchor(anchor)
+                    .with_overscan(overscan);
+                    if let Some(offset) = prev_scroll {
+                        next.set_scroll_offset(offset);
+                    }
+                    if let Ok(slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
+                        || next.clone(),
+                    ) {
+                        *slot = next;
+                    }
+                    if let Ok(meta_slot) = engine.state_store_mut().get_or_insert_with(
+                        node,
+                        &crate::widgets::VIRTUAL_LIST_META_KEY,
+                        || target_meta,
+                    ) {
+                        *meta_slot = target_meta;
+                    }
+                } else if let Ok(st) = engine.state_store_mut().get_or_insert_with(
                     node,
                     &crate::widgets::VIRTUAL_WINDOW_STATE_KEY,
                     || {
@@ -926,13 +1039,37 @@ fn apply_post_batch(
                     st.set_viewport_height(viewport_height);
                     st.set_item_count(item_count);
                 }
+                if anchor == forma_design::VirtualAnchor::BottomSticky
+                    && !jump_latest_candidates.is_empty()
+                    && let Ok(Some(parent)) = engine.tree().parent(node)
+                    && let Ok(siblings) = engine.tree().children(parent)
+                {
+                    let mut btns = Vec::new();
+                    for sib in siblings {
+                        if sib != node {
+                            find_jump_latest_in_subtree(
+                                engine,
+                                sib,
+                                &jump_latest_candidates,
+                                &mut btns,
+                            );
+                        }
+                    }
+                    for btn in btns {
+                        virtual_jump_triggers.push((btn, node));
+                    }
+                }
             }
             LocalStateSpec::CodeView { code } => {
                 code.sync_highlighter_in_store(engine, node);
             }
         }
     }
-    let mut local_state_bindings = Vec::with_capacity(ctx.local_state_triggers.len());
+    let mut local_state_bindings =
+        Vec::with_capacity(ctx.local_state_triggers.len() + virtual_jump_triggers.len());
+    for (btn, owner) in virtual_jump_triggers {
+        local_state_bindings.push(LocalStateBinding::VirtualJumpLatest { node: btn, owner });
+    }
     for trigger in ctx.local_state_triggers {
         match trigger {
             LocalStateTrigger::TabItem {

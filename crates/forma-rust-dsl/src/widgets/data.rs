@@ -387,6 +387,18 @@ impl DataTable {
                 AxStates::default()
             })
             .clip();
+        let viewport_h = self
+            .virtual_window
+            .map_or((self.rows.len() as f32) * row_h, |w| {
+                (w.total_height - w.top_spacer - w.bottom_spacer).max(row_h)
+            });
+        table.local_state = Some(VirtualList::local_state_spec(
+            self.rows.len(),
+            row_h,
+            viewport_h,
+            VirtualAnchor::Top,
+            1,
+        ));
         let mut header = Element::row(0.0)
             .height(row_h)
             .align(Align::Center)
@@ -602,6 +614,18 @@ mod tests {
                 .actions
                 .iter()
                 .any(|a| a.name == format!("sel:{}", win.start + 1))
+        );
+        let grid_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::Grid)
+            .unwrap()
+            .node;
+        assert!(
+            engine
+                .state_store()
+                .get(grid_node, &VIRTUAL_WINDOW_STATE_KEY)
+                .is_some()
         );
     }
 }
