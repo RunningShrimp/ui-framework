@@ -523,6 +523,12 @@ pub struct FfiResolvedTokens {
     pub border: FfiColor,
     /// Focus ring color.
     pub focus_ring: FfiColor,
+    /// Positive / success semantic color.
+    pub success: FfiColor,
+    /// Caution / warning semantic color.
+    pub warning: FfiColor,
+    /// Informational semantic color.
+    pub info: FfiColor,
     /// Small corner radius (dp).
     pub corner_radius_sm: f32,
     /// Medium corner radius (dp).
@@ -547,6 +553,9 @@ impl FfiResolvedTokens {
             danger: set.get(ColorRole::Danger).into(),
             border: set.get(ColorRole::Border).into(),
             focus_ring: set.get(ColorRole::FocusRing).into(),
+            success: set.get(ColorRole::Success).into(),
+            warning: set.get(ColorRole::Warning).into(),
+            info: set.get(ColorRole::Info).into(),
             corner_radius_sm: radii.sm,
             corner_radius_md: radii.md,
             corner_radius_lg: radii.lg,
