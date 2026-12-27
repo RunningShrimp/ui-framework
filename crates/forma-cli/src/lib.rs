@@ -201,13 +201,12 @@ fn cmd_attach(args: &[String]) -> Result<(String, i32), CliError> {
     attach::run(&cfg)
 }
 
-fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
-    if args.first().map(String::as_str) != Some("serve") {
-        return Err(CliError::usage("usage: forma mcp serve [options]"));
-    }
+/// Parse arguments for `forma mcp serve` (after the `serve` subcommand keyword).
+pub(crate) fn parse_mcp_serve_args(args: &[String]) -> Result<mcp_serve::McpServeConfig, CliError> {
     let mut cfg = mcp_serve::McpServeConfig::default();
     let mut target_args = Vec::new();
-    let mut i = 1;
+    let mut attach_token_env: Option<String> = None;
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--transport" => {
@@ -227,6 +226,9 @@ fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
             "--token-env" => {
                 cfg.token_env = Some(next_val(args, &mut i, "--token-env")?.to_owned())
             }
+            "--attach-token-env" => {
+                attach_token_env = Some(next_val(args, &mut i, "--attach-token-env")?.to_owned())
+            }
             "--audit-dir" => {
                 cfg.audit_dir = Some(PathBuf::from(next_val(args, &mut i, "--audit-dir")?))
             }
@@ -238,9 +240,27 @@ fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
         }
         i += 1;
     }
+    if let Some(env_var) = attach_token_env {
+        target_args.push("--token-env".to_owned());
+        target_args.push(env_var);
+    } else if cfg.transport == McpTransportKind::Stdio
+        && let Some(env_var) = &cfg.token_env
+        && !target_args.is_empty()
+    {
+        target_args.push("--token-env".to_owned());
+        target_args.push(env_var.clone());
+    }
     if let Some(target) = resolve_optional_target(&target_args)? {
         cfg.target = target;
     }
+    Ok(cfg)
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
+    if args.first().map(String::as_str) != Some("serve") {
+        return Err(CliError::usage("usage: forma mcp serve [options]"));
+    }
+    let cfg = parse_mcp_serve_args(&args[1..])?;
     let code = match cfg.transport {
         McpTransportKind::Stdio => {
             let stdin = std::io::stdin();
@@ -545,6 +565,46 @@ mod tests {
                 EXIT_SECURITY
             ),
             (0, 1, 2, 3, 4, 5, 6)
+        );
+    }
+
+    #[test]
+    fn mcp_serve_forwards_token_env_and_attach_token_env() {
+        let stdio_cfg = parse_mcp_serve_args(&[
+            "--transport".into(),
+            "stdio".into(),
+            "--attach".into(),
+            "tcp://127.0.0.1:9345".into(),
+            "--token-env".into(),
+            "MY_STDIO_ATTACH_TOKEN".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            stdio_cfg.target,
+            AttachTarget::LoopbackTcp {
+                addr: "127.0.0.1:9345".into(),
+                token_env: "MY_STDIO_ATTACH_TOKEN".into(),
+            }
+        );
+
+        let http_cfg = parse_mcp_serve_args(&[
+            "--http".into(),
+            "127.0.0.1:9444".into(),
+            "--token-env".into(),
+            "HTTP_SERVER_TOKEN".into(),
+            "--attach".into(),
+            "tcp://127.0.0.1:9345".into(),
+            "--attach-token-env".into(),
+            "UPSTREAM_APP_TOKEN".into(),
+        ])
+        .unwrap();
+        assert_eq!(http_cfg.token_env.as_deref(), Some("HTTP_SERVER_TOKEN"));
+        assert_eq!(
+            http_cfg.target,
+            AttachTarget::LoopbackTcp {
+                addr: "127.0.0.1:9345".into(),
+                token_env: "UPSTREAM_APP_TOKEN".into(),
+            }
         );
     }
 }

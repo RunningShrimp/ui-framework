@@ -3,14 +3,18 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
 use forma_ax::{TOOL_AUDIT_ERGONOMICS, TOOL_INSPECT_TREE, TOOL_QUERY_TELEMETRY};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::{CliError, EXIT_AUTH, EXIT_GATE, EXIT_IO, EXIT_OK, EXIT_SECURITY, EXIT_USAGE};
+use crate::{
+    CliError, EXIT_AUTH, EXIT_BREAKER, EXIT_GATE, EXIT_IO, EXIT_OK, EXIT_SECURITY, EXIT_USAGE,
+};
 
 /// `AttachProtocol` wire version.
 pub const ATTACH_PROTOCOL_VERSION: u32 = 1;
@@ -428,12 +432,13 @@ fn decode_protocol_reply(line: &str, expected_id: u64) -> Result<Value, CliError
             format!("unsupported AttachProtocol version {version:?}"),
         ));
     }
-    if let Some(id) = reply.get("id").and_then(Value::as_u64)
-        && id != expected_id
-    {
+    if reply.get("id").and_then(Value::as_u64) != Some(expected_id) {
         return Err(CliError::new(
             EXIT_IO,
-            format!("AttachProtocol reply id mismatch: expected {expected_id}, got {id}"),
+            format!(
+                "AttachProtocol reply missing or mismatched id: expected {expected_id}, got {:?}",
+                reply.get("id")
+            ),
         ));
     }
     if reply.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -560,29 +565,155 @@ fn send_unix_batch(
     ))
 }
 
+/// Persistent stdio `AttachProtocol` v1 child driver with bounded read timeouts and kill-on-error.
+pub struct PersistentDriver {
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<Result<String, CliError>>,
+    next_id: u64,
+    timeout: Duration,
+    alive: bool,
+}
+
+impl PersistentDriver {
+    /// Spawn a driver binary speaking `AttachProtocol` v1 NDJSON over stdin/stdout.
+    pub fn spawn(binary: &Path, args: &[String]) -> Result<Self, CliError> {
+        Self::spawn_with_timeout(binary, args, CONNECT_TIMEOUT)
+    }
+
+    /// Spawn a driver binary with an explicit per-request reply timeout.
+    pub fn spawn_with_timeout(
+        binary: &Path,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<Self, CliError> {
+        let mut child = Command::new(binary)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|err| CliError::new(EXIT_IO, format!("spawn {}: {err}", binary.display())))?;
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError::new(EXIT_IO, "driver stdin unavailable"));
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CliError::new(EXIT_IO, "driver stdout unavailable"));
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let _ = thread::Builder::new()
+            .name("forma-driver-reader".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    let line = read_bounded_line(&mut reader);
+                    let stop = line.is_err();
+                    if tx.send(line).is_err() || stop {
+                        break;
+                    }
+                }
+            });
+        Ok(Self {
+            child,
+            stdin,
+            replies: rx,
+            next_id: 1,
+            timeout,
+            alive: true,
+        })
+    }
+
+    /// Send one `AttachProtocol` v1 request and wait up to `self.timeout` for its matching reply.
+    pub fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
+        if !self.alive {
+            return Err(CliError::new(EXIT_IO, "driver process already terminated"));
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let frame = encode_protocol_frame(id, op, &params, None)?;
+        if let Err(err) = self
+            .stdin
+            .write_all(&frame)
+            .and_then(|()| self.stdin.flush())
+        {
+            self.kill_and_wait();
+            return Err(CliError::new(
+                EXIT_IO,
+                format!("write AttachProtocol op `{op}`: {err}"),
+            ));
+        }
+        let line = match self.replies.recv_timeout(self.timeout) {
+            Ok(Ok(line)) => line,
+            Ok(Err(err)) => {
+                self.kill_and_wait();
+                return Err(err);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill_and_wait();
+                return Err(CliError::new(
+                    EXIT_BREAKER,
+                    format!(
+                        "AttachProtocol op `{op}` timed out after {:?}",
+                        self.timeout
+                    ),
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.kill_and_wait();
+                return Err(CliError::new(
+                    EXIT_IO,
+                    format!("AttachProtocol driver exited during op `{op}`"),
+                ));
+            }
+        };
+        match decode_protocol_reply(&line, id) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if err.code != EXIT_GATE {
+                    self.kill_and_wait();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Terminate and reap the child process immediately.
+    pub fn kill_and_wait(&mut self) {
+        if self.alive {
+            self.alive = false;
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+impl Drop for PersistentDriver {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
 fn send_driver_batch(
     binary: &Path,
     args: &[String],
     ops: &[(String, Value)],
 ) -> Result<Vec<Value>, CliError> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|err| CliError::new(EXIT_IO, format!("spawn {}: {err}", binary.display())))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| CliError::new(EXIT_IO, "driver stdin unavailable"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| CliError::new(EXIT_IO, "driver stdout unavailable"))?;
-    let result = exchange_stream(BufReader::new(stdout), stdin, ops, None);
-    let _ = child.wait();
-    result
+    let mut driver = PersistentDriver::spawn(binary, args)?;
+    let mut results = Vec::with_capacity(ops.len());
+    for (op, params) in ops {
+        results.push(driver.send_op(op, params.clone())?);
+    }
+    Ok(results)
 }
 
 /// Convenience helper for sending a typed `hot_reload` snapshot restore request.
@@ -846,5 +977,58 @@ mod tests {
         assert_eq!(snap.entries[0].scope_id, "42");
         assert_eq!(snap.entries[1].scope_id, "main");
         assert_eq!(snap.entries[2].scope_id, "-7");
+    }
+
+    #[test]
+    fn decode_protocol_reply_rejects_missing_or_mismatched_id() {
+        let missing = decode_protocol_reply(r#"{"v":1,"ok":true,"result":{}}"#, 1).unwrap_err();
+        assert_eq!(missing.code, EXIT_IO);
+
+        let null_id =
+            decode_protocol_reply(r#"{"v":1,"id":null,"ok":true,"result":{}}"#, 1).unwrap_err();
+        assert_eq!(null_id.code, EXIT_IO);
+
+        let wrong_id =
+            decode_protocol_reply(r#"{"v":1,"id":99,"ok":true,"result":{}}"#, 1).unwrap_err();
+        assert_eq!(wrong_id.code, EXIT_IO);
+
+        let ok = decode_protocol_reply(r#"{"v":1,"id":1,"ok":true,"result":{"n":7}}"#, 1).unwrap();
+        assert_eq!(ok["n"], 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_driver_preserves_state_and_kills_on_timeout() {
+        let script = r#"
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"hang"'*)
+      sleep 5
+      ;;
+    *'"id":1'*)
+      count=$((count+1))
+      printf '{"v":1,"id":1,"ok":true,"result":{"count":%d}}\n' "$count"
+      ;;
+    *'"id":2'*)
+      count=$((count+1))
+      printf '{"v":1,"id":2,"ok":true,"result":{"count":%d}}\n' "$count"
+      ;;
+  esac
+done
+"#;
+        let mut driver = PersistentDriver::spawn_with_timeout(
+            Path::new("/bin/sh"),
+            &["-c".into(), script.into()],
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let first = driver.send_op("inc", json!({})).unwrap();
+        let second = driver.send_op("inc", json!({})).unwrap();
+        assert_eq!(first["count"], 1);
+        assert_eq!(second["count"], 2);
+
+        let timeout_err = driver.send_op("hang", json!({})).unwrap_err();
+        assert_eq!(timeout_err.code, EXIT_BREAKER);
     }
 }

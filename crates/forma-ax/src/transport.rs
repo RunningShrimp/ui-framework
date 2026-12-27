@@ -405,6 +405,11 @@ impl GovernedSession {
         &mut self.server
     }
 
+    /// Update the latest incremental compact semantic diff served by `forma://tree/diff`.
+    pub fn set_last_diff(&mut self, diff: String) {
+        self.server.set_last_diff(diff);
+    }
+
     /// 治理门(审计/HITL 台账读取)。
     #[must_use]
     pub fn gate(&self) -> &GovernanceGate {

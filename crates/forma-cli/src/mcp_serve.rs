@@ -21,7 +21,7 @@ use forma_layout::Size;
 use forma_runtime::FrameEngine;
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_protocol_op};
+use crate::attach::{AttachTarget, PersistentDriver, UI_STATE_BOUNDARY, send_protocol_op};
 use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story_on};
 use crate::{CliError, EXIT_AUTH, EXIT_IO, EXIT_OK, EXIT_USAGE};
 
@@ -142,7 +142,6 @@ struct LiveMcpSession {
     actions: forma_ax::UiActionRegistry,
     session: GovernedSession,
     projector: CompactProjector,
-    last_diff_text: String,
     semantics_gen: u64,
     started: Instant,
     last_sse_emit_ns: Option<u64>,
@@ -190,7 +189,6 @@ impl LiveMcpSession {
             actions: forma_ax::UiActionRegistry::new(),
             session,
             projector,
-            last_diff_text: String::new(),
             semantics_gen: 0,
             started: Instant::now(),
             last_sse_emit_ns: None,
@@ -201,10 +199,6 @@ impl LiveMcpSession {
     fn handle_rpc_batch(&mut self, body: &str) -> String {
         let mut replies = Vec::new();
         for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Some(reply) = self.handle_tree_diff_resource(line) {
-                replies.push(reply);
-                continue;
-            }
             let mut ctx = AxContext {
                 graph: &self.graph,
                 engine: &mut self.engine,
@@ -215,8 +209,8 @@ impl LiveMcpSession {
             if let Some(reply) = self.session.handle_request(&mut ctx, line) {
                 replies.push(reply);
             }
+            self.emit_semantics_diff_if_changed();
         }
-        self.emit_semantics_diff_if_changed();
         if replies.len() == 1 {
             replies.pop().unwrap_or_default()
         } else if replies.is_empty() {
@@ -224,36 +218,6 @@ impl LiveMcpSession {
         } else {
             replies.join("\n")
         }
-    }
-
-    fn handle_tree_diff_resource(&self, line: &str) -> Option<String> {
-        let req: Value = serde_json::from_str(line).ok()?;
-        if req.get("method").and_then(Value::as_str) != Some("resources/read") {
-            return None;
-        }
-        if req
-            .get("params")
-            .and_then(|p| p.get("uri"))
-            .and_then(Value::as_str)
-            != Some("forma://tree/diff")
-        {
-            return None;
-        }
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        Some(
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "contents": [{
-                        "uri": "forma://tree/diff",
-                        "mimeType": "text/plain",
-                        "text": self.last_diff_text,
-                    }]
-                }
-            })
-            .to_string(),
-        )
     }
 
     fn emit_semantics_diff_if_changed(&mut self) {
@@ -270,7 +234,7 @@ impl LiveMcpSession {
             return;
         }
         self.semantics_gen = self.semantics_gen.saturating_add(1);
-        self.last_diff_text = diff_text.clone();
+        self.session.set_last_diff(diff_text.clone());
 
         let now_ns = self.started.elapsed().as_nanos() as u64;
         if let Some(last_ns) = self.last_sse_emit_ns
@@ -309,62 +273,148 @@ impl LiveMcpSession {
     }
 }
 
-fn proxy_json_rpc_line(target: &AttachTarget, line: &str) -> Option<String> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
-            return Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": Value::Null,
-                    "error": { "code": -32700, "message": format!("parse error: {err}") },
-                })
-                .to_string(),
-            );
-        }
-    };
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-    let (op, op_params) = match method {
-        "initialize" => ("hello", json!({})),
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let mapped = match name {
-                forma_ax::TOOL_INSPECT_TREE => "inspect",
-                forma_ax::TOOL_INSPECT_NODE => "inspect_node",
-                forma_ax::TOOL_AUDIT_ERGONOMICS => "audit",
-                forma_ax::TOOL_CAPTURE_FRAME => "capture",
-                forma_ax::TOOL_INVOKE_AGENT_ACTION => "commands.invoke",
-                forma_ax::TOOL_SET_ADAPTIVE_ENV => "env.set",
-                other => other,
-            };
-            (mapped, args)
-        }
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            match uri {
-                "forma://tree/compact" => ("inspect", json!({})),
-                "forma://tree/diff" => ("diff_since", json!({ "semantics_gen": 0 })),
-                "forma://commands" => ("commands.list", json!({})),
-                other => ("resources/read", json!({ "uri": other })),
+struct ProxySession {
+    target: AttachTarget,
+    driver: Option<PersistentDriver>,
+}
+
+impl ProxySession {
+    fn open(target: AttachTarget) -> Result<Self, CliError> {
+        let driver = match &target {
+            AttachTarget::HeadlessDriver { binary, args } => {
+                Some(PersistentDriver::spawn(binary, args)?)
             }
+            AttachTarget::Story {
+                id,
+                driver: Some(binary),
+            } => {
+                let args = vec!["--story".to_owned(), id.clone()];
+                Some(PersistentDriver::spawn(binary, &args)?)
+            }
+            AttachTarget::UnixSocket { .. }
+            | AttachTarget::LoopbackTcp { .. }
+            | AttachTarget::Story { driver: None, .. } => None,
+        };
+        Ok(Self { target, driver })
+    }
+
+    fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
+        if let Some(driver) = self.driver.as_mut() {
+            let result = driver.send_op(op, params);
+            if let Err(ref err) = result
+                && err.code != crate::EXIT_GATE
+            {
+                driver.kill_and_wait();
+                self.driver = None;
+            }
+            return result;
         }
-        other => (other, params),
-    };
-    let reply = match send_protocol_op(target, op, op_params) {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err(err) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32000, "message": err.message },
-        }),
-    };
-    Some(reply.to_string())
+        send_protocol_op(&self.target, op, params)
+    }
+
+    fn handle_json_rpc_line(&mut self, line: &str) -> Option<String> {
+        let req: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32700, "message": format!("parse error: {err}") },
+                    })
+                    .to_string(),
+                );
+            }
+        };
+        // JSON-RPC notifications omit `id` and must not receive a response frame.
+        let id = req.get("id")?.clone();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let (op, op_params, resource_uri) = match method {
+            "initialize" => ("hello", json!({}), None),
+            "tools/call" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let mapped = match name {
+                    forma_ax::TOOL_INSPECT_TREE => "inspect",
+                    forma_ax::TOOL_INSPECT_NODE => "inspect_node",
+                    forma_ax::TOOL_AUDIT_ERGONOMICS => "audit",
+                    forma_ax::TOOL_CAPTURE_FRAME => "capture",
+                    forma_ax::TOOL_INVOKE_AGENT_ACTION => "commands.invoke",
+                    forma_ax::TOOL_SET_ADAPTIVE_ENV => "env.set",
+                    other => other,
+                };
+                (mapped, args, None)
+            }
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                let (mapped, args) = match uri {
+                    "forma://tree/compact" => ("inspect", json!({})),
+                    "forma://tree/diff" => ("diff_since", json!({ "semantics_gen": 0 })),
+                    "forma://commands" => ("commands.list", json!({})),
+                    other => ("resources/read", json!({ "uri": other })),
+                };
+                (mapped, args, Some(uri.to_owned()))
+            }
+            other => (other, params, None),
+        };
+        let reply = match self.send_op(op, op_params) {
+            Ok(result) => {
+                let wrapped = if let Some(uri) = resource_uri {
+                    let (mime_type, text) = match uri.as_str() {
+                        "forma://tree/compact" => (
+                            "text/plain",
+                            result
+                                .get("snapshot")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| result.to_string()),
+                        ),
+                        "forma://tree/diff" => (
+                            "text/plain",
+                            result
+                                .get("diff")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| result.to_string()),
+                        ),
+                        _ => ("application/json", result.to_string()),
+                    };
+                    json!({
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": mime_type,
+                            "text": text,
+                        }]
+                    })
+                } else if method == "tools/call" {
+                    let text = result
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| result.to_string());
+                    json!({
+                        "content": [{
+                            "type": "text",
+                            "text": text,
+                        }],
+                        "isError": false,
+                    })
+                } else {
+                    result
+                };
+                json!({ "jsonrpc": "2.0", "id": id, "result": wrapped })
+            }
+            Err(err) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32000, "message": err.message },
+            }),
+        };
+        Some(reply.to_string())
+    }
 }
 
 fn run_stdio_proxy<R: BufRead, W: Write>(
@@ -372,6 +422,7 @@ fn run_stdio_proxy<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<i32, CliError> {
+    let mut proxy = ProxySession::open(target.clone())?;
     let mut line = String::new();
     loop {
         line.clear();
@@ -385,7 +436,7 @@ fn run_stdio_proxy<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(reply) = proxy_json_rpc_line(target, trimmed) {
+        if let Some(reply) = proxy.handle_json_rpc_line(trimmed) {
             writer
                 .write_all(reply.as_bytes())
                 .and_then(|()| writer.write_all(b"\n"))
@@ -467,46 +518,58 @@ fn owner_loop(
     cmd_rx: Receiver<McpCommand>,
     ready_tx: SyncSender<Result<(), CliError>>,
 ) {
-    let mut local_session = match &config.target {
+    enum OwnerBackend {
+        Local(Box<LiveMcpSession>),
+        Proxy(Box<ProxySession>),
+    }
+
+    let mut backend = match &config.target {
         AttachTarget::Story { id, driver: None } => {
             match LiveMcpSession::open(&config, id, "http", journal) {
-                Ok(s) => Some(s),
+                Ok(s) => OwnerBackend::Local(Box::new(s)),
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     return;
                 }
             }
         }
-        _ => None,
+        other => match ProxySession::open(other.clone()) {
+            Ok(p) => OwnerBackend::Proxy(Box::new(p)),
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        },
     };
     let _ = ready_tx.send(Ok(()));
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             McpCommand::Rpc { body, reply } => {
-                let out = if let Some(session) = local_session.as_mut() {
-                    session.handle_rpc_batch(&body)
-                } else {
-                    let mut replies = Vec::new();
-                    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                        if let Some(r) = proxy_json_rpc_line(&config.target, line) {
-                            replies.push(r);
+                let out = match &mut backend {
+                    OwnerBackend::Local(session) => session.handle_rpc_batch(&body),
+                    OwnerBackend::Proxy(proxy) => {
+                        let mut replies = Vec::new();
+                        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                            if let Some(r) = proxy.handle_json_rpc_line(line) {
+                                replies.push(r);
+                            }
                         }
-                    }
-                    if replies.len() == 1 {
-                        replies.pop().unwrap_or_default()
-                    } else if replies.is_empty() {
-                        "{}".to_owned()
-                    } else {
-                        replies.join("\n")
+                        if replies.len() == 1 {
+                            replies.pop().unwrap_or_default()
+                        } else if replies.is_empty() {
+                            "{}".to_owned()
+                        } else {
+                            replies.join("\n")
+                        }
                     }
                 };
                 let _ = reply.send(Ok(out));
             }
             McpCommand::SubscribeSse { tx, reply } => {
-                let accepted = match local_session.as_mut() {
-                    Some(session) => session.subscribe_sse(tx),
-                    None => false,
+                let accepted = match &mut backend {
+                    OwnerBackend::Local(session) => session.subscribe_sse(tx),
+                    OwnerBackend::Proxy(_) => false,
                 };
                 let _ = reply.send(accepted);
             }
@@ -710,6 +773,14 @@ impl Drop for HttpServerHandle {
     }
 }
 
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Start a persistent loopback HTTP + SSE MCP server with a single owner thread.
 pub fn start_http_server(
     config: &McpServeConfig,
@@ -756,12 +827,12 @@ pub fn start_http_server(
                         let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
                         let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
                         active.fetch_add(1, Ordering::SeqCst);
+                        let conn_guard = ActiveConnGuard(Arc::clone(&active));
                         let g = guard.clone();
                         let tx = tx_accept.clone();
-                        let count = Arc::clone(&active);
                         let _ = thread::spawn(move || {
+                            let _guard = conn_guard;
                             serve_connection(stream, &tx, &g);
-                            count.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1049,5 +1120,113 @@ mod tests {
         let event_text = String::from_utf8_lossy(&event_buf[..en]);
         assert!(event_text.contains("event: semantics_diff"), "{event_text}");
         assert!(event_text.contains("checked"), "{event_text}");
+    }
+
+    #[test]
+    fn forma_tree_diff_requires_initialize_and_is_journaled() {
+        let dir = std::env::temp_dir().join(format!(
+            "forma-mcp-diff-journal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = McpServeConfig {
+            profile: Some(SessionProfile::Sandbox),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            audit_dir: Some(dir.clone()),
+            ..McpServeConfig::default()
+        };
+        let journal = open_journal(&cfg.audit_dir).unwrap();
+        let mut live = LiveMcpSession::open(&cfg, "list", "http", journal).unwrap();
+
+        let uninit = live.handle_rpc_batch(
+            r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"forma://tree/diff"}}"#,
+        );
+        assert!(uninit.contains("-32002"), "{uninit}");
+
+        let _ =
+            live.handle_rpc_batch(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#);
+        let insp = live.handle_rpc_batch(
+            r#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+        );
+        let target_eid = insp
+            .split("Item 1")
+            .next()
+            .and_then(|prefix| prefix.rfind("@e"))
+            .and_then(|idx| {
+                insp[idx..]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+                    .next()
+            })
+            .unwrap()
+            .to_owned();
+        let patch = format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"forma/patch_nodes","arguments":{{"patches":[{{"target":"{target_eid}","state":"checked"}}]}}}}}}"#
+        );
+        let patch_resp = live.handle_rpc_batch(&patch);
+        assert!(!patch_resp.contains("\"isError\":true"), "{patch_resp}");
+
+        let diff_resp = live.handle_rpc_batch(
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"forma://tree/diff"}}"#,
+        );
+        assert!(diff_resp.contains("checked"), "{diff_resp}");
+
+        let report = forma_ax::journal::verify_dir(&dir);
+        assert!(report.first_break.is_none(), "{report:?}");
+        assert!(report.records >= 1, "{report:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_wraps_mcp_envelopes_and_skips_notifications() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '{"v":1,"id":1,"ok":true,"result":{"snapshot":"@e1 button Save"}}\n'
+      ;;
+    *'"id":2'*)
+      printf '{"v":1,"id":2,"ok":true,"result":{"ok":true}}\n'
+      ;;
+  esac
+done
+"#;
+        let target = AttachTarget::HeadlessDriver {
+            binary: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+        };
+        let mut proxy = ProxySession::open(target).unwrap();
+        assert!(
+            proxy
+                .handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_none()
+        );
+        let res_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+            )
+            .unwrap();
+        let res_json: Value = serde_json::from_str(&res_reply).unwrap();
+        assert_eq!(
+            res_json["result"]["contents"][0]["uri"],
+            "forma://tree/compact"
+        );
+        assert_eq!(res_json["result"]["contents"][0]["text"], "@e1 button Save");
+
+        let tool_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+            )
+            .unwrap();
+        let tool_json: Value = serde_json::from_str(&tool_reply).unwrap();
+        assert_eq!(tool_json["result"]["content"][0]["type"], "text");
+        assert_eq!(tool_json["result"]["isError"], false);
     }
 }

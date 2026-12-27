@@ -128,8 +128,23 @@ fn run_attached_audit(
     let result = send_protocol_op(target, "audit", params)?;
     let violations = match result.get("violations") {
         Some(Value::Array(items)) => items.len(),
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
-        _ => 0,
+        Some(Value::Number(n)) => {
+            let count = n.as_u64().ok_or_else(|| {
+                CliError::new(
+                    EXIT_IO,
+                    "attach audit reply `violations` must be a non-negative integer",
+                )
+            })?;
+            usize::try_from(count).map_err(|_| {
+                CliError::new(EXIT_IO, "attach audit reply `violations` overflowed usize")
+            })?
+        }
+        _ => {
+            return Err(CliError::new(
+                EXIT_IO,
+                "attach audit reply missing `violations` field",
+            ));
+        }
     };
     let text = if config.json {
         format!(
@@ -191,5 +206,41 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn attached_audit_fails_closed_when_violations_missing() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            let reply = json!({
+                "v": 1,
+                "id": req["id"],
+                "ok": true,
+                "result": { "checked": 3 }
+            });
+            writeln!(stream, "{reply}").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let err = run_audit(&AuditConfig {
+            target: AttachTarget::LoopbackTcp {
+                addr,
+                token_env: "PATH".into(),
+            },
+            ..AuditConfig::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_IO);
+        assert!(err.message.contains("violations"), "{}", err.message);
+        server.join().unwrap();
     }
 }
