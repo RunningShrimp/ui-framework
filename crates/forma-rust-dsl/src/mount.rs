@@ -156,29 +156,37 @@ pub struct GestureCallbackRef {
     pub callback: Option<CallbackId>,
 }
 
+fn gesture_matches(gesture: &Gesture, outcome: &GestureOutcome) -> bool {
+    match gesture {
+        Gesture::Combine(_, children) => {
+            children.iter().any(|child| gesture_matches(child, outcome))
+        }
+        Gesture::Tap => matches!(outcome, GestureOutcome::Tap { .. }),
+        Gesture::DoubleTap { .. } => matches!(outcome, GestureOutcome::DoubleTap { .. }),
+        Gesture::LongPress { .. } => matches!(outcome, GestureOutcome::LongPress { .. }),
+        Gesture::Drag { .. } => matches!(outcome, GestureOutcome::Drag { .. }),
+        Gesture::Pinch => matches!(outcome, GestureOutcome::Pinch { .. }),
+        Gesture::Pan => matches!(outcome, GestureOutcome::Pan { .. }),
+        Gesture::EdgeSwipe { edge: expected, .. } => {
+            matches!(outcome, GestureOutcome::EdgeSwipe { edge, .. } if edge == expected)
+        }
+    }
+}
+
 impl GestureCallbackRef {
-    /// 判断该记录是否匹配给定手势识别结果。
+    /// 判断该记录是否匹配给定手势识别结果(支持递归匹配 `Gesture::Combine` 子手势)。
     #[must_use]
     pub fn matches(&self, outcome: &GestureOutcome) -> bool {
-        let (node, same_kind) = match outcome {
-            GestureOutcome::Tap { node, .. } => (*node, matches!(self.gesture, Gesture::Tap)),
-            GestureOutcome::DoubleTap { node, .. } => {
-                (*node, matches!(self.gesture, Gesture::DoubleTap { .. }))
-            }
-            GestureOutcome::LongPress { node, .. } => {
-                (*node, matches!(self.gesture, Gesture::LongPress { .. }))
-            }
-            GestureOutcome::Drag { node, .. } => {
-                (*node, matches!(self.gesture, Gesture::Drag { .. }))
-            }
-            GestureOutcome::Pinch { node, .. } => (*node, matches!(self.gesture, Gesture::Pinch)),
-            GestureOutcome::Pan { node, .. } => (*node, matches!(self.gesture, Gesture::Pan)),
-            GestureOutcome::EdgeSwipe { node, edge, .. } => (
-                *node,
-                matches!(self.gesture, Gesture::EdgeSwipe { edge: expected, .. } if expected == *edge),
-            ),
+        let node = match outcome {
+            GestureOutcome::Tap { node, .. }
+            | GestureOutcome::DoubleTap { node, .. }
+            | GestureOutcome::LongPress { node, .. }
+            | GestureOutcome::Drag { node, .. }
+            | GestureOutcome::Pinch { node, .. }
+            | GestureOutcome::Pan { node, .. }
+            | GestureOutcome::EdgeSwipe { node, .. } => *node,
         };
-        self.node == node && same_kind
+        self.node == node && gesture_matches(&self.gesture, outcome)
     }
 }
 

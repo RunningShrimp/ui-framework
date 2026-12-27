@@ -8,8 +8,9 @@
 use std::sync::Arc;
 
 use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, IconId, IconRegistry, MenuState,
-    OverlayState, PaintTokens, PartId, PartStyle, PartStyleDelegate, TabsState, VirtualWindowState,
+    BehaviorProbeMeta, ComponentMeta, ControlKind, ControlStyleDelegate, ControlVisualState,
+    IconId, IconRegistry, MenuState, OverlayState, PaintTokens, PartId, PartMeta, PartStyle,
+    PartStyleDelegate, PropKind, PropMeta, SlotMeta, TabsState, VirtualWindowState,
 };
 use forma_kernel::{
     ColorRole, NodeId, NodeStateKey, Rect, ResolvedTokenSet, Role, SceneItem, Stroke,
@@ -574,6 +575,253 @@ pub use text_code::{
     CodeView, InlineEditableText, MarkdownBlock, MarkdownView, ParsedInline, SyntaxLang,
     parse_inline_markdown, parse_markdown_blocks,
 };
+
+/// 复合控件与 `AutoForm` 自描述元数据表(`SPEC-V2-05-R5`)。
+///
+/// 仅使用 `forma_kernel::Role` 现存变体(`ComboBox`/`Grid`/`Dialog`/`TabList`/`Button`/`Generic`),
+/// 供 Workbench 属性面板、`llms-api.md` 与 `forma test --matrix-dlp` 共享单一真相源。
+pub const CORE_WIDGET_META: &[ComponentMeta] = &[
+    ComponentMeta {
+        id: "select",
+        tier: 2,
+        category: "Inputs",
+        role: Role::ComboBox,
+        summary: "Theme-aware dropdown selection control with Portal popup and controllable state.",
+        props: &[
+            PropMeta {
+                name: "open",
+                kind: PropKind::Bool,
+                default_repr: "false",
+                summary: "Controls whether the popup list is expanded.",
+            },
+            PropMeta {
+                name: "selected",
+                kind: PropKind::Int,
+                default_repr: "0",
+                summary: "Currently selected option index.",
+            },
+        ],
+        slots: &[
+            SlotMeta {
+                name: "leading",
+                required: false,
+                accepts: "Icon | View",
+            },
+            SlotMeta {
+                name: "empty",
+                required: false,
+                accepts: "View",
+            },
+        ],
+        parts: &[
+            PartMeta {
+                id: "trigger",
+                summary: "Interactive button opening the option popup.",
+            },
+            PartMeta {
+                id: "popup",
+                summary: "Portal-hosted dropdown list container.",
+            },
+        ],
+        probes: &[BehaviorProbeMeta {
+            id: "select-open-on-click",
+            trigger: "click:trigger",
+            expected_state: "expanded=true",
+        }],
+        snippet: "Select::new(\"Country\", [\"CN\", \"US\"], 0)",
+    },
+    ComponentMeta {
+        id: "data-table",
+        tier: 2,
+        category: "Data",
+        role: Role::Grid,
+        summary: "Structured grid table with sortable headers, row actions, and compact density.",
+        props: &[PropMeta {
+            name: "compact",
+            kind: PropKind::Bool,
+            default_repr: "false",
+            summary: "Switches row padding to dense layout.",
+        }],
+        slots: &[SlotMeta {
+            name: "empty",
+            required: false,
+            accepts: "View",
+        }],
+        parts: &[
+            PartMeta {
+                id: "header",
+                summary: "Column header row with optional sort controls.",
+            },
+            PartMeta {
+                id: "row",
+                summary: "Data row container.",
+            },
+        ],
+        probes: &[BehaviorProbeMeta {
+            id: "table-sort-column",
+            trigger: "click:sort:0",
+            expected_state: "sort_col=Some((0, _))",
+        }],
+        snippet: "DataTable::new(\"Users\", [\"Name\", \"Role\"], rows)",
+    },
+    ComponentMeta {
+        id: "modal-dialog",
+        tier: 2,
+        category: "Overlays",
+        role: Role::Dialog,
+        summary: "Portal modal dialog with scrim and keyboard focus trap restoring focus on Escape.",
+        props: &[PropMeta {
+            name: "open",
+            kind: PropKind::Bool,
+            default_repr: "true",
+            summary: "Controls dialog visibility in the overlay stack.",
+        }],
+        slots: &[SlotMeta {
+            name: "actions",
+            required: false,
+            accepts: "Button",
+        }],
+        parts: &[
+            PartMeta {
+                id: "root",
+                summary: "Dialog surface with trapped focus.",
+            },
+            PartMeta {
+                id: "header",
+                summary: "Title bar with close icon button.",
+            },
+        ],
+        probes: &[BehaviorProbeMeta {
+            id: "modal-esc-restores-focus",
+            trigger: "key:Escape",
+            expected_state: "focus_trap=none",
+        }],
+        snippet: "ModalDialog::new(\"Confirm\", \"Delete item?\").action(Button::new(\"OK\"))",
+    },
+    ComponentMeta {
+        id: "tabs",
+        tier: 2,
+        category: "Navigation",
+        role: Role::TabList,
+        summary: "Segmented tab bar supporting controlled Binding or NodeStateStore selection.",
+        props: &[PropMeta {
+            name: "selected",
+            kind: PropKind::Int,
+            default_repr: "0",
+            summary: "Active tab index.",
+        }],
+        slots: &[],
+        parts: &[PartMeta {
+            id: "item",
+            summary: "Individual tab trigger inside the tab list.",
+        }],
+        probes: &[BehaviorProbeMeta {
+            id: "tabs-select-second",
+            trigger: "click:tab-1",
+            expected_state: "selected=1",
+        }],
+        snippet: "Tabs::new(\"NavTabs\", [\"Overview\", \"Settings\"], &state)",
+    },
+    ComponentMeta {
+        id: "accordion",
+        tier: 2,
+        category: "Layout",
+        role: Role::Button,
+        summary: "Collapsible disclosure section with chevron indicator and controllable open state.",
+        props: &[PropMeta {
+            name: "expanded",
+            kind: PropKind::Bool,
+            default_repr: "false",
+            summary: "Controls whether body content is revealed.",
+        }],
+        slots: &[SlotMeta {
+            name: "body",
+            required: false,
+            accepts: "View",
+        }],
+        parts: &[
+            PartMeta {
+                id: "header",
+                summary: "Interactive toggle button containing title and chevron icon.",
+            },
+            PartMeta {
+                id: "body",
+                summary: "Collapsible content region.",
+            },
+        ],
+        probes: &[BehaviorProbeMeta {
+            id: "accordion-toggle",
+            trigger: "click:header",
+            expected_state: "expanded=toggled",
+        }],
+        snippet: "Accordion::new(\"Details\", false).push(Text::new(\"Body\"))",
+    },
+    ComponentMeta {
+        id: "card",
+        tier: 2,
+        category: "Layout",
+        role: Role::Generic,
+        summary: "Surface container with semantic border, radius, and optional header/footer slots.",
+        props: &[PropMeta {
+            name: "accent_border",
+            kind: PropKind::Bool,
+            default_repr: "false",
+            summary: "Highlights border using ColorRole::Accent.",
+        }],
+        slots: &[
+            SlotMeta {
+                name: "header",
+                required: false,
+                accepts: "View",
+            },
+            SlotMeta {
+                name: "footer",
+                required: false,
+                accepts: "View",
+            },
+        ],
+        parts: &[PartMeta {
+            id: "root",
+            summary: "Primary elevated surface container.",
+        }],
+        probes: &[BehaviorProbeMeta {
+            id: "card-mounts-surface",
+            trigger: "mount",
+            expected_state: "role=Generic",
+        }],
+        snippet: "Card::new(\"Summary\").push(Text::new(\"Body\"))",
+    },
+    ComponentMeta {
+        id: "auto-form",
+        tier: 2,
+        category: "Forms",
+        role: Role::Generic,
+        summary: "Schema-driven form renderer supporting all 13 FieldKind variants and FormController.",
+        props: &[PropMeta {
+            name: "submit_label",
+            kind: PropKind::String,
+            default_repr: "\"Submit\"",
+            summary: "Accessible label of the submit button.",
+        }],
+        slots: &[],
+        parts: &[
+            PartMeta {
+                id: "root",
+                summary: "Vertical form container binding schema fields.",
+            },
+            PartMeta {
+                id: "footer",
+                summary: "Submit action area respecting ActionIntent approval gates.",
+            },
+        ],
+        probes: &[BehaviorProbeMeta {
+            id: "auto-form-submit-validation",
+            trigger: "click:submit",
+            expected_state: "validated=true",
+        }],
+        snippet: "AutoForm::new(controller)",
+    },
+];
 
 #[cfg(test)]
 mod tests {

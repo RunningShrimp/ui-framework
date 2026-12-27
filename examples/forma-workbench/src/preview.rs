@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forma_design::dlp::{ButtonOrder, DefaultPack, HighContrastPack};
+use forma_design::dlp::{ButtonOrder, DefaultPack};
 use forma_design::primitives::TriggerIntent;
 use forma_design::{
     BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState, DlpRegistry,
@@ -20,9 +20,7 @@ use forma_render::CpuBackend;
 use forma_runtime::{EngineInput, FrameEngine};
 #[cfg(feature = "ts")]
 use forma_runtime_ts::TsRuntime;
-use forma_rust_dsl::mount::{
-    Mounted, bind, mount_with_style, sync_semantics, unmount, update_with_style,
-};
+use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::primitives::{CollectionView, Toggle};
 use forma_rust_dsl::view::{Align, Button, Checkbox, Element, Input, Justify, Radio, Text, View};
 use forma_rust_dsl::widgets::{
@@ -930,8 +928,7 @@ impl PreviewViewport {
                     self.ts_runtime = None;
                 }
                 let view = self.build_rust_story_view();
-                let style = self.effective_style_package()?;
-                let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+                let mounted = mount(&mut self.engine, None, &view)?;
                 sync_semantics(&mut self.engine, &mounted.semantics)?;
                 if let Some(first_btn) = mounted
                     .semantics
@@ -963,8 +960,7 @@ impl PreviewViewport {
                 #[cfg(not(feature = "ts"))]
                 {
                     let view = self.build_ts_disabled_view();
-                    let style = self.effective_style_package()?;
-                    let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+                    let mounted = mount(&mut self.engine, None, &view)?;
                     sync_semantics(&mut self.engine, &mounted.semantics)?;
                     self.mounted = Some(mounted);
                     self.bind_story_actions();
@@ -978,14 +974,11 @@ impl PreviewViewport {
         match self.active_case.frontend {
             FrontendKind::Rust => {
                 let view = self.build_rust_story_view();
-                let style = self.effective_style_package()?;
                 if let Some(mut mounted) = self.mounted.take() {
-                    let update_res =
-                        update_with_style(&mut self.engine, &mut mounted, &view, style.as_ref());
+                    let update_res = update(&mut self.engine, &mut mounted, &view);
                     if update_res.is_err() {
                         let _ = unmount(&mut self.engine, mounted);
-                        let remounted =
-                            mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+                        let remounted = mount(&mut self.engine, None, &view)?;
                         sync_semantics(&mut self.engine, &remounted.semantics)?;
                         self.mounted = Some(remounted);
                     } else {
@@ -993,7 +986,7 @@ impl PreviewViewport {
                         self.mounted = Some(mounted);
                     }
                 } else {
-                    let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+                    let mounted = mount(&mut self.engine, None, &view)?;
                     sync_semantics(&mut self.engine, &mounted.semantics)?;
                     self.mounted = Some(mounted);
                 }
@@ -1005,14 +998,10 @@ impl PreviewViewport {
                 #[cfg(not(feature = "ts"))]
                 {
                     let view = self.build_ts_disabled_view();
-                    let style = self.effective_style_package()?;
                     if let Some(mut mounted) = self.mounted.take() {
-                        if update_with_style(&mut self.engine, &mut mounted, &view, style.as_ref())
-                            .is_err()
-                        {
+                        if update(&mut self.engine, &mut mounted, &view).is_err() {
                             let _ = unmount(&mut self.engine, mounted);
-                            let remounted =
-                                mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+                            let remounted = mount(&mut self.engine, None, &view)?;
                             sync_semantics(&mut self.engine, &remounted.semantics)?;
                             self.mounted = Some(remounted);
                         } else {
@@ -1111,20 +1100,6 @@ impl PreviewViewport {
                     ),
             )
             .into()
-    }
-
-    fn effective_style_package(&self) -> Result<Arc<dyn StylePackage>, FormaError> {
-        if self.addons.theme == ThemeMode::HighContrast {
-            let hc = HighContrastPack;
-            let _ = hc;
-            if let Ok(pkg) = self.registry.resolve_style("dlp-high-contrast") {
-                return Ok(pkg);
-            }
-        }
-        match &self.brand {
-            BrandStrategy::CustomStyle(custom) => Ok(Arc::clone(custom)),
-            _ => resolve_host_style(&self.registry, &self.addons),
-        }
     }
 
     fn build_rust_story_view(&self) -> View {

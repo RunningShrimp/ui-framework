@@ -57,36 +57,41 @@ pub fn run_scaffold(cfg: &ScaffoldConfig) -> Result<String, CliError> {
         "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense = \"MIT OR Apache-2.0\"\n\n[dependencies]\nforma-kernel = {{ path = \"../crates/forma-kernel\" }}\nforma-layout = {{ path = \"../crates/forma-layout\" }}\nforma-rust-dsl = {{ path = \"../crates/forma-rust-dsl\" }}\n",
         cfg.name
     );
-    let main_rs = r#"//! Starter FormaUI application using `MountedApp` + headless `TestApp`.
+    let main_rs = r#"//! Starter FormaUI application using `ViewContext` + `MountedApp::mount` + `TestApp`.
 
 use forma_kernel::{ReactiveGraph, Role};
 use forma_layout::Size;
 use forma_rust_dsl::prelude::*;
 
-fn build_view(count: Binding<i32>) -> View {
-    let value = count.get().unwrap_or(0);
-    let mut root = Element::new(Role::Generic, "app-root");
-    root.width = Some(320.0);
-    root.height = Some(240.0);
-    root.children
-        .push(View::Text(Text::new(format!("Count: {value}"))));
-    root.children
-        .push(View::Button(Button::new("Increment").action("inc")));
-    View::Element(root)
+fn build_view(cx: &ViewContext, count: Binding<i32>) -> Result<View, FormaError> {
+    let value = count.get()?;
+    let inc = count.clone();
+    let on_inc = Modifier::new().on_click(cx, move || {
+        let _ = inc.update(|v| *v += 1);
+    });
+    Ok(column(
+        12.0,
+        (
+            title("FormaUI Starter"),
+            text(format!("Count: {value}")),
+            button("Increment", on_inc),
+        ),
+    ))
 }
 
 fn main() -> Result<(), FormaError> {
     let graph = ReactiveGraph::new();
-    let scope = Scope::new(&graph);
-    let count = scope.signal(0_i32)?;
-    let view_count = count.clone();
-    let mut app = MountedApp::new(Size { width: 320.0, height: 240.0 }, graph, move || {
-        build_view(view_count.clone())
-    })?;
-    let inc = count.clone();
-    app.on_action("inc", move || {
-        let _ = inc.update(|v| *v += 1);
+    let cx = ViewContext::new(graph);
+    let count = cx.signal(0_i32)?;
+    let engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 240.0,
     });
+    let view_cx = cx.clone();
+    let view_count = count.clone();
+    let mut app = MountedApp::mount(engine, cx, move || {
+        build_view(&view_cx, view_count.clone())
+    })?;
     let _ = app.tick(&[])?;
     Ok(())
 }
@@ -98,11 +103,19 @@ mod tests {
     #[test]
     fn increment_button_updates_counter() {
         let graph = ReactiveGraph::new();
-        let scope = Scope::new(&graph);
-        let count = scope.signal(0_i32).expect("signal");
+        let cx = ViewContext::new(graph.clone());
+        let count = cx.signal(0_i32).expect("signal");
         let view_count = count.clone();
         let mut app = TestApp::new(Size { width: 320.0, height: 240.0 }, graph, move || {
-            build_view(view_count.clone())
+            let value = view_count.get().unwrap_or(0);
+            let mut root = Element::new(Role::Generic, "app-root");
+            root.width = Some(320.0);
+            root.height = Some(240.0);
+            root.children
+                .push(View::Text(Text::new(format!("Count: {value}"))));
+            root.children
+                .push(View::Button(Button::new("Increment").action("inc")));
+            View::Element(root)
         })
         .expect("mount");
         let inc = count.clone();

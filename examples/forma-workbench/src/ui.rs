@@ -15,9 +15,7 @@ use std::rc::Rc;
 
 use forma_design::dlp::{ButtonOrder, FocusKind};
 use forma_design::primitives::TriggerIntent;
-use forma_design::{
-    DlpRegistry, Platform, SafeAreaInsets, StylePackage, TabsState, WindowDecoration,
-};
+use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
     AccessibilityTree, ColorRole, FocusRingSpec, FormaError, ImageBuffer, ImageFit, Key,
     ListenerId, NodeId, Paint, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, Stroke,
@@ -26,9 +24,7 @@ use forma_kernel::{
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
 use forma_runtime::{EngineInput, FrameEngine};
-use forma_rust_dsl::mount::{
-    Mounted, bind, mount_with_style, sync_semantics, unmount, update_with_style,
-};
+use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
     Badge, BadgeTone, Card, Chip, CodeView, Divider, SearchInput, Tabs, TreeNode, TreeView,
@@ -146,7 +142,6 @@ impl ShellPalette {
 /// and the persistent isolated `PreviewViewport`.
 pub struct WorkbenchApp {
     catalog: DefaultCatalog,
-    registry: DlpRegistry,
     shell_graph: ReactiveGraph,
     shell_engine: FrameEngine,
     shell_mounted: Mounted,
@@ -236,10 +231,6 @@ impl WorkbenchApp {
     ) -> Result<Self, FormaError> {
         let w = width.max(320);
         let h = height.max(320);
-        let mut registry = DlpRegistry::with_builtins();
-        if let Ok(spec) = crate::addons::load_sunset_dtcg_pack() {
-            registry.register_style(std::sync::Arc::new(spec));
-        }
         let preview = PreviewViewport::new(initial, addons)?;
         let shell_graph = ReactiveGraph::new();
         let mut shell_engine = FrameEngine::new(Size {
@@ -268,14 +259,12 @@ impl WorkbenchApp {
         let palette = ShellPalette::from_preview(&preview);
         apply_shell_theme(&mut shell_engine, &preview, &palette);
         let view = build_shell_view(&ctx, &palette);
-        let style = resolve_shell_style(&registry, &preview)?;
-        let shell_mounted = mount_with_style(&mut shell_engine, None, &view, style.as_ref())?;
+        let shell_mounted = mount(&mut shell_engine, None, &view)?;
         sync_semantics(&mut shell_engine, &shell_mounted.semantics)?;
         let _ = shell_engine.tick(&shell_graph, shell_mounted.root)?;
 
         let mut app = Self {
             catalog,
-            registry,
             shell_graph,
             shell_engine,
             shell_mounted,
@@ -1050,7 +1039,6 @@ impl WorkbenchApp {
         self.clear_shell_listeners();
         let palette = ShellPalette::from_preview(&self.preview);
         apply_shell_theme(&mut self.shell_engine, &self.preview, &palette);
-        let style = resolve_shell_style(&self.registry, &self.preview)?;
 
         let ctx = ShellRenderCtx {
             catalog: &self.catalog,
@@ -1066,17 +1054,10 @@ impl WorkbenchApp {
             height: self.height,
         };
         let view = build_shell_view(&ctx, &palette);
-        if update_with_style(
-            &mut self.shell_engine,
-            &mut self.shell_mounted,
-            &view,
-            style.as_ref(),
-        )
-        .is_err()
-        {
+        if update(&mut self.shell_engine, &mut self.shell_mounted, &view).is_err() {
             let old = std::mem::replace(
                 &mut self.shell_mounted,
-                mount_with_style(&mut self.shell_engine, None, &view, style.as_ref())?,
+                mount(&mut self.shell_engine, None, &view)?,
             );
             let _ = unmount(&mut self.shell_engine, old);
         }
@@ -1105,30 +1086,6 @@ struct ShellRenderCtx<'a> {
 
 fn point_in_rect(p: Point<f32>, r: Rect) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
-}
-
-fn resolve_shell_style(
-    registry: &DlpRegistry,
-    preview: &PreviewViewport,
-) -> Result<std::sync::Arc<dyn StylePackage>, FormaError> {
-    let addons = preview.addons();
-    if addons.theme == ThemeMode::HighContrast
-        && let Ok(pkg) = registry.resolve_style("dlp-high-contrast")
-    {
-        return Ok(pkg);
-    }
-    if addons.brand == BrandMode::CustomStyle {
-        return Ok(std::sync::Arc::new(crate::addons::CyberpunkWorkbenchStyle));
-    }
-    if addons.brand == BrandMode::DtcgJson
-        && let Ok(pkg) = registry.resolve_style("dlp-sunset-dtcg")
-    {
-        return Ok(pkg);
-    }
-    let id = addons.platform_dlp_id();
-    registry
-        .resolve_style(id)
-        .or_else(|_| registry.resolve_style("dlp-default"))
 }
 
 fn apply_shell_theme(engine: &mut FrameEngine, preview: &PreviewViewport, palette: &ShellPalette) {

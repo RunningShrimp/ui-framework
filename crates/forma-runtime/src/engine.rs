@@ -1892,6 +1892,17 @@ impl FrameEngine {
         self.input.arena.remove_node(node);
     }
 
+    fn resolve_gesture_target(&self, hit: Option<NodeId>) -> Option<NodeId> {
+        let mut cur = hit;
+        while let Some(node) = cur {
+            if self.input.arena.has_bindings(node) {
+                return Some(node);
+            }
+            cur = self.scene.tree.parent(node).ok().flatten();
+        }
+        hit
+    }
+
     /// 喂入多指针事件到统一手势竞技场(支持双指 `Pinch` / `Pan` 等)。
     pub fn feed_pointer_event(
         &mut self,
@@ -1904,6 +1915,7 @@ impl FrameEngine {
             Some(root) => self.hit_test_scrolled(root, at)?,
             None => None,
         };
+        let gesture_target = self.resolve_gesture_target(hit);
         let threshold = self.current_drag_threshold();
         self.input
             .arena
@@ -1911,7 +1923,7 @@ impl FrameEngine {
         let (outcomes, _suppress) = self.input.arena.feed_pointer(
             pointer_id,
             event_type,
-            hit,
+            gesture_target,
             at,
             now_ns,
             threshold,
@@ -3457,10 +3469,11 @@ impl FrameEngine {
                                 }
                             }
                             self.input.captured_target = hit;
+                            let gesture_target = self.resolve_gesture_target(hit);
                             let (outcomes, _) = self.input.arena.feed_pointer(
                                 0,
                                 EventType::PointerDown,
-                                hit,
+                                gesture_target,
                                 input.at,
                                 self.clock.now_ns(),
                                 drag_threshold,
@@ -3492,10 +3505,11 @@ impl FrameEngine {
                             let locked = self.input.arena.captured_pointer_target(0);
                             let was_dragging_before =
                                 self.input.arena.active_drag_delta().is_some();
+                            let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
                             let (outcomes, suppress) = self.input.arena.feed_pointer(
                                 0,
                                 EventType::PointerUp,
-                                hit,
+                                up_target,
                                 input.at,
                                 self.clock.now_ns(),
                                 drag_threshold,

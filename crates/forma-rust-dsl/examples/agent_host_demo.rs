@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         height: 320.0,
     });
     let graph = ReactiveGraph::new();
-    let cx = Scope::new(&graph);
+    let cx = ViewContext::new(graph.clone());
     let count = cx.signal(0u32)?;
 
     let view = View::Element(
@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Rc::new(RefCell::new(move |_payload: &PayloadValue| {
                 if name == "increment" {
                     let next = count_in.get().unwrap_or(0) + 1;
-                    count_in.set(next)?;
+                    count_in.set(next);
                     Ok(PayloadValue::Num(f64::from(next)))
                 } else {
                     Ok(PayloadValue::Null)

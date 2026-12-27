@@ -272,6 +272,12 @@ impl GestureArena {
         self.viewport_h = height.max(0.0);
     }
 
+    /// 判断节点是否登记了至少一个手势绑定。
+    #[must_use]
+    pub fn has_bindings(&self, node: NodeId) -> bool {
+        self.bindings.get(&node).is_some_and(|v| !v.is_empty())
+    }
+
     /// 为节点登记一个手势绑定。
     pub fn register(&mut self, node: NodeId, binding: GestureBinding) {
         self.bindings.entry(node).or_default().push(binding);

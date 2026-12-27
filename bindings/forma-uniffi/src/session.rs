@@ -18,7 +18,7 @@ use forma_render::{CpuBackend, encode_png};
 use forma_runtime::{EngineInput, FrameEngine, UiCommandExecutor, decode_batch};
 use forma_rust_dsl::{
     Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify, Mounted, Radio, Text,
-    View, bind, mount_with_style, sync_mounted, unmount, update_with_style,
+    View, bind, mount, sync_mounted, unmount, update,
 };
 use serde_json::json;
 
@@ -359,17 +359,34 @@ impl ActorState {
             self.engine.remove_listener(lid);
         }
         let style = self.registry.resolve_style(&self.active_dlp_id)?;
+        let (color_scheme, tier) = match self.theme_mode {
+            FfiThemeMode::Dark => (ColorScheme::Dark, forma_design::MaterialTier::Full),
+            FfiThemeMode::Light => (ColorScheme::Light, forma_design::MaterialTier::Full),
+            FfiThemeMode::HighContrast => {
+                (ColorScheme::Light, forma_design::MaterialTier::HighContrast)
+            }
+        };
+        let resolved = resolve_tokens_from(&style.tokens_for(color_scheme), tier);
+        self.engine.set_resolved_tokens(resolved);
+        let focus = style.focus_style();
+        self.engine
+            .set_focus_ring_spec(forma_kernel::FocusRingSpec {
+                kind: focus.kind,
+                width: f32::from(focus.width),
+                offset: f32::from(focus.offset),
+                color: focus.color,
+            });
         let reuse = self.mounted.is_some() && self.mounted_root_kind == Some(root.kind);
         if reuse {
             if let Some(ref mut existing) = self.mounted {
-                update_with_style(&mut self.engine, existing, &view, style.as_ref())?;
+                update(&mut self.engine, existing, &view)?;
                 sync_mounted(&mut self.engine, existing)?;
             }
         } else {
             if let Some(old) = self.mounted.take() {
                 unmount(&mut self.engine, old)?;
             }
-            let mounted = mount_with_style(&mut self.engine, None, &view, style.as_ref())?;
+            let mounted = mount(&mut self.engine, None, &view)?;
             sync_mounted(&mut self.engine, &mounted)?;
             self.mounted = Some(mounted);
             self.mounted_root_kind = Some(root.kind);

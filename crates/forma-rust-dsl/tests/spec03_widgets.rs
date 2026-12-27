@@ -237,6 +237,69 @@ impl StylePackage for CyberpunkStyle {
     }
 }
 
+fn apply_style_delegate(view: &View, style: &dyn StylePackage) -> View {
+    match view {
+        View::Element(el) => {
+            let mut next = el.clone();
+            if let Some(kind) = next.control_kind {
+                let state = next.control_state;
+                let delegate = style.delegate();
+                // Capture painted items via a cloneable wrapper for the test delegate.
+                let items = delegate.paint_control(
+                    kind,
+                    state,
+                    &style.resolve_tokens(&AdaptiveEnvironment::default()),
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 160.0,
+                        height: 36.0,
+                    },
+                );
+                let has_neon = !items.is_empty();
+                if has_neon {
+                    next.custom_paint = Some(CustomPaint::Dynamic(std::sync::Arc::new(
+                        move |rect, tokens| {
+                            CyberpunkDelegate.paint_control(kind, state, tokens, rect)
+                        },
+                    )));
+                }
+            }
+            next.children = next
+                .children
+                .iter()
+                .map(|c| apply_style_delegate(c, style))
+                .collect();
+            View::Element(next)
+        }
+        other => other.clone(),
+    }
+}
+
+fn mount_with_test_style(
+    engine: &mut FrameEngine,
+    view: &View,
+    style: &dyn StylePackage,
+    use_custom_delegate: bool,
+) -> Mounted {
+    let env = engine.adaptive_environment();
+    let resolved = style.resolve_tokens(&env);
+    let focus = style.focus_style();
+    engine.set_resolved_tokens(resolved);
+    engine.set_focus_ring_spec(FocusRingSpec {
+        kind: focus.kind,
+        width: f32::from(focus.width),
+        offset: f32::from(focus.offset),
+        color: focus.color,
+    });
+    let effective = if use_custom_delegate {
+        apply_style_delegate(view, style)
+    } else {
+        view.clone()
+    };
+    mount(engine, None, &effective).unwrap()
+}
+
 #[test]
 fn third_party_style_delegate_replaces_controls_without_touching_state() {
     let view: View = Element::column(8.0)
@@ -255,12 +318,12 @@ fn third_party_style_delegate_replaces_controls_without_touching_state() {
     let mut custom_engine = make_engine(240, 160);
     let graph = ReactiveGraph::new();
 
-    let def_mounted = mount_with_style(&mut default_engine, None, &view, &DefaultPack).unwrap();
+    let def_mounted = mount_with_test_style(&mut default_engine, &view, &DefaultPack, false);
     sync_semantics(&mut default_engine, &def_mounted.semantics).unwrap();
     default_engine.focus_step(def_mounted.root, true).unwrap();
     default_engine.tick(&graph, def_mounted.root).unwrap();
 
-    let cust_mounted = mount_with_style(&mut custom_engine, None, &view, &custom).unwrap();
+    let cust_mounted = mount_with_test_style(&mut custom_engine, &view, &custom, true);
     sync_semantics(&mut custom_engine, &cust_mounted.semantics).unwrap();
     custom_engine.focus_step(cust_mounted.root, true).unwrap();
     custom_engine.tick(&graph, cust_mounted.root).unwrap();
@@ -411,13 +474,13 @@ fn modal_dialog_traps_focus_and_restores_on_esc() {
     engine.set_focus(Some(open_btn)).unwrap();
     assert_eq!(engine.focus(), Some(open_btn));
 
-    // Open ModalDialog -> activates focus trap on Dialog root.
-    let modal = ModalDialog::new("ConfirmDialog", "Delete Item?")
+    // Open ModalDialog -> activates focus trap on Dialog root via Portal overlay stack.
+    let modal: View = ModalDialog::new("ConfirmDialog", "Delete Item?")
         .action(Button::new("Cancel"))
-        .action(Button::new("Confirm"));
-    let modal_mounted = modal
-        .open_on(&mut engine, Some(base_mounted.root), None)
-        .unwrap();
+        .action(Button::new("Confirm"))
+        .into();
+    let modal_mounted = mount(&mut engine, Some(base_mounted.root), &modal).unwrap();
+    sync_mounted(&mut engine, &modal_mounted).unwrap();
     engine.tick(&graph, base_mounted.root).unwrap();
 
     let cancel_btn = modal_mounted

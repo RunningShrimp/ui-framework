@@ -1683,3 +1683,179 @@ fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
         }
     }
 }
+
+#[test]
+fn core_widget_meta_covers_compound_widgets_and_auto_form() {
+    use forma_rust_dsl::widgets::CORE_WIDGET_META;
+
+    let expected = [
+        ("select", Role::ComboBox),
+        ("data-table", Role::Grid),
+        ("modal-dialog", Role::Dialog),
+        ("tabs", Role::TabList),
+        ("accordion", Role::Button),
+        ("card", Role::Generic),
+        ("auto-form", Role::Generic),
+    ];
+    assert_eq!(CORE_WIDGET_META.len(), expected.len());
+    for (id, role) in expected {
+        let meta = CORE_WIDGET_META
+            .iter()
+            .find(|m| m.id == id)
+            .unwrap_or_else(|| panic!("missing CORE_WIDGET_META entry `{id}`"));
+        assert_eq!(meta.role, role, "role mismatch for `{id}`");
+        assert!(
+            !meta.summary.is_empty(),
+            "empty summary for CORE_WIDGET_META `{id}`"
+        );
+        assert!(
+            !meta.snippet.is_empty(),
+            "empty snippet for CORE_WIDGET_META `{id}`"
+        );
+        assert!(
+            !meta.probes.is_empty(),
+            "empty probes for CORE_WIDGET_META `{id}`"
+        );
+    }
+}
+
+#[test]
+fn mounted_app_dispatches_gesture_outcomes_and_keeps_ei08_fallbacks() {
+    use forma_kernel::CommandId;
+    use forma_runtime::{
+        DOUBLE_TAP_WINDOW_NS, Gesture, GestureA11yFallback, GestureBinding, GestureCombinator,
+        LONG_PRESS_DURATION_NS,
+    };
+    use forma_rust_dsl::{ViewContext, active_drag_for_action};
+
+    let graph = ReactiveGraph::new();
+    let cx = ViewContext::new(graph);
+    let double_tap_hits = Arc::new(AtomicUsize::new(0));
+    let hits_in = Arc::clone(&double_tap_hits);
+    let cmd = CommandId::from_name("test.gesture.double_tap");
+    cx.on_command(cmd, move || {
+        hits_in.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let engine = test_engine();
+    let mut app = MountedApp::mount(engine, cx, move || {
+        let binding = GestureBinding {
+            gesture: Gesture::Combine(
+                GestureCombinator::Exclusive,
+                vec![
+                    Gesture::DoubleTap {
+                        window_ns: DOUBLE_TAP_WINDOW_NS,
+                    },
+                    Gesture::LongPress {
+                        duration_ns: LONG_PRESS_DURATION_NS,
+                    },
+                ],
+            ),
+            fallback: Some(GestureA11yFallback {
+                action_name: "inspect".into(),
+                shortcut_hint: Some("Enter".into()),
+            }),
+        };
+        let target = Element::new(Role::Button, "GestureTarget")
+            .width(120.0)
+            .height(48.0)
+            .gesture(binding, Some(cmd), None);
+        let split = SplitPane::new(
+            "WorkspaceSplit",
+            200.0,
+            Text::new("Left"),
+            Text::new("Right"),
+        )
+        .handle_action("split");
+        Ok(Element::column(8.0)
+            .width(800.0)
+            .height(400.0)
+            .push(target)
+            .push(split)
+            .into())
+    })
+    .unwrap();
+
+    // EI-08: every registered gesture must expose an accessibility fallback.
+    assert!(
+        app.engine().gestures_missing_a11y_fallback().is_empty(),
+        "expected no gestures missing EI-08 fallback, got {:?}",
+        app.engine().gestures_missing_a11y_fallback()
+    );
+
+    // Trigger DoubleTap on GestureTarget (two taps within DOUBLE_TAP_WINDOW_NS).
+    let target_node = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.name == "GestureTarget")
+        .expect("GestureTarget")
+        .node;
+    let target_rect = app.engine().world_rect(target_node).expect("target rect");
+    let target_center = Point {
+        x: target_rect.x + target_rect.width * 0.5,
+        y: target_rect.y + target_rect.height * 0.5,
+    };
+    let mut double_tap_inputs = Vec::with_capacity(4);
+    double_tap_inputs.extend_from_slice(&click_at(target_center));
+    double_tap_inputs.extend_from_slice(&click_at(target_center));
+    app.tick(&double_tap_inputs).unwrap();
+    assert_eq!(
+        double_tap_hits.load(Ordering::SeqCst),
+        1,
+        "DoubleTap inside Gesture::Combine(Exclusive, ...) must dispatch its command callback"
+    );
+
+    // Trigger active drag on SplitPane handle and confirm active_drag_for_action reports delta.
+    let sash_node = app
+        .mounted()
+        .actions
+        .iter()
+        .find(|a| a.name == "split:drag")
+        .expect("split:drag handle action")
+        .node;
+    let sash_rect = app.engine().world_rect(sash_node).expect("sash rect");
+    let sash_start = Point {
+        x: sash_rect.x + sash_rect.width * 0.5,
+        y: sash_rect.y + sash_rect.height * 0.5,
+    };
+    let sash_moved = Point {
+        x: sash_start.x + 24.0,
+        y: sash_start.y,
+    };
+    app.tick(&[
+        EngineInput {
+            event_type: EventType::PointerDown,
+            source: InputSource::Human,
+            at: sash_start,
+            delta: 0.0,
+            key: None,
+            shift: false,
+        },
+        EngineInput {
+            event_type: EventType::PointerMove,
+            source: InputSource::Human,
+            at: sash_moved,
+            delta: 0.0,
+            key: None,
+            shift: false,
+        },
+    ])
+    .unwrap();
+    let drag_delta = active_drag_for_action(app.engine(), app.mounted(), "split:drag")
+        .expect("expected active drag delta for split:drag");
+    assert!(
+        drag_delta.x > 10.0,
+        "expected positive horizontal drag delta, got {drag_delta:?}"
+    );
+    app.tick(&[EngineInput {
+        event_type: EventType::PointerUp,
+        source: InputSource::Human,
+        at: sash_moved,
+        delta: 0.0,
+        key: None,
+        shift: false,
+    }])
+    .unwrap();
+    assert!(active_drag_for_action(app.engine(), app.mounted(), "split:drag").is_none());
+}
