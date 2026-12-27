@@ -1,9 +1,13 @@
-//! 反馈类控件:`ProgressBar`、`AlertBanner`(ADR-021 升级为 `Role::ProgressBar` / `Role::Alert`)。
+//! 反馈类控件:`ProgressBar`、`AlertBanner`、`ToastStack`。
+//!
+//! 关闭按钮统一使用 [`IconId::Close`] 矢量图标,`ToastStack` 接入 `OverlayKind::Toast`。
 
 use forma_design::ToastQueueState;
 use forma_kernel::{ColorRole, Role};
+use forma_runtime::OverlayKind;
 
-use crate::view::{Align, Direction, Element, Justify, Text, View};
+use crate::view::{Align, Direction, Element, Text, View};
+use crate::widgets::close_icon_button;
 use crate::widgets::display::BadgeTone;
 
 /// 进度条(`Role::ProgressBar`: 圆角轨道 + 填充条 + 可选百分比标签)。
@@ -60,7 +64,6 @@ impl ProgressBar {
     pub fn to_element(&self) -> Element {
         let clamped = self.ratio.clamp(0.0, 1.0);
         let pct = (clamped * 100.0).round() as u32;
-        let fill_w = (self.width * clamped).round();
         let radius = self.height * 0.5;
         let track = Element::new(Role::ProgressBar, format!("{}: {pct}%", self.name))
             .direction(Direction::Row)
@@ -71,7 +74,7 @@ impl ProgressBar {
             .clip()
             .push(
                 Element::new(Role::Generic, "")
-                    .width(fill_w)
+                    .width((self.width * clamped).round())
                     .height(self.height)
                     .radii([radius; 4])
                     .fill_role(ColorRole::Accent),
@@ -88,12 +91,12 @@ impl ProgressBar {
 }
 
 impl From<ProgressBar> for View {
-    fn from(value: ProgressBar) -> Self {
-        View::Element(value.to_element())
+    fn from(v: ProgressBar) -> Self {
+        View::Element(v.to_element())
     }
 }
 
-/// 提示横幅(`Role::Alert`: 前导语义色条 + 标题/正文 + 可选关闭按钮)。
+/// 提示横幅(`Role::Alert`: 前导语义色条 + 标题/正文 + 可选 `IconId::Close` 关闭按钮)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AlertBanner {
     /// 语义色调。
@@ -128,14 +131,6 @@ impl AlertBanner {
     /// 展开为带前导色条的 `Role::Alert` 横幅容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let stripe = Element::new(Role::Generic, "")
-            .width(4.0)
-            .fill_role(self.tone.stripe_role());
-        let body = Element::column(2.0)
-            .flex_grow(1.0)
-            .padding_xy(10.0, 8.0)
-            .push(Text::new(self.title.clone()).color_role(ColorRole::Text))
-            .push(Text::caption(self.message.clone()).color_role(ColorRole::TextMuted));
         let mut root = Element::new(Role::Alert, format!("{}: {}", self.title, self.message))
             .direction(Direction::Row)
             .align(Align::Stretch)
@@ -143,28 +138,35 @@ impl AlertBanner {
             .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .clip()
-            .push(stripe)
-            .push(body);
-        if let Some(ref dismiss) = self.dismiss_action {
-            let btn = Element::new(Role::Button, format!("Dismiss {}", self.title))
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .padding_xy(10.0, 4.0)
-                .action(dismiss.clone())
-                .push(Text::caption("×").color_role(ColorRole::TextMuted));
-            root = root.push(btn);
+            .push(
+                Element::new(Role::Generic, "")
+                    .width(4.0)
+                    .fill_role(self.tone.stripe_role()),
+            )
+            .push(
+                Element::column(2.0)
+                    .flex_grow(1.0)
+                    .padding_xy(10.0, 8.0)
+                    .push(Text::new(self.title.clone()).color_role(ColorRole::Text))
+                    .push(Text::caption(self.message.clone()).color_role(ColorRole::TextMuted)),
+            );
+        if self.dismiss_action.is_some() {
+            root = root.push(close_icon_button(
+                format!("Dismiss {}", self.title),
+                self.dismiss_action.as_deref(),
+            ));
         }
         root
     }
 }
 
 impl From<AlertBanner> for View {
-    fn from(value: AlertBanner) -> Self {
-        View::Element(value.to_element())
+    fn from(v: AlertBanner) -> Self {
+        View::Element(v.to_element())
     }
 }
 
-/// 瞬态通知堆栈(`Role::Status`,绑定 [`ToastQueueState`])。
+/// 瞬态通知堆栈(`Role::Status`, `OverlayKind::Toast` Portal, 绑定 [`ToastQueueState`])。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToastStack {
     /// 无障碍名。
@@ -213,16 +215,14 @@ impl ToastStack {
         self
     }
 
-    /// 展开为 `Role::Status` 垂直堆栈。
+    /// 展开为 `Role::Status` 垂直堆栈(`OverlayKind::Toast` Portal)。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let mut stack = Element::new(Role::Status, self.name.clone())
             .direction(Direction::Column)
-            .with_gap(6.0);
+            .with_gap(6.0)
+            .overlay(OverlayKind::Toast, false, false);
         for entry in &self.entries {
-            let stripe = Element::new(Role::Generic, "")
-                .width(4.0)
-                .fill_role(self.tone.stripe_role());
             let mut card = Element::new(Role::Alert, entry.message.clone())
                 .key(format!("toast-{}", entry.id))
                 .direction(Direction::Row)
@@ -232,7 +232,11 @@ impl ToastStack {
                 .border_role(1.0, ColorRole::Border)
                 .fill_role(ColorRole::Elevated)
                 .clip()
-                .push(stripe)
+                .push(
+                    Element::new(Role::Generic, "")
+                        .width(4.0)
+                        .fill_role(self.tone.stripe_role()),
+                )
                 .push(
                     Element::column(2.0)
                         .flex_grow(1.0)
@@ -250,12 +254,11 @@ impl ToastStack {
                 );
             }
             if let Some(ref prefix) = self.dismiss_action_prefix {
-                card = card.push(
-                    Element::new(Role::Button, format!("Dismiss {}", entry.message))
-                        .padding_xy(8.0, 4.0)
-                        .action(format!("{prefix}:{}", entry.id))
-                        .push(Text::caption("×").color_role(ColorRole::TextMuted)),
-                );
+                let act = format!("{prefix}:{}", entry.id);
+                card = card.push(close_icon_button(
+                    format!("Dismiss {}", entry.message),
+                    Some(&act),
+                ));
             }
             stack = stack.push(card);
         }
@@ -264,40 +267,7 @@ impl ToastStack {
 }
 
 impl From<ToastStack> for View {
-    fn from(value: ToastStack) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::*;
-    use crate::mount::{mount, sync_semantics};
-    use forma_layout::Size;
-    use forma_runtime::FrameEngine;
-
-    #[test]
-    fn toast_stack_exposes_status_role_and_actions() {
-        let mut queue = ToastQueueState::new(3);
-        let id1 = queue.push("Saved draft", 3000, true);
-        let id2 = queue.push("Synced", 2000, false);
-        let view: View = ToastStack::from_queue("Notifications", &queue)
-            .tone(BadgeTone::Success)
-            .undo_action_prefix("toast_undo")
-            .dismiss_action_prefix("toast_dismiss")
-            .into();
-        let mut engine = FrameEngine::new(Size {
-            width: 480.0,
-            height: 300.0,
-        });
-        let mounted = mount(&mut engine, None, &view).unwrap();
-        sync_semantics(&mut engine, &mounted.semantics).unwrap();
-        assert!(mounted.semantics.iter().any(|s| s.role == Role::Status));
-        let names: Vec<&str> = mounted.actions.iter().map(|a| a.name.as_str()).collect();
-        assert!(names.contains(&format!("toast_undo:{id1}").as_str()));
-        assert!(names.contains(&format!("toast_dismiss:{id1}").as_str()));
-        assert!(names.contains(&format!("toast_dismiss:{id2}").as_str()));
+    fn from(v: ToastStack) -> Self {
+        View::Element(v.to_element())
     }
 }

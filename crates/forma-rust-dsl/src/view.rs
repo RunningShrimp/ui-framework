@@ -241,6 +241,17 @@ pub fn radio(label: impl Into<String>, checked: bool, modifier: Modifier) -> Vie
     )
 }
 
+/// 声明式非受控复合控件的 `NodeStateStore` 持久化元数据。
+#[derive(Clone, Debug)]
+pub(crate) enum LocalStateSpec {
+    /// 非受控 `Tabs`: 持久化 [`forma_design::TabsState`]。
+    Tabs { count: usize, default_index: usize },
+    /// 非受控 `Accordion`: 持久化 [`forma_design::OverlayState`] 与延迟展开体。
+    Accordion { default_open: bool, body: Vec<View> },
+    /// 非受控菜单: 持久化 [`forma_design::MenuState`]。
+    Menu { count: usize, default_open: bool },
+}
+
 /// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct OverlaySpec {
@@ -516,6 +527,8 @@ pub struct Element {
     pub surface: Option<forma_design::SurfaceRole>,
     /// 声明式浮层规格(挂载/更新后由 `sync_overlays` 同步至 `FrameEngine::overlay_stack`)。
     pub overlay: Option<OverlaySpec>,
+    /// 非受控复合控件的 `NodeStateStore` 持久化规格。
+    pub(crate) local_state: Option<LocalStateSpec>,
     /// 行动名(可点击容器注册 `ActionRef`,子文本点击经冒泡到达)。
     pub action: Option<String>,
     /// 子视图。
@@ -563,6 +576,7 @@ impl Element {
             overflow_hidden: false,
             surface: None,
             overlay: None,
+            local_state: None,
             action: None,
             children: Vec::new(),
         }

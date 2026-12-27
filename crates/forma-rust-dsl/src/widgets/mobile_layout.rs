@@ -357,17 +357,16 @@ impl SwipeActionRow {
         );
         if self.swipe_open {
             for (label, tone, action) in &self.actions {
-                let (bg, fg, bg_role, fg_role) = tone.palette();
+                let (bg_role, fg_role) = tone.color_roles();
                 let mut pill = Element::new(Role::Button, format!("{label} {}", self.name))
                     .height(36.0)
                     .padding_xy(12.0, 6.0)
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([8.0; 4])
-                    .fill(bg)
                     .fill_role(bg_role)
                     .action(action.clone())
-                    .push(Text::caption(label.clone()).color(fg).color_role(fg_role));
+                    .push(Text::caption(label.clone()).color_role(fg_role));
                 if *tone == BadgeTone::Danger {
                     pill = pill.destructive();
                 }

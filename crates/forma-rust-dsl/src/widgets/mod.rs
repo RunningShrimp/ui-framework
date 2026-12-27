@@ -1,19 +1,47 @@
-//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2):模块化拆分后的核心控件目录。
+//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2 / `ADR-024`):模块化核心控件目录。
 //!
-//! 涵盖:`bars`、`charts`、`charts_extra`、`display`、`feedback`、`input`、`log_viewer`、`media_input`、`mobile_layout`、`mobile_nav`、`navigation`、`menus`、`overlay`、`command_palette`、`data`、`calendar`、`layout`、`text_code`、`markdown`。
-//! 所有既有公有符号均在本模块统一重导出,保持 100% 向后兼容。
+//! Batch 1 已合并 `display_extra`→`display`、`command_palette`→`menus`、`sheets`→`overlay`、`responsive`→`layout`。
+//! 所有既有公有符号均在本模块统一重导出,保持向后兼容。
 
 use std::sync::Arc;
 
 use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, IconId, IconRegistry, PaintTokens,
-    PartId, PartStyle, PartStyleDelegate,
+    ControlKind, ControlStyleDelegate, ControlVisualState, IconId, IconRegistry, MenuState,
+    OverlayState, PaintTokens, PartId, PartStyle, PartStyleDelegate, TabsState,
 };
-use forma_kernel::{ColorRole, NodeId, Path, Rect, ResolvedTokenSet, Role, SceneItem, Stroke};
+use forma_kernel::{
+    ColorRole, NodeId, NodeStateKey, Path, Rect, ResolvedTokenSet, Role, SceneItem, Stroke,
+};
 use forma_runtime::{ColorSpecV2, CustomPaint, Modifier, ModifierOp, OverlayKind};
 
 use crate::context::Binding;
-use crate::view::{EdgeInsets, Element, OverlaySpec, View};
+use crate::view::{Align, EdgeInsets, Element, Justify, OverlaySpec, View};
+
+/// 非受控 `Tabs` 在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
+pub static TABS_STATE_KEY: NodeStateKey<TabsState> = NodeStateKey::new("forma.widget.tabs");
+/// 非受控 `Accordion` 在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
+pub static ACCORDION_STATE_KEY: NodeStateKey<OverlayState> =
+    NodeStateKey::new("forma.widget.accordion");
+/// 非受控菜单在 `NodeStateStore` 中的类型化状态键(`SPEC-V2-03` §4.2)。
+pub static MENU_STATE_KEY: NodeStateKey<MenuState> = NodeStateKey::new("forma.widget.menu");
+
+/// 共享关闭图标按钮(`IconId::Close`, 替代 Unicode `"×"` 字符避免缺失字形豆腐块)。
+pub(crate) fn close_icon_button(label: impl Into<String>, action: Option<&str>) -> Element {
+    let mut btn = Element::new(Role::Button, label)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .padding_xy(8.0, 4.0)
+        .radii([6.0; 4])
+        .push(
+            Icon::new(IconId::Close)
+                .size(14.0)
+                .color_role(ColorRole::TextMuted),
+        );
+    if let Some(act) = action {
+        btn = btn.action(act);
+    }
+    btn
+}
 
 /// 双态受控/非受控状态绑定(`SPEC-V2-03` §4.2)。
 #[derive(Clone)]
@@ -197,8 +225,6 @@ pub(crate) fn adapt_paint_hook(
     }))
 }
 
-// 供 `merge_part_style` 使用,随 Wave 11C Tasks 5-6 接入复合控件。
-#[allow(dead_code)]
 fn apply_part_style(mut el: Element, style: PartStyle) -> Element {
     if let Some(fill) = style.fill {
         el.fill_role = Some(fill);
@@ -247,11 +273,32 @@ fn apply_part_style(mut el: Element, style: PartStyle) -> Element {
     el
 }
 
+const NEUTRAL_TOKENS: ResolvedTokenSet =
+    ResolvedTokenSet::from_colors([[0; 4]; forma_kernel::COLOR_ROLE_COUNT]);
+
+/// 便捷包装: 使用 `DefaultStyleDelegate` 合并子部件样式覆写,保留语义 `Role` 与非空名。
+#[must_use]
+pub(crate) fn merge_default_part(
+    base: Element,
+    control: ControlKind,
+    part: PartId,
+    state: ControlVisualState,
+    override_spec: Option<&PartOverride>,
+) -> Element {
+    merge_part_style(
+        base,
+        &forma_design::DefaultStyleDelegate::default(),
+        control,
+        part,
+        state,
+        &NEUTRAL_TOKENS,
+        override_spec,
+    )
+}
+
 /// 按固定顺序合并子部件外观覆写(`SPEC-V2-03` §10 item 3):
 /// `delegate.resolve_part` → `PartOverride::Style` → `PartOverride::Modifier` / `Delegate`,
 /// 并始终保留原有 `Role` 与非空 `AccessibleName`。
-// 供 Wave 11C Tasks 5-6 复合控件消费。
-#[allow(dead_code)]
 #[must_use]
 pub(crate) fn merge_part_style(
     base: Element,
@@ -433,10 +480,8 @@ pub mod bars;
 pub mod calendar;
 pub mod charts;
 pub mod charts_extra;
-pub mod command_palette;
 pub mod data;
 pub mod display;
-pub mod display_extra;
 pub mod feedback;
 pub mod forms;
 pub mod input;
@@ -451,36 +496,36 @@ pub mod mobile_nav;
 pub mod navigation;
 pub mod overlay;
 pub mod pickers;
-pub mod responsive;
-pub mod sheets;
 pub mod text_code;
 
 pub use bars::{DockTab, DockTabs, StatusBar, ToolBar, ToolBarItem};
 pub use calendar::{CalendarEvent, CalendarView};
 pub use charts::{BarChart, LineChart, LineSeries, RealtimeSparkline, Sparkline};
 pub use charts_extra::{DonutChart, DonutSegment, Gauge, LevelMeter, WaveformView};
-pub use command_palette::{CommandItem, CommandPalette};
 pub use data::{DataTable, TreeNode, TreeView};
-pub use display::{Badge, BadgeTone, Card, Chip, Divider};
-pub use display_extra::{Avatar, AvatarGroup, EmptyState, Skeleton, SkeletonShape, StatusDot};
+pub use display::{
+    Avatar, AvatarGroup, Badge, BadgeTone, Card, Chip, Divider, EmptyState, Skeleton,
+    SkeletonShape, StatusDot,
+};
 pub use feedback::{AlertBanner, ProgressBar, ToastStack};
 pub use forms::{Combobox, FormField, NumberInput, OtpInput};
 pub use input::{ColorPicker, SearchInput, Slider};
 pub use input_advanced::{FileUploadDropzone, FilterBar, Rating, ShortcutRecorder, TagInput};
-pub use layout::{Accordion, SplitPane};
+pub use layout::{Accordion, AdaptiveShell, ContainerQueryBox, ResponsiveGrid, SplitPane};
 pub use log_viewer::{LogEntry, LogLevel, LogViewer};
 pub use markdown::{
     MarkdownBlock, MarkdownView, ParsedInline, parse_inline_markdown, parse_markdown_blocks,
 };
 pub use media_input::SeekBar;
-pub use menus::{ContextMenu, MenuBar, MenuEntry};
+pub use menus::{CommandItem, CommandPalette, ContextMenu, MenuBar, MenuEntry};
 pub use mobile_layout::{Carousel, FloatingActionButton, ListTile, PullToRefresh, SwipeActionRow};
 pub use mobile_nav::{BottomNavItem, BottomNavigationBar, NavigationHeader};
 pub use navigation::{Breadcrumb, Pagination, SegmentedControl, Stepper, Tabs};
-pub use overlay::{ConfirmPopover, ModalDialog, Popover, Select, Tooltip};
+pub use overlay::{
+    BottomSheet, ConfirmPopover, Drawer, DrawerSide, ModalDialog, Popover, Select, SheetDetent,
+    Tooltip,
+};
 pub use pickers::{DatePicker, RangeSlider};
-pub use responsive::{AdaptiveShell, ContainerQueryBox, ResponsiveGrid};
-pub use sheets::{BottomSheet, Drawer, DrawerSide, SheetDetent};
 pub use text_code::{CodeView, InlineEditableText, SyntaxLang};
 
 #[cfg(test)]

@@ -16,11 +16,23 @@ use forma_layout::{Point, Size};
 use forma_runtime::{EngineInput, FrameEngine, TickReport, UiEventV2};
 
 use crate::context::ViewContext;
-use crate::mount::{Mounted, bind, mount, sync_mounted, update};
+use crate::mount::{LocalStateBinding, Mounted, bind, mount, sync_mounted, update};
 use crate::view::View;
 
 type ActionCallback = Rc<RefCell<dyn FnMut()>>;
 type ViewBuilder = Box<dyn FnMut() -> Result<View, FormaError>>;
+
+#[derive(Copy, Clone, Debug)]
+enum LocalStateEvent {
+    SelectTab {
+        owner: NodeId,
+        count: usize,
+        index: usize,
+    },
+    ToggleAccordion {
+        owner: NodeId,
+    },
+}
 
 /// 精简响应式应用宿主:自动驱动挂载、增量更新、动作去重、手势分发与 `tick`。
 pub struct MountedApp {
@@ -30,6 +42,7 @@ pub struct MountedApp {
     mounted: Mounted,
     bound_listeners: Vec<ListenerId>,
     fired_log: Rc<RefCell<Vec<String>>>,
+    local_state_log: Rc<RefCell<Vec<LocalStateEvent>>>,
     last_fired: Vec<String>,
     handlers: BTreeMap<String, ActionCallback>,
     build: ViewBuilder,
@@ -53,7 +66,8 @@ impl MountedApp {
         let mounted = mount(&mut engine, None, &initial_view)?;
         sync_mounted(&mut engine, &mounted)?;
         let fired_log = Rc::new(RefCell::new(Vec::new()));
-        let bound_listeners = bind_actions(&mut engine, &mounted, &fired_log)?;
+        let local_state_log = Rc::new(RefCell::new(Vec::new()));
+        let bound_listeners = bind_actions(&mut engine, &mounted, &fired_log, &local_state_log)?;
         let graph = cx.graph();
         let _ = engine.tick(&graph, mounted.root)?;
         Ok(Self {
@@ -63,6 +77,7 @@ impl MountedApp {
             mounted,
             bound_listeners,
             fired_log,
+            local_state_log,
             last_fired: Vec::new(),
             handlers: BTreeMap::new(),
             build: Box::new(build),
@@ -108,7 +123,12 @@ impl MountedApp {
         let next_view = (self.build)()?;
         update(&mut self.engine, &mut self.mounted, &next_view)?;
         sync_mounted(&mut self.engine, &self.mounted)?;
-        self.bound_listeners = bind_actions(&mut self.engine, &self.mounted, &self.fired_log)?;
+        self.bound_listeners = bind_actions(
+            &mut self.engine,
+            &self.mounted,
+            &self.fired_log,
+            &self.local_state_log,
+        )?;
         Ok(())
     }
 
@@ -150,6 +170,40 @@ impl MountedApp {
                     dirty |= self.cx.invoke_command(cmd_id);
                 }
                 UiEventV2::Drag { .. } | UiEventV2::OverlayClosed(_) => {}
+            }
+        }
+
+        let local_events = std::mem::take(&mut *self.local_state_log.borrow_mut());
+        for ev in local_events {
+            match ev {
+                LocalStateEvent::SelectTab {
+                    owner,
+                    count,
+                    index,
+                } => {
+                    if let Ok(st) = self.engine.state_store_mut().get_or_insert_with(
+                        owner,
+                        &crate::widgets::TABS_STATE_KEY,
+                        || forma_design::TabsState::new(count),
+                    ) {
+                        st.select(index);
+                        dirty = true;
+                    }
+                }
+                LocalStateEvent::ToggleAccordion { owner } => {
+                    if let Ok(st) = self.engine.state_store_mut().get_or_insert_with(
+                        owner,
+                        &crate::widgets::ACCORDION_STATE_KEY,
+                        forma_design::OverlayState::new,
+                    ) {
+                        if st.is_open() {
+                            st.dismiss();
+                        } else {
+                            st.open();
+                        }
+                        dirty = true;
+                    }
+                }
             }
         }
 
@@ -217,14 +271,45 @@ fn bind_actions(
     engine: &mut FrameEngine,
     mounted: &Mounted,
     fired_log: &Rc<RefCell<Vec<String>>>,
+    local_state_log: &Rc<RefCell<Vec<LocalStateEvent>>>,
 ) -> Result<Vec<ListenerId>, FormaError> {
-    let mut ids = Vec::with_capacity(mounted.actions.len());
+    let mut ids = Vec::with_capacity(mounted.actions.len() + mounted.local_state_bindings.len());
     for action in &mounted.actions {
         let log = Rc::clone(fired_log);
         let name = action.name.clone();
         let lid = bind(engine, action, move || {
             log.borrow_mut().push(name.clone());
         })?;
+        ids.push(lid);
+    }
+    for &binding in &mounted.local_state_bindings {
+        let log = Rc::clone(local_state_log);
+        let (node, event) = match binding {
+            LocalStateBinding::TabItem {
+                node,
+                owner,
+                count,
+                index,
+            } => (
+                node,
+                LocalStateEvent::SelectTab {
+                    owner,
+                    count,
+                    index,
+                },
+            ),
+            LocalStateBinding::AccordionHeader { node, owner } => {
+                (node, LocalStateEvent::ToggleAccordion { owner })
+            }
+        };
+        let lid = engine.add_listener(
+            node,
+            EventType::Click,
+            forma_kernel::EventPhase::Bubble,
+            move |_| {
+                log.borrow_mut().push(event);
+            },
+        )?;
         ids.push(lid);
     }
     Ok(ids)

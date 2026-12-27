@@ -24,7 +24,8 @@ use forma_runtime::{
 };
 
 use crate::view::{
-    Align, Direction, Element, Justify, OverlaySpec, Text, TextKind, View, fallback_resolved_tokens,
+    Align, Direction, EdgeInsets, Element, Justify, LocalStateSpec, OverlaySpec, Text, TextKind,
+    View, fallback_resolved_tokens,
 };
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
@@ -174,6 +175,21 @@ impl GestureCallbackRef {
     }
 }
 
+/// 非受控复合控件的交互节点绑定(供 `MountedApp` 写入 `NodeStateStore`)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LocalStateBinding {
+    TabItem {
+        node: NodeId,
+        owner: NodeId,
+        count: usize,
+        index: usize,
+    },
+    AccordionHeader {
+        node: NodeId,
+        owner: NodeId,
+    },
+}
+
 /// 挂载结果(保留视图快照与 [`UiCommandExecutorV2`] 供增量更新/原子卸载/事件排空)。
 pub struct Mounted {
     /// 挂载出的子树根。
@@ -188,6 +204,7 @@ pub struct Mounted {
     pub overlays: Vec<(NodeId, OverlaySpec)>,
     /// 直接注册的手势回调表(完整保留无障碍退路语义)。
     pub gesture_callbacks: Vec<GestureCallbackRef>,
+    pub(crate) local_state_bindings: Vec<LocalStateBinding>,
     view: View,
     executor: UiCommandExecutorV2,
     cmd_root: CommandNodeId,
@@ -275,6 +292,7 @@ pub fn mount(
         agent_actions: finalized.agent_actions,
         overlays: finalized.overlays,
         gesture_callbacks: finalized.gesture_callbacks,
+        local_state_bindings: finalized.local_state_bindings,
         view: view.clone(),
         executor,
         cmd_root,
@@ -294,13 +312,20 @@ pub fn update(
     if engine.resolved_tokens().is_none() {
         engine.set_resolved_tokens(fallback_resolved_tokens());
     }
+    let resolved_view = resolve_view_states(
+        engine,
+        &mounted.executor,
+        &mounted.view,
+        view,
+        mounted.cmd_root,
+    );
     let mut ctx = EmitCtx::default();
     let mut draft = MountDraft::new(engine, &mut mounted.next_cmd_id);
     draft.emit_diff_view(
         engine,
         &mounted.executor,
         &mounted.view,
-        view,
+        &resolved_view,
         mounted.cmd_root,
         FillBinding::None,
         &mut ctx,
@@ -322,10 +347,11 @@ pub fn update(
     mounted.agent_actions = finalized.agent_actions;
     mounted.overlays = finalized.overlays;
     mounted.gesture_callbacks = finalized.gesture_callbacks;
+    mounted.local_state_bindings = finalized.local_state_bindings;
     mounted.node_keys = finalized.node_keys;
     mounted.ax_relations = finalized.ax_relations;
     mounted.tracked_count = finalized.tracked_count;
-    mounted.view = view.clone();
+    mounted.view = resolved_view;
     Ok(())
 }
 
@@ -363,6 +389,7 @@ struct FinalizedCtx {
     agent_actions: Vec<AgentActionRef>,
     overlays: Vec<(NodeId, OverlaySpec)>,
     gesture_callbacks: Vec<GestureCallbackRef>,
+    local_state_bindings: Vec<LocalStateBinding>,
     node_keys: BTreeMap<NodeId, String>,
     ax_relations: Vec<(CommandNodeId, AxRelation)>,
     tracked_count: usize,
@@ -399,6 +426,200 @@ struct EmitCtx {
     duplicate_element_keys: BTreeSet<String>,
     ax_relations: Vec<(CommandNodeId, AxRelation, String)>,
     node_keys: Vec<(CommandNodeId, Option<String>)>,
+    local_states: Vec<(CommandNodeId, LocalStateSpec)>,
+    local_state_triggers: Vec<LocalStateTrigger>,
+}
+
+enum LocalStateTrigger {
+    TabItem {
+        id: CommandNodeId,
+        owner: CommandNodeId,
+        count: usize,
+        index: usize,
+    },
+    AccordionHeader {
+        id: CommandNodeId,
+        owner: CommandNodeId,
+    },
+}
+
+fn resolve_view_states(
+    engine: &FrameEngine,
+    executor: &UiCommandExecutorV2,
+    old_view: &View,
+    new_view: &View,
+    cmd_id: CommandNodeId,
+) -> View {
+    match (old_view, new_view) {
+        (View::Element(old_el), View::Element(new_el)) => {
+            let mut el = new_el.clone();
+            if let (Some(node), Some(spec)) = (executor.node_id(cmd_id), &new_el.local_state) {
+                match spec {
+                    LocalStateSpec::Tabs { count, .. } => {
+                        if let Some(st) = engine
+                            .state_store()
+                            .get(node, &crate::widgets::TABS_STATE_KEY)
+                        {
+                            let sel = st.selected().min(count.saturating_sub(1));
+                            apply_tabs_selected(&mut el, sel);
+                        }
+                    }
+                    LocalStateSpec::Accordion { body, .. } => {
+                        if let Some(st) = engine
+                            .state_store()
+                            .get(node, &crate::widgets::ACCORDION_STATE_KEY)
+                        {
+                            apply_accordion_open(&mut el, st.is_open(), body);
+                        }
+                    }
+                    LocalStateSpec::Menu { .. } => {}
+                }
+            }
+            if let Some(node) = executor.node_id(cmd_id)
+                && let Ok(child_nodes) = engine.tree().children(node)
+            {
+                let child_ids: Vec<CommandNodeId> = child_nodes
+                    .iter()
+                    .filter_map(|&n| executor.command_id_of(n))
+                    .collect();
+                let limit = old_el
+                    .children
+                    .len()
+                    .min(el.children.len())
+                    .min(child_ids.len());
+                for (i, &child_cmd_id) in child_ids.iter().enumerate().take(limit) {
+                    if same_kind(&old_el.children[i], &el.children[i]) {
+                        el.children[i] = resolve_view_states(
+                            engine,
+                            executor,
+                            &old_el.children[i],
+                            &el.children[i],
+                            child_cmd_id,
+                        );
+                    }
+                }
+            }
+            View::Element(el)
+        }
+        _ => new_view.clone(),
+    }
+}
+
+fn apply_tabs_selected(bar: &mut Element, selected: usize) {
+    for child in &mut bar.children {
+        if let View::Element(tab) = child
+            && tab.role == Role::Tab
+            && let Some(idx) = tab
+                .key
+                .as_deref()
+                .and_then(|k| k.strip_prefix("tab-"))
+                .and_then(|s| s.parse::<usize>().ok())
+        {
+            let active = idx == selected;
+            if active {
+                tab.states = tab.states.union(AxStates::SELECTED);
+            } else {
+                tab.states = tab.states.minus(AxStates::SELECTED);
+            }
+            let kind = forma_design::ControlKind::Tab { selected: active };
+            tab.control_kind = Some(kind);
+            let state = tab.control_state;
+            tab.custom_paint = Some(CustomPaint::Dynamic(std::sync::Arc::new(
+                move |rect, resolved| {
+                    use forma_design::ControlStyleDelegate;
+                    forma_design::DefaultStyleDelegate::default()
+                        .paint_control(kind, state, resolved, rect)
+                },
+            )));
+            for inner in &mut tab.children {
+                if let View::Text(text) = inner {
+                    text.color_role = Some(if active {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Text
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn apply_accordion_open(root: &mut Element, open: bool, body: &[View]) {
+    if let Some(View::Element(header)) = root.children.first_mut() {
+        header.states = if open {
+            header.states.union(AxStates::EXPANDED)
+        } else {
+            header.states.minus(AxStates::EXPANDED)
+        };
+        if let Some(View::Element(icon)) = header.children.first_mut()
+            && icon.width == Some(14.0)
+            && icon.height == Some(14.0)
+        {
+            let icon_id = if open {
+                forma_design::IconId::ChevronDown
+            } else {
+                forma_design::IconId::ChevronRight
+            };
+            icon.custom_paint = Some(
+                crate::widgets::Icon::new(icon_id)
+                    .size(14.0)
+                    .color_role(ColorRole::TextMuted)
+                    .to_element()
+                    .custom_paint
+                    .unwrap_or_else(|| CustomPaint::Static(Vec::new())),
+            );
+        }
+    }
+    root.children.truncate(1);
+    if open {
+        root.children
+            .push(crate::widgets::Divider::horizontal().into());
+        let mut body_col = Element::column(6.0).padding_insets(EdgeInsets::all(12.0));
+        for child in body {
+            body_col = body_col.push(child.clone());
+        }
+        root.children.push(View::Element(body_col));
+    }
+}
+
+fn record_local_state_trigger(
+    parent: &Element,
+    owner: CommandNodeId,
+    child_pos: usize,
+    child: &View,
+    child_id: CommandNodeId,
+    ctx: &mut EmitCtx,
+) {
+    let Some(spec) = &parent.local_state else {
+        return;
+    };
+    match spec {
+        LocalStateSpec::Tabs { count, .. } => {
+            if let View::Element(tab) = child
+                && tab.role == Role::Tab
+                && let Some(index) = tab
+                    .key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("tab-"))
+                    .and_then(|s| s.parse::<usize>().ok())
+            {
+                ctx.local_state_triggers.push(LocalStateTrigger::TabItem {
+                    id: child_id,
+                    owner,
+                    count: *count,
+                    index,
+                });
+            }
+        }
+        LocalStateSpec::Accordion { .. } if child_pos == 0 => {
+            ctx.local_state_triggers
+                .push(LocalStateTrigger::AccordionHeader {
+                    id: child_id,
+                    owner,
+                });
+        }
+        _ => {}
+    }
 }
 
 fn validate_ax_relations(ctx: &EmitCtx) -> Result<(), FormaError> {
@@ -598,12 +819,97 @@ fn apply_post_batch(
         }
     }
 
+    // 初始化非受控复合控件的 `NodeStateStore` 状态机,并解析交互触发节点。
+    for (cmd_id, spec) in ctx.local_states {
+        let Some(node) = executor.node_id(cmd_id) else {
+            continue;
+        };
+        match spec {
+            LocalStateSpec::Tabs {
+                count,
+                default_index,
+            } => {
+                let _ = engine.state_store_mut().get_or_insert_with(
+                    node,
+                    &crate::widgets::TABS_STATE_KEY,
+                    || {
+                        let mut st = forma_design::TabsState::new(count);
+                        let _ = st.select(default_index);
+                        st
+                    },
+                );
+            }
+            LocalStateSpec::Accordion { default_open, .. } => {
+                let _ = engine.state_store_mut().get_or_insert_with(
+                    node,
+                    &crate::widgets::ACCORDION_STATE_KEY,
+                    || {
+                        let mut st = forma_design::OverlayState::new();
+                        if default_open {
+                            st.open();
+                        }
+                        st
+                    },
+                );
+            }
+            LocalStateSpec::Menu {
+                count,
+                default_open,
+            } => {
+                let _ = engine.state_store_mut().get_or_insert_with(
+                    node,
+                    &crate::widgets::MENU_STATE_KEY,
+                    || {
+                        let mut st = forma_design::MenuState::new(count);
+                        if default_open {
+                            st.open();
+                        }
+                        st
+                    },
+                );
+            }
+        }
+    }
+    let mut local_state_bindings = Vec::with_capacity(ctx.local_state_triggers.len());
+    for trigger in ctx.local_state_triggers {
+        match trigger {
+            LocalStateTrigger::TabItem {
+                id,
+                owner,
+                count,
+                index,
+            } => {
+                if let (Some(node), Some(owner_node)) =
+                    (executor.node_id(id), executor.node_id(owner))
+                {
+                    local_state_bindings.push(LocalStateBinding::TabItem {
+                        node,
+                        owner: owner_node,
+                        count,
+                        index,
+                    });
+                }
+            }
+            LocalStateTrigger::AccordionHeader { id, owner } => {
+                if let (Some(node), Some(owner_node)) =
+                    (executor.node_id(id), executor.node_id(owner))
+                {
+                    local_state_bindings.push(LocalStateBinding::AccordionHeader {
+                        node,
+                        owner: owner_node,
+                    });
+                }
+            }
+        }
+    }
+
     Ok(FinalizedCtx {
         semantics,
         actions,
         agent_actions,
         overlays,
         gesture_callbacks,
+        local_state_bindings,
         node_keys,
         ax_relations: new_ax_relations,
         tracked_count,
@@ -825,12 +1131,22 @@ impl<'a> MountDraft<'a> {
         ctx.node_keys.push((id, element.key.clone()));
         let next_backdrop = self.emit_element_patch(id, element, backdrop, override_shrink, ctx);
         ctx.push_element(id, element);
+        if let Some(ref spec) = element.local_state {
+            ctx.local_states.push((id, spec.clone()));
+        }
         if let Some(name) = &element.action {
             ctx.actions.push((name.clone(), id));
         }
         let child_shrink = pin_children.then_some(0.0);
-        for child in &element.children {
-            self.emit_mount_view_with_shrink(Some(id), child, next_backdrop, child_shrink, ctx)?;
+        for (idx, child) in element.children.iter().enumerate() {
+            let child_id = self.emit_mount_view_with_shrink(
+                Some(id),
+                child,
+                next_backdrop,
+                child_shrink,
+                ctx,
+            )?;
+            record_local_state_trigger(element, id, idx, child, child_id, ctx);
         }
         Ok(id)
     }
@@ -1238,6 +1554,9 @@ impl<'a> MountDraft<'a> {
         let next_backdrop =
             self.emit_element_patch(id, new_element, backdrop, override_shrink, ctx);
         ctx.push_element(id, new_element);
+        if let Some(ref spec) = new_element.local_state {
+            ctx.local_states.push((id, spec.clone()));
+        }
         if let Some(name) = &new_element.action {
             ctx.actions.push((name.clone(), id));
         }
@@ -1287,6 +1606,14 @@ impl<'a> MountDraft<'a> {
                 child_shrink,
                 ctx,
             )?;
+            record_local_state_trigger(
+                new_element,
+                id,
+                index,
+                &new_element.children[index],
+                child_id,
+                ctx,
+            );
         }
         for &stale_id in &old_child_ids[prefix..] {
             self.commands

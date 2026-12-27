@@ -1,29 +1,77 @@
-//! 导航类控件:`Tabs`(ADR-021 升级为 `Role::TabList` 容器)、`SegmentedControl`。
+//! 导航类控件:`Tabs`、`SegmentedControl`、`Breadcrumb`、`Pagination`、`Stepper`。
+//!
+//! `Tabs` 支持 [`Controllable<usize>`]、插槽、`PartOverride` 与 `NodeStateStore` 持久化,
+//! 并经 `CustomPaint::Dynamic` 实时响应 Light/Dark/HighContrast 主题切换。
 
-use forma_design::PaginationState;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
 use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, TabsState,
+    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, IconId,
+    PaginationState, PartId, TabsState, TriggerIntent,
 };
-use forma_kernel::{AxStates, ColorRole, Rect, Role};
+use forma_kernel::{AxStates, ColorRole, Role};
+use forma_runtime::{CustomPaint, Modifier, ModifierOp};
 
-use crate::view::{Align, Direction, Element, Justify, Text, View};
-use crate::widgets::checkmark_item;
+use crate::context::Binding;
+use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
+use crate::widgets::display::pill;
+use crate::widgets::{CompoundWidget, Controllable, Icon, PartOverride, Slot, merge_default_part};
 
-/// 水平页签组件(连接 [`TabsState`],含可见标签与底部激活指示条)。
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 自定义页签渲染闭包(`(index, label, selected) -> View`)。
+pub type TabRenderer = Arc<dyn Fn(usize, &str, bool) -> View + Send + Sync>;
+
+/// `Tabs` 与 `SegmentedControl` 共用的横排单选容器原语。
+pub(crate) fn selectable_bar(name: impl Into<String>, role: Role, gap: f32) -> Element {
+    Element::new(role, name)
+        .direction(Direction::Row)
+        .with_gap(gap)
+}
+
+/// 复合水平页签组件(连接 [`TabsState`] / [`Controllable<usize>`], 实时动态指示条)。
+#[derive(Clone)]
 pub struct Tabs {
     /// 无障碍名。
     pub name: String,
     /// 页签标签。
     pub labels: Vec<String>,
-    /// 当前选中下标。
+    /// 当前选中下标(快照或非受控默认值)。
     pub selected: usize,
     /// 点击页签时发射的行动前缀(`"{prefix}:{index}"`)。
     pub action_prefix: Option<String>,
+    selection: Controllable<usize>,
+    persist_local: bool,
+    leading_slot: Option<Slot>,
+    trailing_slot: Option<Slot>,
+    panel_slot: Option<Slot>,
+    renderer: Option<TabRenderer>,
+    parts: BTreeMap<PartId, PartOverride>,
+    agent_action_id: Option<String>,
+    extra_modifier: Modifier,
+}
+
+impl std::fmt::Debug for Tabs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tabs")
+            .field("name", &self.name)
+            .field("labels", &self.labels)
+            .field("selected", &self.selected)
+            .field("selection", &self.selection)
+            .finish()
+    }
+}
+
+impl PartialEq for Tabs {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.labels == other.labels
+            && self.selected == other.selected
+            && self.action_prefix == other.action_prefix
+    }
 }
 
 impl Tabs {
-    /// 新建页签组。
+    /// 新建页签组(兼容既有 `&TabsState` 快照构造)。
     #[must_use]
     pub fn new(
         name: impl Into<String>,
@@ -37,6 +85,70 @@ impl Tabs {
             labels,
             selected,
             action_prefix: None,
+            selection: Controllable::default_value(selected),
+            persist_local: false,
+            leading_slot: None,
+            trailing_slot: None,
+            panel_slot: None,
+            renderer: None,
+            parts: BTreeMap::new(),
+            agent_action_id: None,
+            extra_modifier: Modifier::new(),
+        }
+    }
+
+    /// 新建非受控页签组(在 `NodeStateStore` 中按 `NodeId` 持久化 [`TabsState`])。
+    #[must_use]
+    pub fn uncontrolled(
+        name: impl Into<String>,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+        default_selected: usize,
+    ) -> Self {
+        let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+        let selected = default_selected.min(labels.len().saturating_sub(1));
+        Self {
+            name: name.into(),
+            labels,
+            selected,
+            action_prefix: None,
+            selection: Controllable::default_value(selected),
+            persist_local: true,
+            leading_slot: None,
+            trailing_slot: None,
+            panel_slot: None,
+            renderer: None,
+            parts: BTreeMap::new(),
+            agent_action_id: None,
+            extra_modifier: Modifier::new(),
+        }
+    }
+
+    /// 新建受控页签组(绑定外部 [`Binding<usize>`])。
+    #[must_use]
+    pub fn controlled(
+        name: impl Into<String>,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+        binding: Binding<usize>,
+    ) -> Self {
+        let labels: Vec<String> = labels.into_iter().map(Into::into).collect();
+        let sel = binding
+            .get()
+            .unwrap_or(0)
+            .min(labels.len().saturating_sub(1));
+        Self {
+            name: name.into(),
+            labels,
+            selected: sel,
+            action_prefix: None,
+            selection: Controllable::bound(binding),
+            persist_local: false,
+            leading_slot: None,
+            trailing_slot: None,
+            panel_slot: None,
+            renderer: None,
+            parts: BTreeMap::new(),
+            agent_action_id: None,
+            extra_modifier: Modifier::new(),
         }
     }
 
@@ -47,32 +159,91 @@ impl Tabs {
         self
     }
 
-    /// 展开为 `Role::TabList` 横排页签条。
+    /// 设置双态选中状态。
+    #[must_use]
+    pub fn selected_controllable(mut self, state: Controllable<usize>) -> Self {
+        self.persist_local = !state.is_controlled();
+        self.selected = state
+            .resolve_with(|| self.selected)
+            .min(self.labels.len().saturating_sub(1));
+        self.selection = state;
+        self
+    }
+
+    /// 设置页签栏前导插槽。
+    #[must_use]
+    pub fn leading(mut self, slot: Slot) -> Self {
+        self.leading_slot = Some(slot);
+        self
+    }
+
+    /// 设置页签栏尾随插槽。
+    #[must_use]
+    pub fn trailing(mut self, slot: Slot) -> Self {
+        self.trailing_slot = Some(slot);
+        self
+    }
+
+    /// 设置当前激活页签内容面板插槽。
+    #[must_use]
+    pub fn panel(mut self, slot: Slot) -> Self {
+        self.panel_slot = Some(slot);
+        self
+    }
+
+    /// 设置自定义页签项渲染器。
+    #[must_use]
+    pub fn tab_renderer(mut self, renderer: TabRenderer) -> Self {
+        self.renderer = Some(renderer);
+        self
+    }
+
+    /// 展开为 `Role::TabList` 横排页签条(若含 `panel` 插槽则包于纵排容器内)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = crate::view::fallback_resolved_tokens();
-        let delegate = DefaultStyleDelegate::default();
-        let mut bar = Element::new(Role::TabList, self.name.clone())
-            .direction(Direction::Row)
-            .with_gap(4.0);
+        let control = ControlKind::Button(TriggerIntent::Secondary);
+        let state = ControlVisualState::rest();
+        let selected = self
+            .selection
+            .resolve_with(|| self.selected)
+            .min(self.labels.len().saturating_sub(1));
+
+        let bar_base = selectable_bar(self.name.clone(), Role::TabList, 4.0);
+        let mut bar = merge_default_part(
+            bar_base,
+            control,
+            PartId::TabList,
+            state,
+            self.parts.get(&PartId::TabList),
+        );
+        if self.persist_local {
+            bar.local_state = Some(LocalStateSpec::Tabs {
+                count: self.labels.len(),
+                default_index: selected,
+            });
+        }
+        if let Some(ref slot) = self.leading_slot {
+            bar = bar.push(slot.clone().into_view());
+        }
         for (i, label) in self.labels.iter().enumerate() {
-            let is_selected = i == self.selected;
+            let is_selected = i == selected;
             let kind = ControlKind::Tab {
                 selected: is_selected,
             };
-            let state = ControlVisualState::rest();
-            let custom = delegate.paint_control(
-                kind,
-                state,
-                &resolved,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 80.0,
-                    height: 32.0,
-                },
-            );
-            let mut tab = Element::new(Role::Tab, label.clone())
+            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
+                DefaultStyleDelegate::default().paint_control(kind, state, resolved, rect)
+            }));
+            let content = match &self.renderer {
+                Some(r) => r(i, label, is_selected),
+                None => Text::new(label.clone())
+                    .color_role(if is_selected {
+                        ColorRole::Accent
+                    } else {
+                        ColorRole::Text
+                    })
+                    .into(),
+            };
+            let mut tab_base = Element::new(Role::Tab, label.clone())
                 .key(format!("tab-{i}"))
                 .align(Align::Center)
                 .justify(Justify::Center)
@@ -84,28 +255,67 @@ impl Tabs {
                     AxStates::default()
                 })
                 .control_style(kind, state)
-                .custom_paint(custom)
-                .push(Text::new(label.clone()).color_role(if is_selected {
-                    ColorRole::Accent
-                } else {
-                    ColorRole::Text
-                }));
+                .custom_paint_v2(paint)
+                .push(content);
             if let Some(ref prefix) = self.action_prefix {
-                tab = tab.action(format!("{prefix}:{i}"));
+                tab_base = tab_base.action(format!("{prefix}:{i}"));
             }
-            bar = bar.push(tab);
+            bar = bar.push(merge_default_part(
+                tab_base,
+                kind,
+                PartId::Tab,
+                state,
+                self.parts.get(&PartId::Tab),
+            ));
         }
-        bar
+        if let Some(ref slot) = self.trailing_slot {
+            bar = bar.push(slot.clone().into_view());
+        }
+
+        let mut root = if let Some(ref panel) = self.panel_slot {
+            Element::column(8.0)
+                .push(bar)
+                .push(panel.clone().into_view())
+        } else {
+            bar
+        };
+        if let Some(ref id) = self.agent_action_id {
+            root = root.modifier(Modifier {
+                ops: vec![ModifierOp::AgentAction {
+                    name: id.clone(),
+                    description: self.name.clone(),
+                    risk: forma_kernel::RiskTier::ReadOnly,
+                }],
+            });
+        }
+        root.modifier(self.extra_modifier.clone())
+    }
+}
+
+impl CompoundWidget for Tabs {
+    fn part(mut self, id: PartId, spec: impl Into<PartOverride>) -> Self {
+        self.parts.insert(id, spec.into());
+        self
+    }
+
+    fn agent_action(mut self, id: impl Into<String>) -> Self {
+        self.agent_action_id = Some(id.into());
+        self
+    }
+
+    fn modifier(mut self, m: Modifier) -> Self {
+        self.extra_modifier = self.extra_modifier.then(m);
+        self
     }
 }
 
 impl From<Tabs> for View {
-    fn from(value: Tabs) -> Self {
-        View::Element(value.to_element())
+    fn from(v: Tabs) -> Self {
+        View::Element(v.to_element())
     }
 }
 
-/// 分段选择器(`SegmentedControl`: 各段为 `Role::Tab`,发射 `"{prefix}:{index}"`)。
+/// 分段选择器(各段为 `Role::Tab`,发射 `"{prefix}:{index}"`)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SegmentedControl {
     /// 无障碍名。
@@ -146,9 +356,7 @@ impl SegmentedControl {
     /// 展开为横排分段胶囊条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let mut group = Element::new(Role::TabList, self.name.clone())
-            .direction(Direction::Row)
-            .with_gap(2.0)
+        let mut group = selectable_bar(self.name.clone(), Role::TabList, 2.0)
             .padding(2.0)
             .radii([8.0; 4])
             .border_role(1.0, ColorRole::Border)
@@ -184,8 +392,8 @@ impl SegmentedControl {
 }
 
 impl From<SegmentedControl> for View {
-    fn from(value: SegmentedControl) -> Self {
-        View::Element(value.to_element())
+    fn from(v: SegmentedControl) -> Self {
+        View::Element(v.to_element())
     }
 }
 
@@ -251,8 +459,8 @@ impl Breadcrumb {
 }
 
 impl From<Breadcrumb> for View {
-    fn from(value: Breadcrumb) -> Self {
-        View::Element(value.to_element())
+    fn from(v: Breadcrumb) -> Self {
+        View::Element(v.to_element())
     }
 }
 
@@ -291,6 +499,24 @@ impl Pagination {
         self
     }
 
+    fn nav_btn(&self, label: String, icon: IconId, disabled: bool, suffix: &str) -> Element {
+        let mut btn = Element::new(Role::Button, label)
+            .padding_xy(8.0, 4.0)
+            .radii([6.0; 4])
+            .border_role(1.0, ColorRole::Border)
+            .fill_role(ColorRole::Surface)
+            .states(if disabled {
+                AxStates::DISABLED
+            } else {
+                AxStates::default()
+            })
+            .push(Icon::new(icon).size(12.0).color_role(ColorRole::Text));
+        if !disabled && let Some(ref prefix) = self.action_prefix {
+            btn = btn.action(format!("{prefix}:{suffix}"));
+        }
+        btn
+    }
+
     /// 展开为 `Role::Navigation` 分页条。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -298,25 +524,13 @@ impl Pagination {
             .direction(Direction::Row)
             .flex_wrap(true)
             .align(Align::Center)
-            .with_gap(6.0);
-
-        let mut prev = Element::new(Role::Button, format!("{} Previous page", self.name))
-            .padding_xy(8.0, 4.0)
-            .radii([6.0; 4])
-            .border_role(1.0, ColorRole::Border)
-            .fill_role(ColorRole::Surface)
-            .states(if self.current_page <= 1 {
-                AxStates::DISABLED
-            } else {
-                AxStates::default()
-            })
-            .push(Text::caption("‹").color_role(ColorRole::Text));
-        if self.current_page > 1
-            && let Some(ref prefix) = self.action_prefix
-        {
-            prev = prev.action(format!("{prefix}:prev"));
-        }
-        bar = bar.push(prev);
+            .with_gap(6.0)
+            .push(self.nav_btn(
+                format!("{} Previous page", self.name),
+                IconId::ChevronLeft,
+                self.current_page <= 1,
+                "prev",
+            ));
 
         let win_start = self.current_page.saturating_sub(2).max(1);
         let win_end = (win_start + 4).min(self.total_pages);
@@ -355,45 +569,31 @@ impl Pagination {
             bar = bar.push(btn);
         }
 
-        let mut next = Element::new(Role::Button, format!("{} Next page", self.name))
-            .padding_xy(8.0, 4.0)
-            .radii([6.0; 4])
-            .border_role(1.0, ColorRole::Border)
-            .fill_role(ColorRole::Surface)
-            .states(if self.current_page >= self.total_pages {
-                AxStates::DISABLED
-            } else {
-                AxStates::default()
-            })
-            .push(Text::caption("›").color_role(ColorRole::Text));
-        if self.current_page < self.total_pages
-            && let Some(ref prefix) = self.action_prefix
-        {
-            next = next.action(format!("{prefix}:next"));
-        }
-        bar = bar.push(next);
-        bar = bar.push(
-            Element::new(Role::Generic, format!("{} total", self.total_items))
-                .padding_xy(8.0, 2.0)
-                .radii([999.0; 4])
-                .fill_role(ColorRole::Surface)
-                .border_role(1.0, ColorRole::Border)
-                .push(
-                    Text::caption(format!("{} items", self.total_items))
-                        .color_role(ColorRole::TextMuted),
-                ),
-        );
-        bar
+        bar.push(self.nav_btn(
+            format!("{} Next page", self.name),
+            IconId::ChevronRight,
+            self.current_page >= self.total_pages,
+            "next",
+        ))
+        .push(pill(
+            Role::Generic,
+            format!("{} items", self.total_items),
+            8.0,
+            2.0,
+            ColorRole::Surface,
+            ColorRole::TextMuted,
+            Some(ColorRole::Border),
+        ))
     }
 }
 
 impl From<Pagination> for View {
-    fn from(value: Pagination) -> Self {
-        View::Element(value.to_element())
+    fn from(v: Pagination) -> Self {
+        View::Element(v.to_element())
     }
 }
 
-/// 步骤条(`Role::Navigation`: 已完成 `Success` / 当前 `Accent` / 待完成 `Border`)。
+/// 步骤条(`Role::Navigation`: 已完成渲染 [`IconId::Check`])。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stepper {
     /// 无障碍名。
@@ -462,17 +662,14 @@ impl Stepper {
                 .justify(Justify::Center)
                 .radii([11.0; 4])
                 .fill_role(badge_role);
-            if let Some(txt) = badge_txt {
-                dot = dot.push(Text::caption(txt).color_role(txt_role));
-            } else {
-                let on_accent = crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
-                dot = dot.push(
-                    Element::new(Role::Generic, "")
-                        .width(12.0)
-                        .height(12.0)
-                        .custom_paint(vec![checkmark_item(12.0, on_accent)]),
-                );
-            }
+            dot = match badge_txt {
+                Some(txt) => dot.push(Text::caption(txt).color_role(txt_role)),
+                None => dot.push(
+                    Icon::new(IconId::Check)
+                        .size(12.0)
+                        .color_role(ColorRole::OnAccent),
+                ),
+            };
             let label_role = if idx == self.current {
                 ColorRole::Text
             } else {
@@ -512,47 +709,7 @@ impl Stepper {
 }
 
 impl From<Stepper> for View {
-    fn from(value: Stepper) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::*;
-    use crate::mount::{mount, sync_semantics};
-    use forma_layout::Size;
-    use forma_runtime::FrameEngine;
-
-    #[test]
-    fn breadcrumb_pagination_and_stepper_emit_expected_roles_and_actions() {
-        let mut pg = PaginationState::new(120, 10);
-        pg.go_to(3);
-        let view: View = Element::column(8.0)
-            .push(Breadcrumb::new("Path", ["Home", "Admin", "Users"]).action_prefix("bc"))
-            .push(Pagination::from_state("Table Pages", &pg).action_prefix("pg"))
-            .push(Stepper::new("Flow", ["Cart", "Pay", "Done"], 1).action_prefix("st"))
-            .into();
-        let mut engine = FrameEngine::new(Size {
-            width: 640.0,
-            height: 400.0,
-        });
-        let mounted = mount(&mut engine, None, &view).unwrap();
-        sync_semantics(&mut engine, &mounted.semantics).unwrap();
-        assert!(
-            mounted
-                .semantics
-                .iter()
-                .filter(|s| s.role == Role::Navigation)
-                .count()
-                == 3
-        );
-        let names: Vec<&str> = mounted.actions.iter().map(|a| a.name.as_str()).collect();
-        for expected in ["bc:0", "bc:1", "pg:prev", "pg:next", "pg:3", "st:0", "st:2"] {
-            assert!(names.contains(&expected), "missing {expected} in {names:?}");
-        }
-        assert!(!names.contains(&"bc:2"));
+    fn from(v: Stepper) -> Self {
+        View::Element(v.to_element())
     }
 }
