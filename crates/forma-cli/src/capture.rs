@@ -1,25 +1,75 @@
-//! `forma capture`: deterministic `vello_cpu` offscreen capture and baseline verification.
+//! `forma capture`: deterministic `vello_cpu` offscreen capture, overlays, and baseline verification.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use forma_ax::journal::sha256_hex;
-use forma_kernel::FormaError;
+use forma_ax::{AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_CAPTURE_FRAME};
+use forma_kernel::{FormaError, HitlLedger, PayloadValue, ReactiveGraph};
 use forma_render::{CpuBackend, encode_png};
 use forma_runtime::FrameEngine;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::inspect::{SceneKind, VIEWPORT_H, VIEWPORT_W, build_and_tick};
+use crate::attach::{AttachTarget, send_protocol_op};
+use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story};
 use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK};
 
 const SSIM_C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
 const SSIM_C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
 const SSIM_WINDOW: usize = 8;
 
+/// All supported non-mutating diagnostic overlay layers (`forma-ax` `capture_frame`).
+pub const ALL_OVERLAYS: &[&str] = &["hit_rects", "voronoi", "apca", "focus_order", "ax_tags"];
+
+/// `forma capture` configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureConfig {
+    /// Target app or in-process story to capture.
+    pub target: AttachTarget,
+    /// Directory containing baseline `forma-capture.{png,rgba}` and `meta.json`.
+    pub baseline_dir: PathBuf,
+    /// Verify against existing baseline instead of writing a new one.
+    pub check: bool,
+    /// Optional non-mutating diagnostic overlay layers.
+    pub overlays: Vec<String>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.to_owned(),
+                driver: None,
+            },
+            baseline_dir: PathBuf::from("."),
+            check: false,
+            overlays: Vec::new(),
+        }
+    }
+}
+
+/// Parse and validate a comma-separated `--overlay` flag value.
+pub fn parse_overlay_csv(raw: &str) -> Result<Vec<String>, CliError> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !ALL_OVERLAYS.contains(&item) {
+            return Err(CliError::usage(format!(
+                "unknown overlay `{item}` (expected {})",
+                ALL_OVERLAYS.join(",")
+            )));
+        }
+        if !out.iter().any(|existing: &String| existing == item) {
+            out.push(item.to_owned());
+        }
+    }
+    Ok(out)
+}
+
 /// Rendered frame plus deterministic hashes.
 pub struct CapturedFrame {
     /// PNG bytes.
     pub png: Vec<u8>,
-    /// Raw RGBA bytes.
+    /// Raw RGBA bytes (empty if remote protocol returned PNG only).
     pub rgba: Vec<u8>,
     /// JSON metadata.
     pub meta: String,
@@ -27,14 +77,32 @@ pub struct CapturedFrame {
     pub width: u32,
     /// Height in px.
     pub height: u32,
-    /// SHA-256 of raw RGBA bytes.
+    /// SHA-256 of raw RGBA bytes (empty if remote protocol returned PNG only).
     pub rgba_sha256: String,
     /// SHA-256 of PNG bytes.
     pub png_sha256: String,
 }
 
+struct NoopActions;
+
+impl AgentActionDispatcher for NoopActions {
+    fn describe(&self, _action: &str) -> Option<AgentActionSpec> {
+        None
+    }
+
+    fn invoke(
+        &mut self,
+        _action: &str,
+        _payload: &PayloadValue,
+    ) -> Result<PayloadValue, FormaError> {
+        Err(FormaError::InvalidOperation {
+            reason: "capture is read-only".into(),
+        })
+    }
+}
+
 /// Render a ticked engine via `CpuBackend` and encode PNG + hashes.
-pub fn render(engine: &mut FrameEngine, scene: &str) -> Result<CapturedFrame, FormaError> {
+pub fn render(engine: &mut FrameEngine, story_id: &str) -> Result<CapturedFrame, FormaError> {
     let buffer = engine.capture_rgba()?;
     let png = encode_png(&buffer)?;
     let rgba_sha256 = sha256_hex(&buffer.rgba);
@@ -45,7 +113,7 @@ pub fn render(engine: &mut FrameEngine, scene: &str) -> Result<CapturedFrame, Fo
     meta.insert("png_sha256".into(), Value::String(png_sha256.clone()));
     meta.insert("renderer".into(), Value::String("vello_cpu".into()));
     meta.insert("rgba_sha256".into(), Value::String(rgba_sha256.clone()));
-    meta.insert("scene".into(), Value::String(scene.to_owned()));
+    meta.insert("story".into(), Value::String(story_id.to_owned()));
     meta.insert("width".into(), Value::from(buffer.width));
     Ok(CapturedFrame {
         width: buffer.width,
@@ -58,33 +126,133 @@ pub fn render(engine: &mut FrameEngine, scene: &str) -> Result<CapturedFrame, Fo
     })
 }
 
-/// Capture `scene` and either write baseline artifacts to `dir` or verify against them.
-///
-/// With `check = true`, fails explicitly with `EXIT_IO` (`3`) and `missing baseline`
-/// when `dir/meta.json` or `dir/forma-capture.rgba` does not exist.
-pub fn run_capture(scene: SceneKind, dir: &Path, check: bool) -> Result<(String, i32), CliError> {
-    let (mut engine, nodes) =
-        build_and_tick(scene, 4).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+fn capture_story(story_id: &str, overlays: &[String]) -> Result<CapturedFrame, CliError> {
+    let (mut engine, root) =
+        build_story(story_id, 4).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
     engine.set_backend(Box::new(CpuBackend::new(
         VIEWPORT_W as u16,
         VIEWPORT_H as u16,
     )));
-    let _ = nodes;
-    let frame =
-        render(&mut engine, scene.as_str()).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    if !check {
+    if overlays.is_empty() {
+        return render(&mut engine, story_id).map_err(|e| CliError::new(EXIT_IO, e.to_string()));
+    }
+
+    let raw_buffer = engine
+        .capture_rgba()
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let overlay_csv = overlays.join(",");
+    let graph = ReactiveGraph::new();
+    let mut hitl = HitlLedger::new();
+    let mut actions = NoopActions;
+    let node_count = engine.ax().len();
+    let mut ctx = AxContext {
+        graph: &graph,
+        engine: &mut engine,
+        root,
+        hitl: &mut hitl,
+        actions: &mut actions,
+    };
+    let payload = PayloadValue::Map(BTreeMap::from([
+        ("overlay".to_owned(), PayloadValue::Str(overlay_csv.clone())),
+        ("format".to_owned(), PayloadValue::Str("png".to_owned())),
+    ]));
+    let out = AxServer::default()
+        .call(&mut ctx, TOOL_CAPTURE_FRAME, &payload)
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let PayloadValue::Map(map) = out else {
+        return Err(CliError::new(EXIT_IO, "unexpected capture_frame response"));
+    };
+    let Some(PayloadValue::Str(b64)) = map.get("data") else {
+        return Err(CliError::new(EXIT_IO, "capture_frame missing PNG data"));
+    };
+    let png = base64_decode(b64)?;
+    let rgba_sha256 = sha256_hex(&raw_buffer.rgba);
+    let png_sha256 = sha256_hex(&png);
+    let mut meta = Map::new();
+    meta.insert("height".into(), Value::from(raw_buffer.height));
+    meta.insert("node_count".into(), Value::from(node_count));
+    meta.insert("overlay".into(), Value::String(overlay_csv));
+    meta.insert("png_sha256".into(), Value::String(png_sha256.clone()));
+    meta.insert("renderer".into(), Value::String("vello_cpu".into()));
+    meta.insert("rgba_sha256".into(), Value::String(rgba_sha256.clone()));
+    meta.insert("story".into(), Value::String(story_id.to_owned()));
+    meta.insert("width".into(), Value::from(raw_buffer.width));
+    Ok(CapturedFrame {
+        width: raw_buffer.width,
+        height: raw_buffer.height,
+        rgba_sha256,
+        png_sha256,
+        png,
+        rgba: raw_buffer.rgba,
+        meta: Value::Object(meta).to_string(),
+    })
+}
+
+fn capture_attached(target: &AttachTarget, overlays: &[String]) -> Result<CapturedFrame, CliError> {
+    let overlay_csv = overlays.join(",");
+    let mut params = json!({ "format": "png" });
+    if !overlay_csv.is_empty() {
+        params["overlay"] = Value::String(overlay_csv.clone());
+    }
+    let result = send_protocol_op(target, "capture", params)?;
+    let b64 = result
+        .get("data")
+        .or_else(|| result.get("png_base64"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::new(EXIT_IO, "attach capture reply missing PNG base64"))?;
+    let png = base64_decode(b64)?;
+    let width = result.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let height = result.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let png_sha256 = sha256_hex(&png);
+    let mut meta = Map::new();
+    meta.insert("width".into(), Value::from(width));
+    meta.insert("height".into(), Value::from(height));
+    meta.insert("png_sha256".into(), Value::String(png_sha256.clone()));
+    meta.insert("renderer".into(), Value::String("attach".into()));
+    if !overlay_csv.is_empty() {
+        meta.insert("overlay".into(), Value::String(overlay_csv));
+    }
+    Ok(CapturedFrame {
+        width,
+        height,
+        rgba_sha256: String::new(),
+        png_sha256,
+        png,
+        rgba: Vec::new(),
+        meta: Value::Object(meta).to_string(),
+    })
+}
+
+/// Capture the configured target and either write baseline artifacts or verify against them.
+///
+/// With `check = true`, fails explicitly with `EXIT_IO` (`3`) and `missing baseline`
+/// when required baseline files do not exist.
+pub fn run_capture(config: &CaptureConfig) -> Result<(String, i32), CliError> {
+    for overlay in &config.overlays {
+        if !ALL_OVERLAYS.contains(&overlay.as_str()) {
+            return Err(CliError::usage(format!(
+                "unknown overlay `{overlay}` (expected {})",
+                ALL_OVERLAYS.join(",")
+            )));
+        }
+    }
+    let frame = match &config.target {
+        AttachTarget::Story { id, driver: None } => capture_story(id, &config.overlays)?,
+        external => capture_attached(external, &config.overlays)?,
+    };
+    let dir = &config.baseline_dir;
+    if !config.check {
         std::fs::create_dir_all(dir)
             .map_err(|e| CliError::new(EXIT_IO, format!("cannot create {}: {e}", dir.display())))?;
-        for (name, bytes) in [
-            ("forma-capture.png", frame.png.as_slice()),
-            ("forma-capture.rgba", frame.rgba.as_slice()),
-            ("meta.json", frame.meta.as_bytes()),
-        ] {
-            let path = dir.join(name);
-            std::fs::write(&path, bytes).map_err(|e| {
-                CliError::new(EXIT_IO, format!("cannot write {}: {e}", path.display()))
+        std::fs::write(dir.join("forma-capture.png"), &frame.png)
+            .map_err(|e| CliError::new(EXIT_IO, format!("cannot write forma-capture.png: {e}")))?;
+        if !frame.rgba.is_empty() {
+            std::fs::write(dir.join("forma-capture.rgba"), &frame.rgba).map_err(|e| {
+                CliError::new(EXIT_IO, format!("cannot write forma-capture.rgba: {e}"))
             })?;
         }
+        std::fs::write(dir.join("meta.json"), frame.meta.as_bytes())
+            .map_err(|e| CliError::new(EXIT_IO, format!("cannot write meta.json: {e}")))?;
         return Ok((
             format!(
                 "capture: {}x{} png_sha256={} rgba_sha256={}\nwritten: {}\n",
@@ -102,8 +270,7 @@ pub fn run_capture(scene: SceneKind, dir: &Path, check: bool) -> Result<(String,
 
 fn check_baseline(dir: &Path, frame: &CapturedFrame) -> Result<(String, i32), CliError> {
     let meta_path = dir.join("meta.json");
-    let raw_path = dir.join("forma-capture.rgba");
-    if !meta_path.is_file() || !raw_path.is_file() {
+    if !meta_path.is_file() {
         return Err(CliError::new(
             EXIT_IO,
             format!("missing baseline in {}", dir.display()),
@@ -121,46 +288,135 @@ fn check_baseline(dir: &Path, frame: &CapturedFrame) -> Result<(String, i32), Cl
             format!("malformed baseline {}: {e}", meta_path.display()),
         )
     })?;
+
+    if !frame.rgba.is_empty() {
+        let raw_path = dir.join("forma-capture.rgba");
+        if !raw_path.is_file() {
+            return Err(CliError::new(
+                EXIT_IO,
+                format!("missing baseline in {}", dir.display()),
+            ));
+        }
+        let expected = meta
+            .get("rgba_sha256")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CliError::new(
+                    EXIT_IO,
+                    format!("baseline missing rgba_sha256: {}", meta_path.display()),
+                )
+            })?;
+        let stored = std::fs::read(&raw_path).map_err(|e| {
+            CliError::new(
+                EXIT_IO,
+                format!("missing baseline {}: {e}", raw_path.display()),
+            )
+        })?;
+        let stored_sha = sha256_hex(&stored);
+        let png_ok = meta
+            .get("png_sha256")
+            .and_then(Value::as_str)
+            .is_none_or(|expected_png| expected_png == frame.png_sha256);
+        if frame.rgba_sha256 == expected && frame.rgba_sha256 == stored_sha && png_ok {
+            return Ok((
+                format!(
+                    "capture --check: rgba_sha256={}\ncheck: match\n",
+                    frame.rgba_sha256
+                ),
+                EXIT_OK,
+            ));
+        }
+        let diag = if stored.len() == frame.rgba.len() {
+            format!(
+                "{:.4}",
+                ssim(&stored, &frame.rgba, frame.width, frame.height)
+            )
+        } else {
+            "n/a".into()
+        };
+        return Ok((
+            format!(
+                "capture --check: DRIFT\nmeta={expected} stored={stored_sha} got={}\nssim_diagnostic: {diag}\n",
+                frame.rgba_sha256
+            ),
+            EXIT_GATE,
+        ));
+    }
+
+    let png_path = dir.join("forma-capture.png");
+    if !png_path.is_file() {
+        return Err(CliError::new(
+            EXIT_IO,
+            format!("missing baseline in {}", dir.display()),
+        ));
+    }
     let expected = meta
-        .get("rgba_sha256")
+        .get("png_sha256")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             CliError::new(
                 EXIT_IO,
-                format!("baseline missing rgba_sha256: {}", meta_path.display()),
+                format!("baseline missing png_sha256: {}", meta_path.display()),
             )
         })?;
-    let stored = std::fs::read(&raw_path).map_err(|e| {
+    let stored = std::fs::read(&png_path).map_err(|e| {
         CliError::new(
             EXIT_IO,
-            format!("missing baseline {}: {e}", raw_path.display()),
+            format!("missing baseline {}: {e}", png_path.display()),
         )
     })?;
     let stored_sha = sha256_hex(&stored);
-    if frame.rgba_sha256 == expected && frame.rgba_sha256 == stored_sha {
-        return Ok((
+    if frame.png_sha256 == expected && frame.png_sha256 == stored_sha {
+        Ok((
             format!(
-                "capture --check: rgba_sha256={}\ncheck: match\n",
-                frame.rgba_sha256
+                "capture --check: png_sha256={}\ncheck: match\n",
+                frame.png_sha256
             ),
             EXIT_OK,
-        ));
-    }
-    let diag = if stored.len() == frame.rgba.len() {
-        format!(
-            "{:.4}",
-            ssim(&stored, &frame.rgba, frame.width, frame.height)
-        )
+        ))
     } else {
-        "n/a".into()
-    };
-    Ok((
-        format!(
-            "capture --check: DRIFT\nmeta={expected} stored={stored_sha} got={}\nssim_diagnostic: {diag}\n",
-            frame.rgba_sha256
-        ),
-        EXIT_GATE,
-    ))
+        Ok((
+            format!(
+                "capture --check: DRIFT\nmeta={expected} stored={stored_sha} got={}\n",
+                frame.png_sha256
+            ),
+            EXIT_GATE,
+        ))
+    }
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, CliError> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a' + 26),
+            b'0'..=b'9' => u32::from(byte - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            other => {
+                return Err(CliError::new(
+                    EXIT_IO,
+                    format!("invalid base64 byte {other:#x}"),
+                ));
+            }
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn luma(rgba: &[u8], pixel: usize) -> f64 {
@@ -223,7 +479,12 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("forma-capture-missing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let err = run_capture(SceneKind::Demo, &dir, true).unwrap_err();
+        let err = run_capture(&CaptureConfig {
+            baseline_dir: dir,
+            check: true,
+            ..CaptureConfig::default()
+        })
+        .unwrap_err();
         assert_eq!(err.code, EXIT_IO);
         assert!(err.message.contains("missing baseline"), "{}", err.message);
     }
@@ -232,9 +493,19 @@ mod tests {
     fn capture_write_check_and_drift_detection() {
         let dir = std::env::temp_dir().join(format!("forma-capture-rw-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (_out, code) = run_capture(SceneKind::Demo, &dir, false).unwrap();
+        let (_out, code) = run_capture(&CaptureConfig {
+            baseline_dir: dir.clone(),
+            check: false,
+            ..CaptureConfig::default()
+        })
+        .unwrap();
         assert_eq!(code, EXIT_OK);
-        let (out, code) = run_capture(SceneKind::Demo, &dir, true).unwrap();
+        let (out, code) = run_capture(&CaptureConfig {
+            baseline_dir: dir.clone(),
+            check: true,
+            ..CaptureConfig::default()
+        })
+        .unwrap();
         assert_eq!(code, EXIT_OK);
         assert!(out.contains("check: match"), "{out}");
 
@@ -242,9 +513,74 @@ mod tests {
         let mut raw = std::fs::read(&raw_path).unwrap();
         raw[0] = raw[0].wrapping_add(50);
         std::fs::write(&raw_path, &raw).unwrap();
-        let (out, code) = run_capture(SceneKind::Demo, &dir, true).unwrap();
+        let (out, code) = run_capture(&CaptureConfig {
+            baseline_dir: dir.clone(),
+            check: true,
+            ..CaptureConfig::default()
+        })
+        .unwrap();
         assert_eq!(code, EXIT_GATE);
         assert!(out.contains("DRIFT"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_passes_all_five_overlays_and_detects_missing_baseline() {
+        let dir =
+            std::env::temp_dir().join(format!("forma-capture-overlays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let overlays = parse_overlay_csv("hit_rects,voronoi,apca,focus_order,ax_tags").unwrap();
+        assert_eq!(overlays.len(), 5);
+
+        let missing = run_capture(&CaptureConfig {
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.into(),
+                driver: None,
+            },
+            baseline_dir: dir.clone(),
+            check: true,
+            overlays: overlays.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(missing.code, EXIT_IO);
+
+        let (_out, code) = run_capture(&CaptureConfig {
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.into(),
+                driver: None,
+            },
+            baseline_dir: dir.clone(),
+            check: false,
+            overlays: overlays.clone(),
+        })
+        .unwrap();
+        assert_eq!(code, EXIT_OK);
+        let png = std::fs::read(dir.join("forma-capture.png")).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let meta: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
+        assert_eq!(
+            meta["overlay"].as_str(),
+            Some("hit_rects,voronoi,apca,focus_order,ax_tags")
+        );
+        assert!(meta["png_sha256"].as_str().is_some());
+
+        let raw_path = dir.join("forma-capture.rgba");
+        let mut raw = std::fs::read(&raw_path).unwrap();
+        raw[0] = raw[0].wrapping_add(17);
+        std::fs::write(&raw_path, &raw).unwrap();
+        let (drift_out, drift_code) = run_capture(&CaptureConfig {
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.into(),
+                driver: None,
+            },
+            baseline_dir: dir.clone(),
+            check: true,
+            overlays,
+        })
+        .unwrap();
+        assert_eq!(drift_code, EXIT_GATE);
+        assert!(drift_out.contains("DRIFT"), "{drift_out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

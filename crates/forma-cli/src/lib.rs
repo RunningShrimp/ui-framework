@@ -16,7 +16,7 @@ pub mod test_cmd;
 
 use std::path::PathBuf;
 
-use inspect::SceneKind;
+use attach::AttachTarget;
 use mcp_serve::McpTransportKind;
 
 /// Exit code `0`: success.
@@ -71,7 +71,7 @@ struct CommandSpec {
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "mcp",
-        summary: "mcp serve    Start stdio or loopback HTTP JSON-RPC MCP server",
+        summary: "mcp serve    Start stdio or loopback HTTP + SSE JSON-RPC MCP server",
         handler: cmd_mcp,
     },
     CommandSpec {
@@ -81,17 +81,17 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "inspect",
-        summary: "inspect      Emit @eN compact semantic snapshot (--json, --diff, --scene)",
+        summary: "inspect      Emit @eN compact semantic snapshot (--attach, --story, --diff, --watch, --json)",
         handler: cmd_inspect,
     },
     CommandSpec {
         name: "audit",
-        summary: "audit        Run EI-01..08 & APCA contrast audit on a target scene (--json)",
+        summary: "audit        Run EI-01..08 & APCA contrast audit (--attach, --story, --dlp, --json)",
         handler: cmd_audit,
     },
     CommandSpec {
         name: "capture",
-        summary: "capture      Render vello_cpu offscreen frame & verify baseline (--check)",
+        summary: "capture      Render vello_cpu offscreen frame & overlays (--overlay, --check)",
         handler: cmd_capture,
     },
     CommandSpec {
@@ -116,7 +116,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "test",
-        summary: "test         Run headless semantic + EI-01..08 + APCA audit (--json)",
+        summary: "test         Run headless semantic + EI-01..08 + APCA audit (--story, --json)",
         handler: cmd_test,
     },
     CommandSpec {
@@ -169,6 +169,33 @@ fn parse_usize(raw: &str, flag: &str) -> Result<usize, CliError> {
         .map_err(|_| CliError::usage(format!("{flag} expects a positive integer, got `{raw}`")))
 }
 
+fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliError> {
+    raw.parse::<u64>().map_err(|_| {
+        CliError::usage(format!(
+            "{flag} expects a non-negative integer, got `{raw}`"
+        ))
+    })
+}
+
+fn resolve_optional_target(target_args: &[String]) -> Result<Option<AttachTarget>, CliError> {
+    if target_args.is_empty() {
+        return Ok(None);
+    }
+    attach::parse_target_args(target_args).map(Some)
+}
+
+fn push_target_flag(
+    target_args: &mut Vec<String>,
+    args: &[String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<(), CliError> {
+    let val = next_val(args, i, flag)?;
+    target_args.push(flag.to_owned());
+    target_args.push(val.to_owned());
+    Ok(())
+}
+
 fn cmd_attach(args: &[String]) -> Result<(String, i32), CliError> {
     let cfg = attach::parse_args(args)?;
     attach::run(&cfg)
@@ -179,6 +206,7 @@ fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
         return Err(CliError::usage("usage: forma mcp serve [options]"));
     }
     let mut cfg = mcp_serve::McpServeConfig::default();
+    let mut target_args = Vec::new();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -202,14 +230,16 @@ fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
             "--audit-dir" => {
                 cfg.audit_dir = Some(PathBuf::from(next_val(args, &mut i, "--audit-dir")?))
             }
-            "--scene" => {
-                cfg.scene =
-                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            flag @ ("--attach" | "--bin" | "--story" | "--arg") => {
+                push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
             "--gpu" => cfg.gpu = true,
             other => return Err(CliError::usage(format!("unknown mcp serve flag `{other}`"))),
         }
         i += 1;
+    }
+    if let Some(target) = resolve_optional_target(&target_args)? {
+        cfg.target = target;
     }
     let code = match cfg.transport {
         McpTransportKind::Stdio => {
@@ -224,35 +254,42 @@ fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
 
 fn cmd_inspect(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = inspect::InspectConfig::default();
+    let mut target_args = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--scene" => {
-                cfg.scene =
-                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
+                push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
             "--max-nodes" => {
                 cfg.max_nodes = parse_usize(next_val(args, &mut i, "--max-nodes")?, "--max-nodes")?
             }
+            "--since-gen" => {
+                cfg.since_gen = parse_u64(next_val(args, &mut i, "--since-gen")?, "--since-gen")?
+            }
             "--diff" => cfg.diff = true,
+            "--watch" => cfg.watch = true,
             "--json" => cfg.json = true,
             other => return Err(CliError::usage(format!("unknown inspect flag `{other}`"))),
         }
         i += 1;
     }
+    if let Some(target) = resolve_optional_target(&target_args)? {
+        cfg.target = target;
+    }
     inspect::validate(&cfg).map_err(CliError::usage)?;
-    let out = inspect::run_inspect(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let out = inspect::run_inspect(&cfg)?;
     Ok((format!("{out}\n"), EXIT_OK))
 }
 
 fn cmd_audit(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = audit::AuditConfig::default();
+    let mut target_args = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--scene" => {
-                cfg.scene =
-                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
+                push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
             "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
             "--min-target-px" => {
@@ -261,13 +298,17 @@ fn cmd_audit(args: &[String]) -> Result<(String, i32), CliError> {
                     .parse::<f32>()
                     .map_err(|_| CliError::usage(format!("invalid --min-target-px `{raw}`")))?;
             }
+            "--dlp" => cfg.dlp = Some(next_val(args, &mut i, "--dlp")?.to_owned()),
             "--json" => cfg.json = true,
             other => return Err(CliError::usage(format!("unknown audit flag `{other}`"))),
         }
         i += 1;
     }
+    if let Some(target) = resolve_optional_target(&target_args)? {
+        cfg.target = target;
+    }
     audit::validate(&cfg).map_err(CliError::usage)?;
-    let outcome = audit::run_audit(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let outcome = audit::run_audit(&cfg)?;
     let code = if outcome.violations == 0 {
         EXIT_OK
     } else {
@@ -277,24 +318,31 @@ fn cmd_audit(args: &[String]) -> Result<(String, i32), CliError> {
 }
 
 fn cmd_capture(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut scene = SceneKind::Demo;
+    let mut cfg = capture::CaptureConfig::default();
+    let mut target_args = Vec::new();
     let mut baseline: Option<PathBuf> = None;
-    let mut check = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--scene" => {
-                scene =
-                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
+                push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
             "--baseline" => baseline = Some(PathBuf::from(next_val(args, &mut i, "--baseline")?)),
-            "--check" => check = true,
+            "--overlay" => {
+                let raw = next_val(args, &mut i, "--overlay")?;
+                cfg.overlays = capture::parse_overlay_csv(raw)?;
+            }
+            "--check" => cfg.check = true,
             other => return Err(CliError::usage(format!("unknown capture flag `{other}`"))),
         }
         i += 1;
     }
-    let dir = baseline.ok_or_else(|| CliError::usage("capture requires --baseline <dir>"))?;
-    capture::run_capture(scene, &dir, check)
+    if let Some(target) = resolve_optional_target(&target_args)? {
+        cfg.target = target;
+    }
+    cfg.baseline_dir =
+        baseline.ok_or_else(|| CliError::usage("capture requires --baseline <dir>"))?;
+    capture::run_capture(&cfg)
 }
 
 fn cmd_bench(args: &[String]) -> Result<(String, i32), CliError> {
@@ -364,12 +412,12 @@ fn cmd_new(args: &[String]) -> Result<(String, i32), CliError> {
 
 fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = test_cmd::TestConfig::default();
+    let mut target_args = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--scene" => {
-                cfg.scene =
-                    SceneKind::parse(next_val(args, &mut i, "--scene")?).map_err(CliError::usage)?
+            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
+                push_target_flag(&mut target_args, args, &mut i, flag)?;
             }
             "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
             "--min-target-px" => {
@@ -388,6 +436,9 @@ fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
             other => return Err(CliError::usage(format!("unknown test flag `{other}`"))),
         }
         i += 1;
+    }
+    if let Some(target) = resolve_optional_target(&target_args)? {
+        cfg.target = target;
     }
     test_cmd::validate(&cfg).map_err(CliError::usage)?;
     let outcome = test_cmd::run_test(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
@@ -458,6 +509,7 @@ mod tests {
         assert_eq!(code, EXIT_OK);
         for cmd in [
             "mcp serve",
+            "attach",
             "inspect",
             "audit",
             "capture",

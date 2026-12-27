@@ -5,7 +5,8 @@ use forma_ax::render_compact;
 use forma_kernel::FormaError;
 use serde_json::json;
 
-use crate::inspect::{SceneKind, build_and_tick};
+use crate::attach::AttachTarget;
+use crate::inspect::{DEFAULT_STORY, build_story};
 
 /// Default upper bound on diagnostic output characters (`<2k tokens`).
 pub const DEFAULT_MAX_DIAGNOSTIC_CHARS: usize = 6000;
@@ -13,9 +14,9 @@ pub const DEFAULT_MAX_DIAGNOSTIC_CHARS: usize = 6000;
 /// Configuration for `forma test`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TestConfig {
-    /// Target scene (`demo` or `list`).
-    pub scene: SceneKind,
-    /// Item count when testing `list`.
+    /// Target story or app under test.
+    pub target: AttachTarget,
+    /// Item count when testing the `list` story.
     pub items: usize,
     /// EI-01 minimum hit target size in logical px.
     pub min_target_px: f32,
@@ -28,7 +29,10 @@ pub struct TestConfig {
 impl Default for TestConfig {
     fn default() -> Self {
         Self {
-            scene: SceneKind::Demo,
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.to_owned(),
+                driver: None,
+            },
             items: 4,
             min_target_px: 24.0,
             json: false,
@@ -64,15 +68,19 @@ pub fn validate(cfg: &TestConfig) -> Result<(), String> {
 
 /// Run headless semantic + ergonomics + APCA audit and produce a bounded diagnostic bundle.
 pub fn run_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
-    let (engine, _nodes) = build_and_tick(cfg.scene, cfg.items)?;
+    let story_name = match &cfg.target {
+        AttachTarget::Story { id, driver: None } => id.as_str(),
+        _ => {
+            return Err(FormaError::InvalidOperation {
+                reason: "forma test currently requires an in-process --story target".into(),
+            });
+        }
+    };
+    let (engine, _root) = build_story(story_name, cfg.items)?;
     let report = audit_with(&engine, cfg.min_target_px);
     let compact = render_compact(engine.ax()).render();
     let violations = report.violations.len();
     let passed = violations == 0;
-    let scene_name = match cfg.scene {
-        SceneKind::Demo => "demo",
-        SceneKind::List => "list",
-    };
 
     let text = if cfg.json {
         let violation_items: Vec<serde_json::Value> = report
@@ -88,7 +96,7 @@ pub fn run_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
             .collect();
         let base_overhead = serde_json::to_string(&json!({
             "passed": passed,
-            "scene": scene_name,
+            "story": story_name,
             "checked": report.checked,
             "violations": violation_items,
             "compact_tree": "",
@@ -99,7 +107,7 @@ pub fn run_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
         let truncated_tree = truncate_chars(&compact, budget);
         let bundle = json!({
             "passed": passed,
-            "scene": scene_name,
+            "story": story_name,
             "checked": report.checked,
             "violations": violation_items,
             "compact_tree": truncated_tree,
@@ -109,12 +117,12 @@ pub fn run_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
     } else {
         let mut out = if passed {
             format!(
-                "test: ok ({scene_name}, {} checked, 0 violations)\n",
+                "test: ok ({story_name}, {} checked, 0 violations)\n",
                 report.checked
             )
         } else {
             format!(
-                "test: failed ({scene_name}, {} checked, {violations} violations)\n",
+                "test: failed ({story_name}, {} checked, {violations} violations)\n",
                 report.checked
             )
         };
@@ -157,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn demo_scene_passes_and_respects_diagnostic_budget() {
+    fn default_story_passes_and_respects_diagnostic_budget() {
         let outcome = run_test(&TestConfig {
             json: true,
             ..TestConfig::default()
@@ -174,7 +182,10 @@ mod tests {
     #[test]
     fn json_bundle_truncates_compact_tree_when_budget_is_tight() {
         let outcome = run_test(&TestConfig {
-            scene: SceneKind::List,
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
             items: 50,
             json: true,
             max_diagnostic_chars: 256,

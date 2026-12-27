@@ -1,21 +1,25 @@
-//! `forma audit`: EI-01..08 & APCA contrast audit on a real target scene (`SPEC-01-R3.5`).
+//! `forma audit`: EI-01..08 & APCA contrast audit on a live `AttachTarget` or story (`SPEC-01-R3.5`).
 //!
 //! Never injects synthetic failing widgets; exit code reflects actual violations only.
 
 use forma_ax::audit::audit_with;
-use forma_kernel::FormaError;
+use serde_json::{Value, json};
 
-use crate::inspect::{SceneKind, build_and_tick};
+use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_protocol_op};
+use crate::inspect::{DEFAULT_STORY, build_story};
+use crate::{CliError, EXIT_IO};
 
 /// `forma audit` configuration.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditConfig {
-    /// Target scene to audit (`demo` or `list`).
-    pub scene: SceneKind,
-    /// Item count when auditing the `list` scene.
+    /// Target app or in-process story to audit.
+    pub target: AttachTarget,
+    /// Item count when auditing the `list` story.
     pub items: usize,
     /// EI-01 minimum hit target floor in logical px.
     pub min_target_px: f32,
+    /// Optional design language pack ID to apply before auditing.
+    pub dlp: Option<String>,
     /// Emit structured JSON report (`ErgonomicsReport::to_json`).
     pub json: bool,
 }
@@ -23,9 +27,13 @@ pub struct AuditConfig {
 impl Default for AuditConfig {
     fn default() -> Self {
         Self {
-            scene: SceneKind::Demo,
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.to_owned(),
+                driver: None,
+            },
             items: 4,
             min_target_px: 24.0,
+            dlp: None,
             json: false,
         }
     }
@@ -48,12 +56,35 @@ pub fn validate(config: &AuditConfig) -> Result<(), String> {
     if config.items == 0 {
         return Err("--items must be >= 1".into());
     }
+    if let Some(dlp_id) = &config.dlp
+        && forma_design::dlp::pack(dlp_id).is_none()
+    {
+        return Err(format!("unknown DLP `{dlp_id}`"));
+    }
     Ok(())
 }
 
-/// Execute EI-01..08 + APCA audit on the requested scene.
-pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, FormaError> {
-    let (engine, _nodes) = build_and_tick(config.scene, config.items)?;
+/// Execute EI-01..08 + APCA audit on the requested target.
+pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, CliError> {
+    match &config.target {
+        AttachTarget::Story { id, driver: None } => run_story_audit(config, id),
+        external => run_attached_audit(config, external),
+    }
+}
+
+fn run_story_audit(config: &AuditConfig, story_id: &str) -> Result<AuditOutcome, CliError> {
+    let (mut engine, _root) =
+        build_story(story_id, config.items).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    if let Some(dlp_id) = &config.dlp {
+        if forma_design::dlp::pack(dlp_id).is_none() {
+            return Err(CliError::usage(format!("unknown DLP `{dlp_id}`")));
+        }
+        let mut env = engine.adaptive_environment();
+        env.dlp = dlp_id.clone();
+        engine
+            .set_adaptive_environment(env)
+            .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    }
     let report = audit_with(&engine, config.min_target_px);
     let violations = report.violations.len();
     let text = if config.json {
@@ -86,13 +117,42 @@ pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, FormaError> {
     Ok(AuditOutcome { text, violations })
 }
 
+fn run_attached_audit(
+    config: &AuditConfig,
+    target: &AttachTarget,
+) -> Result<AuditOutcome, CliError> {
+    let mut params = json!({ "min_target_px": config.min_target_px });
+    if let Some(dlp_id) = &config.dlp {
+        params["dlp"] = Value::String(dlp_id.clone());
+    }
+    let result = send_protocol_op(target, "audit", params)?;
+    let violations = match result.get("violations") {
+        Some(Value::Array(items)) => items.len(),
+        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as usize,
+        _ => 0,
+    };
+    let text = if config.json {
+        format!(
+            "{}\n",
+            json!({
+                "result": result,
+                "violations": violations,
+                "boundary": UI_STATE_BOUNDARY,
+            })
+        )
+    } else {
+        format!("audit: {violations} violations\n{result}\n")
+    };
+    Ok(AuditOutcome { text, violations })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn demo_scene_audit_has_no_synthetic_button_failure() {
+    fn default_story_audit_has_no_synthetic_button_failure() {
         let outcome = run_audit(&AuditConfig::default()).unwrap();
         assert_eq!(outcome.violations, 0, "{}", outcome.text);
         assert!(outcome.text.contains("audit: clean"), "{}", outcome.text);
@@ -116,10 +176,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_positive_target_floor() {
+    fn rejects_non_positive_target_floor_and_unknown_dlp() {
         assert!(
             validate(&AuditConfig {
                 min_target_px: 0.0,
+                ..AuditConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&AuditConfig {
+                dlp: Some("dlp-no-such-pack".into()),
                 ..AuditConfig::default()
             })
             .is_err()

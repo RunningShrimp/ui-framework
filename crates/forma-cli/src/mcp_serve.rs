@@ -1,22 +1,28 @@
-//! `forma mcp serve`: stdio / loopback HTTP JSON-RPC MCP server (`SPEC-01-R3.5`).
+//! `forma mcp serve`: stdio / stateful loopback HTTP + SSE JSON-RPC MCP server (`SPEC-01-R3.5`).
 //!
-//! Hosts the headless MCP session directly over stdio or loopback HTTP.
+//! Pins the `!Send`/`!Sync` `LiveMcpSession` onto a single dedicated owner thread so HTTP
+//! state persists across sequential POSTs and semantic diffs fan out over `GET /events` SSE.
 
 use std::io::{BufRead, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use forma_ax::compact::CompactProjector;
 use forma_ax::{
     AuditJournal, AxContext, AxServer, GovernedSession, SessionProfile, StdioTransport,
 };
-use forma_kernel::{HitlLedger, ReactiveGraph};
+use forma_kernel::{HitlLedger, NodeId, ReactiveGraph};
 use forma_layout::Size;
 use forma_runtime::FrameEngine;
+use serde_json::{Value, json};
 
-use crate::inspect::{SceneKind, VIEWPORT_H, VIEWPORT_W, build_demo_scene, build_list_scene};
+use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_protocol_op};
+use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story_on};
 use crate::{CliError, EXIT_AUTH, EXIT_IO, EXIT_OK, EXIT_USAGE};
 
 /// Default loopback HTTP bind address.
@@ -24,6 +30,9 @@ pub const HTTP_DEFAULT_ADDR: &str = "127.0.0.1:9345";
 const HTTP_BODY_LIMIT: usize = 1024 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_CONNS: usize = 16;
+const MAX_SSE_SUBSCRIBERS: usize = 8;
+const SSE_CHANNEL_CAP: usize = 64;
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// MCP transport channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,7 +40,7 @@ pub enum McpTransportKind {
     /// Standard input/output JSON-RPC stream.
     #[default]
     Stdio,
-    /// Loopback HTTP POST JSON-RPC server.
+    /// Loopback HTTP POST JSON-RPC + `GET /events` SSE server.
     Http,
 }
 
@@ -42,8 +51,8 @@ pub struct McpServeConfig {
     pub profile: Option<SessionProfile>,
     /// Transport mode (`stdio` or `http`).
     pub transport: McpTransportKind,
-    /// Target scene bound to the session.
-    pub scene: SceneKind,
+    /// Target app or story bound to the session.
+    pub target: AttachTarget,
     /// Loopback HTTP bind address (e.g. `127.0.0.1:9345`).
     pub http_addr: String,
     /// Environment variable name holding the HTTP Bearer token.
@@ -59,7 +68,10 @@ impl Default for McpServeConfig {
         Self {
             profile: None,
             transport: McpTransportKind::Stdio,
-            scene: SceneKind::List,
+            target: AttachTarget::Story {
+                id: DEFAULT_STORY.to_owned(),
+                driver: None,
+            },
             http_addr: HTTP_DEFAULT_ADDR.to_owned(),
             token_env: None,
             audit_dir: None,
@@ -92,6 +104,26 @@ pub fn parse_transport(raw: &str) -> Result<McpTransportKind, CliError> {
     }
 }
 
+/// Validate that `--http` resolves strictly to a loopback IP before binding any socket.
+pub fn validate_http_bind(addr: &str) -> Result<SocketAddr, CliError> {
+    let mut addrs = addr
+        .to_socket_addrs()
+        .map_err(|e| CliError::new(EXIT_USAGE, format!("invalid --http `{addr}`: {e}")))?;
+    let socket = addrs.next().ok_or_else(|| {
+        CliError::new(
+            EXIT_USAGE,
+            format!("--http `{addr}` resolved to no addresses"),
+        )
+    })?;
+    if !socket.ip().is_loopback() {
+        return Err(CliError::new(
+            EXIT_USAGE,
+            format!("--http address must be loopback, got {}", socket.ip()),
+        ));
+    }
+    Ok(socket)
+}
+
 fn open_journal(dir: &Option<PathBuf>) -> Result<Option<Arc<Mutex<AuditJournal>>>, CliError> {
     let Some(path) = dir else {
         return Ok(None);
@@ -101,52 +133,266 @@ fn open_journal(dir: &Option<PathBuf>) -> Result<Option<Arc<Mutex<AuditJournal>>
     Ok(Some(Arc::new(Mutex::new(journal))))
 }
 
-fn run_session<R: BufRead, W: Write>(
-    config: &McpServeConfig,
-    reader: R,
-    writer: W,
-    session_name: &str,
-    journal: Option<Arc<Mutex<AuditJournal>>>,
-) -> Result<i32, CliError> {
-    let graph = ReactiveGraph::new();
-    let mut engine = FrameEngine::new(Size {
-        width: VIEWPORT_W,
-        height: VIEWPORT_H,
-    });
-    let scene = match config.scene {
-        SceneKind::Demo => build_demo_scene(&mut engine),
-        SceneKind::List => build_list_scene(&mut engine, 4),
-    }
-    .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    engine.set_backend(forma_render::make_backend(
-        VIEWPORT_W as u16,
-        VIEWPORT_H as u16,
-        config.gpu,
-    ));
-    engine
-        .tick(&graph, scene.root)
-        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+/// `!Send`/`!Sync` persistent MCP session pinned to a single owner thread.
+struct LiveMcpSession {
+    graph: ReactiveGraph,
+    engine: FrameEngine,
+    root: NodeId,
+    hitl: HitlLedger,
+    actions: forma_ax::UiActionRegistry,
+    session: GovernedSession,
+    projector: CompactProjector,
+    last_diff_text: String,
+    semantics_gen: u64,
+    started: Instant,
+    last_sse_emit_ns: Option<u64>,
+    sse_subscribers: Vec<SyncSender<Vec<u8>>>,
+}
 
-    let mut hitl = HitlLedger::default();
-    let mut actions = forma_ax::UiActionRegistry::new();
-    let mut ctx = AxContext {
-        graph: &graph,
-        engine: &mut engine,
-        root: scene.root,
-        hitl: &mut hitl,
-        actions: &mut actions,
-    };
-    let mut transport = StdioTransport::new(reader, writer);
-    let mut session = GovernedSession::new(AxServer::default(), 0)
-        .with_profile(config.profile.unwrap_or(SessionProfile::Sandbox))
-        .with_actor("local".to_owned())
-        .with_session_name(session_name.to_owned());
-    if let Some(j) = journal {
-        session = session.with_journal(j);
+impl LiveMcpSession {
+    fn open(
+        config: &McpServeConfig,
+        story_id: &str,
+        session_name: &str,
+        journal: Option<Arc<Mutex<AuditJournal>>>,
+    ) -> Result<Self, CliError> {
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: VIEWPORT_W,
+            height: VIEWPORT_H,
+        });
+        let root = build_story_on(&mut engine, story_id, 4)
+            .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+        engine.set_backend(forma_render::make_backend(
+            VIEWPORT_W as u16,
+            VIEWPORT_H as u16,
+            config.gpu,
+        ));
+        engine
+            .tick(&graph, root)
+            .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+
+        let mut session = GovernedSession::new(AxServer::default(), 0)
+            .with_profile(config.profile.unwrap_or(SessionProfile::Sandbox))
+            .with_actor("local".to_owned())
+            .with_session_name(session_name.to_owned());
+        if let Some(j) = journal {
+            session = session.with_journal(j);
+        }
+        let mut projector = CompactProjector::default();
+        let _ = projector.snapshot_from(engine.tree(), engine.ax(), None, |n| engine.hit_rect(n));
+
+        Ok(Self {
+            graph,
+            engine,
+            root,
+            hitl: HitlLedger::default(),
+            actions: forma_ax::UiActionRegistry::new(),
+            session,
+            projector,
+            last_diff_text: String::new(),
+            semantics_gen: 0,
+            started: Instant::now(),
+            last_sse_emit_ns: None,
+            sse_subscribers: Vec::new(),
+        })
     }
-    session
-        .serve(&mut ctx, &mut transport)
-        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+
+    fn handle_rpc_batch(&mut self, body: &str) -> String {
+        let mut replies = Vec::new();
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if let Some(reply) = self.handle_tree_diff_resource(line) {
+                replies.push(reply);
+                continue;
+            }
+            let mut ctx = AxContext {
+                graph: &self.graph,
+                engine: &mut self.engine,
+                root: self.root,
+                hitl: &mut self.hitl,
+                actions: &mut self.actions,
+            };
+            if let Some(reply) = self.session.handle_request(&mut ctx, line) {
+                replies.push(reply);
+            }
+        }
+        self.emit_semantics_diff_if_changed();
+        if replies.len() == 1 {
+            replies.pop().unwrap_or_default()
+        } else if replies.is_empty() {
+            "{}".to_owned()
+        } else {
+            replies.join("\n")
+        }
+    }
+
+    fn handle_tree_diff_resource(&self, line: &str) -> Option<String> {
+        let req: Value = serde_json::from_str(line).ok()?;
+        if req.get("method").and_then(Value::as_str) != Some("resources/read") {
+            return None;
+        }
+        if req
+            .get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            != Some("forma://tree/diff")
+        {
+            return None;
+        }
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        Some(
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "contents": [{
+                        "uri": "forma://tree/diff",
+                        "mimeType": "text/plain",
+                        "text": self.last_diff_text,
+                    }]
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    fn emit_semantics_diff_if_changed(&mut self) {
+        let projection =
+            self.projector
+                .snapshot_from(self.engine.tree(), self.engine.ax(), None, |n| {
+                    self.engine.hit_rect(n)
+                });
+        let Some(diff) = projection.diff else {
+            return;
+        };
+        let diff_text = diff.render();
+        if diff_text.trim().is_empty() {
+            return;
+        }
+        self.semantics_gen = self.semantics_gen.saturating_add(1);
+        self.last_diff_text = diff_text.clone();
+
+        let now_ns = self.started.elapsed().as_nanos() as u64;
+        if let Some(last_ns) = self.last_sse_emit_ns
+            && now_ns.saturating_sub(last_ns) < forma_ax::SSE_MIN_INTERVAL_NS
+        {
+            return;
+        }
+        self.last_sse_emit_ns = Some(now_ns);
+        let payload = json!({
+            "semantics_gen": self.semantics_gen,
+            "timestamp_ns": now_ns,
+            "diff": diff_text,
+            "boundary": UI_STATE_BOUNDARY,
+        })
+        .to_string();
+        let frame = forma_ax::http::sse_frame("semantics_diff", &payload);
+        self.sse_subscribers
+            .retain(|tx| match tx.try_send(frame.clone()) {
+                Ok(()) | Err(TrySendError::Full(_)) => true,
+                Err(TrySendError::Disconnected(_)) => false,
+            });
+    }
+
+    fn subscribe_sse(&mut self, tx: SyncSender<Vec<u8>>) -> bool {
+        self.sse_subscribers.retain(|existing| {
+            !matches!(
+                existing.try_send(b": keepalive\n\n".to_vec()),
+                Err(TrySendError::Disconnected(_))
+            )
+        });
+        if self.sse_subscribers.len() >= MAX_SSE_SUBSCRIBERS {
+            return false;
+        }
+        self.sse_subscribers.push(tx);
+        true
+    }
+}
+
+fn proxy_json_rpc_line(target: &AttachTarget, line: &str) -> Option<String> {
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {err}") },
+                })
+                .to_string(),
+            );
+        }
+    };
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let (op, op_params) = match method {
+        "initialize" => ("hello", json!({})),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mapped = match name {
+                forma_ax::TOOL_INSPECT_TREE => "inspect",
+                forma_ax::TOOL_INSPECT_NODE => "inspect_node",
+                forma_ax::TOOL_AUDIT_ERGONOMICS => "audit",
+                forma_ax::TOOL_CAPTURE_FRAME => "capture",
+                forma_ax::TOOL_INVOKE_AGENT_ACTION => "commands.invoke",
+                forma_ax::TOOL_SET_ADAPTIVE_ENV => "env.set",
+                other => other,
+            };
+            (mapped, args)
+        }
+        "resources/read" => {
+            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+            match uri {
+                "forma://tree/compact" => ("inspect", json!({})),
+                "forma://tree/diff" => ("diff_since", json!({ "semantics_gen": 0 })),
+                "forma://commands" => ("commands.list", json!({})),
+                other => ("resources/read", json!({ "uri": other })),
+            }
+        }
+        other => (other, params),
+    };
+    let reply = match send_protocol_op(target, op, op_params) {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(err) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32000, "message": err.message },
+        }),
+    };
+    Some(reply.to_string())
+}
+
+fn run_stdio_proxy<R: BufRead, W: Write>(
+    target: &AttachTarget,
+    mut reader: R,
+    mut writer: W,
+) -> Result<i32, CliError> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(reply) = proxy_json_rpc_line(target, trimmed) {
+            writer
+                .write_all(reply.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush())
+                .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+        }
+    }
     Ok(EXIT_OK)
 }
 
@@ -156,8 +402,117 @@ pub fn run_stdio<R: BufRead, W: Write>(
     reader: R,
     writer: W,
 ) -> Result<i32, CliError> {
-    let journal = open_journal(&config.audit_dir)?;
-    run_session(config, reader, writer, "stdio", journal)
+    match &config.target {
+        AttachTarget::Story { id, driver: None } => {
+            let journal = open_journal(&config.audit_dir)?;
+            let mut live = LiveMcpSession::open(config, id, "stdio", journal)?;
+            let mut ctx = AxContext {
+                graph: &live.graph,
+                engine: &mut live.engine,
+                root: live.root,
+                hitl: &mut live.hitl,
+                actions: &mut live.actions,
+            };
+            let mut transport = StdioTransport::new(reader, writer);
+            live.session
+                .serve(&mut ctx, &mut transport)
+                .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+            Ok(EXIT_OK)
+        }
+        external => run_stdio_proxy(external, reader, writer),
+    }
+}
+
+enum McpCommand {
+    Rpc {
+        body: String,
+        reply: SyncSender<Result<String, CliError>>,
+    },
+    SubscribeSse {
+        tx: SyncSender<Vec<u8>>,
+        reply: SyncSender<bool>,
+    },
+    Shutdown,
+}
+
+fn spawn_owner_thread(
+    config: McpServeConfig,
+    journal: Option<Arc<Mutex<AuditJournal>>>,
+) -> Result<(Sender<McpCommand>, JoinHandle<()>), CliError> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<McpCommand>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), CliError>>(1);
+    let handle = thread::Builder::new()
+        .name("forma-mcp-owner".to_owned())
+        .spawn(move || owner_loop(config, journal, cmd_rx, ready_tx))
+        .map_err(|e| CliError::new(EXIT_IO, format!("spawn mcp owner thread: {e}")))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok((cmd_tx, handle)),
+        Ok(Err(err)) => {
+            let _ = handle.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = handle.join();
+            Err(CliError::new(
+                EXIT_IO,
+                "mcp owner thread exited during startup",
+            ))
+        }
+    }
+}
+
+fn owner_loop(
+    config: McpServeConfig,
+    journal: Option<Arc<Mutex<AuditJournal>>>,
+    cmd_rx: Receiver<McpCommand>,
+    ready_tx: SyncSender<Result<(), CliError>>,
+) {
+    let mut local_session = match &config.target {
+        AttachTarget::Story { id, driver: None } => {
+            match LiveMcpSession::open(&config, id, "http", journal) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            }
+        }
+        _ => None,
+    };
+    let _ = ready_tx.send(Ok(()));
+
+    while let Ok(cmd) = cmd_rx.recv() {
+        match cmd {
+            McpCommand::Rpc { body, reply } => {
+                let out = if let Some(session) = local_session.as_mut() {
+                    session.handle_rpc_batch(&body)
+                } else {
+                    let mut replies = Vec::new();
+                    for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        if let Some(r) = proxy_json_rpc_line(&config.target, line) {
+                            replies.push(r);
+                        }
+                    }
+                    if replies.len() == 1 {
+                        replies.pop().unwrap_or_default()
+                    } else if replies.is_empty() {
+                        "{}".to_owned()
+                    } else {
+                        replies.join("\n")
+                    }
+                };
+                let _ = reply.send(Ok(out));
+            }
+            McpCommand::SubscribeSse { tx, reply } => {
+                let accepted = match local_session.as_mut() {
+                    Some(session) => session.subscribe_sse(tx),
+                    None => false,
+                };
+                let _ = reply.send(accepted);
+            }
+            McpCommand::Shutdown => break,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -166,12 +521,39 @@ struct HttpGuard {
     port: u16,
 }
 
-fn serve_one(
+fn check_guards(
     stream: &mut TcpStream,
-    config: &McpServeConfig,
+    req: &forma_ax::http::HttpRequest,
     guard: &HttpGuard,
-    journal: &Option<Arc<Mutex<AuditJournal>>>,
-) {
+) -> bool {
+    if !forma_ax::http::check_bearer(&guard.token, req.header("authorization")) {
+        reply(
+            stream,
+            "401 Unauthorized",
+            br#"{"error":"missing or invalid bearer token"}"#,
+        );
+        return false;
+    }
+    if !forma_ax::http::check_host(req.header("host")) {
+        reply(
+            stream,
+            "403 Forbidden",
+            br#"{"error":"host must be loopback"}"#,
+        );
+        return false;
+    }
+    if !forma_ax::http::check_origin(req.header("origin"), guard.port) {
+        reply(
+            stream,
+            "403 Forbidden",
+            br#"{"error":"origin not allowed"}"#,
+        );
+        return false;
+    }
+    true
+}
+
+fn serve_connection(mut stream: TcpStream, owner: &Sender<McpCommand>, guard: &HttpGuard) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -181,13 +563,13 @@ fn serve_one(
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > HTTP_BODY_LIMIT {
                     reply(
-                        stream,
+                        &mut stream,
                         "413 Payload Too Large",
                         br#"{"error":"body too large"}"#,
                     );
                     return;
                 }
-                if matches!(forma_ax::http::parse_request(&buf), Ok(Some(_))) {
+                if matches!(forma_ax::http::parse_request(&buf), Ok(Some(_)) | Err(_)) {
                     break;
                 }
             }
@@ -195,52 +577,102 @@ fn serve_one(
         }
     }
     let Some((request, _)) = forma_ax::http::parse_request(&buf).ok().flatten() else {
+        reply(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"invalid http request"}"#,
+        );
         return;
     };
+    let path = request
+        .path
+        .split_once('?')
+        .map_or(request.path.as_str(), |(base, _)| base);
+
+    if request.method == "GET" && path == "/events" {
+        if !check_guards(&mut stream, &request, guard) {
+            return;
+        }
+        let (sse_tx, sse_rx) = mpsc::sync_channel::<Vec<u8>>(SSE_CHANNEL_CAP);
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<bool>(1);
+        if owner
+            .send(McpCommand::SubscribeSse {
+                tx: sse_tx,
+                reply: ack_tx,
+            })
+            .is_err()
+        {
+            reply(
+                &mut stream,
+                "503 Service Unavailable",
+                br#"{"error":"session shutting down"}"#,
+            );
+            return;
+        }
+        if ack_rx.recv().unwrap_or(false) {
+            if stream.write_all(&forma_ax::http::sse_headers()).is_err() || stream.flush().is_err()
+            {
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            while let Ok(frame) = sse_rx.recv() {
+                if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            let _ = stream.shutdown(Shutdown::Both);
+        } else {
+            reply(
+                &mut stream,
+                "503 Service Unavailable",
+                br#"{"error":"too many sse clients or unsupported target"}"#,
+            );
+        }
+        return;
+    }
+
     if request.method != "POST" {
         reply(
-            stream,
+            &mut stream,
             "405 Method Not Allowed",
-            br#"{"error":"POST only"}"#,
+            br#"{"error":"POST or GET /events only"}"#,
         );
         return;
     }
-    if !forma_ax::http::check_bearer(&guard.token, request.header("authorization")) {
+    if !check_guards(&mut stream, &request, guard) {
+        return;
+    }
+    let Ok(body) = String::from_utf8(request.body) else {
         reply(
-            stream,
-            "401 Unauthorized",
-            br#"{"error":"missing or invalid bearer token"}"#,
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"body must be UTF-8"}"#,
         );
         return;
-    }
-    if !forma_ax::http::check_host(request.header("host")) {
-        reply(
-            stream,
-            "403 Forbidden",
-            br#"{"error":"host must be loopback"}"#,
-        );
-        return;
-    }
-    if !forma_ax::http::check_origin(request.header("origin"), guard.port) {
-        reply(
-            stream,
-            "403 Forbidden",
-            br#"{"error":"origin not allowed"}"#,
-        );
-        return;
-    }
-    let mut out = Vec::new();
-    let status = match run_session(
-        config,
-        std::io::Cursor::new(request.body),
-        &mut out,
-        "http",
-        journal.clone(),
-    ) {
-        Ok(_) => "200 OK",
-        Err(_) => "500 Internal Server Error",
     };
-    reply(stream, status, &out);
+    let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<String, CliError>>(1);
+    if owner
+        .send(McpCommand::Rpc {
+            body,
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        reply(
+            &mut stream,
+            "503 Service Unavailable",
+            br#"{"error":"session unavailable"}"#,
+        );
+        return;
+    }
+    match reply_rx.recv() {
+        Ok(Ok(out)) => reply(&mut stream, "200 OK", out.as_bytes()),
+        _ => reply(
+            &mut stream,
+            "500 Internal Server Error",
+            br#"{"error":"mcp session failure"}"#,
+        ),
+    }
 }
 
 fn reply(stream: &mut TcpStream, status: &str, body: &[u8]) {
@@ -248,7 +680,109 @@ fn reply(stream: &mut TcpStream, status: &str, body: &[u8]) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
-/// Resolve the Bearer token from `--token-env` and start loopback HTTP MCP server.
+/// Running loopback HTTP MCP server handle; shuts down cleanly on drop.
+pub struct HttpServerHandle {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    owner_tx: Sender<McpCommand>,
+    accept_thread: Option<JoinHandle<()>>,
+    owner_thread: Option<JoinHandle<()>>,
+}
+
+impl HttpServerHandle {
+    /// Bound loopback socket address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for HttpServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.owner_tx.send(McpCommand::Shutdown);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.owner_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Start a persistent loopback HTTP + SSE MCP server with a single owner thread.
+pub fn start_http_server(
+    config: &McpServeConfig,
+    token: String,
+) -> Result<HttpServerHandle, CliError> {
+    if token.trim().is_empty() {
+        return Err(CliError::new(EXIT_AUTH, "bearer token must not be empty"));
+    }
+    let bind_addr = validate_http_bind(&config.http_addr)?;
+    let listener = TcpListener::bind(bind_addr)
+        .map_err(|e| CliError::new(EXIT_IO, format!("bind {bind_addr}: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+
+    let journal = open_journal(&config.audit_dir)?;
+    let (owner_tx, owner_thread) = spawn_owner_thread(config.clone(), journal)?;
+    let guard = HttpGuard {
+        token: Arc::new(token),
+        port: addr.port(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(AtomicUsize::new(0));
+    let stop_accept = Arc::clone(&stop);
+    let tx_accept = owner_tx.clone();
+    let accept_thread = thread::Builder::new()
+        .name("forma-mcp-http".to_owned())
+        .spawn(move || {
+            while !stop_accept.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        if active.load(Ordering::SeqCst) >= MAX_HTTP_CONNS {
+                            reply(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                br#"{"error":"too many connections"}"#,
+                            );
+                            continue;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
+                        active.fetch_add(1, Ordering::SeqCst);
+                        let g = guard.clone();
+                        let tx = tx_accept.clone();
+                        let count = Arc::clone(&active);
+                        let _ = thread::spawn(move || {
+                            serve_connection(stream, &tx, &g);
+                            count.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(ACCEPT_POLL_INTERVAL);
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .map_err(|e| CliError::new(EXIT_IO, format!("spawn mcp accept thread: {e}")))?;
+
+    Ok(HttpServerHandle {
+        addr,
+        stop,
+        owner_tx,
+        accept_thread: Some(accept_thread),
+        owner_thread: Some(owner_thread),
+    })
+}
+
+/// Resolve the Bearer token from `--token-env` and run the loopback HTTP + SSE MCP server.
 pub fn run_http(config: &McpServeConfig) -> Result<i32, CliError> {
     let var_name = config.token_env.as_deref().ok_or_else(|| {
         CliError::new(
@@ -262,45 +796,13 @@ pub fn run_http(config: &McpServeConfig) -> Result<i32, CliError> {
             format!("bearer token env var `{var_name}` is unset"),
         )
     })?;
-    let listener = TcpListener::bind(&config.http_addr)
-        .map_err(|e| CliError::new(EXIT_IO, format!("bind {}: {e}", config.http_addr)))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    if !addr.ip().is_loopback() {
-        return Err(CliError::new(
-            EXIT_USAGE,
-            format!("--http address must be loopback, got {}", addr.ip()),
-        ));
-    }
-    let guard = HttpGuard {
-        token: Arc::new(token),
-        port: addr.port(),
-    };
-    let journal = open_journal(&config.audit_dir)?;
-    let active = Arc::new(AtomicUsize::new(0));
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else { continue };
-        if active.load(Ordering::SeqCst) >= MAX_HTTP_CONNS {
-            reply(
-                &mut stream,
-                "503 Service Unavailable",
-                br#"{"error":"too many connections"}"#,
-            );
-            continue;
+    let handle = start_http_server(config, token)?;
+    if let Some(accept) = handle.accept_thread.as_ref() {
+        while !accept.is_finished() {
+            thread::sleep(Duration::from_millis(100));
         }
-        active.fetch_add(1, Ordering::SeqCst);
-        let cfg = config.clone();
-        let g = guard.clone();
-        let j = journal.clone();
-        let count = Arc::clone(&active);
-        std::thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-            serve_one(&mut stream, &cfg, &g, &j);
-            count.fetch_sub(1, Ordering::SeqCst);
-        });
     }
+    drop(handle);
     Ok(EXIT_OK)
 }
 
@@ -337,27 +839,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.code, EXIT_USAGE);
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = std::thread::spawn(move || {
-            let mut s = TcpStream::connect(addr).unwrap();
-            let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}\n";
-            let req = format!(
-                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            s.write_all(req.as_bytes()).unwrap();
-            let mut resp = String::new();
-            let _ = s.read_to_string(&mut resp);
-            resp
-        });
-        let (mut stream, _) = listener.accept().unwrap();
-        let guard = HttpGuard {
-            token: Arc::new("secret".into()),
-            port: addr.port(),
+        let cfg = McpServeConfig {
+            transport: McpTransportKind::Http,
+            http_addr: "127.0.0.1:0".into(),
+            ..McpServeConfig::default()
         };
-        serve_one(&mut stream, &McpServeConfig::default(), &guard, &None);
-        let resp = client.join().unwrap();
+        let handle = start_http_server(&cfg, "secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let mut s = TcpStream::connect(addr).unwrap();
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}\n";
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("\"id\":7"), "{resp}");
     }
@@ -380,5 +877,177 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("blocked by session profile"), "{text}");
+    }
+
+    #[test]
+    fn http_mcp_persists_state_across_sequential_posts_and_rejects_non_loopback() {
+        let err = validate_http_bind("0.0.0.0:9345").unwrap_err();
+        assert_eq!(err.code, EXIT_USAGE);
+
+        let cfg = McpServeConfig {
+            transport: McpTransportKind::Http,
+            profile: Some(SessionProfile::Sandbox),
+            http_addr: "127.0.0.1:0".into(),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            ..McpServeConfig::default()
+        };
+        let handle = start_http_server(&cfg, "persist-secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
+
+        let send = |auth: Option<&str>, body: &str| -> (u16, String) {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let auth_line = auth
+                .map(|t| format!("Authorization: Bearer {t}\r\n"))
+                .unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            let (head, body_out) = resp.split_once("\r\n\r\n").unwrap();
+            let code = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            (code, body_out.to_owned())
+        };
+
+        let (unauth_code, _) = send(
+            None,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        assert_eq!(unauth_code, 401);
+
+        let (init_code, _) = send(
+            Some("persist-secret"),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        );
+        assert_eq!(init_code, 200);
+
+        let (insp_code, insp_body) = send(
+            Some("persist-secret"),
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+        );
+        assert_eq!(insp_code, 200);
+        assert!(insp_body.contains("Item 1"), "{insp_body}");
+
+        let target_eid = insp_body
+            .split("Item 1")
+            .next()
+            .and_then(|prefix| prefix.rfind("@e"))
+            .and_then(|idx| {
+                insp_body[idx..]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+                    .next()
+            })
+            .unwrap()
+            .to_owned();
+
+        let patch = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"forma/patch_nodes","arguments":{{"patches":[{{"target":"{target_eid}","state":"checked"}}]}}}}}}"#
+        );
+        let (patch_code, patch_body) = send(Some("persist-secret"), &patch);
+        assert_eq!(patch_code, 200);
+        assert!(!patch_body.contains("\"isError\":true"), "{patch_body}");
+
+        let (read_code, read_body) = send(
+            Some("persist-secret"),
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+        );
+        assert_eq!(read_code, 200);
+        assert!(read_body.contains("checked"), "{read_body}");
+        drop(handle);
+    }
+
+    #[test]
+    fn http_sse_events_streams_semantics_diff_after_mutation() {
+        let cfg = McpServeConfig {
+            transport: McpTransportKind::Http,
+            profile: Some(SessionProfile::Sandbox),
+            http_addr: "127.0.0.1:0".into(),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            ..McpServeConfig::default()
+        };
+        let handle = start_http_server(&cfg, "sse-secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
+
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let get = format!(
+            "GET /events HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer sse-secret\r\n\r\n"
+        );
+        sse.write_all(get.as_bytes()).unwrap();
+        let mut header_buf = [0u8; 256];
+        let n = sse.read(&mut header_buf).unwrap();
+        let headers = String::from_utf8_lossy(&header_buf[..n]);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(headers.contains("text/event-stream"), "{headers}");
+
+        // Initialize session, read tree, then trigger a semantic mutation via POST.
+        let mut init_post = TcpStream::connect(addr).unwrap();
+        let init_body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
+        let init_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer sse-secret\r\nContent-Length: {}\r\n\r\n{init_body}",
+            init_body.len()
+        );
+        init_post.write_all(init_req.as_bytes()).unwrap();
+        let mut init_resp = String::new();
+        init_post.read_to_string(&mut init_resp).unwrap();
+        assert!(init_resp.starts_with("HTTP/1.1 200"), "{init_resp}");
+
+        let mut post = TcpStream::connect(addr).unwrap();
+        let insp_body = r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#;
+        let insp_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer sse-secret\r\nContent-Length: {}\r\n\r\n{insp_body}",
+            insp_body.len()
+        );
+        post.write_all(insp_req.as_bytes()).unwrap();
+        let mut insp_resp = String::new();
+        post.read_to_string(&mut insp_resp).unwrap();
+        let target_eid = insp_resp
+            .split("Item 1")
+            .next()
+            .and_then(|prefix| prefix.rfind("@e"))
+            .and_then(|idx| {
+                insp_resp[idx..]
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '@')
+                    .next()
+            })
+            .unwrap()
+            .to_owned();
+
+        let mut post2 = TcpStream::connect(addr).unwrap();
+        let patch = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"forma/patch_nodes","arguments":{{"patches":[{{"target":"{target_eid}","state":"checked"}}]}}}}}}"#
+        );
+        let patch_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer sse-secret\r\nContent-Length: {}\r\n\r\n{patch}",
+            patch.len()
+        );
+        post2.write_all(patch_req.as_bytes()).unwrap();
+        let mut patch_resp = String::new();
+        post2.read_to_string(&mut patch_resp).unwrap();
+        assert!(!patch_resp.contains("\"isError\":true"), "{patch_resp}");
+
+        let mut event_buf = [0u8; 1024];
+        let en = sse.read(&mut event_buf).unwrap();
+        let event_text = String::from_utf8_lossy(&event_buf[..en]);
+        assert!(event_text.contains("event: semantics_diff"), "{event_text}");
+        assert!(event_text.contains("checked"), "{event_text}");
     }
 }
