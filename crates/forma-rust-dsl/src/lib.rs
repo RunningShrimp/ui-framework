@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod context;
 pub mod mount;
 pub mod primitives;
 pub mod scope;
