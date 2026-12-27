@@ -17,12 +17,14 @@
 //! 设计:`docs/design/PHASE-2-FORMA-RUST-M5-KEYED-LIST.md`。
 #![forbid(unsafe_code)]
 
+pub mod app;
 pub mod mount;
 pub mod primitives;
 pub mod scope;
 pub mod view;
 pub mod widgets;
 
+pub use app::{MountedApp, TestApp};
 pub use forma_runtime::{DiagnosticRange, DiagnosticSeverity, SyntaxTheme};
 pub use mount::{
     ActionRef, AgentActionRef, Mounted, Semantic, active_drag_for_action, bind, mount,
@@ -57,6 +59,7 @@ pub use widgets::{
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
 pub mod prelude {
+    pub use super::app::{MountedApp, TestApp};
     pub use super::primitives::{
         ActionBar, AnchoredOverlay, AppScaffold, CollectionView, CommandSurface, DestinationSet,
         ModalPresentation, RichEditor, SegmentedSelection, SplitAction, SplitNavigation, Toggle,
