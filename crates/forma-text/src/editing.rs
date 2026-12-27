@@ -374,6 +374,20 @@ pub fn word_boundaries(text: &str, byte_idx: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// 按逻辑坐标 `(x, y)` 命中测试光标位置(复用调用方 [`TextEngine`],避免分配线程局部重复字体表)。
+pub fn point_to_caret_with_engine(
+    engine: &mut TextEngine,
+    text: &str,
+    spec: &TextSpec,
+    x: f32,
+    y: f32,
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    engine.point_to_caret(text, spec, x, y)
+}
+
 /// 按逻辑坐标 `(x, y)` 命中测试光标位置,返回合法字素簇/UTF-8 字节边界。
 pub fn point_to_caret(text: &str, spec: &TextSpec, x: f32, y: f32) -> usize {
     if text.is_empty() {
@@ -381,13 +395,27 @@ pub fn point_to_caret(text: &str, spec: &TextSpec, x: f32, y: f32) -> usize {
     }
     EDIT_ENGINE.with(|cell| {
         if let Ok(mut engine) = cell.try_borrow_mut() {
-            engine.point_to_caret(text, spec, x, y)
+            point_to_caret_with_engine(&mut engine, text, spec, x, y)
         } else {
             let mut engine = TextEngine::new();
             engine.register_embedded_noto_sans();
-            engine.point_to_caret(text, spec, x, y)
+            point_to_caret_with_engine(&mut engine, text, spec, x, y)
         }
     })
+}
+
+/// 将光标向上移动一行(复用调用方 [`TextEngine`],避免分配线程局部重复字体表)。
+pub fn line_up_with_engine(
+    engine: &mut TextEngine,
+    text: &str,
+    spec: &TextSpec,
+    caret: usize,
+    preferred_x: Option<f32>,
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    engine.line_up(text, spec, caret, preferred_x)
 }
 
 /// 将光标向上移动一行,可选保持 `preferred_x`(逻辑像素)。
@@ -397,13 +425,27 @@ pub fn line_up(text: &str, spec: &TextSpec, caret: usize, preferred_x: Option<f3
     }
     EDIT_ENGINE.with(|cell| {
         if let Ok(mut engine) = cell.try_borrow_mut() {
-            engine.line_up(text, spec, caret, preferred_x)
+            line_up_with_engine(&mut engine, text, spec, caret, preferred_x)
         } else {
             let mut engine = TextEngine::new();
             engine.register_embedded_noto_sans();
-            engine.line_up(text, spec, caret, preferred_x)
+            line_up_with_engine(&mut engine, text, spec, caret, preferred_x)
         }
     })
+}
+
+/// 将光标向下移动一行(复用调用方 [`TextEngine`],避免分配线程局部重复字体表)。
+pub fn line_down_with_engine(
+    engine: &mut TextEngine,
+    text: &str,
+    spec: &TextSpec,
+    caret: usize,
+    preferred_x: Option<f32>,
+) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    engine.line_down(text, spec, caret, preferred_x)
 }
 
 /// 将光标向下移动一行,可选保持 `preferred_x`(逻辑像素)。
@@ -413,11 +455,11 @@ pub fn line_down(text: &str, spec: &TextSpec, caret: usize, preferred_x: Option<
     }
     EDIT_ENGINE.with(|cell| {
         if let Ok(mut engine) = cell.try_borrow_mut() {
-            engine.line_down(text, spec, caret, preferred_x)
+            line_down_with_engine(&mut engine, text, spec, caret, preferred_x)
         } else {
             let mut engine = TextEngine::new();
             engine.register_embedded_noto_sans();
-            engine.line_down(text, spec, caret, preferred_x)
+            line_down_with_engine(&mut engine, text, spec, caret, preferred_x)
         }
     })
 }
@@ -438,5 +480,29 @@ pub fn caret_rect_for_empty(spec: &TextSpec) -> Rect {
         y: 0.0,
         width,
         height: (line_height * scale).max(1.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn with_engine_helpers_match_convenience_wrappers_without_thread_local() {
+        let mut engine = TextEngine::new();
+        engine.register_embedded_noto_sans();
+        let spec = TextSpec {
+            font_size: 14.0,
+            ..TextSpec::default()
+        };
+        let multi = "alpha line\nbeta line\ngamma line";
+        let end = point_to_caret_with_engine(&mut engine, multi, &spec, 200.0, 4.0);
+        assert_eq!(end, point_to_caret(multi, &spec, 200.0, 4.0));
+        let down = line_down_with_engine(&mut engine, multi, &spec, 2, None);
+        assert_eq!(down, line_down(multi, &spec, 2, None));
+        let up = line_up_with_engine(&mut engine, multi, &spec, down, None);
+        assert_eq!(up, line_up(multi, &spec, down, None));
     }
 }

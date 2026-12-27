@@ -21,8 +21,9 @@ pub mod spec;
 
 pub use cache::{CacheStats, TextMeasurement};
 pub use editing::{
-    caret_rect_for_empty, line_down, line_up, next_grapheme_boundary, point_to_caret,
-    prev_grapheme_boundary, word_boundaries,
+    caret_rect_for_empty, line_down, line_down_with_engine, line_up, line_up_with_engine,
+    next_grapheme_boundary, point_to_caret, point_to_caret_with_engine, prev_grapheme_boundary,
+    word_boundaries,
 };
 pub use engine::{StyledGlyph, StyledOutline, TextEngine};
 pub use highlight::{
