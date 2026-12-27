@@ -1631,23 +1631,25 @@ fn decode_html_entities_once(input: &str) -> String {
                 None
             }
         } else {
-            let lower_prefix = after.get(..after.len().min(10)).unwrap_or(after);
-            let lp = lower_prefix.to_ascii_lowercase();
-            let named = [
-                ("lt;", '<'),
-                ("gt;", '>'),
-                ("amp;", '&'),
-                ("quot;", '"'),
-                ("apos;", '\''),
-                ("colon;", ':'),
-                ("tab;", '\t'),
-                ("newline;", '\n'),
+            let bytes = after.as_bytes();
+            let named: &[(&[u8], char)] = &[
+                (b"lt;", '<'),
+                (b"gt;", '>'),
+                (b"amp;", '&'),
+                (b"quot;", '"'),
+                (b"apos;", '\''),
+                (b"colon;", ':'),
+                (b"tab;", '\t'),
+                (b"newline;", '\n'),
             ];
             named.iter().find_map(|(pat, ch)| {
-                lp.starts_with(pat).then(|| {
-                    consumed = pat.len();
-                    *ch
-                })
+                bytes
+                    .get(..pat.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(pat))
+                    .then(|| {
+                        consumed = pat.len();
+                        *ch
+                    })
             })
         };
 
@@ -2323,5 +2325,14 @@ mod tests {
             compiler.compile_line(3, bad_dm_path),
             Err(FormaError::CapabilityDenied { .. })
         ));
+    }
+
+    #[test]
+    fn a2ui_entity_decoder_handles_utf8_ampersand_flood_in_linear_time() {
+        // Each "&aaaaaaaa中" is 12 bytes with byte index 10 inside 3-byte UTF-8 '中'.
+        // 4,500 repetitions = 54,000 bytes (< 64 KiB cap); must finish linearly with zero panic/error.
+        let flood = "&aaaaaaaa中".repeat(4_500);
+        assert!(flood.len() < MAX_GENUI_JSONL_LINE_BYTES);
+        assert!(reject_script_payload(&flood, "text").is_ok());
     }
 }
