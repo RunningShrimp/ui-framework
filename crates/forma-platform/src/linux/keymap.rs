@@ -100,6 +100,14 @@ pub const GDK_KEY_UP: u32 = 0xff52;
 pub const GDK_KEY_RIGHT: u32 = 0xff53;
 /// `GDK_KEY_Down`(XK_Down)。
 pub const GDK_KEY_DOWN: u32 = 0xff54;
+/// `GDK_KEY_BackSpace`(XK_BackSpace)。
+pub const GDK_KEY_BACKSPACE: u32 = 0xff08;
+/// `GDK_KEY_Delete`(XK_Delete)。
+pub const GDK_KEY_DELETE: u32 = 0xffff;
+/// `GDK_KEY_Home`(XK_Home)。
+pub const GDK_KEY_HOME: u32 = 0xff50;
+/// `GDK_KEY_End`(XK_End)。
+pub const GDK_KEY_END: u32 = 0xff57;
 
 /// 把 GDK 键值翻译为平台无关 `Option<NativeKey>`;未知按键返回 `None`。
 #[must_use]
@@ -113,6 +121,10 @@ pub fn map_linux_key(keyval: u32) -> Option<NativeKey> {
         GDK_KEY_RETURN => Some(NativeKey::Enter),
         GDK_KEY_SPACE => Some(NativeKey::Space),
         GDK_KEY_ESCAPE => Some(NativeKey::Escape),
+        GDK_KEY_BACKSPACE => Some(NativeKey::Backspace),
+        GDK_KEY_DELETE => Some(NativeKey::Delete),
+        GDK_KEY_HOME => Some(NativeKey::Home),
+        GDK_KEY_END => Some(NativeKey::End),
         _ => None,
     }
 }
@@ -137,6 +149,10 @@ mod tests {
         assert_eq!(map_linux_key(GDK_KEY_RETURN), Some(NativeKey::Enter));
         assert_eq!(map_linux_key(GDK_KEY_SPACE), Some(NativeKey::Space));
         assert_eq!(map_linux_key(GDK_KEY_ESCAPE), Some(NativeKey::Escape));
+        assert_eq!(map_linux_key(GDK_KEY_BACKSPACE), Some(NativeKey::Backspace));
+        assert_eq!(map_linux_key(GDK_KEY_DELETE), Some(NativeKey::Delete));
+        assert_eq!(map_linux_key(GDK_KEY_HOME), Some(NativeKey::Home));
+        assert_eq!(map_linux_key(GDK_KEY_END), Some(NativeKey::End));
     }
 
     #[test]
