@@ -692,7 +692,7 @@ pub struct FrameEngine {
     last_report: Option<TickReport>,
     last_frame_stats: Option<FrameStats>,
     last_reactive_errors: Vec<FormaError>,
-    prev_scene: Vec<SceneItem>,
+    prev_scene: RecordedSceneFrame,
     last_layout_root: Option<NodeId>,
     last_geometry_root: Option<NodeId>,
     last_scene_root: Option<NodeId>,
@@ -733,7 +733,10 @@ impl FrameEngine {
             last_report: None,
             last_frame_stats: None,
             last_reactive_errors: Vec::new(),
-            prev_scene: Vec::new(),
+            prev_scene: RecordedSceneFrame {
+                frame_index: 0,
+                items: Vec::new(),
+            },
             last_layout_root: None,
             last_geometry_root: None,
             last_scene_root: None,
@@ -1327,6 +1330,22 @@ impl FrameEngine {
     #[must_use]
     pub fn focus_ring_spec(&self) -> FocusRingSpec {
         self.visual.focus_ring_spec
+    }
+
+    /// 返回最近一次成功录制的场景帧(供支持零回读场景直通的 `PresentTarget` 提交)。
+    #[must_use]
+    pub const fn last_recorded_scene(&self) -> Option<&RecordedSceneFrame> {
+        if self.has_valid_scene {
+            Some(&self.prev_scene)
+        } else {
+            None
+        }
+    }
+
+    /// 返回最近一次成功录制场景帧对应的逻辑视口尺寸。
+    #[must_use]
+    pub const fn last_scene_viewport(&self) -> Size<f32> {
+        self.last_scene_viewport
     }
 
     /// 设置节点圆角(顺时针:左上/右上/右下/左下)。
@@ -3013,7 +3032,7 @@ impl FrameEngine {
         let height = self.viewport.height.max(0.0);
         MemoryWatermark {
             pixel_buffer_bytes: (width * height * 4.0).ceil() as u64,
-            retained_scene_bytes: std::mem::size_of_val(self.prev_scene.as_slice()) as u64,
+            retained_scene_bytes: std::mem::size_of_val(self.prev_scene.items.as_slice()) as u64,
             backend: self.backend.backend_kind(),
         }
     }
@@ -3319,11 +3338,11 @@ impl FrameEngine {
             // SPEC-02-R2.4:复用帧不刷新字形、不克隆 prev_scene。
             stamps[6] = (self.telemetry_clock)();
             self.scheduler.advance_to(FramePhase::GpuSubmitHeadless)?;
-            (self.prev_scene.len() as u32, 0u32, Vec::new(), None)
+            (self.prev_scene.items.len() as u32, 0u32, Vec::new(), None)
         } else {
             self.refresh_glyphs();
             let scene = self.record_scene(root)?;
-            let changed = scene_changed(&self.prev_scene, &scene.items) as u32;
+            let changed = scene_changed(&self.prev_scene.items, &scene.items) as u32;
             let viewport_rect = Rect {
                 x: 0.0,
                 y: 0.0,
@@ -3333,7 +3352,7 @@ impl FrameEngine {
             let damage = if resized {
                 vec![viewport_rect]
             } else {
-                damage_between(&self.prev_scene, &scene.items, viewport_rect)
+                damage_between(&self.prev_scene.items, &scene.items, viewport_rect)
             };
             let count = scene.items.len() as u32;
 
@@ -3346,7 +3365,7 @@ impl FrameEngine {
             } else {
                 None
             };
-            self.prev_scene = scene.items;
+            self.prev_scene = scene;
             self.has_valid_scene = true;
             self.last_scene_root = Some(root);
             self.last_scene_viewport = self.viewport;

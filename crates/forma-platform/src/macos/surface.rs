@@ -651,6 +651,69 @@ impl PresentTarget for MacSurface {
         target.pending_damage = Some(damage.to_vec());
         self.blit(window, frame)
     }
+
+    #[cfg(feature = "gpu")]
+    fn supports_direct_scene(&self, window: WindowId) -> bool {
+        let decision = forma_render::ladder::decide(&forma_render::ladder::LadderInputs {
+            compositor_materials: true,
+            gpu_available: true,
+            ..Default::default()
+        });
+        matches!(
+            decision.level,
+            forma_render::ladder::RenderLevel::FullGpu
+                | forma_render::ladder::RenderLevel::VelloGpuFallback
+        ) && self
+            .windows
+            .get(&window.0)
+            .is_some_and(|w| w.open && w.gpu_layer.is_some())
+    }
+
+    #[cfg(feature = "gpu")]
+    fn present_scene(
+        &mut self,
+        window: WindowId,
+        frame: &forma_kernel::RecordedSceneFrame,
+        damage: Option<&[forma_kernel::Rect]>,
+    ) -> Result<(), FormaError> {
+        let target = self
+            .windows
+            .get_mut(&window.0)
+            .filter(|w| w.open && w.gpu_layer.is_some())
+            .ok_or_else(|| FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("window has no active CAMetalLayer"),
+            })?;
+        if target.gpu_backend.is_none() {
+            let source = forma_render::GpuSurfaceSource {
+                calayer_ptr: ffi::layer_ptr(target.gpu_layer.as_ref().ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: String::from("GPU 分派竞态:金属层已撤下"),
+                    }
+                })?),
+            };
+            let width = (target.width.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
+            let height = (target.height.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
+            target.gpu_backend = Some(forma_render::GpuWindowBackend::attach(
+                source, width, height,
+            )?);
+        }
+        let result = if let Some(backend) = target.gpu_backend.as_mut() {
+            match damage {
+                Some(rects) => backend.present_frame_damaged(frame, rects).map(|_| ()),
+                None => backend.present_frame(frame).map(|_| ()),
+            }
+        } else {
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("render-gpu-window"),
+                reason: String::from("GPU backend unavailable"),
+            });
+        };
+        if result.is_err() {
+            target.gpu_backend = None;
+        }
+        result
+    }
 }
 
 /// NSEvent → 内核键位。

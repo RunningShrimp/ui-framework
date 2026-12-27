@@ -45,6 +45,27 @@ pub trait PresentTarget {
         let _ = damage;
         self.present(window, frame)
     }
+
+    /// 目标窗口是否支持零回读场景直通呈现(如 `GpuWindowBackend::present_frame`)。
+    fn supports_direct_scene(&self, _window: WindowId) -> bool {
+        false
+    }
+
+    /// 直接提交已录制场景帧(跳过 CPU 光栅与像素回读);不支持时返回 [`FormaError::CapabilityDenied`]。
+    ///
+    /// # Errors
+    /// 默认返回 [`FormaError::CapabilityDenied`],供上层无缝回退至 CPU [`Self::present`]。
+    fn present_scene(
+        &mut self,
+        _window: WindowId,
+        _frame: &forma_kernel::RecordedSceneFrame,
+        _damage: Option<&[Rect]>,
+    ) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("present-scene"),
+            reason: String::from("target does not support direct scene presentation"),
+        })
+    }
 }
 
 /// 一次呈现的决策。

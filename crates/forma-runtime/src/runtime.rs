@@ -374,8 +374,44 @@ impl<S: Surface> ShellRuntime<S> {
         target_size: (u16, u16),
         target: &mut dyn PresentTarget,
     ) -> Result<PresentReport, FormaError> {
-        let mut frame = window.engine.capture_rgba()?;
         let (width, height) = target_size;
+        let damage = window
+            .engine
+            .last_report()
+            .as_ref()
+            .map(|report| report.damage.clone())
+            .unwrap_or_default();
+
+        // 零回读 GPU 场景直通快路径:目标声明支持且视口匹配时跳过 CPU 光栅与回读。
+        // 若 `present_scene` 返回错误(如设备丢失),无缝回退下方 CPU 像素呈现路径。
+        if target.supports_direct_scene(id)
+            && let Some(scene) = window.engine.last_recorded_scene()
+        {
+            let sv = window.engine.last_scene_viewport();
+            let viewport_matches = sv.width.round() as i64 == i64::from(width)
+                && sv.height.round() as i64 == i64::from(height);
+            if viewport_matches {
+                let decision = window
+                    .planner
+                    .decide((u32::from(width), u32::from(height)), &damage);
+                let direct_ok = match decision {
+                    PresentDecision::Skip => true,
+                    PresentDecision::Full => target.present_scene(id, scene, None).is_ok(),
+                    PresentDecision::Partial(ref rects) => {
+                        target.present_scene(id, scene, Some(rects)).is_ok()
+                    }
+                };
+                if direct_ok {
+                    return Ok(PresentReport {
+                        window: id,
+                        width,
+                        height,
+                    });
+                }
+            }
+        }
+
+        let mut frame = window.engine.capture_rgba()?;
         if frame.width != u32::from(width) || frame.height != u32::from(height) {
             return Err(FormaError::CapabilityDenied {
                 extension: "shell".to_owned(),
@@ -385,12 +421,6 @@ impl<S: Surface> ShellRuntime<S> {
                 ),
             });
         }
-        let damage = window
-            .engine
-            .last_report()
-            .as_ref()
-            .map(|report| report.damage.clone())
-            .unwrap_or_default();
         // EI-02:呈现期全帧亮度采样 → 遮罩决策;采样失败保持上一次决策。
         let frame_rect = Rect {
             x: 0.0,
@@ -2062,5 +2092,108 @@ mod tests {
                 .glass_opacity,
             0.6
         );
+    }
+
+    #[test]
+    fn present_uses_direct_scene_fast_path_and_falls_back_on_error() {
+        struct DirectTarget {
+            width: u16,
+            height: u16,
+            fail_scene: bool,
+            scene_calls: usize,
+            pixel_calls: usize,
+        }
+        impl PresentTarget for DirectTarget {
+            fn size(&self, _window: WindowId) -> Option<Size<f32>> {
+                Some(Size {
+                    width: f32::from(self.width),
+                    height: f32::from(self.height),
+                })
+            }
+            fn present(
+                &mut self,
+                _window: WindowId,
+                _frame: &PixelBuffer,
+            ) -> Result<(), FormaError> {
+                self.pixel_calls += 1;
+                Ok(())
+            }
+            fn supports_direct_scene(&self, _window: WindowId) -> bool {
+                true
+            }
+            fn present_scene(
+                &mut self,
+                _window: WindowId,
+                _frame: &forma_kernel::RecordedSceneFrame,
+                _damage: Option<&[Rect]>,
+            ) -> Result<(), FormaError> {
+                self.scene_calls += 1;
+                if self.fail_scene {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "gpu".into(),
+                        reason: "device lost".into(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let mut runtime = ShellRuntime::new(crate::HeadlessShell::new());
+        let id = runtime.open(&window_spec()).unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 480.0,
+            height: 320.0,
+        });
+        engine.set_backend(Box::new(FilledBackend {
+            frame: PixelBuffer {
+                width: 480,
+                height: 320,
+                rgba: vec![255; 480 * 320 * 4],
+            },
+        }));
+        let root = engine.create_node();
+        engine
+            .set_style(
+                root,
+                forma_layout::Style {
+                    size: Size {
+                        width: forma_layout::Dimension::length(480.0),
+                        height: forma_layout::Dimension::length(320.0),
+                    },
+                    ..forma_layout::Style::default()
+                },
+            )
+            .unwrap();
+        engine.set_color(root, [20, 40, 80, 255]);
+        runtime.attach(id, engine, root).unwrap();
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+
+        let mut target = DirectTarget {
+            width: 480,
+            height: 320,
+            fail_scene: false,
+            scene_calls: 0,
+            pixel_calls: 0,
+        };
+        runtime.present(id, &mut target).unwrap();
+        assert_eq!(target.scene_calls, 1);
+        assert_eq!(target.pixel_calls, 0, "direct scene skips CPU pixel blit");
+
+        // Trigger a dirty frame with failing direct scene -> seamless fallback to CPU present.
+        target.fail_scene = true;
+        runtime
+            .engine_mut(id)
+            .unwrap()
+            .set_color(root, [80, 40, 20, 255]);
+        runtime
+            .shell_mut()
+            .push_event(ShellEvent::RedrawRequested { id });
+        runtime.pump(&graph()).unwrap();
+        runtime.present(id, &mut target).unwrap();
+        assert_eq!(target.scene_calls, 2);
+        assert_eq!(target.pixel_calls, 1, "falls back cleanly to CPU present");
     }
 }
