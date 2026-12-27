@@ -113,9 +113,14 @@ impl AuditLog {
         &self.records
     }
 
-    /// 按工具过滤。
-    pub fn records_for<'a>(&'a self, tool: &'a str) -> impl Iterator<Item = &'a AuditRecord> {
-        self.records.iter().filter(move |r| r.tool == tool)
+    /// Filter audit records by tool name (owned `Vec`, no borrowed return lifetime).
+    #[must_use]
+    pub fn records_for(&self, tool: &str) -> Vec<AuditRecord> {
+        self.records
+            .iter()
+            .filter(|r| r.tool == tool)
+            .cloned()
+            .collect()
     }
 
     /// 按裁决统计条数。
@@ -530,7 +535,9 @@ mod tests {
             .unwrap();
         gate.execute("insert_node", &json!({}), None, 1, |_| Ok(json!(null)))
             .unwrap();
-        assert_eq!(gate.audit().records_for("read_tree").count(), 1);
-        assert_eq!(gate.audit().records_for("delete_account").count(), 0);
+        let read_records: Vec<AuditRecord> = gate.audit().records_for("read_tree");
+        assert_eq!(read_records.len(), 1);
+        assert_eq!(read_records[0].tool, "read_tree");
+        assert!(gate.audit().records_for("delete_account").is_empty());
     }
 }

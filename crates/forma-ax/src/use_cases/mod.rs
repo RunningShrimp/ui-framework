@@ -111,3 +111,6 @@ pub(crate) fn eid_label(engine: &FrameEngine, node: NodeId) -> String {
 pub(crate) fn round_to(value: f64, factor: f64) -> f64 {
     (value * factor).round() / factor
 }
+
+#[cfg(test)]
+mod tests;
