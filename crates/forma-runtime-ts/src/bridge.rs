@@ -556,7 +556,6 @@ struct ModifierPostHook {
     id: CommandNodeId,
     mode: ModifierMode,
     surface: Option<SurfaceRole>,
-    has_intent: bool,
     has_corner_radius: bool,
     has_border: bool,
     selected_update: Option<bool>,
@@ -681,14 +680,12 @@ impl BridgeState {
                 UiCommandV2::SetModifiers { id, mode, ops } => {
                     hydrate_ops(ops, &resolved_palette);
                     let mut surface = None;
-                    let mut has_intent = false;
                     let mut has_corner_radius = false;
                     let mut has_border = false;
                     let mut selected_update = None;
                     for op in ops.iter() {
                         match op {
                             ModifierOp::Surface(role) => surface = Some(*role),
-                            ModifierOp::ActionIntent(_) => has_intent = true,
                             ModifierOp::CornerRadius(_) => has_corner_radius = true,
                             ModifierOp::Border(_) => has_border = true,
                             ModifierOp::AxStates { set, clear } => {
@@ -707,7 +704,6 @@ impl BridgeState {
                         id: *id,
                         mode: *mode,
                         surface,
-                        has_intent,
                         has_corner_radius,
                         has_border,
                         selected_update,
@@ -781,12 +777,6 @@ impl BridgeState {
                 let design_role = design_surface_role(surface_role);
                 let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
                 self.engine.bind_surface_material(node, Some(material));
-            }
-            if hook.mode == ModifierMode::Replace
-                && !hook.has_intent
-                && self.engine.action_intent(node).is_some()
-            {
-                self.engine.set_action_intent(node, None)?;
             }
             if hook.existed_before
                 && let Some(selected) = hook.selected_update
@@ -1100,7 +1090,7 @@ impl TsRuntime {
     pub fn reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError> {
         let snapshot = self.snapshot_signals()?;
 
-        let (width, height, tokens, adaptive_env, resolved_tokens, focus_ring_spec) = {
+        let (had_root, width, height, tokens, adaptive_env, resolved_tokens, focus_ring_spec) = {
             let prev = self.state.borrow();
             let vp = prev.engine.viewport();
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1108,6 +1098,7 @@ impl TsRuntime {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let h = vp.height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
             (
+                prev.root.is_some(),
                 w,
                 h,
                 prev.tokens,
@@ -1131,6 +1122,11 @@ impl TsRuntime {
         candidate_ctx.with(|ctx| install(&ctx, Rc::clone(&candidate_state)))?;
         eval_script_in_ctx(&candidate_ctx, script)?;
         let restored = restore_signals_in_ctx(&candidate_ctx, &snapshot)?;
+        if had_root && candidate_state.borrow().root.is_none() {
+            return Err(FormaError::InvalidOperation {
+                reason: "hot reload script did not mount a root view".to_owned(),
+            });
+        }
         let skipped = snapshot.entries.len().saturating_sub(restored);
 
         // 仅在候选脚本求值与信号恢复全部成功后原子切换,杜绝 rquickjs 闭包 Rc 撕裂。
@@ -1731,8 +1727,64 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("bad"), "{err}");
 
+        let syntax_err = runtime.reload_script("const x = {;").unwrap_err();
+        assert!(
+            syntax_err.to_string().contains("Forma-TS script error"),
+            "{syntax_err}"
+        );
+
         let frame_after_err = runtime.render().unwrap();
         assert_eq!(frame_a.rgba, frame_after_err.rgba);
+        runtime
+            .eval("if (globalThis.count.get() !== 7) throw new Error('signal mutated');")
+            .unwrap();
+    }
+
+    #[test]
+    fn hot_reload_rejects_unmounted_or_failed_mount_without_throwing() {
+        let mut runtime = TsRuntime::new(200, 100);
+        let healthy = r#"
+            const count = FormaTS.signal(7, "count");
+            globalThis.count = count;
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h(
+                    "view",
+                    { width: 200, height: 100, background: 0, padding: 8 },
+                    FormaTS.h("text", { role: "title", text: "Healthy " + count.get() }),
+                ),
+            });
+            app.mount();
+        "#;
+        runtime.eval(healthy).unwrap();
+        let frame_a = runtime.render().unwrap();
+
+        // Script omits mount() completely.
+        let omitted_err = runtime
+            .reload_script("const count = FormaTS.signal(0, 'count');")
+            .unwrap_err();
+        assert!(
+            omitted_err.to_string().contains("did not mount"),
+            "{omitted_err}"
+        );
+        assert_eq!(runtime.render().unwrap().rgba, frame_a.rgba);
+        runtime
+            .eval("if (globalThis.count.get() !== 7) throw new Error('signal mutated');")
+            .unwrap();
+
+        // Script's defineView.mount() catches failure and returns -1 without throwing.
+        let failed_mount = r#"
+            const count = FormaTS.signal(0, "count");
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h("view", { width: 200, height: 100, surface: "invalid_role" }),
+            });
+            if (app.mount() !== -1) throw new Error("expected mount() to return -1");
+        "#;
+        let failed_err = runtime.reload_script(failed_mount).unwrap_err();
+        assert!(
+            failed_err.to_string().contains("did not mount"),
+            "{failed_err}"
+        );
+        assert_eq!(runtime.render().unwrap().rgba, frame_a.rgba);
         runtime
             .eval("if (globalThis.count.get() !== 7) throw new Error('signal mutated');")
             .unwrap();
@@ -2029,16 +2081,37 @@ mod tests {
         let (marker, label) = (cb_kids[0], cb_kids[1]);
         let engine = runtime.engine();
         let style = engine.styles().get(marker).unwrap();
-        assert_eq!(style.size.width, Dimension::length(16.0));
-        assert_eq!(style.size.height, Dimension::length(16.0));
+        assert_eq!(
+            style.size.width,
+            Dimension::length(forma_design::SELECTION_MARKER_PX)
+        );
+        assert_eq!(
+            style.size.height,
+            Dimension::length(forma_design::SELECTION_MARKER_PX)
+        );
+        let scene = engine.record_scene(controls[0]).unwrap();
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|item| matches!(item, forma_kernel::SceneItem::Path { .. })),
+            "checked checkbox must emit checkmark Path via ControlStyleDelegate"
+        );
         assert!(!engine.ax().is_registered(marker));
         assert!(engine.leaf_texts().get(label).is_some());
-        drop(engine);
 
-        let radio_kids = runtime.engine().tree().children(controls[1]).unwrap();
+        let radio_kids = engine.tree().children(controls[1]).unwrap();
         assert_eq!(radio_kids.len(), 2);
-        assert!(!runtime.engine().ax().is_registered(radio_kids[0]));
-        assert!(runtime.engine().leaf_texts().get(radio_kids[1]).is_some());
+        let radio_scene = engine.record_scene(controls[1]).unwrap();
+        assert!(
+            radio_scene
+                .items
+                .iter()
+                .any(|item| matches!(item, forma_kernel::SceneItem::RoundedRect { .. })),
+            "radio must emit RoundedRect via ControlStyleDelegate"
+        );
+        assert!(!engine.ax().is_registered(radio_kids[0]));
+        assert!(engine.leaf_texts().get(radio_kids[1]).is_some());
     }
 
     #[test]
