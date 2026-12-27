@@ -9,7 +9,10 @@
 //! - [`clamp`]:ContentClamp 一等布局参数(EI-03)。
 //!
 //! 设计文档:`docs/design/PHASE-1-LAYOUT-M1-DETAILED-DESIGN.md`。
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 pub mod cache;
 pub mod clamp;

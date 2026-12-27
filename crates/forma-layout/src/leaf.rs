@@ -5,6 +5,8 @@
 //! `&mut dyn LeafTextBridge` 交给 [`crate::run_layout_with_text`];
 //! 本 crate 对桥的实现一无所知,只消费 (宽, 高) 数值。
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use forma_kernel::NodeId;
 
 /// 叶子文本载荷。
@@ -61,13 +63,13 @@ pub trait LeafTextBridge {
 /// 行为化测试桩:文本表驱动,固定度量(每字符 0.5×字号行宽,行高 1.4×)。
 #[cfg(test)]
 pub(crate) struct MockBridge {
-    texts: std::collections::BTreeMap<NodeId, String>,
+    texts: alloc::collections::BTreeMap<NodeId, String>,
     calls: usize,
 }
 
 #[cfg(test)]
 impl MockBridge {
-    pub(crate) fn new(texts: std::collections::BTreeMap<NodeId, String>) -> Self {
+    pub(crate) fn new(texts: alloc::collections::BTreeMap<NodeId, String>) -> Self {
         Self { texts, calls: 0 }
     }
 
@@ -113,7 +115,7 @@ mod tests {
     #[test]
     fn bridge_round_trips_text_and_measurement() {
         let mut bridge = MockBridge::new(
-            std::iter::once((
+            core::iter::once((
                 NodeId {
                     index: 1,
                     generation: 0,
@@ -136,7 +138,7 @@ mod tests {
 
     #[test]
     fn bridge_wraps_under_constraint() {
-        let mut bridge = MockBridge::new(std::collections::BTreeMap::new());
+        let mut bridge = MockBridge::new(alloc::collections::BTreeMap::new());
         let leaf = LeafText {
             content: "hello world".to_owned(),
             font_size: 16.0,

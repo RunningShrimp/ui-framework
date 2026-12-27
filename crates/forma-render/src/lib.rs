@@ -4,8 +4,18 @@
 //! 只做「已录制场景帧 → 像素」一件事:不依赖窗口、GPU 或平台 API,满足
 //! 总纲 §4.5「无 GPU 环境下的确定性渲染」与 ADR-005 的依赖收口。
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[cfg(feature = "vello-cpu")]
 pub(crate) mod common;
+#[cfg(feature = "vello-cpu")]
 pub mod ladder;
+
+// Zero-dependency `no_std + alloc` embedded strip/line-buffer renderer.
+#[cfg(feature = "embedded")]
+pub mod embedded;
 
 // ADR-011:GPU 后端(Level 0/1 执行体),仅 `gpu` 特性编译。
 #[cfg(feature = "gpu")]
@@ -18,1904 +28,1922 @@ pub mod gpu_window;
 #[cfg(feature = "gpu")]
 pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
 
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "vello-cpu")]
+mod cpu_backend {
+    use std::sync::{Arc, Mutex};
 
-use forma_kernel::{
-    BackendKind, FormaError, FrameStats, ImageFit, LuminanceStats, Paint, PixelBuffer,
-    RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
-};
-use vello_cpu::{
-    ImageSource, Level, PixelFormat, Pixmap, RasterizerSettings, RenderContext, RenderMode,
-    RenderSettings, ResetOptions, Resources, TargetInit,
-    color::{AlphaColor, PremulRgba8},
-    kurbo::{Affine, Stroke as KurboStroke},
-    peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
-};
-
-/// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
-const IMAGE_CACHE_CAP: usize = 16;
-
-#[derive(Debug)]
-struct CachedImage {
-    width: u32,
-    height: u32,
-    hash: u64,
-    source: ImageSource,
-    last_used: u64,
-}
-
-#[derive(Debug, Default)]
-struct ImageSourceCache {
-    entries: Vec<CachedImage>,
-    tick: u64,
-}
-
-impl ImageSourceCache {
-    fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
-        let hash = hash_rgba_bytes(image.width, image.height, &image.rgba);
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.width == image.width && e.height == image.height && e.hash == hash)
-        {
-            entry.last_used = now;
-            return entry.source.clone();
-        }
-        let img_data = ImageData {
-            data: Blob::new(Arc::new(image.rgba.clone())),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::Alpha,
-            width: image.width,
-            height: image.height,
-        };
-        let source = ImageSource::from_peniko_image_data(&img_data);
-        if self.entries.len() >= IMAGE_CACHE_CAP
-            && let Some((lru_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-        {
-            self.entries.swap_remove(lru_idx);
-        }
-        self.entries.push(CachedImage {
-            width: image.width,
-            height: image.height,
-            hash,
-            source: source.clone(),
-            last_used: now,
-        });
-        source
-    }
-}
-
-/// 确定性全字节 64 位哈希(4 路并行混合,确保任意单像素变更均失效缓存)。
-fn hash_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut s0 = u64::from(width).wrapping_mul(K) ^ bytes.len() as u64;
-    let mut s1 = u64::from(height).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
-    let mut s2 = 0xbf58_476d_1ce4_e5b9_u64;
-    let mut s3 = 0x94d0_49bb_1331_11eb_u64;
-
-    let (chunks, rem) = bytes.as_chunks::<32>();
-    for chunk in chunks {
-        let w0 = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        let w1 = u64::from_le_bytes([
-            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
-        ]);
-        let w2 = u64::from_le_bytes([
-            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
-        ]);
-        let w3 = u64::from_le_bytes([
-            chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30], chunk[31],
-        ]);
-        s0 = (s0.rotate_left(5) ^ w0).wrapping_mul(K);
-        s1 = (s1.rotate_left(5) ^ w1).wrapping_mul(K);
-        s2 = (s2.rotate_left(5) ^ w2).wrapping_mul(K);
-        s3 = (s3.rotate_left(5) ^ w3).wrapping_mul(K);
-    }
-
-    let mut h = s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47);
-    let (tail_words, tail_bytes) = rem.as_chunks::<8>();
-    for w in tail_words {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
-    }
-    for &b in tail_bytes {
-        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^= h >> 31;
-    h
-}
-
-fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
-    let settings = RenderSettings {
-        level: Level::try_detect().unwrap_or_else(Level::baseline),
-        num_threads,
+    use crate::common;
+    use forma_kernel::{
+        BackendKind, FormaError, FrameStats, ImageFit, LuminanceStats, Paint, PixelBuffer,
+        RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
     };
-    RenderContext::new_with(width, height, settings)
-}
+    use vello_cpu::{
+        ImageSource, Level, PixelFormat, Pixmap, RasterizerSettings, RenderContext, RenderMode,
+        RenderSettings, ResetOptions, Resources, TargetInit,
+        color::{AlphaColor, PremulRgba8},
+        kurbo::{Affine, Stroke as KurboStroke},
+        peniko::{Blob, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
+    };
 
-/// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
-/// 归入 `Mutex` 以满足 `RenderBackend: Send + Sync`;热路径经 `get_mut()` 零锁访问。
-#[derive(Debug)]
-struct CpuScratch {
-    ctx: RenderContext,
-    resources: Resources,
-    damage_ctx: Option<RenderContext>,
-    damage_pixmap: Option<Pixmap>,
-    image_cache: ImageSourceCache,
-}
+    /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
+    const IMAGE_CACHE_CAP: usize = 16;
 
-/// Vello CPU 无头后端。
-#[derive(Debug)]
-pub struct CpuBackend {
-    width: u16,
-    height: u16,
-    num_threads: u16,
-    pixmap: Pixmap,
-    scratch: Mutex<CpuScratch>,
-    frames: u64,
-}
-
-impl CpuBackend {
-    /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
-    pub fn new(width: u16, height: u16) -> Self {
-        Self::new_with_threads(width, height, 0)
+    #[derive(Debug)]
+    struct CachedImage {
+        width: u32,
+        height: u32,
+        hash: u64,
+        source: ImageSource,
+        last_used: u64,
     }
 
-    /// 创建指定尺寸与工作线程数的后端。
-    ///
-    /// 当未启用 `parallel` Cargo feature 时忽略 `num_threads` 并回退单线程确定性光栅;
-    /// 启用 `parallel` 时 `num_threads == 0` 仍保持单线程,`> 0` 启用 `vello_cpu` 多线程稀疏条带。
-    pub fn new_with_threads(width: u16, height: u16, num_threads: u16) -> Self {
-        let effective_threads = if cfg!(feature = "parallel") {
-            num_threads
-        } else {
-            0
-        };
-        Self {
-            width,
-            height,
-            num_threads: effective_threads,
-            pixmap: Pixmap::new(width, height),
-            scratch: Mutex::new(CpuScratch {
-                ctx: make_render_context(width, height, effective_threads),
-                resources: Resources::new(),
-                damage_ctx: None,
-                damage_pixmap: None,
-                image_cache: ImageSourceCache::default(),
-            }),
-            frames: 0,
+    #[derive(Debug, Default)]
+    struct ImageSourceCache {
+        entries: Vec<CachedImage>,
+        tick: u64,
+    }
+
+    impl ImageSourceCache {
+        fn get_or_insert(&mut self, image: &forma_kernel::ImageBuffer) -> ImageSource {
+            let hash = hash_rgba_bytes(image.width, image.height, &image.rgba);
+            self.tick = self.tick.wrapping_add(1);
+            let now = self.tick;
+            if let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.width == image.width && e.height == image.height && e.hash == hash)
+            {
+                entry.last_used = now;
+                return entry.source.clone();
+            }
+            let img_data = ImageData {
+                data: Blob::new(Arc::new(image.rgba.clone())),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::Alpha,
+                width: image.width,
+                height: image.height,
+            };
+            let source = ImageSource::from_peniko_image_data(&img_data);
+            if self.entries.len() >= IMAGE_CACHE_CAP
+                && let Some((lru_idx, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used)
+            {
+                self.entries.swap_remove(lru_idx);
+            }
+            self.entries.push(CachedImage {
+                width: image.width,
+                height: image.height,
+                hash,
+                source: source.clone(),
+                last_used: now,
+            });
+            source
         }
     }
 
-    /// 调整画布尺寸(窗口 resize 时重建画布与上下文缓冲)。
-    pub fn resize(&mut self, width: u16, height: u16) {
-        self.width = width;
-        self.height = height;
-        self.pixmap = Pixmap::new(width, height);
-        let scratch = self
-            .scratch
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        scratch.ctx = make_render_context(width, height, self.num_threads);
-        scratch.damage_ctx = None;
-        scratch.damage_pixmap = None;
+    /// 确定性全字节 64 位哈希(4 路并行混合,确保任意单像素变更均失效缓存)。
+    fn hash_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> u64 {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut s0 = u64::from(width).wrapping_mul(K) ^ bytes.len() as u64;
+        let mut s1 = u64::from(height).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+        let mut s2 = 0xbf58_476d_1ce4_e5b9_u64;
+        let mut s3 = 0x94d0_49bb_1331_11eb_u64;
+
+        let (chunks, rem) = bytes.as_chunks::<32>();
+        for chunk in chunks {
+            let w0 = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            let w2 = u64::from_le_bytes([
+                chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22],
+                chunk[23],
+            ]);
+            let w3 = u64::from_le_bytes([
+                chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30],
+                chunk[31],
+            ]);
+            s0 = (s0.rotate_left(5) ^ w0).wrapping_mul(K);
+            s1 = (s1.rotate_left(5) ^ w1).wrapping_mul(K);
+            s2 = (s2.rotate_left(5) ^ w2).wrapping_mul(K);
+            s3 = (s3.rotate_left(5) ^ w3).wrapping_mul(K);
+        }
+
+        let mut h = s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47);
+        let (tail_words, tail_bytes) = rem.as_chunks::<8>();
+        for w in tail_words {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+        }
+        for &b in tail_bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= h >> 31;
+        h
     }
 
-    /// 画布宽(像素)。
-    pub fn width(&self) -> u16 {
-        self.width
+    fn make_render_context(width: u16, height: u16, num_threads: u16) -> RenderContext {
+        let settings = RenderSettings {
+            level: Level::try_detect().unwrap_or_else(Level::baseline),
+            num_threads,
+        };
+        RenderContext::new_with(width, height, settings)
     }
 
-    /// 画布高(像素)。
-    pub fn height(&self) -> u16 {
-        self.height
+    /// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
+    /// 归入 `Mutex` 以满足 `RenderBackend: Send + Sync`;热路径经 `get_mut()` 零锁访问。
+    #[derive(Debug)]
+    struct CpuScratch {
+        ctx: RenderContext,
+        resources: Resources,
+        damage_ctx: Option<RenderContext>,
+        damage_pixmap: Option<Pixmap>,
+        image_cache: ImageSourceCache,
     }
 
-    /// 已渲染帧数。
-    pub fn frames(&self) -> u64 {
-        self.frames
+    /// Vello CPU 无头后端。
+    #[derive(Debug)]
+    pub struct CpuBackend {
+        width: u16,
+        height: u16,
+        num_threads: u16,
+        pixmap: Pixmap,
+        scratch: Mutex<CpuScratch>,
+        frames: u64,
     }
 
-    /// 将 `Paint` 应用到 `RenderContext`;若完全透明或无有效色标返回 `false`。
-    fn apply_paint(ctx: &mut RenderContext, paint: &Paint) -> bool {
-        match paint {
-            Paint::Solid(rgba) => {
-                if rgba[3] == 0 {
-                    return false;
-                }
-                ctx.set_paint(common::to_color(*rgba));
-                true
-            }
-            Paint::LinearGradient { .. } | Paint::RadialGradient { .. } => {
-                let Some(gradient) = common::build_peniko_gradient(paint) else {
-                    return false;
-                };
-                ctx.set_paint(gradient);
-                true
+    impl CpuBackend {
+        /// 创建指定尺寸的后端(像素为设备像素,§5.2 着色回读契约;默认单线程确定性光栅)。
+        pub fn new(width: u16, height: u16) -> Self {
+            Self::new_with_threads(width, height, 0)
+        }
+
+        /// 创建指定尺寸与工作线程数的后端。
+        ///
+        /// 当未启用 `parallel` Cargo feature 时忽略 `num_threads` 并回退单线程确定性光栅;
+        /// 启用 `parallel` 时 `num_threads == 0` 仍保持单线程,`> 0` 启用 `vello_cpu` 多线程稀疏条带。
+        pub fn new_with_threads(width: u16, height: u16, num_threads: u16) -> Self {
+            let effective_threads = if cfg!(feature = "parallel") {
+                num_threads
+            } else {
+                0
+            };
+            Self {
+                width,
+                height,
+                num_threads: effective_threads,
+                pixmap: Pixmap::new(width, height),
+                scratch: Mutex::new(CpuScratch {
+                    ctx: make_render_context(width, height, effective_threads),
+                    resources: Resources::new(),
+                    damage_ctx: None,
+                    damage_pixmap: None,
+                    image_cache: ImageSourceCache::default(),
+                }),
+                frames: 0,
             }
         }
-    }
 
-    /// 绘制单条非模糊/非层切换场景项;返回是否实际产生一次绘制调用。
-    fn paint_item(
-        ctx: &mut RenderContext,
-        image_cache: &mut ImageSourceCache,
-        item: &SceneItem,
-    ) -> bool {
-        match item {
-            SceneItem::Rect { rect, rgba, clip } => {
-                if !common::is_valid_rect(*rect) || rgba[3] == 0 {
-                    return false;
-                }
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                ctx.set_paint(common::to_color(*rgba));
-                ctx.fill_rect(&common::to_kurbo_rect(*rect));
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                true
-            }
-            SceneItem::Path { path, rgba, clip } => {
-                if rgba[3] == 0 || path.is_empty() {
-                    return false;
-                }
-                let bez = common::bez_path_from_commands(path);
-                if bez.is_empty() {
-                    return false;
-                }
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                ctx.set_paint(common::to_color(*rgba));
-                ctx.fill_path(&bez);
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                true
-            }
-            SceneItem::RoundedRect {
-                rect,
-                radii,
-                fill,
-                border,
-                clip,
-            } => {
-                if !common::is_valid_rect(*rect) {
-                    return false;
-                }
-                let path = common::rounded_rect_path(*rect, *radii);
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                let mut drew = false;
-                if Self::apply_paint(ctx, fill) {
-                    ctx.fill_path(&path);
-                    drew = true;
-                }
-                if let Some(stroke) = border
-                    && stroke.width.is_finite()
-                    && stroke.width > 0.0
-                    && stroke.color[3] > 0
-                {
-                    ctx.set_paint(common::to_color(stroke.color));
-                    ctx.set_stroke(KurboStroke::new(f64::from(stroke.width)));
-                    ctx.stroke_path(&path);
-                    drew = true;
-                }
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                drew
-            }
-            SceneItem::BoxShadow {
-                rect,
-                radii,
-                color,
-                blur,
-                spread,
-                offset,
-                clip,
-            } => {
-                if color[3] == 0 {
-                    return false;
-                }
-                let Some((shadow_rect, radius, std_dev)) =
-                    common::shadow_geometry(*rect, *radii, *blur, *spread, *offset)
-                else {
-                    return false;
-                };
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                ctx.set_paint(common::to_color(*color));
-                if std_dev <= 0.01 {
-                    let path = common::rounded_rect_path(shadow_rect, [radius as f32; 4]);
-                    ctx.fill_path(&path);
-                } else {
-                    ctx.fill_blurred_rounded_rect(
-                        &common::to_kurbo_rect(shadow_rect),
-                        radius as f32,
-                        std_dev,
-                    );
-                }
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                true
-            }
-            SceneItem::Image {
-                rect,
-                image,
-                fit,
-                radii,
-                clip,
-            } => {
-                if !common::is_valid_image(image)
-                    || image.width > u32::from(u16::MAX)
-                    || image.height > u32::from(u16::MAX)
-                {
-                    return false;
-                }
-                let Some((draw_rect, transform)) =
-                    common::compute_image_placement(*rect, image.width, image.height, *fit)
-                else {
-                    return false;
-                };
-                let source = image_cache.get_or_insert(image);
-                let brush = ImageBrush {
-                    image: source,
-                    sampler: ImageSampler::default(),
-                };
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                let rounded = common::has_nonzero_radius(*radii);
-                if rounded {
-                    let path = common::rounded_rect_path(*rect, *radii);
-                    ctx.push_clip_path(&path);
-                } else if *fit == ImageFit::Cover {
-                    ctx.push_clip_rect(&common::to_kurbo_rect(*rect));
-                }
-                ctx.set_paint(brush);
-                ctx.set_paint_transform(transform);
-                ctx.fill_rect(&common::to_kurbo_rect(draw_rect));
-                ctx.reset_paint_transform();
-                if rounded || *fit == ImageFit::Cover {
-                    ctx.pop_clip();
-                }
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                true
-            }
-            SceneItem::BackdropBlur {
-                rect,
-                radii,
-                tint,
-                clip,
-                ..
-            } => {
-                // 嵌套层内的回退路径:仅绘制着色圆角矩形,避免破坏开放的层栈。
-                if !common::is_valid_rect(*rect) || tint[3] == 0 {
-                    return false;
-                }
-                let clip_rect = clip.map(common::to_kurbo_rect);
-                if let Some(clip_rect) = clip_rect {
-                    ctx.push_clip_rect(&clip_rect);
-                }
-                let path = common::rounded_rect_path(*rect, *radii);
-                ctx.set_paint(common::to_color(*tint));
-                ctx.fill_path(&path);
-                if clip_rect.is_some() {
-                    ctx.pop_clip();
-                }
-                true
-            }
-            SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
+        /// 调整画布尺寸(窗口 resize 时重建画布与上下文缓冲)。
+        pub fn resize(&mut self, width: u16, height: u16) {
+            self.width = width;
+            self.height = height;
+            self.pixmap = Pixmap::new(width, height);
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            scratch.ctx = make_render_context(width, height, self.num_threads);
+            scratch.damage_ctx = None;
+            scratch.damage_pixmap = None;
         }
-    }
 
-    fn flush_segment(
-        pixmap: &mut Pixmap,
-        ctx: &mut RenderContext,
-        resources: &mut Resources,
-        rendered_any: &mut bool,
-    ) {
-        ctx.flush();
-        let target_init = if *rendered_any {
-            TargetInit::SrcOver
-        } else {
-            TargetInit::Clear(AlphaColor::TRANSPARENT)
-        };
-        let settings = RasterizerSettings {
-            render_mode: RenderMode::OptimizeSpeed,
-            target_init,
-            pixel_format: PixelFormat::Rgba8,
-            offset: (0, 0),
-        };
-        ctx.render_with(pixmap, resources, settings);
-        *rendered_any = true;
-    }
+        /// 画布宽(像素)。
+        pub fn width(&self) -> u16 {
+            self.width
+        }
 
-    fn draw(&mut self, frame: &RecordedSceneFrame) -> u32 {
-        let scratch = self
-            .scratch
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
-        scratch.ctx.reset();
-        let mut transform_stack: Vec<Affine> = Vec::new();
-        let mut draw_calls = 0u32;
-        let mut rendered_any = false;
+        /// 画布高(像素)。
+        pub fn height(&self) -> u16 {
+            self.height
+        }
 
-        for item in &frame.items {
-            match item {
-                SceneItem::PushLayer {
-                    clip,
-                    opacity,
-                    transform,
-                } => {
-                    let prev = *scratch.ctx.transform();
-                    transform_stack.push(prev);
-                    let next = prev * Affine::new(transform.0);
-                    scratch.ctx.set_transform(next);
-                    scratch.ctx.set_fill_rule(Fill::NonZero);
-                    let clip_path = clip.map(|rc| common::rounded_rect_path(rc.rect, rc.radii));
-                    let alpha = if opacity.is_finite() {
-                        opacity.clamp(0.0, 1.0)
-                    } else {
-                        1.0
-                    };
-                    scratch
-                        .ctx
-                        .push_layer(clip_path.as_ref(), None, Some(alpha), None, None);
-                }
-                SceneItem::PopLayer => {
-                    if let Some(prev) = transform_stack.pop() {
-                        scratch.ctx.pop_layer();
-                        scratch.ctx.set_transform(prev);
+        /// 已渲染帧数。
+        pub fn frames(&self) -> u64 {
+            self.frames
+        }
+
+        /// 将 `Paint` 应用到 `RenderContext`;若完全透明或无有效色标返回 `false`。
+        fn apply_paint(ctx: &mut RenderContext, paint: &Paint) -> bool {
+            match paint {
+                Paint::Solid(rgba) => {
+                    if rgba[3] == 0 {
+                        return false;
                     }
+                    ctx.set_paint(common::to_color(*rgba));
+                    true
+                }
+                Paint::LinearGradient { .. } | Paint::RadialGradient { .. } => {
+                    let Some(gradient) = common::build_peniko_gradient(paint) else {
+                        return false;
+                    };
+                    ctx.set_paint(gradient);
+                    true
+                }
+            }
+        }
+
+        /// 绘制单条非模糊/非层切换场景项;返回是否实际产生一次绘制调用。
+        fn paint_item(
+            ctx: &mut RenderContext,
+            image_cache: &mut ImageSourceCache,
+            item: &SceneItem,
+        ) -> bool {
+            match item {
+                SceneItem::Rect { rect, rgba, clip } => {
+                    if !common::is_valid_rect(*rect) || rgba[3] == 0 {
+                        return false;
+                    }
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    ctx.set_paint(common::to_color(*rgba));
+                    ctx.fill_rect(&common::to_kurbo_rect(*rect));
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
+                }
+                SceneItem::Path { path, rgba, clip } => {
+                    if rgba[3] == 0 || path.is_empty() {
+                        return false;
+                    }
+                    let bez = common::bez_path_from_commands(path);
+                    if bez.is_empty() {
+                        return false;
+                    }
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    ctx.set_paint(common::to_color(*rgba));
+                    ctx.fill_path(&bez);
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
+                }
+                SceneItem::RoundedRect {
+                    rect,
+                    radii,
+                    fill,
+                    border,
+                    clip,
+                } => {
+                    if !common::is_valid_rect(*rect) {
+                        return false;
+                    }
+                    let path = common::rounded_rect_path(*rect, *radii);
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    let mut drew = false;
+                    if Self::apply_paint(ctx, fill) {
+                        ctx.fill_path(&path);
+                        drew = true;
+                    }
+                    if let Some(stroke) = border
+                        && stroke.width.is_finite()
+                        && stroke.width > 0.0
+                        && stroke.color[3] > 0
+                    {
+                        ctx.set_paint(common::to_color(stroke.color));
+                        ctx.set_stroke(KurboStroke::new(f64::from(stroke.width)));
+                        ctx.stroke_path(&path);
+                        drew = true;
+                    }
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    drew
+                }
+                SceneItem::BoxShadow {
+                    rect,
+                    radii,
+                    color,
+                    blur,
+                    spread,
+                    offset,
+                    clip,
+                } => {
+                    if color[3] == 0 {
+                        return false;
+                    }
+                    let Some((shadow_rect, radius, std_dev)) =
+                        common::shadow_geometry(*rect, *radii, *blur, *spread, *offset)
+                    else {
+                        return false;
+                    };
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    ctx.set_paint(common::to_color(*color));
+                    if std_dev <= 0.01 {
+                        let path = common::rounded_rect_path(shadow_rect, [radius as f32; 4]);
+                        ctx.fill_path(&path);
+                    } else {
+                        ctx.fill_blurred_rounded_rect(
+                            &common::to_kurbo_rect(shadow_rect),
+                            radius as f32,
+                            std_dev,
+                        );
+                    }
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
+                }
+                SceneItem::Image {
+                    rect,
+                    image,
+                    fit,
+                    radii,
+                    clip,
+                } => {
+                    if !common::is_valid_image(image)
+                        || image.width > u32::from(u16::MAX)
+                        || image.height > u32::from(u16::MAX)
+                    {
+                        return false;
+                    }
+                    let Some((draw_rect, transform)) =
+                        common::compute_image_placement(*rect, image.width, image.height, *fit)
+                    else {
+                        return false;
+                    };
+                    let source = image_cache.get_or_insert(image);
+                    let brush = ImageBrush {
+                        image: source,
+                        sampler: ImageSampler::default(),
+                    };
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    let rounded = common::has_nonzero_radius(*radii);
+                    if rounded {
+                        let path = common::rounded_rect_path(*rect, *radii);
+                        ctx.push_clip_path(&path);
+                    } else if *fit == ImageFit::Cover {
+                        ctx.push_clip_rect(&common::to_kurbo_rect(*rect));
+                    }
+                    ctx.set_paint(brush);
+                    ctx.set_paint_transform(transform);
+                    ctx.fill_rect(&common::to_kurbo_rect(draw_rect));
+                    ctx.reset_paint_transform();
+                    if rounded || *fit == ImageFit::Cover {
+                        ctx.pop_clip();
+                    }
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
                 }
                 SceneItem::BackdropBlur {
                     rect,
                     radii,
-                    sigma,
                     tint,
                     clip,
-                } if transform_stack.is_empty() => {
-                    if !common::is_valid_rect(*rect) {
-                        continue;
+                    ..
+                } => {
+                    // 嵌套层内的回退路径:仅绘制着色圆角矩形,避免破坏开放的层栈。
+                    if !common::is_valid_rect(*rect) || tint[3] == 0 {
+                        return false;
                     }
-                    Self::flush_segment(
-                        &mut self.pixmap,
-                        &mut scratch.ctx,
-                        &mut scratch.resources,
-                        &mut rendered_any,
-                    );
-                    apply_backdrop_blur(&mut self.pixmap, *rect, *radii, *sigma, *tint, *clip);
-                    scratch.ctx.reset();
-                    draw_calls = draw_calls.saturating_add(1);
-                }
-                other => {
-                    if Self::paint_item(&mut scratch.ctx, &mut scratch.image_cache, other) {
-                        draw_calls = draw_calls.saturating_add(1);
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
                     }
+                    let path = common::rounded_rect_path(*rect, *radii);
+                    ctx.set_paint(common::to_color(*tint));
+                    ctx.fill_path(&path);
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
                 }
+                SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
             }
         }
-        // 收敛未配对的 PushLayer,避免底层断言失败。
-        while transform_stack.pop().is_some() {
-            scratch.ctx.pop_layer();
-        }
-        if !rendered_any || !frame.items.is_empty() {
-            Self::flush_segment(
-                &mut self.pixmap,
-                &mut scratch.ctx,
-                &mut scratch.resources,
-                &mut rendered_any,
-            );
-        }
-        draw_calls
-    }
 
-    /// 按脏矩形局部重绘(§4.5):逐区光栅化后把像素块复制回主画布。
-    ///
-    /// 结果必须与 [`Self::draw`] 的整帧输出逐字节一致:每个脏区重建同尺寸
-    /// `RenderContext` 并施加平移变换,只绘制「包围盒∩裁剪」与脏区相交的项。
-    /// 若帧含合成层或 `BackdropBlur`,直接回退整帧重绘以保持 100% 确定一致。
-    fn draw_damaged(&mut self, frame: &RecordedSceneFrame, damage: &[Rect]) -> u32 {
-        let has_layer_or_blur = frame.items.iter().any(|item| {
-            matches!(
-                item,
-                SceneItem::PushLayer { .. } | SceneItem::PopLayer | SceneItem::BackdropBlur { .. }
-            )
-        });
-        if has_layer_or_blur {
-            return self.draw(frame);
-        }
-        let mut regions: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(damage.len());
-        for r in damage {
-            let x0 = (r.x.max(0.0).floor() as usize).min(usize::from(self.width));
-            let y0 = (r.y.max(0.0).floor() as usize).min(usize::from(self.height));
-            let x1 = ((r.x + r.width).max(0.0).ceil() as usize).min(usize::from(self.width));
-            let y1 = ((r.y + r.height).max(0.0).ceil() as usize).min(usize::from(self.height));
-            if x1 > x0 && y1 > y0 {
-                regions.push((x0, y0, x1, y1));
-            }
-        }
-        // 脏区覆盖面过半或块数过多时,逐块光栅化的固定开销超过收益,退化为整帧。
-        let viewport_area = u64::from(self.width) * u64::from(self.height);
-        let dirty_area: u64 = regions
-            .iter()
-            .map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64)
-            .sum();
-        if regions.is_empty() || dirty_area * 2 >= viewport_area || regions.len() > 32 {
-            return self.draw(frame);
-        }
-        let scratch = self
-            .scratch
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut draw_calls = 0u32;
-        let mut d_ctx = scratch.damage_ctx.take();
-        let mut d_pix = scratch.damage_pixmap.take();
-        for &(x0, y0, x1, y1) in &regions {
-            let rw = (x1 - x0) as u16;
-            let rh = (y1 - y0) as u16;
-            let region = match d_pix.as_mut() {
-                Some(p) => {
-                    if p.width() != rw || p.height() != rh {
-                        p.resize(rw, rh);
-                    }
-                    p
-                }
-                None => d_pix.insert(Pixmap::new(rw, rh)),
-            };
-            let ctx = match d_ctx.as_mut() {
-                Some(c) => {
-                    c.reset_with(ResetOptions {
-                        size: Some((rw, rh)),
-                        shrink: false,
-                    });
-                    c
-                }
-                None => d_ctx.insert(make_render_context(rw, rh, self.num_threads)),
-            };
-            ctx.set_transform(Affine::translate((
-                -f64::from(x0 as u32),
-                -f64::from(y0 as u32),
-            )));
-            for item in &frame.items {
-                if !item_intersects(item, x0, y0, x1, y1) {
-                    continue;
-                }
-                if Self::paint_item(ctx, &mut scratch.image_cache, item) {
-                    draw_calls = draw_calls.saturating_add(1);
-                }
-            }
+        fn flush_segment(
+            pixmap: &mut Pixmap,
+            ctx: &mut RenderContext,
+            resources: &mut Resources,
+            rendered_any: &mut bool,
+        ) {
             ctx.flush();
+            let target_init = if *rendered_any {
+                TargetInit::SrcOver
+            } else {
+                TargetInit::Clear(AlphaColor::TRANSPARENT)
+            };
             let settings = RasterizerSettings {
                 render_mode: RenderMode::OptimizeSpeed,
-                target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
+                target_init,
                 pixel_format: PixelFormat::Rgba8,
                 offset: (0, 0),
             };
-            ctx.render_with(&mut *region, &mut scratch.resources, settings);
-            let src = region.data();
-            let dst = self.pixmap.data_mut();
-            let dst_width = usize::from(self.width);
-            let rw = usize::from(rw);
-            for row in 0..usize::from(rh) {
-                let src_start = row * rw;
-                let dst_start = (y0 + row) * dst_width + x0;
-                dst[dst_start..dst_start + rw].copy_from_slice(&src[src_start..src_start + rw]);
-            }
+            ctx.render_with(pixmap, resources, settings);
+            *rendered_any = true;
         }
-        scratch.damage_ctx = d_ctx;
-        scratch.damage_pixmap = d_pix;
-        draw_calls
-    }
-}
 
-/// 确定性三遍可分离盒式模糊 + 着色叠加(SPEC-03-R1 CPU `BackdropBlur` 实现)。
-fn apply_backdrop_blur(
-    pixmap: &mut Pixmap,
-    rect: Rect,
-    radii: [f32; 4],
-    sigma: f32,
-    tint: [u8; 4],
-    clip: Option<Rect>,
-) {
-    let w = usize::from(pixmap.width());
-    let h = usize::from(pixmap.height());
-    if w == 0 || h == 0 {
-        return;
-    }
-    let effective = match clip {
-        Some(c) => match rect.intersect(c) {
-            Some(r) => r,
-            None => return,
-        },
-        None => rect,
-    };
-    let rx0 = (effective.x.max(0.0).floor() as usize).min(w);
-    let ry0 = (effective.y.max(0.0).floor() as usize).min(h);
-    let rx1 = ((effective.x + effective.width).max(0.0).ceil() as usize).min(w);
-    let ry1 = ((effective.y + effective.height).max(0.0).ceil() as usize).min(h);
-    if rx1 <= rx0 || ry1 <= ry0 {
-        return;
-    }
-    let radius = if sigma.is_finite() && sigma > 0.0 {
-        (sigma.ceil() as usize).clamp(1, 24)
-    } else {
-        0
-    };
-    let src_data = pixmap.data();
-    let pad = radius.saturating_mul(3);
-    let px0 = rx0.saturating_sub(pad);
-    let py0 = ry0.saturating_sub(pad);
-    let px1 = (rx1 + pad).min(w);
-    let py1 = (ry1 + pad).min(h);
-    let bw = px1 - px0;
-    let bh = py1 - py0;
+        fn draw(&mut self, frame: &RecordedSceneFrame) -> u32 {
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // 复用持久 RenderContext/Resources 以保留内部条带/tile 容量与缓存。
+            scratch.ctx.reset();
+            let mut transform_stack: Vec<Affine> = Vec::new();
+            let mut draw_calls = 0u32;
+            let mut rendered_any = false;
 
-    let mut cur: Vec<[u8; 4]> = Vec::with_capacity(bw * bh);
-    for y in py0..py1 {
-        for x in px0..px1 {
-            let p = src_data[y * w + x];
-            cur.push([p.r, p.g, p.b, p.a]);
-        }
-    }
-    if radius > 0 {
-        let mut tmp = vec![[0u8; 4]; bw * bh];
-        for _ in 0..3 {
-            box_blur_h(&cur, &mut tmp, bw, bh, radius);
-            box_blur_v(&tmp, &mut cur, bw, bh, radius);
-        }
-    }
-    let tint_a = f32::from(tint[3]) / 255.0;
-    let tint_pm = [
-        f32::from(tint[0]) * tint_a,
-        f32::from(tint[1]) * tint_a,
-        f32::from(tint[2]) * tint_a,
-        f32::from(tint[3]),
-    ];
-    let dst_data = pixmap.data_mut();
-    for y in ry0..ry1 {
-        for x in rx0..rx1 {
-            let cov = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
-            if cov <= 0.0 {
-                continue;
-            }
-            let b = cur[(y - py0) * bw + (x - px0)];
-            // 先将着色层 src-over 叠加到模糊像素上,再按圆角覆盖率写入目标。
-            let out_r = tint_pm[0] + f32::from(b[0]) * (1.0 - tint_a);
-            let out_g = tint_pm[1] + f32::from(b[1]) * (1.0 - tint_a);
-            let out_b = tint_pm[2] + f32::from(b[2]) * (1.0 - tint_a);
-            let out_a = tint_pm[3] + f32::from(b[3]) * (1.0 - tint_a);
-            let orig = dst_data[y * w + x];
-            let inv = 1.0 - cov;
-            dst_data[y * w + x] = PremulRgba8 {
-                r: (out_r * cov + f32::from(orig.r) * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8,
-                g: (out_g * cov + f32::from(orig.g) * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8,
-                b: (out_b * cov + f32::from(orig.b) * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8,
-                a: (out_a * cov + f32::from(orig.a) * inv)
-                    .round()
-                    .clamp(0.0, 255.0) as u8,
-            };
-        }
-    }
-}
-
-/// Exact `(acc + half) / win` using a precomputed reciprocal for small windows.
-#[inline]
-fn div_round_win(acc: u32, half: u32, win: u32, recip: u64) -> u8 {
-    let q = if win <= 1024 {
-        ((u64::from(acc + half) * recip) >> 32) as u32
-    } else {
-        (acc + half) / win
-    };
-    q.min(255) as u8
-}
-
-/// O(w×h) 滑动窗口水平盒式模糊(钳制边界语义与朴素求和逐字节一致)。
-fn box_blur_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let win = (radius * 2 + 1) as u32;
-    let half = win / 2;
-    let recip = (1u64 << 32).div_ceil(u64::from(win));
-    let left_init = radius as u32 + 1;
-    for y in 0..h {
-        let row = y * w;
-        let row_src = &src[row..row + w];
-        let row_dst = &mut dst[row..row + w];
-        let p_left = row_src[0];
-        let p_right = row_src[w - 1];
-        let mut acc = [
-            u32::from(p_left[0]) * left_init,
-            u32::from(p_left[1]) * left_init,
-            u32::from(p_left[2]) * left_init,
-            u32::from(p_left[3]) * left_init,
-        ];
-        for i in 1..=radius {
-            let p = row_src[i.min(w - 1)];
-            acc[0] += u32::from(p[0]);
-            acc[1] += u32::from(p[1]);
-            acc[2] += u32::from(p[2]);
-            acc[3] += u32::from(p[3]);
-        }
-        for x in 0..w {
-            row_dst[x] = [
-                div_round_win(acc[0], half, win, recip),
-                div_round_win(acc[1], half, win, recip),
-                div_round_win(acc[2], half, win, recip),
-                div_round_win(acc[3], half, win, recip),
-            ];
-            let p_out = if x >= radius {
-                row_src[x - radius]
-            } else {
-                p_left
-            };
-            let in_idx = x + radius + 1;
-            let p_in = if in_idx < w { row_src[in_idx] } else { p_right };
-            acc[0] = acc[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
-            acc[1] = acc[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
-            acc[2] = acc[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
-            acc[3] = acc[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
-        }
-    }
-}
-
-/// O(w×h) 滑动窗口垂直盒式模糊(行主序遍历以保持缓存局部性,逐字节一致)。
-fn box_blur_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    let win = (radius * 2 + 1) as u32;
-    let half = win / 2;
-    let recip = (1u64 << 32).div_ceil(u64::from(win));
-    let top_init = radius as u32 + 1;
-    let top_row = &src[..w];
-    let bot_row = &src[(h - 1) * w..h * w];
-    let mut acc: Vec<[u32; 4]> = top_row
-        .iter()
-        .map(|p| {
-            [
-                u32::from(p[0]) * top_init,
-                u32::from(p[1]) * top_init,
-                u32::from(p[2]) * top_init,
-                u32::from(p[3]) * top_init,
-            ]
-        })
-        .collect();
-    for i in 1..=radius {
-        let row_src = &src[i.min(h - 1) * w..(i.min(h - 1) + 1) * w];
-        for (a, p) in acc.iter_mut().zip(row_src.iter()) {
-            a[0] += u32::from(p[0]);
-            a[1] += u32::from(p[1]);
-            a[2] += u32::from(p[2]);
-            a[3] += u32::from(p[3]);
-        }
-    }
-    for y in 0..h {
-        let dst_row = &mut dst[y * w..(y + 1) * w];
-        for (d, a) in dst_row.iter_mut().zip(acc.iter()) {
-            *d = [
-                div_round_win(a[0], half, win, recip),
-                div_round_win(a[1], half, win, recip),
-                div_round_win(a[2], half, win, recip),
-                div_round_win(a[3], half, win, recip),
-            ];
-        }
-        let out_row = if y >= radius {
-            let sy = y - radius;
-            &src[sy * w..(sy + 1) * w]
-        } else {
-            top_row
-        };
-        let in_idx = y + radius + 1;
-        let in_row = if in_idx < h {
-            &src[in_idx * w..(in_idx + 1) * w]
-        } else {
-            bot_row
-        };
-        for ((a, p_in), p_out) in acc.iter_mut().zip(in_row.iter()).zip(out_row.iter()) {
-            a[0] = a[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
-            a[1] = a[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
-            a[2] = a[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
-            a[3] = a[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
-        }
-    }
-}
-
-/// 圆角矩形解析符号距离覆盖率 `[0.0, 1.0]`(带 1px 抗锯齿过渡)。
-fn rrect_coverage(px: f32, py: f32, rect: Rect, radii: [f32; 4]) -> f32 {
-    let half_w = rect.width * 0.5;
-    let half_h = rect.height * 0.5;
-    let qx = px - (rect.x + half_w);
-    let qy = py - (rect.y + half_h);
-    let max_r = half_w.min(half_h).max(0.0);
-    // 顺时针: [tl, tr, br, bl]。
-    let r = match (qx >= 0.0, qy >= 0.0) {
-        (false, false) => radii[0],
-        (true, false) => radii[1],
-        (true, true) => radii[2],
-        (false, true) => radii[3],
-    };
-    let r = if r.is_finite() {
-        r.clamp(0.0, max_r)
-    } else {
-        0.0
-    };
-    let dx = qx.abs() - (half_w - r);
-    let dy = qy.abs() - (half_h - r);
-    let outside = dx.max(0.0).hypot(dy.max(0.0));
-    let inside = dx.max(dy).min(0.0);
-    let sd = outside + inside - r;
-    (0.5 - sd).clamp(0.0, 1.0)
-}
-
-/// 场景项是否与给定像素区域相交(R-M5:局部重绘的项筛选)。
-fn item_intersects(item: &SceneItem, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
-    let Some((rect, clip)) = common::scene_item_region(item) else {
-        return true;
-    };
-    let Some(bounds) = clip.map_or(Some(rect), |c| rect.intersect(c)) else {
-        return false;
-    };
-    let (x0f, y0f, x1f, y1f) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
-    bounds.x < x1f
-        && bounds.x + bounds.width > x0f
-        && bounds.y < y1f
-        && bounds.y + bounds.height > y0f
-}
-
-impl RenderBackend for CpuBackend {
-    fn backend_kind(&self) -> BackendKind {
-        BackendKind::VelloCpuHeadless
-    }
-
-    fn capabilities(&self) -> RenderCapabilities {
-        RenderCapabilities {
-            supports_readback: true,
-            max_layers: 32,
-        }
-    }
-
-    fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
-        self.submit_frame_damaged(frame, &[])
-    }
-
-    fn submit_frame_damaged(
-        &mut self,
-        frame: &RecordedSceneFrame,
-        damage: &[Rect],
-    ) -> Result<FrameStats, FormaError> {
-        // 浏览器裸 wasm 没有 std 单调时钟，光栅耗时不可测时记 0。
-        let start = (!cfg!(all(target_family = "wasm", target_os = "unknown")))
-            .then(std::time::Instant::now);
-        let draw_calls = if damage.is_empty() {
-            self.draw(frame)
-        } else {
-            self.draw_damaged(frame, damage)
-        };
-        self.frames += 1;
-        Ok(FrameStats {
-            raster_time_ns: start.map_or(0, |t| {
-                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
-            }),
-            draw_calls,
-            gpu_time_ns: 0,
-        })
-    }
-
-    fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
-        let (x0, y0, x1, y1) = match region {
-            None => (0u32, 0u32, u32::from(self.width), u32::from(self.height)),
-            Some(r) => {
-                let x0 = r.x.max(0.0) as u32;
-                let y0 = r.y.max(0.0) as u32;
-                let x1 = (r.x + r.width).max(0.0) as u32;
-                let y1 = (r.y + r.height).max(0.0) as u32;
-                (
-                    x0.min(u32::from(self.width)),
-                    y0.min(u32::from(self.height)),
-                    x1.min(u32::from(self.width)),
-                    y1.min(u32::from(self.height)),
-                )
-            }
-        };
-        let width = x1.saturating_sub(x0);
-        let height = y1.saturating_sub(y0);
-        let src_bytes = self.pixmap.data_as_u8_slice();
-        let mut rgba = if x0 == 0
-            && y0 == 0
-            && width == u32::from(self.width)
-            && height == u32::from(self.height)
-        {
-            // 整帧快路径:单次 memcpy,避免逐像素 Bounds Check 与预清零。
-            src_bytes.to_vec()
-        } else {
-            let mut out = Vec::with_capacity((width * height * 4) as usize);
-            let stride = usize::from(self.width) * 4;
-            let row_bytes = width as usize * 4;
-            for row in 0..height {
-                let start = (y0 + row) as usize * stride + x0 as usize * 4;
-                if let Some(slice) = src_bytes.get(start..start + row_bytes) {
-                    out.extend_from_slice(slice);
-                } else {
-                    out.resize(out.len() + row_bytes, 0);
+            for item in &frame.items {
+                match item {
+                    SceneItem::PushLayer {
+                        clip,
+                        opacity,
+                        transform,
+                    } => {
+                        let prev = *scratch.ctx.transform();
+                        transform_stack.push(prev);
+                        let next = prev * Affine::new(transform.0);
+                        scratch.ctx.set_transform(next);
+                        scratch.ctx.set_fill_rule(Fill::NonZero);
+                        let clip_path = clip.map(|rc| common::rounded_rect_path(rc.rect, rc.radii));
+                        let alpha = if opacity.is_finite() {
+                            opacity.clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        scratch
+                            .ctx
+                            .push_layer(clip_path.as_ref(), None, Some(alpha), None, None);
+                    }
+                    SceneItem::PopLayer => {
+                        if let Some(prev) = transform_stack.pop() {
+                            scratch.ctx.pop_layer();
+                            scratch.ctx.set_transform(prev);
+                        }
+                    }
+                    SceneItem::BackdropBlur {
+                        rect,
+                        radii,
+                        sigma,
+                        tint,
+                        clip,
+                    } if transform_stack.is_empty() => {
+                        if !common::is_valid_rect(*rect) {
+                            continue;
+                        }
+                        Self::flush_segment(
+                            &mut self.pixmap,
+                            &mut scratch.ctx,
+                            &mut scratch.resources,
+                            &mut rendered_any,
+                        );
+                        apply_backdrop_blur(&mut self.pixmap, *rect, *radii, *sigma, *tint, *clip);
+                        scratch.ctx.reset();
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
+                    other => {
+                        if Self::paint_item(&mut scratch.ctx, &mut scratch.image_cache, other) {
+                            draw_calls = draw_calls.saturating_add(1);
+                        }
+                    }
                 }
             }
-            out
-        };
-        // 原地反预乘:全不透明(a == 255)与全透明(a == 0)走快路径免除法。
-        for px in rgba.as_chunks_mut::<4>().0 {
-            let a = px[3];
-            if a == 255 {
-                continue;
+            // 收敛未配对的 PushLayer,避免底层断言失败。
+            while transform_stack.pop().is_some() {
+                scratch.ctx.pop_layer();
             }
-            if a == 0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-            } else {
-                let (r, g, b) = common::unpremultiply(px[0], px[1], px[2], a);
-                px[0] = r;
-                px[1] = g;
-                px[2] = b;
+            if !rendered_any || !frame.items.is_empty() {
+                Self::flush_segment(
+                    &mut self.pixmap,
+                    &mut scratch.ctx,
+                    &mut scratch.resources,
+                    &mut rendered_any,
+                );
+            }
+            draw_calls
+        }
+
+        /// 按脏矩形局部重绘(§4.5):逐区光栅化后把像素块复制回主画布。
+        ///
+        /// 结果必须与 [`Self::draw`] 的整帧输出逐字节一致:每个脏区重建同尺寸
+        /// `RenderContext` 并施加平移变换,只绘制「包围盒∩裁剪」与脏区相交的项。
+        /// 若帧含合成层或 `BackdropBlur`,直接回退整帧重绘以保持 100% 确定一致。
+        fn draw_damaged(&mut self, frame: &RecordedSceneFrame, damage: &[Rect]) -> u32 {
+            let has_layer_or_blur = frame.items.iter().any(|item| {
+                matches!(
+                    item,
+                    SceneItem::PushLayer { .. }
+                        | SceneItem::PopLayer
+                        | SceneItem::BackdropBlur { .. }
+                )
+            });
+            if has_layer_or_blur {
+                return self.draw(frame);
+            }
+            let mut regions: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(damage.len());
+            for r in damage {
+                let x0 = (r.x.max(0.0).floor() as usize).min(usize::from(self.width));
+                let y0 = (r.y.max(0.0).floor() as usize).min(usize::from(self.height));
+                let x1 = ((r.x + r.width).max(0.0).ceil() as usize).min(usize::from(self.width));
+                let y1 = ((r.y + r.height).max(0.0).ceil() as usize).min(usize::from(self.height));
+                if x1 > x0 && y1 > y0 {
+                    regions.push((x0, y0, x1, y1));
+                }
+            }
+            // 脏区覆盖面过半或块数过多时,逐块光栅化的固定开销超过收益,退化为整帧。
+            let viewport_area = u64::from(self.width) * u64::from(self.height);
+            let dirty_area: u64 = regions
+                .iter()
+                .map(|&(x0, y0, x1, y1)| (x1 - x0) as u64 * (y1 - y0) as u64)
+                .sum();
+            if regions.is_empty() || dirty_area * 2 >= viewport_area || regions.len() > 32 {
+                return self.draw(frame);
+            }
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut draw_calls = 0u32;
+            let mut d_ctx = scratch.damage_ctx.take();
+            let mut d_pix = scratch.damage_pixmap.take();
+            for &(x0, y0, x1, y1) in &regions {
+                let rw = (x1 - x0) as u16;
+                let rh = (y1 - y0) as u16;
+                let region = match d_pix.as_mut() {
+                    Some(p) => {
+                        if p.width() != rw || p.height() != rh {
+                            p.resize(rw, rh);
+                        }
+                        p
+                    }
+                    None => d_pix.insert(Pixmap::new(rw, rh)),
+                };
+                let ctx = match d_ctx.as_mut() {
+                    Some(c) => {
+                        c.reset_with(ResetOptions {
+                            size: Some((rw, rh)),
+                            shrink: false,
+                        });
+                        c
+                    }
+                    None => d_ctx.insert(make_render_context(rw, rh, self.num_threads)),
+                };
+                ctx.set_transform(Affine::translate((
+                    -f64::from(x0 as u32),
+                    -f64::from(y0 as u32),
+                )));
+                for item in &frame.items {
+                    if !item_intersects(item, x0, y0, x1, y1) {
+                        continue;
+                    }
+                    if Self::paint_item(ctx, &mut scratch.image_cache, item) {
+                        draw_calls = draw_calls.saturating_add(1);
+                    }
+                }
+                ctx.flush();
+                let settings = RasterizerSettings {
+                    render_mode: RenderMode::OptimizeSpeed,
+                    target_init: TargetInit::Clear(AlphaColor::TRANSPARENT),
+                    pixel_format: PixelFormat::Rgba8,
+                    offset: (0, 0),
+                };
+                ctx.render_with(&mut *region, &mut scratch.resources, settings);
+                let src = region.data();
+                let dst = self.pixmap.data_mut();
+                let dst_width = usize::from(self.width);
+                let rw = usize::from(rw);
+                for row in 0..usize::from(rh) {
+                    let src_start = row * rw;
+                    let dst_start = (y0 + row) * dst_width + x0;
+                    dst[dst_start..dst_start + rw].copy_from_slice(&src[src_start..src_start + rw]);
+                }
+            }
+            scratch.damage_ctx = d_ctx;
+            scratch.damage_pixmap = d_pix;
+            draw_calls
+        }
+    }
+
+    /// 确定性三遍可分离盒式模糊 + 着色叠加(SPEC-03-R1 CPU `BackdropBlur` 实现)。
+    fn apply_backdrop_blur(
+        pixmap: &mut Pixmap,
+        rect: Rect,
+        radii: [f32; 4],
+        sigma: f32,
+        tint: [u8; 4],
+        clip: Option<Rect>,
+    ) {
+        let w = usize::from(pixmap.width());
+        let h = usize::from(pixmap.height());
+        if w == 0 || h == 0 {
+            return;
+        }
+        let effective = match clip {
+            Some(c) => match rect.intersect(c) {
+                Some(r) => r,
+                None => return,
+            },
+            None => rect,
+        };
+        let rx0 = (effective.x.max(0.0).floor() as usize).min(w);
+        let ry0 = (effective.y.max(0.0).floor() as usize).min(h);
+        let rx1 = ((effective.x + effective.width).max(0.0).ceil() as usize).min(w);
+        let ry1 = ((effective.y + effective.height).max(0.0).ceil() as usize).min(h);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        let radius = if sigma.is_finite() && sigma > 0.0 {
+            (sigma.ceil() as usize).clamp(1, 24)
+        } else {
+            0
+        };
+        let src_data = pixmap.data();
+        let pad = radius.saturating_mul(3);
+        let px0 = rx0.saturating_sub(pad);
+        let py0 = ry0.saturating_sub(pad);
+        let px1 = (rx1 + pad).min(w);
+        let py1 = (ry1 + pad).min(h);
+        let bw = px1 - px0;
+        let bh = py1 - py0;
+
+        let mut cur: Vec<[u8; 4]> = Vec::with_capacity(bw * bh);
+        for y in py0..py1 {
+            for x in px0..px1 {
+                let p = src_data[y * w + x];
+                cur.push([p.r, p.g, p.b, p.a]);
             }
         }
-        Ok(PixelBuffer {
-            width,
-            height,
-            rgba,
-        })
+        if radius > 0 {
+            let mut tmp = vec![[0u8; 4]; bw * bh];
+            for _ in 0..3 {
+                box_blur_h(&cur, &mut tmp, bw, bh, radius);
+                box_blur_v(&tmp, &mut cur, bw, bh, radius);
+            }
+        }
+        let tint_a = f32::from(tint[3]) / 255.0;
+        let tint_pm = [
+            f32::from(tint[0]) * tint_a,
+            f32::from(tint[1]) * tint_a,
+            f32::from(tint[2]) * tint_a,
+            f32::from(tint[3]),
+        ];
+        let dst_data = pixmap.data_mut();
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let cov = rrect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, radii);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let b = cur[(y - py0) * bw + (x - px0)];
+                // 先将着色层 src-over 叠加到模糊像素上,再按圆角覆盖率写入目标。
+                let out_r = tint_pm[0] + f32::from(b[0]) * (1.0 - tint_a);
+                let out_g = tint_pm[1] + f32::from(b[1]) * (1.0 - tint_a);
+                let out_b = tint_pm[2] + f32::from(b[2]) * (1.0 - tint_a);
+                let out_a = tint_pm[3] + f32::from(b[3]) * (1.0 - tint_a);
+                let orig = dst_data[y * w + x];
+                let inv = 1.0 - cov;
+                dst_data[y * w + x] = PremulRgba8 {
+                    r: (out_r * cov + f32::from(orig.r) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    g: (out_g * cov + f32::from(orig.g) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    b: (out_b * cov + f32::from(orig.b) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    a: (out_a * cov + f32::from(orig.a) * inv)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                };
+            }
+        }
     }
 
-    fn on_resize(&mut self, width: u16, height: u16) {
-        self.resize(width, height);
+    /// Exact `(acc + half) / win` using a precomputed reciprocal for small windows.
+    #[inline]
+    fn div_round_win(acc: u32, half: u32, win: u32, recip: u64) -> u8 {
+        let q = if win <= 1024 {
+            ((u64::from(acc + half) * recip) >> 32) as u32
+        } else {
+            (acc + half) / win
+        };
+        q.min(255) as u8
     }
 
-    fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
-        // 直接在目标区域上读取并反预乘,避免整帧拷贝与分配。
-        common::sample_luminance_stats_rgba(
-            self.pixmap.data_as_u8_slice(),
-            u32::from(self.width),
-            u32::from(self.height),
-            region,
+    /// O(w×h) 滑动窗口水平盒式模糊(钳制边界语义与朴素求和逐字节一致)。
+    fn box_blur_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let win = (radius * 2 + 1) as u32;
+        let half = win / 2;
+        let recip = (1u64 << 32).div_ceil(u64::from(win));
+        let left_init = radius as u32 + 1;
+        for y in 0..h {
+            let row = y * w;
+            let row_src = &src[row..row + w];
+            let row_dst = &mut dst[row..row + w];
+            let p_left = row_src[0];
+            let p_right = row_src[w - 1];
+            let mut acc = [
+                u32::from(p_left[0]) * left_init,
+                u32::from(p_left[1]) * left_init,
+                u32::from(p_left[2]) * left_init,
+                u32::from(p_left[3]) * left_init,
+            ];
+            for i in 1..=radius {
+                let p = row_src[i.min(w - 1)];
+                acc[0] += u32::from(p[0]);
+                acc[1] += u32::from(p[1]);
+                acc[2] += u32::from(p[2]);
+                acc[3] += u32::from(p[3]);
+            }
+            for x in 0..w {
+                row_dst[x] = [
+                    div_round_win(acc[0], half, win, recip),
+                    div_round_win(acc[1], half, win, recip),
+                    div_round_win(acc[2], half, win, recip),
+                    div_round_win(acc[3], half, win, recip),
+                ];
+                let p_out = if x >= radius {
+                    row_src[x - radius]
+                } else {
+                    p_left
+                };
+                let in_idx = x + radius + 1;
+                let p_in = if in_idx < w { row_src[in_idx] } else { p_right };
+                acc[0] = acc[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
+                acc[1] = acc[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
+                acc[2] = acc[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
+                acc[3] = acc[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
+            }
+        }
+    }
+
+    /// O(w×h) 滑动窗口垂直盒式模糊(行主序遍历以保持缓存局部性,逐字节一致)。
+    fn box_blur_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let win = (radius * 2 + 1) as u32;
+        let half = win / 2;
+        let recip = (1u64 << 32).div_ceil(u64::from(win));
+        let top_init = radius as u32 + 1;
+        let top_row = &src[..w];
+        let bot_row = &src[(h - 1) * w..h * w];
+        let mut acc: Vec<[u32; 4]> = top_row
+            .iter()
+            .map(|p| {
+                [
+                    u32::from(p[0]) * top_init,
+                    u32::from(p[1]) * top_init,
+                    u32::from(p[2]) * top_init,
+                    u32::from(p[3]) * top_init,
+                ]
+            })
+            .collect();
+        for i in 1..=radius {
+            let row_src = &src[i.min(h - 1) * w..(i.min(h - 1) + 1) * w];
+            for (a, p) in acc.iter_mut().zip(row_src.iter()) {
+                a[0] += u32::from(p[0]);
+                a[1] += u32::from(p[1]);
+                a[2] += u32::from(p[2]);
+                a[3] += u32::from(p[3]);
+            }
+        }
+        for y in 0..h {
+            let dst_row = &mut dst[y * w..(y + 1) * w];
+            for (d, a) in dst_row.iter_mut().zip(acc.iter()) {
+                *d = [
+                    div_round_win(a[0], half, win, recip),
+                    div_round_win(a[1], half, win, recip),
+                    div_round_win(a[2], half, win, recip),
+                    div_round_win(a[3], half, win, recip),
+                ];
+            }
+            let out_row = if y >= radius {
+                let sy = y - radius;
+                &src[sy * w..(sy + 1) * w]
+            } else {
+                top_row
+            };
+            let in_idx = y + radius + 1;
+            let in_row = if in_idx < h {
+                &src[in_idx * w..(in_idx + 1) * w]
+            } else {
+                bot_row
+            };
+            for ((a, p_in), p_out) in acc.iter_mut().zip(in_row.iter()).zip(out_row.iter()) {
+                a[0] = a[0] + u32::from(p_in[0]) - u32::from(p_out[0]);
+                a[1] = a[1] + u32::from(p_in[1]) - u32::from(p_out[1]);
+                a[2] = a[2] + u32::from(p_in[2]) - u32::from(p_out[2]);
+                a[3] = a[3] + u32::from(p_in[3]) - u32::from(p_out[3]);
+            }
+        }
+    }
+
+    /// 圆角矩形解析符号距离覆盖率 `[0.0, 1.0]`(带 1px 抗锯齿过渡)。
+    fn rrect_coverage(px: f32, py: f32, rect: Rect, radii: [f32; 4]) -> f32 {
+        let half_w = rect.width * 0.5;
+        let half_h = rect.height * 0.5;
+        let qx = px - (rect.x + half_w);
+        let qy = py - (rect.y + half_h);
+        let max_r = half_w.min(half_h).max(0.0);
+        // 顺时针: [tl, tr, br, bl]。
+        let r = match (qx >= 0.0, qy >= 0.0) {
+            (false, false) => radii[0],
+            (true, false) => radii[1],
+            (true, true) => radii[2],
+            (false, true) => radii[3],
+        };
+        let r = if r.is_finite() {
+            r.clamp(0.0, max_r)
+        } else {
+            0.0
+        };
+        let dx = qx.abs() - (half_w - r);
+        let dy = qy.abs() - (half_h - r);
+        let outside = dx.max(0.0).hypot(dy.max(0.0));
+        let inside = dx.max(dy).min(0.0);
+        let sd = outside + inside - r;
+        (0.5 - sd).clamp(0.0, 1.0)
+    }
+
+    /// 场景项是否与给定像素区域相交(R-M5:局部重绘的项筛选)。
+    fn item_intersects(item: &SceneItem, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        let Some((rect, clip)) = common::scene_item_region(item) else {
+            return true;
+        };
+        let Some(bounds) = clip.map_or(Some(rect), |c| rect.intersect(c)) else {
+            return false;
+        };
+        let (x0f, y0f, x1f, y1f) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+        bounds.x < x1f
+            && bounds.x + bounds.width > x0f
+            && bounds.y < y1f
+            && bounds.y + bounds.height > y0f
+    }
+
+    impl RenderBackend for CpuBackend {
+        fn backend_kind(&self) -> BackendKind {
+            BackendKind::VelloCpuHeadless
+        }
+
+        fn capabilities(&self) -> RenderCapabilities {
+            RenderCapabilities {
+                supports_readback: true,
+                max_layers: 32,
+            }
+        }
+
+        fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+            self.submit_frame_damaged(frame, &[])
+        }
+
+        fn submit_frame_damaged(
+            &mut self,
+            frame: &RecordedSceneFrame,
+            damage: &[Rect],
+        ) -> Result<FrameStats, FormaError> {
+            // 浏览器裸 wasm 没有 std 单调时钟，光栅耗时不可测时记 0。
+            let start = (!cfg!(all(target_family = "wasm", target_os = "unknown")))
+                .then(std::time::Instant::now);
+            let draw_calls = if damage.is_empty() {
+                self.draw(frame)
+            } else {
+                self.draw_damaged(frame, damage)
+            };
+            self.frames += 1;
+            Ok(FrameStats {
+                raster_time_ns: start.map_or(0, |t| {
+                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                }),
+                draw_calls,
+                gpu_time_ns: 0,
+            })
+        }
+
+        fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+            let (x0, y0, x1, y1) = match region {
+                None => (0u32, 0u32, u32::from(self.width), u32::from(self.height)),
+                Some(r) => {
+                    let x0 = r.x.max(0.0) as u32;
+                    let y0 = r.y.max(0.0) as u32;
+                    let x1 = (r.x + r.width).max(0.0) as u32;
+                    let y1 = (r.y + r.height).max(0.0) as u32;
+                    (
+                        x0.min(u32::from(self.width)),
+                        y0.min(u32::from(self.height)),
+                        x1.min(u32::from(self.width)),
+                        y1.min(u32::from(self.height)),
+                    )
+                }
+            };
+            let width = x1.saturating_sub(x0);
+            let height = y1.saturating_sub(y0);
+            let src_bytes = self.pixmap.data_as_u8_slice();
+            let mut rgba = if x0 == 0
+                && y0 == 0
+                && width == u32::from(self.width)
+                && height == u32::from(self.height)
+            {
+                // 整帧快路径:单次 memcpy,避免逐像素 Bounds Check 与预清零。
+                src_bytes.to_vec()
+            } else {
+                let mut out = Vec::with_capacity((width * height * 4) as usize);
+                let stride = usize::from(self.width) * 4;
+                let row_bytes = width as usize * 4;
+                for row in 0..height {
+                    let start = (y0 + row) as usize * stride + x0 as usize * 4;
+                    if let Some(slice) = src_bytes.get(start..start + row_bytes) {
+                        out.extend_from_slice(slice);
+                    } else {
+                        out.resize(out.len() + row_bytes, 0);
+                    }
+                }
+                out
+            };
+            // 原地反预乘:全不透明(a == 255)与全透明(a == 0)走快路径免除法。
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let a = px[3];
+                if a == 255 {
+                    continue;
+                }
+                if a == 0 {
+                    px[0] = 0;
+                    px[1] = 0;
+                    px[2] = 0;
+                } else {
+                    let (r, g, b) = common::unpremultiply(px[0], px[1], px[2], a);
+                    px[0] = r;
+                    px[1] = g;
+                    px[2] = b;
+                }
+            }
+            Ok(PixelBuffer {
+                width,
+                height,
+                rgba,
+            })
+        }
+
+        fn on_resize(&mut self, width: u16, height: u16) {
+            self.resize(width, height);
+        }
+
+        fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
+            // 直接在目标区域上读取并反预乘,避免整帧拷贝与分配。
+            common::sample_luminance_stats_rgba(
+                self.pixmap.data_as_u8_slice(),
+                u32::from(self.width),
+                u32::from(self.height),
+                region,
+            )
+        }
+    }
+
+    /// 把 RGBA8 像素缓冲编码为 PNG 字节(CI 截图/视觉断言共用出口)。
+    ///
+    /// 编码参数固定(无滤波、非隔行),保证同一样本输出确定性字节。
+    #[cfg(feature = "png")]
+    pub fn encode_png(pixels: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| FormaError::InvalidOperation {
+                reason: format!("png header: {e}"),
+            })?;
+        writer
+            .write_image_data(&pixels.rgba)
+            .map_err(|e| FormaError::InvalidOperation {
+                reason: format!("png data: {e}"),
+            })?;
+        drop(writer);
+        Ok(out)
+    }
+
+    /// 环境变量 opt-in 通道:`FORMA_GPU=1`(或 `true`,大小写不敏感)请求 GPU 后端。
+    /// 其余值与未设置均返回 `false`(ADR-011 M4:默认恒 CPU,保产物逐字节确定性)。
+    #[must_use]
+    pub fn gpu_env_requested() -> bool {
+        match std::env::var("FORMA_GPU") {
+            Ok(v) => parse_gpu_flag(&v),
+            Err(_) => false,
+        }
+    }
+
+    /// `FORMA_GPU` 值解析(纯函数):`1`/`true`(大小写不敏感)为真,其余为假。
+    #[must_use]
+    pub fn parse_gpu_flag(value: &str) -> bool {
+        value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
+    }
+
+    /// 后端工厂(ADR-011 M4):`prefer_gpu` 且探针可用时尝试 GPU 后端,
+    /// 无 `gpu` 特性、无适配器或构造失败一律回退 CPU(§6.2 阶梯:尽力上升,失败落 CPU)。
+    #[must_use]
+    pub fn make_backend(
+        width: u16,
+        height: u16,
+        prefer_gpu: bool,
+    ) -> Box<dyn forma_kernel::RenderBackend> {
+        make_backend_named(width, height, prefer_gpu).0
+    }
+
+    /// `make_backend` 的命名化版本:连同实际使用的后端名一起返回,
+    /// 供诊断信封如实上报(适配器不可用即落 CPU 名,不谎报 GPU)。
+    #[must_use]
+    pub fn make_backend_named(
+        width: u16,
+        height: u16,
+        prefer_gpu: bool,
+    ) -> (Box<dyn forma_kernel::RenderBackend>, &'static str) {
+        if cfg!(feature = "gpu") && prefer_gpu {
+            #[cfg(feature = "gpu")]
+            if let Ok(gpu) = crate::gpu::GpuBackend::new(width, height) {
+                return (Box::new(gpu), "vello_gpu_headless");
+            }
+        }
+        (
+            Box::new(CpuBackend::new(width, height)),
+            "vello_cpu_headless",
         )
     }
-}
 
-/// 把 RGBA8 像素缓冲编码为 PNG 字节(CI 截图/视觉断言共用出口)。
-///
-/// 编码参数固定(无滤波、非隔行),保证同一样本输出确定性字节。
-pub fn encode_png(pixels: &PixelBuffer) -> Result<Vec<u8>, FormaError> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, pixels.width, pixels.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder
-        .write_header()
-        .map_err(|e| FormaError::InvalidOperation {
-            reason: format!("png header: {e}"),
-        })?;
-    writer
-        .write_image_data(&pixels.rgba)
-        .map_err(|e| FormaError::InvalidOperation {
-            reason: format!("png data: {e}"),
-        })?;
-    drop(writer);
-    Ok(out)
-}
+    #[cfg(all(test, feature = "vello-cpu"))]
+    mod tests {
+        #![allow(clippy::unwrap_used, clippy::expect_used)]
+        use super::*;
+        use forma_kernel::{Affine2D, ImageBuffer, RoundedClip, Stroke};
 
-/// 环境变量 opt-in 通道:`FORMA_GPU=1`(或 `true`,大小写不敏感)请求 GPU 后端。
-/// 其余值与未设置均返回 `false`(ADR-011 M4:默认恒 CPU,保产物逐字节确定性)。
-#[must_use]
-pub fn gpu_env_requested() -> bool {
-    match std::env::var("FORMA_GPU") {
-        Ok(v) => parse_gpu_flag(&v),
-        Err(_) => false,
-    }
-}
-
-/// `FORMA_GPU` 值解析(纯函数):`1`/`true`(大小写不敏感)为真,其余为假。
-#[must_use]
-pub fn parse_gpu_flag(value: &str) -> bool {
-    value.eq_ignore_ascii_case("1") || value.eq_ignore_ascii_case("true")
-}
-
-/// 后端工厂(ADR-011 M4):`prefer_gpu` 且探针可用时尝试 GPU 后端,
-/// 无 `gpu` 特性、无适配器或构造失败一律回退 CPU(§6.2 阶梯:尽力上升,失败落 CPU)。
-#[must_use]
-pub fn make_backend(
-    width: u16,
-    height: u16,
-    prefer_gpu: bool,
-) -> Box<dyn forma_kernel::RenderBackend> {
-    make_backend_named(width, height, prefer_gpu).0
-}
-
-/// `make_backend` 的命名化版本:连同实际使用的后端名一起返回,
-/// 供诊断信封如实上报(适配器不可用即落 CPU 名,不谎报 GPU)。
-#[must_use]
-pub fn make_backend_named(
-    width: u16,
-    height: u16,
-    prefer_gpu: bool,
-) -> (Box<dyn forma_kernel::RenderBackend>, &'static str) {
-    if cfg!(feature = "gpu") && prefer_gpu {
-        #[cfg(feature = "gpu")]
-        if let Ok(gpu) = gpu::GpuBackend::new(width, height) {
-            return (Box::new(gpu), "vello_gpu_headless");
+        fn pixel_at(buf: &PixelBuffer, x: u32, y: u32) -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [
+                buf.rgba[i],
+                buf.rgba[i + 1],
+                buf.rgba[i + 2],
+                buf.rgba[i + 3],
+            ]
         }
-    }
-    (
-        Box::new(CpuBackend::new(width, height)),
-        "vello_cpu_headless",
-    )
-}
 
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::*;
-    use forma_kernel::{Affine2D, ImageBuffer, RoundedClip, Stroke};
+        #[test]
+        fn submit_frame_reports_positive_cpu_raster_time() {
+            let mut backend = super::CpuBackend::new(8, 8);
+            let frame = super::RecordedSceneFrame {
+                items: Vec::new(),
+                frame_index: 0,
+            };
+            let stats = super::RenderBackend::submit_frame(&mut backend, &frame).unwrap();
+            assert!(stats.raster_time_ns > 0, "CPU 光栅计时应为正(墙钟)");
+            assert_eq!(stats.draw_calls, 0);
+        }
 
-    fn pixel_at(buf: &PixelBuffer, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * buf.width + x) * 4) as usize;
-        [
-            buf.rgba[i],
-            buf.rgba[i + 1],
-            buf.rgba[i + 2],
-            buf.rgba[i + 3],
-        ]
-    }
+        // 详设 §7-7:提交一帧红块,回读命中像素为纯红、未绘制区域透明。
+        #[test]
+        fn submit_frame_paints_rect_deterministically() {
+            let mut backend = CpuBackend::new(32, 16);
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    rgba: [255, 0, 0, 255],
+                    clip: None,
+                }],
+            };
+            let stats = backend.submit_frame(&frame).unwrap();
+            assert_eq!(stats.draw_calls, 1);
+            let buffer = backend.readback_rgba(None).unwrap();
+            assert_eq!((buffer.width, buffer.height), (32, 16));
+            assert_eq!(pixel_at(&buffer, 5, 5), [255, 0, 0, 255]);
+            assert_eq!(pixel_at(&buffer, 20, 12)[3], 0);
+            assert_eq!(backend.frames(), 1);
+        }
 
-    #[test]
-    fn submit_frame_reports_positive_cpu_raster_time() {
-        let mut backend = super::CpuBackend::new(8, 8);
-        let frame = super::RecordedSceneFrame {
-            items: Vec::new(),
-            frame_index: 0,
-        };
-        let stats = super::RenderBackend::submit_frame(&mut backend, &frame).unwrap();
-        assert!(stats.raster_time_ns > 0, "CPU 光栅计时应为正(墙钟)");
-        assert_eq!(stats.draw_calls, 0);
-    }
+        // 区域回读裁剪与边界钳制。
+        #[test]
+        fn readback_region_is_clamped_and_cropped() {
+            let mut backend = CpuBackend::new(20, 20);
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 20.0,
+                        height: 20.0,
+                    },
+                    rgba: [0, 255, 0, 255],
+                    clip: None,
+                }],
+            };
+            backend.submit_frame(&frame).unwrap();
+            let crop = backend
+                .readback_rgba(Some(Rect {
+                    x: 5.0,
+                    y: 5.0,
+                    width: 30.0,
+                    height: 30.0,
+                }))
+                .unwrap();
+            assert_eq!((crop.width, crop.height), (15, 15));
+            assert_eq!(crop.rgba[3], 255);
+        }
 
-    // 详设 §7-7:提交一帧红块,回读命中像素为纯红、未绘制区域透明。
-    #[test]
-    fn submit_frame_paints_rect_deterministically() {
-        let mut backend = CpuBackend::new(32, 16);
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![SceneItem::Rect {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 10.0,
-                    height: 10.0,
-                },
-                rgba: [255, 0, 0, 255],
-                clip: None,
-            }],
-        };
-        let stats = backend.submit_frame(&frame).unwrap();
-        assert_eq!(stats.draw_calls, 1);
-        let buffer = backend.readback_rgba(None).unwrap();
-        assert_eq!((buffer.width, buffer.height), (32, 16));
-        assert_eq!(pixel_at(&buffer, 5, 5), [255, 0, 0, 255]);
-        assert_eq!(pixel_at(&buffer, 20, 12)[3], 0);
-        assert_eq!(backend.frames(), 1);
-    }
-
-    // 区域回读裁剪与边界钳制。
-    #[test]
-    fn readback_region_is_clamped_and_cropped() {
-        let mut backend = CpuBackend::new(20, 20);
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![SceneItem::Rect {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 20.0,
-                    height: 20.0,
-                },
-                rgba: [0, 255, 0, 255],
-                clip: None,
-            }],
-        };
-        backend.submit_frame(&frame).unwrap();
-        let crop = backend
-            .readback_rgba(Some(Rect {
-                x: 5.0,
-                y: 5.0,
-                width: 30.0,
-                height: 30.0,
-            }))
-            .unwrap();
-        assert_eq!((crop.width, crop.height), (15, 15));
-        assert_eq!(crop.rgba[3], 255);
-    }
-
-    #[test]
-    fn luminance_of_white_is_high_and_of_black_is_low() {
-        let mut backend = CpuBackend::new(8, 8);
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![SceneItem::Rect {
-                rect: Rect {
+        #[test]
+        fn luminance_of_white_is_high_and_of_black_is_low() {
+            let mut backend = CpuBackend::new(8, 8);
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![SceneItem::Rect {
+                    rect: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 8.0,
+                        height: 8.0,
+                    },
+                    rgba: [255, 255, 255, 255],
+                    clip: None,
+                }],
+            };
+            backend.submit_frame(&frame).unwrap();
+            let stats = backend
+                .sample_luminance_stats(Rect {
                     x: 0.0,
                     y: 0.0,
                     width: 8.0,
                     height: 8.0,
-                },
-                rgba: [255, 255, 255, 255],
-                clip: None,
-            }],
-        };
-        backend.submit_frame(&frame).unwrap();
-        let stats = backend
-            .sample_luminance_stats(Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 8.0,
-                height: 8.0,
-            })
-            .unwrap();
-        assert!(stats.mean > 0.5);
-        assert_eq!(stats.contrast, 1.0);
-    }
+                })
+                .unwrap();
+            assert!(stats.mean > 0.5);
+            assert_eq!(stats.contrast, 1.0);
+        }
 
-    /// R-M5:按脏区局部重绘与整帧重绘逐字节一致。
-    #[test]
-    fn damaged_repaint_matches_full_repaint_bytes() {
-        let frame = |right: [u8; 4]| RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 100.0,
-                        height: 100.0,
-                    },
-                    rgba: [10, 10, 10, 255],
-                    clip: None,
-                },
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 50.0,
-                        y: 0.0,
-                        width: 50.0,
-                        height: 100.0,
-                    },
-                    rgba: right,
-                    clip: None,
-                },
-            ],
-        };
-        let v1 = frame([0, 255, 0, 255]);
-        let v2 = frame([0, 0, 255, 255]);
-        let damage = [Rect {
-            x: 50.0,
-            y: 0.0,
-            width: 50.0,
-            height: 100.0,
-        }];
-
-        let mut incremental = CpuBackend::new(100, 100);
-        incremental.submit_frame(&v1).unwrap();
-        incremental.submit_frame_damaged(&v2, &damage).unwrap();
-        let got = incremental.readback_rgba(None).unwrap();
-
-        let mut full = CpuBackend::new(100, 100);
-        full.submit_frame(&v2).unwrap();
-        let want = full.readback_rgba(None).unwrap();
-        assert_eq!(got, want, "局部重绘结果必须与整帧重绘一致");
-    }
-
-    /// SPEC-03-AC1: 每个新 Paint IR 变体在 CpuBackend 中产生非平凡且可区分的像素。
-    #[test]
-    fn paint_ir_renders_rrect_border_shadow_gradient_image_blur_and_layers() {
-        let mut backend = CpuBackend::new(256, 192);
-
-        // 2x2 棋盘图:红、绿、蓝、黄。
-        let img = ImageBuffer {
-            width: 2,
-            height: 2,
-            rgba: vec![
-                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
-            ],
-        };
-
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![
-                // 深灰背景,便于观察阴影/模糊/透明度。
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 256.0,
-                        height: 192.0,
-                    },
-                    rgba: [240, 240, 245, 255],
-                    clip: None,
-                },
-                // 1) 圆角矩形 + 线性渐变 + 描边。
-                SceneItem::RoundedRect {
-                    rect: Rect {
-                        x: 16.0,
-                        y: 16.0,
-                        width: 64.0,
-                        height: 48.0,
-                    },
-                    radii: [12.0, 12.0, 12.0, 12.0],
-                    fill: Paint::LinearGradient {
-                        start: (16.0, 16.0),
-                        end: (80.0, 64.0),
-                        stops: vec![(0.0, [255, 64, 64, 255]), (1.0, [64, 64, 255, 255])],
-                    },
-                    border: Some(Stroke {
-                        width: 2.0,
-                        color: [20, 20, 20, 255],
-                    }),
-                    clip: None,
-                },
-                // 2) 圆角矩形 + 径向渐变。
-                SceneItem::RoundedRect {
-                    rect: Rect {
-                        x: 96.0,
-                        y: 16.0,
-                        width: 64.0,
-                        height: 48.0,
-                    },
-                    radii: [10.0, 10.0, 10.0, 10.0],
-                    fill: Paint::RadialGradient {
-                        center: (128.0, 40.0),
-                        radius: 28.0,
-                        stops: vec![(0.0, [255, 255, 0, 255]), (1.0, [0, 128, 255, 255])],
-                    },
-                    border: None,
-                    clip: None,
-                },
-                // 3) 盒阴影。
-                SceneItem::BoxShadow {
-                    rect: Rect {
-                        x: 180.0,
-                        y: 20.0,
-                        width: 52.0,
-                        height: 36.0,
-                    },
-                    radii: [8.0, 8.0, 8.0, 8.0],
-                    color: [0, 0, 0, 160],
-                    blur: 10.0,
-                    spread: 2.0,
-                    offset: (4.0, 4.0),
-                    clip: None,
-                },
-                // 4) 图片(Fill + 圆角裁剪)。
-                SceneItem::Image {
-                    rect: Rect {
-                        x: 16.0,
-                        y: 88.0,
-                        width: 64.0,
-                        height: 64.0,
-                    },
-                    image: img,
-                    fit: ImageFit::Fill,
-                    radii: [8.0, 8.0, 8.0, 8.0],
-                    clip: None,
-                },
-                // 5) 背景模糊:先在下方画黑白条纹,再叠加磨砂玻璃。
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 96.0,
-                        y: 88.0,
-                        width: 32.0,
-                        height: 64.0,
-                    },
-                    rgba: [0, 0, 0, 255],
-                    clip: None,
-                },
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 128.0,
-                        y: 88.0,
-                        width: 32.0,
-                        height: 64.0,
-                    },
-                    rgba: [255, 255, 255, 255],
-                    clip: None,
-                },
-                SceneItem::BackdropBlur {
-                    rect: Rect {
-                        x: 104.0,
-                        y: 96.0,
-                        width: 48.0,
-                        height: 48.0,
-                    },
-                    radii: [8.0, 8.0, 8.0, 8.0],
-                    sigma: 4.0,
-                    tint: [220, 230, 255, 64],
-                    clip: None,
-                },
-                // 6) 合成层:圆角裁剪 + 0.5 透明度 + 平移变换。
-                SceneItem::PushLayer {
-                    clip: Some(RoundedClip {
+        /// R-M5:按脏区局部重绘与整帧重绘逐字节一致。
+        #[test]
+        fn damaged_repaint_matches_full_repaint_bytes() {
+            let frame = |right: [u8; 4]| RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    SceneItem::Rect {
                         rect: Rect {
                             x: 0.0,
                             y: 0.0,
+                            width: 100.0,
+                            height: 100.0,
+                        },
+                        rgba: [10, 10, 10, 255],
+                        clip: None,
+                    },
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 50.0,
+                            y: 0.0,
+                            width: 50.0,
+                            height: 100.0,
+                        },
+                        rgba: right,
+                        clip: None,
+                    },
+                ],
+            };
+            let v1 = frame([0, 255, 0, 255]);
+            let v2 = frame([0, 0, 255, 255]);
+            let damage = [Rect {
+                x: 50.0,
+                y: 0.0,
+                width: 50.0,
+                height: 100.0,
+            }];
+
+            let mut incremental = CpuBackend::new(100, 100);
+            incremental.submit_frame(&v1).unwrap();
+            incremental.submit_frame_damaged(&v2, &damage).unwrap();
+            let got = incremental.readback_rgba(None).unwrap();
+
+            let mut full = CpuBackend::new(100, 100);
+            full.submit_frame(&v2).unwrap();
+            let want = full.readback_rgba(None).unwrap();
+            assert_eq!(got, want, "局部重绘结果必须与整帧重绘一致");
+        }
+
+        /// SPEC-03-AC1: 每个新 Paint IR 变体在 CpuBackend 中产生非平凡且可区分的像素。
+        #[test]
+        fn paint_ir_renders_rrect_border_shadow_gradient_image_blur_and_layers() {
+            let mut backend = CpuBackend::new(256, 192);
+
+            // 2x2 棋盘图:红、绿、蓝、黄。
+            let img = ImageBuffer {
+                width: 2,
+                height: 2,
+                rgba: vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ],
+            };
+
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    // 深灰背景,便于观察阴影/模糊/透明度。
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 256.0,
+                            height: 192.0,
+                        },
+                        rgba: [240, 240, 245, 255],
+                        clip: None,
+                    },
+                    // 1) 圆角矩形 + 线性渐变 + 描边。
+                    SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: 16.0,
+                            y: 16.0,
+                            width: 64.0,
+                            height: 48.0,
+                        },
+                        radii: [12.0, 12.0, 12.0, 12.0],
+                        fill: Paint::LinearGradient {
+                            start: (16.0, 16.0),
+                            end: (80.0, 64.0),
+                            stops: vec![(0.0, [255, 64, 64, 255]), (1.0, [64, 64, 255, 255])],
+                        },
+                        border: Some(Stroke {
+                            width: 2.0,
+                            color: [20, 20, 20, 255],
+                        }),
+                        clip: None,
+                    },
+                    // 2) 圆角矩形 + 径向渐变。
+                    SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: 96.0,
+                            y: 16.0,
+                            width: 64.0,
+                            height: 48.0,
+                        },
+                        radii: [10.0, 10.0, 10.0, 10.0],
+                        fill: Paint::RadialGradient {
+                            center: (128.0, 40.0),
+                            radius: 28.0,
+                            stops: vec![(0.0, [255, 255, 0, 255]), (1.0, [0, 128, 255, 255])],
+                        },
+                        border: None,
+                        clip: None,
+                    },
+                    // 3) 盒阴影。
+                    SceneItem::BoxShadow {
+                        rect: Rect {
+                            x: 180.0,
+                            y: 20.0,
+                            width: 52.0,
+                            height: 36.0,
+                        },
+                        radii: [8.0, 8.0, 8.0, 8.0],
+                        color: [0, 0, 0, 160],
+                        blur: 10.0,
+                        spread: 2.0,
+                        offset: (4.0, 4.0),
+                        clip: None,
+                    },
+                    // 4) 图片(Fill + 圆角裁剪)。
+                    SceneItem::Image {
+                        rect: Rect {
+                            x: 16.0,
+                            y: 88.0,
+                            width: 64.0,
+                            height: 64.0,
+                        },
+                        image: img,
+                        fit: ImageFit::Fill,
+                        radii: [8.0, 8.0, 8.0, 8.0],
+                        clip: None,
+                    },
+                    // 5) 背景模糊:先在下方画黑白条纹,再叠加磨砂玻璃。
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 96.0,
+                            y: 88.0,
+                            width: 32.0,
+                            height: 64.0,
+                        },
+                        rgba: [0, 0, 0, 255],
+                        clip: None,
+                    },
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 128.0,
+                            y: 88.0,
+                            width: 32.0,
+                            height: 64.0,
+                        },
+                        rgba: [255, 255, 255, 255],
+                        clip: None,
+                    },
+                    SceneItem::BackdropBlur {
+                        rect: Rect {
+                            x: 104.0,
+                            y: 96.0,
                             width: 48.0,
                             height: 48.0,
                         },
-                        radii: [16.0, 16.0, 16.0, 16.0],
-                    }),
-                    opacity: 0.5,
-                    transform: Affine2D([1.0, 0.0, 0.0, 1.0, 180.0, 96.0]),
-                },
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 64.0,
-                        height: 64.0,
+                        radii: [8.0, 8.0, 8.0, 8.0],
+                        sigma: 4.0,
+                        tint: [220, 230, 255, 64],
+                        clip: None,
                     },
-                    rgba: [0, 200, 0, 255],
-                    clip: None,
-                },
-                SceneItem::PopLayer,
-            ],
-        };
-        let stats = backend.submit_frame(&frame).unwrap();
-        assert!(stats.draw_calls >= 8);
-        let buf = backend.readback_rgba(None).unwrap();
-
-        // 圆角外角仍是背景色,说明圆角真实生效。
-        assert_eq!(pixel_at(&buf, 17, 17), [240, 240, 245, 255]);
-        // 线性渐变两端颜色明显不同。
-        let g_start = pixel_at(&buf, 28, 28);
-        let g_end = pixel_at(&buf, 68, 52);
-        assert!(g_start[0] > g_start[2] + 80, "start={g_start:?}");
-        assert!(g_end[2] > g_end[0] + 80, "end={g_end:?}");
-        // 描边像素比内部暗。
-        let border_px = pixel_at(&buf, 48, 16);
-        assert!(
-            border_px[0] < 80 && border_px[2] < 80,
-            "border={border_px:?}"
-        );
-
-        // 径向渐变中心偏黄,外缘偏蓝。
-        let r_center = pixel_at(&buf, 128, 40);
-        let r_edge = pixel_at(&buf, 104, 40);
-        assert!(
-            r_center[0] > 180 && r_center[1] > 180,
-            "center={r_center:?}"
-        );
-        assert!(r_edge[2] > r_edge[0] + 60, "edge={r_edge:?}");
-
-        // 阴影明显暗于背景。
-        let shadow_px = pixel_at(&buf, 210, 42);
-        assert!(shadow_px[0] < 200, "shadow={shadow_px:?}");
-
-        // 图片四象限正确映射到目标矩形(左上红、右上绿、左下蓝、右下黄)。
-        let tl = pixel_at(&buf, 30, 102);
-        let tr = pixel_at(&buf, 66, 102);
-        let bl = pixel_at(&buf, 30, 138);
-        let br = pixel_at(&buf, 66, 138);
-        assert!(tl[0] > 200 && tl[1] < 40, "tl={tl:?}");
-        assert!(tr[1] > 200 && tr[0] < 40, "tr={tr:?}");
-        assert!(bl[2] > 200 && bl[0] < 40, "bl={bl:?}");
-        assert!(br[0] > 200 && br[1] > 200 && br[2] < 40, "br={br:?}");
-
-        // 背景模糊边界 x=128 附近应被平滑成中间灰,而非硬跳 0->255。
-        let blur_mid = pixel_at(&buf, 128, 120);
-        assert!(
-            blur_mid[0] > 60 && blur_mid[0] < 230,
-            "blur edge should mix black and white, got {blur_mid:?}"
-        );
-
-        // 合成层:平移到 (180, 96),中心被 0.5 透明绿混合(介于背景 240 和纯绿之间)。
-        let layer_center = pixel_at(&buf, 204, 120);
-        assert!(
-            layer_center[0] > 80 && layer_center[0] < 160 && layer_center[1] > 180,
-            "layer_center={layer_center:?}"
-        );
-        // 裁剪外(右缘 x=235)未被绿色覆盖,圆角左上角 (181, 97) 也未被覆盖。
-        assert_eq!(pixel_at(&buf, 235, 120), [240, 240, 245, 255]);
-        assert_eq!(pixel_at(&buf, 181, 97), [240, 240, 245, 255]);
-    }
-
-    /// SPEC-03-AC2: 非零原点 `(120, 80, 64, 32)` 局部脏区重绘与全帧字节一致。
-    #[test]
-    fn cpu_and_gpu_damage_copy_nonzero_origin_matches_full_frame() {
-        let make_frame = |accent: [u8; 4]| RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 240.0,
-                        height: 160.0,
+                    // 6) 合成层:圆角裁剪 + 0.5 透明度 + 平移变换。
+                    SceneItem::PushLayer {
+                        clip: Some(RoundedClip {
+                            rect: Rect {
+                                x: 0.0,
+                                y: 0.0,
+                                width: 48.0,
+                                height: 48.0,
+                            },
+                            radii: [16.0, 16.0, 16.0, 16.0],
+                        }),
+                        opacity: 0.5,
+                        transform: Affine2D([1.0, 0.0, 0.0, 1.0, 180.0, 96.0]),
                     },
-                    rgba: [24, 30, 40, 255],
-                    clip: None,
-                },
-                // 左上角放一个鲜亮参照块,若误从 (0,0) 拷贝会被复制进脏区。
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 64.0,
-                        height: 32.0,
-                    },
-                    rgba: [255, 0, 128, 255],
-                    clip: None,
-                },
-                SceneItem::RoundedRect {
-                    rect: Rect {
-                        x: 120.0,
-                        y: 80.0,
-                        width: 64.0,
-                        height: 32.0,
-                    },
-                    radii: [6.0, 6.0, 6.0, 6.0],
-                    fill: Paint::Solid(accent),
-                    border: Some(Stroke {
-                        width: 1.5,
-                        color: [255, 255, 255, 255],
-                    }),
-                    clip: None,
-                },
-            ],
-        };
-        let damage = [Rect {
-            x: 120.0,
-            y: 80.0,
-            width: 64.0,
-            height: 32.0,
-        }];
-        let v1 = make_frame([40, 160, 80, 255]);
-        let v2 = make_frame([40, 120, 240, 255]);
-
-        let mut inc = CpuBackend::new(240, 160);
-        inc.submit_frame(&v1).unwrap();
-        inc.submit_frame_damaged(&v2, &damage).unwrap();
-        let got = inc.readback_rgba(None).unwrap();
-
-        let mut full = CpuBackend::new(240, 160);
-        full.submit_frame(&v2).unwrap();
-        let want = full.readback_rgba(None).unwrap();
-        assert_eq!(got, want, "非零原点局部脏区必须与全帧重绘逐字节一致");
-
-        #[cfg(feature = "gpu")]
-        {
-            assert_eq!(
-                gpu_window::damage_copy_origins(damage[0], 240, 160),
-                Some((120, 80, 64, 32))
-            );
-            let mut scene = vello::Scene::new();
-            let draws = gpu::encode_items(&mut scene, &v2.items);
-            assert_eq!(draws, 3);
-        }
-    }
-
-    #[test]
-    fn cpu_backend_reused_context_matches_fresh_byte_exact() {
-        let frame_a = RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![
-                SceneItem::PushLayer {
-                    clip: Some(RoundedClip {
+                    SceneItem::Rect {
                         rect: Rect {
-                            x: 10.0,
-                            y: 10.0,
-                            width: 100.0,
-                            height: 80.0,
+                            x: 0.0,
+                            y: 0.0,
+                            width: 64.0,
+                            height: 64.0,
                         },
-                        radii: [12.0; 4],
-                    }),
-                    opacity: 0.65,
-                    transform: Affine2D([1.0, 0.0, 0.0, 1.0, 16.0, 8.0]),
-                },
-                SceneItem::RoundedRect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 140.0,
-                        height: 100.0,
+                        rgba: [0, 200, 0, 255],
+                        clip: None,
                     },
-                    radii: [16.0; 4],
-                    fill: Paint::LinearGradient {
-                        start: (0.0, 0.0),
-                        end: (140.0, 100.0),
-                        stops: vec![(0.0, [255, 80, 40, 255]), (1.0, [40, 80, 255, 255])],
-                    },
-                    border: Some(Stroke {
-                        width: 3.0,
-                        color: [10, 20, 30, 255],
-                    }),
-                    clip: None,
-                },
-                SceneItem::PopLayer,
-            ],
-        };
-        let frame_b = RecordedSceneFrame {
-            frame_index: 1,
-            items: vec![
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 160.0,
-                        height: 120.0,
-                    },
-                    rgba: [240, 242, 245, 255],
-                    clip: None,
-                },
-                SceneItem::BoxShadow {
-                    rect: Rect {
-                        x: 24.0,
-                        y: 24.0,
-                        width: 80.0,
-                        height: 60.0,
-                    },
-                    radii: [8.0; 4],
-                    color: [0, 0, 0, 120],
-                    blur: 10.0,
-                    spread: 2.0,
-                    offset: (2.0, 4.0),
-                    clip: None,
-                },
-                SceneItem::Rect {
-                    rect: Rect {
-                        x: 40.0,
-                        y: 36.0,
-                        width: 48.0,
-                        height: 36.0,
-                    },
-                    rgba: [30, 140, 90, 200],
-                    clip: Some(Rect {
-                        x: 40.0,
-                        y: 36.0,
-                        width: 32.0,
-                        height: 32.0,
-                    }),
-                },
-            ],
-        };
+                    SceneItem::PopLayer,
+                ],
+            };
+            let stats = backend.submit_frame(&frame).unwrap();
+            assert!(stats.draw_calls >= 8);
+            let buf = backend.readback_rgba(None).unwrap();
 
-        let mut reused = CpuBackend::new(160, 120);
-        reused.submit_frame(&frame_a).unwrap();
-        reused.submit_frame(&frame_b).unwrap();
-        let got = reused.readback_rgba(None).unwrap();
+            // 圆角外角仍是背景色,说明圆角真实生效。
+            assert_eq!(pixel_at(&buf, 17, 17), [240, 240, 245, 255]);
+            // 线性渐变两端颜色明显不同。
+            let g_start = pixel_at(&buf, 28, 28);
+            let g_end = pixel_at(&buf, 68, 52);
+            assert!(g_start[0] > g_start[2] + 80, "start={g_start:?}");
+            assert!(g_end[2] > g_end[0] + 80, "end={g_end:?}");
+            // 描边像素比内部暗。
+            let border_px = pixel_at(&buf, 48, 16);
+            assert!(
+                border_px[0] < 80 && border_px[2] < 80,
+                "border={border_px:?}"
+            );
 
-        let mut fresh = CpuBackend::new(160, 120);
-        fresh.submit_frame(&frame_b).unwrap();
-        let want = fresh.readback_rgba(None).unwrap();
-        assert_eq!(
-            got, want,
-            "复用 RenderContext 后连续不同帧输出必须逐字节一致"
-        );
-    }
+            // 径向渐变中心偏黄,外缘偏蓝。
+            let r_center = pixel_at(&buf, 128, 40);
+            let r_edge = pixel_at(&buf, 104, 40);
+            assert!(
+                r_center[0] > 180 && r_center[1] > 180,
+                "center={r_center:?}"
+            );
+            assert!(r_edge[2] > r_edge[0] + 60, "edge={r_edge:?}");
 
-    #[test]
-    fn cpu_backend_image_cache_invalidates_on_single_pixel_change() {
-        let mut rgba = vec![0u8; 16 * 16 * 4];
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&[20, 40, 200, 255]);
+            // 阴影明显暗于背景。
+            let shadow_px = pixel_at(&buf, 210, 42);
+            assert!(shadow_px[0] < 200, "shadow={shadow_px:?}");
+
+            // 图片四象限正确映射到目标矩形(左上红、右上绿、左下蓝、右下黄)。
+            let tl = pixel_at(&buf, 30, 102);
+            let tr = pixel_at(&buf, 66, 102);
+            let bl = pixel_at(&buf, 30, 138);
+            let br = pixel_at(&buf, 66, 138);
+            assert!(tl[0] > 200 && tl[1] < 40, "tl={tl:?}");
+            assert!(tr[1] > 200 && tr[0] < 40, "tr={tr:?}");
+            assert!(bl[2] > 200 && bl[0] < 40, "bl={bl:?}");
+            assert!(br[0] > 200 && br[1] > 200 && br[2] < 40, "br={br:?}");
+
+            // 背景模糊边界 x=128 附近应被平滑成中间灰,而非硬跳 0->255。
+            let blur_mid = pixel_at(&buf, 128, 120);
+            assert!(
+                blur_mid[0] > 60 && blur_mid[0] < 230,
+                "blur edge should mix black and white, got {blur_mid:?}"
+            );
+
+            // 合成层:平移到 (180, 96),中心被 0.5 透明绿混合(介于背景 240 和纯绿之间)。
+            let layer_center = pixel_at(&buf, 204, 120);
+            assert!(
+                layer_center[0] > 80 && layer_center[0] < 160 && layer_center[1] > 180,
+                "layer_center={layer_center:?}"
+            );
+            // 裁剪外(右缘 x=235)未被绿色覆盖,圆角左上角 (181, 97) 也未被覆盖。
+            assert_eq!(pixel_at(&buf, 235, 120), [240, 240, 245, 255]);
+            assert_eq!(pixel_at(&buf, 181, 97), [240, 240, 245, 255]);
         }
-        let make_frame = |pixels: Vec<u8>| RecordedSceneFrame {
-            frame_index: 0,
-            items: vec![SceneItem::Image {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 16.0,
-                    height: 16.0,
-                },
-                image: ImageBuffer {
-                    width: 16,
-                    height: 16,
-                    rgba: pixels,
-                },
-                fit: ImageFit::Fill,
-                radii: [0.0; 4],
-                clip: None,
-            }],
-        };
 
-        let mut backend = CpuBackend::new(16, 16);
-        // 首次渲染填充缓存,第二次命中缓存。
-        backend.submit_frame(&make_frame(rgba.clone())).unwrap();
-        let first = backend.readback_rgba(None).unwrap();
-        assert_eq!(pixel_at(&first, 7, 7), [20, 40, 200, 255]);
-        assert_eq!(
-            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
-            1
-        );
+        /// SPEC-03-AC2: 非零原点 `(120, 80, 64, 32)` 局部脏区重绘与全帧字节一致。
+        #[test]
+        fn cpu_and_gpu_damage_copy_nonzero_origin_matches_full_frame() {
+            let make_frame = |accent: [u8; 4]| RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 240.0,
+                            height: 160.0,
+                        },
+                        rgba: [24, 30, 40, 255],
+                        clip: None,
+                    },
+                    // 左上角放一个鲜亮参照块,若误从 (0,0) 拷贝会被复制进脏区。
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 64.0,
+                            height: 32.0,
+                        },
+                        rgba: [255, 0, 128, 255],
+                        clip: None,
+                    },
+                    SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: 120.0,
+                            y: 80.0,
+                            width: 64.0,
+                            height: 32.0,
+                        },
+                        radii: [6.0, 6.0, 6.0, 6.0],
+                        fill: Paint::Solid(accent),
+                        border: Some(Stroke {
+                            width: 1.5,
+                            color: [255, 255, 255, 255],
+                        }),
+                        clip: None,
+                    },
+                ],
+            };
+            let damage = [Rect {
+                x: 120.0,
+                y: 80.0,
+                width: 64.0,
+                height: 32.0,
+            }];
+            let v1 = make_frame([40, 160, 80, 255]);
+            let v2 = make_frame([40, 120, 240, 255]);
 
-        // 仅修改单一像素(7, 7)。
-        let mut mutated = rgba;
-        let off = (7 * 16 + 7) * 4;
-        mutated[off..off + 4].copy_from_slice(&[250, 10, 10, 255]);
-        backend.submit_frame(&make_frame(mutated)).unwrap();
-        let second = backend.readback_rgba(None).unwrap();
-        assert_eq!(
-            pixel_at(&second, 7, 7),
-            [250, 10, 10, 255],
-            "单像素变更必须使图片缓存失效"
-        );
-        assert_eq!(
-            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
-            2
-        );
+            let mut inc = CpuBackend::new(240, 160);
+            inc.submit_frame(&v1).unwrap();
+            inc.submit_frame_damaged(&v2, &damage).unwrap();
+            let got = inc.readback_rgba(None).unwrap();
 
-        // 验证 LRU 容量有界(<= IMAGE_CACHE_CAP)。
-        for i in 0..(IMAGE_CACHE_CAP + 8) {
-            let mut img = vec![0u8; 4 * 4 * 4];
-            img[0] = (i & 0xFF) as u8;
-            img[3] = 255;
-            let frame = RecordedSceneFrame {
-                frame_index: i as u64,
+            let mut full = CpuBackend::new(240, 160);
+            full.submit_frame(&v2).unwrap();
+            let want = full.readback_rgba(None).unwrap();
+            assert_eq!(got, want, "非零原点局部脏区必须与全帧重绘逐字节一致");
+
+            #[cfg(feature = "gpu")]
+            {
+                assert_eq!(
+                    crate::gpu_window::damage_copy_origins(damage[0], 240, 160),
+                    Some((120, 80, 64, 32))
+                );
+                let mut scene = vello::Scene::new();
+                let draws = crate::gpu::encode_items(&mut scene, &v2.items);
+                assert_eq!(draws, 3);
+            }
+        }
+
+        #[test]
+        fn cpu_backend_reused_context_matches_fresh_byte_exact() {
+            let frame_a = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    SceneItem::PushLayer {
+                        clip: Some(RoundedClip {
+                            rect: Rect {
+                                x: 10.0,
+                                y: 10.0,
+                                width: 100.0,
+                                height: 80.0,
+                            },
+                            radii: [12.0; 4],
+                        }),
+                        opacity: 0.65,
+                        transform: Affine2D([1.0, 0.0, 0.0, 1.0, 16.0, 8.0]),
+                    },
+                    SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 140.0,
+                            height: 100.0,
+                        },
+                        radii: [16.0; 4],
+                        fill: Paint::LinearGradient {
+                            start: (0.0, 0.0),
+                            end: (140.0, 100.0),
+                            stops: vec![(0.0, [255, 80, 40, 255]), (1.0, [40, 80, 255, 255])],
+                        },
+                        border: Some(Stroke {
+                            width: 3.0,
+                            color: [10, 20, 30, 255],
+                        }),
+                        clip: None,
+                    },
+                    SceneItem::PopLayer,
+                ],
+            };
+            let frame_b = RecordedSceneFrame {
+                frame_index: 1,
+                items: vec![
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 160.0,
+                            height: 120.0,
+                        },
+                        rgba: [240, 242, 245, 255],
+                        clip: None,
+                    },
+                    SceneItem::BoxShadow {
+                        rect: Rect {
+                            x: 24.0,
+                            y: 24.0,
+                            width: 80.0,
+                            height: 60.0,
+                        },
+                        radii: [8.0; 4],
+                        color: [0, 0, 0, 120],
+                        blur: 10.0,
+                        spread: 2.0,
+                        offset: (2.0, 4.0),
+                        clip: None,
+                    },
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 40.0,
+                            y: 36.0,
+                            width: 48.0,
+                            height: 36.0,
+                        },
+                        rgba: [30, 140, 90, 200],
+                        clip: Some(Rect {
+                            x: 40.0,
+                            y: 36.0,
+                            width: 32.0,
+                            height: 32.0,
+                        }),
+                    },
+                ],
+            };
+
+            let mut reused = CpuBackend::new(160, 120);
+            reused.submit_frame(&frame_a).unwrap();
+            reused.submit_frame(&frame_b).unwrap();
+            let got = reused.readback_rgba(None).unwrap();
+
+            let mut fresh = CpuBackend::new(160, 120);
+            fresh.submit_frame(&frame_b).unwrap();
+            let want = fresh.readback_rgba(None).unwrap();
+            assert_eq!(
+                got, want,
+                "复用 RenderContext 后连续不同帧输出必须逐字节一致"
+            );
+        }
+
+        #[test]
+        fn cpu_backend_image_cache_invalidates_on_single_pixel_change() {
+            let mut rgba = vec![0u8; 16 * 16 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                px.copy_from_slice(&[20, 40, 200, 255]);
+            }
+            let make_frame = |pixels: Vec<u8>| RecordedSceneFrame {
+                frame_index: 0,
                 items: vec![SceneItem::Image {
                     rect: Rect {
                         x: 0.0,
                         y: 0.0,
-                        width: 4.0,
-                        height: 4.0,
+                        width: 16.0,
+                        height: 16.0,
                     },
                     image: ImageBuffer {
-                        width: 4,
-                        height: 4,
-                        rgba: img,
+                        width: 16,
+                        height: 16,
+                        rgba: pixels,
                     },
                     fit: ImageFit::Fill,
                     radii: [0.0; 4],
                     clip: None,
                 }],
             };
-            backend.submit_frame(&frame).unwrap();
-        }
-        assert_eq!(
-            backend.scratch.get_mut().unwrap().image_cache.entries.len(),
-            IMAGE_CACHE_CAP
-        );
-    }
 
-    #[test]
-    fn backdrop_blur_sliding_window_matches_naive_exact() {
-        fn naive_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-            let win = (radius * 2 + 1) as u32;
-            let half = win / 2;
-            for y in 0..h {
-                let row = y * w;
-                for x in 0..w {
-                    let mut acc = [0u32; 4];
-                    let x_start = x.saturating_sub(radius);
-                    let x_end = (x + radius).min(w - 1);
-                    let left_pad = radius.saturating_sub(x) as u32;
-                    let right_pad = (x + radius).saturating_sub(w - 1) as u32;
-                    let p_left = src[row];
-                    let p_right = src[row + w - 1];
-                    for ch in 0..4 {
-                        acc[ch] +=
-                            u32::from(p_left[ch]) * left_pad + u32::from(p_right[ch]) * right_pad;
-                    }
-                    for ix in x_start..=x_end {
-                        let p = src[row + ix];
+            let mut backend = CpuBackend::new(16, 16);
+            // 首次渲染填充缓存,第二次命中缓存。
+            backend.submit_frame(&make_frame(rgba.clone())).unwrap();
+            let first = backend.readback_rgba(None).unwrap();
+            assert_eq!(pixel_at(&first, 7, 7), [20, 40, 200, 255]);
+            assert_eq!(
+                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                1
+            );
+
+            // 仅修改单一像素(7, 7)。
+            let mut mutated = rgba;
+            let off = (7 * 16 + 7) * 4;
+            mutated[off..off + 4].copy_from_slice(&[250, 10, 10, 255]);
+            backend.submit_frame(&make_frame(mutated)).unwrap();
+            let second = backend.readback_rgba(None).unwrap();
+            assert_eq!(
+                pixel_at(&second, 7, 7),
+                [250, 10, 10, 255],
+                "单像素变更必须使图片缓存失效"
+            );
+            assert_eq!(
+                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                2
+            );
+
+            // 验证 LRU 容量有界(<= IMAGE_CACHE_CAP)。
+            for i in 0..(IMAGE_CACHE_CAP + 8) {
+                let mut img = vec![0u8; 4 * 4 * 4];
+                img[0] = (i & 0xFF) as u8;
+                img[3] = 255;
+                let frame = RecordedSceneFrame {
+                    frame_index: i as u64,
+                    items: vec![SceneItem::Image {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 4.0,
+                            height: 4.0,
+                        },
+                        image: ImageBuffer {
+                            width: 4,
+                            height: 4,
+                            rgba: img,
+                        },
+                        fit: ImageFit::Fill,
+                        radii: [0.0; 4],
+                        clip: None,
+                    }],
+                };
+                backend.submit_frame(&frame).unwrap();
+            }
+            assert_eq!(
+                backend.scratch.get_mut().unwrap().image_cache.entries.len(),
+                IMAGE_CACHE_CAP
+            );
+        }
+
+        #[test]
+        fn backdrop_blur_sliding_window_matches_naive_exact() {
+            fn naive_h(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+                let win = (radius * 2 + 1) as u32;
+                let half = win / 2;
+                for y in 0..h {
+                    let row = y * w;
+                    for x in 0..w {
+                        let mut acc = [0u32; 4];
+                        let x_start = x.saturating_sub(radius);
+                        let x_end = (x + radius).min(w - 1);
+                        let left_pad = radius.saturating_sub(x) as u32;
+                        let right_pad = (x + radius).saturating_sub(w - 1) as u32;
+                        let p_left = src[row];
+                        let p_right = src[row + w - 1];
                         for ch in 0..4 {
-                            acc[ch] += u32::from(p[ch]);
+                            acc[ch] += u32::from(p_left[ch]) * left_pad
+                                + u32::from(p_right[ch]) * right_pad;
                         }
+                        for ix in x_start..=x_end {
+                            let p = src[row + ix];
+                            for ch in 0..4 {
+                                acc[ch] += u32::from(p[ch]);
+                            }
+                        }
+                        dst[row + x] = [
+                            ((acc[0] + half) / win).min(255) as u8,
+                            ((acc[1] + half) / win).min(255) as u8,
+                            ((acc[2] + half) / win).min(255) as u8,
+                            ((acc[3] + half) / win).min(255) as u8,
+                        ];
                     }
-                    dst[row + x] = [
-                        ((acc[0] + half) / win).min(255) as u8,
-                        ((acc[1] + half) / win).min(255) as u8,
-                        ((acc[2] + half) / win).min(255) as u8,
-                        ((acc[3] + half) / win).min(255) as u8,
-                    ];
                 }
             }
-        }
-        fn naive_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
-            let win = (radius * 2 + 1) as u32;
-            let half = win / 2;
-            for y in 0..h {
-                let y_start = y.saturating_sub(radius);
-                let y_end = (y + radius).min(h - 1);
-                let top_pad = radius.saturating_sub(y) as u32;
-                let bot_pad = (y + radius).saturating_sub(h - 1) as u32;
-                for x in 0..w {
-                    let mut acc = [0u32; 4];
-                    let p_top = src[x];
-                    let p_bot = src[(h - 1) * w + x];
-                    for ch in 0..4 {
-                        acc[ch] += u32::from(p_top[ch]) * top_pad + u32::from(p_bot[ch]) * bot_pad;
-                    }
-                    for iy in y_start..=y_end {
-                        let p = src[iy * w + x];
+            fn naive_v(src: &[[u8; 4]], dst: &mut [[u8; 4]], w: usize, h: usize, radius: usize) {
+                let win = (radius * 2 + 1) as u32;
+                let half = win / 2;
+                for y in 0..h {
+                    let y_start = y.saturating_sub(radius);
+                    let y_end = (y + radius).min(h - 1);
+                    let top_pad = radius.saturating_sub(y) as u32;
+                    let bot_pad = (y + radius).saturating_sub(h - 1) as u32;
+                    for x in 0..w {
+                        let mut acc = [0u32; 4];
+                        let p_top = src[x];
+                        let p_bot = src[(h - 1) * w + x];
                         for ch in 0..4 {
-                            acc[ch] += u32::from(p[ch]);
+                            acc[ch] +=
+                                u32::from(p_top[ch]) * top_pad + u32::from(p_bot[ch]) * bot_pad;
                         }
+                        for iy in y_start..=y_end {
+                            let p = src[iy * w + x];
+                            for ch in 0..4 {
+                                acc[ch] += u32::from(p[ch]);
+                            }
+                        }
+                        dst[y * w + x] = [
+                            ((acc[0] + half) / win).min(255) as u8,
+                            ((acc[1] + half) / win).min(255) as u8,
+                            ((acc[2] + half) / win).min(255) as u8,
+                            ((acc[3] + half) / win).min(255) as u8,
+                        ];
                     }
-                    dst[y * w + x] = [
-                        ((acc[0] + half) / win).min(255) as u8,
-                        ((acc[1] + half) / win).min(255) as u8,
-                        ((acc[2] + half) / win).min(255) as u8,
-                        ((acc[3] + half) / win).min(255) as u8,
-                    ];
                 }
+            }
+
+            for (w, h, radius) in [
+                (1, 1, 3),
+                (3, 5, 12),
+                (17, 13, 4),
+                (64, 48, 12),
+                (40, 30, 24),
+            ] {
+                let src: Vec<[u8; 4]> = (0..w * h)
+                    .map(|i| {
+                        let v = (i * 73 + 19) as u32;
+                        [
+                            (v & 0xFF) as u8,
+                            ((v * 3) & 0xFF) as u8,
+                            ((v * 7) & 0xFF) as u8,
+                            ((v * 11) & 0xFF) as u8,
+                        ]
+                    })
+                    .collect();
+                let mut fast_h = vec![[0u8; 4]; w * h];
+                let mut ref_h = vec![[0u8; 4]; w * h];
+                box_blur_h(&src, &mut fast_h, w, h, radius);
+                naive_h(&src, &mut ref_h, w, h, radius);
+                assert_eq!(fast_h, ref_h, "box_blur_h mismatch for {w}x{h} r={radius}");
+
+                let mut fast_v = vec![[0u8; 4]; w * h];
+                let mut ref_v = vec![[0u8; 4]; w * h];
+                box_blur_v(&fast_h, &mut fast_v, w, h, radius);
+                naive_v(&ref_h, &mut ref_v, w, h, radius);
+                assert_eq!(fast_v, ref_v, "box_blur_v mismatch for {w}x{h} r={radius}");
             }
         }
 
-        for (w, h, radius) in [
-            (1, 1, 3),
-            (3, 5, 12),
-            (17, 13, 4),
-            (64, 48, 12),
-            (40, 30, 24),
-        ] {
-            let src: Vec<[u8; 4]> = (0..w * h)
-                .map(|i| {
-                    let v = (i * 73 + 19) as u32;
-                    [
-                        (v & 0xFF) as u8,
-                        ((v * 3) & 0xFF) as u8,
-                        ((v * 7) & 0xFF) as u8,
-                        ((v * 11) & 0xFF) as u8,
-                    ]
-                })
-                .collect();
-            let mut fast_h = vec![[0u8; 4]; w * h];
-            let mut ref_h = vec![[0u8; 4]; w * h];
-            box_blur_h(&src, &mut fast_h, w, h, radius);
-            naive_h(&src, &mut ref_h, w, h, radius);
-            assert_eq!(fast_h, ref_h, "box_blur_h mismatch for {w}x{h} r={radius}");
+        #[test]
+        fn readback_rgba_opaque_and_transparent_exact() {
+            let mut backend = CpuBackend::new(8, 4);
+            let data = backend.pixmap.data_mut();
+            // (0,0): opaque
+            data[0] = PremulRgba8 {
+                r: 12,
+                g: 34,
+                b: 56,
+                a: 255,
+            };
+            // (1,0): transparent with garbage premul rgb must normalize to [0,0,0,0]
+            data[1] = PremulRgba8 {
+                r: 9,
+                g: 8,
+                b: 7,
+                a: 0,
+            };
+            // (2,0): semi-transparent premultiplied (128, 64, 0, 128) -> (255, 128, 0, 128)
+            data[2] = PremulRgba8 {
+                r: 128,
+                g: 64,
+                b: 0,
+                a: 128,
+            };
 
-            let mut fast_v = vec![[0u8; 4]; w * h];
-            let mut ref_v = vec![[0u8; 4]; w * h];
-            box_blur_v(&fast_h, &mut fast_v, w, h, radius);
-            naive_v(&ref_h, &mut ref_v, w, h, radius);
-            assert_eq!(fast_v, ref_v, "box_blur_v mismatch for {w}x{h} r={radius}");
+            let full = backend.readback_rgba(None).unwrap();
+            assert_eq!(pixel_at(&full, 0, 0), [12, 34, 56, 255]);
+            assert_eq!(pixel_at(&full, 1, 0), [0, 0, 0, 0]);
+            assert_eq!(pixel_at(&full, 2, 0), [255, 128, 0, 128]);
+
+            let crop = backend
+                .readback_rgba(Some(Rect {
+                    x: 1.0,
+                    y: 0.0,
+                    width: 2.0,
+                    height: 1.0,
+                }))
+                .unwrap();
+            assert_eq!((crop.width, crop.height), (2, 1));
+            assert_eq!(pixel_at(&crop, 0, 0), [0, 0, 0, 0]);
+            assert_eq!(pixel_at(&crop, 1, 0), [255, 128, 0, 128]);
         }
-    }
 
-    #[test]
-    fn readback_rgba_opaque_and_transparent_exact() {
-        let mut backend = CpuBackend::new(8, 4);
-        let data = backend.pixmap.data_mut();
-        // (0,0): opaque
-        data[0] = PremulRgba8 {
-            r: 12,
-            g: 34,
-            b: 56,
-            a: 255,
-        };
-        // (1,0): transparent with garbage premul rgb must normalize to [0,0,0,0]
-        data[1] = PremulRgba8 {
-            r: 9,
-            g: 8,
-            b: 7,
-            a: 0,
-        };
-        // (2,0): semi-transparent premultiplied (128, 64, 0, 128) -> (255, 128, 0, 128)
-        data[2] = PremulRgba8 {
-            r: 128,
-            g: 64,
-            b: 0,
-            a: 128,
-        };
-
-        let full = backend.readback_rgba(None).unwrap();
-        assert_eq!(pixel_at(&full, 0, 0), [12, 34, 56, 255]);
-        assert_eq!(pixel_at(&full, 1, 0), [0, 0, 0, 0]);
-        assert_eq!(pixel_at(&full, 2, 0), [255, 128, 0, 128]);
-
-        let crop = backend
-            .readback_rgba(Some(Rect {
-                x: 1.0,
-                y: 0.0,
-                width: 2.0,
-                height: 1.0,
-            }))
-            .unwrap();
-        assert_eq!((crop.width, crop.height), (2, 1));
-        assert_eq!(pixel_at(&crop, 0, 0), [0, 0, 0, 0]);
-        assert_eq!(pixel_at(&crop, 1, 0), [255, 128, 0, 128]);
-    }
-
-    #[cfg(feature = "parallel")]
-    #[test]
-    fn parallel_render_matches_single_thread_byte_exact() {
-        let mut items = vec![SceneItem::Rect {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 320.0,
-                height: 240.0,
-            },
-            rgba: [244, 245, 248, 255],
-            clip: None,
-        }];
-        for i in 0..16 {
-            let x = 16.0 + (i % 4) as f32 * 72.0;
-            let y = 16.0 + (i / 4) as f32 * 52.0;
-            items.push(SceneItem::BoxShadow {
+        #[cfg(feature = "parallel")]
+        #[test]
+        fn parallel_render_matches_single_thread_byte_exact() {
+            let mut items = vec![SceneItem::Rect {
                 rect: Rect {
-                    x,
-                    y,
-                    width: 60.0,
-                    height: 40.0,
+                    x: 0.0,
+                    y: 0.0,
+                    width: 320.0,
+                    height: 240.0,
                 },
-                radii: [8.0; 4],
-                color: [15, 23, 42, 48],
-                blur: 8.0,
-                spread: 0.0,
-                offset: (0.0, 4.0),
+                rgba: [244, 245, 248, 255],
                 clip: None,
-            });
-            items.push(SceneItem::RoundedRect {
-                rect: Rect {
-                    x,
-                    y,
-                    width: 60.0,
-                    height: 40.0,
-                },
-                radii: [8.0; 4],
-                fill: Paint::LinearGradient {
-                    start: (x, y),
-                    end: (x + 60.0, y + 40.0),
-                    stops: vec![(0.0, [255, 100, 80, 255]), (1.0, [40, 100, 240, 255])],
-                },
-                border: Some(Stroke {
-                    width: 1.5,
-                    color: [20, 24, 32, 255],
-                }),
-                clip: None,
-            });
+            }];
+            for i in 0..16 {
+                let x = 16.0 + (i % 4) as f32 * 72.0;
+                let y = 16.0 + (i / 4) as f32 * 52.0;
+                items.push(SceneItem::BoxShadow {
+                    rect: Rect {
+                        x,
+                        y,
+                        width: 60.0,
+                        height: 40.0,
+                    },
+                    radii: [8.0; 4],
+                    color: [15, 23, 42, 48],
+                    blur: 8.0,
+                    spread: 0.0,
+                    offset: (0.0, 4.0),
+                    clip: None,
+                });
+                items.push(SceneItem::RoundedRect {
+                    rect: Rect {
+                        x,
+                        y,
+                        width: 60.0,
+                        height: 40.0,
+                    },
+                    radii: [8.0; 4],
+                    fill: Paint::LinearGradient {
+                        start: (x, y),
+                        end: (x + 60.0, y + 40.0),
+                        stops: vec![(0.0, [255, 100, 80, 255]), (1.0, [40, 100, 240, 255])],
+                    },
+                    border: Some(Stroke {
+                        width: 1.5,
+                        color: [20, 24, 32, 255],
+                    }),
+                    clip: None,
+                });
+            }
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items,
+            };
+
+            let mut single = CpuBackend::new_with_threads(320, 240, 0);
+            single.submit_frame(&frame).unwrap();
+            let want = single.readback_rgba(None).unwrap();
+
+            let mut parallel = CpuBackend::new_with_threads(320, 240, 4);
+            parallel.submit_frame(&frame).unwrap();
+            let got = parallel.readback_rgba(None).unwrap();
+            assert_eq!(got, want, "parallel 模式输出必须与单线程逐字节一致");
         }
-        let frame = RecordedSceneFrame {
-            frame_index: 0,
-            items,
-        };
-
-        let mut single = CpuBackend::new_with_threads(320, 240, 0);
-        single.submit_frame(&frame).unwrap();
-        let want = single.readback_rgba(None).unwrap();
-
-        let mut parallel = CpuBackend::new_with_threads(320, 240, 4);
-        parallel.submit_frame(&frame).unwrap();
-        let got = parallel.readback_rgba(None).unwrap();
-        assert_eq!(got, want, "parallel 模式输出必须与单线程逐字节一致");
     }
 }
+
+#[cfg(all(feature = "vello-cpu", feature = "png"))]
+pub use cpu_backend::encode_png;
+#[cfg(feature = "vello-cpu")]
+pub use cpu_backend::{
+    CpuBackend, gpu_env_requested, make_backend, make_backend_named, parse_gpu_flag,
+};

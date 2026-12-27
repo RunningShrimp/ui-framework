@@ -1,0 +1,15 @@
+[package]
+name = "forma-embedded-demo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "FormaUI no_std StripRenderer gallery across 4 authentic embedded displays"
+
+[dependencies]
+forma-design = { path = "../../crates/forma-design" }
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-render = { path = "../../crates/forma-render" }
+png = "0.17"
+
+[lints]
+workspace = true

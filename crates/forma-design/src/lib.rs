@@ -9,6 +9,7 @@
 //! - [`state`]:交互原语的无头行为状态机(事件驱动、边界校验、AX 状态对齐)。
 //!
 //! 设计文档:`docs/design/PHASE-2-PRIMITIVES-M1-DETAILED-DESIGN.md`。
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -16,6 +17,7 @@ extern crate alloc;
 pub mod dlp;
 pub mod dtcg;
 pub mod environment;
+pub(crate) mod math;
 pub mod motion;
 pub mod platform;
 pub mod primitives;
@@ -27,12 +29,16 @@ pub mod style;
 pub mod typography;
 
 pub use dlp::{
-    Anatomy, AppleHigIosPack, AppleHigPack, ButtonOrder, CjkPack, ColorScheme, Colors, CornerRadii,
-    DefaultPack, DesignLanguagePack, ExtendedColors, FocusKind, FocusStyle, GnomeAdwaitaPack,
-    HarmonyMobilePack, HarmonyPcPack, HighContrastPack, M3ExpressivePack, MaterialSpec, Motion,
-    PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale, SlotDirective,
-    SpacingScale, Tokens, TypeScale, VisualState, WebAdaptivePack, WindowsFluent2Pack,
-    builtin_specs, contrast_ratio, pack, pack_spec,
+    Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, DesignLanguagePack, ExtendedColors,
+    FocusKind, FocusStyle, MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics,
+    ShadowLevel, ShadowScale, SlotDirective, SpacingScale, Tokens, TypeScale, VisualState,
+    builtin_specs, contrast_ratio, embedded_hmi_pack,
+};
+#[cfg(feature = "std")]
+pub use dlp::{
+    AppleHigIosPack, AppleHigPack, CjkPack, DefaultPack, GnomeAdwaitaPack, HarmonyMobilePack,
+    HarmonyPcPack, HighContrastPack, M3ExpressivePack, WebAdaptivePack, WindowsFluent2Pack, pack,
+    pack_spec,
 };
 pub use dtcg::load_dtcg_json;
 pub use environment::{

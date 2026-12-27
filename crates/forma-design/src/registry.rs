@@ -36,7 +36,7 @@ impl DlpRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut registry = Self::default();
-        for spec in builtin_specs() {
+        for spec in builtin_specs().iter() {
             let arc: Arc<PackSpec> = Arc::new(spec.clone());
             let canonical = spec.id.clone();
             for alias in &spec.aliases {

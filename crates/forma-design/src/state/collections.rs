@@ -296,8 +296,8 @@ impl VirtualWindowState {
         let bottom = top + self.viewport_height;
 
         let (first_vis, last_vis) = if self.measured.is_empty() {
-            let first = (top / self.estimated_height).floor().max(0.0) as usize;
-            let last = (bottom / self.estimated_height).ceil().max(0.0) as usize;
+            let first = crate::math::floor_f32(top / self.estimated_height).max(0.0) as usize;
+            let last = crate::math::ceil_f32(bottom / self.estimated_height).max(0.0) as usize;
             (
                 first.min(self.item_count),
                 last.clamp(first.min(self.item_count), self.item_count),

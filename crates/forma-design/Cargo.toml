@@ -7,7 +7,11 @@ description = "FormaUI L5 语义原语层:四族原语目录 + 无头行为状�
 publish = false
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel" }
+forma-kernel = { path = "../forma-kernel", default-features = false }
+
+[features]
+default = ["std"]
+std = ["forma-kernel/std"]
 
 [lints]
 workspace = true

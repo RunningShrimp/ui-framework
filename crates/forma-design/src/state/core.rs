@@ -387,7 +387,8 @@ impl SliderState {
             return None;
         }
         let clamped = value.clamp(self.min, self.max);
-        let stepped = self.min + ((clamped - self.min) / self.step).round() * self.step;
+        let stepped =
+            self.min + crate::math::round_f64((clamped - self.min) / self.step) * self.step;
         let quantized = stepped.clamp(self.min, self.max);
         if (quantized - self.value).abs() < f64::EPSILON {
             return None;

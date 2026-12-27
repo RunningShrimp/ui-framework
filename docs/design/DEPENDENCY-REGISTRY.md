@@ -9,7 +9,7 @@
 | `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
-| `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 复用 render::encode_png) |
+| `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 与示例 `forma-embedded-demo` 复用 render::encode_png) |
 | `wasm-bindgen` / `web-sys` / `js-sys` | forma-platform / forma-shell-web-demo | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
 | `objc2-quartz-core` | forma-platform | E-M12j:背景视图圆角(CALayer.cornerRadius),仅 macOS 目标编译;ADR-008/018 受控 `unsafe` 破例区(`src/macos/ffi.rs`) |
 | `windows-sys` | forma-platform | ADR-008/018:Win32 原生窗口后端(仅 `cfg(windows)` 编译;非 Windows 目标空壳),受控 `unsafe` 破例(`src/win32/ffi.rs`) |

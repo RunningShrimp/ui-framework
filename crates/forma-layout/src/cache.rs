@@ -3,9 +3,9 @@
 //! 真相源:§4.4「结果原地写回 LayoutCacheTable」;P7 之后渲染与命中投影均从
 //! 取整结果(`final_layout`)读取。键为内核 `NodeId`(带代际),代际过期条目自然失配。
 
+use alloc::collections::BTreeMap;
 use core::cell::Cell;
 use forma_kernel::NodeId;
-use std::collections::BTreeMap;
 use taffy::{AvailableSpace, Cache, Layout, LayoutOutput, RunMode, Size};
 
 /// 每节点 Taffy 测量缓存(`CacheTree` 语义的存储体)。

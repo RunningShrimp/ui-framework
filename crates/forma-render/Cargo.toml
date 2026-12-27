@@ -6,18 +6,23 @@ rust-version.workspace = true
 description = "FormaUI Vello CPU 无头渲染后端(L6;ADR-003/ADR-005,§5.2 契约实现)"
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel" }
-vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
-png = "0.17"
+forma-kernel = { path = "../forma-kernel", default-features = false }
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"], optional = true }
+png = { version = "0.17", optional = true }
 # ADR-011:GPU 后端(Level 0/1 执行体),可选依赖统一挂 gpu 特性,默认零感知。
 pollster = { version = "0.4", optional = true }
 wgpu = { version = "29", optional = true, default-features = false, features = ["metal", "vulkan", "gles"] }
 vello = { version = "0.9", optional = true, default-features = false, features = ["wgpu"] }
 
 [features]
-gpu = ["dep:wgpu", "dep:vello", "dep:pollster"]
+default = ["std", "vello-cpu", "png", "embedded"]
+std = ["forma-kernel/std"]
+vello-cpu = ["std", "dep:vello_cpu"]
+png = ["std", "dep:png"]
+embedded = []
+gpu = ["std", "vello-cpu", "dep:wgpu", "dep:vello", "dep:pollster"]
 # 可选多线程稀疏条带光栅(默认关闭以保持依赖树精简与默认单线程确定性)。
-parallel = ["vello_cpu/multithreading"]
+parallel = ["vello-cpu", "vello_cpu/multithreading"]
 
 [lints]
 workspace = true

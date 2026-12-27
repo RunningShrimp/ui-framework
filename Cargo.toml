@@ -5,6 +5,7 @@ members = [
     "crates/*",
     "examples/android-e2e",
     "examples/forma-acceptance-app",
+    "examples/forma-embedded-demo",
     "examples/forma-shell-web-demo",
     "examples/forma-workbench",
     "tests/parity",

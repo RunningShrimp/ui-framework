@@ -20,8 +20,8 @@ use forma_kernel::{
 };
 
 use crate::dlp::{
-    Anatomy, CornerRadii, ExtendedColors, FocusStyle, HighContrastPack, MaterialSpec, PackSpec,
-    ShadowScale, SlotDirective, Tokens, TypeScale, VisualState,
+    Anatomy, CornerRadii, ExtendedColors, FocusStyle, MaterialSpec, PackSpec, ShadowScale,
+    SlotDirective, Tokens, TypeScale, VisualState,
 };
 use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
 use crate::resolution::{enforce_level3, material_tier, tokens_to_resolved};
@@ -33,7 +33,7 @@ pub const APCA_BODY_MIN_LC: f32 = 75.0;
 fn srgb_to_y_apca(rgba: [u8; 4]) -> f32 {
     let ch = |v: u8| -> f32 {
         let s = f32::from(v) / 255.0;
-        s.powf(2.4)
+        crate::math::powf_f32(s, 2.4)
     };
     0.212_672_9 * ch(rgba[0]) + 0.715_152_2 * ch(rgba[1]) + 0.072_175_0 * ch(rgba[2])
 }
@@ -56,7 +56,7 @@ pub fn apca_lc(text: [u8; 4], bg: [u8; 4]) -> f32 {
 
     let soft_clamp = |y: f32| -> f32 {
         if y < BLK_THRS {
-            y + (BLK_THRS - y).powf(BLK_CLAMP)
+            y + crate::math::powf_f32(BLK_THRS - y, BLK_CLAMP)
         } else {
             y
         }
@@ -68,9 +68,9 @@ pub fn apca_lc(text: [u8; 4], bg: [u8; 4]) -> f32 {
         return 0.0;
     }
     let sapc = if y_bg > y_txt {
-        (y_bg.powf(NORM_BG) - y_txt.powf(NORM_TXT)) * SCALE_BOW
+        (crate::math::powf_f32(y_bg, NORM_BG) - crate::math::powf_f32(y_txt, NORM_TXT)) * SCALE_BOW
     } else {
-        (y_bg.powf(REV_BG) - y_txt.powf(REV_TXT)) * SCALE_WOB
+        (crate::math::powf_f32(y_bg, REV_BG) - crate::math::powf_f32(y_txt, REV_TXT)) * SCALE_WOB
     };
     if sapc.abs() < LO_CLIP {
         0.0
@@ -978,7 +978,7 @@ fn apply_overlay(base: &Tokens, overlay: &BrandOverlay) -> Tokens {
         t.type_scale = ts;
     }
     if let Some(radii) = overlay.corner_radii {
-        t.corner_radius = radii.md.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        t.corner_radius = crate::math::round_f32(radii.md).clamp(0.0, f32::from(u16::MAX)) as u16;
     }
     t
 }
@@ -1035,7 +1035,7 @@ pub fn resolve_with_brand(
     };
 
     let mut tokens = if forced_hc {
-        let hc = HighContrastPack.tokens();
+        let hc = crate::dlp::high_contrast_tokens();
         let mut enforced = tokens_to_resolved(&hc);
         enforced.surface_border_width = hc.border_width.max(2);
         radii = radii.min_border_safe();
@@ -1101,7 +1101,7 @@ pub fn guard_resolved_material(
         env.contrast_mode,
         ContrastMode::High | ContrastMode::ForcedColors
     ) {
-        let hc = HighContrastPack.tokens();
+        let hc = crate::dlp::high_contrast_tokens();
         let solid = match role {
             SurfaceRole::Canvas => hc.colors.background,
             SurfaceRole::Elevated => hc.colors.elevated,

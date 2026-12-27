@@ -723,6 +723,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "forma-embedded-demo"
+version = "0.1.0"
+dependencies = [
+ "forma-design",
+ "forma-kernel",
+ "forma-render",
+ "png 0.17.16",
+]
+
+[[package]]
 name = "forma-kernel"
 version = "0.1.0"
 

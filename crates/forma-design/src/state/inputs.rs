@@ -108,8 +108,8 @@ impl NumberInputState {
             return None;
         }
         let clamped = value.clamp(self.min, self.max);
-        let factor = 10_f64.powi(self.precision as i32);
-        let rounded = (clamped * factor).round() / factor;
+        let factor = crate::math::powi_f64(10_f64, self.precision as i32);
+        let rounded = crate::math::round_f64(clamped * factor) / factor;
         let final_val = rounded.clamp(self.min, self.max);
         if (final_val - self.value).abs() < f64::EPSILON {
             return None;
@@ -191,7 +191,8 @@ impl RangeSliderState {
 
     fn quantize(&self, value: f64) -> f64 {
         let clamped = value.clamp(self.min, self.max);
-        let stepped = self.min + ((clamped - self.min) / self.step).round() * self.step;
+        let stepped =
+            self.min + crate::math::round_f64((clamped - self.min) / self.step) * self.step;
         stepped.clamp(self.min, self.max)
     }
 

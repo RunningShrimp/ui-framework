@@ -24,11 +24,10 @@ impl SpringSpec {
     #[must_use]
     pub fn new(damping_ratio: f32, stiffness: f32) -> Self {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let damping_milli = (damping_ratio * 1000.0)
-            .round()
-            .clamp(0.0, f32::from(u16::MAX)) as u16;
+        let damping_milli =
+            crate::math::round_f32(damping_ratio * 1000.0).clamp(0.0, f32::from(u16::MAX)) as u16;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let stiffness = stiffness.round().clamp(0.0, f32::from(u16::MAX)) as u16;
+        let stiffness = crate::math::round_f32(stiffness).clamp(0.0, f32::from(u16::MAX)) as u16;
         Self {
             damping_milli,
             stiffness,
@@ -53,7 +52,7 @@ impl SpringSpec {
     /// 无阻尼角频率 ω₀ = √k。
     #[must_use]
     pub fn omega(&self) -> f32 {
-        f32::from(self.stiffness).max(0.0).sqrt()
+        crate::math::sqrt_f32(f32::from(self.stiffness).max(0.0))
     }
 
     /// 是否为临界/过阻尼(Effects 弹簧要求)。
@@ -76,21 +75,22 @@ impl SpringSpec {
         }
         let zeta = self.damping_ratio().max(0.0);
         let value = if zeta < 1.0 {
-            let omega_d = omega * (1.0 - zeta * zeta).sqrt();
-            let decay = (-zeta * omega * t_seconds).exp();
+            let omega_d = omega * crate::math::sqrt_f32(1.0 - zeta * zeta);
+            let decay = crate::math::exp_f32(-zeta * omega * t_seconds);
             1.0 - decay
-                * ((omega_d * t_seconds).cos()
-                    + (zeta * omega / omega_d) * (omega_d * t_seconds).sin())
+                * (crate::math::cos_f32(omega_d * t_seconds)
+                    + (zeta * omega / omega_d) * crate::math::sin_f32(omega_d * t_seconds))
         } else if (zeta - 1.0).abs() <= f32::EPSILON {
-            let decay = (-omega * t_seconds).exp();
+            let decay = crate::math::exp_f32(-omega * t_seconds);
             1.0 - decay * (1.0 + omega * t_seconds)
         } else {
-            let root = (zeta * zeta - 1.0).sqrt();
+            let root = crate::math::sqrt_f32(zeta * zeta - 1.0);
             let r1 = -omega * (zeta - root);
             let r2 = -omega * (zeta + root);
             let c1 = r2 / (r2 - r1);
             let c2 = -r1 / (r2 - r1);
-            1.0 + c1 * (r1 * t_seconds).exp() + c2 * (r2 * t_seconds).exp()
+            1.0 + c1 * crate::math::exp_f32(r1 * t_seconds)
+                + c2 * crate::math::exp_f32(r2 * t_seconds)
         };
         value.max(0.0)
     }
@@ -103,7 +103,7 @@ impl SpringSpec {
         let seconds = 4.0 / (zeta * omega);
         let ms = (seconds * 1000.0).clamp(1.0, f32::from(u16::MAX));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let ms = ms.round() as u16;
+        let ms = crate::math::round_f32(ms) as u16;
         ms
     }
 }
@@ -202,8 +202,9 @@ impl MotionPhysicsTable {
         for spec in [self.effects.fast, self.effects.default, self.effects.slow] {
             if !spec.is_critically_damped() {
                 return Err(FormaError::InvalidOperation {
-                    reason: "Effects spring must be critically damped (damping_ratio >= 1.0)"
-                        .to_owned(),
+                    reason: alloc::string::String::from(
+                        "Effects spring must be critically damped (damping_ratio >= 1.0)",
+                    ),
                 });
             }
         }

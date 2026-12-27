@@ -55,6 +55,7 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
 const OUTER_MEMBERS: &[&str] = &[
     "forma-android-e2e",
     "forma-acceptance-app",
+    "forma-embedded-demo",
     "forma-shell-web-demo",
     "forma-workbench",
     "forma-parity",

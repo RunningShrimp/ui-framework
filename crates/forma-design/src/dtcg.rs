@@ -414,7 +414,7 @@ fn lookup_dim_u16(
         if let Some(tok) = tokens.get(*key) {
             let resolved = resolve_alias(tokens, &tok.value, 0)?;
             let v = parse_dimension(resolved)?;
-            return Ok(v.round().clamp(0.0, f32::from(u16::MAX)) as u16);
+            return Ok(crate::math::round_f32(v).clamp(0.0, f32::from(u16::MAX)) as u16);
         }
     }
     Ok(default)
@@ -551,12 +551,11 @@ pub fn load_dtcg_json(input: &str) -> Result<PackSpec, FormaError> {
             reason: "DTCG JSON must declare non-empty top-level `id` or `$id`".to_string(),
         })?;
 
-    let mut base =
-        crate::dlp::pack_spec("default")
-            .cloned()
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "missing built-in default PackSpec".to_string(),
-            })?;
+    let mut base = crate::dlp::find_builtin_spec_owned("default").ok_or_else(|| {
+        FormaError::InvalidOperation {
+            reason: "missing built-in default PackSpec".to_string(),
+        }
+    })?;
 
     let light_colors = extract_colors(&flat, "", base.light.colors)?;
     let light_colors = extract_colors(&flat, "light", light_colors)?;

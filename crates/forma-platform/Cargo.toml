@@ -15,6 +15,8 @@ cpu = ["dep:forma-render"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
 gtk-ffi = []
 gtk = ["gtk-ffi"]
+# 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
+fbdev = []
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 

@@ -10,7 +10,7 @@
 //! 输入承载完整四轴(`crate::environment::resolve`)——两条阶梯产出同一个
 //! [`MaterialTier`],解析函数只吃档位,所以两条路径得到同一份令牌。
 
-use crate::dlp::{DesignLanguagePack, ExtendedColors, HighContrastPack, Tokens};
+use crate::dlp::{DesignLanguagePack, ExtendedColors, Tokens, high_contrast_tokens};
 use crate::primitives::MaterialTier;
 use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
 use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet, SurfaceRole};
@@ -102,7 +102,7 @@ pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> Reso
     let raw = pack.resolve_tokens(&env_for_tier(tier));
     match tier {
         MaterialTier::HighContrast => {
-            let system = HighContrastPack.tokens();
+            let system = high_contrast_tokens();
             let mut resolved = tokens_to_resolved(&system);
             resolved.surface_border_width = system.border_width.max(2);
             enforce_level3(resolved)
@@ -153,7 +153,7 @@ pub fn enforce_level3(tokens: ResolvedTokenSet) -> ResolvedTokenSet {
 pub fn resolve_tokens_from(base: &Tokens, tier: MaterialTier) -> ResolvedTokenSet {
     match tier {
         MaterialTier::HighContrast => {
-            let system = HighContrastPack.tokens();
+            let system = high_contrast_tokens();
             let mut resolved = tokens_to_resolved(&system);
             resolved.surface_border_width = system.border_width;
             enforce_level3(resolved)
@@ -188,7 +188,7 @@ pub fn resolve_material(
 ) -> ResolvedMaterial {
     let border = match (tier, role) {
         (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
-            let mut border = HighContrastPack.tokens().colors.border;
+            let mut border = high_contrast_tokens().colors.border;
             border[3] = 255;
             Some(border)
         }
@@ -197,7 +197,7 @@ pub fn resolve_material(
     let mut color = pack.resolve_material(role, &env_for_tier(tier)).color;
     // L3 零透明:高对比档下材质实色不透明(规范 §6.2 HighContrastSafe)。
     if tier == MaterialTier::HighContrast {
-        let hc = HighContrastPack.tokens().colors;
+        let hc = high_contrast_tokens().colors;
         color = match role {
             SurfaceRole::Canvas => hc.background,
             SurfaceRole::Elevated => hc.elevated,
@@ -339,7 +339,7 @@ pub fn ink_role_of_literal(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use crate::dlp::{CjkPack, DefaultPack, M3ExpressivePack, pack};
+    use crate::dlp::{CjkPack, DefaultPack, HighContrastPack, M3ExpressivePack, pack};
     use crate::environment::{EnvironmentInput, resolve};
     use crate::primitives::{MaterialTier, SurfaceRole};
     use forma_kernel::extension::{AdaptiveEnvironment, ContrastMode};

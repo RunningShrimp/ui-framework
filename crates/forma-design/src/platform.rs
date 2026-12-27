@@ -117,17 +117,14 @@ impl Platform {
                 NativeBackdrop::None,
             ),
         };
-        let (anatomy, focus_kind) = match crate::dlp::pack_spec(dlp_id) {
-            Some(spec) => (spec.anatomy, spec.focus_style.kind),
-            None => (
-                Anatomy {
-                    button_order: ButtonOrder::PrimaryTrailing,
-                    primary_modifier: PrimaryModifier::Ctrl,
-                    scroll_physics: ScrollPhysics::Clamp,
-                },
-                FocusKind::Ring,
-            ),
-        };
+        let (anatomy, focus_kind) = crate::dlp::find_builtin_anatomy(dlp_id).unwrap_or((
+            Anatomy {
+                button_order: ButtonOrder::PrimaryTrailing,
+                primary_modifier: PrimaryModifier::Ctrl,
+                scroll_physics: ScrollPhysics::Clamp,
+            },
+            FocusKind::Ring,
+        ));
         PlatformProfile {
             dlp_id,
             anatomy,

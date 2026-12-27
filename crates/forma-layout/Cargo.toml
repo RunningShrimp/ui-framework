@@ -7,8 +7,12 @@ description = "FormaUI L3 布局引擎:Taffy 零拷贝适配 + ContentClamp(core
 publish = false
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel" }
-taffy = { version = "0.9", default-features = false, features = ["std", "flexbox", "grid", "block_layout"] }
+forma-kernel = { path = "../forma-kernel", default-features = false }
+taffy = { version = "0.9", default-features = false, features = ["alloc", "flexbox", "grid", "block_layout"] }
+
+[features]
+default = ["std"]
+std = ["forma-kernel/std", "taffy/std"]
 
 [lints]
 workspace = true

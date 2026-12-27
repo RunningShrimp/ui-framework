@@ -6,10 +6,10 @@
 
 use crate::cache::LayoutCacheTable;
 use crate::leaf::LeafTextBridge;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use forma_kernel::{FormaError, NodeArena, NodeId};
-use std::collections::{BTreeMap, BTreeSet};
-use std::vec::Vec;
 use taffy::{
     AvailableSpace, CacheTree, CoreStyle, Display, Layout, LayoutBlockContainer,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
@@ -79,7 +79,7 @@ impl LayoutWorld<'_, '_> {
 
 impl TraversePartialTree for LayoutWorld<'_, '_> {
     type ChildIter<'a>
-        = std::vec::IntoIter<TaffyNodeId>
+        = alloc::vec::IntoIter<TaffyNodeId>
     where
         Self: 'a;
 
@@ -531,7 +531,7 @@ mod tests {
             },
         ); // 无显式尺寸,全靠文本
 
-        let mut texts = std::collections::BTreeMap::new();
+        let mut texts = alloc::collections::BTreeMap::new();
         texts.insert(text_node, "hello".to_string());
         let mut bridge = crate::leaf::MockBridge::new(texts);
 
@@ -599,7 +599,7 @@ mod tests {
             },
         );
 
-        let mut texts = std::collections::BTreeMap::new();
+        let mut texts = alloc::collections::BTreeMap::new();
         texts.insert(b, "hello".to_string());
         let mut bridge = crate::leaf::MockBridge::new(texts);
 
@@ -678,7 +678,7 @@ mod tests {
         );
         let boxed = tree.create_node();
         tree.insert_child(root, boxed, InsertPos::Append).unwrap();
-        let mut texts = std::collections::BTreeMap::new();
+        let mut texts = alloc::collections::BTreeMap::new();
         texts.insert(boxed, "hello".to_string());
         styles.insert(
             boxed,

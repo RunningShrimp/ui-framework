@@ -1,0 +1,1053 @@
+//! 嵌入式 Linux `/dev/fb0` + `evdev` 纯安全直驱后端(零 `unsafe`,零 X11/Wayland/GTK4)。
+//!
+//! 全部 POSIX `open`/`ioctl`/`mmap`/`read`/`close` 收口于 [`crate::linux::ffi`]
+//! (仅 `target_os = "linux"` 且启用 `fbdev` feature 时编译);本模块提供全平台可测的:
+//! - [`FbPixelLayout`] 与 [`FbdevGeometry`]:像素格式识别与行跨度校验;
+//! - [`FbdevSurface`]:`/dev/fb*` 或内存后备的 [`Surface`] + [`PresentTarget`],
+//!   支持整帧/局部脏矩形行拷贝与 [`FbdevSurface::present_rgba_strip`] 条带直写;
+//! - [`TouchAxisCalibration`] 与 [`EvdevDecoder`]:`evdev` 触摸/旋钮/按键 → [`PlatformEvent`];
+//! - [`DrmKmsCapability`]:诚实能力描述符(当前 DRM/KMS 恒为 `false`)。
+
+use forma_kernel::{FormaError, Key, PixelBuffer, Rect};
+use forma_layout::Size;
+use forma_runtime::{
+    Modifiers, PlatformCapabilities, PlatformEvent, PointerKind, PresentTarget, ShellEvent,
+    Surface, WindowId, WindowSpec, capability_denied,
+};
+
+const EXT: &str = "shell.linux.fbdev";
+
+/// `evdev` 同步事件类型(`EV_SYN`)。
+pub const EV_SYN: u16 = 0x00;
+/// `evdev` 同步帧结束报告(`SYN_REPORT`)。
+pub const SYN_REPORT: u16 = 0x00;
+/// `evdev` 按键事件类型(`EV_KEY`)。
+pub const EV_KEY: u16 = 0x01;
+/// `evdev` 相对轴事件类型(`EV_REL`)。
+pub const EV_REL: u16 = 0x02;
+/// `evdev` 绝对轴事件类型(`EV_ABS`)。
+pub const EV_ABS: u16 = 0x03;
+
+/// 单点触摸 X 轴(`ABS_X`)。
+pub const ABS_X: u16 = 0x00;
+/// 单点触摸 Y 轴(`ABS_Y`)。
+pub const ABS_Y: u16 = 0x01;
+/// 多点触摸 X 轴(`ABS_MT_POSITION_X`)。
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+/// 多点触摸 Y 轴(`ABS_MT_POSITION_Y`)。
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+/// 触摸按下/抬起按键码(`BTN_TOUCH`,经 `EV_KEY` 上报)。
+pub const BTN_TOUCH: u16 = 0x14a;
+
+/// 旋转编码器轴(`REL_DIAL`)。
+pub const REL_DIAL: u16 = 0x07;
+/// 垂直滚轮轴(`REL_WHEEL`)。
+pub const REL_WHEEL: u16 = 0x08;
+
+/// Linux `KEY_ESC`。
+pub const KEY_ESC: u16 = 1;
+/// Linux `KEY_BACKSPACE`。
+pub const KEY_BACKSPACE: u16 = 14;
+/// Linux `KEY_TAB`。
+pub const KEY_TAB: u16 = 15;
+/// Linux `KEY_ENTER`。
+pub const KEY_ENTER: u16 = 28;
+/// Linux `KEY_SPACE`。
+pub const KEY_SPACE: u16 = 57;
+/// Linux `KEY_UP`。
+pub const KEY_UP: u16 = 103;
+/// Linux `KEY_LEFT`。
+pub const KEY_LEFT: u16 = 105;
+/// Linux `KEY_RIGHT`。
+pub const KEY_RIGHT: u16 = 106;
+/// Linux `KEY_DOWN`。
+pub const KEY_DOWN: u16 = 108;
+/// Linux `KEY_DELETE`。
+pub const KEY_DELETE: u16 = 111;
+
+/// Linux framebuffer 像素布局。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FbPixelLayout {
+    /// 16bpp RGB565(`r=11, g=5, b=0`,小端存储)。
+    Rgb565,
+    /// 32bpp XRGB8888(`r=16, g=8, b=0`,字节序 `[B, G, R, 0xFF]`)。
+    Xrgb8888,
+    /// 32bpp ARGB8888(小端字节序 `[A, R, G, B]`,bitfield `r=8, g=16, b=24`,保留源 alpha 通道)。
+    Argb8888,
+}
+
+impl FbPixelLayout {
+    /// 根据 `fb_var_screeninfo` 的 `bits_per_pixel` 与 RGB 位偏移推导像素布局。
+    ///
+    /// # Errors
+    /// 未支持的位深或通道偏移返回 [`FormaError::InvalidOperation`]。
+    pub fn from_bitfields(
+        bpp: u32,
+        r_off: u32,
+        g_off: u32,
+        b_off: u32,
+    ) -> Result<Self, FormaError> {
+        match (bpp, r_off, g_off, b_off) {
+            (16, 11, 5, 0) => Ok(Self::Rgb565),
+            (32, 16, 8, 0) => Ok(Self::Xrgb8888),
+            (32, 8, 16, 24) => Ok(Self::Argb8888),
+            _ => Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "不支持的 fbdev 像素格式: bpp={bpp}, r={r_off}, g={g_off}, b={b_off}"
+                ),
+            }),
+        }
+    }
+
+    /// 每像素占用字节数。
+    #[must_use]
+    pub const fn bytes_per_pixel(&self) -> usize {
+        match self {
+            Self::Rgb565 => 2,
+            Self::Xrgb8888 | Self::Argb8888 => 4,
+        }
+    }
+}
+
+/// Framebuffer 几何与像素布局描述。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbdevGeometry {
+    /// 可见宽度(像素)。
+    pub width: u32,
+    /// 可见高度(像素)。
+    pub height: u32,
+    /// 单行字节跨度(stride,允许大于 `width * bpp`)。
+    pub stride_bytes: usize,
+    /// 像素布局。
+    pub layout: FbPixelLayout,
+}
+
+enum FbdevBacking {
+    Memory(Vec<u8>),
+    #[cfg(all(target_os = "linux", feature = "fbdev"))]
+    Device(crate::linux::ffi::FbdevDevice),
+}
+
+impl std::fmt::Debug for FbdevBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Memory(buf) => f.debug_tuple("Memory").field(&buf.len()).finish(),
+            #[cfg(all(target_os = "linux", feature = "fbdev"))]
+            Self::Device(_) => f.write_str("Device"),
+        }
+    }
+}
+
+impl FbdevBacking {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Memory(buf) => buf.as_mut_slice(),
+            #[cfg(all(target_os = "linux", feature = "fbdev"))]
+            Self::Device(dev) => dev.as_mut_slice(),
+        }
+    }
+}
+
+/// 嵌入式 Linux Framebuffer 表面(支持真实 `/dev/fb*` 与无头内存后备)。
+#[derive(Debug)]
+pub struct FbdevSurface {
+    geometry: FbdevGeometry,
+    backing: FbdevBacking,
+    window_id: WindowId,
+    open: bool,
+    events: Vec<ShellEvent>,
+}
+
+impl FbdevSurface {
+    /// 打开真实 Linux framebuffer 设备(如 `"/dev/fb0"`)。
+    ///
+    /// # Errors
+    /// 设备打开/查询/`mmap` 失败或像素格式不受支持时返回 [`FormaError::InvalidOperation`]。
+    #[cfg(all(target_os = "linux", feature = "fbdev"))]
+    pub fn open(path: &str) -> Result<Self, FormaError> {
+        let dev = crate::linux::ffi::FbdevDevice::open(path)?;
+        let var = dev.var_info();
+        let fix = dev.fix_info();
+        let layout = FbPixelLayout::from_bitfields(
+            var.bits_per_pixel,
+            var.red.offset,
+            var.green.offset,
+            var.blue.offset,
+        )?;
+        let geometry = validate_geometry(var.xres, var.yres, fix.line_length as usize, layout)?;
+        let needed = geometry
+            .stride_bytes
+            .checked_mul(geometry.height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 显存大小溢出".to_owned(),
+            })?;
+        if (fix.smem_len as usize) < needed {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "fbdev 显存长度不足: smem_len={} < 需要 {needed}",
+                    fix.smem_len
+                ),
+            });
+        }
+        Ok(Self {
+            geometry,
+            backing: FbdevBacking::Device(dev),
+            window_id: WindowId(1),
+            open: true,
+            events: vec![ShellEvent::Opened { id: WindowId(1) }],
+        })
+    }
+
+    /// 构造无头内存后备 framebuffer(用于全平台单元测试与离线验证)。
+    ///
+    /// # Errors
+    /// 尺寸为 0、stride 小于行像素字节数或缓冲区大小溢出时返回 [`FormaError::InvalidOperation`]。
+    pub fn from_memory(
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        layout: FbPixelLayout,
+    ) -> Result<Self, FormaError> {
+        let geometry = validate_geometry(width, height, stride_bytes, layout)?;
+        let total = geometry
+            .stride_bytes
+            .checked_mul(geometry.height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "内存 fbdev 大小溢出".to_owned(),
+            })?;
+        Ok(Self {
+            geometry,
+            backing: FbdevBacking::Memory(vec![0u8; total]),
+            window_id: WindowId(1),
+            open: true,
+            events: vec![ShellEvent::Opened { id: WindowId(1) }],
+        })
+    }
+
+    /// 返回当前 framebuffer 几何信息与像素格式。
+    #[must_use]
+    pub fn geometry(&self) -> FbdevGeometry {
+        self.geometry
+    }
+
+    /// 若为内存后备表面,返回其原始字节切片;真实 `/dev/fb*` 返回 `None`。
+    #[must_use]
+    pub fn memory(&self) -> Option<&[u8]> {
+        match &self.backing {
+            FbdevBacking::Memory(buf) => Some(buf.as_slice()),
+            #[cfg(all(target_os = "linux", feature = "fbdev"))]
+            FbdevBacking::Device(_) => None,
+        }
+    }
+
+    /// 将整帧或指定脏矩形区域从 RGBA8 [`PixelBuffer`] 按目标格式与 stride 拷贝到 framebuffer。
+    ///
+    /// # Errors
+    /// 帧尺寸与表面不匹配或源缓冲区字节不足时返回 [`FormaError::InvalidOperation`]。
+    pub fn present_region(
+        &mut self,
+        frame: &PixelBuffer,
+        region: Option<Rect>,
+    ) -> Result<(), FormaError> {
+        if frame.width != self.geometry.width || frame.height != self.geometry.height {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "fbdev 尺寸 {}x{} 与帧 {}x{} 不一致",
+                    self.geometry.width, self.geometry.height, frame.width, frame.height
+                ),
+            });
+        }
+        let src_stride =
+            (frame.width as usize)
+                .checked_mul(4)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: "fbdev 源帧 stride 溢出".to_owned(),
+                })?;
+        let expected = src_stride
+            .checked_mul(frame.height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 源帧大小溢出".to_owned(),
+            })?;
+        if frame.rgba.len() < expected {
+            return Err(FormaError::InvalidOperation {
+                reason: "fbdev 源帧缓冲字节不足".to_owned(),
+            });
+        }
+        let Some((x0, y0, x1, y1)) = clip_region(region, self.geometry.width, self.geometry.height)
+        else {
+            return Ok(());
+        };
+        let geom = self.geometry;
+        let dst = self.backing.as_mut_slice();
+        blit_rows(
+            dst,
+            geom.stride_bytes,
+            x0,
+            y0,
+            geom.layout,
+            &frame.rgba,
+            src_stride,
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+        )
+    }
+
+    /// 直接把一块 RGBA8 条带(`StripRenderer` 输出)写入 framebuffer,无需整帧中间缓冲。
+    ///
+    /// # Errors
+    /// 条带越界、stride 计算溢出或 `rgba` 字节长度不足时返回 [`FormaError::InvalidOperation`]。
+    pub fn present_rgba_strip(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) -> Result<(), FormaError> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let dst_x = usize::from(x);
+        let dst_y = usize::from(y);
+        let w = usize::from(width);
+        let h = usize::from(height);
+        let end_x = dst_x
+            .checked_add(w)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 条带 X 坐标溢出".to_owned(),
+            })?;
+        let end_y = dst_y
+            .checked_add(h)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 条带 Y 坐标溢出".to_owned(),
+            })?;
+        if end_x > self.geometry.width as usize || end_y > self.geometry.height as usize {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "fbdev 条带 ({x},{y} {width}x{height}) 超出视口 {}x{}",
+                    self.geometry.width, self.geometry.height
+                ),
+            });
+        }
+        let src_stride = w
+            .checked_mul(4)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 条带 stride 溢出".to_owned(),
+            })?;
+        let expected = src_stride
+            .checked_mul(h)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 条带大小溢出".to_owned(),
+            })?;
+        if rgba.len() < expected {
+            return Err(FormaError::InvalidOperation {
+                reason: "fbdev 条带 RGBA 缓冲长度不足".to_owned(),
+            });
+        }
+        let geom = self.geometry;
+        let dst = self.backing.as_mut_slice();
+        blit_rows(
+            dst,
+            geom.stride_bytes,
+            dst_x,
+            dst_y,
+            geom.layout,
+            rgba,
+            src_stride,
+            0,
+            0,
+            w,
+            h,
+        )
+    }
+
+    fn size_for(&self, id: WindowId) -> Option<Size<f32>> {
+        (id == self.window_id).then_some(Size {
+            width: self.geometry.width as f32,
+            height: self.geometry.height as f32,
+        })
+    }
+}
+
+impl Surface for FbdevSurface {
+    fn open(&mut self, _spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        self.open = true;
+        self.events.push(ShellEvent::Opened { id: self.window_id });
+        Ok(self.window_id)
+    }
+
+    fn poll(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if id == self.window_id {
+            self.open = false;
+        }
+        Ok(())
+    }
+
+    fn set_title(&mut self, _id: WindowId, _title: &str) -> Result<(), FormaError> {
+        Err(capability_denied(EXT, "fbdev 直驱模式无窗口标题栏"))
+    }
+
+    fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if id != self.window_id || !self.open {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("fbdev 窗口 {id:?} 未打开"),
+            });
+        }
+        self.events.push(ShellEvent::RedrawRequested { id });
+        Ok(())
+    }
+
+    fn size(&self, id: WindowId) -> Option<Size<f32>> {
+        self.size_for(id)
+    }
+
+    fn scale_factor(&self, id: WindowId) -> Option<f32> {
+        (id == self.window_id).then_some(1.0)
+    }
+
+    fn is_open(&self, id: WindowId) -> bool {
+        self.open && id == self.window_id
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        PlatformCapabilities::PRESENT_PIXELS
+    }
+}
+
+impl PresentTarget for FbdevSurface {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        self.size_for(window)
+    }
+
+    fn present(&mut self, window: WindowId, frame: &PixelBuffer) -> Result<(), FormaError> {
+        if window != self.window_id || !self.open {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("fbdev 窗口 {window:?} 未打开或已关闭"),
+            });
+        }
+        self.present_region(frame, None)
+    }
+
+    fn present_damaged(
+        &mut self,
+        window: WindowId,
+        frame: &PixelBuffer,
+        damage: &[Rect],
+    ) -> Result<(), FormaError> {
+        if window != self.window_id || !self.open {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("fbdev 窗口 {window:?} 未打开或已关闭"),
+            });
+        }
+        if damage.is_empty() {
+            return Ok(());
+        }
+        for rect in damage {
+            self.present_region(frame, Some(*rect))?;
+        }
+        Ok(())
+    }
+}
+
+/// 触摸屏绝对坐标到逻辑视口的线性校准参数。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TouchAxisCalibration {
+    /// X 轴最小原始值。
+    pub min_x: i32,
+    /// X 轴最大原始值。
+    pub max_x: i32,
+    /// Y 轴最小原始值。
+    pub min_y: i32,
+    /// Y 轴最大原始值。
+    pub max_y: i32,
+    /// 目标视口宽(逻辑 px)。
+    pub screen_w: f32,
+    /// 目标视口高(逻辑 px)。
+    pub screen_h: f32,
+}
+
+impl TouchAxisCalibration {
+    /// 将原始 X 轴读数线性映射到 `[0, screen_w]`。
+    #[must_use]
+    pub fn map_x(&self, raw: i32) -> f32 {
+        map_axis(raw, self.min_x, self.max_x, self.screen_w)
+    }
+
+    /// 将原始 Y 轴读数线性映射到 `[0, screen_h]`。
+    #[must_use]
+    pub fn map_y(&self, raw: i32) -> f32 {
+        map_axis(raw, self.min_y, self.max_y, self.screen_h)
+    }
+}
+
+/// 将 Linux `evdev` 按键码映射到内核 [`Key`];未知键返回 `None`(严禁回退 `Escape`)。
+#[must_use]
+pub fn map_evdev_key(code: u16) -> Option<Key> {
+    match code {
+        KEY_UP => Some(Key::ArrowUp),
+        KEY_DOWN => Some(Key::ArrowDown),
+        KEY_LEFT => Some(Key::ArrowLeft),
+        KEY_RIGHT => Some(Key::ArrowRight),
+        KEY_ENTER => Some(Key::Enter),
+        KEY_ESC => Some(Key::Escape),
+        KEY_TAB => Some(Key::Tab),
+        KEY_BACKSPACE => Some(Key::Backspace),
+        KEY_DELETE => Some(Key::Delete),
+        KEY_SPACE => Some(Key::Space),
+        _ => None,
+    }
+}
+
+/// 纯 Rust `evdev` 事件解码器(触摸校准、旋钮滚动、方向键/功能键)。
+#[derive(Clone, Debug)]
+pub struct EvdevDecoder {
+    calibration: TouchAxisCalibration,
+    x: f32,
+    y: f32,
+    pos_dirty: bool,
+    touching: bool,
+    touch_pending: Option<bool>,
+}
+
+impl EvdevDecoder {
+    /// 以给定触摸校准参数构造解码器。
+    #[must_use]
+    pub fn new(calibration: TouchAxisCalibration) -> Self {
+        Self {
+            calibration,
+            x: 0.0,
+            y: 0.0,
+            pos_dirty: false,
+            touching: false,
+            touch_pending: None,
+        }
+    }
+
+    /// 喂入一条原始 `evdev` 三元组 `(ev_type, code, value)`,产出对应的 [`PlatformEvent`]。
+    ///
+    /// - `EV_ABS` (`ABS_MT_POSITION_X/Y` / `ABS_X/Y`) 与 `EV_KEY` (`BTN_TOUCH`) 暂存并在
+    ///   `EV_SYN`/`SYN_REPORT` 边界合并发出 `PointerDown` / `PointerMove` / `PointerUp`;
+    /// - `EV_REL` (`REL_WHEEL` / `REL_DIAL`) 直接产出 `PlatformEvent::Wheel`;
+    /// - 其余 `EV_KEY` 按 [`map_evdev_key`] 翻译(未知键返回 `None`)。
+    pub fn feed(&mut self, ev_type: u16, code: u16, value: i32) -> Option<PlatformEvent> {
+        match ev_type {
+            EV_ABS => {
+                match code {
+                    ABS_MT_POSITION_X | ABS_X => {
+                        self.x = self.calibration.map_x(value);
+                        self.pos_dirty = true;
+                    }
+                    ABS_MT_POSITION_Y | ABS_Y => {
+                        self.y = self.calibration.map_y(value);
+                        self.pos_dirty = true;
+                    }
+                    _ => {}
+                }
+                None
+            }
+            EV_REL => match code {
+                REL_WHEEL | REL_DIAL if value != 0 => Some(PlatformEvent::Wheel {
+                    dx: 0.0,
+                    dy: value as f32,
+                }),
+                _ => None,
+            },
+            EV_KEY => {
+                if code == BTN_TOUCH {
+                    self.touch_pending = Some(value != 0);
+                    return None;
+                }
+                let key = map_evdev_key(code)?;
+                Some(PlatformEvent::Key {
+                    key: Some(key),
+                    text: None,
+                    modifiers: Modifiers::NONE,
+                    pressed: value != 0,
+                })
+            }
+            EV_SYN if code == SYN_REPORT => {
+                if let Some(down) = self.touch_pending.take()
+                    && down != self.touching
+                {
+                    self.touching = down;
+                    self.pos_dirty = false;
+                    return Some(PlatformEvent::Pointer {
+                        id: 0,
+                        kind: if down {
+                            PointerKind::Down
+                        } else {
+                            PointerKind::Up
+                        },
+                        button: 0,
+                        x: self.x,
+                        y: self.y,
+                        scale: 1.0,
+                    });
+                }
+                if self.pos_dirty {
+                    self.pos_dirty = false;
+                    return Some(PlatformEvent::Pointer {
+                        id: 0,
+                        kind: PointerKind::Move,
+                        button: 0,
+                        x: self.x,
+                        y: self.y,
+                        scale: 1.0,
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 嵌入式 Linux 直驱显示后端能力描述符(诚实报告,不伪造未接入的 DRM/KMS)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrmKmsCapability {
+    /// `/dev/fb*` 直驱后端是否可用。
+    pub fbdev_available: bool,
+    /// DRM/KMS 原子模式设置后端是否可用(当前未接入,恒为 `false`)。
+    pub drm_kms_available: bool,
+    /// 后端名称。
+    pub backend_name: &'static str,
+    /// 推荐像素格式。
+    pub preferred_format: FbPixelLayout,
+}
+
+impl DrmKmsCapability {
+    /// 构造仅反映 `fbdev` 可用性的能力描述符(`drm_kms_available` 恒为 `false`)。
+    #[must_use]
+    pub const fn fbdev_only(fbdev_available: bool, preferred_format: FbPixelLayout) -> Self {
+        Self {
+            fbdev_available,
+            drm_kms_available: false,
+            backend_name: if fbdev_available {
+                "fbdev"
+            } else {
+                "unavailable"
+            },
+            preferred_format,
+        }
+    }
+
+    /// 探测当前运行时环境的直驱显示后端可用性。
+    #[must_use]
+    pub fn probe() -> Self {
+        #[cfg(all(target_os = "linux", feature = "fbdev"))]
+        {
+            let exists = std::path::Path::new("/dev/fb0").exists();
+            Self::fbdev_only(exists, FbPixelLayout::Xrgb8888)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
+        {
+            Self::fbdev_only(false, FbPixelLayout::Xrgb8888)
+        }
+    }
+}
+
+impl Default for DrmKmsCapability {
+    fn default() -> Self {
+        Self::fbdev_only(false, FbPixelLayout::Xrgb8888)
+    }
+}
+
+fn validate_geometry(
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    layout: FbPixelLayout,
+) -> Result<FbdevGeometry, FormaError> {
+    if width == 0 || height == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("fbdev 尺寸必须为正: {width}x{height}"),
+        });
+    }
+    let min_stride = (width as usize)
+        .checked_mul(layout.bytes_per_pixel())
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "fbdev 最小行跨度溢出".to_owned(),
+        })?;
+    if stride_bytes < min_stride {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("fbdev stride {stride_bytes} 小于最小行字节数 {min_stride}"),
+        });
+    }
+    Ok(FbdevGeometry {
+        width,
+        height,
+        stride_bytes,
+        layout,
+    })
+}
+
+fn clip_region(
+    region: Option<Rect>,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(usize, usize, usize, usize)> {
+    let mw = max_w as usize;
+    let mh = max_h as usize;
+    let Some(r) = region else {
+        return (mw > 0 && mh > 0).then_some((0, 0, mw, mh));
+    };
+    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
+        return None;
+    }
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return None;
+    }
+    let x0 = (r.x.floor().max(0.0) as usize).min(mw);
+    let y0 = (r.y.floor().max(0.0) as usize).min(mh);
+    let x1 = ((r.x + r.width).ceil().max(0.0) as usize).min(mw);
+    let y1 = ((r.y + r.height).ceil().max(0.0) as usize).min(mh);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_rows(
+    dst: &mut [u8],
+    dst_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    layout: FbPixelLayout,
+    src_rgba: &[u8],
+    src_stride: usize,
+    src_x: usize,
+    src_y: usize,
+    width: usize,
+    height: usize,
+) -> Result<(), FormaError> {
+    let bpp = layout.bytes_per_pixel();
+    for row in 0..height {
+        let src_row_start = (src_y + row)
+            .checked_mul(src_stride)
+            .and_then(|base| base.checked_add(src_x.checked_mul(4)?))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 源行偏移溢出".to_owned(),
+            })?;
+        let src_row_end = src_row_start
+            .checked_add(
+                width
+                    .checked_mul(4)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "fbdev 源行长度溢出".to_owned(),
+                    })?,
+            )
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 源行末尾溢出".to_owned(),
+            })?;
+        let dst_row_start = (dst_y + row)
+            .checked_mul(dst_stride)
+            .and_then(|base| base.checked_add(dst_x.checked_mul(bpp)?))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "fbdev 目标行偏移溢出".to_owned(),
+            })?;
+        let dst_row_end =
+            dst_row_start
+                .checked_add(width.checked_mul(bpp).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: "fbdev 目标行长度溢出".to_owned(),
+                    }
+                })?)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: "fbdev 目标行末尾溢出".to_owned(),
+                })?;
+        let src_slice = src_rgba.get(src_row_start..src_row_end).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: "fbdev 源切片越界".to_owned(),
+            }
+        })?;
+        let dst_slice = dst.get_mut(dst_row_start..dst_row_end).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: "fbdev 目标切片越界".to_owned(),
+            }
+        })?;
+        for (px, out) in src_slice
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_slice.chunks_exact_mut(bpp))
+        {
+            write_pixel(layout, *px, out);
+        }
+    }
+    Ok(())
+}
+
+fn write_pixel(layout: FbPixelLayout, src: [u8; 4], dst: &mut [u8]) {
+    let [r, g, b, a] = src;
+    match layout {
+        FbPixelLayout::Rgb565 => {
+            if let Some(out) = dst.get_mut(..2) {
+                let rgb565 =
+                    ((u16::from(r) >> 3) << 11) | ((u16::from(g) >> 2) << 5) | (u16::from(b) >> 3);
+                out.copy_from_slice(&rgb565.to_le_bytes());
+            }
+        }
+        FbPixelLayout::Xrgb8888 => {
+            if let Some(out) = dst.get_mut(..4) {
+                out.copy_from_slice(&[b, g, r, 0xFF]);
+            }
+        }
+        FbPixelLayout::Argb8888 => {
+            if let Some(out) = dst.get_mut(..4) {
+                out.copy_from_slice(&[a, r, g, b]);
+            }
+        }
+    }
+}
+
+fn map_axis(raw: i32, min: i32, max: i32, extent: f32) -> f32 {
+    if max <= min || !extent.is_finite() || extent <= 0.0 {
+        return 0.0;
+    }
+    let norm = ((raw as f64 - min as f64) / (max as f64 - min as f64)).clamp(0.0, 1.0);
+    (norm * f64::from(extent)) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn solid_frame(w: u32, h: u32, px: [u8; 4]) -> PixelBuffer {
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            rgba.extend_from_slice(&px);
+        }
+        PixelBuffer {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn pixel_layout_from_bitfields_matches_supported_and_rejects_unknown() {
+        assert_eq!(
+            FbPixelLayout::from_bitfields(16, 11, 5, 0).unwrap(),
+            FbPixelLayout::Rgb565
+        );
+        assert_eq!(FbPixelLayout::Rgb565.bytes_per_pixel(), 2);
+
+        assert_eq!(
+            FbPixelLayout::from_bitfields(32, 16, 8, 0).unwrap(),
+            FbPixelLayout::Xrgb8888
+        );
+        assert_eq!(FbPixelLayout::Xrgb8888.bytes_per_pixel(), 4);
+
+        assert_eq!(
+            FbPixelLayout::from_bitfields(32, 8, 16, 24).unwrap(),
+            FbPixelLayout::Argb8888
+        );
+        assert_eq!(FbPixelLayout::Argb8888.bytes_per_pixel(), 4);
+
+        assert!(matches!(
+            FbPixelLayout::from_bitfields(24, 16, 8, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            FbPixelLayout::from_bitfields(32, 0, 8, 16),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn memory_surface_full_and_partial_blit_respects_stride_and_dirty_rect() {
+        // 宽度 4px XRGB8888 = 16B，故意设 stride=24B 以验证行尾 padding 不被踩踏。
+        let mut fb = FbdevSurface::from_memory(4, 3, 24, FbPixelLayout::Xrgb8888).unwrap();
+        let base = solid_frame(4, 3, [10, 20, 30, 128]);
+        fb.present(WindowId(1), &base).unwrap();
+
+        let mem = fb.memory().unwrap();
+        assert_eq!(&mem[0..4], &[30, 20, 10, 0xFF]);
+        assert_eq!(&mem[16..24], &[0u8; 8]);
+
+        // 只更新 (1,1) 2x1 脏矩形为纯红。
+        let red = solid_frame(4, 3, [255, 0, 0, 255]);
+        let dirty = Rect {
+            x: 1.0,
+            y: 1.0,
+            width: 2.0,
+            height: 1.0,
+        };
+        fb.present_region(&red, Some(dirty)).unwrap();
+
+        let mem = fb.memory().unwrap();
+        // 行 0 保持原底色。
+        assert_eq!(&mem[0..4], &[30, 20, 10, 0xFF]);
+        // 行 1: x=0 未变，x=1,2 变红(BGRX)，x=3 未变，padding 保持 0。
+        let row1 = 24;
+        assert_eq!(&mem[row1..row1 + 4], &[30, 20, 10, 0xFF]);
+        assert_eq!(&mem[row1 + 4..row1 + 8], &[0, 0, 255, 0xFF]);
+        assert_eq!(&mem[row1 + 8..row1 + 12], &[0, 0, 255, 0xFF]);
+        assert_eq!(&mem[row1 + 12..row1 + 16], &[30, 20, 10, 0xFF]);
+        assert_eq!(&mem[row1 + 16..row1 + 24], &[0u8; 8]);
+        // 行 2 保持原底色。
+        assert_eq!(&mem[48..52], &[30, 20, 10, 0xFF]);
+
+        // 诚实能力与无标题栏。
+        assert_eq!(fb.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
+        assert!(matches!(
+            fb.set_title(WindowId(1), "title"),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn present_rgba_strip_writes_rgb565_and_xrgb8888_directly() {
+        // RGB565: stride=12B (width=4px -> 8B + 4B pad)
+        let mut fb16 = FbdevSurface::from_memory(4, 2, 12, FbPixelLayout::Rgb565).unwrap();
+        // 纯红 + 纯蓝条带写到 (1, 1) 2x1
+        let strip_rgba = [255u8, 0, 0, 255, 0, 0, 255, 255];
+        fb16.present_rgba_strip(1, 1, 2, 1, &strip_rgba).unwrap();
+        let mem16 = fb16.memory().unwrap();
+        assert_eq!(&mem16[0..12], &[0u8; 12]);
+        let r_expected = (0x1Fu16 << 11).to_le_bytes();
+        let b_expected = 0x1Fu16.to_le_bytes();
+        assert_eq!(&mem16[12..14], &[0, 0]);
+        assert_eq!(&mem16[14..16], &r_expected);
+        assert_eq!(&mem16[16..18], &b_expected);
+        assert_eq!(&mem16[18..24], &[0u8; 6]);
+
+        // XRGB8888 条带直写 + 越界拒绝
+        let mut fb32 = FbdevSurface::from_memory(4, 2, 16, FbPixelLayout::Xrgb8888).unwrap();
+        fb32.present_region(&solid_frame(4, 2, [0, 0, 0, 0]), None)
+            .unwrap();
+        fb32.present_rgba_strip(2, 0, 2, 1, &strip_rgba).unwrap();
+        let mem32 = fb32.memory().unwrap();
+        assert_eq!(&mem32[8..12], &[0, 0, 255, 0xFF]);
+        assert_eq!(&mem32[12..16], &[255, 0, 0, 0xFF]);
+        assert!(matches!(
+            fb32.present_rgba_strip(3, 0, 2, 1, &strip_rgba),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+
+        // ARGB8888 (bitfields r=8, g=16, b=24 -> 小端字节序 [A, R, G, B]) 条带直写
+        let layout_argb = FbPixelLayout::from_bitfields(32, 8, 16, 24).unwrap();
+        let mut fb_argb = FbdevSurface::from_memory(2, 1, 8, layout_argb).unwrap();
+        let argb_src = [0x11u8, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0x80];
+        fb_argb.present_rgba_strip(0, 0, 2, 1, &argb_src).unwrap();
+        let mem_argb = fb_argb.memory().unwrap();
+        assert_eq!(&mem_argb[0..4], &[0x44, 0x11, 0x22, 0x33]);
+        assert_eq!(&mem_argb[4..8], &[0x80, 0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn evdev_decoder_handles_mt_touch_single_touch_dial_and_keys() {
+        let mut dec = EvdevDecoder::new(TouchAxisCalibration {
+            min_x: 0,
+            max_x: 1000,
+            min_y: 0,
+            max_y: 500,
+            screen_w: 800.0,
+            screen_h: 480.0,
+        });
+
+        // 多点触摸按下 -> 移动 -> 抬起
+        assert_eq!(dec.feed(EV_ABS, ABS_MT_POSITION_X, 500), None);
+        assert_eq!(dec.feed(EV_ABS, ABS_MT_POSITION_Y, 250), None);
+        assert_eq!(dec.feed(EV_KEY, BTN_TOUCH, 1), None);
+        assert_eq!(
+            dec.feed(EV_SYN, SYN_REPORT, 0),
+            Some(PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 400.0,
+                y: 240.0,
+                scale: 1.0,
+            })
+        );
+
+        // 单点触摸轴更新移动
+        assert_eq!(dec.feed(EV_ABS, ABS_X, 1000), None);
+        assert_eq!(dec.feed(EV_ABS, ABS_Y, 0), None);
+        assert_eq!(
+            dec.feed(EV_SYN, SYN_REPORT, 0),
+            Some(PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Move,
+                button: 0,
+                x: 800.0,
+                y: 0.0,
+                scale: 1.0,
+            })
+        );
+
+        assert_eq!(dec.feed(EV_KEY, BTN_TOUCH, 0), None);
+        assert_eq!(
+            dec.feed(EV_SYN, SYN_REPORT, 0),
+            Some(PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Up,
+                button: 0,
+                x: 800.0,
+                y: 0.0,
+                scale: 1.0,
+            })
+        );
+
+        // 旋钮与滚轮
+        assert_eq!(
+            dec.feed(EV_REL, REL_DIAL, 3),
+            Some(PlatformEvent::Wheel { dx: 0.0, dy: 3.0 })
+        );
+        assert_eq!(
+            dec.feed(EV_REL, REL_WHEEL, -1),
+            Some(PlatformEvent::Wheel { dx: 0.0, dy: -1.0 })
+        );
+
+        // 方向键与功能键 + 未知键返回 None
+        assert_eq!(
+            dec.feed(EV_KEY, KEY_UP, 1),
+            Some(PlatformEvent::Key {
+                key: Some(Key::ArrowUp),
+                text: None,
+                modifiers: Modifiers::NONE,
+                pressed: true,
+            })
+        );
+        assert_eq!(
+            dec.feed(EV_KEY, KEY_ENTER, 0),
+            Some(PlatformEvent::Key {
+                key: Some(Key::Enter),
+                text: None,
+                modifiers: Modifiers::NONE,
+                pressed: false,
+            })
+        );
+        assert_eq!(map_evdev_key(KEY_DOWN), Some(Key::ArrowDown));
+        assert_eq!(map_evdev_key(KEY_LEFT), Some(Key::ArrowLeft));
+        assert_eq!(map_evdev_key(KEY_RIGHT), Some(Key::ArrowRight));
+        assert_eq!(map_evdev_key(KEY_ESC), Some(Key::Escape));
+        assert_eq!(map_evdev_key(KEY_TAB), Some(Key::Tab));
+        assert_eq!(map_evdev_key(KEY_BACKSPACE), Some(Key::Backspace));
+        assert_eq!(map_evdev_key(KEY_DELETE), Some(Key::Delete));
+        assert_eq!(map_evdev_key(KEY_SPACE), Some(Key::Space));
+        assert_eq!(dec.feed(EV_KEY, 999, 1), None);
+    }
+
+    #[test]
+    fn drm_kms_capability_reports_honest_defaults() {
+        let cap = DrmKmsCapability::default();
+        assert!(!cap.fbdev_available);
+        assert!(!cap.drm_kms_available);
+        assert_eq!(cap.backend_name, "unavailable");
+        assert_eq!(cap.preferred_format, FbPixelLayout::Xrgb8888);
+
+        let fb_cap = DrmKmsCapability::fbdev_only(true, FbPixelLayout::Rgb565);
+        assert!(fb_cap.fbdev_available);
+        assert!(!fb_cap.drm_kms_available);
+        assert_eq!(fb_cap.backend_name, "fbdev");
+        assert_eq!(fb_cap.preferred_format, FbPixelLayout::Rgb565);
+    }
+}

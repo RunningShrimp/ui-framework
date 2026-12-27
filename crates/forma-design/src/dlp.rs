@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 use forma_kernel::{
@@ -786,7 +787,7 @@ fn default_tokens() -> Tokens {
     }
 }
 
-fn high_contrast_tokens() -> Tokens {
+pub(crate) fn high_contrast_tokens() -> Tokens {
     Tokens {
         colors: Colors {
             background: [0, 0, 0, 255],
@@ -823,392 +824,513 @@ fn high_contrast_tokens() -> Tokens {
     }
 }
 
-/// 全部 11 套内置 [`PackSpec`] 静态表(单点维护,无重复实现)。
+/// 全部 11 套内置 [`PackSpec`] 构造表(单点维护,无重复实现)。
+fn build_builtin_specs() -> Vec<PackSpec> {
+    let def = default_tokens();
+    let cjk = Tokens {
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 10,
+            md: 14,
+            lg: 28,
+        },
+        type_scale: TypeScale {
+            body: 15,
+            title: 22,
+            caption: 13,
+            line_height_pct: 160,
+        },
+        motion: Motion {
+            standard_ms: 180,
+            emphasized_ms: 260,
+        },
+        corner_radius: 10,
+        ..def
+    };
+    let m3 = Tokens {
+        colors: Colors {
+            background: [255, 251, 254, 255],
+            surface: [255, 251, 254, 255],
+            elevated: [240, 234, 246, 255],
+            text: [28, 27, 31, 255],
+            text_muted: [73, 69, 79, 255],
+            accent: [103, 80, 164, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [179, 38, 30, 255],
+            border: [121, 116, 126, 255],
+            focus_ring: [103, 80, 164, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 24,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 22,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 200,
+            emphasized_ms: 300,
+        },
+        physics: MotionPhysicsTable::material3_expressive(),
+        corner_radius: 20,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+    let hc = high_contrast_tokens();
+    let apple_mac = Tokens {
+        colors: Colors {
+            background: [246, 246, 248, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [0, 0, 0, 255],
+            text_muted: [110, 110, 115, 255],
+            accent: [0, 122, 255, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [255, 59, 48, 255],
+            border: [210, 210, 215, 255],
+            focus_ring: [0, 122, 255, 255],
+        },
+        type_scale: TypeScale {
+            body: 15,
+            title: 22,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 220,
+        },
+        physics: MotionPhysicsTable::liquid_glass(),
+        corner_radius: 12,
+        ..def
+    };
+    let apple_ios = Tokens {
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 24,
+        },
+        corner_radius: 14,
+        ..apple_mac
+    };
+    let fluent = Tokens {
+        colors: Colors {
+            background: [243, 243, 243, 255],
+            surface: [249, 249, 249, 255],
+            elevated: [251, 251, 251, 255],
+            text: [26, 26, 26, 255],
+            text_muted: [96, 96, 96, 255],
+            accent: [0, 103, 192, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [196, 43, 28, 255],
+            border: [224, 224, 224, 255],
+            focus_ring: [0, 103, 192, 255],
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 250,
+        },
+        physics: MotionPhysicsTable::fluent(),
+        corner_radius: 8,
+        ..def
+    };
+    let gnome = Tokens {
+        colors: Colors {
+            background: [250, 250, 249, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [45, 45, 45, 255],
+            text_muted: [115, 115, 115, 255],
+            accent: [53, 132, 228, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [224, 27, 36, 255],
+            border: [222, 221, 218, 255],
+            focus_ring: [53, 132, 228, 255],
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 220,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 6,
+        ..def
+    };
+    let harmony_pc = Tokens {
+        colors: Colors {
+            background: [241, 243, 245, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [26, 26, 26, 255],
+            text_muted: [102, 102, 102, 255],
+            accent: [10, 89, 247, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [232, 64, 38, 255],
+            border: [224, 224, 226, 255],
+            focus_ring: [10, 89, 247, 255],
+        },
+        motion: Motion {
+            standard_ms: 180,
+            emphasized_ms: 260,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 12,
+        ..def
+    };
+    let harmony_mobile = Tokens {
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 16,
+            lg: 24,
+        },
+        corner_radius: 16,
+        ..harmony_pc
+    };
+    let web = Tokens {
+        colors: Colors {
+            background: [248, 249, 250, 255],
+            surface: [255, 255, 255, 255],
+            elevated: [255, 255, 255, 255],
+            text: [17, 24, 39, 255],
+            text_muted: [107, 114, 128, 255],
+            accent: [79, 70, 229, 255],
+            on_accent: [255, 255, 255, 255],
+            danger: [220, 38, 38, 255],
+            border: [229, 231, 235, 255],
+            focus_ring: [79, 70, 229, 255],
+        },
+        type_scale: TypeScale {
+            body: 16,
+            title: 20,
+            caption: 12,
+            line_height_pct: 150,
+        },
+        motion: Motion {
+            standard_ms: 150,
+            emphasized_ms: 250,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 6,
+        ..def
+    };
+
+    vec![
+        make_spec(
+            "default",
+            &["dlp-default"],
+            def,
+            derive_dark(
+                def,
+                [18, 18, 20, 255],
+                [24, 24, 27, 255],
+                [39, 39, 42, 255],
+                [63, 63, 70, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "cjk",
+            &["dlp-cjk"],
+            cjk,
+            derive_dark(
+                cjk,
+                [18, 18, 20, 255],
+                [24, 24, 27, 255],
+                [39, 39, 42, 255],
+                [63, 63, 70, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "android-m3-expressive",
+            &["dlp-android-m3e"],
+            m3,
+            derive_dark(
+                m3,
+                [20, 18, 24, 255],
+                [29, 27, 32, 255],
+                [43, 41, 48, 255],
+                [147, 143, 153, 255],
+            ),
+            FocusKind::DoubleRing,
+            2,
+            ANDROID_ANATOMY,
+            false,
+            true,
+        ),
+        make_spec(
+            "high-contrast",
+            &["dlp-high-contrast"],
+            hc,
+            hc,
+            FocusKind::Ring,
+            3,
+            HIGH_CONTRAST_ANATOMY,
+            true,
+            true,
+        ),
+        make_spec(
+            "apple-hig-macos",
+            &["dlp-apple-hig"],
+            apple_mac,
+            derive_dark(
+                apple_mac,
+                [28, 28, 30, 255],
+                [44, 44, 46, 255],
+                [58, 58, 60, 255],
+                [72, 72, 74, 255],
+            ),
+            FocusKind::Glow,
+            2,
+            APPLE_ANATOMY,
+            false,
+            false,
+        ),
+        make_spec(
+            "apple-hig-ios",
+            &["dlp-apple-hig-ios"],
+            apple_ios,
+            derive_dark(
+                apple_ios,
+                [0, 0, 0, 255],
+                [28, 28, 30, 255],
+                [44, 44, 46, 255],
+                [56, 56, 58, 255],
+            ),
+            FocusKind::Glow,
+            2,
+            APPLE_ANATOMY,
+            false,
+            false,
+        ),
+        make_spec(
+            "windows-fluent2",
+            &["dlp-windows-fluent2"],
+            fluent,
+            derive_dark(
+                fluent,
+                [32, 32, 32, 255],
+                [43, 43, 43, 255],
+                [54, 54, 54, 255],
+                [70, 70, 70, 255],
+            ),
+            FocusKind::DoubleRing,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "gnome-adwaita",
+            &["dlp-gnome-adwaita"],
+            gnome,
+            derive_dark(
+                gnome,
+                [36, 36, 36, 255],
+                [48, 48, 48, 255],
+                [58, 58, 58, 255],
+                [75, 75, 75, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "harmonyos-pc",
+            &["dlp-harmonyos-pc"],
+            harmony_pc,
+            derive_dark(
+                harmony_pc,
+                [24, 25, 28, 255],
+                [35, 37, 41, 255],
+                [46, 49, 54, 255],
+                [68, 71, 78, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "harmonyos-mobile",
+            &["dlp-harmonyos-mobile"],
+            harmony_mobile,
+            derive_dark(
+                harmony_mobile,
+                [0, 0, 0, 255],
+                [24, 25, 28, 255],
+                [36, 38, 42, 255],
+                [64, 66, 72, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+        make_spec(
+            "web-adaptive",
+            &["dlp-web-adaptive"],
+            web,
+            derive_dark(
+                web,
+                [15, 23, 42, 255],
+                [30, 41, 59, 255],
+                [51, 65, 85, 255],
+                [71, 85, 105, 255],
+            ),
+            FocusKind::Ring,
+            2,
+            CTRL_CLAMP,
+            false,
+            false,
+        ),
+    ]
+}
+
+/// 全部 11 套内置 [`PackSpec`] 静态表(启用 `std` 时通过 `OnceLock` 缓存)。
+#[cfg(feature = "std")]
 #[must_use]
 pub fn builtin_specs() -> &'static [PackSpec] {
     static SPECS: OnceLock<Vec<PackSpec>> = OnceLock::new();
-    SPECS.get_or_init(|| {
-        let def = default_tokens();
-        let cjk = Tokens {
-            spacing: SpacingScale {
-                xs: 4,
-                sm: 10,
-                md: 14,
-                lg: 28,
-            },
-            type_scale: TypeScale {
-                body: 15,
-                title: 22,
-                caption: 13,
-                line_height_pct: 160,
-            },
-            motion: Motion {
-                standard_ms: 180,
-                emphasized_ms: 260,
-            },
-            corner_radius: 10,
-            ..def
-        };
-        let m3 = Tokens {
-            colors: Colors {
-                background: [255, 251, 254, 255],
-                surface: [255, 251, 254, 255],
-                elevated: [240, 234, 246, 255],
-                text: [28, 27, 31, 255],
-                text_muted: [73, 69, 79, 255],
-                accent: [103, 80, 164, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [179, 38, 30, 255],
-                border: [121, 116, 126, 255],
-                focus_ring: [103, 80, 164, 255],
-            },
-            spacing: SpacingScale {
-                xs: 4,
-                sm: 8,
-                md: 16,
-                lg: 24,
-            },
-            type_scale: TypeScale {
-                body: 14,
-                title: 22,
-                caption: 12,
-                line_height_pct: 140,
-            },
-            motion: Motion {
-                standard_ms: 200,
-                emphasized_ms: 300,
-            },
-            physics: MotionPhysicsTable::material3_expressive(),
-            corner_radius: 20,
-            border_width: 1,
-            focus_ring_width: 2,
-        };
-        let hc = high_contrast_tokens();
-        let apple_mac = Tokens {
-            colors: Colors {
-                background: [246, 246, 248, 255],
-                surface: [255, 255, 255, 255],
-                elevated: [255, 255, 255, 255],
-                text: [0, 0, 0, 255],
-                text_muted: [110, 110, 115, 255],
-                accent: [0, 122, 255, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [255, 59, 48, 255],
-                border: [210, 210, 215, 255],
-                focus_ring: [0, 122, 255, 255],
-            },
-            type_scale: TypeScale {
-                body: 15,
-                title: 22,
-                caption: 12,
-                line_height_pct: 140,
-            },
-            motion: Motion {
-                standard_ms: 150,
-                emphasized_ms: 220,
-            },
-            physics: MotionPhysicsTable::liquid_glass(),
-            corner_radius: 12,
-            ..def
-        };
-        let apple_ios = Tokens {
-            spacing: SpacingScale {
-                xs: 4,
-                sm: 8,
-                md: 16,
-                lg: 24,
-            },
-            corner_radius: 14,
-            ..apple_mac
-        };
-        let fluent = Tokens {
-            colors: Colors {
-                background: [243, 243, 243, 255],
-                surface: [249, 249, 249, 255],
-                elevated: [251, 251, 251, 255],
-                text: [26, 26, 26, 255],
-                text_muted: [96, 96, 96, 255],
-                accent: [0, 103, 192, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [196, 43, 28, 255],
-                border: [224, 224, 224, 255],
-                focus_ring: [0, 103, 192, 255],
-            },
-            motion: Motion {
-                standard_ms: 150,
-                emphasized_ms: 250,
-            },
-            physics: MotionPhysicsTable::fluent(),
-            corner_radius: 8,
-            ..def
-        };
-        let gnome = Tokens {
-            colors: Colors {
-                background: [250, 250, 249, 255],
-                surface: [255, 255, 255, 255],
-                elevated: [255, 255, 255, 255],
-                text: [45, 45, 45, 255],
-                text_muted: [115, 115, 115, 255],
-                accent: [53, 132, 228, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [224, 27, 36, 255],
-                border: [222, 221, 218, 255],
-                focus_ring: [53, 132, 228, 255],
-            },
-            motion: Motion {
-                standard_ms: 150,
-                emphasized_ms: 220,
-            },
-            physics: MotionPhysicsTable::web(),
-            corner_radius: 6,
-            ..def
-        };
-        let harmony_pc = Tokens {
-            colors: Colors {
-                background: [241, 243, 245, 255],
-                surface: [255, 255, 255, 255],
-                elevated: [255, 255, 255, 255],
-                text: [26, 26, 26, 255],
-                text_muted: [102, 102, 102, 255],
-                accent: [10, 89, 247, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [232, 64, 38, 255],
-                border: [224, 224, 226, 255],
-                focus_ring: [10, 89, 247, 255],
-            },
-            motion: Motion {
-                standard_ms: 180,
-                emphasized_ms: 260,
-            },
-            physics: MotionPhysicsTable::web(),
-            corner_radius: 12,
-            ..def
-        };
-        let harmony_mobile = Tokens {
-            spacing: SpacingScale {
-                xs: 4,
-                sm: 8,
-                md: 16,
-                lg: 24,
-            },
-            corner_radius: 16,
-            ..harmony_pc
-        };
-        let web = Tokens {
-            colors: Colors {
-                background: [248, 249, 250, 255],
-                surface: [255, 255, 255, 255],
-                elevated: [255, 255, 255, 255],
-                text: [17, 24, 39, 255],
-                text_muted: [107, 114, 128, 255],
-                accent: [79, 70, 229, 255],
-                on_accent: [255, 255, 255, 255],
-                danger: [220, 38, 38, 255],
-                border: [229, 231, 235, 255],
-                focus_ring: [79, 70, 229, 255],
-            },
-            type_scale: TypeScale {
-                body: 16,
-                title: 20,
-                caption: 12,
-                line_height_pct: 150,
-            },
-            motion: Motion {
-                standard_ms: 150,
-                emphasized_ms: 250,
-            },
-            physics: MotionPhysicsTable::web(),
-            corner_radius: 6,
-            ..def
-        };
+    SPECS.get_or_init(build_builtin_specs)
+}
 
-        vec![
-            make_spec(
-                "default",
-                &["dlp-default"],
-                def,
-                derive_dark(
-                    def,
-                    [18, 18, 20, 255],
-                    [24, 24, 27, 255],
-                    [39, 39, 42, 255],
-                    [63, 63, 70, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "cjk",
-                &["dlp-cjk"],
-                cjk,
-                derive_dark(
-                    cjk,
-                    [18, 18, 20, 255],
-                    [24, 24, 27, 255],
-                    [39, 39, 42, 255],
-                    [63, 63, 70, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "android-m3-expressive",
-                &["dlp-android-m3e"],
-                m3,
-                derive_dark(
-                    m3,
-                    [20, 18, 24, 255],
-                    [29, 27, 32, 255],
-                    [43, 41, 48, 255],
-                    [147, 143, 153, 255],
-                ),
-                FocusKind::DoubleRing,
-                2,
-                ANDROID_ANATOMY,
-                false,
-                true,
-            ),
-            make_spec(
-                "high-contrast",
-                &["dlp-high-contrast"],
-                hc,
-                hc,
-                FocusKind::Ring,
-                3,
-                HIGH_CONTRAST_ANATOMY,
-                true,
-                true,
-            ),
-            make_spec(
-                "apple-hig-macos",
-                &["dlp-apple-hig"],
-                apple_mac,
-                derive_dark(
-                    apple_mac,
-                    [28, 28, 30, 255],
-                    [44, 44, 46, 255],
-                    [58, 58, 60, 255],
-                    [72, 72, 74, 255],
-                ),
-                FocusKind::Glow,
-                2,
-                APPLE_ANATOMY,
-                false,
-                false,
-            ),
-            make_spec(
-                "apple-hig-ios",
-                &["dlp-apple-hig-ios"],
-                apple_ios,
-                derive_dark(
-                    apple_ios,
-                    [0, 0, 0, 255],
-                    [28, 28, 30, 255],
-                    [44, 44, 46, 255],
-                    [56, 56, 58, 255],
-                ),
-                FocusKind::Glow,
-                2,
-                APPLE_ANATOMY,
-                false,
-                false,
-            ),
-            make_spec(
-                "windows-fluent2",
-                &["dlp-windows-fluent2"],
-                fluent,
-                derive_dark(
-                    fluent,
-                    [32, 32, 32, 255],
-                    [43, 43, 43, 255],
-                    [54, 54, 54, 255],
-                    [70, 70, 70, 255],
-                ),
-                FocusKind::DoubleRing,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "gnome-adwaita",
-                &["dlp-gnome-adwaita"],
-                gnome,
-                derive_dark(
-                    gnome,
-                    [36, 36, 36, 255],
-                    [48, 48, 48, 255],
-                    [58, 58, 58, 255],
-                    [75, 75, 75, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "harmonyos-pc",
-                &["dlp-harmonyos-pc"],
-                harmony_pc,
-                derive_dark(
-                    harmony_pc,
-                    [24, 25, 28, 255],
-                    [35, 37, 41, 255],
-                    [46, 49, 54, 255],
-                    [68, 71, 78, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "harmonyos-mobile",
-                &["dlp-harmonyos-mobile"],
-                harmony_mobile,
-                derive_dark(
-                    harmony_mobile,
-                    [0, 0, 0, 255],
-                    [24, 25, 28, 255],
-                    [36, 38, 42, 255],
-                    [64, 66, 72, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-            make_spec(
-                "web-adaptive",
-                &["dlp-web-adaptive"],
-                web,
-                derive_dark(
-                    web,
-                    [15, 23, 42, 255],
-                    [30, 41, 59, 255],
-                    [51, 65, 85, 255],
-                    [71, 85, 105, 255],
-                ),
-                FocusKind::Ring,
-                2,
-                CTRL_CLAMP,
-                false,
-                false,
-            ),
-        ]
-    })
+/// 全部 11 套内置 [`PackSpec`] 表(`no_std` 模式按需构造,无静态缓存)。
+#[cfg(not(feature = "std"))]
+#[must_use]
+pub fn builtin_specs() -> Vec<PackSpec> {
+    build_builtin_specs()
+}
+
+/// 按规范 ID 或历史别名查找内置 [`PackSpec`](`std` / `no_std` 通用,按值克隆)。
+pub(crate) fn find_builtin_spec_owned(id: &str) -> Option<PackSpec> {
+    #[cfg(feature = "std")]
+    {
+        pack_spec(id).cloned()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        builtin_specs()
+            .into_iter()
+            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
+    }
+}
+
+/// 按规范 ID 或历史别名查找内置包的解剖与焦点样式(`std` / `no_std` 通用)。
+pub(crate) fn find_builtin_anatomy(id: &str) -> Option<(Anatomy, FocusKind)> {
+    #[cfg(feature = "std")]
+    {
+        pack_spec(id).map(|s| (s.anatomy, s.focus_style.kind))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        builtin_specs()
+            .into_iter()
+            .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
+            .map(|s| (s.anatomy, s.focus_style.kind))
+    }
+}
+
+/// 独立嵌入式 HMI 深色高对比皮肤包构造器(不改动 11 套内置表长度)。
+///
+/// 面向低功耗 TFT/OLED 仪表、旋钮与 D-pad 交互:
+/// - 正文对比度满足 APCA `|Lc| >= 75`;
+/// - 1px 清晰边框与高可见琥珀色焦点环;
+/// - 零空间动效(`standard_ms = emphasized_ms = 0`);
+/// - 适配 48–56dp 触控/旋钮人体工学节奏。
+#[must_use]
+pub fn embedded_hmi_pack() -> PackSpec {
+    let tokens = Tokens {
+        colors: Colors {
+            background: [10, 12, 16, 255],
+            surface: [20, 24, 32, 255],
+            elevated: [32, 38, 50, 255],
+            text: [244, 247, 252, 255],
+            text_muted: [188, 198, 214, 255],
+            accent: [56, 189, 248, 255],
+            on_accent: [8, 12, 18, 255],
+            danger: [248, 113, 113, 255],
+            border: [92, 108, 130, 255],
+            focus_ring: [250, 204, 21, 255],
+        },
+        spacing: SpacingScale {
+            xs: 4,
+            sm: 8,
+            md: 12,
+            lg: 20,
+        },
+        type_scale: TypeScale {
+            body: 14,
+            title: 20,
+            caption: 12,
+            line_height_pct: 140,
+        },
+        motion: Motion {
+            standard_ms: 0,
+            emphasized_ms: 0,
+        },
+        physics: MotionPhysicsTable::web(),
+        corner_radius: 4,
+        border_width: 1,
+        focus_ring_width: 2,
+    };
+    let dark_ext = ExtendedColors::dark_default();
+    let radii = CornerRadii {
+        sm: 2.0,
+        md: 4.0,
+        lg: 6.0,
+        pill: 999.0,
+    };
+    let focus_style = FocusStyle {
+        kind: FocusKind::Ring,
+        width: tokens.focus_ring_width,
+        offset: 2,
+        color: tokens.colors.focus_ring,
+    };
+    let delegate = DefaultStyleDelegate {
+        radii,
+        focus_kind: FocusKind::Ring,
+        focus_width: f32::from(focus_style.width),
+        focus_offset: 2.0,
+    };
+    PackSpec {
+        id: String::from("embedded-hmi"),
+        aliases: vec![String::from("dlp-embedded-hmi")],
+        light: tokens,
+        dark: tokens,
+        light_ext: dark_ext,
+        dark_ext,
+        radii,
+        shadows: ShadowScale::standard(dark_ext.shadow),
+        focus_style,
+        anatomy: CTRL_CLAMP,
+        idiom_pack: String::from("embedded-hmi"),
+        force_focus_ring: true,
+        secondary_elevated: true,
+        delegate,
+    }
 }
 
 /// 按规范 ID 或历史别名查内置 [`PackSpec`]。
+#[cfg(feature = "std")]
 #[must_use]
 pub fn pack_spec(id: &str) -> Option<&'static PackSpec> {
     builtin_specs()
@@ -1217,12 +1339,14 @@ pub fn pack_spec(id: &str) -> Option<&'static PackSpec> {
 }
 
 /// 按 id 查内置皮肤包(支持规范 ID 与 `dlp-*` 别名;未知 id 返回 `None`)。
+#[cfg(feature = "std")]
 #[must_use]
 pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
     pack_spec(id).map(|s| s as &dyn DesignLanguagePack)
 }
 
 /// 辅助宏:生成薄包装 ZST,全部逻辑单一收口到 [`PackSpec`]。
+#[cfg(feature = "std")]
 macro_rules! define_builtin_pack {
     ($(#[$doc:meta])* $name:ident, $canonical:literal) => {
         $(#[$doc])*
@@ -1357,56 +1481,67 @@ macro_rules! define_builtin_pack {
     };
 }
 
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// 中性浅色皮肤(默认;`default`, 别名 `dlp-default`)。
     DefaultPack,
     "default"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// 东亚排版皮肤(`cjk`, 别名 `dlp-cjk`)。
     CjkPack,
     "cjk"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// Android Material 3 Expressive 皮肤(`android-m3-expressive`, 别名 `dlp-android-m3e`)。
     M3ExpressivePack,
     "android-m3-expressive"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// 高对比皮肤(`high-contrast`, 别名 `dlp-high-contrast`)。
     HighContrastPack,
     "high-contrast"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// Apple HIG macOS 皮肤(`apple-hig-macos`, 别名 `dlp-apple-hig`)。
     AppleHigPack,
     "apple-hig-macos"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// Apple HIG iOS 皮肤(`apple-hig-ios`, 别名 `dlp-apple-hig-ios`)。
     AppleHigIosPack,
     "apple-hig-ios"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// Windows Fluent 2 皮肤(`windows-fluent2`, 别名 `dlp-windows-fluent2`)。
     WindowsFluent2Pack,
     "windows-fluent2"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// GNOME Libadwaita 皮肤(`gnome-adwaita`, 别名 `dlp-gnome-adwaita`)。
     GnomeAdwaitaPack,
     "gnome-adwaita"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// HarmonyOS PC 皮肤(`harmonyos-pc`, 别名 `dlp-harmonyos-pc`)。
     HarmonyPcPack,
     "harmonyos-pc"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// HarmonyOS 移动皮肤(`harmonyos-mobile`, 别名 `dlp-harmonyos-mobile`)。
     HarmonyMobilePack,
     "harmonyos-mobile"
 );
+#[cfg(feature = "std")]
 define_builtin_pack!(
     /// Web Adaptive 皮肤(`web-adaptive`, 别名 `dlp-web-adaptive`)。
     WebAdaptivePack,
@@ -1538,6 +1673,32 @@ mod tests {
         }
         assert!(pack("dlp-unknown").is_none());
         assert!(pack("unknown-pack").is_none());
+    }
+
+    #[test]
+    fn embedded_hmi_pack_meets_contrast_and_reduced_motion() {
+        assert_eq!(
+            builtin_specs().len(),
+            11,
+            "builtin_specs length must remain 11"
+        );
+        let hmi = embedded_hmi_pack();
+        assert_eq!(hmi.id, "embedded-hmi");
+        assert_eq!(hmi.light.motion.standard_ms, 0);
+        assert_eq!(hmi.light.motion.emphasized_ms, 0);
+        assert_eq!(hmi.light.border_width, 1);
+        let lc_bg = crate::style::apca_lc(hmi.dark.colors.text, hmi.dark.colors.background).abs();
+        let lc_surf = crate::style::apca_lc(hmi.dark.colors.text, hmi.dark.colors.surface).abs();
+        let lc_elev = crate::style::apca_lc(hmi.dark.colors.text, hmi.dark.colors.elevated).abs();
+        assert!(lc_bg >= crate::style::APCA_BODY_MIN_LC, "lc_bg={lc_bg}");
+        assert!(
+            lc_surf >= crate::style::APCA_BODY_MIN_LC,
+            "lc_surf={lc_surf}"
+        );
+        assert!(
+            lc_elev >= crate::style::APCA_BODY_MIN_LC,
+            "lc_elev={lc_elev}"
+        );
     }
 
     #[test]
