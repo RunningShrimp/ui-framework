@@ -190,8 +190,9 @@ impl WebSurface {
             }
         })?;
 
-        // 键盘事件同时在画布与隐藏 IME <input> 上监听。
-        for target in [canvas_target, ime_target] {
+        // 键盘事件同时在画布与隐藏 IME <input> 上监听;IME <input> 由 input/composition
+        // 事件提交文本,避免与 keydown 重复投递 TextInput。
+        for (target, is_ime_input) in [(canvas_target, false), (ime_target, true)] {
             register(&mut listeners, target, "keydown", {
                 let queues = Rc::clone(&queues);
                 let composing = Rc::clone(&composing);
@@ -208,7 +209,7 @@ impl WebSurface {
                         push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
                         let modifiers =
                             keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
-                        if key.chars().count() == 1 && key != " " && !modifiers {
+                        if !is_ime_input && key.chars().count() == 1 && key != " " && !modifiers {
                             queues.borrow_mut().events.push(ShellEvent::TextInput {
                                 id: WINDOW_ID,
                                 text: key,

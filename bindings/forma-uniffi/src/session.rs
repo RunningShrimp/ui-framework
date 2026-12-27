@@ -75,6 +75,14 @@ struct TreeNodeV2Snapshot {
 
 type Reply<T> = SyncSender<Result<T, FormaFfiError>>;
 
+struct TickDispatch {
+    report: FfiFrameReport,
+    listener: Option<Arc<dyn FfiActionListener>>,
+    fired: Vec<String>,
+    handler: Option<Arc<dyn FfiActionHandler>>,
+    events: Vec<UiEventV2>,
+}
+
 enum SessionCmd {
     Resize {
         width: u32,
@@ -132,7 +140,7 @@ enum SessionCmd {
         reply: Reply<bool>,
     },
     Tick {
-        reply: Reply<FfiFrameReport>,
+        reply: Reply<TickDispatch>,
     },
     RenderRgba {
         reply: Reply<FfiPixelBuffer>,
@@ -694,7 +702,7 @@ impl ActorState {
         Ok(())
     }
 
-    fn tick(&mut self) -> Result<FfiFrameReport, FormaFfiError> {
+    fn tick(&mut self) -> Result<TickDispatch, FormaFfiError> {
         let Some(root) = self.root else {
             return Err(FormaFfiError::InvalidInput {
                 message: "no view tree or FUIC root mounted".into(),
@@ -703,29 +711,35 @@ impl ActorState {
         let inputs = std::mem::take(&mut self.pending_inputs);
         let report = self.engine.tick_with_inputs(&self.graph, root, &inputs)?;
         let fired = std::mem::take(&mut *self.fired_actions.borrow_mut());
-        if let Some(ref listener) = self.action_listener {
-            for name in &fired {
-                listener.on_action(name.clone());
-            }
-        }
         let outcomes = self.engine.drain_gesture_outcomes();
         self.cmd_executor_v2.dispatch_gesture_outcomes(&outcomes);
         let events = self.cmd_executor_v2.drain_events();
-        if let Some(ref handler) = self.action_handler {
-            for ev in self.pending_events_v2.drain(..) {
-                dispatch_event_to_handler(handler.as_ref(), &ev);
-            }
-            for ev in &events {
-                dispatch_event_to_handler(handler.as_ref(), ev);
-            }
+        // Defer foreign callbacks until after the actor replies so handlers can reenter
+        // `FormaSession` without deadlocking this single-thread loop.
+        let dispatch_events = if self.action_handler.is_some() {
+            let mut out = std::mem::take(&mut self.pending_events_v2);
+            out.extend(events);
+            out
         } else {
             self.pending_events_v2.extend(events);
-        }
-        Ok(FfiFrameReport {
-            frame_index: report.frame,
-            layout_passes: report.layout_passes,
-            damage_rects: report.damage.into_iter().map(FfiRect::from).collect(),
-            fired_actions: fired,
+            Vec::new()
+        };
+        let fired_for_listener = if self.action_listener.is_some() {
+            fired.clone()
+        } else {
+            Vec::new()
+        };
+        Ok(TickDispatch {
+            report: FfiFrameReport {
+                frame_index: report.frame,
+                layout_passes: report.layout_passes,
+                damage_rects: report.damage.into_iter().map(FfiRect::from).collect(),
+                fired_actions: fired,
+            },
+            listener: self.action_listener.clone(),
+            fired: fired_for_listener,
+            handler: self.action_handler.clone(),
+            events: dispatch_events,
         })
     }
 
@@ -903,7 +917,8 @@ impl FormaSession {
 
     /// Advance the deterministic P0–P7 frame loop and return the frame report.
     pub fn tick(&self) -> Result<FfiFrameReport, FormaFfiError> {
-        self.call(|reply| SessionCmd::Tick { reply })
+        let dispatch = self.call(|reply| SessionCmd::Tick { reply })?;
+        Ok(invoke_tick_dispatch(dispatch))
     }
 
     /// Read back the current raster framebuffer in straight RGBA8 format.
@@ -1233,6 +1248,31 @@ fn convert_view_node(node: &FfiViewNode) -> Result<View, FormaFfiError> {
             Ok(View::Radio(rb))
         }
     }
+}
+
+fn invoke_tick_dispatch(dispatch: TickDispatch) -> FfiFrameReport {
+    // Invoke callbacks on the caller thread after the actor reply arrives so reentrant
+    // session calls proceed without deadlocking the actor. Isolate listener panics so
+    // queued v2 events still reach `dispatch.handler` before re-unwinding.
+    let listener_panic = if let Some(ref listener) = dispatch.listener {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for name in &dispatch.fired {
+                listener.on_action(name.clone());
+            }
+        }))
+        .err()
+    } else {
+        None
+    };
+    if let Some(ref handler) = dispatch.handler {
+        for ev in &dispatch.events {
+            dispatch_event_to_handler(handler.as_ref(), ev);
+        }
+    }
+    if let Some(payload) = listener_panic {
+        std::panic::resume_unwind(payload);
+    }
+    dispatch.report
 }
 
 fn dispatch_event_to_handler(handler: &dyn FfiActionHandler, event: &UiEventV2) {
@@ -1777,4 +1817,133 @@ fn reconcile_children_positional(
     }
 
     Ok(new_children)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::types::{FfiAxRole, FfiSizeSpec};
+
+    struct ReentrantHandler {
+        session: Mutex<Option<Weak<FormaSession>>>,
+        observed_callback: Mutex<Option<(u32, bool, bool)>>,
+    }
+
+    impl FfiActionHandler for ReentrantHandler {
+        fn on_command(&self, _command_id: u64) {}
+
+        fn on_callback(&self, callback_id: u32) {
+            let session = self
+                .session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("session alive during callback");
+            let tokens_ok = session.resolve_tokens_v2().is_ok();
+            let hit_some = session.hit_test(40.0, 24.0).unwrap().is_some();
+            *self.observed_callback.lock().unwrap() = Some((callback_id, tokens_ok, hit_some));
+        }
+
+        fn on_drag(&self, _node_id: u64, _phase: FfiDragPhase, _dx: f32, _dy: f32) {}
+
+        fn on_overlay_closed(&self, _node_id: u64) {}
+
+        fn on_key_shortcut(&self, _command_id: u64) {}
+    }
+
+    #[test]
+    fn tick_callback_can_reenter_session_without_deadlock() {
+        let session = Arc::new(FormaSession::new(320, 240, FfiPlatform::MacOs).unwrap());
+        let handler = Arc::new(ReentrantHandler {
+            session: Mutex::new(Some(Arc::downgrade(&session))),
+            observed_callback: Mutex::new(None),
+        });
+        session.set_action_handler(Some(handler.clone())).unwrap();
+
+        let button = FfiViewNodeV2 {
+            kind: FfiViewNodeKindV2::Button,
+            key: Some("btn".into()),
+            text: Some("Tap".into()),
+            text_role: 3,
+            multiline: false,
+            role: Some(FfiAxRole::Button),
+            accessible_name: "Tap".into(),
+            ax_states: 0,
+            command_id: None,
+            command_event: None,
+            modifiers: vec![
+                FfiModifierOp::Width {
+                    spec: FfiSizeSpec::Fixed { dp: 160.0 },
+                },
+                FfiModifierOp::Height {
+                    spec: FfiSizeSpec::Fixed { dp: 48.0 },
+                },
+                FfiModifierOp::BindCallback {
+                    event: FfiCallbackEvent::Click,
+                    callback_id: 7,
+                },
+            ],
+            children: Vec::new(),
+        };
+        let _ = session.sync_tree(button).unwrap();
+        let _ = session.tick().unwrap();
+
+        session
+            .dispatch_pointer(FfiPointerPhase::Down, 40.0, 24.0)
+            .unwrap();
+        session
+            .dispatch_pointer(FfiPointerPhase::Up, 40.0, 24.0)
+            .unwrap();
+        let report = session.tick().unwrap();
+        assert_eq!(report.frame_index, 1);
+        assert_eq!(
+            *handler.observed_callback.lock().unwrap(),
+            Some((7, true, true))
+        );
+    }
+
+    struct PanickingListener;
+
+    impl FfiActionListener for PanickingListener {
+        fn on_action(&self, _action_name: String) {
+            panic!("listener boom");
+        }
+    }
+
+    #[test]
+    fn tick_dispatches_handler_events_even_when_listener_panics() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        struct RecordingCallbackHandler(Arc<Mutex<Vec<u32>>>);
+        impl FfiActionHandler for RecordingCallbackHandler {
+            fn on_command(&self, _command_id: u64) {}
+            fn on_callback(&self, callback_id: u32) {
+                self.0.lock().unwrap().push(callback_id);
+            }
+            fn on_drag(&self, _node_id: u64, _phase: FfiDragPhase, _dx: f32, _dy: f32) {}
+            fn on_overlay_closed(&self, _node_id: u64) {}
+            fn on_key_shortcut(&self, _command_id: u64) {}
+        }
+
+        let dispatch = TickDispatch {
+            report: FfiFrameReport {
+                frame_index: 1,
+                layout_passes: 1,
+                damage_rects: Vec::new(),
+                fired_actions: vec!["boom".into()],
+            },
+            listener: Some(Arc::new(PanickingListener)),
+            fired: vec!["boom".into()],
+            handler: Some(Arc::new(RecordingCallbackHandler(Arc::clone(&seen)))),
+            events: vec![UiEventV2::Callback(CallbackId(9))],
+        };
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            invoke_tick_dispatch(dispatch)
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(*seen.lock().unwrap(), vec![9]);
+    }
 }

@@ -8,7 +8,10 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
+#[cfg(test)]
 use std::time::Instant;
+
+use crate::engine::monotonic_now_ns;
 
 use forma_kernel::FormaError;
 
@@ -444,7 +447,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
         budget_ns: u64,
         mut commit: impl FnMut(ComputeEvent<T>) -> Result<(), (ComputeEvent<T>, E)>,
     ) -> Result<CommitReport, E> {
-        let start = Instant::now();
+        let start_ns = monotonic_now_ns();
         let mut report = CommitReport::default();
         let mut finished_ids = BTreeSet::new();
         let mut pending = std::mem::take(&mut *lock_unpoison(&self.events));
@@ -463,7 +466,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
                 report.dropped_stale += 1;
                 continue;
             }
-            let over = start.elapsed().as_nanos() >= u128::from(budget_ns);
+            let over = monotonic_now_ns().saturating_sub(start_ns) >= budget_ns;
             if over && (budget_ns == 0 || report.committed > 0) {
                 pending.push_front(ev);
                 break;
@@ -492,7 +495,7 @@ impl<T: Send + 'static> ComputeBridge<T> {
         }
         self.active
             .retain(|h| !h.token.is_cancelled() && !finished_ids.contains(&h.id));
-        report.elapsed_ns = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        report.elapsed_ns = monotonic_now_ns().saturating_sub(start_ns);
         Ok(report)
     }
 

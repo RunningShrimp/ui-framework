@@ -123,6 +123,22 @@ impl PresentTarget for CanvasTarget {
             }
         };
         self.validate_window_and_size(window, &pixels)?;
+        let expected = usize::try_from(pixels.width)
+            .ok()
+            .and_then(|w| {
+                usize::try_from(pixels.height)
+                    .ok()
+                    .and_then(|h| w.checked_mul(h))
+            })
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("帧像素尺寸溢出"),
+            })?;
+        if pixels.rgba.len() != expected {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("帧像素缓冲长度不匹配({} != {expected})", pixels.rgba.len()),
+            });
+        }
         self.window = Some(window);
         if damage.is_empty() {
             let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(

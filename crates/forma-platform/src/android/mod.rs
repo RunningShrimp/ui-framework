@@ -18,10 +18,12 @@ pub mod lifecycle;
 
 #[cfg(any(target_os = "android", test))]
 /// Android NDK 绑定(仅 `target_os = "android"` 与单元测试编译)。
-pub mod ffi;
+mod ffi;
 #[cfg(target_os = "android")]
 mod surface;
 
+#[cfg(target_os = "android")]
+pub use ffi::{AInputQueue, ANativeWindow, input_queue_handle_from_raw, window_handle_from_raw};
 pub use lifecycle::{LifecycleAction, WindowLifecycleState};
 
 #[cfg(target_os = "android")]
@@ -40,10 +42,11 @@ mod stub {
     use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueInputQueueHandle, OpaqueWindowHandle, PlatformCapabilities, PresentFrame,
-        PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
-        capability_denied,
+        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+        WindowId, WindowSpec, capability_denied,
     };
+
+    use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
     const EXT: &str = "shell.android";
     const REASON: &str = "Android 后端仅支持 target_os=android(+NDK)";
@@ -143,15 +146,14 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{
-            OpaqueInputQueueHandle, OpaqueWindowHandle, PresentFrame, PresentTarget, Surface,
-            WindowId, WindowSpec,
-        };
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
+
+        use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
         let mut s = crate::android::AndroidSurface::new();
         assert!(s.capabilities().is_empty());
-        let win = OpaqueWindowHandle::from_addr(0x1000).unwrap();
-        let queue = OpaqueInputQueueHandle::from_addr(0x2000).unwrap();
+        let win = OpaqueWindowHandle::from_raw_addr(0x1000).unwrap();
+        let queue = OpaqueInputQueueHandle::from_raw_addr(0x2000).unwrap();
         assert!(matches!(
             s.attach_window(win),
             Err(FormaError::CapabilityDenied { .. })

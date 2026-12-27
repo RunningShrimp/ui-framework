@@ -10,7 +10,8 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use forma_kernel::{FormaError, PixelBuffer};
-use forma_runtime::OpaqueWindowHandle;
+
+use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
 
@@ -53,7 +54,7 @@ pub struct PollFd {
 /// 调用方须保证非空指针指向有效的 `OHNativeWindow` 实例并在挂接期间存活。
 #[must_use]
 pub unsafe fn window_handle_from_raw(ptr: *mut OHNativeWindow) -> Option<OpaqueWindowHandle> {
-    OpaqueWindowHandle::from_addr(ptr as usize)
+    OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
 
 /// 请求缓冲、等待 `fence_fd`、映射并写入 RGBA 像素后提交。

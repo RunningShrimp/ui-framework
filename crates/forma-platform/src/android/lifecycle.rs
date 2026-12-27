@@ -2,7 +2,7 @@
 //!
 //! 防止 `APP_CMD_TERM_WINDOW → INIT_WINDOW` 挂起恢复时复用已释放的旧 `ANativeWindow` 指针(UAF)。
 
-use forma_runtime::OpaqueWindowHandle;
+use crate::OpaqueWindowHandle;
 
 /// Android 宿主窗口绑定动作。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +84,8 @@ mod tests {
     #[test]
     fn android_resume_lifecycle_rebinds_window_without_stale_ptr() {
         let mut lc = WindowLifecycleState::new();
-        let w1 = OpaqueWindowHandle::from_addr(0x1111_0000).unwrap();
-        let w2 = OpaqueWindowHandle::from_addr(0x2222_0000).unwrap();
+        let w1 = OpaqueWindowHandle::from_raw_addr(0x1111_0000).unwrap();
+        let w2 = OpaqueWindowHandle::from_raw_addr(0x2222_0000).unwrap();
 
         // 首次 INIT_WINDOW 绑定 w1。
         assert_eq!(lc.on_init_window(Some(w1)), LifecycleAction::BindWindow(w1));

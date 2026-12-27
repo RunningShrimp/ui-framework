@@ -1,8 +1,6 @@
 //! Crisp vector and UI drawing helpers targeting `forma_render::embedded::StripRenderer`.
 
 use std::f32::consts::PI;
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 
 use forma_kernel::{Paint, Path as ScenePath, Rect, SceneItem, Stroke};
@@ -563,16 +561,11 @@ pub(crate) fn write_rgba_png(
     height: u32,
     rgba: &[u8],
 ) -> Result<(), String> {
-    let file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let writer = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(writer, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut png_writer = encoder
-        .write_header()
-        .map_err(|e| format!("png header {}: {e}", path.display()))?;
-    png_writer
-        .write_image_data(rgba)
-        .map_err(|e| format!("png data {}: {e}", path.display()))?;
-    Ok(())
+    let bytes = forma_render::encode_png(&forma_kernel::PixelBuffer {
+        width,
+        height,
+        rgba: rgba.to_vec(),
+    })
+    .map_err(|e| format!("encode png {}: {e}", path.display()))?;
+    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }

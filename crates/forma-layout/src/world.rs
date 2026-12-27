@@ -43,9 +43,6 @@ pub(crate) struct LayoutWorld<'a, 'b> {
     cache: &'a mut LayoutCacheTable,
     /// 叶子文本桥(调度层注入,None = 全部叶子样式驱动,L-M1 路径)。
     leaf_bridge: Option<&'b mut dyn LeafTextBridge>,
-    /// dirty 节点集(详设 §6 + SPEC-02-R2.4):包含 dirty_roots 的全部后代与祖先链。
-    /// 命中集合时 `cache_get` 返回 `None` 强制重算;集合外节点照常命中 Taffy 缓存。
-    dirty: Option<BTreeSet<NodeId>>,
     /// 单父节点子节点列表缓冲:避免 `get_child_id(p, 0..n)` 产生 O(N²) `Vec` 分配。
     children_cache: RefCell<Option<(NodeId, Vec<NodeId>)>>,
     /// 遍历途中 `children()/child_count()` 报错即置位(Taffy Trait 方法无错误通道),
@@ -271,11 +268,8 @@ impl CacheTree for LayoutWorld<'_, '_> {
         run_mode: RunMode,
     ) -> Option<LayoutOutput> {
         let kernel_id = self.kernel_id(node_id);
-        // 详设 §6 dirty 子树裁剪:dirty 集含 roots 及其全部后代与祖先链;
-        // 集合内节点一律拒绝缓存强制重算,未受影响兄弟子树正常命中缓存。
-        if self.dirty.as_ref().is_some_and(|d| d.contains(&kernel_id)) {
-            return None;
-        }
+        // 跨帧 dirty 子树已在 `run_layout_with_text` 入口调用 `measure_clear` 清空;
+        // 此处直接查询缓存,使本轮新 `cache_store` 的结果可被同轮父容器复用,避免 O(2^depth)。
         self.cache
             .measure_get(kernel_id, known_dimensions, available_space, run_mode)
     }
@@ -375,17 +369,15 @@ pub fn run_layout_with_text(
     // 根有效性:未知/过期句柄直接透传内核错误。
     tree.flags(root)?;
 
-    let dirty = match dirty_roots {
+    match dirty_roots {
         Some(roots) => {
             let dirty_set = collect_dirty_nodes(tree, roots);
             for &id in &dirty_set {
                 cache.measure_clear(id);
             }
-            Some(dirty_set)
         }
         None => {
             cache.clear();
-            None
         }
     };
     let mut world = LayoutWorld {
@@ -394,7 +386,6 @@ pub fn run_layout_with_text(
         default_style: Style::default(),
         cache,
         leaf_bridge,
-        dirty,
         children_cache: RefCell::new(None),
         broken: Cell::new(false),
     };
@@ -787,5 +778,107 @@ mod tests {
         let lt = cache.final_layout(tall).unwrap();
         let ls = cache.final_layout(short).unwrap();
         assert!((ls.location.y - (lt.location.y + 18.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn nested_dirty_flex_reuses_intrapass_cache_linearly() {
+        struct CountingBridge {
+            leaf: NodeId,
+            calls: usize,
+        }
+        impl crate::LeafTextBridge for CountingBridge {
+            fn leaf_text(&mut self, node: NodeId) -> Option<crate::LeafText> {
+                (node == self.leaf).then(|| crate::LeafText {
+                    content: "nested text".to_string(),
+                    font_size: 14.0,
+                    weight: 400,
+                    line_height_px: None,
+                    spans: alloc::vec::Vec::new(),
+                    multiline: false,
+                })
+            }
+            fn measure(&mut self, _leaf: &crate::LeafText, available: Option<f32>) -> (f32, f32) {
+                self.calls += 1;
+                let w = available.unwrap_or(120.0).min(120.0);
+                (w, 20.0)
+            }
+        }
+
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Column,
+                size: Size {
+                    width: Dimension::length(240.0),
+                    height: Dimension::auto(),
+                },
+                ..Style::default()
+            },
+        );
+        let mut cur = root;
+        for depth in 0..10 {
+            let child = tree.create_node();
+            styles.insert(
+                child,
+                Style {
+                    display: Display::Flex,
+                    flex_direction: if depth % 2 == 0 {
+                        FlexDirection::Row
+                    } else {
+                        FlexDirection::Column
+                    },
+                    ..Style::default()
+                },
+            );
+            tree.insert_child(cur, child, InsertPos::Append).unwrap();
+            cur = child;
+        }
+        let leaf = tree.create_node();
+        tree.insert_child(cur, leaf, InsertPos::Append).unwrap();
+
+        let mut cache = LayoutCacheTable::new();
+        let mut bridge = CountingBridge { leaf, calls: 0 };
+        let viewport = Size {
+            width: 240.0,
+            height: 400.0,
+        };
+        crate::run_layout_with_text(
+            &tree,
+            root,
+            viewport,
+            &styles,
+            &mut cache,
+            Some(&mut bridge),
+            None,
+        )
+        .unwrap();
+
+        bridge.calls = 0;
+        let hits_before = cache.cache_hits();
+        crate::run_layout_with_text(
+            &tree,
+            root,
+            viewport,
+            &styles,
+            &mut cache,
+            Some(&mut bridge),
+            Some(&[leaf]),
+        )
+        .unwrap();
+
+        let hits_after = cache.cache_hits();
+        assert!(
+            bridge.calls <= 16,
+            "expected linear leaf measures via intra-pass cache, got {}",
+            bridge.calls
+        );
+        assert!(
+            hits_after > hits_before,
+            "expected intra-pass cache hits to increase ({hits_before} -> {hits_after})"
+        );
     }
 }

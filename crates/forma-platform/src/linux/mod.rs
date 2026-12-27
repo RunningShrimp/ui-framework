@@ -17,10 +17,12 @@ pub mod keymap;
     target_os = "linux",
     any(feature = "gtk", feature = "gtk-ffi", feature = "fbdev")
 ))]
-pub mod ffi;
+mod ffi;
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
 mod surface;
 
+#[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
+pub use ffi::{GtkWidget, window_handle_from_raw};
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
 pub use surface::{LinuxSurface, POLL_INTERVAL};
 
@@ -40,9 +42,11 @@ mod stub {
     use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueWindowHandle, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
-        ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
+        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+        WindowId, WindowSpec, capability_denied,
     };
+
+    use crate::OpaqueWindowHandle;
 
     const EXT: &str = "shell.linux";
     const REASON: &str = "Linux 后端需 target_os=linux 且启用 gtk feature";
@@ -131,13 +135,13 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{
-            OpaqueWindowHandle, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
-        };
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
+
+        use crate::OpaqueWindowHandle;
 
         let mut s = crate::linux::LinuxSurface::new();
         assert!(s.capabilities().is_empty());
-        let handle = OpaqueWindowHandle::from_addr(0x1000).unwrap();
+        let handle = OpaqueWindowHandle::from_raw_addr(0x1000).unwrap();
         assert!(matches!(
             s.attach_window(handle),
             Err(FormaError::CapabilityDenied { .. })

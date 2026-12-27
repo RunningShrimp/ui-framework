@@ -4,12 +4,9 @@
 //! - [`PlatformCapabilities`]: 显式能力位,禁止未实现能力假返回 `Ok(())`;
 //! - [`PlatformEvent`] / [`AppHandler`] / [`AppRunner`]: 控制权反转接口,
 //!   由应用层持有 `FrameEngine` 与前端,响应宿主事件回调;
-//! - [`BaseWindowTable<H>`][]: 平台壳层共用的窗口状态表;
-//! - [`OpaqueWindowHandle`] / [`OpaqueLayerHandle`] / [`OpaqueInputQueueHandle`] /
-//!   [`OpaqueBufferHandle`]: 安全不透明句柄,避免在公有安全 `pub fn` 暴露裸指针。
+//! - [`BaseWindowTable<H>`][]: 平台壳层共用的窗口状态表。
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 
 use forma_kernel::{FormaError, Key};
 use forma_layout::Size;
@@ -467,92 +464,6 @@ impl<H> BaseWindowTable<H> {
     }
 }
 
-/// 安全的非空不透明原生窗口句柄(替代公有安全 API 中的裸 `*mut c_void`)。
-///
-/// 平台后端的 `ffi.rs` 可提供 `unsafe fn from_raw(ptr)` 完成与原生指针的转换。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OpaqueWindowHandle(NonZeroUsize);
-
-impl OpaqueWindowHandle {
-    /// 从非零地址构造不透明窗口句柄(0 返回 `None`)。
-    #[must_use]
-    pub const fn from_addr(addr: usize) -> Option<Self> {
-        match NonZeroUsize::new(addr) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    /// 获取底层非零地址(仅供平台 `ffi.rs` 还原原生指针)。
-    #[must_use]
-    pub const fn addr(self) -> usize {
-        self.0.get()
-    }
-}
-
-/// 安全的非空不透明原生层句柄(如 `CALayer`)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OpaqueLayerHandle(NonZeroUsize);
-
-impl OpaqueLayerHandle {
-    /// 从非零地址构造不透明层句柄(0 返回 `None`)。
-    #[must_use]
-    pub const fn from_addr(addr: usize) -> Option<Self> {
-        match NonZeroUsize::new(addr) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    /// 获取底层非零地址(仅供平台 `ffi.rs` 还原原生指针)。
-    #[must_use]
-    pub const fn addr(self) -> usize {
-        self.0.get()
-    }
-}
-
-/// 安全的非空不透明原生输入队列句柄(如 `AInputQueue`)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OpaqueInputQueueHandle(NonZeroUsize);
-
-impl OpaqueInputQueueHandle {
-    /// 从非零地址构造不透明输入队列句柄(0 返回 `None`)。
-    #[must_use]
-    pub const fn from_addr(addr: usize) -> Option<Self> {
-        match NonZeroUsize::new(addr) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    /// 获取底层非零地址(仅供平台 `ffi.rs` 还原原生指针)。
-    #[must_use]
-    pub const fn addr(self) -> usize {
-        self.0.get()
-    }
-}
-
-/// 安全的非空不透明原生帧缓冲句柄(如 `CVPixelBuffer`)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OpaqueBufferHandle(NonZeroUsize);
-
-impl OpaqueBufferHandle {
-    /// 从非零地址构造不透明缓冲句柄(0 返回 `None`)。
-    #[must_use]
-    pub const fn from_addr(addr: usize) -> Option<Self> {
-        match NonZeroUsize::new(addr) {
-            Some(nz) => Some(Self(nz)),
-            None => None,
-        }
-    }
-
-    /// 获取底层非零地址(仅供平台 `ffi.rs` 还原原生指针)。
-    #[must_use]
-    pub const fn addr(self) -> usize {
-        self.0.get()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
@@ -617,18 +528,6 @@ mod tests {
         assert!(exited);
         assert_eq!(runner.handler().redraws, vec![WindowId(1)]);
         assert_eq!(runner.handler().events.len(), 3);
-    }
-
-    #[test]
-    fn opaque_handles_reject_zero_address() {
-        assert!(OpaqueWindowHandle::from_addr(0).is_none());
-        assert!(OpaqueLayerHandle::from_addr(0).is_none());
-        assert!(OpaqueInputQueueHandle::from_addr(0).is_none());
-        assert!(OpaqueBufferHandle::from_addr(0).is_none());
-        assert_eq!(
-            OpaqueWindowHandle::from_addr(0x1000).unwrap().addr(),
-            0x1000
-        );
     }
 
     #[test]

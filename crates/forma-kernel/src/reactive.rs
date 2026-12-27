@@ -18,7 +18,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::rc::Rc;
+use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::cell::{Cell, RefCell};
@@ -1031,7 +1031,7 @@ impl Owner {
             return Ok(());
         }
         self.core.disposed.set(true);
-        let children: Vec<Rc<OwnerCell>> = self.core.children.borrow().clone();
+        let children: Vec<Rc<OwnerCell>> = self.core.children.borrow_mut().drain(..).collect();
         let mut first_err: Option<FormaError> = None;
         for child in children {
             if let Err(err) = (Owner { core: child }).dispose()
@@ -1059,6 +1059,11 @@ impl Owner {
             Err(FormaError::Disposed)
         };
         self.core.env_slots.borrow_mut().clear();
+        if let Some(parent) = self.core.parent.as_ref().and_then(Weak::upgrade)
+            && let Ok(mut siblings) = parent.children.try_borrow_mut()
+        {
+            siblings.retain(|c| !Rc::ptr_eq(c, &self.core));
+        }
         first_err.map_or(result, Err)
     }
 }
@@ -1564,5 +1569,32 @@ mod tests {
         );
         g.set_write_guard(None);
         assert_eq!(g.check_write_guard(), Ok(()));
+    }
+
+    #[test]
+    fn owner_dispose_releases_child_from_parent_without_leaking() {
+        let g = ReactiveGraph::new();
+        let root = g.owner();
+        let child = root.child().unwrap();
+        let grandchild = child.child().unwrap();
+        let weak_child = Rc::downgrade(&child.core);
+        let weak_grandchild = Rc::downgrade(&grandchild.core);
+        assert_eq!(root.core.children.borrow().len(), 1);
+
+        child.dispose().unwrap();
+        assert!(child.is_disposed());
+        assert!(grandchild.is_disposed());
+        drop(grandchild);
+        drop(child);
+
+        assert!(
+            weak_grandchild.upgrade().is_none(),
+            "grandchild OwnerCell must drop immediately on child dispose"
+        );
+        assert!(
+            weak_child.upgrade().is_none(),
+            "child OwnerCell must drop immediately without leaking on root"
+        );
+        assert!(root.core.children.borrow().is_empty());
     }
 }

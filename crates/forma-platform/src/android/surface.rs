@@ -12,9 +12,11 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, OpaqueInputQueueHandle, OpaqueWindowHandle, PlatformCapabilities,
-    PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+    BaseWindowTable, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
+    Surface, WindowId, WindowSpec,
 };
+
+use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
 use crate::android::damage::rows_for_damage;
 use crate::android::ffi;

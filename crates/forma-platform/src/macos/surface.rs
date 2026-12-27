@@ -33,7 +33,13 @@ use objc2_quartz_core::CAMetalLayer;
 use crate::macos::ffi;
 
 /// 一个 Cocoa 窗口的内部状态(测试与诊断可读;字段修改仍走安全方法)。
+///
+/// 字段声明顺序具有安全性含义:Rust 按自上而下顺序 `Drop`,故 `gpu_backend` 必须排在
+/// `gpu_layer`/`view`/`container`/`window` 之前,避免先释放 `CAMetalLayer` 导致悬垂 UAF。
 pub struct MacWindow {
+    /// GPU 窗口后端(M5d §3;须最先析构以保证 `gpu_layer` 寿命覆盖 `wgpu::Surface`)。
+    #[cfg(feature = "gpu")]
+    pub gpu_backend: Option<forma_render::GpuWindowBackend>,
     /// 原生窗口。
     pub window: Retained<NSWindow>,
     /// 内容容器(效果视图与图像视图的父视图)。
@@ -44,9 +50,6 @@ pub struct MacWindow {
     pub effect: Option<Retained<NSVisualEffectView>>,
     /// GPU 金属层(M5b §5;`FORMA_GPU=1` 时挂接)。
     pub gpu_layer: Option<Retained<CAMetalLayer>>,
-    /// GPU 窗口后端(M5d §3;attach 成功后缓存,失败恒 `None` 走 CPU 回退)。
-    #[cfg(feature = "gpu")]
-    pub gpu_backend: Option<forma_render::GpuWindowBackend>,
     /// 逻辑宽。
     pub width: f32,
     /// 逻辑高。
@@ -423,6 +426,11 @@ impl MacSurface {
             }
             let id = WindowId(*raw);
             if !ffi::window_visible(&window.window) {
+                // 先释放 GPU surface,避免外部关窗后残留 swapchain。
+                #[cfg(feature = "gpu")]
+                {
+                    window.gpu_backend = None;
+                }
                 window.open = false;
                 window.focused = false;
                 if self.active == Some(id) {
@@ -484,17 +492,16 @@ impl MacSurface {
         #[cfg(feature = "gpu")]
         if window.gpu_layer.is_some() {
             if window.gpu_backend.is_none() {
-                let source = forma_render::GpuSurfaceSource {
-                    calayer_ptr: ffi::layer_ptr(window.gpu_layer.as_ref().ok_or_else(|| {
-                        FormaError::InvalidOperation {
+                let layer =
+                    window
+                        .gpu_layer
+                        .as_ref()
+                        .ok_or_else(|| FormaError::InvalidOperation {
                             reason: String::from("GPU 分派竞态:金属层已撤下"),
-                        }
-                    })?),
-                };
+                        })?;
                 let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
                 let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
-                window.gpu_backend =
-                    forma_render::GpuWindowBackend::attach(source, width, height).ok();
+                window.gpu_backend = ffi::attach_gpu_window(layer, width, height).ok();
             }
             let damage = window.pending_damage.take();
             if let Some(backend) = window.gpu_backend.as_mut() {
@@ -559,6 +566,11 @@ impl Surface for MacSurface {
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         if let Some(window) = self.windows.get_mut(&id.0) {
             if window.open {
+                // 先释放 GPU surface,再关闭持有 CAMetalLayer 的原生窗口。
+                #[cfg(feature = "gpu")]
+                {
+                    window.gpu_backend = None;
+                }
                 ffi::window_close(&window.window);
                 window.open = false;
                 window.focused = false;
@@ -665,20 +677,16 @@ impl PresentTarget for MacSurface {
                             reason: String::from("window has no active CAMetalLayer"),
                         })?;
                     if target.gpu_backend.is_none() {
-                        let source = forma_render::GpuSurfaceSource {
-                            calayer_ptr: ffi::layer_ptr(target.gpu_layer.as_ref().ok_or_else(
-                                || FormaError::InvalidOperation {
-                                    reason: String::from("GPU 分派竞态:金属层已撤下"),
-                                },
-                            )?),
-                        };
+                        let layer = target.gpu_layer.as_ref().ok_or_else(|| {
+                            FormaError::InvalidOperation {
+                                reason: String::from("GPU 分派竞态:金属层已撤下"),
+                            }
+                        })?;
                         let width =
                             (target.width.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
                         let height =
                             (target.height.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
-                        target.gpu_backend = Some(forma_render::GpuWindowBackend::attach(
-                            source, width, height,
-                        )?);
+                        target.gpu_backend = Some(ffi::attach_gpu_window(layer, width, height)?);
                     }
                     let result = if let Some(backend) = target.gpu_backend.as_mut() {
                         if damage.is_empty() {

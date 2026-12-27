@@ -5469,3 +5469,127 @@ fn resolve_gesture_target_respects_interactive_children_and_overlay_boundary() {
         Some(overlay_body)
     );
 }
+
+#[test]
+fn tick_panic_releases_frame_and_write_guards() {
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+    let graph = ReactiveGraph::new();
+    let owner = graph.owner();
+    let sig = owner.signal(0u32).unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let root = engine.create_node();
+    engine.set_style(root, fixed_style(100.0, 40.0)).unwrap();
+    let panic_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = std::sync::Arc::clone(&panic_once);
+    engine.set_custom_paint_v2(
+        root,
+        Some(crate::CustomPaint::Dynamic(std::sync::Arc::new(
+            move |_rect, _tokens| {
+                if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    panic!("simulated dynamic paint panic");
+                }
+                Vec::new()
+            },
+        ))),
+    );
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = engine.tick(&graph, root);
+    }));
+    assert!(caught.is_err(), "panic should propagate to caller");
+
+    assert!(
+        sig.set(1).is_ok(),
+        "write guard must be cleared even when tick panics"
+    );
+    assert!(
+        engine.tick(&graph, root).is_ok(),
+        "scheduler frame guard must be released so subsequent ticks succeed"
+    );
+}
+
+#[test]
+fn tree_mutation_methods_are_blocked_during_layout_phase() {
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let root = engine.create_node();
+    let child = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+
+    engine.begin_frame_guard().unwrap();
+    engine
+        .advance_phase_guard(FramePhase::ReactiveFlush)
+        .unwrap();
+    engine
+        .advance_phase_guard(FramePhase::TreeAdaptiveResolve)
+        .unwrap();
+    engine
+        .advance_phase_guard(FramePhase::LayoutTextCoPass)
+        .unwrap();
+
+    assert!(matches!(
+        engine.insert_child(root, child, InsertPos::Append),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.detach_node(child),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.unmount_subtree(child),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.set_style(child, fixed_style(10.0, 10.0)),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.set_style_mut(child, |s| s.size.width = Dimension::length(12.0)),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.register_ax(child, Role::Button, "x"),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.unregister_ax(child),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.set_ax_name(child, "y"),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.set_ax_states(child, AxStates::SELECTED),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+    assert!(matches!(
+        engine.set_ax_relation(child, AxRelation::ErrorMessage, Some(root)),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    ));
+
+    engine.end_frame_guard();
+    assert!(engine.set_style(child, fixed_style(10.0, 10.0)).is_ok());
+    assert!(engine.register_ax(child, Role::Button, "x").is_ok());
+    assert!(engine.detach_node(child).is_ok());
+    assert!(engine.insert_child(root, child, InsertPos::Append).is_ok());
+    assert!(engine.unmount_subtree(child).is_ok());
+}

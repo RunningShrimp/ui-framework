@@ -12,10 +12,12 @@
 pub mod keymap;
 
 #[cfg(target_os = "ios")]
-pub mod ffi;
+mod ffi;
 #[cfg(target_os = "ios")]
 mod surface;
 
+#[cfg(target_os = "ios")]
+pub use ffi::layer_handle_from_raw;
 #[cfg(target_os = "ios")]
 pub use surface::{IosSurface, POLL_INTERVAL};
 
@@ -32,9 +34,11 @@ mod stub {
     use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueBufferHandle, OpaqueLayerHandle, PlatformCapabilities, PresentFrame, PresentOutcome,
-        PresentTarget, ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
+        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+        WindowId, WindowSpec, capability_denied,
     };
+
+    use crate::{OpaqueBufferHandle, OpaqueLayerHandle};
 
     const EXT: &str = "shell.ios";
     const REASON: &str = "iOS 后端仅支持 target_os=ios(+Xcode 工程)";
@@ -129,13 +133,13 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{
-            OpaqueLayerHandle, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
-        };
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
+
+        use crate::OpaqueLayerHandle;
 
         let mut s = crate::ios::IosSurface::new();
         assert!(s.capabilities().is_empty());
-        let layer = OpaqueLayerHandle::from_addr(0x1000).unwrap();
+        let layer = OpaqueLayerHandle::from_raw_addr(0x1000).unwrap();
         assert!(matches!(
             s.attach_layer(layer),
             Err(FormaError::CapabilityDenied { .. })

@@ -1,0 +1,70 @@
+# FormaUI
+
+FormaUI is a Rust microkernel cross-platform UI framework with dual isomorphic frontends (`Forma-Rust` and `Forma-TS`), headless `vello_cpu` verification, and native MCP/AX tooling.
+
+- **Rust**: Edition 2024, MSRV `1.92` (CI uses `1.99`)
+- **Architecture**: L0–L4 DAG ([ADR-018](docs/adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)) and ergonomic v2 design ([ADR-024](docs/adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md))
+- **Safety defaults**: workspace-wide `unsafe_code = deny` (isolated FFI boundaries only), `unwrap_used = deny`, `expect_used = deny`
+
+## Architecture (L0–L4)
+
+Core crates live under `crates/` with strict downward-only dependencies enforced by `forma-cli arch-lint`:
+
+| Layer | Crates | Responsibility |
+| --- | --- | --- |
+| **L0** | `forma-kernel` | Zero-dependency `no_std` microkernel: reactive DAG, retained node tree, dirty flags, environment keys, command registry, and error contracts (`FormaError`). |
+| **L1** | `forma-layout`, `forma-text`, `forma-render` | Independent engines depending only on `forma-kernel`: Taffy-based layout, text shaping/layout, and `vello_cpu` headless rendering (plus optional `gpu` feature via `wgpu`/`vello`). |
+| **L2** | `forma-design` | Semantic primitive catalog, DTCG tokens, `DlpRegistry`, headless behavior state machines, and form schemas (depends only on `forma-kernel`). |
+| **L3** | `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts` | Frame-loop orchestrator, unified cross-platform shell backends (`rlib`), `Forma-Rust` isomorphic DSL, and `Forma-TS` QuickJS-NG host runtime. |
+| **L4** | `forma-ax`, `forma-cli` | Embedded MCP/AX tool surface and developer CLI (`arch-lint`, `codegen-ir`, diagnostics, scaffolding). |
+
+Supporting directories outside `crates/`:
+
+- `bindings/`: UniFFI bindings (`forma-uniffi`) for multi-language hosts.
+- `examples/`: Demo and verification apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-demo-ts`, `forma-window-demo`).
+- `tests/`: E2E and dual-frontend parity suites (`tests/e2e`, `tests/parity`).
+- `recipes/`: Reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `crud-table`, `dashboard-kpi`, `master-detail`, `settings-shell`).
+
+See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants.
+
+## Platform Maturity
+
+FormaUI is **not** 8/8 GA. Current backend status:
+
+- **Most advanced**: macOS and Web (`wasm32-unknown-unknown`).
+- **Early / preview** (under active refactoring in the Wave R0–R4 roadmap): Win32, Linux (GTK4 / fbdev), Android, iOS, and HarmonyOS.
+
+Known gaps not yet implemented across desktop and embedded backends include clipboard integration, VSync frame pacing, a native Wayland backend, and real DRM/KMS `ioctl` rendering.
+
+## Quickstart
+
+```bash
+# Run workspace tests
+cargo test --workspace
+
+# Verify no_std microkernel build
+cargo build -p forma-kernel --no-default-features
+
+# Check optional GPU render backend (wgpu / vello)
+cargo check -p forma-render --features gpu
+
+# Build unified platform crate for Web (wasm32)
+cargo build -p forma-platform --target wasm32-unknown-unknown
+
+# Check L0–L4 architecture, dependencies, and unsafe boundaries
+cargo run -q -p forma-cli -- arch-lint
+
+# Check Forma-TS FUIC v2 generated artifacts for drift
+cargo run -q -p forma-cli -- codegen-ir --check
+```
+
+For the full local CI gate, run `bash scripts/gate.sh` (supports `--with-wasm` and `--with-linux`).
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option (`MIT OR Apache-2.0`).

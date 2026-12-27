@@ -6,9 +6,11 @@ use forma_kernel::FormaError;
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, OpaqueBufferHandle, OpaqueLayerHandle, PlatformCapabilities, PresentFrame,
-    PresentOutcome, PresentTarget, ShellEvent, Surface, WindowId, WindowSpec,
+    BaseWindowTable, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
+    Surface, WindowId, WindowSpec,
 };
+
+use crate::{OpaqueBufferHandle, OpaqueLayerHandle};
 
 use crate::ios::ffi;
 use crate::ios::keymap::map_ios_key;

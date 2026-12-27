@@ -83,8 +83,7 @@ pub use motion::{
 pub use paint::{CustomPaint, CustomPaintFn};
 #[allow(deprecated)]
 pub use platform::{
-    AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, OpaqueBufferHandle,
-    OpaqueInputQueueHandle, OpaqueLayerHandle, OpaqueWindowHandle, PlatformCapabilities,
+    AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, PlatformCapabilities,
     PlatformEvent, PointerKind, WindowEntry, WindowEvent, capability_denied,
 };
 pub use present::{

@@ -131,13 +131,21 @@ pub fn run_arch_lint(workspace_root: &Path) -> Result<ArchLintReport, FormaError
     }
     let json =
         String::from_utf8(out.stdout).map_err(|e| err_op(format!("metadata not utf-8: {e}")))?;
-    lint_metadata_json(&json, workspace_root)
+    lint_metadata_json_inner(&json, workspace_root, true)
 }
 
 /// Validate synthetic or real `cargo metadata --format-version 1 --no-deps` JSON plus source scan.
 pub fn lint_metadata_json(
     metadata_json: &str,
     workspace_root: &Path,
+) -> Result<ArchLintReport, FormaError> {
+    lint_metadata_json_inner(metadata_json, workspace_root, false)
+}
+
+fn lint_metadata_json_inner(
+    metadata_json: &str,
+    workspace_root: &Path,
+    require_registry: bool,
 ) -> Result<ArchLintReport, FormaError> {
     let canon = workspace_root
         .canonicalize()
@@ -159,6 +167,7 @@ pub fn lint_metadata_json(
     let mut violations = Vec::new();
     let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut core_names = BTreeSet::new();
+    let mut ws_names = BTreeSet::new();
     let mut outer_names: BTreeSet<String> = OUTER_MEMBERS.iter().map(|s| (*s).into()).collect();
     let mut ws_pkgs = Vec::new();
     for pkg in packages {
@@ -167,6 +176,7 @@ pub fn lint_metadata_json(
             continue;
         }
         let name = pkg.get("name").and_then(Value::as_str).unwrap_or_default();
+        ws_names.insert(name.to_owned());
         let mp = Path::new(
             pkg.get("manifest_path")
                 .and_then(Value::as_str)
@@ -188,8 +198,58 @@ pub fn lint_metadata_json(
         ws_pkgs.push((name.to_owned(), rel, pkg));
     }
 
+    let registry_path = canon.join("docs/design/DEPENDENCY-REGISTRY.md");
+    let registered_deps = if registry_path.is_file() {
+        let md = std::fs::read_to_string(&registry_path)
+            .map_err(|e| err_op(format!("read {}: {e}", registry_path.display())))?;
+        Some(parse_dependency_registry(&md))
+    } else {
+        if require_registry {
+            push_v(
+                &mut violations,
+                "workspace",
+                "missing-dependency-registry",
+                "docs/design/DEPENDENCY-REGISTRY.md is missing".into(),
+                "docs/design/DEPENDENCY-REGISTRY.md",
+                0,
+            );
+        }
+        None
+    };
+
     let mut crates_checked = 0usize;
     for (name, rel, pkg) in &ws_pkgs {
+        if let Some(ref registered) = registered_deps
+            && (rel.starts_with("crates/")
+                || rel.starts_with("bindings/")
+                || rel.starts_with("examples/")
+                || rel.starts_with("tests/"))
+        {
+            for dep in pkg
+                .get("dependencies")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(real) = dep.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !ws_names.contains(real)
+                    && !registered.contains(&(name.clone(), real.to_owned()))
+                {
+                    push_v(
+                        &mut violations,
+                        name,
+                        "unregistered-external-dep",
+                        format!(
+                            "external dependency `{real}` of `{name}` is not registered in docs/design/DEPENDENCY-REGISTRY.md"
+                        ),
+                        rel,
+                        0,
+                    );
+                }
+            }
+        }
         if !rel.starts_with("crates/") {
             continue;
         }
@@ -360,6 +420,102 @@ fn is_ffi_raw_exempt(rel: &str) -> bool {
         || rel.starts_with("examples/android-e2e/src/")
 }
 
+struct PubItemState {
+    kind: &'static str,
+    start_line: usize,
+    buf: String,
+    brace_depth: usize,
+    saw_brace: bool,
+    flagged: bool,
+}
+
+/// Parse the Cargo dependency table (first table with `| crate |` header, ending at next `## `).
+fn parse_dependency_registry(md: &str) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    let mut in_cargo_table = false;
+    for line in md.lines() {
+        let t = line.trim();
+        if t.starts_with("## ") {
+            if in_cargo_table {
+                break;
+            }
+            continue;
+        }
+        if !t.starts_with('|') || !t.ends_with('|') {
+            continue;
+        }
+        let cols: Vec<&str> = t.trim_matches('|').split('|').map(str::trim).collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        if !in_cargo_table {
+            if cols[0] == "crate" {
+                in_cargo_table = true;
+            }
+            continue;
+        }
+        if cols
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+        {
+            continue;
+        }
+        let deps = parse_dep_tokens(cols[0]);
+        let hosts = parse_host_tokens(cols[1]);
+        for host in &hosts {
+            for dep in &deps {
+                pairs.insert((host.clone(), dep.clone()));
+            }
+        }
+    }
+    pairs
+}
+
+fn parse_dep_tokens(col: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = col;
+    while let Some(open) = rest.find('`') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('`') else {
+            break;
+        };
+        let tok = after[..close].trim();
+        if !tok.is_empty() {
+            out.push(tok.to_owned());
+        }
+        rest = &after[close + 1..];
+    }
+    if out.is_empty() {
+        for tok in col.split('/').map(str::trim) {
+            if !tok.is_empty() {
+                out.push(tok.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_host_tokens(col: &str) -> Vec<String> {
+    // Drop parenthesized path annotations like `(`bindings/forma-uniffi`)` before splitting on `/`.
+    let mut cleaned = String::with_capacity(col.len());
+    let mut paren_depth = 0usize;
+    for ch in col.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            _ if paren_depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    cleaned
+        .replace('`', "")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>) {
     let crate_name = rel.split('/').nth(1).unwrap_or("workspace");
     let unsafe_ok = is_unsafe_exempt(rel);
@@ -371,6 +527,7 @@ fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>
     let (mut pending_test, mut test_depth, mut depth) = (false, None::<usize>, 0usize);
     let mut extern_depth: Option<usize> = None;
     let mut pub_fn: Option<(usize, String)> = None;
+    let mut pub_item: Option<PubItemState> = None;
 
     for (idx, line) in stripped.lines().enumerate() {
         let (ln, t) = (idx + 1, line.trim());
@@ -379,6 +536,16 @@ fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>
         }
         let in_extern = extern_depth.is_some();
         if test_depth.is_none() {
+            if rel.starts_with("crates/") && is_pub_ffi_mod(t) {
+                push_v(
+                    violations,
+                    crate_name,
+                    "pub-ffi-module",
+                    "pub mod ffi exposes internal FFI module outside crate boundary".into(),
+                    rel,
+                    ln,
+                );
+            }
             if pub_fn.is_none() && is_pub_fn_start(t) {
                 pub_fn = Some((ln, String::new()));
             }
@@ -387,7 +554,7 @@ fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>
                 buf.push_str(t);
                 if t.contains('{') || t.contains(';') {
                     let sig = buf.split('{').next().unwrap_or(buf.as_str());
-                    if sig.contains("*mut") || sig.contains("*const") {
+                    if contains_raw_ptr(sig) {
                         let allowed = ffi_raw_ok && (in_extern || is_pub_fn_unsafe(sig));
                         if !allowed {
                             push_v(
@@ -405,6 +572,59 @@ fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>
                         }
                     }
                     pub_fn = None;
+                }
+            } else if !ffi_raw_ok {
+                if pub_item.is_none()
+                    && let Some(kind) = pub_raw_item_kind(t)
+                {
+                    pub_item = Some(PubItemState {
+                        kind,
+                        start_line: ln,
+                        buf: String::new(),
+                        brace_depth: 0,
+                        saw_brace: false,
+                        flagged: false,
+                    });
+                }
+                if let Some(ref mut item) = pub_item {
+                    item.buf.push('\n');
+                    item.buf.push_str(t);
+                    if !item.flagged && raw_ptr_token(t) && contains_raw_ptr(&item.buf) {
+                        item.flagged = true;
+                        push_v(
+                            violations,
+                            crate_name,
+                            "pub-raw-pointer",
+                            format!("pub {} exposes raw pointer outside FFI module", item.kind),
+                            rel,
+                            item.start_line,
+                        );
+                    }
+                    let mut ended = false;
+                    for ch in t.chars() {
+                        match ch {
+                            '{' => {
+                                item.brace_depth += 1;
+                                item.saw_brace = true;
+                            }
+                            '}' => {
+                                item.brace_depth = item.brace_depth.saturating_sub(1);
+                                if matches!(item.kind, "struct" | "enum" | "union")
+                                    && item.saw_brace
+                                    && item.brace_depth == 0
+                                {
+                                    ended = true;
+                                }
+                            }
+                            ';' if item.brace_depth == 0 => {
+                                ended = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if ended {
+                        pub_item = None;
+                    }
                 }
             }
         }
@@ -429,6 +649,135 @@ fn scan_rust_source(rel: &str, source: &str, violations: &mut Vec<ArchViolation>
     }
 }
 
+fn skip_leading_attrs(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let Some(after_hash) = s.strip_prefix('#') else {
+            return s;
+        };
+        let after_hash = after_hash.trim_start();
+        if !after_hash.starts_with('[') {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut end = None;
+        for (idx, ch) in after_hash.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = end else {
+            return s;
+        };
+        s = &after_hash[next..];
+    }
+}
+
+fn strip_pub_vis(s: &str) -> Option<&str> {
+    let rest = skip_leading_attrs(s).strip_prefix("pub")?;
+    match rest.strip_prefix('(') {
+        Some(inner) => inner.find(')').map(|end| &inner[end + 1..]),
+        None => rest.starts_with(char::is_whitespace).then_some(rest),
+    }
+}
+
+fn is_pub_ffi_mod(t: &str) -> bool {
+    let Some(after_pub) = skip_leading_attrs(t).strip_prefix("pub") else {
+        return false;
+    };
+    // Only flag unrestricted `pub mod ffi` / `pub mod r#ffi`, not `pub(crate) mod ffi`.
+    if !after_pub.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let tokens: Vec<&str> = after_pub.split_whitespace().collect();
+    if tokens.first() != Some(&"mod") {
+        return false;
+    }
+    tokens.get(1).is_some_and(|raw| {
+        let name = raw.strip_prefix("r#").unwrap_or(raw);
+        name == "ffi" || name.starts_with("ffi;") || name.starts_with("ffi{")
+    })
+}
+
+fn pub_raw_item_kind(t: &str) -> Option<&'static str> {
+    let rest = strip_pub_vis(t)?;
+    let mut tokens = rest.split_whitespace();
+    match tokens.next()? {
+        "struct" => Some("struct"),
+        "enum" => Some("enum"),
+        "union" => Some("union"),
+        "type" => Some("type"),
+        "static" => Some("static"),
+        "const" => match tokens.next() {
+            Some("fn" | "unsafe" | "async" | "extern") | None => None,
+            Some(_) => Some("const"),
+        },
+        _ => None,
+    }
+}
+
+fn strip_phantom_data(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let needle = b"PhantomData";
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let word_start = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if word_start && bytes[i..].starts_with(needle) {
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'<') {
+                // Skip `PhantomData<...>` markers (including `fn(...) -> ...`) so !Send/!Sync markers pass.
+                let mut angle = 1usize;
+                j += 1;
+                while j < bytes.len() && angle > 0 {
+                    match bytes[j] {
+                        b'<' => angle += 1,
+                        b'>' if bytes[j - 1] != b'-' => angle -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn raw_ptr_token(s: &str) -> bool {
+    for kw in ["*mut", "*const"] {
+        let mut rest = s;
+        while let Some(pos) = rest.find(kw) {
+            let after = &rest[pos + kw.len()..];
+            let next = after.bytes().next();
+            if !next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
+fn contains_raw_ptr(s: &str) -> bool {
+    raw_ptr_token(&strip_phantom_data(s))
+}
+
 fn is_extern_block_open(t: &str) -> bool {
     let Some(before_brace) = t.strip_suffix('{') else {
         return false;
@@ -438,15 +787,8 @@ fn is_extern_block_open(t: &str) -> bool {
 }
 
 fn is_pub_fn_unsafe(sig: &str) -> bool {
-    let Some(rest) = sig.trim().strip_prefix("pub") else {
+    let Some(rest) = strip_pub_vis(sig) else {
         return false;
-    };
-    let rest = match rest.strip_prefix('(') {
-        Some(inner) => match inner.find(')') {
-            Some(end) => &inner[end + 1..],
-            None => return false,
-        },
-        None => rest,
     };
     for tok in rest.split_whitespace() {
         match tok {
@@ -460,20 +802,8 @@ fn is_pub_fn_unsafe(sig: &str) -> bool {
 }
 
 fn is_pub_fn_start(t: &str) -> bool {
-    let Some(rest) = t.strip_prefix("pub") else {
+    let Some(rest) = strip_pub_vis(t) else {
         return false;
-    };
-    let rest = match rest.strip_prefix('(') {
-        Some(inner) => match inner.find(')') {
-            Some(end) => &inner[end + 1..],
-            None => return false,
-        },
-        None => {
-            if !rest.starts_with(char::is_whitespace) {
-                return false;
-            }
-            rest
-        }
     };
     for tok in rest.split_whitespace() {
         match tok {
@@ -537,7 +867,7 @@ fn scan_unsafe_tokens(
                         bracket -= 1;
                         j += 1;
                     } else if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                        if read_ident(b, &mut j) == b"allow" {
+                        if matches!(read_ident(b, &mut j), b"allow" | b"expect") {
                             let (mut k, mut k_line) = (j, j_line);
                             skip_ws(b, &mut k, &mut k_line);
                             if b.get(k) == Some(&b'(') {
@@ -574,7 +904,7 @@ fn scan_unsafe_tokens(
                         violations,
                         crate_name,
                         "unsafe-forbidden",
-                        "allow(unsafe_code) outside ADR-008/ADR-011 exemption".into(),
+                        "allow/expect(unsafe_code) outside ADR-008/ADR-011 exemption".into(),
                         rel,
                         attr_line,
                     );
@@ -1035,6 +1365,208 @@ mod tests {
                 .count(),
             4,
             "expected extern/const-unsafe/async/pub(crate) raw ptrs: {rules:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_expect_unsafe_code() {
+        let root = temp_dir("expect-unsafe");
+        let src_dir = root.join("crates/forma-design/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            "#[expect(unsafe_code)]\npub fn f() {}\n",
+        )
+        .unwrap();
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        assert_eq!(report.violations.len(), 1, "{:#?}", report.violations);
+        assert_eq!(report.violations[0].rule, "unsafe-forbidden");
+        assert!(
+            report.violations[0]
+                .detail
+                .contains("allow/expect(unsafe_code)")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_pub_mod_ffi_under_crates() {
+        let root = temp_dir("pub-mod-ffi");
+        let plat_dir = root.join("crates/forma-platform/src/linux");
+        std::fs::create_dir_all(&plat_dir).unwrap();
+        std::fs::write(
+            plat_dir.join("mod.rs"),
+            concat!(
+                "pub mod ffi;\n",
+                "pub(crate) mod ffi;\n",
+                "mod ffi;\n",
+                "// pub mod ffi;\n",
+            ),
+        )
+        .unwrap();
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let hits: Vec<(&str, usize)> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == "pub-ffi-module")
+            .map(|v| (v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(hits, vec![("crates/forma-platform/src/linux/mod.rs", 1)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_attr_prefixed_fn_and_pub_struct_raw_pointer() {
+        let root = temp_dir("attr-struct-rawptr");
+        let src_dir = root.join("crates/forma-design/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            concat!(
+                "#[inline] pub fn bad(p: *mut u8) { let _ = p; }\n",
+                "pub struct S {\n",
+                "    pub p: *const u8,\n",
+                "}\n",
+                "pub type RawAlias = *const u8;\n",
+                "pub static RAW_S: *const u8 = core::ptr::null();\n",
+                "pub const RAW_C: *mut u8 = core::ptr::null_mut();\n",
+            ),
+        )
+        .unwrap();
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let lines: Vec<usize> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == "pub-raw-pointer")
+            .map(|v| v.line)
+            .collect();
+        assert_eq!(lines, vec![1, 2, 5, 6, 7], "{:#?}", report.violations);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_unregistered_external_dep_on_outer_package() {
+        let root = temp_dir("dep-registry");
+        let reg_dir = root.join("docs/design");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(
+            reg_dir.join("DEPENDENCY-REGISTRY.md"),
+            concat!(
+                "| crate | 宿主 crate | 理由 |\n",
+                "| --- | --- | --- |\n",
+                "| `uniffi` | forma-uniffi (`bindings/forma-uniffi`) | bindings |\n",
+                "| `wgpu` / `vello` | forma-a / forma-b | gpu |\n",
+                "## 平台构建期依赖(非 Cargo,不进依赖图)\n",
+                "| 依赖 | 宿主 crate | 用途 |\n",
+                "| --- | --- | --- |\n",
+                "| `ndk-glue` | forma-uniffi | build |\n",
+            ),
+        )
+        .unwrap();
+        let meta = serde_json::json!({
+            "workspace_members": ["id-uniffi", "id-kernel"],
+            "packages": [
+                {
+                    "id": "id-kernel",
+                    "name": "forma-kernel",
+                    "manifest_path": root.join("crates/forma-kernel/Cargo.toml"),
+                    "dependencies": []
+                },
+                {
+                    "id": "id-uniffi",
+                    "name": "forma-uniffi",
+                    "manifest_path": root.join("bindings/forma-uniffi/Cargo.toml"),
+                    "dependencies": [
+                        { "name": "forma-kernel", "kind": null },
+                        { "name": "uniffi", "kind": null },
+                        { "name": "serde_json", "kind": null },
+                        { "name": "ndk-glue", "kind": null }
+                    ]
+                }
+            ]
+        });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let unreg: Vec<(&str, &str)> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == "unregistered-external-dep")
+            .map(|v| (v.crate_name.as_str(), v.detail.as_str()))
+            .collect();
+        assert_eq!(unreg.len(), 2, "{:#?}", report.violations);
+        assert!(unreg.iter().any(|(_, d)| d.contains("`serde_json`")));
+        assert!(unreg.iter().any(|(_, d)| d.contains("`ndk-glue`")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_flags_pub_enum_raw_ptr_and_allows_phantom_data() {
+        let root = temp_dir("enum-phantom");
+        let src_dir = root.join("crates/forma-design/src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            concat!(
+                "pub enum E {\n",
+                "    Raw(*mut u8),\n",
+                "}\n",
+                "pub union U { p: *const u8 }\n",
+                "pub struct Marker(std::marker::PhantomData<*const ()>);\n",
+                "pub struct MultiMarker(\n",
+                "    core::marker::PhantomData<\n",
+                "        *mut u8,\n",
+                "    >,\n",
+                ");\n",
+            ),
+        )
+        .unwrap();
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let lines: Vec<usize> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == "pub-raw-pointer")
+            .map(|v| v.line)
+            .collect();
+        assert_eq!(lines, vec![1, 4], "{:#?}", report.violations);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_rejects_raw_ident_pub_mod_ffi() {
+        let root = temp_dir("pub-mod-r-ffi");
+        let plat_dir = root.join("crates/forma-platform/src/linux");
+        std::fs::create_dir_all(&plat_dir).unwrap();
+        std::fs::write(
+            plat_dir.join("mod.rs"),
+            "pub mod r#ffi;\npub(crate) mod r#ffi;\n",
+        )
+        .unwrap();
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json(&meta.to_string(), &root).unwrap();
+        let hits: Vec<(&str, usize)> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == "pub-ffi-module")
+            .map(|v| (v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(hits, vec![("crates/forma-platform/src/linux/mod.rs", 1)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_flags_missing_dependency_registry_when_required() {
+        let root = temp_dir("missing-registry");
+        let meta = serde_json::json!({ "workspace_members": [], "packages": [] });
+        let report = lint_metadata_json_inner(&meta.to_string(), &root, true).unwrap();
+        assert_eq!(report.violations.len(), 1, "{:#?}", report.violations);
+        assert_eq!(report.violations[0].rule, "missing-dependency-registry");
+        assert_eq!(
+            report.violations[0].file,
+            "docs/design/DEPENDENCY-REGISTRY.md"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

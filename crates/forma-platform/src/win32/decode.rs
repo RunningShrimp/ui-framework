@@ -51,6 +51,13 @@ impl Utf16CharDecoder {
     }
 }
 
+/// 判断消息泵产出的事件是否应保留(`Close` 在窗口句柄移出表后仍须投递)。
+#[cfg(any(windows, test))]
+#[must_use]
+pub(crate) const fn should_keep_pumped_event(is_close: bool, window_live: bool) -> bool {
+    is_close || window_live
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -79,5 +86,13 @@ mod tests {
         // 孤立高代理项后跟 BMP 字符 -> 丢弃高代理并正常产出 BMP。
         assert_eq!(decoder.push(0xD83D), None);
         assert_eq!(decoder.push(u16::from(b'A')), Some('A'));
+    }
+
+    #[test]
+    fn pumped_close_event_survives_window_removal() {
+        assert!(should_keep_pumped_event(true, false));
+        assert!(should_keep_pumped_event(true, true));
+        assert!(should_keep_pumped_event(false, true));
+        assert!(!should_keep_pumped_event(false, false));
     }
 }

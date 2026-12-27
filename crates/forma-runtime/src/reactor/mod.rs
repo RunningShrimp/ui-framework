@@ -12,12 +12,11 @@ pub mod coalesce;
 pub mod timer;
 pub mod waiter;
 
-use std::collections::VecDeque;
-use std::sync::Arc;
-use std::time::Instant;
-
+use crate::engine::monotonic_now_ns;
 use crate::platform::PlatformEvent;
 use crate::surface::WindowId;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
 pub use coalesce::{CoalesceStats, EventCoalescer};
 pub use timer::{TimerHeap, TimerId};
@@ -251,7 +250,7 @@ impl<W: ReactorWaiter> Reactor<W> {
             .frame_budget_ns
             .saturating_sub(elapsed_in_frame_ns);
         let idle_budget_ns = remaining_frame_ns.min(self.config.idle_budget_ns);
-        let phase3_start = Instant::now();
+        let phase3_start_ns = monotonic_now_ns();
 
         while let Some(task) = self.microtasks.pop_front() {
             if remaining_frame_ns == 0 {
@@ -260,14 +259,14 @@ impl<W: ReactorWaiter> Reactor<W> {
             }
             task();
             stats.microtasks_ran += 1;
-            if phase3_start.elapsed().as_nanos() >= u128::from(remaining_frame_ns) {
+            if monotonic_now_ns().saturating_sub(phase3_start_ns) >= remaining_frame_ns {
                 break;
             }
         }
 
         while let Some(task) = self.idle_tasks.pop_front() {
             let within_budget = idle_budget_ns > 0
-                && phase3_start.elapsed().as_nanos() < u128::from(idle_budget_ns);
+                && monotonic_now_ns().saturating_sub(phase3_start_ns) < idle_budget_ns;
             if !within_budget {
                 self.idle_tasks.push_front(task);
                 break;
@@ -299,9 +298,9 @@ impl<W: ReactorWaiter> Reactor<W> {
                 (None, None) => None,
             }
         };
-        let wait_start = Instant::now();
+        let wait_start_ns = monotonic_now_ns();
         let _ = self.waiter.wait_for(timeout_ns);
-        stats.wait_ns = wait_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+        stats.wait_ns = monotonic_now_ns().saturating_sub(wait_start_ns);
 
         // 5. CheckFrame
         stats.last_phase = LoopPhase::CheckFrame;

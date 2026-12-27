@@ -54,6 +54,10 @@ jobs:
       - name: arch-lint
         run: cargo run -q -p forma-cli -- arch-lint
 
+      # Single-source-of-truth Forma-TS FUIC v2 drift check.
+      - name: codegen-ir --check
+        run: cargo run -q -p forma-cli -- codegen-ir --check
+
       # E6 G2: forma-kernel reproducible build (double-run hash match).
       - name: g2 reproducible build
         run: bash scripts/reproducible-build.sh forma-kernel
@@ -74,10 +78,15 @@ jobs:
           echo "forma-kernel LOC: $total / 15000"
           [ "$total" -le 15000 ]
 
-      # Linux/macOS 额外跑 no_std 与 wasm 门禁;Windows 无 wasm32 target,跳过。
+      # Linux/macOS 额外跑 no_std、GPU 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'
         run: cargo build -p forma-kernel --no-default-features
+
+      # wgpu/vello compile as pure Rust on Linux/macOS without X11 headers.
+      - name: gpu check (forma-render)
+        if: runner.os != 'Windows'
+        run: cargo check -p forma-render --features gpu
 
       - name: wasm32 web
         if: runner.os != 'Windows'

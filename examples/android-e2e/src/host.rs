@@ -17,11 +17,78 @@ use std::time::{Duration, Instant};
 
 use forma_design::{Platform, SafeAreaInsets};
 use forma_kernel::FormaError;
-use forma_platform::android::ffi;
 use forma_platform::android::keymap::map_android_key;
 use forma_platform::android::{
     AndroidSurface, LifecycleAction, POLL_INTERVAL, WindowLifecycleState,
 };
+
+/// Local Android NDK declarations needed by the E2E host (`forma-platform::android::ffi` is private).
+mod ndk {
+    use std::ffi::{c_int, c_void};
+
+    /// Opaque handle: `ANativeWindow`.
+    pub type ANativeWindow = c_void;
+    /// Opaque handle: `ALooper`.
+    pub type ALooper = c_void;
+    /// Opaque handle: `AInputQueue`.
+    pub type AInputQueue = c_void;
+    /// Opaque handle: `AInputEvent`.
+    pub type AInputEvent = c_void;
+
+    /// `LOOPER_ID_MAIN` (glue command poll source ident).
+    pub const LOOPER_ID_MAIN: c_int = 1;
+    /// `LOOPER_ID_INPUT` (glue input poll source ident).
+    pub const LOOPER_ID_INPUT: c_int = 2;
+    /// `AINPUT_EVENT_TYPE_KEY`.
+    pub const AINPUT_EVENT_TYPE_KEY: c_int = 1;
+    /// `AINPUT_EVENT_TYPE_MOTION`.
+    pub const AINPUT_EVENT_TYPE_MOTION: c_int = 2;
+    /// `AMOTION_EVENT_ACTION_MASK`.
+    pub const AMOTION_EVENT_ACTION_MASK: c_int = 0xFF;
+    /// `AMOTION_EVENT_ACTION_DOWN`.
+    pub const AMOTION_EVENT_ACTION_DOWN: c_int = 0;
+    /// `AMOTION_EVENT_ACTION_UP`.
+    pub const AMOTION_EVENT_ACTION_UP: c_int = 1;
+    /// `AMOTION_EVENT_ACTION_MOVE`.
+    pub const AMOTION_EVENT_ACTION_MOVE: c_int = 2;
+    /// `AMOTION_EVENT_AXIS_X`.
+    pub const AMOTION_EVENT_AXIS_X: c_int = 0;
+    /// `AMOTION_EVENT_AXIS_Y`.
+    pub const AMOTION_EVENT_AXIS_Y: c_int = 1;
+    /// `AKEY_EVENT_ACTION_DOWN`.
+    pub const AKEY_EVENT_ACTION_DOWN: c_int = 0;
+
+    #[cfg_attr(target_os = "android", link(name = "android"))]
+    unsafe extern "C" {
+        /// Window pixel width.
+        pub fn ANativeWindow_getWidth(window: *const ANativeWindow) -> c_int;
+        /// Window pixel height.
+        pub fn ANativeWindow_getHeight(window: *const ANativeWindow) -> c_int;
+        /// Poll and dispatch all ready looper events.
+        pub fn ALooper_pollAll(
+            timeout_millis: c_int,
+            out_fd: *mut c_int,
+            out_events: *mut c_int,
+            out_data: *mut *mut c_void,
+        ) -> c_int;
+        /// Event type (KEY/MOTION).
+        pub fn AInputEvent_getType(event: *const AInputEvent) -> c_int;
+        /// Key action (DOWN/UP).
+        pub fn AKeyEvent_getAction(event: *const AInputEvent) -> c_int;
+        /// Key code.
+        pub fn AKeyEvent_getKeyCode(event: *const AInputEvent) -> c_int;
+        /// Key meta state (`AMETA_SHIFT_ON = 1`).
+        pub fn AKeyEvent_getMetaState(event: *const AInputEvent) -> c_int;
+        /// Motion action (masked with `AMOTION_EVENT_ACTION_MASK`).
+        pub fn AMotionEvent_getAction(event: *const AInputEvent) -> c_int;
+        /// Motion axis value (X/Y coordinates).
+        pub fn AMotionEvent_getAxisValue(
+            event: *const AInputEvent,
+            axis: c_int,
+            pointer_index: usize,
+        ) -> f32;
+    }
+}
 use forma_runtime::native::{NativeEvent, input_event};
 use forma_runtime::{EngineInput, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
@@ -89,7 +156,7 @@ struct AndroidApp {
     /// Lifecycle command callback.
     on_app_cmd: Option<unsafe extern "C" fn(*mut AndroidApp, c_int)>,
     /// Input event callback (returns 1 if handled).
-    on_input_event: Option<unsafe extern "C" fn(*mut AndroidApp, *const ffi::AInputEvent) -> c_int>,
+    on_input_event: Option<unsafe extern "C" fn(*mut AndroidApp, *const ndk::AInputEvent) -> c_int>,
     /// `ANativeActivity*` (used for finish).
     activity: *mut c_void,
     /// `AConfiguration*` (unused).
@@ -99,11 +166,11 @@ struct AndroidApp {
     /// Saved state size.
     saved_state_size: usize,
     /// Glue thread looper.
-    looper: *mut ffi::ALooper,
+    looper: *mut ndk::ALooper,
     /// Input queue managed by glue.
-    input_queue: *mut ffi::AInputQueue,
+    input_queue: *mut ndk::AInputQueue,
     /// Current `ANativeWindow*`.
-    window: *mut ffi::ANativeWindow,
+    window: *mut ndk::ANativeWindow,
     /// Content rect.
     content_rect: ARect,
     /// Activity state.
@@ -137,7 +204,7 @@ unsafe extern "C" {
 }
 
 /// Current window handle (set on `INIT_WINDOW`, cleared on `TERM_WINDOW`).
-static HOST_WINDOW: AtomicPtr<ffi::ANativeWindow> = AtomicPtr::new(ptr::null_mut());
+static HOST_WINDOW: AtomicPtr<ndk::ANativeWindow> = AtomicPtr::new(ptr::null_mut());
 /// `ANativeActivity*` pointer for graceful finish.
 static HOST_ACTIVITY: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 /// Exit flag set on `APP_CMD_DESTROY`.
@@ -275,7 +342,7 @@ unsafe fn run_host(app: *mut AndroidApp) -> Result<(), FormaError> {
             break;
         }
         let raw_window = HOST_WINDOW.load(Ordering::Acquire);
-        let handle = unsafe { ffi::window_handle_from_raw(raw_window) };
+        let handle = unsafe { forma_platform::android::window_handle_from_raw(raw_window.cast()) };
         let action = match handle {
             Some(_) => lifecycle.on_init_window(handle),
             None => lifecycle.on_term_window(),
@@ -353,9 +420,9 @@ unsafe fn run_host(app: *mut AndroidApp) -> Result<(), FormaError> {
 }
 
 /// Open `AndroidSurface`, construct mobile `WorkbenchApp`, present first frame, log coords.
-fn boot(window: *mut ffi::ANativeWindow) -> Result<HostState, FormaError> {
-    let display_width = unsafe { ffi::ANativeWindow_getWidth(window) }.max(1) as u32;
-    let display_height = unsafe { ffi::ANativeWindow_getHeight(window) }.max(1) as u32;
+fn boot(window: *mut ndk::ANativeWindow) -> Result<HostState, FormaError> {
+    let display_width = unsafe { ndk::ANativeWindow_getWidth(window) }.max(1) as u32;
+    let display_height = unsafe { ndk::ANativeWindow_getHeight(window) }.max(1) as u32;
     let metrics = ViewportMetrics::from_display(display_width, display_height);
     DISPLAY_WIDTH.store(metrics.display_width, Ordering::Release);
     DISPLAY_HEIGHT.store(metrics.display_height, Ordering::Release);
@@ -367,11 +434,10 @@ fn boot(window: *mut ffi::ANativeWindow) -> Result<HostState, FormaError> {
     ));
 
     let mut surface = AndroidSurface::new();
-    let handle = unsafe { ffi::window_handle_from_raw(window) }.ok_or_else(|| {
-        FormaError::InvalidOperation {
+    let handle = unsafe { forma_platform::android::window_handle_from_raw(window.cast()) }
+        .ok_or_else(|| FormaError::InvalidOperation {
             reason: String::from("ANativeWindow handle is null"),
-        }
-    })?;
+        })?;
     surface.attach_window(handle)?;
     let window_id = surface.open(&WindowSpec::new(
         "FormaUI Workbench v2",
@@ -468,12 +534,12 @@ fn pump_looper() {
         let mut events: c_int = 0;
         let mut data: *mut c_void = ptr::null_mut();
         // SAFETY: out pointers are local stack slots; timeout 0 is non-blocking.
-        let ident = unsafe { ffi::ALooper_pollAll(0, &mut fd, &mut events, &mut data) };
+        let ident = unsafe { ndk::ALooper_pollAll(0, &mut fd, &mut events, &mut data) };
         if ident < 0 {
             break;
         }
         // Both MAIN and INPUT share the `AndroidPollSource` layout and must be pumped.
-        if (ident == ffi::LOOPER_ID_MAIN || ident == ffi::LOOPER_ID_INPUT) && !data.is_null() {
+        if (ident == ndk::LOOPER_ID_MAIN || ident == ndk::LOOPER_ID_INPUT) && !data.is_null() {
             let source = data.cast::<AndroidPollSource>();
             // SAFETY: `source` is allocated by glue and lives for the duration of `android_main`.
             unsafe {
@@ -512,29 +578,29 @@ unsafe extern "C" fn handle_cmd(app: *mut AndroidApp, cmd: c_int) {
 ///
 /// # Safety
 /// Called by glue's `process_input` with `event` valid for the call duration.
-unsafe extern "C" fn handle_input(_app: *mut AndroidApp, event: *const ffi::AInputEvent) -> c_int {
+unsafe extern "C" fn handle_input(_app: *mut AndroidApp, event: *const ndk::AInputEvent) -> c_int {
     if event.is_null() {
         return 0;
     }
     // SAFETY: `event` is non-null and read-only getters do not retain it.
     unsafe {
-        let event_type = ffi::AInputEvent_getType(event);
-        let native = if event_type == ffi::AINPUT_EVENT_TYPE_KEY {
-            if ffi::AKeyEvent_getAction(event) == ffi::AKEY_EVENT_ACTION_DOWN {
-                map_android_key(ffi::AKeyEvent_getKeyCode(event)).map(|key| {
+        let event_type = ndk::AInputEvent_getType(event);
+        let native = if event_type == ndk::AINPUT_EVENT_TYPE_KEY {
+            if ndk::AKeyEvent_getAction(event) == ndk::AKEY_EVENT_ACTION_DOWN {
+                map_android_key(ndk::AKeyEvent_getKeyCode(event)).map(|key| {
                     NativeEvent::KeyPressed {
                         id: WindowId(E2E_WINDOW_ID),
                         key,
-                        shift: ffi::AKeyEvent_getMetaState(event) & 1 != 0,
+                        shift: ndk::AKeyEvent_getMetaState(event) & 1 != 0,
                     }
                 })
             } else {
                 None
             }
-        } else if event_type == ffi::AINPUT_EVENT_TYPE_MOTION {
-            let action = ffi::AMotionEvent_getAction(event) & ffi::AMOTION_EVENT_ACTION_MASK;
-            let raw_x = ffi::AMotionEvent_getAxisValue(event, ffi::AMOTION_EVENT_AXIS_X, 0);
-            let raw_y = ffi::AMotionEvent_getAxisValue(event, ffi::AMOTION_EVENT_AXIS_Y, 0);
+        } else if event_type == ndk::AINPUT_EVENT_TYPE_MOTION {
+            let action = ndk::AMotionEvent_getAction(event) & ndk::AMOTION_EVENT_ACTION_MASK;
+            let raw_x = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_X, 0);
+            let raw_y = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_Y, 0);
             let dw = DISPLAY_WIDTH.load(Ordering::Acquire).max(1) as f32;
             let dh = DISPLAY_HEIGHT.load(Ordering::Acquire).max(1) as f32;
             let rw = RENDER_WIDTH.load(Ordering::Acquire).max(1) as f32;
@@ -542,7 +608,7 @@ unsafe extern "C" fn handle_input(_app: *mut AndroidApp, event: *const ffi::AInp
             let x = raw_x * (rw / dw);
             let y = raw_y * (rh / dh);
             match action {
-                ffi::AMOTION_EVENT_ACTION_DOWN => {
+                ndk::AMOTION_EVENT_ACTION_DOWN => {
                     e2e_log(&format!(
                         "e2e_motion down raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
                     ));
@@ -552,12 +618,12 @@ unsafe extern "C" fn handle_input(_app: *mut AndroidApp, event: *const ffi::AInp
                         y,
                     })
                 }
-                ffi::AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved {
+                ndk::AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved {
                     id: WindowId(E2E_WINDOW_ID),
                     x,
                     y,
                 }),
-                ffi::AMOTION_EVENT_ACTION_UP => {
+                ndk::AMOTION_EVENT_ACTION_UP => {
                     e2e_log(&format!(
                         "e2e_motion up raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
                     ));

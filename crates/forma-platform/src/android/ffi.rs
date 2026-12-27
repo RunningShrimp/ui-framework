@@ -10,8 +10,10 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 
 use forma_kernel::FormaError;
+use forma_runtime::WindowId;
 use forma_runtime::native::NativeEvent;
-use forma_runtime::{OpaqueInputQueueHandle, OpaqueWindowHandle, WindowId};
+
+use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
 /// 不透明句柄:`ANativeWindow`。
 pub type ANativeWindow = c_void;
@@ -95,7 +97,7 @@ impl LooperHandle {
 /// 调用方须保证非空指针指向有效的 `ANativeWindow` 并在挂接期间存活。
 #[must_use]
 pub unsafe fn window_handle_from_raw(ptr: *mut ANativeWindow) -> Option<OpaqueWindowHandle> {
-    OpaqueWindowHandle::from_addr(ptr as usize)
+    OpaqueWindowHandle::from_raw_addr(ptr as usize)
 }
 
 /// 从裸 `AInputQueue*` 构造安全不透明句柄(空指针返回 `None`)。
@@ -104,7 +106,7 @@ pub unsafe fn window_handle_from_raw(ptr: *mut ANativeWindow) -> Option<OpaqueWi
 /// 调用方须保证非空指针指向有效的 `AInputQueue` 并在挂接期间存活。
 #[must_use]
 pub unsafe fn input_queue_handle_from_raw(ptr: *mut AInputQueue) -> Option<OpaqueInputQueueHandle> {
-    OpaqueInputQueueHandle::from_addr(ptr as usize)
+    OpaqueInputQueueHandle::from_raw_addr(ptr as usize)
 }
 
 /// 设置窗口缓冲几何(RGBA_8888)。
@@ -143,6 +145,115 @@ pub(crate) fn drain_input_queue(
     }
 }
 
+/// 已校验的逐行 blit 跨距与区间。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlitSpan {
+    row_bytes: usize,
+    stride_bytes: usize,
+    copy_y0: usize,
+    copy_y1: usize,
+}
+
+/// 纯函数校验 Android blit 几何、stride 与源/目标缓冲容量,拒绝溢出与越界。
+fn checked_blit_span(
+    has_target: bool,
+    width: u32,
+    height: u32,
+    buffer_stride: i32,
+    buffer_height: i32,
+    dirty: ARect,
+    rgba_len: usize,
+) -> Result<BlitSpan, FormaError> {
+    if !has_target {
+        return Err(FormaError::InvalidOperation {
+            reason: "ANativeWindow_lock 返回空 bits 指针".to_owned(),
+        });
+    }
+    let width_usize = usize::try_from(width).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit width 溢出({width})"),
+    })?;
+    let height_usize = usize::try_from(height).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit height 溢出({height})"),
+    })?;
+    let row_bytes = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Android blit row_bytes 溢出".to_owned(),
+        })?;
+    let stride_px = usize::try_from(buffer_stride).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android 窗口缓冲 stride 非法({buffer_stride})"),
+    })?;
+    let stride_bytes = stride_px
+        .checked_mul(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "Android 窗口缓冲 stride_bytes 溢出".to_owned(),
+        })?;
+    if stride_bytes < row_bytes {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "Android 窗口缓冲 stride_bytes({stride_bytes}) < row_bytes({row_bytes})"
+            ),
+        });
+    }
+    let buf_height = usize::try_from(buffer_height).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android 窗口缓冲 height 非法({buffer_height})"),
+    })?;
+    let capacity =
+        stride_bytes
+            .checked_mul(buf_height)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Android 窗口缓冲容量计算溢出".to_owned(),
+            })?;
+    if capacity > isize::MAX as usize {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Android 窗口缓冲容量超出 isize::MAX({capacity})"),
+        });
+    }
+    let copy_y0 = usize::try_from(dirty.top.max(0))
+        .map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Android blit dirty_top 溢出({})", dirty.top),
+        })?
+        .min(height_usize);
+    let copy_y1 = usize::try_from(dirty.bottom.max(0))
+        .map_err(|_| FormaError::InvalidOperation {
+            reason: format!("Android blit dirty_bottom 溢出({})", dirty.bottom),
+        })?
+        .min(height_usize);
+    if copy_y1 < copy_y0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Android blit 行区间非法({copy_y0}..{copy_y1})"),
+        });
+    }
+    let required_bytes =
+        copy_y1
+            .checked_mul(stride_bytes)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Android 窗口缓冲 required_bytes 溢出".to_owned(),
+            })?;
+    if required_bytes > capacity {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Android 窗口缓冲容量不足({capacity} < {required_bytes})"),
+        });
+    }
+    let src_required =
+        copy_y1
+            .checked_mul(row_bytes)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Android blit 源缓冲长度计算溢出".to_owned(),
+            })?;
+    if src_required > rgba_len {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Android blit 源缓冲不足({rgba_len} < {src_required})"),
+        });
+    }
+    Ok(BlitSpan {
+        row_bytes,
+        stride_bytes,
+        copy_y0,
+        copy_y1,
+    })
+}
+
 /// 逐行把 RGBA 行缓冲写进窗口(`y0..y1`),传合法 `in_out_dirty` 并严格校验缓冲容量与 stride。
 pub(crate) fn blit_rows(
     window: OpaqueWindowHandle,
@@ -152,6 +263,17 @@ pub(crate) fn blit_rows(
     y0: u32,
     y1: u32,
 ) -> Result<(), FormaError> {
+    let clamped_y0 = y0.min(height);
+    let clamped_y1 = y1.min(height);
+    let right = i32::try_from(width).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit width 超出 i32 范围({width})"),
+    })?;
+    let top = i32::try_from(clamped_y0).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit y0 超出 i32 范围({clamped_y0})"),
+    })?;
+    let bottom = i32::try_from(clamped_y1).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit y1 超出 i32 范围({clamped_y1})"),
+    })?;
     let win = window.addr() as *mut ANativeWindow;
     let mut buffer = ANativeWindowBuffer {
         width: 0,
@@ -161,13 +283,11 @@ pub(crate) fn blit_rows(
         bits: ptr::null_mut(),
         reserved: [0; 6],
     };
-    let clamped_y0 = y0.min(height);
-    let clamped_y1 = y1.min(height);
     let mut dirty = ARect {
         left: 0,
-        top: clamped_y0 as i32,
-        right: width as i32,
-        bottom: clamped_y1 as i32,
+        top,
+        right,
+        bottom,
     };
     // SAFETY: `win` 有效,`buffer`/`dirty` 指向有效栈局部变量。
     let status = unsafe { ANativeWindow_lock(win, &mut buffer, &mut dirty) };
@@ -176,37 +296,69 @@ pub(crate) fn blit_rows(
             reason: format!("ANativeWindow_lock 失败({status})"),
         });
     }
-    let row_bytes = (width as usize).saturating_mul(4);
-    let stride_bytes = (buffer.stride.max(0) as usize).saturating_mul(4);
-    let capacity = stride_bytes.saturating_mul(buffer.height.max(0) as usize);
     let target = buffer.bits.cast::<u8>();
-    let copy_y0 = (dirty.top.max(0) as u32).min(height);
-    let copy_y1 = (dirty.bottom.max(0) as u32).min(height);
-    let required_bytes = (copy_y1 as usize).saturating_mul(stride_bytes);
-    if !target.is_null() && stride_bytes >= row_bytes && required_bytes <= capacity {
-        for y in copy_y0..copy_y1 {
-            let source_start = (y as usize).saturating_mul(row_bytes);
-            let source_end = source_start.saturating_add(row_bytes);
-            if source_end > rgba.len() {
-                break;
-            }
-            let destination = target.wrapping_add((y as usize).saturating_mul(stride_bytes));
-            // SAFETY: 已校验 `stride_bytes >= row_bytes` 与 `required_bytes <= capacity`。
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    rgba[source_start..source_end].as_ptr(),
-                    destination,
-                    row_bytes,
-                );
+    let mut blit_err = None;
+    match checked_blit_span(
+        !target.is_null(),
+        width,
+        height,
+        buffer.stride,
+        buffer.height,
+        dirty,
+        rgba.len(),
+    ) {
+        Ok(span) => {
+            for y in span.copy_y0..span.copy_y1 {
+                let (Some(source_start), Some(dst_offset)) = (
+                    y.checked_mul(span.row_bytes),
+                    y.checked_mul(span.stride_bytes),
+                ) else {
+                    blit_err = Some(FormaError::InvalidOperation {
+                        reason: "Android blit 行偏移溢出".to_owned(),
+                    });
+                    break;
+                };
+                let Some(source_end) = source_start.checked_add(span.row_bytes) else {
+                    blit_err = Some(FormaError::InvalidOperation {
+                        reason: "Android blit source_end 溢出".to_owned(),
+                    });
+                    break;
+                };
+                if source_end > rgba.len() {
+                    blit_err = Some(FormaError::InvalidOperation {
+                        reason: format!("Android blit 源缓冲越界({} < {source_end})", rgba.len()),
+                    });
+                    break;
+                }
+                // SAFETY: `checked_blit_span` 已校验目标指针非空、`stride_bytes >= row_bytes`
+                // 且 `copy_y1 * stride_bytes <= capacity`。
+                unsafe {
+                    let destination = target.add(dst_offset);
+                    std::ptr::copy_nonoverlapping(
+                        rgba[source_start..source_end].as_ptr(),
+                        destination,
+                        span.row_bytes,
+                    );
+                }
             }
         }
+        Err(err) => blit_err = Some(err),
     }
-    // SAFETY: 与 `ANativeWindow_lock` 成对调用。
+    // SAFETY: 与 `ANativeWindow_lock` 成对调用;即使校验失败也必须解锁归还缓冲。
     let status = unsafe { ANativeWindow_unlockAndPost(win) };
     if status != 0 {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("ANativeWindow_unlockAndPost 失败({status})"),
-        });
+        let unlock_reason = format!("ANativeWindow_unlockAndPost 失败({status})");
+        let reason = match blit_err {
+            Some(FormaError::InvalidOperation { reason }) => {
+                format!("{reason}; {unlock_reason}")
+            }
+            Some(other) => return Err(other),
+            None => unlock_reason,
+        };
+        return Err(FormaError::InvalidOperation { reason });
+    }
+    if let Some(err) = blit_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -273,6 +425,7 @@ pub const AMOTION_EVENT_AXIS_Y: c_int = 1;
 /// `AKEY_EVENT_ACTION_DOWN`。
 pub const AKEY_EVENT_ACTION_DOWN: c_int = 0;
 
+#[cfg_attr(target_os = "android", link(name = "android"))]
 unsafe extern "C" {
     /// 设置窗口缓冲几何(RGBA_8888)。
     pub fn ANativeWindow_setBuffersGeometry(
@@ -348,7 +501,8 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use super::ANativeWindowBuffer;
+    use super::{ANativeWindowBuffer, ARect, BlitSpan, checked_blit_span};
+    use forma_kernel::FormaError;
     use std::mem::{offset_of, size_of};
 
     #[test]
@@ -357,5 +511,56 @@ mod tests {
         assert_eq!(size_of::<ANativeWindowBuffer>(), 40 + pointer);
         assert_eq!(offset_of!(ANativeWindowBuffer, bits), 16);
         assert_eq!(offset_of!(ANativeWindowBuffer, reserved), 16 + pointer);
+    }
+
+    #[test]
+    fn checked_blit_span_rejects_null_overflow_and_undersized_buffers() {
+        let rect = |top, bottom| ARect {
+            left: 0,
+            top,
+            right: 4,
+            bottom,
+        };
+        assert!(matches!(
+            checked_blit_span(false, 4, 2, 4, 2, rect(0, 2), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, u32::MAX, 2, i32::MAX, 2, rect(0, 2), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 1, 1, i32::MAX, i32::MAX, rect(0, 1), 4),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 4, 2, 3, 2, rect(0, 2), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 4, 2, -1, 2, rect(0, 2), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 4, 4, 4, 2, rect(0, 4), 64),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 4, 2, 4, 2, rect(2, 1), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            checked_blit_span(true, 4, 2, 4, 2, rect(0, 2), 31),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            checked_blit_span(true, 4, 2, 8, 2, rect(0, 2), 32),
+            Ok(BlitSpan {
+                row_bytes: 16,
+                stride_bytes: 32,
+                copy_y0: 0,
+                copy_y1: 2,
+            })
+        );
     }
 }

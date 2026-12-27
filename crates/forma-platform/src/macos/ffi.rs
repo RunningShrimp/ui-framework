@@ -270,6 +270,22 @@ pub(crate) fn layer_ptr(layer: &CAMetalLayer) -> u64 {
     ptr.cast::<core::ffi::c_void>() as u64
 }
 
+/// 将 `MacWindow` 持有的 `CAMetalLayer` 安全挂接到 `GpuWindowBackend`。
+#[cfg(feature = "gpu")]
+pub(crate) fn attach_gpu_window(
+    layer: &Retained<CAMetalLayer>,
+    width: u16,
+    height: u16,
+) -> Result<forma_render::GpuWindowBackend, FormaError> {
+    let source = forma_render::GpuSurfaceSource {
+        calayer_ptr: layer_ptr(layer),
+    };
+    // SAFETY: `layer` 是 `MacWindow` 持有的存活 `Retained<CAMetalLayer>`;
+    // `MacWindow` 将 `gpu_backend` 声明在 `gpu_layer` 之前,且 `close()` 先清空 `gpu_backend`,
+    // 确保层寿命严格覆盖 `wgpu::Surface`。
+    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+}
+
 /// 取下一个事件(最多等待 `timeout_secs` 秒;超时返回 `None`)。
 pub(crate) fn next_event(app: &NSApplication, timeout_secs: f64) -> Option<Retained<NSEvent>> {
     let date = NSDate::dateWithTimeIntervalSinceNow(timeout_secs);

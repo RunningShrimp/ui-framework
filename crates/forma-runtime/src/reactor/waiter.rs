@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 /// [`ReactorWaiter::wait_for`] 的返回原因。
@@ -88,40 +89,56 @@ impl ReactorWaiter for CondvarWaiter {
             return WakeReason::Signaled;
         }
         let Some(ns) = timeout_ns else {
-            while !*guard {
-                guard = self
-                    .state
-                    .cond
-                    .wait(guard)
-                    .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(target_arch = "wasm32")]
+            {
+                drop(guard);
+                return WakeReason::Timeout;
             }
-            *guard = false;
-            return WakeReason::Signaled;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                while !*guard {
+                    guard = self
+                        .state
+                        .cond
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                *guard = false;
+                return WakeReason::Signaled;
+            }
         };
         if ns == 0 {
             return WakeReason::Timeout;
         }
-        let deadline = Instant::now().checked_add(Duration::from_nanos(ns));
-        loop {
-            let remaining = match deadline {
-                Some(dl) => dl.saturating_duration_since(Instant::now()),
-                None => Duration::from_secs(u64::MAX),
-            };
-            if remaining.is_zero() {
-                return WakeReason::Timeout;
-            }
-            let (next_guard, result) = self
-                .state
-                .cond
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            guard = next_guard;
-            if *guard {
-                *guard = false;
-                return WakeReason::Signaled;
-            }
-            if result.timed_out() {
-                return WakeReason::Timeout;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (guard, ns);
+            WakeReason::Timeout
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let deadline = Instant::now().checked_add(Duration::from_nanos(ns));
+            loop {
+                let remaining = match deadline {
+                    Some(dl) => dl.saturating_duration_since(Instant::now()),
+                    None => Duration::from_secs(u64::MAX),
+                };
+                if remaining.is_zero() {
+                    return WakeReason::Timeout;
+                }
+                let (next_guard, result) = self
+                    .state
+                    .cond
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                if *guard {
+                    *guard = false;
+                    return WakeReason::Signaled;
+                }
+                if result.timed_out() {
+                    return WakeReason::Timeout;
+                }
             }
         }
     }

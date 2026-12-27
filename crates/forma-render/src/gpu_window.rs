@@ -249,10 +249,23 @@ pub(crate) fn union_bbox(regions: &[(u32, u32, u32, u32)]) -> Option<(u32, u32, 
 impl GpuWindowBackend {
     /// 从平台层指针构造 surface 并完成一次 configure。
     ///
+    /// # Safety
+    /// 在 Apple 目标上,当 `source.calayer_ptr != 0` 时,调用方须保证该地址指向有效的
+    /// `CAMetalLayer`,且在返回的 `GpuWindowBackend` 存活期间持续有效(先 drop 后端再释放层)。
+    ///
     /// # Errors
-    /// 非 metal 目标指针无效 / adapter 或 device 请求失败 / renderer
-    /// 创建失败 / surface 能力不支持 Rgba8Unorm 时返回 `FormaError`。
-    pub fn attach(source: GpuSurfaceSource, width: u16, height: u16) -> Result<Self, FormaError> {
+    /// 非 metal 目标指针无效 / 尺寸为 0 / adapter 或 device 请求失败 / renderer
+    /// 创建失败 / surface 能力不支持 Rgba8Unorm 或无 alpha mode 时返回 `FormaError`。
+    pub unsafe fn attach(
+        source: GpuSurfaceSource,
+        width: u16,
+        height: u16,
+    ) -> Result<Self, FormaError> {
+        if width == 0 || height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("GPU surface size must be non-zero, got {width}x{height}"),
+            });
+        }
         // 非 metal 目标:窗口呈现未支持,如实 Err。提前分派,避免不可达分支
         // (Linux clippy 曾报 unreachable + unused,见 PHASE-7-RENDER-LADDER)。
         #[cfg(not(target_vendor = "apple"))]
@@ -315,13 +328,21 @@ impl GpuWindowBackend {
                 extension: String::from("render-gpu-window"),
                 reason: String::from("surface 不支持 Rgba8Unorm"),
             })?;
+        let alpha_mode =
+            caps.alpha_modes
+                .first()
+                .copied()
+                .ok_or_else(|| FormaError::CapabilityDenied {
+                    extension: String::from("render-gpu-window"),
+                    reason: String::from("surface 未报告任何 alpha_mode"),
+                })?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             format,
             width: u32::from(width),
             height: u32::from(height),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -985,7 +1006,10 @@ mod tests {
 
     #[test]
     fn m5_zero_layer_pointer_is_denied() {
-        let err = match GpuWindowBackend::attach(GpuSurfaceSource { calayer_ptr: 0 }, 32, 32) {
+        // SAFETY: `calayer_ptr == 0` 在创建 surface 前立即短路返回 `Err`。
+        let err = match unsafe {
+            GpuWindowBackend::attach(GpuSurfaceSource { calayer_ptr: 0 }, 32, 32)
+        } {
             Err(e) => e,
             Ok(_) => panic!("空指针必须拒绝"),
         };
@@ -998,6 +1022,19 @@ mod tests {
     }
 
     #[test]
+    fn m5_zero_surface_dimensions_are_rejected() {
+        // SAFETY: `width == 0` 与 `height == 0` 均在触碰 `calayer_ptr` 前返回 `Err`。
+        assert!(
+            unsafe { GpuWindowBackend::attach(GpuSurfaceSource { calayer_ptr: 0 }, 0, 32) }
+                .is_err()
+        );
+        assert!(
+            unsafe { GpuWindowBackend::attach(GpuSurfaceSource { calayer_ptr: 0 }, 32, 0) }
+                .is_err()
+        );
+    }
+
+    #[test]
     fn m5_non_apple_target_is_denied_compile_safe() {
         // 非 apple 目标(podman Linux)在 attach 内短路返回,验证该路径
         // 与 apple 路径同为 CapabilityDenied 语义(编译线对拍)。
@@ -1007,13 +1044,16 @@ mod tests {
             // (无效指针)而非 Err,故 apple 机上跳过,真验证放壳层 M5b。
             return;
         }
-        let err = match GpuWindowBackend::attach(
-            GpuSurfaceSource {
-                calayer_ptr: 0xDEAD,
-            },
-            8,
-            8,
-        ) {
+        // SAFETY: 仅在非 apple 目标或无 GPU 环境下执行,不会解引用 `0xDEAD`。
+        let err = match unsafe {
+            GpuWindowBackend::attach(
+                GpuSurfaceSource {
+                    calayer_ptr: 0xDEAD,
+                },
+                8,
+                8,
+            )
+        } {
             Err(e) => e,
             Ok(_) => panic!("非 apple 目标必须拒绝"),
         };

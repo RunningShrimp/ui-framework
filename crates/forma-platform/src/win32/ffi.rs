@@ -150,161 +150,164 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let id = UI.with(|ui| ui.borrow().windows.get(&(hwnd as isize)).copied());
-    let Some(id) = id else {
-        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-    };
-    // SAFETY: 回调只在消息泵线程执行,所有指针来自系统传入的合法消息参数。
-    unsafe {
-        match msg {
-            WM_SIZE => {
-                let mut rect: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rect);
-                push(
-                    id,
-                    RawKind::Resize {
-                        width: (rect.right - rect.left).max(0) as u32,
-                        height: (rect.bottom - rect.top).max(0) as u32,
-                        dpi: GetDpiForWindow(hwnd),
-                    },
-                );
-                0
-            }
-            WM_DPICHANGED => {
-                let dpi = (wparam & 0xFFFF) as u32;
-                let suggested = lparam as *const RECT;
-                if !suggested.is_null() {
-                    let rect = &*suggested;
-                    SetWindowPos(
-                        hwnd,
-                        null_mut(),
-                        rect.left,
-                        rect.top,
-                        (rect.right - rect.left).max(1),
-                        (rect.bottom - rect.top).max(1),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let id = UI.with(|ui| ui.borrow().windows.get(&(hwnd as isize)).copied());
+        let Some(id) = id else {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        // SAFETY: 回调只在消息泵线程执行,所有指针来自系统传入的合法消息参数。
+        unsafe {
+            match msg {
+                WM_SIZE => {
+                    let mut rect: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rect);
+                    push(
+                        id,
+                        RawKind::Resize {
+                            width: (rect.right - rect.left).max(0) as u32,
+                            height: (rect.bottom - rect.top).max(0) as u32,
+                            dpi: GetDpiForWindow(hwnd),
+                        },
                     );
+                    0
                 }
-                push(
-                    id,
-                    RawKind::Dpi {
-                        dpi: if dpi > 0 { dpi } else { GetDpiForWindow(hwnd) },
-                    },
-                );
-                0
-            }
-            WM_SETFOCUS => {
-                push(id, RawKind::Focus { focused: true });
-                0
-            }
-            WM_KILLFOCUS => {
-                push(id, RawKind::Focus { focused: false });
-                0
-            }
-            WM_PAINT => {
-                push(id, RawKind::Redraw);
-                ValidateRect(hwnd, null());
-                0
-            }
-            WM_CLOSE => {
-                push(id, RawKind::Close);
-                DestroyWindow(hwnd);
-                0
-            }
-            WM_DESTROY => {
-                let remaining = UI.with(|ui| {
-                    let mut state = ui.borrow_mut();
-                    state.windows.remove(&(hwnd as isize));
-                    state.utf16_decoders.remove(&(hwnd as isize));
-                    state.windows.len()
-                });
-                if remaining == 0 {
-                    PostQuitMessage(0);
+                WM_DPICHANGED => {
+                    let dpi = (wparam & 0xFFFF) as u32;
+                    let suggested = lparam as *const RECT;
+                    if !suggested.is_null() {
+                        let rect = &*suggested;
+                        SetWindowPos(
+                            hwnd,
+                            null_mut(),
+                            rect.left,
+                            rect.top,
+                            (rect.right - rect.left).max(1),
+                            (rect.bottom - rect.top).max(1),
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    push(
+                        id,
+                        RawKind::Dpi {
+                            dpi: if dpi > 0 { dpi } else { GetDpiForWindow(hwnd) },
+                        },
+                    );
+                    0
                 }
-                0
-            }
-            WM_MOUSEMOVE => {
-                push(
-                    id,
-                    RawKind::Move {
-                        x: signed_loword(lparam) as f32,
-                        y: signed_hiword(lparam) as f32,
-                    },
-                );
-                0
-            }
-            WM_LBUTTONDOWN => {
-                push(
-                    id,
-                    RawKind::Down {
-                        x: signed_loword(lparam) as f32,
-                        y: signed_hiword(lparam) as f32,
-                    },
-                );
-                0
-            }
-            WM_LBUTTONUP => {
-                push(
-                    id,
-                    RawKind::Up {
-                        x: signed_loword(lparam) as f32,
-                        y: signed_hiword(lparam) as f32,
-                    },
-                );
-                0
-            }
-            WM_MOUSEWHEEL => {
-                // wParam 高位是有符号滚轮增量(120 = 一格);位置是屏幕坐标,转客户区。
-                let delta = ((wparam >> 16) as u16 as i16) as f32;
-                let mut point = POINT {
-                    x: signed_loword(lparam),
-                    y: signed_hiword(lparam),
-                };
-                let _ = ScreenToClient(hwnd, &mut point);
-                push(
-                    id,
-                    RawKind::Wheel {
-                        x: point.x as f32,
-                        y: point.y as f32,
-                        delta_y: delta / 120.0 * 40.0,
-                    },
-                );
-                0
-            }
-            WM_KEYDOWN => {
-                push(
-                    id,
-                    RawKind::KeyDown {
-                        key: wparam as u32,
-                        shift: shift_down(),
-                    },
-                );
-                0
-            }
-            WM_KEYUP => {
-                push(
-                    id,
-                    RawKind::KeyUp {
-                        key: wparam as u32,
-                        shift: shift_down(),
-                    },
-                );
-                0
-            }
-            WM_CHAR => {
-                let decoded = UI.with(|ui| {
-                    let mut state = ui.borrow_mut();
-                    let decoder = state.utf16_decoders.entry(hwnd as isize).or_default();
-                    decoder.push(wparam as u16)
-                });
-                if let Some(ch) = decoded {
-                    push(id, RawKind::Char { ch });
+                WM_SETFOCUS => {
+                    push(id, RawKind::Focus { focused: true });
+                    0
                 }
-                0
+                WM_KILLFOCUS => {
+                    push(id, RawKind::Focus { focused: false });
+                    0
+                }
+                WM_PAINT => {
+                    push(id, RawKind::Redraw);
+                    ValidateRect(hwnd, null());
+                    0
+                }
+                WM_CLOSE => {
+                    push(id, RawKind::Close);
+                    DestroyWindow(hwnd);
+                    0
+                }
+                WM_DESTROY => {
+                    let remaining = UI.with(|ui| {
+                        let mut state = ui.borrow_mut();
+                        state.windows.remove(&(hwnd as isize));
+                        state.utf16_decoders.remove(&(hwnd as isize));
+                        state.windows.len()
+                    });
+                    if remaining == 0 {
+                        PostQuitMessage(0);
+                    }
+                    0
+                }
+                WM_MOUSEMOVE => {
+                    push(
+                        id,
+                        RawKind::Move {
+                            x: signed_loword(lparam) as f32,
+                            y: signed_hiword(lparam) as f32,
+                        },
+                    );
+                    0
+                }
+                WM_LBUTTONDOWN => {
+                    push(
+                        id,
+                        RawKind::Down {
+                            x: signed_loword(lparam) as f32,
+                            y: signed_hiword(lparam) as f32,
+                        },
+                    );
+                    0
+                }
+                WM_LBUTTONUP => {
+                    push(
+                        id,
+                        RawKind::Up {
+                            x: signed_loword(lparam) as f32,
+                            y: signed_hiword(lparam) as f32,
+                        },
+                    );
+                    0
+                }
+                WM_MOUSEWHEEL => {
+                    // wParam 高位是有符号滚轮增量(120 = 一格);位置是屏幕坐标,转客户区。
+                    let delta = ((wparam >> 16) as u16 as i16) as f32;
+                    let mut point = POINT {
+                        x: signed_loword(lparam),
+                        y: signed_hiword(lparam),
+                    };
+                    let _ = ScreenToClient(hwnd, &mut point);
+                    push(
+                        id,
+                        RawKind::Wheel {
+                            x: point.x as f32,
+                            y: point.y as f32,
+                            delta_y: delta / 120.0 * 40.0,
+                        },
+                    );
+                    0
+                }
+                WM_KEYDOWN => {
+                    push(
+                        id,
+                        RawKind::KeyDown {
+                            key: wparam as u32,
+                            shift: shift_down(),
+                        },
+                    );
+                    0
+                }
+                WM_KEYUP => {
+                    push(
+                        id,
+                        RawKind::KeyUp {
+                            key: wparam as u32,
+                            shift: shift_down(),
+                        },
+                    );
+                    0
+                }
+                WM_CHAR => {
+                    let decoded = UI.with(|ui| {
+                        let mut state = ui.borrow_mut();
+                        let decoder = state.utf16_decoders.entry(hwnd as isize).or_default();
+                        decoder.push(wparam as u16)
+                    });
+                    if let Some(ch) = decoded {
+                        push(id, RawKind::Char { ch });
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
-    }
+    }))
+    .unwrap_or(0)
 }
 
 fn shift_down() -> bool {
@@ -408,7 +411,12 @@ pub fn pump() -> Vec<RawEvent> {
         let events = state.queue.drain(..).collect::<Vec<_>>();
         events
             .into_iter()
-            .filter(|event| state.windows.values().any(|v| *v == event.id))
+            .filter(|event| {
+                crate::win32::decode::should_keep_pumped_event(
+                    matches!(event.kind, RawKind::Close),
+                    state.windows.values().any(|v| *v == event.id),
+                )
+            })
             .collect()
     })
 }
@@ -434,14 +442,26 @@ pub fn destroy(hwnd: isize) {
 
 /// 把 BGRA 帧贴到窗口(StretchDIBits,32bpp 自顶向下)。
 pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result<(), String> {
-    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+    let width_i32 = i32::try_from(width)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "帧尺寸非法".to_owned())?;
+    let height_i32 = i32::try_from(height)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "帧尺寸非法".to_owned())?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "帧尺寸溢出".to_owned())?;
+    if bgra.len() < expected {
         return Err("帧尺寸非法".to_owned());
     }
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width as i32,
-        biHeight: -(height as i32),
+        biWidth: width_i32,
+        biHeight: -height_i32,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB,
@@ -458,12 +478,12 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
             hdc,
             0,
             0,
-            width as i32,
-            height as i32,
+            width_i32,
+            height_i32,
             0,
             0,
-            width as i32,
-            height as i32,
+            width_i32,
+            height_i32,
             bgra.as_ptr() as *const core::ffi::c_void,
             &info,
             DIB_RGB_COLORS,

@@ -1,8 +1,38 @@
 //! Standalone cross-language layout engine (`FormaLayoutEngine`) with dual-mode
 //! text measurement: built-in Parley (`forma-text`) or host [`ForeignTextMeasurer`] (`ADR-019`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+
+thread_local! {
+    static ACTIVE_ENGINES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ActiveEngineGuard {
+    token: usize,
+}
+
+impl ActiveEngineGuard {
+    fn enter(engine: &FormaLayoutEngine) -> Self {
+        // Pure address identity token (never dereferenced) to detect same-thread reentrancy
+        // while allowing concurrent callers from other threads to block normally.
+        let token = std::ptr::from_ref(engine).addr();
+        ACTIVE_ENGINES.with(|active| active.borrow_mut().push(token));
+        Self { token }
+    }
+}
+
+impl Drop for ActiveEngineGuard {
+    fn drop(&mut self) {
+        ACTIVE_ENGINES.with(|active| {
+            let mut stack = active.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&entry| entry == self.token) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
 
 use forma_kernel::{InsertPos, NodeArena, NodeId, NodeTable};
 use forma_layout::{
@@ -387,6 +417,7 @@ impl FormaLayoutEngine {
     ) -> Result<(), FormaFfiError> {
         let root = unpack_node_id(root_id);
         let mut inner = self.lock_inner()?;
+        let _active = ActiveEngineGuard::enter(self);
         inner.run_layout(root, width, height)
     }
 
@@ -413,7 +444,9 @@ impl FormaLayoutEngine {
     ) -> Result<Vec<FfiNodeLayout>, FormaFfiError> {
         let root = unpack_node_id(root_id);
         let mut inner = self.lock_inner()?;
+        let active = ActiveEngineGuard::enter(self);
         inner.run_layout(root, width, height)?;
+        drop(active);
         let (ox, oy) = inner
             .tree
             .parent(root)
@@ -434,8 +467,172 @@ impl FormaLayoutEngine {
 
 impl FormaLayoutEngine {
     fn lock_inner(&self) -> Result<std::sync::MutexGuard<'_, LayoutEngineInner>, FormaFfiError> {
+        let token = std::ptr::from_ref(self).addr();
+        let is_reentrant = ACTIVE_ENGINES.with(|active| active.borrow().contains(&token));
+        if is_reentrant {
+            // ForeignTextMeasurer runs synchronously while this thread holds the mutex; fail fast
+            // instead of self-deadlocking, while leaving cross-thread callers free to block.
+            return Err(FormaFfiError::InvalidInput {
+                message: "reentrant FormaLayoutEngine call from ForeignTextMeasurer".into(),
+            });
+        }
         self.inner.lock().map_err(|_| FormaFfiError::Internal {
             message: "layout engine mutex poisoned".into(),
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::types::{
+        FfiAlign, FfiDisplay, FfiFlexDirection, FfiFlexWrap, FfiJustify, FfiOverflow,
+    };
+
+    fn default_style() -> FfiLayoutStyle {
+        FfiLayoutStyle {
+            display: FfiDisplay::Flex,
+            flex_direction: FfiFlexDirection::Column,
+            flex_wrap: FfiFlexWrap::NoWrap,
+            justify_content: FfiJustify::Start,
+            align_items: FfiAlign::Stretch,
+            overflow: FfiOverflow::Visible,
+            width: None,
+            height: None,
+            min_width: None,
+            min_height: None,
+            max_width: None,
+            max_height: None,
+            padding: FfiEdgeInsets::default(),
+            margin: FfiEdgeInsets::default(),
+            gap: 0.0,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+        }
+    }
+
+    struct ReentrantMeasurer {
+        engine: Mutex<Option<Weak<FormaLayoutEngine>>>,
+        observed_err: Mutex<Option<FormaFfiError>>,
+    }
+
+    impl ForeignTextMeasurer for ReentrantMeasurer {
+        fn measure_text(&self, _text: String, _font_size: f32, _max_width: Option<f32>) -> FfiSize {
+            let engine = self
+                .engine
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .expect("layout engine alive during measure_text");
+            let err = engine
+                .node_count()
+                .expect_err("reentrant call must fail instead of deadlocking");
+            *self.observed_err.lock().unwrap() = Some(err);
+            FfiSize {
+                width: 40.0,
+                height: 16.0,
+            }
+        }
+    }
+
+    #[test]
+    fn reentrant_foreign_text_measurer_returns_invalid_input_instead_of_deadlocking() {
+        let engine = Arc::new(FormaLayoutEngine::new());
+        let measurer = Arc::new(ReentrantMeasurer {
+            engine: Mutex::new(Some(Arc::downgrade(&engine))),
+            observed_err: Mutex::new(None),
+        });
+        engine.set_text_measurer(Some(measurer.clone())).unwrap();
+
+        let root = engine
+            .create_node(FfiLayoutStyle {
+                width: Some(200.0),
+                height: Some(100.0),
+                ..default_style()
+            })
+            .unwrap();
+        let leaf = engine
+            .create_text_leaf("Measure me".into(), 14.0, default_style())
+            .unwrap();
+        engine.insert_child(root, leaf, None).unwrap();
+
+        engine.compute_layout(root, 200.0, 100.0).unwrap();
+        assert_eq!(
+            *measurer.observed_err.lock().unwrap(),
+            Some(FormaFfiError::InvalidInput {
+                message: "reentrant FormaLayoutEngine call from ForeignTextMeasurer".into(),
+            })
+        );
+        // Ensure the mutex was cleanly released after layout finished.
+        assert_eq!(engine.node_count().unwrap(), 2);
+    }
+
+    struct BlockingMeasurer {
+        blocked_once: std::sync::atomic::AtomicBool,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+        release_rx: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ForeignTextMeasurer for BlockingMeasurer {
+        fn measure_text(&self, _text: String, _font_size: f32, _max_width: Option<f32>) -> FfiSize {
+            if !self
+                .blocked_once
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            FfiSize {
+                width: 40.0,
+                height: 16.0,
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_layout_engine_call_blocks_cleanly_and_returns_ok() {
+        let engine = Arc::new(FormaLayoutEngine::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let (t2_ready_tx, t2_ready_rx) = std::sync::mpsc::sync_channel(1);
+        engine
+            .set_text_measurer(Some(Arc::new(BlockingMeasurer {
+                blocked_once: std::sync::atomic::AtomicBool::new(false),
+                entered_tx,
+                release_rx: Mutex::new(release_rx),
+            })))
+            .unwrap();
+
+        let root = engine
+            .create_node(FfiLayoutStyle {
+                width: Some(200.0),
+                height: Some(100.0),
+                ..default_style()
+            })
+            .unwrap();
+        let leaf = engine
+            .create_text_leaf("Block briefly".into(), 14.0, default_style())
+            .unwrap();
+        engine.insert_child(root, leaf, None).unwrap();
+
+        let engine_t1 = Arc::clone(&engine);
+        let t1 = std::thread::spawn(move || engine_t1.compute_layout(root, 200.0, 100.0));
+        entered_rx.recv().unwrap();
+
+        let engine_t2 = Arc::clone(&engine);
+        let t2 = std::thread::spawn(move || {
+            let _ = t2_ready_tx.send(());
+            engine_t2.node_count()
+        });
+        t2_ready_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        release_tx.send(()).unwrap();
+        assert_eq!(t1.join().unwrap(), Ok(()));
+        assert_eq!(t2.join().unwrap(), Ok(2));
     }
 }

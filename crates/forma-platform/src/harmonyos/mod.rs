@@ -14,7 +14,7 @@ pub mod keymap;
 pub mod stage;
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
-pub mod ffi;
+mod ffi;
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 mod surface;
 
@@ -25,6 +25,8 @@ pub use stage::{
     HarmonySurfaceHolderState, TitlebarAvoidRect,
 };
 
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub use ffi::{OHNativeWindow, window_handle_from_raw};
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use surface::{HarmonyosSurface, POLL_INTERVAL};
 
@@ -41,9 +43,11 @@ mod stub {
     use forma_kernel::FormaError;
     use forma_layout::Size;
     use forma_runtime::{
-        OpaqueWindowHandle, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
-        ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
+        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+        WindowId, WindowSpec, capability_denied,
     };
+
+    use crate::OpaqueWindowHandle;
 
     use crate::harmonyos::framebuffer::HarmonyFormFactor;
 
@@ -148,13 +152,13 @@ mod tests {
     #[test]
     fn platform_capabilities_never_fake_ok() {
         use forma_kernel::{FormaError, PixelBuffer};
-        use forma_runtime::{
-            OpaqueWindowHandle, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
-        };
+        use forma_runtime::{PresentFrame, PresentTarget, Surface, WindowId, WindowSpec};
+
+        use crate::OpaqueWindowHandle;
 
         let mut s = crate::harmonyos::HarmonyosSurface::new();
         assert!(s.capabilities().is_empty());
-        let win = OpaqueWindowHandle::from_addr(0x1000).unwrap();
+        let win = OpaqueWindowHandle::from_raw_addr(0x1000).unwrap();
         assert!(matches!(
             s.attach_window(win),
             Err(FormaError::CapabilityDenied { .. })

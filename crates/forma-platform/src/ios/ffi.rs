@@ -10,7 +10,8 @@ use std::ffi::{c_int, c_void};
 use std::ptr;
 
 use forma_kernel::FormaError;
-use forma_runtime::{OpaqueBufferHandle, OpaqueLayerHandle};
+
+use crate::{OpaqueBufferHandle, OpaqueLayerHandle};
 
 /// 不透明句柄:`CVPixelBuffer`。
 pub type CVPixelBuffer = c_void;
@@ -71,7 +72,7 @@ impl OwnedPixelBuffer {
 
     /// 包装为安全不透明缓冲句柄。
     pub(crate) fn as_handle(&self) -> Option<OpaqueBufferHandle> {
-        OpaqueBufferHandle::from_addr(self.0 as usize)
+        OpaqueBufferHandle::from_raw_addr(self.0 as usize)
     }
 
     /// 把整帧 BGRA 缓冲写进 `CVPixelBuffer`(逐行、尊重 `bytesPerRow` stride)。
@@ -87,24 +88,97 @@ impl OwnedPixelBuffer {
                 reason: format!("CVPixelBufferLockBaseAddress 失败({status})"),
             });
         }
-        let (base, stride_bytes) = unsafe {
+        let (base, stride_bytes, buf_height) = unsafe {
             (
                 CVPixelBufferGetBaseAddress(self.0),
                 CVPixelBufferGetBytesPerRow(self.0),
+                CVPixelBufferGetHeight(self.0),
             )
         };
-        let row_bytes = width as usize * 4;
         let target = base.cast::<u8>();
-        if !target.is_null() && stride_bytes >= row_bytes {
-            for y in 0..height as usize {
-                let source_start = y * row_bytes;
-                let source_end = source_start + row_bytes;
-                if source_end > bgra.len() {
-                    break;
+        let blit_err = (|| -> Result<(), FormaError> {
+            if target.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "CVPixelBufferGetBaseAddress 返回空指针".to_owned(),
+                });
+            }
+            let width_usize = usize::try_from(width).map_err(|_| FormaError::InvalidOperation {
+                reason: format!("iOS blit width 溢出({width})"),
+            })?;
+            let height_usize =
+                usize::try_from(height).map_err(|_| FormaError::InvalidOperation {
+                    reason: format!("iOS blit height 溢出({height})"),
+                })?;
+            let row_bytes =
+                width_usize
+                    .checked_mul(4)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: "iOS blit row_bytes 溢出".to_owned(),
+                    })?;
+            if stride_bytes < row_bytes {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "CVPixelBuffer stride_bytes({stride_bytes}) < row_bytes({row_bytes})"
+                    ),
+                });
+            }
+            if height_usize > buf_height {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "CVPixelBuffer height({buf_height}) < frame height({height_usize})"
+                    ),
+                });
+            }
+            let src_required = height_usize.checked_mul(row_bytes).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: "iOS blit 源缓冲长度计算溢出".to_owned(),
                 }
-                let destination = target.wrapping_add(y * stride_bytes);
-                // SAFETY: 已校验 `stride_bytes >= row_bytes` 且源范围未越界。
+            })?;
+            if bgra.len() < src_required {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("iOS blit 源缓冲不足({} < {src_required})", bgra.len()),
+                });
+            }
+            let required = buf_height.checked_mul(stride_bytes).ok_or_else(|| {
+                FormaError::InvalidOperation {
+                    reason: "CVPixelBuffer 容量计算溢出".to_owned(),
+                }
+            })?;
+            if required > isize::MAX as usize {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("CVPixelBuffer 容量超出 isize::MAX({required})"),
+                });
+            }
+            for y in 0..height_usize {
+                let source_start =
+                    y.checked_mul(row_bytes)
+                        .ok_or_else(|| FormaError::InvalidOperation {
+                            reason: "iOS blit source_start 溢出".to_owned(),
+                        })?;
+                let source_end = source_start.checked_add(row_bytes).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: "iOS blit source_end 溢出".to_owned(),
+                    }
+                })?;
+                let dst_offset =
+                    y.checked_mul(stride_bytes)
+                        .ok_or_else(|| FormaError::InvalidOperation {
+                            reason: "iOS blit dst_offset 溢出".to_owned(),
+                        })?;
+                let _ = dst_offset.checked_add(row_bytes).ok_or_else(|| {
+                    FormaError::InvalidOperation {
+                        reason: "iOS blit dst_end 溢出".to_owned(),
+                    }
+                })?;
+                if source_end > bgra.len() {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!("iOS blit 源缓冲越界({} < {source_end})", bgra.len()),
+                    });
+                }
+                // SAFETY: 已校验目标非空、`stride_bytes >= row_bytes`、`height <= buf_height`
+                // 及源/目标偏移均无溢出且未越界。
                 unsafe {
+                    let destination = target.add(dst_offset);
                     std::ptr::copy_nonoverlapping(
                         bgra[source_start..source_end].as_ptr(),
                         destination,
@@ -112,12 +186,24 @@ impl OwnedPixelBuffer {
                     );
                 }
             }
-        }
+            Ok(())
+        })()
+        .err();
+        // SAFETY: 与 `CVPixelBufferLockBaseAddress` 成对调用;校验失败也必须解锁。
         let status = unsafe { CVPixelBufferUnlockBaseAddress(self.0, K_CVPIXELBUFFER_LOCK_NONE) };
         if status != K_CVRETURN_SUCCESS {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("CVPixelBufferUnlockBaseAddress 失败({status})"),
-            });
+            let unlock_reason = format!("CVPixelBufferUnlockBaseAddress 失败({status})");
+            let reason = match blit_err {
+                Some(FormaError::InvalidOperation { reason }) => {
+                    format!("{reason}; {unlock_reason}")
+                }
+                Some(other) => return Err(other),
+                None => unlock_reason,
+            };
+            return Err(FormaError::InvalidOperation { reason });
+        }
+        if let Some(err) = blit_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -129,7 +215,7 @@ impl OwnedPixelBuffer {
 /// 调用方须保证非空指针指向有效的 `CALayer` 实例并在挂接期间存活。
 #[must_use]
 pub unsafe fn layer_handle_from_raw(ptr: *mut c_void) -> Option<OpaqueLayerHandle> {
-    OpaqueLayerHandle::from_addr(ptr as usize)
+    OpaqueLayerHandle::from_raw_addr(ptr as usize)
 }
 
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
@@ -205,6 +291,9 @@ unsafe extern "C" {
 
     /// 获取每行字节跨距。
     pub fn CVPixelBufferGetBytesPerRow(buffer: *mut CVPixelBuffer) -> usize;
+
+    /// 获取像素缓冲高度(像素)。
+    pub fn CVPixelBufferGetHeight(buffer: *mut CVPixelBuffer) -> usize;
 
     /// 解锁基地址。
     pub fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVPixelBuffer, unlock_flags: u32) -> c_int;

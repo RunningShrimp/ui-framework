@@ -9,13 +9,13 @@
 
 #[cfg(any(feature = "gtk", feature = "gtk-ffi"))]
 mod gtk_ffi {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
     use std::ptr;
 
     use forma_kernel::FormaError;
-    use forma_runtime::OpaqueWindowHandle;
 
+    use crate::OpaqueWindowHandle;
     use crate::linux::keymap::RawLinuxEvent;
 
     /// GTK 部件句柄(不透明)。
@@ -35,24 +35,29 @@ mod gtk_ffi {
     /// GApplication 句柄(不透明)。
     pub type GApplication = c_void;
 
-    /// `GDK_MEMORY_R8G8B8A8`(RGBA8 未预乘,与 FormaUI `PixelBuffer` 一致)。
-    pub const GDK_MEMORY_R8G8B8A8: c_int = 2;
+    /// `GDK_MEMORY_R8G8B8A8`(RGBA8 未预乘,与 FormaUI `PixelBuffer` 一致;2 为预乘)。
+    pub const GDK_MEMORY_R8G8B8A8: c_int = 5;
     /// `GDK_SHIFT_MASK`。
     const GDK_SHIFT_MASK: c_uint = 1 << 0;
     /// `GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES`。
     const GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES: c_int = 3;
 
-    type EventQueue = RefCell<Vec<RawLinuxEvent>>;
+    struct GtkEventState {
+        events: RefCell<Vec<RawLinuxEvent>>,
+        destroyed: Cell<bool>,
+    }
 
     /// GTK4 顶层窗口与内部 `GtkPicture` 的安全封装(不向外部暴露裸指针)。
     ///
-    /// 内含受控事件队列与已连接 GObject 信号列表;`Drop` 与 `destroy` 中先断开所有
-    /// 信号回调再回收堆分配队列,避免 GTK 回调访问悬垂指针。
+    /// 对 `widget`、`picture` 与各事件控制器均持有独立 GObject 引用,并监听 `"destroy"` 信号
+    /// 防止外部关闭窗口造成 UAF;`Drop` 先销毁/断开信号,再释放控制器与 GObject 引用,最后回收
+    /// 堆分配回调状态。
     #[derive(Debug)]
     pub(crate) struct GtkWindowHandles {
         widget: *mut GtkWidget,
         picture: *mut GtkWidget,
-        events: *mut EventQueue,
+        controllers: Vec<*mut c_void>,
+        state: *mut GtkEventState,
         signals: Vec<(*mut c_void, c_ulong)>,
         destroyed: bool,
     }
@@ -61,11 +66,25 @@ mod gtk_ffi {
         if user_data.is_null() {
             return;
         }
-        // SAFETY: user_data 由 Box::into_raw(EventQueue) 创建,在 disconnect_signals 前始终有效。
-        let queue = unsafe { &*(user_data.cast::<EventQueue>()) };
-        if let Ok(mut guard) = queue.try_borrow_mut() {
+        // SAFETY: user_data 由 Box::into_raw(GtkEventState) 创建,在 disconnect_signals 前始终有效。
+        let state = unsafe { &*(user_data.cast::<GtkEventState>()) };
+        if state.destroyed.get() {
+            return;
+        }
+        if let Ok(mut guard) = state.events.try_borrow_mut() {
             guard.push(ev);
         }
+    }
+
+    unsafe extern "C" fn on_destroy(_widget: *mut c_void, user_data: *mut c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if user_data.is_null() {
+                return;
+            }
+            // SAFETY: user_data 由 Box::into_raw(GtkEventState) 创建,在 disconnect_signals 前始终有效。
+            let state = unsafe { &*(user_data.cast::<GtkEventState>()) };
+            state.destroyed.set(true);
+        }));
     }
 
     unsafe extern "C" fn on_key_pressed(
@@ -75,14 +94,17 @@ mod gtk_ffi {
         state: c_uint,
         user_data: *mut c_void,
     ) -> c_int {
-        push_event(
-            user_data,
-            RawLinuxEvent::KeyPressed {
-                keyval,
-                shift: (state & GDK_SHIFT_MASK) != 0,
-            },
-        );
-        0
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            push_event(
+                user_data,
+                RawLinuxEvent::KeyPressed {
+                    keyval,
+                    shift: (state & GDK_SHIFT_MASK) != 0,
+                },
+            );
+            0
+        }))
+        .unwrap_or(0)
     }
 
     unsafe extern "C" fn on_click_pressed(
@@ -92,7 +114,9 @@ mod gtk_ffi {
         y: c_double,
         user_data: *mut c_void,
     ) {
-        push_event(user_data, RawLinuxEvent::PointerPressed { x, y });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            push_event(user_data, RawLinuxEvent::PointerPressed { x, y });
+        }));
     }
 
     unsafe extern "C" fn on_click_released(
@@ -102,7 +126,9 @@ mod gtk_ffi {
         y: c_double,
         user_data: *mut c_void,
     ) {
-        push_event(user_data, RawLinuxEvent::PointerReleased { x, y });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            push_event(user_data, RawLinuxEvent::PointerReleased { x, y });
+        }));
     }
 
     unsafe extern "C" fn on_motion(
@@ -111,7 +137,9 @@ mod gtk_ffi {
         y: c_double,
         user_data: *mut c_void,
     ) {
-        push_event(user_data, RawLinuxEvent::PointerMoved { x, y });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            push_event(user_data, RawLinuxEvent::PointerMoved { x, y });
+        }));
     }
 
     unsafe extern "C" fn on_scroll(
@@ -120,8 +148,11 @@ mod gtk_ffi {
         dy: c_double,
         user_data: *mut c_void,
     ) -> c_int {
-        push_event(user_data, RawLinuxEvent::Scroll { dx, dy });
-        0
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            push_event(user_data, RawLinuxEvent::Scroll { dx, dy });
+            0
+        }))
+        .unwrap_or(0)
     }
 
     fn connect_signal(
@@ -166,18 +197,39 @@ mod gtk_ffi {
             }
             let picture = unsafe { gtk_picture_new() };
             if picture.is_null() {
+                if existing.is_none() {
+                    // SAFETY: 本函数刚创建且尚未移交所有权的顶层窗口,避免失败路径泄漏。
+                    unsafe { gtk_window_destroy(widget) };
+                }
                 return Err(FormaError::InvalidOperation {
                     reason: "gtk_picture_new 返回空指针".to_owned(),
                 });
             }
-            let events = Box::into_raw(Box::new(RefCell::new(Vec::<RawLinuxEvent>::new())));
-            let user_data = events.cast::<c_void>();
+            // SAFETY: widget 与 picture 均非空,各自持有独立 GObject 引用防止窗口关闭后 UAF。
+            unsafe {
+                let _ = g_object_ref(widget);
+                let _ = g_object_ref(picture);
+            }
+            let state = Box::into_raw(Box::new(GtkEventState {
+                events: RefCell::new(Vec::<RawLinuxEvent>::new()),
+                destroyed: Cell::new(false),
+            }));
+            let user_data = state.cast::<c_void>();
+            let mut controllers = Vec::new();
             let mut signals = Vec::new();
 
-            // SAFETY: 控制器由 gtk_widget_add_controller 接管所有权;回调签名匹配 GTK4。
+            // SAFETY: 控制器由 gtk_widget_add_controller 接管;同时额外 ref 一份存入
+            // controllers,确保外部关窗后仍可在 disconnect_signals 中安全查询/断开信号。
             unsafe {
+                if let Some(pair) =
+                    connect_signal(widget, "destroy", on_destroy as *const c_void, user_data)
+                {
+                    signals.push(pair);
+                }
                 let key_ctrl = gtk_event_controller_key_new();
                 if !key_ctrl.is_null() {
+                    let _ = g_object_ref(key_ctrl);
+                    controllers.push(key_ctrl);
                     if let Some(pair) = connect_signal(
                         key_ctrl,
                         "key-pressed",
@@ -190,6 +242,8 @@ mod gtk_ffi {
                 }
                 let click = gtk_gesture_click_new();
                 if !click.is_null() {
+                    let _ = g_object_ref(click);
+                    controllers.push(click);
                     if let Some(pair) = connect_signal(
                         click,
                         "pressed",
@@ -210,6 +264,8 @@ mod gtk_ffi {
                 }
                 let motion = gtk_event_controller_motion_new();
                 if !motion.is_null() {
+                    let _ = g_object_ref(motion);
+                    controllers.push(motion);
                     if let Some(pair) =
                         connect_signal(motion, "motion", on_motion as *const c_void, user_data)
                     {
@@ -219,6 +275,8 @@ mod gtk_ffi {
                 }
                 let scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
                 if !scroll.is_null() {
+                    let _ = g_object_ref(scroll);
+                    controllers.push(scroll);
                     if let Some(pair) =
                         connect_signal(scroll, "scroll", on_scroll as *const c_void, user_data)
                     {
@@ -239,20 +297,29 @@ mod gtk_ffi {
             Ok(Self {
                 widget,
                 picture,
-                events,
+                controllers,
+                state,
                 signals,
                 destroyed: false,
             })
         }
 
+        fn is_destroyed(&self) -> bool {
+            if self.destroyed || self.state.is_null() {
+                return true;
+            }
+            // SAFETY: self 持有 state 直至 Drop。
+            unsafe { (*self.state).destroyed.get() }
+        }
+
         /// 排空本轮 GLib 迭代采集的原始输入事件。
         pub(crate) fn drain_events(&self) -> Vec<RawLinuxEvent> {
-            if self.events.is_null() {
+            if self.state.is_null() {
                 return Vec::new();
             }
-            // SAFETY: self 持有 events 直至 Drop。
-            let queue = unsafe { &*self.events };
-            if let Ok(mut guard) = queue.try_borrow_mut() {
+            // SAFETY: self 持有 state 直至 Drop。
+            let state = unsafe { &*self.state };
+            if let Ok(mut guard) = state.events.try_borrow_mut() {
                 std::mem::take(&mut *guard)
             } else {
                 Vec::new()
@@ -262,19 +329,30 @@ mod gtk_ffi {
         fn disconnect_signals(&mut self) {
             for (obj, handler_id) in self.signals.drain(..) {
                 if !obj.is_null() && handler_id > 0 {
-                    // SAFETY: obj 与 handler_id 来自本实例的 connect_signal。
-                    unsafe { g_signal_handler_disconnect(obj, handler_id) };
+                    // SAFETY: widget、picture 与 controllers 均持有独立 GObject 引用,
+                    // 仅在信号仍连接时断开以避免 dispose 后触发 GLib 告警。
+                    unsafe {
+                        if g_signal_handler_is_connected(obj, handler_id) != 0 {
+                            g_signal_handler_disconnect(obj, handler_id);
+                        }
+                    }
                 }
             }
         }
 
         /// 窗口是否可见。
         pub(crate) fn is_visible(&self) -> bool {
+            if self.is_destroyed() || self.widget.is_null() {
+                return false;
+            }
             unsafe { gtk_widget_get_visible(self.widget) != 0 }
         }
 
         /// 查询窗口当前像素尺寸。
         pub(crate) fn size(&self) -> (i32, i32) {
+            if self.is_destroyed() || self.widget.is_null() {
+                return (0, 0);
+            }
             unsafe {
                 (
                     gtk_widget_get_width(self.widget),
@@ -285,6 +363,9 @@ mod gtk_ffi {
 
         /// 更新窗口标题。
         pub(crate) fn set_title(&self, title: &str) {
+            if self.is_destroyed() || self.widget.is_null() {
+                return;
+            }
             if let Ok(c_title) = CString::new(title) {
                 unsafe { gtk_window_set_title(self.widget, c_title.as_ptr()) };
             }
@@ -293,8 +374,13 @@ mod gtk_ffi {
         /// 断开所有输入信号回调并销毁窗口。
         pub(crate) fn destroy(&mut self) {
             self.disconnect_signals();
-            if !self.destroyed && !self.widget.is_null() {
-                self.destroyed = true;
+            let already_destroyed = self.is_destroyed();
+            self.destroyed = true;
+            if !self.state.is_null() {
+                // SAFETY: self 持有 state 直至 Drop。
+                unsafe { (*self.state).destroyed.set(true) };
+            }
+            if !already_destroyed && !self.widget.is_null() {
                 unsafe { gtk_window_destroy(self.widget) };
             }
         }
@@ -308,6 +394,11 @@ mod gtk_ffi {
             stride: usize,
             expected: usize,
         ) -> Result<(), FormaError> {
+            if self.is_destroyed() || self.picture.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "GTK 窗口已销毁".to_owned(),
+                });
+            }
             // SAFETY: g_bytes_new 拷贝像素数据; gdk_memory_texture_new 持有 texture 引用,
             // gtk_picture_set_paintable 增加自身引用后释放局部 texture 与 bytes 引用。
             unsafe {
@@ -355,7 +446,7 @@ mod gtk_ffi {
     /// 调用方须保证非空指针指向有效的 `GtkWidget` 实例且在挂接期间存活。
     #[must_use]
     pub unsafe fn window_handle_from_raw(ptr: *mut GtkWidget) -> Option<OpaqueWindowHandle> {
-        OpaqueWindowHandle::from_addr(ptr as usize)
+        OpaqueWindowHandle::from_raw_addr(ptr as usize)
     }
 
     #[cfg_attr(feature = "gtk", link(name = "gtk-4"))]
@@ -435,6 +526,9 @@ mod gtk_ffi {
 
     #[cfg_attr(feature = "gtk", link(name = "gobject-2.0"))]
     unsafe extern "C" {
+        /// 增加 GObject 引用计数。
+        pub fn g_object_ref(object: *mut c_void) -> *mut c_void;
+
         /// 释放 GObject 引用。
         pub fn g_object_unref(object: *mut c_void);
 
@@ -448,17 +542,36 @@ mod gtk_ffi {
             connect_flags: c_int,
         ) -> c_ulong;
 
+        /// 检查 GObject 信号处理器是否仍处于连接状态。
+        pub fn g_signal_handler_is_connected(instance: *mut c_void, handler_id: c_ulong) -> c_int;
+
         /// 断开 GObject 信号回调。
         pub fn g_signal_handler_disconnect(instance: *mut c_void, handler_id: c_ulong);
     }
 
     impl Drop for GtkWindowHandles {
         fn drop(&mut self) {
-            self.disconnect_signals();
-            if !self.events.is_null() {
-                // SAFETY: 所有信号回调已断开,安全回收 Box 分配的事件队列。
-                unsafe { drop(Box::from_raw(self.events)) };
-                self.events = ptr::null_mut();
+            self.destroy();
+            for ctrl in self.controllers.drain(..) {
+                if !ctrl.is_null() {
+                    // SAFETY: open 时对每个控制器调用了 g_object_ref 持有独立引用。
+                    unsafe { g_object_unref(ctrl) };
+                }
+            }
+            if !self.picture.is_null() {
+                // SAFETY: open 时通过 g_object_ref 持有独立引用。
+                unsafe { g_object_unref(self.picture) };
+                self.picture = ptr::null_mut();
+            }
+            if !self.widget.is_null() {
+                // SAFETY: open 时通过 g_object_ref 持有独立引用。
+                unsafe { g_object_unref(self.widget) };
+                self.widget = ptr::null_mut();
+            }
+            if !self.state.is_null() {
+                // SAFETY: 所有信号回调已断开,安全回收 Box 分配的回调状态。
+                unsafe { drop(Box::from_raw(self.state)) };
+                self.state = ptr::null_mut();
             }
         }
     }

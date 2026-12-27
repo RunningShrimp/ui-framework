@@ -4,7 +4,10 @@
 //! 只读查询接口访问。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 use forma_kernel::{
@@ -205,12 +208,20 @@ pub struct TableCounts {
 /// 观测时钟:回纳秒(AX-M18 详设 §2.1;与仿真时钟 [`VirtualClock`] 无关)。
 pub type TelemetryClock = fn() -> u64;
 
-fn wall_clock_ns() -> u64 {
-    if cfg!(all(target_family = "wasm", target_os = "unknown")) {
-        return 0;
+pub(crate) fn monotonic_now_ns() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
     }
-    static START: OnceLock<Instant> = OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+fn wall_clock_ns() -> u64 {
+    monotonic_now_ns()
 }
 
 /// 结构性内存水位(AX-M18 详设 §2.5;不是进程常驻内存)。
@@ -1091,11 +1102,13 @@ impl FrameEngine {
         child: NodeId,
         pos: InsertPos,
     ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.scene.insert_child(parent, child, pos)
     }
 
     /// 摘除节点(保留节点本身与子树)。
     pub fn detach_node(&mut self, id: NodeId) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.scene.detach(id)
     }
 
@@ -1104,6 +1117,7 @@ impl FrameEngine {
     /// 在树仍可遍历时收集完整子树,一次性清理全部内部表、缓存、无障碍项、
     /// 监听器、审批盾保护与捕获/焦点态;返回回收节点数。
     pub fn unmount_subtree(&mut self, root: NodeId) -> Result<usize, FormaError> {
+        self.scheduler.check_tree_mutation()?;
         let collected = self.scene.collect_subtree(root)?;
         let count = collected.len();
         let mut protected_removed = false;
@@ -1200,6 +1214,7 @@ impl FrameEngine {
 
     /// 设置节点布局样式并精确置位脏标。
     pub fn set_style(&mut self, node: NodeId, style: Style) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.scene.set_style(node, style)
     }
 
@@ -1209,6 +1224,7 @@ impl FrameEngine {
         node: NodeId,
         mutate: impl FnOnce(&mut Style),
     ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.scene.set_style_mut(node, mutate)
     }
 
@@ -1250,6 +1266,7 @@ impl FrameEngine {
         role: Role,
         name: impl Into<String>,
     ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.ax.register(node, role, name)?;
         self.scene.mark_paint_dirty();
         Ok(())
@@ -1257,6 +1274,7 @@ impl FrameEngine {
 
     /// 取消无障碍注册。
     pub fn unregister_ax(&mut self, node: NodeId) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.ax.unregister(node)?;
         self.scene.mark_paint_dirty();
         Ok(())
@@ -1264,11 +1282,13 @@ impl FrameEngine {
 
     /// 更新节点无障碍名称。
     pub fn set_ax_name(&mut self, node: NodeId, name: impl Into<String>) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.ax.update_name(node, name)
     }
 
     /// 更新节点无障碍状态位。
     pub fn set_ax_states(&mut self, node: NodeId, states: AxStates) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.ax.update_states(node, states)
     }
 
@@ -1279,6 +1299,7 @@ impl FrameEngine {
         rel: AxRelation,
         target: Option<NodeId>,
     ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
         self.ax.set_relation(node, rel, target)
     }
 
@@ -3439,10 +3460,19 @@ impl FrameEngine {
         inputs: &[EngineInput],
     ) -> Result<TickReport, FormaError> {
         self.scheduler.begin_frame()?;
-        let result = self.run_frame(graph, root, inputs);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_frame(graph, root, inputs)
+        }));
         graph.set_write_guard(None);
         self.scheduler.end_frame();
-        result
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                // `take_layout_dirty` runs before layout; restore full dirty state on unwind so the next tick recomputes cleanly.
+                self.scene.mark_structure_dirty();
+                std::panic::resume_unwind(payload);
+            }
+        }
     }
 
     /// 在 P0/P1 布局前按帧预算排空后台 [`crate::ComputeBridge`] 事件并提交到 UI 态,

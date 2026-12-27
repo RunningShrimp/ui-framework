@@ -19,3 +19,6 @@ forma-render = { path = "../../crates/forma-render" }
 forma-design = { path = "../../crates/forma-design" }
 forma-runtime-ts = { path = "../../crates/forma-runtime-ts" }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }
+
+[lints]
+workspace = true

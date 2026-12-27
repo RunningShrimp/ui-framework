@@ -21,6 +21,7 @@
 | `serde_json` | forma-acceptance-app / forma-workbench | ai-native §2 + 验收计划 §3 F8 + SPEC-04-R3:治理门工具参数/审计记录与工作台 JSON 编解码;纯 Rust 无 FFI;仅应用层引入,kernel 红线不动 |
 | `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-platform | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008/018 受控 `unsafe` 破例区(`src/macos/ffi.rs`) |
 | `uniffi` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:统一多语言绑定(Swift / Kotlin / Python 与社区生成器)与跨语言布局引擎导出;proc-macro 零 `.udl`,严格隔离于 `crates/` 11 核心 crate 之外 |
+| `serde_json` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:`bindings/forma-uniffi/src/session.rs` 的 AX 树 JSON 导出;纯 Rust 无 FFI,严格隔离于 `crates/` 11 核心 crate 之外 |
 
 > **已退役依赖（ADR-018）**：`forma-harness` 专用外部依赖 `syn`（原 AST 抽取语义检查）已移出登记表，随 `forma-harness` 在 Wave 1 一并退役。
 

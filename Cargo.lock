@@ -729,7 +729,6 @@ dependencies = [
  "forma-design",
  "forma-kernel",
  "forma-render",
- "png 0.17.16",
 ]
 
 [[package]]
