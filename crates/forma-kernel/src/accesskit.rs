@@ -393,12 +393,22 @@ impl TreeUpdate {
     }
 }
 
+/// 节点间无障碍语义关系(WAI-ARIA / AccessKit 最小闭集)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum AxRelation {
+    /// 补充说明节点(`aria-describedby`)。
+    DescribedBy,
+    /// 校验错误消息节点(`aria-errormessage`)。
+    ErrorMessage,
+}
+
 /// 无障碍语义树镜像:按 `NodeId`(含代际)登记,维护 P7 增量暂存与焦点。
 ///
 /// 焦点不变量:焦点必须指向已注册节点;注销焦点节点时焦点自动清空。
 #[derive(Clone, Debug, Default)]
 pub struct AccessibilityTree {
     entries: alloc::collections::BTreeMap<NodeId, AxEntry>,
+    relations: alloc::collections::BTreeMap<(NodeId, AxRelation), NodeId>,
     changed: alloc::collections::BTreeSet<NodeId>,
     removed: alloc::collections::BTreeSet<NodeId>,
     focus: Option<NodeId>,
@@ -450,11 +460,54 @@ impl AccessibilityTree {
         }
         self.changed.remove(&node);
         self.removed.insert(node);
+        // 清理出向与入向关系,避免悬空目标引用。
+        let changed = &mut self.changed;
+        self.relations.retain(|&(src, _), &mut dst| {
+            if src == node {
+                return false;
+            }
+            if dst == node {
+                changed.insert(src);
+                return false;
+            }
+            true
+        });
         if self.focus == Some(node) {
             self.focus = None;
             self.focus_dirty = true;
         }
         Ok(())
+    }
+
+    /// 设置或清除节点间的语义关系(`target == None` 表示解除关系)。
+    ///
+    /// `node` 或非空 `target` 未注册时返回 [`FormaError::StaleNode`]。
+    pub fn set_relation(
+        &mut self,
+        node: NodeId,
+        rel: AxRelation,
+        target: Option<NodeId>,
+    ) -> Result<(), FormaError> {
+        if !self.entries.contains_key(&node) {
+            return Err(FormaError::StaleNode);
+        }
+        if let Some(target_id) = target {
+            if !self.entries.contains_key(&target_id) {
+                return Err(FormaError::StaleNode);
+            }
+            if self.relations.insert((node, rel), target_id) != Some(target_id) {
+                self.changed.insert(node);
+            }
+        } else if self.relations.remove(&(node, rel)).is_some() {
+            self.changed.insert(node);
+        }
+        Ok(())
+    }
+
+    /// 读取指定节点的语义关系目标。
+    #[must_use]
+    pub fn relation(&self, node: NodeId, rel: AxRelation) -> Option<NodeId> {
+        self.relations.get(&(node, rel)).copied()
     }
 
     /// 发布节点布局矩形镜像(ADR-010):未注册节点报
@@ -1102,5 +1155,51 @@ mod tests {
         let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
         // 无几何:存在字节 0,其后直接进 removed 计数。
         assert_eq!(bytes[bytes.len() - 6], 0);
+    }
+
+    #[test]
+    fn ax_relation_links_error_and_prunes_both_directions_on_unregister() {
+        let mut tree = AccessibilityTree::default();
+        let input = nid(1, 0);
+        let err_node = nid(2, 0);
+        let help_node = nid(3, 0);
+        let stale = nid(9, 0);
+
+        tree.register(input, Role::TextInput, "邮箱").unwrap();
+        tree.register(err_node, Role::Text, "格式不正确").unwrap();
+        tree.register(help_node, Role::Text, "请输入公司邮箱")
+            .unwrap();
+
+        assert_eq!(
+            tree.set_relation(stale, AxRelation::ErrorMessage, Some(err_node)),
+            Err(FormaError::StaleNode)
+        );
+        assert_eq!(
+            tree.set_relation(input, AxRelation::ErrorMessage, Some(stale)),
+            Err(FormaError::StaleNode)
+        );
+
+        tree.set_relation(input, AxRelation::ErrorMessage, Some(err_node))
+            .unwrap();
+        tree.set_relation(err_node, AxRelation::DescribedBy, Some(help_node))
+            .unwrap();
+        assert_eq!(
+            tree.relation(input, AxRelation::ErrorMessage),
+            Some(err_node)
+        );
+        assert_eq!(
+            tree.relation(err_node, AxRelation::DescribedBy),
+            Some(help_node)
+        );
+
+        tree.unregister(err_node).unwrap();
+        assert_eq!(tree.relation(input, AxRelation::ErrorMessage), None);
+        assert_eq!(tree.relation(err_node, AxRelation::DescribedBy), None);
+
+        tree.set_relation(input, AxRelation::DescribedBy, Some(help_node))
+            .unwrap();
+        tree.set_relation(input, AxRelation::DescribedBy, None)
+            .unwrap();
+        assert_eq!(tree.relation(input, AxRelation::DescribedBy), None);
     }
 }

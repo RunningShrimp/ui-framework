@@ -12,10 +12,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
-use forma_kernel::{
-    AdaptiveEnvironment, MotionPhysicsTable as KernelMotionTable, PlatformIdioms, ResolvedMaterial,
-    ResolvedTokenSet,
-};
+use forma_kernel::{AdaptiveEnvironment, PlatformIdioms, ResolvedMaterial, ResolvedTokenSet};
 
 pub use forma_kernel::{ColorScheme, DesignLanguagePack, FocusKind, SurfaceRole};
 
@@ -570,14 +567,8 @@ impl DesignLanguagePack for PackSpec {
         ResolvedMaterial { color, border }
     }
 
-    fn motion_table(&self, env: &AdaptiveEnvironment) -> KernelMotionTable {
-        KernelMotionTable {
-            standard_duration_ms: if env.reduced_motion {
-                0
-            } else {
-                u32::from(self.light.motion.standard_ms)
-            },
-        }
+    fn motion_table(&self, _env: &AdaptiveEnvironment) -> MotionPhysicsTable {
+        self.light.physics
     }
 
     fn idioms(&self) -> PlatformIdioms {
@@ -1423,7 +1414,7 @@ macro_rules! define_builtin_pack {
                 self.spec().resolve_material(role, env)
             }
 
-            fn motion_table(&self, env: &AdaptiveEnvironment) -> KernelMotionTable {
+            fn motion_table(&self, env: &AdaptiveEnvironment) -> MotionPhysicsTable {
                 self.spec().motion_table(env)
             }
 

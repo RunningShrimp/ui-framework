@@ -145,6 +145,7 @@ pub struct UiEvent {
     source: InputSource,
     target: Option<NodeId>,
     phase: EventPhase,
+    pointer_id: u32,
     propagation: Propagation,
     default_prevented: bool,
 }
@@ -158,9 +159,23 @@ impl UiEvent {
             source,
             target: None,
             phase: EventPhase::Capture,
+            pointer_id: 0,
             propagation: Propagation::Continue,
             default_prevented: false,
         }
+    }
+
+    /// 设置指针标识(多点触控/手写笔区分,默认 `0`)。
+    #[must_use]
+    pub fn with_pointer_id(mut self, pointer_id: u32) -> Self {
+        self.pointer_id = pointer_id;
+        self
+    }
+
+    /// 指针标识(默认 `0`)。
+    #[must_use]
+    pub const fn pointer_id(&self) -> u32 {
+        self.pointer_id
     }
 
     /// 事件类型。
@@ -1154,5 +1169,14 @@ mod tests {
     /// 调用 `stop_immediate_propagation` 的监听器。
     fn stop_now_cb() -> impl Fn(&mut UiEvent) + 'static {
         |e: &mut UiEvent| e.stop_immediate_propagation()
+    }
+
+    #[test]
+    fn ui_event_pointer_id_defaults_to_zero_and_roundtrips() {
+        let default_ev = UiEvent::new(EventType::PointerDown, InputSource::Human);
+        assert_eq!(default_ev.pointer_id(), 0);
+
+        let touch_ev = UiEvent::new(EventType::PointerMove, InputSource::Human).with_pointer_id(42);
+        assert_eq!(touch_ev.pointer_id(), 42);
     }
 }

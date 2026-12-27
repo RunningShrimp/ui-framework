@@ -48,7 +48,9 @@ pub use schedule::{FramePhase, FrameScheduler, PassOutcome, run_layout_passes};
 pub use table::{NodeStateKey, NodeTable};
 pub use tree::{InsertPos, NodeArena};
 
-pub use accesskit::{AccessibilityTree, AxEntry, AxStates, Role, TreeUpdate, is_anchor};
+pub use accesskit::{
+    AccessibilityTree, AxEntry, AxRelation, AxStates, Role, TreeUpdate, is_anchor,
+};
 pub use determinism::{CheckpointId, VirtualClock};
 pub use events::{
     ActionIntent, DispatchReport, EventBus, EventPhase, EventType, InputSource, Key, ListenerId,
@@ -64,8 +66,8 @@ pub use extension::{
     MAX_PENDING_ACCESSKIT_UPDATES, MotionPhysicsTable, NativeBackdrop, OsShellBridge, Paint,
     PayloadValue, PickerFuture, PixelBuffer, PlatformIdioms, PointerPrecision, RecordedSceneFrame,
     Rect, RenderBackend, RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier,
-    RoundedClip, SCRIM_ALPHA, SceneItem, Size, Stroke, SurfaceRole, WindowChromeSpec,
-    contrast_ratio, require_hitl_approval,
+    RoundedClip, SCRIM_ALPHA, SceneItem, Size, SpringSpec, Springs, Stroke, SurfaceRole,
+    WindowChromeSpec, contrast_ratio, require_hitl_approval,
 };
 pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};
 

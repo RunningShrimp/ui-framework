@@ -632,10 +632,8 @@ impl DesignLanguagePack for CyberpunkWorkbenchStyle {
         }
     }
 
-    fn motion_table(&self, env: &AdaptiveEnvironment) -> MotionPhysicsTable {
-        MotionPhysicsTable {
-            standard_duration_ms: if env.reduced_motion { 0 } else { 90 },
-        }
+    fn motion_table(&self, _env: &AdaptiveEnvironment) -> MotionPhysicsTable {
+        MotionPhysicsTable::web()
     }
 
     fn idioms(&self) -> PlatformIdioms {

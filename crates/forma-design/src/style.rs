@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 
 use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, ColorRole, ColorScheme, ContrastMode, DesignLanguagePack,
-    FocusKind, FocusRingSpec, Paint, Path, PointerPrecision, Rect, ResolvedMaterial,
-    ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
+    FocusKind, FocusRingSpec, MotionPhysicsTable, Paint, Path, PointerPrecision, Rect,
+    ResolvedMaterial, ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
 };
 
 use crate::dlp::{
@@ -983,6 +983,14 @@ fn apply_overlay(base: &Tokens, overlay: &BrandOverlay) -> Tokens {
     t
 }
 
+fn motion_ms_for(table: MotionPhysicsTable, reduced_motion: bool) -> u32 {
+    if reduced_motion {
+        0
+    } else {
+        u32::from(crate::motion::duration_ms(table.spatial.default))
+    }
+}
+
 /// 按三档品牌策略 + 环境裁决最终主题,并强制全部不可突破人体工学护栏(`SPEC-03-R3.3`–`R3.4`)。
 #[must_use]
 pub fn resolve_with_brand(
@@ -999,7 +1007,7 @@ pub fn resolve_with_brand(
     let (raw_tokens, mut radii, focus_style, anatomy, motion_ms) = match strategy {
         BrandStrategy::NativeFirst => {
             let t = host_base.tokens_for(env.color_scheme);
-            let m = host_base.motion_table(env).standard_duration_ms;
+            let m = motion_ms_for(host_base.motion_table(env), env.reduced_motion);
             (
                 tokens_to_resolved(&t),
                 host_base.radii(),
@@ -1011,7 +1019,7 @@ pub fn resolve_with_brand(
         BrandStrategy::BrandAdaptive(overlay) => {
             let base_t = host_base.tokens_for(env.color_scheme);
             let merged = apply_overlay(&base_t, overlay);
-            let m = host_base.motion_table(env).standard_duration_ms;
+            let m = motion_ms_for(host_base.motion_table(env), env.reduced_motion);
             (
                 tokens_to_resolved(&merged),
                 overlay.corner_radii.unwrap_or_else(|| host_base.radii()),
@@ -1023,7 +1031,7 @@ pub fn resolve_with_brand(
         }
         BrandStrategy::CustomStyle(custom) => {
             let t = custom.tokens_for(env.color_scheme);
-            let m = custom.motion_table(env).standard_duration_ms;
+            let m = motion_ms_for(custom.motion_table(env), env.reduced_motion);
             (
                 tokens_to_resolved(&t),
                 custom.radii(),
