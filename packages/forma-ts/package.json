@@ -1,7 +1,7 @@
 {
   "name": "forma-ts",
-  "version": "0.1.0",
-  "description": "FormaUI Forma-TS reactive core (signal/computed/effect/agentAction + h/mount/defineView) with host API type contract",
+  "version": "0.2.0",
+  "description": "FormaUI Forma-TS reactive core (signal/computed/effect/Modifier/agentAction + AutoForm) on generated FUIC v2 / FUEV v2 IR",
   "license": "MIT OR Apache-2.0",
   "main": "src/forma.js",
   "types": "types/forma-ts.d.ts",
@@ -13,11 +13,17 @@
     "./ui": {
       "types": "./types/forma-ts.d.ts",
       "default": "./src/forma.js"
+    },
+    "./ir": {
+      "types": "./types/generated_ir.d.ts",
+      "default": "./src/generated_ir.js"
     }
   },
   "files": [
     "src/forma.js",
+    "src/generated_ir.js",
     "types/forma-ts.d.ts",
+    "types/generated_ir.d.ts",
     "README.md"
   ],
   "repository": {

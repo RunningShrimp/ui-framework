@@ -1,344 +1,613 @@
-//! Forma-TS 运行时核心(SSOT:`packages/forma-ts/src/forma.js`,SPEC-02-R4.2/R4.3)。
+//! Forma-TS 运行时核心(SSOT:`packages/forma-ts/src/forma.js`,ADR-024 / SPEC-V2-02 / SPEC-V2-04)。
 //!
+//! - 全部协议常量、枚举映射与编解码器均来自生成的 `generated_ir.js`(`globalThis.FormaIR`),
+//!   零手写重复枚举表。
 //! - 响应式(`signal`/`memo`/`computed`/`effect`/`createRoot`)直接绑定 Rust
 //!   `forma-kernel::ReactiveGraph`(`Owner` 级联释放、写守卫与 `MAX_REACTIVE_DEPTH` 熔断回滚)。
-//! - 声明式渲染(`h`/`mount`/`defineView`/`app`)将整批变更编码为单个二进制
-//!   `ArrayBuffer` 经 `forma.submitCommands(buf)` 提交至 `UiCommandExecutor`。
+//! - 声明式渲染(`h`/`column`/`row`/`stack`/`scroll`/`text`/`title`/`caption`/`button`/
+//!   `input`/`checkbox`/`radio`/`Modifier`/`mount`/`defineView`/`app`)将整批变更编码为单个
+//!   `FUIC` v2 `ArrayBuffer`,经 `forma.submitBatch(buf)` 提交至 `UiCommandExecutorV2`。
+//! - 事件回传(`dispatchEvents`/`dispatchActions`)从 `forma.drainEvents()` 解码 `FUEV` v2
+//!   帧并分发 `Callback` / `Command` / `KeyShortcut` / `Drag` / `OverlayClosed` 处理器。
 //! - 键控 diff 使用 `Map`/`Set`(杜绝 `{}` 原型链键名碰撞)。
-//! - 交互回调经 `ActionId(u32)` 表同步派发(`onTrigger: () => ...`)。
 
 (function (global) {
   "use strict";
 
   // -------------------------------------------------------------------------
-  // 二进制 UiCommand 编码器(与 crates/forma-engine/src/ir.rs 逐位对齐)
+  // 加载单一真相源 generated_ir.js(Node/CJS 自动 require,QuickJS/浏览器预加载)
   // -------------------------------------------------------------------------
-  const TAG_CREATE_NODE = 1;
-  const TAG_UPDATE_PROPS = 2;
-  const TAG_SET_TEXT = 3;
-  const TAG_INSERT_CHILD = 4;
-  const TAG_REMOVE_SUBTREE = 5;
-  const TAG_BIND_ACTION = 6;
-  const TAG_COMMIT = 7;
+  const IR = (function resolveFormaIR() {
+    if (global.FormaIR) return global.FormaIR;
+    if (typeof require === "function") {
+      const loaded = require("./generated_ir.js");
+      if (loaded) {
+        if (!global.FormaIR) global.FormaIR = loaded;
+        return loaded;
+      }
+      if (global.FormaIR) return global.FormaIR;
+    }
+    throw new Error("FormaIR is not loaded; load generated_ir.js before forma.js");
+  })();
 
-  const NODE_KIND = new Map([
-    ["view", 0],
-    ["text", 1],
-    ["button", 2],
-    ["input", 3],
-    ["checkbox", 4],
-    ["radio", 5],
-  ]);
+  // -------------------------------------------------------------------------
+  // 从 IR 冻结枚举表动态派生名称查找表(零手写数字枚举副本)
+  // -------------------------------------------------------------------------
+  function buildLookup(table, aliases) {
+    const map = new Map();
+    const keys = Object.keys(table);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const val = table[k];
+      const snake = k.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+      const camel = k.charAt(0).toLowerCase() + k.slice(1);
+      const compact = snake.replace(/_/g, "");
+      map.set(k, val);
+      map.set(k.toLowerCase(), val);
+      map.set(snake, val);
+      map.set(camel, val);
+      map.set(compact, val);
+    }
+    if (aliases) {
+      const aliasKeys = Object.keys(aliases);
+      for (let j = 0; j < aliasKeys.length; j += 1) {
+        const ak = aliasKeys[j];
+        const target = aliases[ak];
+        if (!Object.prototype.hasOwnProperty.call(table, target)) {
+          throw new Error("invalid alias target '" + target + "'");
+        }
+        map.set(ak, table[target]);
+        map.set(ak.toLowerCase(), table[target]);
+      }
+    }
+    return map;
+  }
 
-  const DIR_BYTE = new Map([["row", 0], ["column", 1]]);
-  const ALIGN_BYTE = new Map([["stretch", 0], ["start", 1], ["center", 2], ["end", 3]]);
-  const JUSTIFY_BYTE = new Map([["start", 0], ["center", 1], ["end", 2], ["space_between", 3]]);
-  const SURFACE_BYTE = new Map([["canvas", 0], ["elevated", 1], ["chrome", 2], ["transient", 3], ["scrim", 4]]);
-  const INTENT_BYTE = new Map([["primary", 1], ["secondary", 2], ["destructive", 3]]);
-  const ROLE_BYTE = new Map([
-    ["generic", 0], ["Generic", 0],
-    ["button", 1], ["Button", 1],
-    ["input", 2], ["TextInput", 2],
-    ["switch", 3], ["Switch", 3],
-    ["checkbox", 4], ["Checkbox", 4],
-    ["radio", 5], ["Radio", 5],
-    ["link", 6], ["Link", 6],
-    ["slider", 7], ["Slider", 7],
-    ["tab", 8], ["Tab", 8],
-    ["tabpanel", 9], ["TabPanel", 9],
-    ["dialog", 10], ["Dialog", 10],
-    ["image", 11], ["Image", 11],
-    ["text", 12], ["Text", 12],
-    ["heading", 13], ["Heading", 13],
-    ["list", 14], ["List", 14],
-    ["listitem", 15], ["ListItem", 15],
-    ["navigation", 16], ["Navigation", 16],
-    ["progressbar", 17], ["progress_bar", 17], ["ProgressBar", 17],
-    ["alert", 18], ["Alert", 18],
-    ["menu", 19], ["Menu", 19],
-    ["menuitem", 20], ["menu_item", 20], ["MenuItem", 20],
-    ["tree", 21], ["Tree", 21],
-    ["grid", 22], ["Grid", 22],
-    ["combobox", 23], ["combo_box", 23], ["ComboBox", 23],
-    ["tooltip", 24], ["Tooltip", 24],
-    ["tablist", 25], ["tab_list", 25], ["TabList", 25],
-    ["status", 26], ["Status", 26],
-  ]);
+  const NODE_KIND_MAP = buildLookup(IR.NODE_KIND);
+  const OVERLAY_KIND_MAP = buildLookup(IR.OVERLAY_KIND);
+  const ROLE_MAP = buildLookup(IR.ROLE, { input: "TextInput" });
+  const COLOR_ROLE_MAP = buildLookup(IR.COLOR_ROLE);
+  const COLOR_ROLE_COUNT = Object.keys(IR.COLOR_ROLE).length;
+  const SURFACE_MAP = buildLookup(IR.SURFACE_ROLE);
+  const INTENT_MAP = buildLookup(IR.ACTION_INTENT);
+  const RISK_MAP = buildLookup(IR.RISK_TIER, { reversible: "ReversibleMutation" });
+  const TEXT_ROLE_MAP = buildLookup(IR.TEXT_ROLE);
+  const KEY_MAP = buildLookup(IR.KEY);
+  const DIRECTION_MAP = buildLookup(IR.LAYOUT_DIRECTION);
+  const ALIGN_MAP = buildLookup(IR.LAYOUT_ALIGN);
+  const JUSTIFY_MAP = buildLookup(IR.LAYOUT_JUSTIFY);
+  const SCROLL_AXIS_MAP = buildLookup(IR.SCROLL_AXIS);
+  const CLIP_SHAPE_MAP = buildLookup(IR.CLIP_SHAPE);
+  const VISUAL_STATE_MAP = buildLookup(IR.VISUAL_STATE);
+  const CALLBACK_EVENT_MAP = buildLookup(IR.CALLBACK_EVENT);
+  const GESTURE_AXIS_MAP = buildLookup(IR.GESTURE_AXIS);
+  const EDGE_MAP = buildLookup(IR.EDGE);
+  const CURSOR_MAP = buildLookup(IR.CURSOR_KIND);
+  const LIVE_REGION_MAP = buildLookup(IR.LIVE_REGION);
+  const COLOR_SCHEME_MAP = buildLookup(IR.COLOR_SCHEME);
+  const CONTRAST_MODE_MAP = buildLookup(IR.CONTRAST_MODE);
+  const DENSITY_MAP = buildLookup(IR.DENSITY);
 
-  const COLOR_ROLE_BYTE = new Map([
-    ["background", 0],
-    ["surface", 1],
-    ["elevated", 2],
-    ["text", 3],
-    ["text_muted", 4], ["textMuted", 4],
-    ["accent", 5],
-    ["on_accent", 6], ["onAccent", 6],
-    ["danger", 7],
-    ["border", 8],
-    ["focus_ring", 9], ["focusRing", 9],
-    ["success", 10],
-    ["warning", 11],
-    ["info", 12],
-  ]);
+  function resolveEnum(map, value, label) {
+    if (typeof value === "number" && Number.isInteger(value)) {
+      let valid = false;
+      map.forEach(function (v) {
+        if (v === value) valid = true;
+      });
+      if (!valid) throw new RangeError("invalid " + label + " value: " + value);
+      return value;
+    }
+    if (typeof value === "string") {
+      const hit = map.get(value);
+      if (hit !== undefined) return hit;
+    }
+    throw new RangeError("unknown " + label + " '" + value + "'");
+  }
 
-  // 文本排版令牌(与 DefaultPack.tokens().type_scale 对齐)
-  const TEXT_METRICS = new Map([
-    ["title", [20, 600, 28]],
-    ["body", [14, 400, 20]],
-    ["caption", [12, 400, 17]],
-  ]);
+  function validateAxStates(bits) {
+    if (typeof bits !== "number" || !Number.isInteger(bits) || bits < 0 || bits > 0xffff) {
+      throw new RangeError("axStates must be a u16 integer, got " + bits);
+    }
+    if ((bits & ~IR.ALL_AX_STATES_MASK) !== 0) {
+      throw new RangeError("invalid AxStates reserved bits in 0x" + bits.toString(16));
+    }
+    return bits;
+  }
 
-  function utf8Encode(str) {
-    const out = [];
-    for (let i = 0; i < str.length; i += 1) {
-      let code = str.charCodeAt(i);
-      if (code < 0x80) {
-        out.push(code);
-      } else if (code < 0x800) {
-        out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-        const next = str.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          code = 0x10000 + (((code - 0xd800) << 10) | (next - 0xdc00));
-          i += 1;
-          out.push(
-            0xf0 | (code >> 18),
-            0x80 | ((code >> 12) & 0x3f),
-            0x80 | ((code >> 6) & 0x3f),
-            0x80 | (code & 0x3f)
+  function toSizeSpec(value) {
+    if (value && typeof value === "object" && typeof value.kind === "string") {
+      return value;
+    }
+    if (value === "auto" || value == null) {
+      return { kind: "Auto" };
+    }
+    if (typeof value === "string" && value.endsWith("%")) {
+      const pct = Number(value.slice(0, -1));
+      if (!Number.isFinite(pct) || pct < 0) {
+        throw new RangeError("invalid percent size '" + value + "'");
+      }
+      return { kind: "Percent", value: pct };
+    }
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+      return { kind: "Fixed", value: value };
+    }
+    throw new RangeError("invalid size value: " + value);
+  }
+
+  function normalizeInsets(value) {
+    if (typeof value === "number") {
+      return { top: value, right: value, bottom: value, left: value };
+    }
+    if (value && typeof value === "object") {
+      return {
+        top: value.top == null ? 0 : value.top,
+        right: value.right == null ? 0 : value.right,
+        bottom: value.bottom == null ? 0 : value.bottom,
+        left: value.left == null ? 0 : value.left,
+      };
+    }
+    throw new RangeError("insets must be a number or {top,right,bottom,left}");
+  }
+
+  function normalizeRadii(value) {
+    if (typeof value === "number") {
+      return [value, value, value, value];
+    }
+    if (Array.isArray(value) && value.length === 4) {
+      return [value[0], value[1], value[2], value[3]];
+    }
+    throw new RangeError("cornerRadius must be a number or 4-element tuple");
+  }
+
+  function toColorSpec(spec) {
+    if (spec && typeof spec === "object" && !Array.isArray(spec) && typeof spec.kind === "string") {
+      if (spec.kind === "Role" && typeof spec.role === "string") {
+        return {
+          kind: "Role",
+          role: resolveEnum(COLOR_ROLE_MAP, spec.role, "color role"),
+          fallback: spec.fallback == null ? null : spec.fallback,
+        };
+      }
+      return spec;
+    }
+    if (Array.isArray(spec) && spec.length === 4) {
+      return { kind: "Literal", rgba: [spec[0], spec[1], spec[2], spec[3]] };
+    }
+    if (typeof spec === "string") {
+      return {
+        kind: "Role",
+        role: resolveEnum(COLOR_ROLE_MAP, spec, "color role"),
+        fallback: null,
+      };
+    }
+    if (typeof spec === "number") {
+      if (!Number.isInteger(spec) || spec < 0 || spec >= COLOR_ROLE_COUNT) {
+        throw new RangeError(
+          "color role index out of range 0.." + (COLOR_ROLE_COUNT - 1) + ": " + spec
+        );
+      }
+      return { kind: "Role", role: spec, fallback: null };
+    }
+    throw new RangeError("invalid color spec: " + spec);
+  }
+
+  function normalizeEnvOverride(ov) {
+    if (!ov || typeof ov !== "object" || typeof ov.kind !== "string") {
+      throw new TypeError("envOverride requires { kind, value }");
+    }
+    switch (ov.kind) {
+      case "ColorScheme":
+      case "colorScheme":
+      case "color_scheme":
+        return { kind: "ColorScheme", value: resolveEnum(COLOR_SCHEME_MAP, ov.value, "colorScheme") };
+      case "ContrastMode":
+      case "contrastMode":
+      case "contrast_mode":
+        return { kind: "ContrastMode", value: resolveEnum(CONTRAST_MODE_MAP, ov.value, "contrastMode") };
+      case "Density":
+      case "density":
+        return { kind: "Density", value: resolveEnum(DENSITY_MAP, ov.value, "density") };
+      case "StylePackageId":
+      case "stylePackageId":
+      case "style_package_id":
+        return { kind: "StylePackageId", value: String(ov.value) };
+      case "TextScale":
+      case "textScale":
+      case "text_scale":
+        return { kind: "TextScale", value: ov.value };
+      case "Locale":
+      case "locale":
+        return { kind: "Locale", value: String(ov.value) };
+      case "Custom":
+      case "custom":
+        return { kind: "Custom", key: String(ov.key), value: String(ov.value) };
+      default:
+        throw new RangeError("unknown EnvOverride kind '" + ov.kind + "'");
+    }
+  }
+
+  function resolveClip(value) {
+    if (value === true) return IR.CLIP_SHAPE.Rect;
+    if (value === false || value == null) return IR.CLIP_SHAPE.None;
+    return resolveEnum(CLIP_SHAPE_MAP, value, "clip shape");
+  }
+
+  function normalizeGestureOp(spec, callbackId) {
+    if (!spec || typeof spec !== "object") {
+      throw new TypeError("gesture requires an object spec");
+    }
+    const rawKind = String(spec.kind || "Tap").toLowerCase().replace(/_/g, "");
+    const cb = callbackId != null ? callbackId : spec.callback;
+    if (rawKind === "tap") return { op: "Gesture", kind: "Tap", callback: cb };
+    if (rawKind === "doubletap") return { op: "Gesture", kind: "DoubleTap", callback: cb };
+    if (rawKind === "longpress") return { op: "Gesture", kind: "LongPress", callback: cb };
+    if (rawKind === "pinch") return { op: "Gesture", kind: "Pinch", callback: cb };
+    if (rawKind === "pan") return { op: "Gesture", kind: "Pan", callback: cb };
+    if (rawKind === "drag") {
+      return {
+        op: "Gesture",
+        kind: "Drag",
+        axis: resolveEnum(GESTURE_AXIS_MAP, spec.axis == null ? "Free" : spec.axis, "gesture axis"),
+        thresholdDp: spec.thresholdDp == null ? 0 : spec.thresholdDp,
+        callback: cb,
+      };
+    }
+    if (rawKind === "edgeswipe") {
+      return {
+        op: "Gesture",
+        kind: "EdgeSwipe",
+        edge: resolveEnum(EDGE_MAP, spec.edge == null ? "Leading" : spec.edge, "edge"),
+        zoneDp: spec.zoneDp == null ? 24 : spec.zoneDp,
+        callback: cb,
+      };
+    }
+    throw new RangeError("unknown gesture kind '" + spec.kind + "'");
+  }
+
+  function normalizeTransitionOp(spec) {
+    if (!spec || typeof spec !== "object") {
+      throw new TypeError("transition requires an object spec");
+    }
+    const mask = spec.propertyMask == null ? 0xffff : spec.propertyMask;
+    const rawKind = String(spec.kind || "Spring").toLowerCase().replace(/_/g, "");
+    if (rawKind === "spring") {
+      return {
+        op: "Transition",
+        kind: "Spring",
+        propertyMask: mask,
+        dampingMilli: spec.dampingMilli == null ? 800 : spec.dampingMilli,
+        stiffness: spec.stiffness == null ? 300 : spec.stiffness,
+      };
+    }
+    if (rawKind === "linearms" || rawKind === "linear") {
+      return {
+        op: "Transition",
+        kind: "LinearMs",
+        propertyMask: mask,
+        durationMs: spec.durationMs == null ? 200 : spec.durationMs,
+      };
+    }
+    throw new RangeError("unknown transition kind '" + spec.kind + "'");
+  }
+
+  function normalizeCustomPaintOp(itemsOrCallback) {
+    if (Array.isArray(itemsOrCallback)) {
+      return { op: "CustomPaint", kind: "Static", items: itemsOrCallback.slice() };
+    }
+    if (typeof itemsOrCallback === "number") {
+      return { op: "CustomPaint", kind: "DynamicRef", callback: itemsOrCallback };
+    }
+    if (itemsOrCallback && typeof itemsOrCallback === "object" && typeof itemsOrCallback.kind === "string") {
+      if (itemsOrCallback.kind === "Static") {
+        return { op: "CustomPaint", kind: "Static", items: (itemsOrCallback.items || []).slice() };
+      }
+      if (itemsOrCallback.kind === "DynamicRef") {
+        return { op: "CustomPaint", kind: "DynamicRef", callback: itemsOrCallback.callback };
+      }
+    }
+    throw new TypeError("customPaint expects SceneItem[] or callback id");
+  }
+
+  function checkWhenStateDepth(ops, depth) {
+    for (let i = 0; i < ops.length; i += 1) {
+      if (ops[i] && ops[i].op === "WhenState") {
+        const nextDepth = depth + 1;
+        if (nextDepth > IR.MAX_WHEN_STATE_DEPTH) {
+          throw new RangeError(
+            "WhenState nesting depth " + nextDepth + " exceeds MAX_WHEN_STATE_DEPTH (" + IR.MAX_WHEN_STATE_DEPTH + ")"
           );
-        } else {
-          out.push(0xef, 0xbf, 0xbd);
         }
-      } else {
-        out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-      }
-    }
-    return out;
-  }
-
-  class CmdBatch {
-    constructor() {
-      this.bytes = new Uint8Array(256);
-      this.view = new DataView(this.bytes.buffer);
-      this.pos = 9;
-      this.count = 0;
-    }
-
-    ensure(extra) {
-      if (this.pos + extra <= this.bytes.length) return;
-      let cap = this.bytes.length;
-      while (cap < this.pos + extra) cap *= 2;
-      const next = new Uint8Array(cap);
-      next.set(this.bytes);
-      this.bytes = next;
-      this.view = new DataView(next.buffer);
-    }
-
-    u8(v) { this.ensure(1); this.bytes[this.pos++] = v & 0xff; }
-    u16(v) { this.ensure(2); this.view.setUint16(this.pos, v, true); this.pos += 2; }
-    u32(v) { this.ensure(4); this.view.setUint32(this.pos, v >>> 0, true); this.pos += 4; }
-    f32(v) { this.ensure(4); this.view.setFloat32(this.pos, v, true); this.pos += 4; }
-
-    str(s) {
-      const encoded = utf8Encode(String(s));
-      this.u32(encoded.length);
-      this.ensure(encoded.length);
-      for (let i = 0; i < encoded.length; i += 1) this.bytes[this.pos + i] = encoded[i];
-      this.pos += encoded.length;
-    }
-
-    optStr(s) {
-      if (s == null) { this.u8(0); return; }
-      this.u8(1);
-      this.str(s);
-    }
-
-    optF32(v) {
-      if (v == null) { this.u8(0); return; }
-      this.u8(1);
-      this.f32(v);
-    }
-
-    createNode(id, kind, key) {
-      const kindByte = NODE_KIND.get(kind);
-      if (kindByte === undefined) throw new Error("unknown node kind '" + kind + "'");
-      this.u8(TAG_CREATE_NODE);
-      this.u32(id);
-      this.u8(kindByte);
-      this.optStr(key == null ? null : String(key));
-      this.count += 1;
-    }
-
-    updateProps(id, patch) {
-      this.u8(TAG_UPDATE_PROPS);
-      this.u32(id);
-      let mask = 0;
-      if ("width" in patch) mask |= 1 << 0;
-      if ("height" in patch) mask |= 1 << 1;
-      if ("minHeight" in patch) mask |= 1 << 2;
-      if ("padding" in patch) mask |= 1 << 3;
-      if ("gap" in patch) mask |= 1 << 4;
-      if ("direction" in patch) mask |= 1 << 5;
-      if ("align" in patch) mask |= 1 << 6;
-      if ("justify" in patch) mask |= 1 << 7;
-      if ("overflowHidden" in patch) mask |= 1 << 8;
-      if ("flexShrink" in patch) mask |= 1 << 9;
-      if ("scrollOffset" in patch) mask |= 1 << 10;
-      if ("background" in patch) mask |= 1 << 11;
-      if ("color" in patch) mask |= 1 << 12;
-      if ("surface" in patch) mask |= 1 << 13;
-      if ("fontSize" in patch) mask |= 1 << 14;
-      if ("fontWeight" in patch) mask |= 1 << 15;
-      if ("lineHeight" in patch) mask |= 1 << 16;
-      if ("axRole" in patch) mask |= 1 << 17;
-      if ("axName" in patch) mask |= 1 << 18;
-      if ("axStates" in patch) mask |= 1 << 19;
-      if ("checked" in patch) mask |= 1 << 20;
-      if ("selected" in patch) mask |= 1 << 21;
-      if ("multiselectable" in patch) mask |= 1 << 22;
-      if ("disabled" in patch) mask |= 1 << 23;
-      if ("value" in patch) mask |= 1 << 24;
-      if ("intent" in patch) mask |= 1 << 25;
-      if ("ensureFlex" in patch) mask |= 1 << 26;
-      this.u32(mask);
-
-      if ("width" in patch) this.optF32(patch.width);
-      if ("height" in patch) this.optF32(patch.height);
-      if ("minHeight" in patch) this.optF32(patch.minHeight);
-      if ("padding" in patch) this.f32(patch.padding);
-      if ("gap" in patch) this.f32(patch.gap);
-      if ("direction" in patch) this.u8(DIR_BYTE.get(patch.direction) ?? 1);
-      if ("align" in patch) this.u8(ALIGN_BYTE.get(patch.align) ?? 0);
-      if ("justify" in patch) this.u8(JUSTIFY_BYTE.get(patch.justify) ?? 0);
-      if ("overflowHidden" in patch) this.u8(patch.overflowHidden ? 1 : 0);
-      if ("flexShrink" in patch) this.f32(patch.flexShrink);
-      if ("scrollOffset" in patch) this.f32(patch.scrollOffset);
-      if ("background" in patch) this.writeColor(patch.background);
-      if ("color" in patch) this.writeColor(patch.color);
-      if ("surface" in patch) {
-        if (patch.surface == null) {
-          this.u8(0);
-        } else {
-          const sb = SURFACE_BYTE.get(patch.surface);
-          if (sb === undefined) throw new Error("unknown surface '" + patch.surface + "'");
-          this.u8(1);
-          this.u8(sb);
-        }
-      }
-      if ("fontSize" in patch) this.f32(patch.fontSize);
-      if ("fontWeight" in patch) this.u16(patch.fontWeight);
-      if ("lineHeight" in patch) this.optF32(patch.lineHeight);
-      if ("axRole" in patch) {
-        const rb = ROLE_BYTE.get(patch.axRole);
-        if (rb === undefined) throw new Error("unknown accessible role '" + patch.axRole + "'");
-        this.u8(rb);
-      }
-      if ("axName" in patch) this.str(patch.axName);
-      if ("axStates" in patch) this.u16(patch.axStates);
-      if ("checked" in patch) this.u8(patch.checked ? 1 : 0);
-      if ("selected" in patch) this.u8(patch.selected ? 1 : 0);
-      if ("multiselectable" in patch) this.u8(patch.multiselectable ? 1 : 0);
-      if ("disabled" in patch) this.u8(patch.disabled ? 1 : 0);
-      if ("value" in patch) this.str(patch.value);
-      if ("intent" in patch) {
-        if (patch.intent == null) {
-          this.u8(0);
-        } else {
-          const ib = INTENT_BYTE.get(patch.intent);
-          if (ib === undefined) throw new Error("unknown intent '" + patch.intent + "'");
-          this.u8(ib);
-        }
-      }
-      if ("ensureFlex" in patch) this.u8(patch.ensureFlex ? 1 : 0);
-      this.count += 1;
-    }
-
-    writeColor(spec) {
-      if (spec == null) { this.u8(0); return; }
-      if (Array.isArray(spec) && spec.length === 4) {
-        this.u8(1);
-        this.u8(spec[0]); this.u8(spec[1]); this.u8(spec[2]); this.u8(spec[3]);
-        return;
-      }
-      if (typeof spec === "string") {
-        const rb = COLOR_ROLE_BYTE.get(spec);
-        if (rb === undefined) throw new Error("unknown color role '" + spec + "'");
-        this.u8(2);
-        this.u8(rb);
-        this.u8(0);
-        return;
-      }
-      // 调色板索引 0..12 映射到全部 13 个语义 ColorRole(回退色由宿主按当前令牌集解析)。
-      const role = ((spec | 0) % 13 + 13) % 13;
-      this.u8(2);
-      this.u8(role);
-      this.u8(0);
-    }
-
-    setText(id, text, multiline) {
-      this.u8(TAG_SET_TEXT);
-      this.u32(id);
-      this.str(text == null ? "" : String(text));
-      this.u8(multiline ? 1 : 0);
-      this.count += 1;
-    }
-
-    insertChild(parent, child, index) {
-      this.u8(TAG_INSERT_CHILD);
-      this.u32(parent);
-      this.u32(child);
-      if (index == null) {
-        this.u8(0);
-      } else {
-        this.u8(1);
-        this.u32(index);
-      }
-      this.count += 1;
-    }
-
-    removeSubtree(id) {
-      this.u8(TAG_REMOVE_SUBTREE);
-      this.u32(id);
-      this.count += 1;
-    }
-
-    bindAction(id, actionId) {
-      this.u8(TAG_BIND_ACTION);
-      this.u32(id);
-      this.u32(actionId);
-      this.count += 1;
-    }
-
-    commit(root) {
-      this.u8(TAG_COMMIT);
-      this.u32(root);
-      this.count += 1;
-    }
-
-    flush() {
-      if (this.count === 0) return;
-      this.bytes[0] = 0x46; // 'F'
-      this.bytes[1] = 0x55; // 'U'
-      this.bytes[2] = 0x49; // 'I'
-      this.bytes[3] = 0x43; // 'C'
-      this.bytes[4] = 1;
-      this.view.setUint32(5, this.count, true);
-      const buf = this.bytes.buffer.slice(0, this.pos);
-      if (forma.submitCommands(buf) < 0) {
-        throw new Error(forma.lastError());
+        checkWhenStateDepth(ops[i].ops || [], nextDepth);
       }
     }
   }
 
   // -------------------------------------------------------------------------
-  // 内核驱动的响应式 API(零独立 JS 响应式图;全部经 forma.__rx* 委托 Rust)
+  // Modifier 不可变值构造器(覆盖全部 8 类 ModifierOpV2)
+  // -------------------------------------------------------------------------
+  class Modifier {
+    constructor(ops, bindings) {
+      this._ops = ops ? ops.slice() : [];
+      this._bindings = bindings ? bindings.slice() : [];
+    }
+
+    static new() {
+      return new Modifier([], []);
+    }
+
+    _with(op) {
+      const next = this._ops.slice();
+      next.push(op);
+      return new Modifier(next, this._bindings);
+    }
+
+    _withBinding(binding) {
+      const nextBindings = this._bindings.slice();
+      nextBindings.push(binding);
+      return new Modifier(this._ops, nextBindings);
+    }
+
+    toOps() {
+      return this._ops.slice();
+    }
+
+    get ops() {
+      return this._ops.slice();
+    }
+
+    merge(other) {
+      if (!other) return this;
+      const otherOps = other instanceof Modifier ? other._ops : other;
+      const otherBindings = other instanceof Modifier ? other._bindings : [];
+      return new Modifier(this._ops.concat(otherOps), this._bindings.concat(otherBindings));
+    }
+
+    append(other) {
+      return this.merge(other);
+    }
+
+    // --- 1. 布局 ---
+    width(v) { return this._with({ op: "Width", value: toSizeSpec(v) }); }
+    widthPercent(p) { return this._with({ op: "Width", value: { kind: "Percent", value: p } }); }
+    widthAuto() { return this._with({ op: "Width", value: { kind: "Auto" } }); }
+    height(v) { return this._with({ op: "Height", value: toSizeSpec(v) }); }
+    heightPercent(p) { return this._with({ op: "Height", value: { kind: "Percent", value: p } }); }
+    heightAuto() { return this._with({ op: "Height", value: { kind: "Auto" } }); }
+    size(w, h) { return this.width(w).height(h); }
+    minSize(w, h) { return this._with({ op: "MinSize", width: toSizeSpec(w), height: toSizeSpec(h) }); }
+    maxSize(w, h) { return this._with({ op: "MaxSize", width: toSizeSpec(w), height: toSizeSpec(h) }); }
+    aspectRatio(r) { return this._with({ op: "AspectRatio", value: r }); }
+    padding(v) { return this._with({ op: "Padding", value: normalizeInsets(v) }); }
+    margin(v) { return this._with({ op: "Margin", value: normalizeInsets(v) }); }
+    gap(v) { return this._with({ op: "Gap", value: v }); }
+    direction(dir) { return this._with({ op: "Direction", value: resolveEnum(DIRECTION_MAP, dir, "direction") }); }
+    flex(opts) {
+      const o = opts || {};
+      return this._with({
+        op: "Flex",
+        grow: o.grow == null ? null : o.grow,
+        shrink: o.shrink == null ? null : o.shrink,
+        basis: o.basis == null ? null : toSizeSpec(o.basis),
+        wrap: o.wrap == null ? null : Boolean(o.wrap),
+      });
+    }
+    flexGrow(g) { return this.flex({ grow: g }); }
+    flexShrink(s) { return this.flex({ shrink: s }); }
+    align(opts) {
+      const o = opts || {};
+      return this._with({
+        op: "Align",
+        items: o.items == null ? null : resolveEnum(ALIGN_MAP, o.items, "align"),
+        justify: o.justify == null ? null : resolveEnum(JUSTIFY_MAP, o.justify, "justify"),
+        alignSelf: o.alignSelf == null ? null : resolveEnum(ALIGN_MAP, o.alignSelf, "alignSelf"),
+      });
+    }
+    scroll(axis, offset) {
+      return this._with({
+        op: "Scroll",
+        axis: resolveEnum(SCROLL_AXIS_MAP, axis == null ? "Vertical" : axis, "scroll axis"),
+        offset: offset == null ? null : offset,
+      });
+    }
+    zIndex(z) { return this._with({ op: "ZIndex", value: z }); }
+    contentClamp(maxCh) { return this._with({ op: "ContentClamp", maxCh: maxCh }); }
+
+    // --- 2. 视觉 ---
+    background(color) { return this._with({ op: "Background", value: toColorSpec(color) }); }
+    foreground(color) { return this._with({ op: "Foreground", value: toColorSpec(color) }); }
+    surface(role) { return this._with({ op: "Surface", value: resolveEnum(SURFACE_MAP, role, "surface") }); }
+    border(width, color) { return this._with({ op: "Border", width: width, color: toColorSpec(color) }); }
+    cornerRadius(r) { return this._with({ op: "CornerRadius", kind: "Explicit", radii: normalizeRadii(r) }); }
+    concentricRadius(minRadius) { return this._with({ op: "CornerRadius", kind: "Concentric", minRadius: minRadius }); }
+    shadow(spec) {
+      const s = spec || {};
+      return this._with({
+        op: "Shadow",
+        color: s.color || [0, 0, 0, 64],
+        blur: s.blur == null ? 0 : s.blur,
+        spread: s.spread == null ? 0 : s.spread,
+        offset: s.offset || [0, 0],
+      });
+    }
+    opacity(v) { return this._with({ op: "Opacity", value: v }); }
+    clip(shape) { return this._with({ op: "Clip", value: resolveClip(shape) }); }
+
+    // --- 3. 状态选择器 ---
+    whenState(state, modOrFn) {
+      const resolvedState = resolveEnum(VISUAL_STATE_MAP, state, "visual state");
+      const subMod = typeof modOrFn === "function" ? modOrFn(Modifier.new()) : modOrFn;
+      const subOps = subMod instanceof Modifier ? subMod._ops : (Array.isArray(subMod) ? subMod : []);
+      const op = { op: "WhenState", state: resolvedState, ops: subOps.slice() };
+      checkWhenStateDepth([op], 0);
+      return this._with(op);
+    }
+
+    // --- 4. 输入 / 命令 / 快捷键 / 拖拽 / 手势 / AgentAction ---
+    command(id, handler) {
+      const next = this._with({ op: "Command", id: id });
+      return typeof handler === "function"
+        ? next._withBinding({ kind: "command", id: id, fn: handler })
+        : next;
+    }
+    bindCallback(event, id) {
+      return this._with({
+        op: "BindCallback",
+        event: resolveEnum(CALLBACK_EVENT_MAP, event, "callback event"),
+        id: id,
+      });
+    }
+    on(event, fnOrId) {
+      const evByte = resolveEnum(CALLBACK_EVENT_MAP, event, "callback event");
+      if (typeof fnOrId === "function") {
+        return this._withBinding({ kind: "callback", event: evByte, fn: fnOrId });
+      }
+      return this._with({ op: "BindCallback", event: evByte, id: fnOrId });
+    }
+    onClick(fnOrId) {
+      return this.on("Click", fnOrId);
+    }
+    drag(spec) {
+      const s = spec || {};
+      const axis = resolveEnum(GESTURE_AXIS_MAP, s.axis == null ? "Free" : s.axis, "gesture axis");
+      const thresholdDp = s.thresholdDp == null ? 0 : s.thresholdDp;
+      const command = s.command == null ? null : s.command;
+      if (typeof s.callback === "function") {
+        return this._withBinding({
+          kind: "drag",
+          axis: axis,
+          thresholdDp: thresholdDp,
+          command: command,
+          fn: s.callback,
+        });
+      }
+      return this._with({
+        op: "Drag",
+        axis: axis,
+        thresholdDp: thresholdDp,
+        command: command,
+        callback: s.callback == null ? null : s.callback,
+      });
+    }
+    gesture(spec) {
+      const s = spec || {};
+      if (typeof s.callback === "function") {
+        return this._withBinding({ kind: "gesture", spec: s, fn: s.callback });
+      }
+      return this._with(normalizeGestureOp(s, s.callback == null ? 0 : s.callback));
+    }
+    shortcut(spec) {
+      const s = spec || {};
+      const next = this._with({
+        op: "Shortcut",
+        primary: Boolean(s.primary),
+        shift: Boolean(s.shift),
+        alt: Boolean(s.alt),
+        key: resolveEnum(KEY_MAP, s.key, "key"),
+        command: s.command,
+      });
+      return typeof s.handler === "function"
+        ? next._withBinding({ kind: "shortcut", id: s.command, fn: s.handler })
+        : next;
+    }
+    actionIntent(intent) {
+      return this._with({ op: "ActionIntent", value: resolveEnum(INTENT_MAP, intent, "intent") });
+    }
+    agentAction(name, description, risk) {
+      return this._with({
+        op: "AgentAction",
+        name: String(name),
+        description: description == null ? "" : String(description),
+        risk: resolveEnum(RISK_MAP, risk == null ? "ReadOnly" : risk, "risk tier"),
+      });
+    }
+    cursor(kind) {
+      return this._with({ op: "Cursor", value: resolveEnum(CURSOR_MAP, kind, "cursor") });
+    }
+    hitSlop(v) {
+      return this._with({ op: "HitSlop", value: normalizeInsets(v) });
+    }
+
+    // --- 5. 动效过渡 ---
+    transition(spec) {
+      return this._with(normalizeTransitionOp(spec));
+    }
+
+    // --- 6. 无障碍与焦点 ---
+    axRole(role) {
+      return this._with({ op: "AxRole", value: resolveEnum(ROLE_MAP, role, "accessible role") });
+    }
+    axName(name) {
+      return this._with({ op: "AxName", value: String(name) });
+    }
+    axStates(setBits, clearBits) {
+      return this._with({
+        op: "AxStates",
+        set: validateAxStates(setBits == null ? 0 : setBits),
+        clear: validateAxStates(clearBits == null ? 0 : clearBits),
+      });
+    }
+    axLive(mode) {
+      return this._with({ op: "AxLive", value: resolveEnum(LIVE_REGION_MAP, mode, "live region") });
+    }
+    focusOrder(order) {
+      return this._with({ op: "FocusOrder", value: order });
+    }
+    focusable(val) {
+      return this._with({ op: "Focusable", value: Boolean(val) });
+    }
+    focusTrap(val) {
+      return this._with({ op: "FocusTrap", value: Boolean(val) });
+    }
+
+    // --- 7. 环境覆盖 ---
+    envOverride(ov) {
+      return this._with({ op: "EnvOverride", value: normalizeEnvOverride(ov) });
+    }
+
+    // --- 8. 自定义绘制 ---
+    customPaint(itemsOrCallback) {
+      return this._with(normalizeCustomPaintOp(itemsOrCallback));
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // FUIC v2 批次提交辅助
+  // -------------------------------------------------------------------------
+  function flushBatch(batch) {
+    if (batch.count === 0) return;
+    const buf = batch.finish();
+    if (forma.submitBatch(buf) < 0) {
+      const msg = (typeof forma.lastError === "function" && forma.lastError()) || "submitBatch failed";
+      const err = new Error(msg);
+      err.__formaHostError = true;
+      throw err;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 内核驱动的响应式 API(全部经 forma.__rx* 委托 Rust ReactiveGraph)
+  // + 可选命名信号与 snapshotSignals / restoreSignals
   // -------------------------------------------------------------------------
   const rxValues = new Map();
   const rxCallbacks = new Map();
   const rxPrevValues = new Map();
+  const rxMeta = new Map();
   let currentOwner = 0;
   let flushActive = false;
+
+  function detectTypeTag(value) {
+    if (value === null) return "null";
+    if (Array.isArray(value)) return "array";
+    const t = typeof value;
+    if (t === "boolean" || t === "number" || t === "string" || t === "object") return t;
+    return null;
+  }
+
+  function warnSnapshot(msg) {
+    if (global.console && typeof global.console.warn === "function") {
+      global.console.warn(msg);
+    }
+  }
 
   function createRoot(fn) {
     const owner = forma.__rxCreateOwner(currentOwner);
@@ -350,6 +619,7 @@
         rxValues.delete(id);
         rxCallbacks.delete(id);
         rxPrevValues.delete(id);
+        rxMeta.delete(id);
       }
     };
     const prev = currentOwner;
@@ -396,7 +666,6 @@
         runEval(id, true);
         return rxValues.get(id);
       }
-      // status === 2: 先稳定上游 Memo
       for (let i = 1; i < res.length; i += 1) {
         readMemo(res[i]);
       }
@@ -428,7 +697,6 @@
       while (true) {
         const res = forma.__rxNextFlushBatch();
         if (res[0] === 1) {
-          // 熔断回滚:恢复本帧写入的所有信号 JS 值
           for (let i = 1; i < res.length; i += 1) {
             const sigId = res[i];
             if (rxPrevValues.has(sigId)) {
@@ -449,7 +717,7 @@
     }
   }
 
-  function signal(initial) {
+  function signal(initial, options) {
     const id = forma.__rxSignalCreate(currentOwner);
     if (id < 0) throw new Error(forma.lastError());
     rxValues.set(id, initial);
@@ -471,12 +739,91 @@
         flushRx();
       }
     };
-    return {
+    const handle = {
       get value() { return read(); },
       set value(next) { write(next); },
       get: read,
       set: write,
     };
+    if (typeof options === "string" && options.length > 0) {
+      rxMeta.set(id, { scope_id: currentOwner, key: options, handle: handle });
+    } else if (options && typeof options === "object") {
+      const key = options.key != null ? options.key : options.name;
+      if (key != null && String(key).length > 0) {
+        const scope = options.scope_id != null
+          ? options.scope_id
+          : (options.scope != null ? options.scope : currentOwner);
+        rxMeta.set(id, { scope_id: scope, key: String(key), handle: handle });
+      }
+    }
+    return handle;
+  }
+
+  function snapshotSignals() {
+    const entries = [];
+    rxMeta.forEach(function (meta, id) {
+      if (!rxValues.has(id)) return;
+      const val = rxValues.get(id);
+      const tag = detectTypeTag(val);
+      if (tag === null) return;
+      if (tag === "number" && !Number.isFinite(val)) return;
+      let valueJson;
+      try {
+        valueJson = JSON.stringify(val);
+      } catch (_err) {
+        return;
+      }
+      if (typeof valueJson !== "string") return;
+      entries.push({
+        scope_id: meta.scope_id,
+        key: meta.key,
+        value_json: valueJson,
+        type_tag: tag,
+      });
+    });
+    return { schema_version: 1, entries: entries };
+  }
+
+  function restoreSignals(snapshot) {
+    if (!snapshot || typeof snapshot !== "object" || snapshot.schema_version !== 1) {
+      throw new Error("restoreSignals requires snapshot with schema_version: 1");
+    }
+    if (!Array.isArray(snapshot.entries)) {
+      throw new Error("restoreSignals requires snapshot.entries array");
+    }
+    const index = new Map();
+    rxMeta.forEach(function (meta, id) {
+      if (!rxValues.has(id)) return;
+      const composite = String(meta.scope_id) + "\0" + meta.key;
+      index.set(composite, { id: id, meta: meta });
+    });
+    let restored = 0;
+    for (let i = 0; i < snapshot.entries.length; i += 1) {
+      const entry = snapshot.entries[i];
+      if (!entry || typeof entry !== "object") continue;
+      const composite = String(entry.scope_id) + "\0" + String(entry.key);
+      const target = index.get(composite);
+      if (!target) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(entry.value_json);
+      } catch (_err) {
+        warnSnapshot("restoreSignals: invalid JSON for '" + entry.key + "', skipping");
+        continue;
+      }
+      const parsedTag = detectTypeTag(parsed);
+      const currentTag = detectTypeTag(rxValues.get(target.id));
+      if (parsedTag !== entry.type_tag || (currentTag !== null && currentTag !== entry.type_tag)) {
+        warnSnapshot(
+          "restoreSignals: type_tag mismatch for '" + entry.key + "' (expected " +
+            String(currentTag) + ", got " + String(entry.type_tag) + "), skipping"
+        );
+        continue;
+      }
+      target.meta.handle.set(parsed);
+      restored += 1;
+    }
+    return restored;
   }
 
   function memo(fn) {
@@ -502,49 +849,168 @@
   }
 
   // -------------------------------------------------------------------------
-  // ActionId 回调表(取代 pollActions 按钮中文文本匹配)
+  // FUEV v2 事件分发表(Callback / Command / KeyShortcut / Drag / OverlayClosed)
   // -------------------------------------------------------------------------
-  let nextActionId = 1;
-  const actionCallbacks = new Map();
-  const nodeActionIds = new Map();
+  let nextCallbackId = 1;
+  const callbackHandlers = new Map();
+  const nodeTriggerIds = new Map();
+  const nodeModifierCallbackIds = new Map();
+  const commandHandlers = new Map();
+  const shortcutHandlers = new Map();
+  const nodeCommandKeys = new Map();
+  const nodeShortcutKeys = new Map();
+  const dragHandlers = new Map();
+  const overlayCloseHandlers = new Map();
 
-  function bindOrUpdateAction(batch, handle, fn) {
-    if (typeof fn !== "function") return;
-    let actionId = nodeActionIds.get(handle);
-    const isNew = actionId === undefined;
-    if (isNew) {
-      actionId = nextActionId++;
-      nodeActionIds.set(handle, actionId);
+  function commandMapKey(id) {
+    return typeof id === "bigint" ? id.toString() : String(id);
+  }
+
+  function bindOrUpdateTrigger(handle, fn) {
+    if (typeof fn !== "function") {
+      const stale = nodeTriggerIds.get(handle);
+      if (stale !== undefined) {
+        nodeTriggerIds.delete(handle);
+        callbackHandlers.delete(stale);
+      }
+      return null;
     }
-    actionCallbacks.set(actionId, fn);
-    if (isNew) {
-      batch.bindAction(handle, actionId);
+    let cbId = nodeTriggerIds.get(handle);
+    if (cbId === undefined) {
+      cbId = nextCallbackId++;
+      nodeTriggerIds.set(handle, cbId);
+    }
+    callbackHandlers.set(cbId, fn);
+    return cbId;
+  }
+
+  function clearNodeModifierBindings(handle) {
+    const modCbs = nodeModifierCallbackIds.get(handle);
+    if (modCbs) {
+      for (let i = 0; i < modCbs.length; i += 1) {
+        callbackHandlers.delete(modCbs[i]);
+      }
+      nodeModifierCallbackIds.delete(handle);
+    }
+    const cmdKeys = nodeCommandKeys.get(handle);
+    if (cmdKeys) {
+      for (let i = 0; i < cmdKeys.length; i += 1) {
+        commandHandlers.delete(cmdKeys[i]);
+      }
+      nodeCommandKeys.delete(handle);
+    }
+    const scKeys = nodeShortcutKeys.get(handle);
+    if (scKeys) {
+      for (let i = 0; i < scKeys.length; i += 1) {
+        shortcutHandlers.delete(scKeys[i]);
+      }
+      nodeShortcutKeys.delete(handle);
     }
   }
 
-  function cleanupSubtreeActions(tree) {
-    const actionId = nodeActionIds.get(tree.handle);
-    if (actionId !== undefined) {
-      nodeActionIds.delete(tree.handle);
-      actionCallbacks.delete(actionId);
+  function resolveModifierBindings(handle, modifier, outOps) {
+    if (!(modifier instanceof Modifier) || modifier._bindings.length === 0) return;
+    const modCbs = [];
+    const cmdKeys = [];
+    const scKeys = [];
+    for (let i = 0; i < modifier._bindings.length; i += 1) {
+      const b = modifier._bindings[i];
+      if (b.kind === "callback") {
+        const cbId = nextCallbackId++;
+        callbackHandlers.set(cbId, b.fn);
+        modCbs.push(cbId);
+        outOps.push({ op: "BindCallback", event: b.event, id: cbId });
+      } else if (b.kind === "gesture") {
+        const cbId = nextCallbackId++;
+        callbackHandlers.set(cbId, b.fn);
+        modCbs.push(cbId);
+        outOps.push(normalizeGestureOp(b.spec, cbId));
+      } else if (b.kind === "drag") {
+        const cbId = nextCallbackId++;
+        callbackHandlers.set(cbId, b.fn);
+        modCbs.push(cbId);
+        outOps.push({
+          op: "Drag",
+          axis: b.axis,
+          thresholdDp: b.thresholdDp,
+          command: b.command,
+          callback: cbId,
+        });
+      } else if (b.kind === "command") {
+        const ck = commandMapKey(b.id);
+        commandHandlers.set(ck, b.fn);
+        cmdKeys.push(ck);
+      } else if (b.kind === "shortcut") {
+        const sk = commandMapKey(b.id);
+        shortcutHandlers.set(sk, b.fn);
+        scKeys.push(sk);
+      }
     }
+    if (modCbs.length > 0) nodeModifierCallbackIds.set(handle, modCbs);
+    if (cmdKeys.length > 0) nodeCommandKeys.set(handle, cmdKeys);
+    if (scKeys.length > 0) nodeShortcutKeys.set(handle, scKeys);
+  }
+
+  function cleanupSubtreeHandlers(tree) {
+    const h = tree.handle;
+    const triggerId = nodeTriggerIds.get(h);
+    if (triggerId !== undefined) {
+      nodeTriggerIds.delete(h);
+      callbackHandlers.delete(triggerId);
+    }
+    clearNodeModifierBindings(h);
+    dragHandlers.delete(h);
+    overlayCloseHandlers.delete(h);
     for (let i = 0; i < tree.children.length; i += 1) {
-      cleanupSubtreeActions(tree.children[i]);
+      cleanupSubtreeHandlers(tree.children[i]);
     }
   }
 
-  forma.dispatchActions = function () {
-    const ids = forma.__drainActionIds();
+  function dispatchEvents() {
+    const buf = forma.drainEvents();
+    if (!buf || buf.byteLength === 0) return 0;
+    const events = IR.decodeEventsV2(buf);
     let invoked = 0;
-    for (let i = 0; i < ids.length; i += 1) {
-      const cb = actionCallbacks.get(ids[i]);
-      if (cb) {
-        cb();
-        invoked += 1;
+    for (let i = 0; i < events.length; i += 1) {
+      const ev = events[i];
+      if (ev.tag === "Callback") {
+        const fn = callbackHandlers.get(ev.callback);
+        if (fn) {
+          fn(ev);
+          invoked += 1;
+        }
+      } else if (ev.tag === "Command") {
+        const fn = commandHandlers.get(commandMapKey(ev.command));
+        if (fn) {
+          fn(ev);
+          invoked += 1;
+        }
+      } else if (ev.tag === "KeyShortcut") {
+        const key = commandMapKey(ev.command);
+        const fn = shortcutHandlers.get(key) || commandHandlers.get(key);
+        if (fn) {
+          fn(ev);
+          invoked += 1;
+        }
+      } else if (ev.tag === "Drag") {
+        const fn = dragHandlers.get(ev.node);
+        if (fn) {
+          fn(ev);
+          invoked += 1;
+        }
+      } else if (ev.tag === "OverlayClosed") {
+        const fn = overlayCloseHandlers.get(ev.node);
+        if (fn) {
+          fn(ev);
+          invoked += 1;
+        }
       }
     }
     return invoked;
-  };
+  }
+
+  forma.dispatchEvents = dispatchEvents;
+  forma.dispatchActions = dispatchEvents;
 
   // -------------------------------------------------------------------------
   // Agent Action(HITL 台账对接)
@@ -566,7 +1032,9 @@
     }
 
     function invokeFromAgent(payload) {
-      if (meta.risk !== "destructive") return spec.run(payload || {});
+      if (meta.risk !== "destructive" && meta.risk !== "Destructive") {
+        return spec.run(payload || {});
+      }
       const id = global.forma.requestApproval(meta.name);
       if (id < 0) throw new Error(global.forma.lastError());
       pending.set(id, { action: spec, payload: payload || {} });
@@ -589,7 +1057,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // 声明式组件树与二进制批量挂载/补丁(h/mount/defineView/app)
+  // 声明式组件树与 FUIC v2 批量挂载/补丁
   // -------------------------------------------------------------------------
   let nextNodeId = 1;
 
@@ -598,23 +1066,36 @@
     const p = props || {};
     const children = [];
     for (let i = 0; i < rawChildren.length; i += 1) {
-      if (rawChildren[i] != null) children.push(rawChildren[i]);
+      const child = rawChildren[i];
+      if (Array.isArray(child)) {
+        for (let j = 0; j < child.length; j += 1) {
+          if (child[j] != null) children.push(child[j]);
+        }
+      } else if (child != null) {
+        children.push(child);
+      }
     }
     if (kind === "button" && p.label != null && children.length === 0) {
       children.push(
-        h("text", { role: "body", text: String(p.label), color: p.color == null ? 6 : p.color })
+        h("text", {
+          role: "body",
+          text: String(p.label),
+          color: p.color == null ? IR.COLOR_ROLE.OnAccent : p.color,
+        })
       );
     }
     if ((kind === "checkbox" || kind === "radio") && children.length === 0) {
       const checked = Boolean(p.checked);
       const disabled = Boolean(p.disabled);
-      const markerBg = disabled ? [200, 200, 200, 255] : checked ? 5 : 1;
+      const markerBg = disabled
+        ? [200, 200, 200, 255]
+        : (checked ? IR.COLOR_ROLE.Accent : IR.COLOR_ROLE.Surface);
       children.push(h("view", { width: 16, height: 16, background: markerBg }));
       children.push(
         h("text", {
           role: "body",
           text: String(p.name == null ? "" : p.name),
-          color: disabled ? 4 : 3,
+          color: disabled ? IR.COLOR_ROLE.TextMuted : IR.COLOR_ROLE.Text,
         })
       );
     }
@@ -623,89 +1104,77 @@
         h("text", {
           role: "body",
           text: String(p.value == null ? "" : p.value),
-          color: 3,
+          color: IR.COLOR_ROLE.Text,
         })
       );
     }
     return { kind, props: p, children };
   }
 
-  function buildCreatePatch(vnode) {
-    const p = vnode.props || {};
-    const patch = {};
-    if (vnode.kind === "view") {
-      patch.ensureFlex = true;
-      patch.direction = p.direction === "row" ? "row" : "column";
-      if (p.padding != null) patch.padding = p.padding;
-      if (p.gap != null) patch.gap = p.gap;
-      if (p.width != null) patch.width = p.width;
-      if (p.height != null) patch.height = p.height;
-      if (p.align != null) patch.align = p.align;
-      if (p.justify != null) patch.justify = p.justify;
-      if (p.overflow === "hidden") patch.overflowHidden = true;
-      if (p.flexShrink != null) patch.flexShrink = p.flexShrink;
-      else if (p.shrink === false) patch.flexShrink = 0;
-      if (p.scrollOffset != null) patch.scrollOffset = p.scrollOffset;
-      if (p.role != null) {
-        patch.axRole = p.role;
-        patch.axName = p.name == null ? "" : String(p.name);
-        if (p.selected != null) patch.selected = Boolean(p.selected);
-        if (p.multiselectable != null) patch.multiselectable = Boolean(p.multiselectable);
-      } else if (p.name != null && String(p.name).length > 0) {
-        patch.axRole = "generic";
-        patch.axName = String(p.name);
-      }
-    } else if (vnode.kind === "text") {
-      const m = TEXT_METRICS.get(p.role || "body") || TEXT_METRICS.get("body");
-      patch.fontSize = m[0];
-      patch.fontWeight = m[1];
-      patch.lineHeight = m[2];
-      if (p.width != null) patch.width = p.width;
-    } else if (vnode.kind === "button") {
-      patch.ensureFlex = true;
-      patch.align = "center";
-      patch.justify = "center";
-      patch.width = p.width != null ? p.width : 120;
-      patch.height = p.height != null ? p.height : 40;
-      if (p.padding != null) patch.padding = p.padding;
-      const label = buttonLabelOf(vnode);
-      patch.axRole = "button";
-      patch.axName = label || "button";
-      if (p.disabled != null) patch.disabled = Boolean(p.disabled);
-      if (p.selected != null) patch.selected = Boolean(p.selected);
-    } else if (vnode.kind === "input") {
-      const label = String(p.name != null ? p.name : (p.value != null ? p.value : ""));
-      if (!label) throw new Error("form control requires non-empty value/name");
-      patch.ensureFlex = true;
-      patch.align = "center";
-      patch.gap = 6;
-      patch.padding = 8;
-      patch.width = p.width != null ? p.width : 200;
-      patch.height = p.height != null ? p.height : 32;
-      patch.axRole = "input";
-      patch.axName = label;
-      if (p.value != null) patch.value = String(p.value);
-      if (p.disabled != null) patch.disabled = Boolean(p.disabled);
-      if (p.checked != null) patch.checked = Boolean(p.checked);
-      if (p.selected != null) patch.selected = Boolean(p.selected);
-    } else if (vnode.kind === "checkbox" || vnode.kind === "radio") {
-      const label = String(p.name != null ? p.name : "");
-      if (!label) throw new Error("form control requires non-empty value/name");
-      patch.ensureFlex = true;
-      patch.align = "center";
-      patch.gap = 8;
-      patch.height = p.height != null ? p.height : 24;
-      patch.axRole = vnode.kind;
-      patch.axName = label;
-      patch.checked = Boolean(p.checked);
-      patch.disabled = Boolean(p.disabled);
-      if (p.selected != null) patch.selected = Boolean(p.selected);
+  function mergeDefaultProps(defaults, props) {
+    return Object.assign({}, defaults, props || {});
+  }
+
+  function column(props) {
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", mergeDefaultProps({ direction: "column" }, props)].concat(kids));
+  }
+
+  function row(props) {
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", mergeDefaultProps({ direction: "row" }, props)].concat(kids));
+  }
+
+  function stack(props) {
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", mergeDefaultProps({ direction: "column" }, props)].concat(kids));
+  }
+
+  function scroll(props) {
+    const p = props || {};
+    const axis = p.scrollAxis == null ? "Vertical" : p.scrollAxis;
+    const baseMod = Modifier.new().scroll(axis, p.scrollOffset == null ? null : p.scrollOffset);
+    const mergedMod = p.modifier ? baseMod.merge(p.modifier) : baseMod;
+    const kids = Array.prototype.slice.call(arguments, 1);
+    return h.apply(null, ["view", Object.assign({}, p, { modifier: mergedMod })].concat(kids));
+  }
+
+  function text(contentOrProps, props) {
+    if (contentOrProps && typeof contentOrProps === "object") {
+      return h("text", contentOrProps);
     }
-    if (p.background !== undefined) patch.background = p.background;
-    if (p.color !== undefined && vnode.kind === "text") patch.color = p.color;
-    if (p.surface !== undefined) patch.surface = p.surface;
-    patch.intent = p.intent == null ? null : p.intent;
-    return patch;
+    return h("text", Object.assign({}, props || {}, { text: contentOrProps == null ? "" : String(contentOrProps) }));
+  }
+
+  function title(content, props) {
+    return text(content, mergeDefaultProps({ role: "title" }, props));
+  }
+
+  function caption(content, props) {
+    return text(content, mergeDefaultProps({ role: "caption" }, props));
+  }
+
+  function button(labelOrProps, propsOrOnTrigger) {
+    if (labelOrProps && typeof labelOrProps === "object") {
+      return h("button", labelOrProps);
+    }
+    const label = labelOrProps == null ? "" : String(labelOrProps);
+    const extra = typeof propsOrOnTrigger === "function"
+      ? { onTrigger: propsOrOnTrigger }
+      : (propsOrOnTrigger || {});
+    return h("button", Object.assign({}, extra, { label: label }));
+  }
+
+  function input(props) {
+    return h("input", props || {});
+  }
+
+  function checkbox(props) {
+    return h("checkbox", props || {});
+  }
+
+  function radio(props) {
+    return h("radio", props || {});
   }
 
   function buttonLabelOf(vnode) {
@@ -716,13 +1185,235 @@
     return "";
   }
 
+  function resolveTextRole(role) {
+    if (role == null) return IR.TEXT_ROLE.Body;
+    return resolveEnum(TEXT_ROLE_MAP, role, "text role");
+  }
+
+  function buildAxStateBits(p) {
+    let setBits = 0;
+    let clearBits = 0;
+    if (p.axStates != null) {
+      setBits = validateAxStates(p.axStates);
+      clearBits = IR.ALL_AX_STATES_MASK & ~setBits;
+    }
+    const flags = [
+      ["disabled", IR.AX_STATE.DISABLED],
+      ["checked", IR.AX_STATE.CHECKED],
+      ["selected", IR.AX_STATE.SELECTED],
+      ["multiselectable", IR.AX_STATE.MULTISELECTABLE],
+    ];
+    for (let i = 0; i < flags.length; i += 1) {
+      const key = flags[i][0];
+      const bit = flags[i][1];
+      if (p[key] !== undefined && p[key] !== null) {
+        if (p[key]) {
+          setBits |= bit;
+          clearBits &= ~bit;
+        } else {
+          clearBits |= bit;
+          setBits &= ~bit;
+        }
+      }
+    }
+    return { set: setBits, clear: clearBits };
+  }
+
+  function buildCreateModifiers(handle, vnode) {
+    const p = vnode.props || {};
+    const ops = [];
+
+    if (vnode.kind === "view" || vnode.kind === "overlay") {
+      ops.push({
+        op: "Direction",
+        value: resolveEnum(DIRECTION_MAP, p.direction === "row" ? "Row" : "Column", "direction"),
+      });
+      if (p.padding != null) ops.push({ op: "Padding", value: normalizeInsets(p.padding) });
+      if (p.margin != null) ops.push({ op: "Margin", value: normalizeInsets(p.margin) });
+      if (p.gap != null) ops.push({ op: "Gap", value: p.gap });
+      if (p.width != null) ops.push({ op: "Width", value: toSizeSpec(p.width) });
+      if (p.height != null) ops.push({ op: "Height", value: toSizeSpec(p.height) });
+      if (p.minHeight != null) {
+        ops.push({ op: "MinSize", width: { kind: "Auto" }, height: toSizeSpec(p.minHeight) });
+      }
+      if (p.align != null || p.justify != null) {
+        ops.push({
+          op: "Align",
+          items: p.align == null ? null : resolveEnum(ALIGN_MAP, p.align, "align"),
+          justify: p.justify == null ? null : resolveEnum(JUSTIFY_MAP, p.justify, "justify"),
+          alignSelf: null,
+        });
+      }
+      if (p.overflow === "hidden") ops.push({ op: "Clip", value: IR.CLIP_SHAPE.Rect });
+      if (p.flexShrink != null || p.shrink === false || p.flexGrow != null) {
+        ops.push({
+          op: "Flex",
+          grow: p.flexGrow == null ? null : p.flexGrow,
+          shrink: p.flexShrink != null ? p.flexShrink : (p.shrink === false ? 0 : null),
+          basis: null,
+          wrap: null,
+        });
+      }
+      if (p.scrollOffset != null) {
+        ops.push({
+          op: "Scroll",
+          axis: resolveEnum(SCROLL_AXIS_MAP, p.scrollAxis == null ? "Vertical" : p.scrollAxis, "scroll axis"),
+          offset: p.scrollOffset,
+        });
+      }
+      if (p.role != null) {
+        ops.push({ op: "AxRole", value: resolveEnum(ROLE_MAP, p.role, "accessible role") });
+        ops.push({ op: "AxName", value: p.name == null ? "" : String(p.name) });
+      } else if (p.name != null && String(p.name).length > 0) {
+        ops.push({ op: "AxRole", value: IR.ROLE.Generic });
+        ops.push({ op: "AxName", value: String(p.name) });
+      }
+    } else if (vnode.kind === "text") {
+      if (p.width != null) ops.push({ op: "Width", value: toSizeSpec(p.width) });
+      if (p.height != null) ops.push({ op: "Height", value: toSizeSpec(p.height) });
+      if (p.padding != null) ops.push({ op: "Padding", value: normalizeInsets(p.padding) });
+      if (p.margin != null) ops.push({ op: "Margin", value: normalizeInsets(p.margin) });
+      // 与 forma-rust-dsl/src/mount.rs:1438-1439 对齐:Text 节点始终注册 Role::Text + content。
+      ops.push({ op: "AxRole", value: IR.ROLE.Text });
+      ops.push({ op: "AxName", value: p.text == null ? "" : String(p.text) });
+    } else if (vnode.kind === "button") {
+      ops.push({
+        op: "Align",
+        items: IR.LAYOUT_ALIGN.Center,
+        justify: IR.LAYOUT_JUSTIFY.Center,
+        alignSelf: null,
+      });
+      ops.push({ op: "Width", value: toSizeSpec(p.width != null ? p.width : 120) });
+      ops.push({ op: "Height", value: toSizeSpec(p.height != null ? p.height : 40) });
+      if (p.padding != null) ops.push({ op: "Padding", value: normalizeInsets(p.padding) });
+      if (p.margin != null) ops.push({ op: "Margin", value: normalizeInsets(p.margin) });
+      const label = p.name != null && String(p.name).length > 0
+        ? String(p.name)
+        : (buttonLabelOf(vnode) || "button");
+      ops.push({ op: "AxRole", value: IR.ROLE.Button });
+      ops.push({ op: "AxName", value: label });
+    } else if (vnode.kind === "input") {
+      const label = String(p.name != null ? p.name : (p.value != null ? p.value : ""));
+      if (!label) throw new Error("form control requires non-empty value/name");
+      ops.push({ op: "Align", items: IR.LAYOUT_ALIGN.Center, justify: null, alignSelf: null });
+      ops.push({ op: "Gap", value: p.gap != null ? p.gap : 6 });
+      ops.push({ op: "Padding", value: normalizeInsets(p.padding != null ? p.padding : 8) });
+      ops.push({ op: "Width", value: toSizeSpec(p.width != null ? p.width : 200) });
+      ops.push({ op: "Height", value: toSizeSpec(p.height != null ? p.height : 32) });
+      ops.push({ op: "AxRole", value: IR.ROLE.TextInput });
+      ops.push({ op: "AxName", value: label });
+    } else if (vnode.kind === "checkbox" || vnode.kind === "radio") {
+      const label = String(p.name != null ? p.name : "");
+      if (!label) throw new Error("form control requires non-empty value/name");
+      ops.push({ op: "Align", items: IR.LAYOUT_ALIGN.Center, justify: null, alignSelf: null });
+      ops.push({ op: "Gap", value: p.gap != null ? p.gap : 8 });
+      ops.push({ op: "Height", value: toSizeSpec(p.height != null ? p.height : 24) });
+      if (p.width != null) ops.push({ op: "Width", value: toSizeSpec(p.width) });
+      ops.push({
+        op: "AxRole",
+        value: vnode.kind === "checkbox" ? IR.ROLE.Checkbox : IR.ROLE.Radio,
+      });
+      ops.push({ op: "AxName", value: label });
+    }
+
+    if (p.background !== undefined && p.background !== null) {
+      ops.push({ op: "Background", value: toColorSpec(p.background) });
+    }
+    if (p.color !== undefined && p.color !== null && vnode.kind === "text") {
+      ops.push({ op: "Foreground", value: toColorSpec(p.color) });
+    }
+    if (p.surface !== undefined && p.surface !== null) {
+      ops.push({ op: "Surface", value: resolveEnum(SURFACE_MAP, p.surface, "surface") });
+    }
+    if (p.border != null) {
+      ops.push({
+        op: "Border",
+        width: p.border.width,
+        color: toColorSpec(p.border.color),
+      });
+    }
+    if (p.cornerRadius != null) {
+      ops.push({
+        op: "CornerRadius",
+        kind: "Explicit",
+        radii: normalizeRadii(p.cornerRadius),
+      });
+    }
+    if (p.shadow != null) {
+      ops.push({
+        op: "Shadow",
+        color: p.shadow.color || [0, 0, 0, 64],
+        blur: p.shadow.blur == null ? 0 : p.shadow.blur,
+        spread: p.shadow.spread == null ? 0 : p.shadow.spread,
+        offset: p.shadow.offset || [0, 0],
+      });
+    }
+    if (p.opacity != null) {
+      ops.push({ op: "Opacity", value: p.opacity });
+    }
+    if (p.clip !== undefined) {
+      ops.push({ op: "Clip", value: resolveClip(p.clip) });
+    }
+    if (p.intent != null) {
+      ops.push({ op: "ActionIntent", value: resolveEnum(INTENT_MAP, p.intent, "intent") });
+    }
+
+    const axStateBits = buildAxStateBits(p);
+    if (axStateBits.set !== 0 || axStateBits.clear !== 0) {
+      ops.push({ op: "AxStates", set: axStateBits.set, clear: axStateBits.clear });
+    }
+
+    clearNodeModifierBindings(handle);
+    if (p.modifier instanceof Modifier) {
+      const modOps = p.modifier._ops;
+      for (let i = 0; i < modOps.length; i += 1) {
+        ops.push(modOps[i]);
+      }
+      resolveModifierBindings(handle, p.modifier, ops);
+    }
+
+    const triggerId = bindOrUpdateTrigger(handle, p.onTrigger);
+    if (triggerId !== null) {
+      ops.push({ op: "BindCallback", event: IR.CALLBACK_EVENT.Click, id: triggerId });
+    }
+
+    if (typeof p.onDrag === "function") {
+      dragHandlers.set(handle, p.onDrag);
+    } else {
+      dragHandlers.delete(handle);
+    }
+    if (typeof p.onOverlayClose === "function") {
+      overlayCloseHandlers.set(handle, p.onOverlayClose);
+    } else {
+      overlayCloseHandlers.delete(handle);
+    }
+
+    return ops;
+  }
+
   function emitCreateSubtree(batch, vnode) {
     const handle = nextNodeId++;
-    const key = vnode.props && vnode.props.key != null ? String(vnode.props.key) : null;
-    batch.createNode(handle, vnode.kind, key);
-    batch.updateProps(handle, buildCreatePatch(vnode));
+    const p = vnode.props || {};
+    const key = p.key != null ? String(p.key) : null;
+    const kindByte = resolveEnum(NODE_KIND_MAP, vnode.kind, "node kind");
+    batch.createNode(handle, kindByte, key);
+    batch.setModifiers(handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(handle, vnode));
     if (vnode.kind === "text") {
-      batch.setText(handle, vnode.props.text == null ? "" : String(vnode.props.text), false);
+      batch.setText(
+        handle,
+        p.text == null ? "" : String(p.text),
+        resolveTextRole(p.textRole != null ? p.textRole : p.role),
+        Boolean(p.multiline)
+      );
+    }
+    if (vnode.kind === "overlay") {
+      batch.overlayOpen(
+        handle,
+        resolveEnum(OVERLAY_KIND_MAP, p.overlayKind == null ? "Modal" : p.overlayKind, "overlay kind"),
+        p.anchor == null ? null : p.anchor,
+        p.dismissOnOutside !== false,
+        p.modalScrim !== false
+      );
     }
     const children = [];
     for (let i = 0; i < vnode.children.length; i += 1) {
@@ -730,10 +1421,15 @@
       batch.insertChild(handle, child.handle, null);
       children.push(child);
     }
-    if (vnode.props && typeof vnode.props.onTrigger === "function") {
-      bindOrUpdateAction(batch, handle, vnode.props.onTrigger);
-    }
     return { vnode, handle, children };
+  }
+
+  function emitRemoveSubtree(batch, tree) {
+    cleanupSubtreeHandlers(tree);
+    if (tree.vnode.kind === "overlay") {
+      batch.overlayClose(tree.handle);
+    }
+    batch.removeSubtree(tree.handle);
   }
 
   function childKey(vnode) {
@@ -760,16 +1456,14 @@
       if (oldKids[i].vnode.kind === newKids[i].kind) {
         next.push(emitPatchNode(batch, oldKids[i], newKids[i]));
       } else {
-        cleanupSubtreeActions(oldKids[i]);
-        batch.removeSubtree(oldKids[i].handle);
+        emitRemoveSubtree(batch, oldKids[i]);
         const child = emitCreateSubtree(batch, newKids[i]);
         batch.insertChild(parentHandle, child.handle, i);
         next.push(child);
       }
     }
     for (let j = common; j < oldKids.length; j += 1) {
-      cleanupSubtreeActions(oldKids[j]);
-      batch.removeSubtree(oldKids[j].handle);
+      emitRemoveSubtree(batch, oldKids[j]);
     }
     for (let k = oldKids.length; k < newKids.length; k += 1) {
       const child = emitCreateSubtree(batch, newKids[k]);
@@ -795,8 +1489,7 @@
           kept.add(tree.handle);
           next.push(emitPatchNode(batch, tree, newKids[b]));
         } else {
-          cleanupSubtreeActions(tree);
-          batch.removeSubtree(tree.handle);
+          emitRemoveSubtree(batch, tree);
           const created = emitCreateSubtree(batch, newKids[b]);
           batch.insertChild(parentHandle, created.handle, null);
           next.push(created);
@@ -809,8 +1502,7 @@
     }
     for (let c = 0; c < oldKids.length; c += 1) {
       if (!kept.has(oldKids[c].handle)) {
-        cleanupSubtreeActions(oldKids[c]);
-        batch.removeSubtree(oldKids[c].handle);
+        emitRemoveSubtree(batch, oldKids[c]);
       }
     }
     const current = [];
@@ -832,12 +1524,15 @@
     if (tree.vnode.kind !== vnode.kind) {
       throw new Error("cannot change node kind at runtime");
     }
-    batch.updateProps(tree.handle, buildCreatePatch(vnode));
+    const p = vnode.props || {};
+    batch.setModifiers(tree.handle, IR.MODIFIER_MODE.Replace, buildCreateModifiers(tree.handle, vnode));
     if (vnode.kind === "text") {
-      batch.setText(tree.handle, vnode.props.text == null ? "" : String(vnode.props.text), false);
-    }
-    if (vnode.props && typeof vnode.props.onTrigger === "function") {
-      bindOrUpdateAction(batch, tree.handle, vnode.props.onTrigger);
+      batch.setText(
+        tree.handle,
+        p.text == null ? "" : String(p.text),
+        resolveTextRole(p.textRole != null ? p.textRole : p.role),
+        Boolean(p.multiline)
+      );
     }
     const oldKids = tree.children;
     const newKids = vnode.children;
@@ -854,27 +1549,26 @@
   }
 
   function mount(vnode, parent) {
-    const batch = new CmdBatch();
+    const batch = new IR.FuicV2Batch();
     const tree = emitCreateSubtree(batch, vnode);
     if (parent != null && parent > 0) {
       batch.insertChild(parent, tree.handle, null);
     }
     batch.commit(tree.handle);
-    batch.flush();
+    flushBatch(batch);
     return {
       root: tree.handle,
       patch: function (next) {
-        const patchBatch = new CmdBatch();
+        const patchBatch = new IR.FuicV2Batch();
         const updated = emitPatchNode(patchBatch, tree, next);
         patchBatch.commit(updated.handle);
-        patchBatch.flush();
+        flushBatch(patchBatch);
         return updated.handle;
       },
       unmount: function () {
-        cleanupSubtreeActions(tree);
-        const rmBatch = new CmdBatch();
-        rmBatch.removeSubtree(tree.handle);
-        rmBatch.flush();
+        const rmBatch = new IR.FuicV2Batch();
+        emitRemoveSubtree(rmBatch, tree);
+        flushBatch(rmBatch);
       },
     };
   }
@@ -886,7 +1580,7 @@
     const initial = typeof def.state === "function" ? def.state() : {};
     const signals = {};
     Object.keys(initial).forEach(function (key) {
-      signals[key] = signal(initial[key]);
+      signals[key] = signal(initial[key], key);
     });
     const vm = {
       state: signals,
@@ -901,39 +1595,56 @@
     const controller = {
       vm,
       state: signals,
+      set: vm.set,
       mount: function (parent) {
         if (mounted && tree) return tree.handle;
         let rootHandle = -1;
-        disposeView = createRoot(function (dispose) {
-          effect(function () {
-            // 首帧与后续更新均在同一 effect 内单次执行 render(消除 defineView 双重渲染)。
-            const nextVnode = def.render(vm);
-            const batch = new CmdBatch();
-            if (!mounted) {
-              tree = emitCreateSubtree(batch, nextVnode);
-              if (parent != null && parent > 0) {
-                batch.insertChild(parent, tree.handle, null);
+        let localDispose = null;
+        try {
+          disposeView = createRoot(function (dispose) {
+            localDispose = dispose;
+            effect(function () {
+              // 首帧与后续更新均在同一 effect 内单次执行 render(消除 defineView 双重渲染)。
+              const nextVnode = def.render(vm);
+              const batch = new IR.FuicV2Batch();
+              if (!mounted) {
+                tree = emitCreateSubtree(batch, nextVnode);
+                if (parent != null && parent > 0) {
+                  batch.insertChild(parent, tree.handle, null);
+                }
+                batch.commit(tree.handle);
+                flushBatch(batch);
+                mounted = true;
+                rootHandle = tree.handle;
+              } else {
+                tree = emitPatchNode(batch, tree, nextVnode);
+                batch.commit(tree.handle);
+                flushBatch(batch);
               }
-              batch.commit(tree.handle);
-              batch.flush();
-              mounted = true;
-              rootHandle = tree.handle;
-            } else {
-              tree = emitPatchNode(batch, tree, nextVnode);
-              batch.commit(tree.handle);
-              batch.flush();
-            }
+            });
+            return dispose;
           });
-          return dispose;
-        });
-        return rootHandle;
+          return rootHandle;
+        } catch (_err) {
+          const d = disposeView || localDispose;
+          if (d) {
+            d();
+            disposeView = null;
+          }
+          if (tree) {
+            cleanupSubtreeHandlers(tree);
+            tree = null;
+          }
+          mounted = false;
+          return -1;
+        }
       },
       update: function () {
         if (!mounted || !tree) throw new Error("defineView.mount() first");
-        const batch = new CmdBatch();
+        const batch = new IR.FuicV2Batch();
         tree = emitPatchNode(batch, tree, def.render(vm));
         batch.commit(tree.handle);
-        batch.flush();
+        flushBatch(batch);
       },
       unmount: function () {
         if (disposeView) {
@@ -941,10 +1652,9 @@
           disposeView = null;
         }
         if (mounted && tree) {
-          cleanupSubtreeActions(tree);
-          const batch = new CmdBatch();
-          batch.removeSubtree(tree.handle);
-          batch.flush();
+          const batch = new IR.FuicV2Batch();
+          emitRemoveSubtree(batch, tree);
+          flushBatch(batch);
           tree = null;
           mounted = false;
         }
@@ -953,17 +1663,231 @@
     return controller;
   }
 
-  global.FormaTS = {
+  // -------------------------------------------------------------------------
+  // 瘦身 SPEC-V2-04 镜像(纯 Schema / VNode / Modifier,零重复引擎逻辑)
+  // -------------------------------------------------------------------------
+  function field(name, spec) {
+    if (!name) throw new Error("field requires a non-empty name");
+    const s = spec || {};
+    return {
+      name: String(name),
+      kind: s.kind || "text",
+      label: s.label == null ? String(name) : String(s.label),
+      required: Boolean(s.required),
+      defaultValue: s.defaultValue,
+      placeholder: s.placeholder == null ? "" : String(s.placeholder),
+      options: Array.isArray(s.options) ? s.options.slice() : [],
+      rules: Array.isArray(s.rules) ? s.rules.slice() : [],
+      style: s.style || null,
+    };
+  }
+
+  function formSchema(idOrSpec, fields) {
+    if (idOrSpec && typeof idOrSpec === "object") {
+      return {
+        id: String(idOrSpec.id || "form"),
+        title: idOrSpec.title == null ? "" : String(idOrSpec.title),
+        submitLabel: idOrSpec.submitLabel == null ? "Submit" : String(idOrSpec.submitLabel),
+        intent: idOrSpec.intent == null ? "primary" : idOrSpec.intent,
+        fields: Array.isArray(idOrSpec.fields) ? idOrSpec.fields.slice() : [],
+      };
+    }
+    return {
+      id: String(idOrSpec || "form"),
+      title: "",
+      submitLabel: "Submit",
+      intent: "primary",
+      fields: Array.isArray(fields) ? fields.slice() : [],
+    };
+  }
+
+  function useForm(schema, initialValues) {
+    const init = initialValues || {};
+    const fields = (schema && Array.isArray(schema.fields)) ? schema.fields : [];
+    const fieldSignals = {};
+    const errorSignals = {};
+    const touchedSignals = {};
+    const submitting = signal(false, schema && schema.id ? schema.id + ".submitting" : undefined);
+
+    for (let i = 0; i < fields.length; i += 1) {
+      const f = fields[i];
+      const hasInit = Object.prototype.hasOwnProperty.call(init, f.name);
+      const val = hasInit
+        ? init[f.name]
+        : (f.defaultValue !== undefined ? f.defaultValue : (f.kind === "boolean" ? false : ""));
+      const scope = schema && schema.id ? schema.id : undefined;
+      fieldSignals[f.name] = signal(val, scope ? { scope_id: scope, key: f.name } : f.name);
+      errorSignals[f.name] = signal(null);
+      touchedSignals[f.name] = signal(false);
+    }
+
+    return {
+      schema,
+      fields,
+      submitting,
+      get: function (name) {
+        if (!fieldSignals[name]) throw new Error("unknown form field: " + name);
+        return fieldSignals[name].get();
+      },
+      set: function (name, value) {
+        if (!fieldSignals[name]) throw new Error("unknown form field: " + name);
+        fieldSignals[name].set(value);
+      },
+      touch: function (name) {
+        if (!touchedSignals[name]) throw new Error("unknown form field: " + name);
+        touchedSignals[name].set(true);
+      },
+      error: function (name) {
+        return errorSignals[name] ? errorSignals[name].get() : null;
+      },
+      setError: function (name, message) {
+        if (!errorSignals[name]) throw new Error("unknown form field: " + name);
+        errorSignals[name].set(message == null ? null : String(message));
+      },
+      clearErrors: function () {
+        Object.keys(errorSignals).forEach(function (k) {
+          errorSignals[k].set(null);
+        });
+      },
+      values: function () {
+        const out = {};
+        for (let i = 0; i < fields.length; i += 1) {
+          const name = fields[i].name;
+          out[name] = fieldSignals[name].get();
+        }
+        return out;
+      },
+      reset: function () {
+        for (let i = 0; i < fields.length; i += 1) {
+          const f = fields[i];
+          const hasInit = Object.prototype.hasOwnProperty.call(init, f.name);
+          const val = hasInit
+            ? init[f.name]
+            : (f.defaultValue !== undefined ? f.defaultValue : (f.kind === "boolean" ? false : ""));
+          fieldSignals[f.name].set(val);
+          errorSignals[f.name].set(null);
+          touchedSignals[f.name].set(false);
+        }
+        submitting.set(false);
+      },
+    };
+  }
+
+  function AutoForm(formOrSchema, props) {
+    const p = props || {};
+    const isController = formOrSchema && typeof formOrSchema.get === "function" && formOrSchema.schema;
+    const schema = isController ? formOrSchema.schema : formOrSchema;
+    const fields = (schema && Array.isArray(schema.fields)) ? schema.fields : [];
+    const children = [];
+    if (schema && schema.title) {
+      children.push(title(schema.title, { key: "form-title" }));
+    }
+    for (let i = 0; i < fields.length; i += 1) {
+      const f = fields[i];
+      const val = isController ? formOrSchema.get(f.name) : f.defaultValue;
+      const err = isController ? formOrSchema.error(f.name) : null;
+      const rowChildren = [];
+      if (f.kind === "boolean" || f.kind === "checkbox") {
+        rowChildren.push(
+          checkbox({
+            key: "ctrl-" + f.name,
+            name: f.label,
+            checked: Boolean(val),
+            onTrigger: isController
+              ? function () { formOrSchema.set(f.name, !formOrSchema.get(f.name)); }
+              : undefined,
+          })
+        );
+      } else if (f.kind === "radio") {
+        rowChildren.push(
+          radio({
+            key: "ctrl-" + f.name,
+            name: f.label,
+            checked: Boolean(val),
+          })
+        );
+      } else {
+        rowChildren.push(caption(f.label, { key: "lbl-" + f.name }));
+        rowChildren.push(
+          input({
+            key: "ctrl-" + f.name,
+            name: f.label,
+            value: val == null ? "" : String(val),
+          })
+        );
+      }
+      if (err) {
+        rowChildren.push(caption(err, { key: "err-" + f.name, color: IR.COLOR_ROLE.Danger }));
+      }
+      children.push(column({ key: "field-" + f.name, gap: 4 }, rowChildren));
+    }
+    children.push(
+      button(schema && schema.submitLabel ? schema.submitLabel : "Submit", {
+        key: "form-submit",
+        intent: schema && schema.intent ? schema.intent : "primary",
+        onTrigger: p.onSubmit
+          ? function () {
+              p.onSubmit(isController ? formOrSchema.values() : {});
+            }
+          : undefined,
+      })
+    );
+    return column(
+      Object.assign({ gap: 12, role: "generic", name: schema && schema.id ? schema.id : "form" }, p),
+      children
+    );
+  }
+
+  function gesture(spec) {
+    return Modifier.new().gesture(spec);
+  }
+
+  function transition(spec) {
+    return Modifier.new().transition(spec);
+  }
+
+  function customPaint(itemsOrCallback) {
+    return Modifier.new().customPaint(itemsOrCallback);
+  }
+
+  const FormaTS = {
     signal,
     memo,
     computed: memo,
     effect,
     createRoot,
+    h,
+    column,
+    row,
+    stack,
+    scroll,
+    text,
+    title,
+    caption,
+    button,
+    input,
+    checkbox,
+    radio,
+    Modifier,
+    mount,
     defineView,
     app: defineView,
     agentAction,
-    h,
-    mount,
-    dispatchActions: forma.dispatchActions,
+    dispatchEvents,
+    dispatchActions: dispatchEvents,
+    formSchema,
+    field,
+    useForm,
+    AutoForm,
+    gesture,
+    transition,
+    customPaint,
+    snapshotSignals,
+    restoreSignals,
   };
-})(globalThis);
+
+  global.FormaTS = FormaTS;
+  if (typeof module === "object" && module.exports) {
+    module.exports = FormaTS;
+  }
+})(typeof globalThis !== "undefined" ? globalThis : this);
