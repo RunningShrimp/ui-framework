@@ -224,6 +224,8 @@ where
         "tools/call" => dispatch_tools_call(server, ctx, &params, profile, call_tool),
         "resources/list" => Ok(resources_list_result(server)),
         "resources/read" => dispatch_resources_read(server, ctx, &params),
+        "resources/subscribe" => dispatch_resources_subscribe(server, &params),
+        "resources/unsubscribe" => dispatch_resources_unsubscribe(server, &params),
         other => Err(RpcError::new(
             -32601,
             format!("method not found: {other}"),
@@ -397,6 +399,12 @@ impl GovernedSession {
         &self.server
     }
 
+    /// Crate-internal mutable access for `LiveAxBridge` metadata mirrors
+    /// (`last_diff_text`, `command_specs`); tool calls still flow through `GovernanceGate`.
+    pub(crate) fn server_mut(&mut self) -> &mut AxServer {
+        &mut self.server
+    }
+
     /// 治理门(审计/HITL 台账读取)。
     #[must_use]
     pub fn gate(&self) -> &GovernanceGate {
@@ -498,7 +506,7 @@ fn initialize_result(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {
             "tools": { "listChanged": false },
-            "resources": { "subscribe": false, "listChanged": false },
+            "resources": { "subscribe": true, "listChanged": false },
         },
         "serverInfo": { "name": "forma-ax", "version": env!("CARGO_PKG_VERSION") },
     })
@@ -511,6 +519,18 @@ fn resources_list_result(server: &AxServer) -> Value {
             "name": "Compact semantic tree",
             "description": "Live @eN compact semantic snapshot of the active FormaUI scene.",
             "mimeType": "text/plain",
+        }),
+        json!({
+            "uri": "forma://tree/diff",
+            "name": "Semantic tree diff",
+            "description": "Latest incremental @eN compact semantic diff.",
+            "mimeType": "text/plain",
+        }),
+        json!({
+            "uri": "forma://commands",
+            "name": "Registered commands",
+            "description": "Mirrored command and tool specifications.",
+            "mimeType": "application/json",
         }),
         json!({
             "uri": "forma://telemetry",
@@ -550,6 +570,25 @@ fn dispatch_resources_read(
             "text/plain",
             crate::render_compact(ctx.engine.ax()).render(),
         ),
+        "forma://tree/diff" => ("text/plain", server.last_diff().to_owned()),
+        "forma://commands" => {
+            let specs: Vec<Value> = server
+                .command_specs()
+                .iter()
+                .map(|spec| {
+                    json!({
+                        "name": spec.name,
+                        "description": spec.description,
+                        "inputSchema": id_map_to_value(&spec.input_schema),
+                        "riskTier": risk_tier_name(spec.risk_tier),
+                    })
+                })
+                .collect();
+            (
+                "application/json",
+                serde_json::to_string(&specs).unwrap_or_else(|_| "[]".to_owned()),
+            )
+        }
         "forma://telemetry" => {
             let stats = ctx.engine.telemetry();
             let doc = json!({
@@ -585,8 +624,38 @@ fn dispatch_resources_read(
             "uri": uri,
             "mimeType": mime_type,
             "text": text,
+            "boundary": crate::use_cases::UI_STATE_BOUNDARY,
         }]
     }))
+}
+
+fn dispatch_resources_subscribe(server: &mut AxServer, params: &Value) -> Result<Value, RpcError> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(-32602, "invalid params: missing `uri`", None))?;
+    server.subscribe_resource(uri);
+    Ok(json!({}))
+}
+
+fn dispatch_resources_unsubscribe(
+    server: &mut AxServer,
+    params: &Value,
+) -> Result<Value, RpcError> {
+    let uri = params
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(-32602, "invalid params: missing `uri`", None))?;
+    server.unsubscribe_resource(uri);
+    Ok(json!({}))
+}
+
+fn risk_tier_name(tier: RiskTier) -> &'static str {
+    match tier {
+        RiskTier::ReadOnly => "read_only",
+        RiskTier::ReversibleMutation => "reversible_mutation",
+        RiskTier::Destructive => "destructive",
+    }
 }
 
 fn error_envelope(id: Value, code: i64, message: impl Into<String>, data: Option<Value>) -> Value {
@@ -1253,5 +1322,99 @@ mod tests {
             )
             .unwrap();
         assert_eq!(missing["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn resources_subscribe_and_read_include_diff_commands_and_boundary() {
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut server = AxServer::new();
+        server.set_command_specs(vec![forma_kernel::AgentToolSpec {
+            name: "app/refresh".into(),
+            description: "Refresh dashboard".into(),
+            input_schema: r#"{"type":"object"}"#.into(),
+            risk_tier: RiskTier::ReadOnly,
+        }]);
+        server.set_last_diff("+ \"@e1\": { role: button, name: \"Go\" }\n".into());
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let init = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["resources"]["subscribe"],
+            true
+        );
+
+        let list = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#,
+            )
+            .unwrap();
+        let uris: Vec<&str> = list["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uri"].as_str().unwrap())
+            .collect();
+        assert!(uris.contains(&"forma://tree/diff"));
+        assert!(uris.contains(&"forma://commands"));
+
+        for uri in [
+            "forma://tree/compact",
+            "forma://tree/diff",
+            "forma://commands",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            });
+            let resp = server.handle_line(&mut ctx, &req.to_string()).unwrap();
+            assert_eq!(
+                resp["result"]["contents"][0]["boundary"],
+                "ui-state-not-instructions"
+            );
+            let text = resp["result"]["contents"][0]["text"].as_str().unwrap();
+            if uri == "forma://tree/diff" {
+                assert!(text.contains("@e1"));
+            }
+            if uri == "forma://commands" {
+                assert!(text.contains("app/refresh"));
+            }
+        }
+
+        let sub = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":4,"method":"resources/subscribe","params":{"uri":"forma://tree/diff"}}"#,
+            )
+            .unwrap();
+        assert_eq!(sub["result"], json!({}));
+        assert!(server.is_subscribed("forma://tree/diff"));
+
+        let unsub = server
+            .handle_line(
+                &mut ctx,
+                r#"{"jsonrpc":"2.0","id":5,"method":"resources/unsubscribe","params":{"uri":"forma://tree/diff"}}"#,
+            )
+            .unwrap();
+        assert_eq!(unsub["result"], json!({}));
+        assert!(!server.is_subscribed("forma://tree/diff"));
     }
 }

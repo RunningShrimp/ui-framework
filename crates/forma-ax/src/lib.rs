@@ -48,7 +48,9 @@ pub use journal::{
     AuditJournal, GENESIS_HASH, JournalLine, JournalRecord, JournalReport, RETENTION_SEGMENTS,
     SEGMENT_MAX_BYTES, sha256, sha256_hex, verify_dir,
 };
-pub use live::LiveAxBridge;
+#[cfg(unix)]
+pub use live::validate_unix_socket_mode;
+pub use live::{LiveAxBridge, LiveAxConfig, SSE_MIN_INTERVAL_NS, SemanticsEvent};
 pub use project::{
     project_android_app_functions, project_apple_app_intents, project_harmony_hmaf_intents,
     project_mcp_tools, project_webmcp_script,

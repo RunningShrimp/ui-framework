@@ -3,6 +3,8 @@
 //! 只读查询(`query`/`capture`)经不可变 `&FrameEngine` 分发;变更工具(`mutate`/`env`)
 //! 经封装的 `FrameEngine` 命令提交。
 
+use std::collections::BTreeSet;
+
 use forma_kernel::{
     AgentToolCall, AgentToolProvider, AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof,
     PayloadValue, RiskTier,
@@ -40,6 +42,12 @@ pub struct AxServer {
     external: Vec<Box<dyn AgentToolProvider>>,
     /// 宿主注册的 MCP Resources(`ui://...`)。
     ui_resources: Vec<UiResourceSpec>,
+    /// Client-subscribed MCP resource URIs.
+    subscribed_resources: BTreeSet<String>,
+    /// Latest coalesced `@eN` semantic diff exposed at `forma://tree/diff`.
+    last_diff_text: String,
+    /// Mirrored command specs exposed at `forma://commands`.
+    command_specs: Vec<AgentToolSpec>,
 }
 
 /// 经治理门执行的结果:业务值 + 审计序号 + 事务检查点证据(AX-M6b)。
@@ -62,6 +70,9 @@ impl AxServer {
             initialized: false,
             external: Vec::new(),
             ui_resources: Vec::new(),
+            subscribed_resources: BTreeSet::new(),
+            last_diff_text: String::new(),
+            command_specs: Vec::new(),
         }
     }
 
@@ -73,7 +84,54 @@ impl AxServer {
             initialized: true,
             external: Vec::new(),
             ui_resources: Vec::new(),
+            subscribed_resources: BTreeSet::new(),
+            last_diff_text: String::new(),
+            command_specs: Vec::new(),
         }
+    }
+
+    /// Subscribe a resource URI for change notifications.
+    pub fn subscribe_resource(&mut self, uri: impl Into<String>) {
+        self.subscribed_resources.insert(uri.into());
+    }
+
+    /// Unsubscribe a resource URI; returns `true` if it was previously subscribed.
+    pub fn unsubscribe_resource(&mut self, uri: &str) -> bool {
+        self.subscribed_resources.remove(uri)
+    }
+
+    /// Return whether a resource URI is currently subscribed.
+    #[must_use]
+    pub fn is_subscribed(&self, uri: &str) -> bool {
+        self.subscribed_resources.contains(uri)
+    }
+
+    /// Read the currently subscribed resource URIs.
+    #[must_use]
+    pub fn subscribed_resources(&self) -> &BTreeSet<String> {
+        &self.subscribed_resources
+    }
+
+    /// Replace the mirrored command specifications exposed at `forma://commands`.
+    pub fn set_command_specs(&mut self, specs: Vec<AgentToolSpec>) {
+        self.command_specs = specs;
+    }
+
+    /// Read the mirrored command specifications exposed at `forma://commands`.
+    #[must_use]
+    pub fn command_specs(&self) -> &[AgentToolSpec] {
+        &self.command_specs
+    }
+
+    /// Update the latest semantic tree diff text exposed at `forma://tree/diff`.
+    pub fn set_last_diff(&mut self, diff: String) {
+        self.last_diff_text = diff;
+    }
+
+    /// Read the latest semantic tree diff text exposed at `forma://tree/diff`.
+    #[must_use]
+    pub fn last_diff(&self) -> &str {
+        &self.last_diff_text
     }
 
     /// 注册或覆盖一个 MCP UI 资源(`ui://...`)。
@@ -158,7 +216,7 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_CAPTURE_FRAME,
-                "Capture the current frame as a PNG (base64) for visual verification; optional region=\"@eN\" crop and overlay=\"hit_rects,apca\" diagnostics; ReadOnly.",
+                "Capture the current frame as a PNG (base64) for visual verification; optional region=\"@eN\" crop and overlay=\"hit_rects,voronoi,apca,focus_order,ax_tags\" diagnostics; ReadOnly.",
                 r#"{"type":"object","properties":{"region":{"type":"string"},"overlay":{"type":"string"},"format":{"type":"string"}}}"#,
                 RiskTier::ReadOnly,
             ),

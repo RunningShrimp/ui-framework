@@ -159,6 +159,40 @@ pub fn response(status: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Serialize HTTP/1.1 headers for a Server-Sent Events (`text/event-stream`) stream.
+#[must_use]
+pub fn sse_headers() -> Vec<u8> {
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n".to_vec()
+}
+
+/// Format a single Server-Sent Events frame, escaping embedded newlines into `data:` lines.
+#[must_use]
+pub fn sse_frame(event: &str, data: &str) -> Vec<u8> {
+    let mut out = String::new();
+    if !event.is_empty() {
+        out.push_str("event: ");
+        // Strip CR/LF so untrusted event names cannot inject extra SSE fields.
+        for ch in event.chars() {
+            if ch != '\r' && ch != '\n' {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    if data.is_empty() {
+        out.push_str("data: \n");
+    } else {
+        for line in data.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            out.push_str("data: ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.into_bytes()
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -289,5 +323,21 @@ mod tests {
         assert!(text.contains("Content-Length: 11\r\n"));
         assert!(text.contains("Connection: close\r\n"));
         assert!(text.ends_with("{\"ok\":true}"));
+    }
+
+    #[test]
+    fn sse_frame_formats_event_and_blank_terminator() {
+        assert_eq!(
+            sse_frame("semantics_diff", "{\"gen\":1}"),
+            b"event: semantics_diff\ndata: {\"gen\":1}\n\n"
+        );
+        assert_eq!(
+            sse_frame("semantics_diff", "line1\nline2"),
+            b"event: semantics_diff\ndata: line1\ndata: line2\n\n"
+        );
+        let headers = String::from_utf8(sse_headers()).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(headers.contains("Content-Type: text/event-stream\r\n"));
+        assert!(headers.ends_with("\r\n\r\n"));
     }
 }
