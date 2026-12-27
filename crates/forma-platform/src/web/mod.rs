@@ -14,6 +14,7 @@
 pub mod aria_mirror;
 pub mod backdrop;
 pub mod env_signals;
+pub mod fuic_host;
 pub mod layout;
 pub mod mapping;
 
@@ -27,7 +28,11 @@ pub mod web_surface;
 pub use canvas::CanvasTarget;
 
 #[cfg(target_arch = "wasm32")]
+pub use fuic_host::{drain_events_v2, init_fuic_web_host, submit_fuic_v2, tick_fuic_web_host};
+
+#[cfg(target_arch = "wasm32")]
 pub use web_surface::WebSurface;
 
 pub use aria_mirror::{AriaMirrorNode, build_aria_mirror, role_to_aria};
+pub use fuic_host::FuicWebHost;
 pub use layout::backing_size;
