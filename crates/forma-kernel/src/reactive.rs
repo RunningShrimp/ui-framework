@@ -598,8 +598,10 @@ impl ReactiveGraph {
             core: Rc::new(OwnerCell {
                 graph: Rc::downgrade(&self.core),
                 depth: 0,
+                parent: None,
                 children: RefCell::new(Vec::new()),
                 nodes: RefCell::new(Vec::new()),
+                env_slots: RefCell::new(BTreeMap::new()),
                 disposed: Cell::new(false),
             }),
         }
@@ -841,18 +843,20 @@ impl Clone for Effect {
     }
 }
 
-struct OwnerCell {
+pub(crate) struct OwnerCell {
     graph: alloc::rc::Weak<GraphCore>,
     depth: u32,
+    pub(crate) parent: Option<alloc::rc::Weak<OwnerCell>>,
     children: RefCell<Vec<Rc<OwnerCell>>>,
     nodes: RefCell<Vec<NodeRef>>,
-    disposed: Cell<bool>,
+    pub(crate) env_slots: RefCell<BTreeMap<crate::env::EnvKeyId, crate::env::EnvSlot>>,
+    pub(crate) disposed: Cell<bool>,
 }
 
 /// 所有者:生命周期单元。`dispose()` 递归回收子 Owner 与全部节点,
 /// 双向摘边、槽位回收(代龄 +1),此后旧句柄一律 `Err(Disposed)`。
 pub struct Owner {
-    core: Rc<OwnerCell>,
+    pub(crate) core: Rc<OwnerCell>,
 }
 
 impl Clone for Owner {
@@ -872,12 +876,20 @@ impl Owner {
         let child = Rc::new(OwnerCell {
             graph: self.core.graph.clone(),
             depth: self.core.depth.saturating_add(1),
+            parent: Some(Rc::downgrade(&self.core)),
             children: RefCell::new(Vec::new()),
             nodes: RefCell::new(Vec::new()),
+            env_slots: RefCell::new(BTreeMap::new()),
             disposed: Cell::new(false),
         });
         self.core.children.borrow_mut().push(child.clone());
         Ok(Owner { core: child })
+    }
+
+    /// 获取当前 Owner 绑定的环境作用域句柄。
+    #[must_use]
+    pub fn env(&self) -> crate::env::EnvironmentScope {
+        crate::env::EnvironmentScope::new(self.clone())
     }
 
     /// 是否已释放。
@@ -1005,21 +1017,27 @@ impl Owner {
         for child in children {
             Owner { core: child }.dispose()?;
         }
-        let core = self.core.graph.upgrade().ok_or(FormaError::Disposed)?;
-        let nodes: Vec<NodeRef> = self.core.nodes.borrow_mut().drain(..).collect();
-        for rc in nodes {
-            let key = rc.borrow().key;
-            {
-                let mut node = rc.borrow_mut();
-                node.disposed = true;
-                node.state = NodeState::Clean;
-                node.compute = None;
-                node.eq_fn = None;
-                node.value = None;
+        let core = self.core.graph.upgrade();
+        if let Some(core) = core {
+            let nodes: Vec<NodeRef> = self.core.nodes.borrow_mut().drain(..).collect();
+            for rc in nodes {
+                let key = rc.borrow().key;
+                {
+                    let mut node = rc.borrow_mut();
+                    node.disposed = true;
+                    node.state = NodeState::Clean;
+                    node.compute = None;
+                    node.eq_fn = None;
+                    node.value = None;
+                }
+                core.free_slot(key);
             }
-            core.free_slot(key);
+            self.core.env_slots.borrow_mut().clear();
+            Ok(())
+        } else {
+            self.core.env_slots.borrow_mut().clear();
+            Err(FormaError::Disposed)
         }
-        Ok(())
     }
 }
 
