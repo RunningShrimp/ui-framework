@@ -1,8 +1,7 @@
 //! 浮层与弹出选择控件:`ModalDialog`、`Popover`、`Select`(ADR-021 升级为 `Role::ComboBox`)。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::SurfaceRole;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, FormaError, NodeId, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, FormaError, NodeId, Role};
 use forma_runtime::FrameEngine;
 
 use crate::mount::{Mounted, mount_with_style, sync_semantics};
@@ -47,7 +46,6 @@ impl Select {
     /// 展开为 `Role::ComboBox` 触发容器 + 可选浮层菜单。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let current = self.options.get(self.selected).cloned().unwrap_or_default();
         let mut states = AxStates::HAS_POPUP;
         if self.open {
@@ -65,10 +63,7 @@ impl Select {
                     .width(200.0)
                     .height(34.0)
                     .radii([6.0; 4])
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .fill_role(ColorRole::Surface)
                     .push(Text::new(current).color_role(ColorRole::Text))
                     .push(Text::new("v").color_role(ColorRole::TextMuted)),
@@ -78,10 +73,7 @@ impl Select {
                 .direction(Direction::Column)
                 .padding(4.0)
                 .radii([8.0; 4])
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .shadow(BoxShadowSpec {
                     color: [0, 0, 0, 40],
                     blur: 12.0,
@@ -163,17 +155,13 @@ impl ModalDialog {
     /// 展开为「全屏 Scrim 遮罩 + 居中抬升 Dialog 面板」。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut dialog = Element::new(Role::Dialog, self.name.clone())
             .direction(Direction::Column)
             .with_gap(12.0)
             .padding(20.0)
             .width(360.0)
             .radii([12.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 64],
                 blur: 28.0,
@@ -252,14 +240,10 @@ impl Popover {
     /// 展开为浮层容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         Element::new(Role::Generic, self.name.clone())
             .padding(8.0)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 36],
                 blur: 10.0,
@@ -309,7 +293,6 @@ impl Tooltip {
     /// 展开为锚点容器 + `Role::Tooltip` 紧凑气泡。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut root = Element::column(4.0)
             .align(Align::Start)
             .push(Text::caption(self.anchor_label.clone()).color_role(ColorRole::TextMuted));
@@ -318,10 +301,7 @@ impl Tooltip {
                 Element::new(Role::Tooltip, self.text.clone())
                     .padding_xy(8.0, 4.0)
                     .radii([6.0; 4])
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .shadow(BoxShadowSpec {
                         color: [0, 0, 0, 32],
                         blur: 8.0,
@@ -425,7 +405,6 @@ impl ConfirmPopover {
     /// 展开为确认气泡容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut cancel_btn =
             Button::new(self.cancel_label.clone()).variant(forma_design::TriggerIntent::Secondary);
         if let Some(ref action) = self.cancel_action {
@@ -448,10 +427,7 @@ impl ConfirmPopover {
             .padding(12.0)
             .max_width(300.0)
             .radii([10.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .shadow(BoxShadowSpec {
                 color: [0, 0, 0, 44],
                 blur: 14.0,

@@ -1,7 +1,6 @@
 //! 轻量零外依 Markdown 块级渲染控件(`MarkdownView`, ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 
 use crate::view::{Direction, Element, Text, View};
 use crate::widgets::display::BadgeTone;
@@ -162,7 +161,6 @@ impl MarkdownView {
     /// 展开为语义化 `Element` 纵排文档树(零硬编码反馈 RGB)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let blocks = parse_markdown_blocks(&self.source);
         let mut root = Element::new(Role::Generic, self.name.clone())
             .direction(Direction::Column)
@@ -228,10 +226,7 @@ impl MarkdownView {
                             .padding(10.0)
                             .radii([6.0; 4])
                             .fill_role(ColorRole::Surface)
-                            .border(Stroke {
-                                width: 1.0,
-                                color: tokens.colors.border,
-                            })
+                            .border_role(1.0, ColorRole::Border)
                             .push(
                                 Element::new(Role::Generic, "")
                                     .width(4.0)

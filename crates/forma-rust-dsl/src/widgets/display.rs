@@ -1,7 +1,5 @@
 //! 展示型基础控件:`BadgeTone`、`Badge`、`Chip`、`Divider`、`Card`。
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
@@ -27,7 +25,7 @@ pub enum BadgeTone {
 impl BadgeTone {
     /// 返回色调对应的 `(背景填充, 文本色, 语义填充角色, 语义文本角色)`。
     pub(crate) fn palette(self) -> ([u8; 4], [u8; 4], ColorRole, ColorRole) {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let (bg_role, fg_role) = match self {
             Self::Neutral => (ColorRole::Surface, ColorRole::TextMuted),
             Self::Accent => (ColorRole::Accent, ColorRole::OnAccent),
@@ -79,7 +77,6 @@ impl Badge {
     /// 展开为胶囊容器元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let (bg, fg, bg_role, fg_role) = self.tone.palette();
         let text = Text::caption(self.label.clone())
             .color(fg)
@@ -93,10 +90,7 @@ impl Badge {
             .fill_role(bg_role)
             .push(text);
         if self.tone == BadgeTone::Neutral {
-            el = el.border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            el = el.border_role(1.0, ColorRole::Border);
         }
         el
     }
@@ -157,13 +151,13 @@ impl Chip {
     /// 展开为 `Role::Button` 胶囊元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let resolved = crate::view::fallback_resolved_tokens();
         let (bg, fg, bg_role, fg_role) = if self.selected {
             self.tone.palette()
         } else {
             (
-                tokens.colors.surface,
-                tokens.colors.text,
+                resolved.get(ColorRole::Surface),
+                resolved.get(ColorRole::Text),
                 ColorRole::Surface,
                 ColorRole::Text,
             )
@@ -178,14 +172,7 @@ impl Chip {
             .radii([999.0; 4])
             .fill(bg)
             .fill_role(bg_role)
-            .border(Stroke {
-                width: 1.0,
-                color: if self.selected {
-                    bg
-                } else {
-                    tokens.colors.border
-                },
-            })
+            .border_role(1.0, if self.selected { bg_role } else { ColorRole::Border })
             .states(if self.selected {
                 AxStates::SELECTED
             } else {
@@ -303,13 +290,13 @@ impl Card {
     /// 新建卡片(默认 `Surface` 背景、`12dp` 圆角、`16dp` 内边距)。
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
-        let tokens = DefaultPack.tokens();
+        let resolved = crate::view::fallback_resolved_tokens();
         Self {
             name: name.into(),
             padding_insets: EdgeInsets::all(16.0),
             border: Some(Stroke {
                 width: 1.0,
-                color: tokens.colors.border,
+                color: resolved.get(ColorRole::Border),
             }),
             accent_border: false,
             radii: [12.0; 4],
@@ -380,7 +367,6 @@ impl Card {
     /// 展开为卡片容器元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let role = if self.action.is_some() {
             Role::Button
         } else {
@@ -393,10 +379,7 @@ impl Card {
             .radii(self.radii)
             .fill_role(self.fill_role);
         if self.accent_border {
-            el = el.border(Stroke {
-                width: 1.5,
-                color: tokens.colors.accent,
-            });
+            el = el.border_role(1.5, ColorRole::Accent);
         } else if let Some(stroke) = self.border {
             el = el.border(stroke);
         }

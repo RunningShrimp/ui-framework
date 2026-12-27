@@ -1,7 +1,6 @@
 //! 月历视图控件(`CalendarEvent`、`CalendarView`, ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::BadgeTone;
@@ -112,7 +111,6 @@ impl CalendarView {
     /// 展开为 `Role::Grid` 月历面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let month_title = format!("{}-{:02}", self.year, self.month);
         let mut prev_btn = Element::new(Role::Button, format!("{} Previous Month", self.name))
             .padding_xy(6.0, 2.0)
@@ -154,10 +152,7 @@ impl CalendarView {
             .with_gap(6.0)
             .padding(10.0)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
             .push(header)
             .push(weekday_row);

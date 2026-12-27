@@ -89,7 +89,7 @@ mod tests {
     use crate::mount::{mount, sync_semantics};
     use crate::view::{EdgeInsets, Element, Justify, Text, View};
     use forma_design::TabsState;
-    use forma_kernel::Role;
+    use forma_kernel::{ColorRole, Role};
     use forma_layout::Size;
     use forma_runtime::FrameEngine;
 
@@ -257,5 +257,40 @@ mod tests {
         let plain = Slider::new("Gain", 0.3).to_element();
         assert_eq!(plain.role, Role::Slider);
         assert!(plain.children.is_empty());
+    }
+
+    #[test]
+    fn border_role_follows_resolved_theme_tokens() {
+        let mut engine = test_engine();
+        let view = View::Element(
+            Element::new(Role::Generic, "ThemedBox")
+                .width(120.0)
+                .height(60.0)
+                .radii([6.0; 4])
+                .border_role(1.0, ColorRole::Border),
+        );
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        let initial_color = engine.border(mounted.root).unwrap().color;
+
+        let mut colors = [[0u8; 4]; forma_kernel::COLOR_ROLE_COUNT];
+        colors[ColorRole::Border.index()] = [220, 40, 80, 255];
+        let custom = forma_kernel::ResolvedTokenSet::from_colors(colors);
+        assert_ne!(initial_color, [220, 40, 80, 255]);
+        engine.set_resolved_tokens(custom);
+
+        let graph = forma_kernel::ReactiveGraph::new();
+        engine.tick(&graph, mounted.root).unwrap();
+        assert_eq!(engine.border(mounted.root).unwrap().color, [220, 40, 80, 255]);
+        let scene = engine.record_scene(mounted.root).unwrap();
+        let has_themed_border = scene.items.iter().any(|item| {
+            matches!(
+                item,
+                forma_kernel::SceneItem::RoundedRect {
+                    border: Some(stroke),
+                    ..
+                } if stroke.color == [220, 40, 80, 255]
+            )
+        });
+        assert!(has_themed_border, "rendered border must follow ColorRole::Border");
     }
 }

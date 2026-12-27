@@ -1,8 +1,7 @@
 //! 工具栏、状态栏与可关闭页签控件(ADR-021 Wave 8C):
 //! `ToolBarItem`、`ToolBar`、`StatusBar`、`DockTab`、`DockTabs`。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 use crate::widgets::display::Divider;
@@ -96,7 +95,6 @@ impl ToolBar {
     /// 展开为紧凑横向 `Role::Navigation` 工具栏。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut bar = Element::new(Role::Navigation, self.name.clone())
             .direction(Direction::Row)
             .align(Align::Center)
@@ -105,10 +103,7 @@ impl ToolBar {
             .padding_xy(8.0, 4.0)
             .fill_role(ColorRole::Surface)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
         for (gi, group) in self.groups.iter().enumerate() {
             if gi > 0 {
                 bar = bar.push(Divider::vertical());
@@ -200,7 +195,6 @@ impl StatusBar {
     /// 展开为 `Role::Status` 底部状态条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut left = Element::row(10.0).align(Align::Center);
         for item in &self.leading {
             left = left.push(item.clone());
@@ -216,10 +210,7 @@ impl StatusBar {
             .flex_wrap(true)
             .padding_insets(EdgeInsets::symmetric(10.0, 4.0))
             .fill_role(ColorRole::Surface)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .push(left)
             .push(right)
     }
@@ -306,7 +297,6 @@ impl DockTabs {
     /// 展开为 `Role::TabList` 页签条。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut bar = Element::new(Role::TabList, self.name.clone())
             .direction(Direction::Row)
             .align(Align::Center)
@@ -314,10 +304,7 @@ impl DockTabs {
             .with_gap(4.0)
             .padding_xy(6.0, 4.0)
             .fill_role(ColorRole::Surface)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
         for tab in &self.tabs {
             let is_active = tab.id == self.active_id;
             let mut label_btn = Element::new(Role::Tab, tab.label.clone())
@@ -345,14 +332,7 @@ impl DockTabs {
                 } else {
                     ColorRole::Background
                 })
-                .border(Stroke {
-                    width: 1.0,
-                    color: if is_active {
-                        tokens.colors.accent
-                    } else {
-                        tokens.colors.border
-                    },
-                })
+                .border_role(1.0, if is_active { ColorRole::Accent } else { ColorRole::Border })
                 .push(label_btn);
             if tab.closeable {
                 let mut close_btn = Element::new(Role::Button, format!("Close {}", tab.label))

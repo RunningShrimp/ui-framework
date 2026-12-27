@@ -1349,10 +1349,17 @@ impl FrameEngine {
         }
     }
 
-    /// 查询节点描边。
+    /// 绑定节点描边语义颜色角色(DLP/暗色/高对比度切换时自动重解析)。
+    pub fn bind_border_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_border_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 查询节点当前生效描边(若绑定语义角色且已注入令牌集,返回重解析色)。
     #[must_use]
     pub fn border(&self, node: NodeId) -> Option<Stroke> {
-        self.visual.borders.get(&node).copied()
+        self.visual.node_border(node)
     }
 
     /// 设置节点盒阴影。
@@ -2558,7 +2565,7 @@ impl FrameEngine {
         let glyph_paths = self.editor.glyphs.get(&node);
         let material = self.visual.surface_materials.get(&node);
         let node_radii = self.visual.corner_radii.get(&node).copied();
-        let node_border = self.visual.borders.get(&node).copied();
+        let node_border = self.visual.node_border(node);
         let node_shadow = self.visual.shadows.get(&node).copied();
         let custom_items = self.visual.custom_paint.get(&node);
         if width > 0.0

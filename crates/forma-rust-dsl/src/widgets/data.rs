@@ -3,9 +3,7 @@
 use std::collections::BTreeSet;
 
 use forma_design::VirtualWindow;
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::checkmark_item;
@@ -286,17 +284,13 @@ impl DataTable {
     /// 展开为 `Role::Grid` 表格容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let row_h = if self.compact { 28.0 } else { 36.0 };
         let cell_py = if self.compact { 4.0 } else { 8.0 };
         let selectable = self.selected_rows.is_some();
         let mut table = Element::new(Role::Grid, self.name.clone())
             .direction(Direction::Column)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
             .states(if selectable {
                 AxStates::MULTISELECTABLE
@@ -324,10 +318,7 @@ impl DataTable {
                             .width(12.0)
                             .height(12.0)
                             .radii([3.0; 4])
-                            .border(Stroke {
-                                width: 1.0,
-                                color: tokens.colors.border,
-                            }),
+                            .border_role(1.0, ColorRole::Border),
                     ),
             );
         }
@@ -413,21 +404,14 @@ impl DataTable {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([3.0; 4])
-                    .border(Stroke {
-                        width: 1.0,
-                        color: if is_selected {
-                            tokens.colors.accent
-                        } else {
-                            tokens.colors.border
-                        },
-                    })
+                    .border_role(1.0, if is_selected { ColorRole::Accent } else { ColorRole::Border })
                     .fill_role(if is_selected {
                         ColorRole::Accent
                     } else {
                         ColorRole::Background
                     });
                 if is_selected {
-                    let on_accent = tokens_to_resolved(&tokens).get(ColorRole::OnAccent);
+                    let on_accent = crate::view::fallback_resolved_tokens().get(ColorRole::OnAccent);
                     cb_box = cb_box.push(
                         Element::new(Role::Generic, "")
                             .width(12.0)

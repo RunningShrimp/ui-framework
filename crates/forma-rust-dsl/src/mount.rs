@@ -12,7 +12,7 @@ use forma_design::{
     tokens_to_resolved,
 };
 use forma_kernel::{
-    ActionIntent, AxStates, BoxShadowSpec, EventPhase, EventType, FocusRingSpec, FormaError,
+    ActionIntent, AxStates, ColorRole, BoxShadowSpec, EventPhase, EventType, FocusRingSpec, FormaError,
     InsertPos, ListenerId, NodeId, Paint, Rect, ResolvedTokenSet, RiskTier, Role, SceneItem,
     Stroke,
 };
@@ -673,6 +673,15 @@ impl<'a> MountDraft<'a> {
         };
         let mut corner_radii = Some(element.corner_radii);
         let mut border = Some(element.border);
+        let mut border_role = Some(if let Some(role) = element.border_role {
+            Some(role)
+        } else if let Some(stroke) = element.border
+            && stroke.color == tokens().colors.border
+        {
+            Some(ColorRole::Border)
+        } else {
+            None
+        });
         let mut shadow = Some(element.shadow);
         if let (Some(style), Some(kind)) = (self.style, element.control_kind) {
             let (dw, dh) = style.delegate().suggested_size(kind);
@@ -696,6 +705,7 @@ impl<'a> MountDraft<'a> {
                 background = Some(Some(ColorSpec::Literal(box_style.fill)));
                 corner_radii = Some(Some(box_style.radii));
                 border = Some(box_style.border);
+                border_role = Some(None);
                 shadow = Some(box_style.shadow);
                 custom_paint = Some(None);
             } else {
@@ -745,6 +755,7 @@ impl<'a> MountDraft<'a> {
             surface_material,
             corner_radii,
             border,
+            border_role,
             shadow,
             custom_paint,
             intent,

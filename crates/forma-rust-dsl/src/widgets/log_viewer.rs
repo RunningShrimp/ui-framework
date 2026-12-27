@@ -1,8 +1,7 @@
 //! 虚拟化日志查看器(`ADR-021` Tier 2 / Wave 8D):`LogLevel`、`LogEntry`、`LogViewer`。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::{VirtualAnchor, VirtualWindowState};
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::{Badge, BadgeTone};
@@ -102,6 +101,8 @@ pub struct LogViewer {
     pub viewport_height: f32,
     /// 估算单行高度(dp)。
     pub row_height: f32,
+    /// 当前滚动偏移(dp;非贴底模式下生效)。
+    pub scroll_offset: f32,
     /// 是否启用底部粘滞尾随模式。
     pub sticky_bottom: bool,
 }
@@ -117,8 +118,16 @@ impl LogViewer {
             search_query: String::new(),
             viewport_height: 180.0,
             row_height: 24.0,
+            scroll_offset: 0.0,
             sticky_bottom: true,
         }
+    }
+
+    /// 设置滚动偏移(dp;当 `sticky_bottom == false` 时控制虚拟化窗口起点)。
+    #[must_use]
+    pub fn scroll_offset(mut self, offset: f32) -> Self {
+        self.scroll_offset = offset.max(0.0);
+        self
     }
 
     /// 设置最小显示级别。
@@ -167,16 +176,19 @@ impl LogViewer {
     /// 展开为 `Role::List` 虚拟化日志容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let filtered = self.filtered_entries();
         let anchor = if self.sticky_bottom {
             VirtualAnchor::BottomSticky
         } else {
             VirtualAnchor::Top
         };
-        let window = VirtualWindowState::new(filtered.len(), self.row_height, self.viewport_height)
-            .with_anchor(anchor)
-            .with_overscan(1);
+        let mut window =
+            VirtualWindowState::new(filtered.len(), self.row_height, self.viewport_height)
+                .with_anchor(anchor)
+                .with_overscan(1);
+        if !self.sticky_bottom && self.scroll_offset > 0.0 {
+            window.set_scroll_offset(self.scroll_offset);
+        }
         let range = window.window();
 
         let mut header = Element::row(8.0)
@@ -184,10 +196,7 @@ impl LogViewer {
             .justify(Justify::SpaceBetween)
             .padding_xy(10.0, 6.0)
             .fill_role(ColorRole::Elevated)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
         let mut left = Element::row(6.0).align(Align::Center);
         left = left
             .push(Text::caption(self.name.clone()).color_role(ColorRole::Text))
@@ -254,10 +263,7 @@ impl LogViewer {
         Element::new(Role::Generic, format!("{} Container", self.name))
             .direction(Direction::Column)
             .radii([10.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .clip()
             .push(header)
             .push(list)
@@ -312,5 +318,35 @@ mod tests {
         };
         // Windowed: renders far fewer rows than total filtered count (125).
         assert!(list.children.len() <= 12);
+    }
+
+    #[test]
+    fn log_viewer_scroll_offset_advances_visible_window_past_row_zero() {
+        let entries: Vec<LogEntry> = (0..100)
+            .map(|i| LogEntry::new("12:00:00", LogLevel::Info, "core", format!("line #{i}")))
+            .collect();
+        let top = LogViewer::new("Logs", entries.clone())
+            .viewport_height(120.0)
+            .sticky_bottom(false)
+            .scroll_offset(0.0)
+            .to_element();
+        let scrolled = LogViewer::new("Logs", entries)
+            .viewport_height(120.0)
+            .sticky_bottom(false)
+            .scroll_offset(400.0)
+            .to_element();
+
+        let View::Element(ref top_list) = top.children[1] else {
+            panic!("expected top list");
+        };
+        let View::Element(ref scr_list) = scrolled.children[1] else {
+            panic!("expected scrolled list");
+        };
+        let first_name = |list: &Element| match &list.children[0] {
+            View::Element(row) => row.name.clone(),
+            _ => String::new(),
+        };
+        assert!(first_name(top_list).contains("line #0"));
+        assert!(!first_name(scr_list).contains("line #0"));
     }
 }

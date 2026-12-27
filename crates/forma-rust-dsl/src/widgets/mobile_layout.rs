@@ -1,8 +1,7 @@
 //! 移动端与列表布局控件(`ADR-021` Tier 2 / Wave 8D):
 //! `ListTile`、`Carousel`、`FloatingActionButton`、`SwipeActionRow`、`PullToRefresh`。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::BadgeTone;
@@ -66,7 +65,6 @@ impl ListTile {
     /// 展开为横排列表行元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let role = if self.action.is_some() {
             Role::Button
         } else {
@@ -80,10 +78,7 @@ impl ListTile {
             .padding_xy(12.0, 10.0)
             .radii([10.0; 4])
             .fill_role(ColorRole::Surface)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
         if let Some(ref action) = self.action {
             row = row.action(action.clone());
         }
@@ -153,17 +148,13 @@ impl Carousel {
     /// 展开为带指示器与翻页控件的容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut root = Element::new(Role::Generic, self.name.clone())
             .direction(Direction::Column)
             .with_gap(8.0)
             .padding(10.0)
             .radii([12.0; 4])
             .fill_role(ColorRole::Surface)
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            });
+            .border_role(1.0, ColorRole::Border);
 
         if let Some(current) = self.items.get(self.active) {
             root = root.push(current.clone());
@@ -183,10 +174,7 @@ impl Carousel {
                     .justify(Justify::Center)
                     .radii([6.0; 4])
                     .fill_role(ColorRole::Elevated)
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .action(format!("{prefix}:prev"))
                     .push(Text::caption("<").color_role(ColorRole::Text));
                 controls = controls.push(prev);
@@ -229,10 +217,7 @@ impl Carousel {
                     .justify(Justify::Center)
                     .radii([6.0; 4])
                     .fill_role(ColorRole::Elevated)
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .action(format!("{prefix}:next"))
                     .push(Text::caption(">").color_role(ColorRole::Text));
                 controls = controls.push(next);

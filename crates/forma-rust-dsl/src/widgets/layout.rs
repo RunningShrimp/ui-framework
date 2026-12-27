@@ -1,7 +1,6 @@
 //! 布局容器控件:`SplitPane`、`Accordion`。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 use crate::widgets::display::Divider;
@@ -176,7 +175,6 @@ impl Accordion {
     /// 展开为标题按钮 + 可选内容容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let chevron = if self.expanded { "v" } else { ">" };
         let mut header = Element::new(Role::Button, self.title.clone())
             .direction(Direction::Row)
@@ -197,10 +195,7 @@ impl Accordion {
         let mut root = Element::new(Role::Generic, format!("{} Accordion", self.title))
             .direction(Direction::Column)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
             .clip()
             .push(header);

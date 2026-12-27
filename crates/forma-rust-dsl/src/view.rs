@@ -10,8 +10,16 @@ use forma_design::{
     TriggerIntent, VisualState, tokens_to_resolved,
 };
 use forma_kernel::{
-    ActionIntent, AxStates, BoxShadowSpec, ColorRole, Rect, RiskTier, Role, SceneItem, Stroke,
+    ActionIntent, AxStates, BoxShadowSpec, ColorRole, Rect, ResolvedTokenSet, RiskTier, Role,
+    SceneItem, Stroke,
 };
+
+/// 获取 `DefaultPack` 的默认已解析令牌集(仅作未注入宿主主题时的字面色回退,
+/// 供 `widgets` 中 `SceneItem` 矢量自定义绘制共用)。
+#[must_use]
+pub(crate) fn fallback_resolved_tokens() -> ResolvedTokenSet {
+    tokens_to_resolved(&DefaultPack.tokens())
+}
 
 /// 交叉轴对齐(子项在容器交叉轴上的落位;对拍 M11)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -227,6 +235,8 @@ pub struct Element {
     pub corner_radii: Option<[f32; 4]>,
     /// 描边样式。
     pub border: Option<Stroke>,
+    /// 显式描边语义颜色角色(随 DLP / 暗色 / 高对比度主题自动重解析)。
+    pub border_role: Option<ColorRole>,
     /// 盒阴影规格。
     pub shadow: Option<BoxShadowSpec>,
     /// 控件外观代理分发种类(供 `ControlStyleDelegate` 完整接管绘制,`SPEC-03-R3.5`)。
@@ -283,6 +293,7 @@ impl Element {
             fill_role: None,
             corner_radii: None,
             border: None,
+            border_role: None,
             shadow: None,
             control_kind: None,
             control_state: ControlVisualState::rest(),
@@ -435,6 +446,16 @@ impl Element {
     #[must_use]
     pub fn border(mut self, border: Stroke) -> Self {
         self.border = Some(border);
+        self.border_role = None;
+        self
+    }
+
+    /// 绑定语义描边颜色角色(随 DLP / 暗色 / 高对比度主题自动重解析)。
+    #[must_use]
+    pub fn border_role(mut self, width: f32, role: ColorRole) -> Self {
+        let color = fallback_resolved_tokens().get(role);
+        self.border = Some(Stroke { width, color });
+        self.border_role = Some(role);
         self
     }
 

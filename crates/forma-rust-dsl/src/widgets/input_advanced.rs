@@ -1,9 +1,7 @@
 //! 扩展交互输入控件(ADR-021 Wave 8B):
 //! `Rating`、`FilterBar`、`TagInput`、`FileUploadDropzone`、`ShortcutRecorder`。
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
-use forma_kernel::{AxStates, ColorRole, Path, Role, SceneItem, Stroke};
+use forma_kernel::{AxStates, ColorRole, Path, Role, SceneItem};
 
 use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
 use crate::widgets::display::{Badge, BadgeTone, Chip};
@@ -51,7 +49,7 @@ impl Rating {
         .direction(Direction::Row)
         .align(Align::Center)
         .with_gap(4.0);
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = crate::view::fallback_resolved_tokens();
         let active_rgba = resolved.get(ColorRole::Warning);
         let muted = resolved.get(ColorRole::TextMuted);
         let inactive_rgba = [muted[0], muted[1], muted[2], 76];
@@ -169,7 +167,6 @@ impl FilterBar {
     /// 展开为可换行的筛选标签行。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut bar = Element::new(Role::Generic, self.name.clone())
             .direction(Direction::Row)
             .flex_wrap(true)
@@ -177,10 +174,7 @@ impl FilterBar {
             .with_gap(6.0)
             .padding(6.0)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface);
         for (idx, tag) in self.tags.iter().enumerate() {
             let mut chip = Chip::new(format!("{tag} ×"))
@@ -194,10 +188,7 @@ impl FilterBar {
         let mut add_slot = Element::new(Role::Button, format!("Add to {}", self.name))
             .padding_xy(8.0, 4.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Background)
             .push(
                 Text::caption(format!("+ {}", self.placeholder)).color_role(ColorRole::TextMuted),
@@ -267,7 +258,6 @@ impl FileUploadDropzone {
     /// 展开为拖放卡片 + 文件列表。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut cta =
             Button::new(self.cta_label.clone()).variant(forma_design::TriggerIntent::Secondary);
         if let Some(ref action) = self.upload_action {
@@ -279,10 +269,7 @@ impl FileUploadDropzone {
             .with_gap(8.0)
             .padding(16.0)
             .radii([10.0; 4])
-            .border(Stroke {
-                width: 1.5,
-                color: tokens.colors.accent,
-            })
+            .border_role(1.5, ColorRole::Accent)
             .fill_role(ColorRole::Surface)
             .push(Text::new(self.name.clone()).color_role(ColorRole::Text))
             .push(Text::caption(self.hint.clone()).color_role(ColorRole::TextMuted))

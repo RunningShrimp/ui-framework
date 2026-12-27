@@ -1,8 +1,7 @@
 //! 日期与区间选择控件(ADR-021 Wave 8B):`DatePicker`、`RangeSlider`。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::{DateRangeState, RangeSliderState};
-use forma_kernel::{AxStates, ColorRole, Role, Stroke};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 
@@ -56,16 +55,12 @@ impl DatePicker {
     /// 展开为标题 + 星期头 + 7 列日期网格。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut cal = Element::new(Role::Grid, self.name.clone())
             .direction(Direction::Column)
             .with_gap(4.0)
             .padding(10.0)
             .radii([10.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .push(
                 Element::row(8.0)
@@ -196,7 +191,6 @@ impl RangeSlider {
     /// 展开为读数 + 双端高亮轨道 + 可选步进按钮。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let left_pad = (self.width * self.ratios.0).round();
         let span_w = ((self.width * (self.ratios.1 - self.ratios.0)).round()).max(8.0);
         let right_pad = (self.width - left_pad - span_w).max(0.0);
@@ -240,10 +234,7 @@ impl RangeSlider {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([4.0; 4])
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .fill_role(ColorRole::Surface)
                     .action(format!("{prefix}:{suffix}"))
                     .push(Text::caption(sym).color_role(ColorRole::Text))

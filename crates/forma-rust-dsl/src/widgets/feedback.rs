@@ -1,8 +1,7 @@
 //! 反馈类控件:`ProgressBar`、`AlertBanner`(ADR-021 升级为 `Role::ProgressBar` / `Role::Alert`)。
 
 use forma_design::ToastQueueState;
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::display::BadgeTone;
@@ -129,7 +128,6 @@ impl AlertBanner {
     /// 展开为带前导色条的 `Role::Alert` 横幅容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let stripe = Element::new(Role::Generic, "")
             .width(4.0)
             .fill_role(self.tone.stripe_role());
@@ -142,10 +140,7 @@ impl AlertBanner {
             .direction(Direction::Row)
             .align(Align::Stretch)
             .radii([8.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill_role(ColorRole::Surface)
             .clip()
             .push(stripe)
@@ -221,7 +216,6 @@ impl ToastStack {
     /// 展开为 `Role::Status` 垂直堆栈。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let mut stack = Element::new(Role::Status, self.name.clone())
             .direction(Direction::Column)
             .with_gap(6.0);
@@ -235,10 +229,7 @@ impl ToastStack {
                 .align(Align::Center)
                 .with_gap(8.0)
                 .radii([8.0; 4])
-                .border(Stroke {
-                    width: 1.0,
-                    color: tokens.colors.border,
-                })
+                .border_role(1.0, ColorRole::Border)
                 .fill_role(ColorRole::Elevated)
                 .clip()
                 .push(stripe)

@@ -1,11 +1,9 @@
 //! 输入类控件:`Slider`、`SearchInput`、`ColorPicker`。
 
-use forma_design::dlp::DefaultPack;
 use forma_design::{
     ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, SliderState,
-    tokens_to_resolved,
 };
-use forma_kernel::{ColorRole, Rect, Role, Stroke};
+use forma_kernel::{ColorRole, Rect, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 
@@ -77,8 +75,7 @@ impl Slider {
     /// 展开为 `Role::Slider` 元素(设 `action_prefix` 时外包横排 `-` / 轨道 / `+` 控件)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
-        let resolved = tokens_to_resolved(&tokens);
+        let resolved = crate::view::fallback_resolved_tokens();
         let kind = ControlKind::Slider {
             ratio: self.ratio.clamp(0.0, 1.0),
         };
@@ -115,10 +112,7 @@ impl Slider {
                     .align(Align::Center)
                     .justify(Justify::Center)
                     .radii([6.0; 4])
-                    .border(Stroke {
-                        width: 1.0,
-                        color: tokens.colors.border,
-                    })
+                    .border_role(1.0, ColorRole::Border)
                     .fill_role(ColorRole::Surface)
                     .action(format!("{prefix}:{suffix}"))
                     .push(Text::caption(symbol).color_role(ColorRole::Text))
@@ -172,7 +166,6 @@ impl SearchInput {
     /// 展开为带边框和占位文本的 `Role::TextInput` 容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let display = if self.query.is_empty() {
             self.placeholder.clone()
         } else {
@@ -190,10 +183,7 @@ impl SearchInput {
             .width(220.0)
             .height(34.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .control_style(
                 ControlKind::TextInput {
                     focused: false,
@@ -236,7 +226,6 @@ impl ColorPicker {
     /// 展开为色块行 + HEX 文本。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
         let hex = format!(
             "#{:02X}{:02X}{:02X}",
             self.selected[0], self.selected[1], self.selected[2]
@@ -250,14 +239,7 @@ impl ColorPicker {
                     .height(24.0)
                     .radii([12.0; 4])
                     .fill(rgba)
-                    .border(Stroke {
-                        width: if active { 2.0 } else { 1.0 },
-                        color: if active {
-                            tokens.colors.focus_ring
-                        } else {
-                            tokens.colors.border
-                        },
-                    }),
+                    .border_role(if active { 2.0 } else { 1.0 }, if active { ColorRole::FocusRing } else { ColorRole::Border }),
             );
         }
         Element::new(Role::Generic, self.name.clone())

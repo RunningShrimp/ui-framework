@@ -1,7 +1,6 @@
 //! 文本与代码视图控件:`SyntaxLang`、`CodeView`、`InlineEditableText`(ADR-021 Wave 8C)。
 
-use forma_design::dlp::DefaultPack;
-use forma_kernel::{ColorRole, Role, Stroke};
+use forma_kernel::{ColorRole, Role};
 use forma_runtime::{
     DiagnosticRange, DiagnosticSeverity, HighlightLang, IncrementalHighlighter, SyntaxTheme,
     find_matching_bracket_for_lang,
@@ -282,7 +281,6 @@ impl CodeView {
     /// 返回的 [`Element`] 与全量扫描结果逐字节一致。
     #[must_use]
     pub fn to_element_with_cache(&self, cache: &mut IncrementalHighlighter) -> Element {
-        let tokens = DefaultPack.tokens();
         let all_lines: Vec<String> = self.code.lines().map(ToOwned::to_owned).collect();
         let total_lines = all_lines.len();
         let gutter_width = total_lines.max(1).to_string().len();
@@ -315,10 +313,7 @@ impl CodeView {
             .with_gap(2.0)
             .padding(10.0)
             .radii([6.0; 4])
-            .border(Stroke {
-                width: 1.0,
-                color: tokens.colors.border,
-            })
+            .border_role(1.0, ColorRole::Border)
             .fill(self.theme.editor_bg());
 
         for (idx, line_text) in all_lines.iter().enumerate().take(end).skip(start) {

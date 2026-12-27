@@ -237,6 +237,8 @@ pub struct NodePropPatch {
     pub corner_radii: Option<Option<[f32; 4]>>,
     /// 节点描边。
     pub border: Option<Option<Stroke>>,
+    /// 节点描边语义颜色角色(优先于字面描边色)。
+    pub border_role: Option<Option<ColorRole>>,
     /// 节点盒阴影。
     pub shadow: Option<Option<BoxShadowSpec>>,
     /// 控件外观代理产生的节点局部绘制指令(`SPEC-03-R3.5`)。
@@ -752,6 +754,9 @@ impl UiCommandExecutor {
         }
         if let Some(border) = patch.border {
             engine.set_border(node, border);
+        }
+        if let Some(border_role) = patch.border_role {
+            engine.bind_border_role(node, border_role);
         }
         if let Some(shadow) = patch.shadow {
             engine.set_shadow(node, shadow);
