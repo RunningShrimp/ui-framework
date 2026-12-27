@@ -4,7 +4,85 @@
 //!
 //! 常量取 X11 keysym 标准值(`GDK_KEY_*` 与之同值,`gdkkeysyms.h`)。
 
-use forma_runtime::native::NativeKey;
+use forma_runtime::WindowId;
+use forma_runtime::native::{NativeEvent, NativeKey};
+
+/// GTK4 事件控制器采集的原始跨线程无依赖事件(纯数据,全平台可测)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RawLinuxEvent {
+    /// GDK 键盘按下事件(`keyval` + `shift`)。
+    KeyPressed {
+        /// GDK keysym 键值。
+        keyval: u32,
+        /// 是否按下 Shift。
+        shift: bool,
+    },
+    /// 指针主键按下(逻辑坐标)。
+    PointerPressed {
+        /// X 坐标。
+        x: f64,
+        /// Y 坐标。
+        y: f64,
+    },
+    /// 指针主键抬起(逻辑坐标)。
+    PointerReleased {
+        /// X 坐标。
+        x: f64,
+        /// Y 坐标。
+        y: f64,
+    },
+    /// 指针移动/悬停(逻辑坐标)。
+    PointerMoved {
+        /// X 坐标。
+        x: f64,
+        /// Y 坐标。
+        y: f64,
+    },
+    /// 滚轮/触控板滚动增量。
+    Scroll {
+        /// 水平增量。
+        dx: f64,
+        /// 垂直增量。
+        dy: f64,
+    },
+}
+
+/// 将 [`RawLinuxEvent`] 翻译为平台无关 [`NativeEvent`],同步更新最近指针坐标。
+///
+/// 未知按键返回 `None`,绝不误映射为 `Escape`。
+#[must_use]
+pub fn translate_raw_event(
+    id: WindowId,
+    raw: RawLinuxEvent,
+    last_pointer: &mut (f32, f32),
+) -> Option<NativeEvent> {
+    match raw {
+        RawLinuxEvent::KeyPressed { keyval, shift } => {
+            map_linux_key(keyval).map(|key| NativeEvent::KeyPressed { id, key, shift })
+        }
+        RawLinuxEvent::PointerPressed { x, y } => {
+            let (px, py) = (x as f32, y as f32);
+            *last_pointer = (px, py);
+            Some(NativeEvent::PointerPressed { id, x: px, y: py })
+        }
+        RawLinuxEvent::PointerReleased { x, y } => {
+            let (px, py) = (x as f32, y as f32);
+            *last_pointer = (px, py);
+            Some(NativeEvent::PointerReleased { id, x: px, y: py })
+        }
+        RawLinuxEvent::PointerMoved { x, y } => {
+            let (px, py) = (x as f32, y as f32);
+            *last_pointer = (px, py);
+            Some(NativeEvent::PointerMoved { id, x: px, y: py })
+        }
+        RawLinuxEvent::Scroll { dx: _, dy } => Some(NativeEvent::Wheel {
+            id,
+            x: last_pointer.0,
+            y: last_pointer.1,
+            delta_y: dy as f32,
+        }),
+    }
+}
 
 /// `GDK_KEY_Tab`(XK_Tab)。
 pub const GDK_KEY_TAB: u32 = 0xff09;
@@ -66,5 +144,82 @@ mod tests {
         assert_eq!(map_linux_key(0), None);
         assert_eq!(map_linux_key(0x_ffff_ffff), None);
         assert_eq!(map_linux_key(0x0041), None);
+    }
+
+    #[test]
+    fn translate_raw_event_handles_keys_pointer_and_scroll_with_last_pointer() {
+        let id = WindowId(7);
+        let mut last = (0.0, 0.0);
+        assert_eq!(
+            translate_raw_event(
+                id,
+                RawLinuxEvent::KeyPressed {
+                    keyval: 0x0041,
+                    shift: false,
+                },
+                &mut last,
+            ),
+            None
+        );
+        assert_eq!(
+            translate_raw_event(
+                id,
+                RawLinuxEvent::KeyPressed {
+                    keyval: GDK_KEY_TAB,
+                    shift: true,
+                },
+                &mut last,
+            ),
+            Some(NativeEvent::KeyPressed {
+                id,
+                key: NativeKey::Tab,
+                shift: true,
+            })
+        );
+        assert_eq!(
+            translate_raw_event(
+                id,
+                RawLinuxEvent::PointerMoved { x: 120.5, y: 48.0 },
+                &mut last,
+            ),
+            Some(NativeEvent::PointerMoved {
+                id,
+                x: 120.5,
+                y: 48.0,
+            })
+        );
+        assert_eq!(
+            translate_raw_event(
+                id,
+                RawLinuxEvent::PointerPressed { x: 122.0, y: 50.0 },
+                &mut last,
+            ),
+            Some(NativeEvent::PointerPressed {
+                id,
+                x: 122.0,
+                y: 50.0,
+            })
+        );
+        assert_eq!(
+            translate_raw_event(id, RawLinuxEvent::Scroll { dx: 0.0, dy: -3.0 }, &mut last),
+            Some(NativeEvent::Wheel {
+                id,
+                x: 122.0,
+                y: 50.0,
+                delta_y: -3.0,
+            })
+        );
+        assert_eq!(
+            translate_raw_event(
+                id,
+                RawLinuxEvent::PointerReleased { x: 125.0, y: 52.0 },
+                &mut last,
+            ),
+            Some(NativeEvent::PointerReleased {
+                id,
+                x: 125.0,
+                y: 52.0,
+            })
+        );
     }
 }

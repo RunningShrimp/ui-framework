@@ -9,11 +9,14 @@
 
 #[cfg(any(feature = "gtk", feature = "gtk-ffi"))]
 mod gtk_ffi {
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::cell::RefCell;
+    use std::ffi::{CString, c_char, c_double, c_int, c_uint, c_ulong, c_void};
     use std::ptr;
 
     use forma_kernel::FormaError;
     use forma_runtime::OpaqueWindowHandle;
+
+    use crate::linux::keymap::RawLinuxEvent;
 
     /// GTK 部件句柄(不透明)。
     pub type GtkWidget = c_void;
@@ -34,16 +37,117 @@ mod gtk_ffi {
 
     /// `GDK_MEMORY_R8G8B8A8`(RGBA8 未预乘,与 FormaUI `PixelBuffer` 一致)。
     pub const GDK_MEMORY_R8G8B8A8: c_int = 2;
+    /// `GDK_SHIFT_MASK`。
+    const GDK_SHIFT_MASK: c_uint = 1 << 0;
+    /// `GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES`。
+    const GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES: c_int = 3;
+
+    type EventQueue = RefCell<Vec<RawLinuxEvent>>;
 
     /// GTK4 顶层窗口与内部 `GtkPicture` 的安全封装(不向外部暴露裸指针)。
+    ///
+    /// 内含受控事件队列与已连接 GObject 信号列表;`Drop` 与 `destroy` 中先断开所有
+    /// 信号回调再回收堆分配队列,避免 GTK 回调访问悬垂指针。
     #[derive(Debug)]
     pub(crate) struct GtkWindowHandles {
         widget: *mut GtkWidget,
         picture: *mut GtkWidget,
+        events: *mut EventQueue,
+        signals: Vec<(*mut c_void, c_ulong)>,
+        destroyed: bool,
+    }
+
+    fn push_event(user_data: *mut c_void, ev: RawLinuxEvent) {
+        if user_data.is_null() {
+            return;
+        }
+        // SAFETY: user_data 由 Box::into_raw(EventQueue) 创建,在 disconnect_signals 前始终有效。
+        let queue = unsafe { &*(user_data.cast::<EventQueue>()) };
+        if let Ok(mut guard) = queue.try_borrow_mut() {
+            guard.push(ev);
+        }
+    }
+
+    unsafe extern "C" fn on_key_pressed(
+        _controller: *mut c_void,
+        keyval: c_uint,
+        _keycode: c_uint,
+        state: c_uint,
+        user_data: *mut c_void,
+    ) -> c_int {
+        push_event(
+            user_data,
+            RawLinuxEvent::KeyPressed {
+                keyval,
+                shift: (state & GDK_SHIFT_MASK) != 0,
+            },
+        );
+        0
+    }
+
+    unsafe extern "C" fn on_click_pressed(
+        _gesture: *mut c_void,
+        _n_press: c_int,
+        x: c_double,
+        y: c_double,
+        user_data: *mut c_void,
+    ) {
+        push_event(user_data, RawLinuxEvent::PointerPressed { x, y });
+    }
+
+    unsafe extern "C" fn on_click_released(
+        _gesture: *mut c_void,
+        _n_press: c_int,
+        x: c_double,
+        y: c_double,
+        user_data: *mut c_void,
+    ) {
+        push_event(user_data, RawLinuxEvent::PointerReleased { x, y });
+    }
+
+    unsafe extern "C" fn on_motion(
+        _controller: *mut c_void,
+        x: c_double,
+        y: c_double,
+        user_data: *mut c_void,
+    ) {
+        push_event(user_data, RawLinuxEvent::PointerMoved { x, y });
+    }
+
+    unsafe extern "C" fn on_scroll(
+        _controller: *mut c_void,
+        dx: c_double,
+        dy: c_double,
+        user_data: *mut c_void,
+    ) -> c_int {
+        push_event(user_data, RawLinuxEvent::Scroll { dx, dy });
+        0
+    }
+
+    fn connect_signal(
+        instance: *mut c_void,
+        name: &str,
+        handler: *const c_void,
+        user_data: *mut c_void,
+    ) -> Option<(*mut c_void, c_ulong)> {
+        let c_name = CString::new(name).ok()?;
+        // SAFETY: instance 与 handler 签名由调用方保证匹配 GTK4 信号定义;
+        // 返回 handler_id 在 disconnect_signals 中统一断开。
+        let id = unsafe {
+            g_signal_connect_data(
+                instance,
+                c_name.as_ptr(),
+                handler,
+                user_data,
+                ptr::null(),
+                0,
+            )
+        };
+        if id > 0 { Some((instance, id)) } else { None }
     }
 
     impl GtkWindowHandles {
-        /// 打开或挂接 GTK4 窗口并挂载 `GtkPicture`。
+        /// 打开或挂接 GTK4 窗口、挂载 `GtkPicture` 并接入键鼠/移动/滚轮控制器。
         pub(crate) fn open(
             existing: Option<OpaqueWindowHandle>,
             title: &str,
@@ -66,6 +170,64 @@ mod gtk_ffi {
                     reason: "gtk_picture_new 返回空指针".to_owned(),
                 });
             }
+            let events = Box::into_raw(Box::new(RefCell::new(Vec::<RawLinuxEvent>::new())));
+            let user_data = events.cast::<c_void>();
+            let mut signals = Vec::new();
+
+            // SAFETY: 控制器由 gtk_widget_add_controller 接管所有权;回调签名匹配 GTK4。
+            unsafe {
+                let key_ctrl = gtk_event_controller_key_new();
+                if !key_ctrl.is_null() {
+                    if let Some(pair) = connect_signal(
+                        key_ctrl,
+                        "key-pressed",
+                        on_key_pressed as *const c_void,
+                        user_data,
+                    ) {
+                        signals.push(pair);
+                    }
+                    gtk_widget_add_controller(widget, key_ctrl);
+                }
+                let click = gtk_gesture_click_new();
+                if !click.is_null() {
+                    if let Some(pair) = connect_signal(
+                        click,
+                        "pressed",
+                        on_click_pressed as *const c_void,
+                        user_data,
+                    ) {
+                        signals.push(pair);
+                    }
+                    if let Some(pair) = connect_signal(
+                        click,
+                        "released",
+                        on_click_released as *const c_void,
+                        user_data,
+                    ) {
+                        signals.push(pair);
+                    }
+                    gtk_widget_add_controller(picture, click);
+                }
+                let motion = gtk_event_controller_motion_new();
+                if !motion.is_null() {
+                    if let Some(pair) =
+                        connect_signal(motion, "motion", on_motion as *const c_void, user_data)
+                    {
+                        signals.push(pair);
+                    }
+                    gtk_widget_add_controller(picture, motion);
+                }
+                let scroll = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+                if !scroll.is_null() {
+                    if let Some(pair) =
+                        connect_signal(scroll, "scroll", on_scroll as *const c_void, user_data)
+                    {
+                        signals.push(pair);
+                    }
+                    gtk_widget_add_controller(picture, scroll);
+                }
+            }
+
             if let Ok(c_title) = CString::new(title) {
                 unsafe { gtk_window_set_title(widget, c_title.as_ptr()) };
             }
@@ -74,7 +236,36 @@ mod gtk_ffi {
                 gtk_window_set_child(widget, picture);
                 gtk_window_present(widget);
             }
-            Ok(Self { widget, picture })
+            Ok(Self {
+                widget,
+                picture,
+                events,
+                signals,
+                destroyed: false,
+            })
+        }
+
+        /// 排空本轮 GLib 迭代采集的原始输入事件。
+        pub(crate) fn drain_events(&self) -> Vec<RawLinuxEvent> {
+            if self.events.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: self 持有 events 直至 Drop。
+            let queue = unsafe { &*self.events };
+            if let Ok(mut guard) = queue.try_borrow_mut() {
+                std::mem::take(&mut *guard)
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn disconnect_signals(&mut self) {
+            for (obj, handler_id) in self.signals.drain(..) {
+                if !obj.is_null() && handler_id > 0 {
+                    // SAFETY: obj 与 handler_id 来自本实例的 connect_signal。
+                    unsafe { g_signal_handler_disconnect(obj, handler_id) };
+                }
+            }
         }
 
         /// 窗口是否可见。
@@ -99,9 +290,13 @@ mod gtk_ffi {
             }
         }
 
-        /// 销毁窗口。
-        pub(crate) fn destroy(&self) {
-            unsafe { gtk_window_destroy(self.widget) };
+        /// 断开所有输入信号回调并销毁窗口。
+        pub(crate) fn destroy(&mut self) {
+            self.disconnect_signals();
+            if !self.destroyed && !self.widget.is_null() {
+                self.destroyed = true;
+                unsafe { gtk_window_destroy(self.widget) };
+            }
         }
 
         /// 上传 RGBA8 像素缓冲到 `GtkPicture`。
@@ -209,6 +404,21 @@ mod gtk_ffi {
             bytes: *mut GBytes,
             stride: usize,
         ) -> *mut GdkTexture;
+
+        /// 创建键盘事件控制器。
+        pub fn gtk_event_controller_key_new() -> *mut c_void;
+
+        /// 创建指针点击手势控制器。
+        pub fn gtk_gesture_click_new() -> *mut c_void;
+
+        /// 创建指针移动事件控制器。
+        pub fn gtk_event_controller_motion_new() -> *mut c_void;
+
+        /// 创建滚轮事件控制器。
+        pub fn gtk_event_controller_scroll_new(flags: c_int) -> *mut c_void;
+
+        /// 向部件挂载事件控制器(GTK4 接管控制器引用)。
+        pub fn gtk_widget_add_controller(widget: *mut GtkWidget, controller: *mut c_void);
     }
 
     #[cfg_attr(feature = "gtk", link(name = "glib-2.0"))]
@@ -227,6 +437,30 @@ mod gtk_ffi {
     unsafe extern "C" {
         /// 释放 GObject 引用。
         pub fn g_object_unref(object: *mut c_void);
+
+        /// 连接 GObject 信号回调。
+        pub fn g_signal_connect_data(
+            instance: *mut c_void,
+            detailed_signal: *const c_char,
+            c_handler: *const c_void,
+            data: *mut c_void,
+            destroy_data: *const c_void,
+            connect_flags: c_int,
+        ) -> c_ulong;
+
+        /// 断开 GObject 信号回调。
+        pub fn g_signal_handler_disconnect(instance: *mut c_void, handler_id: c_ulong);
+    }
+
+    impl Drop for GtkWindowHandles {
+        fn drop(&mut self) {
+            self.disconnect_signals();
+            if !self.events.is_null() {
+                // SAFETY: 所有信号回调已断开,安全回收 Box 分配的事件队列。
+                unsafe { drop(Box::from_raw(self.events)) };
+                self.events = ptr::null_mut();
+            }
+        }
     }
 
     #[cfg_attr(feature = "gtk", link(name = "gio-2.0"))]
