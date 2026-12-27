@@ -193,6 +193,7 @@ pub struct Mounted {
     cmd_root: CommandNodeId,
     next_cmd_id: u32,
     node_keys: BTreeMap<NodeId, String>,
+    ax_relations: Vec<(CommandNodeId, AxRelation)>,
     tracked_count: usize,
 }
 
@@ -255,9 +256,10 @@ pub fn mount(
     let mut draft = MountDraft::new(engine, &mut next_cmd_id);
     let mut ctx = EmitCtx::default();
     let cmd_root = draft.emit_mount_view(None, view, FillBinding::None, &mut ctx)?;
+    validate_ax_relations(&ctx)?;
     draft.commands.push(UiCommandV2::Commit { root: cmd_root });
     executor.apply_batch(engine, &draft.commands)?;
-    let finalized = apply_post_batch(engine, &executor, ctx, draft.resolved_tokens)?;
+    let finalized = apply_post_batch(engine, &executor, ctx, &[], draft.resolved_tokens)?;
     let root = executor
         .node_id(cmd_root)
         .ok_or_else(|| FormaError::InvalidOperation {
@@ -278,6 +280,7 @@ pub fn mount(
         cmd_root,
         next_cmd_id,
         node_keys: finalized.node_keys,
+        ax_relations: finalized.ax_relations,
         tracked_count: finalized.tracked_count,
     })
 }
@@ -302,17 +305,25 @@ pub fn update(
         FillBinding::None,
         &mut ctx,
     )?;
+    validate_ax_relations(&ctx)?;
     draft.commands.push(UiCommandV2::Commit {
         root: mounted.cmd_root,
     });
     mounted.executor.apply_batch(engine, &draft.commands)?;
-    let finalized = apply_post_batch(engine, &mounted.executor, ctx, draft.resolved_tokens)?;
+    let finalized = apply_post_batch(
+        engine,
+        &mounted.executor,
+        ctx,
+        &mounted.ax_relations,
+        draft.resolved_tokens,
+    )?;
     mounted.semantics = finalized.semantics;
     mounted.actions = finalized.actions;
     mounted.agent_actions = finalized.agent_actions;
     mounted.overlays = finalized.overlays;
     mounted.gesture_callbacks = finalized.gesture_callbacks;
     mounted.node_keys = finalized.node_keys;
+    mounted.ax_relations = finalized.ax_relations;
     mounted.tracked_count = finalized.tracked_count;
     mounted.view = view.clone();
     Ok(())
@@ -353,6 +364,7 @@ struct FinalizedCtx {
     overlays: Vec<(NodeId, OverlaySpec)>,
     gesture_callbacks: Vec<GestureCallbackRef>,
     node_keys: BTreeMap<NodeId, String>,
+    ax_relations: Vec<(CommandNodeId, AxRelation)>,
     tracked_count: usize,
 }
 
@@ -389,10 +401,33 @@ struct EmitCtx {
     node_keys: Vec<(CommandNodeId, Option<String>)>,
 }
 
+fn validate_ax_relations(ctx: &EmitCtx) -> Result<(), FormaError> {
+    if ctx.ax_relations.is_empty() {
+        return Ok(());
+    }
+    if !ctx.duplicate_element_keys.is_empty() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "duplicate Element key(s) while resolving ax_relations: {:?}",
+                ctx.duplicate_element_keys
+            ),
+        });
+    }
+    for (_, _, target_key) in &ctx.ax_relations {
+        if !ctx.element_keys.contains_key(target_key) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("missing ax_relation target Element key `{target_key}`"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn apply_post_batch(
     engine: &mut FrameEngine,
     executor: &UiCommandExecutorV2,
     ctx: EmitCtx,
+    prev_ax_relations: &[(CommandNodeId, AxRelation)],
     resolved_tokens: ResolvedTokenSet,
 ) -> Result<FinalizedCtx, FormaError> {
     // 文本叶子精确排版(字号/字重/行高/富文本 span)与前景色绑定。
@@ -457,7 +492,8 @@ fn apply_post_batch(
             let _ = engine.set_scroll_offset(node, offset);
         }
         if !extra.gestures.is_empty() {
-            engine.clear_gestures(node);
+            // UiCommandExecutorV2 已在 ModifierMode::Replace 时清空旧手势并注册了
+            // Modifier::{drag, gesture},此处仅追加 Element.gestures 以免抹掉它们。
             for (binding, command, callback) in extra.gestures {
                 let gesture = binding.gesture.clone();
                 engine.register_gesture(node, binding);
@@ -471,38 +507,38 @@ fn apply_post_batch(
         }
     }
 
-    // 无障碍语义关系按唯一 Element.key 后置解析(禁按 AxName 匹配,重键/缺键显式报错)。
-    if !ctx.ax_relations.is_empty() {
-        if !ctx.duplicate_element_keys.is_empty() {
-            return Err(FormaError::InvalidOperation {
-                reason: format!(
-                    "duplicate Element key(s) while resolving ax_relations: {:?}",
-                    ctx.duplicate_element_keys
-                ),
-            });
-        }
-        for (src_id, rel, target_key) in ctx.ax_relations {
-            let src_node =
-                executor
-                    .node_id(src_id)
-                    .ok_or_else(|| FormaError::InvalidOperation {
-                        reason: format!("unresolved ax_relation source CommandNodeId {}", src_id.0),
-                    })?;
-            let target_id = ctx.element_keys.get(&target_key).copied().ok_or_else(|| {
-                FormaError::InvalidOperation {
-                    reason: format!("missing ax_relation target Element key `{target_key}`"),
-                }
+    // 无障碍语义关系按唯一 Element.key 后置解析(已预检重键/缺键),并清除不再声明的旧关系。
+    let mut new_ax_relations = Vec::with_capacity(ctx.ax_relations.len());
+    let mut active_ax_pairs = BTreeSet::new();
+    for (src_id, rel, target_key) in ctx.ax_relations {
+        let src_node = executor
+            .node_id(src_id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("unresolved ax_relation source CommandNodeId {}", src_id.0),
             })?;
-            let target_node =
-                executor
-                    .node_id(target_id)
-                    .ok_or_else(|| FormaError::InvalidOperation {
-                        reason: format!(
-                            "unresolved ax_relation target CommandNodeId {}",
-                            target_id.0
-                        ),
-                    })?;
-            engine.set_ax_relation(src_node, rel, Some(target_node))?;
+        let target_id = ctx.element_keys.get(&target_key).copied().ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("missing ax_relation target Element key `{target_key}`"),
+            }
+        })?;
+        let target_node =
+            executor
+                .node_id(target_id)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!(
+                        "unresolved ax_relation target CommandNodeId {}",
+                        target_id.0
+                    ),
+                })?;
+        engine.set_ax_relation(src_node, rel, Some(target_node))?;
+        new_ax_relations.push((src_id, rel));
+        active_ax_pairs.insert((src_id, rel));
+    }
+    for &(old_src_id, old_rel) in prev_ax_relations {
+        if !active_ax_pairs.contains(&(old_src_id, old_rel))
+            && let Some(old_src_node) = executor.node_id(old_src_id)
+        {
+            engine.set_ax_relation(old_src_node, old_rel, None)?;
         }
     }
 
@@ -569,6 +605,7 @@ fn apply_post_batch(
         overlays,
         gesture_callbacks,
         node_keys,
+        ax_relations: new_ax_relations,
         tracked_count,
     })
 }
@@ -583,23 +620,38 @@ impl EmitCtx {
         for (rel, target_key) in &element.ax_relations {
             self.ax_relations.push((id, *rel, target_key.clone()));
         }
-        if element.role.is_interactive() || !element.name.is_empty() {
-            self.semantics
-                .push((id, element.role, element.name.clone(), element.states));
+        let mut eff_role = element.role;
+        let mut eff_name = element.name.clone();
+        let mut eff_states = element.states;
+        let mut states_set = AxStates::default();
+        let mut states_clear = AxStates::default();
+        for op in &element.modifier.ops {
+            match op {
+                ModifierOp::AxRole(role) => eff_role = *role,
+                ModifierOp::AxName(name) => eff_name = name.clone(),
+                ModifierOp::AxStates { set, clear } => {
+                    // 与 fold_modifiers 一致:重叠位上 `clear` 确定性胜出。
+                    let effective_set = set.minus(*clear);
+                    states_set = states_set.union(effective_set).minus(*clear);
+                    states_clear = states_clear.union(*clear).minus(effective_set);
+                }
+                ModifierOp::AgentAction {
+                    name,
+                    description,
+                    risk,
+                } => {
+                    self.agent_actions
+                        .push((name.clone(), description.clone(), *risk, id));
+                }
+                _ => {}
+            }
+        }
+        eff_states = eff_states.union(states_set).minus(states_clear);
+        if eff_role.is_interactive() || !eff_name.is_empty() {
+            self.semantics.push((id, eff_role, eff_name, eff_states));
         }
         if let Some(spec) = element.overlay {
             self.overlays.push((id, spec));
-        }
-        for op in &element.modifier.ops {
-            if let ModifierOp::AgentAction {
-                name,
-                description,
-                risk,
-            } = op
-            {
-                self.agent_actions
-                    .push((name.clone(), description.clone(), *risk, id));
-            }
         }
     }
 }
@@ -2301,5 +2353,254 @@ mod tests {
         let after = engine.border(btn).unwrap().color;
         assert_ne!(before, after);
         assert_eq!(after, [255, 0, 128, 255]);
+    }
+
+    #[test]
+    fn ax_relations_preflight_is_atomic_and_update_clears_stale_relation() {
+        let mut engine = engine();
+        let baseline = engine.table_counts();
+
+        let bad_missing = View::Element(
+            Element::column(4.0).push(
+                Element::new(Role::TextInput, "Email")
+                    .key("email")
+                    .ax_relation(AxRelation::ErrorMessage, "missing"),
+            ),
+        );
+        assert!(matches!(
+            mount(&mut engine, None, &bad_missing),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            engine.table_counts(),
+            baseline,
+            "failed mount with missing ax_relation must not leak nodes into engine"
+        );
+
+        let bad_dup = View::Element(
+            Element::column(4.0)
+                .push(
+                    Element::new(Role::TextInput, "Email")
+                        .key("email")
+                        .ax_relation(AxRelation::ErrorMessage, "dup"),
+                )
+                .push(Element::new(Role::Alert, "Err 1").key("dup"))
+                .push(Element::new(Role::Alert, "Err 2").key("dup")),
+        );
+        assert!(matches!(
+            mount(&mut engine, None, &bad_dup),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            engine.table_counts(),
+            baseline,
+            "failed mount with duplicate key must not leak nodes into engine"
+        );
+
+        let with_rel = View::Element(
+            Element::column(4.0)
+                .push(
+                    Element::new(Role::TextInput, "Email")
+                        .key("email")
+                        .ax_relation(AxRelation::ErrorMessage, "email-err"),
+                )
+                .push(Element::new(Role::Alert, "Invalid email").key("email-err")),
+        );
+        let mut mounted = mount(&mut engine, None, &with_rel).unwrap();
+        let input_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.name == "Email")
+            .unwrap()
+            .node;
+        let err_node = mounted
+            .semantics
+            .iter()
+            .find(|s| s.name == "Invalid email")
+            .unwrap()
+            .node;
+        assert_eq!(
+            engine.ax_relation(input_node, AxRelation::ErrorMessage),
+            Some(err_node)
+        );
+
+        let counts_before_bad_update = engine.table_counts();
+        assert!(matches!(
+            update(&mut engine, &mut mounted, &bad_missing),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            engine.table_counts(),
+            counts_before_bad_update,
+            "failed update must leave engine tables untouched"
+        );
+        assert_eq!(
+            engine.ax_relation(input_node, AxRelation::ErrorMessage),
+            Some(err_node)
+        );
+
+        let without_rel = View::Element(
+            Element::column(4.0)
+                .push(Element::new(Role::TextInput, "Email").key("email"))
+                .push(Element::new(Role::Alert, "Invalid email").key("email-err")),
+        );
+        update(&mut engine, &mut mounted, &without_rel).unwrap();
+        assert_eq!(
+            engine.ax_relation(input_node, AxRelation::ErrorMessage),
+            None,
+            "dropping ax_relation on update must clear stale relation"
+        );
+    }
+
+    #[test]
+    fn push_element_respects_modifier_ax_overrides_and_clear_precedence() {
+        use crate::view::button;
+
+        let mut engine = engine();
+        let view = button(
+            "",
+            Modifier::new().ax_name("Save").ax_states(
+                AxStates::SELECTED.union(AxStates::DISABLED),
+                AxStates::DISABLED,
+            ),
+        );
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        assert_eq!(mounted.semantics[0].role, Role::Button);
+        assert_eq!(mounted.semantics[0].name, "Save");
+        assert!(mounted.semantics[0].states.intersects(AxStates::SELECTED));
+        assert!(!mounted.semantics[0].states.intersects(AxStates::DISABLED));
+        assert_eq!(engine.ax().name(mounted.root).unwrap(), "Save");
+        let states = engine.ax().states(mounted.root).unwrap();
+        assert!(states.intersects(AxStates::SELECTED));
+        assert!(!states.intersects(AxStates::DISABLED));
+
+        // 确认 crate root 与 prelude 同时导出 ColorSpecV2。
+        let _root_color: crate::ColorSpecV2 = ColorSpecV2::Role {
+            role: ColorRole::Accent,
+            fallback: None,
+        };
+        let _prelude_color: crate::prelude::ColorSpecV2 = _root_color;
+    }
+
+    #[test]
+    fn element_gestures_coexist_with_modifier_drag_without_duplication() {
+        use forma_runtime::{GestureA11yFallback, GestureAxis};
+
+        let mut engine = engine();
+        let graph = ReactiveGraph::new();
+        let build = || {
+            let drag_cb = CallbackId(11);
+            let tap_cb = CallbackId(22);
+            let el = Element::new(Role::Button, "Draggable")
+                .width(100.0)
+                .height(60.0)
+                .modifier(Modifier::new().drag(GestureAxis::Horizontal, 4.0, None, Some(drag_cb)))
+                .gesture(
+                    GestureBinding {
+                        gesture: Gesture::Tap,
+                        fallback: Some(GestureA11yFallback {
+                            action_name: "Activate".to_owned(),
+                            shortcut_hint: None,
+                        }),
+                    },
+                    None,
+                    Some(tap_cb),
+                );
+            View::Element(el)
+        };
+        let mut mounted = mount(&mut engine, None, &build()).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+
+        // 重复 update 不应重复累计手势。
+        update(&mut engine, &mut mounted, &build()).unwrap();
+        update(&mut engine, &mut mounted, &build()).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+
+        // 触发 Tap:证明 Element.gestures 在重复 update 后仍仅触发一次。
+        let at = Point { x: 20.0, y: 20.0 };
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[
+                    EngineInput {
+                        event_type: EventType::PointerDown,
+                        source: InputSource::Human,
+                        at,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                    EngineInput {
+                        event_type: EventType::PointerUp,
+                        source: InputSource::Human,
+                        at,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let tap_outcomes = engine.drain_gesture_outcomes();
+        let tap_count = tap_outcomes
+            .iter()
+            .filter(|o| matches!(o, GestureOutcome::Tap { node, .. } if *node == mounted.root))
+            .count();
+        assert_eq!(tap_count, 1, "Tap gesture must fire exactly once");
+
+        // 触发水平拖拽:证明 Modifier::drag 未被 Element.gestures 清空且无重复。
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[
+                    EngineInput {
+                        event_type: EventType::PointerDown,
+                        source: InputSource::Human,
+                        at,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                    EngineInput {
+                        event_type: EventType::PointerMove,
+                        source: InputSource::Human,
+                        at: Point { x: 40.0, y: 20.0 },
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                    EngineInput {
+                        event_type: EventType::PointerUp,
+                        source: InputSource::Human,
+                        at: Point { x: 40.0, y: 20.0 },
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let drag_outcomes = engine.drain_gesture_outcomes();
+        let drag_began_count = drag_outcomes
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o,
+                    GestureOutcome::Drag {
+                        node,
+                        phase: forma_runtime::GesturePhase::Began,
+                        ..
+                    } if *node == mounted.root
+                )
+            })
+            .count();
+        assert_eq!(
+            drag_began_count, 1,
+            "Modifier::drag must survive Element.gestures and fire Began once"
+        );
     }
 }

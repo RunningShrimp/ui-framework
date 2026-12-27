@@ -19,8 +19,8 @@ pub mod widgets;
 pub use app::{MountedApp, TestApp};
 pub use context::{AgentActionMeta, Binding, MemoHandle, SignalHandle, ViewContext};
 pub use forma_runtime::{
-    CallbackEvent, CallbackId, CustomPaint, DiagnosticRange, DiagnosticSeverity, Insets, Modifier,
-    ModifierOp, RadiusSpec, SizeSpec, SyntaxTheme, ViewModifier,
+    CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, DiagnosticRange, DiagnosticSeverity,
+    Insets, Modifier, ModifierOp, RadiusSpec, SizeSpec, SyntaxTheme, ViewModifier,
 };
 pub use mount::{
     ActionRef, AgentActionRef, GestureCallbackRef, Mounted, Semantic, active_drag_for_action, bind,
@@ -78,13 +78,13 @@ pub mod prelude {
     };
     pub use super::{
         ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, Binding, Button,
-        CallbackEvent, CallbackId, Checkbox, CustomPaint, DiagnosticRange, DiagnosticSeverity,
-        Direction, EdgeInsets, Element, GestureCallbackRef, Input, Insets, IntoViews, MemoHandle,
-        Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec, Radio, RadiusSpec, RichSpan,
-        Semantic, SignalHandle, SizeSpec, SyntaxTheme, Text, TextKind, View, ViewContext,
-        ViewModifier, active_drag_for_action, bind, button, caption, checkbox, column, input,
-        mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text, title,
-        unmount, update,
+        CallbackEvent, CallbackId, Checkbox, ColorSpecV2, CustomPaint, DiagnosticRange,
+        DiagnosticSeverity, Direction, EdgeInsets, Element, GestureCallbackRef, Input, Insets,
+        IntoViews, MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec, Radio,
+        RadiusSpec, RichSpan, Semantic, SignalHandle, SizeSpec, SyntaxTheme, Text, TextKind, View,
+        ViewContext, ViewModifier, active_drag_for_action, bind, button, caption, checkbox, column,
+        input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text,
+        title, unmount, update,
     };
     pub use forma_kernel::{FormaError, RiskTier, Role};
     pub use forma_runtime::FrameEngine;
