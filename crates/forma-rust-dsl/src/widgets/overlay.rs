@@ -2,9 +2,9 @@
 
 use forma_design::primitives::SurfaceRole;
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, FormaError, NodeId, Role};
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, OverlayKind};
 
-use crate::mount::{Mounted, mount_with_style, sync_semantics};
+use crate::mount::{Mounted, mount_with_style, sync_overlays, sync_semantics};
 use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
 
 /// 下拉选择框(`Role::ComboBox`:触发按钮 + 展开浮层列表)。
@@ -65,6 +65,7 @@ impl Select {
                     .radii([6.0; 4])
                     .border_role(1.0, ColorRole::Border)
                     .fill_role(ColorRole::Surface)
+                    .action(format!("{}:toggle", self.name))
                     .push(Text::new(current).color_role(ColorRole::Text))
                     .push(Text::new("v").color_role(ColorRole::TextMuted)),
             );
@@ -80,12 +81,14 @@ impl Select {
                     spread: 0.0,
                     offset: (0.0, 4.0),
                 })
-                .surface(SurfaceRole::Transient);
+                .surface(SurfaceRole::Transient)
+                .overlay(OverlayKind::Popover, true, false);
             for (i, opt) in self.options.iter().enumerate() {
                 let is_sel = i == self.selected;
                 let mut item = Element::new(Role::ListItem, opt.clone())
                     .key(format!("opt-{i}"))
                     .padding(6.0)
+                    .action(format!("{}:select:{i}", self.name))
                     .states(if is_sel {
                         AxStates::SELECTED
                     } else {
@@ -170,6 +173,7 @@ impl ModalDialog {
             })
             .states(AxStates::MODAL)
             .surface(SurfaceRole::Elevated)
+            .overlay(OverlayKind::Modal, false, true)
             .push(Text::title(self.title.clone()));
         for child in &self.children {
             dialog = dialog.push(child.clone());
@@ -202,12 +206,7 @@ impl ModalDialog {
             None => crate::mount::mount(engine, parent, &view)?,
         };
         sync_semantics(engine, &mounted.semantics)?;
-        let dialog_root = mounted
-            .semantics
-            .iter()
-            .find(|s| s.role == Role::Dialog)
-            .map_or(mounted.root, |s| s.node);
-        engine.push_focus_trap(dialog_root)?;
+        sync_overlays(engine, &mounted)?;
         Ok(mounted)
     }
 }
@@ -251,6 +250,7 @@ impl Popover {
                 offset: (0.0, 4.0),
             })
             .surface(SurfaceRole::Transient)
+            .overlay(OverlayKind::Popover, true, false)
             .push(Text::caption(self.content.clone()).color_role(ColorRole::Text))
     }
 }
@@ -309,6 +309,7 @@ impl Tooltip {
                         offset: (0.0, 2.0),
                     })
                     .surface(SurfaceRole::Transient)
+                    .overlay(OverlayKind::Tooltip, false, false)
                     .push(Text::caption(self.text.clone()).color_role(ColorRole::Text)),
             );
         }
@@ -501,5 +502,52 @@ mod tests {
             engine.action_intent(confirm.node),
             Some(ActionIntent::Destructive)
         );
+    }
+
+    #[test]
+    fn select_and_modal_dialog_register_and_dismiss_via_overlay_stack() {
+        use forma_kernel::{EventType, InputSource, ReactiveGraph};
+        use forma_layout::Point;
+        use forma_runtime::EngineInput;
+
+        let mut engine = FrameEngine::new(Size {
+            width: 600.0,
+            height: 400.0,
+        });
+        let graph = ReactiveGraph::new();
+        let select_view: View = Select::new("Country", ["CN", "US"], 0).open(true).into();
+        let mounted = mount(&mut engine, None, &select_view).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        sync_overlays(&mut engine, &mounted).unwrap();
+        assert_eq!(engine.overlay_count(), 1);
+        assert_eq!(engine.overlays()[0].kind, OverlayKind::Popover);
+        assert!(mounted.actions.iter().any(|a| a.name == "Country:toggle"));
+        assert!(mounted.actions.iter().any(|a| a.name == "Country:select:1"));
+
+        engine.tick(&graph, mounted.root).unwrap();
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[EngineInput {
+                    event_type: EventType::PointerDown,
+                    source: InputSource::Human,
+                    at: Point { x: 580.0, y: 380.0 },
+                    delta: 0.0,
+                    key: None,
+                    shift: false,
+                }],
+            )
+            .unwrap();
+        assert_eq!(engine.overlay_count(), 0);
+
+        let modal = ModalDialog::new("ConfirmModal", "Delete?")
+            .action(Button::new("Cancel").action("cancel"));
+        let _m = modal.open_on(&mut engine, None, None).unwrap();
+        assert_eq!(engine.overlay_count(), 1);
+        assert!(engine.active_focus_trap().is_some());
+        assert!(engine.pop_overlay().is_some());
+        assert_eq!(engine.overlay_count(), 0);
+        assert!(engine.active_focus_trap().is_none());
     }
 }

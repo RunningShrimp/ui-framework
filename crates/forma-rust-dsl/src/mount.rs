@@ -12,16 +12,17 @@ use forma_design::{
     tokens_to_resolved,
 };
 use forma_kernel::{
-    ActionIntent, AxStates, ColorRole, BoxShadowSpec, EventPhase, EventType, FocusRingSpec, FormaError,
-    InsertPos, ListenerId, NodeId, Paint, Rect, ResolvedTokenSet, RiskTier, Role, SceneItem,
-    Stroke,
+    ActionIntent, AxStates, BoxShadowSpec, ColorRole, EventPhase, EventType, FocusRingSpec,
+    FormaError, InsertPos, ListenerId, NodeId, Paint, Rect, ResolvedTokenSet, RiskTier, Role,
+    SceneItem, Stroke,
 };
+use forma_layout::Point;
 use forma_runtime::{
     ColorSpec, CommandNodeId, FrameEngine, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
-    NodePropPatch, UiCommand, UiCommandExecutor,
+    NodePropPatch, OverlayEntry, UiCommand, UiCommandExecutor,
 };
 
-use crate::view::{Align, Direction, Element, Justify, Text, View};
+use crate::view::{Align, Direction, Element, Justify, OverlaySpec, Text, View};
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,6 +47,67 @@ pub fn sync_semantics(engine: &mut FrameEngine, semantics: &[Semantic]) -> Resul
     }
     engine.normalize_selections()?;
     Ok(())
+}
+
+/// 把 `mounted.overlays` 同步进 [`FrameEngine`] 的顶层 Portal 浮层栈。
+///
+/// 仅移除属于当前 `mounted` 子树但已不在 `mounted.overlays` 中的旧浮层,
+/// 不会误关闭其他独立挂载的弹窗。
+pub fn sync_overlays(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), FormaError> {
+    let desired: BTreeSet<NodeId> = mounted.overlays.iter().map(|(node, _)| *node).collect();
+    let stale: Vec<NodeId> = engine
+        .overlays()
+        .iter()
+        .map(|entry| entry.node)
+        .filter(|node| mounted.executor.command_id_of(*node).is_some() && !desired.contains(node))
+        .collect();
+    if !stale.is_empty() {
+        let kept: Vec<OverlayEntry> = engine
+            .overlays()
+            .iter()
+            .copied()
+            .filter(|entry| !stale.contains(&entry.node))
+            .collect();
+        while engine.pop_overlay().is_some() {}
+        for entry in kept {
+            let _ = engine.push_overlay(entry);
+        }
+    }
+    let existing: BTreeSet<NodeId> = engine.overlays().iter().map(|e| e.node).collect();
+    for &(node, spec) in &mounted.overlays {
+        if !existing.contains(&node) {
+            engine.push_overlay(OverlayEntry {
+                node,
+                kind: spec.kind,
+                anchor: None,
+                dismiss_on_outside: spec.dismiss_on_outside,
+                modal_scrim: spec.modal_scrim,
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// 同时同步无障碍语义与 Portal 浮层栈。
+pub fn sync_mounted(engine: &mut FrameEngine, mounted: &Mounted) -> Result<(), FormaError> {
+    sync_semantics(engine, &mounted.semantics)?;
+    sync_overlays(engine, mounted)?;
+    Ok(())
+}
+
+/// 查询指定行动名对应的节点当前是否处于激活拖拽态,并返回累计拖拽位移。
+#[must_use]
+pub fn active_drag_for_action(
+    engine: &FrameEngine,
+    mounted: &Mounted,
+    action: &str,
+) -> Option<Point<f32>> {
+    let (drag_node, delta) = engine.active_drag_delta()?;
+    mounted
+        .actions
+        .iter()
+        .find(|a| a.name == action && a.node == drag_node)
+        .map(|_| delta)
 }
 
 /// 行动绑定(名字 → 节点;宿主用 [`bind`] 挂点击闭包)。
@@ -80,6 +142,8 @@ pub struct Mounted {
     pub actions: Vec<ActionRef>,
     /// UI-as-API 行动表(仅带 `agent_action` 声明的按钮;先父后子)。
     pub agent_actions: Vec<AgentActionRef>,
+    /// 声明式浮层表(先父后子;交由 [`sync_overlays`] 同步到引擎 Portal 栈)。
+    pub overlays: Vec<(NodeId, OverlaySpec)>,
     view: View,
     executor: UiCommandExecutor,
     cmd_root: CommandNodeId,
@@ -93,6 +157,7 @@ impl std::fmt::Debug for Mounted {
             .field("semantics", &self.semantics)
             .field("actions", &self.actions)
             .field("agent_actions", &self.agent_actions)
+            .field("overlays", &self.overlays)
             .field("view", &self.view)
             .finish()
     }
@@ -174,6 +239,7 @@ fn mount_inner(
         semantics: finalized.semantics,
         actions: finalized.actions,
         agent_actions: finalized.agent_actions,
+        overlays: finalized.overlays,
         view: view.clone(),
         executor,
         cmd_root,
@@ -237,6 +303,7 @@ fn update_inner(
     mounted.semantics = finalized.semantics;
     mounted.actions = finalized.actions;
     mounted.agent_actions = finalized.agent_actions;
+    mounted.overlays = finalized.overlays;
     mounted.view = view.clone();
     Ok(())
 }
@@ -272,6 +339,7 @@ struct FinalizedCtx {
     semantics: Vec<Semantic>,
     actions: Vec<ActionRef>,
     agent_actions: Vec<AgentActionRef>,
+    overlays: Vec<(NodeId, OverlaySpec)>,
 }
 
 struct PendingRichText {
@@ -288,6 +356,7 @@ struct EmitCtx {
     semantics: Vec<(CommandNodeId, Role, String, AxStates)>,
     actions: Vec<(String, CommandNodeId)>,
     agent_actions: Vec<(String, String, RiskTier, CommandNodeId)>,
+    overlays: Vec<(CommandNodeId, OverlaySpec)>,
     rich_texts: Vec<PendingRichText>,
 }
 
@@ -315,6 +384,9 @@ impl EmitCtx {
         if element.role.is_interactive() || !element.name.is_empty() {
             self.semantics
                 .push((id, element.role, element.name.clone(), element.states));
+        }
+        if let Some(spec) = element.overlay {
+            self.overlays.push((id, spec));
         }
     }
 
@@ -356,10 +428,20 @@ impl EmitCtx {
                 node,
             });
         }
+        let mut overlays = Vec::with_capacity(self.overlays.len());
+        for (id, spec) in self.overlays {
+            let node = executor
+                .resolve(id)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("unresolved overlay CommandNodeId {}", id.0),
+                })?;
+            overlays.push((node, spec));
+        }
         Ok(FinalizedCtx {
             semantics,
             actions,
             agent_actions,
+            overlays,
         })
     }
 }

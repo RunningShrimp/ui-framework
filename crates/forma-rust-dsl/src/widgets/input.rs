@@ -72,6 +72,14 @@ impl Slider {
         self
     }
 
+    /// 按拖拽水平位移增量更新滑杆比例(钳制于 `[0.0, 1.0]`)。
+    pub fn apply_drag_delta(&mut self, dx: f32, track_width: f32) {
+        if !dx.is_finite() || !track_width.is_finite() || track_width <= 0.0 {
+            return;
+        }
+        self.ratio = (self.ratio + dx / track_width).clamp(0.0, 1.0);
+    }
+
     /// 展开为 `Role::Slider` 元素(设 `action_prefix` 时外包横排 `-` / 轨道 / `+` 控件)。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -105,6 +113,7 @@ impl Slider {
             track = track.key(key.clone());
         }
         if let Some(ref prefix) = self.action_prefix {
+            track = track.action(format!("{prefix}:drag"));
             let step_btn = |symbol: &str, label: String, suffix: &str| {
                 Element::new(Role::Button, label)
                     .width(24.0)

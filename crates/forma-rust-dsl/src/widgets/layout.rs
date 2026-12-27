@@ -76,6 +76,21 @@ impl SplitPane {
         self.split_px = px.clamp(self.min_px, self.max_px);
     }
 
+    /// 按 `FrameEngine::DragSession` 位移增量调整分栏比例或像素宽度。
+    pub fn apply_drag_delta(&mut self, delta: forma_layout::Point<f32>, total_extent: f32) {
+        let axis = if self.vertical { delta.y } else { delta.x };
+        if !axis.is_finite() {
+            return;
+        }
+        if let Some(r) = self.ratio {
+            if total_extent.is_finite() && total_extent > 0.0 {
+                self.ratio = Some((r + axis / total_extent).clamp(0.1, 0.9));
+            }
+        } else {
+            self.set_split(self.split_px + axis);
+        }
+    }
+
     /// 展开为「前导栏 + 可拖拽握把分隔条 + 尾随栏」容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -255,5 +270,78 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "Resize MainSplit")
         );
+    }
+
+    #[test]
+    fn slider_and_split_pane_drive_updates_from_drag_session() {
+        use crate::mount::active_drag_for_action;
+        use crate::widgets::Slider;
+        use forma_kernel::{EventType, InputSource, ReactiveGraph};
+        use forma_layout::Point;
+        use forma_runtime::EngineInput;
+
+        let mut slider = Slider::new("Volume", 0.5).width(200.0).action_prefix("vol");
+        let mut split = SplitPane::new("Split", 200.0, Text::new("L"), Text::new("R"))
+            .ratio(0.5)
+            .handle_action("split");
+        let view: View = Element::column(12.0)
+            .push(slider.clone())
+            .push(split.clone())
+            .into();
+
+        let mut engine = FrameEngine::new(Size {
+            width: 640.0,
+            height: 480.0,
+        });
+        let graph = ReactiveGraph::new();
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        sync_semantics(&mut engine, &mounted.semantics).unwrap();
+        engine.tick(&graph, mounted.root).unwrap();
+
+        let drag_node = mounted
+            .actions
+            .iter()
+            .find(|a| a.name == "vol:drag")
+            .unwrap()
+            .node;
+        let rect = engine.world_rect(drag_node).unwrap();
+        let start = Point {
+            x: rect.x + rect.width * 0.5,
+            y: rect.y + rect.height * 0.5,
+        };
+        let end = Point {
+            x: start.x + 50.0,
+            y: start.y,
+        };
+        engine
+            .tick_with_inputs(
+                &graph,
+                mounted.root,
+                &[
+                    EngineInput {
+                        event_type: EventType::PointerDown,
+                        source: InputSource::Human,
+                        at: start,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                    EngineInput {
+                        event_type: EventType::PointerMove,
+                        source: InputSource::Human,
+                        at: end,
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    },
+                ],
+            )
+            .unwrap();
+        let delta = active_drag_for_action(&engine, &mounted, "vol:drag").unwrap();
+        slider.apply_drag_delta(delta.x, 200.0);
+        assert!((slider.ratio - 0.75).abs() < 0.01);
+
+        split.apply_drag_delta(Point { x: 64.0, y: 0.0 }, 640.0);
+        assert!((split.ratio.unwrap() - 0.6).abs() < 0.01);
     }
 }

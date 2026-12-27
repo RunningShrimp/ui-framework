@@ -25,8 +25,9 @@ pub mod widgets;
 
 pub use forma_runtime::{DiagnosticRange, DiagnosticSeverity, SyntaxTheme};
 pub use mount::{
-    ActionRef, AgentActionRef, Mounted, Semantic, bind, mount, mount_with_style, sync_semantics,
-    unmount, update, update_with_style,
+    ActionRef, AgentActionRef, Mounted, Semantic, active_drag_for_action, bind, mount,
+    mount_with_style, sync_mounted, sync_overlays, sync_semantics, unmount, update,
+    update_with_style,
 };
 pub use primitives::{
     ActionBar, AnchoredOverlay, AppScaffold, CollectionView, CommandSurface, DestinationSet,
@@ -36,7 +37,7 @@ pub use primitives::{
 pub use scope::{Binding, MemoBinding, Scope};
 pub use view::{
     AgentActionTool, Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify,
-    Radio, RichSpan, Text, TextKind, View,
+    OverlaySpec, Radio, RichSpan, Text, TextKind, View,
 };
 pub use widgets::{
     Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart,
@@ -78,9 +79,10 @@ pub mod prelude {
     };
     pub use super::{
         ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, DiagnosticRange,
-        DiagnosticSeverity, Direction, EdgeInsets, Element, Input, MemoBinding, Mounted, Radio,
-        RichSpan, Scope, Semantic, SyntaxTheme, Text, TextKind, View, bind, mount,
-        mount_with_style, sync_semantics, unmount, update, update_with_style,
+        DiagnosticSeverity, Direction, EdgeInsets, Element, Input, MemoBinding, Mounted,
+        OverlaySpec, Radio, RichSpan, Scope, Semantic, SyntaxTheme, Text, TextKind, View,
+        active_drag_for_action, bind, mount, mount_with_style, sync_mounted, sync_overlays,
+        sync_semantics, unmount, update, update_with_style,
     };
     pub use forma_kernel::{FormaError, RiskTier, Role};
     pub use forma_runtime::FrameEngine;

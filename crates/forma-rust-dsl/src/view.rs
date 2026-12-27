@@ -13,6 +13,18 @@ use forma_kernel::{
     ActionIntent, AxStates, BoxShadowSpec, ColorRole, Rect, ResolvedTokenSet, RiskTier, Role,
     SceneItem, Stroke,
 };
+use forma_runtime::OverlayKind;
+
+/// 声明式浮层挂载规格(映射到 `FrameEngine::push_overlay`)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OverlaySpec {
+    /// 浮层类别(`Modal` 自动联动焦点陷阱)。
+    pub kind: OverlayKind,
+    /// 点击浮层外部是否自动关闭。
+    pub dismiss_on_outside: bool,
+    /// 是否显示阻断式模态遮罩。
+    pub modal_scrim: bool,
+}
 
 /// 获取 `DefaultPack` 的默认已解析令牌集(仅作未注入宿主主题时的字面色回退,
 /// 供 `widgets` 中 `SceneItem` 矢量自定义绘制共用)。
@@ -267,6 +279,8 @@ pub struct Element {
     pub overflow_hidden: bool,
     /// 表面角色(E-M9:声明后按当前环境解析材质绑定,像素上优先于 `fill`)。
     pub surface: Option<forma_design::SurfaceRole>,
+    /// 声明式浮层规格(挂载/更新后由 `sync_overlays` 同步至 `FrameEngine::overlay_stack`)。
+    pub overlay: Option<OverlaySpec>,
     /// 行动名(可点击容器注册 `ActionRef`,子文本点击经冒泡到达)。
     pub action: Option<String>,
     /// 子视图。
@@ -309,6 +323,7 @@ impl Element {
             scroll_offset: None,
             overflow_hidden: false,
             surface: None,
+            overlay: None,
             action: None,
             children: Vec::new(),
         }
@@ -318,6 +333,22 @@ impl Element {
     #[must_use]
     pub fn surface(mut self, role: forma_design::SurfaceRole) -> Self {
         self.surface = Some(role);
+        self
+    }
+
+    /// 声明浮层挂载规格(由 `sync_overlays` / `sync_mounted` 同步至引擎 Portal 栈)。
+    #[must_use]
+    pub fn overlay(
+        mut self,
+        kind: OverlayKind,
+        dismiss_on_outside: bool,
+        modal_scrim: bool,
+    ) -> Self {
+        self.overlay = Some(OverlaySpec {
+            kind,
+            dismiss_on_outside,
+            modal_scrim,
+        });
         self
     }
 
