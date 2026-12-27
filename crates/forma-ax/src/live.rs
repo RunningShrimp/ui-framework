@@ -660,67 +660,80 @@ fn probe_current_uid(dir: &Path) -> Result<u32, FormaError> {
 }
 
 #[cfg(unix)]
+fn socket_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn validate_unix_parent_dir(dir: &Path) -> Result<(), FormaError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|err| FormaError::InvalidOperation {
+        reason: format!("stat unix socket dir {} failed: {err}", dir.display()),
+    })?;
+    let ft = dir_meta.file_type();
+    if ft.is_symlink() || !ft.is_dir() {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "unix socket parent {} must be a real directory (not a symlink)",
+                dir.display()
+            ),
+        });
+    }
+    let mode = dir_meta.permissions().mode();
+    if mode & 0o077 != 0 {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "unix socket parent {} has overly permissive mode {mode:#o}; expected 0700",
+                dir.display()
+            ),
+        });
+    }
+    let my_uid = probe_current_uid(dir)?;
+    if dir_meta.uid() != my_uid {
+        return Err(FormaError::CapabilityDenied {
+            extension: "ax".into(),
+            reason: format!(
+                "unix socket parent {} is not owned by current user",
+                dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, FormaError> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(dir) = parent {
-        match std::fs::symlink_metadata(dir) {
-            Ok(dir_meta) => {
-                let ft = dir_meta.file_type();
-                if ft.is_symlink() || !ft.is_dir() {
-                    return Err(FormaError::CapabilityDenied {
-                        extension: "ax".into(),
-                        reason: format!(
-                            "unix socket parent {} must be a real directory (not a symlink)",
-                            dir.display()
-                        ),
-                    });
-                }
-                let mode = dir_meta.permissions().mode();
-                if mode & 0o077 != 0 {
-                    return Err(FormaError::CapabilityDenied {
-                        extension: "ax".into(),
-                        reason: format!(
-                            "unix socket parent {} has overly permissive mode {mode:#o}; expected 0700",
-                            dir.display()
-                        ),
-                    });
-                }
-                let my_uid = probe_current_uid(dir)?;
-                if dir_meta.uid() != my_uid {
-                    return Err(FormaError::CapabilityDenied {
-                        extension: "ax".into(),
-                        reason: format!(
-                            "unix socket parent {} is not owned by current user",
-                            dir.display()
-                        ),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(dir)
-                    .map_err(|create_err| FormaError::InvalidOperation {
-                        reason: format!(
-                            "create unix socket dir {} failed: {create_err}",
-                            dir.display()
-                        ),
-                    })?;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
-                    |chmod_err| FormaError::InvalidOperation {
-                        reason: format!("chmod 0700 {} failed: {chmod_err}", dir.display()),
-                    },
-                )?;
-            }
-            Err(err) => {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("stat unix socket dir {} failed: {err}", dir.display()),
-                });
-            }
+    // Default bare relative names (e.g. "ax.sock") to "." so parent validation always runs.
+    let dir = socket_parent_dir(path);
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => validate_unix_parent_dir(dir)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|create_err| FormaError::InvalidOperation {
+                    reason: format!(
+                        "create unix socket dir {} failed: {create_err}",
+                        dir.display()
+                    ),
+                })?;
+            // Re-validate via symlink_metadata after creation (no symlink-following chmod)
+            // so a raced directory creation or symlink swap fails closed.
+            validate_unix_parent_dir(dir)?;
+        }
+        Err(err) => {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("stat unix socket dir {} failed: {err}", dir.display()),
+            });
         }
     }
 
@@ -742,7 +755,6 @@ fn bind_unix_socket(path: &Path) -> Result<std::os::unix::net::UnixListener, For
                 // Already vanished between stat and connect; proceed directly to bind.
             }
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                let dir = parent.unwrap_or_else(|| Path::new("."));
                 let my_uid = probe_current_uid(dir)?;
                 if my_uid != meta.uid() {
                     return Err(FormaError::CapabilityDenied {
@@ -1130,6 +1142,17 @@ mod tests {
                 bearer_token: "unix-token".into(),
                 profile: SessionProfile::ReadOnly,
             }),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+
+        // Bare relative filenames always resolve parent to "." so validation cannot be bypassed.
+        assert_eq!(socket_parent_dir(Path::new("ax.sock")), Path::new("."));
+        assert!(matches!(
+            validate_unix_parent_dir(&loose_dir),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            validate_unix_parent_dir(&sym_dir),
             Err(FormaError::CapabilityDenied { .. })
         ));
 
