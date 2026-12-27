@@ -5,8 +5,8 @@ use forma_ax::audit::audit_with;
 use forma_ax::render_compact;
 use forma_design::environment::{AdaptiveResolution, EnvironmentInput};
 use forma_design::{
-    ColorScheme, ContrastMode, PackSpec, Platform, WindowSizeClass, embedded_hmi_pack, pack_spec,
-    resolve, resolve_tokens,
+    ColorScheme, ContrastMode, DesignLanguagePack, PackSpec, Platform, WindowSizeClass,
+    embedded_hmi_pack, pack_spec, resolve,
 };
 use forma_kernel::extension::{MAX_TEXT_SCALE, MIN_TEXT_SCALE};
 use forma_kernel::{AdaptiveEnvironment, FormaError, ReactiveGraph};
@@ -319,7 +319,7 @@ fn run_matrix_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
                         platform,
                         ..EnvironmentInput::default()
                     };
-                    let resolution: AdaptiveResolution = resolve(&env_input);
+                    let _resolution: AdaptiveResolution = resolve(&env_input);
                     runs += 1;
 
                     let cell_failures = match &cfg.target {
@@ -333,7 +333,6 @@ fn run_matrix_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
                             scale,
                             width,
                             height,
-                            &resolution,
                             cfg.min_target_px,
                         )?,
                         Some(AttachTarget::Story { id, driver: None }) => run_story_matrix_cell(
@@ -346,13 +345,13 @@ fn run_matrix_test(cfg: &TestConfig) -> Result<TestOutcome, FormaError> {
                             scale,
                             width,
                             height,
-                            &resolution,
                             cfg.min_target_px,
                         )?,
                         Some(external) => run_attached_matrix_cell(
                             external,
                             spec,
                             platform,
+                            scheme_name,
                             contrast,
                             reduced_motion,
                             scale,
@@ -419,7 +418,6 @@ fn run_story_matrix_cell(
     scale: f32,
     width: f32,
     height: f32,
-    resolution: &AdaptiveResolution,
     min_target_px: f32,
 ) -> Result<Vec<(String, String, String)>, FormaError> {
     let mut engine = FrameEngine::new(Size { width, height });
@@ -433,8 +431,8 @@ fn run_story_matrix_cell(
         reduced_motion,
         ..AdaptiveEnvironment::default()
     };
-    engine.set_adaptive_environment(env)?;
-    let tokens = resolve_tokens(spec, resolution.material_tier);
+    engine.set_adaptive_environment(env.clone())?;
+    let tokens = spec.resolve_tokens(&env);
     engine.set_resolved_tokens(tokens);
     let graph = ReactiveGraph::new();
     engine.tick(&graph, root)?;
@@ -457,6 +455,7 @@ fn run_attached_matrix_cell(
     target: &AttachTarget,
     spec: &PackSpec,
     platform: Platform,
+    scheme_name: &str,
     contrast: ContrastMode,
     reduced_motion: bool,
     scale: f32,
@@ -476,6 +475,7 @@ fn run_attached_matrix_cell(
                 "window_size": { "width": width, "height": height },
                 "text_scale": scale,
                 "contrast_mode": contrast_str,
+                "color_scheme": scheme_name,
                 "reduced_motion": reduced_motion,
                 "platform": platform_name(platform),
                 "dlp": spec.id,
@@ -795,5 +795,67 @@ mod tests {
         assert!(parse_scales_csv("0.5").is_err());
         assert!(parse_scales_csv("4.0").is_err());
         assert!(parse_scales_csv("abc").is_err());
+    }
+
+    #[test]
+    fn attached_matrix_dlp_sends_color_scheme_for_each_cell() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let expected_cells =
+            DEFAULT_MATRIX_DLPS.len() * MATRIX_SCHEMES.len() * MATRIX_VIEWPORTS.len();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut seen_schemes = Vec::new();
+            for _ in 0..expected_cells {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let op = req["op"].as_str().unwrap();
+                    let result = if op == "env.set" {
+                        let scheme = req["params"]["color_scheme"].as_str().unwrap().to_owned();
+                        seen_schemes.push(scheme);
+                        json!({})
+                    } else {
+                        json!({ "violations": [] })
+                    };
+                    let reply = json!({
+                        "v": 1,
+                        "id": req["id"],
+                        "ok": true,
+                        "result": result,
+                    });
+                    writeln!(stream, "{reply}").unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+            seen_schemes
+        });
+
+        let outcome = run_test(&TestConfig {
+            target: Some(AttachTarget::LoopbackTcp {
+                addr,
+                token_env: "PATH".into(),
+            }),
+            matrix_dlp: true,
+            scales: vec![1.0],
+            json: true,
+            ..TestConfig::default()
+        })
+        .unwrap();
+        let seen_schemes = server.join().unwrap();
+        assert!(outcome.passed, "{}", outcome.text);
+        assert_eq!(seen_schemes.len(), expected_cells);
+        let light_count = seen_schemes
+            .iter()
+            .filter(|s| s.as_str() == "light")
+            .count();
+        let dark_count = seen_schemes.iter().filter(|s| s.as_str() == "dark").count();
+        assert_eq!(light_count, expected_cells / 2);
+        assert_eq!(dark_count, expected_cells / 2);
     }
 }

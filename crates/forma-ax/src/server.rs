@@ -271,8 +271,8 @@ impl AxServer {
             ),
             tool_spec(
                 TOOL_SET_ADAPTIVE_ENV,
-                "Switch the adaptive environment (partial update): window_size{width,height}, pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), glass_opacity(0..1), reduced_motion, dlp, platform. Unknown DLP or platform IDs return InvalidOperation without silent fallback. Returns `previous` for reversal; ReversibleMutation.",
-                r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"},"platform":{"type":"string"}}}"#,
+                "Switch the adaptive environment (partial update): window_size{width,height}, pointer(fine|coarse|none), text_scale(0.8..3.0), contrast_mode(standard|high|forced_colors), color_scheme(light|dark), glass_opacity(0..1), reduced_motion, dlp, platform. Unknown DLP, platform, or color_scheme values return InvalidOperation without silent fallback. Returns `previous` for reversal; ReversibleMutation.",
+                r#"{"type":"object","properties":{"window_size":{"type":"object","properties":{"width":{"type":"number"},"height":{"type":"number"}},"required":["width","height"]},"pointer":{"type":"string","enum":["fine","coarse","none"]},"text_scale":{"type":"number"},"contrast_mode":{"type":"string","enum":["standard","high","forced_colors"]},"color_scheme":{"type":"string","enum":["light","dark"]},"glass_opacity":{"type":"number"},"reduced_motion":{"type":"boolean"},"dlp":{"type":"string"},"platform":{"type":"string"}}}"#,
                 RiskTier::ReversibleMutation,
             ),
         ];

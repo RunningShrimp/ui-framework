@@ -13,21 +13,22 @@ use forma_design::environment::{
     ActiveInputMode, EnvironmentInput, GpuTier, resolve as resolve_environment,
 };
 use forma_design::platform::Platform;
-use forma_design::{material_tier, resolve_material, resolve_tokens};
+use forma_design::{material_tier, resolve_material};
 use forma_kernel::{
-    AdaptiveEnvironment, ContrastMode, FormaError, NodeId, PayloadValue, PointerPrecision,
-    SurfaceRole,
+    AdaptiveEnvironment, ColorScheme, ContrastMode, FormaError, NodeId, PayloadValue,
+    PointerPrecision, SurfaceRole,
 };
 use forma_layout::Size;
 
 use crate::AxContext;
 use crate::use_cases::{as_map, denied, untrusted};
 
-const ENV_FIELDS: [&str; 8] = [
+const ENV_FIELDS: [&str; 9] = [
     "window_size",
     "pointer",
     "text_scale",
     "contrast_mode",
+    "color_scheme",
     "glass_opacity",
     "reduced_motion",
     "dlp",
@@ -35,7 +36,7 @@ const ENV_FIELDS: [&str; 8] = [
 ];
 
 fn env_fields_hint() -> &'static str {
-    "window_size, pointer, text_scale, contrast_mode, glass_opacity, reduced_motion, dlp, platform"
+    "window_size, pointer, text_scale, contrast_mode, color_scheme, glass_opacity, reduced_motion, dlp, platform"
 }
 
 fn env_number(value: Option<&PayloadValue>, field: &str) -> Result<f32, FormaError> {
@@ -76,6 +77,26 @@ fn parse_contrast_mode(value: &PayloadValue) -> Result<ContrastMode, FormaError>
         _ => Err(denied(
             "`contrast_mode` must be a string: standard|high|forced_colors",
         )),
+    }
+}
+
+fn parse_color_scheme(value: &PayloadValue) -> Result<ColorScheme, FormaError> {
+    match value {
+        PayloadValue::Str(name) => match name.as_str() {
+            "light" => Ok(ColorScheme::Light),
+            "dark" => Ok(ColorScheme::Dark),
+            other => Err(denied(format!(
+                "unknown color_scheme `{other}` (expected light|dark)"
+            ))),
+        },
+        _ => Err(denied("`color_scheme` must be a string: light|dark")),
+    }
+}
+
+fn color_scheme_name(scheme: ColorScheme) -> &'static str {
+    match scheme {
+        ColorScheme::Light => "light",
+        ColorScheme::Dark => "dark",
     }
 }
 
@@ -144,6 +165,10 @@ fn environment_payload(env: &AdaptiveEnvironment) -> PayloadValue {
         (
             "contrast_mode".to_string(),
             PayloadValue::Str(contrast_mode_name(env.contrast_mode).to_string()),
+        ),
+        (
+            "color_scheme".to_string(),
+            PayloadValue::Str(color_scheme_name(env.color_scheme).to_string()),
         ),
         (
             "reduced_motion".to_string(),
@@ -252,6 +277,9 @@ pub(crate) fn set_adaptive_env(
     if let Some(value) = map.get("contrast_mode") {
         next.contrast_mode = parse_contrast_mode(value)?;
     }
+    if let Some(value) = map.get("color_scheme") {
+        next.color_scheme = parse_color_scheme(value)?;
+    }
     if let Some(value) = map.get("glass_opacity") {
         next.glass_opacity = env_number(Some(value), "glass_opacity")?;
     }
@@ -309,7 +337,7 @@ pub(crate) fn set_adaptive_env(
         let material = resolve_material(pack, design_role, tier);
         ctx.engine.bind_surface_material(node, Some(material));
     }
-    let tokens = resolve_tokens(pack, tier);
+    let tokens = pack.resolve_tokens(&next);
     let tokens_changed = ctx.engine.resolved_tokens() != Some(tokens);
     ctx.engine.set_resolved_tokens(tokens);
     let report = ctx.engine.tick(ctx.graph, ctx.root)?;
@@ -322,13 +350,14 @@ pub(crate) fn set_adaptive_env(
     };
     let mut out = untrusted(format!(
         "adaptive env applied: platform={:?}, pointer={}, text_scale={:.2}, contrast_mode={}, \
-glass_opacity={:.2}, reduced_motion={}, dlp={:?}; window={}x{}; relayout={relayout}; resolved: \
+color_scheme={}, glass_opacity={:.2}, reduced_motion={}, dlp={:?}; window={}x{}; relayout={relayout}; resolved: \
 size_class={:?}, min_hit_target_dp={}, min_hit_gap_dp={}, motion_ms={}, material_tier={:?}, \
 navigation_mode={:?}, dlp_id={resolved_dlp_id}",
         platform,
         pointer_name(next.primary_pointer),
         next.text_scale,
         contrast_mode_name(next.contrast_mode),
+        color_scheme_name(next.color_scheme),
         next.glass_opacity,
         next.reduced_motion,
         next.dlp,
@@ -537,5 +566,89 @@ mod tests {
             Some(&PayloadValue::Str("dlp-windows-fluent2".to_string()))
         );
         assert_eq!(engine.adaptive_environment().platform, "windows");
+    }
+
+    #[test]
+    fn color_scheme_switches_tokens_and_rejects_unknown_value() {
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.register_ax(root, Role::Button, "OK").unwrap();
+
+        run(
+            &mut engine,
+            root,
+            PayloadValue::Map(BTreeMap::from([(
+                "color_scheme".to_string(),
+                PayloadValue::Str("light".into()),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.adaptive_environment().color_scheme,
+            ColorScheme::Light
+        );
+        let light_bg = engine
+            .resolved_tokens()
+            .unwrap()
+            .get(forma_kernel::ColorRole::Background);
+
+        let dark_out = run(
+            &mut engine,
+            root,
+            PayloadValue::Map(BTreeMap::from([(
+                "color_scheme".to_string(),
+                PayloadValue::Str("dark".into()),
+            )])),
+        )
+        .unwrap();
+        assert_eq!(
+            engine.adaptive_environment().color_scheme,
+            ColorScheme::Dark
+        );
+        let dark_bg = engine
+            .resolved_tokens()
+            .unwrap()
+            .get(forma_kernel::ColorRole::Background);
+        assert_ne!(light_bg, dark_bg);
+        let PayloadValue::Map(map) = dark_out else {
+            panic!("expected map");
+        };
+        let PayloadValue::Map(env_map) = map.get("environment").unwrap() else {
+            panic!("expected environment map");
+        };
+        assert_eq!(
+            env_map.get("color_scheme"),
+            Some(&PayloadValue::Str("dark".into()))
+        );
+
+        let before = engine.adaptive_environment();
+        let before_tokens = engine.resolved_tokens();
+        let err = run(
+            &mut engine,
+            root,
+            PayloadValue::Map(BTreeMap::from([(
+                "color_scheme".to_string(),
+                PayloadValue::Str("sepia".into()),
+            )])),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("color_scheme"), "{err:?}");
+        assert_eq!(engine.adaptive_environment(), before);
+        assert_eq!(engine.resolved_tokens(), before_tokens);
+
+        let non_str = run(
+            &mut engine,
+            root,
+            PayloadValue::Map(BTreeMap::from([(
+                "color_scheme".to_string(),
+                PayloadValue::Bool(true),
+            )])),
+        )
+        .unwrap_err();
+        assert!(non_str.to_string().contains("color_scheme"), "{non_str:?}");
+        assert_eq!(engine.adaptive_environment(), before);
     }
 }
