@@ -355,7 +355,7 @@ impl TextCacheKey {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ShapeKey(u64);
 
-/// 富文本 span:对基础样式做局部覆盖(字重/字号)。
+/// 富文本 span:对基础样式做局部覆盖(字重/字号/颜色/斜体/下划线/背景,ADR-021)。
 ///
 /// 字节偏移闭开区间,与 `&str` 的 UTF-8 边界对齐(文本 M4)。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -368,6 +368,29 @@ pub struct TextSpanSpec {
     pub weight: u16,
     /// 覆盖字号(px)。
     pub size: f32,
+    /// 可选前景色(RGBA8,ADR-021)。
+    pub color: Option<[u8; 4]>,
+    /// 是否斜体(ADR-021)。
+    pub italic: bool,
+    /// 是否带下划线(ADR-021)。
+    pub underline: bool,
+    /// 可选文本背景高亮色(RGBA8,ADR-021)。
+    pub background: Option<[u8; 4]>,
+}
+
+impl Default for TextSpanSpec {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            weight: 400,
+            size: 14.0,
+            color: None,
+            italic: false,
+            underline: false,
+            background: None,
+        }
+    }
 }
 
 impl ShapeKey {

@@ -282,7 +282,7 @@ fn all_twelve_stories_render_across_desktop_tablet_and_mobile() {
         .iter()
         .map(|e| e.id.clone())
         .collect();
-    assert_eq!(story_ids.len(), 12, "expected 12 catalog stories");
+    assert_eq!(story_ids.len(), 25, "expected 25 catalog stories");
 
     for (platform, w, h) in viewports {
         let mut app =
@@ -628,4 +628,437 @@ fn evidence_manifest_zero_placeholders() {
             }
         }
     }
+}
+
+fn parse_ax_bits(raw: &str) -> u16 {
+    raw.trim_start_matches("AxStates(")
+        .trim_end_matches(')')
+        .parse()
+        .unwrap_or(0)
+}
+
+fn is_non_blank_frame(rgba: &[u8]) -> bool {
+    let pixels = rgba.as_chunks::<4>().0;
+    pixels
+        .first()
+        .is_some_and(|first| pixels.iter().any(|p| p != first))
+}
+
+#[test]
+fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
+    let interactive_roles = [
+        "Button",
+        "TextInput",
+        "Switch",
+        "Checkbox",
+        "Radio",
+        "Link",
+        "Slider",
+        "Tab",
+        "ComboBox",
+        "MenuItem",
+    ];
+    let mut app_desktop = WorkbenchApp::new(1120, 700).expect("init desktop workbench");
+    let mut app_mobile = WorkbenchApp::new(402, 874).expect("init mobile workbench");
+
+    let ids: Vec<String> = app_desktop
+        .catalog()
+        .entries()
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    assert_eq!(ids.len(), 25, "expected 25 stories in catalog, got {ids:?}");
+
+    for id in &ids {
+        app_desktop
+            .select_case(id)
+            .unwrap_or_else(|e| panic!("desktop select {id}: {e}"));
+        let d_frame = app_desktop
+            .render_frame()
+            .unwrap_or_else(|e| panic!("desktop render {id}: {e}"));
+        assert!(
+            is_non_blank_frame(&d_frame.rgba),
+            "desktop frame blank for {id}"
+        );
+        let d_ax = app_desktop.preview().ax_snapshot_json();
+        for node in d_ax["nodes"].as_array().expect("desktop nodes array") {
+            let role = node["role"].as_str().unwrap_or("");
+            let name = node["name"].as_str().unwrap_or("");
+            if interactive_roles.contains(&role) {
+                assert!(
+                    !name.trim().is_empty(),
+                    "empty interactive AX name on desktop for story {id}, role {role}"
+                );
+            }
+        }
+
+        app_mobile
+            .select_case(id)
+            .unwrap_or_else(|e| panic!("mobile select {id}: {e}"));
+        let m_frame = app_mobile
+            .render_frame()
+            .unwrap_or_else(|e| panic!("mobile render {id}: {e}"));
+        assert!(
+            is_non_blank_frame(&m_frame.rgba),
+            "mobile frame blank for {id}"
+        );
+        let m_ax = app_mobile.preview().ax_snapshot_json();
+        for node in m_ax["nodes"].as_array().expect("mobile nodes array") {
+            let role = node["role"].as_str().unwrap_or("");
+            let name = node["name"].as_str().unwrap_or("");
+            if interactive_roles.contains(&role) {
+                assert!(
+                    !name.trim().is_empty(),
+                    "empty interactive AX name on mobile for story {id}, role {role}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn wave8b_formfield_ax_bits_and_datatable_virtual_multiselect() {
+    use forma_kernel::AxStates;
+
+    let mut app = WorkbenchApp::new(1120, 700).expect("init workbench");
+
+    // 1. FormField REQUIRED & INVALID bits on ecommerce-checkout-form
+    app.select_case("ecommerce-checkout-form")
+        .expect("select checkout");
+    let valid_ax = app.preview().ax_snapshot_json();
+    let valid_field = valid_ax["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["name"] == "Billing Email" && n["role"] == "Generic")
+        .expect("Billing Email FormField");
+    let valid_bits = parse_ax_bits(valid_field["states"].as_str().unwrap_or(""));
+    assert_ne!(valid_bits & AxStates::REQUIRED.bits(), 0);
+    assert_eq!(valid_bits & AxStates::INVALID.bits(), 0);
+
+    app.set_knob("invalid_email", KnobValue::Bool(true))
+        .expect("flip invalid_email");
+    let invalid_ax = app.preview().ax_snapshot_json();
+    let invalid_field = invalid_ax["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["name"] == "Billing Email" && n["role"] == "Generic")
+        .expect("Billing Email FormField");
+    let invalid_bits = parse_ax_bits(invalid_field["states"].as_str().unwrap_or(""));
+    assert_ne!(invalid_bits & AxStates::REQUIRED.bits(), 0);
+    assert_ne!(invalid_bits & AxStates::INVALID.bits(), 0);
+
+    // 2. Virtualized multi-select DataTable on enterprise-bi-dashboard
+    app.select_case("enterprise-bi-dashboard")
+        .expect("select bi dashboard");
+    let bi_ax = app.preview().ax_snapshot_json();
+    let nodes = bi_ax["nodes"].as_array().expect("nodes");
+    let grid = nodes
+        .iter()
+        .find(|n| n["role"] == "Grid")
+        .expect("DataTable Grid");
+    let grid_bits = parse_ax_bits(grid["states"].as_str().unwrap_or(""));
+    assert_ne!(grid_bits & AxStates::MULTISELECTABLE.bits(), 0);
+    let rendered_rows = nodes.iter().filter(|n| n["role"] == "ListItem").count();
+    assert!(
+        rendered_rows > 0 && rendered_rows < 20,
+        "expected virtualized row slice, got {rendered_rows}"
+    );
+    let checked_boxes = nodes
+        .iter()
+        .filter(|n| {
+            n["role"] == "Checkbox"
+                && (parse_ax_bits(n["states"].as_str().unwrap_or("")) & AxStates::CHECKED.bits())
+                    != 0
+        })
+        .count();
+    assert!(checked_boxes >= 1, "expected pre-selected table rows");
+
+    // 3. Toggle EmptyState & Skeleton modes cleanly
+    app.set_knob(
+        "view_mode",
+        KnobValue::Enum {
+            index: 1,
+            options: vec!["Table".into(), "Empty".into(), "Skeleton".into()],
+        },
+    )
+    .expect("empty mode");
+    let empty_ax = app.preview().ax_snapshot_json();
+    assert!(
+        empty_ax["nodes"]
+            .to_string()
+            .contains("No matching records")
+    );
+
+    // 4. Overlays & Toasts live toggles
+    app.select_case("overlays-and-toasts")
+        .expect("select overlays");
+    app.set_knob("show_drawer", KnobValue::Bool(true))
+        .expect("open drawer");
+    app.set_knob("show_sheet", KnobValue::Bool(true))
+        .expect("open sheet");
+    let ov_ax = app.preview().ax_snapshot_json();
+    let ov_nodes = ov_ax["nodes"].as_array().expect("nodes");
+    assert!(ov_nodes.iter().any(|n| n["role"] == "Tooltip"));
+    assert!(ov_nodes.iter().any(|n| n["role"] == "Status"));
+    let modal_dialogs = ov_nodes
+        .iter()
+        .filter(|n| {
+            n["role"] == "Dialog"
+                && (parse_ax_bits(n["states"].as_str().unwrap_or("")) & AxStates::MODAL.bits()) != 0
+        })
+        .count();
+    assert!(
+        modal_dialogs >= 2,
+        "expected Drawer & BottomSheet modal dialogs"
+    );
+}
+
+#[test]
+fn hitl_approval_card_blocks_agent_allows_human() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use forma_kernel::{
+        ActionIntent, EventType, FormaError, HitlLedger, InputSource, ReactiveGraph, RiskTier,
+    };
+    use forma_layout::{Point, Size};
+    use forma_runtime::{EngineInput, FrameEngine};
+    use forma_rust_dsl::View;
+    use forma_rust_dsl::mount::{bind, mount, sync_semantics};
+    use forma_workbench::kits::HitlApprovalCard;
+
+    let mut ledger = HitlLedger::new();
+    let req_id = ledger.request_approval("apply_schema_migration").unwrap();
+    let card = HitlApprovalCard::new(
+        req_id,
+        "apply_schema_migration",
+        RiskTier::Destructive,
+        "Applies irreversible token schema migration.",
+    )
+    .diff_preview("- rgb(22, 163, 74)\n+ ColorRole::Success");
+
+    let mut engine = FrameEngine::new(Size {
+        width: 720.0,
+        height: 480.0,
+    });
+    let graph = ReactiveGraph::new();
+    let _owner = graph.owner();
+    let mounted = mount(&mut engine, None, &View::from(card.clone())).unwrap();
+    sync_semantics(&mut engine, &mounted.semantics).unwrap();
+
+    let approve_ref = mounted
+        .actions
+        .iter()
+        .find(|a| a.name == card.approve_action)
+        .expect("approve action mounted");
+    assert_eq!(
+        engine.action_intent(approve_ref.node),
+        Some(ActionIntent::Destructive)
+    );
+    assert!(card.arm_shield(&mut engine, &mounted));
+    assert!(engine.is_protected(approve_ref.node));
+
+    let fires = Rc::new(RefCell::new(0u32));
+    let sink = Rc::clone(&fires);
+    bind(&mut engine, approve_ref, move || {
+        *sink.borrow_mut() += 1;
+    })
+    .unwrap();
+
+    engine.tick(&graph, mounted.root).unwrap();
+    let rect = engine.world_rect(approve_ref.node).expect("approve rect");
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+
+    let agent_down = EngineInput {
+        event_type: EventType::PointerDown,
+        source: InputSource::Agent,
+        at: Point { x: cx, y: cy },
+        delta: 0.0,
+        key: None,
+        shift: false,
+    };
+    let agent_up = EngineInput {
+        event_type: EventType::PointerUp,
+        ..agent_down
+    };
+    let agent_err = engine
+        .tick_with_inputs(&graph, mounted.root, &[agent_down, agent_up])
+        .unwrap_err();
+    assert!(
+        matches!(agent_err, FormaError::SyntheticInputBlocked { node } if node == approve_ref.node),
+        "expected SyntheticInputBlocked on approve button, got {agent_err:?}"
+    );
+    assert_eq!(*fires.borrow(), 0, "Agent synthetic click must be blocked");
+    let err = card.confirm(&mut ledger, InputSource::Agent).unwrap_err();
+    assert!(matches!(err, FormaError::HitlApprovalRequired { .. }));
+    assert_eq!(ledger.pending_len(), 1);
+
+    let human_down = EngineInput {
+        event_type: EventType::PointerDown,
+        source: InputSource::Human,
+        at: Point { x: cx, y: cy },
+        delta: 0.0,
+        key: None,
+        shift: false,
+    };
+    let human_up = EngineInput {
+        event_type: EventType::PointerUp,
+        ..human_down
+    };
+    engine
+        .tick_with_inputs(&graph, mounted.root, &[human_down, human_up])
+        .unwrap();
+    assert_eq!(*fires.borrow(), 1, "Human click must pass HITL shield");
+    let proof = card.confirm(&mut ledger, InputSource::Human).unwrap();
+    ledger.redeem(&proof).unwrap();
+    assert!(ledger.redeem(&proof).is_err(), "proof must be one-time");
+}
+
+#[test]
+fn wave8c_ide_kanban_markdown_and_agent_stories_are_interactive() {
+    use forma_kernel::AxStates;
+
+    let mut app = WorkbenchApp::new(1120, 700).expect("init workbench");
+
+    // 1. AI Agent Workspace exposes HITL card, tool call, thinking, citations.
+    app.select_case("ai-agent-workspace")
+        .expect("select ai-agent-workspace");
+    let agent_ax = app.preview().ax_snapshot_json().to_string();
+    assert!(agent_ax.contains("HITL Approval"));
+    assert!(agent_ax.contains("apply_schema_migration"));
+    assert!(agent_ax.contains("forma_arch_lint"));
+
+    // 2. IDE DevTools Studio toggles CommandPalette modal dialog.
+    app.select_case("ide-devtools-studio")
+        .expect("select ide-devtools-studio");
+    app.set_knob("show_palette", KnobValue::Bool(true))
+        .expect("open command palette");
+    let ide_ax = app.preview().ax_snapshot_json();
+    let ide_nodes = ide_ax["nodes"].as_array().expect("ide nodes");
+    assert!(ide_nodes.iter().any(|n| n["role"] == "Status"));
+    assert!(ide_nodes.iter().any(|n| n["role"] == "MenuItem"));
+    assert!(ide_nodes.iter().any(|n| {
+        n["role"] == "Dialog"
+            && (parse_ax_bits(n["states"].as_str().unwrap_or("")) & AxStates::MODAL.bits()) != 0
+    }));
+
+    // 3. Kanban Project Board live move updates columns.
+    app.select_case("kanban-project-board")
+        .expect("select kanban-project-board");
+    let (mx, my) = app
+        .preview()
+        .action_center("kb:move:right:0:0")
+        .expect("kanban move button");
+    app.click_preview(mx, my).expect("click move right");
+    assert_eq!(app.preview().knobs().number_or("moved_tasks", 0.0), 1.0);
+
+    // 4. Markdown Collab Doc toggles inline editor & renders CalendarView grid.
+    app.select_case("markdown-collab-doc")
+        .expect("select markdown-collab-doc");
+    let doc_ax = app.preview().ax_snapshot_json();
+    let doc_nodes = doc_ax["nodes"].as_array().expect("doc nodes");
+    assert!(doc_nodes.iter().any(|n| n["role"] == "Heading"));
+    assert!(doc_nodes.iter().any(|n| n["role"] == "Alert"));
+    assert!(doc_nodes.iter().any(|n| n["role"] == "Grid"));
+    app.set_knob("editing_title", KnobValue::Bool(true))
+        .expect("enter edit mode");
+    let edit_ax = app.preview().ax_snapshot_json();
+    assert!(
+        edit_ax["nodes"]
+            .as_array()
+            .expect("edit nodes")
+            .iter()
+            .any(|n| n["role"] == "TextInput")
+    );
+}
+
+#[test]
+fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
+    let entries: Vec<String> = {
+        let app = WorkbenchApp::new(1120, 700).expect("init workbench");
+        assert_eq!(app.catalog().entries().len(), 25, "expected 25 stories");
+        let rust_count = app
+            .catalog()
+            .entries()
+            .iter()
+            .filter(|e| e.frontend == forma_workbench::FrontendKind::Rust)
+            .count();
+        let ts_count = app
+            .catalog()
+            .entries()
+            .iter()
+            .filter(|e| e.frontend == forma_workbench::FrontendKind::TypeScript)
+            .count();
+        assert_eq!(rust_count, 22, "expected 22 Rust stories");
+        assert_eq!(ts_count, 3, "expected 3 Forma-TS stories");
+        app.catalog()
+            .entries()
+            .iter()
+            .map(|e| e.id.clone())
+            .collect()
+    };
+
+    let interactive_roles = [
+        "Button",
+        "TextInput",
+        "Switch",
+        "Checkbox",
+        "Radio",
+        "Link",
+        "Slider",
+        "Tab",
+        "MenuItem",
+        "ComboBox",
+    ];
+
+    for (plat, w, h) in [(Platform::MacOS, 1120, 700), (Platform::Ios, 402, 874)] {
+        let safe = SafeAreaInsets::for_platform(plat);
+        let mut app = WorkbenchApp::new_for_platform(plat, w, h, safe).expect("init app");
+        for id in &entries {
+            app.select_case(id).unwrap_or_else(|e| {
+                panic!("failed to select `{id}` on {plat:?}: {e}");
+            });
+            let frame = app.render_frame().unwrap_or_else(|e| {
+                panic!("failed to render `{id}` on {plat:?}: {e}");
+            });
+            assert_eq!(frame.width, w);
+            assert_eq!(frame.height, h);
+            assert!(
+                is_non_blank_frame(&frame.rgba),
+                "blank frame rendered for `{id}` on {plat:?}"
+            );
+
+            let ax = app.preview().ax_snapshot_json();
+            let nodes = ax["nodes"].as_array().expect("ax nodes");
+            for node in nodes {
+                let role = node["role"].as_str().unwrap_or("");
+                if interactive_roles.contains(&role) {
+                    let name = node["name"].as_str().unwrap_or("");
+                    assert!(
+                        !name.trim().is_empty(),
+                        "empty interactive AX name on `{id}` ({plat:?}) role={role}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Spot-check Wave 8D interactive semantics & knobs.
+    let mut app = WorkbenchApp::new(1120, 700).expect("init desktop");
+    app.select_case("iot-scada-telemetry").expect("iot story");
+    app.set_knob(
+        "log_level",
+        KnobValue::Enum {
+            index: 3,
+            options: vec!["TRACE".into(), "INFO".into(), "WARN".into(), "ERROR".into()],
+        },
+    )
+    .expect("filter ERROR logs");
+    let iot_ax = app.preview().ax_snapshot_json().to_string();
+    assert!(iot_ax.contains("ALM-402"));
+    assert!(iot_ax.contains(">= ERROR"));
+    assert!(iot_ax.contains("pressure spike"));
 }

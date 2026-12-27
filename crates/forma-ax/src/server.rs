@@ -753,6 +753,9 @@ mod tests {
             [255, 0, 0, 255],
             [255, 255, 255, 255],
             [0, 255, 255, 255],
+            [0, 255, 0, 255],
+            [255, 165, 0, 255],
+            [0, 180, 255, 255],
         ]));
         engine.bind_color_role(root, Some(forma_kernel::ColorRole::Text));
         let graph = ReactiveGraph::new();

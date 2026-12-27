@@ -502,6 +502,15 @@ impl TextEngine {
                 start..end,
             );
             builder.push(StyleProperty::FontSize(span.size), start..end);
+            if span.italic {
+                builder.push(StyleProperty::FontStyle(FontStyle::Italic), start..end);
+            }
+            if span.underline {
+                builder.push(StyleProperty::Underline(true), start..end);
+            }
+            if let Some(color) = span.color {
+                builder.push(StyleProperty::Brush(color), start..end);
+            }
         }
         builder.build(text)
     }
@@ -985,6 +994,7 @@ mod tests {
             end: text.len() as u32,
             weight: 700,
             size: 28.0,
+            ..TextSpanSpec::default()
         }];
         let rich = e.measure_rich(text, &spec, &spans, None);
         assert!(
@@ -1008,6 +1018,7 @@ mod tests {
             end: 3,
             weight: 700,
             size: 28.0,
+            ..TextSpanSpec::default()
         }];
         let m = e.measure_rich("富文本", &spec, &spans, None);
         assert!(m.height > 0.0);

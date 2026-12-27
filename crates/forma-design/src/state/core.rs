@@ -1,7 +1,8 @@
-//! 交互原语的无头行为状态机(platform-dlp §3.2:Headless State Machine)。
-//!
-//! 状态机不触碰渲染与布局,只把输入事件转换为可观察状态变化与 AX 状态位;
-//! 宿主(引擎/测试)负责把 `StateChange` 写回节点并触发重绘。
+//! 核心 8 个无头交互原语状态机(platform-dlp §3.2)。
+
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::dlp::Tokens;
 use crate::primitives::{SelectionMode, TriggerIntent};
@@ -148,7 +149,7 @@ pub fn selection_label_rgba(tokens: &Tokens, disabled: bool) -> [u8; 4] {
 #[derive(Clone, Debug)]
 pub struct SelectionControlState {
     mode: SelectionMode,
-    selected: alloc::collections::BTreeSet<u32>,
+    selected: BTreeSet<u32>,
 }
 
 impl SelectionControlState {
@@ -157,7 +158,7 @@ impl SelectionControlState {
     pub fn new(mode: SelectionMode) -> Self {
         Self {
             mode,
-            selected: alloc::collections::BTreeSet::new(),
+            selected: BTreeSet::new(),
         }
     }
 
@@ -198,7 +199,7 @@ impl SelectionControlState {
 
     /// 选中集合(有序)。
     #[must_use]
-    pub fn selected(&self) -> alloc::vec::Vec<u32> {
+    pub fn selected(&self) -> Vec<u32> {
         self.selected.iter().copied().collect()
     }
 

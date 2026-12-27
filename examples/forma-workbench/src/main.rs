@@ -26,6 +26,7 @@ mod host {
     #[derive(Default)]
     struct CliArgs {
         headless_export: Option<PathBuf>,
+        snapshot_shell: Option<PathBuf>,
         platform: Option<String>,
         case_id: Option<String>,
         brand: Option<String>,
@@ -89,6 +90,7 @@ mod host {
             };
             match flag.as_str() {
                 "--headless-export" => out.headless_export = Some(PathBuf::from(need_val(&flag)?)),
+                "--snapshot-shell" => out.snapshot_shell = Some(PathBuf::from(need_val(&flag)?)),
                 "--platform" => out.platform = Some(need_val(&flag)?),
                 "--case" => out.case_id = Some(need_val(&flag)?),
                 "--brand" => out.brand = Some(need_val(&flag)?),
@@ -470,8 +472,21 @@ mod host {
 
     pub fn entry() -> Result<(), FormaError> {
         let args = parse_args()?;
-        let (app, width, height) = build_app(&args)?;
-        if let Some(out_dir) = args.headless_export.as_deref() {
+        let (mut app, width, height) = build_app(&args)?;
+        if let Some(path) = args.snapshot_shell.as_deref() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("failed to create snapshot dir: {e}"),
+                })?;
+            }
+            let frame = app.render_frame()?;
+            let png = encode_png(&frame)?;
+            write_bytes(path, &png)?;
+            println!("snapshot_shell={}", path.display());
+            Ok(())
+        } else if let Some(out_dir) = args.headless_export.as_deref() {
             export_headless(app, out_dir)
         } else {
             run_native(app, width, height)

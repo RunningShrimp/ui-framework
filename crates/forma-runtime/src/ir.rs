@@ -1616,6 +1616,9 @@ const fn encode_color_role(role: ColorRole) -> u8 {
         ColorRole::Danger => 7,
         ColorRole::Border => 8,
         ColorRole::FocusRing => 9,
+        ColorRole::Success => 10,
+        ColorRole::Warning => 11,
+        ColorRole::Info => 12,
     }
 }
 
@@ -1631,6 +1634,9 @@ fn decode_color_role(b: u8) -> Result<ColorRole, FormaError> {
         7 => Ok(ColorRole::Danger),
         8 => Ok(ColorRole::Border),
         9 => Ok(ColorRole::FocusRing),
+        10 => Ok(ColorRole::Success),
+        11 => Ok(ColorRole::Warning),
+        12 => Ok(ColorRole::Info),
         _ => Err(invalid_op(format!("invalid ColorRole byte {b}"))),
     }
 }
@@ -1675,6 +1681,16 @@ const fn encode_ax_role(role: Role) -> u8 {
         Role::List => 14,
         Role::ListItem => 15,
         Role::Navigation => 16,
+        Role::ProgressBar => 17,
+        Role::Alert => 18,
+        Role::Menu => 19,
+        Role::MenuItem => 20,
+        Role::Tree => 21,
+        Role::Grid => 22,
+        Role::ComboBox => 23,
+        Role::Tooltip => 24,
+        Role::TabList => 25,
+        Role::Status => 26,
     }
 }
 
@@ -1697,6 +1713,16 @@ fn decode_ax_role(b: u8) -> Result<Role, FormaError> {
         14 => Ok(Role::List),
         15 => Ok(Role::ListItem),
         16 => Ok(Role::Navigation),
+        17 => Ok(Role::ProgressBar),
+        18 => Ok(Role::Alert),
+        19 => Ok(Role::Menu),
+        20 => Ok(Role::MenuItem),
+        21 => Ok(Role::Tree),
+        22 => Ok(Role::Grid),
+        23 => Ok(Role::ComboBox),
+        24 => Ok(Role::Tooltip),
+        25 => Ok(Role::TabList),
+        26 => Ok(Role::Status),
         _ => Err(invalid_op(format!("invalid Role byte {b}"))),
     }
 }

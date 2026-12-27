@@ -123,6 +123,7 @@ pub(crate) fn text_spans_at_scale(leaf: &LeafText, text_scale: f32) -> Vec<TextS
             end: s.end,
             weight: s.weight,
             size: s.size * scale,
+            ..TextSpanSpec::default()
         })
         .collect()
 }

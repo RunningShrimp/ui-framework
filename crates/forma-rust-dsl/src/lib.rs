@@ -38,9 +38,18 @@ pub use view::{
     Radio, Text, TextKind, View,
 };
 pub use widgets::{
-    Accordion, AlertBanner, Badge, BadgeTone, Card, Chip, CodeView, ColorPicker, DataTable,
-    Divider, ModalDialog, Popover, ProgressBar, SearchInput, SegmentedControl, Select, Slider,
-    SplitPane, Tabs, TreeNode, TreeView,
+    Accordion, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart, BottomNavItem,
+    BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card, Carousel,
+    Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, ConfirmPopover,
+    ContextMenu, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment,
+    Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField,
+    Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile, LogEntry, LogLevel,
+    LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader,
+    NumberInput, OtpInput, Pagination, Popover, ProgressBar, PullToRefresh, RangeSlider, Rating,
+    RealtimeSparkline, SearchInput, SeekBar, SegmentedControl, Select, SheetDetent,
+    ShortcutRecorder, Skeleton, SkeletonShape, Slider, Sparkline, SplitPane, StatusBar, StatusDot,
+    Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip,
+    TreeNode, TreeView, WaveformView, parse_markdown_blocks,
 };
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
@@ -51,9 +60,19 @@ pub mod prelude {
         TransientFeedback,
     };
     pub use super::widgets::{
-        Accordion, AlertBanner, Badge, BadgeTone, Card, Chip, CodeView, ColorPicker, DataTable,
-        Divider, ModalDialog, Popover, ProgressBar, SearchInput, SegmentedControl, Select, Slider,
-        SplitPane, Tabs, TreeNode, TreeView,
+        Accordion, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart, BottomNavItem,
+        BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card, Carousel,
+        Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, ConfirmPopover,
+        ContextMenu, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment,
+        Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton,
+        FormField, Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile,
+        LogEntry, LogLevel, LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry,
+        ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
+        PullToRefresh, RangeSlider, Rating, RealtimeSparkline, SearchInput, SeekBar,
+        SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider,
+        Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs,
+        TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView,
+        parse_markdown_blocks,
     };
     pub use super::{
         ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, Direction,

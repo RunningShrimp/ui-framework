@@ -529,6 +529,17 @@ pub trait OsShellBridge: Send + Sync {
     fn take_environment_signals(&self) -> Vec<EnvironmentSignal> {
         Vec::new()
     }
+    /// 读取系统剪贴板纯文本(ADR-021);不支持的平台默认返回 `None`。
+    fn read_clipboard(&self) -> Option<String> {
+        None
+    }
+    /// 写入系统剪贴板纯文本(ADR-021);不支持的平台默认返回 [`FormaError::CapabilityDenied`]。
+    fn write_clipboard(&mut self, _text: &str) -> Result<(), FormaError> {
+        Err(FormaError::CapabilityDenied {
+            extension: String::from("clipboard"),
+            reason: String::from("clipboard not supported on this platform"),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -738,7 +749,7 @@ impl SurfaceRole {
 }
 
 /// 语义颜色角色(规范 core-engine §5.2 `resolve_tokens` 的输出维度,
-/// 与设计层令牌表的十个颜色字段一一对应)。
+/// ADR-021 扩展至 13 个语义角色,含反馈语义色 `Success`/`Warning`/`Info`)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum ColorRole {
     /// 画布底色。
@@ -761,10 +772,16 @@ pub enum ColorRole {
     Border,
     /// 焦点环。
     FocusRing,
+    /// 成功/正向反馈(ADR-021)。
+    Success,
+    /// 警告/提醒反馈(ADR-021)。
+    Warning,
+    /// 信息/中性提示反馈(ADR-021)。
+    Info,
 }
 
 /// 语义颜色角色数量。
-pub const COLOR_ROLE_COUNT: usize = 10;
+pub const COLOR_ROLE_COUNT: usize = 13;
 
 impl ColorRole {
     /// 全部角色,按 [`index`](Self::index) 升序。
@@ -779,6 +796,9 @@ impl ColorRole {
         Self::Danger,
         Self::Border,
         Self::FocusRing,
+        Self::Success,
+        Self::Warning,
+        Self::Info,
     ];
 
     /// 稳定序号(`0..COLOR_ROLE_COUNT`),即 [`ResolvedTokenSet`] 的存储下标。
@@ -794,6 +814,9 @@ impl ColorRole {
             Self::Danger => 7,
             Self::Border => 8,
             Self::FocusRing => 9,
+            Self::Success => 10,
+            Self::Warning => 11,
+            Self::Info => 12,
         }
     }
 
@@ -810,6 +833,9 @@ impl ColorRole {
             Self::Danger => "Danger",
             Self::Border => "Border",
             Self::FocusRing => "FocusRing",
+            Self::Success => "Success",
+            Self::Warning => "Warning",
+            Self::Info => "Info",
         }
     }
 }
@@ -1277,6 +1303,9 @@ mod tests {
             [220, 38, 38, 255],
             [229, 231, 235, 255],
             [59, 130, 246, 255],
+            [22, 163, 74, 255],
+            [217, 119, 6, 255],
+            [2, 132, 199, 255],
         ]);
         let focus_ring = tokens.get(ColorRole::FocusRing);
         let on_accent = tokens.get(ColorRole::OnAccent);

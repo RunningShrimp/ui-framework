@@ -114,6 +114,10 @@ pub enum Key {
     Home,
     /// End:文本编辑行尾(文本 M8.2)。
     End,
+    /// Backspace:向前删除选区或前一个字素簇(ADR-021)。
+    Backspace,
+    /// Delete:向后删除选区或后一个字素簇(ADR-021)。
+    Delete,
 }
 
 /// 监听器句柄(代际式 [`Copy`],红线 4:公共句柄一律 Copy 代际句柄)。

@@ -413,6 +413,9 @@ impl PreviewViewport {
                             "ts-selection-card" => {
                                 ts.eval("if (globalThis.__wb_toggle) globalThis.__wb_toggle();")?;
                             }
+                            "ts-agent-approval" => {
+                                ts.eval("if (globalThis.__wb_approve) globalThis.__wb_approve();")?;
+                            }
                             _ => {}
                         }
                     }
@@ -469,6 +472,9 @@ impl PreviewViewport {
                             }
                             "ts-selection-card" => {
                                 ts.eval("if (globalThis.__wb_toggle) globalThis.__wb_toggle();")?;
+                            }
+                            "ts-agent-approval" => {
+                                ts.eval("if (globalThis.__wb_approve) globalThis.__wb_approve();")?;
                             }
                             _ => {}
                         }
@@ -764,6 +770,91 @@ impl PreviewViewport {
             } else if name == "story:open-modal" {
                 self.knobs.set("open", KnobValue::Bool(true));
                 handled = true;
+            } else if name == "agent:thinking" {
+                let next = !self.knobs.bool_or("show_thinking", true);
+                self.knobs.set("show_thinking", KnobValue::Bool(next));
+                handled = true;
+            } else if name == "agent:send" {
+                self.knobs.set("streaming", KnobValue::Bool(true));
+                handled = true;
+            } else if name == "agent:stop" {
+                self.knobs.set("streaming", KnobValue::Bool(false));
+                handled = true;
+            } else if name.starts_with("hitl:approve:") {
+                self.knobs.set("approved", KnobValue::Bool(true));
+                self.action_log.push(name.clone());
+                handled = true;
+            } else if name == "ide:palette:open" {
+                self.knobs.set("show_palette", KnobValue::Bool(true));
+                handled = true;
+            } else if name == "ide:palette:close" {
+                self.knobs.set("show_palette", KnobValue::Bool(false));
+                handled = true;
+            } else if let Some(tab_id) = name.strip_prefix("ide:tab:") {
+                let idx = match tab_id {
+                    "lib" => 1,
+                    "cargo" => 2,
+                    _ => 0,
+                };
+                self.knobs.set(
+                    "active_tab",
+                    KnobValue::Enum {
+                        index: idx,
+                        options: vec![
+                            String::from("main.rs"),
+                            String::from("lib.rs"),
+                            String::from("Cargo.toml"),
+                        ],
+                    },
+                );
+                handled = true;
+            } else if name.starts_with("kb:move:right:") {
+                let cur = self.knobs.number_or("moved_tasks", 0.0);
+                self.knobs.set(
+                    "moved_tasks",
+                    KnobValue::Slider {
+                        value: (cur + 1.0).min(2.0),
+                        min: 0.0,
+                        max: 2.0,
+                        step: 1.0,
+                    },
+                );
+                handled = true;
+            } else if name.starts_with("kb:move:left:") {
+                let cur = self.knobs.number_or("moved_tasks", 0.0);
+                self.knobs.set(
+                    "moved_tasks",
+                    KnobValue::Slider {
+                        value: (cur - 1.0).max(0.0),
+                        min: 0.0,
+                        max: 2.0,
+                        step: 1.0,
+                    },
+                );
+                handled = true;
+            } else if name == "doc:edit" {
+                self.knobs.set("editing_title", KnobValue::Bool(true));
+                handled = true;
+            } else if name == "doc:save" || name == "doc:cancel" {
+                self.knobs.set("editing_title", KnobValue::Bool(false));
+                handled = true;
+            } else if let Some(day_raw) = name.strip_prefix("cal:day:")
+                && let Ok(day) = day_raw.parse::<f64>()
+            {
+                self.knobs.set(
+                    "selected_day",
+                    KnobValue::Slider {
+                        value: day.clamp(1.0, 31.0),
+                        min: 1.0,
+                        max: 31.0,
+                        step: 1.0,
+                    },
+                );
+                handled = true;
+            } else if name == "cmt:resolve" {
+                let next = !self.knobs.bool_or("thread_resolved", false);
+                self.knobs.set("thread_resolved", KnobValue::Bool(next));
+                handled = true;
             }
         }
         handled
@@ -787,6 +878,11 @@ impl PreviewViewport {
                 queue.borrow_mut().push(name.clone());
             }) {
                 self.story_listeners.push(lid);
+            }
+            if self.active_case.id == "ai-agent-workspace"
+                && action.name.starts_with("hitl:approve:")
+            {
+                self.engine.arm_approval_shield([action.node]);
             }
         }
     }
@@ -968,6 +1064,13 @@ impl PreviewViewport {
                 let selected = self.knobs.bool_or("selected", false);
                 ts.eval(&format!(
                     "globalThis.__wb_title = {title}; if (globalThis.__wb_app && globalThis.__wb_app.state && globalThis.__wb_app.state.selected) globalThis.__wb_app.state.selected.set({selected});"
+                ))?;
+                let _ = ts.render()?;
+            }
+            "ts-agent-approval" => {
+                let risk = json!(self.knobs.string_or("risk_tier", "Destructive")).to_string();
+                ts.eval(&format!(
+                    "globalThis.__wb_risk = {risk}; if (globalThis.__wb_app && globalThis.__wb_app.state && globalThis.__wb_app.state.approvals) {{ const n = globalThis.__wb_app.state.approvals.get(); globalThis.__wb_app.state.approvals.set(n); }}"
                 ))?;
                 let _ = ts.render()?;
             }
@@ -1667,9 +1770,30 @@ impl PreviewViewport {
                     .push(card)
                     .into()
             }
-            _ => Element::column(gap)
-                .push(Text::new("Unknown story").color(text))
-                .into(),
+            other => {
+                crate::preview_wave8b::build_wave8b_story(other, &self.knobs, compact_w, card_w)
+                    .or_else(|| {
+                        crate::preview_wave8c::build_wave8c_story(
+                            other,
+                            &self.knobs,
+                            compact_w,
+                            card_w,
+                        )
+                    })
+                    .or_else(|| {
+                        crate::preview_wave8d::build_wave8d_story(
+                            other,
+                            &self.knobs,
+                            compact_w,
+                            card_w,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        Element::column(gap)
+                            .push(Text::new("Unknown story").color(text))
+                            .into()
+                    })
+            }
         };
 
         let mut root = Element::column(gap)

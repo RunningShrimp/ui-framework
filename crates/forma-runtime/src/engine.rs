@@ -12,9 +12,9 @@ use forma_kernel::{
     ColorRole, DirtyFlags, DispatchReport, EnvironmentSignal, EventBus, EventType, FocusKind,
     FocusRingSpec, FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, InsertPos, Key,
     LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES, NodeArena, NodeId, Paint, PassOutcome,
-    Path, PathCommand, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend,
-    ResolvedMaterial, ResolvedTokenSet, Role, SceneItem, Stroke, SurfaceRole, TreeUpdate,
-    VirtualClock, is_anchor, run_layout_passes,
+    Path, PathCommand, PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect,
+    RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke,
+    SurfaceRole, TreeUpdate, VirtualClock, is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafSpan, LeafText, Overflow, Point, Size, Style, StyleTable,
@@ -24,7 +24,7 @@ use forma_text::{CacheStats, TextEngine};
 
 use crate::bridge::{TextBridgeAdapter, text_spans_at_scale, text_style_at_scale};
 use crate::geometry::GeometryIndex;
-use crate::input::InputRouter;
+use crate::input::{DragSession, InputRouter};
 use crate::motion::{EnterFade, MotionRuntime};
 use crate::render::NullBackend;
 use crate::scene::SceneGraph;
@@ -37,6 +37,36 @@ const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
 
 /// 脏矩形上限:超过则退化为整视口重绘(避免宿主端逐项开销失控)。
 const MAX_DAMAGE_RECTS: usize = 32;
+
+/// 浮层类别(ADR-021:G3 Overlay Portal 栈)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum OverlayKind {
+    /// 阻断式模态对话框(默认伴随焦点陷阱)。
+    Modal,
+    /// 锚定气泡/下拉菜单。
+    Popover,
+    /// 侧滑或底部抽屉。
+    Sheet,
+    /// 悬停/聚焦说明气泡。
+    Tooltip,
+    /// 瞬态通知浮层。
+    Toast,
+}
+
+/// 顶层浮层栈条目(ADR-021:G3 Overlay Portal 栈)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct OverlayEntry {
+    /// 浮层根节点句柄。
+    pub node: NodeId,
+    /// 浮层语义类别。
+    pub kind: OverlayKind,
+    /// 可选锚点节点(供 `Popover`/`Tooltip` 避障定位)。
+    pub anchor: Option<NodeId>,
+    /// 点击浮层外部是否自动关闭并吞掉事件(禁穿透)。
+    pub dismiss_on_outside: bool,
+    /// 是否绘制全屏半透明遮罩隔离层。
+    pub modal_scrim: bool,
+}
 
 /// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限。
 #[must_use]
@@ -670,6 +700,7 @@ pub struct FrameEngine {
     has_valid_scene: bool,
     protected_nodes: BTreeSet<NodeId>,
     focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
+    overlay_stack: Vec<OverlayEntry>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
 }
@@ -710,6 +741,7 @@ impl FrameEngine {
             has_valid_scene: false,
             protected_nodes: BTreeSet::new(),
             focus_trap_stack: Vec::new(),
+            overlay_stack: Vec::new(),
             telemetry: PhaseHistogram::default(),
             telemetry_clock: wall_clock_ns,
         }
@@ -1058,6 +1090,8 @@ impl FrameEngine {
         }
         self.focus_trap_stack
             .retain(|(trap, _)| !collected.contains(trap));
+        self.overlay_stack
+            .retain(|entry| !collected.contains(&entry.node));
         self.scene.remove_subtree_nodes(root, &collected)?;
         Ok(count)
     }
@@ -1491,7 +1525,7 @@ impl FrameEngine {
         }
     }
 
-    /// P0 指针命中(逆绘制序,基于单一 `GeometryIndex`,含双轴裁剪、scroll 与 fade)。
+    /// P0 指针命中(逆绘制序,优先探测浮层栈顶,再探主树 `GeometryIndex`)。
     pub fn hit_test_scrolled(
         &self,
         root: NodeId,
@@ -1501,21 +1535,143 @@ impl FrameEngine {
         let min_hit = self.visual.adaptive_env.primary_pointer.min_hit_px();
         // 若 GeometryIndex 尚未针对当前 root 构建(如测试直接改 cache 后调用),
         // 使用临时索引保证返回值仍严格遵循同一几何口径。
-        if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
-            return Ok(self
-                .input
-                .hit_test(&self.geometry, &self.ax, min_hit, point));
+        let temp;
+        let geom = if self.last_geometry_root == Some(root) && !self.scene.geometry_dirty {
+            &self.geometry
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion.scroll,
+                &self.motion.fades,
+            );
+            temp = built;
+            &temp
+        };
+        if let Some(hit) = self.hit_test_overlays(geom, min_hit, point) {
+            return Ok(Some(hit));
         }
-        let mut temp = GeometryIndex::default();
-        temp.rebuild(
-            &self.scene.tree,
-            root,
-            &self.scene.styles,
-            &self.cache,
-            &self.motion.scroll,
-            &self.motion.fades,
-        );
-        Ok(self.input.hit_test(&temp, &self.ax, min_hit, point))
+        Ok(self.input.hit_test(geom, &self.ax, min_hit, point))
+    }
+
+    fn hit_test_overlays(
+        &self,
+        main_geom: &GeometryIndex,
+        min_hit_px: f32,
+        point: Point<f32>,
+    ) -> Option<NodeId> {
+        for entry in self.overlay_stack.iter().rev() {
+            if let Some(hit) = self.hit_test_overlay_entry(entry.node, main_geom, min_hit_px, point)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn hit_test_overlay_entry(
+        &self,
+        overlay_root: NodeId,
+        main_geom: &GeometryIndex,
+        min_hit_px: f32,
+        point: Point<f32>,
+    ) -> Option<NodeId> {
+        let Ok(subtree) = self.scene.collect_subtree(overlay_root) else {
+            return None;
+        };
+        let subtree_set: BTreeSet<NodeId> = subtree.iter().copied().collect();
+        let temp;
+        let geom = if main_geom.get(overlay_root).is_some() {
+            main_geom
+        } else {
+            let mut built = GeometryIndex::default();
+            built.rebuild(
+                &self.scene.tree,
+                overlay_root,
+                &self.scene.styles,
+                &self.cache,
+                &self.motion.scroll,
+                &self.motion.fades,
+            );
+            temp = built;
+            &temp
+        };
+        // 浮层脱离主树父级裁剪,按逆绘制序命中子树内节点。
+        for &node in geom.paint_order().iter().rev() {
+            if !subtree_set.contains(&node) {
+                continue;
+            }
+            let Some(ge) = geom.get(node) else {
+                continue;
+            };
+            if crate::input::rect_contains(ge.world_rect, point) {
+                return Some(node);
+            }
+            if self.ax.role(node).is_ok_and(|role| role.is_interactive()) {
+                let slop = crate::input::expand_hit_slop(ge.world_rect, min_hit_px);
+                if crate::input::rect_contains(slop, point) {
+                    return Some(node);
+                }
+            }
+        }
+        None
+    }
+
+    /// 压入顶层浮层(ADR-021:G3 Portal 栈);`Modal` 自动联动压入焦点陷阱。
+    pub fn push_overlay(&mut self, entry: OverlayEntry) -> Result<(), FormaError> {
+        self.scene.tree.flags(entry.node)?;
+        self.overlay_stack.retain(|e| e.node != entry.node);
+        self.overlay_stack.push(entry);
+        if entry.kind == OverlayKind::Modal {
+            self.push_focus_trap(entry.node)?;
+        }
+        self.scene.mark_paint_dirty();
+        Ok(())
+    }
+
+    /// 弹出栈顶浮层;`Modal` 自动联动弹出焦点陷阱并恢复打开前焦点。
+    pub fn pop_overlay(&mut self) -> Option<OverlayEntry> {
+        let entry = self.overlay_stack.pop()?;
+        if entry.kind == OverlayKind::Modal && self.active_focus_trap() == Some(entry.node) {
+            let _ = self.pop_focus_trap();
+        }
+        self.scene.mark_paint_dirty();
+        Some(entry)
+    }
+
+    /// 关闭栈顶浮层;返回是否确有浮层被关闭。
+    pub fn close_top_overlay(&mut self) -> bool {
+        self.pop_overlay().is_some()
+    }
+
+    /// 当前活跃浮层数量。
+    #[must_use]
+    pub fn overlay_count(&self) -> usize {
+        self.overlay_stack.len()
+    }
+
+    /// 按从底到顶顺序返回当前活跃浮层栈切片。
+    #[must_use]
+    pub fn overlays(&self) -> &[OverlayEntry] {
+        &self.overlay_stack
+    }
+
+    /// 当前活跃拖拽会话的目标节点与累计位移(ADR-021:G4 拖拽捕获)。
+    #[must_use]
+    pub fn active_drag_delta(&self) -> Option<(NodeId, Point<f32>)> {
+        let session = self.input.drag_state?;
+        session.active.then_some((session.target, session.delta()))
+    }
+
+    /// 指定节点是否正处于活跃拖拽态。
+    #[must_use]
+    pub fn is_dragging(&self, node: NodeId) -> bool {
+        self.input
+            .drag_state
+            .is_some_and(|session| session.active && session.target == node)
     }
 
     /// 交互节点的世界坐标 HitSlop 热区矩形(基于 `GeometryIndex`)。
@@ -1947,7 +2103,9 @@ impl FrameEngine {
 
     /// 处理文本编辑按键。
     pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
-        let consumed = self.editor.apply_text_key(&self.scene, node, key, shift);
+        let consumed = self
+            .editor
+            .apply_text_key(&mut self.scene, node, key, shift);
         if consumed {
             self.scene.mark_geometry_dirty();
         }
@@ -2174,7 +2332,15 @@ impl FrameEngine {
         match input.key {
             Some(Key::Tab) => self.focus_step(root, !input.shift),
             Some(Key::Escape) => {
-                if let Some(trap_root) = self.active_focus_trap() {
+                if let Some(top) = self.overlay_stack.last().copied() {
+                    let _ = self.bus.dispatch(
+                        &self.scene.tree,
+                        EventType::KeyDown,
+                        input.source,
+                        top.node,
+                    );
+                    let _ = self.pop_overlay();
+                } else if let Some(trap_root) = self.active_focus_trap() {
                     let _ = self.bus.dispatch(
                         &self.scene.tree,
                         EventType::KeyDown,
@@ -2277,165 +2443,231 @@ impl FrameEngine {
             &temp
         };
         let focus = self.ax.focus();
+        let mut overlay_nodes = BTreeSet::new();
+        for entry in &self.overlay_stack {
+            if let Ok(subtree) = self.scene.collect_subtree(entry.node) {
+                overlay_nodes.extend(subtree);
+            }
+        }
         for &node in geom.paint_order() {
+            if overlay_nodes.contains(&node) {
+                continue;
+            }
             let Some(entry) = geom.get(node) else {
                 continue;
             };
-            let node_rect = entry.world_rect;
-            let width = node_rect.width;
-            let height = node_rect.height;
-            let clip = entry.clip_rect;
-            let node_alpha = entry.node_alpha;
-            let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
-            let glyph_paths = self.editor.glyphs.get(&node);
-            let material = self.visual.surface_materials.get(&node);
-            let node_radii = self.visual.corner_radii.get(&node).copied();
-            let node_border = self.visual.borders.get(&node).copied();
-            let node_shadow = self.visual.shadows.get(&node).copied();
-            let custom_items = self.visual.custom_paint.get(&node);
-            if width > 0.0
-                && height > 0.0
-                && let Some(shadow) = node_shadow
-                && shadow.color[3] > 0
-            {
-                items.push(SceneItem::BoxShadow {
-                    rect: node_rect,
-                    radii: node_radii.unwrap_or([0.0; 4]),
-                    color: with_alpha(shadow.color, node_alpha),
-                    blur: shadow.blur,
-                    spread: shadow.spread,
-                    offset: shadow.offset,
-                    clip,
-                });
-            }
-            if let Some(custom) = custom_items {
-                for item in custom {
-                    items.push(translate_scene_item(item, node_rect.x, node_rect.y, clip));
-                }
-            } else if glyph_paths.is_none()
-                && width > 0.0
-                && height > 0.0
-                && let Some(rgba) = material
-                    .map(|m| m.color)
-                    .or_else(|| self.visual.node_color(node))
-                && (rgba[3] > 0 || node_border.is_some())
-            {
-                let has_radius = node_radii.is_some_and(|r| r.iter().any(|&v| v > 0.0));
-                if has_radius || node_border.is_some() {
-                    items.push(SceneItem::RoundedRect {
-                        rect: node_rect,
-                        radii: node_radii.unwrap_or([0.0; 4]),
-                        fill: Paint::Solid(with_alpha(rgba, fill_alpha)),
-                        border: node_border.map(|s| Stroke {
-                            width: s.width,
-                            color: with_alpha(s.color, node_alpha),
-                        }),
-                        clip,
+            self.record_node_items(node, entry, entry.clip_rect, focus, &mut items);
+        }
+        if !self.overlay_stack.is_empty() {
+            let scrim_alpha = (SCRIM_ALPHA * 255.0).round() as u8;
+            for overlay in &self.overlay_stack {
+                if overlay.modal_scrim {
+                    items.push(SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: self.viewport.width,
+                            height: self.viewport.height,
+                        },
+                        rgba: [0, 0, 0, scrim_alpha],
+                        clip: None,
                     });
+                }
+                let Ok(subtree) = self.scene.collect_subtree(overlay.node) else {
+                    continue;
+                };
+                let subtree_set: BTreeSet<NodeId> = subtree.iter().copied().collect();
+                let o_temp;
+                let o_geom = if geom.get(overlay.node).is_some() {
+                    geom
                 } else {
-                    items.push(SceneItem::Rect {
-                        rect: node_rect,
-                        rgba: with_alpha(rgba, fill_alpha),
-                        clip,
-                    });
-                }
-            } else if glyph_paths.is_none()
-                && width > 0.0
-                && height > 0.0
-                && let Some(border) = node_border
-                && border.width > 0.0
-                && border.color[3] > 0
-            {
-                items.push(SceneItem::RoundedRect {
-                    rect: node_rect,
-                    radii: node_radii.unwrap_or([0.0; 4]),
-                    fill: Paint::Solid([0, 0, 0, 0]),
-                    border: Some(Stroke {
-                        width: border.width,
-                        color: with_alpha(border.color, node_alpha),
-                    }),
-                    clip,
-                });
-            }
-            if let Some(tokens) = self.visual.resolved
-                && let Some(border) = material.and_then(|m| m.border)
-                && tokens.surface_border_width > 0
-            {
-                let border_w = f32::from(tokens.surface_border_width);
-                let thickness = border_w.min(width / 2.0).min(height / 2.0);
-                if thickness > 0.0 {
-                    push_edge_bars(&mut items, node_rect, thickness, border, node_alpha, clip);
-                }
-            }
-            if let Some(tokens) = self.visual.resolved
-                && self.visual.color_roles.get(&node) == Some(&ColorRole::Elevated)
-                && tokens.surface_border_width > 0
-            {
-                let border = f32::from(tokens.surface_border_width);
-                let thickness = border.min(width / 2.0).min(height / 2.0);
-                if thickness > 0.0 {
-                    push_edge_bars(
-                        &mut items,
-                        node_rect,
-                        thickness,
-                        tokens.get(ColorRole::Border),
-                        node_alpha,
-                        clip,
+                    let mut built = GeometryIndex::default();
+                    built.rebuild(
+                        &self.scene.tree,
+                        overlay.node,
+                        &self.scene.styles,
+                        &self.cache,
+                        &self.motion.scroll,
+                        &self.motion.fades,
                     );
-                }
-            }
-            if focus == Some(node)
-                && width > 0.0
-                && height > 0.0
-                && self
-                    .ax
-                    .role(node)
-                    .map(|r| r.is_interactive())
-                    .unwrap_or(false)
-            {
-                let ring = self.visual.focus_ring_color_for(&self.scene.tree, node);
-                push_focus_ring(
-                    &mut items,
-                    node_rect,
-                    self.visual.focus_ring_spec,
-                    ring,
-                    node_alpha,
-                    clip,
-                );
-            }
-            if let Some(paths) = glyph_paths {
-                let rgba = self.visual.ink_color(node);
-                if rgba[3] > 0 {
-                    for path in paths {
-                        items.push(SceneItem::Path {
-                            path: path.clone(),
-                            rgba: with_alpha(rgba, node_alpha),
-                            clip,
-                        });
+                    o_temp = built;
+                    &o_temp
+                };
+                for &node in o_geom.paint_order() {
+                    if !subtree_set.contains(&node) {
+                        continue;
                     }
+                    let Some(entry) = o_geom.get(node) else {
+                        continue;
+                    };
+                    // 顶层浮层不受主树父级 clip_rect 裁切(ADR-021)。
+                    self.record_node_items(node, entry, None, focus, &mut items);
                 }
-            }
-            if let Some(rects) = self.editor.selection_rects.get(&node) {
-                for rect in rects {
-                    items.push(SceneItem::Rect {
-                        rect: *rect,
-                        rgba: self.visual.selection_color,
-                        clip,
-                    });
-                }
-            }
-            if let Some(rect) = self.editor.caret_rects.get(&node) {
-                items.push(SceneItem::Rect {
-                    rect: *rect,
-                    rgba: self.visual.caret_color,
-                    clip,
-                });
             }
         }
         Ok(RecordedSceneFrame {
             frame_index: self.frame,
             items,
         })
+    }
+
+    fn record_node_items(
+        &self,
+        node: NodeId,
+        entry: &crate::geometry::GeometryEntry,
+        clip: Option<Rect>,
+        focus: Option<NodeId>,
+        items: &mut Vec<SceneItem>,
+    ) {
+        let node_rect = entry.world_rect;
+        let width = node_rect.width;
+        let height = node_rect.height;
+        let node_alpha = entry.node_alpha;
+        let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
+        let glyph_paths = self.editor.glyphs.get(&node);
+        let material = self.visual.surface_materials.get(&node);
+        let node_radii = self.visual.corner_radii.get(&node).copied();
+        let node_border = self.visual.borders.get(&node).copied();
+        let node_shadow = self.visual.shadows.get(&node).copied();
+        let custom_items = self.visual.custom_paint.get(&node);
+        if width > 0.0
+            && height > 0.0
+            && let Some(shadow) = node_shadow
+            && shadow.color[3] > 0
+        {
+            items.push(SceneItem::BoxShadow {
+                rect: node_rect,
+                radii: node_radii.unwrap_or([0.0; 4]),
+                color: with_alpha(shadow.color, node_alpha),
+                blur: shadow.blur,
+                spread: shadow.spread,
+                offset: shadow.offset,
+                clip,
+            });
+        }
+        if let Some(custom) = custom_items {
+            for item in custom {
+                items.push(translate_scene_item(item, node_rect.x, node_rect.y, clip));
+            }
+        } else if glyph_paths.is_none()
+            && width > 0.0
+            && height > 0.0
+            && let Some(rgba) = material
+                .map(|m| m.color)
+                .or_else(|| self.visual.node_color(node))
+            && (rgba[3] > 0 || node_border.is_some())
+        {
+            let has_radius = node_radii.is_some_and(|r| r.iter().any(|&v| v > 0.0));
+            if has_radius || node_border.is_some() {
+                items.push(SceneItem::RoundedRect {
+                    rect: node_rect,
+                    radii: node_radii.unwrap_or([0.0; 4]),
+                    fill: Paint::Solid(with_alpha(rgba, fill_alpha)),
+                    border: node_border.map(|s| Stroke {
+                        width: s.width,
+                        color: with_alpha(s.color, node_alpha),
+                    }),
+                    clip,
+                });
+            } else {
+                items.push(SceneItem::Rect {
+                    rect: node_rect,
+                    rgba: with_alpha(rgba, fill_alpha),
+                    clip,
+                });
+            }
+        } else if glyph_paths.is_none()
+            && width > 0.0
+            && height > 0.0
+            && let Some(border) = node_border
+            && border.width > 0.0
+            && border.color[3] > 0
+        {
+            items.push(SceneItem::RoundedRect {
+                rect: node_rect,
+                radii: node_radii.unwrap_or([0.0; 4]),
+                fill: Paint::Solid([0, 0, 0, 0]),
+                border: Some(Stroke {
+                    width: border.width,
+                    color: with_alpha(border.color, node_alpha),
+                }),
+                clip,
+            });
+        }
+        if let Some(tokens) = self.visual.resolved
+            && let Some(border) = material.and_then(|m| m.border)
+            && tokens.surface_border_width > 0
+        {
+            let border_w = f32::from(tokens.surface_border_width);
+            let thickness = border_w.min(width / 2.0).min(height / 2.0);
+            if thickness > 0.0 {
+                push_edge_bars(items, node_rect, thickness, border, node_alpha, clip);
+            }
+        }
+        if let Some(tokens) = self.visual.resolved
+            && self.visual.color_roles.get(&node) == Some(&ColorRole::Elevated)
+            && tokens.surface_border_width > 0
+        {
+            let border = f32::from(tokens.surface_border_width);
+            let thickness = border.min(width / 2.0).min(height / 2.0);
+            if thickness > 0.0 {
+                push_edge_bars(
+                    items,
+                    node_rect,
+                    thickness,
+                    tokens.get(ColorRole::Border),
+                    node_alpha,
+                    clip,
+                );
+            }
+        }
+        if focus == Some(node)
+            && width > 0.0
+            && height > 0.0
+            && self
+                .ax
+                .role(node)
+                .map(|r| r.is_interactive())
+                .unwrap_or(false)
+        {
+            let ring = self.visual.focus_ring_color_for(&self.scene.tree, node);
+            push_focus_ring(
+                items,
+                node_rect,
+                self.visual.focus_ring_spec,
+                ring,
+                node_alpha,
+                clip,
+            );
+        }
+        if let Some(paths) = glyph_paths {
+            let rgba = self.visual.ink_color(node);
+            if rgba[3] > 0 {
+                for path in paths {
+                    items.push(SceneItem::Path {
+                        path: path.clone(),
+                        rgba: with_alpha(rgba, node_alpha),
+                        clip,
+                    });
+                }
+            }
+        }
+        if let Some(rects) = self.editor.selection_rects.get(&node) {
+            for rect in rects {
+                items.push(SceneItem::Rect {
+                    rect: *rect,
+                    rgba: self.visual.selection_color,
+                    clip,
+                });
+            }
+        }
+        if let Some(rect) = self.editor.caret_rects.get(&node) {
+            items.push(SceneItem::Rect {
+                rect: *rect,
+                rgba: self.visual.caret_color,
+                clip,
+            });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2711,7 +2943,12 @@ impl FrameEngine {
         stamps[0] = (self.telemetry_clock)();
 
         // P0:输入派发(使用当前 GeometryIndex 逆绘制序命中;Wheel 单次命中)。
+        let drag_threshold = match self.visual.adaptive_env.primary_pointer {
+            PointerPrecision::Coarse => 8.0,
+            PointerPrecision::Fine | PointerPrecision::None => 4.0,
+        };
         for input in inputs {
+            let mut released_drag: Option<DragSession> = None;
             let (hit_target, dispatch_target) = match input.event_type {
                 EventType::PointerDown
                 | EventType::PointerUp
@@ -2721,16 +2958,52 @@ impl FrameEngine {
                     let hit = self.hit_test_scrolled(root, input.at)?;
                     match input.event_type {
                         EventType::PointerDown => {
+                            if let Some(top) = self.overlay_stack.last().copied()
+                                && (top.dismiss_on_outside || top.modal_scrim)
+                            {
+                                let inside_top = hit.is_some_and(|h| {
+                                    self.scene
+                                        .collect_subtree(top.node)
+                                        .is_ok_and(|sub| sub.contains(&h))
+                                });
+                                if !inside_top {
+                                    if top.dismiss_on_outside {
+                                        let _ = self.pop_overlay();
+                                    }
+                                    self.input.captured_target = None;
+                                    self.input.drag_state = None;
+                                    continue;
+                                }
+                            }
                             self.input.captured_target = hit;
+                            self.input.drag_state = hit
+                                .map(|target| DragSession::new(target, input.at, drag_threshold));
                             let target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
                             (hit, target)
                         }
+                        EventType::PointerMove => {
+                            if let Some(mut session) = self.input.drag_state {
+                                session.update(input.at);
+                                self.input.drag_state = Some(session);
+                                (Some(session.target), session.target)
+                            } else {
+                                let target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
+                                (hit, target)
+                            }
+                        }
                         EventType::PointerUp => {
-                            let Some(target) = hit else {
-                                self.input.captured_target = None;
-                                continue;
-                            };
-                            (Some(target), target)
+                            released_drag = self.input.take_drag();
+                            if let Some(drag) = released_drag
+                                && drag.active
+                            {
+                                (hit, drag.target)
+                            } else {
+                                let Some(target) = hit else {
+                                    self.input.captured_target = None;
+                                    continue;
+                                };
+                                (Some(target), target)
+                            }
                         }
                         _ => {
                             let target = hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root));
@@ -2749,11 +3022,13 @@ impl FrameEngine {
                 input.source,
                 dispatch_target,
             )?;
-            // PointerUp 仅当命中目标与 PointerDown 捕获目标一致时才合成 Click(SPEC-02-R2.5)。
+            // PointerUp 仅当未发生越阈值拖拽且命中目标与捕获目标一致时合成 Click(SPEC-02-R2.5, ADR-021)。
             if input.event_type == EventType::PointerUp {
                 let captured = self.input.captured_target.take();
+                let was_dragging = released_drag.is_some_and(|d| d.active);
                 if let Some(hit) = hit_target
                     && captured == Some(hit)
+                    && !was_dragging
                 {
                     self.bus
                         .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
@@ -2769,7 +3044,14 @@ impl FrameEngine {
                     Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
                         self.apply_key_action(root, input)?;
                     }
-                    Some(k @ (Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End)) => {
+                    Some(
+                        k @ (Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Home
+                        | Key::End
+                        | Key::Backspace
+                        | Key::Delete),
+                    ) => {
                         self.apply_text_key_to_focus(k, input.shift);
                     }
                     _ => {}

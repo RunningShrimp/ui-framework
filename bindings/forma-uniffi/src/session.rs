@@ -696,6 +696,8 @@ fn parse_key(raw: &str) -> Result<Key, FormaFfiError> {
         "arrowright" | "right" => Ok(Key::ArrowRight),
         "home" => Ok(Key::Home),
         "end" => Ok(Key::End),
+        "backspace" => Ok(Key::Backspace),
+        "delete" | "del" => Ok(Key::Delete),
         _ => Err(FormaFfiError::InvalidInput {
             message: format!("unsupported key name: `{raw}`"),
         }),
@@ -724,6 +726,16 @@ fn parse_role(raw: Option<&str>, default: Role) -> Result<Role, FormaFfiError> {
         "listitem" | "list_item" => Ok(Role::ListItem),
         "navigation" | "nav" => Ok(Role::Navigation),
         "generic" | "view" => Ok(Role::Generic),
+        "progressbar" | "progress_bar" => Ok(Role::ProgressBar),
+        "alert" => Ok(Role::Alert),
+        "menu" => Ok(Role::Menu),
+        "menuitem" | "menu_item" => Ok(Role::MenuItem),
+        "tree" => Ok(Role::Tree),
+        "grid" => Ok(Role::Grid),
+        "combobox" | "combo_box" => Ok(Role::ComboBox),
+        "tooltip" => Ok(Role::Tooltip),
+        "tablist" | "tab_list" => Ok(Role::TabList),
+        "status" => Ok(Role::Status),
         _ => Err(FormaFfiError::InvalidInput {
             message: format!("unsupported role name: `{name}`"),
         }),
@@ -749,6 +761,16 @@ const fn role_name(role: Role) -> &'static str {
         Role::ListItem => "list_item",
         Role::Navigation => "navigation",
         Role::Generic => "generic",
+        Role::ProgressBar => "progress_bar",
+        Role::Alert => "alert",
+        Role::Menu => "menu",
+        Role::MenuItem => "menu_item",
+        Role::Tree => "tree",
+        Role::Grid => "grid",
+        Role::ComboBox => "combobox",
+        Role::Tooltip => "tooltip",
+        Role::TabList => "tab_list",
+        Role::Status => "status",
     }
 }
 

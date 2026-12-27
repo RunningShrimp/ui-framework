@@ -7,8 +7,12 @@
 
 pub mod addons;
 pub mod catalog;
+pub mod kits;
 pub mod knobs;
 pub mod preview;
+mod preview_wave8b;
+mod preview_wave8c;
+mod preview_wave8d;
 pub mod router;
 pub mod ui;
 

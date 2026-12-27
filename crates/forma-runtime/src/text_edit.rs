@@ -27,6 +27,7 @@ pub(crate) struct EditSnapshot {
 pub(crate) enum EditKind {
     Insert,
     Backspace,
+    Delete,
 }
 
 /// 输入法组合态(文本 M8.4):预编辑文本内联进内容,提交时整体替换并只记一个撤销步。
@@ -82,32 +83,6 @@ pub(crate) fn migrate_spans(
         }
     }
     out
-}
-
-/// 前一个 UTF-8 字符边界(光标左移/退格用)。
-pub(crate) fn previous_char_boundary(text: &str, index: usize) -> usize {
-    let mut cursor = index.min(text.len());
-    if cursor == 0 {
-        return 0;
-    }
-    cursor -= 1;
-    while !text.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    cursor
-}
-
-/// 后一个 UTF-8 字符边界(光标右移用)。
-pub(crate) fn next_char_boundary(text: &str, index: usize) -> usize {
-    let mut cursor = index.min(text.len());
-    if cursor >= text.len() {
-        return text.len();
-    }
-    cursor += 1;
-    while cursor < text.len() && !text.is_char_boundary(cursor) {
-        cursor += 1;
-    }
-    cursor
 }
 
 /// 文本编辑与字形缓存服务。
@@ -206,14 +181,19 @@ impl TextEditorService {
         self.caret.remove(&node);
     }
 
-    /// 处理文本编辑按键:方向键左右/Home/End,`shift` 时扩展选区。
+    /// 处理文本编辑按键:方向键左右/Home/End/Backspace/Delete,`shift` 时扩展选区。
     pub(crate) fn apply_text_key(
         &mut self,
-        scene: &SceneGraph,
+        scene: &mut SceneGraph,
         node: NodeId,
         key: Key,
         shift: bool,
     ) -> bool {
+        match key {
+            Key::Backspace => return self.backspace(scene, node),
+            Key::Delete => return self.delete_forward(scene, node),
+            _ => {}
+        }
         let Some(leaf) = scene.leaf_texts.get(&node) else {
             return false;
         };
@@ -221,8 +201,8 @@ impl TextEditorService {
         let len = text.len();
         let current = self.caret.get(&node).copied().unwrap_or(0).min(len);
         let next = match key {
-            Key::ArrowLeft => previous_char_boundary(text, current),
-            Key::ArrowRight => next_char_boundary(text, current),
+            Key::ArrowLeft => forma_text::editing::prev_grapheme_boundary(text, current),
+            Key::ArrowRight => forma_text::editing::next_grapheme_boundary(text, current),
             Key::Home => 0,
             Key::End => len,
             _ => return false,
@@ -330,7 +310,7 @@ impl TextEditorService {
         true
     }
 
-    /// 退格:删除选区或光标前一个字符。
+    /// 退格:删除选区或光标前一个 UAX #29 字素簇(ADR-021)。
     pub(crate) fn backspace(&mut self, scene: &mut SceneGraph, node: NodeId) -> bool {
         let Some(leaf) = scene.leaf_texts.get(&node) else {
             return false;
@@ -354,7 +334,10 @@ impl TextEditorService {
         self.text_redo.remove(&node);
         let (start, end) = match self.selection.get(&node).copied() {
             Some((s, e)) => (s.min(content.len()), e.min(content.len())),
-            None => (previous_char_boundary(&content, caret), caret),
+            None => (
+                forma_text::editing::prev_grapheme_boundary(&content, caret),
+                caret,
+            ),
         };
         let (start, end) = if start <= end {
             (start, end)
@@ -372,6 +355,59 @@ impl TextEditorService {
         self.text_edit_anchor.insert(node, start);
         self.selection.remove(&node);
         self.last_edit.insert(node, (EditKind::Backspace, start));
+        scene.mark_layout_node_dirty(node);
+        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        true
+    }
+
+    /// 前向删除:删除选区或光标后一个 UAX #29 字素簇(ADR-021)。
+    pub(crate) fn delete_forward(&mut self, scene: &mut SceneGraph, node: NodeId) -> bool {
+        let Some(leaf) = scene.leaf_texts.get(&node) else {
+            return false;
+        };
+        let content = leaf.content.clone();
+        if content.is_empty() {
+            return false;
+        }
+        let caret = self
+            .caret
+            .get(&node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        let (start, end) = match self.selection.get(&node).copied() {
+            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
+            None => {
+                let next = forma_text::editing::next_grapheme_boundary(&content, caret);
+                if next == caret {
+                    return false;
+                }
+                (caret, next)
+            }
+        };
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        self.composition.remove(&node);
+        let merged = !self.selection.contains_key(&node)
+            && self.last_edit.get(&node) == Some(&(EditKind::Delete, caret));
+        if !merged {
+            self.push_edit_snapshot(scene, node, &content, caret);
+        }
+        self.text_redo.remove(&node);
+        let mut updated = String::with_capacity(content.len());
+        updated.push_str(&content[..start]);
+        updated.push_str(&content[end..]);
+        if let Some(leaf) = scene.leaf_texts.get_mut(&node) {
+            leaf.spans = migrate_spans(&leaf.spans, start, end - start, 0);
+            leaf.content = updated;
+        }
+        self.caret.insert(node, start);
+        self.text_edit_anchor.insert(node, start);
+        self.selection.remove(&node);
+        self.last_edit.insert(node, (EditKind::Delete, start));
         scene.mark_layout_node_dirty(node);
         let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true

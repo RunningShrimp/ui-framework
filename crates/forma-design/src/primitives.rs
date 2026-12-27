@@ -103,7 +103,7 @@ pub enum FocusPolicy {
     NotFocusable,
 }
 
-/// 十五个语义原语种类(§3.2;`Surface` 携带角色参数)。
+/// 十六个语义原语种类(§3.2;`Surface` 携带角色参数)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 pub enum PrimitiveKind {
     /// 应用顶级结构容器。
@@ -183,7 +183,7 @@ impl PrimitiveKind {
         }
     }
 
-    /// 内核 AX 角色(14 变体闭集;原语语义到无障碍语义的固定投影)。
+    /// 内核 AX 角色(27 变体闭集,ADR-021;原语语义到无障碍语义的固定投影)。
     pub fn ax_role(self) -> Role {
         match self {
             PrimitiveKind::ActionTrigger

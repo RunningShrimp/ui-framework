@@ -29,11 +29,61 @@ pub(crate) fn expand_hit_slop(rect: Rect, min_hit_px: f32) -> Rect {
     }
 }
 
+/// 连续指针拖拽捕获会话(ADR-021:G4 拖拽捕获)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct DragSession {
+    /// 被捕获的目标节点。
+    pub(crate) target: NodeId,
+    /// 按下时的世界坐标。
+    pub(crate) start: Point<f32>,
+    /// 最近一次移动的世界坐标。
+    pub(crate) last: Point<f32>,
+    /// 是否已越过拖拽阈值进入活跃拖拽态。
+    pub(crate) active: bool,
+    /// 拖拽激活阈值(dp: `Fine = 4.0` / `Coarse = 8.0`)。
+    pub(crate) threshold_dp: f32,
+}
+
+impl DragSession {
+    /// 根据主指针精度新建拖拽会话。
+    pub(crate) fn new(target: NodeId, start: Point<f32>, threshold_dp: f32) -> Self {
+        Self {
+            target,
+            start,
+            last: start,
+            active: false,
+            threshold_dp,
+        }
+    }
+
+    /// 更新当前指针坐标并在越过阈值后标记 `active = true`。
+    pub(crate) fn update(&mut self, point: Point<f32>) {
+        self.last = point;
+        if !self.active {
+            let dx = point.x - self.start.x;
+            let dy = point.y - self.start.y;
+            if (dx * dx + dy * dy).sqrt() >= self.threshold_dp {
+                self.active = true;
+            }
+        }
+    }
+
+    /// 相对于按下点的累计位移。
+    pub(crate) fn delta(&self) -> Point<f32> {
+        Point {
+            x: self.last.x - self.start.x,
+            y: self.last.y - self.start.y,
+        }
+    }
+}
+
 /// 输入路由器状态。
 #[derive(Default)]
 pub(crate) struct InputRouter {
     /// 最近一次 `PointerDown` 捕获的目标(用于 `PointerUp` 合成 `Click`)。
     pub(crate) captured_target: Option<NodeId>,
+    /// 当前活跃或待激活的指针拖拽会话(ADR-021)。
+    pub(crate) drag_state: Option<DragSession>,
 }
 
 impl InputRouter {
@@ -41,11 +91,19 @@ impl InputRouter {
         Self::default()
     }
 
-    /// 如果捕获目标落于已卸载子树中,清除捕获态。
+    /// 如果捕获目标或拖拽目标落于已卸载子树中,清除捕获与拖拽态。
     pub(crate) fn clear_if_captured(&mut self, node: NodeId) {
         if self.captured_target == Some(node) {
             self.captured_target = None;
         }
+        if self.drag_state.is_some_and(|d| d.target == node) {
+            self.drag_state = None;
+        }
+    }
+
+    /// 结束当前捕获与拖拽会话并返回旧会话。
+    pub(crate) fn take_drag(&mut self) -> Option<DragSession> {
+        self.drag_state.take()
     }
 
     /// 按绘制逆序(`paint_order` 降序)执行世界坐标命中测试(SPEC-02-AC3/AC4)。

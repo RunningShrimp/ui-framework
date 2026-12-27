@@ -58,7 +58,7 @@ pub trait UseCaseCatalog {
     }
 }
 
-/// Built-in catalog of 12 interactive stories spanning Forma-Rust and Forma-TS.
+/// Built-in catalog of 25 interactive stories spanning Forma-Rust and Forma-TS.
 #[derive(Clone, Debug)]
 pub struct DefaultCatalog {
     entries: Vec<UseCaseEntry>,
@@ -71,7 +71,7 @@ impl Default for DefaultCatalog {
 }
 
 impl DefaultCatalog {
-    /// Construct the default 12-story catalog.
+    /// Construct the default 25-story catalog.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -538,6 +538,509 @@ globalThis.__wb_toggle = () => {
                         KnobSpec::new("show_anatomy", "Show Anatomy", KnobValue::Bool(true)),
                         KnobSpec::new("show_dtcg", "Show DTCG Summary", KnobValue::Bool(true)),
                     ],
+                },
+                UseCaseEntry {
+                    id: String::from("enterprise-bi-dashboard"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("EnterpriseBI"),
+                    case_name: String::from("Enterprise BI Dashboard"),
+                    tags: vec![
+                        String::from("admin"),
+                        String::from("bi"),
+                        String::from("table"),
+                        String::from("pagination"),
+                        String::from("breadcrumb"),
+                        String::from("skeleton"),
+                        String::from("empty"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "Breadcrumb::new(\"BI Path\", [\"Home\", \"Analytics\", \"Enterprise\"])\nStatCard::new(\"MRR\", \"$128.4K\", \"+12.4%\", BadgeTone::Success)\nDataTable::new(...).virtual_window(&win).selectable(&selected).sticky_header(true)\nPagination::from_state(\"Accounts\", &pg)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "view_mode",
+                            "View Mode",
+                            KnobValue::Enum {
+                                index: 0,
+                                options: vec![
+                                    String::from("Table"),
+                                    String::from("Empty"),
+                                    String::from("Skeleton"),
+                                ],
+                            },
+                        ),
+                        KnobSpec::new(
+                            "page",
+                            "Page",
+                            KnobValue::Slider {
+                                value: 1.0,
+                                min: 1.0,
+                                max: 12.0,
+                                step: 1.0,
+                            },
+                        ),
+                        KnobSpec::new("show_filters", "Show Filters", KnobValue::Bool(true)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("ecommerce-checkout-form"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("CheckoutForm"),
+                    case_name: String::from("E-commerce Checkout Form"),
+                    tags: vec![
+                        String::from("checkout"),
+                        String::from("form"),
+                        String::from("otp"),
+                        String::from("rating"),
+                        String::from("price"),
+                        String::from("destructive"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "CheckoutStepper::new(step)\nRadioCardGroup::new(\"Shipping Method\", options, plan)\nFormField::new(\"Billing Email\", input).required(true).error(err)\nButton::new(\"Confirm Order / Pay\").destructive()",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "step",
+                            "Checkout Step",
+                            KnobValue::Enum {
+                                index: 2,
+                                options: vec![
+                                    String::from("Cart"),
+                                    String::from("Shipping"),
+                                    String::from("Payment"),
+                                    String::from("Confirm"),
+                                ],
+                            },
+                        ),
+                        KnobSpec::new(
+                            "shipping_plan",
+                            "Shipping Plan",
+                            KnobValue::Enum {
+                                index: 0,
+                                options: vec![String::from("Standard"), String::from("Express")],
+                            },
+                        ),
+                        KnobSpec::new("invalid_email", "Invalid Email", KnobValue::Bool(false)),
+                        KnobSpec::new(
+                            "quantity",
+                            "Quantity",
+                            KnobValue::Slider {
+                                value: 2.0,
+                                min: 1.0,
+                                max: 20.0,
+                                step: 1.0,
+                            },
+                        ),
+                        KnobSpec::new("otp", "OTP Code", KnobValue::String(String::from("4821"))),
+                        KnobSpec::new(
+                            "rating",
+                            "Seller Rating",
+                            KnobValue::Slider {
+                                value: 4.0,
+                                min: 1.0,
+                                max: 5.0,
+                                step: 1.0,
+                            },
+                        ),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("system-settings-center"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("SettingsCenter"),
+                    case_name: String::from("System Settings Center"),
+                    tags: vec![
+                        String::from("settings"),
+                        String::from("combobox"),
+                        String::from("datepicker"),
+                        String::from("shortcut"),
+                        String::from("upload"),
+                        String::from("wizard"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "SettingsSection::new(\"Workspace Preferences\")\n  .push(SettingsRow::new(\"Region\", \"Primary cluster\", Combobox::from_state(...)))\nDatePicker::new(\"Maintenance Window\", 2026, 12, &dr)\nWizard::new(\"Onboarding\", [\"Profile\", \"Security\", \"Ready\"], step)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new("combo_open", "Combobox Open", KnobValue::Bool(false)),
+                        KnobSpec::new(
+                            "recording_shortcut",
+                            "Recording Shortcut",
+                            KnobValue::Bool(false),
+                        ),
+                        KnobSpec::new(
+                            "wizard_step",
+                            "Wizard Step",
+                            KnobValue::Enum {
+                                index: 1,
+                                options: vec![
+                                    String::from("Profile"),
+                                    String::from("Security"),
+                                    String::from("Ready"),
+                                ],
+                            },
+                        ),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("overlays-and-toasts"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("OverlaysToasts"),
+                    case_name: String::from("Overlays & Toasts"),
+                    tags: vec![
+                        String::from("tooltip"),
+                        String::from("popover"),
+                        String::from("drawer"),
+                        String::from("sheet"),
+                        String::from("toast"),
+                        String::from("overlay"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "Tooltip::new(\"API Token\", \"Rotated automatically every 30 days\")\nConfirmPopover::new(\"Revoke Key\", ...).destructive(true)\nDrawer::new(\"Inspector Drawer\", \"Record Details\")\nBottomSheet::new(\"Filter Sheet\", \"Mobile Filters\")\nToastStack::from_queue(\"Active Toasts\", &queue)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new("show_tooltip", "Show Tooltip", KnobValue::Bool(true)),
+                        KnobSpec::new("show_confirm", "Show Confirm", KnobValue::Bool(true)),
+                        KnobSpec::new("show_drawer", "Show Drawer", KnobValue::Bool(false)),
+                        KnobSpec::new("show_sheet", "Show Sheet", KnobValue::Bool(false)),
+                        KnobSpec::new("show_toasts", "Show Toasts", KnobValue::Bool(true)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("ai-agent-workspace"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("AiAgentWorkspace"),
+                    case_name: String::from("AI Agent Workspace"),
+                    tags: vec![
+                        String::from("ai"),
+                        String::from("agent"),
+                        String::from("chat"),
+                        String::from("hitl"),
+                        String::from("toolcall"),
+                        String::from("artifact"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "ChatMessageBubble::new(ChatRole::Assistant, \"...\").streaming(streaming)\nThinkingDisclosure::new(\"Reasoning Trace\", ..., 184, 312, show_thinking)\nToolCallCard::new(\"forma_arch_lint\", ToolStatus::Succeeded, ...)\nHitlApprovalCard::new(req_id, \"apply_schema_migration\", RiskTier::Destructive, ...)\nPromptComposer::new(\"Agent Prompt\", draft).generating(streaming)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new("show_thinking", "Show Thinking", KnobValue::Bool(true)),
+                        KnobSpec::new("streaming", "Streaming", KnobValue::Bool(false)),
+                        KnobSpec::new("approved", "HITL Approved", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("ide-devtools-studio"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("IdeDevToolsStudio"),
+                    case_name: String::from("IDE DevTools Studio"),
+                    tags: vec![
+                        String::from("ide"),
+                        String::from("devtools"),
+                        String::from("menubar"),
+                        String::from("toolbar"),
+                        String::from("splitpane"),
+                        String::from("codeview"),
+                        String::from("palette"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "MenuBar::new(\"IDE Menu\", [\"File\", \"Edit\", \"View\", \"Run\"])\nToolBar::new(\"IDE Toolbar\").group(...)\nSplitPane::new(\"IdeSplit\", ..., editor, inspector).ratio(ratio)\nCodeView::new(\"Code Editor\", code).line_numbers(true).language(SyntaxLang::Rust)\nCommandPalette::new(\"IDE Command Palette\", \"\", items)\nStatusBar::new(\"IDE Status Bar\")",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "split_ratio",
+                            "Split Ratio",
+                            KnobValue::Slider {
+                                value: 0.58,
+                                min: 0.1,
+                                max: 0.9,
+                                step: 0.05,
+                            },
+                        ),
+                        KnobSpec::new(
+                            "active_tab",
+                            "Active Tab",
+                            KnobValue::Enum {
+                                index: 0,
+                                options: vec![
+                                    String::from("main.rs"),
+                                    String::from("lib.rs"),
+                                    String::from("Cargo.toml"),
+                                ],
+                            },
+                        ),
+                        KnobSpec::new("show_palette", "Command Palette", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("kanban-project-board"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("KanbanProjectBoard"),
+                    case_name: String::from("Kanban Project Board"),
+                    tags: vec![
+                        String::from("kanban"),
+                        String::from("board"),
+                        String::from("dnd"),
+                        String::from("comments"),
+                        String::from("presence"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "PresenceAvatarStack::new(\"Active Collaborators\", avatars, 3, 3)\nKanbanBoard::new(\"Wave 8C Board\", columns, &dnd).move_prefix(\"kb:move\")\nCommentThread::new(\"Board Review\", comments).resolved(resolved)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "moved_tasks",
+                            "Moved Tasks",
+                            KnobValue::Slider {
+                                value: 0.0,
+                                min: 0.0,
+                                max: 2.0,
+                                step: 1.0,
+                            },
+                        ),
+                        KnobSpec::new("thread_resolved", "Thread Resolved", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("markdown-collab-doc"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("MarkdownCollabDoc"),
+                    case_name: String::from("Markdown Collab Doc"),
+                    tags: vec![
+                        String::from("markdown"),
+                        String::from("inline-edit"),
+                        String::from("calendar"),
+                        String::from("comments"),
+                        String::from("docs"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "InlineEditableText::new(\"Document Title\", title, editing)\nMarkdownView::new(\"Collab Markdown Doc\", markdown).code_line_numbers(true)\nCalendarView::new(\"Milestone Calendar\", 2026, 12).events(events)\nCommentThread::new(\"Doc Comments\", comments)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new("editing_title", "Editing Title", KnobValue::Bool(false)),
+                        KnobSpec::new(
+                            "selected_day",
+                            "Selected Day",
+                            KnobValue::Slider {
+                                value: 27.0,
+                                min: 1.0,
+                                max: 31.0,
+                                step: 1.0,
+                            },
+                        ),
+                        KnobSpec::new("thread_resolved", "Thread Resolved", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("mobile-social-feed"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("MobileSocialFeed"),
+                    case_name: String::from("Mobile Social Feed"),
+                    tags: vec![
+                        String::from("mobile"),
+                        String::from("social"),
+                        String::from("carousel"),
+                        String::from("swipe"),
+                        String::from("fab"),
+                        String::from("navigation"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "NavigationHeader::new(\"Discover\")\nPullToRefresh::new(\"Feed Refresh\", Carousel::new(...))\nSocialFeedCard::new(\"Lin Wei\", \"@linwei\", \"4m\", ...)\nSwipeActionRow::new(\"Pinned Note\", ListTile::new(...), true)\nFloatingActionButton::new(\"+ Compose\", \"Create new post\")\nBottomNavigationBar::new(\"Primary Navigation\", [...], active_tab)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "active_tab",
+                            "Bottom Tab",
+                            KnobValue::Enum {
+                                index: 0,
+                                options: vec![
+                                    String::from("Home"),
+                                    String::from("Feed"),
+                                    String::from("Inbox"),
+                                    String::from("Profile"),
+                                ],
+                            },
+                        ),
+                        KnobSpec::new("swipe_open", "Swipe Open", KnobValue::Bool(true)),
+                        KnobSpec::new("refreshing", "Refreshing", KnobValue::Bool(true)),
+                        KnobSpec::new("liked", "Liked Post", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("iot-scada-telemetry"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("IotScadaTelemetry"),
+                    case_name: String::from("IoT SCADA Telemetry"),
+                    tags: vec![
+                        String::from("iot"),
+                        String::from("scada"),
+                        String::from("gauge"),
+                        String::from("sparkline"),
+                        String::from("logs"),
+                        String::from("alarm"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "AlarmBanner::new(BadgeTone::Danger, \"ALM-402\", ...)\nGauge::new(\"Core Temp\", temp, 0.0, 120.0)\nRealtimeSparkline::new(\"Edge Load\", &samples, 12)\nLevelMeter::new(\"Signal Level\", 0.78)\nPipelineGraph::new(\"SCADA Topology\", nodes)\nLogViewer::new(\"Telemetry Stream\", logs).min_level(min_level)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new(
+                            "log_level",
+                            "Min Log Level",
+                            KnobValue::Enum {
+                                index: 0,
+                                options: vec![
+                                    String::from("TRACE"),
+                                    String::from("INFO"),
+                                    String::from("WARN"),
+                                    String::from("ERROR"),
+                                ],
+                            },
+                        ),
+                        KnobSpec::new(
+                            "temperature",
+                            "Core Temp (C)",
+                            KnobValue::Slider {
+                                value: 74.0,
+                                min: 20.0,
+                                max: 115.0,
+                                step: 5.0,
+                            },
+                        ),
+                        KnobSpec::new("acknowledged", "ACK Alarm", KnobValue::Bool(false)),
+                        KnobSpec::new("muted", "Mute Siren", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("media-rtc-studio"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Scenarios"),
+                    component: String::from("MediaRtcStudio"),
+                    case_name: String::from("Media RTC Studio"),
+                    tags: vec![
+                        String::from("media"),
+                        String::from("rtc"),
+                        String::from("waveform"),
+                        String::from("seekbar"),
+                        String::from("call"),
+                        String::from("subtitle"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "ParticipantGrid::new(tiles, width)\nSubtitleOverlay::new(\"Ada\", ...)\nWaveformView::new(\"Master Waveform\", &peaks, progress)\nSeekBar::new(\"Session Seek\", current, 180.0, 240.0)\nTransportControls::new(playing, \"1.25x\", false, \"media:tx\")\nCallControlBar::new(muted, true, true, hand_raised, \"media:call\")",
+                    ),
+                    ts_script: None,
+                    knobs: vec![
+                        KnobSpec::new("playing", "Playing", KnobValue::Bool(true)),
+                        KnobSpec::new("muted", "Mic Muted", KnobValue::Bool(false)),
+                        KnobSpec::new(
+                            "progress",
+                            "Playback Progress",
+                            KnobValue::Slider {
+                                value: 0.42,
+                                min: 0.0,
+                                max: 1.0,
+                                step: 0.05,
+                            },
+                        ),
+                        KnobSpec::new("hand_raised", "Hand Raised", KnobValue::Bool(false)),
+                    ],
+                },
+                UseCaseEntry {
+                    id: String::from("vector-charts-gallery"),
+                    folder: String::from("Forma-Rust"),
+                    category: String::from("Charts"),
+                    component: String::from("VectorChartsGallery"),
+                    case_name: String::from("Vector Charts Gallery"),
+                    tags: vec![
+                        String::from("charts"),
+                        String::from("vector"),
+                        String::from("sparkline"),
+                        String::from("bar"),
+                        String::from("line"),
+                        String::from("donut"),
+                        String::from("gauge"),
+                    ],
+                    frontend: FrontendKind::Rust,
+                    source_snippet: String::from(
+                        "Sparkline::new(\"Throughput\", &data)\nBarChart::new(\"Weekly Deploys\", bars)\nLineChart::new(\"Latency Series\", series)\nDonutChart::new(\"LOC Mix\", segments)\nGauge::new(\"Thermal\", 68.0, 0.0, 100.0)\nLevelMeter::new(\"Bus A\", 0.72).vertical(true)\nWaveformView::new(\"Sample Wave\", &peaks, 0.62)",
+                    ),
+                    ts_script: None,
+                    knobs: vec![],
+                },
+                UseCaseEntry {
+                    id: String::from("ts-agent-approval"),
+                    folder: String::from("Forma-TS"),
+                    category: String::from("AI-Native"),
+                    component: String::from("AgentApprovalCard"),
+                    case_name: String::from("TS Agent Approval"),
+                    tags: vec![
+                        String::from("ts"),
+                        String::from("quickjs"),
+                        String::from("agent"),
+                        String::from("hitl"),
+                        String::from("approval"),
+                    ],
+                    frontend: FrontendKind::TypeScript,
+                    source_snippet: String::from(
+                        "const app = FormaTS.defineView({\n  state: () => ({ approvals: 0, risk: \"Destructive\" }),\n  render: (vm) => FormaTS.h(\"view\", { padding: 20, gap: 10 },\n    FormaTS.h(\"text\", { role: \"title\", text: \"Agent Approval Status\" }),\n    FormaTS.h(\"text\", { role: \"body\", text: \"Tier: \" + vm.state.risk.get() }),\n    FormaTS.h(\"button\", { label: \"Human Confirm (\" + vm.state.approvals.get() + \")\" })\n  )\n});",
+                    ),
+                    #[cfg(feature = "ts")]
+                    ts_script: Some(String::from(
+                        r#"
+globalThis.__wb_risk = "Destructive";
+globalThis.__wb_app = FormaTS.defineView({
+  state: () => ({ approvals: 0 }),
+  render: (vm) => FormaTS.h(
+    "view",
+    { width: 460, height: 320, padding: 20, gap: 12, direction: "column", background: 0 },
+    FormaTS.h("text", { role: "title", text: "TS Agent Approval" }),
+    FormaTS.h("text", { role: "body", text: "risk=" + globalThis.__wb_risk + " approvals=" + vm.state.approvals.get(), name: "risk=" + globalThis.__wb_risk + " approvals=" + vm.state.approvals.get() }),
+    FormaTS.h("button", { label: "Approve (" + vm.state.approvals.get() + ")", name: "Approve request " + vm.state.approvals.get() })
+  ),
+});
+if (globalThis.__wb_app.mount() < 0) throw new Error(forma.lastError());
+globalThis.__wb_approve = () => {
+  const next = globalThis.__wb_app.state.approvals.get() + 1;
+  globalThis.__wb_app.state.approvals.set(next);
+  return next;
+};
+"#,
+                    )),
+                    #[cfg(not(feature = "ts"))]
+                    ts_script: None,
+                    knobs: vec![KnobSpec::new(
+                        "risk_tier",
+                        "Risk Tier",
+                        KnobValue::String(String::from("Destructive")),
+                    )],
                 },
             ],
         }

@@ -20,7 +20,9 @@ pub use forma_kernel::{ColorScheme, DesignLanguagePack, FocusKind, SurfaceRole};
 
 use crate::motion::MotionPhysicsTable;
 use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
-use crate::resolution::{enforce_level3, material_tier, tokens_to_resolved};
+use crate::resolution::{
+    enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
+};
 use crate::style::{ControlStyleDelegate, DefaultStyleDelegate, StylePackage};
 
 /// 核心语义色板(RGBA8;与 `forma_kernel::ColorRole` 10 个核心槽位一一对应)。
@@ -501,7 +503,12 @@ impl DesignLanguagePack for PackSpec {
                 enforce_level3(resolved)
             }
             MaterialTier::Solid => {
-                let plain = tokens_to_resolved(&self.tokens_for_scheme(env.color_scheme));
+                let ext = match env.color_scheme {
+                    ColorScheme::Light => &self.light_ext,
+                    ColorScheme::Dark => &self.dark_ext,
+                };
+                let plain =
+                    tokens_to_resolved_with_ext(&self.tokens_for_scheme(env.color_scheme), ext);
                 let mut colors = [[0, 0, 0, 255]; forma_kernel::COLOR_ROLE_COUNT];
                 for role in forma_kernel::ColorRole::ALL {
                     let mut rgba = plain.get(role);
@@ -518,7 +525,11 @@ impl DesignLanguagePack for PackSpec {
                 ResolvedTokenSet::from_colors(colors)
             }
             MaterialTier::Full | MaterialTier::Balanced => {
-                tokens_to_resolved(&self.tokens_for_scheme(env.color_scheme))
+                let ext = match env.color_scheme {
+                    ColorScheme::Light => &self.light_ext,
+                    ColorScheme::Dark => &self.dark_ext,
+                };
+                tokens_to_resolved_with_ext(&self.tokens_for_scheme(env.color_scheme), ext)
             }
         }
     }

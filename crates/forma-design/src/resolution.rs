@@ -10,15 +10,30 @@
 //! 输入承载完整四轴(`crate::environment::resolve`)——两条阶梯产出同一个
 //! [`MaterialTier`],解析函数只吃档位,所以两条路径得到同一份令牌。
 
-use crate::dlp::{DesignLanguagePack, HighContrastPack, Tokens};
+use crate::dlp::{DesignLanguagePack, ExtendedColors, HighContrastPack, Tokens};
 use crate::primitives::MaterialTier;
 use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
 use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet, SurfaceRole};
 
-/// 把令牌表的十个颜色字段投影成内核的解析令牌集(描边宽度为 0)。
+/// 浅色主题默认信息反馈色(ADR-021)。
+const INFO_LIGHT: [u8; 4] = [2, 132, 199, 255];
+/// 深色主题默认信息反馈色(ADR-021)。
+const INFO_DARK: [u8; 4] = [56, 189, 248, 255];
+
+fn is_dark_background(bg: [u8; 4]) -> bool {
+    let luma = 0.2126 * f32::from(bg[0]) + 0.7152 * f32::from(bg[1]) + 0.0722 * f32::from(bg[2]);
+    luma < 128.0
+}
+
+/// 把令牌表与扩展语义色投影成内核的 13 角色解析令牌集(描边宽度为 0,ADR-021)。
 #[must_use]
-pub fn tokens_to_resolved(tokens: &Tokens) -> ResolvedTokenSet {
+pub fn tokens_to_resolved_with_ext(tokens: &Tokens, ext: &ExtendedColors) -> ResolvedTokenSet {
     let c = tokens.colors;
+    let info = if is_dark_background(c.background) {
+        INFO_DARK
+    } else {
+        INFO_LIGHT
+    };
     ResolvedTokenSet::from_colors([
         c.background,
         c.surface,
@@ -30,7 +45,21 @@ pub fn tokens_to_resolved(tokens: &Tokens) -> ResolvedTokenSet {
         c.danger,
         c.border,
         c.focus_ring,
+        ext.success,
+        ext.warning,
+        info,
     ])
+}
+
+/// 把令牌表投影成内核的 13 角色解析令牌集(反馈色按背景极性取 `ExtendedColors` 默认值,描边宽度为 0)。
+#[must_use]
+pub fn tokens_to_resolved(tokens: &Tokens) -> ResolvedTokenSet {
+    let ext = if is_dark_background(tokens.colors.background) {
+        ExtendedColors::dark_default()
+    } else {
+        ExtendedColors::light_default()
+    };
+    tokens_to_resolved_with_ext(tokens, &ext)
 }
 
 /// 内核环境的材质档位(规范 §6.2 轴 4 降级阶梯的 CPU 管线子集):
@@ -332,6 +361,15 @@ mod tests {
         assert_eq!(resolved.get(ColorRole::Danger), c.danger);
         assert_eq!(resolved.get(ColorRole::Border), c.border);
         assert_eq!(resolved.get(ColorRole::FocusRing), c.focus_ring);
+        assert_eq!(
+            resolved.get(ColorRole::Success),
+            ExtendedColors::light_default().success
+        );
+        assert_eq!(
+            resolved.get(ColorRole::Warning),
+            ExtendedColors::light_default().warning
+        );
+        assert_eq!(resolved.get(ColorRole::Info), INFO_LIGHT);
         assert_eq!(resolved.surface_border_width, 0);
     }
 

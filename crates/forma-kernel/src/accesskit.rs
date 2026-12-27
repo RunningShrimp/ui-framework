@@ -63,6 +63,26 @@ pub enum Role {
     Navigation,
     /// 无语义纯容器。
     Generic,
+    /// 进度指示器(ADR-021)。
+    ProgressBar,
+    /// 实时告警或重要提示(ADR-021)。
+    Alert,
+    /// 弹出或下拉菜单容器(ADR-021)。
+    Menu,
+    /// 菜单命令项(ADR-021)。
+    MenuItem,
+    /// 层级树容器(ADR-021)。
+    Tree,
+    /// 二维数据网格/表格容器(ADR-021)。
+    Grid,
+    /// 可输入检索下拉组合框(ADR-021)。
+    ComboBox,
+    /// 悬停或聚焦说明气泡(ADR-021)。
+    Tooltip,
+    /// 页签列表容器(ADR-021)。
+    TabList,
+    /// 非打断式状态条/状态播报区(ADR-021)。
+    Status,
 }
 
 impl Role {
@@ -79,14 +99,28 @@ impl Role {
                 | Role::Link
                 | Role::Slider
                 | Role::Tab
+                | Role::MenuItem
+                | Role::ComboBox
         )
     }
 
-    /// 是否为语义容器角色(`listbox` / `option` / `navigation` / `tab_panel` / `dialog`)。
+    /// 是否为语义容器角色(`listbox` / `option` / `navigation` / `tab_panel` / `dialog` / ADR-021 扩展)。
     pub fn is_semantic_container(self) -> bool {
         matches!(
             self,
-            Role::List | Role::ListItem | Role::Navigation | Role::TabPanel | Role::Dialog
+            Role::List
+                | Role::ListItem
+                | Role::Navigation
+                | Role::TabPanel
+                | Role::Dialog
+                | Role::Menu
+                | Role::Tree
+                | Role::Grid
+                | Role::TabList
+                | Role::Alert
+                | Role::Status
+                | Role::Tooltip
+                | Role::ProgressBar
         )
     }
 }
@@ -117,6 +151,16 @@ impl fmt::Display for Role {
             Role::ListItem => "option",
             Role::Navigation => "navigation",
             Role::Generic => "generic",
+            Role::ProgressBar => "progress_bar",
+            Role::Alert => "alert",
+            Role::Menu => "menu",
+            Role::MenuItem => "menu_item",
+            Role::Tree => "tree",
+            Role::Grid => "grid",
+            Role::ComboBox => "combobox",
+            Role::Tooltip => "tooltip",
+            Role::TabList => "tab_list",
+            Role::Status => "status",
         };
         f.write_str(text)
     }
@@ -145,6 +189,18 @@ impl AxStates {
     pub const READONLY: AxStates = AxStates(1 << 6);
     /// 容器允许多选。
     pub const MULTISELECTABLE: AxStates = AxStates(1 << 7);
+    /// 表单校验未通过(ADR-021)。
+    pub const INVALID: AxStates = AxStates(1 << 8);
+    /// 节点正处于异步处理/加载忙态(ADR-021)。
+    pub const BUSY: AxStates = AxStates(1 << 9);
+    /// 切换按钮处于按下态(ADR-021)。
+    pub const PRESSED: AxStates = AxStates(1 << 10);
+    /// 三态选择控件处于不确定态(ADR-021)。
+    pub const INDETERMINATE: AxStates = AxStates(1 << 11);
+    /// 触发器关联弹层菜单/对话框(ADR-021)。
+    pub const HAS_POPUP: AxStates = AxStates(1 << 12);
+    /// 模态隔离容器(ADR-021)。
+    pub const MODAL: AxStates = AxStates(1 << 13);
 
     /// 组合多个状态位。
     pub const fn union(self, other: AxStates) -> AxStates {
@@ -184,6 +240,12 @@ impl fmt::Display for AxStates {
             (Self::REQUIRED, "required"),
             (Self::READONLY, "readonly"),
             (Self::MULTISELECTABLE, "multiselectable"),
+            (Self::INVALID, "invalid"),
+            (Self::BUSY, "busy"),
+            (Self::PRESSED, "pressed"),
+            (Self::INDETERMINATE, "indeterminate"),
+            (Self::HAS_POPUP, "has_popup"),
+            (Self::MODAL, "modal"),
         ];
         for (bit, label) in named {
             if self.intersects(bit) {

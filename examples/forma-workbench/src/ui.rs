@@ -1638,6 +1638,12 @@ fn build_catalog_sidebar(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h
     tree.expanded = ctx.expanded_groups.clone();
     tree.selected = Some(ctx.preview.active_case().id.clone());
 
+    let scroll_h = (h - 92.0).max(160.0);
+    let scroll_props =
+        forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical)
+            .with_name("Catalog Stories Scroll");
+    let tree_scroll = forma_rust_dsl::view::ScrollView::new(scroll_props, scroll_h).push(tree);
+
     Element::new(Role::Navigation, "Catalog Sidebar")
         .direction(Direction::Column)
         .with_gap(8.0)
@@ -1652,7 +1658,7 @@ fn build_catalog_sidebar(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h
         .clip()
         .push(Text::caption(format!("CATALOG ({})", ctx.catalog.entries().len())).color(pal.muted))
         .push(SearchInput::new("Catalog Search", ctx.search_query).placeholder("Search..."))
-        .push(tree)
+        .push(tree_scroll)
         .into()
 }
 

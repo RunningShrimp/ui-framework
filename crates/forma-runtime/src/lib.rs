@@ -32,7 +32,8 @@ pub use accesskit_decode::{
 };
 pub use bridge::TextBridgeAdapter;
 pub use engine::{
-    EngineInput, FrameEngine, MemoryWatermark, TableCounts, TelemetryClock, TickReport,
+    EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
+    TelemetryClock, TickReport,
 };
 pub use forma_kernel::RenderBackend;
 pub use headless::HeadlessShell;

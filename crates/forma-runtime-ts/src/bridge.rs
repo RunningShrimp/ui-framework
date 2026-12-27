@@ -749,6 +749,9 @@ impl BridgeState {
             ColorRole::Danger => c.danger,
             ColorRole::Border => c.border,
             ColorRole::FocusRing => c.focus_ring,
+            ColorRole::Success | ColorRole::Warning | ColorRole::Info => {
+                forma_design::tokens_to_resolved(&self.tokens).get(role)
+            }
         }
     }
 
@@ -1513,6 +1516,16 @@ fn parse_role(name: &str) -> Option<Role> {
         "ListItem" | "listitem" => Some(Role::ListItem),
         "Navigation" | "navigation" => Some(Role::Navigation),
         "Generic" | "generic" => Some(Role::Generic),
+        "ProgressBar" | "progress_bar" | "progressbar" => Some(Role::ProgressBar),
+        "Alert" | "alert" => Some(Role::Alert),
+        "Menu" | "menu" => Some(Role::Menu),
+        "MenuItem" | "menu_item" | "menuitem" => Some(Role::MenuItem),
+        "Tree" | "tree" => Some(Role::Tree),
+        "Grid" | "grid" => Some(Role::Grid),
+        "ComboBox" | "combobox" | "combo_box" => Some(Role::ComboBox),
+        "Tooltip" | "tooltip" => Some(Role::Tooltip),
+        "TabList" | "tab_list" | "tablist" => Some(Role::TabList),
+        "Status" | "status" => Some(Role::Status),
         _ => None,
     }
 }

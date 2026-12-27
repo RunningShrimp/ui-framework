@@ -43,6 +43,16 @@ pub const fn role_to_aria(role: Role) -> &'static str {
         Role::ListItem => "option",
         Role::Navigation => "navigation",
         Role::Generic => "group",
+        Role::ProgressBar => "progressbar",
+        Role::Alert => "alert",
+        Role::Menu => "menu",
+        Role::MenuItem => "menuitem",
+        Role::Tree => "tree",
+        Role::Grid => "grid",
+        Role::ComboBox => "combobox",
+        Role::Tooltip => "tooltip",
+        Role::TabList => "tablist",
+        Role::Status => "status",
     }
 }
 

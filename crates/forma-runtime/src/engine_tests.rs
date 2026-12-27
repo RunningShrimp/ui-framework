@@ -3552,6 +3552,9 @@ fn hc_tokens() -> ResolvedTokenSet {
         [255, 0, 0, 255],
         [255, 255, 255, 255],
         [0, 255, 255, 255],
+        [0, 255, 0, 255],
+        [255, 165, 0, 255],
+        [0, 180, 255, 255],
     ])
 }
 
@@ -4407,4 +4410,365 @@ fn scroll_by_clamps_and_targets_nearest_nested_container() {
     // Over outer (below inner) scrolls outer and clamps to (60 + 160) - 120 = 100.
     assert!(engine.scroll_by(Point { x: 10.0, y: 80.0 }, 200.0));
     assert_eq!(engine.scroll_offset(outer), 100.0);
+}
+
+fn test_pointer_input(event_type: EventType, x: f32, y: f32) -> EngineInput {
+    EngineInput {
+        event_type,
+        source: InputSource::Human,
+        at: Point { x, y },
+        delta: 0.0,
+        key: None,
+        shift: false,
+    }
+}
+
+fn test_key_input(key: Key, shift: bool) -> EngineInput {
+    EngineInput {
+        event_type: EventType::KeyDown,
+        source: InputSource::Human,
+        at: Point { x: 0.0, y: 0.0 },
+        delta: 0.0,
+        key: Some(key),
+        shift,
+    }
+}
+
+#[test]
+fn overlay_portal_renders_unclipped_blocks_click_through_restores_focus_and_cleans_on_unmount() {
+    use crate::{OverlayEntry, OverlayKind};
+    use forma_kernel::EventPhase;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let clip_parent = engine.create_node();
+    let bg_btn = engine.create_node();
+    let overlay_box = engine.create_node();
+    let modal_btn = engine.create_node();
+
+    engine
+        .insert_child(root, clip_parent, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(root, bg_btn, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(clip_parent, overlay_box, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(overlay_box, modal_btn, InsertPos::Append)
+        .unwrap();
+
+    let style_abs = |x, y, w, h, clip| forma_layout::Style {
+        position: forma_layout::Position::Absolute,
+        inset: forma_layout::Rect {
+            left: forma_layout::LengthPercentageAuto::length(x),
+            top: forma_layout::LengthPercentageAuto::length(y),
+            ..forma_layout::Rect::auto()
+        },
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        overflow: if clip {
+            Point {
+                x: forma_layout::Overflow::Hidden,
+                y: forma_layout::Overflow::Hidden,
+            }
+        } else {
+            Point::default()
+        },
+        ..forma_layout::Style::default()
+    };
+
+    engine
+        .set_style(root, style_abs(0.0, 0.0, 300.0, 200.0, false))
+        .unwrap();
+    engine
+        .set_style(clip_parent, style_abs(0.0, 0.0, 50.0, 50.0, true))
+        .unwrap();
+    engine
+        .set_style(bg_btn, style_abs(100.0, 100.0, 80.0, 40.0, false))
+        .unwrap();
+    engine
+        .set_style(overlay_box, style_abs(80.0, 80.0, 120.0, 80.0, false))
+        .unwrap();
+    engine
+        .set_style(modal_btn, style_abs(10.0, 10.0, 60.0, 30.0, false))
+        .unwrap();
+
+    engine.set_color(bg_btn, [10, 20, 30, 255]);
+    engine.set_color(overlay_box, [240, 240, 240, 255]);
+    engine
+        .register_ax(bg_btn, Role::Button, "背景按钮")
+        .unwrap();
+    engine
+        .register_ax(overlay_box, Role::Dialog, "模态框")
+        .unwrap();
+    engine
+        .register_ax(modal_btn, Role::Button, "弹窗确认")
+        .unwrap();
+
+    let bg_clicks = Rc::new(Cell::new(0u32));
+    let bg_clicks_c = Rc::clone(&bg_clicks);
+    engine
+        .add_listener(
+            bg_btn,
+            EventType::PointerDown,
+            EventPhase::Target,
+            move |_| {
+                bg_clicks_c.set(bg_clicks_c.get() + 1);
+            },
+        )
+        .unwrap();
+
+    engine.set_focus(Some(bg_btn)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    // Push modal overlay with scrim & outside dismiss.
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay_box,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: true,
+        })
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 1);
+    assert_eq!(engine.focus(), Some(modal_btn));
+
+    // Scene renders overlay unclipped after main tree with scrim.
+    let frame = engine.record_scene(root).unwrap();
+    let scrim_alpha = (SCRIM_ALPHA * 255.0).round() as u8;
+    let scrim_idx = frame
+        .items
+        .iter()
+        .position(
+            |item| matches!(item, SceneItem::Rect { rgba, .. } if *rgba == [0, 0, 0, scrim_alpha]),
+        )
+        .expect("modal scrim must be rendered");
+    let overlay_idx = frame
+        .items
+        .iter()
+        .position(|item| matches!(item, SceneItem::Rect { rgba, clip: None, .. } if *rgba == [240, 240, 240, 255]))
+        .expect("overlay must render unclipped");
+    assert!(overlay_idx > scrim_idx);
+
+    // Top-down hit test sees modal_btn inside overlay despite parent clip_parent (50x50).
+    let hit = engine
+        .hit_test_scrolled(root, Point { x: 100.0, y: 100.0 })
+        .unwrap();
+    assert_eq!(hit, Some(modal_btn));
+
+    // Clicking outside dismisses overlay without clicking through to background.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[test_pointer_input(EventType::PointerDown, 250.0, 150.0)],
+        )
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 0);
+    assert_eq!(engine.focus(), Some(bg_btn));
+    assert_eq!(bg_clicks.get(), 0);
+
+    // Esc pops overlay and restores focus.
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay_box,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    assert_eq!(engine.focus(), Some(modal_btn));
+    engine
+        .tick_with_inputs(&graph, root, &[test_key_input(Key::Escape, false)])
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 0);
+    assert_eq!(engine.focus(), Some(bg_btn));
+
+    // Unmounting an overlay subtree cleans up overlay_stack.
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay_box,
+            kind: OverlayKind::Popover,
+            anchor: Some(bg_btn),
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+    assert_eq!(engine.overlay_count(), 1);
+    engine.unmount_subtree(clip_parent).unwrap();
+    assert_eq!(engine.overlay_count(), 0);
+}
+
+#[test]
+fn pointer_drag_capture_locks_move_past_threshold_suppresses_click_and_clears_on_unmount() {
+    use forma_kernel::EventPhase;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let handle = engine.create_node();
+    engine
+        .insert_child(root, handle, InsertPos::Append)
+        .unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(300.0),
+                    height: Dimension::length(200.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            handle,
+            forma_layout::Style {
+                position: forma_layout::Position::Absolute,
+                inset: forma_layout::Rect {
+                    left: forma_layout::LengthPercentageAuto::length(20.0),
+                    top: forma_layout::LengthPercentageAuto::length(20.0),
+                    ..forma_layout::Rect::auto()
+                },
+                size: Size {
+                    width: Dimension::length(30.0),
+                    height: Dimension::length(30.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .register_ax(handle, Role::Slider, "拖动滑块")
+        .unwrap();
+
+    let moves = Rc::new(Cell::new(0u32));
+    let moves_c = Rc::clone(&moves);
+    let clicks = Rc::new(Cell::new(0u32));
+    let clicks_c = Rc::clone(&clicks);
+    engine
+        .add_listener(
+            handle,
+            EventType::PointerMove,
+            EventPhase::Target,
+            move |_| {
+                moves_c.set(moves_c.get() + 1);
+            },
+        )
+        .unwrap();
+    engine
+        .add_listener(handle, EventType::Click, EventPhase::Target, move |_| {
+            clicks_c.set(clicks_c.get() + 1);
+        })
+        .unwrap();
+
+    engine.tick(&graph, root).unwrap();
+
+    // Small move under Fine threshold (4dp) does not activate drag.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                test_pointer_input(EventType::PointerDown, 30.0, 30.0),
+                test_pointer_input(EventType::PointerMove, 32.0, 30.0),
+            ],
+        )
+        .unwrap();
+    assert!(!engine.is_dragging(handle));
+
+    // Move well outside handle bounds activates drag and locks target.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[test_pointer_input(EventType::PointerMove, 130.0, 80.0)],
+        )
+        .unwrap();
+    assert!(engine.is_dragging(handle));
+    assert_eq!(
+        engine.active_drag_delta(),
+        Some((handle, Point { x: 100.0, y: 50.0 }))
+    );
+    assert_eq!(moves.get(), 2);
+
+    // Release after drag does NOT synthesize Click.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[test_pointer_input(EventType::PointerUp, 30.0, 30.0)],
+        )
+        .unwrap();
+    assert!(!engine.is_dragging(handle));
+    assert_eq!(clicks.get(), 0);
+
+    // Unmounting mid-drag clears active drag safely.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                test_pointer_input(EventType::PointerDown, 30.0, 30.0),
+                test_pointer_input(EventType::PointerMove, 90.0, 30.0),
+            ],
+        )
+        .unwrap();
+    assert!(engine.is_dragging(handle));
+    engine.unmount_subtree(handle).unwrap();
+    assert_eq!(engine.active_drag_delta(), None);
+}
+
+#[test]
+fn backspace_and_delete_keys_remove_full_uax29_grapheme_clusters() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append).unwrap();
+    engine.set_leaf_text(text, "a👨‍👩‍👧‍👦🇨🇳b", 14.0, 400, None);
+    engine.register_ax(text, Role::TextInput, "输入").unwrap();
+    engine.set_focus(Some(text)).unwrap();
+    engine.set_text_caret(text, "a👨‍👩‍👧‍👦🇨🇳b".len());
+    engine.tick(&graph, root).unwrap();
+
+    // Backspace removes 'b', then whole flag 🇨🇳, then whole family emoji 👨‍👩‍👧‍👦.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                test_key_input(Key::Backspace, false),
+                test_key_input(Key::Backspace, false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(engine.leaf_text(text).unwrap().content, "a👨‍👩‍👧‍👦");
+
+    // Home then ArrowRight moves past 'a', Delete removes whole family emoji 👨‍👩‍👧‍👦.
+    engine
+        .tick_with_inputs(
+            &graph,
+            root,
+            &[
+                test_key_input(Key::Home, false),
+                test_key_input(Key::ArrowRight, false),
+                test_key_input(Key::Delete, false),
+            ],
+        )
+        .unwrap();
+    assert_eq!(engine.leaf_text(text).unwrap().content, "a");
 }

@@ -62,6 +62,8 @@ fn parse_key(name: &str) -> Option<Key> {
         "ArrowRight" => Key::ArrowRight,
         "Home" => Key::Home,
         "End" => Key::End,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
         _ => return None,
     })
 }
