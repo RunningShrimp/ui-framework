@@ -49,12 +49,12 @@ pub use widgets::{
     DonutSegment, Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar,
     FloatingActionButton, FormField, Gauge, InlineEditableText, LevelMeter, LineChart, LineSeries,
     ListTile, LogEntry, LogLevel, LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry,
-    ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, Popover, ProgressBar,
-    PullToRefresh, RangeSlider, Rating, RealtimeSparkline, ResponsiveGrid, SearchInput, SeekBar,
-    SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider,
-    Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs,
-    TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView,
-    parse_markdown_blocks,
+    ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, ParsedInline, Popover,
+    ProgressBar, PullToRefresh, RangeSlider, Rating, RealtimeSparkline, ResponsiveGrid,
+    SearchInput, SeekBar, SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton,
+    SkeletonShape, Slider, Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow,
+    SyntaxLang, Tabs, TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView,
+    WaveformView, parse_inline_markdown, parse_markdown_blocks,
 };
 
 /// 常用导入(与 §7.2 `use forma_rust_dsl::prelude::*` 对应)。
@@ -74,11 +74,12 @@ pub mod prelude {
         FilterBar, FloatingActionButton, FormField, Gauge, InlineEditableText, LevelMeter,
         LineChart, LineSeries, ListTile, LogEntry, LogLevel, LogViewer, MarkdownBlock,
         MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader, NumberInput, OtpInput,
-        Pagination, Popover, ProgressBar, PullToRefresh, RangeSlider, Rating, RealtimeSparkline,
-        ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select, SheetDetent,
-        ShortcutRecorder, Skeleton, SkeletonShape, Slider, Sparkline, SplitPane, StatusBar,
-        StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar,
-        ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView, parse_markdown_blocks,
+        Pagination, ParsedInline, Popover, ProgressBar, PullToRefresh, RangeSlider, Rating,
+        RealtimeSparkline, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select,
+        SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider, Sparkline, SplitPane,
+        StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack,
+        ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView, parse_inline_markdown,
+        parse_markdown_blocks,
     };
     pub use super::{
         ActionRef, AgentActionRef, AgentActionTool, Binding, Button, Checkbox, DiagnosticRange,

@@ -69,7 +69,9 @@ pub use input::{ColorPicker, SearchInput, Slider};
 pub use input_advanced::{FileUploadDropzone, FilterBar, Rating, ShortcutRecorder, TagInput};
 pub use layout::{Accordion, SplitPane};
 pub use log_viewer::{LogEntry, LogLevel, LogViewer};
-pub use markdown::{MarkdownBlock, MarkdownView, parse_markdown_blocks};
+pub use markdown::{
+    MarkdownBlock, MarkdownView, ParsedInline, parse_inline_markdown, parse_markdown_blocks,
+};
 pub use media_input::SeekBar;
 pub use menus::{ContextMenu, MenuBar, MenuEntry};
 pub use mobile_layout::{Carousel, FloatingActionButton, ListTile, PullToRefresh, SwipeActionRow};
