@@ -1204,7 +1204,7 @@ fn hit_rect_identical_on_both_frontends() {
 fn hit_rect_follows_relayout_on_both_frontends() {
     let mut form = destructive_form();
     let _hits = form.declare();
-    // TS 侧:updateNode 合并样式(根是脚本里首个创建的节点 → 句柄 1)。
+    // TS 侧:v2 `patch` 就地更新节点属性与样式。
     form.ts
         .eval(
             r#"
@@ -1218,7 +1218,7 @@ fn hit_rect_follows_relayout_on_both_frontends() {
         )
         .unwrap();
     // Rust 侧:DSL 增量更新就地改写节点。视图是唯一真相,更新视图须带上
-    // 意图声明(对应 TS 侧 updateNode 的 intent 属性;否则按 Primary 复位)。
+    // 意图声明(对应 TS 侧 button props 的 intent 属性;否则按 Primary 复位)。
     let view = Element::column(8.0)
         .padding(16.0)
         .width(200.0)
@@ -1313,7 +1313,7 @@ fn overflow_shrinks_identically_on_both_frontends() {
     );
 }
 
-/// 对拍 M8(§3):具名容器在两侧注册面一致——TS `createNode("view", '{"name":…}')`
+/// 对拍 M8(§3):具名容器在两侧注册面一致——TS `h("view", { name: … })`
 /// 对应 DSL `Element::new(Generic, 名)`:带名节点的文档序 `(Role, Name)` 相等,
 /// 匿名根两侧都不计,紧凑快照全文一致。
 #[test]

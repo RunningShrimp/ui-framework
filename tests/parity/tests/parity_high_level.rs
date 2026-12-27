@@ -1,5 +1,5 @@
 //! `SPEC-02-AC10`:高层 `FormaTS`(`defineView`/`h`/`signal`/`onTrigger`)与 `forma-rust-dsl`
-//! 端到端对拍测试(全部经统一 `UiCommand` IR 与 `UiCommandExecutor` 执行)。
+//! 端到端对拍测试(全部经统一 `UiCommandV2` IR 与 `UiCommandExecutorV2` 执行)。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::DefaultPack;

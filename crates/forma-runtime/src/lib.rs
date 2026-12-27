@@ -16,7 +16,6 @@ mod geometry;
 pub mod headless;
 pub mod host;
 mod input;
-pub mod ir;
 pub mod ir_schema;
 pub mod ir_v2;
 pub mod modifier;
@@ -62,10 +61,6 @@ pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,
     GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
-};
-pub use ir::{
-    ActionId, ColorSpec, NodeKind, NodePropPatch, UiCommand, UiCommandExecutor, decode_batch,
-    encode_batch,
 };
 pub use ir_schema::{
     CommandNodeId, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS,

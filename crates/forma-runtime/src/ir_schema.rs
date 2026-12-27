@@ -81,7 +81,7 @@ const _: () = {
     assert!(mask == ALL_AX_STATES_MASK);
 };
 
-/// 客户端节点句柄(`UiCommand` IR 内部 ID,执行器映射为活 [`NodeId`])。
+/// 客户端节点句柄(`UiCommandV2` IR 内部 ID,执行器映射为活 [`NodeId`])。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct CommandNodeId(pub u32);
 

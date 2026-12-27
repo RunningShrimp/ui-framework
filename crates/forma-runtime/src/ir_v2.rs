@@ -1,6 +1,5 @@
 //! `FUIC` v2 / `FUEV` v2 命令与事件线协议编解码器及执行器(`SPEC-V2-02` §4.3)。
 //!
-//! 保留旧版 [`crate::ir`] (`FUIC` v1) 不动直至 Wave 11D 统一切换。
 //! 所有解码路径严格校验 10 字节头(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)、
 //! 枚举字节范围、`AxStates` 保留位、`WhenState` 嵌套深度、有限非负尺寸与尾随字节,
 //! 并在 [`UiCommandExecutorV2::apply_batch`] 中于任何引擎变更前完成整批预检与 P3 守卫校验。
