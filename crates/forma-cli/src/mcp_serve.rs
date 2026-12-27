@@ -309,7 +309,17 @@ impl ProxySession {
             }
             return result;
         }
-        send_protocol_op(&self.target, op, params)
+        match &self.target {
+            AttachTarget::HeadlessDriver { .. }
+            | AttachTarget::Story {
+                driver: Some(_), ..
+            } => Err(CliError::new(EXIT_IO, "driver process already terminated")),
+            AttachTarget::UnixSocket { .. }
+            | AttachTarget::LoopbackTcp { .. }
+            | AttachTarget::Story { driver: None, .. } => {
+                send_protocol_op(&self.target, op, params)
+            }
+        }
     }
 
     fn handle_json_rpc_line(&mut self, line: &str) -> Option<String> {
@@ -1228,5 +1238,15 @@ done
         let tool_json: Value = serde_json::from_str(&tool_reply).unwrap();
         assert_eq!(tool_json["result"]["content"][0]["type"], "text");
         assert_eq!(tool_json["result"]["isError"], false);
+
+        // Once terminated, ProxySession must fail closed instead of respawning the driver.
+        proxy.driver = None;
+        let err = proxy.send_op("inspect", json!({})).unwrap_err();
+        assert_eq!(err.code, EXIT_IO);
+        assert!(
+            err.message.contains("already terminated"),
+            "{}",
+            err.message
+        );
     }
 }

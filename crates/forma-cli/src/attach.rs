@@ -1030,5 +1030,13 @@ done
 
         let timeout_err = driver.send_op("hang", json!({})).unwrap_err();
         assert_eq!(timeout_err.code, EXIT_BREAKER);
+
+        let after_err = driver.send_op("inc", json!({})).unwrap_err();
+        assert_eq!(after_err.code, EXIT_IO);
+        assert!(
+            after_err.message.contains("already terminated"),
+            "{}",
+            after_err.message
+        );
     }
 }
