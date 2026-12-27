@@ -17,6 +17,8 @@ pub mod headless;
 pub mod host;
 mod input;
 pub mod ir;
+pub mod ir_schema;
+pub mod modifier;
 mod motion;
 pub mod native;
 mod paint;
@@ -63,6 +65,10 @@ pub use input::{
 pub use ir::{
     ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
     NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
+};
+pub use modifier::{
+    BorderSpec, CallbackEvent, CallbackId, ColorSpecV2, EnvOverride, FoldedNode, Insets, Modifier,
+    ModifierOp, PaintLayer, RadiusSpec, SizeSpec, ViewModifier, fold_modifiers,
 };
 pub use motion::{
     DEFAULT_PHYSICS, LayoutTransition, PresenceTransition, ScrollInertia, SharedElementKey,
