@@ -1198,7 +1198,6 @@ fn attach_tab_rejects_non_loopback_endpoints() {
         "[::1]:7777",
         "localhost:8080",
         "tcp://127.0.0.1:9000",
-        "http://127.0.0.1:9001/mcp",
     ] {
         app.set_attach_endpoint(ok_ep)
             .unwrap_or_else(|e| panic!("expected loopback `{ok_ep}` to be allowed: {e}"));
@@ -1207,7 +1206,10 @@ fn attach_tab_rejects_non_loopback_endpoints() {
         "0.0.0.0:7777",
         "192.168.1.10:7777",
         "example.com:7777",
+        "http://127.0.0.1:9001/mcp",
         "https://127.0.0.1:7777",
+        "tcp://127.0.0.1:9000/mcp",
+        "127.0.0.1:9000?foo=bar",
         "user@127.0.0.1:7777",
         "127.0.0.1:0",
     ] {
@@ -1217,6 +1219,70 @@ fn attach_tab_rejects_non_loopback_endpoints() {
         assert!(
             matches!(err, forma_kernel::FormaError::CapabilityDenied { .. }),
             "expected CapabilityDenied for `{bad_ep}`, got {err:?}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn attach_snapshot_enforces_bounded_line_and_protocol_envelope() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let run_mock = |reply: Vec<u8>| -> (String, Result<String, forma_kernel::FormaError>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_line = String::new();
+            let _ = BufReader::new(&stream).read_line(&mut req_line);
+            let _ = stream.write_all(&reply);
+            let _ = stream.flush();
+            req_line
+        });
+        let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+        app.set_attach_endpoint(&addr.to_string())
+            .expect("set loopback");
+        let res = app.attach_snapshot();
+        let req = handle.join().expect("mock thread");
+        (req, res)
+    };
+
+    // Valid AttachProtocol v1 reply; verify request contains `"params":{}`.
+    let (req, ok_res) =
+        run_mock(b"{\"v\":1,\"id\":1,\"ok\":true,\"result\":{\"nodes\":[]}}\n".to_vec());
+    let req_json: serde_json::Value = serde_json::from_str(req.trim()).expect("valid request json");
+    assert_eq!(req_json["v"], 1);
+    assert_eq!(req_json["id"], 1);
+    assert_eq!(req_json["op"], "inspect");
+    assert_eq!(req_json["params"], serde_json::json!({}));
+    assert!(
+        ok_res.is_ok(),
+        "expected valid envelope to succeed: {ok_res:?}"
+    );
+
+    // Oversized reply exceeding MAX_BODY_BYTES must fail cleanly.
+    let oversized = vec![b'a'; forma_ax::http::MAX_BODY_BYTES + 16];
+    let (_, big_res) = run_mock(oversized);
+    let big_err = big_res.expect_err("expected oversized reply to fail");
+    assert!(
+        big_err.to_string().contains("byte limit"),
+        "expected byte limit error, got {big_err}"
+    );
+
+    // Invalid envelopes: wrong version, wrong id, ok=false, malformed JSON.
+    for bad_reply in [
+        &b"{\"v\":2,\"id\":1,\"ok\":true,\"result\":{}}\n"[..],
+        &b"{\"v\":1,\"id\":99,\"ok\":true,\"result\":{}}\n"[..],
+        &b"{\"v\":1,\"id\":1,\"ok\":false,\"error\":\"denied\"}\n"[..],
+        &b"not-json\n"[..],
+    ] {
+        let (_, res) = run_mock(bad_reply.to_vec());
+        assert!(
+            res.is_err(),
+            "expected bad reply {:?} to be rejected",
+            String::from_utf8_lossy(bad_reply)
         );
     }
 }

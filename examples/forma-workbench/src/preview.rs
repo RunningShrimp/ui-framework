@@ -595,14 +595,7 @@ impl PreviewViewport {
             let fg = self.resolved.tokens.get(ColorRole::Text);
             let bg = self.resolved.tokens.get(ColorRole::Background);
             let lc = forma_ax::audit::apca_lc(fg, bg);
-            let abs_lc = lc.abs();
-            let color = if abs_lc < 45.0 {
-                forma_ax::overlay::APCA_FAIL_RGBA
-            } else if abs_lc < 60.0 {
-                forma_ax::overlay::APCA_LARGE_ONLY_RGBA
-            } else {
-                forma_ax::overlay::APCA_PASS_RGBA
-            };
+            let color = apca_overlay_color(lc.abs());
             let label = format!("{}", lc.round() as i32);
             for entry in entries
                 .iter()
@@ -1957,6 +1950,17 @@ impl PreviewViewport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn apca_overlay_color(abs_lc: f32) -> [u8; 4] {
+    if abs_lc < forma_ax::audit::MIN_LARGE_TEXT_APCA_LC {
+        forma_ax::overlay::APCA_FAIL_RGBA
+    } else if abs_lc < forma_ax::audit::MIN_TEXT_APCA_LC {
+        forma_ax::overlay::APCA_LARGE_ONLY_RGBA
+    } else {
+        forma_ax::overlay::APCA_PASS_RGBA
+    }
+}
+
 fn rect_i32(r: Rect) -> [i32; 4] {
     [
         r.x.round() as i32,
@@ -2006,5 +2010,29 @@ fn focus_spec_from_brand(resolved: &ResolvedBrand) -> FocusRingSpec {
         width: f32::from(resolved.focus_style.width).max(2.0),
         offset: f32::from(resolved.focus_style.offset).max(2.0),
         color: resolved.tokens.get(ColorRole::FocusRing),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::apca_overlay_color;
+
+    #[test]
+    fn apca_overlay_thresholds_match_forma_ax_audit_constants() {
+        assert_eq!(
+            apca_overlay_color(50.0),
+            forma_ax::overlay::APCA_FAIL_RGBA,
+            "Lc 50 is below MIN_LARGE_TEXT_APCA_LC (60.0) and must fail"
+        );
+        assert_eq!(
+            apca_overlay_color(62.0),
+            forma_ax::overlay::APCA_LARGE_ONLY_RGBA,
+            "Lc 62 is between 60.0 and 75.0 and must be large-only"
+        );
+        assert_eq!(
+            apca_overlay_color(75.0),
+            forma_ax::overlay::APCA_PASS_RGBA,
+            "Lc 75 meets MIN_TEXT_APCA_LC (75.0) and must pass"
+        );
     }
 }

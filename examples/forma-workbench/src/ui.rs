@@ -651,7 +651,7 @@ impl WorkbenchApp {
     /// [`FormaError::InvalidOperation`] if the local endpoint is unreachable or returns invalid data.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_snapshot(&mut self) -> Result<String, FormaError> {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufReader, Write};
         use std::net::{TcpStream, ToSocketAddrs};
         use std::time::Duration;
 
@@ -680,10 +680,24 @@ impl WorkbenchApp {
                     reason: format!("connect `{target}`: {e}"),
                 }
             })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         stream
-            .write_all(b"{\"v\":1,\"id\":1,\"op\":\"inspect\"}\n")
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .map_err(|e| {
+                self.attach_status = format!("Timeout setup error: {e}");
+                FormaError::InvalidOperation {
+                    reason: format!("set read timeout: {e}"),
+                }
+            })?;
+        stream
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .map_err(|e| {
+                self.attach_status = format!("Timeout setup error: {e}");
+                FormaError::InvalidOperation {
+                    reason: format!("set write timeout: {e}"),
+                }
+            })?;
+        stream
+            .write_all(b"{\"v\":1,\"id\":1,\"op\":\"inspect\",\"params\":{}}\n")
             .and_then(|()| stream.flush())
             .map_err(|e| {
                 self.attach_status = format!("Write error: {e}");
@@ -691,20 +705,13 @@ impl WorkbenchApp {
                     reason: format!("write AttachProtocol request: {e}"),
                 }
             })?;
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line).map_err(|e| {
+        let mut reader = BufReader::new(&stream);
+        let line = read_bounded_attach_line(&mut reader).inspect_err(|e| {
             self.attach_status = format!("Read error: {e}");
-            FormaError::InvalidOperation {
-                reason: format!("read AttachProtocol reply: {e}"),
-            }
         })?;
-        let trimmed = line.trim().to_owned();
-        if trimmed.is_empty() {
-            self.attach_status = String::from("Disconnected: empty reply");
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("empty AttachProtocol reply"),
-            });
-        }
+        let trimmed = decode_attach_reply(&line, 1).inspect_err(|e| {
+            self.attach_status = format!("Protocol error: {e}");
+        })?;
         self.attach_status = format!("Connected ({addr_str})");
         self.attach_last_snapshot = trimmed.chars().take(240).collect();
         self.sync_shell()?;
@@ -1254,6 +1261,72 @@ struct ShellRenderCtx<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const ATTACH_PROTOCOL_VERSION: u64 = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ATTACH_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<String, FormaError> {
+    use std::io::{BufRead as _, Read as _};
+
+    let mut buf = Vec::new();
+    let limit = (MAX_ATTACH_LINE_BYTES + 1) as u64;
+    let read = reader
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| FormaError::InvalidOperation {
+            reason: format!("read AttachProtocol reply: {e}"),
+        })?;
+    if read == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("AttachProtocol EOF before reply"),
+        });
+    }
+    if buf.len() > MAX_ATTACH_LINE_BYTES {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("AttachProtocol reply exceeds {MAX_ATTACH_LINE_BYTES} byte limit"),
+        });
+    }
+    String::from_utf8(buf).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("AttachProtocol reply not UTF-8: {e}"),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_attach_reply(line: &str, expected_id: u64) -> Result<String, FormaError> {
+    let trimmed = line.trim();
+    let reply: Value = serde_json::from_str(trimmed).map_err(|e| FormaError::InvalidOperation {
+        reason: format!("malformed AttachProtocol reply: {e}"),
+    })?;
+    let version = reply.get("v").and_then(Value::as_u64);
+    if version != Some(ATTACH_PROTOCOL_VERSION) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unsupported AttachProtocol version {version:?}"),
+        });
+    }
+    if reply.get("id").and_then(Value::as_u64) != Some(expected_id) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "AttachProtocol reply missing or mismatched id: expected {expected_id}, got {:?}",
+                reply.get("id")
+            ),
+        });
+    }
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err_msg = reply
+            .get("error")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .unwrap_or_else(|| String::from("AttachProtocol operation failed"));
+        return Err(FormaError::InvalidOperation { reason: err_msg });
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn validate_loopback_endpoint(raw: &str) -> Result<String, FormaError> {
     let deny = |msg: String| FormaError::CapabilityDenied {
         extension: String::from("forma-workbench.attach"),
@@ -1263,22 +1336,18 @@ fn validate_loopback_endpoint(raw: &str) -> Result<String, FormaError> {
     if trimmed.is_empty() || trimmed.contains('@') || trimmed.chars().any(char::is_whitespace) {
         return Err(deny(format!("invalid attach endpoint `{raw}`")));
     }
-    let without_scheme = if let Some(rest) = trimmed.strip_prefix("tcp://") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+    let host_port = if let Some(rest) = trimmed.strip_prefix("tcp://") {
         rest
     } else if trimmed.contains("://") {
         return Err(deny(format!("unsupported attach scheme in `{raw}`")));
     } else {
         trimmed
     };
-    let host_port = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split('?')
-        .next()
-        .unwrap_or("");
+    if host_port.contains('/') || host_port.contains('?') || host_port.contains('#') {
+        return Err(deny(format!(
+            "attach endpoint must not include path, query, or fragment: `{raw}`"
+        )));
+    }
     if let Ok(sock) = host_port.parse::<std::net::SocketAddr>() {
         if !sock.ip().is_loopback() {
             return Err(deny(format!("non-loopback endpoint rejected: `{raw}`")));
