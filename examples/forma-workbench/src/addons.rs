@@ -672,6 +672,7 @@ impl StylePackage for CyberpunkWorkbenchStyle {
             outline: Self::NEON_CYAN,
             warning: Self::NEON_YELLOW,
             success: Self::NEON_CYAN,
+            info: Self::NEON_CYAN,
             scrim: [6, 8, 18, 210],
             shadow: [255, 0, 170, 96],
         }
