@@ -10,7 +10,6 @@ use forma_kernel::{FormaError, ReactiveGraph};
 
 use crate::{HeadlessShell, ShellEvent, ShellRuntime, Surface, WindowId};
 
-use super::scheduler::FrameScheduler;
 use super::translate::{NativeEvent, input_event, shell_event, window_spec};
 
 /// 壳层事件注入(测试/脚本专用;`Surface` 契约本身不含入队)。
@@ -84,7 +83,6 @@ pub fn run_script<S: Surface + EventInject>(
     graph: &ReactiveGraph,
     steps: &[ScriptStep],
 ) -> Result<ScriptReport, FormaError> {
-    let mut scheduler = FrameScheduler::new();
     let mut report = ScriptReport::default();
     for step in steps {
         match step {
@@ -110,9 +108,9 @@ pub fn run_script<S: Surface + EventInject>(
                 report.inputs += 1;
             }
             ScriptStep::Frame => {
-                let frame = scheduler.frame(runtime, graph)?;
+                let pump = runtime.pump(graph)?;
                 report.frames += 1;
-                report.exited |= frame.exited;
+                report.exited |= pump.exited;
             }
         }
     }

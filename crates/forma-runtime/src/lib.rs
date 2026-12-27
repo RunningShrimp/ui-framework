@@ -14,6 +14,7 @@ pub mod compute;
 mod engine;
 mod geometry;
 pub mod headless;
+pub mod host;
 mod input;
 pub mod ir;
 mod motion;
@@ -53,6 +54,7 @@ pub use forma_text::{
     find_matching_bracket_for_lang,
 };
 pub use headless::HeadlessShell;
+pub use host::{BridgeHandle, ComputeDrainHook, HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,

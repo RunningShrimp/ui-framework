@@ -20,6 +20,7 @@ use crate::extension::{
     AgentToolSpec, CommandItem, CommandTree, HitlApprovalProof, PayloadValue, RiskTier,
     require_hitl_approval,
 };
+use crate::hitl::HitlLedger;
 use crate::id::NodeId;
 use crate::reactive::{Memo, ReactiveContext};
 
@@ -243,7 +244,11 @@ impl CommandRegistry {
         }
     }
 
-    /// 调用指定命令。
+    /// 调用指定命令(**不含**一次性台账核销)。
+    ///
+    /// **安全提示**:生产调用方(尤其是处理 [`RiskTier::Destructive`] 命令或
+    /// Agent/MCP 工具的宿主)应优先使用 [`CommandRegistry::invoke_with_ledger`],
+    /// 避免绕过 [`HitlLedger::redeem`] 的一次性证明核销与重放防护。
     ///
     /// 校验顺序:查找条目 → `RiskTier::Destructive` 无条件执行 HITL 审批校验
     /// (**先于** `enabled` 判断,防止未授权调用探测禁用状态)→ 检查 `enabled` 备忘 →
@@ -253,6 +258,35 @@ impl CommandRegistry {
         id: &CommandId,
         rctx: &ReactiveContext,
         cmd_ctx: CommandContext,
+    ) -> Result<PayloadValue, FormaError> {
+        self.invoke_inner(id, rctx, cmd_ctx, None)
+    }
+
+    /// 调用指定命令并对 [`RiskTier::Destructive`] 强制执行一次性 [`HitlLedger::redeem`] 核销。
+    ///
+    /// 校验顺序(不可重排):
+    /// 1. 查找命令条目;
+    /// 2. 若 `spec.risk_tier == RiskTier::Destructive`,先运行 [`require_hitl_approval`],
+    ///    再原子执行 [`HitlLedger::redeem`](两者皆**先于** `enabled` 读取与处理器执行);
+    ///    先做工具串绑校验可防止误传命令烧毁另一工具的有效批准;
+    /// 3. 读取 `enabled` 响应式备忘;
+    /// 4. 执行处理器并在 [`CommandOutcome::DoneUndoable`] 时更新撤销/重做栈。
+    pub fn invoke_with_ledger(
+        &mut self,
+        id: &CommandId,
+        rctx: &ReactiveContext,
+        cmd_ctx: CommandContext,
+        ledger: &mut HitlLedger,
+    ) -> Result<PayloadValue, FormaError> {
+        self.invoke_inner(id, rctx, cmd_ctx, Some(ledger))
+    }
+
+    fn invoke_inner(
+        &mut self,
+        id: &CommandId,
+        rctx: &ReactiveContext,
+        cmd_ctx: CommandContext,
+        ledger: Option<&mut HitlLedger>,
     ) -> Result<PayloadValue, FormaError> {
         let entry = self
             .entries
@@ -267,6 +301,18 @@ impl CommandRegistry {
             &entry.spec.name,
             cmd_ctx.approval.as_ref(),
         )?;
+
+        if entry.spec.risk_tier == RiskTier::Destructive
+            && let Some(ledger) = ledger
+        {
+            if let Some(proof) = cmd_ctx.approval.as_ref() {
+                ledger.redeem(proof)?;
+            } else {
+                return Err(FormaError::HitlApprovalRequired {
+                    tool: entry.spec.name.clone(),
+                });
+            }
+        }
 
         let enabled = match &entry.spec.enabled {
             Some(memo) => memo.get(rctx)?,
@@ -470,7 +516,6 @@ mod tests {
     use core::cell::Cell;
 
     use super::*;
-    use crate::hitl::HitlLedger;
     use crate::reactive::ReactiveGraph;
 
     struct CounterUndoHandler {
@@ -931,5 +976,123 @@ mod tests {
         assert_eq!(reg.redo(), Ok(true));
         assert_eq!(value.get(), 1);
         assert_eq!(reg.redo(), Ok(false));
+    }
+
+    #[test]
+    fn command_registry_invoke_with_ledger_enforces_single_use_and_preserves_wrong_tool_proof() {
+        let g = ReactiveGraph::new();
+        let owner = g.owner();
+        let enabled_sig = owner.signal(false).unwrap();
+        let enabled_memo = owner
+            .memo({
+                let enabled_sig = enabled_sig.clone();
+                move |ctx| enabled_sig.get(ctx)
+            })
+            .unwrap();
+
+        let id = CommandId::from_name("workspace.delete");
+        let mut reg = CommandRegistry::new();
+        let runs = Rc::new(Cell::new(0));
+        reg.register(
+            CommandSpec {
+                id,
+                name: String::from("workspace.delete"),
+                title: String::from("Delete Workspace"),
+                description: String::from("Permanently delete workspace"),
+                input_schema: None,
+                category: Some(String::from("Workspace")),
+                shortcut: None,
+                risk_tier: RiskTier::Destructive,
+                enabled: Some(enabled_memo),
+                disabled_reason: None,
+                supports_undo: false,
+            },
+            CounterUndoHandler {
+                value: runs.clone(),
+                delta: 1,
+                undoable: false,
+            },
+        )
+        .unwrap();
+
+        let ctx = g.context();
+        let mut ledger = HitlLedger::new();
+
+        // 1. Missing proof rejected before enabled check; handler never runs.
+        let err = reg
+            .invoke_with_ledger(&id, &ctx, base_ctx(InputSource::Agent, None), &mut ledger)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FormaError::HitlApprovalRequired {
+                tool: String::from("workspace.delete"),
+            }
+        );
+        assert_eq!(runs.get(), 0);
+
+        // 2. Wrong-tool proof rejected BEFORE redeem so the other tool's proof is NOT burned.
+        let req_other = ledger.request_approval("other.tool").unwrap();
+        let other_proof = ledger.confirm(req_other, InputSource::Human).unwrap();
+        let err_wrong = reg
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(other_proof.clone())),
+                &mut ledger,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_wrong,
+            FormaError::HitlApprovalRequired {
+                tool: String::from("workspace.delete"),
+            }
+        );
+        assert!(
+            ledger.is_outstanding(other_proof.serial()),
+            "wrong-command call must not burn a valid proof issued for another tool"
+        );
+        assert_eq!(runs.get(), 0);
+
+        // 3. Valid proof redeems even before enabled check (no probing with reusable proof).
+        let req_disabled = ledger.request_approval("workspace.delete").unwrap();
+        let disabled_proof = ledger.confirm(req_disabled, InputSource::Human).unwrap();
+        let err_disabled = reg
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(disabled_proof.clone())),
+                &mut ledger,
+            )
+            .unwrap_err();
+        assert!(matches!(err_disabled, FormaError::InvalidOperation { .. }));
+        assert!(!ledger.is_outstanding(disabled_proof.serial()));
+        assert_eq!(runs.get(), 0);
+
+        // 4. Enable command: valid proof executes exactly once; replay MUST fail.
+        enabled_sig.set(true).unwrap();
+        let req = ledger.request_approval("workspace.delete").unwrap();
+        let proof = ledger.confirm(req, InputSource::Human).unwrap();
+        let out = reg
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(proof.clone())),
+                &mut ledger,
+            )
+            .unwrap();
+        assert_eq!(out, PayloadValue::Num(1.0));
+        assert_eq!(runs.get(), 1);
+        assert!(!ledger.is_outstanding(proof.serial()));
+
+        let replay = reg
+            .invoke_with_ledger(
+                &id,
+                &ctx,
+                base_ctx(InputSource::Agent, Some(proof)),
+                &mut ledger,
+            )
+            .unwrap_err();
+        assert!(matches!(replay, FormaError::HitlApprovalRequired { .. }));
+        assert_eq!(runs.get(), 1);
     }
 }

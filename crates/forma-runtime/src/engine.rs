@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use forma_kernel::{
     AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, BoxShadowSpec,
-    COLOR_ROLE_COUNT, ColorRole, DirtyFlags, DispatchReport, EnvironmentSignal, EventBus,
-    EventType, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameScheduler, FrameStats,
-    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES,
+    COLOR_ROLE_COUNT, ColorRole, CommandId, DirtyFlags, DispatchReport, EnvironmentSignal,
+    EventBus, EventType, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameScheduler,
+    FrameStats, InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES,
     MotionPhysicsTable, NodeArena, NodeId, NodeTable, Paint, PassOutcome, Path, PathCommand,
     PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend,
     ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke, SurfaceRole,
@@ -725,6 +725,7 @@ pub struct FrameEngine {
     protected_nodes: BTreeSet<NodeId>,
     focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
     overlay_stack: Vec<OverlayEntry>,
+    command_handlers: NodeTable<Vec<CommandId>>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
 }
@@ -769,6 +770,7 @@ impl FrameEngine {
             protected_nodes: BTreeSet::new(),
             focus_trap_stack: Vec::new(),
             overlay_stack: Vec::new(),
+            command_handlers: NodeTable::new(),
             telemetry: PhaseHistogram::default(),
             telemetry_clock: wall_clock_ns,
         }
@@ -1102,6 +1104,7 @@ impl FrameEngine {
             self.state_store.remove_all_for_node(node);
             self.cache.remove_node(node);
             self.geometry.remove_node(node);
+            self.command_handlers.remove(node);
             let _ = self.ax.unregister(node);
             self.bus.remove_node_listeners(node);
             self.input.clear_if_captured(node);
@@ -1135,8 +1138,33 @@ impl FrameEngine {
             self.last_scene_root = None;
             self.has_valid_scene = false;
         }
+        let top_trap_removed = self
+            .focus_trap_stack
+            .last()
+            .is_some_and(|(trap, _)| collected.contains(trap));
+        let focus_cleared_by_unmount = current_focus.is_some_and(|f| collected.contains(&f));
+        let mut restored_focus: Option<NodeId> = None;
+        if top_trap_removed {
+            // 连续卸载栈顶焦点陷阱时,取最外层被弹出陷阱保存的打开前焦点。
+            while let Some((trap, saved)) = self.focus_trap_stack.last().copied() {
+                if collected.contains(&trap) {
+                    self.focus_trap_stack.pop();
+                    restored_focus = saved;
+                } else {
+                    break;
+                }
+            }
+        }
         self.focus_trap_stack
             .retain(|(trap, _)| !collected.contains(trap));
+        if top_trap_removed
+            && (focus_cleared_by_unmount || self.ax.focus().is_none())
+            && let Some(saved) = restored_focus
+            && !collected.contains(&saved)
+            && self.ax.is_registered(saved)
+        {
+            let _ = self.ax.set_focus(Some(saved));
+        }
         self.overlay_stack
             .retain(|entry| !collected.contains(&entry.node));
         self.scene.remove_subtree_nodes(root, &collected)?;
@@ -1706,6 +1734,70 @@ impl FrameEngine {
     #[must_use]
     pub fn overlays(&self) -> &[OverlayEntry] {
         &self.overlay_stack
+    }
+
+    /// 绑定节点级命令处理器(用于作用域响应链路由)。
+    ///
+    /// # Errors
+    /// 节点不存在或代际过期时返回 [`FormaError`]。
+    pub fn bind_command_handler(
+        &mut self,
+        node: NodeId,
+        command: CommandId,
+    ) -> Result<(), FormaError> {
+        self.scene.tree.flags(node)?;
+        if let Some(list) = self.command_handlers.get_mut(node) {
+            if !list.contains(&command) {
+                list.push(command);
+            }
+        } else {
+            self.command_handlers.insert(node, vec![command]);
+        }
+        Ok(())
+    }
+
+    /// 沿作用域响应链解析命令处理器:自 `ax.focus()` 向父节点回溯,
+    /// 遇栈顶 [`OverlayKind::Modal`] 根节点立即截断(绝不越过模态陷阱)。
+    #[must_use]
+    pub fn resolve_command_responder(&self, command: CommandId) -> Option<NodeId> {
+        let modal_root = self
+            .overlay_stack
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == OverlayKind::Modal)
+            .map(|entry| entry.node);
+        let start = self.ax.focus()?;
+        if let Some(modal) = modal_root
+            && !self.is_node_within_subtree(start, modal)
+        {
+            return None;
+        }
+        let mut cursor = Some(start);
+        while let Some(node) = cursor {
+            if self
+                .command_handlers
+                .get(node)
+                .is_some_and(|list| list.contains(&command))
+            {
+                return Some(node);
+            }
+            if modal_root == Some(node) {
+                return None;
+            }
+            cursor = self.scene.tree.parent(node).ok().flatten();
+        }
+        None
+    }
+
+    fn is_node_within_subtree(&self, node: NodeId, root: NodeId) -> bool {
+        let mut cursor = Some(node);
+        while let Some(cur) = cursor {
+            if cur == root {
+                return true;
+            }
+            cursor = self.scene.tree.parent(cur).ok().flatten();
+        }
+        false
     }
 
     /// 当前活跃拖拽会话的目标节点与累计位移(ADR-021:G4 拖拽捕获)。

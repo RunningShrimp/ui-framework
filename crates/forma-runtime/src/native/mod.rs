@@ -6,15 +6,12 @@
 //!
 //! # 组成
 //! - [`translate`]:平台事件 [`NativeEvent`] → 壳层事件/引擎输入(纯函数);
-//! - [`scheduler`]:帧调度器 [`FrameScheduler`](事件泵 + 帧节拍);
 //! - [`fake`]:脚本化事件源 [`FakeEventLoop`],在无窗口环境驱动同一条路径。
 
 #![allow(clippy::module_name_repetitions)]
 
 pub mod fake;
-pub mod scheduler;
 pub mod translate;
 
 pub use fake::{FakeEventLoop, ScriptReport, ScriptStep, run_script};
-pub use scheduler::{FrameReport, FrameScheduler};
 pub use translate::{NativeEvent, NativeKey, event_id, input_event, shell_event, window_spec};
