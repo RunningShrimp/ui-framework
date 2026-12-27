@@ -224,3 +224,175 @@ pub fn push_bitmap_text(
         cursor_y += line_step;
     }
 }
+
+/// Row-major baked monochrome bitmap glyph view (`MSB` = leftmost pixel per byte).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BitmapGlyph<'a> {
+    /// Glyph bitmap width in pixels (`<= 8` for 1-byte-per-row tables).
+    pub width: u8,
+    /// Glyph bitmap height in pixels.
+    pub height: u8,
+    /// Horizontal cursor advance in pixels.
+    pub advance: u8,
+    /// Row-major packed bitmap bytes (one byte per row, bit 7 = leftmost pixel).
+    pub rows: &'a [u8],
+}
+
+/// Zero-dependency pluggable baked bitmap font table (`no_std` safe).
+pub trait BitmapFont {
+    /// Nominal cell width in pixels.
+    fn cell_width(&self) -> u8;
+    /// Nominal cell height in pixels.
+    fn cell_height(&self) -> u8;
+    /// Returns the baked row-major bitmap for `ch`, if present.
+    fn glyph_bitmap(&self, ch: char) -> Option<BitmapGlyph<'_>>;
+}
+
+const fn transpose_glyph_5x7(cols: [u8; 5]) -> [u8; 7] {
+    let mut rows = [0u8; 7];
+    let mut r = 0;
+    while r < 7 {
+        let mut bits = 0u8;
+        let mut c = 0;
+        while c < 5 {
+            if (cols[c] & (1u8 << r)) != 0 {
+                bits |= 1u8 << (7 - c);
+            }
+            c += 1;
+        }
+        rows[r] = bits;
+        r += 1;
+    }
+    rows
+}
+
+const fn build_font_5x7_rows() -> [[u8; 7]; 95] {
+    let mut out = [[0u8; 7]; 95];
+    let mut i = 0;
+    while i < 95 {
+        out[i] = transpose_glyph_5x7(FONT_5X7[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Row-major transposed table derived at compile time from [`FONT_5X7`].
+const FONT_5X7_ROWS: [[u8; 7]; 95] = build_font_5x7_rows();
+
+/// Built-in zero-allocation 5x7 ASCII font implementing [`BitmapFont`].
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BuiltinFont5x7;
+
+impl BitmapFont for BuiltinFont5x7 {
+    fn cell_width(&self) -> u8 {
+        GLYPH_WIDTH
+    }
+
+    fn cell_height(&self) -> u8 {
+        GLYPH_HEIGHT
+    }
+
+    fn glyph_bitmap(&self, ch: char) -> Option<BitmapGlyph<'_>> {
+        let code = ch as u32;
+        if !(0x20..=0x7E).contains(&code) {
+            return None;
+        }
+        let idx = (code - 0x20) as usize;
+        Some(BitmapGlyph {
+            width: GLYPH_WIDTH,
+            height: GLYPH_HEIGHT,
+            advance: GLYPH_WIDTH + 1,
+            rows: &FONT_5X7_ROWS[idx],
+        })
+    }
+}
+
+/// Measures pixel dimensions of `text` using any [`BitmapFont`].
+#[must_use]
+pub fn measure_with_font(font: &impl BitmapFont, text: &str, scale: u8) -> (u16, u16) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let scale = u16::from(scale.max(1));
+    let cell_h = u16::from(font.cell_height());
+    let line_step = cell_h.saturating_add(2);
+    let fallback_adv = u16::from(font.cell_width().saturating_add(1));
+
+    let mut max_w = 0u16;
+    let mut lines = 0u16;
+    for line in text.split('\n') {
+        lines = lines.saturating_add(1);
+        let mut line_w = 0u16;
+        for ch in line.chars() {
+            let adv = font
+                .glyph_bitmap(ch)
+                .map_or(fallback_adv, |g| u16::from(g.advance));
+            line_w = line_w.saturating_add(adv);
+        }
+        max_w = max_w.max(line_w.saturating_mul(scale));
+    }
+    let total_h = lines
+        .saturating_mul(line_step)
+        .saturating_sub(2)
+        .saturating_mul(scale);
+    (max_w, total_h)
+}
+
+/// Emits coalesced horizontal `SceneItem::Rect` spans using any [`BitmapFont`].
+pub fn push_with_font(
+    items: &mut Vec<SceneItem>,
+    font: &impl BitmapFont,
+    x: f32,
+    y: f32,
+    text: &str,
+    scale: u8,
+    color: [u8; 4],
+) {
+    if text.is_empty() || color[3] == 0 {
+        return;
+    }
+    let scale_f = f32::from(scale.max(1));
+    let line_step = f32::from(font.cell_height().saturating_add(2)) * scale_f;
+    let fallback_adv = f32::from(font.cell_width().saturating_add(1)) * scale_f;
+
+    let mut cursor_y = y;
+    for line in text.split('\n') {
+        let mut cursor_x = x;
+        for ch in line.chars() {
+            if let Some(glyph) = font.glyph_bitmap(ch) {
+                let width = usize::from(glyph.width.min(8));
+                for (row_idx, &row_bits) in glyph.rows.iter().enumerate() {
+                    if row_idx >= usize::from(glyph.height) {
+                        break;
+                    }
+                    let mut col = 0usize;
+                    while col < width {
+                        if (row_bits & (1u8 << (7 - col))) != 0 {
+                            let start = col;
+                            col += 1;
+                            while col < width && (row_bits & (1u8 << (7 - col))) != 0 {
+                                col += 1;
+                            }
+                            items.push(SceneItem::Rect {
+                                rect: Rect {
+                                    x: cursor_x + start as f32 * scale_f,
+                                    y: cursor_y + row_idx as f32 * scale_f,
+                                    width: (col - start) as f32 * scale_f,
+                                    height: scale_f,
+                                },
+                                rgba: color,
+                                clip: None,
+                            });
+                        } else {
+                            col += 1;
+                        }
+                    }
+                }
+                cursor_x += f32::from(glyph.advance) * scale_f;
+            } else {
+                cursor_x += fallback_adv;
+            }
+        }
+        cursor_y += line_step;
+    }
+}

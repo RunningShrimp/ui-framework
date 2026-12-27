@@ -21,15 +21,15 @@ mod raster_ops;
 mod tests;
 
 pub use font::{
-    BitmapTextStyle, FONT_5X7, GLYPH_HEIGHT, GLYPH_WIDTH, glyph_columns, measure_bitmap_text,
-    push_bitmap_text,
+    BitmapFont, BitmapGlyph, BitmapTextStyle, BuiltinFont5x7, FONT_5X7, GLYPH_HEIGHT, GLYPH_WIDTH,
+    glyph_columns, measure_bitmap_text, measure_with_font, push_bitmap_text, push_with_font,
 };
 pub use input::{EmbeddedAction, EmbeddedInputMapper, EmbeddedInputMode, KeypadKey, RotaryEvent};
 pub use pixel::{
     PixelFormat, bytes_per_row, bytes_per_strip, decode_to_rgba, encode_row, pack_rgb565,
     rgba_to_luma, unpack_rgb565, x_align,
 };
-pub use raster::StripRenderer;
+pub use raster::{DirectStripRenderer, StripRenderer};
 
 /// Configuration for [`StripRenderer`] and [`FramebufferSink`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
