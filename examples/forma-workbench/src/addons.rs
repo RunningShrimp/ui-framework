@@ -92,24 +92,33 @@ pub struct InspectorFlags {
     pub grid: bool,
     /// Draw translucent safe-area top/bottom guide overlays.
     pub safe_area: bool,
+    /// Draw Voronoi target-spacing heatmap boundaries (`EI-01`/`EI-03`).
+    pub voronoi: bool,
+    /// Draw APCA luminance contrast badges (`EI-02`).
+    pub apca: bool,
+    /// Draw `@eN` accessibility anchor tags (`EI-04`/`EI-08`).
+    pub ax_tags: bool,
 }
 
 impl InspectorFlags {
-    /// Encode flags compactly (6-bit string) for `RouterState`.
+    /// Encode flags compactly (9-bit string) for `RouterState`.
     #[must_use]
     pub fn encode(self) -> String {
         format!(
-            "{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}{}",
             u8::from(self.bounds),
             u8::from(self.hit_rects),
             u8::from(self.focus_order),
             u8::from(self.ax_roles),
             u8::from(self.grid),
             u8::from(self.safe_area),
+            u8::from(self.voronoi),
+            u8::from(self.apca),
+            u8::from(self.ax_tags),
         )
     }
 
-    /// Decode compact 4-bit (legacy) or 6-bit string encoding.
+    /// Decode compact 4-bit (legacy), 6-bit (legacy), or 9-bit string encoding.
     #[must_use]
     pub fn decode(raw: &str) -> Self {
         let bytes = raw.as_bytes();
@@ -121,6 +130,9 @@ impl InspectorFlags {
             ax_roles: bit(3),
             grid: bit(4),
             safe_area: bit(5),
+            voronoi: bit(6),
+            apca: bit(7),
+            ax_tags: bit(8),
         }
     }
 }

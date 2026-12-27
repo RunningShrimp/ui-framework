@@ -47,6 +47,12 @@ pub const WORKBENCH_HEIGHT: u32 = 700;
 
 const DESKTOP_MIN_W: u32 = 960;
 const TABLET_MIN_W: u32 = 640;
+#[cfg(not(target_arch = "wasm32"))]
+const INSPECTOR_TAB_COUNT: usize = 5;
+#[cfg(target_arch = "wasm32")]
+const INSPECTOR_TAB_COUNT: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const DEFAULT_ATTACH_ENDPOINT: &str = "127.0.0.1:7777";
 
 const CURATED_SWATCHES: [[u8; 4]; 6] = [
     [37, 99, 235, 255],  // Blue
@@ -155,6 +161,12 @@ pub struct WorkbenchApp {
     command_palette_open: bool,
     expanded_groups: BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_endpoint: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_status: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_last_snapshot: String,
     width: u32,
     height: u32,
 }
@@ -253,6 +265,12 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups: &expanded_groups,
             safe_area,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_endpoint: DEFAULT_ATTACH_ENDPOINT,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_status: "Idle",
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_last_snapshot: "(none)",
             width: w,
             height: h,
         };
@@ -278,6 +296,12 @@ impl WorkbenchApp {
             command_palette_open: false,
             expanded_groups,
             safe_area,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_endpoint: String::from(DEFAULT_ATTACH_ENDPOINT),
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_status: String::from("Idle"),
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_last_snapshot: String::from("(none)"),
             width: w,
             height: h,
         };
@@ -586,13 +610,105 @@ impl WorkbenchApp {
         self.sync_shell()
     }
 
-    /// Select the active right-hand inspector tab (`0=Knobs, 1=Addons, 2=Tokens, 3=Log`).
+    /// Select the active right-hand inspector tab (`0=Knobs, 1=Addons, 2=Tokens, 3=Log, 4=Attach`).
     ///
     /// # Errors
     /// Returns [`FormaError`] if shell sync fails.
     pub fn set_inspector_tab(&mut self, index: usize) -> Result<(), FormaError> {
-        self.inspector_tab = index.min(3);
+        self.inspector_tab = index.min(INSPECTOR_TAB_COUNT - 1);
         self.sync_shell()
+    }
+
+    /// Update the loopback-only `Attach` inspector endpoint.
+    ///
+    /// Rejects non-loopback hosts without attempting any network I/O.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if `endpoint` is not a loopback address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_attach_endpoint(&mut self, endpoint: &str) -> Result<(), FormaError> {
+        let normalized = validate_loopback_endpoint(endpoint)?;
+        self.attach_endpoint = normalized;
+        self.attach_status = String::from("Ready (loopback verified)");
+        self.sync_shell()
+    }
+
+    /// Snapshot `(endpoint, status, last_snapshot)` owned values for the `Attach` inspector tab.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn attach_state(&self) -> (String, String, String) {
+        (
+            self.attach_endpoint.clone(),
+            self.attach_status.clone(),
+            self.attach_last_snapshot.clone(),
+        )
+    }
+
+    /// Send a single NDJSON `AttachProtocol` v1 `inspect` request to the configured loopback endpoint.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] if the endpoint is non-loopback or
+    /// [`FormaError::InvalidOperation`] if the local endpoint is unreachable or returns invalid data.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_snapshot(&mut self) -> Result<String, FormaError> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::Duration;
+
+        let addr_str = validate_loopback_endpoint(&self.attach_endpoint)?;
+        let addrs: Vec<_> = addr_str
+            .to_socket_addrs()
+            .map_err(|e| {
+                self.attach_status = format!("Error: resolve failed ({e})");
+                FormaError::InvalidOperation {
+                    reason: format!("resolve loopback endpoint `{addr_str}`: {e}"),
+                }
+            })?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !a.ip().is_loopback()) {
+            self.attach_status = String::from("Rejected: non-loopback address");
+            return Err(FormaError::CapabilityDenied {
+                extension: String::from("forma-workbench.attach"),
+                reason: format!("non-loopback endpoint rejected: `{addr_str}`"),
+            });
+        }
+        let target = addrs[0];
+        let mut stream =
+            TcpStream::connect_timeout(&target, Duration::from_millis(250)).map_err(|e| {
+                self.attach_status = format!("Disconnected: {e}");
+                FormaError::InvalidOperation {
+                    reason: format!("connect `{target}`: {e}"),
+                }
+            })?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        stream
+            .write_all(b"{\"v\":1,\"id\":1,\"op\":\"inspect\"}\n")
+            .and_then(|()| stream.flush())
+            .map_err(|e| {
+                self.attach_status = format!("Write error: {e}");
+                FormaError::InvalidOperation {
+                    reason: format!("write AttachProtocol request: {e}"),
+                }
+            })?;
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).map_err(|e| {
+            self.attach_status = format!("Read error: {e}");
+            FormaError::InvalidOperation {
+                reason: format!("read AttachProtocol reply: {e}"),
+            }
+        })?;
+        let trimmed = line.trim().to_owned();
+        if trimmed.is_empty() {
+            self.attach_status = String::from("Disconnected: empty reply");
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("empty AttachProtocol reply"),
+            });
+        }
+        self.attach_status = format!("Connected ({addr_str})");
+        self.attach_last_snapshot = trimmed.chars().take(240).collect();
+        self.sync_shell()?;
+        Ok(trimmed)
     }
 
     /// Update the left catalog search filter.
@@ -820,12 +936,17 @@ impl WorkbenchApp {
                 return Ok(true);
             }
             "wb:scale:inc" => {
-                addons.text_scale = (addons.text_scale + 0.15).clamp(0.8, 2.0);
+                addons.text_scale = (addons.text_scale + 0.15).clamp(0.8, 3.0);
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
             "wb:scale:dec" => {
-                addons.text_scale = (addons.text_scale - 0.15).clamp(0.8, 2.0);
+                addons.text_scale = (addons.text_scale - 0.15).clamp(0.8, 3.0);
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:scale:300" => {
+                addons.text_scale = 3.0;
                 self.preview.apply_addons(addons)?;
                 return Ok(true);
             }
@@ -852,6 +973,26 @@ impl WorkbenchApp {
             "wb:overlay:safe" => {
                 addons.overlay.safe_area = !addons.overlay.safe_area;
                 self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:voronoi" => {
+                addons.overlay.voronoi = !addons.overlay.voronoi;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:apca" => {
+                addons.overlay.apca = !addons.overlay.apca;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            "wb:overlay:ax_tags" => {
+                addons.overlay.ax_tags = !addons.overlay.ax_tags;
+                self.preview.apply_addons(addons)?;
+                return Ok(true);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "wb:attach:snapshot" => {
+                let _ = self.attach_snapshot();
                 return Ok(true);
             }
             "wb:palette" => {
@@ -934,8 +1075,24 @@ impl WorkbenchApp {
             }
         } else if let Some(tab_raw) = action.strip_prefix("tab:") {
             if let Ok(idx) = tab_raw.parse::<usize>() {
-                self.inspector_tab = idx.min(3);
+                self.inspector_tab = idx.min(INSPECTOR_TAB_COUNT - 1);
                 return Ok(true);
+            }
+        } else if let Some(endpoint) = action.strip_prefix("wb:attach:endpoint:") {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Ok(normalized) = validate_loopback_endpoint(endpoint) {
+                    self.attach_endpoint = normalized;
+                    self.attach_status = String::from("Ready (loopback verified)");
+                    return Ok(true);
+                }
+                self.attach_status = String::from("Rejected: non-loopback endpoint");
+                return Ok(true);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = endpoint;
+                return Ok(false);
             }
         } else if let Some(mob_raw) = action.strip_prefix("mobile:") {
             if let Ok(idx) = mob_raw.parse::<usize>() {
@@ -1050,6 +1207,12 @@ impl WorkbenchApp {
             command_palette_open: self.command_palette_open,
             expanded_groups: &self.expanded_groups,
             safe_area: self.safe_area,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_endpoint: &self.attach_endpoint,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_status: &self.attach_status,
+            #[cfg(not(target_arch = "wasm32"))]
+            attach_last_snapshot: &self.attach_last_snapshot,
             width: self.width,
             height: self.height,
         };
@@ -1080,8 +1243,60 @@ struct ShellRenderCtx<'a> {
     command_palette_open: bool,
     expanded_groups: &'a BTreeSet<String>,
     safe_area: SafeAreaInsets,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_endpoint: &'a str,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_status: &'a str,
+    #[cfg(not(target_arch = "wasm32"))]
+    attach_last_snapshot: &'a str,
     width: u32,
     height: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_loopback_endpoint(raw: &str) -> Result<String, FormaError> {
+    let deny = |msg: String| FormaError::CapabilityDenied {
+        extension: String::from("forma-workbench.attach"),
+        reason: msg,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.chars().any(char::is_whitespace) {
+        return Err(deny(format!("invalid attach endpoint `{raw}`")));
+    }
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("tcp://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if trimmed.contains("://") {
+        return Err(deny(format!("unsupported attach scheme in `{raw}`")));
+    } else {
+        trimmed
+    };
+    let host_port = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if let Ok(sock) = host_port.parse::<std::net::SocketAddr>() {
+        if !sock.ip().is_loopback() {
+            return Err(deny(format!("non-loopback endpoint rejected: `{raw}`")));
+        }
+        if sock.port() == 0 {
+            return Err(deny(format!("zero port rejected: `{raw}`")));
+        }
+        return Ok(sock.to_string());
+    }
+    if let Some(port_str) = host_port.strip_prefix("localhost:")
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Ok(format!("localhost:{port}"));
+    }
+    Err(deny(format!(
+        "endpoint must be loopback host:port (127.0.0.1 / [::1] / localhost): `{raw}`"
+    )))
 }
 
 fn point_in_rect(p: Point<f32>, r: Rect) -> bool {
@@ -1870,9 +2085,10 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
 
 fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h: f32) -> View {
     let active = ctx.preview.active_case();
-    let mut tabs_state = TabsState::new(4);
-    let _ = tabs_state.select(ctx.inspector_tab.min(3));
-    let inspector_body: View = match ctx.inspector_tab.min(3) {
+    let mut tabs_state = TabsState::new(INSPECTOR_TAB_COUNT);
+    let current_tab = ctx.inspector_tab.min(INSPECTOR_TAB_COUNT - 1);
+    let _ = tabs_state.select(current_tab);
+    let inspector_body: View = match current_tab {
         0 => build_knobs_controls(ctx, pal, false),
         1 => build_addons_controls(ctx, pal, false),
         2 => {
@@ -1884,7 +2100,7 @@ fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h
             }
             col.into()
         }
-        _ => {
+        3 => {
             let mut col = Element::column(6.0)
                 .push(Text::caption("SOURCE SNIPPET").color(pal.muted))
                 .push(CodeView::new("Story Source", &active.source_snippet))
@@ -1894,7 +2110,23 @@ fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h
             }
             col.into()
         }
+        _ => build_attach_panel(ctx, pal),
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let tabs_view = Tabs::new(
+        "Inspector Tabs",
+        ["Knobs", "Addons", "Tokens", "Log", "Attach"],
+        &tabs_state,
+    )
+    .action_prefix("tab");
+    #[cfg(target_arch = "wasm32")]
+    let tabs_view = Tabs::new(
+        "Inspector Tabs",
+        ["Knobs", "Addons", "Tokens", "Log"],
+        &tabs_state,
+    )
+    .action_prefix("tab");
 
     Element::new(Role::Generic, "Inspector Panel")
         .direction(Direction::Column)
@@ -1908,15 +2140,41 @@ fn build_inspector_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h
             color: pal.border,
         })
         .clip()
-        .push(
-            Tabs::new(
-                "Inspector Tabs",
-                ["Knobs", "Addons", "Tokens", "Log"],
-                &tabs_state,
-            )
-            .action_prefix("tab"),
-        )
+        .push(tabs_view)
         .push(inspector_body)
+        .into()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_attach_panel(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    Element::column(6.0)
+        .push(Text::caption("ATTACH PROTOCOL (LOOPBACK ONLY)").color(pal.muted))
+        .push(Text::caption(format!("Endpoint: {}", ctx.attach_endpoint)).color(pal.ink))
+        .push(
+            Element::row(4.0)
+                .flex_wrap(true)
+                .push(
+                    Chip::new("127.0.0.1:7777")
+                        .selected(ctx.attach_endpoint == "127.0.0.1:7777")
+                        .action("wb:attach:endpoint:127.0.0.1:7777"),
+                )
+                .push(
+                    Chip::new("[::1]:7777")
+                        .selected(ctx.attach_endpoint == "[::1]:7777")
+                        .action("wb:attach:endpoint:[::1]:7777"),
+                ),
+        )
+        .push(Button::new("Snapshot").action("wb:attach:snapshot"))
+        .push(Text::caption(format!("Status: {}", ctx.attach_status)).color(pal.ink))
+        .push(Text::caption("LAST SNAPSHOT").color(pal.muted))
+        .push(Text::caption(ctx.attach_last_snapshot).color(pal.muted))
+        .into()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn build_attach_panel(_ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
+    Element::column(6.0)
+        .push(Text::caption("Attach unavailable on wasm32").color(pal.muted))
         .into()
 }
 
@@ -2133,7 +2391,12 @@ fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: b
                 .push(
                     Element::row(4.0)
                         .push(Button::new("-").action("wb:scale:dec"))
-                        .push(Button::new("+").action("wb:scale:inc")),
+                        .push(Button::new("+").action("wb:scale:inc"))
+                        .push(
+                            Chip::new("300%")
+                                .selected((addons.text_scale - 3.0).abs() < 0.01)
+                                .action("wb:scale:300"),
+                        ),
                 ),
         )
         .push(Text::caption("6. Locale & Direction").color(pal.ink))
@@ -2204,6 +2467,21 @@ fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: b
                     Chip::new("Safe Area")
                         .selected(addons.overlay.safe_area)
                         .action("wb:overlay:safe"),
+                )
+                .push(
+                    Chip::new("Voronoi")
+                        .selected(addons.overlay.voronoi)
+                        .action("wb:overlay:voronoi"),
+                )
+                .push(
+                    Chip::new("APCA")
+                        .selected(addons.overlay.apca)
+                        .action("wb:overlay:apca"),
+                )
+                .push(
+                    Chip::new("@eN")
+                        .selected(addons.overlay.ax_tags)
+                        .action("wb:overlay:ax_tags"),
                 ),
         )
         .push(

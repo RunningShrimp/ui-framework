@@ -201,6 +201,9 @@ fn router_state_roundtrip_reproduces_view() {
         ax_roles: true,
         grid: true,
         safe_area: true,
+        voronoi: false,
+        apca: false,
+        ax_tags: false,
     })
     .expect("set overlay");
     app1.set_knob("checked", KnobValue::Bool(false))
@@ -216,8 +219,8 @@ fn router_state_roundtrip_reproduces_view() {
         "hash missing align: {hash}"
     );
     assert!(
-        hash.contains("overlay=110111"),
-        "hash missing 6-bit overlay: {hash}"
+        hash.contains("overlay=110111000"),
+        "hash missing 9-bit overlay: {hash}"
     );
     // Backwards compatibility: legacy 4-bit overlay decodes grid=false, safe_area=false.
     let legacy = InspectorFlags::decode("1010");
@@ -282,7 +285,7 @@ fn all_twelve_stories_render_across_desktop_tablet_and_mobile() {
         .iter()
         .map(|e| e.id.clone())
         .collect();
-    assert_eq!(story_ids.len(), 25, "expected 25 catalog stories");
+    assert_eq!(story_ids.len(), 31, "expected 31 catalog stories");
 
     for (platform, w, h) in viewports {
         let mut app =
@@ -667,7 +670,7 @@ fn wave8c_all_20_stories_mount_desktop_and_mobile_with_valid_ax() {
         .iter()
         .map(|e| e.id.clone())
         .collect();
-    assert_eq!(ids.len(), 25, "expected 25 stories in catalog, got {ids:?}");
+    assert_eq!(ids.len(), 31, "expected 31 stories in catalog, got {ids:?}");
 
     for id in &ids {
         app_desktop
@@ -979,7 +982,7 @@ fn wave8c_ide_kanban_markdown_and_agent_stories_are_interactive() {
 fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
     let entries: Vec<String> = {
         let app = WorkbenchApp::new(1120, 700).expect("init workbench");
-        assert_eq!(app.catalog().entries().len(), 25, "expected 25 stories");
+        assert_eq!(app.catalog().entries().len(), 31, "expected 31 stories");
         let rust_count = app
             .catalog()
             .entries()
@@ -992,7 +995,7 @@ fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
             .iter()
             .filter(|e| e.frontend == forma_workbench::FrontendKind::TypeScript)
             .count();
-        assert_eq!(rust_count, 22, "expected 22 Rust stories");
+        assert_eq!(rust_count, 28, "expected 28 Rust stories");
         assert_eq!(ts_count, 3, "expected 3 Forma-TS stories");
         app.catalog()
             .entries()
@@ -1061,4 +1064,159 @@ fn wave8d_all_25_stories_mount_non_blank_desktop_and_mobile_with_ax_names() {
     assert!(iot_ax.contains("ALM-402"));
     assert!(iot_ax.contains(">= ERROR"));
     assert!(iot_ax.contains("pressure spike"));
+}
+
+#[test]
+fn inspector_flags_roundtrip_legacy_and_v2_overlays() {
+    let legacy4 = InspectorFlags::decode("1010");
+    assert!(legacy4.bounds);
+    assert!(!legacy4.hit_rects);
+    assert!(legacy4.focus_order);
+    assert!(!legacy4.ax_roles);
+    assert!(!legacy4.grid);
+    assert!(!legacy4.safe_area);
+    assert!(!legacy4.voronoi);
+    assert!(!legacy4.apca);
+    assert!(!legacy4.ax_tags);
+
+    let legacy6 = InspectorFlags::decode("101011");
+    assert!(legacy6.bounds && !legacy6.hit_rects && legacy6.focus_order && !legacy6.ax_roles);
+    assert!(legacy6.grid && legacy6.safe_area);
+    assert!(!legacy6.voronoi && !legacy6.apca && !legacy6.ax_tags);
+
+    let full = InspectorFlags::decode("111111111");
+    assert!(full.bounds && full.hit_rects && full.focus_order && full.ax_roles);
+    assert!(full.grid && full.safe_area);
+    assert!(full.voronoi && full.apca && full.ax_tags);
+    assert_eq!(full.encode(), "111111111");
+    assert_eq!(InspectorFlags::decode(&full.encode()), full);
+}
+
+#[test]
+fn catalog_derives_core_widget_stories_from_component_meta() {
+    use forma_rust_dsl::widgets::CORE_WIDGET_META;
+    use forma_workbench::DefaultCatalog;
+
+    let catalog = DefaultCatalog::new();
+    for meta in CORE_WIDGET_META {
+        let entry = catalog
+            .find(meta.id)
+            .unwrap_or_else(|| panic!("missing catalog story for CORE_WIDGET_META `{}`", meta.id));
+        assert_eq!(
+            entry.source_snippet, meta.snippet,
+            "source_snippet mismatch for `{}`",
+            meta.id
+        );
+        for prop in meta.props {
+            assert!(
+                entry.knobs.iter().any(|k| k.name == prop.name),
+                "story `{}` missing knob `{}` from CORE_WIDGET_META",
+                meta.id,
+                prop.name
+            );
+        }
+    }
+}
+
+#[test]
+fn export_llms_cache_writes_api_and_per_component_skills() {
+    use forma_rust_dsl::widgets::CORE_WIDGET_META;
+    use forma_workbench::export_llms_cache;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("forma-workbench-llms-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let count = export_llms_cache(&temp_dir).expect("export_llms_cache");
+    assert_eq!(count, CORE_WIDGET_META.len());
+    assert_eq!(count, 7);
+
+    let api_md = std::fs::read_to_string(temp_dir.join("llms-api.md")).expect("read llms-api.md");
+    for meta in CORE_WIDGET_META {
+        assert!(
+            api_md.contains(meta.id),
+            "llms-api.md missing component id `{}`",
+            meta.id
+        );
+        let role_str = format!("{:?}", meta.role);
+        assert!(
+            api_md.contains(&role_str),
+            "llms-api.md missing role `{role_str}` for `{}`",
+            meta.id
+        );
+        let skill_path = temp_dir.join("components").join(meta.id).join("SKILL.md");
+        let skill_md = std::fs::read_to_string(&skill_path)
+            .unwrap_or_else(|e| panic!("missing {}: {e}", skill_path.display()));
+        assert!(
+            skill_md.contains(meta.snippet),
+            "SKILL.md for `{}` missing snippet",
+            meta.id
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ei_overlays_paint_non_mutating_copy() {
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    app.select_case("buttons-variants")
+        .expect("select buttons-variants");
+    let baseline_raw = app.preview().raw_pixel_buffer().rgba.clone();
+    let baseline_display = app.preview().pixel_buffer().rgba.clone();
+    assert_eq!(baseline_raw, baseline_display);
+
+    app.set_overlay(InspectorFlags {
+        voronoi: true,
+        apca: true,
+        ax_tags: true,
+        focus_order: true,
+        ..InspectorFlags::default()
+    })
+    .expect("enable EI overlays");
+
+    assert_eq!(
+        app.preview().raw_pixel_buffer().rgba,
+        baseline_raw,
+        "EI overlays must never mutate the underlying scene frame"
+    );
+    assert_ne!(
+        app.preview().pixel_buffer().rgba,
+        baseline_display,
+        "EI overlays must render visibly onto the readback PixelBuffer copy"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn attach_tab_rejects_non_loopback_endpoints() {
+    let mut app = WorkbenchApp::new(WORKBENCH_WIDTH, WORKBENCH_HEIGHT).expect("init workbench");
+    app.set_inspector_tab(4).expect("open Attach tab");
+    for ok_ep in [
+        "127.0.0.1:7777",
+        "[::1]:7777",
+        "localhost:8080",
+        "tcp://127.0.0.1:9000",
+        "http://127.0.0.1:9001/mcp",
+    ] {
+        app.set_attach_endpoint(ok_ep)
+            .unwrap_or_else(|e| panic!("expected loopback `{ok_ep}` to be allowed: {e}"));
+    }
+    for bad_ep in [
+        "0.0.0.0:7777",
+        "192.168.1.10:7777",
+        "example.com:7777",
+        "https://127.0.0.1:7777",
+        "user@127.0.0.1:7777",
+        "127.0.0.1:0",
+    ] {
+        let err = app
+            .set_attach_endpoint(bad_ep)
+            .expect_err(&format!("expected `{bad_ep}` to be rejected"));
+        assert!(
+            matches!(err, forma_kernel::FormaError::CapabilityDenied { .. }),
+            "expected CapabilityDenied for `{bad_ep}`, got {err:?}"
+        );
+    }
 }

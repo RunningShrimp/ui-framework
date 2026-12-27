@@ -26,6 +26,7 @@ mod host {
     #[derive(Default)]
     struct CliArgs {
         headless_export: Option<PathBuf>,
+        export_llms: Option<PathBuf>,
         snapshot_shell: Option<PathBuf>,
         platform: Option<String>,
         case_id: Option<String>,
@@ -90,6 +91,7 @@ mod host {
             };
             match flag.as_str() {
                 "--headless-export" => out.headless_export = Some(PathBuf::from(need_val(&flag)?)),
+                "--export-llms" => out.export_llms = Some(PathBuf::from(need_val(&flag)?)),
                 "--snapshot-shell" => out.snapshot_shell = Some(PathBuf::from(need_val(&flag)?)),
                 "--platform" => out.platform = Some(need_val(&flag)?),
                 "--case" => out.case_id = Some(need_val(&flag)?),
@@ -232,6 +234,9 @@ mod host {
             ax_roles: false,
             grid: true,
             safe_area: false,
+            voronoi: false,
+            apca: false,
+            ax_tags: false,
         })?;
         app.click_preview(120.0, 120.0)?;
         let frame2 = app.preview().pixel_buffer().clone();
@@ -490,6 +495,12 @@ mod host {
 
     pub fn entry() -> Result<(), FormaError> {
         let args = parse_args()?;
+        if let Some(out_dir) = args.export_llms.as_deref() {
+            let count = forma_workbench::export_llms_cache(out_dir)?;
+            println!("exported_llms={count}");
+            println!("out_dir={}", out_dir.display());
+            return Ok(());
+        }
         let (mut app, width, height) = build_app(&args)?;
         if let Some(path) = args.snapshot_shell.as_deref() {
             if let Some(parent) = path.parent()

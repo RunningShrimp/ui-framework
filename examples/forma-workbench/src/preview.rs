@@ -7,25 +7,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use forma_design::dlp::{ButtonOrder, DefaultPack};
 use forma_design::primitives::TriggerIntent;
+use forma_design::schema::{FieldSchema, FormSchema};
 use forma_design::{
     BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState, DlpRegistry,
     ResolvedBrand, StylePackage, TabsState, resolve_with_brand,
 };
 use forma_kernel::{
-    AdaptiveEnvironment, ColorRole, EventType, FocusRingSpec, FormaError, InputSource, Key,
-    ListenerId, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, contrast_ratio,
+    ActionIntent, AdaptiveEnvironment, ColorRole, EventType, FocusRingSpec, FormaError,
+    InputSource, Key, ListenerId, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem,
+    contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
 use forma_runtime::{EngineInput, FrameEngine};
 #[cfg(feature = "ts")]
 use forma_runtime_ts::TsRuntime;
+use forma_rust_dsl::context::ViewContext;
+use forma_rust_dsl::form::FormController;
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::primitives::{CollectionView, Toggle};
 use forma_rust_dsl::view::{Align, Button, Checkbox, Element, Input, Justify, Radio, Text, View};
 use forma_rust_dsl::widgets::{
-    Accordion, AlertBanner, Badge, BadgeTone, Card, Chip, DataTable, Divider, ModalDialog,
-    ProgressBar, SearchInput, SegmentedControl, Slider, Tabs, TreeNode, TreeView,
+    Accordion, AlertBanner, AutoForm, Badge, BadgeTone, Card, Chip, DataTable, Divider,
+    ModalDialog, ProgressBar, SearchInput, SegmentedControl, Select, Slider, Tabs, TreeNode,
+    TreeView,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +79,7 @@ pub struct PreviewViewport {
     addons: AddonState,
     width: u32,
     height: u32,
+    raw_frame: PixelBuffer,
     last_frame: PixelBuffer,
     action_log: Vec<String>,
     interactive_clicks: u64,
@@ -123,6 +129,11 @@ impl PreviewViewport {
             addons,
             width,
             height,
+            raw_frame: PixelBuffer {
+                width,
+                height,
+                rgba: vec![0; (width * height * 4) as usize],
+            },
             last_frame: PixelBuffer {
                 width,
                 height,
@@ -179,10 +190,16 @@ impl PreviewViewport {
         (self.width, self.height)
     }
 
-    /// Latest rendered RGBA8 frame.
+    /// Latest rendered RGBA8 frame (including non-mutating post-frame `EI-01..08` overlays).
     #[must_use]
     pub fn pixel_buffer(&self) -> &PixelBuffer {
         &self.last_frame
+    }
+
+    /// Underlying untouched scene readback frame before post-frame `EI-01..08` overlays.
+    #[must_use]
+    pub fn raw_pixel_buffer(&self) -> &PixelBuffer {
+        &self.raw_frame
     }
 
     /// Recorded interactive action log entries.
@@ -553,8 +570,72 @@ impl PreviewViewport {
                 }
             }
         };
-        self.last_frame = frame;
+        self.raw_frame = frame;
+        self.last_frame = self.apply_ei_overlays(&self.raw_frame);
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_ei_overlays(&self, base: &PixelBuffer) -> PixelBuffer {
+        let flags = self.addons.overlay;
+        if !(flags.voronoi || flags.apca || flags.ax_tags || flags.focus_order) {
+            return base.clone();
+        }
+        let mut copy = base.clone();
+        let entries = self.overlay_entries();
+        let hit_rects: Vec<[i32; 4]> = entries
+            .iter()
+            .filter(|e| e.interactive)
+            .map(|e| rect_i32(e.rect))
+            .collect();
+        if flags.voronoi {
+            forma_ax::overlay::paint_voronoi_overlay(&mut copy, &hit_rects, (0, 0));
+        }
+        if flags.apca {
+            let fg = self.resolved.tokens.get(ColorRole::Text);
+            let bg = self.resolved.tokens.get(ColorRole::Background);
+            let lc = forma_ax::audit::apca_lc(fg, bg);
+            let abs_lc = lc.abs();
+            let color = if abs_lc < 45.0 {
+                forma_ax::overlay::APCA_FAIL_RGBA
+            } else if abs_lc < 60.0 {
+                forma_ax::overlay::APCA_LARGE_ONLY_RGBA
+            } else {
+                forma_ax::overlay::APCA_PASS_RGBA
+            };
+            let label = format!("{}", lc.round() as i32);
+            for entry in entries
+                .iter()
+                .filter(|e| e.role == "Text" || e.role == "Button")
+            {
+                let [x, y, w, h] = rect_i32(entry.rect);
+                forma_ax::overlay::stroke_rect(&mut copy, x, y, w, h, color);
+                forma_ax::overlay::draw_tag(&mut copy, x + 1, y + 1, &label);
+            }
+        }
+        if flags.focus_order {
+            forma_ax::overlay::paint_focus_order_overlay(&mut copy, &hit_rects, (0, 0));
+        }
+        if flags.ax_tags {
+            let tags: Vec<(String, [i32; 4], bool)> = entries
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| {
+                    (
+                        format!("@e{}", idx + 1),
+                        rect_i32(e.rect),
+                        e.name.trim().is_empty(),
+                    )
+                })
+                .collect();
+            forma_ax::overlay::paint_ax_tags_overlay(&mut copy, &tags, (0, 0));
+        }
+        copy
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn apply_ei_overlays(&self, base: &PixelBuffer) -> PixelBuffer {
+        base.clone()
     }
 
     /// Export a deterministic JSON snapshot of the active preview AX tree.
@@ -1745,6 +1826,59 @@ impl PreviewViewport {
                     .push(card)
                     .into()
             }
+            "select" => {
+                let open = self.knobs.bool_or("open", false);
+                let selected = self.knobs.int_or("selected", 0).max(0) as usize;
+                Select::new("Country", ["CN", "US", "JP", "DE"], selected.min(3))
+                    .open(open)
+                    .into()
+            }
+            "data-table" => {
+                let compact = self.knobs.bool_or("compact", false);
+                let rows = vec![
+                    vec![String::from("Ada"), String::from("Admin")],
+                    vec![String::from("Linus"), String::from("Maintainer")],
+                ];
+                DataTable::new("Users", ["Name", "Role"], rows)
+                    .compact(compact)
+                    .into()
+            }
+            "tabs" => {
+                let selected = self.knobs.int_or("selected", 0).max(0) as usize;
+                let mut tabs_state = TabsState::new(2);
+                let _ = tabs_state.select(selected.min(1));
+                Tabs::new("NavTabs", ["Overview", "Settings"], &tabs_state).into()
+            }
+            "accordion" => {
+                let expanded = self.knobs.bool_or("expanded", false);
+                Accordion::new("Details", expanded)
+                    .push(Text::new("Body"))
+                    .into()
+            }
+            "card" => {
+                let accent_border = self.knobs.bool_or("accent_border", false);
+                Card::new("Summary")
+                    .accent_border(accent_border)
+                    .push(Text::new("Body"))
+                    .into()
+            }
+            "auto-form" => {
+                let submit_label = self.knobs.string_or("submit_label", "Submit").to_owned();
+                let schema = FormSchema {
+                    id: String::from("workbench-auto-form"),
+                    title: Some(String::from("Profile Form")),
+                    fields: vec![FieldSchema::text("name", "Full Name")],
+                    cross_rules: Vec::new(),
+                    submit_intent: ActionIntent::Primary,
+                    submit_label,
+                    require_confirm_phrase: None,
+                };
+                let cx = ViewContext::new(ReactiveGraph::new());
+                match FormController::new(&cx, schema) {
+                    Ok(controller) => AutoForm::new(controller).into(),
+                    Err(e) => Text::new(format!("AutoForm error: {e}")).color(text).into(),
+                }
+            }
             other => {
                 crate::preview_wave8b::build_wave8b_story(other, &self.knobs, compact_w, card_w)
                     .or_else(|| {
@@ -1821,6 +1955,15 @@ impl PreviewViewport {
             _ => Box::new(forma_design::DefaultStyleDelegate::default()),
         }
     }
+}
+
+fn rect_i32(r: Rect) -> [i32; 4] {
+    [
+        r.x.round() as i32,
+        r.y.round() as i32,
+        r.width.round() as i32,
+        r.height.round() as i32,
+    ]
 }
 
 fn wcag_grade(ratio: f32) -> &'static str {
