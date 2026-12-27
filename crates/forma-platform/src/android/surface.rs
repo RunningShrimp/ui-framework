@@ -2,7 +2,7 @@
 //!
 //! 关键修复(`SPEC-04-R2`):
 //! - `pump_os()` 改用 `AInputQueue_getEvent` + `AInputQueue_finishEvent`,彻底消除强转 `out_data` 的 UB;
-//! - `present_damaged()` 传递合法 `in_out_dirty` 矩形,并严格校验 `stride_bytes >= row_bytes` 与
+//! - `present_frame()`(`present_rows` 内部 blit 路径)传递合法 `in_out_dirty` 矩形,并严格校验 `stride_bytes >= row_bytes` 与
 //!   `y1 * stride_bytes <= capacity`;
 //! - 公有安全 API 使用 [`OpaqueWindowHandle`] / [`OpaqueInputQueueHandle`],零裸指针。
 

@@ -3,7 +3,7 @@
 //! 脏矩形 → 行区间的纯计算(宿主可测;M7.6 §2)。
 //!
 //! Android 的 `ANativeWindow_lock` 只能按行写入(整行 stride),
-//! 因此把 `PresentTarget::present_damaged` 的矩形集合归并为 `y0..y1` 行区间,
+//! 因此把 `PresentTarget::present_frame` 的矩形集合归并为 `y0..y1` 行区间,
 //! 由 `surface::blit` 只提交这段行。空/退化输入返回 `None`(不必锁缓冲)。
 
 use forma_kernel::Rect;

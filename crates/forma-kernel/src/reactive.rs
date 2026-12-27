@@ -694,6 +694,14 @@ impl ReactiveGraph {
     pub fn set_write_guard(&self, phase: Option<FramePhase>) {
         self.core.write_guard.set(phase);
     }
+
+    /// 校验当前写守卫相位(`Some(phase)` 时返回 [`FormaError::GuardViolation`])。
+    pub fn check_write_guard(&self) -> Result<(), FormaError> {
+        if let Some(phase) = self.core.write_guard.get() {
+            return Err(FormaError::GuardViolation(phase));
+        }
+        Ok(())
+    }
 }
 
 /// 闭包读取上下文:依赖自动记录的入口;由图构造,句柄 `get` 时使用。
@@ -1543,5 +1551,18 @@ mod tests {
         assert!(parent.core.env_slots.borrow().is_empty());
         assert!(child_a.core.env_slots.borrow().is_empty());
         assert!(child_b.core.env_slots.borrow().is_empty());
+    }
+
+    #[test]
+    fn check_write_guard_matches_active_frame_phase() {
+        let g = ReactiveGraph::new();
+        assert_eq!(g.check_write_guard(), Ok(()));
+        g.set_write_guard(Some(FramePhase::LayoutTextCoPass));
+        assert_eq!(
+            g.check_write_guard(),
+            Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+        );
+        g.set_write_guard(None);
+        assert_eq!(g.check_write_guard(), Ok(()));
     }
 }

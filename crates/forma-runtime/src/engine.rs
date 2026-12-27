@@ -8,14 +8,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxStates, BackendKind, BoxShadowSpec,
-    COLOR_ROLE_COUNT, ColorRole, CommandId, DirtyFlags, DispatchReport, EnvironmentSignal,
-    EventBus, EventType, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameScheduler,
-    FrameStats, InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, MAX_LAYOUT_PASSES,
-    MotionPhysicsTable, NodeArena, NodeId, NodeTable, Paint, PassOutcome, Path, PathCommand,
-    PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend,
-    ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke, SurfaceRole,
-    TreeUpdate, VirtualClock, is_anchor, run_layout_passes,
+    AccessibilityTree, ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, BackendKind,
+    BoxShadowSpec, COLOR_ROLE_COUNT, ColorRole, CommandId, DirtyFlags, DispatchReport,
+    EnvironmentSignal, EventBus, EventType, FocusKind, FocusRingSpec, FormaError, FramePhase,
+    FrameScheduler, FrameStats, InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId,
+    MAX_LAYOUT_PASSES, MotionPhysicsTable, NodeArena, NodeId, NodeTable, Paint, PassOutcome, Path,
+    PathCommand, PixelBuffer, PointerPrecision, ReactiveGraph, RecordedSceneFrame, Rect,
+    RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SCRIM_ALPHA, SceneItem, Stroke,
+    SurfaceRole, TreeUpdate, VirtualClock, is_anchor, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafSpan, LeafText, Overflow, Point, Size, Style, StyleTable,
@@ -1268,6 +1268,22 @@ impl FrameEngine {
         self.ax.update_states(node, states)
     }
 
+    /// 设置或清除节点间的语义关系(`target == None` 表示解除关系)。
+    pub fn set_ax_relation(
+        &mut self,
+        node: NodeId,
+        rel: AxRelation,
+        target: Option<NodeId>,
+    ) -> Result<(), FormaError> {
+        self.ax.set_relation(node, rel, target)
+    }
+
+    /// 读取指定节点的语义关系目标。
+    #[must_use]
+    pub fn ax_relation(&self, node: NodeId, rel: AxRelation) -> Option<NodeId> {
+        self.ax.relation(node, rel)
+    }
+
     /// 更新节点无障碍布局矩形。
     pub fn update_ax_rect(&mut self, node: NodeId, rect: Rect) -> Result<(), FormaError> {
         self.ax.update_rect(node, rect)
@@ -1339,6 +1355,8 @@ impl FrameEngine {
     pub fn set_backend(&mut self, backend: Box<dyn RenderBackend>) {
         self.backend = backend;
         self.has_valid_scene = false;
+        self.last_scene = None;
+        self.last_scene_root = None;
         self.scene.mark_paint_dirty();
     }
 
@@ -1346,6 +1364,8 @@ impl FrameEngine {
     pub fn on_backend_resize(&mut self, width: u16, height: u16) {
         self.backend.on_resize(width, height);
         self.has_valid_scene = false;
+        self.last_scene = None;
+        self.last_scene_root = None;
         self.scene.mark_paint_dirty();
     }
 
@@ -1560,6 +1580,8 @@ impl FrameEngine {
     /// 切换自适应环境(精确标记布局/绘制脏位,包含 `glass_opacity`)。
     pub fn set_adaptive_environment(&mut self, env: AdaptiveEnvironment) -> Result<(), FormaError> {
         let (layout_changed, paint_changed, reduced) = self.visual.set_adaptive_environment(env)?;
+        self.motion
+            .set_reduced_motion(self.visual.adaptive_env.reduced_motion);
         if reduced {
             self.motion.clear_active();
             self.scene.mark_geometry_dirty();
@@ -1579,6 +1601,8 @@ impl FrameEngine {
     ) -> Result<(), FormaError> {
         let (layout_changed, paint_changed, reduced) =
             self.visual.apply_environment_signal(signal)?;
+        self.motion
+            .set_reduced_motion(self.visual.adaptive_env.reduced_motion);
         if reduced {
             self.motion.clear_active();
             self.scene.mark_geometry_dirty();
@@ -1838,6 +1862,11 @@ impl FrameEngine {
     /// 注册节点手势绑定及可选无障碍退路(EI-08)。
     pub fn register_gesture(&mut self, node: NodeId, binding: GestureBinding) {
         self.input.arena.register(node, binding);
+    }
+
+    /// 原子清除节点的全部手势绑定、点击历史与进行中指针跟踪。
+    pub fn clear_gestures(&mut self, node: NodeId) {
+        self.input.arena.remove_node(node);
     }
 
     /// 喂入多指针事件到统一手势竞技场(支持双指 `Pinch` / `Pan` 等)。

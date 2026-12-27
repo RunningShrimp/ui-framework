@@ -5104,3 +5104,85 @@ fn animate_spring_respects_reduced_motion_and_cleans_up_on_unmount() {
         None
     );
 }
+
+#[test]
+fn set_backend_and_resize_clear_last_recorded_scene() {
+    let mut engine = FrameEngine::new(viewport());
+    let graph = ReactiveGraph::new();
+    let root = sample_tree(&mut engine);
+    engine.tick(&graph, root).unwrap();
+    assert!(engine.last_recorded_scene().is_some());
+
+    engine.on_backend_resize(320, 240);
+    assert!(engine.last_recorded_scene().is_none());
+
+    engine.tick(&graph, root).unwrap();
+    assert!(engine.last_recorded_scene().is_some());
+
+    engine.set_backend(Box::new(NullBackend::default()));
+    assert!(engine.last_recorded_scene().is_none());
+}
+
+#[test]
+fn reduced_motion_toggle_true_then_false_resyncs_transition_runtime() {
+    let (mut engine, root, _text) = line_height_fixture(None);
+    engine.begin_enter_transition(root);
+    assert!(engine.motion_active());
+
+    engine
+        .set_adaptive_environment(AdaptiveEnvironment {
+            reduced_motion: true,
+            ..AdaptiveEnvironment::default()
+        })
+        .unwrap();
+    assert!(!engine.motion_active());
+    engine.begin_enter_transition(root);
+    assert!(!engine.motion_active());
+
+    engine
+        .apply_environment_signal(EnvironmentSignal::ReducedMotionChanged(false))
+        .unwrap();
+    engine.begin_enter_transition(root);
+    assert!(engine.motion_active());
+}
+
+#[test]
+fn frame_engine_forwards_ax_relation_and_clear_gestures() {
+    let mut engine = FrameEngine::new(viewport());
+    let node = engine.create_node();
+    let err_node = engine.create_node();
+    engine.register_ax(node, Role::Button, "Submit").unwrap();
+    engine
+        .register_ax(err_node, Role::Text, "Required")
+        .unwrap();
+
+    assert_eq!(
+        engine.ax_relation(node, forma_kernel::AxRelation::ErrorMessage),
+        None
+    );
+    engine
+        .set_ax_relation(node, forma_kernel::AxRelation::ErrorMessage, Some(err_node))
+        .unwrap();
+    assert_eq!(
+        engine.ax_relation(node, forma_kernel::AxRelation::ErrorMessage),
+        Some(err_node)
+    );
+    engine
+        .set_ax_relation(node, forma_kernel::AxRelation::ErrorMessage, None)
+        .unwrap();
+    assert_eq!(
+        engine.ax_relation(node, forma_kernel::AxRelation::ErrorMessage),
+        None
+    );
+
+    engine.register_gesture(
+        node,
+        GestureBinding {
+            gesture: crate::input::Gesture::Tap,
+            fallback: None,
+        },
+    );
+    assert!(engine.gestures_missing_a11y_fallback().contains(&node));
+    engine.clear_gestures(node);
+    assert!(!engine.gestures_missing_a11y_fallback().contains(&node));
+}

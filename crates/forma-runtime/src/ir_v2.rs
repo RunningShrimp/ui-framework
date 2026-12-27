@@ -20,7 +20,7 @@ use forma_layout::{
 };
 
 use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
-use crate::input::{Edge, Gesture, GestureAxis, GestureBinding};
+use crate::input::{Edge, Gesture, GestureAxis, GestureBinding, GestureOutcome, GesturePhase};
 use crate::ir::{CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify};
 use crate::ir_schema::{
     FUEV_MAGIC, FUEV_V2_FLAGS_DEFAULT, FUEV_VERSION_V2, FUIC_MAGIC, FUIC_V2_FLAGS_DEFAULT,
@@ -2224,11 +2224,33 @@ fn check_dynamic_paint_callbacks(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum GestureDispatchEntry {
+    Drag {
+        command: Option<CommandId>,
+        callback: Option<CallbackId>,
+    },
+    Gesture {
+        kind: GestureKind,
+        callback: CallbackId,
+    },
+}
+
+fn gesture_phase_byte(phase: GesturePhase) -> u8 {
+    match phase {
+        GesturePhase::Began => 0,
+        GesturePhase::Changed => 1,
+        GesturePhase::Ended => 2,
+        GesturePhase::Cancelled => 3,
+    }
+}
+
 /// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
 pub struct UiCommandExecutorV2 {
     id_to_node: BTreeMap<CommandNodeId, NodeId>,
     node_to_id: NodeTable<CommandNodeId>,
     listeners: NodeTable<Vec<ListenerId>>,
+    gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
     env_scopes: NodeTable<Vec<EnvOverride>>,
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
@@ -2253,6 +2275,7 @@ impl UiCommandExecutorV2 {
             id_to_node: BTreeMap::new(),
             node_to_id: NodeTable::new(),
             listeners: NodeTable::new(),
+            gesture_dispatch: NodeTable::new(),
             hit_slop: NodeTable::new(),
             env_scopes: NodeTable::new(),
             command_bindings: NodeTable::new(),
@@ -2273,6 +2296,128 @@ impl UiCommandExecutorV2 {
     #[must_use]
     pub fn node_id(&self, cmd_id: CommandNodeId) -> Option<NodeId> {
         self.id_to_node.get(&cmd_id).copied()
+    }
+
+    /// 反向查询活跃内核 [`NodeId`] 对应的客户端 [`CommandNodeId`]。
+    #[must_use]
+    pub fn command_id_of(&self, node: NodeId) -> Option<CommandNodeId> {
+        self.node_to_id.get(node).copied()
+    }
+
+    /// 查询最近一次成功提交的根节点 [`CommandNodeId`]。
+    #[must_use]
+    pub fn root_command_id(&self) -> Option<CommandNodeId> {
+        self.last_root
+    }
+
+    /// 将 `FrameEngine` 产出的手势结果路由为待发的 [`UiEventV2`]。
+    pub fn dispatch_gesture_outcomes(&mut self, outcomes: &[GestureOutcome]) {
+        for outcome in outcomes {
+            let node = match outcome {
+                GestureOutcome::Tap { node, .. }
+                | GestureOutcome::DoubleTap { node, .. }
+                | GestureOutcome::LongPress { node, .. }
+                | GestureOutcome::Drag { node, .. }
+                | GestureOutcome::Pinch { node, .. }
+                | GestureOutcome::Pan { node, .. }
+                | GestureOutcome::EdgeSwipe { node, .. } => *node,
+            };
+            let Some(entries) = self.gesture_dispatch.get(node) else {
+                continue;
+            };
+            let cmd_id = self.node_to_id.get(node).copied();
+            let mut emitted_drag = false;
+            let mut events = self.pending_events.borrow_mut();
+            for entry in entries {
+                match (entry, outcome) {
+                    (
+                        GestureDispatchEntry::Drag { command, callback },
+                        GestureOutcome::Drag { phase, delta, .. },
+                    ) => {
+                        if let Some(cmd) = command {
+                            events.push(UiEventV2::Command(*cmd));
+                        }
+                        if let Some(cb) = callback {
+                            events.push(UiEventV2::Callback(*cb));
+                        }
+                        if !emitted_drag && let Some(node_id) = cmd_id {
+                            events.push(UiEventV2::Drag {
+                                node: node_id,
+                                phase: gesture_phase_byte(*phase),
+                                dx: delta.x,
+                                dy: delta.y,
+                            });
+                            emitted_drag = true;
+                        }
+                    }
+                    (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::Tap,
+                            callback,
+                        },
+                        GestureOutcome::Tap { .. },
+                    )
+                    | (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::DoubleTap,
+                            callback,
+                        },
+                        GestureOutcome::DoubleTap { .. },
+                    )
+                    | (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::LongPress,
+                            callback,
+                        },
+                        GestureOutcome::LongPress { .. },
+                    )
+                    | (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::Pinch,
+                            callback,
+                        },
+                        GestureOutcome::Pinch { .. },
+                    )
+                    | (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::Pan,
+                            callback,
+                        },
+                        GestureOutcome::Pan { .. },
+                    ) => {
+                        events.push(UiEventV2::Callback(*callback));
+                    }
+                    (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::Drag { .. },
+                            callback,
+                        },
+                        GestureOutcome::Drag { phase, delta, .. },
+                    ) => {
+                        events.push(UiEventV2::Callback(*callback));
+                        if !emitted_drag && let Some(node_id) = cmd_id {
+                            events.push(UiEventV2::Drag {
+                                node: node_id,
+                                phase: gesture_phase_byte(*phase),
+                                dx: delta.x,
+                                dy: delta.y,
+                            });
+                            emitted_drag = true;
+                        }
+                    }
+                    (
+                        GestureDispatchEntry::Gesture {
+                            kind: GestureKind::EdgeSwipe { edge: expected, .. },
+                            callback,
+                        },
+                        GestureOutcome::EdgeSwipe { edge, .. },
+                    ) if expected == edge => {
+                        events.push(UiEventV2::Callback(*callback));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// 查询节点的环境覆盖快照。
@@ -2741,9 +2886,11 @@ impl UiCommandExecutorV2 {
     ) -> Result<(), FormaError> {
         let mut style = if mode == ModifierMode::Replace {
             self.clear_executor_listeners(engine, node);
+            engine.clear_gestures(node);
             engine.clear_color(node);
             engine.bind_color_role(node, None);
             engine.bind_surface_role(node, None);
+            engine.bind_border_role(node, None);
             engine.set_corner_radii(node, None);
             engine.set_border(node, None);
             engine.set_shadow(node, None);
@@ -2879,12 +3026,18 @@ impl UiCommandExecutorV2 {
                 }
                 PaintLayerKind::Border(spec) => {
                     let color = match spec.color {
-                        ColorSpecV2::Literal(rgba) => rgba,
-                        ColorSpecV2::Role { role, fallback } => engine
-                            .resolved_tokens()
-                            .map(|t| t.get(role))
-                            .or(fallback)
-                            .unwrap_or([0, 0, 0, 255]),
+                        ColorSpecV2::Literal(rgba) => {
+                            engine.bind_border_role(node, None);
+                            rgba
+                        }
+                        ColorSpecV2::Role { role, fallback } => {
+                            engine.bind_border_role(node, Some(role));
+                            engine
+                                .resolved_tokens()
+                                .map(|t| t.get(role))
+                                .or(fallback)
+                                .unwrap_or([0, 0, 0, 255])
+                        }
                     };
                     engine.set_border(
                         node,
@@ -2985,7 +3138,7 @@ impl UiCommandExecutorV2 {
             self.attach_callback_listener(engine, node, cb_id, event)?;
         }
 
-        for (axis, threshold_dp, _command, _callback) in folded.drags {
+        for (axis, threshold_dp, command, callback) in folded.drags {
             engine.register_gesture(
                 node,
                 GestureBinding {
@@ -2996,9 +3149,15 @@ impl UiCommandExecutorV2 {
                     fallback: None,
                 },
             );
+            let entry = GestureDispatchEntry::Drag { command, callback };
+            if let Some(list) = self.gesture_dispatch.get_mut(node) {
+                list.push(entry);
+            } else {
+                self.gesture_dispatch.insert(node, vec![entry]);
+            }
         }
 
-        for (kind, _cb_id) in folded.gestures {
+        for (kind, cb_id) in folded.gestures {
             let gesture = match kind {
                 GestureKind::Tap => Gesture::Tap,
                 GestureKind::DoubleTap => Gesture::DoubleTap {
@@ -3022,6 +3181,15 @@ impl UiCommandExecutorV2 {
                     fallback: None,
                 },
             );
+            let entry = GestureDispatchEntry::Gesture {
+                kind,
+                callback: cb_id,
+            };
+            if let Some(list) = self.gesture_dispatch.get_mut(node) {
+                list.push(entry);
+            } else {
+                self.gesture_dispatch.insert(node, vec![entry]);
+            }
         }
 
         if !folded.env_overrides.is_empty() {
@@ -3038,6 +3206,7 @@ impl UiCommandExecutorV2 {
             }
         }
         self.command_bindings.remove(node);
+        self.gesture_dispatch.remove(node);
     }
 
     fn attach_command_listener(
@@ -3129,6 +3298,7 @@ impl UiCommandExecutorV2 {
                 }
             }
             self.listeners.remove(node);
+            self.gesture_dispatch.remove(node);
             self.hit_slop.remove(node);
             self.env_scopes.remove(node);
             self.command_bindings.remove(node);
@@ -4204,5 +4374,178 @@ mod tests {
             Err(FormaError::InvalidOperation { .. })
         ));
         assert_eq!(exec.node_id(CommandNodeId(9)), None);
+    }
+
+    #[test]
+    fn executor_v2_exposes_command_id_of_and_root_command_id() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(7);
+        assert_eq!(exec.root_command_id(), None);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        let node = exec.node_id(root).unwrap();
+        assert_eq!(exec.root_command_id(), Some(root));
+        assert_eq!(exec.command_id_of(node), Some(root));
+    }
+
+    #[test]
+    fn executor_v2_binds_and_clears_border_role_on_theme_change_and_replace() {
+        let mut engine = test_engine();
+        let graph = ReactiveGraph::new();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        let mut colors_a = [[10, 10, 10, 255]; forma_kernel::COLOR_ROLE_COUNT];
+        colors_a[ColorRole::Border.index()] = [10, 20, 30, 255];
+        let tokens_a = forma_kernel::ResolvedTokenSet::from_colors(colors_a);
+        let mut colors_b = [[10, 10, 10, 255]; forma_kernel::COLOR_ROLE_COUNT];
+        colors_b[ColorRole::Border.index()] = [200, 150, 100, 255];
+        let tokens_b = forma_kernel::ResolvedTokenSet::from_colors(colors_b);
+        let mut colors_c = [[10, 10, 10, 255]; forma_kernel::COLOR_ROLE_COUNT];
+        colors_c[ColorRole::Border.index()] = [1, 2, 3, 255];
+        let tokens_c = forma_kernel::ResolvedTokenSet::from_colors(colors_c);
+
+        engine.set_resolved_tokens(tokens_a);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border))],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        let node = exec.node_id(root).unwrap();
+        engine.tick(&graph, node).unwrap();
+        assert_eq!(engine.border(node).unwrap().color, [10, 20, 30, 255]);
+
+        engine.set_resolved_tokens(tokens_b);
+        engine.tick(&graph, node).unwrap();
+        assert_eq!(engine.border(node).unwrap().color, [200, 150, 100, 255]);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert!(engine.border(node).is_none());
+
+        engine.set_resolved_tokens(tokens_c);
+        engine.tick(&graph, node).unwrap();
+        assert!(engine.border(node).is_none());
+    }
+
+    #[test]
+    fn executor_v2_dispatches_drag_and_gesture_events() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(3);
+        let cmd = CommandId(41);
+        let cb = CallbackId(52);
+        let cb2 = CallbackId(63);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::Button,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("Card".into()),
+                        ModifierOp::Drag {
+                            axis: GestureAxis::Horizontal,
+                            threshold_dp: 8.0,
+                            command: Some(cmd),
+                            callback: Some(cb),
+                        },
+                        ModifierOp::Gesture {
+                            kind: GestureKind::DoubleTap,
+                            callback: cb2,
+                        },
+                    ],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        let node = exec.node_id(root).unwrap();
+        exec.dispatch_gesture_outcomes(&[
+            crate::input::GestureOutcome::Drag {
+                node,
+                phase: crate::input::GesturePhase::Changed,
+                delta: Point { x: 12.0, y: 0.0 },
+            },
+            crate::input::GestureOutcome::DoubleTap {
+                node,
+                at: Point { x: 4.0, y: 4.0 },
+            },
+        ]);
+        let events = exec.drain_events();
+        assert!(events.contains(&UiEventV2::Command(cmd)));
+        assert!(events.contains(&UiEventV2::Callback(cb)));
+        assert!(events.contains(&UiEventV2::Drag {
+            node: root,
+            phase: 1,
+            dx: 12.0,
+            dy: 0.0,
+        }));
+        assert!(events.contains(&UiEventV2::Callback(cb2)));
+
+        // Replace must clear both gesture_dispatch and GestureArena bindings.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert!(!engine.gestures_missing_a11y_fallback().contains(&node));
+        exec.dispatch_gesture_outcomes(&[
+            crate::input::GestureOutcome::Drag {
+                node,
+                phase: crate::input::GesturePhase::Changed,
+                delta: Point { x: 5.0, y: 0.0 },
+            },
+            crate::input::GestureOutcome::DoubleTap {
+                node,
+                at: Point { x: 4.0, y: 4.0 },
+            },
+        ]);
+        assert!(exec.drain_events().is_empty());
     }
 }
