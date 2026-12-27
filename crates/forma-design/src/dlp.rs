@@ -62,6 +62,8 @@ pub struct ExtendedColors {
     pub warning: [u8; 4],
     /// 成功色。
     pub success: [u8; 4],
+    /// 信息反馈色。
+    pub info: [u8; 4],
     /// 模态遮罩色。
     pub scrim: [u8; 4],
     /// 阴影基础色。
@@ -77,6 +79,7 @@ impl ExtendedColors {
             outline: [148, 163, 184, 255],
             warning: [217, 119, 6, 255],
             success: [22, 163, 74, 255],
+            info: [2, 132, 199, 255],
             scrim: [0, 0, 0, 82],
             shadow: [0, 0, 0, 32],
         }
@@ -90,6 +93,7 @@ impl ExtendedColors {
             outline: [113, 113, 122, 255],
             warning: [245, 158, 11, 255],
             success: [34, 197, 94, 255],
+            info: [56, 189, 248, 255],
             scrim: [0, 0, 0, 140],
             shadow: [0, 0, 0, 110],
         }

@@ -29,7 +29,9 @@ fn is_dark_background(bg: [u8; 4]) -> bool {
 #[must_use]
 pub fn tokens_to_resolved_with_ext(tokens: &Tokens, ext: &ExtendedColors) -> ResolvedTokenSet {
     let c = tokens.colors;
-    let info = if is_dark_background(c.background) {
+    let info = if ext.info[3] > 0 {
+        ext.info
+    } else if is_dark_background(c.background) {
         INFO_DARK
     } else {
         INFO_LIGHT

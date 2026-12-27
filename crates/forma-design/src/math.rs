@@ -198,3 +198,31 @@ pub(crate) fn sin_f32(x: f32) -> f32 {
 pub(crate) fn cos_f32(x: f32) -> f32 {
     sin_f32(x + core::f32::consts::FRAC_PI_2)
 }
+
+#[inline]
+pub(crate) fn pow_f32(base: f32, exp: f32) -> f32 {
+    if base <= 0.0 {
+        return 0.0;
+    }
+    exp_f32(exp * ln_f32(base))
+}
+
+#[inline]
+pub(crate) fn srgb_linearize(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        pow_f32((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+#[inline]
+pub(crate) fn srgb_compand(linear: f32) -> f32 {
+    let c = linear.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * pow_f32(c, 1.0 / 2.4) - 0.055
+    }
+}

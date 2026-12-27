@@ -7,15 +7,31 @@
 
 use crate::dlp::TypeScale;
 
-/// 文本语义角色(与 [`TypeScale`] 三档一一对应)。
+/// 文本语义角色(platform-dlp §3.3; 保留原有 3 档并扩展 Display/Headline/Label/Mono)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextRole {
+    /// 展示级大标题(hero / KPI 数值)。
+    Display,
+    /// 区块主标题。
+    Headline,
     /// 标题(页面/卡片级)。
     Title,
     /// 正文(默认阅读文本)。
     Body,
+    /// 控件/表单标签。
+    Label,
     /// 说明/脚注(次要信息)。
     Caption,
+    /// 等宽代码/日志文本。
+    Mono,
+}
+
+impl TextRole {
+    /// 是否应采用等宽字体栈。
+    #[must_use]
+    pub const fn is_monospace(self) -> bool {
+        matches!(self, Self::Mono)
+    }
 }
 
 impl TypeScale {
@@ -23,8 +39,11 @@ impl TypeScale {
     #[must_use]
     pub const fn font_size(self, role: TextRole) -> u16 {
         match role {
+            TextRole::Display => self.title.saturating_add(8),
+            TextRole::Headline => self.title.saturating_add(4),
             TextRole::Title => self.title,
-            TextRole::Body => self.body,
+            TextRole::Body | TextRole::Mono => self.body,
+            TextRole::Label => self.body.saturating_sub(1),
             TextRole::Caption => self.caption,
         }
     }
@@ -37,12 +56,14 @@ impl TypeScale {
     }
 }
 
-/// 语义角色的字重(platform-dlp §3.3:标题取 semibold 600,正文与说明取 regular 400)。
+/// 语义角色的字重(platform-dlp §3.3:标题取 semibold 600,标签 500,正文/说明/等宽取 400)。
 #[must_use]
 pub const fn role_weight(role: TextRole) -> u16 {
     match role {
-        TextRole::Title => 600,
-        TextRole::Body | TextRole::Caption => 400,
+        TextRole::Display => 700,
+        TextRole::Headline | TextRole::Title => 600,
+        TextRole::Label => 500,
+        TextRole::Body | TextRole::Caption | TextRole::Mono => 400,
     }
 }
 
@@ -78,6 +99,14 @@ mod tests {
         assert_eq!(s.font_size(TextRole::Title), 28);
         assert_eq!(s.font_size(TextRole::Body), 16);
         assert_eq!(s.font_size(TextRole::Caption), 12);
+        assert_eq!(s.font_size(TextRole::Display), 36);
+        assert_eq!(s.font_size(TextRole::Headline), 32);
+        assert_eq!(s.font_size(TextRole::Label), 15);
+        assert_eq!(s.font_size(TextRole::Mono), 16);
+        assert!(TextRole::Mono.is_monospace());
+        assert!(!TextRole::Body.is_monospace());
+        assert_eq!(role_weight(TextRole::Display), 700);
+        assert_eq!(role_weight(TextRole::Label), 500);
     }
 
     #[test]
