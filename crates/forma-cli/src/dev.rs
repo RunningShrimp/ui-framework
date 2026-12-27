@@ -18,13 +18,14 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 
 use crate::attach::{
-    self, AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, SignalSnapshotWire, send_protocol_op,
-    send_restore_signals,
+    self, AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, ProtocolSession, SignalSnapshotWire,
 };
 use crate::{CliError, EXIT_IO, EXIT_OK, EXIT_USAGE};
 
 /// Default recursive mtime polling interval in milliseconds (`ADR-024`).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
+/// Maximum directory recursion depth for the mtime watcher (guards against deep trees).
+pub const MAX_WATCH_DEPTH: usize = 32;
 
 /// Configuration for `forma dev`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +100,7 @@ impl MtimeSnapshot {
     pub fn capture(dirs: &[PathBuf]) -> Self {
         let mut entries = BTreeMap::new();
         for dir in dirs {
-            collect_mtimes(dir, &mut entries);
+            collect_mtimes(dir, 0, &mut entries);
         }
         Self { entries }
     }
@@ -156,10 +157,17 @@ fn should_skip_dir(path: &Path) -> bool {
     )
 }
 
-fn collect_mtimes(root: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
-    let Ok(meta) = fs::metadata(root) else {
+fn collect_mtimes(root: &Path, depth: usize, out: &mut BTreeMap<PathBuf, SystemTime>) {
+    if depth > MAX_WATCH_DEPTH {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
+    // Never follow symlinks: prevents directory cycles (e.g. `src/loop -> .`) and out-of-tree walks.
+    if meta.file_type().is_symlink() {
+        return;
+    }
     if meta.is_file() {
         if classify_change(root).is_some()
             && let Ok(modified) = meta.modified()
@@ -175,7 +183,7 @@ fn collect_mtimes(root: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
         return;
     };
     for entry in entries.flatten() {
-        collect_mtimes(&entry.path(), out);
+        collect_mtimes(&entry.path(), depth + 1, out);
     }
 }
 
@@ -215,7 +223,8 @@ fn failed_reload(script_path: &Path, skipped: usize, error: String) -> ReloadSum
     }
 }
 
-/// Perform stateful hot reload over `AttachProtocol` v1:
+/// Perform stateful hot reload over a single `AttachProtocol` v1 session
+/// (`ProtocolSession` reuses one TCP socket, Unix socket, or `PersistentDriver` process):
 /// 1. `hot_reload.snapshot_signals`
 /// 2. `hot_reload.reload`
 /// 3. `hot_reload.restore_signals`
@@ -237,7 +246,12 @@ pub fn reload_ts_via_attach(
         }
     };
 
-    let snapshot_reply = match send_protocol_op(target, "hot_reload.snapshot_signals", json!({})) {
+    let mut session = match ProtocolSession::connect(target) {
+        Ok(session) => session,
+        Err(err) => return Ok(failed_reload(script_path, 0, err.message)),
+    };
+
+    let snapshot_reply = match session.send_op("hot_reload.snapshot_signals", json!({})) {
         Ok(reply) => reply,
         Err(err) => return Ok(failed_reload(script_path, 0, err.message)),
     };
@@ -250,7 +264,7 @@ pub fn reload_ts_via_attach(
         "path": script_path.display().to_string(),
         "source": source,
     });
-    if let Err(err) = send_protocol_op(target, "hot_reload.reload", reload_params) {
+    if let Err(err) = session.send_op("hot_reload.reload", reload_params) {
         return Ok(failed_reload(
             script_path,
             snapshot.entries.len(),
@@ -258,7 +272,10 @@ pub fn reload_ts_via_attach(
         ));
     }
 
-    let restore_reply = match send_restore_signals(target, &snapshot) {
+    let restore_reply = match session.send_op(
+        "hot_reload.restore_signals",
+        json!({ "snapshot": snapshot }),
+    ) {
         Ok(reply) => reply,
         Err(err) => {
             return Ok(failed_reload(
@@ -396,7 +413,30 @@ fn spawn_workbench(cfg: &DevConfig) -> Result<i32, CliError> {
     Ok(status.code().unwrap_or(EXIT_IO))
 }
 
-fn rebuild_and_restart(cfg: &DevConfig, child: &mut Option<Child>) -> Result<(), CliError> {
+/// RAII guard for a restarted Rust app child process so early returns or unwinds never orphan it.
+struct ManagedChild(Option<Child>);
+
+impl ManagedChild {
+    fn kill_and_wait(&mut self) {
+        if let Some(mut running) = self.0.take() {
+            let _ = running.kill();
+            let _ = running.wait();
+        }
+    }
+
+    fn replace(&mut self, next: Child) {
+        self.kill_and_wait();
+        self.0 = Some(next);
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
+fn rebuild_and_restart(cfg: &DevConfig, child: &mut ManagedChild) -> Result<(), CliError> {
     let status = Command::new("cargo")
         .arg("build")
         .status()
@@ -404,10 +444,7 @@ fn rebuild_and_restart(cfg: &DevConfig, child: &mut Option<Child>) -> Result<(),
     if !status.success() {
         return Err(CliError::new(EXIT_IO, "incremental cargo build failed"));
     }
-    if let Some(mut running) = child.take() {
-        let _ = running.kill();
-        let _ = running.wait();
-    }
+    child.kill_and_wait();
     if let Some(AttachTarget::HeadlessDriver { binary, args }) = &cfg.attach {
         let mut cmd = Command::new(binary);
         cmd.args(args);
@@ -417,12 +454,16 @@ fn rebuild_and_restart(cfg: &DevConfig, child: &mut Option<Child>) -> Result<(),
         let next = cmd.spawn().map_err(|err| {
             CliError::new(EXIT_IO, format!("restart {}: {err}", binary.display()))
         })?;
-        *child = Some(next);
+        child.replace(next);
     }
     Ok(())
 }
 
 /// Run the `forma dev` loop (or delegate to `forma-workbench` when `--workbench` is set).
+///
+/// TS/token hot reload always routes through `cfg.attach` via [`reload_ts_via_attach`].
+/// `managed_child` tracks restarted Rust app binaries (preserving `FORMA_ATTACH_PORT`) and is
+/// killed/reaped automatically on drop; it is not treated as a stdio TS hot-reload driver pipe.
 pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
     validate(cfg).map_err(CliError::usage)?;
     if cfg.workbench {
@@ -431,7 +472,7 @@ pub fn run_dev(cfg: &DevConfig) -> Result<(String, i32), CliError> {
     }
 
     let mut snapshot = MtimeSnapshot::capture(&cfg.watch_dirs);
-    let mut managed_child: Option<Child> = None;
+    let mut managed_child = ManagedChild(None);
     let interval = Duration::from_millis(cfg.poll_interval_ms);
 
     loop {
@@ -585,12 +626,14 @@ mod tests {
         let fail = Arc::new(AtomicBool::new(fail_reload));
         let handle = thread::spawn(move || {
             let expected_ops = if fail.load(Ordering::Relaxed) { 2 } else { 3 };
-            for _ in 0..expected_ops {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
+            // Accept exactly ONE connection to verify single-session reuse.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for expected_id in 1..=expected_ops {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["id"].as_u64(), Some(expected_id as u64));
                 let op = req["op"].as_str().unwrap_or("");
                 let reply = match op {
                     "hot_reload.snapshot_signals" => json!({
@@ -706,5 +749,101 @@ mod tests {
         assert_eq!(err_summary.restored, 0);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mtime_watcher_skips_symlink_cycles_and_respects_max_depth() {
+        let dir = temp_dir("symlink");
+        let outside = temp_dir("outside");
+        let tracked = dir.join("app.ts");
+        let outside_file = outside.join("secret.ts");
+        fs::write(&tracked, "export const ok = true;\n").unwrap();
+        fs::write(&outside_file, "export const secret = true;\n").unwrap();
+
+        // Symlink cycle (`loop -> dir`) and out-of-tree escape (`escape -> outside`).
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).unwrap();
+
+        // Nest deeper than MAX_WATCH_DEPTH.
+        let mut deep = dir.clone();
+        for i in 0..=(MAX_WATCH_DEPTH + 2) {
+            deep.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("too_deep.ts"), "export const deep = true;\n").unwrap();
+
+        let snap = MtimeSnapshot::capture(std::slice::from_ref(&dir));
+        assert_eq!(
+            snap.len(),
+            1,
+            "{:?}",
+            snap.entries.keys().collect::<Vec<_>>()
+        );
+        assert!(snap.entries.contains_key(&tracked));
+
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_ts_via_headless_driver_reuses_single_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("driver-session");
+        let script = dir.join("app.ts");
+        let log_file = dir.join("ops.log");
+        let driver_path = dir.join("mock_driver.sh");
+        fs::write(&script, "export const x = 1;\n").unwrap();
+        let driver_src = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *hot_reload.snapshot_signals*)\n      echo \"$$ snapshot\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":1,\"ok\":true,\"result\":{{\"schema_version\":1,\"entries\":[{{\"scope_id\":\"s\",\"key\":\"k\",\"value_json\":\"1\",\"type_tag\":\"number\"}}]}}}}\\n'\n      ;;\n    *hot_reload.reload*)\n      echo \"$$ reload\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":2,\"ok\":true,\"result\":{{\"reloaded\":true}}}}\\n'\n      ;;\n    *hot_reload.restore_signals*)\n      echo \"$$ restore\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":3,\"ok\":true,\"result\":{{\"restored\":1,\"skipped\":0}}}}\\n'\n      ;;\n  esac\ndone\n",
+            log = log_file.display()
+        );
+        fs::write(&driver_path, driver_src).unwrap();
+        let mut perms = fs::metadata(&driver_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&driver_path, perms).unwrap();
+
+        let target = AttachTarget::HeadlessDriver {
+            binary: driver_path,
+            args: Vec::new(),
+        };
+        let summary = reload_ts_via_attach(&target, &script).unwrap();
+        assert!(!summary.kept_previous_frame, "{summary:?}");
+        assert_eq!(summary.restored, 1);
+        assert_eq!(summary.skipped, 0);
+
+        let lines: Vec<String> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        let pids: Vec<&str> = lines
+            .iter()
+            .map(|l| l.split_whitespace().next().unwrap())
+            .collect();
+        assert_eq!(pids[0], pids[1], "{lines:?}");
+        assert_eq!(pids[1], pids[2], "{lines:?}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_child_kills_and_reaps_on_drop() {
+        let child = Command::new("sh").args(["-c", "sleep 60"]).spawn().unwrap();
+        let pid = child.id().to_string();
+        {
+            let _guard = ManagedChild(Some(child));
+        }
+        // After ManagedChild drops, the child process must already be killed and reaped.
+        let status = Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "child pid {pid} still alive after drop");
     }
 }

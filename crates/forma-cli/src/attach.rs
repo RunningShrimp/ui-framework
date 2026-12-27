@@ -716,6 +716,163 @@ fn send_driver_batch(
     Ok(results)
 }
 
+/// Stateful single-session `AttachProtocol` v1 transport shared across sequential operations.
+///
+/// Reuses one TCP socket, one Unix domain socket, or one [`PersistentDriver`] child process
+/// so multi-step flows (such as `hot_reload.snapshot_signals` → `reload` → `restore_signals`)
+/// observe and mutate the same live host instance.
+pub enum ProtocolSession {
+    /// Persistent loopback TCP NDJSON connection with Bearer auth.
+    Tcp {
+        /// Buffered reader over the cloned TCP stream.
+        reader: BufReader<TcpStream>,
+        /// Writer handle for the TCP stream.
+        writer: TcpStream,
+        /// Bearer token attached to each request frame.
+        token: String,
+        /// Monotonic request identifier within this session.
+        next_id: u64,
+    },
+    /// Persistent `0600` Unix domain socket NDJSON connection.
+    #[cfg(unix)]
+    Unix {
+        /// Buffered reader over the cloned Unix stream.
+        reader: BufReader<std::os::unix::net::UnixStream>,
+        /// Writer handle for the Unix stream.
+        writer: std::os::unix::net::UnixStream,
+        /// Optional Bearer token attached to each request frame.
+        token: Option<String>,
+        /// Monotonic request identifier within this session.
+        next_id: u64,
+    },
+    /// Persistent stdio child driver process.
+    Driver(PersistentDriver),
+}
+
+impl ProtocolSession {
+    /// Open a single persistent session to `target`.
+    pub fn connect(target: &AttachTarget) -> Result<Self, CliError> {
+        match target {
+            AttachTarget::UnixSocket { path, token } => Self::connect_unix(path, token.as_deref()),
+            AttachTarget::LoopbackTcp { addr, token_env } => {
+                let socket = resolve_loopback(addr)?;
+                let token = read_non_empty_env(token_env)?;
+                let stream = TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT)
+                    .map_err(|err| CliError::new(EXIT_IO, format!("connect {socket}: {err}")))?;
+                let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+                let reader_stream = stream
+                    .try_clone()
+                    .map_err(|err| CliError::new(EXIT_IO, format!("clone tcp stream: {err}")))?;
+                Ok(Self::Tcp {
+                    reader: BufReader::new(reader_stream),
+                    writer: stream,
+                    token,
+                    next_id: 1,
+                })
+            }
+            AttachTarget::HeadlessDriver { binary, args } => {
+                Ok(Self::Driver(PersistentDriver::spawn(binary, args)?))
+            }
+            AttachTarget::Story {
+                id,
+                driver: Some(binary),
+            } => {
+                let args = vec!["--story".to_owned(), id.clone()];
+                Ok(Self::Driver(PersistentDriver::spawn(binary, &args)?))
+            }
+            AttachTarget::Story { driver: None, .. } => Err(CliError::usage(
+                "in-process story target cannot be contacted over AttachProtocol wire transport",
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    fn connect_unix(path: &Path, token: Option<&str>) -> Result<Self, CliError> {
+        use std::os::unix::net::UnixStream;
+
+        if let Some(tok) = token
+            && tok.trim().is_empty()
+        {
+            return Err(CliError::new(
+                EXIT_AUTH,
+                "unix socket bearer token is empty",
+            ));
+        }
+        forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
+            forma_kernel::FormaError::CapabilityDenied { .. } => {
+                CliError::new(EXIT_SECURITY, err.to_string())
+            }
+            other => CliError::new(EXIT_IO, other.to_string()),
+        })?;
+        let stream = UnixStream::connect(path)
+            .map_err(|err| CliError::new(EXIT_IO, format!("connect {}: {err}", path.display())))?;
+        let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
+        let reader_stream = stream
+            .try_clone()
+            .map_err(|err| CliError::new(EXIT_IO, format!("clone unix stream: {err}")))?;
+        Ok(Self::Unix {
+            reader: BufReader::new(reader_stream),
+            writer: stream,
+            token: token.map(str::to_owned),
+            next_id: 1,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn connect_unix(_path: &Path, _token: Option<&str>) -> Result<Self, CliError> {
+        Err(CliError::new(
+            EXIT_USAGE,
+            "unix:// attach targets are not supported on this platform",
+        ))
+    }
+
+    /// Send one `AttachProtocol` v1 request over the active session connection/process.
+    pub fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
+        match self {
+            Self::Tcp {
+                reader,
+                writer,
+                token,
+                next_id,
+            } => {
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                let frame = encode_protocol_frame(id, op, &params, Some(token.as_str()))?;
+                writer.write_all(&frame).map_err(|err| {
+                    CliError::new(EXIT_IO, format!("write AttachProtocol op `{op}`: {err}"))
+                })?;
+                writer.flush().map_err(|err| {
+                    CliError::new(EXIT_IO, format!("flush AttachProtocol op `{op}`: {err}"))
+                })?;
+                let line = read_bounded_line(reader)?;
+                decode_protocol_reply(&line, id)
+            }
+            #[cfg(unix)]
+            Self::Unix {
+                reader,
+                writer,
+                token,
+                next_id,
+            } => {
+                let id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                let frame = encode_protocol_frame(id, op, &params, token.as_deref())?;
+                writer.write_all(&frame).map_err(|err| {
+                    CliError::new(EXIT_IO, format!("write AttachProtocol op `{op}`: {err}"))
+                })?;
+                writer.flush().map_err(|err| {
+                    CliError::new(EXIT_IO, format!("flush AttachProtocol op `{op}`: {err}"))
+                })?;
+                let line = read_bounded_line(reader)?;
+                decode_protocol_reply(&line, id)
+            }
+            Self::Driver(driver) => driver.send_op(op, params),
+        }
+    }
+}
+
 /// Convenience helper for sending a typed `hot_reload` snapshot restore request.
 pub fn send_restore_signals(
     target: &AttachTarget,

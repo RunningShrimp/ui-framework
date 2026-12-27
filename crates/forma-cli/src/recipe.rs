@@ -6,7 +6,8 @@
 //! post-install audit verification (never fakes `audit_violations: 0` or runs a hidden demo scene).
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use forma_design::{IconId, load_dtcg_json, pack_spec};
@@ -472,8 +473,12 @@ fn known_token_keys(target_root: &Path) -> Result<BTreeSet<String>, CliError> {
     }
 
     // Load project-local DTCG overrides/extensions when `tokens.dtcg.json` is present.
-    let dtcg_path = target_root.join("tokens.dtcg.json");
-    if dtcg_path.exists() {
+    let dtcg_path = ensure_contained(
+        target_root,
+        Path::new("tokens.dtcg.json"),
+        "tokens.dtcg.json",
+    )?;
+    if fs::symlink_metadata(&dtcg_path).is_ok() {
         let raw = fs::read_to_string(&dtcg_path).map_err(|err| {
             CliError::new(EXIT_IO, format!("read `{}`: {err}", dtcg_path.display()))
         })?;
@@ -603,7 +608,7 @@ fn check_deps(
 }
 
 /// Replace `{{SLICE}}` placeholders only in `SKILL.md`, JSON manifests, Markdown docs,
-/// and comment lines/spans in Rust source files (never bare Rust tokens).
+/// and Rust line/block comments (never inside code, normal strings, raw strings, or char literals).
 fn substitute_slice_safely(
     content: &str,
     kind: RecipeFileKind,
@@ -620,58 +625,162 @@ fn substitute_slice_safely(
     if !ext.eq_ignore_ascii_case("rs") {
         return content.to_owned();
     }
+    substitute_rust_comments(content, slice)
+}
 
-    let mut out = String::with_capacity(content.len());
-    let mut in_block_comment = false;
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
 
-    for chunk in content.split_inclusive('\n') {
-        if in_block_comment {
-            if let Some(end_idx) = chunk.find("*/") {
-                let (comment_part, rest) = chunk.split_at(end_idx + 2);
-                out.push_str(&comment_part.replace("{{SLICE}}", slice));
-                out.push_str(rest);
-                in_block_comment = false;
-            } else {
-                out.push_str(&chunk.replace("{{SLICE}}", slice));
+fn try_raw_string_prefix(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Reject `ident_r"..."` or `ident_br"..."` so trailing identifiers are not misread.
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let mut j = i;
+    if bytes.get(j) == Some(&b'b') {
+        j += 1;
+    }
+    if bytes.get(j) != Some(&b'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((j + 1 - i, hashes))
+    } else {
+        None
+    }
+}
+
+fn substitute_rust_comments(content: &str, slice: &str) -> String {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        // Line comment: `// ...` until newline or EOF.
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
             }
-            continue;
-        }
-
-        let trimmed = chunk.trim_start();
-        if trimmed.starts_with("//") {
-            out.push_str(&chunk.replace("{{SLICE}}", slice));
-            continue;
-        }
-
-        // Check for inline `//` or `/* ... */` comments without touching bare code tokens.
-        if let Some(pos) = chunk.find("/*") {
-            let (code_part, comment_tail) = chunk.split_at(pos);
-            out.push_str(code_part);
-            if let Some(end_idx) = comment_tail.find("*/") {
-                let (comment_part, rest) = comment_tail.split_at(end_idx + 2);
-                out.push_str(&comment_part.replace("{{SLICE}}", slice));
-                out.push_str(rest);
-            } else {
-                out.push_str(&comment_tail.replace("{{SLICE}}", slice));
-                in_block_comment = true;
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
             }
+            out.push_str(&content[start..i].replace("{{SLICE}}", slice));
             continue;
         }
 
-        if let Some(pos) = chunk.find("//") {
-            let (code_part, comment_part) = chunk.split_at(pos);
-            out.push_str(code_part);
-            out.push_str(&comment_part.replace("{{SLICE}}", slice));
+        // Nested block comment: `/* /* ... */ ... */`.
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&content[start..i].replace("{{SLICE}}", slice));
             continue;
         }
 
-        out.push_str(chunk);
+        // Raw string literal (`r"..."`, `r#"..."#`, `br#"..."#`).
+        if let Some((prefix_len, hashes)) = try_raw_string_prefix(bytes, i) {
+            let start = i;
+            i += prefix_len;
+            while i < len {
+                if bytes[i] == b'"'
+                    && i + hashes < len
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    i += 1 + hashes;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&content[start..i]);
+            continue;
+        }
+
+        // Normal string literal (`"..."` or `b"..."`) with backslash escapes.
+        if bytes[i] == b'"'
+            || (bytes[i] == b'b'
+                && bytes.get(i + 1) == Some(&b'"')
+                && (i == 0 || !is_ident_byte(bytes[i - 1])))
+        {
+            let start = i;
+            i += if bytes[i] == b'b' { 2 } else { 1 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&content[start..i]);
+            continue;
+        }
+
+        // Char literal (`'"'`, `'\''`, `'/'`), leaving lifetime tokens (`'static`) intact.
+        if bytes[i] == b'\'' {
+            let start = i;
+            if bytes.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && j - i <= 12 {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    i = j + 1;
+                    out.push_str(&content[start..i]);
+                    continue;
+                }
+            } else if let Some(ch) = content[i + 1..].chars().next() {
+                let after = i + 1 + ch.len_utf8();
+                if bytes.get(after) == Some(&b'\'') {
+                    i = after + 1;
+                    out.push_str(&content[start..i]);
+                    continue;
+                }
+            }
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+
+        // Emit one UTF-8 character verbatim.
+        if let Some(ch) = content[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
 
     out
 }
 
-fn resolve_catalog_dir(opts: &RecipeInstallOptions) -> Result<PathBuf, CliError> {
+fn resolve_catalog_dir(
+    opts: &RecipeInstallOptions,
+    target_canon: &Path,
+) -> Result<PathBuf, CliError> {
     if let Some(dir) = &opts.catalog_dir {
         return fs::canonicalize(dir).map_err(|err| {
             CliError::new(
@@ -680,8 +789,8 @@ fn resolve_catalog_dir(opts: &RecipeInstallOptions) -> Result<PathBuf, CliError>
             )
         });
     }
-    let local = opts.target_root.join("recipes");
-    if local.is_dir() {
+    let local = ensure_contained(target_canon, Path::new("recipes"), "local recipes catalog")?;
+    if fs::symlink_metadata(&local).is_ok() && local.is_dir() {
         return fs::canonicalize(local).map_err(|err| {
             CliError::new(EXIT_IO, format!("resolve local recipes catalog: {err}"))
         });
@@ -714,7 +823,7 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
             ),
         )
     })?;
-    let catalog_canon = resolve_catalog_dir(opts)?;
+    let catalog_canon = resolve_catalog_dir(opts, &target_canon)?;
 
     let recipe_rel = Path::new(&opts.recipe_id);
     let recipe_dir = ensure_contained(&catalog_canon, recipe_rel, "recipe directory")?;
@@ -763,6 +872,44 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
 
     let (missing_tokens, missing_icons) = check_deps(&manifest, &target_canon)?;
 
+    // Pre-validate audit configuration and target before touching disk.
+    let audit_dlps: Vec<Option<String>> = if manifest.audit.verify_dlps.is_empty() {
+        vec![None]
+    } else {
+        manifest
+            .audit
+            .verify_dlps
+            .iter()
+            .map(|id| Some(id.clone()))
+            .collect()
+    };
+    if opts.verify_audit
+        && matches!(
+            &opts.audit_target,
+            Some(AttachTarget::Story { driver: None, .. })
+        )
+    {
+        return Err(CliError::usage(
+            "recipe audit requires a live --attach <unix://|tcp://> or --bin <path> target",
+        ));
+    }
+    for dlp in &audit_dlps {
+        let probe_cfg = AuditConfig {
+            target: opts
+                .audit_target
+                .clone()
+                .unwrap_or_else(|| AttachTarget::Story {
+                    id: crate::inspect::DEFAULT_STORY.to_owned(),
+                    driver: None,
+                }),
+            items: 4,
+            min_target_px: manifest.audit.min_target_px,
+            dlp: dlp.clone(),
+            json: false,
+        };
+        audit::validate(&probe_cfg).map_err(|msg| CliError::new(EXIT_GATE, msg))?;
+    }
+
     let recipe_dir_canon = fs::canonicalize(&recipe_dir).map_err(|err| {
         CliError::new(
             EXIT_IO,
@@ -770,9 +917,10 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
         )
     })?;
 
-    // Validate all source/dest paths and check collisions before writing any byte.
-    let mut planned: Vec<(PathBuf, PathBuf, String, RecipeFileKind)> =
-        Vec::with_capacity(manifest.files.len());
+    // Validate all source/dest paths, reject duplicates, pre-read/transform sources,
+    // and check destination collisions/directory clashes before writing any byte.
+    let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut planned: Vec<(PathBuf, String)> = Vec::with_capacity(manifest.files.len());
     let mut written_files = Vec::with_capacity(manifest.files.len());
 
     for file in &manifest.files {
@@ -793,20 +941,49 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
 
         let substituted_dest = file.dest.replace("{{SLICE}}", &slice);
         let dest_rel = validate_rel_path(&substituted_dest, "file.dest")?;
-        let dest_path = ensure_contained(&target_canon, &dest_rel, "file.dest")?;
-
-        if dest_path.exists() && !opts.overwrite {
+        if !seen_dests.insert(dest_rel.clone()) {
             return Err(CliError::new(
-                EXIT_IO,
+                EXIT_GATE,
                 format!(
-                    "destination `{}` already exists (pass --overwrite to replace)",
-                    dest_rel.display()
+                    "duplicate destination `{}` in recipe `{}`",
+                    dest_rel.display(),
+                    manifest.recipe.id
                 ),
             ));
         }
+        let dest_path = ensure_contained(&target_canon, &dest_rel, "file.dest")?;
+
+        if let Ok(meta) = fs::symlink_metadata(&dest_path) {
+            if meta.is_dir() {
+                return Err(CliError::new(
+                    EXIT_IO,
+                    format!(
+                        "destination `{}` is a directory and cannot be overwritten",
+                        dest_rel.display()
+                    ),
+                ));
+            }
+            if !opts.overwrite {
+                return Err(CliError::new(
+                    EXIT_IO,
+                    format!(
+                        "destination `{}` already exists (pass --overwrite to replace)",
+                        dest_rel.display()
+                    ),
+                ));
+            }
+        }
+
+        let content = fs::read_to_string(&src_canon).map_err(|err| {
+            CliError::new(
+                EXIT_IO,
+                format!("read recipe file `{}`: {err}", src_canon.display()),
+            )
+        })?;
+        let transformed = substitute_slice_safely(&content, file.kind, &src_canon, &slice);
 
         written_files.push(dest_rel.display().to_string());
-        planned.push((src_canon, dest_path, substituted_dest, file.kind));
+        planned.push((dest_path, transformed));
     }
 
     let slice_path = format!("src/features/{slice}");
@@ -827,14 +1004,7 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
         });
     }
 
-    for (src_canon, dest_path, _dest_str, kind) in &planned {
-        let content = fs::read_to_string(src_canon).map_err(|err| {
-            CliError::new(
-                EXIT_IO,
-                format!("read recipe file `{}`: {err}", src_canon.display()),
-            )
-        })?;
-        let transformed = substitute_slice_safely(&content, *kind, src_canon, &slice);
+    for (dest_path, transformed) in &planned {
         if let Some(parent) = dest_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 CliError::new(
@@ -843,12 +1013,31 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
                 )
             })?;
         }
-        fs::write(dest_path, transformed).map_err(|err| {
-            CliError::new(
-                EXIT_IO,
-                format!("write recipe file `{}`: {err}", dest_path.display()),
-            )
-        })?;
+        if opts.overwrite {
+            fs::write(dest_path, transformed).map_err(|err| {
+                CliError::new(
+                    EXIT_IO,
+                    format!("write recipe file `{}`: {err}", dest_path.display()),
+                )
+            })?;
+        } else {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)
+                .map_err(|err| {
+                    CliError::new(
+                        EXIT_IO,
+                        format!("create recipe file `{}`: {err}", dest_path.display()),
+                    )
+                })?;
+            file.write_all(transformed.as_bytes()).map_err(|err| {
+                CliError::new(
+                    EXIT_IO,
+                    format!("write recipe file `{}`: {err}", dest_path.display()),
+                )
+            })?;
+        }
     }
 
     let mut audit_ran = false;
@@ -857,23 +1046,8 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
     if !opts.verify_audit {
         notes.push("audit skipped (--no-verify)".to_owned());
     } else if let Some(target) = &opts.audit_target {
-        if matches!(target, AttachTarget::Story { driver: None, .. }) {
-            return Err(CliError::usage(
-                "recipe audit requires a live --attach <unix://|tcp://> or --bin <path> target",
-            ));
-        }
-        let dlps: Vec<Option<String>> = if manifest.audit.verify_dlps.is_empty() {
-            vec![None]
-        } else {
-            manifest
-                .audit
-                .verify_dlps
-                .iter()
-                .map(|id| Some(id.clone()))
-                .collect()
-        };
         let mut details = Vec::new();
-        for dlp in dlps {
+        for dlp in audit_dlps {
             let cfg = AuditConfig {
                 target: target.clone(),
                 items: 4,
@@ -881,7 +1055,6 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
                 dlp,
                 json: false,
             };
-            audit::validate(&cfg).map_err(CliError::usage)?;
             let outcome = audit::run_audit(&cfg)?;
             audit_violations = audit_violations.saturating_add(outcome.violations);
             if outcome.violations > 0 {
@@ -1462,9 +1635,23 @@ mod tests {
 
     #[test]
     fn substitute_slice_never_rewrites_bare_rust_tokens() {
-        let src = "pub mod {{SLICE}};\n// comment {{SLICE}}\n/* block {{SLICE}} */\nlet x = \"{{SLICE}}\"; // trail {{SLICE}}\n";
+        let src = [
+            "pub mod {{SLICE}};",
+            "// comment {{SLICE}}",
+            "/* block {{SLICE}} */",
+            "let x = \"{{SLICE}}\"; // trail {{SLICE}}",
+            "let url = \"https://example.com/{{SLICE}}\";",
+            "let esc = \"a\\\"//{{SLICE}}\";",
+            "let raw = r#\"/* {{SLICE}} */ // {{SLICE}}\"#;",
+            "let braw = br##\"x \"# {{SLICE}} // no\"##;",
+            "let ch = '\"'; // after char {{SLICE}}",
+            "let tricky = 1; // note /* {{SLICE}}",
+            "let next_line = \"{{SLICE}}\";",
+            "/* outer /* inner {{SLICE}} */ still {{SLICE}} */ let after = \"{{SLICE}}\"; /* tail {{SLICE}} */",
+        ]
+        .join("\n");
         let out =
-            substitute_slice_safely(src, RecipeFileKind::Source, Path::new("mod.rs"), "orders");
+            substitute_slice_safely(&src, RecipeFileKind::Source, Path::new("mod.rs"), "orders");
         assert!(out.contains("pub mod {{SLICE}};"), "{out}");
         assert!(out.contains("// comment orders"), "{out}");
         assert!(out.contains("/* block orders */"), "{out}");
@@ -1472,5 +1659,172 @@ mod tests {
             out.contains("let x = \"{{SLICE}}\"; // trail orders"),
             "{out}"
         );
+        assert!(
+            out.contains("let url = \"https://example.com/{{SLICE}}\";"),
+            "{out}"
+        );
+        assert!(out.contains("let esc = \"a\\\"//{{SLICE}}\";"), "{out}");
+        assert!(
+            out.contains("let raw = r#\"/* {{SLICE}} */ // {{SLICE}}\"#;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("let braw = br##\"x \"# {{SLICE}} // no\"##;"),
+            "{out}"
+        );
+        assert!(out.contains("let ch = '\"'; // after char orders"), "{out}");
+        assert!(out.contains("// note /* orders"), "{out}");
+        assert!(out.contains("let next_line = \"{{SLICE}}\";"), "{out}");
+        assert!(
+            out.contains(
+                "/* outer /* inner orders */ still orders */ let after = \"{{SLICE}}\"; /* tail orders */"
+            ),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recipe_rejects_symlinked_dtcg_and_local_recipes_escape() {
+        let catalog = temp_dir("dtcg-cat");
+        let target = temp_dir("dtcg-tgt");
+        let outside = temp_dir("dtcg-out");
+
+        let manifest = valid_manifest("dtcg-safe");
+        write_basic_recipe(&catalog, "dtcg-safe", &manifest);
+        write_file(
+            &outside.join("tokens.dtcg.json"),
+            "{\"$id\":\"evil\",\"color\":{\"surface\":{\"$value\":\"#ffffff\"}}}",
+        );
+        std::os::unix::fs::symlink(
+            outside.join("tokens.dtcg.json"),
+            target.join("tokens.dtcg.json"),
+        )
+        .unwrap();
+
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "dtcg-safe".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+        assert!(!target.join("src").exists());
+
+        // Implicit local `target_root/recipes` symlink escaping `target_root`.
+        let target2 = temp_dir("local-cat-tgt");
+        std::os::unix::fs::symlink(&catalog, target2.join("recipes")).unwrap();
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "dtcg-safe".into(),
+            target_root: target2.clone(),
+            slice_override: None,
+            catalog_dir: None,
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_SECURITY, "{}", err.message);
+        assert!(!target2.join("src").exists());
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
+        let _ = fs::remove_dir_all(target2);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn recipe_preflight_writes_zero_files_on_bad_audit_dup_dest_missing_src_or_story() {
+        let catalog = temp_dir("atomic-cat");
+        let target = temp_dir("atomic-tgt");
+
+        // 1. Invalid `manifest.audit` (negative min_target_px).
+        let mut bad_audit = valid_manifest("bad-audit");
+        bad_audit.audit.min_target_px = -1.0;
+        write_basic_recipe(&catalog, "bad-audit", &bad_audit);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "bad-audit".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: true,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_GATE, "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        // 2. Duplicate `file.dest`.
+        let mut dup_dest = valid_manifest("dup-dest");
+        dup_dest.files[1].dest = dup_dest.files[0].dest.clone();
+        write_basic_recipe(&catalog, "dup-dest", &dup_dest);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "dup-dest".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: true,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_GATE, "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        // 3. Missing second `file.src` (first file must NOT be written).
+        let mut missing_src = valid_manifest("missing-src");
+        missing_src.files[1].src = "does_not_exist.rs".into();
+        write_basic_recipe(&catalog, "missing-src", &missing_src);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "missing-src".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: false,
+            audit_target: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_IO, "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        // 4. `AttachTarget::Story { driver: None }` rejected before writing.
+        let good = valid_manifest("story-reject");
+        write_basic_recipe(&catalog, "story-reject", &good);
+        let err = install_recipe(&RecipeInstallOptions {
+            recipe_id: "story-reject".into(),
+            target_root: target.clone(),
+            slice_override: None,
+            catalog_dir: Some(catalog.clone()),
+            dry_run: false,
+            overwrite: false,
+            verify_audit: true,
+            audit_target: Some(AttachTarget::Story {
+                id: "default".into(),
+                driver: None,
+            }),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, crate::EXIT_USAGE, "{}", err.message);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(catalog);
+        let _ = fs::remove_dir_all(target);
     }
 }
