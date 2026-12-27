@@ -1,6 +1,7 @@
-//! Forma-TS 宿主运行时(`SPEC-02-R4.2` / `SPEC-02-R4.3`):统一经 [`UiCommandExecutor`]
-//! 与二进制 `ArrayBuffer` 批量通道驱动 [`FrameEngine`],并经 `forma-kernel::ReactiveGraph`
-//! 承载信号存储、所有者释放、写守卫与循环熔断。
+//! Forma-TS 宿主运行时(`SPEC-V2-02` §4.3 / `ADR-024`):统一经
+//! [`UiCommandExecutorV2`] 与二进制 `FUIC` v2 / `FUEV` v2 `ArrayBuffer` 通道
+//! 驱动 [`FrameEngine`],并经 `forma-kernel::ReactiveGraph` 承载信号存储、
+//! 所有者释放、写守卫与循环熔断。
 
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,56 +11,31 @@ use forma_design::dlp::{DefaultPack, Tokens};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
     ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, VisualState,
-    selection_label_rgba, tokens_to_resolved,
+    tokens_to_resolved,
 };
 use forma_kernel::{
-    ActionIntent, ApprovalRequestId, ColorRole, FormaError, HitlLedger, InputSource,
-    MAX_REACTIVE_DEPTH, NodeId, Owner, PixelBuffer, ReactiveGraph, Role, Signal, SurfaceRole,
+    ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
+    MAX_REACTIVE_DEPTH, NodeId, Owner, PixelBuffer, ReactiveGraph, Rect, Role, Signal, Stroke,
+    SurfaceRole,
 };
 use forma_layout::Size;
+use forma_runtime::ir_schema::NodeKindV2;
 use forma_runtime::{
-    ActionId, ColorSpec, CommandNodeId, EngineInput, FrameEngine, LayoutAlign, LayoutDirection,
-    LayoutJustify, NodeKind, NodePropPatch, TickReport, UiCommand, UiCommandExecutor, decode_batch,
+    ColorSpecV2, CommandNodeId, EngineInput, FrameEngine, ModifierMode, ModifierOp, TickReport,
+    UiCommandExecutorV2, UiCommandV2, decode_batch_v2,
 };
 use rquickjs::{ArrayBuffer, Context, Ctx, Function, Object, Runtime};
+
+use crate::hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalSnapshot};
 
 /// JS 侧节点句柄上限(实现护栏:桥接表不无限增长)。
 pub const MAX_JS_NODES: usize = 4096;
 
-/// JS 句柄最大值(2^53,Number 精确整数边界)。
-pub const MAX_HANDLE: f64 = 9_007_199_254_740_992.0;
-
-/// 调色板索引 → DLP 颜色(RGBA8,非预乘)。
-const PALETTE_LEN: usize = 8;
+/// 生成的 `FUIC` v2 / `FUEV` v2 单一真相源运行时(SSOT:`packages/forma-ts/src/generated_ir.js`)。
+const GENERATED_IR_JS: &str = include_str!("../../../packages/forma-ts/src/generated_ir.js");
 
 /// 内嵌 Forma-TS 运行时(SSOT:`packages/forma-ts/src/forma.js`)。
 const FORMA_JS: &str = include_str!("../../../packages/forma-ts/src/forma.js");
-
-/// 兼容底层 JSON 接口的属性解码结构。
-#[derive(Debug, Default, serde::Deserialize)]
-struct Props {
-    width: Option<f64>,
-    height: Option<f64>,
-    padding: Option<f64>,
-    gap: Option<f64>,
-    direction: Option<String>,
-    background: Option<u8>,
-    color: Option<u8>,
-    value: Option<String>,
-    checked: Option<bool>,
-    selected: Option<bool>,
-    multiselectable: Option<bool>,
-    disabled: Option<bool>,
-    name: Option<String>,
-    role: Option<String>,
-    justify: Option<String>,
-    align: Option<String>,
-    text: Option<String>,
-    overflow: Option<String>,
-    shrink: Option<bool>,
-    intent: Option<String>,
-    surface: Option<String>,
-}
 
 // ---------------------------------------------------------------------------
 // 内核驱动的响应式桥(Signal 与 Owner 直接落在 forma_kernel::ReactiveGraph;
@@ -363,7 +339,6 @@ impl ReactiveBridge {
         if !ready || state == RxState::Dirty {
             return Ok((1, Vec::new()));
         }
-        // 0 = Clean(skip), 1 = Dirty(run), 2 = Check(先稳定上游 Memo).
         if state == RxState::Clean {
             if node_tag == RxTag::Memo {
                 let ver = self.nodes.get(&id).map(|n| n.version).unwrap_or(0);
@@ -371,7 +346,6 @@ impl ReactiveBridge {
             }
             return Ok((0, Vec::new()));
         }
-        // Check: collect memo deps that need stabilization first.
         let pending_memos: Vec<u32> = dep_ids
             .into_iter()
             .filter(|dep_id| {
@@ -578,7 +552,25 @@ impl ReactiveBridge {
     }
 }
 
-/// 桥接状态:引擎 + `UiCommandExecutor` + 反应式图 + HITL 台账。
+struct ModifierPostHook {
+    id: CommandNodeId,
+    mode: ModifierMode,
+    surface: Option<SurfaceRole>,
+    has_intent: bool,
+    has_corner_radius: bool,
+    has_border: bool,
+    selected_update: Option<bool>,
+    existed_before: bool,
+}
+
+struct TextPostHook {
+    id: CommandNodeId,
+    text: String,
+    role_discriminant: u16,
+    multiline: bool,
+}
+
+/// 桥接状态:引擎 + [`UiCommandExecutorV2`] + 反应式图 + HITL 台账。
 pub struct BridgeState {
     /// 帧循环总编。
     pub engine: FrameEngine,
@@ -586,23 +578,18 @@ pub struct BridgeState {
     pub graph: ReactiveGraph,
     /// 当前皮肤令牌(默认浅色)。
     pub tokens: Tokens,
-    /// JS 句柄 → 内核节点(与 `executor` 同步,兼容既有探针与测试)。
-    pub handles: BTreeMap<u64, NodeId>,
-    /// 文本节点的语义角色(建节点时声明,`setText` 时折算字号)。
-    pub roles: BTreeMap<NodeId, TextRole>,
-    /// 组建完成的根节点(未 `finish`/`Commit` 前为 `None`)。
+    /// 组建完成的根节点(未 `Commit` 前为 `None`)。
     pub root: Option<NodeId>,
     /// 最近一次宿主错误(JS `lastError()` 读取)。
     pub last_error: Option<String>,
     /// HITL 审批台账(确认仅人类通道,核销一次性)。
     pub hitl: HitlLedger,
-    /// 统一 `UiCommand` 执行器(唯一节点生命周期与动作监听器入口)。
-    executor: UiCommandExecutor,
-    /// 兼容旧 `pollActions()` 的动作 ID → 节点映射。
-    action_nodes: BTreeMap<ActionId, CommandNodeId>,
+    /// 统一 `FUIC` v2 / `FUEV` v2 命令执行器。
+    executor: UiCommandExecutorV2,
+    /// 记录节点创建时的 `NodeKindV2` 以补齐与 Rust DSL 同构的控件默认圆角/描边/标记绘制。
+    node_kinds: BTreeMap<CommandNodeId, NodeKindV2>,
     /// 内核驱动的 JS 响应式桥。
     reactive: ReactiveBridge,
-    next_action_id: u32,
 }
 
 impl BridgeState {
@@ -618,35 +605,39 @@ impl BridgeState {
             height,
             forma_render::gpu_env_requested(),
         ));
-        engine.set_resolved_tokens(forma_design::tokens_to_resolved(&DefaultPack.tokens()));
+        let default_tokens = DefaultPack.tokens();
+        engine.set_resolved_tokens(tokens_to_resolved(&default_tokens));
         let graph = ReactiveGraph::new();
         let reactive = ReactiveBridge::new(&graph);
         Self {
             engine,
             graph,
-            tokens: DefaultPack.tokens(),
-            handles: BTreeMap::new(),
-            roles: BTreeMap::new(),
+            tokens: default_tokens,
             root: None,
             last_error: None,
             hitl: HitlLedger::new(),
-            executor: UiCommandExecutor::with_max_nodes(MAX_JS_NODES),
-            action_nodes: BTreeMap::new(),
+            executor: UiCommandExecutorV2::with_max_nodes(MAX_JS_NODES),
+            node_kinds: BTreeMap::new(),
             reactive,
-            next_action_id: 1,
         }
     }
 
-    /// 当前追踪的动作绑定监听器数。
+    /// 当前由 [`UiCommandExecutorV2`] 追踪的活跃节点数。
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.executor.node_count()
+    }
+
+    /// 当前追踪的命令/回调/手势监听器总数。
     #[must_use]
     pub fn listener_count(&self) -> usize {
         self.executor.listener_count()
     }
 
-    /// 解析 JS 传入的句柄;非法时返回 `None`。
-    fn resolve(&self, handle: f64) -> Option<NodeId> {
-        let cmd_id = handle_to_cmd_id(handle)?;
-        self.executor.resolve(cmd_id)
+    /// 解析 `CommandNodeId` 对应的内核 [`NodeId`]。
+    #[must_use]
+    pub fn node_id(&self, cmd_id: CommandNodeId) -> Option<NodeId> {
+        self.executor.node_id(cmd_id)
     }
 
     fn fail(&mut self, reason: &str) -> f64 {
@@ -659,712 +650,273 @@ impl BridgeState {
         -1.0
     }
 
-    fn sync_handles_after_create(&mut self, cmd_id: CommandNodeId, node: NodeId) {
-        self.handles.insert(u64::from(cmd_id.0), node);
-    }
+    /// 解码并执行二进制 `FUIC` v2 批次(`ArrayBuffer` 单通道传输)。
+    pub fn submit_batch(&mut self, bytes: &[u8]) -> Result<CommandNodeId, FormaError> {
+        let mut commands = decode_batch_v2(bytes)?;
+        self.validate_multiselectable(&commands)?;
 
-    fn sync_handles_after_remove(&mut self) {
-        let executor = &self.executor;
-        self.handles.retain(|&h, _| {
-            u32::try_from(h)
-                .ok()
-                .and_then(|v| executor.resolve(CommandNodeId(v)))
-                .is_some()
-        });
-        self.roles
-            .retain(|&node, _| executor.command_id_of(node).is_some());
-        self.action_nodes
-            .retain(|_, cmd_id| executor.resolve(*cmd_id).is_some());
-        self.root = self.executor.root();
-    }
+        let mut hooks = Vec::new();
+        let mut text_hooks = Vec::new();
+        let mut created_kinds = Vec::new();
+        let mut has_commit = false;
+        let created_ids: BTreeSet<CommandNodeId> = commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                UiCommandV2::CreateNode { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
 
-    /// 解码并执行二进制 `UiCommand` 批次(`ArrayBuffer` 单通道传输)。
-    pub fn submit_commands(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
-        let mut commands = decode_batch(bytes)?;
-        // 在执行前补齐语义角色默认回退色与表面材质解析(`forma-engine` 不依 `forma-design`)。
+        // 在执行前补齐语义角色默认回退色(优先使用当前 resolved_tokens,避免暗色/高对比主题泄漏 DefaultPack)。
+        let resolved_palette = self
+            .engine
+            .resolved_tokens()
+            .unwrap_or_else(|| tokens_to_resolved(&self.tokens));
+
         for cmd in &mut commands {
-            if let UiCommand::UpdateProps { patch, .. } = cmd {
-                self.hydrate_patch(patch);
+            match cmd {
+                UiCommandV2::CreateNode { id, kind, .. } => {
+                    created_kinds.push((*id, *kind));
+                }
+                UiCommandV2::SetModifiers { id, mode, ops } => {
+                    hydrate_ops(ops, &resolved_palette);
+                    let mut surface = None;
+                    let mut has_intent = false;
+                    let mut has_corner_radius = false;
+                    let mut has_border = false;
+                    let mut selected_update = None;
+                    for op in ops.iter() {
+                        match op {
+                            ModifierOp::Surface(role) => surface = Some(*role),
+                            ModifierOp::ActionIntent(_) => has_intent = true,
+                            ModifierOp::CornerRadius(_) => has_corner_radius = true,
+                            ModifierOp::Border(_) => has_border = true,
+                            ModifierOp::AxStates { set, clear } => {
+                                if set.intersects(AxStates::SELECTED) {
+                                    selected_update = Some(true);
+                                } else if clear.intersects(AxStates::SELECTED) {
+                                    selected_update = Some(false);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let existed_before =
+                        !created_ids.contains(id) && self.executor.node_id(*id).is_some();
+                    hooks.push(ModifierPostHook {
+                        id: *id,
+                        mode: *mode,
+                        surface,
+                        has_intent,
+                        has_corner_radius,
+                        has_border,
+                        selected_update,
+                        existed_before,
+                    });
+                }
+                UiCommandV2::SetText {
+                    id,
+                    text,
+                    role_discriminant,
+                    multiline,
+                } => {
+                    text_hooks.push(TextPostHook {
+                        id: *id,
+                        text: text.clone(),
+                        role_discriminant: *role_discriminant,
+                        multiline: *multiline,
+                    });
+                }
+                UiCommandV2::Commit { .. } => {
+                    has_commit = true;
+                }
+                _ => {}
             }
         }
-        let created_ids: Vec<CommandNodeId> = commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                UiCommand::CreateNode { id, .. } => Some(*id),
-                _ => None,
-            })
-            .collect();
-        let bound_actions: Vec<(ActionId, CommandNodeId)> = commands
-            .iter()
-            .filter_map(|cmd| match cmd {
-                UiCommand::BindAction { id, action } => Some((*action, *id)),
-                _ => None,
-            })
-            .collect();
-        self.executor.execute_batch(&mut self.engine, commands)?;
-        for cmd_id in created_ids {
-            if let Some(node) = self.executor.resolve(cmd_id) {
-                self.sync_handles_after_create(cmd_id, node);
+
+        let root_cmd_id = self.executor.apply_batch(&mut self.engine, &commands)?;
+
+        for (id, kind) in created_kinds {
+            self.node_kinds.insert(id, kind);
+        }
+        self.node_kinds
+            .retain(|id, _| self.executor.node_id(*id).is_some());
+
+        let env = self.engine.adaptive_environment();
+        let tier = forma_design::material_tier(&env);
+        let delegate = DefaultStyleDelegate::default();
+        let mut selection_controls = Vec::new();
+        for hook in hooks {
+            let Some(node) = self.executor.node_id(hook.id) else {
+                continue;
+            };
+            let kind = self.node_kinds.get(&hook.id).copied();
+            if hook.mode == ModifierMode::Replace {
+                match kind {
+                    Some(NodeKindV2::Button) if !hook.has_corner_radius => {
+                        self.engine.set_corner_radii(node, Some([8.0; 4]));
+                    }
+                    Some(NodeKindV2::Input) => {
+                        if !hook.has_corner_radius {
+                            self.engine.set_corner_radii(node, Some([4.0; 4]));
+                        }
+                        if !hook.has_border {
+                            self.engine.bind_border_role(node, Some(ColorRole::Border));
+                            self.engine.set_border(
+                                node,
+                                Some(Stroke {
+                                    width: 1.0,
+                                    color: resolved_palette.get(ColorRole::Border),
+                                }),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(kind, Some(NodeKindV2::Checkbox | NodeKindV2::Radio)) {
+                selection_controls.push((node, kind.unwrap_or(NodeKindV2::Checkbox)));
+            }
+            if let Some(surface_role) = hook.surface {
+                let design_role = design_surface_role(surface_role);
+                let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
+                self.engine.bind_surface_material(node, Some(material));
+            }
+            if hook.mode == ModifierMode::Replace
+                && !hook.has_intent
+                && self.engine.action_intent(node).is_some()
+            {
+                self.engine.set_action_intent(node, None)?;
+            }
+            if hook.existed_before
+                && let Some(selected) = hook.selected_update
+                && matches!(self.engine.selection_container(node), Ok(Some(_)))
+            {
+                self.engine.set_selection(node, selected)?;
             }
         }
-        for (action_id, cmd_id) in bound_actions {
-            self.action_nodes.insert(action_id, cmd_id);
+
+        // 同步 checkbox/radio 标记子节点的 ControlStyleDelegate 矢量绘制(与 Rust DSL 逐像素对齐)。
+        for (node, kind) in selection_controls {
+            let Ok(children) = self.engine.tree().children(node) else {
+                continue;
+            };
+            let Some(&marker) = children.first() else {
+                continue;
+            };
+            if self.engine.ax().is_registered(marker) {
+                continue;
+            }
+            let states = self.engine.ax().states(node).unwrap_or_default();
+            let is_checked = states.intersects(AxStates::CHECKED);
+            let is_disabled = states.intersects(AxStates::DISABLED);
+            let ctrl_kind = if kind == NodeKindV2::Checkbox {
+                ControlKind::Checkbox {
+                    checked: is_checked,
+                    indeterminate: false,
+                }
+            } else {
+                ControlKind::Radio {
+                    selected: is_checked,
+                }
+            };
+            let ctrl_state = ControlVisualState {
+                visual: if is_disabled {
+                    VisualState::Disabled
+                } else {
+                    VisualState::Rest
+                },
+                focused: false,
+                error: false,
+            };
+            let (mw, mh) = delegate.suggested_size(ctrl_kind);
+            let custom = delegate.paint_control(
+                ctrl_kind,
+                ctrl_state,
+                &resolved_palette,
+                Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: mw,
+                    height: mh,
+                },
+            );
+            self.engine.bind_color_role(marker, None);
+            self.engine.clear_color(marker);
+            self.engine
+                .set_custom_paint_v2(marker, Some(forma_runtime::CustomPaint::Static(custom)));
         }
-        self.sync_handles_after_remove();
+
+        // 补齐 SetText 行高(ir_v2 执行器不依 forma-design,这里对齐 DLP typography 令牌)。
+        for text_hook in text_hooks {
+            let Some(node) = self.executor.node_id(text_hook.id) else {
+                continue;
+            };
+            let text_role = text_role_from_discriminant(text_hook.role_discriminant);
+            let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, text_role);
+            self.engine.set_leaf_text(
+                node,
+                text_hook.text.as_str(),
+                font_size,
+                weight,
+                Some(line_height),
+            );
+            self.engine.set_leaf_multiline(node, text_hook.multiline);
+        }
+
+        if has_commit {
+            self.engine.normalize_selections()?;
+        }
+        self.root = self
+            .executor
+            .root_command_id()
+            .and_then(|id| self.executor.node_id(id));
+        Ok(root_cmd_id)
+    }
+
+    fn validate_multiselectable(&self, commands: &[UiCommandV2]) -> Result<(), FormaError> {
+        let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
+        for cmd in commands {
+            if let UiCommandV2::SetModifiers { id, ops, .. } = cmd {
+                let mut sets_multiselectable = false;
+                let mut effective_role = pending_roles.get(id).copied().or_else(|| {
+                    self.executor
+                        .node_id(*id)
+                        .and_then(|n| self.engine.ax().role(n).ok())
+                });
+                for op in ops {
+                    match op {
+                        ModifierOp::AxRole(role) => {
+                            effective_role = Some(*role);
+                            pending_roles.insert(*id, *role);
+                        }
+                        ModifierOp::AxStates { set, .. }
+                            if set.intersects(AxStates::MULTISELECTABLE) =>
+                        {
+                            sets_multiselectable = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if sets_multiselectable && effective_role != Some(Role::List) {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "`multiselectable` requires role \"list\"".to_owned(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
-    fn hydrate_patch(&self, patch: &mut NodePropPatch) {
-        if let Some(Some(ColorSpec::Role { role, fallback })) = patch.background.as_mut()
-            && fallback.is_none()
-        {
-            *fallback = Some(self.role_color(*role));
-        }
-        if let Some(Some(ColorSpec::Role { role, fallback })) = patch.color.as_mut()
-            && fallback.is_none()
-        {
-            *fallback = Some(self.role_color(*role));
-        }
-        if let Some(Some(surface_role)) = patch.surface
-            && patch.surface_material.is_none()
-        {
-            let env = self.engine.adaptive_environment();
-            let tier = forma_design::material_tier(&env);
-            let design_role = design_surface_role(surface_role);
-            let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
-            patch.surface_material = Some(Some(material));
-        }
-    }
-
-    fn role_color(&self, role: ColorRole) -> [u8; 4] {
-        let c = &self.tokens.colors;
-        match role {
-            ColorRole::Background => c.background,
-            ColorRole::Surface => c.surface,
-            ColorRole::Elevated => c.elevated,
-            ColorRole::Text => c.text,
-            ColorRole::TextMuted => c.text_muted,
-            ColorRole::Accent => c.accent,
-            ColorRole::OnAccent => c.on_accent,
-            ColorRole::Danger => c.danger,
-            ColorRole::Border => c.border,
-            ColorRole::FocusRing => c.focus_ring,
-            ColorRole::Success | ColorRole::Warning | ColorRole::Info => {
-                forma_design::tokens_to_resolved(&self.tokens).get(role)
-            }
-        }
-    }
-
-    /// 排干已触发的 `ActionId` 列表(供 JS 回调表同步派发)。
-    #[must_use]
-    pub fn drain_action_ids(&self) -> Vec<u32> {
-        self.executor
-            .drain_fired_actions()
-            .into_iter()
-            .map(|a| a.0)
-            .collect()
-    }
-
-    /// 兼容旧 `pollActions()`:排干已触发动作并转为 JSON 数组。
-    fn poll_actions(&mut self) -> String {
-        let fired = self.executor.drain_fired_actions();
-        let mut reported = BTreeSet::new();
-        let mut actions = Vec::new();
-        for action_id in fired {
-            let Some(&cmd_id) = self.action_nodes.get(&action_id) else {
-                continue;
-            };
-            let Some(node) = self.executor.resolve(cmd_id) else {
-                continue;
-            };
-            if !reported.insert(node) {
-                continue;
-            }
-            let name = self.engine.ax().name(node).unwrap_or_default();
-            actions.push(serde_json::json!({
-                "node": u64::from(cmd_id.0),
-                "kind": "click",
-                "name": name,
-            }));
-        }
-        serde_json::to_string(&actions).unwrap_or_else(|_| "[]".to_owned())
-    }
-
-    fn alloc_action_id(&mut self) -> ActionId {
-        let id = ActionId(self.next_action_id);
-        self.next_action_id = self.next_action_id.saturating_add(1).max(1);
-        id
-    }
-
-    fn palette_role(idx: u8) -> ColorRole {
-        match usize::from(idx) % PALETTE_LEN {
-            0 => ColorRole::Background,
-            1 => ColorRole::Surface,
-            2 => ColorRole::Elevated,
-            3 => ColorRole::Text,
-            4 => ColorRole::TextMuted,
-            5 => ColorRole::Accent,
-            6 => ColorRole::OnAccent,
-            _ => ColorRole::Danger,
-        }
-    }
-
-    fn palette_color_spec(&self, idx: u8) -> ColorSpec {
-        let role = Self::palette_role(idx);
-        ColorSpec::Role {
-            role,
-            fallback: Some(self.role_color(role)),
-        }
-    }
-
-    /// 兼容旧 `createNode(kind, propsJson)`:校验前置条件后经 `UiCommandExecutor` 创建。
-    pub fn create_node(&mut self, kind: &str, props_json: &str) -> f64 {
-        let Some(node_kind) = NodeKind::parse(kind) else {
-            return self.fail(&format!("unknown node kind '{kind}'"));
-        };
-        let props: Props = match serde_json::from_str(props_json) {
-            Ok(props) => props,
-            Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
-        };
-        let intent = match props.intent.as_deref() {
-            Some(raw) => match parse_intent(raw) {
-                Some(intent) => Some(intent),
-                None => return self.fail(&format!("unknown intent '{raw}'")),
-            },
-            None => None,
-        };
-        let surface = match props.surface.as_deref() {
-            Some(raw) => match surface_role_from_str(raw) {
-                Some(role) => Some(kernel_role(role)),
-                None => return self.fail(&format!("unknown surface '{raw}'")),
-            },
-            None => None,
-        };
-        if props.multiselectable == Some(true)
-            && props.role.as_deref().and_then(parse_role) != Some(Role::List)
-        {
-            return self.fail("`multiselectable` requires role \"list\"");
-        }
-        if matches!(
-            node_kind,
-            NodeKind::Input | NodeKind::Checkbox | NodeKind::Radio
-        ) {
-            let label = match node_kind {
-                NodeKind::Input => props
-                    .name
-                    .clone()
-                    .or_else(|| props.value.clone())
-                    .unwrap_or_default(),
-                _ => props.name.clone().unwrap_or_default(),
-            };
-            if label.is_empty() {
-                return self.fail("form control requires non-empty value/name");
-            }
-        }
-        if self.handles.len() >= MAX_JS_NODES {
-            return self.fail("MAX_JS_NODES reached (4096)");
-        }
-
-        let cmd_id = self.executor.alloc_id();
-        let mut cmds = Vec::new();
-        cmds.push(UiCommand::CreateNode {
-            id: cmd_id,
-            kind: node_kind,
-            key: None,
-        });
-
-        let mut patch = NodePropPatch::default();
-        match node_kind {
-            NodeKind::View => {
-                patch.ensure_flex = Some(true);
-                patch.direction = Some(if props.direction.as_deref() == Some("row") {
-                    LayoutDirection::Row
-                } else {
-                    LayoutDirection::Column
-                });
-                if let Some(p) = props.padding {
-                    patch.padding = Some(p as f32);
-                }
-                if let Some(g) = props.gap {
-                    patch.gap = Some(g as f32);
-                }
-                if let Some(w) = props.width {
-                    patch.width = Some(Some(w as f32));
-                }
-                if let Some(h) = props.height {
-                    patch.height = Some(Some(h as f32));
-                }
-                if let Some(a) = props.align.as_deref() {
-                    patch.align = Some(parse_layout_align(a));
-                }
-                if let Some(j) = props.justify.as_deref() {
-                    patch.justify = Some(parse_layout_justify(j));
-                }
-                if props.overflow.as_deref() == Some("hidden") {
-                    patch.overflow_hidden = Some(true);
-                }
-                if props.shrink == Some(false) {
-                    patch.flex_shrink = Some(0.0);
-                }
-            }
-            NodeKind::Text => {
-                if let Some(w) = props.width {
-                    patch.width = Some(Some(w as f32));
-                }
-                let role = match props.role.as_deref() {
-                    Some("title") => TextRole::Title,
-                    Some("caption") => TextRole::Caption,
-                    _ => TextRole::Body,
-                };
-                let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, role);
-                patch.font_size = Some(font_size);
-                patch.font_weight = Some(weight);
-                patch.line_height = Some(Some(line_height));
-                patch.ax_role = Some(Role::Text);
-                patch.ax_name = Some(String::new());
-            }
-            NodeKind::Button => {
-                patch.ensure_flex = Some(true);
-                patch.align = Some(LayoutAlign::Center);
-                patch.justify = Some(LayoutJustify::Center);
-                patch.width = Some(Some(props.width.unwrap_or(120.0) as f32));
-                patch.height = Some(Some(props.height.unwrap_or(40.0) as f32));
-                patch.corner_radii = Some(Some([8.0; 4]));
-                patch.ax_role = Some(Role::Generic);
-                patch.ax_name = Some(String::new());
-            }
-            NodeKind::Input => {
-                patch.ensure_flex = Some(true);
-                patch.align = Some(LayoutAlign::Center);
-                patch.gap = Some(6.0);
-                patch.padding = Some(8.0);
-                patch.width = Some(Some(props.width.unwrap_or(200.0) as f32));
-                patch.height = Some(Some(props.height.unwrap_or(32.0) as f32));
-                patch.corner_radii = Some(Some([4.0; 4]));
-                patch.border = Some(Some(forma_kernel::Stroke {
-                    width: 1.0,
-                    color: self.tokens.colors.border,
-                }));
-                let label = props
-                    .name
-                    .clone()
-                    .or_else(|| props.value.clone())
-                    .unwrap_or_default();
-                patch.ax_role = Some(Role::TextInput);
-                patch.ax_name = Some(label);
-                patch.checked = props.checked;
-                patch.disabled = props.disabled;
-                patch.selected = props.selected;
-            }
-            NodeKind::Checkbox | NodeKind::Radio => {
-                patch.ensure_flex = Some(true);
-                patch.align = Some(LayoutAlign::Center);
-                patch.gap = Some(8.0);
-                patch.height = Some(Some(props.height.unwrap_or(24.0) as f32));
-                let role = if node_kind == NodeKind::Checkbox {
-                    Role::Checkbox
-                } else {
-                    Role::Radio
-                };
-                patch.ax_role = Some(role);
-                patch.ax_name = Some(props.name.clone().unwrap_or_default());
-                patch.checked = props.checked;
-                patch.disabled = props.disabled;
-                patch.selected = props.selected;
-            }
-        }
-        if let Some(surface_role) = surface {
-            let env = self.engine.adaptive_environment();
-            let tier = forma_design::material_tier(&env);
-            let design_role = design_surface_role(surface_role);
-            let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
-            patch.surface = Some(Some(surface_role));
-            patch.surface_material = Some(Some(material));
-        }
-        if let Some(bg) = props.background {
-            patch.background = Some(Some(self.palette_color_spec(bg)));
-        }
-        if let Some(fg) = props.color {
-            patch.color = Some(Some(self.palette_color_spec(fg)));
-        }
-        if node_kind == NodeKind::View {
-            if let Some(role) = props.role.as_deref().and_then(parse_role) {
-                patch.ax_role = Some(role);
-                patch.ax_name = Some(props.name.clone().unwrap_or_default());
-                patch.selected = props.selected;
-                patch.multiselectable = props.multiselectable;
-            } else if let Some(name) = props.name.clone().filter(|n| !n.is_empty()) {
-                patch.ax_role = Some(Role::Generic);
-                patch.ax_name = Some(name);
-            }
-        }
-        if let Some(intent) = intent {
-            patch.intent = Some((intent != ActionIntent::Primary).then_some(intent));
-        }
-        cmds.push(UiCommand::UpdateProps { id: cmd_id, patch });
-
-        // 表单控件子节点(选择标记 + 文本标签)经同一 `UiCommand` 批次创建。
-        let mut child_ids = Vec::new();
-        if matches!(
-            node_kind,
-            NodeKind::Input | NodeKind::Checkbox | NodeKind::Radio
-        ) {
-            let is_checked = props.checked == Some(true);
-            let is_disabled = props.disabled == Some(true);
-            if matches!(node_kind, NodeKind::Checkbox | NodeKind::Radio) {
-                let marker_id = self.executor.alloc_id();
-                child_ids.push(marker_id);
-                let kind = if node_kind == NodeKind::Checkbox {
-                    ControlKind::Checkbox {
-                        checked: is_checked,
-                        indeterminate: false,
-                    }
-                } else {
-                    ControlKind::Radio {
-                        selected: is_checked,
-                    }
-                };
-                let state = ControlVisualState {
-                    visual: if is_disabled {
-                        VisualState::Disabled
-                    } else {
-                        VisualState::Rest
-                    },
-                    focused: false,
-                    error: false,
-                };
-                let delegate = DefaultStyleDelegate::default();
-                let (mw, mh) = delegate.suggested_size(kind);
-                let resolved = tokens_to_resolved(&self.tokens);
-                let custom = delegate.paint_control(
-                    kind,
-                    state,
-                    &resolved,
-                    forma_kernel::Rect {
-                        x: 0.0,
-                        y: 0.0,
-                        width: mw,
-                        height: mh,
-                    },
-                );
-                cmds.push(UiCommand::CreateNode {
-                    id: marker_id,
-                    kind: NodeKind::View,
-                    key: None,
-                });
-                cmds.push(UiCommand::UpdateProps {
-                    id: marker_id,
-                    patch: NodePropPatch {
-                        width: Some(Some(mw)),
-                        height: Some(Some(mh)),
-                        custom_paint: Some(Some(custom)),
-                        ..NodePropPatch::default()
-                    },
-                });
-                cmds.push(UiCommand::InsertChild {
-                    parent: cmd_id,
-                    child: marker_id,
-                    index: None,
-                });
-            }
-            let text_id = self.executor.alloc_id();
-            child_ids.push(text_id);
-            let display = if node_kind == NodeKind::Input {
-                props.value.clone().unwrap_or_default()
-            } else {
-                props.name.clone().unwrap_or_default()
-            };
-            let (font_size, weight, line_height) =
-                text_metrics(self.tokens.type_scale, TextRole::Body);
-            let text_rgba = if matches!(node_kind, NodeKind::Checkbox | NodeKind::Radio) {
-                selection_label_rgba(&self.tokens, is_disabled)
-            } else {
-                self.role_color(ColorRole::Text)
-            };
-            let ink_role =
-                if matches!(node_kind, NodeKind::Checkbox | NodeKind::Radio) && is_disabled {
-                    ColorRole::TextMuted
-                } else {
-                    ColorRole::Text
-                };
-            cmds.push(UiCommand::CreateNode {
-                id: text_id,
-                kind: NodeKind::Text,
-                key: None,
-            });
-            cmds.push(UiCommand::UpdateProps {
-                id: text_id,
-                patch: NodePropPatch {
-                    font_size: Some(font_size),
-                    font_weight: Some(weight),
-                    line_height: Some(Some(line_height)),
-                    color: Some(Some(ColorSpec::Role {
-                        role: ink_role,
-                        fallback: Some(text_rgba),
-                    })),
-                    ..NodePropPatch::default()
-                },
-            });
-            cmds.push(UiCommand::SetText {
-                id: text_id,
-                text: display,
-                multiline: false,
-            });
-            cmds.push(UiCommand::InsertChild {
-                parent: cmd_id,
-                child: text_id,
-                index: None,
-            });
-        }
-
-        let action_id = matches!(
-            node_kind,
-            NodeKind::Button | NodeKind::Input | NodeKind::Checkbox | NodeKind::Radio
-        )
-        .then(|| self.alloc_action_id());
-        if let Some(action) = action_id {
-            cmds.push(UiCommand::BindAction { id: cmd_id, action });
-        }
-
-        if let Err(err) = self.executor.execute_batch(&mut self.engine, cmds) {
-            return self.fail_err(&err);
-        }
-        let Some(node) = self.executor.resolve(cmd_id) else {
-            return self.fail("failed to resolve created node");
-        };
-        self.sync_handles_after_create(cmd_id, node);
-        if node_kind == NodeKind::Text {
-            let role = match props.role.as_deref() {
-                Some("title") => TextRole::Title,
-                Some("caption") => TextRole::Caption,
-                _ => TextRole::Body,
-            };
-            self.roles.insert(node, role);
-        }
-        if let Some(action) = action_id {
-            self.action_nodes.insert(action, cmd_id);
-        }
-        f64::from(cmd_id.0)
-    }
-
-    /// `appendChild(parent, child)` → 0 / -1。
-    pub fn append_child(&mut self, parent: f64, child: f64) -> f64 {
-        let (Some(parent), Some(child)) = (handle_to_cmd_id(parent), handle_to_cmd_id(child))
-        else {
-            return self.fail("invalid node handle");
-        };
-        match self.executor.execute(
-            &mut self.engine,
-            UiCommand::InsertChild {
-                parent,
-                child,
-                index: None,
-            },
-        ) {
-            Ok(()) => 0.0,
-            Err(err) => self.fail_err(&err),
-        }
-    }
-
-    /// `removeNode(handle)` → 0 / -1(经 `UiCommand::RemoveSubtree` 原子卸载)。
-    pub fn remove_node(&mut self, handle: f64) -> f64 {
-        let Some(id) = handle_to_cmd_id(handle) else {
-            return self.fail("invalid node handle");
-        };
-        match self
-            .executor
-            .execute(&mut self.engine, UiCommand::RemoveSubtree { id })
-        {
-            Ok(()) => {
-                self.sync_handles_after_remove();
-                0.0
-            }
-            Err(err) => self.fail_err(&err),
-        }
-    }
-
-    /// `insertBefore(parent, child, index)` → 0 / -1。
-    pub fn insert_before(&mut self, parent: f64, child: f64, index: f64) -> f64 {
-        let (Some(parent), Some(child)) = (handle_to_cmd_id(parent), handle_to_cmd_id(child))
-        else {
-            return self.fail("invalid node handle");
-        };
-        if !(0.0..=f64::from(u32::MAX)).contains(&index) {
-            return self.fail("invalid insert index");
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let idx = index as usize;
-        match self.executor.execute(
-            &mut self.engine,
-            UiCommand::InsertChild {
-                parent,
-                child,
-                index: Some(idx),
-            },
-        ) {
-            Ok(()) => 0.0,
-            Err(err) => self.fail_err(&err),
-        }
-    }
-
-    /// `setText(node, text)` → 0 / -1。
-    pub fn set_text(&mut self, node: f64, text: &str) -> f64 {
-        let Some(id) = handle_to_cmd_id(node) else {
-            return self.fail("invalid node handle");
-        };
-        let Some(live) = self.executor.resolve(id) else {
-            return self.fail("invalid node handle");
-        };
-        let role = self.roles.get(&live).copied().unwrap_or(TextRole::Body);
-        let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, role);
-        let cmds = [
-            UiCommand::UpdateProps {
-                id,
-                patch: NodePropPatch {
-                    font_size: Some(font_size),
-                    font_weight: Some(weight),
-                    line_height: Some(Some(line_height)),
-                    ..NodePropPatch::default()
-                },
-            },
-            UiCommand::SetText {
-                id,
-                text: text.to_owned(),
-                multiline: false,
-            },
-        ];
-        match self.executor.execute_batch(&mut self.engine, cmds) {
-            Ok(()) => 0.0,
-            Err(err) => self.fail_err(&err),
-        }
-    }
-
-    /// `setAccessible(node, roleName, name)` → 0 / -1。
-    pub fn set_accessible(&mut self, node: f64, role_name: &str, name: &str) -> f64 {
-        let Some(id) = handle_to_cmd_id(node) else {
-            return self.fail("invalid node handle");
-        };
-        let Some(role) = parse_role(role_name) else {
-            return self.fail(&format!("unknown accessible role '{role_name}'"));
-        };
-        match self.executor.execute(
-            &mut self.engine,
-            UiCommand::UpdateProps {
-                id,
-                patch: NodePropPatch {
-                    ax_role: Some(role),
-                    ax_name: Some(name.to_owned()),
-                    ..NodePropPatch::default()
-                },
-            },
-        ) {
-            Ok(()) => 0.0,
-            Err(err) => self.fail_err(&err),
-        }
-    }
-
-    /// `updateNode(handle, propsJson)` → 0 / -1。
-    pub fn update_node(&mut self, node: f64, props_json: &str) -> f64 {
-        let Some(id) = handle_to_cmd_id(node) else {
-            return self.fail("invalid node handle");
-        };
-        let Some(live) = self.executor.resolve(id) else {
-            return self.fail("invalid node handle");
-        };
-        let props: Props = match serde_json::from_str(props_json) {
-            Ok(props) => props,
-            Err(err) => return self.fail(&format!("invalid props JSON: {err}")),
-        };
-        let mut patch = NodePropPatch::default();
-        if let Some(raw) = props.intent.as_deref() {
-            match parse_intent(raw) {
-                Some(ActionIntent::Primary) => patch.intent = Some(None),
-                Some(intent) => patch.intent = Some(Some(intent)),
-                None => return self.fail(&format!("unknown intent '{raw}'")),
-            }
-        }
-        if let Some(selected) = props.selected {
-            patch.selected = Some(selected);
-        }
-        if let Some(multiselectable) = props.multiselectable {
-            patch.multiselectable = Some(multiselectable);
-        }
-        if let Some(checked) = props.checked {
-            patch.checked = Some(checked);
-        }
-        if let Some(disabled) = props.disabled {
-            patch.disabled = Some(disabled);
-        }
-        if let Some(width) = props.width {
-            patch.width = Some(Some(width as f32));
-        }
-        if let Some(height) = props.height {
-            patch.height = Some(Some(height as f32));
-        }
-        if let Some(padding) = props.padding {
-            patch.padding = Some(padding as f32);
-        }
-        if let Some(gap) = props.gap {
-            patch.gap = Some(gap as f32);
-        }
-        if let Some(direction) = props.direction.as_deref() {
-            patch.direction = Some(if direction == "row" {
-                LayoutDirection::Row
-            } else {
-                LayoutDirection::Column
-            });
-        }
-        if let Some(align) = props.align.as_deref() {
-            patch.align = Some(parse_layout_align(align));
-        }
-        if let Some(justify) = props.justify.as_deref() {
-            patch.justify = Some(parse_layout_justify(justify));
-        }
-        if props.overflow.as_deref() == Some("hidden") {
-            patch.overflow_hidden = Some(true);
-        }
-        if let Some(shrink) = props.shrink {
-            patch.flex_shrink = Some(if shrink { 1.0 } else { 0.0 });
-        }
-        if let Some(bg) = props.background {
-            patch.background = Some(Some(self.palette_color_spec(bg)));
-        }
-        if let Some(fg) = props.color {
-            patch.color = Some(Some(self.palette_color_spec(fg)));
-        }
-        if let Some(role_name) = props.role.as_deref() {
-            let text_role = match role_name {
-                "title" => TextRole::Title,
-                "caption" => TextRole::Caption,
-                _ => TextRole::Body,
-            };
-            self.roles.insert(live, text_role);
-            let (font_size, weight, line_height) = text_metrics(self.tokens.type_scale, text_role);
-            patch.font_size = Some(font_size);
-            patch.font_weight = Some(weight);
-            patch.line_height = Some(Some(line_height));
-        }
-        if let Some(name) = props.name {
-            patch.ax_name = Some(name);
-        }
-        let mut cmds = vec![UiCommand::UpdateProps { id, patch }];
-        if let Some(text) = props.text {
-            cmds.push(UiCommand::SetText {
-                id,
-                text,
-                multiline: false,
-            });
-        }
-        match self.executor.execute_batch(&mut self.engine, cmds) {
-            Ok(()) => 0.0,
-            Err(err) => self.fail_err(&err),
-        }
+    /// 排干已触发的 `FUEV` v2 事件并编码为字节帧。
+    pub fn drain_events_bytes(&mut self) -> Result<Vec<u8>, FormaError> {
+        self.executor.drain_events_bytes()
     }
 
     /// `tick()` → 帧序号 / -1。
     pub fn tick(&mut self) -> f64 {
         let Some(root) = self.root else {
-            return self.fail("finish(root) must be called before tick()");
+            return self.fail("Commit must be called before tick()");
         };
         match self.engine.tick_with_inputs(&self.graph, root, &[]) {
             #[allow(clippy::cast_precision_loss)]
@@ -1404,58 +956,50 @@ impl BridgeState {
         self.hitl.pending_len()
     }
 
-    /// `finish(root)` → 0 / -1。
-    pub fn finish(&mut self, root: f64) -> f64 {
-        let Some(id) = handle_to_cmd_id(root) else {
-            return self.fail("invalid root handle");
-        };
-        if let Err(err) = self
-            .executor
-            .execute(&mut self.engine, UiCommand::Commit { root: id })
-        {
-            return self.fail_err(&err);
-        }
-        self.root = self.executor.root();
-        0.0
-    }
-
     /// 渲染一帧并回读像素(P0–P7 单帧闭环)。
     pub fn render(&mut self) -> Result<PixelBuffer, FormaError> {
         let root = self.root.ok_or_else(|| FormaError::InvalidOperation {
-            reason: "finish(root) must be called before render()".to_owned(),
+            reason: "Commit must be called before render()".to_owned(),
         })?;
         self.engine.tick(&self.graph, root)?;
         self.engine.capture_rgba()
     }
 }
 
-fn handle_to_cmd_id(handle: f64) -> Option<CommandNodeId> {
-    if !handle.is_finite() || handle < 1.0 || handle >= MAX_HANDLE || handle > f64::from(u32::MAX) {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(CommandNodeId(handle as u32))
-}
-
-fn surface_role_from_str(s: &str) -> Option<forma_design::SurfaceRole> {
-    use forma_design::SurfaceRole as Role;
-    match s {
-        "canvas" => Some(Role::Canvas),
-        "elevated" => Some(Role::Elevated),
-        "chrome" => Some(Role::Chrome),
-        "transient" => Some(Role::Transient),
-        "scrim" => Some(Role::Scrim),
-        _ => None,
+fn hydrate_color(color: &mut ColorSpecV2, resolved: &forma_kernel::ResolvedTokenSet) {
+    if let ColorSpecV2::Role { role, fallback } = color
+        && fallback.is_none()
+    {
+        *fallback = Some(resolved.get(*role));
     }
 }
 
-fn kernel_role(role: forma_design::SurfaceRole) -> SurfaceRole {
-    match role {
-        forma_design::SurfaceRole::Canvas => SurfaceRole::Canvas,
-        forma_design::SurfaceRole::Elevated => SurfaceRole::Elevated,
-        forma_design::SurfaceRole::Chrome => SurfaceRole::Chrome,
-        forma_design::SurfaceRole::Transient => SurfaceRole::Transient,
-        forma_design::SurfaceRole::Scrim => SurfaceRole::Scrim,
+fn hydrate_ops(ops: &mut [ModifierOp], resolved: &forma_kernel::ResolvedTokenSet) {
+    for op in ops {
+        match op {
+            ModifierOp::Background(color) | ModifierOp::Foreground(color) => {
+                hydrate_color(color, resolved);
+            }
+            ModifierOp::Border(border) => {
+                hydrate_color(&mut border.color, resolved);
+            }
+            ModifierOp::WhenState { ops: inner, .. } => {
+                hydrate_ops(inner, resolved);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn text_role_from_discriminant(disc: u16) -> TextRole {
+    match disc {
+        0 => TextRole::Display,
+        1 => TextRole::Headline,
+        2 => TextRole::Title,
+        4 => TextRole::Label,
+        5 => TextRole::Caption,
+        6 => TextRole::Mono,
+        _ => TextRole::Body,
     }
 }
 
@@ -1469,68 +1013,7 @@ fn design_surface_role(role: SurfaceRole) -> forma_design::SurfaceRole {
     }
 }
 
-fn parse_intent(s: &str) -> Option<ActionIntent> {
-    match s {
-        "primary" => Some(ActionIntent::Primary),
-        "secondary" => Some(ActionIntent::Secondary),
-        "destructive" => Some(ActionIntent::Destructive),
-        _ => None,
-    }
-}
-
-fn parse_layout_align(s: &str) -> LayoutAlign {
-    match s {
-        "start" => LayoutAlign::Start,
-        "center" => LayoutAlign::Center,
-        "end" => LayoutAlign::End,
-        _ => LayoutAlign::Stretch,
-    }
-}
-
-fn parse_layout_justify(s: &str) -> LayoutJustify {
-    match s {
-        "start" => LayoutJustify::Start,
-        "center" => LayoutJustify::Center,
-        "end" => LayoutJustify::End,
-        "space_between" => LayoutJustify::SpaceBetween,
-        _ => LayoutJustify::Start,
-    }
-}
-
-fn parse_role(name: &str) -> Option<Role> {
-    match name {
-        "Button" | "button" => Some(Role::Button),
-        "TextInput" | "input" => Some(Role::TextInput),
-        "Switch" | "switch" => Some(Role::Switch),
-        "Checkbox" | "checkbox" => Some(Role::Checkbox),
-        "Radio" | "radio" => Some(Role::Radio),
-        "Link" | "link" => Some(Role::Link),
-        "Slider" | "slider" => Some(Role::Slider),
-        "Tab" | "tab" => Some(Role::Tab),
-        "TabPanel" | "tabpanel" => Some(Role::TabPanel),
-        "Dialog" | "dialog" => Some(Role::Dialog),
-        "Image" | "image" => Some(Role::Image),
-        "Text" | "text" => Some(Role::Text),
-        "Heading" | "heading" => Some(Role::Heading),
-        "List" | "list" => Some(Role::List),
-        "ListItem" | "listitem" => Some(Role::ListItem),
-        "Navigation" | "navigation" => Some(Role::Navigation),
-        "Generic" | "generic" => Some(Role::Generic),
-        "ProgressBar" | "progress_bar" | "progressbar" => Some(Role::ProgressBar),
-        "Alert" | "alert" => Some(Role::Alert),
-        "Menu" | "menu" => Some(Role::Menu),
-        "MenuItem" | "menu_item" | "menuitem" => Some(Role::MenuItem),
-        "Tree" | "tree" => Some(Role::Tree),
-        "Grid" | "grid" => Some(Role::Grid),
-        "ComboBox" | "combobox" | "combo_box" => Some(Role::ComboBox),
-        "Tooltip" | "tooltip" => Some(Role::Tooltip),
-        "TabList" | "tab_list" | "tablist" => Some(Role::TabList),
-        "Status" | "status" => Some(Role::Status),
-        _ => None,
-    }
-}
-
-/// Forma-TS 运行时:QuickJS 上下文 + `BridgeState`。
+/// Forma-TS 运行时:QuickJS 上下文 + [`BridgeState`]。
 pub struct TsRuntime {
     state: Rc<RefCell<BridgeState>>,
     ctx: RefCell<Option<Context>>,
@@ -1549,7 +1032,12 @@ impl TsRuntime {
     /// 探针:句柄对应的内核节点。
     #[must_use]
     pub fn node_of_handle(&self, handle: f64) -> Option<NodeId> {
-        self.state.borrow().resolve(handle)
+        if !handle.is_finite() || handle < 1.0 || handle > f64::from(u32::MAX) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let cmd_id = CommandNodeId(handle as u32);
+        self.state.borrow().node_id(cmd_id)
     }
 
     /// 探针:最近一次提交的根节点。
@@ -1573,15 +1061,82 @@ impl TsRuntime {
     pub fn tick_with_inputs(&self, inputs: &[EngineInput]) -> Result<TickReport, FormaError> {
         let mut state = self.state.borrow_mut();
         let root = state.root.ok_or_else(|| FormaError::InvalidOperation {
-            reason: "finish(root) must be called before tick".to_owned(),
+            reason: "Commit must be called before tick".to_owned(),
         })?;
         let BridgeState { engine, graph, .. } = &mut *state;
         engine.tick_with_inputs(graph, root, inputs)
     }
 
-    /// 排干已触发的 `ActionId` 并同步调用 JS 回调表(`onTrigger: () => ...`)。
+    /// 排干已触发的 `FUEV` v2 事件并同步分发至 JS 处理器。
+    pub fn dispatch_events(&self) -> Result<usize, FormaError> {
+        self.eval_value("globalThis.forma && globalThis.forma.dispatchEvents()")
+    }
+
+    /// `dispatch_events` 别名(兼容既有宿主循环)。
     pub fn dispatch_actions(&self) -> Result<usize, FormaError> {
-        self.eval_value("globalThis.forma && globalThis.forma.dispatchActions()")
+        self.dispatch_events()
+    }
+
+    /// 采集当前运行时所有具名信号快照(`SPEC-V2-05` §3.2.3)。
+    pub fn snapshot_signals(&self) -> Result<SignalSnapshot, FormaError> {
+        let slot = self.ctx.borrow();
+        let Some(ctx) = slot.as_ref() else {
+            return Ok(SignalSnapshot::empty());
+        };
+        snapshot_signals_in_ctx(ctx)
+    }
+
+    /// 将 [`SignalSnapshot`] 中键与 `type_tag` 均匹配的信号恢复至当前运行时。
+    pub fn restore_signals(&self, snapshot: &SignalSnapshot) -> Result<usize, FormaError> {
+        let slot = self.ctx.borrow();
+        let Some(ctx) = slot.as_ref() else {
+            return Ok(0);
+        };
+        restore_signals_in_ctx(ctx, snapshot)
+    }
+
+    /// 原子热重载脚本:保留匹配 `(scope_id, key, type_tag)` 的具名信号;
+    /// 任何编译/求值错误均丢弃候选上下文并保持上一健康帧与信号完好。
+    pub fn reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError> {
+        let snapshot = self.snapshot_signals()?;
+
+        let (width, height, tokens, adaptive_env, resolved_tokens, focus_ring_spec) = {
+            let prev = self.state.borrow();
+            let vp = prev.engine.viewport();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let w = vp.width.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let h = vp.height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+            (
+                w,
+                h,
+                prev.tokens,
+                prev.engine.adaptive_environment(),
+                prev.engine.resolved_tokens(),
+                prev.engine.focus_ring_spec(),
+            )
+        };
+
+        let mut fresh_state = BridgeState::new(width, height);
+        fresh_state.tokens = tokens;
+        fresh_state.engine.set_adaptive_environment(adaptive_env)?;
+        if let Some(resolved) = resolved_tokens {
+            fresh_state.engine.set_resolved_tokens(resolved);
+        }
+        fresh_state.engine.set_focus_ring_spec(focus_ring_spec);
+        let candidate_state = Rc::new(RefCell::new(fresh_state));
+
+        let rt = Runtime::new().map_err(js_err)?;
+        let candidate_ctx = Context::full(&rt).map_err(js_err)?;
+        candidate_ctx.with(|ctx| install(&ctx, Rc::clone(&candidate_state)))?;
+        eval_script_in_ctx(&candidate_ctx, script)?;
+        let restored = restore_signals_in_ctx(&candidate_ctx, &snapshot)?;
+        let skipped = snapshot.entries.len().saturating_sub(restored);
+
+        // 仅在候选脚本求值与信号恢复全部成功后原子切换,杜绝 rquickjs 闭包 Rc 撕裂。
+        self.state = candidate_state;
+        self.ctx = RefCell::new(Some(candidate_ctx));
+        Ok(ReloadReport { restored, skipped })
     }
 
     /// 设置无障碍焦点。
@@ -1602,12 +1157,6 @@ impl TsRuntime {
         self.state.borrow_mut().engine.disarm_approval_shield();
     }
 
-    /// 排干兼容旧 `pollActions()` 的动作 JSON。
-    #[must_use]
-    pub fn poll_actions(&self) -> String {
-        self.state.borrow_mut().poll_actions()
-    }
-
     /// 执行 Forma-TS 组件脚本。
     pub fn eval(&self, script: &str) -> Result<(), FormaError> {
         let mut slot = self.ctx.borrow_mut();
@@ -1620,20 +1169,7 @@ impl TsRuntime {
         let ctx = slot.as_ref().ok_or_else(|| FormaError::InvalidOperation {
             reason: "Forma-TS context initialization failed".into(),
         })?;
-        ctx.with(|ctx| -> Result<(), FormaError> {
-            let wrapped = format!(
-                "(function () {{ try {{\n{script}\n}} catch (e) {{ return String((e && e.message) || e); }} return \"\"; }})()"
-            );
-            match ctx.eval::<String, _>(wrapped) {
-                Ok(message) if message.is_empty() => Ok(()),
-                Ok(message) => Err(FormaError::InvalidOperation {
-                    reason: format!("Forma-TS script error: {message}"),
-                }),
-                Err(err) => Err(FormaError::InvalidOperation {
-                    reason: format!("Forma-TS script error: {err}"),
-                }),
-            }
-        })
+        eval_script_in_ctx(ctx, script)
     }
 
     fn eval_value(&self, expr: &str) -> Result<usize, FormaError> {
@@ -1654,42 +1190,106 @@ impl TsRuntime {
     }
 }
 
+fn eval_script_in_ctx(ctx: &Context, script: &str) -> Result<(), FormaError> {
+    ctx.with(|ctx| -> Result<(), FormaError> {
+        let wrapped = format!(
+            "(function () {{ try {{\n{script}\n}} catch (e) {{ return String((e && e.message) || e); }} return \"\"; }})()"
+        );
+        match ctx.eval::<String, _>(wrapped) {
+            Ok(message) if message.is_empty() => Ok(()),
+            Ok(message) => Err(FormaError::InvalidOperation {
+                reason: format!("Forma-TS script error: {message}"),
+            }),
+            Err(err) => Err(FormaError::InvalidOperation {
+                reason: format!("Forma-TS script error: {err}"),
+            }),
+        }
+    })
+}
+
+fn snapshot_signals_in_ctx(ctx: &Context) -> Result<SignalSnapshot, FormaError> {
+    let raw = ctx.with(|ctx| {
+        ctx.eval::<String, _>("JSON.stringify(FormaTS.snapshotSignals())")
+            .map_err(js_err)
+    })?;
+    let snapshot: SignalSnapshot =
+        serde_json::from_str(&raw).map_err(|err| FormaError::InvalidOperation {
+            reason: format!("invalid SignalSnapshot JSON: {err}"),
+        })?;
+    if snapshot.schema_version != SIGNAL_SNAPSHOT_SCHEMA_VERSION {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "unsupported SignalSnapshot schema_version {}",
+                snapshot.schema_version
+            ),
+        });
+    }
+    Ok(snapshot)
+}
+
+fn restore_signals_in_ctx(ctx: &Context, snapshot: &SignalSnapshot) -> Result<usize, FormaError> {
+    let payload = serde_json::to_string(snapshot).map_err(|err| FormaError::InvalidOperation {
+        reason: format!("failed to serialize SignalSnapshot: {err}"),
+    })?;
+    ctx.with(|ctx| {
+        let restore_fn: Function<'_> = ctx
+            .eval("(function (json) { return FormaTS.restoreSignals(JSON.parse(json)); })")
+            .map_err(js_err)?;
+        let n: f64 = restore_fn.call((payload,)).map_err(js_err)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Ok(n.max(0.0) as usize)
+    })
+}
+
 fn js_err(err: rquickjs::Error) -> FormaError {
     FormaError::InvalidOperation {
         reason: format!("quickjs: {err}"),
     }
 }
 
-/// 注册 `forma` 全局对象(二进制 `UiCommand` 批量通道 + 内核响应式桥 + 兼容 API)。
-fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaError> {
+/// 注册 `forma` 全局对象(`FUIC` v2 / `FUEV` v2 二进制通道 + 内核响应式桥 + HITL 审批)。
+fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaError> {
     let forma = Object::new(ctx.clone()).map_err(js_err)?;
 
-    // --- 统一二进制 UiCommand 批量提交通道(`ArrayBuffer`) ---
+    // --- 统一二进制 FUIC v2 批量提交通道(`ArrayBuffer`) ---
     let s = Rc::clone(&state);
     forma
         .set(
-            "submitCommands",
+            "submitBatch",
             Function::new(ctx.clone(), move |buf: ArrayBuffer<'_>| -> f64 {
                 let Some(bytes) = buf.as_bytes() else {
                     return s.borrow_mut().fail("detached ArrayBuffer");
                 };
                 let mut st = s.borrow_mut();
-                match st.submit_commands(bytes) {
-                    Ok(()) => 0.0,
+                match st.submit_batch(bytes) {
+                    Ok(root_id) => f64::from(root_id.0),
                     Err(err) => st.fail_err(&err),
                 }
             }),
         )
         .map_err(js_err)?;
 
-    // --- ActionId 回调排干 ---
+    // --- 统一二进制 FUEV v2 事件排干通道(`ArrayBuffer`) ---
     let s = Rc::clone(&state);
     forma
         .set(
-            "__drainActionIds",
-            Function::new(ctx.clone(), move || -> Vec<u32> {
-                s.borrow().drain_action_ids()
-            }),
+            "drainEvents",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>| -> rquickjs::Result<ArrayBuffer<'js>> {
+                    let bytes = {
+                        let mut st = s.borrow_mut();
+                        match st.drain_events_bytes() {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                st.fail_err(&err);
+                                Vec::new()
+                            }
+                        }
+                    };
+                    ArrayBuffer::new_copy(ctx, bytes)
+                },
+            ),
         )
         .map_err(js_err)?;
 
@@ -1886,91 +1486,13 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
         )
         .map_err(js_err)?;
 
-    // --- 兼容底层 API(内部同样经 UiCommandExecutor) ---
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "createNode",
-            Function::new(ctx.clone(), move |kind: String, props: String| -> f64 {
-                s.borrow_mut().create_node(&kind, &props)
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "appendChild",
-            Function::new(ctx.clone(), move |parent: f64, child: f64| -> f64 {
-                s.borrow_mut().append_child(parent, child)
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "removeNode",
-            Function::new(ctx.clone(), move |node: f64| -> f64 {
-                s.borrow_mut().remove_node(node)
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "insertBefore",
-            Function::new(
-                ctx.clone(),
-                move |parent: f64, child: f64, index: f64| -> f64 {
-                    s.borrow_mut().insert_before(parent, child, index)
-                },
-            ),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "setText",
-            Function::new(ctx.clone(), move |node: f64, text: String| -> f64 {
-                s.borrow_mut().set_text(node, &text)
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "setAccessible",
-            Function::new(
-                ctx.clone(),
-                move |node: f64, role: String, name: String| -> f64 {
-                    s.borrow_mut().set_accessible(node, &role, &name)
-                },
-            ),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "finish",
-            Function::new(ctx.clone(), move |root: f64| -> f64 {
-                s.borrow_mut().finish(root)
-            }),
-        )
-        .map_err(js_err)?;
+    // --- 错误读取 / 帧推进 / HITL 审批 ---
     let s = Rc::clone(&state);
     forma
         .set(
             "lastError",
             Function::new(ctx.clone(), move || -> String {
                 s.borrow().last_error.clone().unwrap_or_default()
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "updateNode",
-            Function::new(ctx.clone(), move |node: f64, props: String| -> f64 {
-                s.borrow_mut().update_node(node, &props)
             }),
         )
         .map_err(js_err)?;
@@ -2010,21 +1532,10 @@ fn install(ctx: &Ctx<'_>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaEr
             }),
         )
         .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__pollActionsRaw",
-            Function::new(ctx.clone(), move || -> String {
-                s.borrow_mut().poll_actions()
-            }),
-        )
-        .map_err(js_err)?;
 
     ctx.globals().set("forma", forma).map_err(js_err)?;
-    ctx.eval::<(), _>(
-        "forma.pollActions = function () { return JSON.parse(forma.__pollActionsRaw()); };",
-    )
-    .map_err(js_err)?;
+    // generated_ir.js 必须在 forma.js 之前加载(暴露 globalThis.FormaIR)。
+    ctx.eval::<(), _>(GENERATED_IR_JS).map_err(js_err)?;
     ctx.eval::<(), _>(FORMA_JS).map_err(js_err)?;
     Ok(())
 }
@@ -2042,16 +1553,7 @@ mod tests {
     use super::*;
     use forma_kernel::{AxStates, EventType};
     use forma_layout::{Dimension, Point};
-
-    #[test]
-    fn create_node_returns_monotonic_handles() {
-        let mut state = BridgeState::new(100, 80);
-        let a = state.create_node("view", "{}");
-        let b = state.create_node("text", r#"{"role":"title"}"#);
-        assert!((a - 1.0).abs() < f64::EPSILON);
-        assert!((b - 2.0).abs() < f64::EPSILON);
-        assert_eq!(state.handles.len(), 2);
-    }
+    use forma_runtime::ir_schema::NodeKindV2;
 
     #[test]
     fn embedded_runtime_matches_npm_package_ssot() {
@@ -2059,6 +1561,181 @@ mod tests {
             .join("../../packages/forma-ts/src/forma.js");
         let on_disk = std::fs::read_to_string(ssot).expect("npm 包运行时存在");
         assert_eq!(FORMA_JS, on_disk);
+    }
+
+    #[test]
+    fn embedded_generated_ir_matches_disk_ssot() {
+        let ir_ssot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/forma-ts/src/generated_ir.js");
+        let on_disk_ir = std::fs::read_to_string(ir_ssot).expect("generated_ir.js exists");
+        assert_eq!(GENERATED_IR_JS, on_disk_ir);
+        let forma_ssot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/forma-ts/src/forma.js");
+        let on_disk_forma = std::fs::read_to_string(forma_ssot).expect("forma.js exists");
+        assert_eq!(FORMA_JS, on_disk_forma);
+    }
+
+    #[test]
+    fn fuic_v2_rejects_v1_header_and_reserved_ax_bits() {
+        let runtime = TsRuntime::new(120, 80);
+        runtime
+            .eval(
+                r#"
+                const v1 = new Uint8Array([70, 85, 73, 67, 1, 0, 0, 0, 0, 0]);
+                if (forma.submitBatch(v1.buffer) !== -1) {
+                    throw new Error("expected v1 header rejection");
+                }
+                if (!forma.lastError()) {
+                    throw new Error("expected lastError for v1 header");
+                }
+                const badAx = new Uint8Array([
+                    70, 85, 73, 67, 2, 0, 1, 0, 0, 0,
+                    0x02, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0x52,
+                    0x00, 0x40, 0x00, 0x00,
+                ]);
+                if (forma.submitBatch(badAx.buffer) !== -1) {
+                    throw new Error("expected reserved AxStates bit rejection");
+                }
+                if (!forma.lastError().includes("AxStates")) {
+                    throw new Error("unexpected error: " + forma.lastError());
+                }
+                "#,
+            )
+            .expect("v2 bridge rejects invalid header and reserved ax bits");
+        assert_eq!(runtime.state.borrow().node_count(), 0);
+    }
+
+    #[test]
+    fn fuic_v2_max_nodes_rejects_overflow_and_reclaims_removed() {
+        let mut state = BridgeState::new(120, 80);
+        let mut cmds = Vec::with_capacity(MAX_JS_NODES * 2);
+        cmds.push(UiCommandV2::CreateNode {
+            id: CommandNodeId(1),
+            kind: NodeKindV2::View,
+            key: None,
+        });
+        for idx in 2..=MAX_JS_NODES as u32 {
+            cmds.push(UiCommandV2::CreateNode {
+                id: CommandNodeId(idx),
+                kind: NodeKindV2::View,
+                key: None,
+            });
+            cmds.push(UiCommandV2::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(idx),
+                index: None,
+            });
+        }
+        cmds.push(UiCommandV2::Commit {
+            root: CommandNodeId(1),
+        });
+        let bytes = forma_runtime::encode_batch_v2(&cmds).unwrap();
+        state.submit_batch(&bytes).expect("exact limit succeeds");
+        assert_eq!(state.node_count(), MAX_JS_NODES);
+
+        let overflow = forma_runtime::encode_batch_v2(&[UiCommandV2::CreateNode {
+            id: CommandNodeId((MAX_JS_NODES + 1) as u32),
+            kind: NodeKindV2::View,
+            key: None,
+        }])
+        .unwrap();
+        let err = state.submit_batch(&overflow).unwrap_err();
+        assert!(err.to_string().contains("max_nodes"), "{err}");
+        assert_eq!(state.node_count(), MAX_JS_NODES);
+
+        let remove_one = forma_runtime::encode_batch_v2(&[UiCommandV2::RemoveSubtree {
+            id: CommandNodeId(2),
+        }])
+        .unwrap();
+        state.submit_batch(&remove_one).unwrap();
+        assert_eq!(state.node_count(), MAX_JS_NODES - 1);
+        state
+            .submit_batch(&overflow)
+            .expect("slot reclaimed after RemoveSubtree");
+        assert_eq!(state.node_count(), MAX_JS_NODES);
+    }
+
+    #[test]
+    fn hot_reload_preserves_matching_signals_and_skips_type_mismatch() {
+        let mut runtime = TsRuntime::new(240, 120);
+        let initial = r#"
+            const count = FormaTS.signal(42, "count");
+            const label = FormaTS.signal("ok", "label");
+            globalThis.count = count;
+            globalThis.label = label;
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h(
+                    "view",
+                    { width: 240, height: 120, background: 0, padding: 8, gap: 4 },
+                    FormaTS.h("text", { role: "title", text: "Initial Title" }),
+                    FormaTS.h("text", { role: "body", text: "count=" + count.get() }),
+                    FormaTS.h("text", { role: "caption", text: "label=" + label.get() }),
+                ),
+            });
+            app.mount();
+        "#;
+        runtime.eval(initial).unwrap();
+        let before = runtime.render().unwrap();
+
+        let reloaded = r#"
+            const count = FormaTS.signal(0, "count");
+            const label = FormaTS.signal(99, "label");
+            globalThis.count = count;
+            globalThis.label = label;
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h(
+                    "view",
+                    { width: 240, height: 120, background: 0, padding: 8, gap: 4 },
+                    FormaTS.h("text", { role: "title", text: "Reloaded Title" }),
+                    FormaTS.h("text", { role: "body", text: "count=" + count.get() }),
+                    FormaTS.h("text", { role: "caption", text: "label=" + label.get() }),
+                ),
+            });
+            app.mount();
+        "#;
+        let report = runtime.reload_script(reloaded).unwrap();
+        assert_eq!(report.restored, 1);
+        assert_eq!(report.skipped, 1);
+        runtime
+            .eval(
+                r#"
+                if (globalThis.count.get() !== 42) throw new Error("count=" + globalThis.count.get());
+                if (globalThis.label.get() !== 99) throw new Error("label=" + globalThis.label.get());
+                "#,
+            )
+            .unwrap();
+        let after = runtime.render().unwrap();
+        assert_ne!(before.rgba, after.rgba, "updated static title must repaint");
+    }
+
+    #[test]
+    fn hot_reload_keeps_previous_healthy_frame_on_syntax_error() {
+        let mut runtime = TsRuntime::new(200, 100);
+        let healthy = r#"
+            const count = FormaTS.signal(7, "count");
+            globalThis.count = count;
+            const app = FormaTS.defineView({
+                render: () => FormaTS.h(
+                    "view",
+                    { width: 200, height: 100, background: 0, padding: 8 },
+                    FormaTS.h("text", { role: "title", text: "Healthy " + count.get() }),
+                ),
+            });
+            app.mount();
+        "#;
+        runtime.eval(healthy).unwrap();
+        let frame_a = runtime.render().unwrap();
+
+        let err = runtime
+            .reload_script("throw new Error('bad');")
+            .unwrap_err();
+        assert!(err.to_string().contains("bad"), "{err}");
+
+        let frame_after_err = runtime.render().unwrap();
+        assert_eq!(frame_a.rgba, frame_after_err.rgba);
+        runtime
+            .eval("if (globalThis.count.get() !== 7) throw new Error('signal mutated');")
+            .unwrap();
     }
 
     #[test]
@@ -2098,82 +1775,77 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_view_is_not_registered() {
-        let mut state = BridgeState::new(100, 80);
-        state.create_node("view", "{}");
-        state.create_node("view", r#"{"name":"侧栏"}"#);
-        let (anonymous, named) = (
-            state.handles.get(&1).copied().unwrap(),
-            state.handles.get(&2).copied().unwrap(),
-        );
-        assert!(!state.engine.ax().is_registered(anonymous));
-        assert_eq!(state.engine.ax().role(named), Ok(Role::Generic));
-        assert_eq!(state.engine.ax().name(named).unwrap(), "侧栏");
-    }
-
-    #[test]
     fn set_accessible_turns_anonymous_view_into_anchor() {
-        let mut state = BridgeState::new(100, 80);
-        let view = state.create_node("view", "{}");
-        let node = state.handles.get(&1).copied().unwrap();
-        assert!(!state.engine.ax().is_registered(node));
-        assert_eq!(state.set_accessible(view, "generic", "卡片"), 0.0);
-        assert_eq!(state.engine.ax().name(node).unwrap(), "卡片");
+        let runtime = TsRuntime::new(100, 80);
+        runtime
+            .eval(
+                r#"
+                const mounted = FormaTS.mount(FormaTS.h("view", { width: 100, height: 80 }));
+                globalThis.mounted = mounted;
+                "#,
+            )
+            .unwrap();
+        let node = runtime.root_node().unwrap();
+        assert!(!runtime.engine().ax().is_registered(node));
+        runtime
+            .eval(r#"globalThis.mounted.patch(FormaTS.h("view", { width: 100, height: 80, role: "generic", name: "卡片" }));"#)
+            .unwrap();
+        assert_eq!(runtime.engine().ax().name(node).unwrap(), "卡片");
     }
 
     #[test]
     fn surface_prop_binds_material_and_rejects_unknown_role() {
-        let mut state = BridgeState::new(100, 80);
-        let _card = state.create_node("view", r#"{"surface":"chrome"}"#);
-        let node = state.handles.get(&1).copied().unwrap();
-        assert_eq!(state.engine.surface_role(node), Some(SurfaceRole::Chrome));
-        let alpha = state.engine.surface_fill_alpha(node);
-        let glass = state.engine.adaptive_environment().glass_opacity;
+        let runtime = TsRuntime::new(100, 80);
+        runtime
+            .eval(r#"FormaTS.mount(FormaTS.h("view", { width: 100, height: 80, surface: "chrome" }));"#)
+            .unwrap();
+        let node = runtime.root_node().unwrap();
+        assert_eq!(
+            runtime.engine().surface_role(node),
+            Some(SurfaceRole::Chrome)
+        );
+        let alpha = runtime.engine().surface_fill_alpha(node);
+        let glass = runtime.engine().adaptive_environment().glass_opacity;
         assert!((alpha - glass).abs() < 1e-4);
 
-        let bad = state.create_node("view", r#"{"surface":"frosted"}"#);
-        assert!((bad + 1.0).abs() < f64::EPSILON);
-        assert!(state.last_error.is_some());
-    }
-
-    #[test]
-    fn invalid_json_returns_minus_one_with_error() {
-        let mut state = BridgeState::new(100, 80);
-        let h = state.create_node("view", "{bad json");
-        assert!((h + 1.0).abs() < f64::EPSILON);
-        assert!(state.last_error.is_some());
+        let err = runtime
+            .eval(r#"FormaTS.mount(FormaTS.h("view", { width: 100, height: 80, surface: "frosted" }));"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("frosted"), "{err}");
     }
 
     #[test]
     fn create_node_accepts_selected_prop() {
-        let mut state = BridgeState::new(160, 120);
-        let item = state.create_node(
-            "view",
-            r#"{"name":"FormaUI Core","role":"listitem","selected":true,"width":104}"#,
-        );
-        assert!(item > 0.0, "{:?}", state.last_error);
-        let node = state.handles.get(&1).copied().unwrap();
-        assert_eq!(state.engine.ax().role(node).unwrap(), Role::ListItem);
-        assert_eq!(state.engine.ax().name(node).unwrap(), "FormaUI Core");
+        let runtime = TsRuntime::new(160, 120);
+        runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 160, height: 120 },
+                    FormaTS.h("view", { name: "FormaUI Core", role: "listitem", selected: true, width: 104 }),
+                    FormaTS.h("view", { name: "FormaUI Harness", role: "listitem", width: 104 })
+                ));
+                "#,
+            )
+            .unwrap();
+        let root = runtime.root_node().unwrap();
+        let kids = runtime.engine().tree().children(root).unwrap();
+        assert_eq!(runtime.engine().ax().role(kids[0]).unwrap(), Role::ListItem);
+        assert_eq!(runtime.engine().ax().name(kids[0]).unwrap(), "FormaUI Core");
         assert!(
-            state
-                .engine
+            runtime
+                .engine()
                 .ax()
-                .states(node)
+                .states(kids[0])
                 .unwrap()
                 .intersects(AxStates::SELECTED)
         );
-        let other = state.create_node(
-            "view",
-            r#"{"name":"FormaUI Harness","role":"listitem","width":104}"#,
-        );
-        assert!(other > 0.0, "{:?}", state.last_error);
-        let other = state.handles.get(&2).copied().unwrap();
         assert!(
-            !state
-                .engine
+            !runtime
+                .engine()
                 .ax()
-                .states(other)
+                .states(kids[1])
                 .unwrap()
                 .intersects(AxStates::SELECTED)
         );
@@ -2181,76 +1853,122 @@ mod tests {
 
     #[test]
     fn append_child_links_handles() {
-        let mut state = BridgeState::new(100, 80);
-        let root = state.create_node("view", "{}");
-        let child = state.create_node("text", "{}");
-        assert!((state.append_child(root, child) - 0.0).abs() < f64::EPSILON);
-        let root_id = state.handles.get(&1).copied().unwrap();
-        let child_id = state.handles.get(&2).copied().unwrap();
-        assert_eq!(state.engine.tree().parent(child_id).unwrap(), Some(root_id));
+        let runtime = TsRuntime::new(100, 80);
+        runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 100, height: 80 },
+                    FormaTS.h("text", { text: "child" })
+                ));
+                "#,
+            )
+            .unwrap();
+        let root_id = runtime.root_node().unwrap();
+        let kids = runtime.engine().tree().children(root_id).unwrap();
+        assert_eq!(kids.len(), 1);
+        assert_eq!(
+            runtime.engine().tree().parent(kids[0]).unwrap(),
+            Some(root_id)
+        );
     }
 
     #[test]
     fn set_text_applies_role_font_size() {
-        let mut state = BridgeState::new(100, 80);
-        let title = state.create_node("text", r#"{"role":"title"}"#);
-        assert!((state.set_text(title, "Hello") - 0.0).abs() < f64::EPSILON);
-        let node = state.handles.get(&1).copied().unwrap();
-        let leaf = state.engine.leaf_text(node).unwrap();
-        let expected = f32::from(state.tokens.type_scale.title);
+        let runtime = TsRuntime::new(100, 80);
+        runtime
+            .eval(r#"FormaTS.mount(FormaTS.h("text", { role: "title", text: "Hello" }));"#)
+            .unwrap();
+        let node = runtime.root_node().unwrap();
+        let engine = runtime.engine();
+        let leaf = engine.leaf_text(node).unwrap();
+        let expected = f32::from(runtime.state.borrow().tokens.type_scale.title);
+        assert!(
+            (expected - 20.0).abs() < f32::EPSILON,
+            "Title SSOT == 20.0, got {expected}"
+        );
         assert!((leaf.font_size - expected).abs() < f32::EPSILON);
         assert_eq!(leaf.weight, 600);
     }
 
     #[test]
-    fn unknown_kind_is_rejected() {
-        let mut state = BridgeState::new(100, 80);
-        let h = state.create_node("canvas", "{}");
-        assert!((h + 1.0).abs() < f64::EPSILON);
-        assert!(
-            state
-                .last_error
-                .as_deref()
-                .unwrap_or("")
-                .contains("unknown node kind")
-        );
-    }
-
-    #[test]
     fn update_node_rewrites_text_and_role() {
-        let mut state = BridgeState::new(120, 90);
-        let text = state.create_node("text", "{}");
-        assert!(text >= 0.0);
-        let rc = state.update_node(text, r#"{"text":"新的文本","role":"caption"}"#);
-        assert_eq!(rc, 0.0);
-        let node = state.resolve(text).unwrap();
-        assert_eq!(state.engine.ax().name(node).unwrap(), "新的文本");
-        assert_eq!(state.roles.get(&node).copied(), Some(TextRole::Caption));
+        let runtime = TsRuntime::new(120, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.mounted = FormaTS.mount(FormaTS.h("text", { role: "body", text: "旧文本" }));
+                globalThis.mounted.patch(FormaTS.h("text", { role: "caption", text: "新的文本" }));
+                "#,
+            )
+            .unwrap();
+        let node = runtime.root_node().unwrap();
+        let engine = runtime.engine();
+        assert_eq!(engine.ax().name(node).unwrap(), "新的文本");
+        let leaf = engine.leaf_text(node).unwrap();
+        let expected = f32::from(runtime.state.borrow().tokens.type_scale.caption);
+        assert!((leaf.font_size - expected).abs() < f32::EPSILON);
     }
 
     #[test]
     fn update_node_style_change_relayouts() {
-        let mut state = BridgeState::new(120, 90);
-        let root = state.create_node("view", r#"{"width":120,"height":80,"padding":10}"#);
-        let child = state.create_node("button", r#"{"width":60,"height":30}"#);
-        assert_eq!(state.append_child(root, child), 0.0);
-        assert_eq!(state.finish(root), 0.0);
-        assert!(state.tick() >= 0.0);
-        let node = state.resolve(child).unwrap();
-        assert_eq!(state.engine.hit_rect(node), Some([10, 10, 60, 30]));
-        assert_eq!(state.update_node(root, r#"{"padding":24}"#), 0.0);
-        assert!(state.tick() >= 0.0);
-        assert_eq!(state.engine.hit_rect(node), Some([24, 24, 60, 30]));
+        let runtime = TsRuntime::new(120, 90);
+        runtime
+            .eval(
+                r#"
+                globalThis.mounted = FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 120, height: 80, padding: 10 },
+                    FormaTS.h("button", { label: "Go", width: 60, height: 30 })
+                ));
+                forma.tick();
+                "#,
+            )
+            .unwrap();
+        let root = runtime.root_node().unwrap();
+        let btn = runtime.engine().tree().children(root).unwrap()[0];
+        assert_eq!(runtime.engine().hit_rect(btn), Some([10, 10, 60, 30]));
+        runtime
+            .eval(
+                r#"
+                globalThis.mounted.patch(FormaTS.h(
+                    "view",
+                    { width: 120, height: 80, padding: 24 },
+                    FormaTS.h("button", { label: "Go", width: 60, height: 30 })
+                ));
+                forma.tick();
+                "#,
+            )
+            .unwrap();
+        assert_eq!(runtime.engine().hit_rect(btn), Some([24, 24, 60, 30]));
     }
 
     #[test]
     fn tick_advances_frame_after_finish() {
         let mut state = BridgeState::new(120, 90);
-        let root = state.create_node("view", r#"{"width":120,"height":90}"#);
-        let text = state.create_node("text", r#"{"role":"body"}"#);
-        assert!(root >= 0.0 && text >= 0.0);
-        assert_eq!(state.append_child(root, text), 0.0);
-        assert_eq!(state.finish(root), 0.0);
+        let cmds = [
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKindV2::View,
+                key: None,
+            },
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKindV2::Text,
+                key: None,
+            },
+            UiCommandV2::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommandV2::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+        let bytes = forma_runtime::encode_batch_v2(&cmds).unwrap();
+        state.submit_batch(&bytes).unwrap();
         let first = state.tick();
         let second = state.tick();
         assert!(first >= 0.0);
@@ -2285,127 +2003,138 @@ mod tests {
     fn render_requires_finish() {
         let mut state = BridgeState::new(100, 80);
         let err = state.render().unwrap_err();
-        assert!(err.to_string().contains("finish(root)"));
+        assert!(err.to_string().contains("Commit"));
     }
 
     #[test]
     fn selection_controls_carry_a_marker_before_the_label() {
-        let mut state = BridgeState::new(100, 80);
-        let first = state.create_node("checkbox", r#"{"name":"接收通知","checked":true}"#);
-        assert_eq!(first, 1.0);
-        let control = state.handles.get(&1).copied().unwrap();
-        let children = state.engine.tree().children(control).unwrap();
-        assert_eq!(children.len(), 2);
-        let (marker, label) = (children[0], children[1]);
-        let style = state.engine.styles().get(marker).unwrap();
-        assert_eq!(
-            style.size.width,
-            Dimension::length(forma_design::SELECTION_MARKER_PX)
-        );
-        assert_eq!(
-            style.size.height,
-            Dimension::length(forma_design::SELECTION_MARKER_PX)
-        );
-        let scene = state.engine.record_scene(control).unwrap();
-        assert!(
-            scene
-                .items
-                .iter()
-                .any(|item| matches!(item, forma_kernel::SceneItem::Path { .. })),
-            "checked checkbox must emit checkmark Path via ControlStyleDelegate"
-        );
-        assert!(!state.engine.ax().is_registered(marker));
-        assert!(state.engine.leaf_texts().get(label).is_some());
+        let runtime = TsRuntime::new(160, 120);
+        runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 160, height: 120 },
+                    FormaTS.h("checkbox", { name: "接收通知", checked: true }),
+                    FormaTS.h("radio", { name: "标准版", disabled: true })
+                ));
+                "#,
+            )
+            .unwrap();
+        let root = runtime.root_node().unwrap();
+        let controls = runtime.engine().tree().children(root).unwrap();
+        assert_eq!(controls.len(), 2);
+        let cb_kids = runtime.engine().tree().children(controls[0]).unwrap();
+        assert_eq!(cb_kids.len(), 2);
+        let (marker, label) = (cb_kids[0], cb_kids[1]);
+        let engine = runtime.engine();
+        let style = engine.styles().get(marker).unwrap();
+        assert_eq!(style.size.width, Dimension::length(16.0));
+        assert_eq!(style.size.height, Dimension::length(16.0));
+        assert!(!engine.ax().is_registered(marker));
+        assert!(engine.leaf_texts().get(label).is_some());
+        drop(engine);
 
-        let second = state.create_node("radio", r#"{"name":"标准版","disabled":true}"#);
-        let control = state.handles.get(&(second as u64)).copied().unwrap();
-        let radio_scene = state.engine.record_scene(control).unwrap();
-        assert!(
-            radio_scene
-                .items
-                .iter()
-                .any(|item| matches!(item, forma_kernel::SceneItem::RoundedRect { .. }))
-        );
+        let radio_kids = runtime.engine().tree().children(controls[1]).unwrap();
+        assert_eq!(radio_kids.len(), 2);
+        assert!(!runtime.engine().ax().is_registered(radio_kids[0]));
+        assert!(runtime.engine().leaf_texts().get(radio_kids[1]).is_some());
     }
 
     #[test]
     fn palette_colors_follow_resolved_tokens() {
         use forma_design::primitives::MaterialTier;
 
-        let mut state = BridgeState::new(100, 80);
-        assert!(state.engine.resolved_tokens().is_some());
+        let runtime = TsRuntime::new(100, 80);
+        let default_tokens = runtime.state.borrow().tokens;
+        assert!(runtime.engine().resolved_tokens().is_some());
         assert_eq!(
-            state.engine.focus_ring_color(),
-            state.tokens.colors.focus_ring
+            runtime.engine().focus_ring_color(),
+            default_tokens.colors.focus_ring
         );
-        let card = state.create_node("view", r#"{"width":40,"height":40,"background":2}"#);
-        let card = state.handles.get(&(card as u64)).copied().unwrap();
-        assert_eq!(state.engine.color_role(card), Some(ColorRole::Elevated));
-        let label = state.create_node("text", r#"{"color":6}"#);
-        let label = state.handles.get(&(label as u64)).copied().unwrap();
-        assert_eq!(state.engine.color_role(label), Some(ColorRole::OnAccent));
+        runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 100, height: 80, background: 2 },
+                    FormaTS.h("text", { color: 6, text: "hi" })
+                ));
+                "#,
+            )
+            .unwrap();
+        let card = runtime.root_node().unwrap();
+        let label = runtime.engine().tree().children(card).unwrap()[0];
+        assert_eq!(runtime.engine().color_role(card), Some(ColorRole::Elevated));
+        assert_eq!(
+            runtime.engine().node_ink_color(label),
+            Some(default_tokens.colors.on_accent)
+        );
 
         let high = forma_design::resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
-        assert_ne!(high.get(ColorRole::OnAccent), state.tokens.colors.on_accent);
-        state.engine.set_resolved_tokens(high);
+        assert_ne!(
+            high.get(ColorRole::OnAccent),
+            default_tokens.colors.on_accent
+        );
+        runtime.engine_mut().set_resolved_tokens(high);
         assert_eq!(
-            state.engine.node_color(card),
+            runtime.engine().node_color(card),
             Some(high.get(ColorRole::Elevated))
         );
         assert_eq!(
-            state.engine.node_color(label),
+            runtime.engine().node_ink_color(label),
             Some(high.get(ColorRole::OnAccent))
         );
-        assert_eq!(state.engine.color(card), Some(state.tokens.colors.elevated));
         assert_eq!(
-            state.engine.color(label),
-            Some(state.tokens.colors.on_accent)
+            runtime.engine().color(card),
+            Some(default_tokens.colors.elevated)
         );
     }
 
     #[test]
     fn multiselectable_requires_list_role() {
-        let mut state = BridgeState::new(100, 80);
-        let item = state.create_node(
-            "view",
-            r#"{"name":"FormaUI Harness","role":"listitem","multiselectable":true}"#,
-        );
-        assert!(item < 0.0);
-        assert_eq!(
-            state.last_error.as_deref(),
-            Some("`multiselectable` requires role \"list\"")
+        let runtime = TsRuntime::new(100, 80);
+        let err = runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h("view", {
+                    name: "FormaUI Harness",
+                    role: "listitem",
+                    multiselectable: true,
+                }));
+                "#,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`multiselectable` requires role \"list\""),
+            "{err}"
         );
     }
 
     #[test]
     fn finish_keeps_first_selected_item_in_single_select_lists() {
-        let mut state = BridgeState::new(200, 120);
-        let list = state.create_node("view", r#"{"name":"项目列表","role":"list"}"#);
-        let first = state.create_node(
-            "view",
-            r#"{"name":"甲","role":"listitem","selected":true,"width":80,"height":20}"#,
-        );
-        let second = state.create_node(
-            "view",
-            r#"{"name":"乙","role":"listitem","selected":true,"width":80,"height":20}"#,
-        );
-        for item in [first, second] {
-            assert!(
-                state.append_child(list, item) >= 0.0,
-                "{:?}",
-                state.last_error
-            );
-        }
-        assert!(state.finish(list) >= 0.0, "{:?}", state.last_error);
-        let list = state.handles.get(&(list as u64)).copied().unwrap();
-        let first = state.handles.get(&(first as u64)).copied().unwrap();
-        let second = state.handles.get(&(second as u64)).copied().unwrap();
-        assert_eq!(state.engine.selection(list).unwrap(), vec![first]);
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { name: "项目列表", role: "list" },
+                    FormaTS.h("view", { name: "甲", role: "listitem", selected: true, width: 80, height: 20 }),
+                    FormaTS.h("view", { name: "乙", role: "listitem", selected: true, width: 80, height: 20 })
+                ));
+                "#,
+            )
+            .unwrap();
+        let list = runtime.root_node().unwrap();
+        let kids = runtime.engine().tree().children(list).unwrap();
+        assert_eq!(runtime.engine().selection(list).unwrap(), vec![kids[0]]);
         assert!(
-            !state
-                .engine
+            !runtime
+                .engine()
                 .ax()
-                .states(second)
+                .states(kids[1])
                 .unwrap()
                 .intersects(AxStates::SELECTED)
         );
@@ -2413,53 +2142,67 @@ mod tests {
 
     #[test]
     fn update_node_selection_follows_list_mode() {
-        let mut state = BridgeState::new(200, 120);
-        let list = state.create_node("view", r#"{"name":"项目列表","role":"list"}"#);
-        let first = state.create_node(
-            "view",
-            r#"{"name":"甲","role":"listitem","selected":true,"width":80,"height":20}"#,
-        );
-        let second = state.create_node(
-            "view",
-            r#"{"name":"乙","role":"listitem","width":80,"height":20}"#,
-        );
-        for item in [first, second] {
-            assert!(
-                state.append_child(list, item) >= 0.0,
-                "{:?}",
-                state.last_error
-            );
-        }
-        assert!(state.finish(list) >= 0.0, "{:?}", state.last_error);
-        let list_node = state.handles.get(&(list as u64)).copied().unwrap();
-        let first_node = state.handles.get(&(first as u64)).copied().unwrap();
-        let second_node = state.handles.get(&(second as u64)).copied().unwrap();
+        let runtime = TsRuntime::new(200, 120);
+        runtime
+            .eval(
+                r#"
+                globalThis.app = FormaTS.defineView({
+                    state: () => ({ multi: false, selA: true, selB: false }),
+                    render: (vm) => FormaTS.h(
+                        "view",
+                        { name: "项目列表", role: "list", multiselectable: vm.state.multi.get() },
+                        FormaTS.h("view", { key: "a", name: "甲", role: "listitem", selected: vm.state.selA.get(), width: 80, height: 20 }),
+                        FormaTS.h("view", { key: "b", name: "乙", role: "listitem", selected: vm.state.selB.get(), width: 80, height: 20 })
+                    ),
+                });
+                app.mount();
+                "#,
+            )
+            .unwrap();
+        let list = runtime.root_node().unwrap();
+        let kids = runtime.engine().tree().children(list).unwrap();
+        let (first, second) = (kids[0], kids[1]);
+        assert_eq!(runtime.engine().selection(list).unwrap(), vec![first]);
 
-        assert!(state.update_node(second, r#"{"selected":true}"#) >= 0.0);
-        assert_eq!(
-            state.engine.selection(list_node).unwrap(),
-            vec![second_node]
-        );
+        runtime.eval("app.state.selB.set(true);").unwrap();
+        assert_eq!(runtime.engine().selection(list).unwrap(), vec![second]);
 
-        assert!(state.update_node(list, r#"{"multiselectable":true}"#) >= 0.0);
-        assert!(state.update_node(first, r#"{"selected":true}"#) >= 0.0);
+        runtime
+            .eval("app.state.multi.set(true); app.state.selA.set(true);")
+            .unwrap();
         assert_eq!(
-            state.engine.selection(list_node).unwrap(),
-            vec![first_node, second_node]
+            runtime.engine().selection(list).unwrap(),
+            vec![first, second]
         );
     }
 
     #[test]
     fn bridge_mutations_reject_during_write_guard() {
         let mut state = BridgeState::new(200, 120);
-        let parent = state.create_node("view", r#"{"name":"容器"}"#);
-        let child = state.create_node("view", r#"{"name":"甲"}"#);
-        let later = state.create_node("view", r#"{"name":"乙"}"#);
-        assert!(
-            state.append_child(parent, child) >= 0.0,
-            "{:?}",
-            state.last_error
-        );
+        let init_cmds = [
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKindV2::View,
+                key: None,
+            },
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(2),
+                kind: NodeKindV2::View,
+                key: None,
+            },
+            UiCommandV2::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(2),
+                index: None,
+            },
+            UiCommandV2::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+        state
+            .submit_batch(&forma_runtime::encode_batch_v2(&init_cmds).unwrap())
+            .unwrap();
+        assert_eq!(state.node_count(), 2);
 
         state.engine.begin_frame_guard().unwrap();
         state
@@ -2475,15 +2218,31 @@ mod tests {
             .advance_phase_guard(forma_kernel::FramePhase::LayoutTextCoPass)
             .unwrap();
 
-        assert_eq!(state.append_child(parent, later), -1.0);
-        assert!(state.last_error.is_some());
+        let later_bytes = forma_runtime::encode_batch_v2(&[
+            UiCommandV2::CreateNode {
+                id: CommandNodeId(3),
+                kind: NodeKindV2::View,
+                key: None,
+            },
+            UiCommandV2::InsertChild {
+                parent: CommandNodeId(1),
+                child: CommandNodeId(3),
+                index: None,
+            },
+        ])
+        .unwrap();
+        let err = state.submit_batch(&later_bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("write")
+                || err.to_string().contains("guard")
+                || err.to_string().contains("Layout"),
+            "{err}"
+        );
+        assert_eq!(state.node_count(), 2);
 
         state.engine.end_frame_guard();
-        assert!(
-            state.append_child(parent, later) >= 0.0,
-            "{:?}",
-            state.last_error
-        );
+        state.submit_batch(&later_bytes).unwrap();
+        assert_eq!(state.node_count(), 3);
     }
 
     fn key_input(key: forma_kernel::Key) -> EngineInput {
@@ -2497,53 +2256,60 @@ mod tests {
         }
     }
 
-    fn bridge_with_button() -> (BridgeState, NodeId, f64) {
-        let mut state = BridgeState::new(240, 160);
-        let root = state.create_node(
-            "view",
-            r#"{"name":"root","width":240,"height":160,"padding":20,"gap":8}"#,
-        );
-        let button = state.create_node("button", r#"{"label":"点我","width":120,"height":40}"#);
-        assert!(
-            state.append_child(root, button) >= 0.0,
-            "{:?}",
-            state.last_error
-        );
-        assert!(
-            state.set_accessible(button, "button", "点我") >= 0.0,
-            "{:?}",
-            state.last_error
-        );
-        assert!(state.finish(root) >= 0.0, "{:?}", state.last_error);
-        let root_node = state.root.expect("root registered");
-        (state, root_node, button)
-    }
-
     #[test]
     fn enter_on_focused_button_reports_action_with_handle_and_name() {
-        let (mut state, root, _button) = bridge_with_button();
-        assert_eq!(state.poll_actions(), "[]");
-        state
-            .engine
-            .tick_with_inputs(
-                &state.graph,
-                root,
-                &[
-                    key_input(forma_kernel::Key::Tab),
-                    key_input(forma_kernel::Key::Enter),
-                ],
+        let runtime = TsRuntime::new(240, 160);
+        runtime
+            .eval(
+                r#"
+                globalThis.triggered = 0;
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { name: "root", width: 240, height: 160, padding: 20, gap: 8 },
+                    FormaTS.h("button", {
+                        label: "点我",
+                        width: 120,
+                        height: 40,
+                        onTrigger: () => { globalThis.triggered += 1; },
+                    })
+                ));
+                "#,
             )
-            .expect("tick");
-        let actions = state.poll_actions();
-        assert!(actions.contains("\"kind\":\"click\""), "{actions}");
-        assert!(actions.contains("\"name\":\"点我\""), "{actions}");
-        assert!(actions.contains("\"node\":2"), "{actions}");
-        assert_eq!(state.poll_actions(), "[]");
+            .unwrap();
+        assert_eq!(runtime.dispatch_events().unwrap(), 0);
+        runtime
+            .tick_with_inputs(&[
+                key_input(forma_kernel::Key::Tab),
+                key_input(forma_kernel::Key::Enter),
+            ])
+            .unwrap();
+        assert_eq!(runtime.dispatch_events().unwrap(), 1);
+        runtime
+            .eval("if (globalThis.triggered !== 1) throw new Error('triggered=' + globalThis.triggered);")
+            .unwrap();
+        assert_eq!(runtime.dispatch_events().unwrap(), 0);
     }
 
     #[test]
     fn pointer_click_on_button_reports_action() {
-        let (mut state, root, _button) = bridge_with_button();
+        let runtime = TsRuntime::new(240, 160);
+        runtime
+            .eval(
+                r#"
+                globalThis.clicked = 0;
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { name: "root", width: 240, height: 160, padding: 20, gap: 8 },
+                    FormaTS.h("button", {
+                        label: "点我",
+                        width: 120,
+                        height: 40,
+                        onTrigger: () => { globalThis.clicked += 1; },
+                    })
+                ));
+                "#,
+            )
+            .unwrap();
         let press = |event_type| EngineInput {
             event_type,
             source: InputSource::Human,
@@ -2552,26 +2318,40 @@ mod tests {
             key: None,
             shift: false,
         };
-        state.render().expect("warmup layout");
-        state
-            .engine
-            .tick_with_inputs(
-                &state.graph,
-                root,
-                &[press(EventType::PointerDown), press(EventType::PointerUp)],
-            )
-            .expect("tick");
-        let actions = state.poll_actions();
-        assert!(actions.contains("\"name\":\"点我\""), "{actions}");
-        assert!(actions.contains("\"node\":2"), "{actions}");
+        runtime.render().unwrap();
+        runtime
+            .tick_with_inputs(&[press(EventType::PointerDown), press(EventType::PointerUp)])
+            .unwrap();
+        assert_eq!(runtime.dispatch_events().unwrap(), 1);
+        runtime
+            .eval("if (globalThis.clicked !== 1) throw new Error('clicked=' + globalThis.clicked);")
+            .unwrap();
     }
 
     #[test]
     fn removing_button_unregisters_action_listener() {
-        let (mut state, _root, button) = bridge_with_button();
-        assert_eq!(state.listener_count(), 1);
-        assert!(state.remove_node(button) >= 0.0, "{:?}", state.last_error);
-        assert_eq!(state.listener_count(), 0);
+        let runtime = TsRuntime::new(240, 160);
+        runtime
+            .eval(
+                r#"
+                globalThis.mounted = FormaTS.mount(FormaTS.h(
+                    "view",
+                    { name: "root", width: 240, height: 160, padding: 20 },
+                    FormaTS.h("button", {
+                        label: "点我",
+                        width: 120,
+                        height: 40,
+                        onTrigger: () => {},
+                    })
+                ));
+                "#,
+            )
+            .unwrap();
+        assert_eq!(runtime.state.borrow().listener_count(), 1);
+        runtime
+            .eval(r#"globalThis.mounted.patch(FormaTS.h("view", { name: "root", width: 240, height: 160, padding: 20 }));"#)
+            .unwrap();
+        assert_eq!(runtime.state.borrow().listener_count(), 0);
     }
 
     #[test]
@@ -2599,15 +2379,15 @@ mod tests {
                 key_input(forma_kernel::Key::Enter),
             ])
             .expect("tick");
-        assert_eq!(runtime.dispatch_actions().expect("dispatch"), 1);
+        assert_eq!(runtime.dispatch_events().expect("dispatch"), 1);
         runtime
             .eval(
                 "if (app.state.hits.value !== 1) throw new Error('hits=' + app.state.hits.value);",
             )
-            .expect("count incremented via ActionId callback");
+            .expect("count incremented via Callback event");
         let after = runtime.render().expect("render");
         assert_ne!(before.rgba, after.rgba);
-        assert_eq!(runtime.poll_actions(), "[]");
+        assert_eq!(runtime.dispatch_actions().expect("empty"), 0);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //!
 //! 组合方式(详设 PHASE-4-FORMA-TS-M7-WINDOW-HOST.md 决策 D1):不搬引擎——
 //! `MacSurface`(impl `Surface` + `PresentTarget`)与 `TsRuntime` 直接组合:
-//! 每帧 `poll → apply_event / input_event → tick_with_inputs → eval(__formaFlush)
-//! → render → present`。用户动作由引擎派发 `Click`,经 `forma.pollActions()`
-//! 桥回 TS 状态机(决策 D2)。
+//! 每帧 `poll → apply_event / input_event → tick_with_inputs → dispatch_events
+//! → render → present`。用户动作由引擎派发 `FUEV` v2 事件,经 `forma.dispatchEvents()`
+//! 直接触发按钮 `onTrigger` 回调。
 //!
 //! 运行(macOS):`cargo run -p forma-runtime-ts --example window_demo`
 //! - `FORMA_SNAPSHOT=1`:首帧落盘 `target/ts-window-frame.png`;
@@ -45,7 +45,6 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     use forma_runtime::{Surface, WindowSpec, apply_event};
     use forma_runtime_ts::TsRuntime;
 
-    const FLUSH: &str = "globalThis.__formaFlush && globalThis.__formaFlush();";
     const WIDTH: u16 = 480;
     const HEIGHT: u16 = 320;
 
@@ -76,20 +75,18 @@ fn main() -> Result<(), forma_kernel::FormaError> {
         u32::from(WIDTH),
         u32::from(HEIGHT),
     ))?;
-    runtime.eval(FLUSH)?;
+    let _ = runtime.dispatch_events()?;
 
     let e2e = std::env::var_os("FORMA_E2E").is_some();
     if e2e {
-        // 第一轮:Tab 聚焦 + Enter 激活 → 引擎派发 Click → 桥回动作 JSON。
+        // 第一轮:Tab 聚焦 + Enter 激活 → 引擎派发 FUEV v2 Callback → 触发 onTrigger。
+        let before = runtime.render()?;
         runtime.tick_with_inputs(&[
             key_input(forma_kernel::Key::Tab),
             key_input(forma_kernel::Key::Enter),
         ])?;
-        println!("e2e_actions={}", runtime.poll_actions());
-        // 第二轮:TS flush 消费动作 → 状态变更 → 像素差异;断言在 JS 侧复述。
-        let before = runtime.render()?;
-        runtime.tick_with_inputs(&[key_input(forma_kernel::Key::Enter)])?;
-        runtime.eval(FLUSH)?;
+        let dispatched = runtime.dispatch_events()?;
+        println!("e2e_events={dispatched}");
         runtime.eval(
             "if (app.state.count.get() !== 1) throw new Error('count=' + app.state.count.get());",
         )?;
@@ -120,7 +117,7 @@ fn main() -> Result<(), forma_kernel::FormaError> {
         if !inputs.is_empty() {
             runtime.tick_with_inputs(&inputs)?;
         }
-        runtime.eval(FLUSH)?;
+        let _ = runtime.dispatch_events()?;
         let frame = runtime.render()?;
         if snapshot_wanted && !snapshot_saved {
             std::fs::write("target/ts-window-frame.png", encode_png(&frame)?).ok();

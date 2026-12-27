@@ -6,8 +6,10 @@
 //! 承担),宿主 API 见 [`bridge`] 模块文档。
 
 pub mod bridge;
+pub mod hot_reload;
 
 pub use bridge::{BridgeState, MAX_JS_NODES, TsRuntime};
+pub use hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalEntry, SignalSnapshot};
 
 #[cfg(test)]
 mod tests {
@@ -128,13 +130,12 @@ mod tests {
         runtime
             .eval(
                 r#"
-                const root = forma.createNode("view", '{"width":120,"height":90,"background":0}');
-                if (root < 0) throw new Error(forma.lastError());
-                const text = forma.createNode("text", '{"role":"body","color":3}');
-                if (text < 0) throw new Error(forma.lastError());
-                forma.setText(text, "hi");
-                if (forma.appendChild(root, text) < 0) throw new Error(forma.lastError());
-                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+                const mounted = FormaTS.mount(FormaTS.h(
+                    "view",
+                    { width: 120, height: 90, background: 0 },
+                    FormaTS.h("text", { role: "body", color: 3, text: "hi" })
+                ));
+                if (!mounted || mounted.root < 0) throw new Error(forma.lastError());
                 "#,
             )
             .unwrap();
@@ -252,31 +253,25 @@ mod tests {
         runtime
             .eval(
                 r#"
-                globalThis.root = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 100, direction: "column",
-                }));
-                globalThis.a = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 40, background: 5,
-                }));
-                globalThis.b = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 40, background: 3,
-                }));
-                forma.appendChild(root, a);
-                forma.appendChild(root, b);
-                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ swapped: false }),
+                  render: (vm) => {
+                    const items = vm.state.swapped.get() ? ["b", "a"] : ["a", "b"];
+                    const colors = { a: 5, b: 3 };
+                    return FormaTS.h(
+                      "view",
+                      { width: 80, height: 100, direction: "column" },
+                      ...items.map((k) => FormaTS.h("view", { key: k, width: 80, height: 40, background: colors[k] }))
+                    );
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
                 "#,
             )
             .unwrap();
         let before = runtime.render().unwrap();
         assert_eq!(pixel_at(&before, 4, 4), [59, 130, 246, 255], "accent first");
-        runtime
-            .eval(
-                r#"
-                if (forma.insertBefore(root, b, 0) < 0) throw new Error(forma.lastError());
-                if (forma.tick() < 0) throw new Error(forma.lastError());
-                "#,
-            )
-            .unwrap();
+        runtime.eval("app.state.swapped.set(true);").unwrap();
         let after = runtime.render().unwrap();
         assert_eq!(
             pixel_at(&after, 4, 4),
@@ -291,18 +286,17 @@ mod tests {
         runtime
             .eval(
                 r#"
-                globalThis.root = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 100, direction: "column",
-                }));
-                globalThis.a = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 40, background: 5,
-                }));
-                globalThis.b = forma.createNode("view", JSON.stringify({
-                  width: 80, height: 40, background: 3,
-                }));
-                forma.appendChild(root, a);
-                forma.appendChild(root, b);
-                if (forma.finish(root) < 0) throw new Error(forma.lastError());
+                globalThis.app = FormaTS.defineView({
+                  state: () => ({ showB: true }),
+                  render: (vm) => {
+                    const kids = [FormaTS.h("view", { key: "a", width: 80, height: 40, background: 5 })];
+                    if (vm.state.showB.get()) {
+                      kids.push(FormaTS.h("view", { key: "b", width: 80, height: 40, background: 3 }));
+                    }
+                    return FormaTS.h("view", { width: 80, height: 100, direction: "column" }, ...kids);
+                  },
+                });
+                if (app.mount() < 0) throw new Error(forma.lastError());
                 "#,
             )
             .unwrap();
@@ -312,14 +306,7 @@ mod tests {
             [24, 24, 27, 255],
             "dark second row"
         );
-        runtime
-            .eval(
-                r#"
-                if (forma.removeNode(b) < 0) throw new Error(forma.lastError());
-                if (forma.tick() < 0) throw new Error(forma.lastError());
-                "#,
-            )
-            .unwrap();
+        runtime.eval("app.state.showB.set(false);").unwrap();
         let after = runtime.render().unwrap();
         assert_eq!(
             pixel_at(&after, 4, 44),
@@ -583,20 +570,15 @@ mod tests {
         runtime
             .eval(
                 r#"
-                const root = forma.createNode("view", '{"width":200,"height":120,"background":0}');
-                if (root < 0) throw new Error(forma.lastError());
-                const text = forma.createNode("text", '{"role":"body","color":3}');
-                if (text < 0) throw new Error(forma.lastError());
-                forma.setText(text, "n=0");
-                if (forma.appendChild(root, text) < 0) throw new Error(forma.lastError());
-                if (forma.finish(root) < 0) throw new Error(forma.lastError());
-
-                // 显式反应式:effect 在信号变更后重写文本并 tick 重绘。
                 const n = FormaTS.signal(0);
-                FormaTS.effect(() => {
-                    forma.updateNode(text, JSON.stringify({ text: "n=" + n.get() }));
-                    forma.tick();
+                const app = FormaTS.defineView({
+                    render: () => FormaTS.h(
+                        "view",
+                        { width: 200, height: 120, background: 0 },
+                        FormaTS.h("text", { role: "body", color: 3, text: "n=" + n.get() })
+                    ),
                 });
+                if (app.mount() < 0) throw new Error(forma.lastError());
                 if (n.get() !== 0) throw new Error("signal init");
 
                 // Destructive 动作:Agent 通道先挂审批,人工确认后才执行。
@@ -635,7 +617,8 @@ mod tests {
         runtime
             .eval(
                 r#"
-                const bad = forma.appendChild(9999, 9999);
+                const badBuf = new Uint8Array([70, 85, 73, 67, 1, 0, 0, 0, 0, 0]).buffer;
+                const bad = forma.submitBatch(badBuf);
                 if (bad !== -1) throw new Error("expected -1");
                 if (forma.lastError() === "") throw new Error("lastError empty");
                 "#,

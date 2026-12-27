@@ -61,10 +61,12 @@ fn text_editing_state_matches_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":300,"padding":12,"gap":8}');
-            const input = forma.createNode("input", '{"name":"昵称","value":"ab"}');
-            forma.appendChild(root, input);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            const mounted = FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 300, padding: 12, gap: 8 },
+                FormaTS.h("input", { name: "昵称", value: "ab" })
+            ));
+            if (!mounted || mounted.root < 0) throw new Error(forma.lastError());
         "#,
         )
         .unwrap();

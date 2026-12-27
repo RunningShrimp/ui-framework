@@ -1,5 +1,5 @@
-//! Forma-TS 宿主 M1 demo:同一棵组件树由 JS 脚本组建,经 P0–P7
-//! 单帧闭环光栅化为 PNG(无平台窗口,CI 可跑)。
+//! Forma-TS 宿主 demo:同一棵组件树由 `FormaTS` 声明式 API 组建,经 `FUIC` v2
+//! 批量通道与 P0–P7 单帧闭环光栅化为 PNG(无平台窗口,CI 可跑)。
 //!
 //! 运行:`cargo run -p forma-runtime-ts --example ts_host_demo`
 
@@ -11,47 +11,36 @@ use forma_render::encode_png;
 use forma_runtime_ts::TsRuntime;
 
 const SCRIPT: &str = r#"
-const root = forma.createNode("view",
-    '{"width":480,"height":320,"padding":24,"gap":8,"background":0}');
-if (root < 0) throw new Error(forma.lastError());
-forma.setAccessible(root, "Generic", "Forma-TS 演示窗口");
-
-const title = forma.createNode("text", '{"role":"title","color":3}');
-if (title < 0) throw new Error(forma.lastError());
-forma.setText(title, "FormaUI · Forma-TS 宿主");
-forma.setAccessible(title, "Heading", "FormaUI · Forma-TS 宿主");
-if (forma.appendChild(root, title) < 0) throw new Error(forma.lastError());
-
-const card = forma.createNode("view",
-    '{"padding":16,"gap":8,"background":1}');
-if (card < 0) throw new Error(forma.lastError());
-forma.setAccessible(card, "Generic", "内容卡片");
-if (forma.appendChild(root, card) < 0) throw new Error(forma.lastError());
-
-const cardTitle = forma.createNode("text", '{"role":"body","color":3}');
-if (cardTitle < 0) throw new Error(forma.lastError());
-forma.setText(cardTitle, "JS 描述树 · Rust 执行帧循环");
-forma.setAccessible(cardTitle, "Text", "JS 描述树 · Rust 执行帧循环");
-if (forma.appendChild(card, cardTitle) < 0) throw new Error(forma.lastError());
-
-const subtitle = forma.createNode("text", '{"role":"caption","color":4}');
-if (subtitle < 0) throw new Error(forma.lastError());
-forma.setText(subtitle, "同一棵组件树,两套皮肤,一个内核");
-forma.setAccessible(subtitle, "Text", "同一棵组件树,两套皮肤,一个内核");
-if (forma.appendChild(card, subtitle) < 0) throw new Error(forma.lastError());
-
-// M2:信号驱动的增量更新 —— effect 在信号变更后重写文本并 tick 重绘。
 const count = FormaTS.signal(0);
-const counter = forma.createNode("text", '{"role":"body","color":3}');
-if (counter < 0) throw new Error(forma.lastError());
-forma.setText(counter, "点击 0 次");
-if (forma.appendChild(card, counter) < 0) throw new Error(forma.lastError());
-FormaTS.effect(() => {
-    forma.updateNode(counter, JSON.stringify({ text: "点击 " + count.get() + " 次" }));
-    forma.tick();
-});
 
-// M2:agentAction 运行时 —— reversible 立即执行,destructive 挂 HITL 待人工确认。
+// 声明式视图:信号变更经 FormaTS.defineView 自动编码为 FUIC v2 批次提交。
+const app = FormaTS.defineView({
+    render: () => FormaTS.h(
+        "view",
+        { name: "Forma-TS 演示窗口", width: 480, height: 320, padding: 24, gap: 8, background: 0 },
+        FormaTS.h("text", { role: "title", text: "FormaUI · Forma-TS 宿主", color: 3 }),
+        FormaTS.h(
+            "view",
+            { name: "内容卡片", padding: 16, gap: 8, background: 1 },
+            FormaTS.h("text", { role: "body", text: "JS 描述树 · Rust 执行帧循环", color: 3 }),
+            FormaTS.h("text", { role: "caption", text: "同一棵组件树,两套皮肤,一个内核", color: 4 }),
+            FormaTS.h("text", { role: "body", text: "点击 " + count.get() + " 次", color: 3 }),
+            FormaTS.h("button", {
+                key: "run",
+                label: "运行",
+                width: 140,
+                height: 40,
+                background: 5,
+                color: 6,
+                onTrigger: () => { count.set(count.get() + 1); },
+            }),
+        ),
+        FormaTS.h("text", { role: "caption", text: "P0→P7 单帧闭环 · QuickJS 宿主 · 无平台窗口", color: 4 }),
+    ),
+});
+if (app.mount() < 0) throw new Error(forma.lastError());
+
+// agentAction 运行时 —— reversible 立即执行,destructive 挂 HITL 待人工确认。
 const increment = FormaTS.agentAction({
     name: "increment",
     description: "计数器 +1",
@@ -73,33 +62,12 @@ try { archive.invokeFromAgent({}); } catch (e) {
     request = e.request;
 }
 if (request < 0) throw new Error("expected approval_required");
-// 二次 Agent 调用仍被拦(新请求入队,旧请求未批准不消失)。
 try { archive.invokeFromAgent({}); } catch (e) {
     if (!e || e.code !== "approval_required") throw e;
 }
-// 人工确认通道:核销后执行,计数跳到 99。
 archive.approve(request);
 if (count.get() !== 99) throw new Error("approved action did not run");
 if (forma.pendingApprovals() !== 1) throw new Error("expected one pending approval");
-
-const button = forma.createNode("button",
-    '{"width":140,"height":40,"background":5}');
-if (button < 0) throw new Error(forma.lastError());
-forma.setAccessible(button, "Button", "运行");
-if (forma.appendChild(card, button) < 0) throw new Error(forma.lastError());
-
-const label = forma.createNode("text", '{"role":"body","color":6}');
-if (label < 0) throw new Error(forma.lastError());
-forma.setText(label, "运行");
-if (forma.appendChild(button, label) < 0) throw new Error(forma.lastError());
-
-const footer = forma.createNode("text", '{"role":"caption","color":4}');
-if (footer < 0) throw new Error(forma.lastError());
-forma.setText(footer, "P0→P7 单帧闭环 · QuickJS 宿主 · 无平台窗口");
-forma.setAccessible(footer, "Text", "单帧闭环说明");
-if (forma.appendChild(root, footer) < 0) throw new Error(forma.lastError());
-
-if (forma.finish(root) < 0) throw new Error(forma.lastError());
 "#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

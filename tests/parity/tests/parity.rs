@@ -65,20 +65,14 @@ fn declare_produces_same_named_semantics_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"padding":20,"gap":12}');
-            const title = forma.createNode("text", '{"role":"title","color":3}');
-            forma.setText(title, "Parity");
-            const body = forma.createNode("text", '{"role":"body","color":3}');
-            forma.setText(body, "same tree");
-            const btn = forma.createNode("button", '{"width":120,"height":40}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, "Add one");
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", "Add one");
-            forma.appendChild(root, title);
-            forma.appendChild(root, body);
-            forma.appendChild(root, btn);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            const mounted = FormaTS.mount(FormaTS.h(
+                "view",
+                { padding: 20, gap: 12 },
+                FormaTS.h("text", { role: "title", color: 3, text: "Parity" }),
+                FormaTS.h("text", { role: "body", color: 3, text: "same tree" }),
+                FormaTS.h("button", { label: "Add one", width: 120, height: 40 })
+            ));
+            if (!mounted || mounted.root < 0) throw new Error(forma.lastError());
         "#,
         )
         .unwrap();
@@ -111,23 +105,21 @@ fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"direction":"row","gap":8}');
-            const a = forma.createNode("text", '{"role":"body"}');
-            forma.setText(a, "alpha");
-            const b = forma.createNode("text", '{"role":"body"}');
-            forma.setText(b, "beta");
-            const c = forma.createNode("text", '{"role":"body"}');
-            forma.setText(c, "gamma");
-            forma.appendChild(root, a);
-            forma.appendChild(root, b);
-            forma.appendChild(root, c);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
-            // 重排:gamma 移到最前(删除 + 插入,与 keyed patch 同一语义面)。
-            forma.removeNode(c);
-            const c2 = forma.createNode("text", '{"role":"body"}');
-            forma.setText(c2, "gamma");
-            forma.insertBefore(root, c2, 0);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            const app = FormaTS.defineView({
+                state: () => ({ reordered: false }),
+                render: (vm) => {
+                    const items = vm.state.reordered.get()
+                        ? ["gamma", "alpha", "beta"]
+                        : ["alpha", "beta", "gamma"];
+                    return FormaTS.h(
+                        "view",
+                        { direction: "row", gap: 8 },
+                        ...items.map((k) => FormaTS.h("text", { key: k, role: "body", text: k }))
+                    );
+                },
+            });
+            if (app.mount() < 0) throw new Error(forma.lastError());
+            app.state.reordered.set(true);
         "#,
         )
         .unwrap();
@@ -167,12 +159,12 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"padding":10}');
-            const t = forma.createNode("text", '{"role":"title"}');
-            forma.setText(t, "Parity");
-            forma.appendChild(root, t);
-            globalThis.__parity_title = t;
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            globalThis.__parity_mounted = FormaTS.mount(FormaTS.h(
+                "view",
+                { padding: 10 },
+                FormaTS.h("text", { role: "title", text: "Parity" })
+            ));
+            if (!globalThis.__parity_mounted) throw new Error(forma.lastError());
         "#,
         )
         .unwrap();
@@ -185,7 +177,11 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
         .eval(
             r#"
             // 复用同一节点就地改文本(不重建)。
-            forma.setText(globalThis.__parity_title, "Parity v2");
+            globalThis.__parity_mounted.patch(FormaTS.h(
+                "view",
+                { padding: 10 },
+                FormaTS.h("text", { role: "title", text: "Parity v2" })
+            ));
         "#,
         )
         .unwrap();
@@ -227,13 +223,12 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":100,"background":5}');
-            const title = forma.createNode("text", '{"role":"title","color":6}');
-            forma.setText(title, "Hi");
-            const box = forma.createNode("view", '{"width":80,"height":40,"background":3}');
-            forma.appendChild(root, title);
-            forma.appendChild(root, box);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 100, background: 5 },
+                FormaTS.h("text", { role: "title", color: 6, text: "Hi" }),
+                FormaTS.h("view", { width: 80, height: 40, background: 3 })
+            ));
         "#,
         )
         .unwrap();
@@ -276,16 +271,12 @@ fn labeled_buttons_pixels_match_byte_for_byte() {
     let ts = TsRuntime::new(200, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":200,"height":120,"padding":10,"gap":8}');
-        for (const name of ["保存", "删除"]) {
-            const btn = forma.createNode("button", '{"width":100,"height":40,"background":5}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, name);
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", name);
-            forma.appendChild(root, btn);
-        }
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 200, height: 120, padding: 10, gap: 8 },
+            FormaTS.h("button", { label: "保存", width: 100, height: 40, background: 5, color: 6 }),
+            FormaTS.h("button", { label: "删除", width: 100, height: 40, background: 5, color: 6 })
+        ));
     "#,
     )
     .unwrap();
@@ -341,15 +332,14 @@ fn form_controls_pixels_match_byte_for_byte() {
     let ts = TsRuntime::new(200, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":200,"height":120,"padding":8,"gap":8}');
-        const field = forma.createNode("input", '{"width":160,"height":32,"value":"张三","name":"姓名"}');
-        const plain = forma.createNode("checkbox", '{"name":"接收通知"}');
-        const picked = forma.createNode("checkbox", '{"name":"已选","checked":true}');
-        const radio = forma.createNode("radio", '{"name":"标准版","disabled":true}');
-        for (const node of [field, plain, picked, radio]) {
-            if (forma.appendChild(root, node) < 0) throw new Error(forma.lastError());
-        }
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 200, height: 120, padding: 8, gap: 8 },
+            FormaTS.h("input", { width: 160, height: 32, value: "张三", name: "姓名" }),
+            FormaTS.h("checkbox", { name: "接收通知" }),
+            FormaTS.h("checkbox", { name: "已选", checked: true }),
+            FormaTS.h("radio", { name: "标准版", disabled: true })
+        ));
     "#,
     )
     .unwrap();
@@ -402,16 +392,16 @@ fn wheel_scroll_shifts_content_identically_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":100,"overflow":"hidden"}');
-            const content = forma.createNode("view", '{"height":200,"shrink":false}');
-            const t1 = forma.createNode("text", '{"role":"body"}');
-            forma.setText(t1, "row one");
-            const t2 = forma.createNode("text", '{"role":"body"}');
-            forma.setText(t2, "row two");
-            forma.appendChild(content, t1);
-            forma.appendChild(content, t2);
-            forma.appendChild(root, content);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 100, overflow: "hidden" },
+                FormaTS.h(
+                    "view",
+                    { height: 200, shrink: false },
+                    FormaTS.h("text", { role: "body", text: "row one" }),
+                    FormaTS.h("text", { role: "body", text: "row two" })
+                )
+            ));
         "#,
         )
         .unwrap();
@@ -473,14 +463,11 @@ fn focus_lands_on_same_semantic_node_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":100}');
-            const btn = forma.createNode("button", '{"width":120,"height":40}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, "Go");
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", "Go");
-            forma.appendChild(root, btn);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 100 },
+                FormaTS.h("button", { label: "Go", width: 120, height: 40, color: 6 })
+            ));
         "#,
         )
         .unwrap();
@@ -530,11 +517,11 @@ fn approval_shield_blocks_agent_click_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":100}');
-            const btn = forma.createNode("button", '{"width":120,"height":40}');
-            forma.setAccessible(btn, "button", "Pay");
-            forma.appendChild(root, btn);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 100 },
+                FormaTS.h("button", { name: "Pay", width: 120, height: 40 })
+            ));
         "#,
         )
         .unwrap();
@@ -604,16 +591,12 @@ fn keyboard_focus_traversal_and_activation_match_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":120}');
-            for (const name of ["A", "B"]) {
-                const btn = forma.createNode("button", '{"width":120,"height":40}');
-                const label = forma.createNode("text", '{"role":"body","color":6}');
-                forma.setText(label, name);
-                forma.appendChild(btn, label);
-                forma.setAccessible(btn, "button", name);
-                forma.appendChild(root, btn);
-            }
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 120 },
+                FormaTS.h("button", { label: "A", width: 120, height: 40, color: 6 }),
+                FormaTS.h("button", { label: "B", width: 120, height: 40, color: 6 })
+            ));
         "#,
         )
         .unwrap();
@@ -744,14 +727,13 @@ fn form_controls_match_roles_names_and_states_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":300,"gap":8,"padding":12}');
-            const input = forma.createNode("input", '{"name":"昵称","value":"张三"}');
-            forma.appendChild(root, input);
-            const check = forma.createNode("checkbox", '{"name":"接收通知","checked":true}');
-            forma.appendChild(root, check);
-            const radio = forma.createNode("radio", '{"name":"标准版","disabled":true}');
-            forma.appendChild(root, radio);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 300, gap: 8, padding: 12 },
+                FormaTS.h("input", { name: "昵称", value: "张三" }),
+                FormaTS.h("checkbox", { name: "接收通知", checked: true }),
+                FormaTS.h("radio", { name: "标准版", disabled: true })
+            ));
         "#,
         )
         .unwrap();
@@ -797,14 +779,15 @@ fn focus_ring_pixels_match_on_both_frontends() {
     runtime
         .eval(
             r#"
-            const root = forma.createNode("view", '{"width":160,"height":100}');
-            const btn = forma.createNode("view", '{"width":120,"height":40,"background":5}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, "Go");
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", "Go");
-            forma.appendChild(root, btn);
-            if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            FormaTS.mount(FormaTS.h(
+                "view",
+                { width: 160, height: 100 },
+                FormaTS.h(
+                    "view",
+                    { role: "button", name: "Go", width: 120, height: 40, background: 5 },
+                    FormaTS.h("text", { role: "body", color: 6, text: "Go" })
+                )
+            ));
         "#,
         )
         .unwrap();
@@ -898,16 +881,12 @@ fn destructive_form() -> DestructiveForm {
     let ts = TsRuntime::new(200, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":200,"height":120,"padding":10,"gap":8}');
-        for (const name of ["保存", "删除"]) {
-            const btn = forma.createNode("button", '{"width":100,"height":40}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, name);
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", name);
-            forma.appendChild(root, btn);
-        }
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        globalThis.__form_mounted = FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 200, height: 120, padding: 10, gap: 8 },
+            FormaTS.h("button", { label: "保存", width: 100, height: 40 }),
+            FormaTS.h("button", { label: "删除", width: 100, height: 40 })
+        ));
     "#,
     )
     .unwrap();
@@ -1227,7 +1206,16 @@ fn hit_rect_follows_relayout_on_both_frontends() {
     let _hits = form.declare();
     // TS 侧:updateNode 合并样式(根是脚本里首个创建的节点 → 句柄 1)。
     form.ts
-        .eval(r#"forma.updateNode(1, '{"padding":16}')"#)
+        .eval(
+            r#"
+            globalThis.__form_mounted.patch(FormaTS.h(
+                "view",
+                { width: 200, height: 120, padding: 16, gap: 8 },
+                FormaTS.h("button", { label: "保存", width: 100, height: 40 }),
+                FormaTS.h("button", { label: "删除", width: 100, height: 40, intent: "destructive" })
+            ));
+        "#,
+        )
         .unwrap();
     // Rust 侧:DSL 增量更新就地改写节点。视图是唯一真相,更新视图须带上
     // 意图声明(对应 TS 侧 updateNode 的 intent 属性;否则按 Primary 复位)。
@@ -1280,16 +1268,12 @@ fn overflow_shrinks_identically_on_both_frontends() {
     let ts = TsRuntime::new(200, 60);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":200,"height":60,"padding":10,"gap":8}');
-        for (const name of ["保存", "删除"]) {
-            const btn = forma.createNode("button", '{"width":100,"height":40}');
-            const label = forma.createNode("text", '{"role":"body","color":6}');
-            forma.setText(label, name);
-            forma.appendChild(btn, label);
-            forma.setAccessible(btn, "button", name);
-            forma.appendChild(root, btn);
-        }
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 200, height: 60, padding: 10, gap: 8 },
+            FormaTS.h("button", { label: "保存", width: 100, height: 40 }),
+            FormaTS.h("button", { label: "删除", width: 100, height: 40 })
+        ));
     "#,
     )
     .unwrap();
@@ -1337,13 +1321,15 @@ fn named_containers_register_identically_on_both_frontends() {
     let ts = TsRuntime::new(160, 100);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":160,"height":100}');
-        const card = forma.createNode("view", '{"name":"卡片","width":100,"height":60,"padding":8,"gap":8}');
-        const title = forma.createNode("text", '{"role":"body","color":6}');
-        forma.setText(title, "标题");
-        forma.appendChild(card, title);
-        forma.appendChild(root, card);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 160, height: 100 },
+            FormaTS.h(
+                "view",
+                { name: "卡片", width: 100, height: 60, padding: 8, gap: 8 },
+                FormaTS.h("text", { role: "body", color: 6, text: "标题" })
+            )
+        ));
     "#,
     )
     .unwrap();
@@ -1394,28 +1380,17 @@ fn list_selection_renders_identically_on_both_frontends() {
     let ts = TsRuntime::new(160, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":160,"height":120}');
-        const list = forma.createNode(
+        FormaTS.mount(FormaTS.h(
             "view",
-            '{"name":"项目列表","role":"list","width":120,"height":104,"padding":8,"gap":4}',
-        );
-        const a = forma.createNode(
-            "view",
-            '{"name":"FormaUI Core","role":"listitem","width":104,"height":24}',
-        );
-        const b = forma.createNode(
-            "view",
-            '{"name":"FormaUI Harness","role":"listitem","selected":true,"width":104,"height":24}',
-        );
-        const c = forma.createNode(
-            "view",
-            '{"name":"FormaUI Shell","role":"listitem","width":104,"height":24}',
-        );
-        forma.appendChild(list, a);
-        forma.appendChild(list, b);
-        forma.appendChild(list, c);
-        forma.appendChild(root, list);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            { width: 160, height: 120 },
+            FormaTS.h(
+                "view",
+                { name: "项目列表", role: "list", width: 120, height: 104, padding: 8, gap: 4 },
+                FormaTS.h("view", { name: "FormaUI Core", role: "listitem", width: 104, height: 24 }),
+                FormaTS.h("view", { name: "FormaUI Harness", role: "listitem", selected: true, width: 104, height: 24 }),
+                FormaTS.h("view", { name: "FormaUI Shell", role: "listitem", width: 104, height: 24 })
+            )
+        ));
     "#,
     )
     .unwrap();
@@ -1475,28 +1450,17 @@ fn multi_select_list_publishes_identical_references() {
     let ts = TsRuntime::new(160, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":160,"height":120}');
-        const list = forma.createNode(
+        FormaTS.mount(FormaTS.h(
             "view",
-            '{"name":"项目列表","role":"list","multiselectable":true,"width":120,"height":104,"padding":8,"gap":4}',
-        );
-        const a = forma.createNode(
-            "view",
-            '{"name":"FormaUI Core","role":"listitem","selected":true,"width":104,"height":24}',
-        );
-        const b = forma.createNode(
-            "view",
-            '{"name":"FormaUI Harness","role":"listitem","width":104,"height":24}',
-        );
-        const c = forma.createNode(
-            "view",
-            '{"name":"FormaUI Shell","role":"listitem","selected":true,"width":104,"height":24}',
-        );
-        forma.appendChild(list, a);
-        forma.appendChild(list, b);
-        forma.appendChild(list, c);
-        forma.appendChild(root, list);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+            { width: 160, height: 120 },
+            FormaTS.h(
+                "view",
+                { name: "项目列表", role: "list", multiselectable: true, width: 120, height: 104, padding: 8, gap: 4 },
+                FormaTS.h("view", { name: "FormaUI Core", role: "listitem", selected: true, width: 104, height: 24 }),
+                FormaTS.h("view", { name: "FormaUI Harness", role: "listitem", width: 104, height: 24 }),
+                FormaTS.h("view", { name: "FormaUI Shell", role: "listitem", selected: true, width: 104, height: 24 })
+            )
+        ));
     "#,
     )
     .unwrap();
@@ -1559,29 +1523,22 @@ fn selection_linkage_matches_between_frontends() {
     runtime
         .eval(
             r#"
-        const root = forma.createNode("view", '{"width":160,"height":120}');
-        const list = forma.createNode(
-            "view",
-            '{"name":"项目列表","role":"list","width":120,"height":104,"padding":8,"gap":4}',
-        );
-        const a = forma.createNode(
-            "view",
-            '{"name":"FormaUI Core","role":"listitem","width":104,"height":24}',
-        );
-        const harness = forma.createNode(
-            "view",
-            '{"name":"FormaUI Harness","role":"listitem","selected":true,"width":104,"height":24}',
-        );
-        const c = forma.createNode(
-            "view",
-            '{"name":"FormaUI Shell","role":"listitem","width":104,"height":24}',
-        );
-        forma.appendChild(list, a);
-        forma.appendChild(list, harness);
-        forma.appendChild(list, c);
-        forma.appendChild(root, list);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
-        if (forma.updateNode(c, '{"selected":true}') < 0) throw new Error(forma.lastError());
+        globalThis.__sel_app = FormaTS.defineView({
+            state: () => ({ multi: false, selA: false, selB: true, selC: false }),
+            render: (vm) => FormaTS.h(
+                "view",
+                { width: 160, height: 120 },
+                FormaTS.h(
+                    "view",
+                    { name: "项目列表", role: "list", multiselectable: vm.state.multi.get(), width: 120, height: 104, padding: 8, gap: 4 },
+                    FormaTS.h("view", { key: "a", name: "FormaUI Core", role: "listitem", selected: vm.state.selA.get(), width: 104, height: 24 }),
+                    FormaTS.h("view", { key: "b", name: "FormaUI Harness", role: "listitem", selected: vm.state.selB.get(), width: 104, height: 24 }),
+                    FormaTS.h("view", { key: "c", name: "FormaUI Shell", role: "listitem", selected: vm.state.selC.get(), width: 104, height: 24 })
+                )
+            ),
+        });
+        globalThis.__sel_app.mount();
+        globalThis.__sel_app.state.selC.set(true);
     "#,
         )
         .unwrap();
@@ -1626,12 +1583,13 @@ fn selection_linkage_matches_between_frontends() {
         "后选的顶掉先选的:\n{rust}"
     );
 
-    // 切到多选:TS 走 updateNode,DSL 走声明更新,两侧选择集一致。
+    // 切到多选:TS 走响应式状态更新,DSL 走声明更新,两侧选择集一致。
     runtime
         .eval(
             r#"
-        if (forma.updateNode(2, '{"multiselectable":true}') < 0) throw new Error(forma.lastError());
-        if (forma.updateNode(3, '{"selected":true}') < 0) throw new Error(forma.lastError());
+        globalThis.__sel_app.state.selB.set(false);
+        globalThis.__sel_app.state.multi.set(true);
+        globalThis.__sel_app.state.selA.set(true);
     "#,
         )
         .unwrap();
@@ -1681,17 +1639,16 @@ fn semantic_containers_render_identically_on_both_frontends() {
     let ts = TsRuntime::new(160, 120);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":160,"height":120}');
-        const list = forma.createNode("view", '{"name":"项目列表","width":120,"height":80,"padding":8,"gap":4}');
-        forma.setAccessible(list, "list", "项目列表");
-        const a = forma.createNode("view", '{"name":"FormaUI Core","width":104,"height":24}');
-        forma.setAccessible(a, "listitem", "FormaUI Core");
-        const b = forma.createNode("view", '{"name":"Forma Harness","width":104,"height":24}');
-        forma.setAccessible(b, "listitem", "Forma Harness");
-        forma.appendChild(list, a);
-        forma.appendChild(list, b);
-        forma.appendChild(root, list);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 160, height: 120 },
+            FormaTS.h(
+                "view",
+                { name: "项目列表", role: "list", width: 120, height: 80, padding: 8, gap: 4 },
+                FormaTS.h("view", { name: "FormaUI Core", role: "listitem", width: 104, height: 24 }),
+                FormaTS.h("view", { name: "Forma Harness", role: "listitem", width: 104, height: 24 })
+            )
+        ));
     "#,
     )
     .unwrap();
@@ -1744,11 +1701,11 @@ fn text_scale_reflows_both_frontends_identically() {
     let ts = TsRuntime::new(100, 160);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":100,"height":160}');
-        const body = forma.createNode("text", '{"role":"body","color":3,"width":60}');
-        forma.setText(body, "倍率重排验证文字");
-        forma.appendChild(root, body);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 100, height: 160 },
+            FormaTS.h("text", { role: "body", color: 3, width: 60, text: "倍率重排验证文字" })
+        ));
     "#,
     )
     .unwrap();
@@ -1821,14 +1778,11 @@ fn environment_switch_recolors_both_frontends_identically() {
     let ts = TsRuntime::new(120, 80);
     ts.eval(
         r#"
-        const root = forma.createNode("view", '{"width":120,"height":80,"padding":10,"background":0}');
-        const btn = forma.createNode("button", '{"width":100,"height":40,"background":5}');
-        const label = forma.createNode("text", '{"role":"body","color":6}');
-        forma.setText(label, "确认");
-        forma.appendChild(btn, label);
-        forma.setAccessible(btn, "button", "确认");
-        forma.appendChild(root, btn);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 120, height: 80, padding: 10, background: 0 },
+            FormaTS.h("button", { label: "确认", width: 100, height: 40, background: 5, color: 6 })
+        ));
     "#,
     )
     .unwrap();
@@ -1923,12 +1877,12 @@ fn surface_materials_render_identically_on_both_frontends() {
     let ts = TsRuntime::new(120, 80);
     ts.eval(
         r#"
-        const scrim = forma.createNode("view", '{"width":60,"height":80,"surface":"scrim"}');
-        const card = forma.createNode("view", '{"width":60,"height":80,"surface":"elevated"}');
-        const root = forma.createNode("view", '{"width":120,"height":80,"direction":"row"}');
-        forma.appendChild(root, scrim);
-        forma.appendChild(root, card);
-        if (forma.finish(root) < 0) throw new Error(forma.lastError());
+        FormaTS.mount(FormaTS.h(
+            "view",
+            { width: 120, height: 80, direction: "row" },
+            FormaTS.h("view", { width: 60, height: 80, surface: "scrim" }),
+            FormaTS.h("view", { width: 60, height: 80, surface: "elevated" })
+        ));
     "#,
     )
     .unwrap();

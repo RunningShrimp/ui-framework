@@ -382,6 +382,7 @@ fn parity_dlp_theme_switch_high_level() {
                 .width(120.0)
                 .height(40.0)
                 .fill(tokens.colors.accent)
+                .radii([8.0; 4])
                 .push(Text::new("Theme").color(tokens.colors.on_accent)),
         )
         .into();
