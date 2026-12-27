@@ -1,4 +1,4 @@
-//! `forma-cli`: lean 7-command developer & agent CLI (`SPEC-01-R3`).
+//! `forma-cli`: lean table-driven developer & agent CLI (`SPEC-01-R3`, `ADR-024`).
 //!
 //! Table-driven dispatch with deterministic exit codes `0..6`.
 
@@ -7,6 +7,7 @@ pub mod attach;
 pub mod audit;
 pub mod bench;
 pub mod capture;
+pub mod codegen_ir;
 pub mod inspect;
 pub mod mcp_serve;
 pub mod scaffold;
@@ -117,6 +118,11 @@ const COMMANDS: &[CommandSpec] = &[
         name: "test",
         summary: "test         Run headless semantic + EI-01..08 + APCA audit (--json)",
         handler: cmd_test,
+    },
+    CommandSpec {
+        name: "codegen-ir",
+        summary: "codegen-ir   Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)",
+        handler: cmd_codegen_ir,
     },
 ];
 
@@ -389,6 +395,25 @@ fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
     Ok((format!("{}\n", outcome.text), code))
 }
 
+fn cmd_codegen_ir(args: &[String]) -> Result<(String, i32), CliError> {
+    let mut check = false;
+    let mut repo_root = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--check" => check = true,
+            "--repo" => repo_root = PathBuf::from(next_val(args, &mut i, "--repo")?),
+            other => {
+                return Err(CliError::usage(format!(
+                    "unknown codegen-ir flag `{other}`"
+                )));
+            }
+        }
+        i += 1;
+    }
+    codegen_ir::run_codegen_ir(&repo_root, check)
+}
+
 fn cmd_size_report(args: &[String]) -> Result<(String, i32), CliError> {
     let mut cfg = size_report::SizeReportConfig {
         path: None,
@@ -428,7 +453,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn help_lists_six_commands_and_unknown_exits_two() {
+    fn help_lists_all_commands_and_unknown_exits_two() {
         let (help, code) = run_with_status(&["--help".into()]).unwrap();
         assert_eq!(code, EXIT_OK);
         for cmd in [
@@ -441,6 +466,7 @@ mod tests {
             "size-report",
             "new",
             "test",
+            "codegen-ir",
         ] {
             assert!(help.contains(cmd), "help missing `{cmd}`:\n{help}");
         }
