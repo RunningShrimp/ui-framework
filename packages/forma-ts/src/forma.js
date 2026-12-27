@@ -436,6 +436,11 @@
     whenState(state, modOrFn) {
       const resolvedState = resolveEnum(VISUAL_STATE_MAP, state, "visual state");
       const subMod = typeof modOrFn === "function" ? modOrFn(Modifier.new()) : modOrFn;
+      if (subMod instanceof Modifier && subMod._bindings.length > 0) {
+        throw new Error(
+          "Modifier.whenState cannot contain event/command/callback bindings; attach handlers on the base Modifier"
+        );
+      }
       const subOps = subMod instanceof Modifier ? subMod._ops : (Array.isArray(subMod) ? subMod : []);
       const op = { op: "WhenState", state: resolvedState, ops: subOps.slice() };
       checkWhenStateDepth([op], 0);
@@ -860,10 +865,37 @@
   const nodeCommandKeys = new Map();
   const nodeShortcutKeys = new Map();
   const dragHandlers = new Map();
+  const modifierDragHandlers = new Map();
   const overlayCloseHandlers = new Map();
 
   function commandMapKey(id) {
     return typeof id === "bigint" ? id.toString() : String(id);
+  }
+
+  function registerScopedHandler(map, key, handle, fn) {
+    let owners = map.get(key);
+    if (!owners) {
+      owners = new Map();
+      map.set(key, owners);
+    }
+    owners.set(handle, fn);
+  }
+
+  function unregisterScopedHandler(map, key, handle) {
+    const owners = map.get(key);
+    if (!owners) return;
+    owners.delete(handle);
+    if (owners.size === 0) {
+      map.delete(key);
+    }
+  }
+
+  function latestScopedHandler(map, key) {
+    const owners = map.get(key);
+    if (!owners || owners.size === 0) return null;
+    let last = null;
+    owners.forEach(function (fn) { last = fn; });
+    return last;
   }
 
   function bindOrUpdateTrigger(handle, fn) {
@@ -892,17 +924,18 @@
       }
       nodeModifierCallbackIds.delete(handle);
     }
+    modifierDragHandlers.delete(handle);
     const cmdKeys = nodeCommandKeys.get(handle);
     if (cmdKeys) {
       for (let i = 0; i < cmdKeys.length; i += 1) {
-        commandHandlers.delete(cmdKeys[i]);
+        unregisterScopedHandler(commandHandlers, cmdKeys[i], handle);
       }
       nodeCommandKeys.delete(handle);
     }
     const scKeys = nodeShortcutKeys.get(handle);
     if (scKeys) {
       for (let i = 0; i < scKeys.length; i += 1) {
-        shortcutHandlers.delete(scKeys[i]);
+        unregisterScopedHandler(shortcutHandlers, scKeys[i], handle);
       }
       nodeShortcutKeys.delete(handle);
     }
@@ -911,6 +944,7 @@
   function resolveModifierBindings(handle, modifier, outOps) {
     if (!(modifier instanceof Modifier) || modifier._bindings.length === 0) return;
     const modCbs = [];
+    const modDrags = [];
     const cmdKeys = [];
     const scKeys = [];
     for (let i = 0; i < modifier._bindings.length; i += 1) {
@@ -929,6 +963,7 @@
         const cbId = nextCallbackId++;
         callbackHandlers.set(cbId, b.fn);
         modCbs.push(cbId);
+        modDrags.push(b.fn);
         outOps.push({
           op: "Drag",
           axis: b.axis,
@@ -938,15 +973,16 @@
         });
       } else if (b.kind === "command") {
         const ck = commandMapKey(b.id);
-        commandHandlers.set(ck, b.fn);
+        registerScopedHandler(commandHandlers, ck, handle, b.fn);
         cmdKeys.push(ck);
       } else if (b.kind === "shortcut") {
         const sk = commandMapKey(b.id);
-        shortcutHandlers.set(sk, b.fn);
+        registerScopedHandler(shortcutHandlers, sk, handle, b.fn);
         scKeys.push(sk);
       }
     }
     if (modCbs.length > 0) nodeModifierCallbackIds.set(handle, modCbs);
+    if (modDrags.length > 0) modifierDragHandlers.set(handle, modDrags);
     if (cmdKeys.length > 0) nodeCommandKeys.set(handle, cmdKeys);
     if (scKeys.length > 0) nodeShortcutKeys.set(handle, scKeys);
   }
@@ -980,23 +1016,30 @@
           invoked += 1;
         }
       } else if (ev.tag === "Command") {
-        const fn = commandHandlers.get(commandMapKey(ev.command));
+        const fn = latestScopedHandler(commandHandlers, commandMapKey(ev.command));
         if (fn) {
           fn(ev);
           invoked += 1;
         }
       } else if (ev.tag === "KeyShortcut") {
         const key = commandMapKey(ev.command);
-        const fn = shortcutHandlers.get(key) || commandHandlers.get(key);
+        const fn = latestScopedHandler(shortcutHandlers, key) || latestScopedHandler(commandHandlers, key);
         if (fn) {
           fn(ev);
           invoked += 1;
         }
       } else if (ev.tag === "Drag") {
-        const fn = dragHandlers.get(ev.node);
-        if (fn) {
-          fn(ev);
+        const propFn = dragHandlers.get(ev.node);
+        if (propFn) {
+          propFn(ev);
           invoked += 1;
+        }
+        const modFns = modifierDragHandlers.get(ev.node);
+        if (modFns) {
+          for (let j = 0; j < modFns.length; j += 1) {
+            modFns[j](ev);
+            invoked += 1;
+          }
         }
       } else if (ev.tag === "OverlayClosed") {
         const fn = overlayCloseHandlers.get(ev.node);
