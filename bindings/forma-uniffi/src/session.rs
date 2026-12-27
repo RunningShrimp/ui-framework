@@ -1,7 +1,7 @@
 //! Single-thread Actor session runtime (`FormaSession`) isolating `!Send` engine state (`ADR-019`).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -10,12 +10,19 @@ use std::thread::{self, JoinHandle};
 use forma_design::dlp::ColorScheme;
 use forma_design::{ContrastMode, DlpRegistry, Platform, resolve_tokens_from};
 use forma_kernel::{
-    AdaptiveEnvironment, AxStates, EventType, InputSource, Key, ListenerId, NodeId, ReactiveGraph,
-    Role,
+    AdaptiveEnvironment, AxStates, CommandId, EventType, InputSource, Key, KeyChord, ListenerId,
+    NodeId, ReactiveGraph, Role,
 };
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
-use forma_runtime::{EngineInput, FrameEngine, UiCommandExecutor, decode_batch};
+use forma_runtime::ir_schema::{
+    ALL_AX_STATES_MASK, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify,
+    MAX_WHEN_STATE_DEPTH, decode_ax_states,
+};
+use forma_runtime::{
+    BorderSpec, CallbackId, EngineInput, FrameEngine, Insets, ModifierMode, ModifierOp,
+    UiCommandExecutorV2, UiCommandV2, UiEventV2, decode_batch_v2, encode_events_v2,
+};
 use forma_rust_dsl::{
     Align, Button, Checkbox, Direction, EdgeInsets, Element, Input, Justify, Mounted, Radio, Text,
     View, bind, mount, sync_mounted, unmount, update,
@@ -24,16 +31,46 @@ use serde_json::json;
 
 use crate::error::FormaFfiError;
 use crate::types::{
-    FfiAlign, FfiEdgeInsets, FfiFlexDirection, FfiFrameReport, FfiJustify, FfiPixelBuffer,
-    FfiPlatform, FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiThemeMode, FfiViewNode,
-    FfiViewNodeKind, pack_node_id, unpack_node_id,
+    FfiAlign, FfiCallbackEvent, FfiDragPhase, FfiEdgeInsets, FfiFlexDirection, FfiFrameReport,
+    FfiJustify, FfiModifierOp, FfiPixelBuffer, FfiPlatform, FfiPointerPhase, FfiRect,
+    FfiResolvedTokens, FfiResolvedTokensV2, FfiThemeMode, FfiTreeDiffReport, FfiViewNode,
+    FfiViewNodeKind, FfiViewNodeKindV2, FfiViewNodeV2, pack_node_id, unpack_node_id,
 };
 
-/// Host-implemented listener invoked when UI actions fire during `FormaSession::tick`.
+/// Host-implemented listener invoked when DSL v1 UI actions fire during `FormaSession::tick`.
 #[uniffi::export(with_foreign)]
 pub trait FfiActionListener: Send + Sync {
     /// Called once for each fired action name in dispatch order.
     fn on_action(&self, action_name: String);
+}
+
+/// Host-implemented handler invoked for `FUIC` v2 / `FUEV` v2 events during `FormaSession::tick`.
+#[uniffi::export(with_foreign)]
+pub trait FfiActionHandler: Send + Sync {
+    /// Invoked when a typed command fires.
+    fn on_command(&self, command_id: u64);
+    /// Invoked when a local callback ID fires.
+    fn on_callback(&self, callback_id: u32);
+    /// Invoked on drag lifecycle updates (`dx`/`dy` cumulative from drag begin in dp).
+    fn on_drag(&self, node_id: u64, phase: FfiDragPhase, dx: f32, dy: f32);
+    /// Invoked when an overlay portal closes.
+    fn on_overlay_closed(&self, node_id: u64);
+    /// Invoked when a registered keyboard shortcut matches a command.
+    fn on_key_shortcut(&self, command_id: u64);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootOwner {
+    None,
+    DslV1,
+    SyncTreeV2,
+    FuicBytesV2,
+}
+
+struct TreeNodeV2Snapshot {
+    cmd_id: CommandNodeId,
+    node: FfiViewNodeV2,
+    children: Vec<TreeNodeV2Snapshot>,
 }
 
 type Reply<T> = SyncSender<Result<T, FormaFfiError>>;
@@ -59,13 +96,23 @@ enum SessionCmd {
     ResolveTokens {
         reply: Reply<FfiResolvedTokens>,
     },
+    ResolveTokensV2 {
+        reply: Reply<FfiResolvedTokensV2>,
+    },
     MountViewTree {
         root: Box<FfiViewNode>,
         reply: Reply<u64>,
     },
-    ApplyCommandBatch {
-        fuic_bytes: Vec<u8>,
+    SyncTree {
+        root: Box<FfiViewNodeV2>,
+        reply: Reply<FfiTreeDiffReport>,
+    },
+    ApplyFuicV2 {
+        bytes: Vec<u8>,
         reply: Reply<u64>,
+    },
+    DrainEventsV2 {
+        reply: Reply<Vec<u8>>,
     },
     DispatchPointer {
         phase: FfiPointerPhase,
@@ -113,6 +160,10 @@ enum SessionCmd {
         listener: Option<Arc<dyn FfiActionListener>>,
         reply: Reply<()>,
     },
+    SetActionHandler {
+        handler: Option<Arc<dyn FfiActionHandler>>,
+        reply: Reply<()>,
+    },
     Shutdown,
 }
 
@@ -123,14 +174,19 @@ struct ActorState {
     platform: Platform,
     theme_mode: FfiThemeMode,
     active_dlp_id: String,
+    root_owner: RootOwner,
     mounted: Option<Mounted>,
     mounted_root_kind: Option<FfiViewNodeKind>,
-    cmd_executor: UiCommandExecutor,
+    cmd_executor_v2: UiCommandExecutorV2,
+    prev_tree_v2: Option<TreeNodeV2Snapshot>,
+    next_cmd_id_v2: u32,
     root: Option<NodeId>,
     action_nodes: BTreeMap<String, NodeId>,
     bound_listeners: Vec<ListenerId>,
     action_listener: Option<Arc<dyn FfiActionListener>>,
+    action_handler: Option<Arc<dyn FfiActionHandler>>,
     fired_actions: Rc<RefCell<Vec<String>>>,
+    pending_events_v2: Vec<UiEventV2>,
     pending_inputs: Vec<EngineInput>,
     last_pointer: Point<f32>,
 }
@@ -154,19 +210,45 @@ impl ActorState {
             platform: plat,
             theme_mode: FfiThemeMode::Light,
             active_dlp_id,
+            root_owner: RootOwner::None,
             mounted: None,
             mounted_root_kind: None,
-            cmd_executor: UiCommandExecutor::new(),
+            cmd_executor_v2: UiCommandExecutorV2::new(),
+            prev_tree_v2: None,
+            next_cmd_id_v2: 1,
             root: None,
             action_nodes: BTreeMap::new(),
             bound_listeners: Vec::new(),
             action_listener: None,
+            action_handler: None,
             fired_actions: Rc::new(RefCell::new(Vec::new())),
+            pending_events_v2: Vec::new(),
             pending_inputs: Vec::new(),
             last_pointer: Point { x: 0.0, y: 0.0 },
         };
         state.apply_environment_and_tokens()?;
         Ok(state)
+    }
+
+    fn reset_active_root(&mut self) -> Result<(), FormaFfiError> {
+        for lid in self.bound_listeners.drain(..) {
+            self.engine.remove_listener(lid);
+        }
+        self.action_nodes.clear();
+        self.fired_actions.borrow_mut().clear();
+        if let Some(old) = self.mounted.take() {
+            unmount(&mut self.engine, old)?;
+        } else if let Some(old_root) = self.root {
+            let _ = self.engine.unmount_subtree(old_root);
+        }
+        self.mounted_root_kind = None;
+        self.prev_tree_v2 = None;
+        self.next_cmd_id_v2 = 1;
+        self.cmd_executor_v2 = UiCommandExecutorV2::new();
+        self.pending_events_v2.clear();
+        self.root = None;
+        self.root_owner = RootOwner::None;
+        Ok(())
     }
 
     fn apply_environment_and_tokens(&mut self) -> Result<(), FormaFfiError> {
@@ -215,6 +297,23 @@ impl ActorState {
         Ok(FfiResolvedTokens::from_resolved(resolved, style.radii()))
     }
 
+    fn resolve_tokens_v2(&self) -> Result<FfiResolvedTokensV2, FormaFfiError> {
+        let style = self.registry.resolve_style(&self.active_dlp_id)?;
+        let scheme = match self.theme_mode {
+            FfiThemeMode::Dark => ColorScheme::Dark,
+            FfiThemeMode::Light | FfiThemeMode::HighContrast => ColorScheme::Light,
+        };
+        let tier = match self.theme_mode {
+            FfiThemeMode::HighContrast => forma_design::MaterialTier::HighContrast,
+            FfiThemeMode::Light | FfiThemeMode::Dark => forma_design::MaterialTier::Full,
+        };
+        let resolved = self
+            .engine
+            .resolved_tokens()
+            .unwrap_or_else(|| resolve_tokens_from(&style.tokens_for(scheme), tier));
+        Ok(FfiResolvedTokensV2::from_resolved(resolved, style.radii()))
+    }
+
     fn handle(&mut self, cmd: SessionCmd) -> bool {
         match cmd {
             SessionCmd::Resize {
@@ -260,13 +359,23 @@ impl ActorState {
             SessionCmd::ResolveTokens { reply } => {
                 let _ = reply.send(self.resolve_tokens());
             }
+            SessionCmd::ResolveTokensV2 { reply } => {
+                let _ = reply.send(self.resolve_tokens_v2());
+            }
             SessionCmd::MountViewTree { root, reply } => {
                 let res = self.mount_view_tree(&root);
                 let _ = reply.send(res);
             }
-            SessionCmd::ApplyCommandBatch { fuic_bytes, reply } => {
-                let res = self.apply_command_batch(&fuic_bytes);
+            SessionCmd::SyncTree { root, reply } => {
+                let res = self.sync_tree(&root);
                 let _ = reply.send(res);
+            }
+            SessionCmd::ApplyFuicV2 { bytes, reply } => {
+                let res = self.apply_fuic_v2(&bytes);
+                let _ = reply.send(res);
+            }
+            SessionCmd::DrainEventsV2 { reply } => {
+                let _ = reply.send(self.drain_events_v2());
             }
             SessionCmd::DispatchPointer { phase, x, y, reply } => {
                 let res = self.dispatch_pointer(phase, x, y);
@@ -348,6 +457,10 @@ impl ActorState {
                 self.action_listener = listener;
                 let _ = reply.send(Ok(()));
             }
+            SessionCmd::SetActionHandler { handler, reply } => {
+                self.action_handler = handler;
+                let _ = reply.send(Ok(()));
+            }
             SessionCmd::Shutdown => return false,
         }
         true
@@ -355,6 +468,9 @@ impl ActorState {
 
     fn mount_view_tree(&mut self, root: &FfiViewNode) -> Result<u64, FormaFfiError> {
         let view = convert_view_node(root)?;
+        if self.root_owner != RootOwner::None && self.root_owner != RootOwner::DslV1 {
+            self.reset_active_root()?;
+        }
         for lid in self.bound_listeners.drain(..) {
             self.engine.remove_listener(lid);
         }
@@ -410,19 +526,82 @@ impl ActorState {
         }
         let root_id = mounted.root;
         self.root = Some(root_id);
+        self.root_owner = RootOwner::DslV1;
         Ok(pack_node_id(root_id))
     }
 
-    fn apply_command_batch(&mut self, fuic_bytes: &[u8]) -> Result<u64, FormaFfiError> {
-        let commands = decode_batch(fuic_bytes)?;
-        self.cmd_executor
-            .execute_batch(&mut self.engine, commands)?;
-        if let Some(root) = self.cmd_executor.root() {
+    fn sync_tree(&mut self, root: &FfiViewNodeV2) -> Result<FfiTreeDiffReport, FormaFfiError> {
+        let switching_owner =
+            self.root_owner != RootOwner::None && self.root_owner != RootOwner::SyncTreeV2;
+        let prev = if switching_owner {
+            None
+        } else {
+            self.prev_tree_v2.as_ref()
+        };
+        let mut next_cmd_id = if switching_owner {
+            1
+        } else {
+            self.next_cmd_id_v2
+        };
+        let mut cmds = Vec::new();
+        let mut report = FfiTreeDiffReport::default();
+
+        let new_snapshot = match prev {
+            Some(old_root) if old_root.node.kind == root.kind => {
+                reconcile_node_v2(old_root, root, &mut next_cmd_id, &mut cmds, &mut report)?
+            }
+            Some(old_root) => {
+                cmds.push(UiCommandV2::RemoveSubtree {
+                    id: old_root.cmd_id,
+                });
+                report.removed = report
+                    .removed
+                    .saturating_add(count_snapshot_nodes(old_root));
+                build_subtree_v2(root, &mut next_cmd_id, &mut cmds, &mut report)?
+            }
+            None => build_subtree_v2(root, &mut next_cmd_id, &mut cmds, &mut report)?,
+        };
+        cmds.push(UiCommandV2::Commit {
+            root: new_snapshot.cmd_id,
+        });
+
+        if switching_owner {
+            self.reset_active_root()?;
+        }
+
+        let committed_cmd_id = self.cmd_executor_v2.apply_batch(&mut self.engine, &cmds)?;
+        let root_node_id = self
+            .cmd_executor_v2
+            .node_id(committed_cmd_id)
+            .ok_or_else(|| FormaFfiError::Internal {
+                message: "committed sync_tree root node missing from executor".into(),
+            })?;
+        self.root = Some(root_node_id);
+        self.root_owner = RootOwner::SyncTreeV2;
+        self.next_cmd_id_v2 = next_cmd_id;
+        self.prev_tree_v2 = Some(new_snapshot);
+        report.root_node_id = pack_node_id(root_node_id);
+        Ok(report)
+    }
+
+    fn apply_fuic_v2(&mut self, bytes: &[u8]) -> Result<u64, FormaFfiError> {
+        let cmds = decode_batch_v2(bytes)?;
+        if self.root_owner != RootOwner::None && self.root_owner != RootOwner::FuicBytesV2 {
+            self.reset_active_root()?;
+        }
+        let root_cmd_id = self.cmd_executor_v2.apply_batch(&mut self.engine, &cmds)?;
+        self.root_owner = RootOwner::FuicBytesV2;
+        if let Some(root) = self.cmd_executor_v2.node_id(root_cmd_id) {
             self.root = Some(root);
             Ok(pack_node_id(root))
         } else {
             Ok(0)
         }
+    }
+
+    fn drain_events_v2(&mut self) -> Result<Vec<u8>, FormaFfiError> {
+        let events = std::mem::take(&mut self.pending_events_v2);
+        encode_events_v2(&events).map_err(FormaFfiError::from)
     }
 
     fn dispatch_pointer(
@@ -485,14 +664,24 @@ impl ActorState {
         };
         let inputs = std::mem::take(&mut self.pending_inputs);
         let report = self.engine.tick_with_inputs(&self.graph, root, &inputs)?;
-        let mut fired = std::mem::take(&mut *self.fired_actions.borrow_mut());
-        for action_id in self.cmd_executor.drain_fired_actions() {
-            fired.push(format!("action:{}", action_id.0));
-        }
+        let fired = std::mem::take(&mut *self.fired_actions.borrow_mut());
         if let Some(ref listener) = self.action_listener {
             for name in &fired {
                 listener.on_action(name.clone());
             }
+        }
+        let outcomes = self.engine.drain_gesture_outcomes();
+        self.cmd_executor_v2.dispatch_gesture_outcomes(&outcomes);
+        let events = self.cmd_executor_v2.drain_events();
+        if let Some(ref handler) = self.action_handler {
+            for ev in self.pending_events_v2.drain(..) {
+                dispatch_event_to_handler(handler.as_ref(), &ev);
+            }
+            for ev in &events {
+                dispatch_event_to_handler(handler.as_ref(), ev);
+            }
+        } else {
+            self.pending_events_v2.extend(events);
         }
         Ok(FfiFrameReport {
             frame_index: report.frame,
@@ -614,6 +803,11 @@ impl FormaSession {
         self.call(|reply| SessionCmd::ResolveTokens { reply })
     }
 
+    /// Return the resolved v2 semantic colors (13/13 `ColorRole`) and corner radii (`ADR-024`).
+    pub fn resolve_tokens_v2(&self) -> Result<FfiResolvedTokensV2, FormaFfiError> {
+        self.call(|reply| SessionCmd::ResolveTokensV2 { reply })
+    }
+
     /// Compile and mount a declarative [`FfiViewNode`] tree in a single call.
     pub fn mount_view_tree(&self, root: FfiViewNode) -> Result<u64, FormaFfiError> {
         self.call(|reply| SessionCmd::MountViewTree {
@@ -622,9 +816,22 @@ impl FormaSession {
         })
     }
 
-    /// Decode and apply a binary `FUIC` v1 command batch in a single call.
-    pub fn apply_command_batch(&self, fuic_bytes: Vec<u8>) -> Result<u64, FormaFfiError> {
-        self.call(|reply| SessionCmd::ApplyCommandBatch { fuic_bytes, reply })
+    /// Reconcile a declarative [`FfiViewNodeV2`] tree via keyed-then-indexed diff (`SPEC-V2-02-AC11`).
+    pub fn sync_tree(&self, root: FfiViewNodeV2) -> Result<FfiTreeDiffReport, FormaFfiError> {
+        self.call(|reply| SessionCmd::SyncTree {
+            root: Box::new(root),
+            reply,
+        })
+    }
+
+    /// Decode and apply a binary `FUIC` v2 command batch in a single call.
+    pub fn apply_fuic_v2(&self, bytes: Vec<u8>) -> Result<u64, FormaFfiError> {
+        self.call(|reply| SessionCmd::ApplyFuicV2 { bytes, reply })
+    }
+
+    /// Atomically drain pending `FUEV` v2 events buffered when no [`FfiActionHandler`] is set.
+    pub fn drain_events_v2(&self) -> Result<Vec<u8>, FormaFfiError> {
+        self.call(|reply| SessionCmd::DrainEventsV2 { reply })
     }
 
     /// Queue a pointer event for the next `tick()`.
@@ -694,12 +901,20 @@ impl FormaSession {
         self.call(|reply| SessionCmd::ActionCenter { action_name, reply })
     }
 
-    /// Register or clear a foreign push callback listener invoked for every fired action.
+    /// Register or clear a foreign push callback listener invoked for every fired DSL v1 action.
     pub fn set_action_listener(
         &self,
         listener: Option<Arc<dyn FfiActionListener>>,
     ) -> Result<(), FormaFfiError> {
         self.call(|reply| SessionCmd::SetActionListener { listener, reply })
+    }
+
+    /// Register or clear a foreign push callback handler for `FUIC` v2 / `FUEV` v2 events.
+    pub fn set_action_handler(
+        &self,
+        handler: Option<Arc<dyn FfiActionHandler>>,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::SetActionHandler { handler, reply })
     }
 }
 
@@ -980,4 +1195,548 @@ fn convert_view_node(node: &FfiViewNode) -> Result<View, FormaFfiError> {
             Ok(View::Radio(rb))
         }
     }
+}
+
+fn dispatch_event_to_handler(handler: &dyn FfiActionHandler, event: &UiEventV2) {
+    match event {
+        UiEventV2::Command(id) => handler.on_command(id.0),
+        UiEventV2::Callback(id) => handler.on_callback(id.0),
+        UiEventV2::Drag {
+            node,
+            phase,
+            dx,
+            dy,
+        } => {
+            let drag_phase =
+                FfiDragPhase::from_wire_byte(*phase).unwrap_or(FfiDragPhase::Cancelled);
+            handler.on_drag(u64::from(node.0), drag_phase, *dx, *dy);
+        }
+        UiEventV2::OverlayClosed(node) => handler.on_overlay_closed(u64::from(node.0)),
+        UiEventV2::KeyShortcut(id) => handler.on_key_shortcut(id.0),
+    }
+}
+
+fn count_snapshot_nodes(snap: &TreeNodeV2Snapshot) -> u32 {
+    let mut total = 1u32;
+    for child in &snap.children {
+        total = total.saturating_add(count_snapshot_nodes(child));
+    }
+    total
+}
+
+fn alloc_cmd_id(next_cmd_id: &mut u32) -> Result<CommandNodeId, FormaFfiError> {
+    let id = *next_cmd_id;
+    *next_cmd_id = next_cmd_id
+        .checked_add(1)
+        .ok_or_else(|| FormaFfiError::Internal {
+            message: "CommandNodeId space exhausted".into(),
+        })?;
+    Ok(CommandNodeId(id))
+}
+
+const fn default_role_for_kind_v2(kind: FfiViewNodeKindV2) -> Role {
+    match kind {
+        FfiViewNodeKindV2::View => Role::Generic,
+        FfiViewNodeKindV2::Text => Role::Text,
+        FfiViewNodeKindV2::Button => Role::Button,
+        FfiViewNodeKindV2::Input => Role::TextInput,
+        FfiViewNodeKindV2::Checkbox => Role::Checkbox,
+        FfiViewNodeKindV2::Radio => Role::Radio,
+        FfiViewNodeKindV2::Overlay => Role::Dialog,
+    }
+}
+
+fn convert_insets(insets: FfiEdgeInsets) -> Insets {
+    Insets {
+        top: insets.top,
+        right: insets.right,
+        bottom: insets.bottom,
+        left: insets.left,
+    }
+}
+
+fn convert_modifier_ops(
+    ops: &[FfiModifierOp],
+    when_state_depth: usize,
+) -> Result<Vec<ModifierOp>, FormaFfiError> {
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops {
+        let converted = match op {
+            FfiModifierOp::Width { spec } => ModifierOp::Width((*spec).into()),
+            FfiModifierOp::Height { spec } => ModifierOp::Height((*spec).into()),
+            FfiModifierOp::Padding { insets } => ModifierOp::Padding(convert_insets(*insets)),
+            FfiModifierOp::Margin { insets } => ModifierOp::Margin(convert_insets(*insets)),
+            FfiModifierOp::Gap { dp } => ModifierOp::Gap(*dp),
+            FfiModifierOp::Direction { direction } => ModifierOp::Direction(match direction {
+                FfiFlexDirection::Row => LayoutDirection::Row,
+                FfiFlexDirection::Column => LayoutDirection::Column,
+            }),
+            FfiModifierOp::FlexGrow { value } => ModifierOp::Flex {
+                grow: Some(*value),
+                shrink: None,
+                basis: None,
+                wrap: None,
+            },
+            FfiModifierOp::FlexShrink { value } => ModifierOp::Flex {
+                grow: None,
+                shrink: Some(*value),
+                basis: None,
+                wrap: None,
+            },
+            FfiModifierOp::FlexWrap { wrap } => ModifierOp::Flex {
+                grow: None,
+                shrink: None,
+                basis: None,
+                wrap: Some(*wrap),
+            },
+            FfiModifierOp::AlignItems { align } => ModifierOp::Align {
+                items: Some(match align {
+                    FfiAlign::Stretch => LayoutAlign::Stretch,
+                    FfiAlign::Start => LayoutAlign::Start,
+                    FfiAlign::Center => LayoutAlign::Center,
+                    FfiAlign::End => LayoutAlign::End,
+                }),
+                justify: None,
+                align_self: None,
+            },
+            FfiModifierOp::JustifyContent { justify } => ModifierOp::Align {
+                items: None,
+                justify: Some(match justify {
+                    FfiJustify::Start => LayoutJustify::Start,
+                    FfiJustify::Center => LayoutJustify::Center,
+                    FfiJustify::End => LayoutJustify::End,
+                    FfiJustify::SpaceBetween => LayoutJustify::SpaceBetween,
+                    FfiJustify::SpaceAround => LayoutJustify::SpaceAround,
+                }),
+                align_self: None,
+            },
+            FfiModifierOp::Scroll { axis, offset } => ModifierOp::Scroll {
+                axis: (*axis).into(),
+                offset: *offset,
+            },
+            FfiModifierOp::ZIndex { value } => ModifierOp::ZIndex(*value),
+            FfiModifierOp::Background { color } => ModifierOp::Background((*color).into()),
+            FfiModifierOp::Foreground { color } => ModifierOp::Foreground((*color).into()),
+            FfiModifierOp::Surface { role } => ModifierOp::Surface((*role).into()),
+            FfiModifierOp::Border { width, color } => ModifierOp::Border(BorderSpec {
+                width: *width,
+                color: (*color).into(),
+            }),
+            FfiModifierOp::CornerRadius { spec } => ModifierOp::CornerRadius((*spec).into()),
+            FfiModifierOp::Opacity { value } => ModifierOp::Opacity(*value),
+            FfiModifierOp::Clip { shape } => ModifierOp::Clip((*shape).into()),
+            FfiModifierOp::WhenState { state, ops } => {
+                if when_state_depth >= MAX_WHEN_STATE_DEPTH {
+                    return Err(FormaFfiError::InvalidInput {
+                        message: format!(
+                            "WhenState nesting depth exceeds MAX_WHEN_STATE_DEPTH ({MAX_WHEN_STATE_DEPTH})"
+                        ),
+                    });
+                }
+                ModifierOp::WhenState {
+                    state: (*state).into(),
+                    ops: convert_modifier_ops(ops, when_state_depth + 1)?,
+                }
+            }
+            FfiModifierOp::Command { command_id } => ModifierOp::Command(CommandId(*command_id)),
+            FfiModifierOp::BindCallback { event, callback_id } => ModifierOp::BindCallback {
+                event: (*event).into(),
+                id: CallbackId(*callback_id),
+            },
+            FfiModifierOp::Drag {
+                axis,
+                threshold_dp,
+                command_id,
+                callback_id,
+            } => ModifierOp::Drag {
+                axis: (*axis).into(),
+                threshold_dp: *threshold_dp,
+                command: command_id.map(CommandId),
+                callback: callback_id.map(CallbackId),
+            },
+            FfiModifierOp::Shortcut {
+                primary,
+                shift,
+                alt,
+                key,
+                command_id,
+            } => ModifierOp::Shortcut {
+                chord: KeyChord {
+                    primary: *primary,
+                    shift: *shift,
+                    alt: *alt,
+                    key: (*key).into(),
+                },
+                command: CommandId(*command_id),
+            },
+            FfiModifierOp::ActionIntent { intent } => ModifierOp::ActionIntent((*intent).into()),
+            FfiModifierOp::AgentAction {
+                name,
+                description,
+                risk,
+            } => ModifierOp::AgentAction {
+                name: name.clone(),
+                description: description.clone(),
+                risk: (*risk).into(),
+            },
+            FfiModifierOp::Cursor { kind } => ModifierOp::Cursor((*kind).into()),
+            FfiModifierOp::HitSlop { insets } => ModifierOp::HitSlop(convert_insets(*insets)),
+            FfiModifierOp::AxRole { role } => ModifierOp::AxRole((*role).into()),
+            FfiModifierOp::AxName { name } => ModifierOp::AxName(name.clone()),
+            FfiModifierOp::AxStates {
+                set_bits,
+                clear_bits,
+            } => ModifierOp::AxStates {
+                set: decode_ax_states(*set_bits)?,
+                clear: decode_ax_states(*clear_bits)?,
+            },
+            FfiModifierOp::AxLive { region } => ModifierOp::AxLive((*region).into()),
+            FfiModifierOp::FocusOrder { order } => ModifierOp::FocusOrder(*order),
+            FfiModifierOp::Focusable { focusable } => ModifierOp::Focusable(*focusable),
+            FfiModifierOp::FocusTrap { enabled } => ModifierOp::FocusTrap(*enabled),
+        };
+        out.push(converted);
+    }
+    Ok(out)
+}
+
+fn build_node_v2_ops(node: &FfiViewNodeV2) -> Result<Vec<ModifierOp>, FormaFfiError> {
+    let set_states = decode_ax_states(node.ax_states)?;
+    let clear_states = decode_ax_states(ALL_AX_STATES_MASK & !node.ax_states)?;
+    let converted_mods = convert_modifier_ops(&node.modifiers, 0)?;
+    let has_mod_role = converted_mods
+        .iter()
+        .any(|op| matches!(op, ModifierOp::AxRole(_)));
+    let has_mod_name = converted_mods
+        .iter()
+        .any(|op| matches!(op, ModifierOp::AxName(_)));
+
+    let mut ops = Vec::with_capacity(converted_mods.len() + 3);
+    if node.role.is_some() || !has_mod_role {
+        let role = node
+            .role
+            .map_or_else(|| default_role_for_kind_v2(node.kind), Into::into);
+        ops.push(ModifierOp::AxRole(role));
+    }
+    if !node.accessible_name.is_empty() || !has_mod_name {
+        ops.push(ModifierOp::AxName(node.accessible_name.clone()));
+    }
+    ops.push(ModifierOp::AxStates {
+        set: set_states,
+        clear: clear_states,
+    });
+    ops.extend(converted_mods);
+    Ok(ops)
+}
+
+fn emit_node_props_v2(
+    id: CommandNodeId,
+    node: &FfiViewNodeV2,
+    cmds: &mut Vec<UiCommandV2>,
+) -> Result<(), FormaFfiError> {
+    let ops = build_node_v2_ops(node)?;
+    cmds.push(UiCommandV2::SetModifiers {
+        id,
+        mode: ModifierMode::Replace,
+        ops,
+    });
+    if let Some(ref text) = node.text {
+        cmds.push(UiCommandV2::SetText {
+            id,
+            text: text.clone(),
+            role_discriminant: node.text_role,
+            multiline: node.multiline,
+        });
+    }
+    if let Some(cmd_id) = node.command_id {
+        cmds.push(UiCommandV2::BindCommand {
+            id,
+            command: CommandId(cmd_id),
+            event: node.command_event.unwrap_or(FfiCallbackEvent::Click).into(),
+        });
+    }
+    Ok(())
+}
+
+fn build_subtree_v2(
+    node: &FfiViewNodeV2,
+    next_cmd_id: &mut u32,
+    cmds: &mut Vec<UiCommandV2>,
+    report: &mut FfiTreeDiffReport,
+) -> Result<TreeNodeV2Snapshot, FormaFfiError> {
+    let id = alloc_cmd_id(next_cmd_id)?;
+    cmds.push(UiCommandV2::CreateNode {
+        id,
+        kind: node.kind.into(),
+        key: node.key.clone(),
+    });
+    report.created = report.created.saturating_add(1);
+    emit_node_props_v2(id, node, cmds)?;
+
+    let mut children = Vec::with_capacity(node.children.len());
+    for child in &node.children {
+        let child_snap = build_subtree_v2(child, next_cmd_id, cmds, report)?;
+        cmds.push(UiCommandV2::InsertChild {
+            parent: id,
+            child: child_snap.cmd_id,
+            index: None,
+        });
+        children.push(child_snap);
+    }
+
+    Ok(TreeNodeV2Snapshot {
+        cmd_id: id,
+        node: node.clone(),
+        children,
+    })
+}
+
+fn all_unique_keys_prev(children: &[TreeNodeV2Snapshot]) -> bool {
+    let mut seen = BTreeSet::new();
+    for child in children {
+        let Some(ref key) = child.node.key else {
+            return false;
+        };
+        if !seen.insert(key.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_unique_keys_next(children: &[FfiViewNodeV2]) -> bool {
+    let mut seen = BTreeSet::new();
+    for child in children {
+        let Some(ref key) = child.key else {
+            return false;
+        };
+        if !seen.insert(key.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn reconcile_node_v2(
+    prev: &TreeNodeV2Snapshot,
+    next: &FfiViewNodeV2,
+    next_cmd_id: &mut u32,
+    cmds: &mut Vec<UiCommandV2>,
+    report: &mut FfiTreeDiffReport,
+) -> Result<TreeNodeV2Snapshot, FormaFfiError> {
+    let id = prev.cmd_id;
+    let mods_or_ax_changed = prev.node.role != next.role
+        || prev.node.accessible_name != next.accessible_name
+        || prev.node.ax_states != next.ax_states
+        || prev.node.modifiers != next.modifiers;
+    let cmd_changed =
+        prev.node.command_id != next.command_id || prev.node.command_event != next.command_event;
+    let text_changed = prev.node.text != next.text
+        || prev.node.text_role != next.text_role
+        || prev.node.multiline != next.multiline;
+
+    if mods_or_ax_changed || cmd_changed {
+        let ops = build_node_v2_ops(next)?;
+        cmds.push(UiCommandV2::SetModifiers {
+            id,
+            mode: ModifierMode::Replace,
+            ops,
+        });
+        if let Some(cmd_id) = next.command_id {
+            cmds.push(UiCommandV2::BindCommand {
+                id,
+                command: CommandId(cmd_id),
+                event: next.command_event.unwrap_or(FfiCallbackEvent::Click).into(),
+            });
+        }
+    }
+    if text_changed && (next.text.is_some() || prev.node.text.is_some()) {
+        cmds.push(UiCommandV2::SetText {
+            id,
+            text: next.text.clone().unwrap_or_default(),
+            role_discriminant: next.text_role,
+            multiline: next.multiline,
+        });
+    }
+    if mods_or_ax_changed || cmd_changed || text_changed {
+        report.updated = report.updated.saturating_add(1);
+    }
+
+    let children = if all_unique_keys_prev(&prev.children) && all_unique_keys_next(&next.children) {
+        reconcile_children_keyed(
+            id,
+            &prev.children,
+            &next.children,
+            next_cmd_id,
+            cmds,
+            report,
+        )?
+    } else {
+        reconcile_children_positional(
+            id,
+            &prev.children,
+            &next.children,
+            next_cmd_id,
+            cmds,
+            report,
+        )?
+    };
+
+    Ok(TreeNodeV2Snapshot {
+        cmd_id: id,
+        node: next.clone(),
+        children,
+    })
+}
+
+fn reconcile_children_keyed(
+    parent_id: CommandNodeId,
+    prev_children: &[TreeNodeV2Snapshot],
+    next_children: &[FfiViewNodeV2],
+    next_cmd_id: &mut u32,
+    cmds: &mut Vec<UiCommandV2>,
+    report: &mut FfiTreeDiffReport,
+) -> Result<Vec<TreeNodeV2Snapshot>, FormaFfiError> {
+    let next_keys: BTreeSet<&str> = next_children
+        .iter()
+        .filter_map(|c| c.key.as_deref())
+        .collect();
+    let mut old_by_key: BTreeMap<&str, &TreeNodeV2Snapshot> = BTreeMap::new();
+    let mut current_order = Vec::with_capacity(prev_children.len());
+
+    for old_child in prev_children {
+        if let Some(ref key) = old_child.node.key {
+            if next_keys.contains(key.as_str()) {
+                old_by_key.insert(key.as_str(), old_child);
+                current_order.push(old_child.cmd_id);
+            } else {
+                cmds.push(UiCommandV2::RemoveSubtree {
+                    id: old_child.cmd_id,
+                });
+                report.removed = report
+                    .removed
+                    .saturating_add(count_snapshot_nodes(old_child));
+            }
+        }
+    }
+
+    let mut new_children = Vec::with_capacity(next_children.len());
+    for (target_idx, next_child) in next_children.iter().enumerate() {
+        let key = next_child.key.as_deref().unwrap_or_default();
+        let target_idx_u32 = u32::try_from(target_idx).map_err(|_| FormaFfiError::Internal {
+            message: "child index exceeds u32::MAX".into(),
+        })?;
+        if let Some(old_child) = old_by_key.remove(key) {
+            if old_child.node.kind == next_child.kind {
+                let child_snap =
+                    reconcile_node_v2(old_child, next_child, next_cmd_id, cmds, report)?;
+                if let Some(cur_pos) = current_order
+                    .iter()
+                    .position(|&cid| cid == old_child.cmd_id)
+                    && cur_pos != target_idx
+                {
+                    cmds.push(UiCommandV2::InsertChild {
+                        parent: parent_id,
+                        child: old_child.cmd_id,
+                        index: Some(target_idx_u32),
+                    });
+                    let moved_id = current_order.remove(cur_pos);
+                    current_order.insert(target_idx, moved_id);
+                    report.moved = report.moved.saturating_add(1);
+                }
+                new_children.push(child_snap);
+            } else {
+                cmds.push(UiCommandV2::RemoveSubtree {
+                    id: old_child.cmd_id,
+                });
+                report.removed = report
+                    .removed
+                    .saturating_add(count_snapshot_nodes(old_child));
+                current_order.retain(|&cid| cid != old_child.cmd_id);
+                let child_snap = build_subtree_v2(next_child, next_cmd_id, cmds, report)?;
+                cmds.push(UiCommandV2::InsertChild {
+                    parent: parent_id,
+                    child: child_snap.cmd_id,
+                    index: Some(target_idx_u32),
+                });
+                current_order.insert(target_idx, child_snap.cmd_id);
+                new_children.push(child_snap);
+            }
+        } else {
+            let child_snap = build_subtree_v2(next_child, next_cmd_id, cmds, report)?;
+            cmds.push(UiCommandV2::InsertChild {
+                parent: parent_id,
+                child: child_snap.cmd_id,
+                index: Some(target_idx_u32),
+            });
+            current_order.insert(target_idx, child_snap.cmd_id);
+            new_children.push(child_snap);
+        }
+    }
+
+    Ok(new_children)
+}
+
+fn reconcile_children_positional(
+    parent_id: CommandNodeId,
+    prev_children: &[TreeNodeV2Snapshot],
+    next_children: &[FfiViewNodeV2],
+    next_cmd_id: &mut u32,
+    cmds: &mut Vec<UiCommandV2>,
+    report: &mut FfiTreeDiffReport,
+) -> Result<Vec<TreeNodeV2Snapshot>, FormaFfiError> {
+    let common = prev_children.len().min(next_children.len());
+    let mut new_children = Vec::with_capacity(next_children.len());
+
+    for idx in 0..common {
+        let old_child = &prev_children[idx];
+        let next_child = &next_children[idx];
+        if old_child.node.kind == next_child.kind {
+            new_children.push(reconcile_node_v2(
+                old_child,
+                next_child,
+                next_cmd_id,
+                cmds,
+                report,
+            )?);
+        } else {
+            cmds.push(UiCommandV2::RemoveSubtree {
+                id: old_child.cmd_id,
+            });
+            report.removed = report
+                .removed
+                .saturating_add(count_snapshot_nodes(old_child));
+            let child_snap = build_subtree_v2(next_child, next_cmd_id, cmds, report)?;
+            let idx_u32 = u32::try_from(idx).map_err(|_| FormaFfiError::Internal {
+                message: "child index exceeds u32::MAX".into(),
+            })?;
+            cmds.push(UiCommandV2::InsertChild {
+                parent: parent_id,
+                child: child_snap.cmd_id,
+                index: Some(idx_u32),
+            });
+            new_children.push(child_snap);
+        }
+    }
+
+    for next_child in &next_children[common..] {
+        let child_snap = build_subtree_v2(next_child, next_cmd_id, cmds, report)?;
+        cmds.push(UiCommandV2::InsertChild {
+            parent: parent_id,
+            child: child_snap.cmd_id,
+            index: None,
+        });
+        new_children.push(child_snap);
+    }
+
+    for old_child in &prev_children[common..] {
+        cmds.push(UiCommandV2::RemoveSubtree {
+            id: old_child.cmd_id,
+        });
+        report.removed = report
+            .removed
+            .saturating_add(count_snapshot_nodes(old_child));
+    }
+
+    Ok(new_children)
 }

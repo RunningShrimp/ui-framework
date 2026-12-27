@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use forma_runtime::ir_schema::{CommandNodeId, LayoutDirection, NodeKindV2};
 use forma_runtime::{
-    ColorSpec, CommandNodeId, LayoutDirection, NodeKind, NodePropPatch, UiCommand, encode_batch,
+    ColorSpecV2, ModifierOp, SizeSpec, UiCommandV2, UiEventV2, decode_events_v2, encode_batch_v2,
 };
 use forma_uniffi::{
-    FfiAlign, FfiColor, FfiDisplay, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiJustify,
-    FfiLayoutStyle, FfiOverflow, FfiPlatform, FfiPointerPhase, FfiThemeMode, FfiViewNode,
-    FfiViewNodeKind, ForeignTextMeasurer, FormaLayoutEngine, FormaSession, contrast_ratio,
-    forma_uniffi_version, safe_area_insets,
+    FfiActionHandler, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiColor, FfiColorSpec, FfiDisplay,
+    FfiDragPhase, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiJustify, FfiLayoutStyle,
+    FfiModifierOp, FfiOverflow, FfiPlatform, FfiPointerPhase, FfiSizeSpec, FfiThemeMode,
+    FfiViewNode, FfiViewNodeKind, FfiViewNodeKindV2, ForeignTextMeasurer, FormaLayoutEngine,
+    FormaSession, contrast_ratio, forma_uniffi_version, safe_area_insets,
 };
 
 struct CountingMeasurer {
@@ -166,7 +168,7 @@ fn sample_view_tree() -> FfiViewNode {
 #[test]
 fn top_level_helpers_report_version_contrast_and_safe_area() {
     let ver = forma_uniffi_version();
-    assert!(ver.contains("+fuic-v1"), "unexpected version: {ver}");
+    assert!(ver.contains("+fuic-v2"), "unexpected version: {ver}");
 
     let black = FfiColor {
         r: 0,
@@ -366,30 +368,30 @@ fn session_mount_click_dtcg_png_ax_and_multithreaded_access() {
 }
 
 #[test]
-fn session_applies_fuic_v1_binary_command_batch() {
+fn session_applies_fuic_v2_binary_command_batch() {
     let session = FormaSession::new(320, 240, FfiPlatform::LinuxGnome).unwrap();
     let cmds = vec![
-        UiCommand::CreateNode {
+        UiCommandV2::CreateNode {
             id: CommandNodeId(1),
-            kind: NodeKind::View,
+            kind: NodeKindV2::View,
             key: Some("fuic-root".into()),
         },
-        UiCommand::UpdateProps {
+        UiCommandV2::SetModifiers {
             id: CommandNodeId(1),
-            patch: NodePropPatch {
-                width: Some(Some(320.0)),
-                height: Some(Some(240.0)),
-                direction: Some(LayoutDirection::Column),
-                background: Some(Some(ColorSpec::Literal([20, 30, 40, 255]))),
-                ..NodePropPatch::default()
-            },
+            mode: forma_runtime::ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(320.0)),
+                ModifierOp::Height(SizeSpec::Fixed(240.0)),
+                ModifierOp::Direction(LayoutDirection::Column),
+                ModifierOp::Background(ColorSpecV2::Literal([20, 30, 40, 255])),
+            ],
         },
-        UiCommand::Commit {
+        UiCommandV2::Commit {
             root: CommandNodeId(1),
         },
     ];
-    let bytes = encode_batch(&cmds);
-    let _root_id = session.apply_command_batch(bytes).unwrap();
+    let bytes = encode_batch_v2(&cmds).unwrap();
+    let _root_id = session.apply_fuic_v2(bytes).unwrap();
     let report = session.tick().unwrap();
     assert_eq!(report.frame_index, 0);
     assert!(report.layout_passes >= 1);
@@ -457,4 +459,332 @@ fn incremental_mount_preserves_root_dedupes_listeners_and_notifies_foreign_callb
         "re-mount must not duplicate bound listeners"
     );
     assert_eq!(*pushed.lock().unwrap(), vec!["submit".to_owned()]);
+}
+
+type DragLog = Arc<std::sync::Mutex<Vec<(u64, FfiDragPhase, f32, f32)>>>;
+
+#[derive(Default)]
+struct RecordingActionHandler {
+    commands: Arc<std::sync::Mutex<Vec<u64>>>,
+    callbacks: Arc<std::sync::Mutex<Vec<u32>>>,
+    drags: DragLog,
+    closed_overlays: Arc<std::sync::Mutex<Vec<u64>>>,
+    shortcuts: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl FfiActionHandler for RecordingActionHandler {
+    fn on_command(&self, command_id: u64) {
+        self.commands.lock().unwrap().push(command_id);
+    }
+
+    fn on_callback(&self, callback_id: u32) {
+        self.callbacks.lock().unwrap().push(callback_id);
+    }
+
+    fn on_drag(&self, node_id: u64, phase: FfiDragPhase, dx: f32, dy: f32) {
+        self.drags.lock().unwrap().push((node_id, phase, dx, dy));
+    }
+
+    fn on_overlay_closed(&self, node_id: u64) {
+        self.closed_overlays.lock().unwrap().push(node_id);
+    }
+
+    fn on_key_shortcut(&self, command_id: u64) {
+        self.shortcuts.lock().unwrap().push(command_id);
+    }
+}
+
+fn v2_node(
+    kind: FfiViewNodeKindV2,
+    key: Option<&str>,
+    text: Option<&str>,
+    role: Option<FfiAxRole>,
+    modifiers: Vec<FfiModifierOp>,
+    children: Vec<forma_uniffi::FfiViewNodeV2>,
+) -> forma_uniffi::FfiViewNodeV2 {
+    forma_uniffi::FfiViewNodeV2 {
+        kind,
+        key: key.map(str::to_owned),
+        text: text.map(str::to_owned),
+        text_role: 3,
+        multiline: false,
+        role,
+        accessible_name: String::new(),
+        ax_states: 0,
+        command_id: None,
+        command_event: None,
+        modifiers,
+        children,
+    }
+}
+
+fn five_node_keyed_tree(label_text: &str) -> forma_uniffi::FfiViewNodeV2 {
+    let mut submit_btn = v2_node(
+        FfiViewNodeKindV2::Button,
+        Some("btn-primary"),
+        Some("Submit"),
+        Some(FfiAxRole::Button),
+        vec![
+            FfiModifierOp::Width {
+                spec: FfiSizeSpec::Fixed { dp: 160.0 },
+            },
+            FfiModifierOp::Height {
+                spec: FfiSizeSpec::Fixed { dp: 48.0 },
+            },
+            FfiModifierOp::Background {
+                color: FfiColorSpec::Literal {
+                    color: FfiColor {
+                        r: 37,
+                        g: 99,
+                        b: 235,
+                        a: 255,
+                    },
+                },
+            },
+        ],
+        Vec::new(),
+    );
+    submit_btn.accessible_name = "Submit".to_owned();
+    submit_btn.command_id = Some(42);
+    submit_btn.command_event = Some(FfiCallbackEvent::Click);
+
+    v2_node(
+        FfiViewNodeKindV2::View,
+        Some("root"),
+        None,
+        Some(FfiAxRole::Generic),
+        vec![
+            FfiModifierOp::Width {
+                spec: FfiSizeSpec::Fixed { dp: 400.0 },
+            },
+            FfiModifierOp::Height {
+                spec: FfiSizeSpec::Fixed { dp: 300.0 },
+            },
+            FfiModifierOp::Direction {
+                direction: FfiFlexDirection::Column,
+            },
+        ],
+        vec![
+            v2_node(
+                FfiViewNodeKindV2::Text,
+                Some("label"),
+                Some(label_text),
+                Some(FfiAxRole::Text),
+                vec![FfiModifierOp::Height {
+                    spec: FfiSizeSpec::Fixed { dp: 24.0 },
+                }],
+                Vec::new(),
+            ),
+            submit_btn,
+            v2_node(
+                FfiViewNodeKindV2::View,
+                Some("row"),
+                None,
+                Some(FfiAxRole::Generic),
+                vec![FfiModifierOp::Height {
+                    spec: FfiSizeSpec::Fixed { dp: 40.0 },
+                }],
+                vec![v2_node(
+                    FfiViewNodeKindV2::Text,
+                    Some("footer"),
+                    Some("Footer"),
+                    Some(FfiAxRole::Text),
+                    vec![FfiModifierOp::Height {
+                        spec: FfiSizeSpec::Fixed { dp: 20.0 },
+                    }],
+                    Vec::new(),
+                )],
+            ),
+        ],
+    )
+}
+
+#[test]
+fn uniffi_sync_tree_preserves_node_identity() {
+    let session = FormaSession::new(400, 300, FfiPlatform::MacOs).unwrap();
+    let handler = Arc::new(RecordingActionHandler::default());
+    let commands = Arc::clone(&handler.commands);
+    session.set_action_handler(Some(handler)).unwrap();
+
+    let report1 = session.sync_tree(five_node_keyed_tree("Hello")).unwrap();
+    assert_eq!(report1.created, 5);
+    assert_eq!(report1.updated, 0);
+    assert_eq!(report1.moved, 0);
+    assert_eq!(report1.removed, 0);
+    let _ = session.tick().unwrap();
+
+    // Hit-test the button & footer sibling before update.
+    let btn_id_before = session.hit_test(80.0, 48.0).unwrap().expect("button hit");
+    let footer_id_before = session.hit_test(20.0, 82.0).unwrap().expect("footer hit");
+
+    // Change only 1 text label.
+    let report2 = session.sync_tree(five_node_keyed_tree("World")).unwrap();
+    assert_eq!(report2.root_node_id, report1.root_node_id);
+    assert_eq!(report2.created, 0);
+    assert_eq!(report2.updated, 1);
+    assert_eq!(report2.moved, 0);
+    assert_eq!(report2.removed, 0);
+    let _ = session.tick().unwrap();
+
+    let btn_id_after = session.hit_test(80.0, 48.0).unwrap().expect("button hit");
+    let footer_id_after = session.hit_test(20.0, 82.0).unwrap().expect("footer hit");
+    assert_eq!(btn_id_before, btn_id_after);
+    assert_eq!(footer_id_before, footer_id_after);
+
+    // Clicking the button fires FfiActionHandler::on_command(42) and consumes event.
+    session
+        .dispatch_pointer(FfiPointerPhase::Down, 80.0, 48.0)
+        .unwrap();
+    session
+        .dispatch_pointer(FfiPointerPhase::Up, 80.0, 48.0)
+        .unwrap();
+    let _ = session.tick().unwrap();
+    assert_eq!(*commands.lock().unwrap(), vec![42]);
+
+    let drained = session.drain_events_v2().unwrap();
+    let parsed = decode_events_v2(&drained).unwrap();
+    assert!(
+        parsed.is_empty(),
+        "pushed events must not be double-delivered by drain_events_v2"
+    );
+
+    // Verify FfiResolvedTokensV2 exposes all 13 roles + 3 radii.
+    let tokens_v2 = session.resolve_tokens_v2().unwrap();
+    assert_eq!(tokens_v2.success.a, 255);
+    assert_eq!(tokens_v2.warning.a, 255);
+    assert_eq!(tokens_v2.info.a, 255);
+    assert!(tokens_v2.corner_radius_md >= tokens_v2.corner_radius_sm);
+}
+
+#[test]
+fn uniffi_sync_tree_keyed_reorder_and_duplicate_key_fallback() {
+    let session = FormaSession::new(300, 300, FfiPlatform::MacOs).unwrap();
+    let make_item = |key: &str, text: &str| {
+        v2_node(
+            FfiViewNodeKindV2::Text,
+            Some(key),
+            Some(text),
+            Some(FfiAxRole::Text),
+            vec![
+                FfiModifierOp::Width {
+                    spec: FfiSizeSpec::Fixed { dp: 200.0 },
+                },
+                FfiModifierOp::Height {
+                    spec: FfiSizeSpec::Fixed { dp: 40.0 },
+                },
+            ],
+            Vec::new(),
+        )
+    };
+    let make_root = |children: Vec<forma_uniffi::FfiViewNodeV2>| {
+        v2_node(
+            FfiViewNodeKindV2::View,
+            Some("root"),
+            None,
+            Some(FfiAxRole::Generic),
+            vec![
+                FfiModifierOp::Width {
+                    spec: FfiSizeSpec::Fixed { dp: 300.0 },
+                },
+                FfiModifierOp::Height {
+                    spec: FfiSizeSpec::Fixed { dp: 300.0 },
+                },
+                FfiModifierOp::Direction {
+                    direction: FfiFlexDirection::Column,
+                },
+            ],
+            children,
+        )
+    };
+
+    let _ = session
+        .sync_tree(make_root(vec![
+            make_item("a", "A"),
+            make_item("b", "B"),
+            make_item("c", "C"),
+        ]))
+        .unwrap();
+    let _ = session.tick().unwrap();
+    let id_a_before = session.hit_test(50.0, 20.0).unwrap().unwrap();
+    let id_b_before = session.hit_test(50.0, 60.0).unwrap().unwrap();
+    let id_c_before = session.hit_test(50.0, 100.0).unwrap().unwrap();
+
+    // Reorder [a, b, c] -> [c, a, b].
+    let reordered = session
+        .sync_tree(make_root(vec![
+            make_item("c", "C"),
+            make_item("a", "A"),
+            make_item("b", "B"),
+        ]))
+        .unwrap();
+    assert!(reordered.moved > 0, "expected moved > 0, got {reordered:?}");
+    assert_eq!(reordered.created, 0);
+    assert_eq!(reordered.removed, 0);
+    let _ = session.tick().unwrap();
+
+    assert_eq!(session.hit_test(50.0, 20.0).unwrap().unwrap(), id_c_before);
+    assert_eq!(session.hit_test(50.0, 60.0).unwrap().unwrap(), id_a_before);
+    assert_eq!(session.hit_test(50.0, 100.0).unwrap().unwrap(), id_b_before);
+
+    // Duplicate keys fall back cleanly to positional diff without error.
+    let dup = session
+        .sync_tree(make_root(vec![
+            make_item("dup", "First"),
+            make_item("dup", "Second"),
+            make_item("unique", "Third"),
+        ]))
+        .unwrap();
+    assert_eq!(dup.created, 0);
+    assert_eq!(dup.removed, 0);
+}
+
+#[test]
+fn uniffi_sync_tree_rejects_bad_ax_bits_and_nameless_button() {
+    let session = FormaSession::new(400, 300, FfiPlatform::MacOs).unwrap();
+    let r1 = session.sync_tree(five_node_keyed_tree("Valid")).unwrap();
+    let _ = session.tick().unwrap();
+
+    // Bad AxStates reserved bit (1 << 14).
+    let mut bad_bits_tree = five_node_keyed_tree("BadBits");
+    bad_bits_tree.ax_states = 1 << 14;
+    assert!(session.sync_tree(bad_bits_tree).is_err());
+
+    // Nameless interactive button.
+    let mut nameless_btn_tree = five_node_keyed_tree("Nameless");
+    nameless_btn_tree.children[1].accessible_name = String::new();
+    assert!(session.sync_tree(nameless_btn_tree).is_err());
+
+    // Previous tree remains intact after rejected calls.
+    let ax_json = session.export_ax_tree_json().unwrap();
+    assert!(
+        ax_json.contains("\"Submit\""),
+        "previous tree lost: {ax_json}"
+    );
+    let btn_id = session
+        .hit_test(80.0, 48.0)
+        .unwrap()
+        .expect("button still alive");
+    assert_ne!(btn_id, r1.root_node_id);
+
+    // set_action_handler(None) buffers events into drain_events_v2 cleanly.
+    let handler = Arc::new(RecordingActionHandler::default());
+    let commands = Arc::clone(&handler.commands);
+    session.set_action_handler(Some(handler)).unwrap();
+    session.set_action_handler(None).unwrap();
+
+    session
+        .dispatch_pointer(FfiPointerPhase::Down, 80.0, 48.0)
+        .unwrap();
+    session
+        .dispatch_pointer(FfiPointerPhase::Up, 80.0, 48.0)
+        .unwrap();
+    let _ = session.tick().unwrap();
+    assert!(commands.lock().unwrap().is_empty());
+
+    let bytes = session.drain_events_v2().unwrap();
+    let events = decode_events_v2(&bytes).unwrap();
+    assert_eq!(
+        events,
+        vec![UiEventV2::Command(forma_kernel::CommandId(42))]
+    );
 }

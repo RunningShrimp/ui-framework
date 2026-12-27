@@ -88,7 +88,7 @@ fun main() {
         val ax = session.exportAxTreeJson()
         session.dispatchPointer(FfiPointerPhase.DOWN, 40f, 40f)
         session.dispatchPointer(FfiPointerPhase.UP, 40f, 40f)
-        val batchRoot = session.applyCommandBatch(byteArrayOf())
+        val batchRoot = session.applyFuicV2(byteArrayOf())
         val themeId = session.loadDtcgThemeJson("{}")
         println("version=$version ratio=$ratio layouts=${layouts.size} frame=${report.frameIndex} png=${png.size} ax=${ax.length} batch=$batchRoot theme=$themeId")
     } catch (err: FormaFfiError) {

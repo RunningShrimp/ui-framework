@@ -56,7 +56,7 @@ def default_style(**overrides) -> fu.FfiLayoutStyle:
 
 def main() -> None:
     version = fu.forma_uniffi_version()
-    assert "+fuic-v1" in version, f"unexpected version: {version}"
+    assert "+fuic-v2" in version, f"unexpected version: {version}"
 
     ratio = fu.contrast_ratio(
         fu.FfiColor(r=0, g=0, b=0, a=255),

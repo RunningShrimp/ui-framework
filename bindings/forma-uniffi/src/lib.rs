@@ -13,12 +13,16 @@ pub mod types;
 
 pub use error::FormaFfiError;
 pub use layout::{ForeignTextMeasurer, FormaLayoutEngine};
-pub use session::{FfiActionListener, FormaSession};
+pub use session::{FfiActionHandler, FfiActionListener, FormaSession};
 pub use types::{
-    FfiAlign, FfiColor, FfiDisplay, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiFrameReport,
-    FfiJustify, FfiLayoutBox, FfiLayoutStyle, FfiNodeLayout, FfiOverflow, FfiPixelBuffer,
-    FfiPlatform, FfiPoint, FfiPointerPhase, FfiRect, FfiResolvedTokens, FfiSize, FfiThemeMode,
-    FfiViewNode, FfiViewNodeKind,
+    FfiActionIntent, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiClipShape, FfiColor, FfiColorRole,
+    FfiColorSpec, FfiCursorKind, FfiDisplay, FfiDragPhase, FfiEdgeInsets, FfiFlexDirection,
+    FfiFlexWrap, FfiFrameReport, FfiGestureAxis, FfiJustify, FfiKey, FfiLayoutBox, FfiLayoutStyle,
+    FfiLiveRegion, FfiModifierOp, FfiNodeLayout, FfiOverflow, FfiOverlayKind, FfiPixelBuffer,
+    FfiPlatform, FfiPoint, FfiPointerPhase, FfiRadiusSpec, FfiRect, FfiResolvedTokens,
+    FfiResolvedTokensV2, FfiRiskTier, FfiScrollAxis, FfiSize, FfiSizeSpec, FfiSurfaceRole,
+    FfiThemeMode, FfiTreeDiffReport, FfiViewNode, FfiViewNodeKind, FfiViewNodeKindV2,
+    FfiViewNodeV2, FfiVisualState,
 };
 
 uniffi::setup_scaffolding!();
@@ -26,7 +30,7 @@ uniffi::setup_scaffolding!();
 /// Return the `forma-uniffi` crate version and `FUIC` protocol version.
 #[uniffi::export]
 pub fn forma_uniffi_version() -> String {
-    format!("{}+fuic-v1", env!("CARGO_PKG_VERSION"))
+    format!("{}+fuic-v2", env!("CARGO_PKG_VERSION"))
 }
 
 /// Compute the WCAG contrast ratio between two straight RGBA8 colors.

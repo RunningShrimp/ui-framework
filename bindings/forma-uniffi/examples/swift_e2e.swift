@@ -52,7 +52,7 @@ func check(_ cond: Bool, _ message: String) {
 
 do {
     let version = formaUniffiVersion()
-    check(version.contains("+fuic-v1"), "unexpected version: \(version)")
+    check(version.contains("+fuic-v2"), "unexpected version: \(version)")
 
     let ratio = contrastRatio(
         fg: FfiColor(r: 0, g: 0, b: 0, a: 255),
