@@ -2297,7 +2297,7 @@ mod tests {
         let children = state.engine.tree().children(control).unwrap();
         assert_eq!(children.len(), 2);
         let (marker, label) = (children[0], children[1]);
-        let style = state.engine.styles().get(&marker).unwrap();
+        let style = state.engine.styles().get(marker).unwrap();
         assert_eq!(
             style.size.width,
             Dimension::length(forma_design::SELECTION_MARKER_PX)

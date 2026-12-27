@@ -1210,7 +1210,7 @@ mod tests {
                 .width(200.0),
         );
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
-        let style = engine.styles().get(&mounted.root).unwrap();
+        let style = engine.styles().get(mounted.root).unwrap();
         assert_eq!(style.flex_direction, FlexDirection::Row);
         assert_eq!(style.padding.left, LengthPercentage::length(10.0));
         assert_eq!(style.gap.width, LengthPercentage::length(6.0));
@@ -1432,7 +1432,7 @@ mod tests {
             &View::Element(Element::row(16.0)),
         )
         .unwrap();
-        let style = engine.styles().get(&mounted.root).unwrap();
+        let style = engine.styles().get(mounted.root).unwrap();
         assert_eq!(style.flex_direction, FlexDirection::Row);
         assert_eq!(style.gap.width, LengthPercentage::length(16.0));
         assert_eq!(engine.color(mounted.root), None, "未设底色应清除旧色");
@@ -1520,13 +1520,13 @@ mod tests {
                 .push(Text::new("二")),
         );
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
-        let style = engine.styles().get(&mounted.root).unwrap();
+        let style = engine.styles().get(mounted.root).unwrap();
         assert_eq!(style.overflow.y, Overflow::Hidden, "容器裁剪溢出");
         assert_eq!(style.size.height, Dimension::length(100.0));
         let children = engine.tree().children(mounted.root).unwrap();
         assert_eq!(children.len(), 2);
         for child in children {
-            let child_style = engine.styles().get(&child).unwrap();
+            let child_style = engine.styles().get(child).unwrap();
             assert_eq!(child_style.flex_shrink, 0.0, "内容子项不压缩");
         }
         assert_eq!(mounted.semantics[0].role, Role::Generic);
@@ -1724,10 +1724,10 @@ mod tests {
         );
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         let nodes = engine.tree().children(mounted.root).unwrap();
-        let input = engine.styles().get(&nodes[0]).unwrap();
+        let input = engine.styles().get(nodes[0]).unwrap();
         assert_eq!(input.align_items, Some(AlignItems::Center));
         assert_eq!(input.justify_content, None);
-        let button = engine.styles().get(&nodes[1]).unwrap();
+        let button = engine.styles().get(nodes[1]).unwrap();
         assert_eq!(button.align_items, Some(AlignItems::Center));
         assert_eq!(button.justify_content, Some(JustifyContent::Center));
     }

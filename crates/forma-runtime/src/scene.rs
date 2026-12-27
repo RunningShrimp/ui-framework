@@ -89,7 +89,7 @@ impl SceneGraph {
         collected: &[NodeId],
     ) -> Result<(), FormaError> {
         for node in collected {
-            self.styles.remove(node);
+            self.styles.remove(*node);
             self.leaf_texts.remove(node);
             self.action_intents.remove(node);
             self.dirty_layout_nodes.remove(node);
@@ -114,8 +114,13 @@ impl SceneGraph {
         mutate: impl FnOnce(&mut Style),
     ) -> Result<(), FormaError> {
         self.tree.flags(node)?;
-        let entry = self.styles.entry(node).or_default();
-        mutate(entry);
+        if let Some(entry) = self.styles.get_mut(node) {
+            mutate(entry);
+        } else {
+            let mut style = Style::default();
+            mutate(&mut style);
+            self.styles.insert(node, style);
+        }
         self.mark_layout_node_dirty(node);
         Ok(())
     }

@@ -639,7 +639,7 @@ impl UiCommandExecutor {
             || patch.ensure_flex.is_some();
 
         if has_style {
-            let mut style = engine.styles().get(&node).cloned().unwrap_or_default();
+            let mut style = engine.styles().get(node).cloned().unwrap_or_default();
             if patch.ensure_flex == Some(true) {
                 style.display = Display::Flex;
             }

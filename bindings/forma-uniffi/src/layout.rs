@@ -168,11 +168,10 @@ impl LayoutEngineInner {
             });
         }
         let viewport = Size { width, height };
-        let style_table: StyleTable = self
-            .styles
-            .iter()
-            .map(|(&id, s)| (id, s.to_taffy_style()))
-            .collect();
+        let mut style_table = StyleTable::new();
+        for (&id, s) in &self.styles {
+            style_table.insert(id, s.to_taffy_style());
+        }
         if let Some(measurer) = self.foreign_measurer.clone() {
             let mut bridge = ForeignBridge {
                 measurer: measurer.as_ref(),

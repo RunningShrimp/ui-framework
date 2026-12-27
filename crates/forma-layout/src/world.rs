@@ -6,10 +6,10 @@
 
 use crate::cache::LayoutCacheTable;
 use crate::leaf::LeafTextBridge;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
-use forma_kernel::{FormaError, NodeArena, NodeId};
+use forma_kernel::{FormaError, NodeArena, NodeId, NodeTable};
 use taffy::{
     AvailableSpace, CacheTree, CoreStyle, Display, Layout, LayoutBlockContainer,
     LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
@@ -19,7 +19,7 @@ use taffy::{
 };
 
 /// 每节点布局风格表:内核 `NodeId` → Taffy `Style`。
-pub type StyleTable = BTreeMap<NodeId, Style>;
+pub type StyleTable = NodeTable<Style>;
 
 /// 内核 `NodeId{index,generation}` → Taffy `NodeId(u64)`。
 fn pack(id: NodeId) -> TaffyNodeId {
@@ -60,7 +60,7 @@ impl LayoutWorld<'_, '_> {
 
     fn style_ref(&self, id: NodeId) -> &Style {
         // 树中节点缺风格 = 调用方契约缺口;回退默认风格引用,零克隆。
-        self.styles.get(&id).unwrap_or(&self.default_style)
+        self.styles.get(id).unwrap_or(&self.default_style)
     }
 
     fn child_id_at(&self, parent: NodeId, index: usize) -> Option<NodeId> {
@@ -150,7 +150,7 @@ impl LayoutPartialTree for LayoutWorld<'_, '_> {
             }
             // 叶子:桥有文本载荷则文本驱动测量(L-M3);否则样式驱动(空测量,L-M1 路径)。
             if world.tree.child_count(kernel_id).unwrap_or(0) == 0 {
-                let style = world.styles.get(&kernel_id).unwrap_or(&world.default_style);
+                let style = world.styles.get(kernel_id).unwrap_or(&world.default_style);
                 let query = world
                     .leaf_bridge
                     .as_deref_mut()

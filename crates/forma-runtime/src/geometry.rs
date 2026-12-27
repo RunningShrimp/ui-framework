@@ -124,7 +124,7 @@ impl GeometryIndex {
 
             // 双轴溢出裁剪:任一轴非 Visible 即把子树裁剪到自身世界包围盒内。
             let mut child_clip = clip;
-            if let Some(style) = styles.get(&node) {
+            if let Some(style) = styles.get(node) {
                 if style.display == Display::None {
                     continue;
                 }

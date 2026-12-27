@@ -16,11 +16,13 @@ extern crate alloc;
 
 pub mod cache;
 pub mod clamp;
+pub mod custom;
 pub mod leaf;
 pub mod world;
 
 pub use cache::LayoutCacheTable;
 pub use clamp::{ContentClamp, content_clamp};
+pub use custom::{ChildPlacement, CustomLayout, sanitize_size};
 pub use leaf::{LeafSpan, LeafText, LeafTextBridge};
 pub use world::{StyleTable, run_layout, run_layout_with_text};
 // re-export 视口尺寸类型:总编层(forma-engine)不直依 taffy,经本 crate 取类型。

@@ -766,7 +766,7 @@ impl FrameEngine {
     /// 查询单节点布局样式的 owned 副本。
     #[must_use]
     pub fn style(&self, node: NodeId) -> Option<Style> {
-        self.scene.styles.get(&node).cloned()
+        self.scene.styles.get(node).cloned()
     }
 
     /// 只读访问布局缓存表。
@@ -1125,7 +1125,7 @@ impl FrameEngine {
 
     /// 移除节点布局样式。
     pub fn remove_style(&mut self, node: NodeId) {
-        if self.scene.styles.remove(&node).is_some() {
+        if self.scene.styles.remove(node).is_some() {
             self.scene.mark_layout_node_dirty(node);
         }
     }
@@ -1730,7 +1730,7 @@ impl FrameEngine {
             if self
                 .scene
                 .styles
-                .get(&node)
+                .get(node)
                 .is_some_and(|s| s.overflow.y != Overflow::Visible)
             {
                 let max = self.max_scroll(node);
@@ -1782,7 +1782,7 @@ impl FrameEngine {
             if self
                 .scene
                 .styles
-                .get(&node)
+                .get(node)
                 .is_some_and(|s| s.overflow.y == Overflow::Hidden)
             {
                 let max = self.max_scroll(node);
@@ -1985,7 +1985,7 @@ impl FrameEngine {
             if self
                 .scene
                 .styles
-                .get(&node)
+                .get(node)
                 .is_some_and(|style| !style.size.height.is_auto())
             {
                 continue;
