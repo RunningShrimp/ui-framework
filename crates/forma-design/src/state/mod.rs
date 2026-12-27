@@ -24,7 +24,7 @@ pub use core::{
     SelectionControlState, SliderState, StateChange, TabsState, TextFieldState,
     TransientFeedbackState, selection_label_rgba, selection_marker_rgba,
 };
-pub use form::{FieldRule, FieldState, FormState};
+pub use form::{FieldState, FieldValidation, FormState};
 pub use inputs::{ComboboxState, DateRangeState, NumberInputState, RangeSliderState};
 pub use overlays::{MenuState, ToastEntry, ToastQueueState};
 pub use router::{RouteEntry, RouterState};

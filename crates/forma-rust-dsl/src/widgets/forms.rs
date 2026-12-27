@@ -43,6 +43,8 @@ pub struct FormField {
     pub field_key: Option<String>,
     /// 是否必填(设置 `AxStates::REQUIRED`)。
     pub required: bool,
+    /// 是否处于异步校验在途状态(设置 `AxStates::BUSY`)。
+    pub busy: bool,
     /// 可选帮助说明文本。
     pub helper: Option<String>,
     /// 可选错误消息(设置 `AxStates::INVALID`,使用 `ColorRole::Danger`)。
@@ -59,6 +61,7 @@ impl FormField {
             label: label.into(),
             field_key: None,
             required: false,
+            busy: false,
             helper: None,
             error: None,
             child: Box::new(child.into()),
@@ -74,6 +77,12 @@ impl FormField {
     #[must_use]
     pub fn required(mut self, required: bool) -> Self {
         self.required = required;
+        self
+    }
+    /// 设置异步校验忙标记(`AxStates::BUSY`)。
+    #[must_use]
+    pub fn busy(mut self, busy: bool) -> Self {
+        self.busy = busy;
         self
     }
     /// 设置帮助说明文本。
@@ -95,6 +104,9 @@ impl FormField {
         if self.required {
             states = states.union(AxStates::REQUIRED);
         }
+        if self.busy {
+            states = states.union(AxStates::BUSY);
+        }
         if self.error.is_some() {
             states = states.union(AxStates::INVALID);
         }
@@ -106,7 +118,7 @@ impl FormField {
         let help_key = format!("{base_key}:helper");
 
         let mut child_view = (*self.child).clone();
-        if self.error.is_some() || self.helper.is_some() {
+        if self.error.is_some() || self.helper.is_some() || !states.is_empty() {
             let mut el = match child_view {
                 View::Element(el) => el,
                 View::Input(inp) => inp.to_element(),
@@ -118,9 +130,14 @@ impl FormField {
                     return self.build_field_root(states, child_view, &err_key, &help_key);
                 }
             };
+            if !states.is_empty() {
+                let merged = el.states.union(states);
+                el = el.states(merged);
+            }
             if self.error.is_some() {
                 el = el.ax_relation(AxRelation::ErrorMessage, &err_key);
-            } else if self.helper.is_some() {
+            }
+            if self.helper.is_some() {
                 el = el.ax_relation(AxRelation::DescribedBy, &help_key);
             }
             child_view = View::Element(el);
@@ -147,17 +164,18 @@ impl FormField {
             .states(states)
             .push(label_row)
             .push(child_view);
-        if let Some(ref err) = self.error {
+        if let Some(ref help) = self.helper {
             field = field.push(
-                Element::new(Role::Generic, err.clone())
-                    .key(err_key)
-                    .push(Text::caption(err.clone()).color_role(ColorRole::Danger)),
-            );
-        } else if let Some(ref help) = self.helper {
-            field = field.push(
-                Element::new(Role::Generic, help.clone())
+                Element::new(Role::Text, help.clone())
                     .key(help_key)
                     .push(Text::caption(help.clone()).color_role(ColorRole::TextMuted)),
+            );
+        }
+        if let Some(ref err) = self.error {
+            field = field.push(
+                Element::new(Role::Text, err.clone())
+                    .key(err_key)
+                    .push(Text::caption(err.clone()).color_role(ColorRole::Danger)),
             );
         }
         field

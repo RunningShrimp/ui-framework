@@ -1339,3 +1339,347 @@ fn markdown_inline_spans_preserved() {
         vec![("Forma".to_owned(), "https://forma.ui".to_owned())]
     );
 }
+
+#[test]
+fn auto_form_renders_all_13_field_kinds_with_keyed_ax_links() {
+    use forma_design::{
+        BoolWidgetStyle, FieldKind, FieldSchema, FormSchema, FormValue, SelectOption, SyncRule,
+        TextFormat,
+    };
+    use forma_kernel::{ActionIntent, AxRelation};
+    use forma_rust_dsl::{AutoForm, FormController, ViewContext};
+    use std::collections::BTreeMap;
+
+    let nested_schema = FormSchema {
+        id: "address".into(),
+        title: Some("Address".into()),
+        fields: vec![FieldSchema::text("city", "City")],
+        cross_rules: vec![],
+        submit_intent: ActionIntent::Primary,
+        submit_label: "Save".into(),
+        require_confirm_phrase: None,
+    };
+
+    let mut dr_obj = BTreeMap::new();
+    dr_obj.insert("start".into(), FormValue::Text("2026-12-01".into()));
+    dr_obj.insert("end".into(), FormValue::Text("2026-12-10".into()));
+
+    let mut range_obj = BTreeMap::new();
+    range_obj.insert("low".into(), FormValue::Float(20.0));
+    range_obj.insert("high".into(), FormValue::Float(80.0));
+
+    let schema = FormSchema {
+        id: "all_13".into(),
+        title: Some("All 13 Fields".into()),
+        fields: vec![
+            FieldSchema::text("text", "Full Name"),
+            FieldSchema {
+                path: "email".into(),
+                label: "Email".into(),
+                helper: Some("We send receipts here".into()),
+                kind: FieldKind::Email,
+                default_value: FormValue::Text(String::new()),
+                rules: vec![SyncRule::Required, SyncRule::Format(TextFormat::Email)],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "count".into(),
+                label: "Count".into(),
+                helper: None,
+                kind: FieldKind::Number {
+                    min: Some(0.0),
+                    max: Some(100.0),
+                    step: 1.0,
+                    precision: 0,
+                    prefix: Some("$".into()),
+                    suffix: None,
+                },
+                default_value: FormValue::Float(10.0),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "price_range".into(),
+                label: "Price Range".into(),
+                helper: None,
+                kind: FieldKind::Range {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                    min_gap: 10.0,
+                },
+                default_value: FormValue::Object(range_obj),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "subscribe".into(),
+                label: "Subscribe".into(),
+                helper: None,
+                kind: FieldKind::Bool {
+                    style: BoolWidgetStyle::Switch,
+                },
+                default_value: FormValue::Bool(true),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "country".into(),
+                label: "Country".into(),
+                helper: None,
+                kind: FieldKind::Select {
+                    options: vec![
+                        SelectOption {
+                            value: "us".into(),
+                            label: "United States".into(),
+                            disabled: false,
+                        },
+                        SelectOption {
+                            value: "jp".into(),
+                            label: "Japan".into(),
+                            disabled: false,
+                        },
+                    ],
+                    searchable: true,
+                },
+                default_value: FormValue::Text("us".into()),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "dates".into(),
+                label: "Travel Dates".into(),
+                helper: None,
+                kind: FieldKind::DateRange,
+                default_value: FormValue::Object(dr_obj),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "otp".into(),
+                label: "OTP".into(),
+                helper: None,
+                kind: FieldKind::Otp { digits: 6 },
+                default_value: FormValue::Text("1234".into()),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "rating".into(),
+                label: "Rating".into(),
+                helper: None,
+                kind: FieldKind::Rating { max: 5 },
+                default_value: FormValue::Int(4),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "tags".into(),
+                label: "Tags".into(),
+                helper: None,
+                kind: FieldKind::Tags {
+                    placeholder: Some("Add tag".into()),
+                },
+                default_value: FormValue::List(vec![FormValue::Text("rust".into())]),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "files".into(),
+                label: "Attachments".into(),
+                helper: None,
+                kind: FieldKind::Files {
+                    accept: vec!["image/png".into()],
+                    max_bytes: Some(1_048_576),
+                    multiple: true,
+                },
+                default_value: FormValue::List(vec![FormValue::Text("spec.png".into())]),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "address".into(),
+                label: "Address".into(),
+                helper: None,
+                kind: FieldKind::Nested(nested_schema),
+                default_value: FormValue::Object(BTreeMap::new()),
+                rules: vec![],
+                async_check_id: None,
+            },
+            FieldSchema {
+                path: "members".into(),
+                label: "Members".into(),
+                helper: None,
+                kind: FieldKind::Array {
+                    item: Box::new(FieldSchema::text("member", "Member")),
+                    min_items: Some(1),
+                    max_items: Some(3),
+                },
+                default_value: FormValue::List(vec![FormValue::Text("Alice".into())]),
+                rules: vec![],
+                async_check_id: None,
+            },
+        ],
+        cross_rules: vec![],
+        submit_intent: ActionIntent::Primary,
+        submit_label: "Submit All".into(),
+        require_confirm_phrase: None,
+    };
+
+    let graph = ReactiveGraph::new();
+    let cx = ViewContext::new(graph);
+    let controller = FormController::new(&cx, schema).unwrap();
+    controller
+        .set_value("email", FormValue::Text("invalid".into()), None)
+        .unwrap();
+
+    let form_ctrl = controller.clone();
+    let app = MountedApp::mount(test_engine(), cx, move || {
+        Ok(AutoForm::new(form_ctrl.clone()).into())
+    })
+    .unwrap();
+
+    // Every interactive node must carry a non-empty AccessibleName (EI-08).
+    for sem in &app.mounted().semantics {
+        if sem.role.is_interactive() {
+            assert!(
+                !sem.name.trim().is_empty(),
+                "interactive node {:?} must have non-empty accessible name",
+                sem.role
+            );
+        }
+    }
+
+    let email_input = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::TextInput && s.name == "Email")
+        .expect("email TextInput");
+    assert!(email_input.states.intersects(AxStates::REQUIRED));
+    assert!(email_input.states.intersects(AxStates::INVALID));
+
+    let err_node = app
+        .engine()
+        .ax_relation(email_input.node, AxRelation::ErrorMessage)
+        .expect("ErrorMessage relation");
+    let help_node = app
+        .engine()
+        .ax_relation(email_input.node, AxRelation::DescribedBy)
+        .expect("DescribedBy relation");
+
+    let err_sem = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.node == err_node)
+        .expect("error semantics");
+    let help_sem = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.node == help_node)
+        .expect("helper semantics");
+
+    assert_eq!(err_sem.role, Role::Text);
+    assert_eq!(help_sem.role, Role::Text);
+    assert_eq!(help_sem.name, "We send receipts here");
+    assert_eq!(
+        app.mounted().key_of_node(err_node),
+        Some("field:email:error")
+    );
+    assert_eq!(
+        app.mounted().key_of_node(help_node),
+        Some("field:email:helper")
+    );
+}
+
+#[test]
+fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
+    use forma_design::{
+        ContrastMode, DefaultPack, FieldSchema, FormSchema, FormValue, HighContrastPack, SyncRule,
+        tokens_to_resolved,
+    };
+    use forma_kernel::{ActionIntent, EnvironmentSignal};
+    use forma_rust_dsl::{AutoForm, FormController, ViewContext};
+
+    let schema = FormSchema {
+        id: "wipe_db".into(),
+        title: Some("Wipe Database".into()),
+        fields: vec![FieldSchema {
+            path: "reason".into(),
+            label: "Reason".into(),
+            helper: Some("Explain why".into()),
+            kind: forma_design::FieldKind::Text {
+                multiline: false,
+                secret: false,
+                placeholder: None,
+            },
+            default_value: FormValue::Text("cleanup".into()),
+            rules: vec![SyncRule::Required],
+            async_check_id: None,
+        }],
+        cross_rules: vec![],
+        submit_intent: ActionIntent::Destructive,
+        submit_label: "Wipe".into(),
+        require_confirm_phrase: Some("WIPE".into()),
+    };
+
+    let mut engine = test_engine();
+    engine
+        .apply_environment_signal(EnvironmentSignal::ContrastModeChanged(
+            ContrastMode::ForcedColors,
+        ))
+        .unwrap();
+    let hc_tokens = tokens_to_resolved(&HighContrastPack.tokens());
+    let default_tokens = tokens_to_resolved(&DefaultPack.tokens());
+    engine.set_resolved_tokens(hc_tokens);
+
+    let graph = ReactiveGraph::new();
+    let cx = ViewContext::new(graph);
+    let controller = FormController::new(&cx, schema).unwrap();
+    let form_ctrl = controller.clone();
+    let mut app = MountedApp::mount(engine, cx, move || {
+        Ok(AutoForm::new(form_ctrl.clone()).into())
+    })
+    .unwrap();
+
+    // Focus the destructive submit button and press Enter -> blocked by kernel (EI-07).
+    let submit_node = app
+        .mounted()
+        .semantics
+        .iter()
+        .find(|s| s.role == Role::Button && s.name == "Wipe")
+        .expect("destructive Wipe submit button")
+        .node;
+    app.engine_mut().set_focus(Some(submit_node)).unwrap();
+    let report = app.tick(&[key_input(Key::Enter)]).unwrap();
+    assert_eq!(report.blocked_actions, 1);
+
+    // Under ForcedColors with HighContrast tokens, rendered scene must not leak DefaultPack Accent/Danger fills.
+    let frame = app.engine().record_scene(app.root()).unwrap();
+    let default_accent = default_tokens.get(ColorRole::Accent);
+    let default_danger = default_tokens.get(ColorRole::Danger);
+    let hc_accent = hc_tokens.get(ColorRole::Accent);
+    let hc_danger = hc_tokens.get(ColorRole::Danger);
+    for item in &frame.items {
+        if let SceneItem::RoundedRect {
+            fill: Paint::Solid(rgba),
+            ..
+        } = item
+        {
+            if default_accent != hc_accent {
+                assert_ne!(
+                    *rgba, default_accent,
+                    "DefaultPack Accent color leaked under ForcedColors"
+                );
+            }
+            if default_danger != hc_danger {
+                assert_ne!(
+                    *rgba, default_danger,
+                    "DefaultPack Danger color leaked under ForcedColors"
+                );
+            }
+        }
+    }
+}

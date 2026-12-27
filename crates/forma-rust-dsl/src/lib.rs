@@ -11,6 +11,7 @@
 
 pub mod app;
 pub mod context;
+pub mod form;
 pub mod mount;
 pub mod primitives;
 pub mod view;
@@ -18,6 +19,7 @@ pub mod widgets;
 
 pub use app::{MountedApp, TestApp};
 pub use context::{AgentActionMeta, Binding, MemoHandle, SignalHandle, ViewContext};
+pub use form::{AsyncFieldValidator, FieldBinding, FormController, FormMeta};
 pub use forma_runtime::{
     CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, DiagnosticRange, DiagnosticSeverity,
     Insets, Modifier, ModifierOp, RadiusSpec, SizeSpec, SyntaxTheme, ViewModifier,
@@ -37,20 +39,20 @@ pub use view::{
     checkbox, column, input, radio, row, scroll, stack, text, title,
 };
 pub use widgets::{
-    Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart,
-    BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView, Card,
-    Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette, CompoundWidget,
-    ConfirmPopover, ContainerQueryBox, ContextMenu, Controllable, DataTable, DatePicker, Divider,
-    DockTab, DockTabs, DonutChart, DonutSegment, Drawer, DrawerSide, EmptyState,
-    FileUploadDropzone, FilterBar, FloatingActionButton, FormField, Gauge, Icon,
-    InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile, LogEntry, LogLevel, LogViewer,
-    MarkdownBlock, MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader, NumberInput,
-    OtpInput, Pagination, PaintHook, ParsedInline, PartOverride, Popover, PortalSpec, ProgressBar,
-    PullToRefresh, RangeSlider, Rating, RealtimeSparkline, ResponsiveGrid, SearchInput, SeekBar,
-    SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider, Slot,
-    Sparkline, SplitPane, StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs,
-    TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView,
-    parse_inline_markdown, parse_markdown_blocks,
+    Accordion, AdaptiveShell, AlertBanner, AutoForm, Avatar, AvatarGroup, Badge, BadgeTone,
+    BarChart, BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent,
+    CalendarView, Card, Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem,
+    CommandPalette, CompoundWidget, ConfirmPopover, ContainerQueryBox, ContextMenu, Controllable,
+    DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment, Drawer,
+    DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField, Gauge,
+    Icon, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile, LogEntry, LogLevel,
+    LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader,
+    NumberInput, OtpInput, Pagination, PaintHook, ParsedInline, PartOverride, Popover, PortalSpec,
+    ProgressBar, PullToRefresh, RangeSlider, Rating, RealtimeSparkline, ResponsiveGrid,
+    SearchInput, SeekBar, SegmentedControl, Select, SheetDetent, ShortcutRecorder, Skeleton,
+    SkeletonShape, Slider, Slot, Sparkline, SplitPane, StatusBar, StatusDot, Stepper,
+    SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar, ToolBarItem, Tooltip,
+    TreeNode, TreeView, WaveformView, parse_inline_markdown, parse_markdown_blocks,
 };
 
 /// 常用导入(与 `SPEC-V2-02` `use forma_rust_dsl::prelude::*` 对应)。
@@ -62,31 +64,31 @@ pub mod prelude {
         TransientFeedback,
     };
     pub use super::widgets::{
-        Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BarChart,
-        BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent, CalendarView,
-        Card, Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem, CommandPalette,
-        CompoundWidget, ConfirmPopover, ContainerQueryBox, ContextMenu, Controllable, DataTable,
-        DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment, Drawer, DrawerSide,
-        EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton, FormField, Gauge, Icon,
-        InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile, LogEntry, LogLevel,
-        LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry, ModalDialog, NavigationHeader,
-        NumberInput, OtpInput, Pagination, PaintHook, ParsedInline, PartOverride, Popover,
-        PortalSpec, ProgressBar, PullToRefresh, RangeSlider, Rating, RealtimeSparkline,
-        ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select, SheetDetent,
-        ShortcutRecorder, Skeleton, SkeletonShape, Slider, Slot, Sparkline, SplitPane, StatusBar,
-        StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack, ToolBar,
-        ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView, parse_inline_markdown,
+        Accordion, AdaptiveShell, AlertBanner, AutoForm, Avatar, AvatarGroup, Badge, BadgeTone,
+        BarChart, BottomNavItem, BottomNavigationBar, BottomSheet, Breadcrumb, CalendarEvent,
+        CalendarView, Card, Carousel, Chip, CodeView, ColorPicker, Combobox, CommandItem,
+        CommandPalette, CompoundWidget, ConfirmPopover, ContainerQueryBox, ContextMenu,
+        Controllable, DataTable, DatePicker, Divider, DockTab, DockTabs, DonutChart, DonutSegment,
+        Drawer, DrawerSide, EmptyState, FileUploadDropzone, FilterBar, FloatingActionButton,
+        FormField, Gauge, Icon, InlineEditableText, LevelMeter, LineChart, LineSeries, ListTile,
+        LogEntry, LogLevel, LogViewer, MarkdownBlock, MarkdownView, MenuBar, MenuEntry,
+        ModalDialog, NavigationHeader, NumberInput, OtpInput, Pagination, PaintHook, ParsedInline,
+        PartOverride, Popover, PortalSpec, ProgressBar, PullToRefresh, RangeSlider, Rating,
+        RealtimeSparkline, ResponsiveGrid, SearchInput, SeekBar, SegmentedControl, Select,
+        SheetDetent, ShortcutRecorder, Skeleton, SkeletonShape, Slider, Slot, Sparkline, SplitPane,
+        StatusBar, StatusDot, Stepper, SwipeActionRow, SyntaxLang, Tabs, TagInput, ToastStack,
+        ToolBar, ToolBarItem, Tooltip, TreeNode, TreeView, WaveformView, parse_inline_markdown,
         parse_markdown_blocks,
     };
     pub use super::{
-        ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, Binding, Button,
-        CallbackEvent, CallbackId, Checkbox, ColorSpecV2, CustomPaint, DiagnosticRange,
-        DiagnosticSeverity, Direction, EdgeInsets, Element, GestureCallbackRef, Input, Insets,
-        IntoViews, MemoHandle, Modifier, ModifierExt, ModifierOp, Mounted, OverlaySpec, Radio,
-        RadiusSpec, RichSpan, Semantic, SignalHandle, SizeSpec, SyntaxTheme, Text, TextKind, View,
-        ViewContext, ViewModifier, active_drag_for_action, bind, button, caption, checkbox, column,
-        input, mount, radio, row, scroll, stack, sync_mounted, sync_overlays, sync_semantics, text,
-        title, unmount, update,
+        ActionRef, AgentActionMeta, AgentActionRef, AgentActionTool, AsyncFieldValidator, Binding,
+        Button, CallbackEvent, CallbackId, Checkbox, ColorSpecV2, CustomPaint, DiagnosticRange,
+        DiagnosticSeverity, Direction, EdgeInsets, Element, FieldBinding, FormController, FormMeta,
+        GestureCallbackRef, Input, Insets, IntoViews, MemoHandle, Modifier, ModifierExt,
+        ModifierOp, Mounted, OverlaySpec, Radio, RadiusSpec, RichSpan, Semantic, SignalHandle,
+        SizeSpec, SyntaxTheme, Text, TextKind, View, ViewContext, ViewModifier,
+        active_drag_for_action, bind, button, caption, checkbox, column, input, mount, radio, row,
+        scroll, stack, sync_mounted, sync_overlays, sync_semantics, text, title, unmount, update,
     };
     pub use forma_kernel::{FormaError, RiskTier, Role};
     pub use forma_runtime::FrameEngine;

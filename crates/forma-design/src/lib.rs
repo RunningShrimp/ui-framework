@@ -75,8 +75,8 @@ pub use schema::{
 };
 pub use scroll::{ScrollOrientation, ScrollViewProps};
 pub use state::{
-    ActionPhase, ActionTriggerState, ComboboxState, DateRangeState, DragDropState, FieldRule,
-    FieldState, FormState, MenuState, NumberInputState, OverlayState, PaginationState,
+    ActionPhase, ActionTriggerState, ComboboxState, DateRangeState, DragDropState, FieldState,
+    FieldValidation, FormState, MenuState, NumberInputState, OverlayState, PaginationState,
     RangeSliderState, RouteEntry, RouterState, SegmentedSelectionState, SelectionControlState,
     SliderState, StateChange, TabsState, TextFieldState, ToastEntry, ToastQueueState,
     TransientFeedbackState, VirtualAnchor, VirtualWindow, VirtualWindowState,

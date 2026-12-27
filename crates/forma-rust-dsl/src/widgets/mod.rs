@@ -1,4 +1,4 @@
-//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2 / `ADR-024`):16 模块核心控件目录。
+//! 真实交互组件库(`SPEC-03-R4` / ADR-021 Tier 2 / `ADR-024`):17 模块核心控件目录。
 //!
 //! 已合并 `display_extra`→`display`、`command_palette`→`menus`、`sheets`→`overlay`、
 //! `responsive`→`layout`、`calendar`→`pickers`、`charts_extra`→`charts`、
@@ -523,6 +523,7 @@ impl Icon {
 
 impl_view_from!(Icon);
 
+pub mod auto_form;
 pub mod bars;
 pub mod charts;
 pub mod data;
@@ -539,6 +540,7 @@ pub mod overlay;
 pub mod pickers;
 pub mod text_code;
 
+pub use auto_form::AutoForm;
 pub use bars::{DockTab, DockTabs, StatusBar, ToolBar, ToolBarItem};
 pub use charts::{
     BarChart, DonutChart, DonutSegment, Gauge, LevelMeter, LineChart, LineSeries,
