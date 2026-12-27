@@ -1,10 +1,9 @@
 //! 统一事件驱动宿主循环(`UnifiedHostLoop<S, W>`,SPEC-V2-01 / ADR-024)。
 //!
-//! 收敛 `ShellRuntime`、`native::FrameScheduler` 与独立轮询循环为单一确定性编排器:
+//! 单一确定性编排器:
 //! 1. 排空 [`Surface::poll`] 进入 [`Reactor`] 的 [`crate::reactor::EventCoalescer`] 并执行
 //!    [`Reactor::run_once`];
-//! 2. 在 P0 阶段(`engine.tick_with_inputs` 启用 P3 写守卫之前)运行所有已注册的
-//!    [`ComputeDrainHook::drain`];
+//! 2. 将指针、滚轮与按键事件翻译为每窗口 [`EngineInput`] 并推进活跃动效;
 //! 3. 驱动脏窗口完成帧循环并按目标能力选择 [`PresentFrame::SceneDirect`] 或 CPU 光栅化回退
 //!    ([`FrameEngine::capture_rgba`]);
 //! 4. 增量推送 IME 光标矩形与 AccessKit v3 增量至 [`OsShellBridge`];
@@ -17,51 +16,26 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, CommandContext, CommandId, CommandRegistry, FormaError, HitlLedger,
-    NodeId, OsShellBridge, PayloadValue, ReactiveContext, ReactiveGraph, Rect, VirtualClock,
-    WindowChromeSpec,
+    AccessKitTreeUpdate, CommandContext, CommandId, CommandRegistry, EventType, FormaError,
+    HitlLedger, InputSource, Key, NodeId, OsShellBridge, PayloadValue, ReactiveContext,
+    ReactiveGraph, Rect, VirtualClock, WindowChromeSpec,
 };
-use forma_layout::Size;
+use forma_layout::{Point, Size};
 
-use crate::compute::{CommitReport, ComputePool};
-use crate::engine::FrameEngine;
-use crate::platform::{ImeEvent, Modifiers, PlatformEvent, WindowEvent};
+use crate::compute::ComputePool;
+use crate::engine::{EngineInput, FrameEngine};
+use crate::platform::{ImeEvent, Modifiers, PlatformEvent, PointerKind, WindowEvent};
 use crate::present::{PresentFrame, PresentTarget};
 use crate::reactor::{Reactor, ReactorConfig, ReactorTickStats, ReactorWaiter, VirtualWaiter};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec};
 
-/// 默认单帧计算桥排空预算(1.5ms)。
-const DEFAULT_COMPUTE_BUDGET_NS: u64 = 1_500_000;
-
-/// P0 计算桥接排空钩子(由上层适配器包装 [`crate::compute::ComputeBridge`])。
-pub trait ComputeDrainHook {
-    /// 在 UI 线程 P0 相位按预算排空计算事件并返回提交报告。
-    fn drain(&mut self, budget_ns: u64) -> CommitReport;
-}
-
-/// 已注册 [`ComputeDrainHook`] 的句柄(`Copy` 值句柄)。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct BridgeHandle(pub u64);
-
 /// [`UnifiedHostLoop`] 配置参数。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostLoopConfig {
     /// 六阶段反应器配置。
     pub reactor: ReactorConfig,
-    /// 每帧 P0 计算桥接排空预算(纳秒)。
-    pub compute_budget_ns: u64,
     /// 可选垂直同步间隔(纳秒)。
     pub vsync_interval_ns: Option<u64>,
-}
-
-impl Default for HostLoopConfig {
-    fn default() -> Self {
-        Self {
-            reactor: ReactorConfig::default(),
-            compute_budget_ns: DEFAULT_COMPUTE_BUDGET_NS,
-            vsync_interval_ns: None,
-        }
-    }
 }
 
 /// 单轮 [`UnifiedHostLoop::step_once`] 的执行报告。
@@ -69,10 +43,6 @@ impl Default for HostLoopConfig {
 pub struct HostTickReport {
     /// 反应器本轮六阶段统计。
     pub reactor: ReactorTickStats,
-    /// 本轮 P0 提交的新鲜计算事件总数。
-    pub compute_committed: usize,
-    /// 本轮 P0 丢弃的过期计算事件总数。
-    pub compute_dropped_stale: usize,
     /// 本轮实际驱动 `tick_with_inputs` 的窗口数。
     pub frames_ticked: usize,
     /// 是否收到窗口关闭请求(宿主据此退出 [`UnifiedHostLoop::run`])。
@@ -87,6 +57,7 @@ struct HostedWindow {
     scale_factor: f32,
     dirty: bool,
     last_ime: Option<Rect>,
+    last_pointer: Point<f32>,
 }
 
 /// 统一事件驱动宿主循环(`Surface` + `Reactor` + `ComputePool` + `CommandRegistry`)。
@@ -95,9 +66,8 @@ pub struct UnifiedHostLoop<S: Surface, W: ReactorWaiter> {
     reactor: Reactor<W>,
     config: HostLoopConfig,
     clock: VirtualClock,
+    last_tick_ns: Option<u64>,
     compute_pool: Arc<ComputePool>,
-    bridges: BTreeMap<BridgeHandle, Box<dyn ComputeDrainHook>>,
-    next_bridge_id: u64,
     commands: CommandRegistry,
     hitl_ledger: HitlLedger,
     bridge: Option<Arc<dyn OsShellBridge>>,
@@ -114,9 +84,8 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             reactor: Reactor::new(waiter, config.reactor),
             config,
             clock,
+            last_tick_ns: None,
             compute_pool: Arc::new(ComputePool::new(workers, 256)),
-            bridges: BTreeMap::new(),
-            next_bridge_id: 1,
             commands: CommandRegistry::new(),
             hitl_ledger: HitlLedger::new(),
             bridge: None,
@@ -128,19 +97,6 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
     #[must_use]
     pub fn compute_pool(&self) -> Arc<ComputePool> {
         Arc::clone(&self.compute_pool)
-    }
-
-    /// 注册在 P0 相位排空的计算桥接钩子。
-    pub fn register_compute_bridge(&mut self, hook: Box<dyn ComputeDrainHook>) -> BridgeHandle {
-        let handle = BridgeHandle(self.next_bridge_id);
-        self.next_bridge_id = self.next_bridge_id.saturating_add(1);
-        self.bridges.insert(handle, hook);
-        handle
-    }
-
-    /// 注销已注册的计算桥接钩子;返回句柄是否存在。
-    pub fn unregister_compute_bridge(&mut self, handle: BridgeHandle) -> bool {
-        self.bridges.remove(&handle).is_some()
     }
 
     /// 只读访问统一命令注册表。
@@ -213,7 +169,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             })?;
         let scale_factor = self.surface.scale_factor(id).unwrap_or(1.0);
         let _ = engine.set_viewport(size);
-        engine.on_backend_resize(size.width as u16, size.height as u16);
+        engine.on_backend_resize(clamp_u16_f32(size.width), clamp_u16_f32(size.height));
         self.windows.insert(
             id,
             HostedWindow {
@@ -224,6 +180,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 scale_factor,
                 dirty: true,
                 last_ime: None,
+                last_pointer: Point { x: 0.0, y: 0.0 },
             },
         );
         Ok(())
@@ -247,6 +204,10 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
         }
 
         let now_ns = self.clock.now_ns();
+        let dt_seconds = self.last_tick_ns.map_or(0.0, |prev| {
+            now_ns.saturating_sub(prev) as f32 / 1_000_000_000.0
+        });
+        self.last_tick_ns = Some(now_ns);
         let vsync_deadline_ns = self
             .config
             .vsync_interval_ns
@@ -254,6 +215,7 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
         let reactor_stats = self.reactor.run_once(now_ns, 0, vsync_deadline_ns);
 
         let mut closing: Vec<WindowId> = Vec::new();
+        let mut pending_inputs: BTreeMap<WindowId, Vec<EngineInput>> = BTreeMap::new();
         for (wid, event) in self.reactor.last_events() {
             match event {
                 PlatformEvent::Window(WindowEvent::CloseRequested) => {
@@ -266,8 +228,10 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                 }) => {
                     if let Some(win) = self.windows.get_mut(wid) {
                         let _ = win.engine.set_viewport(*logical);
-                        win.engine
-                            .on_backend_resize(physical.0 as u16, physical.1 as u16);
+                        win.engine.on_backend_resize(
+                            u16::try_from(physical.0).unwrap_or(u16::MAX),
+                            u16::try_from(physical.1).unwrap_or(u16::MAX),
+                        );
                         win.scale_factor = *scale;
                         win.dirty = true;
                     }
@@ -297,21 +261,82 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
                     }
                 }
                 PlatformEvent::Key {
-                    text: Some(text),
-                    pressed: true,
-                    ..
+                    key,
+                    text,
+                    modifiers,
+                    pressed,
                 } => {
                     if let Some(win) = self.windows.get_mut(wid) {
-                        let _ = win.engine.insert_text_to_focus(text);
+                        // Skip text insertion for Space/Enter so apply_key_action does not double-trigger alongside insert_text.
+                        if *pressed
+                            && !matches!(key, Some(Key::Space | Key::Enter))
+                            && let Some(text) = text
+                        {
+                            let _ = win.engine.insert_text_to_focus(text);
+                            win.dirty = true;
+                        }
+                        if let Some(key) = key {
+                            pending_inputs.entry(*wid).or_default().push(EngineInput {
+                                event_type: if *pressed {
+                                    EventType::KeyDown
+                                } else {
+                                    EventType::KeyUp
+                                },
+                                source: InputSource::Human,
+                                at: Point { x: 0.0, y: 0.0 },
+                                delta: 0.0,
+                                key: Some(*key),
+                                shift: modifiers.contains(Modifiers::SHIFT),
+                            });
+                            win.dirty = true;
+                        }
+                    }
+                }
+                PlatformEvent::Pointer { kind, x, y, .. } => {
+                    if let Some(win) = self.windows.get_mut(wid) {
+                        let at = Point { x: *x, y: *y };
+                        win.last_pointer = at;
+                        let event_type = match kind {
+                            PointerKind::Down => Some(EventType::PointerDown),
+                            PointerKind::Up => Some(EventType::PointerUp),
+                            PointerKind::Move => Some(EventType::PointerMove),
+                            // Clear capture without synthesizing PointerUp, which would emit a spurious Click.
+                            PointerKind::Cancel => {
+                                if win.engine.cancel_pointer(0) {
+                                    win.dirty = true;
+                                }
+                                None
+                            }
+                        };
+                        if let Some(event_type) = event_type {
+                            pending_inputs.entry(*wid).or_default().push(EngineInput {
+                                event_type,
+                                source: InputSource::Human,
+                                at,
+                                delta: 0.0,
+                                key: None,
+                                shift: false,
+                            });
+                            win.dirty = true;
+                        }
+                    }
+                }
+                PlatformEvent::Wheel { dy, .. } => {
+                    if let Some(win) = self.windows.get_mut(wid) {
+                        pending_inputs.entry(*wid).or_default().push(EngineInput {
+                            event_type: EventType::Wheel,
+                            source: InputSource::Human,
+                            at: win.last_pointer,
+                            delta: *dy,
+                            key: None,
+                            shift: false,
+                        });
                         win.dirty = true;
                     }
                 }
                 PlatformEvent::Window(
                     WindowEvent::Focused(_) | WindowEvent::Suspended | WindowEvent::Resumed,
-                )
-                | PlatformEvent::Key { .. }
-                | PlatformEvent::Pointer { .. }
-                | PlatformEvent::Wheel { .. } => {}
+                ) => {}
             }
         }
 
@@ -319,28 +344,20 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
             self.reactor.defer_close(wid.0);
         }
 
-        // P0:在任何窗口启动 P3 写守卫之前排空全部已注册计算桥接。
-        let mut compute_committed = 0usize;
-        let mut compute_dropped_stale = 0usize;
-        let budget = self.config.compute_budget_ns;
-        for hook in self.bridges.values_mut() {
-            let commit = hook.drain(budget);
-            compute_committed = compute_committed.saturating_add(commit.committed);
-            compute_dropped_stale = compute_dropped_stale.saturating_add(commit.dropped_stale);
-        }
-        if compute_committed > 0 {
-            for win in self.windows.values_mut() {
-                win.dirty = true;
-            }
-        }
-
         let mut frames_ticked = 0usize;
         let bridge = self.bridge.clone();
         for (&id, win) in &mut self.windows {
+            if win.engine.motion_active()
+                && dt_seconds > 0.0
+                && win.engine.step_motion(dt_seconds) > 0
+            {
+                win.dirty = true;
+            }
             if !win.dirty {
                 continue;
             }
-            let tick = win.engine.tick_with_inputs(&win.graph, win.root, &[])?;
+            let inputs = pending_inputs.remove(&id).unwrap_or_default();
+            let tick = win.engine.tick_with_inputs(&win.graph, win.root, &inputs)?;
             win.dirty = false;
             frames_ticked = frames_ticked.saturating_add(1);
 
@@ -385,8 +402,6 @@ impl<S: Surface, W: ReactorWaiter> UnifiedHostLoop<S, W> {
 
         Ok(HostTickReport {
             reactor: reactor_stats,
-            compute_committed,
-            compute_dropped_stale,
             frames_ticked,
             exited,
         })
@@ -452,12 +467,20 @@ fn shell_event_to_platform(
         )),
         ShellEvent::ScaleChanged { id, scale_factor } => {
             let size = surface.size(*id)?;
+            let scale = if scale_factor.is_finite() && *scale_factor > 0.0 {
+                *scale_factor
+            } else {
+                1.0
+            };
             Some((
                 *id,
                 PlatformEvent::Window(WindowEvent::Resized {
                     logical: size,
-                    physical: (size.width as u32, size.height as u32),
-                    scale: *scale_factor,
+                    physical: (
+                        scaled_physical_dim(size.width, scale),
+                        scaled_physical_dim(size.height, scale),
+                    ),
+                    scale,
                 }),
             ))
         }
@@ -489,6 +512,23 @@ fn shell_event_to_platform(
                 pressed: true,
             },
         )),
+    }
+}
+
+fn clamp_u16_f32(value: f32) -> u16 {
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else {
+        value.round().clamp(0.0, f32::from(u16::MAX)) as u16
+    }
+}
+
+fn scaled_physical_dim(logical: f32, scale: f32) -> u32 {
+    let scaled = logical * scale;
+    if !scaled.is_finite() || scaled <= 0.0 {
+        0
+    } else {
+        scaled.round().clamp(0.0, u32::MAX as f32) as u32
     }
 }
 
@@ -532,18 +572,16 @@ fn push_accesskit_update(bridge: Option<&Arc<dyn OsShellBridge>>, engine: &mut F
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::{Arc, Condvar, Mutex};
 
     use forma_kernel::{
-        BackendKind, CommandHandler, CommandOutcome, CommandSpec, FrameStats, HitlApprovalProof,
-        InputSource, InsertPos, LuminanceStats, PixelBuffer, RecordedSceneFrame, RenderBackend,
-        RenderCapabilities, RiskTier, Role,
+        BackendKind, CommandHandler, CommandOutcome, CommandSpec, EventPhase, FrameStats,
+        HitlApprovalProof, InsertPos, LuminanceStats, PixelBuffer, RecordedSceneFrame,
+        RenderBackend, RenderCapabilities, RiskTier, Role,
     };
 
     use super::*;
-    use crate::compute::{ComputeBridge, ComputeEvent, TaskPriority};
     use crate::engine::{OverlayEntry, OverlayKind};
     use crate::headless::HeadlessShell;
     use crate::present::{MemoryTarget, PresentOutcome};
@@ -619,22 +657,6 @@ mod tests {
                     reason: "expected SceneDirect".to_owned(),
                 }),
             }
-        }
-    }
-
-    struct TestComputeHook {
-        bridge: ComputeBridge<u32>,
-        values: Rc<RefCell<Vec<u32>>>,
-    }
-
-    impl ComputeDrainHook for TestComputeHook {
-        fn drain(&mut self, budget_ns: u64) -> CommitReport {
-            let values = Rc::clone(&self.values);
-            self.bridge.drain_budgeted(budget_ns, |ev| {
-                if let ComputeEvent::Completed { value, .. } = ev {
-                    values.borrow_mut().push(value);
-                }
-            })
         }
     }
 
@@ -737,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_host_loop_runs_reactor_and_drains_compute_in_p0() {
+    fn unified_host_loop_runs_reactor_and_presents_scene_direct() {
         let mut host =
             UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
         let win = host
@@ -766,48 +788,193 @@ mod tests {
         )
         .unwrap();
 
-        let done_pair = Arc::new((Mutex::new(0usize), Condvar::new()));
-        let mut bridge = ComputeBridge::<u32>::new(None);
-        let pool = host.compute_pool();
-        for idx in 1..=3u32 {
-            let pair = Arc::clone(&done_pair);
-            bridge
-                .submit_on(&pool, TaskPriority::Normal, move |_, _| {
-                    let (lock, cv) = &*pair;
-                    let mut guard = lock.lock().unwrap();
-                    *guard += 1;
-                    cv.notify_all();
-                    idx * 10
-                })
-                .unwrap();
-        }
-        // Synchronize deterministically on pool completion without thread::sleep.
-        let (lock, cv) = &*done_pair;
-        let mut finished = lock.lock().unwrap();
-        while *finished < 3 {
-            let (guard, timeout) = cv
-                .wait_timeout(finished, std::time::Duration::from_secs(5))
-                .unwrap();
-            finished = guard;
-            assert!(!timeout.timed_out(), "compute jobs did not finish in time");
-        }
-        drop(finished);
-
-        let values = Rc::new(RefCell::new(Vec::new()));
-        let handle = host.register_compute_bridge(Box::new(TestComputeHook {
-            bridge,
-            values: Rc::clone(&values),
-        }));
-
         let report = host.step_once().unwrap();
-        assert_eq!(report.compute_committed, 3);
-        assert_eq!(report.compute_dropped_stale, 0);
-        assert!(report.frames_ticked >= 1);
+        assert_eq!(report.frames_ticked, 1);
         assert!(!report.exited);
         assert_eq!(presented.get(), 1);
-        assert_eq!(values.borrow().len(), 3);
-        assert!(host.unregister_compute_bridge(handle));
-        assert!(!host.unregister_compute_bridge(handle));
+    }
+
+    #[test]
+    fn unified_host_loop_dispatches_pointer_click_and_key_to_engine_listeners() {
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+        let win = host
+            .open_window(&WindowSpec::new("input", 200, 120))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        let root = engine.create_node();
+        let button = engine.create_node();
+        engine
+            .insert_child(root, button, InsertPos::Append)
+            .unwrap();
+        for (node, w, h) in [(root, 200.0, 120.0), (button, 80.0, 40.0)] {
+            engine
+                .set_style(
+                    node,
+                    forma_layout::Style {
+                        size: Size {
+                            width: forma_layout::Dimension::length(w),
+                            height: forma_layout::Dimension::length(h),
+                        },
+                        ..forma_layout::Style::default()
+                    },
+                )
+                .unwrap();
+        }
+        engine.register_ax(button, Role::Button, "Submit").unwrap();
+        engine.set_focus(Some(button)).unwrap();
+
+        let clicks = Rc::new(Cell::new(0u32));
+        let keys = Rc::new(Cell::new(0u32));
+        let clicks_sink = Rc::clone(&clicks);
+        let keys_sink = Rc::clone(&keys);
+        engine
+            .add_listener(button, EventType::Click, EventPhase::Target, move |_| {
+                clicks_sink.set(clicks_sink.get() + 1);
+            })
+            .unwrap();
+        engine
+            .add_listener(button, EventType::KeyDown, EventPhase::Target, move |_| {
+                keys_sink.set(keys_sink.get() + 1);
+            })
+            .unwrap();
+
+        let graph = ReactiveGraph::new();
+        let presented = Rc::new(Cell::new(0usize));
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(SceneDirectTarget {
+                window: win,
+                size: Size {
+                    width: 200.0,
+                    height: 120.0,
+                },
+                presented,
+            }),
+        )
+        .unwrap();
+
+        // First frame computes layout so GeometryIndex contains the button rect.
+        let _ = host.step_once().unwrap();
+        assert_eq!(clicks.get(), 0);
+        assert_eq!(keys.get(), 0);
+
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Up,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Key {
+                key: Some(Key::Escape),
+                text: None,
+                modifiers: Modifiers::NONE,
+                pressed: true,
+            },
+        );
+
+        let report = host.step_once().unwrap();
+        assert_eq!(report.frames_ticked, 1);
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(keys.get(), 1);
+
+        // Cancel must clear capture so a subsequent PointerUp emits no spurious Click.
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        let _ = host.step_once().unwrap();
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Cancel,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        let _ = host.step_once().unwrap();
+        host.reactor.coalescer_mut().push(
+            win,
+            PlatformEvent::Pointer {
+                id: 1,
+                kind: PointerKind::Up,
+                button: 0,
+                x: 20.0,
+                y: 20.0,
+                scale: 1.0,
+            },
+        );
+        let _ = host.step_once().unwrap();
+        assert_eq!(clicks.get(), 1);
+    }
+
+    #[test]
+    fn unified_host_loop_steps_active_motion_when_clock_advances() {
+        let mut host =
+            UnifiedHostLoop::headless(HeadlessShell::new(), 0, HostLoopConfig::default());
+        let win = host
+            .open_window(&WindowSpec::new("motion", 100, 100))
+            .unwrap();
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 100.0,
+        });
+        let root = engine.create_node();
+        engine.begin_enter_transition(root);
+        let graph = ReactiveGraph::new();
+        let presented = Rc::new(Cell::new(0usize));
+        host.attach_window(
+            win,
+            engine,
+            root,
+            graph,
+            Box::new(SceneDirectTarget {
+                window: win,
+                size: Size {
+                    width: 100.0,
+                    height: 100.0,
+                },
+                presented,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(host.step_once().unwrap().frames_ticked, 1);
+        assert_eq!(host.advance_clock_ns(16_000_000).unwrap().frames_ticked, 1);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use forma_kernel::FormaError;
 use forma_runtime::WindowId;
 use forma_runtime::native::NativeEvent;
 
+use crate::common::blit::BlitSpan;
 use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
 /// 不透明句柄:`ANativeWindow`。
@@ -145,15 +146,6 @@ pub(crate) fn drain_input_queue(
     }
 }
 
-/// 已校验的逐行 blit 跨距与区间。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BlitSpan {
-    row_bytes: usize,
-    stride_bytes: usize,
-    copy_y0: usize,
-    copy_y1: usize,
-}
-
 /// 纯函数校验 Android blit 几何、stride 与源/目标缓冲容量,拒绝溢出与越界。
 fn checked_blit_span(
     has_target: bool,
@@ -169,17 +161,6 @@ fn checked_blit_span(
             reason: "ANativeWindow_lock 返回空 bits 指针".to_owned(),
         });
     }
-    let width_usize = usize::try_from(width).map_err(|_| FormaError::InvalidOperation {
-        reason: format!("Android blit width 溢出({width})"),
-    })?;
-    let height_usize = usize::try_from(height).map_err(|_| FormaError::InvalidOperation {
-        reason: format!("Android blit height 溢出({height})"),
-    })?;
-    let row_bytes = width_usize
-        .checked_mul(4)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "Android blit row_bytes 溢出".to_owned(),
-        })?;
     let stride_px = usize::try_from(buffer_stride).map_err(|_| FormaError::InvalidOperation {
         reason: format!("Android 窗口缓冲 stride 非法({buffer_stride})"),
     })?;
@@ -188,70 +169,25 @@ fn checked_blit_span(
         .ok_or_else(|| FormaError::InvalidOperation {
             reason: "Android 窗口缓冲 stride_bytes 溢出".to_owned(),
         })?;
-    if stride_bytes < row_bytes {
-        return Err(FormaError::InvalidOperation {
-            reason: format!(
-                "Android 窗口缓冲 stride_bytes({stride_bytes}) < row_bytes({row_bytes})"
-            ),
-        });
-    }
     let buf_height = usize::try_from(buffer_height).map_err(|_| FormaError::InvalidOperation {
         reason: format!("Android 窗口缓冲 height 非法({buffer_height})"),
     })?;
-    let capacity =
-        stride_bytes
-            .checked_mul(buf_height)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Android 窗口缓冲容量计算溢出".to_owned(),
-            })?;
-    if capacity > isize::MAX as usize {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("Android 窗口缓冲容量超出 isize::MAX({capacity})"),
-        });
-    }
-    let copy_y0 = usize::try_from(dirty.top.max(0))
-        .map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Android blit dirty_top 溢出({})", dirty.top),
-        })?
-        .min(height_usize);
-    let copy_y1 = usize::try_from(dirty.bottom.max(0))
-        .map_err(|_| FormaError::InvalidOperation {
-            reason: format!("Android blit dirty_bottom 溢出({})", dirty.bottom),
-        })?
-        .min(height_usize);
-    if copy_y1 < copy_y0 {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("Android blit 行区间非法({copy_y0}..{copy_y1})"),
-        });
-    }
-    let required_bytes =
-        copy_y1
-            .checked_mul(stride_bytes)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Android 窗口缓冲 required_bytes 溢出".to_owned(),
-            })?;
-    if required_bytes > capacity {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("Android 窗口缓冲容量不足({capacity} < {required_bytes})"),
-        });
-    }
-    let src_required =
-        copy_y1
-            .checked_mul(row_bytes)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Android blit 源缓冲长度计算溢出".to_owned(),
-            })?;
-    if src_required > rgba_len {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("Android blit 源缓冲不足({rgba_len} < {src_required})"),
-        });
-    }
-    Ok(BlitSpan {
-        row_bytes,
+    let y0 = usize::try_from(dirty.top.max(0)).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit dirty_top 溢出({})", dirty.top),
+    })?;
+    let y1 = usize::try_from(dirty.bottom.max(0)).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("Android blit dirty_bottom 溢出({})", dirty.bottom),
+    })?;
+    crate::common::blit::checked_blit_span(
+        "Android",
+        width,
+        height,
         stride_bytes,
-        copy_y0,
-        copy_y1,
-    })
+        buf_height,
+        y0,
+        y1,
+        rgba_len,
+    )
 }
 
 /// 逐行把 RGBA 行缓冲写进窗口(`y0..y1`),传合法 `in_out_dirty` 并严格校验缓冲容量与 stride。
@@ -309,27 +245,14 @@ pub(crate) fn blit_rows(
     ) {
         Ok(span) => {
             for y in span.copy_y0..span.copy_y1 {
-                let (Some(source_start), Some(dst_offset)) = (
-                    y.checked_mul(span.row_bytes),
-                    y.checked_mul(span.stride_bytes),
-                ) else {
-                    blit_err = Some(FormaError::InvalidOperation {
-                        reason: "Android blit 行偏移溢出".to_owned(),
-                    });
-                    break;
-                };
-                let Some(source_end) = source_start.checked_add(span.row_bytes) else {
-                    blit_err = Some(FormaError::InvalidOperation {
-                        reason: "Android blit source_end 溢出".to_owned(),
-                    });
-                    break;
-                };
-                if source_end > rgba.len() {
-                    blit_err = Some(FormaError::InvalidOperation {
-                        reason: format!("Android blit 源缓冲越界({} < {source_end})", rgba.len()),
-                    });
-                    break;
-                }
+                let (source_start, source_end, dst_offset) =
+                    match span.row_offsets("Android", y, rgba.len()) {
+                        Ok(offsets) => offsets,
+                        Err(err) => {
+                            blit_err = Some(err);
+                            break;
+                        }
+                    };
                 // SAFETY: `checked_blit_span` 已校验目标指针非空、`stride_bytes >= row_bytes`
                 // 且 `copy_y1 * stride_bytes <= capacity`。
                 unsafe {

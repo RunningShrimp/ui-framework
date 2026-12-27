@@ -6,8 +6,7 @@
 //! - [`surface`]:安全逻辑——`Surface` 事件泵、`PresentTarget` 帧提交、NSEvent 翻译。
 //!
 //! 用法(示例见 `examples/window.rs`):
-//! `MacSurface::new(mtm)` → `ShellRuntime::new(surface)` → `open/attach` →
-//! 每帧 `pump` → `tick_with_inputs` → `present_in_shell`。
+//! `MacSurface::new(mtm)` → `UnifiedHostLoop::new(surface)` → `step_once`。
 
 #[cfg(target_os = "macos")]
 mod bridge;

@@ -29,100 +29,41 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(target_os = "ios");
 
 #[cfg(not(target_os = "ios"))]
 mod stub {
-    use std::time::Duration;
-
     use forma_kernel::FormaError;
-    use forma_layout::Size;
-    use forma_runtime::{
-        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
-        WindowId, WindowSpec, capability_denied,
-    };
+    use forma_runtime::capability_denied;
 
     use crate::{OpaqueBufferHandle, OpaqueLayerHandle};
 
     const EXT: &str = "shell.ios";
     const REASON: &str = "iOS 后端仅支持 target_os=ios(+Xcode 工程)";
 
-    /// 非 iOS 目标的空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
-    #[derive(Debug, Default)]
-    pub struct IosSurface;
+    crate::common::stub::unsupported_surface! {
+        /// 非 iOS 目标的空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
+        pub struct IosSurface;
+        ext: EXT,
+        reason: REASON,
+        impl_body: {
+            /// 空壳构造。
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
 
-    impl IosSurface {
-        /// 空壳构造。
-        #[must_use]
-        pub fn new() -> Self {
-            Self
-        }
+            /// 空壳挂接层:返回 `CapabilityDenied`。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn attach_layer(&mut self, _layer: OpaqueLayerHandle) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
 
-        /// 空壳挂接层:返回 `CapabilityDenied`。
-        ///
-        /// # Errors
-        /// 恒返回 [`FormaError::CapabilityDenied`]。
-        pub fn attach_layer(&mut self, _layer: OpaqueLayerHandle) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        /// 空壳像素缓冲句柄(恒 `None`)。
-        #[must_use]
-        pub fn pixel_buffer(&self) -> Option<OpaqueBufferHandle> {
-            None
-        }
-    }
-
-    impl Surface for IosSurface {
-        fn open(&mut self, _spec: &WindowSpec) -> Result<WindowId, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn poll(&mut self) -> Vec<ShellEvent> {
-            Vec::new()
-        }
-
-        fn close(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn set_title(&mut self, _id: WindowId, _title: &str) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn request_redraw(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn size(&self, _id: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn scale_factor(&self, _id: WindowId) -> Option<f32> {
-            None
-        }
-
-        fn is_open(&self, _id: WindowId) -> bool {
-            false
-        }
-
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::NONE
+            /// 空壳像素缓冲句柄(恒 `None`)。
+            #[must_use]
+            pub fn pixel_buffer(&self) -> Option<OpaqueBufferHandle> {
+                None
+            }
         }
     }
-
-    impl PresentTarget for IosSurface {
-        fn size(&self, _window: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn present_frame(
-            &mut self,
-            _window: WindowId,
-            _frame: PresentFrame,
-        ) -> Result<PresentOutcome, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-    }
-
-    /// 轮询间隔(空壳保留常量以便调用方编译)。
-    pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 }
 
 #[cfg(test)]

@@ -301,6 +301,71 @@ impl TextEditorService {
         true
     }
 
+    /// 将快照压入指定节点的历史/重做栈(深度超限丢弃最旧)。
+    fn push_snapshot(
+        table: &mut NodeTable<Vec<EditSnapshot>>,
+        node: NodeId,
+        snapshot: EditSnapshot,
+    ) {
+        let mut stack = table.remove(node).unwrap_or_default();
+        if stack.len() >= MAX_EDIT_HISTORY {
+            stack.remove(0);
+        }
+        stack.push(snapshot);
+        table.insert(node, stack);
+    }
+
+    /// 统一字节区间替换:按 UTF-8 字符边界钳制、迁移富文本 span、重置光标/选区并标脏。
+    fn splice_range(
+        &mut self,
+        scene: &mut SceneGraph,
+        node: NodeId,
+        start: usize,
+        end: usize,
+        replacement: &str,
+    ) -> Option<usize> {
+        let leaf = scene.leaf_texts.get_mut(node)?;
+        let len = leaf.content.len();
+        let a = leaf.content.floor_char_boundary(start.min(len));
+        let b = leaf.content.floor_char_boundary(end.min(len));
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let mut updated =
+            String::with_capacity(len.saturating_sub(end - start) + replacement.len());
+        updated.push_str(&leaf.content[..start]);
+        updated.push_str(replacement);
+        updated.push_str(&leaf.content[end..]);
+        leaf.spans = migrate_spans(&leaf.spans, start, end - start, replacement.len());
+        leaf.content = updated;
+        let new_caret = start + replacement.len();
+        self.caret.insert(node, new_caret);
+        self.text_edit_anchor.insert(node, new_caret);
+        self.selection.remove(node);
+        scene.mark_layout_node_dirty(node);
+        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        Some(new_caret)
+    }
+
+    /// 从快照恢复文本、span、光标与选区并标脏。
+    fn restore_snapshot(&mut self, scene: &mut SceneGraph, node: NodeId, snapshot: EditSnapshot) {
+        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
+            leaf.content = snapshot.content;
+            leaf.spans = snapshot.spans;
+        }
+        self.caret.insert(node, snapshot.caret);
+        self.text_edit_anchor.insert(node, snapshot.caret);
+        match snapshot.selection {
+            Some((start, end)) => {
+                self.selection.insert(node, (start, end));
+            }
+            None => {
+                self.selection.remove(node);
+            }
+        }
+        self.last_edit.remove(node);
+        scene.mark_layout_node_dirty(node);
+        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+    }
+
     /// 记录一次编辑快照(深度超限丢最旧)。
     fn push_edit_snapshot(
         &mut self,
@@ -315,17 +380,56 @@ impl TextEditorService {
             .get(node)
             .map(|leaf| leaf.spans.clone())
             .unwrap_or_default();
-        let mut history = self.text_history.remove(node).unwrap_or_default();
-        if history.len() >= MAX_EDIT_HISTORY {
-            history.remove(0);
+        Self::push_snapshot(
+            &mut self.text_history,
+            node,
+            EditSnapshot {
+                content: content.to_owned(),
+                caret,
+                selection,
+                spans,
+            },
+        );
+    }
+
+    /// 计算选区或回退区间并执行一次可合并/可撤销编辑。
+    fn apply_edit_splice(
+        &mut self,
+        scene: &mut SceneGraph,
+        node: NodeId,
+        kind: EditKind,
+        require_non_empty: bool,
+        resolve_range: impl FnOnce(&str, usize, Option<(usize, usize)>) -> Option<(usize, usize)>,
+        replacement: &str,
+    ) -> bool {
+        let Some(leaf) = scene.leaf_texts.get(node) else {
+            return false;
+        };
+        if require_non_empty && leaf.content.is_empty() {
+            return false;
         }
-        history.push(EditSnapshot {
-            content: content.to_owned(),
-            caret,
-            selection,
-            spans,
-        });
-        self.text_history.insert(node, history);
+        let content = leaf.content.clone();
+        let caret = self
+            .caret
+            .get(node)
+            .copied()
+            .unwrap_or(0)
+            .min(content.len());
+        let selection = self.selection.get(node).copied();
+        let Some(range) = resolve_range(&content, caret, selection) else {
+            return false;
+        };
+        self.composition.remove(node);
+        let merged = selection.is_none() && self.last_edit.get(node) == Some(&(kind, caret));
+        if !merged {
+            self.push_edit_snapshot(scene, node, &content, caret);
+        }
+        self.text_redo.remove(node);
+        let Some(new_caret) = self.splice_range(scene, node, range.0, range.1, replacement) else {
+            return false;
+        };
+        self.last_edit.insert(node, (kind, new_caret));
+        true
     }
 
     /// 在文本节点插入字符(有选区时替换选区)。
@@ -333,151 +437,50 @@ impl TextEditorService {
         if text.is_empty() {
             return false;
         }
-        let Some(leaf) = scene.leaf_texts.get(node) else {
-            return false;
-        };
-        let content = leaf.content.clone();
-        let caret = self
-            .caret
-            .get(node)
-            .copied()
-            .unwrap_or(0)
-            .min(content.len());
-        self.composition.remove(node);
-        let merged = !self.selection.get(node).is_some()
-            && self.last_edit.get(node) == Some(&(EditKind::Insert, caret));
-        if !merged {
-            self.push_edit_snapshot(scene, node, &content, caret);
-        }
-        self.text_redo.remove(node);
-        let (start, end) = match self.selection.get(node).copied() {
-            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
-            None => (caret, caret),
-        };
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let mut updated = String::with_capacity(content.len() + text.len());
-        updated.push_str(&content[..start]);
-        updated.push_str(text);
-        updated.push_str(&content[end..]);
-        let new_caret = start + text.len();
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.spans = migrate_spans(&leaf.spans, start, end - start, text.len());
-            leaf.content = updated;
-        }
-        self.caret.insert(node, new_caret);
-        self.text_edit_anchor.insert(node, new_caret);
-        self.selection.remove(node);
-        self.last_edit.insert(node, (EditKind::Insert, new_caret));
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
-        true
+        self.apply_edit_splice(
+            scene,
+            node,
+            EditKind::Insert,
+            false,
+            |_content, caret, selection| Some(selection.unwrap_or((caret, caret))),
+            text,
+        )
     }
 
     /// 退格:删除选区或光标前一个 UAX #29 字素簇(ADR-021)。
     pub(crate) fn backspace(&mut self, scene: &mut SceneGraph, node: NodeId) -> bool {
-        let Some(leaf) = scene.leaf_texts.get(node) else {
-            return false;
-        };
-        let content = leaf.content.clone();
-        if content.is_empty() {
-            return false;
-        }
-        let caret = self
-            .caret
-            .get(node)
-            .copied()
-            .unwrap_or(0)
-            .min(content.len());
-        self.composition.remove(node);
-        let merged = !self.selection.get(node).is_some()
-            && self.last_edit.get(node) == Some(&(EditKind::Backspace, caret));
-        if !merged {
-            self.push_edit_snapshot(scene, node, &content, caret);
-        }
-        self.text_redo.remove(node);
-        let (start, end) = match self.selection.get(node).copied() {
-            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
-            None => (
-                forma_text::editing::prev_grapheme_boundary(&content, caret),
-                caret,
-            ),
-        };
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        let mut updated = String::with_capacity(content.len());
-        updated.push_str(&content[..start]);
-        updated.push_str(&content[end..]);
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.spans = migrate_spans(&leaf.spans, start, end - start, 0);
-            leaf.content = updated;
-        }
-        self.caret.insert(node, start);
-        self.text_edit_anchor.insert(node, start);
-        self.selection.remove(node);
-        self.last_edit.insert(node, (EditKind::Backspace, start));
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
-        true
+        self.apply_edit_splice(
+            scene,
+            node,
+            EditKind::Backspace,
+            true,
+            |content, caret, selection| match selection {
+                Some(range) => Some(range),
+                None => {
+                    let prev = forma_text::editing::prev_grapheme_boundary(content, caret);
+                    (prev != caret).then_some((prev, caret))
+                }
+            },
+            "",
+        )
     }
 
     /// 前向删除:删除选区或光标后一个 UAX #29 字素簇(ADR-021)。
     pub(crate) fn delete_forward(&mut self, scene: &mut SceneGraph, node: NodeId) -> bool {
-        let Some(leaf) = scene.leaf_texts.get(node) else {
-            return false;
-        };
-        let content = leaf.content.clone();
-        if content.is_empty() {
-            return false;
-        }
-        let caret = self
-            .caret
-            .get(node)
-            .copied()
-            .unwrap_or(0)
-            .min(content.len());
-        let (start, end) = match self.selection.get(node).copied() {
-            Some((s, e)) => (s.min(content.len()), e.min(content.len())),
-            None => {
-                let next = forma_text::editing::next_grapheme_boundary(&content, caret);
-                if next == caret {
-                    return false;
+        self.apply_edit_splice(
+            scene,
+            node,
+            EditKind::Delete,
+            true,
+            |content, caret, selection| match selection {
+                Some(range) => Some(range),
+                None => {
+                    let next = forma_text::editing::next_grapheme_boundary(content, caret);
+                    (next != caret).then_some((caret, next))
                 }
-                (caret, next)
-            }
-        };
-        let (start, end) = if start <= end {
-            (start, end)
-        } else {
-            (end, start)
-        };
-        self.composition.remove(node);
-        let merged = !self.selection.get(node).is_some()
-            && self.last_edit.get(node) == Some(&(EditKind::Delete, caret));
-        if !merged {
-            self.push_edit_snapshot(scene, node, &content, caret);
-        }
-        self.text_redo.remove(node);
-        let mut updated = String::with_capacity(content.len());
-        updated.push_str(&content[..start]);
-        updated.push_str(&content[end..]);
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.spans = migrate_spans(&leaf.spans, start, end - start, 0);
-            leaf.content = updated;
-        }
-        self.caret.insert(node, start);
-        self.text_edit_anchor.insert(node, start);
-        self.selection.remove(node);
-        self.last_edit.insert(node, (EditKind::Delete, start));
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
-        true
+            },
+            "",
+        )
     }
 
     /// 撤销最近一次文本编辑。
@@ -501,34 +504,17 @@ impl TextEditorService {
             .get(node)
             .map(|leaf| leaf.spans.clone())
             .unwrap_or_default();
-        let mut redo = self.text_redo.remove(node).unwrap_or_default();
-        if redo.len() >= MAX_EDIT_HISTORY {
-            redo.remove(0);
-        }
-        redo.push(EditSnapshot {
-            content,
-            caret: caret_now,
-            selection: selection_now,
-            spans: spans_now,
-        });
-        self.text_redo.insert(node, redo);
-        self.last_edit.remove(node);
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.content = snapshot.content;
-            leaf.spans = snapshot.spans;
-        }
-        self.caret.insert(node, snapshot.caret);
-        self.text_edit_anchor.insert(node, snapshot.caret);
-        match snapshot.selection {
-            Some((start, end)) => {
-                self.selection.insert(node, (start, end));
-            }
-            None => {
-                self.selection.remove(node);
-            }
-        }
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        Self::push_snapshot(
+            &mut self.text_redo,
+            node,
+            EditSnapshot {
+                content,
+                caret: caret_now,
+                selection: selection_now,
+                spans: spans_now,
+            },
+        );
+        self.restore_snapshot(scene, node, snapshot);
         true
     }
 
@@ -548,23 +534,7 @@ impl TextEditorService {
             return false;
         };
         self.push_edit_snapshot(scene, node, &content, caret_now);
-        self.last_edit.remove(node);
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.content = snapshot.content;
-            leaf.spans = snapshot.spans;
-        }
-        self.caret.insert(node, snapshot.caret);
-        self.text_edit_anchor.insert(node, snapshot.caret);
-        match snapshot.selection {
-            Some((start, end)) => {
-                self.selection.insert(node, (start, end));
-            }
-            None => {
-                self.selection.remove(node);
-            }
-        }
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        self.restore_snapshot(scene, node, snapshot);
         true
     }
 
@@ -655,28 +625,18 @@ impl TextEditorService {
             return false;
         };
         let (start, end) = (state.start, state.end);
-        let Some(leaf) = scene.leaf_texts.get_mut(node) else {
+        let Some(leaf) = scene.leaf_texts.get(node) else {
             return false;
         };
-        let content = leaf.content.clone();
-        if start > end || end > content.len() {
+        if start > end || end > leaf.content.len() {
             return false;
         }
-        let mut updated = String::with_capacity(content.len() + preedit.len());
-        updated.push_str(&content[..start]);
-        updated.push_str(preedit);
-        updated.push_str(&content[end..]);
-        leaf.content = updated;
-        leaf.spans = migrate_spans(&leaf.spans, start, end - start, preedit.len());
-        let new_end = start + preedit.len();
+        let Some(new_end) = self.splice_range(scene, node, start, end, preedit) else {
+            return false;
+        };
         if let Some(state) = self.composition.get_mut(node) {
             state.end = new_end;
         }
-        self.caret.insert(node, new_end);
-        self.text_edit_anchor.insert(node, new_end);
-        self.selection.remove(node);
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true
     }
 
@@ -690,33 +650,15 @@ impl TextEditorService {
         let Some(state) = self.composition.remove(node) else {
             return false;
         };
-        let Some(leaf) = scene.leaf_texts.get(node) else {
+        if self
+            .splice_range(scene, node, state.start, state.end, final_text)
+            .is_none()
+        {
             return false;
-        };
-        let content = leaf.content.clone();
-        let (start, end) = (state.start.min(content.len()), state.end.min(content.len()));
-        let mut updated = String::with_capacity(content.len() + final_text.len());
-        updated.push_str(&content[..start]);
-        updated.push_str(final_text);
-        updated.push_str(&content[end..]);
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.spans = migrate_spans(&leaf.spans, start, end - start, final_text.len());
-            leaf.content = updated;
         }
-        let new_caret = start + final_text.len();
-        self.caret.insert(node, new_caret);
-        self.text_edit_anchor.insert(node, new_caret);
-        self.selection.remove(node);
         self.last_edit.remove(node);
-        let mut history = self.text_history.remove(node).unwrap_or_default();
-        if history.len() >= MAX_EDIT_HISTORY {
-            history.remove(0);
-        }
-        history.push(state.snapshot);
-        self.text_history.insert(node, history);
+        Self::push_snapshot(&mut self.text_history, node, state.snapshot);
         self.text_redo.remove(node);
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
         true
     }
 
@@ -725,23 +667,7 @@ impl TextEditorService {
         let Some(state) = self.composition.remove(node) else {
             return false;
         };
-        if let Some(leaf) = scene.leaf_texts.get_mut(node) {
-            leaf.content = state.snapshot.content;
-            leaf.spans = state.snapshot.spans;
-        }
-        self.caret.insert(node, state.snapshot.caret);
-        self.text_edit_anchor.insert(node, state.snapshot.caret);
-        match state.snapshot.selection {
-            Some((start, end)) => {
-                self.selection.insert(node, (start, end));
-            }
-            None => {
-                self.selection.remove(node);
-            }
-        }
-        self.last_edit.remove(node);
-        scene.mark_layout_node_dirty(node);
-        let _ = scene.tree.propagate_dirty(node, DirtyFlags::TEXT);
+        self.restore_snapshot(scene, node, state.snapshot);
         true
     }
 }

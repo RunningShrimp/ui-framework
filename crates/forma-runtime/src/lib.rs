@@ -1,4 +1,4 @@
-//! FormaUI 运行时总编(ADR-018):合并帧循环总编(`FrameEngine`)与 OS 表面抽象(`Surface` / `ShellRuntime`)。
+//! FormaUI 运行时总编(ADR-018):合并帧循环总编(`FrameEngine`)与 OS 表面抽象(`Surface`)。
 //!
 //! 依赖收口:`forma-kernel` + `forma-layout` + `forma-text`,不绑定任何平台 FFI 或前端。
 //! - 帧循环:单线程确定性 [`FrameEngine::tick`](P0 输入 → P1 Signal flush → P2 → P3 布局
@@ -8,7 +8,6 @@
 #![forbid(unsafe_code)]
 
 pub mod accesskit_decode;
-pub mod attach;
 mod bridge;
 pub mod compute;
 mod engine;
@@ -26,8 +25,6 @@ pub mod platform;
 pub mod present;
 pub mod reactor;
 mod render;
-pub mod resource;
-pub mod runtime;
 mod scene;
 mod state_store;
 pub mod surface;
@@ -36,10 +33,8 @@ mod text_edit;
 mod visual;
 
 pub use accesskit_decode::{
-    AccessKitDecoder, DecodedNodeV2, DecodedTreeUpdate, DecodedTreeUpdateV2, DecodedUpdate,
-    decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3, merge_ax_update,
+    DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v3, merge_ax_update,
 };
-pub use attach::{AttachHost, SignalSnapshot};
 pub use bridge::TextBridgeAdapter;
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
@@ -51,7 +46,7 @@ pub use engine::{
 };
 pub use forma_kernel::{RenderBackend, SpringSpec};
 pub use headless::HeadlessShell;
-pub use host::{BridgeHandle, ComputeDrainHook, HostLoopConfig, HostTickReport, UnifiedHostLoop};
+pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,
@@ -72,14 +67,13 @@ pub use modifier::{
     ModifierOp, PaintLayer, RadiusSpec, SizeSpec, ViewModifier, fold_modifiers,
 };
 pub use motion::{
-    DEFAULT_PHYSICS, LayoutTransition, MotionProperty, PresenceTransition, ScrollInertia,
-    SharedElementKey, SpringSolver, SpringState, SpringTier, TransitionRuntime, TransitionSpec,
+    DEFAULT_PHYSICS, MotionProperty, ScrollInertia, SpringSolver, SpringState, SpringTier,
+    TransitionRuntime, TransitionSpec,
 };
 pub use paint::{CustomPaint, CustomPaintFn};
-#[allow(deprecated)]
 pub use platform::{
-    AppHandler, AppRunner, BaseWindowTable, ImeEvent, Modifiers, PlatformCapabilities,
-    PlatformEvent, PointerKind, WindowEntry, WindowEvent, capability_denied,
+    BaseWindowTable, ImeEvent, Modifiers, PlatformCapabilities, PlatformEvent, PointerKind,
+    WindowEntry, WindowEvent, capability_denied,
 };
 pub use present::{
     MemoryTarget, PresentDecision, PresentFrame, PresentOutcome, PresentPlanner, PresentReport,
@@ -90,9 +84,6 @@ pub use reactor::{
     ReactorTickStats, ReactorWaiter, ReactorWaker, TimerHeap, TimerId, VirtualWaiter, WakeReason,
 };
 pub use render::NullBackend;
-pub use resource::{AsyncBoundarySpec, OptimisticRollback, Resource, ResourceState, RetryPolicy};
-#[allow(deprecated)]
-pub use runtime::{PumpReport, ShellRuntime};
 pub use state_store::NodeStateStore;
 pub use surface::{ShellEvent, Surface, WindowId, WindowSpec, apply_event};
 pub use text_edit::MAX_EDIT_HISTORY;

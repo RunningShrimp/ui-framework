@@ -6,10 +6,12 @@ use forma_kernel::FormaError;
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
-    Surface, WindowId, WindowSpec,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    WindowId, WindowSpec,
 };
 
+use crate::common::blit::convert_rgba_to_bgra_opaque;
+use crate::common::surface_core::SurfaceCore;
 use crate::{OpaqueBufferHandle, OpaqueLayerHandle};
 
 use crate::ios::ffi;
@@ -20,10 +22,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
 /// iOS 平台表面(`Surface` + `PresentTarget` 的 CoreVideo 实现)。
 pub struct IosSurface {
-    windows: BaseWindowTable<OpaqueLayerHandle>,
-    events: Vec<ShellEvent>,
-    native: Vec<NativeEvent>,
-    scale_factor: f32,
+    core: SurfaceCore<OpaqueLayerHandle>,
     pending_layer: Option<OpaqueLayerHandle>,
     /// 呈现缓存:`CVPixelBuffer`(尺寸变化时释放旧缓冲并重建;`Drop` 时释放)。
     pixel_buffer: Option<ffi::OwnedPixelBuffer>,
@@ -35,7 +34,7 @@ pub struct IosSurface {
 impl std::fmt::Debug for IosSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IosSurface")
-            .field("windows", &self.windows.len())
+            .field("windows", &self.core.len())
             .field("buffer_width", &self.buffer_width)
             .field("buffer_height", &self.buffer_height)
             .finish_non_exhaustive()
@@ -47,10 +46,7 @@ impl IosSurface {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            windows: BaseWindowTable::new(),
-            events: Vec::new(),
-            native: Vec::new(),
-            scale_factor: 1.0,
+            core: SurfaceCore::new(),
             pending_layer: None,
             pixel_buffer: None,
             buffer_width: 0,
@@ -68,57 +64,43 @@ impl IosSurface {
     /// 宿主投递键盘 HID usage code:未知键返回 `None` 并忽略(严禁误发 `Escape`)。
     pub fn push_hid_key(&mut self, id: WindowId, usage: u32, shift: bool) {
         if let Some(key) = map_ios_key(usage) {
-            self.native.push(NativeEvent::KeyPressed { id, key, shift });
+            self.core
+                .push_native(NativeEvent::KeyPressed { id, key, shift });
         }
     }
 
     /// 宿主投递触摸按下事件(`touchesBegan`)。
     pub fn push_touch_began(&mut self, id: WindowId, x: f32, y: f32) {
-        self.native.push(NativeEvent::PointerPressed { id, x, y });
+        self.core
+            .push_native(NativeEvent::PointerPressed { id, x, y });
     }
 
     /// 宿主投递触摸移动事件(`touchesMoved`)。
     pub fn push_touch_moved(&mut self, id: WindowId, x: f32, y: f32) {
-        self.native.push(NativeEvent::PointerMoved { id, x, y });
+        self.core
+            .push_native(NativeEvent::PointerMoved { id, x, y });
     }
 
     /// 宿主投递触摸结束事件(`touchesEnded`)。
     pub fn push_touch_ended(&mut self, id: WindowId, x: f32, y: f32) {
-        self.native.push(NativeEvent::PointerReleased { id, x, y });
+        self.core
+            .push_native(NativeEvent::PointerReleased { id, x, y });
     }
 
     /// 焦点变化(宿主 UIKit 回调时调用):更新状态并推 `FocusChanged`。
     pub fn set_focus(&mut self, id: WindowId, focused: bool) {
-        if let Some(window) = self.windows.get_mut(id) {
-            window.focused = focused;
-            self.events.push(ShellEvent::FocusChanged { id, focused });
-        }
+        self.core.set_focus(id, focused);
     }
 
     /// 视口变化(宿主 viewLayoutMargins 回调时调用):释放旧缓冲并推 `Resized`。
     pub fn resize(&mut self, width: u32, height: u32) {
         self.release_buffer();
-        let mut first_id = None;
-        for (id, window) in self.windows.iter_mut() {
-            if first_id.is_none() {
-                first_id = Some(id);
-            }
-            window.width = width;
-            window.height = height;
-        }
-        if let Some(id) = first_id {
-            self.events.push(ShellEvent::Resized {
-                id,
-                width,
-                height,
-                scale_factor: self.scale_factor,
-            });
-        }
+        self.core.resize_all(width, height, |_| {});
     }
 
     /// 取走累积的原生事件(引擎 tick 前交给 `tick_with_inputs`)。
     pub fn take_native_events(&mut self) -> Vec<NativeEvent> {
-        std::mem::take(&mut self.native)
+        self.core.drain_native()
     }
 
     /// 当前呈现缓冲的不透明句柄(`None` = 尚未 present 或已释放)。
@@ -162,73 +144,48 @@ impl Surface for IosSurface {
                 reason: "iOS 后端需先 attach_layer(OpaqueLayerHandle)".to_owned(),
             });
         };
-        self.scale_factor = spec.scale_factor;
-        let id = self.windows.insert(
-            layer,
-            spec.title.clone(),
-            spec.width,
-            spec.height,
-            spec.scale_factor,
-            true,
-        );
-        self.events.push(ShellEvent::Opened { id });
-        Ok(id)
+        Ok(self.core.insert_window(layer, spec, true))
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
-        std::mem::take(&mut self.events)
+        self.core.drain_events()
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get_mut(id) {
-            window.open = false;
-        }
+        let _ = self.core.close_window(id);
         self.release_buffer();
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        let window = self
-            .windows
-            .get_mut(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "iOS 窗口句柄未知".to_owned(),
-            })?;
-        window.title = title.to_owned();
+        let _ = self.core.set_title_checked(id, title, "iOS")?;
         Ok(())
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self
-            .windows
-            .get(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "iOS 窗口句柄未知".to_owned(),
-            })?;
-        self.events.push(ShellEvent::RedrawRequested { id });
-        Ok(())
+        self.core.request_redraw_checked(id, "iOS")
     }
 
     fn size(&self, id: WindowId) -> Option<Size<f32>> {
-        self.windows.size(id)
+        self.core.size(id)
     }
 
     fn scale_factor(&self, id: WindowId) -> Option<f32> {
-        self.windows.scale_factor(id)
+        self.core.scale_factor(id)
     }
 
     fn is_open(&self, id: WindowId) -> bool {
-        self.windows.is_open(id)
+        self.core.is_open(id)
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::SAFE_AREA
+        PlatformCapabilities::PRESENT_PIXELS
     }
 }
 
 impl PresentTarget for IosSurface {
     fn size(&self, window: WindowId) -> Option<Size<f32>> {
-        self.windows.size(window)
+        self.core.size(window)
     }
 
     fn present_frame(
@@ -245,12 +202,12 @@ impl PresentTarget for IosSurface {
                 });
             }
         };
-        if !self.windows.get(window).is_some_and(|w| w.open) {
+        if !self.core.get(window).is_some_and(|w| w.open) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("iOS 窗口 {window:?} 未打开或已关闭"),
             });
         }
-        if self.windows.first_id() != Some(window) {
+        if self.core.first_id() != Some(window) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("iOS 单缓冲目标不匹配窗口 {window:?}"),
             });
@@ -258,11 +215,7 @@ impl PresentTarget for IosSurface {
         if pixels.width != self.buffer_width || pixels.height != self.buffer_height {
             self.ensure_buffer(pixels.width, pixels.height)?;
         }
-        self.bgra.clear();
-        self.bgra.reserve(pixels.rgba.len());
-        for px in pixels.rgba.as_chunks::<4>().0 {
-            self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
-        }
+        convert_rgba_to_bgra_opaque(&pixels.rgba, &mut self.bgra);
         let buf = self
             .pixel_buffer
             .as_mut()

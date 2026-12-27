@@ -112,7 +112,8 @@ impl ReactorWaiter for CondvarWaiter {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (guard, ns);
+            drop(guard);
+            let _ = ns;
             WakeReason::Timeout
         }
         #[cfg(not(target_arch = "wasm32"))]

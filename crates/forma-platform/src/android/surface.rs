@@ -12,10 +12,12 @@ use forma_kernel::{FormaError, PixelBuffer};
 use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    BaseWindowTable, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
-    Surface, WindowId, WindowSpec,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    WindowId, WindowSpec,
 };
 
+use crate::common::blit::convert_rgba_opaque;
+use crate::common::surface_core::SurfaceCore;
 use crate::{OpaqueInputQueueHandle, OpaqueWindowHandle};
 
 use crate::android::damage::rows_for_damage;
@@ -30,10 +32,7 @@ const IDENT_INPUT: i32 = 1;
 
 /// Android 平台表面(`Surface` + `PresentTarget` 的 NDK 实现)。
 pub struct AndroidSurface {
-    windows: BaseWindowTable<OpaqueWindowHandle>,
-    events: Vec<ShellEvent>,
-    native: Vec<NativeEvent>,
-    scale_factor: f32,
+    core: SurfaceCore<OpaqueWindowHandle>,
     looper: Option<ffi::LooperHandle>,
     queue: Option<OpaqueInputQueueHandle>,
     pending_window: Option<OpaqueWindowHandle>,
@@ -43,7 +42,7 @@ pub struct AndroidSurface {
 impl std::fmt::Debug for AndroidSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AndroidSurface")
-            .field("windows", &self.windows.len())
+            .field("windows", &self.core.len())
             .finish_non_exhaustive()
     }
 }
@@ -53,10 +52,7 @@ impl AndroidSurface {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            windows: BaseWindowTable::new(),
-            events: Vec::new(),
-            native: Vec::new(),
-            scale_factor: 1.0,
+            core: SurfaceCore::new(),
             looper: ffi::LooperHandle::prepare(),
             queue: None,
             pending_window: None,
@@ -92,46 +88,29 @@ impl AndroidSurface {
             if ident == IDENT_INPUT
                 && let Some(queue) = self.queue
             {
-                let Some(id) = self.windows.first_id() else {
+                let Some(id) = self.core.first_id() else {
                     continue;
                 };
-                ffi::drain_input_queue(queue, id, map_android_key, &mut self.native);
+                ffi::drain_input_queue(queue, id, map_android_key, self.core.native_mut());
             }
         }
     }
 
     /// 取走累积的原生事件(引擎 tick 前交给 `tick_with_inputs`)。
     pub fn take_native_events(&mut self) -> Vec<NativeEvent> {
-        std::mem::take(&mut self.native)
+        self.core.drain_native()
     }
 
     /// 焦点变化:更新状态并推 `FocusChanged`。
     pub fn set_focus(&mut self, id: WindowId, focused: bool) {
-        if let Some(window) = self.windows.get_mut(id) {
-            window.focused = focused;
-            self.events.push(ShellEvent::FocusChanged { id, focused });
-        }
+        self.core.set_focus(id, focused);
     }
 
     /// 窗口几何变化:更新视口并推 `Resized`。
     pub fn resize(&mut self, width: u32, height: u32) {
-        let mut first_id = None;
-        for (id, window) in self.windows.iter_mut() {
-            if first_id.is_none() {
-                first_id = Some(id);
-            }
-            window.width = width;
-            window.height = height;
-            let _ = ffi::set_buffers_geometry(window.handle, width, height);
-        }
-        if let Some(id) = first_id {
-            self.events.push(ShellEvent::Resized {
-                id,
-                width,
-                height,
-                scale_factor: self.scale_factor,
-            });
-        }
+        self.core.resize_all(width, height, |handle| {
+            let _ = ffi::set_buffers_geometry(*handle, width, height);
+        });
     }
 
     fn present_rows(
@@ -141,17 +120,8 @@ impl AndroidSurface {
         y0: u32,
         y1: u32,
     ) -> Result<(), FormaError> {
-        let Some(target) = self.windows.get(window).filter(|w| w.open) else {
-            return Err(FormaError::InvalidOperation {
-                reason: format!("Android 窗口 {window:?} 未打开或已关闭"),
-            });
-        };
-        let handle = target.handle;
-        self.rgba.clear();
-        self.rgba.reserve(frame.rgba.len());
-        for px in frame.rgba.as_chunks::<4>().0 {
-            self.rgba.extend_from_slice(&[px[0], px[1], px[2], 0xFF]);
-        }
+        let handle = self.core.open_handle(window, "Android")?;
+        convert_rgba_opaque(&frame.rgba, &mut self.rgba);
         ffi::blit_rows(handle, &self.rgba, frame.width, frame.height, y0, y1)
     }
 }
@@ -175,65 +145,41 @@ impl Surface for AndroidSurface {
                 reason: format!("ANativeWindow_setBuffersGeometry 失败({status})"),
             });
         }
-        self.scale_factor = spec.scale_factor;
-        let id = self.windows.insert(
-            window,
-            spec.title.clone(),
-            spec.width,
-            spec.height,
-            spec.scale_factor,
-            true,
-        );
-        self.events.push(ShellEvent::Opened { id });
-        Ok(id)
+        Ok(self.core.insert_window(window, spec, true))
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
-        std::mem::take(&mut self.events)
+        self.core.drain_events()
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get_mut(id) {
-            window.open = false;
-        }
+        let _ = self.core.close_window(id);
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        let window = self
-            .windows
-            .get_mut(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Android 窗口句柄未知".to_owned(),
-            })?;
-        window.title = title.to_owned();
+        let _ = self.core.set_title_checked(id, title, "Android")?;
         Ok(())
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self
-            .windows
-            .get(id)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "Android 窗口句柄未知".to_owned(),
-            })?;
+        self.core.request_redraw_checked(id, "Android")?;
         if let Some(looper) = &self.looper {
             looper.wake();
         }
-        self.events.push(ShellEvent::RedrawRequested { id });
         Ok(())
     }
 
     fn size(&self, id: WindowId) -> Option<Size<f32>> {
-        self.windows.size(id)
+        self.core.size(id)
     }
 
     fn scale_factor(&self, id: WindowId) -> Option<f32> {
-        self.windows.scale_factor(id)
+        self.core.scale_factor(id)
     }
 
     fn is_open(&self, id: WindowId) -> bool {
-        self.windows.is_open(id)
+        self.core.is_open(id)
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
@@ -243,7 +189,7 @@ impl Surface for AndroidSurface {
 
 impl PresentTarget for AndroidSurface {
     fn size(&self, window: WindowId) -> Option<Size<f32>> {
-        self.windows.size(window)
+        self.core.size(window)
     }
 
     fn present_frame(

@@ -29,83 +29,26 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 #[cfg(not(windows))]
 mod stub {
     use forma_kernel::FormaError;
-    use forma_layout::Size;
-    use forma_runtime::{
-        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
-        WindowId, WindowSpec, capability_denied,
-    };
+    use forma_runtime::capability_denied;
 
     const EXT: &str = "shell.win32";
     const REASON: &str = "Win32 后端仅支持 Windows 目标";
 
-    /// 非 Windows 目标的空壳表面(与目标 OS 签名完全一致,调用返回 `CapabilityDenied`)。
-    #[derive(Debug, Default)]
-    pub struct Win32Surface;
-
-    impl Win32Surface {
-        /// 空壳构造(与 Windows 签名一致: `Result<Self, FormaError>`)。
-        ///
-        /// # Errors
-        /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
-        pub fn new() -> Result<Self, FormaError> {
-            Err(capability_denied(EXT, REASON))
+    crate::common::stub::unsupported_surface! {
+        /// 非 Windows 目标的空壳表面(与目标 OS 签名完全一致,调用返回 `CapabilityDenied`)。
+        pub struct Win32Surface;
+        ext: EXT,
+        reason: REASON,
+        impl_body: {
+            /// 空壳构造(与 Windows 签名一致: `Result<Self, FormaError>`)。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn new() -> Result<Self, FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
         }
     }
-
-    impl Surface for Win32Surface {
-        fn open(&mut self, _spec: &WindowSpec) -> Result<WindowId, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn poll(&mut self) -> Vec<ShellEvent> {
-            Vec::new()
-        }
-
-        fn close(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn set_title(&mut self, _id: WindowId, _title: &str) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn request_redraw(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn size(&self, _id: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn scale_factor(&self, _id: WindowId) -> Option<f32> {
-            None
-        }
-
-        fn is_open(&self, _id: WindowId) -> bool {
-            false
-        }
-
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::NONE
-        }
-    }
-
-    impl PresentTarget for Win32Surface {
-        fn size(&self, _window: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn present_frame(
-            &mut self,
-            _window: WindowId,
-            _frame: PresentFrame,
-        ) -> Result<PresentOutcome, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-    }
-
-    /// 轮询间隔(空壳保留常量以便调用方编译)。
-    pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
 }
 
 #[cfg(test)]

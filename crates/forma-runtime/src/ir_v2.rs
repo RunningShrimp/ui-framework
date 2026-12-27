@@ -32,9 +32,9 @@ use crate::ir_schema::{
 };
 use crate::modifier::{
     BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpecV2, CursorKind, CustomPaintSpec,
-    EnvOverride, FoldedNode, GestureKind, Insets, LiveRegion, Modifier, ModifierOp,
-    ModifierTransition, PaintLayerKind, RadiusSpec, ScrollAxis, SizeSpec, VisualStateSelector,
-    fold_modifiers,
+    EnvOverride, FoldedNode, GestureKind, Insets, LiveRegion, ModifierOp, ModifierTransition,
+    PaintLayerKind, RadiusSpec, ScrollAxis, SizeSpec, VisualStateSelector, fold_modifier_ops,
+    require_non_neg_finite, require_pos_finite,
 };
 use crate::paint::{CustomPaint, CustomPaintFn};
 
@@ -274,24 +274,6 @@ fn invalid_v2(reason: impl Into<String>) -> FormaError {
     }
 }
 
-fn require_non_neg_finite(value: f32, field: &str) -> Result<f32, FormaError> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(invalid_v2(format!(
-            "{field} must be finite and non-negative, got {value}"
-        )));
-    }
-    Ok(value)
-}
-
-fn require_pos_finite(value: f32, field: &str) -> Result<f32, FormaError> {
-    if !value.is_finite() || value <= 0.0 {
-        return Err(invalid_v2(format!(
-            "{field} must be finite and positive, got {value}"
-        )));
-    }
-    Ok(value)
-}
-
 fn require_finite(value: f32, field: &str) -> Result<f32, FormaError> {
     if !value.is_finite() {
         return Err(invalid_v2(format!("{field} must be finite, got {value}")));
@@ -307,11 +289,11 @@ fn require_finite_f64(value: f64, field: &str) -> Result<f64, FormaError> {
 }
 
 // ── 确定性小端二进制读写器 ───────────────────────────────────────────────────
-struct Writer {
+struct WireWriter {
     buf: Vec<u8>,
 }
 
-impl Writer {
+impl WireWriter {
     fn with_header(
         magic: &[u8; 4],
         version: u8,
@@ -356,8 +338,28 @@ impl Writer {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn finite_f32(&mut self, v: f32, field: &str) -> Result<(), FormaError> {
+        self.f32(require_finite(v, field)?);
+        Ok(())
+    }
+
+    fn non_neg_f32(&mut self, v: f32, field: &str) -> Result<(), FormaError> {
+        self.f32(require_non_neg_finite(v, field)?);
+        Ok(())
+    }
+
+    fn pos_f32(&mut self, v: f32, field: &str) -> Result<(), FormaError> {
+        self.f32(require_pos_finite(v, field)?);
+        Ok(())
+    }
+
     fn f64(&mut self, v: f64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn finite_f64(&mut self, v: f64, field: &str) -> Result<(), FormaError> {
+        self.f64(require_finite_f64(v, field)?);
+        Ok(())
     }
 
     fn bytes4(&mut self, v: [u8; 4]) {
@@ -389,6 +391,26 @@ impl Writer {
         }
     }
 
+    fn opt_u32(&mut self, opt: Option<u32>) {
+        match opt {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u32(v);
+            }
+        }
+    }
+
+    fn opt_u64(&mut self, opt: Option<u64>) {
+        match opt {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u64(v);
+            }
+        }
+    }
+
     fn len_u32(&mut self, len: usize, label: &str) -> Result<(), FormaError> {
         let n = u32::try_from(len)
             .map_err(|_| invalid_v2(format!("{label} count {len} exceeds u32::MAX")))?;
@@ -397,12 +419,12 @@ impl Writer {
     }
 }
 
-struct Reader<'a> {
+struct WireReader<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> WireReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
@@ -422,6 +444,13 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| invalid_v2("unexpected end of FUIC/FUEV v2 frame"))?;
         self.pos = end;
         Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], FormaError> {
+        let slice = self.read_bytes(N)?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        Ok(out)
     }
 
     fn read_header(
@@ -448,14 +477,7 @@ impl<'a> Reader<'a> {
                 "unsupported {label} flags 0x{flags:02X}"
             )));
         }
-        let count = self.u32()? as usize;
-        let max_possible = self.remaining() / min_elem_bytes.max(1);
-        if count > max_possible {
-            return Err(invalid_v2(format!(
-                "{label} item count {count} exceeds remaining payload capacity {max_possible}"
-            )));
-        }
-        Ok(count)
+        self.read_count(min_elem_bytes, &format!("{label} item"))
     }
 
     fn finish(&self, label: &str) -> Result<(), FormaError> {
@@ -469,7 +491,7 @@ impl<'a> Reader<'a> {
     }
 
     fn u8(&mut self) -> Result<u8, FormaError> {
-        Ok(self.read_bytes(1)?[0])
+        Ok(self.read_array::<1>()?[0])
     }
 
     fn bool(&mut self) -> Result<bool, FormaError> {
@@ -481,42 +503,47 @@ impl<'a> Reader<'a> {
     }
 
     fn i16(&mut self) -> Result<i16, FormaError> {
-        let s = self.read_bytes(2)?;
-        Ok(i16::from_le_bytes([s[0], s[1]]))
+        Ok(i16::from_le_bytes(self.read_array()?))
     }
 
     fn u16(&mut self) -> Result<u16, FormaError> {
-        let s = self.read_bytes(2)?;
-        Ok(u16::from_le_bytes([s[0], s[1]]))
+        Ok(u16::from_le_bytes(self.read_array()?))
     }
 
     fn u32(&mut self) -> Result<u32, FormaError> {
-        let s = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        Ok(u32::from_le_bytes(self.read_array()?))
     }
 
     fn u64(&mut self) -> Result<u64, FormaError> {
-        let s = self.read_bytes(8)?;
-        Ok(u64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_array()?))
     }
 
     fn f32(&mut self) -> Result<f32, FormaError> {
-        let s = self.read_bytes(4)?;
-        Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        Ok(f32::from_le_bytes(self.read_array()?))
+    }
+
+    fn finite_f32(&mut self, field: &str) -> Result<f32, FormaError> {
+        require_finite(self.f32()?, field)
+    }
+
+    fn non_neg_f32(&mut self, field: &str) -> Result<f32, FormaError> {
+        require_non_neg_finite(self.f32()?, field)
+    }
+
+    fn pos_f32(&mut self, field: &str) -> Result<f32, FormaError> {
+        require_pos_finite(self.f32()?, field)
     }
 
     fn f64(&mut self) -> Result<f64, FormaError> {
-        let s = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
+        Ok(f64::from_le_bytes(self.read_array()?))
+    }
+
+    fn finite_f64(&mut self, field: &str) -> Result<f64, FormaError> {
+        require_finite_f64(self.f64()?, field)
     }
 
     fn bytes4(&mut self) -> Result<[u8; 4], FormaError> {
-        let s = self.read_bytes(4)?;
-        Ok([s[0], s[1], s[2], s[3]])
+        self.read_array()
     }
 
     fn str(&mut self) -> Result<String, FormaError> {
@@ -540,10 +567,7 @@ impl<'a> Reader<'a> {
 
     fn read_count(&mut self, min_elem_bytes: usize, label: &str) -> Result<usize, FormaError> {
         let count = self.u32()? as usize;
-        let max_possible = self
-            .remaining()
-            .checked_div(min_elem_bytes)
-            .unwrap_or_else(|| self.remaining());
+        let max_possible = self.remaining() / min_elem_bytes.max(1);
         if count > max_possible {
             return Err(invalid_v2(format!(
                 "{label} count {count} exceeds remaining payload capacity {max_possible}"
@@ -553,55 +577,69 @@ impl<'a> Reader<'a> {
     }
 }
 
-// ── 辅助值类型编解码 ─────────────────────────────────────────────────────────
-fn encode_insets(w: &mut Writer, insets: Insets) -> Result<(), FormaError> {
-    w.f32(require_non_neg_finite(insets.top, "insets.top")?);
-    w.f32(require_non_neg_finite(insets.right, "insets.right")?);
-    w.f32(require_non_neg_finite(insets.bottom, "insets.bottom")?);
-    w.f32(require_non_neg_finite(insets.left, "insets.left")?);
-    Ok(())
+macro_rules! local_wire_enum {
+    (
+        $ty:ident, $encode:ident, $decode:ident {
+            $($variant:ident = $val:literal),+ $(,)?
+        }
+    ) => {
+        fn $encode(value: $ty) -> u8 {
+            match value {
+                $($ty::$variant => $val,)+
+            }
+        }
+
+        fn $decode(b: u8) -> Result<$ty, FormaError> {
+            match b {
+                $($val => Ok($ty::$variant),)+
+                _ => Err(invalid_v2(concat!("invalid ", stringify!($ty), " byte ").to_owned() + &b.to_string())),
+            }
+        }
+    };
 }
 
-fn decode_insets(r: &mut Reader<'_>) -> Result<Insets, FormaError> {
+// ── 辅助值类型编解码 ─────────────────────────────────────────────────────────
+fn encode_insets(w: &mut WireWriter, insets: Insets) -> Result<(), FormaError> {
+    w.non_neg_f32(insets.top, "insets.top")?;
+    w.non_neg_f32(insets.right, "insets.right")?;
+    w.non_neg_f32(insets.bottom, "insets.bottom")?;
+    w.non_neg_f32(insets.left, "insets.left")
+}
+
+fn decode_insets(r: &mut WireReader<'_>) -> Result<Insets, FormaError> {
     Ok(Insets {
-        top: require_non_neg_finite(r.f32()?, "insets.top")?,
-        right: require_non_neg_finite(r.f32()?, "insets.right")?,
-        bottom: require_non_neg_finite(r.f32()?, "insets.bottom")?,
-        left: require_non_neg_finite(r.f32()?, "insets.left")?,
+        top: r.non_neg_f32("insets.top")?,
+        right: r.non_neg_f32("insets.right")?,
+        bottom: r.non_neg_f32("insets.bottom")?,
+        left: r.non_neg_f32("insets.left")?,
     })
 }
 
-fn encode_size_spec(w: &mut Writer, spec: SizeSpec) -> Result<(), FormaError> {
+fn encode_size_spec(w: &mut WireWriter, spec: SizeSpec) -> Result<(), FormaError> {
     match spec {
         SizeSpec::Fixed(v) => {
             w.u8(0);
-            w.f32(require_non_neg_finite(v, "size.fixed")?);
+            w.non_neg_f32(v, "size.fixed")?;
         }
         SizeSpec::Percent(v) => {
             w.u8(1);
-            w.f32(require_non_neg_finite(v, "size.percent")?);
+            w.non_neg_f32(v, "size.percent")?;
         }
         SizeSpec::Auto => w.u8(2),
     }
     Ok(())
 }
 
-fn decode_size_spec(r: &mut Reader<'_>) -> Result<SizeSpec, FormaError> {
+fn decode_size_spec(r: &mut WireReader<'_>) -> Result<SizeSpec, FormaError> {
     match r.u8()? {
-        0 => Ok(SizeSpec::Fixed(require_non_neg_finite(
-            r.f32()?,
-            "size.fixed",
-        )?)),
-        1 => Ok(SizeSpec::Percent(require_non_neg_finite(
-            r.f32()?,
-            "size.percent",
-        )?)),
+        0 => Ok(SizeSpec::Fixed(r.non_neg_f32("size.fixed")?)),
+        1 => Ok(SizeSpec::Percent(r.non_neg_f32("size.percent")?)),
         2 => Ok(SizeSpec::Auto),
         b => Err(invalid_v2(format!("invalid SizeSpec tag {b}"))),
     }
 }
 
-fn encode_color_v2(w: &mut Writer, color: ColorSpecV2) {
+fn encode_color_v2(w: &mut WireWriter, color: ColorSpecV2) {
     match color {
         ColorSpecV2::Literal(rgba) => {
             w.u8(0);
@@ -621,195 +659,87 @@ fn encode_color_v2(w: &mut Writer, color: ColorSpecV2) {
     }
 }
 
-fn decode_color_v2(r: &mut Reader<'_>) -> Result<ColorSpecV2, FormaError> {
+fn decode_color_v2(r: &mut WireReader<'_>) -> Result<ColorSpecV2, FormaError> {
     match r.u8()? {
         0 => Ok(ColorSpecV2::Literal(r.bytes4()?)),
         1 => {
             let role = decode_color_role(r.u8()?)?;
-            let fallback = r.opt(Reader::bytes4)?;
+            let fallback = r.opt(WireReader::bytes4)?;
             Ok(ColorSpecV2::Role { role, fallback })
         }
         b => Err(invalid_v2(format!("invalid ColorSpecV2 tag {b}"))),
     }
 }
 
-fn encode_scroll_axis(axis: ScrollAxis) -> u8 {
-    match axis {
-        ScrollAxis::None => 0,
-        ScrollAxis::Vertical => 1,
-        ScrollAxis::Horizontal => 2,
-        ScrollAxis::Both => 3,
-    }
-}
+local_wire_enum!(ScrollAxis, encode_scroll_axis, decode_scroll_axis {
+    None = 0,
+    Vertical = 1,
+    Horizontal = 2,
+    Both = 3,
+});
 
-fn decode_scroll_axis(b: u8) -> Result<ScrollAxis, FormaError> {
-    match b {
-        0 => Ok(ScrollAxis::None),
-        1 => Ok(ScrollAxis::Vertical),
-        2 => Ok(ScrollAxis::Horizontal),
-        3 => Ok(ScrollAxis::Both),
-        _ => Err(invalid_v2(format!("invalid ScrollAxis byte {b}"))),
-    }
-}
+local_wire_enum!(ClipShape, encode_clip_shape, decode_clip_shape {
+    None = 0,
+    Rect = 1,
+    RoundedRect = 2,
+    Circle = 3,
+});
 
-fn encode_clip_shape(shape: ClipShape) -> u8 {
-    match shape {
-        ClipShape::None => 0,
-        ClipShape::Rect => 1,
-        ClipShape::RoundedRect => 2,
-        ClipShape::Circle => 3,
-    }
-}
+local_wire_enum!(VisualStateSelector, encode_visual_state, decode_visual_state {
+    Hovered = 0,
+    Pressed = 1,
+    Focused = 2,
+    Disabled = 3,
+    Error = 4,
+    Selected = 5,
+    Checked = 6,
+});
 
-fn decode_clip_shape(b: u8) -> Result<ClipShape, FormaError> {
-    match b {
-        0 => Ok(ClipShape::None),
-        1 => Ok(ClipShape::Rect),
-        2 => Ok(ClipShape::RoundedRect),
-        3 => Ok(ClipShape::Circle),
-        _ => Err(invalid_v2(format!("invalid ClipShape byte {b}"))),
-    }
-}
+local_wire_enum!(CallbackEvent, encode_callback_event, decode_callback_event {
+    Click = 0,
+    DoubleClick = 1,
+    LongPress = 2,
+    Input = 3,
+    Submit = 4,
+    Focus = 5,
+    Blur = 6,
+    HoverEnter = 7,
+    HoverLeave = 8,
+    Drag = 9,
+});
 
-fn encode_visual_state(state: VisualStateSelector) -> u8 {
-    match state {
-        VisualStateSelector::Hovered => 0,
-        VisualStateSelector::Pressed => 1,
-        VisualStateSelector::Focused => 2,
-        VisualStateSelector::Disabled => 3,
-        VisualStateSelector::Error => 4,
-        VisualStateSelector::Selected => 5,
-        VisualStateSelector::Checked => 6,
-    }
-}
+local_wire_enum!(GestureAxis, encode_gesture_axis, decode_gesture_axis {
+    Free = 0,
+    Horizontal = 1,
+    Vertical = 2,
+});
 
-fn decode_visual_state(b: u8) -> Result<VisualStateSelector, FormaError> {
-    match b {
-        0 => Ok(VisualStateSelector::Hovered),
-        1 => Ok(VisualStateSelector::Pressed),
-        2 => Ok(VisualStateSelector::Focused),
-        3 => Ok(VisualStateSelector::Disabled),
-        4 => Ok(VisualStateSelector::Error),
-        5 => Ok(VisualStateSelector::Selected),
-        6 => Ok(VisualStateSelector::Checked),
-        _ => Err(invalid_v2(format!("invalid VisualStateSelector byte {b}"))),
-    }
-}
+local_wire_enum!(Edge, encode_edge, decode_edge {
+    Leading = 0,
+    Trailing = 1,
+    Top = 2,
+    Bottom = 3,
+});
 
-fn encode_callback_event(ev: CallbackEvent) -> u8 {
-    match ev {
-        CallbackEvent::Click => 0,
-        CallbackEvent::DoubleClick => 1,
-        CallbackEvent::LongPress => 2,
-        CallbackEvent::Input => 3,
-        CallbackEvent::Submit => 4,
-        CallbackEvent::Focus => 5,
-        CallbackEvent::Blur => 6,
-        CallbackEvent::HoverEnter => 7,
-        CallbackEvent::HoverLeave => 8,
-        CallbackEvent::Drag => 9,
-    }
-}
+local_wire_enum!(CursorKind, encode_cursor_kind, decode_cursor_kind {
+    Default = 0,
+    Pointer = 1,
+    Text = 2,
+    Move = 3,
+    Grab = 4,
+    Grabbing = 5,
+    NotAllowed = 6,
+    ResizeHorizontal = 7,
+    ResizeVertical = 8,
+});
 
-fn decode_callback_event(b: u8) -> Result<CallbackEvent, FormaError> {
-    match b {
-        0 => Ok(CallbackEvent::Click),
-        1 => Ok(CallbackEvent::DoubleClick),
-        2 => Ok(CallbackEvent::LongPress),
-        3 => Ok(CallbackEvent::Input),
-        4 => Ok(CallbackEvent::Submit),
-        5 => Ok(CallbackEvent::Focus),
-        6 => Ok(CallbackEvent::Blur),
-        7 => Ok(CallbackEvent::HoverEnter),
-        8 => Ok(CallbackEvent::HoverLeave),
-        9 => Ok(CallbackEvent::Drag),
-        _ => Err(invalid_v2(format!("invalid CallbackEvent byte {b}"))),
-    }
-}
+local_wire_enum!(LiveRegion, encode_live_region, decode_live_region {
+    Off = 0,
+    Polite = 1,
+    Assertive = 2,
+});
 
-fn encode_gesture_axis(axis: GestureAxis) -> u8 {
-    match axis {
-        GestureAxis::Free => 0,
-        GestureAxis::Horizontal => 1,
-        GestureAxis::Vertical => 2,
-    }
-}
-
-fn decode_gesture_axis(b: u8) -> Result<GestureAxis, FormaError> {
-    match b {
-        0 => Ok(GestureAxis::Free),
-        1 => Ok(GestureAxis::Horizontal),
-        2 => Ok(GestureAxis::Vertical),
-        _ => Err(invalid_v2(format!("invalid GestureAxis byte {b}"))),
-    }
-}
-
-fn encode_edge(edge: Edge) -> u8 {
-    match edge {
-        Edge::Leading => 0,
-        Edge::Trailing => 1,
-        Edge::Top => 2,
-        Edge::Bottom => 3,
-    }
-}
-
-fn decode_edge(b: u8) -> Result<Edge, FormaError> {
-    match b {
-        0 => Ok(Edge::Leading),
-        1 => Ok(Edge::Trailing),
-        2 => Ok(Edge::Top),
-        3 => Ok(Edge::Bottom),
-        _ => Err(invalid_v2(format!("invalid Edge byte {b}"))),
-    }
-}
-
-fn encode_cursor_kind(kind: CursorKind) -> u8 {
-    match kind {
-        CursorKind::Default => 0,
-        CursorKind::Pointer => 1,
-        CursorKind::Text => 2,
-        CursorKind::Move => 3,
-        CursorKind::Grab => 4,
-        CursorKind::Grabbing => 5,
-        CursorKind::NotAllowed => 6,
-        CursorKind::ResizeHorizontal => 7,
-        CursorKind::ResizeVertical => 8,
-    }
-}
-
-fn decode_cursor_kind(b: u8) -> Result<CursorKind, FormaError> {
-    match b {
-        0 => Ok(CursorKind::Default),
-        1 => Ok(CursorKind::Pointer),
-        2 => Ok(CursorKind::Text),
-        3 => Ok(CursorKind::Move),
-        4 => Ok(CursorKind::Grab),
-        5 => Ok(CursorKind::Grabbing),
-        6 => Ok(CursorKind::NotAllowed),
-        7 => Ok(CursorKind::ResizeHorizontal),
-        8 => Ok(CursorKind::ResizeVertical),
-        _ => Err(invalid_v2(format!("invalid CursorKind byte {b}"))),
-    }
-}
-
-fn encode_live_region(region: LiveRegion) -> u8 {
-    match region {
-        LiveRegion::Off => 0,
-        LiveRegion::Polite => 1,
-        LiveRegion::Assertive => 2,
-    }
-}
-
-fn decode_live_region(b: u8) -> Result<LiveRegion, FormaError> {
-    match b {
-        0 => Ok(LiveRegion::Off),
-        1 => Ok(LiveRegion::Polite),
-        2 => Ok(LiveRegion::Assertive),
-        _ => Err(invalid_v2(format!("invalid LiveRegion byte {b}"))),
-    }
-}
-
-fn encode_env_override(w: &mut Writer, ov: &EnvOverride) -> Result<(), FormaError> {
+fn encode_env_override(w: &mut WireWriter, ov: &EnvOverride) -> Result<(), FormaError> {
     match ov {
         EnvOverride::ColorScheme(scheme) => {
             w.u8(0);
@@ -840,7 +770,7 @@ fn encode_env_override(w: &mut Writer, ov: &EnvOverride) -> Result<(), FormaErro
         }
         EnvOverride::TextScale(scale) => {
             w.u8(4);
-            w.f32(require_pos_finite(*scale, "env.text_scale")?);
+            w.pos_f32(*scale, "env.text_scale")?;
         }
         EnvOverride::Locale(locale) => {
             w.u8(5);
@@ -855,7 +785,7 @@ fn encode_env_override(w: &mut Writer, ov: &EnvOverride) -> Result<(), FormaErro
     Ok(())
 }
 
-fn decode_env_override(r: &mut Reader<'_>) -> Result<EnvOverride, FormaError> {
+fn decode_env_override(r: &mut WireReader<'_>) -> Result<EnvOverride, FormaError> {
     match r.u8()? {
         0 => Ok(EnvOverride::ColorScheme(match r.u8()? {
             0 => ColorScheme::Light,
@@ -875,10 +805,7 @@ fn decode_env_override(r: &mut Reader<'_>) -> Result<EnvOverride, FormaError> {
             b => return Err(invalid_v2(format!("invalid Density byte {b}"))),
         })),
         3 => Ok(EnvOverride::StylePackageId(r.str()?)),
-        4 => Ok(EnvOverride::TextScale(require_pos_finite(
-            r.f32()?,
-            "env.text_scale",
-        )?)),
+        4 => Ok(EnvOverride::TextScale(r.pos_f32("env.text_scale")?)),
         5 => Ok(EnvOverride::Locale(r.str()?)),
         6 => Ok(EnvOverride::Custom {
             key: r.str()?,
@@ -888,40 +815,39 @@ fn decode_env_override(r: &mut Reader<'_>) -> Result<EnvOverride, FormaError> {
     }
 }
 
-fn encode_rect(w: &mut Writer, rect: Rect) -> Result<(), FormaError> {
-    w.f32(require_finite(rect.x, "rect.x")?);
-    w.f32(require_finite(rect.y, "rect.y")?);
-    w.f32(require_non_neg_finite(rect.width, "rect.width")?);
-    w.f32(require_non_neg_finite(rect.height, "rect.height")?);
-    Ok(())
+fn encode_rect(w: &mut WireWriter, rect: Rect) -> Result<(), FormaError> {
+    w.finite_f32(rect.x, "rect.x")?;
+    w.finite_f32(rect.y, "rect.y")?;
+    w.non_neg_f32(rect.width, "rect.width")?;
+    w.non_neg_f32(rect.height, "rect.height")
 }
 
-fn decode_rect(r: &mut Reader<'_>) -> Result<Rect, FormaError> {
+fn decode_rect(r: &mut WireReader<'_>) -> Result<Rect, FormaError> {
     Ok(Rect {
-        x: require_finite(r.f32()?, "rect.x")?,
-        y: require_finite(r.f32()?, "rect.y")?,
-        width: require_non_neg_finite(r.f32()?, "rect.width")?,
-        height: require_non_neg_finite(r.f32()?, "rect.height")?,
+        x: r.finite_f32("rect.x")?,
+        y: r.finite_f32("rect.y")?,
+        width: r.non_neg_f32("rect.width")?,
+        height: r.non_neg_f32("rect.height")?,
     })
 }
 
-fn encode_radii(w: &mut Writer, radii: [f32; 4]) -> Result<(), FormaError> {
+fn encode_radii(w: &mut WireWriter, radii: [f32; 4]) -> Result<(), FormaError> {
     for rad in radii {
-        w.f32(require_non_neg_finite(rad, "radii")?);
+        w.non_neg_f32(rad, "radii")?;
     }
     Ok(())
 }
 
-fn decode_radii(r: &mut Reader<'_>) -> Result<[f32; 4], FormaError> {
+fn decode_radii(r: &mut WireReader<'_>) -> Result<[f32; 4], FormaError> {
     Ok([
-        require_non_neg_finite(r.f32()?, "radii[0]")?,
-        require_non_neg_finite(r.f32()?, "radii[1]")?,
-        require_non_neg_finite(r.f32()?, "radii[2]")?,
-        require_non_neg_finite(r.f32()?, "radii[3]")?,
+        r.non_neg_f32("radii[0]")?,
+        r.non_neg_f32("radii[1]")?,
+        r.non_neg_f32("radii[2]")?,
+        r.non_neg_f32("radii[3]")?,
     ])
 }
 
-fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError> {
+fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaError> {
     match item {
         SceneItem::Rect { rect, rgba, clip } => {
             w.u8(0);
@@ -936,29 +862,29 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
                 match *cmd {
                     PathCommand::MoveTo(x, y) => {
                         w.u8(0);
-                        w.f32(require_finite(x, "path.x")?);
-                        w.f32(require_finite(y, "path.y")?);
+                        w.finite_f32(x, "path.x")?;
+                        w.finite_f32(y, "path.y")?;
                     }
                     PathCommand::LineTo(x, y) => {
                         w.u8(1);
-                        w.f32(require_finite(x, "path.x")?);
-                        w.f32(require_finite(y, "path.y")?);
+                        w.finite_f32(x, "path.x")?;
+                        w.finite_f32(y, "path.y")?;
                     }
                     PathCommand::QuadTo(cx, cy, x, y) => {
                         w.u8(2);
-                        w.f32(require_finite(cx, "path.cx")?);
-                        w.f32(require_finite(cy, "path.cy")?);
-                        w.f32(require_finite(x, "path.x")?);
-                        w.f32(require_finite(y, "path.y")?);
+                        w.finite_f32(cx, "path.cx")?;
+                        w.finite_f32(cy, "path.cy")?;
+                        w.finite_f32(x, "path.x")?;
+                        w.finite_f32(y, "path.y")?;
                     }
                     PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
                         w.u8(3);
-                        w.f32(require_finite(c1x, "path.c1x")?);
-                        w.f32(require_finite(c1y, "path.c1y")?);
-                        w.f32(require_finite(c2x, "path.c2x")?);
-                        w.f32(require_finite(c2y, "path.c2y")?);
-                        w.f32(require_finite(x, "path.x")?);
-                        w.f32(require_finite(y, "path.y")?);
+                        w.finite_f32(c1x, "path.c1x")?;
+                        w.finite_f32(c1y, "path.c1y")?;
+                        w.finite_f32(c2x, "path.c2x")?;
+                        w.finite_f32(c2y, "path.c2y")?;
+                        w.finite_f32(x, "path.x")?;
+                        w.finite_f32(y, "path.y")?;
                     }
                     PathCommand::Close => w.u8(4),
                 }
@@ -983,13 +909,13 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
                 }
                 Paint::LinearGradient { start, end, stops } => {
                     w.u8(1);
-                    w.f32(require_finite(start.0, "grad.start.x")?);
-                    w.f32(require_finite(start.1, "grad.start.y")?);
-                    w.f32(require_finite(end.0, "grad.end.x")?);
-                    w.f32(require_finite(end.1, "grad.end.y")?);
+                    w.finite_f32(start.0, "grad.start.x")?;
+                    w.finite_f32(start.1, "grad.start.y")?;
+                    w.finite_f32(end.0, "grad.end.x")?;
+                    w.finite_f32(end.1, "grad.end.y")?;
                     w.len_u32(stops.len(), "grad.stops")?;
                     for (off, rgba) in stops {
-                        w.f32(require_finite(*off, "grad.stop")?);
+                        w.finite_f32(*off, "grad.stop")?;
                         w.bytes4(*rgba);
                     }
                 }
@@ -999,18 +925,18 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
                     stops,
                 } => {
                     w.u8(2);
-                    w.f32(require_finite(center.0, "grad.center.x")?);
-                    w.f32(require_finite(center.1, "grad.center.y")?);
-                    w.f32(require_non_neg_finite(*radius, "grad.radius")?);
+                    w.finite_f32(center.0, "grad.center.x")?;
+                    w.finite_f32(center.1, "grad.center.y")?;
+                    w.non_neg_f32(*radius, "grad.radius")?;
                     w.len_u32(stops.len(), "grad.stops")?;
                     for (off, rgba) in stops {
-                        w.f32(require_finite(*off, "grad.stop")?);
+                        w.finite_f32(*off, "grad.stop")?;
                         w.bytes4(*rgba);
                     }
                 }
             }
             w.opt(*border, |w, b| {
-                w.f32(require_non_neg_finite(b.width, "stroke.width")?);
+                w.non_neg_f32(b.width, "stroke.width")?;
                 w.bytes4(b.color);
                 Ok(())
             })?;
@@ -1029,10 +955,10 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
             encode_rect(w, *rect)?;
             encode_radii(w, *radii)?;
             w.bytes4(*color);
-            w.f32(require_non_neg_finite(*blur, "shadow.blur")?);
-            w.f32(require_finite(*spread, "shadow.spread")?);
-            w.f32(require_finite(offset.0, "shadow.offset.x")?);
-            w.f32(require_finite(offset.1, "shadow.offset.y")?);
+            w.non_neg_f32(*blur, "shadow.blur")?;
+            w.finite_f32(*spread, "shadow.spread")?;
+            w.finite_f32(offset.0, "shadow.offset.x")?;
+            w.finite_f32(offset.1, "shadow.offset.y")?;
             w.opt(*clip, encode_rect)?;
         }
         SceneItem::BackdropBlur {
@@ -1045,7 +971,7 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
             w.u8(4);
             encode_rect(w, *rect)?;
             encode_radii(w, *radii)?;
-            w.f32(require_non_neg_finite(*sigma, "blur.sigma")?);
+            w.non_neg_f32(*sigma, "blur.sigma")?;
             w.bytes4(*tint);
             w.opt(*clip, encode_rect)?;
         }
@@ -1079,15 +1005,14 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
             w.u8(6);
             w.opt(*clip, |w, c| {
                 encode_rect(w, c.rect)?;
-                encode_radii(w, c.radii)?;
-                Ok(())
+                encode_radii(w, c.radii)
             })?;
             if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
                 return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
             }
             w.f32(*opacity);
             for coeff in transform.0 {
-                w.f64(require_finite_f64(coeff, "transform")?);
+                w.finite_f64(coeff, "transform")?;
             }
         }
         SceneItem::PopLayer => w.u8(7),
@@ -1095,7 +1020,7 @@ fn encode_scene_item(w: &mut Writer, item: &SceneItem) -> Result<(), FormaError>
     Ok(())
 }
 
-fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
+fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
     match r.u8()? {
         0 => Ok(SceneItem::Rect {
             rect: decode_rect(r)?,
@@ -1108,26 +1033,26 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             for _ in 0..count {
                 match r.u8()? {
                     0 => path.push(PathCommand::MoveTo(
-                        require_finite(r.f32()?, "path.x")?,
-                        require_finite(r.f32()?, "path.y")?,
+                        r.finite_f32("path.x")?,
+                        r.finite_f32("path.y")?,
                     )),
                     1 => path.push(PathCommand::LineTo(
-                        require_finite(r.f32()?, "path.x")?,
-                        require_finite(r.f32()?, "path.y")?,
+                        r.finite_f32("path.x")?,
+                        r.finite_f32("path.y")?,
                     )),
                     2 => path.push(PathCommand::QuadTo(
-                        require_finite(r.f32()?, "path.cx")?,
-                        require_finite(r.f32()?, "path.cy")?,
-                        require_finite(r.f32()?, "path.x")?,
-                        require_finite(r.f32()?, "path.y")?,
+                        r.finite_f32("path.cx")?,
+                        r.finite_f32("path.cy")?,
+                        r.finite_f32("path.x")?,
+                        r.finite_f32("path.y")?,
                     )),
                     3 => path.push(PathCommand::CubicTo(
-                        require_finite(r.f32()?, "path.c1x")?,
-                        require_finite(r.f32()?, "path.c1y")?,
-                        require_finite(r.f32()?, "path.c2x")?,
-                        require_finite(r.f32()?, "path.c2y")?,
-                        require_finite(r.f32()?, "path.x")?,
-                        require_finite(r.f32()?, "path.y")?,
+                        r.finite_f32("path.c1x")?,
+                        r.finite_f32("path.c1y")?,
+                        r.finite_f32("path.c2x")?,
+                        r.finite_f32("path.c2y")?,
+                        r.finite_f32("path.x")?,
+                        r.finite_f32("path.y")?,
                     )),
                     4 => path.push(PathCommand::Close),
                     b => return Err(invalid_v2(format!("invalid PathCommand tag {b}"))),
@@ -1145,31 +1070,25 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             let fill = match r.u8()? {
                 0 => Paint::Solid(r.bytes4()?),
                 1 => {
-                    let start = (
-                        require_finite(r.f32()?, "grad.start.x")?,
-                        require_finite(r.f32()?, "grad.start.y")?,
-                    );
-                    let end = (
-                        require_finite(r.f32()?, "grad.end.x")?,
-                        require_finite(r.f32()?, "grad.end.y")?,
-                    );
+                    let start = (r.finite_f32("grad.start.x")?, r.finite_f32("grad.start.y")?);
+                    let end = (r.finite_f32("grad.end.x")?, r.finite_f32("grad.end.y")?);
                     let count = r.read_count(8, "grad.stops")?;
                     let mut stops = capped_vec(count);
                     for _ in 0..count {
-                        stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
+                        stops.push((r.finite_f32("grad.stop")?, r.bytes4()?));
                     }
                     Paint::LinearGradient { start, end, stops }
                 }
                 2 => {
                     let center = (
-                        require_finite(r.f32()?, "grad.center.x")?,
-                        require_finite(r.f32()?, "grad.center.y")?,
+                        r.finite_f32("grad.center.x")?,
+                        r.finite_f32("grad.center.y")?,
                     );
-                    let radius = require_non_neg_finite(r.f32()?, "grad.radius")?;
+                    let radius = r.non_neg_f32("grad.radius")?;
                     let count = r.read_count(8, "grad.stops")?;
                     let mut stops = capped_vec(count);
                     for _ in 0..count {
-                        stops.push((require_finite(r.f32()?, "grad.stop")?, r.bytes4()?));
+                        stops.push((r.finite_f32("grad.stop")?, r.bytes4()?));
                     }
                     Paint::RadialGradient {
                         center,
@@ -1181,7 +1100,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             };
             let border = r.opt(|r| {
                 Ok(Stroke {
-                    width: require_non_neg_finite(r.f32()?, "stroke.width")?,
+                    width: r.non_neg_f32("stroke.width")?,
                     color: r.bytes4()?,
                 })
             })?;
@@ -1198,18 +1117,18 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
             rect: decode_rect(r)?,
             radii: decode_radii(r)?,
             color: r.bytes4()?,
-            blur: require_non_neg_finite(r.f32()?, "shadow.blur")?,
-            spread: require_finite(r.f32()?, "shadow.spread")?,
+            blur: r.non_neg_f32("shadow.blur")?,
+            spread: r.finite_f32("shadow.spread")?,
             offset: (
-                require_finite(r.f32()?, "shadow.offset.x")?,
-                require_finite(r.f32()?, "shadow.offset.y")?,
+                r.finite_f32("shadow.offset.x")?,
+                r.finite_f32("shadow.offset.y")?,
             ),
             clip: r.opt(decode_rect)?,
         }),
         4 => Ok(SceneItem::BackdropBlur {
             rect: decode_rect(r)?,
             radii: decode_radii(r)?,
-            sigma: require_non_neg_finite(r.f32()?, "blur.sigma")?,
+            sigma: r.non_neg_f32("blur.sigma")?,
             tint: r.bytes4()?,
             clip: r.opt(decode_rect)?,
         }),
@@ -1257,12 +1176,12 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
                 return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
             }
             let transform = Affine2D([
-                require_finite_f64(r.f64()?, "transform[0]")?,
-                require_finite_f64(r.f64()?, "transform[1]")?,
-                require_finite_f64(r.f64()?, "transform[2]")?,
-                require_finite_f64(r.f64()?, "transform[3]")?,
-                require_finite_f64(r.f64()?, "transform[4]")?,
-                require_finite_f64(r.f64()?, "transform[5]")?,
+                r.finite_f64("transform[0]")?,
+                r.finite_f64("transform[1]")?,
+                r.finite_f64("transform[2]")?,
+                r.finite_f64("transform[3]")?,
+                r.finite_f64("transform[4]")?,
+                r.finite_f64("transform[5]")?,
             ]);
             Ok(SceneItem::PushLayer {
                 clip,
@@ -1275,7 +1194,7 @@ fn decode_scene_item(r: &mut Reader<'_>) -> Result<SceneItem, FormaError> {
     }
 }
 
-fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(), FormaError> {
+fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Result<(), FormaError> {
     match op {
         ModifierOp::Width(s) => {
             w.u8(OP_WIDTH);
@@ -1297,7 +1216,7 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
         }
         ModifierOp::AspectRatio(ratio) => {
             w.u8(OP_ASPECT_RATIO);
-            w.f32(require_pos_finite(*ratio, "aspect_ratio")?);
+            w.pos_f32(*ratio, "aspect_ratio")?;
         }
         ModifierOp::Padding(insets) => {
             w.u8(OP_PADDING);
@@ -1309,7 +1228,7 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
         }
         ModifierOp::Gap(gap) => {
             w.u8(OP_GAP);
-            w.f32(require_non_neg_finite(*gap, "gap")?);
+            w.non_neg_f32(*gap, "gap")?;
         }
         ModifierOp::Direction(dir) => {
             w.u8(OP_DIRECTION);
@@ -1322,14 +1241,8 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
             wrap,
         } => {
             w.u8(OP_FLEX);
-            w.opt(*grow, |w, v| {
-                w.f32(require_non_neg_finite(v, "flex_grow")?);
-                Ok(())
-            })?;
-            w.opt(*shrink, |w, v| {
-                w.f32(require_non_neg_finite(v, "flex_shrink")?);
-                Ok(())
-            })?;
+            w.opt(*grow, |w, v| w.non_neg_f32(v, "flex_grow"))?;
+            w.opt(*shrink, |w, v| w.non_neg_f32(v, "flex_shrink"))?;
             w.opt(*basis, encode_size_spec)?;
             w.opt(*wrap, |w, v| {
                 w.bool(v);
@@ -1358,10 +1271,7 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
         ModifierOp::Scroll { axis, offset } => {
             w.u8(OP_SCROLL);
             w.u8(encode_scroll_axis(*axis));
-            w.opt(*offset, |w, v| {
-                w.f32(require_finite(v, "scroll.offset")?);
-                Ok(())
-            })?;
+            w.opt(*offset, |w, v| w.finite_f32(v, "scroll.offset"))?;
         }
         ModifierOp::ZIndex(z) => {
             w.u8(OP_Z_INDEX);
@@ -1385,7 +1295,7 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
         }
         ModifierOp::Border(spec) => {
             w.u8(OP_BORDER);
-            w.f32(require_non_neg_finite(spec.width, "border.width")?);
+            w.non_neg_f32(spec.width, "border.width")?;
             encode_color_v2(w, spec.color);
         }
         ModifierOp::CornerRadius(radius) => {
@@ -1397,17 +1307,17 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
                 }
                 RadiusSpec::Concentric { min_radius } => {
                     w.u8(1);
-                    w.f32(require_non_neg_finite(min_radius, "concentric.min_radius")?);
+                    w.non_neg_f32(min_radius, "concentric.min_radius")?;
                 }
             }
         }
         ModifierOp::Shadow(spec) => {
             w.u8(OP_SHADOW);
             w.bytes4(spec.color);
-            w.f32(require_non_neg_finite(spec.blur, "shadow.blur")?);
-            w.f32(require_non_neg_finite(spec.spread, "shadow.spread")?);
-            w.f32(require_finite(spec.offset.0, "shadow.offset.x")?);
-            w.f32(require_finite(spec.offset.1, "shadow.offset.y")?);
+            w.non_neg_f32(spec.blur, "shadow.blur")?;
+            w.non_neg_f32(spec.spread, "shadow.spread")?;
+            w.finite_f32(spec.offset.0, "shadow.offset.x")?;
+            w.finite_f32(spec.offset.1, "shadow.offset.y")?;
         }
         ModifierOp::Opacity(opacity) => {
             w.u8(OP_OPACITY);
@@ -1451,15 +1361,9 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
         } => {
             w.u8(OP_DRAG);
             w.u8(encode_gesture_axis(*axis));
-            w.f32(require_non_neg_finite(*threshold_dp, "drag.threshold_dp")?);
-            w.opt(*command, |w, c| {
-                w.u64(c.0);
-                Ok(())
-            })?;
-            w.opt(*callback, |w, cb| {
-                w.u32(cb.0);
-                Ok(())
-            })?;
+            w.non_neg_f32(*threshold_dp, "drag.threshold_dp")?;
+            w.opt_u64(command.map(|c| c.0));
+            w.opt_u32(callback.map(|cb| cb.0));
         }
         ModifierOp::Gesture { kind, callback } => {
             w.u8(OP_GESTURE);
@@ -1470,18 +1374,12 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
                 GestureKind::Drag { axis, threshold_dp } => {
                     w.u8(3);
                     w.u8(encode_gesture_axis(axis));
-                    w.f32(require_non_neg_finite(
-                        threshold_dp,
-                        "gesture.drag.threshold_dp",
-                    )?);
+                    w.non_neg_f32(threshold_dp, "gesture.drag.threshold_dp")?;
                 }
                 GestureKind::EdgeSwipe { edge, zone_dp } => {
                     w.u8(4);
                     w.u8(encode_edge(edge));
-                    w.f32(require_non_neg_finite(
-                        zone_dp,
-                        "gesture.edge_swipe.zone_dp",
-                    )?);
+                    w.non_neg_f32(zone_dp, "gesture.edge_swipe.zone_dp")?;
                 }
                 GestureKind::Pinch => w.u8(5),
                 GestureKind::Pan => w.u8(6),
@@ -1593,7 +1491,7 @@ fn encode_modifier_op(w: &mut Writer, op: &ModifierOp, depth: usize) -> Result<(
     Ok(())
 }
 
-fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, FormaError> {
+fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp, FormaError> {
     match r.u8()? {
         OP_WIDTH => Ok(ModifierOp::Width(decode_size_spec(r)?)),
         OP_HEIGHT => Ok(ModifierOp::Height(decode_size_spec(r)?)),
@@ -1605,19 +1503,16 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
             width: decode_size_spec(r)?,
             height: decode_size_spec(r)?,
         }),
-        OP_ASPECT_RATIO => Ok(ModifierOp::AspectRatio(require_pos_finite(
-            r.f32()?,
-            "aspect_ratio",
-        )?)),
+        OP_ASPECT_RATIO => Ok(ModifierOp::AspectRatio(r.pos_f32("aspect_ratio")?)),
         OP_PADDING => Ok(ModifierOp::Padding(decode_insets(r)?)),
         OP_MARGIN => Ok(ModifierOp::Margin(decode_insets(r)?)),
-        OP_GAP => Ok(ModifierOp::Gap(require_non_neg_finite(r.f32()?, "gap")?)),
+        OP_GAP => Ok(ModifierOp::Gap(r.non_neg_f32("gap")?)),
         OP_DIRECTION => Ok(ModifierOp::Direction(decode_layout_direction(r.u8()?)?)),
         OP_FLEX => Ok(ModifierOp::Flex {
-            grow: r.opt(|r| require_non_neg_finite(r.f32()?, "flex_grow"))?,
-            shrink: r.opt(|r| require_non_neg_finite(r.f32()?, "flex_shrink"))?,
+            grow: r.opt(|r| r.non_neg_f32("flex_grow"))?,
+            shrink: r.opt(|r| r.non_neg_f32("flex_shrink"))?,
             basis: r.opt(decode_size_spec)?,
-            wrap: r.opt(Reader::bool)?,
+            wrap: r.opt(WireReader::bool)?,
         }),
         OP_ALIGN => Ok(ModifierOp::Align {
             items: r.opt(|r| decode_layout_align(r.u8()?))?,
@@ -1626,7 +1521,7 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
         }),
         OP_SCROLL => Ok(ModifierOp::Scroll {
             axis: decode_scroll_axis(r.u8()?)?,
-            offset: r.opt(|r| require_finite(r.f32()?, "scroll.offset"))?,
+            offset: r.opt(|r| r.finite_f32("scroll.offset"))?,
         }),
         OP_Z_INDEX => Ok(ModifierOp::ZIndex(r.i16()?)),
         OP_CONTENT_CLAMP => Ok(ModifierOp::ContentClamp { max_ch: r.u16()? }),
@@ -1634,14 +1529,14 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
         OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color_v2(r)?)),
         OP_SURFACE => Ok(ModifierOp::Surface(decode_surface_role(r.u8()?)?)),
         OP_BORDER => Ok(ModifierOp::Border(BorderSpec {
-            width: require_non_neg_finite(r.f32()?, "border.width")?,
+            width: r.non_neg_f32("border.width")?,
             color: decode_color_v2(r)?,
         })),
         OP_CORNER_RADIUS => {
             let kind = match r.u8()? {
                 0 => RadiusSpec::Explicit(decode_radii(r)?),
                 1 => RadiusSpec::Concentric {
-                    min_radius: require_non_neg_finite(r.f32()?, "concentric.min_radius")?,
+                    min_radius: r.non_neg_f32("concentric.min_radius")?,
                 },
                 b => return Err(invalid_v2(format!("invalid RadiusSpec tag {b}"))),
             };
@@ -1649,11 +1544,11 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
         }
         OP_SHADOW => Ok(ModifierOp::Shadow(BoxShadowSpec {
             color: r.bytes4()?,
-            blur: require_non_neg_finite(r.f32()?, "shadow.blur")?,
-            spread: require_non_neg_finite(r.f32()?, "shadow.spread")?,
+            blur: r.non_neg_f32("shadow.blur")?,
+            spread: r.non_neg_f32("shadow.spread")?,
             offset: (
-                require_finite(r.f32()?, "shadow.offset.x")?,
-                require_finite(r.f32()?, "shadow.offset.y")?,
+                r.finite_f32("shadow.offset.x")?,
+                r.finite_f32("shadow.offset.y")?,
             ),
         })),
         OP_OPACITY => {
@@ -1686,7 +1581,7 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
         }),
         OP_DRAG => Ok(ModifierOp::Drag {
             axis: decode_gesture_axis(r.u8()?)?,
-            threshold_dp: require_non_neg_finite(r.f32()?, "drag.threshold_dp")?,
+            threshold_dp: r.non_neg_f32("drag.threshold_dp")?,
             command: r.opt(|r| Ok(CommandId(r.u64()?)))?,
             callback: r.opt(|r| Ok(CallbackId(r.u32()?)))?,
         }),
@@ -1697,11 +1592,11 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
                 2 => GestureKind::LongPress,
                 3 => GestureKind::Drag {
                     axis: decode_gesture_axis(r.u8()?)?,
-                    threshold_dp: require_non_neg_finite(r.f32()?, "gesture.drag.threshold_dp")?,
+                    threshold_dp: r.non_neg_f32("gesture.drag.threshold_dp")?,
                 },
                 4 => GestureKind::EdgeSwipe {
                     edge: decode_edge(r.u8()?)?,
-                    zone_dp: require_non_neg_finite(r.f32()?, "gesture.edge_swipe.zone_dp")?,
+                    zone_dp: r.non_neg_f32("gesture.edge_swipe.zone_dp")?,
                 },
                 5 => GestureKind::Pinch,
                 6 => GestureKind::Pan,
@@ -1775,7 +1670,7 @@ fn decode_modifier_op(r: &mut Reader<'_>, depth: usize) -> Result<ModifierOp, Fo
 
 /// 将 [`UiCommandV2`] 批次编码为确定性小端 `FUIC` v2 字节帧。
 pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
-    let mut w = Writer::with_header(
+    let mut w = WireWriter::with_header(
         FUIC_MAGIC,
         FUIC_VERSION_V2,
         FUIC_V2_FLAGS_DEFAULT,
@@ -1787,7 +1682,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                 w.u8(CMD_CREATE_NODE);
                 w.u32(id.0);
                 w.u8(encode_node_kind_v2(*kind));
-                w.opt(key.as_deref(), Writer::str)?;
+                w.opt(key.as_deref(), WireWriter::str)?;
             }
             UiCommandV2::SetModifiers { id, mode, ops } => {
                 w.u8(CMD_SET_MODIFIERS);
@@ -1826,10 +1721,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                 w.u8(CMD_INSERT_CHILD);
                 w.u32(parent.0);
                 w.u32(child.0);
-                w.opt(*index, |w, idx| {
-                    w.u32(idx);
-                    Ok(())
-                })?;
+                w.opt_u32(*index);
             }
             UiCommandV2::RemoveSubtree { id } => {
                 w.u8(CMD_REMOVE_SUBTREE);
@@ -1847,10 +1739,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                     } => {
                         w.u8(0);
                         w.u8(encode_overlay_kind(kind));
-                        w.opt(anchor, |w, a| {
-                            w.u32(a.0);
-                            Ok(())
-                        })?;
+                        w.opt_u32(anchor.map(|a| a.0));
                         w.bool(dismiss_on_outside);
                         w.bool(modal_scrim);
                     }
@@ -1866,13 +1755,13 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                         pointer_y,
                     } => {
                         w.u8(0);
-                        w.f32(require_finite(pointer_x, "drag.pointer_x")?);
-                        w.f32(require_finite(pointer_y, "drag.pointer_y")?);
+                        w.finite_f32(pointer_x, "drag.pointer_x")?;
+                        w.finite_f32(pointer_y, "drag.pointer_y")?;
                     }
                     DragCommand::Update { dx, dy } => {
                         w.u8(1);
-                        w.f32(require_finite(dx, "drag.dx")?);
-                        w.f32(require_finite(dy, "drag.dy")?);
+                        w.finite_f32(dx, "drag.dx")?;
+                        w.finite_f32(dy, "drag.dy")?;
                     }
                     DragCommand::End => w.u8(2),
                     DragCommand::Cancel => w.u8(3),
@@ -1903,7 +1792,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
 
 /// 从确定性小端 `FUIC` v2 字节帧解码命令批次(严格拒绝 v1 与任何畸形/尾随字节)。
 pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
-    let mut r = Reader::new(bytes);
+    let mut r = WireReader::new(bytes);
     let count = r.read_header(
         FUIC_MAGIC,
         FUIC_VERSION_V2,
@@ -1917,7 +1806,7 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
             CMD_CREATE_NODE => UiCommandV2::CreateNode {
                 id: CommandNodeId(r.u32()?),
                 kind: decode_node_kind_v2(r.u8()?)?,
-                key: r.opt(Reader::str)?,
+                key: r.opt(WireReader::str)?,
             },
             CMD_SET_MODIFIERS => {
                 let id = CommandNodeId(r.u32()?);
@@ -1953,7 +1842,7 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
             CMD_INSERT_CHILD => UiCommandV2::InsertChild {
                 parent: CommandNodeId(r.u32()?),
                 child: CommandNodeId(r.u32()?),
-                index: r.opt(Reader::u32)?,
+                index: r.opt(WireReader::u32)?,
             },
             CMD_REMOVE_SUBTREE => UiCommandV2::RemoveSubtree {
                 id: CommandNodeId(r.u32()?),
@@ -1976,12 +1865,12 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                 let id = CommandNodeId(r.u32()?);
                 let op = match r.u8()? {
                     0 => DragCommand::Begin {
-                        pointer_x: require_finite(r.f32()?, "drag.pointer_x")?,
-                        pointer_y: require_finite(r.f32()?, "drag.pointer_y")?,
+                        pointer_x: r.finite_f32("drag.pointer_x")?,
+                        pointer_y: r.finite_f32("drag.pointer_y")?,
                     },
                     1 => DragCommand::Update {
-                        dx: require_finite(r.f32()?, "drag.dx")?,
-                        dy: require_finite(r.f32()?, "drag.dy")?,
+                        dx: r.finite_f32("drag.dx")?,
+                        dy: r.finite_f32("drag.dy")?,
                     },
                     2 => DragCommand::End,
                     3 => DragCommand::Cancel,
@@ -2016,7 +1905,7 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
 
 /// 将 [`UiEventV2`] 批次编码为确定性小端 `FUEV` v2 字节帧。
 pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
-    let mut w = Writer::with_header(
+    let mut w = WireWriter::with_header(
         FUEV_MAGIC,
         FUEV_VERSION_V2,
         FUEV_V2_FLAGS_DEFAULT,
@@ -2044,8 +1933,8 @@ pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
                 w.u8(EVT_DRAG);
                 w.u32(node.0);
                 w.u8(*phase);
-                w.f32(require_finite(*dx, "drag.event.dx")?);
-                w.f32(require_finite(*dy, "drag.event.dy")?);
+                w.finite_f32(*dx, "drag.event.dx")?;
+                w.finite_f32(*dy, "drag.event.dy")?;
             }
             UiEventV2::OverlayClosed(id) => {
                 w.u8(EVT_OVERLAY_CLOSED);
@@ -2062,7 +1951,7 @@ pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
 
 /// 从确定性小端 `FUEV` v2 字节帧解码宿主事件批次。
 pub fn decode_events_v2(bytes: &[u8]) -> Result<Vec<UiEventV2>, FormaError> {
-    let mut r = Reader::new(bytes);
+    let mut r = WireReader::new(bytes);
     let count = r.read_header(
         FUEV_MAGIC,
         FUEV_VERSION_V2,
@@ -2081,8 +1970,8 @@ pub fn decode_events_v2(bytes: &[u8]) -> Result<Vec<UiEventV2>, FormaError> {
                 if phase > 3 {
                     return Err(invalid_v2(format!("invalid Drag event phase {phase}")));
                 }
-                let dx = require_finite(r.f32()?, "drag.event.dx")?;
-                let dy = require_finite(r.f32()?, "drag.event.dy")?;
+                let dx = r.finite_f32("drag.event.dx")?;
+                let dy = r.finite_f32("drag.event.dy")?;
                 UiEventV2::Drag {
                     node,
                     phase,
@@ -2212,6 +2101,55 @@ impl Default for UiCommandExecutorV2 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 预检完成并折叠好的单条命令(借用原始命令批次,避免二次折叠与重复克隆)。
+enum ValidatedCommand<'a> {
+    CreateNode {
+        id: CommandNodeId,
+        kind: NodeKindV2,
+    },
+    SetModifiers {
+        id: CommandNodeId,
+        mode: ModifierMode,
+        folded: Box<FoldedNode>,
+        existed_before: bool,
+    },
+    SetText {
+        id: CommandNodeId,
+        text: &'a str,
+        font_size: f32,
+        weight: u16,
+        multiline: bool,
+    },
+    InsertChild {
+        parent: CommandNodeId,
+        child: CommandNodeId,
+        pos: InsertPos,
+    },
+    RemoveSubtree {
+        id: CommandNodeId,
+    },
+    OverlayOp {
+        id: CommandNodeId,
+        op: OverlayCommand,
+    },
+    DragOp {
+        id: CommandNodeId,
+        op: DragCommand,
+    },
+    SetEnv {
+        id: CommandNodeId,
+        overrides: &'a [EnvOverride],
+    },
+    BindCommand {
+        id: CommandNodeId,
+        command: CommandId,
+        event: CallbackEvent,
+    },
+    Commit {
+        root: CommandNodeId,
+    },
 }
 
 impl UiCommandExecutorV2 {
@@ -2445,65 +2383,57 @@ impl UiCommandExecutorV2 {
         self.apply_batch(engine, &cmds)
     }
 
-    /// 在任何引擎变更前完成整批预检与 P3 守卫校验,全部通过后执行命令批次。
+    /// 在任何引擎变更前单趟预检并折算全部命令为 `Vec<ValidatedCommand>`,全部通过后执行。
     pub fn apply_batch(
         &mut self,
         engine: &mut FrameEngine,
         cmds: &[UiCommandV2],
     ) -> Result<CommandNodeId, FormaError> {
-        self.validate_batch(engine, cmds)?;
+        let validated = self.validate_and_fold_batch(engine, cmds)?;
 
         let fallback_root = self.last_root;
         let mut committed_root: Option<CommandNodeId> = None;
-        let mut created_in_batch: BTreeSet<CommandNodeId> = BTreeSet::new();
-        for cmd in cmds {
+        for cmd in validated {
             match cmd {
-                UiCommandV2::CreateNode { id, kind, .. } => {
+                ValidatedCommand::CreateNode { id, kind } => {
                     let node = engine.create_node();
-                    self.id_to_node.insert(*id, node);
-                    self.node_to_id.insert(node, *id);
-                    self.node_kinds.insert(*id, *kind);
-                    created_in_batch.insert(*id);
+                    self.id_to_node.insert(id, node);
+                    self.node_to_id.insert(node, id);
+                    self.node_kinds.insert(id, kind);
                 }
-                UiCommandV2::SetModifiers { id, mode, ops } => {
-                    let existed_before = !created_in_batch.contains(id);
-                    let node = self.require_node(*id)?;
-                    let env = engine.adaptive_environment();
-                    let min_hit = env.primary_pointer.min_hit_px();
-                    let modifier = Modifier { ops: ops.clone() };
-                    let folded =
-                        fold_modifiers(node, &modifier, [0.0; 4], min_hit, env.reduced_motion)?;
-                    self.apply_folded_modifiers(engine, node, *mode, folded, existed_before)?;
+                ValidatedCommand::SetModifiers {
+                    id,
+                    mode,
+                    folded,
+                    existed_before,
+                } => {
+                    let node = self.require_node(id)?;
+                    self.apply_folded_modifiers(engine, node, mode, *folded, existed_before)?;
                 }
-                UiCommandV2::SetText {
+                ValidatedCommand::SetText {
                     id,
                     text,
-                    role_discriminant,
+                    font_size,
+                    weight,
                     multiline,
                 } => {
-                    let node = self.require_node(*id)?;
-                    let (font_size, weight) = text_role_metrics(*role_discriminant)?;
-                    engine.set_leaf_text(node, text.as_str(), font_size, weight, None);
-                    engine.set_leaf_multiline(node, *multiline);
+                    let node = self.require_node(id)?;
+                    engine.set_leaf_text(node, text, font_size, weight, None);
+                    engine.set_leaf_multiline(node, multiline);
                 }
-                UiCommandV2::InsertChild {
-                    parent,
-                    child,
-                    index,
-                } => {
-                    let parent_node = self.require_node(*parent)?;
-                    let child_node = self.require_node(*child)?;
-                    let pos = index.map_or(InsertPos::Append, InsertPos::At);
+                ValidatedCommand::InsertChild { parent, child, pos } => {
+                    let parent_node = self.require_node(parent)?;
+                    let child_node = self.require_node(child)?;
                     engine.insert_child(parent_node, child_node, pos)?;
                 }
-                UiCommandV2::RemoveSubtree { id } => {
-                    let node = self.require_node(*id)?;
+                ValidatedCommand::RemoveSubtree { id } => {
+                    let node = self.require_node(id)?;
                     self.remove_subtree_state(engine, node)?;
                     engine.unmount_subtree(node)?;
                 }
-                UiCommandV2::OverlayOp { id, op } => {
-                    let node = self.require_node(*id)?;
-                    match *op {
+                ValidatedCommand::OverlayOp { id, op } => {
+                    let node = self.require_node(id)?;
+                    match op {
                         OverlayCommand::Open {
                             kind,
                             anchor,
@@ -2526,22 +2456,22 @@ impl UiCommandExecutorV2 {
                             if self.close_overlay_node(engine, node)? {
                                 self.pending_events
                                     .borrow_mut()
-                                    .push(UiEventV2::OverlayClosed(*id));
+                                    .push(UiEventV2::OverlayClosed(id));
                             }
                         }
                     }
                 }
-                UiCommandV2::DragOp { id, op } => {
-                    let node = self.require_node(*id)?;
+                ValidatedCommand::DragOp { id, op } => {
+                    let node = self.require_node(id)?;
                     let now_ns = self.next_drag_ns;
                     self.next_drag_ns = self.next_drag_ns.saturating_add(DRAG_NS_STEP);
-                    match *op {
+                    match op {
                         DragCommand::Begin {
                             pointer_x,
                             pointer_y,
                         } => {
                             self.active_drags
-                                .insert(*id, (pointer_x, pointer_y, 0.0, 0.0));
+                                .insert(id, (pointer_x, pointer_y, 0.0, 0.0));
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerDown,
@@ -2553,7 +2483,7 @@ impl UiCommandExecutorV2 {
                                 now_ns,
                             );
                             self.pending_events.borrow_mut().push(UiEventV2::Drag {
-                                node: *id,
+                                node: id,
                                 phase: 0,
                                 dx: 0.0,
                                 dy: 0.0,
@@ -2562,7 +2492,7 @@ impl UiCommandExecutorV2 {
                         DragCommand::Update { dx, dy } => {
                             let entry = self
                                 .active_drags
-                                .get_mut(id)
+                                .get_mut(&id)
                                 .ok_or_else(|| invalid_v2("DragOp::Update without active Begin"))?;
                             entry.2 = dx;
                             entry.3 = dy;
@@ -2578,7 +2508,7 @@ impl UiCommandExecutorV2 {
                                 now_ns,
                             );
                             self.pending_events.borrow_mut().push(UiEventV2::Drag {
-                                node: *id,
+                                node: id,
                                 phase: 1,
                                 dx,
                                 dy,
@@ -2587,7 +2517,7 @@ impl UiCommandExecutorV2 {
                         DragCommand::End => {
                             let (start_x, start_y, last_dx, last_dy) = self
                                 .active_drags
-                                .remove(id)
+                                .remove(&id)
                                 .ok_or_else(|| invalid_v2("DragOp::End without active Begin"))?;
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
@@ -2600,17 +2530,17 @@ impl UiCommandExecutorV2 {
                                 now_ns,
                             );
                             self.pending_events.borrow_mut().push(UiEventV2::Drag {
-                                node: *id,
+                                node: id,
                                 phase: 2,
                                 dx: last_dx,
                                 dy: last_dy,
                             });
                         }
                         DragCommand::Cancel => {
-                            self.active_drags.remove(id);
+                            self.active_drags.remove(&id);
                             engine.cancel_pointer_event(id.0);
                             self.pending_events.borrow_mut().push(UiEventV2::Drag {
-                                node: *id,
+                                node: id,
                                 phase: 3,
                                 dx: 0.0,
                                 dy: 0.0,
@@ -2618,19 +2548,19 @@ impl UiCommandExecutorV2 {
                         }
                     }
                 }
-                UiCommandV2::SetEnv { id, overrides } => {
-                    let node = self.require_node(*id)?;
-                    self.env_scopes.insert(node, overrides.clone());
+                ValidatedCommand::SetEnv { id, overrides } => {
+                    let node = self.require_node(id)?;
+                    self.env_scopes.insert(node, overrides.to_vec());
                 }
-                UiCommandV2::BindCommand { id, command, event } => {
-                    let node = self.require_node(*id)?;
-                    engine.bind_command_handler(node, *command)?;
-                    self.attach_command_listener(engine, node, *command, *event)?;
+                ValidatedCommand::BindCommand { id, command, event } => {
+                    let node = self.require_node(id)?;
+                    engine.bind_command_handler(node, command)?;
+                    self.attach_command_listener(engine, node, command, event)?;
                 }
-                UiCommandV2::Commit { root } => {
+                ValidatedCommand::Commit { root } => {
                     engine.normalize_selections()?;
-                    self.last_root = Some(*root);
-                    committed_root = Some(*root);
+                    self.last_root = Some(root);
+                    committed_root = Some(root);
                 }
             }
         }
@@ -2641,17 +2571,23 @@ impl UiCommandExecutorV2 {
             .ok_or_else(|| invalid_v2("FUIC v2 batch missing Commit command"))
     }
 
-    fn validate_batch(&self, engine: &FrameEngine, cmds: &[UiCommandV2]) -> Result<(), FormaError> {
-        let has_structural = cmds.iter().any(|cmd| {
+    fn validate_and_fold_batch<'a>(
+        &self,
+        engine: &FrameEngine,
+        cmds: &'a [UiCommandV2],
+    ) -> Result<Vec<ValidatedCommand<'a>>, FormaError> {
+        let has_guarded = cmds.iter().any(|cmd| {
             matches!(
                 cmd,
                 UiCommandV2::CreateNode { .. }
+                    | UiCommandV2::SetModifiers { .. }
+                    | UiCommandV2::SetText { .. }
                     | UiCommandV2::InsertChild { .. }
                     | UiCommandV2::RemoveSubtree { .. }
                     | UiCommandV2::OverlayOp { .. }
             )
         });
-        if has_structural {
+        if has_guarded {
             engine.check_tree_mutation()?;
         }
 
@@ -2663,6 +2599,7 @@ impl UiCommandExecutorV2 {
         }
 
         let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
+        let mut created_in_batch: BTreeSet<CommandNodeId> = BTreeSet::new();
         let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
         let mut ax_names: BTreeMap<CommandNodeId, String> = BTreeMap::new();
         let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
@@ -2670,9 +2607,10 @@ impl UiCommandExecutorV2 {
         let mut pending_children: BTreeMap<CommandNodeId, Vec<CommandNodeId>> = BTreeMap::new();
         let env = engine.adaptive_environment();
         let min_hit = env.primary_pointer.min_hit_px();
+        let mut validated = Vec::with_capacity(cmds.len());
 
         for cmd in cmds {
-            match cmd {
+            let entry = match cmd {
                 UiCommandV2::CreateNode { id, kind, .. } => {
                     if known.contains(id) {
                         return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
@@ -2686,7 +2624,13 @@ impl UiCommandExecutorV2 {
                         )));
                     }
                     known.insert(*id);
+                    created_in_batch.insert(*id);
                     pending_kinds.insert(*id, *kind);
+                    // CreateNode.key is preserved in the wire IR; executor tracks identity by CommandNodeId.
+                    ValidatedCommand::CreateNode {
+                        id: *id,
+                        kind: *kind,
+                    }
                 }
                 UiCommandV2::SetModifiers { id, mode, ops } => {
                     if !known.contains(id) {
@@ -2697,14 +2641,15 @@ impl UiCommandExecutorV2 {
                         index: id.0,
                         generation: 0,
                     });
-                    let modifier = Modifier { ops: ops.clone() };
-                    let folded = fold_modifiers(
-                        check_node,
-                        &modifier,
-                        [0.0; 4],
-                        min_hit,
-                        env.reduced_motion,
-                    )?;
+                    let folded =
+                        fold_modifier_ops(check_node, ops, [0.0; 4], min_hit, env.reduced_motion)?;
+                    let effective_role = folded.ax_role.or_else(|| {
+                        pending_roles.get(id).copied().or_else(|| {
+                            self.id_to_node
+                                .get(id)
+                                .and_then(|&n| engine.ax().role(n).ok())
+                        })
+                    });
                     let effective_name = folded.ax_name.clone().or_else(|| {
                         if *mode == ModifierMode::Append {
                             ax_names.get(id).cloned().or_else(|| {
@@ -2716,7 +2661,9 @@ impl UiCommandExecutorV2 {
                             None
                         }
                     });
-                    if folded.ax_role.is_some_and(Role::is_interactive)
+                    // Check EI-08 whenever this op sets/replaces role or name, skipping pure style Replace ops that leave AX untouched.
+                    if (folded.ax_role.is_some() || folded.ax_name.is_some())
+                        && effective_role.is_some_and(Role::is_interactive)
                         && effective_name
                             .as_deref()
                             .is_none_or(|n| n.trim().is_empty())
@@ -2728,13 +2675,6 @@ impl UiCommandExecutorV2 {
                     } else if *mode == ModifierMode::Replace {
                         ax_names.remove(id);
                     }
-                    let effective_role = folded.ax_role.or_else(|| {
-                        pending_roles.get(id).copied().or_else(|| {
-                            self.id_to_node
-                                .get(id)
-                                .and_then(|&n| engine.ax().role(n).ok())
-                        })
-                    });
                     if let Some(role) = folded.ax_role {
                         pending_roles.insert(*id, role);
                     }
@@ -2749,18 +2689,36 @@ impl UiCommandExecutorV2 {
                     {
                         return Err(invalid_v2("`multiselectable` requires role \"list\""));
                     }
+                    ValidatedCommand::SetModifiers {
+                        id: *id,
+                        mode: *mode,
+                        folded: Box::new(folded),
+                        existed_before: !created_in_batch.contains(id),
+                    }
                 }
                 UiCommandV2::SetText {
                     id,
+                    text,
                     role_discriminant,
-                    ..
+                    multiline,
                 } => {
                     if !known.contains(id) {
                         return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
                     }
-                    let _ = text_role_metrics(*role_discriminant)?;
+                    let (font_size, weight) = text_role_metrics(*role_discriminant)?;
+                    ValidatedCommand::SetText {
+                        id: *id,
+                        text: text.as_str(),
+                        font_size,
+                        weight,
+                        multiline: *multiline,
+                    }
                 }
-                UiCommandV2::InsertChild { parent, child, .. } => {
+                UiCommandV2::InsertChild {
+                    parent,
+                    child,
+                    index,
+                } => {
                     if !known.contains(parent) {
                         return Err(invalid_v2(format!(
                             "unknown parent CommandNodeId {}",
@@ -2776,7 +2734,22 @@ impl UiCommandExecutorV2 {
                     if parent == child {
                         return Err(invalid_v2("cannot insert node as its own child"));
                     }
+                    if self.would_create_cycle(
+                        engine,
+                        *parent,
+                        *child,
+                        &pending_children,
+                        &created_in_batch,
+                        &known,
+                    ) {
+                        return Err(invalid_v2("InsertChild would create a cycle"));
+                    }
                     pending_children.entry(*parent).or_default().push(*child);
+                    ValidatedCommand::InsertChild {
+                        parent: *parent,
+                        child: *child,
+                        pos: index.map_or(InsertPos::Append, InsertPos::At),
+                    }
                 }
                 UiCommandV2::RemoveSubtree { id } => {
                     if !known.remove(id) {
@@ -2806,6 +2779,7 @@ impl UiCommandExecutorV2 {
                             }
                         }
                     }
+                    ValidatedCommand::RemoveSubtree { id: *id }
                 }
                 UiCommandV2::OverlayOp { id, op } => {
                     if !known.contains(id) {
@@ -2822,6 +2796,7 @@ impl UiCommandExecutorV2 {
                             anchor.0
                         )));
                     }
+                    ValidatedCommand::OverlayOp { id: *id, op: *op }
                 }
                 UiCommandV2::DragOp { id, op } => {
                     if !known.contains(id) {
@@ -2852,6 +2827,7 @@ impl UiCommandExecutorV2 {
                             active_drags.remove(id);
                         }
                     }
+                    ValidatedCommand::DragOp { id: *id, op: *op }
                 }
                 UiCommandV2::SetEnv { id, overrides } => {
                     if !known.contains(id) {
@@ -2862,10 +2838,19 @@ impl UiCommandExecutorV2 {
                             require_pos_finite(*scale, "env.text_scale")?;
                         }
                     }
+                    ValidatedCommand::SetEnv {
+                        id: *id,
+                        overrides: overrides.as_slice(),
+                    }
                 }
-                UiCommandV2::BindCommand { id, .. } => {
+                UiCommandV2::BindCommand { id, command, event } => {
                     if !known.contains(id) {
                         return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                    }
+                    ValidatedCommand::BindCommand {
+                        id: *id,
+                        command: *command,
+                        event: *event,
                     }
                 }
                 UiCommandV2::Commit { root } => {
@@ -2875,10 +2860,55 @@ impl UiCommandExecutorV2 {
                             root.0
                         )));
                     }
+                    ValidatedCommand::Commit { root: *root }
+                }
+            };
+            validated.push(entry);
+        }
+        Ok(validated)
+    }
+
+    fn would_create_cycle(
+        &self,
+        engine: &FrameEngine,
+        parent: CommandNodeId,
+        child: CommandNodeId,
+        pending_children: &BTreeMap<CommandNodeId, Vec<CommandNodeId>>,
+        created_in_batch: &BTreeSet<CommandNodeId>,
+        known: &BTreeSet<CommandNodeId>,
+    ) -> bool {
+        let mut stack = vec![child];
+        let mut visited = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if cur == parent {
+                return true;
+            }
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(children) = pending_children.get(&cur) {
+                for &next in children {
+                    if known.contains(&next) {
+                        stack.push(next);
+                    }
+                }
+            }
+            // Skip old engine edges when a node ID was removed and recreated within the same batch.
+            if !created_in_batch.contains(&cur)
+                && let Some(&node) = self.id_to_node.get(&cur)
+                && let Ok(children) = engine.tree().children(node)
+            {
+                for next_node in children {
+                    if let Some(&next_cmd) = self.node_to_id.get(next_node)
+                        && known.contains(&next_cmd)
+                        && !created_in_batch.contains(&next_cmd)
+                    {
+                        stack.push(next_cmd);
+                    }
                 }
             }
         }
-        Ok(())
+        false
     }
 
     fn require_node(&self, id: CommandNodeId) -> Result<NodeId, FormaError> {
@@ -3143,7 +3173,7 @@ impl UiCommandExecutorV2 {
             });
             engine.register_ax(node, role, name)?;
         } else if let Some(name) = folded.ax_name {
-            let _ = engine.set_ax_name(node, name);
+            engine.set_ax_name(node, name)?;
         }
 
         if folded.ax_states_set != AxStates::default()
@@ -3153,7 +3183,7 @@ impl UiCommandExecutorV2 {
             let updated = current
                 .union(folded.ax_states_set)
                 .minus(folded.ax_states_clear);
-            let _ = engine.set_ax_states(node, updated);
+            engine.set_ax_states(node, updated)?;
             if existed_before
                 && engine.ax().is_registered(node)
                 && matches!(engine.selection_container(node), Ok(Some(_)))
@@ -5054,5 +5084,96 @@ mod tests {
         )
         .unwrap();
         assert!(engine.selection(list_node).unwrap().is_empty());
+    }
+
+    #[test]
+    fn executor_v2_append_empty_ax_name_on_existing_interactive_node_is_atomic() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        let btn = CommandNodeId(2);
+        let sibling = CommandNodeId(3);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: btn,
+                    kind: NodeKindV2::Button,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: btn,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::AxRole(Role::Button),
+                        ModifierOp::AxName("Submit".into()),
+                    ],
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child: btn,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let baseline = engine.table_counts();
+        let btn_node = exec.node_id(btn).unwrap();
+        let err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: sibling,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::SetModifiers {
+                        id: btn,
+                        mode: ModifierMode::Append,
+                        ops: vec![ModifierOp::AxName("".into())],
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            FormaError::MissingAccessibleName { node } if node == btn_node
+        ));
+        assert_eq!(engine.table_counts(), baseline);
+        assert_eq!(exec.node_id(sibling), None);
+        assert_eq!(engine.ax().name(btn_node).unwrap(), "Submit");
+
+        // Pre-flight also rejects cycles against both live tree and earlier batch edges.
+        let cycle_err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: sibling,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::InsertChild {
+                        parent: btn,
+                        child: root,
+                        index: None,
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(cycle_err, FormaError::InvalidOperation { .. }));
+        assert_eq!(engine.table_counts(), baseline);
+        assert_eq!(exec.node_id(sibling), None);
     }
 }

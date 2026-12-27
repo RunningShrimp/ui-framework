@@ -102,29 +102,17 @@ impl VisualThemeService {
 
     /// 设置节点圆角,返回是否变化。
     pub(crate) fn set_corner_radii(&mut self, node: NodeId, radii: Option<[f32; 4]>) -> bool {
-        let prev = match radii {
-            Some(r) => self.corner_radii.insert(node, r),
-            None => self.corner_radii.remove(node),
-        };
-        prev != radii
+        set_opt_table(&mut self.corner_radii, node, radii)
     }
 
     /// 设置节点描边,返回是否变化。
     pub(crate) fn set_border(&mut self, node: NodeId, border: Option<Stroke>) -> bool {
-        let prev = match border {
-            Some(b) => self.borders.insert(node, b),
-            None => self.borders.remove(node),
-        };
-        prev != border
+        set_opt_table(&mut self.borders, node, border)
     }
 
     /// 绑定节点描边语义颜色角色,返回是否发生实际变化。
     pub(crate) fn bind_border_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
-        let prev = match role {
-            Some(r) => self.border_roles.insert(node, r),
-            None => self.border_roles.remove(node),
-        };
-        prev != role
+        set_opt_table(&mut self.border_roles, node, role)
     }
 
     /// 节点当前生效的描边:若绑定了语义角色且持有令牌集,则使用令牌色覆盖字面色。
@@ -139,28 +127,19 @@ impl VisualThemeService {
 
     /// 设置节点盒阴影,返回是否变化。
     pub(crate) fn set_shadow(&mut self, node: NodeId, shadow: Option<BoxShadowSpec>) -> bool {
-        let prev = match shadow {
-            Some(s) => self.shadows.insert(node, s),
-            None => self.shadows.remove(node),
-        };
-        prev != shadow
+        set_opt_table(&mut self.shadows, node, shadow)
     }
 
     /// 设置节点自定义绘制载荷(静态或动态回调),返回是否变化。
     pub(crate) fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) -> bool {
-        match paint {
-            Some(p) => {
-                let changed = self.custom_paint.get(node) != Some(&p);
-                self.custom_paint.insert(node, p);
-                changed
-            }
-            None => self.custom_paint.remove(node).is_some(),
-        }
+        set_opt_table(&mut self.custom_paint, node, paint)
     }
 
-    /// 注入解析后的令牌集;同步引擎级三色。
+    /// 注入解析后的令牌集;同步引擎级三色与焦点环规格颜色。
     pub(crate) fn set_resolved_tokens(&mut self, tokens: ResolvedTokenSet) {
-        self.focus_ring_color = tokens.get(ColorRole::FocusRing);
+        let focus = tokens.get(ColorRole::FocusRing);
+        self.focus_ring_color = focus;
+        self.focus_ring_spec.color = focus;
         self.caret_color = tokens.get(ColorRole::Text);
         self.selection_color = with_alpha_bytes(tokens.get(ColorRole::Accent), 120);
         self.resolved = Some(tokens);
@@ -168,29 +147,17 @@ impl VisualThemeService {
 
     /// 设置字面背景色,返回是否发生实际变化。
     pub(crate) fn set_color(&mut self, node: NodeId, rgba: Option<[u8; 4]>) -> bool {
-        let prev = match rgba {
-            Some(c) => self.colors.insert(node, c),
-            None => self.colors.remove(node),
-        };
-        prev != rgba
+        set_opt_table(&mut self.colors, node, rgba)
     }
 
     /// 绑定节点颜色角色,返回是否发生实际变化。
     pub(crate) fn bind_color_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
-        let prev = match role {
-            Some(r) => self.color_roles.insert(node, r),
-            None => self.color_roles.remove(node),
-        };
-        prev != role
+        set_opt_table(&mut self.color_roles, node, role)
     }
 
     /// 设置前景/文本字面色,返回是否发生实际变化。
     pub(crate) fn set_ink_color(&mut self, node: NodeId, rgba: Option<[u8; 4]>) -> bool {
-        let prev = match rgba {
-            Some(c) => self.ink_colors.insert(node, c),
-            None => self.ink_colors.remove(node),
-        };
-        prev != rgba
+        set_opt_table(&mut self.ink_colors, node, rgba)
     }
 
     /// 清除节点前景/文本字面色,返回是否发生实际变化。
@@ -200,20 +167,12 @@ impl VisualThemeService {
 
     /// 绑定节点前景/文本颜色角色,返回是否发生实际变化。
     pub(crate) fn bind_ink_color_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
-        let prev = match role {
-            Some(r) => self.ink_color_roles.insert(node, r),
-            None => self.ink_color_roles.remove(node),
-        };
-        prev != role
+        set_opt_table(&mut self.ink_color_roles, node, role)
     }
 
     /// 绑定节点表面角色,返回是否发生实际变化。
     pub(crate) fn bind_surface_role(&mut self, node: NodeId, role: Option<SurfaceRole>) -> bool {
-        let prev = match role {
-            Some(r) => self.surface_roles.insert(node, r),
-            None => self.surface_roles.remove(node),
-        };
-        prev != role
+        set_opt_table(&mut self.surface_roles, node, role)
     }
 
     /// 绑定节点表面材质,返回是否发生实际变化。
@@ -222,11 +181,7 @@ impl VisualThemeService {
         node: NodeId,
         material: Option<ResolvedMaterial>,
     ) -> bool {
-        let prev = match material {
-            Some(m) => self.surface_materials.insert(node, m),
-            None => self.surface_materials.remove(node),
-        };
-        prev != material
+        set_opt_table(&mut self.surface_materials, node, material)
     }
 
     /// 切换自适应环境,返回 `(text_scale 是否改变, paint 是否改变, reduced_motion 是否开启)`。
@@ -327,6 +282,18 @@ impl VisualThemeService {
             .or_else(|| self.node_color(node))
             .or_else(|| self.resolved.map(|tokens| tokens.get(ColorRole::Text)))
             .unwrap_or([0, 0, 0, 255])
+    }
+}
+
+/// 更新或移除 `NodeTable` 可选值,返回内容是否实际发生变化。
+fn set_opt_table<T: PartialEq>(table: &mut NodeTable<T>, node: NodeId, value: Option<T>) -> bool {
+    match value {
+        Some(v) => {
+            let changed = table.get(node) != Some(&v);
+            table.insert(node, v);
+            changed
+        }
+        None => table.remove(node).is_some(),
     }
 }
 

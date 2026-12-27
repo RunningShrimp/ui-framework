@@ -1,22 +1,11 @@
-//! 共享 AccessKit 增量线格式解码器(`SPEC-04-R1.4`)。
+//! 共享 AccessKit v3 增量线格式解码器(`SPEC-04-R1.4` / `ADR-010`)。
 //!
-//! 统一收敛 v1 / v2 / v3 语义树增量解码(自 macOS 壳层抽离),
-//! 供 macOS / Windows / Linux / iOS / Android / HarmonyOS / Web 共享唯一实现。
+//! 统一收敛 v3 语义树增量解码(自 macOS 壳层抽离),
+//! 供各端平台壳层共享唯一实现。
 //! 所有载荷视为不可信输入:版本不符、截断、非法 UTF-8、越界存在字节或尾部多余字节
 //! 一律整体拒绝返回 `None`,绝不做部分应用。
 
-/// 解码后的 v1 语义更新(`u64 = index << 32 | generation`,与内核 `NodeId` 一致)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecodedTreeUpdate {
-    /// 窗口内语义变更的存活节点。
-    pub changed: Vec<u64>,
-    /// 已注销节点。
-    pub removed: Vec<u64>,
-    /// 变更后的焦点;未变更为 `None`。
-    pub focus: Option<u64>,
-}
-
-/// 解码后的 v2/v3 节点语义载荷。
+/// 解码后的 v3 节点语义载荷。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedNodeV2 {
     /// 节点 ID(`index << 32 | generation`)。
@@ -29,12 +18,11 @@ pub struct DecodedNodeV2 {
     pub states: u16,
     /// 行动意图(`forma_kernel::ActionIntent as u8`)。
     pub intent: u8,
-    /// 布局矩形镜像(v3,ADR-010): `[x, y, width, height]`,左上原点逻辑像素;
-    /// v2 载荷恒为 `None`。
+    /// 布局矩形镜像(v3,ADR-010): `[x, y, width, height]`,左上原点逻辑像素。
     pub rect: Option<[f32; 4]>,
 }
 
-/// 解码后的 v2/v3 语义更新。
+/// 解码后的 v3 语义更新。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedTreeUpdateV2 {
     /// 窗口内语义变更的存活节点(带语义载荷)。
@@ -45,57 +33,7 @@ pub struct DecodedTreeUpdateV2 {
     pub focus: Option<u64>,
 }
 
-/// 按版本字节自动分派的解码结果。
-#[derive(Clone, Debug, PartialEq)]
-pub enum DecodedUpdate {
-    /// v1 载荷(仅节点 ID 集合)。
-    V1(DecodedTreeUpdate),
-    /// v2/v3 载荷(带角色/名称/状态/动作及可选矩形)。
-    V2(DecodedTreeUpdateV2),
-}
-
-/// 单一共享 AccessKit 增量解码器(`SPEC-04-R1.4`)。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct AccessKitDecoder;
-
-impl AccessKitDecoder {
-    /// 创建解码器。
-    #[must_use]
-    pub const fn new() -> Self {
-        Self
-    }
-
-    /// 按首字节版本号分派解码 v1/v2/v3 载荷;未知版本或坏载荷返回 `None`。
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<DecodedUpdate> {
-        match bytes.first().copied()? {
-            1 => decode_tree_update_v1(bytes).map(DecodedUpdate::V1),
-            2 => decode_tree_update_v2(bytes).map(DecodedUpdate::V2),
-            3 => decode_tree_update_v3(bytes).map(DecodedUpdate::V2),
-            _ => None,
-        }
-    }
-
-    /// 解码 v1 载荷。
-    #[must_use]
-    pub fn decode_v1(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
-        decode_tree_update_v1(bytes)
-    }
-
-    /// 解码 v2 载荷。
-    #[must_use]
-    pub fn decode_v2(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
-        decode_tree_update_v2(bytes)
-    }
-
-    /// 解码 v3 载荷。
-    #[must_use]
-    pub fn decode_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
-        decode_tree_update_v3(bytes)
-    }
-}
-
-/// 增量合并一次 v2/v3 语义更新到已有无障碍元素表与焦点状态。
+/// 增量合并一次 v3 语义更新到已有无障碍元素表与焦点状态。
 ///
 /// 语义:
 /// 1. 从 `elements` 移除所有出现在 `decoded.removed` 中的节点;
@@ -131,61 +69,11 @@ pub fn merge_ax_update<T>(
     }
 }
 
-/// 解码 v1 线格式载荷。
-#[must_use]
-pub fn decode_tree_update_v1(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
-    let mut cur = Cursor::new(bytes);
-    if cur.next_u8()? != 1 {
-        return None;
-    }
-    let changed_n = cur.next_u32()?;
-    let mut changed = Vec::new();
-    for _ in 0..changed_n {
-        changed.push(cur.next_node()?);
-    }
-    let removed_n = cur.next_u32()?;
-    let mut removed = Vec::new();
-    for _ in 0..removed_n {
-        removed.push(cur.next_node()?);
-    }
-    let focus_byte = cur.next_u8()?;
-    if focus_byte > 1 {
-        return None;
-    }
-    let focus = if focus_byte == 1 {
-        Some(cur.next_node()?)
-    } else {
-        None
-    };
-    if cur.pos != bytes.len() {
-        return None;
-    }
-    Some(DecodedTreeUpdate {
-        changed,
-        removed,
-        focus,
-    })
-}
-
-/// 解码 ADR-009 v2 线格式载荷。
-#[must_use]
-pub fn decode_tree_update_v2(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
-    decode_v2_or_v3(bytes, 2, false)
-}
-
 /// 解码 ADR-010 v3 线格式载荷(changed 节点尾部附带可选 `[x, y, w, h]`)。
 #[must_use]
 pub fn decode_tree_update_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
-    decode_v2_or_v3(bytes, 3, true)
-}
-
-fn decode_v2_or_v3(
-    bytes: &[u8],
-    expected_version: u8,
-    with_rect: bool,
-) -> Option<DecodedTreeUpdateV2> {
     let mut cur = Cursor::new(bytes);
-    if cur.next_u8()? != expected_version {
+    if cur.next_u8()? != 3 {
         return None;
     }
     let changed_n = cur.next_u32()?;
@@ -198,20 +86,19 @@ fn decode_v2_or_v3(
         let name = String::from_utf8(name_bytes.to_vec()).ok()?;
         let states = cur.next_u16()?;
         let intent = cur.next_u8()?;
-        let rect = if with_rect {
-            let present = cur.next_u8()?;
-            if present > 1 {
+        let present = cur.next_u8()?;
+        if present > 1 {
+            return None;
+        }
+        let rect = if present == 1 {
+            let x = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let y = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let width = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            let height = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
+            if ![x, y, width, height].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            if present == 1 {
-                let x = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
-                let y = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
-                let width = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
-                let height = f32::from_le_bytes(cur.take(4)?.try_into().ok()?);
-                Some([x, y, width, height])
-            } else {
-                None
-            }
+            Some([x, y, width, height])
         } else {
             None
         };
@@ -312,7 +199,7 @@ impl<'a> Cursor<'a> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_kernel::{AccessibilityTree, NodeId, Rect, Role, TreeUpdate};
+    use forma_kernel::{AccessibilityTree, NodeId, Rect, Role};
 
     use super::*;
 
@@ -323,12 +210,8 @@ mod tests {
         }
     }
 
-    fn pack(node: &NodeId) -> u64 {
-        (u64::from(node.index) << 32) | u64::from(node.generation)
-    }
-
     #[test]
-    fn decoder_dispatches_v1_v2_v3_and_rejects_unknown_version() {
+    fn decode_v3_roundtrips_and_rejects_other_versions_or_corruption() {
         let mut tree = AccessibilityTree::default();
         tree.register(node(1), Role::Button, "保存").unwrap();
         tree.update_rect(
@@ -342,21 +225,28 @@ mod tests {
         )
         .unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert!(matches!(
-            AccessKitDecoder::decode(&update.encode()),
-            Some(DecodedUpdate::V1(_))
-        ));
-        assert!(matches!(
-            AccessKitDecoder::decode(&update.encode_v2(&tree)),
-            Some(DecodedUpdate::V2(_))
-        ));
-        match AccessKitDecoder::decode(&update.encode_v3(&tree)).unwrap() {
-            DecodedUpdate::V2(v3) => {
-                assert_eq!(v3.changed[0].rect, Some([1.0, 2.0, 30.0, 40.0]));
-            }
-            DecodedUpdate::V1(_) => panic!("expected V2 variant for v3 payload"),
+        let v3_bytes = update.encode_v3(&tree);
+        let decoded = decode_tree_update_v3(&v3_bytes).expect("valid v3");
+        assert_eq!(decoded.changed.len(), 1);
+        assert_eq!(decoded.changed[0].name, "保存");
+        assert_eq!(decoded.changed[0].rect, Some([1.0, 2.0, 30.0, 40.0]));
+        let mut v1_version = v3_bytes.clone();
+        v1_version[0] = 1;
+        assert!(decode_tree_update_v3(&v1_version).is_none());
+        let mut v2_version = v3_bytes.clone();
+        v2_version[0] = 2;
+        assert!(decode_tree_update_v3(&v2_version).is_none());
+        assert!(decode_tree_update_v3(&[99, 0, 0]).is_none());
+        assert!(decode_tree_update_v3(&v3_bytes[..v3_bytes.len() - 1]).is_none());
+        let height_offset = v3_bytes.len() - 9;
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut non_finite = v3_bytes.clone();
+            non_finite[height_offset..height_offset + 4].copy_from_slice(&bad.to_le_bytes());
+            assert!(decode_tree_update_v3(&non_finite).is_none());
         }
-        assert!(AccessKitDecoder::decode(&[99, 0, 0]).is_none());
+        let mut trailing = v3_bytes;
+        trailing.push(0);
+        assert!(decode_tree_update_v3(&trailing).is_none());
     }
 
     #[test]
@@ -466,20 +356,5 @@ mod tests {
             ]
         );
         assert_eq!(focus, None);
-    }
-
-    #[test]
-    fn decode_v1_roundtrips_and_rejects_corruption() {
-        let update = TreeUpdate {
-            changed: vec![node(1), node(3)],
-            removed: vec![node(9)],
-            focus: Some(node(3)),
-        };
-        let bytes = update.encode();
-        let decoded = decode_tree_update_v1(&bytes).expect("valid v1");
-        assert_eq!(decoded.changed, vec![pack(&node(1)), pack(&node(3))]);
-        assert_eq!(decoded.removed, vec![pack(&node(9))]);
-        assert_eq!(decoded.focus, Some(pack(&node(3))));
-        assert!(decode_tree_update_v1(&bytes[..bytes.len() - 1]).is_none());
     }
 }

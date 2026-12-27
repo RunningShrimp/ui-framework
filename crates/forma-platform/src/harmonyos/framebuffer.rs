@@ -3,13 +3,13 @@
 use forma_kernel::FormaError;
 use forma_runtime::PlatformCapabilities;
 
-/// 鸿蒙设备形态(Mobile 手机/折叠屏 vs PC 2in1 自由多窗)。
+/// 鸿蒙设备形态(Mobile 手机/折叠屏 vs PC 2in1)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HarmonyFormFactor {
-    /// 手机/平板/折叠屏(单主窗 + 安全区)。
+    /// 手机/平板/折叠屏(单主窗)。
     #[default]
     Mobile,
-    /// PC / 2in1 桌面(支持自由多窗与键鼠交互)。
+    /// PC / 2in1 桌面(当前实现仅上报真实可用的像素呈现能力)。
     Pc2In1,
 }
 
@@ -18,12 +18,7 @@ impl HarmonyFormFactor {
     #[must_use]
     pub const fn capabilities(self) -> PlatformCapabilities {
         match self {
-            Self::Mobile => {
-                PlatformCapabilities::PRESENT_PIXELS.union(PlatformCapabilities::SAFE_AREA)
-            }
-            Self::Pc2In1 => PlatformCapabilities::PRESENT_PIXELS
-                .union(PlatformCapabilities::MULTI_WINDOW)
-                .union(PlatformCapabilities::SAFE_AREA),
+            Self::Mobile | Self::Pc2In1 => PlatformCapabilities::PRESENT_PIXELS,
         }
     }
 }
@@ -40,48 +35,7 @@ pub fn copy_rgba_rows_by_stride(
     dst: &mut [u8],
     dst_stride_bytes: usize,
 ) -> Result<(), FormaError> {
-    let row_bytes =
-        (src_w as usize)
-            .checked_mul(4)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "RGBA 行字节数溢出".to_owned(),
-            })?;
-    let expected_src =
-        row_bytes
-            .checked_mul(src_h as usize)
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: "RGBA 源帧字节数溢出".to_owned(),
-            })?;
-    if src.len() < expected_src {
-        return Err(FormaError::InvalidOperation {
-            reason: format!(
-                "RGBA 源帧过小: 需要 {expected_src} 字节, 实际 {}",
-                src.len()
-            ),
-        });
-    }
-    if dst_stride_bytes < row_bytes {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("目标 stride ({dst_stride_bytes}) 小于行字节数 ({row_bytes})"),
-        });
-    }
-    let required_dst = dst_stride_bytes
-        .checked_mul(src_h as usize)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: "目标缓冲字节数溢出".to_owned(),
-        })?;
-    if dst.len() < required_dst {
-        return Err(FormaError::InvalidOperation {
-            reason: format!("目标缓冲过小: 需要 {required_dst} 字节, 实际 {}", dst.len()),
-        });
-    }
-    for y in 0..src_h as usize {
-        let src_start = y * row_bytes;
-        let dst_start = y * dst_stride_bytes;
-        dst[dst_start..dst_start + row_bytes]
-            .copy_from_slice(&src[src_start..src_start + row_bytes]);
-    }
-    Ok(())
+    crate::common::blit::copy_rgba_rows(src, src_w, src_h, dst, dst_stride_bytes)
 }
 
 #[cfg(test)]
@@ -113,14 +67,14 @@ mod tests {
     }
 
     #[test]
-    fn form_factor_capability_profiles_differ_for_mobile_and_pc() {
+    fn form_factor_capabilities_report_only_supported_bits() {
         let mobile = HarmonyFormFactor::Mobile.capabilities();
         let pc = HarmonyFormFactor::Pc2In1.capabilities();
-        assert!(mobile.contains(PlatformCapabilities::PRESENT_PIXELS));
-        assert!(mobile.contains(PlatformCapabilities::SAFE_AREA));
+        assert_eq!(mobile, PlatformCapabilities::PRESENT_PIXELS);
+        assert_eq!(pc, PlatformCapabilities::PRESENT_PIXELS);
+        assert!(!mobile.contains(PlatformCapabilities::SAFE_AREA));
         assert!(!mobile.contains(PlatformCapabilities::MULTI_WINDOW));
-        assert!(pc.contains(PlatformCapabilities::PRESENT_PIXELS));
-        assert!(pc.contains(PlatformCapabilities::MULTI_WINDOW));
-        assert!(pc.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(!pc.contains(PlatformCapabilities::SAFE_AREA));
+        assert!(!pc.contains(PlatformCapabilities::MULTI_WINDOW));
     }
 }

@@ -67,12 +67,13 @@ impl GeometryIndex {
     ) {
         self.entries.clear();
         self.paint_order.clear();
-        // (node, origin_x, origin_y, clip, alpha)
-        let mut stack: Vec<(NodeId, f32, f32, Option<Rect>, f32)> =
-            vec![(root, 0.0, 0.0, None, 1.0)];
-        while let Some((node, origin_x, origin_y, clip, alpha)) = stack.pop() {
+        // (node, origin_x, origin_y, clip, alpha, parent_scale)
+        let mut stack: Vec<(NodeId, f32, f32, Option<Rect>, f32, f32)> =
+            vec![(root, 0.0, 0.0, None, 1.0, 1.0)];
+        while let Some((node, origin_x, origin_y, clip, alpha, parent_scale)) = stack.pop() {
             let layout = cache.final_layout(node);
-            let (x, y, width, height, inset_x, inset_y, content_width) = match layout {
+            let parent_scaled = (parent_scale - 1.0).abs() > f32::EPSILON;
+            let (raw_x, raw_y, raw_w, raw_h, inset_x, inset_y, content_width) = match layout {
                 Some(l) => {
                     let ix = l.border.left + l.padding.left;
                     let iy = l.border.top + l.padding.top;
@@ -82,24 +83,57 @@ impl GeometryIndex {
                         - l.padding.left
                         - l.padding.right)
                         .max(0.0);
-                    (
-                        origin_x + l.location.x,
-                        origin_y + l.location.y,
-                        l.size.width,
-                        l.size.height,
-                        ix,
-                        iy,
-                        cw,
-                    )
+                    if parent_scaled {
+                        (
+                            origin_x + l.location.x * parent_scale,
+                            origin_y + l.location.y * parent_scale,
+                            l.size.width * parent_scale,
+                            l.size.height * parent_scale,
+                            ix,
+                            iy,
+                            cw,
+                        )
+                    } else {
+                        (
+                            origin_x + l.location.x,
+                            origin_y + l.location.y,
+                            l.size.width,
+                            l.size.height,
+                            ix,
+                            iy,
+                            cw,
+                        )
+                    }
                 }
                 None => (origin_x, origin_y, 0.0, 0.0, 0.0, 0.0, 0.0),
             };
-            let (node_alpha, dx, dy) = match motion.sample(node) {
-                Some((a, dx, dy, _scale)) => (alpha * a, dx, dy),
-                None => (alpha, 0.0, 0.0),
+            let (node_alpha, dx, dy, local_scale) = match motion.sample(node) {
+                Some((a, dx, dy, scale)) => (
+                    alpha * a,
+                    if parent_scaled { dx * parent_scale } else { dx },
+                    if parent_scaled { dy * parent_scale } else { dy },
+                    if scale.is_finite() {
+                        scale.max(0.0)
+                    } else {
+                        1.0
+                    },
+                ),
+                None => (alpha, 0.0, 0.0, 1.0),
             };
-            let x = x + dx;
-            let y = y + dy;
+            // 以节点自身中心为锚点施加缩放过渡并向子树传播缩放比;scale == 1.0 时保持零漂移恒等。
+            let (x, y, width, height, node_scale) = if (local_scale - 1.0).abs() > f32::EPSILON {
+                let sw = raw_w * local_scale;
+                let sh = raw_h * local_scale;
+                (
+                    raw_x + dx + (raw_w - sw) * 0.5,
+                    raw_y + dy + (raw_h - sh) * 0.5,
+                    sw,
+                    sh,
+                    parent_scale * local_scale,
+                )
+            } else {
+                (raw_x + dx, raw_y + dy, raw_w, raw_h, parent_scale)
+            };
             let world_rect = Rect {
                 x,
                 y,
@@ -140,12 +174,24 @@ impl GeometryIndex {
                     });
                 }
             }
-            let scroll_offset = motion.scroll.get(node).copied().unwrap_or(0.0);
+            let raw_scroll = motion.scroll.get(node).copied().unwrap_or(0.0);
+            let scroll_offset = if (node_scale - 1.0).abs() > f32::EPSILON {
+                raw_scroll * node_scale
+            } else {
+                raw_scroll
+            };
             if let Ok(mut children) = tree.children(node) {
                 // 逆序压栈以保证 DFS 先序(与绘制顺序严格一致:后绘制兄弟 paint_order 更大)。
                 children.reverse();
                 for child in children {
-                    stack.push((child, x, y - scroll_offset, child_clip, node_alpha));
+                    stack.push((
+                        child,
+                        x,
+                        y - scroll_offset,
+                        child_clip,
+                        node_alpha,
+                        node_scale,
+                    ));
                 }
             }
         }

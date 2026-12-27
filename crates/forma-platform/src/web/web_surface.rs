@@ -510,7 +510,7 @@ fn window_scale() -> f64 {
         .unwrap_or(1.0)
 }
 
-/// 设备像素比钳制到 `[1, 4]`(与 `layout::backing_size` 一致,防零/NaN)。
+/// 设备像素比钳制到 `[1, 4]`(与 `crate::web::backing_size` 一致,防零/NaN)。
 fn sanitize_scale(scale: f64) -> f64 {
     if scale.is_finite() {
         scale.clamp(1.0, 4.0)

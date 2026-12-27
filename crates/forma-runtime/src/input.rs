@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use forma_kernel::{AccessibilityTree, AxStates, EventType, FormaError, NodeArena, NodeId, Rect};
+use forma_kernel::{
+    AccessibilityTree, AxStates, EventType, FormaError, NodeArena, NodeId, NodeTable, Rect,
+};
 use forma_layout::Point;
 
 use crate::geometry::GeometryIndex;
@@ -172,6 +174,22 @@ pub enum GestureOutcome {
     },
 }
 
+impl GestureOutcome {
+    /// 目标节点句柄。
+    #[must_use]
+    pub const fn node(&self) -> NodeId {
+        match *self {
+            Self::Tap { node, .. }
+            | Self::DoubleTap { node, .. }
+            | Self::LongPress { node, .. }
+            | Self::Drag { node, .. }
+            | Self::Pinch { node, .. }
+            | Self::Pan { node, .. }
+            | Self::EdgeSwipe { node, .. } => node,
+        }
+    }
+}
+
 /// 手势无障碍替代动作(EI-08)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GestureA11yFallback {
@@ -253,9 +271,9 @@ fn in_edge_zone(
 /// 统一手势竞技场(多指针、组合器、拖拽抑制点击、EI-08 退路审计)。
 #[derive(Default)]
 pub struct GestureArena {
-    bindings: BTreeMap<NodeId, Vec<GestureBinding>>,
+    bindings: NodeTable<Vec<GestureBinding>>,
     pointers: BTreeMap<u32, PointerTrack>,
-    last_tap: BTreeMap<NodeId, (u64, Point<f32>)>,
+    last_tap: NodeTable<(u64, Point<f32>)>,
     pinch_state: Option<PinchState>,
     viewport_h: f32,
 }
@@ -275,18 +293,22 @@ impl GestureArena {
     /// 判断节点是否登记了至少一个手势绑定。
     #[must_use]
     pub fn has_bindings(&self, node: NodeId) -> bool {
-        self.bindings.get(&node).is_some_and(|v| !v.is_empty())
+        self.bindings.get(node).is_some_and(|v| !v.is_empty())
     }
 
     /// 为节点登记一个手势绑定。
     pub fn register(&mut self, node: NodeId, binding: GestureBinding) {
-        self.bindings.entry(node).or_default().push(binding);
+        if let Some(list) = self.bindings.get_mut(node) {
+            list.push(binding);
+        } else {
+            self.bindings.insert(node, vec![binding]);
+        }
     }
 
     /// 原子卸载节点的所有手势绑定、点击历史与进行中指针跟踪。
     pub fn remove_node(&mut self, node: NodeId) {
-        self.bindings.remove(&node);
-        self.last_tap.remove(&node);
+        self.bindings.remove(node);
+        self.last_tap.remove(node);
         self.pointers.retain(|_, track| track.target != Some(node));
         if self.pinch_state.is_some_and(|p| p.node == node) {
             self.pinch_state = None;
@@ -347,7 +369,7 @@ impl GestureArena {
                 let target_node = track.target;
                 let threshold_dp = track.threshold_dp;
                 let has_explicit_drag = target_node
-                    .and_then(|node| self.bindings.get(&node))
+                    .and_then(|node| self.bindings.get(node))
                     .is_some_and(|list| list.iter().any(|b| gesture_contains_drag(&b.gesture)));
                 if !has_explicit_drag
                     && let Some(track) = self.pointers.get_mut(&pointer_id)
@@ -390,19 +412,22 @@ impl GestureArena {
                 // 评估目标节点绑定的手势树。
                 let viewport_h = self.viewport_h;
                 if let Some(node) = target_node
-                    && let Some(bindings) = self.bindings.get(&node).cloned()
+                    && let Some(bindings) = self.bindings.get(node).cloned()
                     && let Some(track) = self.pointers.get_mut(&pointer_id)
                 {
+                    let mut phase = GestureEvalPhase::Move {
+                        now_ns,
+                        viewport_w,
+                        viewport_h,
+                    };
                     for (idx, binding) in bindings.iter().enumerate() {
                         let mut path = vec![idx];
-                        eval_gesture_move(
+                        eval_gesture(
                             &binding.gesture,
                             &mut path,
                             node,
                             track,
-                            now_ns,
-                            viewport_w,
-                            viewport_h,
+                            &mut phase,
                             &mut outcomes,
                         );
                     }
@@ -431,24 +456,27 @@ impl GestureArena {
                     track.drag_active || track.emitted_non_tap || track.long_press_fired;
 
                 if let Some(node) = track.target
-                    && let Some(bindings) = self.bindings.get(&node).cloned()
+                    && let Some(bindings) = self.bindings.get(node).cloned()
                 {
                     // 先快照上一次点击记录,避免同一 PointerUp 中 Tap 写入后被紧随的 DoubleTap 误判为双击。
-                    let prev_tap = self.last_tap.get(&node).copied();
+                    let prev_tap = self.last_tap.get(node).copied();
                     let mut tap_fired = false;
                     let mut double_tap_fired = false;
+                    let mut phase = GestureEvalPhase::Up {
+                        now_ns,
+                        suppress_tap: suppress_click,
+                        prev_tap,
+                        tap_fired: &mut tap_fired,
+                        double_tap_fired: &mut double_tap_fired,
+                    };
                     for (idx, binding) in bindings.iter().enumerate() {
                         let mut path = vec![idx];
-                        eval_gesture_up(
+                        eval_gesture(
                             &binding.gesture,
                             &mut path,
                             node,
                             &mut track,
-                            now_ns,
-                            suppress_click,
-                            prev_tap,
-                            &mut tap_fired,
-                            &mut double_tap_fired,
+                            &mut phase,
                             &mut outcomes,
                         );
                     }
@@ -456,7 +484,7 @@ impl GestureArena {
                         suppress_click = true;
                     }
                     if double_tap_fired {
-                        self.last_tap.remove(&node);
+                        self.last_tap.remove(node);
                     } else if tap_fired
                         || (!suppress_click
                             && bindings
@@ -517,18 +545,18 @@ impl GestureArena {
     #[must_use]
     pub fn bindings_missing_fallback(&self, ax: &AccessibilityTree) -> Vec<NodeId> {
         let mut missing = Vec::new();
-        for (&node, bindings) in &self.bindings {
+        self.bindings.for_each(|node, bindings| {
             let is_interactive = ax.role(node).is_ok_and(|role| role.is_interactive());
             if is_interactive && bindings.iter().any(|b| b.fallback.is_none()) {
                 missing.push(node);
             }
-        }
+        });
         missing
     }
 
     fn node_accepts_pinch(&self, node: NodeId) -> bool {
         self.bindings
-            .get(&node)
+            .get(node)
             .is_some_and(|list| list.iter().any(|b| gesture_contains_pinch(&b.gesture)))
     }
 }
@@ -557,376 +585,286 @@ fn gesture_contains_double_tap(gesture: &Gesture) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_gesture_move(
+enum GestureEvalPhase<'a> {
+    Move {
+        now_ns: u64,
+        viewport_w: f32,
+        viewport_h: f32,
+    },
+    Up {
+        now_ns: u64,
+        suppress_tap: bool,
+        prev_tap: Option<(u64, Point<f32>)>,
+        tap_fired: &'a mut bool,
+        double_tap_fired: &'a mut bool,
+    },
+}
+
+/// 连续手势(Drag/Pan/EdgeSwipe)在 `PointerMove` 阶段共享 Began/Changed 状态转换。
+fn eval_continuous_move(
+    path: &[usize],
+    track: &mut PointerTrack,
+    proj_dist: f32,
+    threshold: f32,
+    marks_drag: bool,
+    make_outcome: impl FnOnce(GesturePhase) -> GestureOutcome,
+    outcomes: &mut Vec<GestureOutcome>,
+) -> bool {
+    let state = track.node_states.entry(path.to_vec()).or_default();
+    let phase = if state.began {
+        GesturePhase::Changed
+    } else if proj_dist >= threshold {
+        state.began = true;
+        if marks_drag {
+            track.drag_active = true;
+        }
+        GesturePhase::Began
+    } else {
+        return false;
+    };
+    track.emitted_non_tap = true;
+    outcomes.push(make_outcome(phase));
+    true
+}
+
+fn eval_gesture(
     gesture: &Gesture,
     path: &mut Vec<usize>,
     node: NodeId,
     track: &mut PointerTrack,
-    now_ns: u64,
-    viewport_w: f32,
-    viewport_h: f32,
+    phase: &mut GestureEvalPhase<'_>,
     outcomes: &mut Vec<GestureOutcome>,
 ) -> bool {
+    if let Gesture::Combine(combinator, children) = gesture {
+        let is_move = matches!(phase, GestureEvalPhase::Move { .. });
+        return match combinator {
+            GestureCombinator::Simultaneous => {
+                let mut any = false;
+                for (i, child) in children.iter().enumerate() {
+                    path.push(i);
+                    any |= eval_gesture(child, path, node, track, phase, outcomes);
+                    path.pop();
+                }
+                any
+            }
+            GestureCombinator::Exclusive => {
+                if let Some(idx) = track.node_states.get(path).and_then(|s| s.exclusive_winner) {
+                    let Some(child) = children.get(idx) else {
+                        return false;
+                    };
+                    path.push(idx);
+                    let fired = eval_gesture(child, path, node, track, phase, outcomes);
+                    path.pop();
+                    return fired;
+                }
+                for (i, child) in children.iter().enumerate() {
+                    path.push(i);
+                    let fired = eval_gesture(child, path, node, track, phase, outcomes);
+                    path.pop();
+                    if fired {
+                        if is_move {
+                            track
+                                .node_states
+                                .entry(path.clone())
+                                .or_default()
+                                .exclusive_winner = Some(i);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+            GestureCombinator::Sequence => {
+                let stage = track.node_states.get(path).map_or(0, |s| s.seq_stage);
+                let Some(child) = children.get(stage) else {
+                    return false;
+                };
+                path.push(stage);
+                let fired = eval_gesture(child, path, node, track, phase, outcomes);
+                path.pop();
+                if is_move && fired && matches!(child, Gesture::LongPress { .. }) {
+                    track.node_states.entry(path.clone()).or_default().seq_stage = stage + 1;
+                }
+                fired
+            }
+        };
+    }
+
     let dx = track.last.x - track.start.x;
     let dy = track.last.y - track.start.y;
     let dist = (dx * dx + dy * dy).sqrt();
-    match gesture {
-        Gesture::Drag { axis, threshold_dp } => {
-            let threshold = threshold_dp.unwrap_or(track.threshold_dp);
-            let (proj_dist, proj_delta) = project_axis(dx, dy, *axis);
-            let state = track.node_states.entry(path.clone()).or_default();
-            if state.began {
-                outcomes.push(GestureOutcome::Drag {
-                    node,
-                    phase: GesturePhase::Changed,
-                    delta: proj_delta,
-                });
-                track.emitted_non_tap = true;
-                true
-            } else if proj_dist >= threshold {
-                state.began = true;
-                track.drag_active = true;
-                track.emitted_non_tap = true;
-                outcomes.push(GestureOutcome::Drag {
-                    node,
-                    phase: GesturePhase::Began,
-                    delta: proj_delta,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::Pan => {
-            let state = track.node_states.entry(path.clone()).or_default();
-            let delta = Point { x: dx, y: dy };
-            if state.began {
-                outcomes.push(GestureOutcome::Pan {
-                    node,
-                    phase: GesturePhase::Changed,
-                    delta,
-                });
-                track.emitted_non_tap = true;
-                true
-            } else if dist >= track.threshold_dp {
-                state.began = true;
-                track.emitted_non_tap = true;
-                outcomes.push(GestureOutcome::Pan {
-                    node,
-                    phase: GesturePhase::Began,
-                    delta,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::LongPress { duration_ns } => {
-            let state = track.node_states.entry(path.clone()).or_default();
-            if !state.completed
-                && dist < track.threshold_dp
-                && now_ns.saturating_sub(track.down_ns) >= *duration_ns
-            {
-                state.completed = true;
-                track.long_press_fired = true;
-                track.emitted_non_tap = true;
-                outcomes.push(GestureOutcome::LongPress {
-                    node,
-                    at: track.last,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::EdgeSwipe { edge, zone_dp } => {
-            if !in_edge_zone(track.start, *edge, *zone_dp, viewport_w, viewport_h) {
-                return false;
-            }
-            let state = track.node_states.entry(path.clone()).or_default();
-            let delta = Point { x: dx, y: dy };
-            if state.began {
-                outcomes.push(GestureOutcome::EdgeSwipe {
-                    node,
-                    edge: *edge,
-                    phase: GesturePhase::Changed,
-                    delta,
-                });
-                track.emitted_non_tap = true;
-                true
-            } else if dist >= track.threshold_dp {
-                state.began = true;
-                track.emitted_non_tap = true;
-                outcomes.push(GestureOutcome::EdgeSwipe {
-                    node,
-                    edge: *edge,
-                    phase: GesturePhase::Began,
-                    delta,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::Combine(GestureCombinator::Simultaneous, children) => {
-            let mut any = false;
-            for (i, child) in children.iter().enumerate() {
-                path.push(i);
-                any |= eval_gesture_move(
-                    child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
-                );
-                path.pop();
-            }
-            any
-        }
-        Gesture::Combine(GestureCombinator::Exclusive, children) => {
-            let winner = track.node_states.get(path).and_then(|s| s.exclusive_winner);
-            if let Some(idx) = winner {
-                if let Some(child) = children.get(idx) {
-                    path.push(idx);
-                    let fired = eval_gesture_move(
-                        child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
-                    );
-                    path.pop();
-                    return fired;
-                }
-                return false;
-            }
-            for (i, child) in children.iter().enumerate() {
-                path.push(i);
-                let fired = eval_gesture_move(
-                    child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
-                );
-                path.pop();
-                if fired {
-                    track
-                        .node_states
-                        .entry(path.clone())
-                        .or_default()
-                        .exclusive_winner = Some(i);
-                    return true;
-                }
-            }
-            false
-        }
-        Gesture::Combine(GestureCombinator::Sequence, children) => {
-            let stage = track
-                .node_states
-                .get(path)
-                .map(|s| s.seq_stage)
-                .unwrap_or(0);
-            let Some(child) = children.get(stage) else {
-                return false;
-            };
-            path.push(stage);
-            let fired = eval_gesture_move(
-                child, path, node, track, now_ns, viewport_w, viewport_h, outcomes,
-            );
-            path.pop();
-            if fired && matches!(child, Gesture::LongPress { .. }) {
-                track.node_states.entry(path.clone()).or_default().seq_stage = stage + 1;
-            }
-            fired
-        }
-        Gesture::Tap | Gesture::DoubleTap { .. } | Gesture::Pinch => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_gesture_up(
-    gesture: &Gesture,
-    path: &mut Vec<usize>,
-    node: NodeId,
-    track: &mut PointerTrack,
-    now_ns: u64,
-    suppress_tap: bool,
-    prev_tap: Option<(u64, Point<f32>)>,
-    tap_fired: &mut bool,
-    double_tap_fired: &mut bool,
-    outcomes: &mut Vec<GestureOutcome>,
-) -> bool {
-    let dx = track.last.x - track.start.x;
-    let dy = track.last.y - track.start.y;
-    match gesture {
-        Gesture::Drag { axis, .. } => {
-            let began = track.node_states.get(path).is_some_and(|s| s.began);
-            if began {
-                let (_, proj_delta) = project_axis(dx, dy, *axis);
-                outcomes.push(GestureOutcome::Drag {
-                    node,
-                    phase: GesturePhase::Ended,
-                    delta: proj_delta,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::Pan => {
-            let began = track.node_states.get(path).is_some_and(|s| s.began);
-            if began {
-                outcomes.push(GestureOutcome::Pan {
-                    node,
-                    phase: GesturePhase::Ended,
-                    delta: Point { x: dx, y: dy },
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::EdgeSwipe { edge, .. } => {
-            let began = track.node_states.get(path).is_some_and(|s| s.began);
-            if began {
-                outcomes.push(GestureOutcome::EdgeSwipe {
-                    node,
-                    edge: *edge,
-                    phase: GesturePhase::Ended,
-                    delta: Point { x: dx, y: dy },
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::LongPress { duration_ns } => {
-            let dist = (dx * dx + dy * dy).sqrt();
-            let completed = track.node_states.get(path).is_some_and(|s| s.completed);
-            if !completed
-                && dist < track.threshold_dp
-                && now_ns.saturating_sub(track.down_ns) >= *duration_ns
-            {
-                track.long_press_fired = true;
-                track.emitted_non_tap = true;
-                outcomes.push(GestureOutcome::LongPress {
-                    node,
-                    at: track.last,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::DoubleTap { window_ns } => {
-            if suppress_tap {
-                return false;
-            }
-            let max_slop = (track.threshold_dp * 4.0).max(DOUBLE_TAP_MAX_SLOP_DP);
-            if let Some((prev_ns, prev_at)) = prev_tap
-                && now_ns.saturating_sub(prev_ns) <= *window_ns
-                && distance(prev_at, track.last) <= max_slop
-            {
-                *double_tap_fired = true;
-                outcomes.push(GestureOutcome::DoubleTap {
-                    node,
-                    at: track.last,
-                });
-                true
-            } else {
-                false
-            }
-        }
-        Gesture::Tap => {
-            if suppress_tap {
-                return false;
-            }
-            *tap_fired = true;
-            outcomes.push(GestureOutcome::Tap {
-                node,
-                at: track.last,
-            });
-            true
-        }
-        Gesture::Combine(GestureCombinator::Simultaneous, children) => {
-            let mut any = false;
-            for (i, child) in children.iter().enumerate() {
-                path.push(i);
-                any |= eval_gesture_up(
-                    child,
+    match phase {
+        GestureEvalPhase::Move {
+            now_ns,
+            viewport_w,
+            viewport_h,
+        } => match gesture {
+            Gesture::Drag { axis, threshold_dp } => {
+                let threshold = threshold_dp.unwrap_or(track.threshold_dp);
+                let (proj_dist, delta) = project_axis(dx, dy, *axis);
+                eval_continuous_move(
                     path,
-                    node,
                     track,
-                    now_ns,
-                    suppress_tap,
-                    prev_tap,
-                    tap_fired,
-                    double_tap_fired,
-                    outcomes,
-                );
-                path.pop();
-            }
-            any
-        }
-        Gesture::Combine(GestureCombinator::Exclusive, children) => {
-            let winner = track.node_states.get(path).and_then(|s| s.exclusive_winner);
-            if let Some(idx) = winner {
-                if let Some(child) = children.get(idx) {
-                    path.push(idx);
-                    let fired = eval_gesture_up(
-                        child,
-                        path,
+                    proj_dist,
+                    threshold,
+                    true,
+                    |p| GestureOutcome::Drag {
                         node,
-                        track,
-                        now_ns,
-                        suppress_tap,
-                        prev_tap,
-                        tap_fired,
-                        double_tap_fired,
-                        outcomes,
-                    );
-                    path.pop();
-                    return fired;
-                }
-                return false;
-            }
-            for (i, child) in children.iter().enumerate() {
-                path.push(i);
-                let fired = eval_gesture_up(
-                    child,
-                    path,
-                    node,
-                    track,
-                    now_ns,
-                    suppress_tap,
-                    prev_tap,
-                    tap_fired,
-                    double_tap_fired,
+                        phase: p,
+                        delta,
+                    },
                     outcomes,
-                );
-                path.pop();
-                if fired {
-                    return true;
+                )
+            }
+            Gesture::Pan => {
+                let threshold = track.threshold_dp;
+                let delta = Point { x: dx, y: dy };
+                eval_continuous_move(
+                    path,
+                    track,
+                    dist,
+                    threshold,
+                    false,
+                    |p| GestureOutcome::Pan {
+                        node,
+                        phase: p,
+                        delta,
+                    },
+                    outcomes,
+                )
+            }
+            Gesture::EdgeSwipe { edge, zone_dp } => {
+                if !in_edge_zone(track.start, *edge, *zone_dp, *viewport_w, *viewport_h) {
+                    return false;
+                }
+                let threshold = track.threshold_dp;
+                let delta = Point { x: dx, y: dy };
+                eval_continuous_move(
+                    path,
+                    track,
+                    dist,
+                    threshold,
+                    false,
+                    |p| GestureOutcome::EdgeSwipe {
+                        node,
+                        edge: *edge,
+                        phase: p,
+                        delta,
+                    },
+                    outcomes,
+                )
+            }
+            Gesture::LongPress { duration_ns } => {
+                let state = track.node_states.entry(path.clone()).or_default();
+                if !state.completed
+                    && dist < track.threshold_dp
+                    && now_ns.saturating_sub(track.down_ns) >= *duration_ns
+                {
+                    state.completed = true;
+                    track.long_press_fired = true;
+                    track.emitted_non_tap = true;
+                    outcomes.push(GestureOutcome::LongPress {
+                        node,
+                        at: track.last,
+                    });
+                    true
+                } else {
+                    false
                 }
             }
-            false
-        }
-        Gesture::Combine(GestureCombinator::Sequence, children) => {
-            let stage = track
-                .node_states
-                .get(path)
-                .map(|s| s.seq_stage)
-                .unwrap_or(0);
-            let Some(child) = children.get(stage) else {
-                return false;
-            };
-            path.push(stage);
-            let fired = eval_gesture_up(
-                child,
-                path,
-                node,
-                track,
-                now_ns,
-                suppress_tap,
-                prev_tap,
-                tap_fired,
-                double_tap_fired,
-                outcomes,
-            );
-            path.pop();
-            fired
-        }
-        Gesture::Pinch => false,
+            _ => false,
+        },
+        GestureEvalPhase::Up {
+            now_ns,
+            suppress_tap,
+            prev_tap,
+            tap_fired,
+            double_tap_fired,
+        } => match gesture {
+            Gesture::Drag { axis, .. } => {
+                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                    return false;
+                }
+                let (_, delta) = project_axis(dx, dy, *axis);
+                outcomes.push(GestureOutcome::Drag {
+                    node,
+                    phase: GesturePhase::Ended,
+                    delta,
+                });
+                true
+            }
+            Gesture::Pan => {
+                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                    return false;
+                }
+                outcomes.push(GestureOutcome::Pan {
+                    node,
+                    phase: GesturePhase::Ended,
+                    delta: Point { x: dx, y: dy },
+                });
+                true
+            }
+            Gesture::EdgeSwipe { edge, .. } => {
+                if !track.node_states.get(path).is_some_and(|s| s.began) {
+                    return false;
+                }
+                outcomes.push(GestureOutcome::EdgeSwipe {
+                    node,
+                    edge: *edge,
+                    phase: GesturePhase::Ended,
+                    delta: Point { x: dx, y: dy },
+                });
+                true
+            }
+            Gesture::LongPress { duration_ns } => {
+                let completed = track.node_states.get(path).is_some_and(|s| s.completed);
+                if !completed
+                    && dist < track.threshold_dp
+                    && now_ns.saturating_sub(track.down_ns) >= *duration_ns
+                {
+                    track.long_press_fired = true;
+                    track.emitted_non_tap = true;
+                    outcomes.push(GestureOutcome::LongPress {
+                        node,
+                        at: track.last,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            Gesture::DoubleTap { window_ns } => {
+                if *suppress_tap {
+                    return false;
+                }
+                let max_slop = (track.threshold_dp * 4.0).max(DOUBLE_TAP_MAX_SLOP_DP);
+                if let Some((prev_ns, prev_at)) = *prev_tap
+                    && now_ns.saturating_sub(prev_ns) <= *window_ns
+                    && distance(prev_at, track.last) <= max_slop
+                {
+                    **double_tap_fired = true;
+                    outcomes.push(GestureOutcome::DoubleTap {
+                        node,
+                        at: track.last,
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+            Gesture::Tap => {
+                if *suppress_tap {
+                    return false;
+                }
+                **tap_fired = true;
+                outcomes.push(GestureOutcome::Tap {
+                    node,
+                    at: track.last,
+                });
+                true
+            }
+            _ => false,
+        },
     }
 }
 
@@ -1019,6 +957,33 @@ impl InputRouter {
         Some(expand_hit_slop(entry.world_rect, min_hit_px))
     }
 
+    /// 遍历同父兄弟间所有交互热区对(供重叠检测与推挤计算共用)。
+    fn for_each_slop_pair(
+        &self,
+        tree: &NodeArena,
+        geometry: &GeometryIndex,
+        ax: &AccessibilityTree,
+        min_hit_px: f32,
+        node: NodeId,
+        on_pair: &mut impl FnMut(NodeId, Rect, NodeId, Rect),
+    ) -> Result<(), FormaError> {
+        let mut rects: Vec<(NodeId, Rect)> = Vec::new();
+        for child in tree.children(node)? {
+            if let Some(rect) = self.slop_rect(geometry, ax, min_hit_px, child) {
+                rects.push((child, rect));
+            }
+            self.for_each_slop_pair(tree, geometry, ax, min_hit_px, child, on_pair)?;
+        }
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, ra) = rects[i];
+                let (b, rb) = rects[j];
+                on_pair(a, ra, b, rb);
+            }
+        }
+        Ok(())
+    }
+
     /// 同父兄弟间 HitSlop 热区重叠对(显式 Lint 查询)。
     pub(crate) fn hit_slop_overlaps(
         &self,
@@ -1029,42 +994,18 @@ impl InputRouter {
         root: NodeId,
     ) -> Result<Vec<[NodeId; 2]>, FormaError> {
         let mut pairs = Vec::new();
-        self.collect_slop_overlaps(tree, geometry, ax, min_hit_px, root, &mut pairs)?;
+        self.for_each_slop_pair(tree, geometry, ax, min_hit_px, root, &mut |a, ra, b, rb| {
+            let overlaps = ra.x < rb.x + rb.width
+                && rb.x < ra.x + ra.width
+                && ra.y < rb.y + rb.height
+                && rb.y < ra.y + ra.height;
+            if overlaps {
+                pairs.push([a.min(b), a.max(b)]);
+            }
+        })?;
         pairs.sort();
         pairs.dedup();
         Ok(pairs)
-    }
-
-    fn collect_slop_overlaps(
-        &self,
-        tree: &NodeArena,
-        geometry: &GeometryIndex,
-        ax: &AccessibilityTree,
-        min_hit_px: f32,
-        node: NodeId,
-        pairs: &mut Vec<[NodeId; 2]>,
-    ) -> Result<(), FormaError> {
-        let mut rects: Vec<(NodeId, Rect)> = Vec::new();
-        for child in tree.children(node)? {
-            if let Some(rect) = self.slop_rect(geometry, ax, min_hit_px, child) {
-                rects.push((child, rect));
-            }
-            self.collect_slop_overlaps(tree, geometry, ax, min_hit_px, child, pairs)?;
-        }
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let (a, ra) = rects[i];
-                let (b, rb) = rects[j];
-                let overlaps = ra.x < rb.x + rb.width
-                    && rb.x < ra.x + ra.width
-                    && ra.y < rb.y + rb.height
-                    && rb.y < ra.y + ra.height;
-                if overlaps {
-                    pairs.push([a.min(b), a.max(b)]);
-                }
-            }
-        }
-        Ok(())
     }
 
     /// 同父兄弟热区碰撞的查询期推挤偏移(显式 Lint 查询,不在鼠标移动热路径执行)。
@@ -1077,49 +1018,25 @@ impl InputRouter {
         root: NodeId,
     ) -> Result<BTreeMap<NodeId, [f32; 2]>, FormaError> {
         let mut pushes = BTreeMap::new();
-        self.collect_slop_pushes(tree, geometry, ax, min_hit_px, root, &mut pushes)?;
+        self.for_each_slop_pair(tree, geometry, ax, min_hit_px, root, &mut |a, ra, b, rb| {
+            let ox = (ra.x + ra.width).min(rb.x + rb.width) - ra.x.max(rb.x);
+            let oy = (ra.y + ra.height).min(rb.y + rb.height) - ra.y.max(rb.y);
+            if ox <= 0.0 || oy <= 0.0 {
+                return;
+            }
+            let (axis, overlap) = if ox <= oy { (0usize, ox) } else { (1usize, oy) };
+            let (left, right) = if axis == 0 {
+                if ra.x <= rb.x { (a, b) } else { (b, a) }
+            } else if ra.y <= rb.y {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let half = overlap / 2.0;
+            pushes.entry(left).or_insert([0.0, 0.0])[axis] -= half;
+            pushes.entry(right).or_insert([0.0, 0.0])[axis] += half;
+        })?;
         Ok(pushes)
-    }
-
-    fn collect_slop_pushes(
-        &self,
-        tree: &NodeArena,
-        geometry: &GeometryIndex,
-        ax: &AccessibilityTree,
-        min_hit_px: f32,
-        node: NodeId,
-        pushes: &mut BTreeMap<NodeId, [f32; 2]>,
-    ) -> Result<(), FormaError> {
-        let mut rects: Vec<(NodeId, Rect)> = Vec::new();
-        for child in tree.children(node)? {
-            if let Some(rect) = self.slop_rect(geometry, ax, min_hit_px, child) {
-                rects.push((child, rect));
-            }
-            self.collect_slop_pushes(tree, geometry, ax, min_hit_px, child, pushes)?;
-        }
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let (a, ra) = rects[i];
-                let (b, rb) = rects[j];
-                let ox = (ra.x + ra.width).min(rb.x + rb.width) - ra.x.max(rb.x);
-                let oy = (ra.y + ra.height).min(rb.y + rb.height) - ra.y.max(rb.y);
-                if ox <= 0.0 || oy <= 0.0 {
-                    continue;
-                }
-                let (axis, overlap) = if ox <= oy { (0usize, ox) } else { (1usize, oy) };
-                let (left, right) = if axis == 0 {
-                    if ra.x <= rb.x { (a, b) } else { (b, a) }
-                } else if ra.y <= rb.y {
-                    (a, b)
-                } else {
-                    (b, a)
-                };
-                let half = overlap / 2.0;
-                pushes.entry(left).or_insert([0.0, 0.0])[axis] -= half;
-                pushes.entry(right).or_insert([0.0, 0.0])[axis] += half;
-            }
-        }
-        Ok(())
     }
 
     /// 文档序(DFS 先序)收集可聚焦节点;DISABLED 节点跳过。

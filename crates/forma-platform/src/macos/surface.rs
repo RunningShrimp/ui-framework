@@ -12,10 +12,7 @@ use std::time::Duration;
 
 use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
 use forma_layout::Size;
-use forma_runtime::accesskit_decode::{
-    DecodedTreeUpdate, decode_tree_update_v1, decode_tree_update_v2, decode_tree_update_v3,
-    merge_ax_update,
-};
+use forma_runtime::accesskit_decode::{decode_tree_update_v3, merge_ax_update};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
@@ -75,9 +72,7 @@ pub struct MacSurface {
     pending_shell: VecDeque<ShellEvent>,
     pending_native: Vec<NativeEvent>,
     active: Option<WindowId>,
-    /// 最近一次成功解码的 v1 语义更新(诊断用)。
-    last_tree_update: Option<DecodedTreeUpdate>,
-    /// v2/v3 载荷通路是否已被成功解码过(ADR-009)。
+    /// v3 载荷通路是否已被成功解码过(ADR-010)。
     accesskit_v2: bool,
     /// AX 元素表(增量合并,保留未变更节点并移除 deleted)。
     ax_elements: Vec<AxElementV2>,
@@ -213,7 +208,6 @@ impl MacSurface {
             pending_shell: VecDeque::new(),
             pending_native: Vec::new(),
             active: None,
-            last_tree_update: None,
             accesskit_v2: false,
             ax_elements: Vec::new(),
             ax_focus: None,
@@ -269,44 +263,29 @@ impl MacSurface {
         self.app.setMainMenu(Some(&menu));
     }
 
-    /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
+    /// 应用一条 AccessKit v3 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
     pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
-        match update.serialized.first() {
-            Some(3) | Some(2) => {
-                let decoded = if update.serialized.first() == Some(&3) {
-                    decode_tree_update_v3(&update.serialized)
-                } else {
-                    decode_tree_update_v2(&update.serialized)
-                };
-                if let Some(decoded) = decoded {
-                    self.accesskit_v2 = true;
-                    merge_ax_update(
-                        &mut self.ax_elements,
-                        &mut self.ax_focus,
-                        &decoded,
-                        |n| AxElementV2 {
-                            id: n.id,
-                            role: ax_role_string(n.role),
-                            label: n.name.clone(),
-                            states: ax_states_summary(n.states),
-                            action: ax_intent_action(n.intent),
-                            rect: n.rect,
-                        },
-                        |el| el.id,
-                    );
-                    self.attach_ax_children();
-                }
-            }
-            Some(1) => {
-                if let Some(decoded) = decode_tree_update_v1(&update.serialized) {
-                    self.last_tree_update = Some(decoded);
-                }
-            }
-            _ => {}
+        if let Some(decoded) = decode_tree_update_v3(&update.serialized) {
+            self.accesskit_v2 = true;
+            merge_ax_update(
+                &mut self.ax_elements,
+                &mut self.ax_focus,
+                &decoded,
+                |n| AxElementV2 {
+                    id: n.id,
+                    role: ax_role_string(n.role),
+                    label: n.name.clone(),
+                    states: ax_states_summary(n.states),
+                    action: ax_intent_action(n.intent),
+                    rect: n.rect,
+                },
+                |el| el.id,
+            );
+            self.attach_ax_children();
         }
     }
 
-    /// 最近一次 v2/v3 载荷是否成功通过解码(ADR-009 通路状态探针)。
+    /// 最近一次 v3 载荷是否成功通过解码(ADR-010 通路状态探针)。
     #[must_use]
     pub fn accesskit_v2_live(&self) -> bool {
         self.accesskit_v2
@@ -335,12 +314,6 @@ impl MacSurface {
         let frame = win.window.convertRectToScreen(win.container.bounds());
         let elements = build_ax_elements(&self.ax_elements, frame);
         ffi::set_accessibility_children(&win.container, &elements);
-    }
-
-    /// 最近一次成功解码的 v1 语义更新(只读诊断入口)。
-    #[must_use]
-    pub fn last_tree_update(&self) -> Option<&DecodedTreeUpdate> {
-        self.last_tree_update.as_ref()
     }
 
     /// 窗口内部状态(测试与诊断只读入口)。
@@ -803,8 +776,7 @@ mod tests {
     use crate::macos::ffi;
     use forma_kernel::{AccessibilityTree, NodeId, Role};
     use forma_runtime::accesskit_decode::{
-        DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v1, decode_tree_update_v2,
-        decode_tree_update_v3, merge_ax_update,
+        DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v3, merge_ax_update,
     };
     use objc2::MainThreadMarker;
 
@@ -899,12 +871,10 @@ mod tests {
     }
 
     #[test]
-    fn shared_decoder_works_for_macos_v1_v2_v3() {
+    fn shared_decoder_works_for_macos_v3() {
         let mut tree = AccessibilityTree::default();
         tree.register(node(1), Role::Button, "保存").unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert!(decode_tree_update_v1(&update.encode()).is_some());
-        assert!(decode_tree_update_v2(&update.encode_v2(&tree)).is_some());
         assert!(decode_tree_update_v3(&update.encode_v3(&tree)).is_some());
     }
 

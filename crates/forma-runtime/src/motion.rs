@@ -4,9 +4,7 @@
 //! 空间弹簧(位移/缩放)允许轻微过冲;效果弹簧(透明度)强制钳制为临界/过阻尼(ζ ≥ 1.0)。
 //! 中途重设目标保留当前速度与位置以支持可中断过渡。
 
-use std::collections::BTreeMap;
-
-use forma_kernel::{MotionPhysicsTable, NodeId, NodeTable, Rect, SpringSpec, Springs};
+use forma_kernel::{MotionPhysicsTable, NodeId, NodeTable, SpringSpec, Springs};
 
 /// 默认物理弹簧表(Liquid Glass 预设,const fn)。
 pub const DEFAULT_PHYSICS: MotionPhysicsTable = MotionPhysicsTable::liquid_glass();
@@ -123,35 +121,6 @@ impl Default for TransitionSpec {
     fn default() -> Self {
         Self::fade_rise()
     }
-}
-
-/// 节点存在性过渡(成对入场与退场规格)。
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct PresenceTransition {
-    /// 入场过渡。
-    pub enter: TransitionSpec,
-    /// 退场过渡。
-    pub exit: TransitionSpec,
-}
-
-/// 布局变更过渡规格。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-pub struct LayoutTransition {
-    /// 空间弹簧档位。
-    pub tier: SpringTier,
-    /// 是否动画化位置变化。
-    pub animate_position: bool,
-    /// 是否动画化尺寸变化。
-    pub animate_size: bool,
-}
-
-/// 共享元素配对键。
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct SharedElementKey {
-    /// 唯一数字键。
-    pub id: u64,
-    /// 可读标签(诊断/调试用)。
-    pub label: String,
 }
 
 /// 弹簧即时状态:位置与速度(位置单位 = 调用方单位,通常为 px 或 0..1 进度)。
@@ -365,10 +334,6 @@ pub struct TransitionRuntime {
     pub(crate) scroll_inertia: NodeTable<ScrollInertia>,
     /// 在途过渡表(节点 → 透明度/位移/缩放四轴弹簧)。
     transitions: NodeTable<ActiveTransition>,
-    /// 通用可中断弹簧轨道表(节点 → 属性 → 弹簧求解器)。
-    tracks: NodeTable<BTreeMap<MotionProperty, SpringSolver>>,
-    /// 共享元素源矩形注册表。
-    shared_elements: BTreeMap<u64, (SharedElementKey, Rect)>,
     /// 当前是否处于减少动效模式(EI-05)。
     reduced_motion: bool,
 }
@@ -441,211 +406,6 @@ impl TransitionRuntime {
         }
     }
 
-    /// 启动节点退场过渡;若节点已在过渡中则保留速度重设目标。
-    pub fn begin_exit(
-        &mut self,
-        node: NodeId,
-        spec: TransitionSpec,
-        physics: MotionPhysicsTable,
-        reduced_motion: bool,
-    ) {
-        let reduced = reduced_motion || self.reduced_motion;
-        let spatial = spec.spatial.select(physics.spatial);
-        let effects = effects_spring(spec.effects, physics, reduced);
-        let (target_dx, target_dy, target_scale) = if reduced {
-            (0.0, 0.0, 1.0)
-        } else {
-            (spec.offset_dp.0, spec.offset_dp.1, spec.scale_from)
-        };
-        let target_alpha = if spec.fade { 0.0 } else { 1.0 };
-
-        if reduced && !spec.fade {
-            self.transitions.remove(node);
-            return;
-        }
-
-        if let Some(existing) = self.transitions.get_mut(node) {
-            existing.alpha.set_spring(effects);
-            existing.alpha.retarget(target_alpha);
-            existing.dx.set_spring(spatial);
-            existing.dy.set_spring(spatial);
-            existing.scale.set_spring(spatial);
-            if reduced {
-                existing.collapse_spatial();
-            } else {
-                existing.dx.retarget(target_dx);
-                existing.dy.retarget(target_dy);
-                existing.scale.retarget(target_scale);
-            }
-            return;
-        }
-
-        let mut alpha = SpringSolver::new(effects, 1.0);
-        alpha.retarget(target_alpha);
-        let mut dx = SpringSolver::new(spatial, 0.0);
-        dx.retarget(target_dx);
-        let mut dy = SpringSolver::new(spatial, 0.0);
-        dy.retarget(target_dy);
-        let mut scale = SpringSolver::new(spatial, 1.0);
-        scale.retarget(target_scale);
-
-        let tr = ActiveTransition {
-            alpha,
-            dx,
-            dy,
-            scale,
-        };
-        if tr.is_settled() {
-            self.transitions.remove(node);
-        } else {
-            self.transitions.insert(node, tr);
-        }
-    }
-
-    /// 启动布局位置/尺寸过渡(从 `from` 平滑回归到 `to`,即偏移从 `from - to` 收敛到 0)。
-    pub fn begin_layout_move(
-        &mut self,
-        node: NodeId,
-        from: Rect,
-        to: Rect,
-        spec: LayoutTransition,
-        physics: MotionPhysicsTable,
-        reduced_motion: bool,
-    ) {
-        let reduced = reduced_motion || self.reduced_motion;
-        if reduced || !spec.animate_position {
-            if let Some(existing) = self.transitions.get_mut(node) {
-                existing.collapse_spatial();
-                if existing.is_settled() {
-                    self.transitions.remove(node);
-                }
-            }
-            return;
-        }
-
-        let spatial = spec.tier.select(physics.spatial);
-        let effects = effects_spring(spec.tier, physics, false);
-        let init_dx = from.x - to.x;
-        let init_dy = from.y - to.y;
-        let init_scale = if spec.animate_size && to.width > 0.0 && from.width > 0.0 {
-            from.width / to.width
-        } else {
-            1.0
-        };
-
-        if let Some(existing) = self.transitions.get_mut(node) {
-            // 保留在途残留偏移与速度,确保视觉位置与动量连续无跳变。
-            let residual_dx = existing.dx.state().value;
-            let residual_dy = existing.dy.state().value;
-            let vx = existing.dx.state().velocity;
-            let vy = existing.dy.state().velocity;
-            let residual_scale = existing.scale.state().value;
-            let vs = existing.scale.state().velocity;
-            existing.dx = SpringSolver::new(spatial, residual_dx + init_dx);
-            existing.dx.state.velocity = vx;
-            existing.dx.retarget(0.0);
-            existing.dy = SpringSolver::new(spatial, residual_dy + init_dy);
-            existing.dy.state.velocity = vy;
-            existing.dy.retarget(0.0);
-            if spec.animate_size {
-                existing.scale = SpringSolver::new(spatial, residual_scale * init_scale);
-                existing.scale.state.velocity = vs;
-                existing.scale.retarget(1.0);
-            }
-            return;
-        }
-
-        let alpha = SpringSolver::new(effects, 1.0);
-        let mut dx = SpringSolver::new(spatial, init_dx);
-        dx.retarget(0.0);
-        let mut dy = SpringSolver::new(spatial, init_dy);
-        dy.retarget(0.0);
-        let mut scale = SpringSolver::new(spatial, init_scale);
-        scale.retarget(1.0);
-        let tr = ActiveTransition {
-            alpha,
-            dx,
-            dy,
-            scale,
-        };
-        if !tr.is_settled() {
-            self.transitions.insert(node, tr);
-        }
-    }
-
-    /// 登记共享元素源矩形(供后续跨视图 [`Self::begin_shared_morph`] 消费)。
-    pub fn register_shared_element(&mut self, key: SharedElementKey, rect: Rect) {
-        self.shared_elements.insert(key.id, (key, rect));
-    }
-
-    /// 从已登记的共享元素源矩形形变到目标节点 `to` 矩形。
-    pub fn begin_shared_morph(
-        &mut self,
-        dest: NodeId,
-        key_id: u64,
-        to: Rect,
-        spec: TransitionSpec,
-        physics: MotionPhysicsTable,
-        reduced_motion: bool,
-    ) {
-        let Some((_key, src_ref)) = self.shared_elements.get(&key_id) else {
-            return;
-        };
-        let src = *src_ref;
-        let reduced = reduced_motion || self.reduced_motion;
-        let spatial = spec.spatial.select(physics.spatial);
-        let effects = effects_spring(spec.effects, physics, reduced);
-        let (init_dx, init_dy, init_scale) = if reduced {
-            (0.0, 0.0, 1.0)
-        } else {
-            let scale = if to.width > 0.0 && src.width > 0.0 {
-                src.width / to.width
-            } else {
-                spec.scale_from
-            };
-            (src.x - to.x, src.y - to.y, scale)
-        };
-        if reduced && !spec.fade {
-            self.transitions.remove(dest);
-            return;
-        }
-        if let Some(existing) = self.transitions.get_mut(dest) {
-            existing.alpha.set_spring(effects);
-            existing.alpha.retarget(1.0);
-            existing.dx.set_spring(spatial);
-            existing.dy.set_spring(spatial);
-            existing.scale.set_spring(spatial);
-            if reduced {
-                existing.collapse_spatial();
-            } else {
-                existing.dx.retarget(0.0);
-                existing.dy.retarget(0.0);
-                existing.scale.retarget(1.0);
-            }
-            return;
-        }
-        let start_alpha = if spec.fade { 0.0 } else { 1.0 };
-        let mut alpha = SpringSolver::new(effects, start_alpha);
-        alpha.retarget(1.0);
-        let mut dx = SpringSolver::new(spatial, init_dx);
-        dx.retarget(0.0);
-        let mut dy = SpringSolver::new(spatial, init_dy);
-        dy.retarget(0.0);
-        let mut scale = SpringSolver::new(spatial, init_scale);
-        scale.retarget(1.0);
-        let tr = ActiveTransition {
-            alpha,
-            dx,
-            dy,
-            scale,
-        };
-        if tr.is_settled() {
-            self.transitions.remove(dest);
-        } else {
-            self.transitions.insert(dest, tr);
-        }
-    }
-
     /// 切换减少动效模式(EI-05):开启时立即将全部空间偏移/缩放吸附到目标,
     /// 清除滚动惯性,并确保透明度效果弹簧维持临界/过阻尼(ζ ≥ 1.0)。
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -664,79 +424,9 @@ impl TransitionRuntime {
                 self.transitions.remove(node);
             }
         }
-        self.snap_all_tracks();
     }
 
-    /// 启动或中途改写通用弹簧轨道(已有轨道时保留当前速度实现可中断过渡)。
-    pub fn set_track(
-        &mut self,
-        node: NodeId,
-        property: MotionProperty,
-        from: f32,
-        to: f32,
-        spring: SpringSpec,
-    ) {
-        let mut node_tracks = self.tracks.remove(node).unwrap_or_default();
-        if let Some(existing) = node_tracks.get_mut(&property) {
-            existing.set_spring(spring);
-            existing.retarget(to);
-        } else {
-            let mut solver = SpringSolver::new(spring, from);
-            solver.retarget(to);
-            node_tracks.insert(property, solver);
-        }
-        self.tracks.insert(node, node_tracks);
-    }
-
-    /// 减少动效模式:立即落位到目标值且速度归零。
-    pub fn snap_track(
-        &mut self,
-        node: NodeId,
-        property: MotionProperty,
-        value: f32,
-        spring: SpringSpec,
-    ) {
-        let mut node_tracks = self.tracks.remove(node).unwrap_or_default();
-        node_tracks.insert(property, SpringSolver::new(spring, value));
-        self.tracks.insert(node, node_tracks);
-    }
-
-    /// 读取指定属性轨道当前值。
-    #[must_use]
-    pub fn track_value(&self, node: NodeId, property: MotionProperty) -> Option<f32> {
-        self.tracks
-            .get(node)
-            .and_then(|map| map.get(&property))
-            .map(|solver| solver.state().value)
-    }
-
-    /// 推进所有尚未静止的通用弹簧轨道,收敛项精确落位到目标值。
-    pub(crate) fn step_tracks(&mut self, dt_seconds: f32) -> usize {
-        let mut moved = 0_usize;
-        self.tracks.for_each_mut(|_node, map| {
-            for solver in map.values_mut() {
-                if solver.is_settled(0.004) {
-                    continue;
-                }
-                solver.step(dt_seconds);
-                if solver.is_settled(0.004) {
-                    solver.snap_to(solver.target());
-                }
-                moved += 1;
-            }
-        });
-        moved
-    }
-
-    fn snap_all_tracks(&mut self) {
-        self.tracks.for_each_mut(|_node, map| {
-            for solver in map.values_mut() {
-                solver.snap_to(solver.target());
-            }
-        });
-    }
-
-    /// 推进所有在途过渡与通用弹簧轨道一帧(`dt_seconds` 会被 [`MAX_STEP_SECONDS`] 钳制),
+    /// 推进所有在途过渡一帧(`dt_seconds` 会被 [`MAX_STEP_SECONDS`] 钳制),
     /// 回收已静止项,返回本帧推进的条目数。
     pub fn step(&mut self, dt_seconds: f32) -> usize {
         let keys: Vec<NodeId> = self.transitions.keys();
@@ -751,7 +441,6 @@ impl TransitionRuntime {
             }
             stepped += 1;
         }
-        stepped += self.step_tracks(dt_seconds);
         stepped
     }
 
@@ -761,50 +450,29 @@ impl TransitionRuntime {
         self.transitions.get(node).map(ActiveTransition::sample)
     }
 
-    /// 原子卸载单节点的滚动、惯性、过渡与弹簧轨道状态。
+    /// 原子卸载单节点的滚动、惯性与过渡状态。
     pub fn remove_node(&mut self, node: NodeId) {
         self.scroll.remove(node);
         self.scroll_inertia.remove(node);
         self.transitions.remove(node);
-        self.tracks.remove(node);
     }
 
-    /// 是否有未静止的动效(过渡、滚动惯性或未收敛弹簧轨道)。
+    /// 是否有未静止的动效(过渡或滚动惯性)。
     #[must_use]
     pub fn is_active(&self) -> bool {
-        if !self.transitions.is_empty() || !self.scroll_inertia.is_empty() {
-            return true;
-        }
-        let mut active_track = false;
-        self.tracks.for_each(|_node, map| {
-            if !active_track && map.values().any(|s| !s.is_settled(0.004)) {
-                active_track = true;
-            }
-        });
-        active_track
+        !self.transitions.is_empty() || !self.scroll_inertia.is_empty()
     }
 
-    /// 清空全部在途动效(减少动效立即清空路径用),已存在通用轨道直接落位到目标。
+    /// 清空全部在途动效(减少动效立即清空路径用)。
     pub(crate) fn clear_active(&mut self) {
         self.transitions.clear();
         self.scroll_inertia.clear();
-        self.snap_all_tracks();
     }
 
     /// 在途过渡条目数(供 `TableCounts.fades` 兼容报告)。
     #[must_use]
     pub(crate) fn active_transition_count(&self) -> usize {
         self.transitions.len()
-    }
-
-    /// 通用弹簧轨道总条目数(供 `TableCounts.motion_tracks` 泄漏验收)。
-    #[must_use]
-    pub(crate) fn track_count(&self) -> usize {
-        let mut total = 0_usize;
-        self.tracks.for_each(|_node, map| {
-            total += map.len();
-        });
-        total
     }
 }
 
@@ -914,178 +582,21 @@ mod tests {
     }
 
     #[test]
-    fn transition_runtime_retarget_preserves_velocity_and_supports_exit_and_shared_element() {
+    fn begin_enter_retarget_preserves_velocity_and_removes_on_unmount() {
         let mut rt = TransitionRuntime::new();
-        let (src, dst) = (
-            NodeId {
-                index: 1,
-                generation: 0,
-            },
-            NodeId {
-                index: 2,
-                generation: 0,
-            },
-        );
-        rt.register_shared_element(
-            SharedElementKey {
-                id: 42,
-                label: "hero".into(),
-            },
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 40.0,
-                height: 40.0,
-            },
-        );
-        rt.begin_shared_morph(
-            dst,
-            42,
-            Rect {
-                x: 100.0,
-                y: 50.0,
-                width: 80.0,
-                height: 80.0,
-            },
-            TransitionSpec::fade_rise(),
-            DEFAULT_PHYSICS,
-            false,
-        );
-        let (_, dx, dy, _) = rt.sample(dst).unwrap();
-        assert!((dx - (-100.0)).abs() < 0.01 && (dy - (-50.0)).abs() < 0.01);
-        rt.begin_exit(src, TransitionSpec::crossfade(), DEFAULT_PHYSICS, false);
-        assert!(rt.is_active());
-        // Retarget layout move preserves mid-flight velocity.
-        rt.begin_layout_move(
-            src,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                width: 50.0,
-                height: 50.0,
-            },
-            Rect {
-                x: 100.0,
-                y: 0.0,
-                width: 50.0,
-                height: 50.0,
-            },
-            LayoutTransition {
-                tier: SpringTier::Fast,
-                animate_position: true,
-                animate_size: false,
-            },
-            DEFAULT_PHYSICS,
-            false,
-        );
-        rt.step(1.0 / 60.0);
-        let (_, dx_mid, _, _) = rt.sample(src).unwrap();
-        let vel_mid = rt.transitions.get(src).unwrap().dx.state().velocity;
-        assert!(dx_mid > -100.0 && dx_mid < 0.0);
-        assert!(vel_mid > 0.0, "expected positive mid-flight dx velocity");
-        rt.begin_layout_move(
-            src,
-            Rect {
-                x: 100.0,
-                y: 0.0,
-                width: 50.0,
-                height: 50.0,
-            },
-            Rect {
-                x: 200.0,
-                y: 0.0,
-                width: 50.0,
-                height: 50.0,
-            },
-            LayoutTransition {
-                tier: SpringTier::Fast,
-                animate_position: true,
-                animate_size: false,
-            },
-            DEFAULT_PHYSICS,
-            false,
-        );
-        let (_, dx_after, _, _) = rt.sample(src).unwrap();
-        let vel_after = rt.transitions.get(src).unwrap().dx.state().velocity;
-        assert!(
-            (dx_after - (dx_mid - 100.0)).abs() < 0.01,
-            "layout retarget must preserve residual offset: dx_mid={dx_mid}, dx_after={dx_after}"
-        );
-        assert_eq!(
-            vel_after, vel_mid,
-            "layout retarget must preserve in-flight velocity"
-        );
-
-        // Retargeting shared morph preserves in-flight position and velocity.
-        rt.step(1.0 / 60.0);
-        let (_, dst_dx_mid, dst_dy_mid, _) = rt.sample(dst).unwrap();
-        let dst_vx_mid = rt.transitions.get(dst).unwrap().dx.state().velocity;
-        let dst_vy_mid = rt.transitions.get(dst).unwrap().dy.state().velocity;
-        assert!(dst_vx_mid > 0.0 && dst_vy_mid > 0.0);
-        rt.begin_shared_morph(
-            dst,
-            42,
-            Rect {
-                x: 200.0,
-                y: 100.0,
-                width: 80.0,
-                height: 80.0,
-            },
-            TransitionSpec::fade_rise(),
-            DEFAULT_PHYSICS,
-            false,
-        );
-        let (_, dst_dx_after, dst_dy_after, _) = rt.sample(dst).unwrap();
-        let dst_vx_after = rt.transitions.get(dst).unwrap().dx.state().velocity;
-        let dst_vy_after = rt.transitions.get(dst).unwrap().dy.state().velocity;
-        assert_eq!((dst_dx_after, dst_dy_after), (dst_dx_mid, dst_dy_mid));
-        assert_eq!((dst_vx_after, dst_vy_after), (dst_vx_mid, dst_vy_mid));
-    }
-
-    #[test]
-    fn spring_tracks_converge_and_preserve_velocity_on_retarget() {
         let node = NodeId {
             index: 1,
             generation: 0,
         };
-        let mut rt = TransitionRuntime::new();
-        let spring = SpringSpec::from_milli(1000, 520);
-        rt.set_track(node, MotionProperty::OffsetX, 0.0, 100.0, spring);
-        assert!(rt.is_active());
-        for _ in 0..4 {
-            assert_eq!(rt.step(1.0 / 60.0), 1);
-        }
-        let mid = rt.track_value(node, MotionProperty::OffsetX).unwrap();
-        assert!(mid > 0.0 && mid < 100.0);
-        let vel_before = rt
-            .tracks
-            .get(node)
-            .unwrap()
-            .get(&MotionProperty::OffsetX)
-            .unwrap()
-            .state()
-            .velocity;
-        rt.set_track(node, MotionProperty::OffsetX, 0.0, 200.0, spring);
-        let vel_after = rt
-            .tracks
-            .get(node)
-            .unwrap()
-            .get(&MotionProperty::OffsetX)
-            .unwrap()
-            .state()
-            .velocity;
+        rt.begin_enter(node, TransitionSpec::fade_rise(), DEFAULT_PHYSICS, false);
+        rt.step(1.0 / 60.0);
+        let vel_before = rt.transitions.get(node).unwrap().dy.state().velocity;
+        let dy_before = rt.sample(node).unwrap().2;
+        rt.begin_enter(node, TransitionSpec::pop(), DEFAULT_PHYSICS, false);
+        let vel_after = rt.transitions.get(node).unwrap().dy.state().velocity;
         assert_eq!(vel_before, vel_after);
-
-        for _ in 0..600 {
-            if !rt.is_active() {
-                break;
-            }
-            rt.step(1.0 / 60.0);
-        }
-        assert!(!rt.is_active());
-        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), Some(200.0));
-
+        assert_eq!(rt.sample(node).unwrap().2, dy_before);
         rt.remove_node(node);
-        assert_eq!(rt.track_value(node, MotionProperty::OffsetX), None);
+        assert!(!rt.is_active());
     }
 }

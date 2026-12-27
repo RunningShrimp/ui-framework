@@ -3,7 +3,6 @@
 //!
 //! 坐标约定:Win32 客户区原点在左上、y 轴向下,与 UI 一致,无需翻转。
 
-use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use forma_kernel::FormaError;
@@ -14,30 +13,17 @@ use forma_runtime::{
     WindowId, WindowSpec,
 };
 
+use crate::common::blit::convert_rgba_to_bgra_opaque;
+use crate::common::surface_core::SurfaceCore;
 use crate::win32::ffi;
 
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-/// 一个 Win32 窗口。
-#[derive(Debug)]
-struct Win32Window {
-    hwnd: isize,
-    title: String,
-    width: u32,
-    height: u32,
-    scale_factor: f32,
-    focused: bool,
-    open: bool,
-}
-
 /// Win32 表面:窗口表 + 事件队列 + 待上屏帧缓冲。
 #[derive(Debug, Default)]
 pub struct Win32Surface {
-    next_id: u64,
-    windows: BTreeMap<u64, Win32Window>,
-    events: VecDeque<ShellEvent>,
-    native: VecDeque<NativeEvent>,
+    core: SurfaceCore<isize>,
     bgra: Vec<u8>,
 }
 
@@ -46,10 +32,7 @@ impl Win32Surface {
     pub fn new() -> Result<Self, FormaError> {
         ffi::init().map_err(|reason| FormaError::InvalidOperation { reason })?;
         Ok(Self {
-            next_id: 1,
-            windows: BTreeMap::new(),
-            events: VecDeque::new(),
-            native: VecDeque::new(),
+            core: SurfaceCore::new(),
             bgra: Vec::new(),
         })
     }
@@ -63,26 +46,28 @@ impl Win32Surface {
 
     /// 取走自上次调用以来的平台事件(供宿主转换成 `EngineInput`)。
     pub fn take_native(&mut self) -> Vec<NativeEvent> {
-        self.native.drain(..).collect()
+        self.core.drain_native()
     }
 
     /// 窗口句柄(测试/诊断用)。
     #[must_use]
     pub fn handle(&self, id: WindowId) -> Option<isize> {
-        self.windows.get(&id.0).map(|w| w.hwnd)
+        self.core.get(id).map(|w| w.handle)
     }
 
     fn translate(&mut self, raw: ffi::RawEvent) {
-        let Some(window) = self.windows.get_mut(&raw.id) else {
+        let id = WindowId(raw.id);
+        let Some(window) = self.core.get_mut(id) else {
             return;
         };
-        let id = WindowId(raw.id);
+        let mut shell_event = None;
+        let mut native_event = None;
         match raw.kind {
             ffi::RawKind::Resize { width, height, dpi } => {
                 window.width = width;
                 window.height = height;
                 window.scale_factor = dpi as f32 / 96.0;
-                self.events.push_back(ShellEvent::Resized {
+                shell_event = Some(ShellEvent::Resized {
                     id,
                     width,
                     height,
@@ -91,54 +76,53 @@ impl Win32Surface {
             }
             ffi::RawKind::Dpi { dpi } => {
                 window.scale_factor = dpi as f32 / 96.0;
-                self.events.push_back(ShellEvent::ScaleChanged {
+                shell_event = Some(ShellEvent::ScaleChanged {
                     id,
                     scale_factor: window.scale_factor,
                 });
             }
             ffi::RawKind::Focus { focused } => {
                 window.focused = focused;
-                self.events
-                    .push_back(ShellEvent::FocusChanged { id, focused });
+                shell_event = Some(ShellEvent::FocusChanged { id, focused });
             }
-            ffi::RawKind::Redraw => self.events.push_back(ShellEvent::RedrawRequested { id }),
-            ffi::RawKind::Close => self.events.push_back(ShellEvent::CloseRequested { id }),
+            ffi::RawKind::Redraw => shell_event = Some(ShellEvent::RedrawRequested { id }),
+            ffi::RawKind::Close => shell_event = Some(ShellEvent::CloseRequested { id }),
             ffi::RawKind::Move { x, y } => {
-                self.native
-                    .push_back(NativeEvent::PointerMoved { id, x, y });
+                native_event = Some(NativeEvent::PointerMoved { id, x, y });
             }
             ffi::RawKind::Down { x, y } => {
-                self.native
-                    .push_back(NativeEvent::PointerPressed { id, x, y });
+                native_event = Some(NativeEvent::PointerPressed { id, x, y });
             }
             ffi::RawKind::Up { x, y } => {
-                self.native
-                    .push_back(NativeEvent::PointerReleased { id, x, y });
+                native_event = Some(NativeEvent::PointerReleased { id, x, y });
             }
             ffi::RawKind::Wheel { x, y, delta_y } => {
-                self.native
-                    .push_back(NativeEvent::Wheel { id, x, y, delta_y });
+                native_event = Some(NativeEvent::Wheel { id, x, y, delta_y });
             }
             ffi::RawKind::KeyDown { key, shift } => {
                 if let Some(key) = map_key(key) {
-                    self.native
-                        .push_back(NativeEvent::KeyPressed { id, key, shift });
+                    native_event = Some(NativeEvent::KeyPressed { id, key, shift });
                 }
             }
             ffi::RawKind::KeyUp { key, shift } => {
                 if let Some(key) = map_key(key) {
-                    self.native
-                        .push_back(NativeEvent::KeyReleased { id, key, shift });
+                    native_event = Some(NativeEvent::KeyReleased { id, key, shift });
                 }
             }
             ffi::RawKind::Char { ch } => {
                 if !ch.is_control() {
-                    self.events.push_back(ShellEvent::TextInput {
+                    shell_event = Some(ShellEvent::TextInput {
                         id,
                         text: ch.to_string(),
                     });
                 }
             }
+        }
+        if let Some(ev) = shell_event {
+            self.core.push_event(ev);
+        }
+        if let Some(ev) = native_event {
+            self.core.push_native(ev);
         }
     }
 }
@@ -164,71 +148,53 @@ fn map_key(vk: u32) -> Option<NativeKey> {
 
 impl Surface for Win32Surface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let id = self.next_id;
-        self.next_id += 1;
-        let hwnd = ffi::create_window(&spec.title, spec.width, spec.height, id)
-            .map_err(|reason| FormaError::InvalidOperation { reason })?;
-        self.windows.insert(
-            id,
-            Win32Window {
-                hwnd,
-                title: spec.title.clone(),
-                width: spec.width,
-                height: spec.height,
-                scale_factor: spec.scale_factor,
-                focused: false,
-                open: true,
-            },
-        );
-        ffi::show(hwnd);
-        self.events
-            .push_back(ShellEvent::Opened { id: WindowId(id) });
-        Ok(WindowId(id))
+        let id = self.core.insert_window_with(0, spec, false, |id| {
+            ffi::create_window(&spec.title, spec.width, spec.height, id.0)
+                .map_err(|reason| FormaError::InvalidOperation { reason })
+        })?;
+        if let Some(window) = self.core.get(id) {
+            ffi::show(window.handle);
+        }
+        Ok(id)
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
         self.pump_os();
-        self.events.drain(..).collect()
+        self.core.drain_events()
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get_mut(&id.0)
-            && window.open
-        {
-            window.open = false;
-            ffi::destroy(window.hwnd);
+        if let Some(window) = self.core.close_window(id) {
+            ffi::destroy(window.handle);
         }
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get_mut(&id.0) {
+        if let Some(window) = self.core.get_mut(id) {
             window.title = title.to_owned();
-            ffi::set_title(window.hwnd, title);
+            ffi::set_title(window.handle, title);
         }
         Ok(())
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get(&id.0) {
-            ffi::invalidate(window.hwnd);
+        if let Some(window) = self.core.get(id) {
+            ffi::invalidate(window.handle);
         }
         Ok(())
     }
 
     fn size(&self, id: WindowId) -> Option<Size<f32>> {
-        self.windows.get(&id.0).map(|w| Size {
-            width: w.width as f32,
-            height: w.height as f32,
-        })
+        self.core.size(id)
     }
 
     fn scale_factor(&self, id: WindowId) -> Option<f32> {
-        self.windows.get(&id.0).map(|w| w.scale_factor)
+        self.core.scale_factor(id)
     }
 
     fn is_open(&self, id: WindowId) -> bool {
-        self.windows.get(&id.0).is_some_and(|w| w.open)
+        self.core.is_open(id)
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
@@ -238,10 +204,7 @@ impl Surface for Win32Surface {
 
 impl PresentTarget for Win32Surface {
     fn size(&self, window: WindowId) -> Option<Size<f32>> {
-        self.windows.get(&window.0).map(|w| Size {
-            width: w.width as f32,
-            height: w.height as f32,
-        })
+        self.core.size(window)
     }
 
     fn present_frame(
@@ -258,17 +221,13 @@ impl PresentTarget for Win32Surface {
                 });
             }
         };
-        let Some(target) = self.windows.get(&window.0).filter(|w| w.open) else {
+        let Some(target) = self.core.get(window).filter(|w| w.open) else {
             return Err(FormaError::InvalidOperation {
                 reason: format!("Win32 窗口 {window:?} 未打开或已关闭"),
             });
         };
-        self.bgra.clear();
-        self.bgra.reserve(pixels.rgba.len());
-        for px in pixels.rgba.as_chunks::<4>().0 {
-            self.bgra.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
-        }
-        ffi::present_bgra(target.hwnd, &self.bgra, pixels.width, pixels.height)
+        convert_rgba_to_bgra_opaque(&pixels.rgba, &mut self.bgra);
+        ffi::present_bgra(target.handle, &self.bgra, pixels.width, pixels.height)
             .map_err(|reason| FormaError::InvalidOperation { reason })?;
         Ok(PresentOutcome::PresentedFull)
     }

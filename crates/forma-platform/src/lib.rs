@@ -104,6 +104,8 @@ impl OpaqueBufferHandle {
 
 /// Android NDK 平台后端。
 pub mod android;
+/// 跨平台后端共享的零 `unsafe` 辅助模块(空壳宏、像素拷贝与窗口表核心)。
+pub(crate) mod common;
 /// HarmonyOS NativeWindow 平台后端。
 pub mod harmonyos;
 /// iOS CoreVideo/CoreFoundation 平台后端。

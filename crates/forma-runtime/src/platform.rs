@@ -2,8 +2,7 @@
 //!
 //! 职责:
 //! - [`PlatformCapabilities`]: 显式能力位,禁止未实现能力假返回 `Ok(())`;
-//! - [`PlatformEvent`] / [`AppHandler`] / [`AppRunner`]: 控制权反转接口,
-//!   由应用层持有 `FrameEngine` 与前端,响应宿主事件回调;
+//! - [`PlatformEvent`]: 控制权反转事件模型,由应用层持有 `FrameEngine` 与前端响应宿主回调;
 //! - [`BaseWindowTable<H>`][]: 平台壳层共用的窗口状态表。
 
 use std::collections::BTreeMap;
@@ -228,103 +227,6 @@ pub enum PlatformEvent {
     Window(WindowEvent),
 }
 
-/// 事件驱动应用回调(`SPEC-04-R1.1`)。
-///
-/// 由上层应用(持有 `FrameEngine` 与前端)实现;平台壳层只在 OS 回调时调用,
-/// 不再私吞 `FrameEngine` 或自建轮询 `sleep` 循环。
-pub trait AppHandler {
-    /// 处理单条平台事件;返回 `true` 请求退出事件循环。
-    fn on_event(&mut self, window: WindowId, event: PlatformEvent) -> bool;
-
-    /// 响应窗口重绘请求。
-    ///
-    /// # Errors
-    /// 引擎 tick、布局或呈现失败时透传 [`FormaError`]。
-    fn on_redraw(&mut self, window: WindowId) -> Result<(), FormaError>;
-}
-
-/// 控制权反转运行器(`SPEC-04-R1.1`)。
-///
-/// 持有应用处理器 [`AppHandler`],将平台投递的 [`PlatformEvent`] 派发至应用。
-#[derive(Debug)]
-#[deprecated(note = "use UnifiedHostLoop (Wave 11B/11E)")]
-pub struct AppRunner<H> {
-    handler: H,
-}
-
-#[allow(deprecated)]
-impl<H: AppHandler> AppRunner<H> {
-    /// 以应用处理器构造运行器。
-    #[must_use]
-    pub fn new(handler: H) -> Self {
-        Self { handler }
-    }
-
-    /// 访问内部处理器(只读)。
-    #[must_use]
-    pub fn handler(&self) -> &H {
-        &self.handler
-    }
-
-    /// 访问内部处理器(可变)。
-    pub fn handler_mut(&mut self) -> &mut H {
-        &mut self.handler
-    }
-
-    /// 消费运行器并取回处理器。
-    #[must_use]
-    pub fn into_handler(self) -> H {
-        self.handler
-    }
-
-    /// 派发单条平台事件;遇到 [`WindowEvent::Redraw`] 时自动触发 [`AppHandler::on_redraw`]。
-    ///
-    /// 返回 `Ok(true)` 表示应用请求退出事件循环。
-    ///
-    /// # Errors
-    /// 重绘失败时透传 [`FormaError`]。
-    pub fn dispatch(&mut self, window: WindowId, event: PlatformEvent) -> Result<bool, FormaError> {
-        let is_redraw = matches!(event, PlatformEvent::Window(WindowEvent::Redraw));
-        let exit = self.handler.on_event(window, event);
-        if is_redraw && !exit {
-            self.handler.on_redraw(window)?;
-        }
-        Ok(exit)
-    }
-
-    /// 顺序派发一批平台事件,遇到退出请求立即停止。
-    ///
-    /// # Errors
-    /// 任一重绘失败时透传 [`FormaError`]。
-    pub fn run_events(
-        &mut self,
-        events: impl IntoIterator<Item = (WindowId, PlatformEvent)>,
-    ) -> Result<bool, FormaError> {
-        for (window, event) in events {
-            if self.dispatch(window, event)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// 驱动六阶段反应器一轮并将合并后的平台事件派发给 [`AppHandler`]。
-    ///
-    /// 返回 `(本轮统计, 是否请求退出事件循环)`。
-    ///
-    /// # Errors
-    /// 任一重绘失败时透传 [`FormaError`]。
-    pub fn run_reactor_step<W: crate::reactor::ReactorWaiter>(
-        &mut self,
-        reactor: &mut crate::reactor::Reactor<W>,
-        now_ns: u64,
-    ) -> Result<(crate::reactor::ReactorTickStats, bool), FormaError> {
-        let (stats, events) = reactor.run_once_collecting(now_ns, 0, None);
-        let exited = self.run_events(events)?;
-        Ok((stats, exited))
-    }
-}
-
 /// 平台窗口表项(`SPEC-04-R1.4` 共享基础结构)。
 #[derive(Clone, Debug)]
 pub struct WindowEntry<H> {
@@ -466,29 +368,9 @@ impl<H> BaseWindowTable<H> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, deprecated)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-
-    struct RecordingHandler {
-        events: Vec<(WindowId, PlatformEvent)>,
-        redraws: Vec<WindowId>,
-        exit_on_close: bool,
-    }
-
-    impl AppHandler for RecordingHandler {
-        fn on_event(&mut self, window: WindowId, event: PlatformEvent) -> bool {
-            let should_exit = self.exit_on_close
-                && matches!(event, PlatformEvent::Window(WindowEvent::CloseRequested));
-            self.events.push((window, event));
-            should_exit
-        }
-
-        fn on_redraw(&mut self, window: WindowId) -> Result<(), FormaError> {
-            self.redraws.push(window);
-            Ok(())
-        }
-    }
 
     #[test]
     fn capabilities_bitflags_compose_and_query() {
@@ -497,37 +379,6 @@ mod tests {
         assert!(caps.contains(PlatformCapabilities::IME));
         assert!(!caps.contains(PlatformCapabilities::GPU_SURFACE));
         assert!(PlatformCapabilities::NONE.is_empty());
-    }
-
-    #[test]
-    fn app_runner_dispatches_events_and_invokes_redraw() {
-        let handler = RecordingHandler {
-            events: Vec::new(),
-            redraws: Vec::new(),
-            exit_on_close: true,
-        };
-        let mut runner = AppRunner::new(handler);
-        let exited = runner
-            .run_events([
-                (WindowId(1), PlatformEvent::Window(WindowEvent::Redraw)),
-                (
-                    WindowId(1),
-                    PlatformEvent::Key {
-                        key: None,
-                        text: Some("a".to_owned()),
-                        modifiers: Modifiers::SHIFT,
-                        pressed: true,
-                    },
-                ),
-                (
-                    WindowId(1),
-                    PlatformEvent::Window(WindowEvent::CloseRequested),
-                ),
-            ])
-            .unwrap();
-        assert!(exited);
-        assert_eq!(runner.handler().redraws, vec![WindowId(1)]);
-        assert_eq!(runner.handler().events.len(), 3);
     }
 
     #[test]
@@ -548,40 +399,5 @@ mod tests {
         table.remove(id);
         assert!(table.is_empty());
         assert!(!table.is_open(id));
-    }
-
-    #[test]
-    fn app_runner_drives_reactor_step_with_coalesced_pointer_moves_and_redraw() {
-        use crate::reactor::{Reactor, ReactorConfig, VirtualWaiter};
-
-        let mut reactor = Reactor::new(VirtualWaiter::new(0), ReactorConfig::default());
-        for i in 0..5 {
-            reactor.coalescer_mut().push(
-                WindowId(1),
-                PlatformEvent::Pointer {
-                    id: 1,
-                    kind: PointerKind::Move,
-                    button: 0,
-                    x: i as f32 * 10.0,
-                    y: 20.0,
-                    scale: 1.0,
-                },
-            );
-        }
-        reactor
-            .coalescer_mut()
-            .push(WindowId(1), PlatformEvent::Window(WindowEvent::Redraw));
-
-        let mut runner = AppRunner::new(RecordingHandler {
-            events: Vec::new(),
-            redraws: Vec::new(),
-            exit_on_close: true,
-        });
-        let (stats, exited) = runner.run_reactor_step(&mut reactor, 0).unwrap();
-        assert!(!exited);
-        assert_eq!(stats.events_in, 6);
-        assert_eq!(stats.events_after_coalesce, 2);
-        assert_eq!(runner.handler().events.len(), 2);
-        assert_eq!(runner.handler().redraws, vec![WindowId(1)]);
     }
 }

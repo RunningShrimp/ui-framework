@@ -4951,48 +4951,6 @@ fn custom_paint_dynamic_receives_resolved_rect_and_tokens() {
 }
 
 #[test]
-fn tick_with_compute_drains_fresh_events_before_layout_and_drops_stale_epoch() {
-    let mut engine = FrameEngine::new(viewport());
-    let graph = ReactiveGraph::new();
-    let root = engine.create_node();
-    let label = engine.create_node();
-    engine.insert_child(root, label, InsertPos::Append).unwrap();
-    engine.set_leaf_text(label, "initial", 14.0, 400, None);
-    engine.tick(&graph, root).unwrap();
-
-    let pool = crate::ComputePool::new(1, 8);
-    let mut bridge: crate::ComputeBridge<String> = crate::ComputeBridge::new(None);
-    bridge
-        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
-            "stale".to_owned()
-        })
-        .unwrap();
-    // Wait until stale job completes into the bridge queue, then advance epoch.
-    while bridge.pending_events() == 0 {
-        std::thread::yield_now();
-    }
-    bridge.advance_epoch();
-    bridge
-        .submit_on(&pool, crate::TaskPriority::Interactive, |_, _| {
-            "fresh".to_owned()
-        })
-        .unwrap();
-    while bridge.pending_events() < 2 {
-        std::thread::yield_now();
-    }
-
-    let (_report, committed) = engine
-        .tick_with_compute(&graph, root, &[], &mut bridge, 5_000_000, |eng, ev| {
-            if let crate::ComputeEvent::Completed { value, .. } = ev {
-                eng.set_leaf_text(label, &value, 14.0, 400, None);
-            }
-        })
-        .unwrap();
-    assert_eq!(committed, 1);
-    assert_eq!(engine.leaf_text(label).unwrap().content, "fresh");
-}
-
-#[test]
 fn refresh_glyphs_reuses_untouched_nodes_across_single_leaf_edit() {
     let mut engine = FrameEngine::new(viewport());
     let graph = ReactiveGraph::new();
@@ -5067,41 +5025,6 @@ fn row_align_items_baseline_aligns_large_and_small_text_leaves() {
     assert!(
         small_rect.y > big_rect.y + 4.0,
         "smaller text must shift down to align baselines: big={big_rect:?}, small={small_rect:?}"
-    );
-}
-
-#[test]
-fn animate_spring_respects_reduced_motion_and_cleans_up_on_unmount() {
-    let mut engine = FrameEngine::new(Size {
-        width: 320.0,
-        height: 240.0,
-    });
-    let root = engine.create_node();
-    let child = engine.create_node();
-    engine.insert_child(root, child, InsertPos::Append).unwrap();
-    let spring = forma_kernel::SpringSpec::from_milli(1000, 520);
-
-    engine.animate_spring(child, crate::MotionProperty::Opacity, 0.0, 1.0, spring);
-    assert!(engine.motion_active());
-    assert!(engine.step_motion(1.0 / 60.0) >= 1);
-    let mid = engine
-        .spring_value(child, crate::MotionProperty::Opacity)
-        .unwrap();
-    assert!(mid > 0.0 && mid < 1.0);
-
-    let mut env = engine.adaptive_environment();
-    env.reduced_motion = true;
-    engine.set_adaptive_environment(env).unwrap();
-    engine.animate_spring(child, crate::MotionProperty::OffsetY, 40.0, 0.0, spring);
-    assert_eq!(
-        engine.spring_value(child, crate::MotionProperty::OffsetY),
-        Some(0.0)
-    );
-
-    engine.unmount_subtree(child).unwrap();
-    assert_eq!(
-        engine.spring_value(child, crate::MotionProperty::Opacity),
-        None
     );
 }
 
@@ -5592,4 +5515,472 @@ fn tree_mutation_methods_are_blocked_during_layout_phase() {
     assert!(engine.detach_node(child).is_ok());
     assert!(engine.insert_child(root, child, InsertPos::Append).is_ok());
     assert!(engine.unmount_subtree(child).is_ok());
+}
+
+#[test]
+fn modal_scrim_blocks_pointer_move_wheel_and_click_behind_active_scrim() {
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    let scroll_box = engine.create_node();
+    let bg_btn = engine.create_node();
+    let modal = engine.create_node();
+    let modal_btn = engine.create_node();
+    engine
+        .insert_child(root, scroll_box, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(scroll_box, bg_btn, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, modal, InsertPos::Append).unwrap();
+    engine
+        .insert_child(modal, modal_btn, InsertPos::Append)
+        .unwrap();
+
+    engine.set_style(root, fixed_style(300.0, 200.0)).unwrap();
+    engine
+        .set_style(
+            scroll_box,
+            Style {
+                size: Size {
+                    width: Dimension::length(120.0),
+                    height: Dimension::length(100.0),
+                },
+                overflow: Point {
+                    x: Overflow::Hidden,
+                    y: Overflow::Hidden,
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine.set_style(bg_btn, fixed_style(120.0, 240.0)).unwrap();
+    engine
+        .set_style(
+            modal,
+            Style {
+                position: forma_layout::Position::Absolute,
+                inset: forma_layout::Rect {
+                    left: forma_layout::LengthPercentageAuto::length(180.0),
+                    top: forma_layout::LengthPercentageAuto::length(20.0),
+                    right: forma_layout::LengthPercentageAuto::auto(),
+                    bottom: forma_layout::LengthPercentageAuto::auto(),
+                },
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(80.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(modal_btn, fixed_style(100.0, 80.0))
+        .unwrap();
+    engine.register_ax(bg_btn, Role::Button, "bg").unwrap();
+    engine
+        .register_ax(modal_btn, Role::Button, "modal")
+        .unwrap();
+
+    let bg_moves = Rc::new(RefCell::new(0u32));
+    let bg_wheels = Rc::new(RefCell::new(0u32));
+    let bg_clicks = Rc::new(RefCell::new(0u32));
+    let modal_clicks = Rc::new(RefCell::new(0u32));
+    {
+        let c = Rc::clone(&bg_moves);
+        engine
+            .add_listener(
+                bg_btn,
+                EventType::PointerMove,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+    {
+        let c = Rc::clone(&bg_wheels);
+        engine
+            .add_listener(
+                bg_btn,
+                EventType::Wheel,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+    {
+        let c = Rc::clone(&bg_clicks);
+        engine
+            .add_listener(
+                bg_btn,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+    {
+        let c = Rc::clone(&modal_clicks);
+        engine
+            .add_listener(
+                modal_btn,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+
+    engine
+        .push_overlay(OverlayEntry {
+            node: modal,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: true,
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    // PointerMove, Wheel, and Click behind active scrim must be dropped.
+    let bg_inputs = [
+        test_pointer_input(EventType::PointerMove, 20.0, 20.0),
+        EngineInput {
+            event_type: EventType::Wheel,
+            source: InputSource::Human,
+            at: Point { x: 20.0, y: 20.0 },
+            delta: 40.0,
+            key: None,
+            shift: false,
+        },
+        test_pointer_input(EventType::Click, 20.0, 20.0),
+    ];
+    engine.tick_with_inputs(&graph, root, &bg_inputs).unwrap();
+    assert_eq!(*bg_moves.borrow(), 0, "PointerMove leaked behind scrim");
+    assert_eq!(*bg_wheels.borrow(), 0, "Wheel leaked behind scrim");
+    assert_eq!(
+        engine.scroll_offset(scroll_box),
+        0.0,
+        "background container scrolled behind scrim"
+    );
+    assert_eq!(*bg_clicks.borrow(), 0, "Click leaked behind scrim");
+    assert!(
+        !engine
+            .scroll_wheel(root, Point { x: 20.0, y: 20.0 }, 40.0)
+            .unwrap()
+    );
+    assert!(!engine.scroll_by(Point { x: 20.0, y: 20.0 }, 40.0));
+
+    // Events inside the modal still deliver normally.
+    let modal_rect = engine.world_rect(modal_btn).unwrap();
+    let inside = [
+        test_pointer_input(
+            EventType::PointerDown,
+            modal_rect.x + 10.0,
+            modal_rect.y + 10.0,
+        ),
+        test_pointer_input(
+            EventType::PointerUp,
+            modal_rect.x + 10.0,
+            modal_rect.y + 10.0,
+        ),
+    ];
+    engine.tick_with_inputs(&graph, root, &inside).unwrap();
+    assert_eq!(*modal_clicks.borrow(), 1);
+}
+
+#[test]
+fn pointer_up_after_sub_threshold_move_over_scrim_does_not_leak_to_background() {
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 300.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    let bg_btn = engine.create_node();
+    let modal = engine.create_node();
+    let modal_btn = engine.create_node();
+    engine
+        .insert_child(root, bg_btn, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, modal, InsertPos::Append).unwrap();
+    engine
+        .insert_child(modal, modal_btn, InsertPos::Append)
+        .unwrap();
+    engine.set_style(root, fixed_style(300.0, 200.0)).unwrap();
+    engine.set_style(bg_btn, fixed_style(120.0, 120.0)).unwrap();
+    engine
+        .set_style(
+            modal,
+            Style {
+                position: forma_layout::Position::Absolute,
+                inset: forma_layout::Rect {
+                    left: forma_layout::LengthPercentageAuto::length(120.0),
+                    top: forma_layout::LengthPercentageAuto::length(0.0),
+                    right: forma_layout::LengthPercentageAuto::auto(),
+                    bottom: forma_layout::LengthPercentageAuto::auto(),
+                },
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(120.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(modal_btn, fixed_style(100.0, 120.0))
+        .unwrap();
+    engine.register_ax(bg_btn, Role::Button, "bg").unwrap();
+    engine
+        .register_ax(modal_btn, Role::Button, "modal")
+        .unwrap();
+
+    let bg_ups = Rc::new(RefCell::new(0u32));
+    let bg_clicks = Rc::new(RefCell::new(0u32));
+    {
+        let c = Rc::clone(&bg_ups);
+        engine
+            .add_listener(
+                bg_btn,
+                EventType::PointerUp,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+    {
+        let c = Rc::clone(&bg_clicks);
+        engine
+            .add_listener(
+                bg_btn,
+                EventType::Click,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+
+    engine
+        .push_overlay(OverlayEntry {
+            node: modal,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: true,
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    // Press just inside modal left edge (x=121), move 2dp left (< 4dp fine threshold) onto bg_btn (x=119), release.
+    let seq = [
+        test_pointer_input(EventType::PointerDown, 121.0, 20.0),
+        test_pointer_input(EventType::PointerMove, 119.0, 20.0),
+        test_pointer_input(EventType::PointerUp, 119.0, 20.0),
+    ];
+    engine.tick_with_inputs(&graph, root, &seq).unwrap();
+    assert_eq!(*bg_ups.borrow(), 0, "PointerUp leaked behind scrim");
+    assert_eq!(*bg_clicks.borrow(), 0, "Click leaked behind scrim");
+    assert!(engine.input.captured_target.is_none());
+}
+
+#[test]
+fn escape_dispatches_key_down_exactly_once_on_overlay() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let modal = engine.create_node();
+    engine.insert_child(root, modal, InsertPos::Append).unwrap();
+    engine.register_ax(root, Role::Generic, "root").unwrap();
+    engine.register_ax(modal, Role::Dialog, "modal").unwrap();
+
+    let count = Rc::new(RefCell::new(0u32));
+    {
+        let c = Rc::clone(&count);
+        engine
+            .add_listener(
+                modal,
+                EventType::KeyDown,
+                forma_kernel::EventPhase::Target,
+                move |_| *c.borrow_mut() += 1,
+            )
+            .unwrap();
+    }
+    engine
+        .push_overlay(OverlayEntry {
+            node: modal,
+            kind: OverlayKind::Modal,
+            anchor: None,
+            dismiss_on_outside: false,
+            modal_scrim: true,
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let esc = [EngineInput {
+        event_type: EventType::KeyDown,
+        source: InputSource::Human,
+        at: Point { x: 0.0, y: 0.0 },
+        delta: 0.0,
+        key: Some(Key::Escape),
+        shift: false,
+    }];
+    engine.tick_with_inputs(&graph, root, &esc).unwrap();
+    assert_eq!(*count.borrow(), 1);
+    assert_eq!(engine.overlay_count(), 0);
+}
+
+#[test]
+fn unmount_subtree_clears_stale_pending_gesture_outcomes() {
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let doomed = engine.create_node();
+    let survivor = engine.create_node();
+    engine
+        .insert_child(root, doomed, InsertPos::Append)
+        .unwrap();
+    engine
+        .insert_child(root, survivor, InsertPos::Append)
+        .unwrap();
+
+    for node in [doomed, survivor] {
+        engine.register_gesture(
+            node,
+            crate::input::GestureBinding {
+                gesture: crate::input::Gesture::Tap,
+                fallback: None,
+            },
+        );
+        engine.feed_targeted_pointer_event(
+            0,
+            EventType::PointerDown,
+            Some(node),
+            Point { x: 5.0, y: 5.0 },
+            1_000_000,
+        );
+        engine.feed_targeted_pointer_event(
+            0,
+            EventType::PointerUp,
+            Some(node),
+            Point { x: 5.0, y: 5.0 },
+            2_000_000,
+        );
+    }
+
+    assert_eq!(engine.pending_gesture_outcomes.len(), 2);
+    engine.unmount_subtree(doomed).unwrap();
+    let remaining = engine.drain_gesture_outcomes();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].node(), survivor);
+}
+
+#[test]
+fn set_resolved_tokens_syncs_focus_ring_spec_color() {
+    let mut engine = FrameEngine::new(viewport());
+    engine.set_focus_ring_spec(FocusRingSpec {
+        kind: FocusKind::DoubleRing,
+        color: [1, 2, 3, 255],
+        width: 3.0,
+        offset: 2.0,
+    });
+    assert_eq!(engine.focus_ring_spec().color, [1, 2, 3, 255]);
+
+    let mut colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
+    colors[ColorRole::FocusRing as usize] = [200, 10, 50, 255];
+    engine.set_resolved_tokens(ResolvedTokenSet::from_colors(colors));
+
+    let spec = engine.focus_ring_spec();
+    assert_eq!(engine.focus_ring_color(), [200, 10, 50, 255]);
+    assert_eq!(spec.color, [200, 10, 50, 255]);
+    assert_eq!(spec.kind, FocusKind::DoubleRing);
+    assert_eq!(spec.width, 3.0);
+    assert_eq!(spec.offset, 2.0);
+}
+
+#[test]
+fn geometry_index_applies_motion_scale_around_node_center() {
+    let fixed_style = |w: f32, h: f32| Style {
+        size: Size {
+            width: Dimension::length(w),
+            height: Dimension::length(h),
+        },
+        ..Style::default()
+    };
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let child = engine.create_node();
+    let grandchild = engine.create_node();
+    engine.insert_child(root, child, InsertPos::Append).unwrap();
+    engine
+        .insert_child(child, grandchild, InsertPos::Append)
+        .unwrap();
+    engine.set_style(root, fixed_style(200.0, 200.0)).unwrap();
+    engine.set_style(child, fixed_style(100.0, 50.0)).unwrap();
+    engine
+        .set_style(grandchild, fixed_style(50.0, 20.0))
+        .unwrap();
+
+    engine.tick(&graph, root).unwrap();
+    let base = engine.world_rect(child).unwrap();
+    let base_gc = engine.world_rect(grandchild).unwrap();
+    assert_eq!((base.width, base.height), (100.0, 50.0));
+    assert_eq!((base_gc.width, base_gc.height), (50.0, 20.0));
+
+    engine.motion.begin_enter(
+        child,
+        crate::motion::TransitionSpec::pop(),
+        crate::motion::DEFAULT_PHYSICS,
+        false,
+    );
+    engine.scene.mark_geometry_dirty();
+    engine.tick(&graph, root).unwrap();
+
+    let scaled = engine.world_rect(child).unwrap();
+    let expected_w = base.width * 0.92;
+    let expected_h = base.height * 0.92;
+    assert!((scaled.width - expected_w).abs() < 0.01);
+    assert!((scaled.height - expected_h).abs() < 0.01);
+    let base_cx = base.x + base.width * 0.5;
+    let base_cy = base.y + base.height * 0.5;
+    let scaled_cx = scaled.x + scaled.width * 0.5;
+    let scaled_cy = scaled.y + scaled.height * 0.5;
+    assert!((scaled_cx - base_cx).abs() < 0.01);
+    assert!((scaled_cy - base_cy).abs() < 0.01);
+
+    let scaled_gc = engine.world_rect(grandchild).unwrap();
+    assert!((scaled_gc.width - base_gc.width * 0.92).abs() < 0.01);
+    assert!((scaled_gc.height - base_gc.height * 0.92).abs() < 0.01);
+    assert!(
+        scaled_gc.x + scaled_gc.width <= scaled.x + scaled.width + 0.01
+            && scaled_gc.y + scaled_gc.height <= scaled.y + scaled.height + 0.01
+    );
+
+    for _ in 0..180 {
+        engine.step_motion(1.0 / 60.0);
+    }
+    engine.tick(&graph, root).unwrap();
+    let settled = engine.world_rect(child).unwrap();
+    let settled_gc = engine.world_rect(grandchild).unwrap();
+    assert!((settled.width - base.width).abs() < 0.01);
+    assert!((settled.height - base.height).abs() < 0.01);
+    assert!((settled_gc.width - base_gc.width).abs() < 0.01);
+    assert!((settled_gc.height - base_gc.height).abs() < 0.01);
 }

@@ -520,6 +520,40 @@ pub struct Modifier {
     pub ops: Vec<ModifierOp>,
 }
 
+macro_rules! modifier_builders {
+    (
+        $(
+            $(#[$meta:meta])*
+            fn $method:ident($($arg:ident: $ty:ty),* $(,)?) => $variant:ident;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $method(self, $($arg: $ty),*) -> Self {
+                self.push(ModifierOp::$variant($($arg),*))
+            }
+        )*
+    };
+}
+
+macro_rules! modifier_struct_builders {
+    (
+        $(
+            $(#[$meta:meta])*
+            fn $method:ident($($arg:ident: $ty:ty),* $(,)?) => $variant:ident;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[must_use]
+            pub fn $method(self, $($arg: $ty),*) -> Self {
+                self.push(ModifierOp::$variant { $($arg),* })
+            }
+        )*
+    };
+}
+
 impl Modifier {
     /// 创建空修饰链(无堆分配)。
     #[must_use]
@@ -547,161 +581,118 @@ impl Modifier {
         custom.apply(self)
     }
 
-    // ── 1. 布局 / 盒模型构建器 ──────────────────────────────────────────────
-    /// 设置宽度。
-    #[must_use]
-    pub fn width(self, spec: SizeSpec) -> Self {
-        self.push(ModifierOp::Width(spec))
+    modifier_builders! {
+        // ── 1. 布局 / 盒模型构建器 ──────────────────────────────────────────
+        /// 设置宽度。
+        fn width(spec: SizeSpec) => Width;
+        /// 设置高度。
+        fn height(spec: SizeSpec) => Height;
+        /// 设置宽高比(`width / height`)。
+        fn aspect_ratio(ratio: f32) => AspectRatio;
+        /// 设置内边距。
+        fn padding(insets: Insets) => Padding;
+        /// 设置外边距。
+        fn margin(insets: Insets) => Margin;
+        /// 设置子项间距。
+        fn gap(dp: f32) => Gap;
+        /// 设置主轴方向。
+        fn direction(direction: LayoutDirection) => Direction;
+        /// 设置绘制 Z 层级。
+        fn z_index(z: i16) => ZIndex;
+
+        // ── 2. 表面 / 视觉构建器 ────────────────────────────────────────────
+        /// 设置背景色。
+        fn background(color: ColorSpecV2) => Background;
+        /// 设置前景色。
+        fn foreground(color: ColorSpecV2) => Foreground;
+        /// 设置表面角色。
+        fn surface(role: SurfaceRole) => Surface;
+        /// 设置描边。
+        fn border(spec: BorderSpec) => Border;
+        /// 设置圆角。
+        fn corner_radius(radius: RadiusSpec) => CornerRadius;
+        /// 设置盒阴影。
+        fn shadow(spec: BoxShadowSpec) => Shadow;
+        /// 设置不透明度(`0.0..=1.0`)。
+        fn opacity(value: f32) => Opacity;
+        /// 设置裁剪形状。
+        fn clip(shape: ClipShape) => Clip;
+
+        // ── 4. 输入 / 命令 / 意图 / 光标 / 热区构建器 ───────────────────────
+        /// 绑定类型化命令 ID。
+        fn command(id: CommandId) => Command;
+        /// 设置操作意图。
+        fn action_intent(intent: ActionIntent) => ActionIntent;
+        /// 设置指针光标形状。
+        fn cursor(kind: CursorKind) => Cursor;
+        /// 设置热区扩展。
+        fn hit_slop(insets: Insets) => HitSlop;
+
+        // ── 5. 动效构建器 ───────────────────────────────────────────────────
+        /// 追加声明式过渡规格。
+        fn transition(spec: ModifierTransition) => Transition;
+
+        // ── 6. 无障碍构建器 ─────────────────────────────────────────────────
+        /// 设置无障碍角色。
+        fn ax_role(role: Role) => AxRole;
+        /// 设置实时播报级别。
+        fn ax_live(region: LiveRegion) => AxLive;
+        /// 设置焦点顺序权重。
+        fn focus_order(order: i16) => FocusOrder;
+        /// 设置是否可聚焦。
+        fn focusable(focusable: bool) => Focusable;
+        /// 设置是否启用焦点陷阱。
+        fn focus_trap(trap: bool) => FocusTrap;
+
+        // ── 7. 环境覆盖构建器 ───────────────────────────────────────────────
+        /// 追加子树环境覆盖。
+        fn env(override_item: EnvOverride) => EnvOverride;
+
+        // ── 8. 自定义绘制逃生舱构建器 ───────────────────────────────────────
+        /// 追加自定义绘制载荷。
+        fn custom_paint(spec: CustomPaintSpec) => CustomPaint;
     }
 
-    /// 设置高度。
-    #[must_use]
-    pub fn height(self, spec: SizeSpec) -> Self {
-        self.push(ModifierOp::Height(spec))
+    modifier_struct_builders! {
+        /// 设置最小尺寸。
+        fn min_size(width: SizeSpec, height: SizeSpec) => MinSize;
+        /// 设置最大尺寸。
+        fn max_size(width: SizeSpec, height: SizeSpec) => MaxSize;
+        /// 设置 Flex 属性。
+        fn flex(
+            grow: Option<f32>,
+            shrink: Option<f32>,
+            basis: Option<SizeSpec>,
+            wrap: Option<bool>,
+        ) => Flex;
+        /// 设置对齐方式。
+        fn align(
+            items: Option<LayoutAlign>,
+            justify: Option<LayoutJustify>,
+            align_self: Option<LayoutAlign>,
+        ) => Align;
+        /// 设置滚动轴与偏移。
+        fn scroll(axis: ScrollAxis, offset: Option<f32>) => Scroll;
+        /// 设置最大行宽字符数(`EI-03`)。
+        fn content_clamp(max_ch: u16) => ContentClamp;
+        /// 绑定宿主回调。
+        fn bind_callback(event: CallbackEvent, id: CallbackId) => BindCallback;
+        /// 绑定拖拽交互。
+        fn drag(
+            axis: GestureAxis,
+            threshold_dp: f32,
+            command: Option<CommandId>,
+            callback: Option<CallbackId>,
+        ) => Drag;
+        /// 绑定手势识别器。
+        fn gesture(kind: GestureKind, callback: CallbackId) => Gesture;
+        /// 绑定快捷键。
+        fn shortcut(chord: KeyChord, command: CommandId) => Shortcut;
+        /// 设置无障碍状态位增减。
+        fn ax_states(set: AxStates, clear: AxStates) => AxStates;
     }
 
-    /// 设置最小尺寸。
-    #[must_use]
-    pub fn min_size(self, width: SizeSpec, height: SizeSpec) -> Self {
-        self.push(ModifierOp::MinSize { width, height })
-    }
-
-    /// 设置最大尺寸。
-    #[must_use]
-    pub fn max_size(self, width: SizeSpec, height: SizeSpec) -> Self {
-        self.push(ModifierOp::MaxSize { width, height })
-    }
-
-    /// 设置宽高比(`width / height`)。
-    #[must_use]
-    pub fn aspect_ratio(self, ratio: f32) -> Self {
-        self.push(ModifierOp::AspectRatio(ratio))
-    }
-
-    /// 设置内边距。
-    #[must_use]
-    pub fn padding(self, insets: Insets) -> Self {
-        self.push(ModifierOp::Padding(insets))
-    }
-
-    /// 设置外边距。
-    #[must_use]
-    pub fn margin(self, insets: Insets) -> Self {
-        self.push(ModifierOp::Margin(insets))
-    }
-
-    /// 设置子项间距。
-    #[must_use]
-    pub fn gap(self, dp: f32) -> Self {
-        self.push(ModifierOp::Gap(dp))
-    }
-
-    /// 设置主轴方向。
-    #[must_use]
-    pub fn direction(self, direction: LayoutDirection) -> Self {
-        self.push(ModifierOp::Direction(direction))
-    }
-
-    /// 设置 Flex 属性。
-    #[must_use]
-    pub fn flex(
-        self,
-        grow: Option<f32>,
-        shrink: Option<f32>,
-        basis: Option<SizeSpec>,
-        wrap: Option<bool>,
-    ) -> Self {
-        self.push(ModifierOp::Flex {
-            grow,
-            shrink,
-            basis,
-            wrap,
-        })
-    }
-
-    /// 设置对齐方式。
-    #[must_use]
-    pub fn align(
-        self,
-        items: Option<LayoutAlign>,
-        justify: Option<LayoutJustify>,
-        align_self: Option<LayoutAlign>,
-    ) -> Self {
-        self.push(ModifierOp::Align {
-            items,
-            justify,
-            align_self,
-        })
-    }
-
-    /// 设置滚动轴与偏移。
-    #[must_use]
-    pub fn scroll(self, axis: ScrollAxis, offset: Option<f32>) -> Self {
-        self.push(ModifierOp::Scroll { axis, offset })
-    }
-
-    /// 设置绘制 Z 层级。
-    #[must_use]
-    pub fn z_index(self, z: i16) -> Self {
-        self.push(ModifierOp::ZIndex(z))
-    }
-
-    /// 设置最大行宽字符数(`EI-03`)。
-    #[must_use]
-    pub fn content_clamp(self, max_ch: u16) -> Self {
-        self.push(ModifierOp::ContentClamp { max_ch })
-    }
-
-    // ── 2. 表面 / 视觉构建器 ────────────────────────────────────────────────
-    /// 设置背景色。
-    #[must_use]
-    pub fn background(self, color: ColorSpecV2) -> Self {
-        self.push(ModifierOp::Background(color))
-    }
-
-    /// 设置前景色。
-    #[must_use]
-    pub fn foreground(self, color: ColorSpecV2) -> Self {
-        self.push(ModifierOp::Foreground(color))
-    }
-
-    /// 设置表面角色。
-    #[must_use]
-    pub fn surface(self, role: SurfaceRole) -> Self {
-        self.push(ModifierOp::Surface(role))
-    }
-
-    /// 设置描边。
-    #[must_use]
-    pub fn border(self, spec: BorderSpec) -> Self {
-        self.push(ModifierOp::Border(spec))
-    }
-
-    /// 设置圆角。
-    #[must_use]
-    pub fn corner_radius(self, radius: RadiusSpec) -> Self {
-        self.push(ModifierOp::CornerRadius(radius))
-    }
-
-    /// 设置盒阴影。
-    #[must_use]
-    pub fn shadow(self, spec: BoxShadowSpec) -> Self {
-        self.push(ModifierOp::Shadow(spec))
-    }
-
-    /// 设置不透明度(`0.0..=1.0`)。
-    #[must_use]
-    pub fn opacity(self, value: f32) -> Self {
-        self.push(ModifierOp::Opacity(value))
-    }
-
-    /// 设置裁剪形状。
-    #[must_use]
-    pub fn clip(self, shape: ClipShape) -> Self {
-        self.push(ModifierOp::Clip(shape))
-    }
-
-    // ── 3. 状态覆盖构建器 ───────────────────────────────────────────────────
+    // ── 含泛型参数的特殊构建器 ──────────────────────────────────────────────
     /// 追加指定状态下的嵌套修饰。
     #[must_use]
     pub fn when_state(
@@ -714,54 +705,6 @@ impl Modifier {
             state,
             ops: nested.ops,
         })
-    }
-
-    // ── 4. 输入 / 命令 / 手势 / 快捷键构建器 ────────────────────────────────
-    /// 绑定类型化命令 ID。
-    #[must_use]
-    pub fn command(self, id: CommandId) -> Self {
-        self.push(ModifierOp::Command(id))
-    }
-
-    /// 绑定宿主回调。
-    #[must_use]
-    pub fn bind_callback(self, event: CallbackEvent, id: CallbackId) -> Self {
-        self.push(ModifierOp::BindCallback { event, id })
-    }
-
-    /// 绑定拖拽交互。
-    #[must_use]
-    pub fn drag(
-        self,
-        axis: GestureAxis,
-        threshold_dp: f32,
-        command: Option<CommandId>,
-        callback: Option<CallbackId>,
-    ) -> Self {
-        self.push(ModifierOp::Drag {
-            axis,
-            threshold_dp,
-            command,
-            callback,
-        })
-    }
-
-    /// 绑定手势识别器。
-    #[must_use]
-    pub fn gesture(self, kind: GestureKind, callback: CallbackId) -> Self {
-        self.push(ModifierOp::Gesture { kind, callback })
-    }
-
-    /// 绑定快捷键。
-    #[must_use]
-    pub fn shortcut(self, chord: KeyChord, command: CommandId) -> Self {
-        self.push(ModifierOp::Shortcut { chord, command })
-    }
-
-    /// 设置操作意图。
-    #[must_use]
-    pub fn action_intent(self, intent: ActionIntent) -> Self {
-        self.push(ModifierOp::ActionIntent(intent))
     }
 
     /// 声明 Agent 工具动作元数据。
@@ -779,80 +722,10 @@ impl Modifier {
         })
     }
 
-    /// 设置指针光标形状。
-    #[must_use]
-    pub fn cursor(self, kind: CursorKind) -> Self {
-        self.push(ModifierOp::Cursor(kind))
-    }
-
-    /// 设置热区扩展。
-    #[must_use]
-    pub fn hit_slop(self, insets: Insets) -> Self {
-        self.push(ModifierOp::HitSlop(insets))
-    }
-
-    // ── 5. 动效构建器 ───────────────────────────────────────────────────────
-    /// 追加声明式过渡规格。
-    #[must_use]
-    pub fn transition(self, spec: ModifierTransition) -> Self {
-        self.push(ModifierOp::Transition(spec))
-    }
-
-    // ── 6. 无障碍构建器 ─────────────────────────────────────────────────────
-    /// 设置无障碍角色。
-    #[must_use]
-    pub fn ax_role(self, role: Role) -> Self {
-        self.push(ModifierOp::AxRole(role))
-    }
-
     /// 设置无障碍名称。
     #[must_use]
     pub fn ax_name(self, name: impl Into<String>) -> Self {
         self.push(ModifierOp::AxName(name.into()))
-    }
-
-    /// 设置无障碍状态位增减。
-    #[must_use]
-    pub fn ax_states(self, set: AxStates, clear: AxStates) -> Self {
-        self.push(ModifierOp::AxStates { set, clear })
-    }
-
-    /// 设置实时播报级别。
-    #[must_use]
-    pub fn ax_live(self, region: LiveRegion) -> Self {
-        self.push(ModifierOp::AxLive(region))
-    }
-
-    /// 设置焦点顺序权重。
-    #[must_use]
-    pub fn focus_order(self, order: i16) -> Self {
-        self.push(ModifierOp::FocusOrder(order))
-    }
-
-    /// 设置是否可聚焦。
-    #[must_use]
-    pub fn focusable(self, focusable: bool) -> Self {
-        self.push(ModifierOp::Focusable(focusable))
-    }
-
-    /// 设置是否启用焦点陷阱。
-    #[must_use]
-    pub fn focus_trap(self, trap: bool) -> Self {
-        self.push(ModifierOp::FocusTrap(trap))
-    }
-
-    // ── 7. 环境覆盖构建器 ───────────────────────────────────────────────────
-    /// 追加子树环境覆盖。
-    #[must_use]
-    pub fn env(self, override_item: EnvOverride) -> Self {
-        self.push(ModifierOp::EnvOverride(override_item))
-    }
-
-    // ── 8. 自定义绘制逃生舱构建器 ───────────────────────────────────────────
-    /// 追加自定义绘制载荷。
-    #[must_use]
-    pub fn custom_paint(self, spec: CustomPaintSpec) -> Self {
-        self.push(ModifierOp::CustomPaint(spec))
     }
 }
 
@@ -1057,7 +930,7 @@ fn invalid_mod(reason: impl Into<String>) -> FormaError {
     }
 }
 
-fn require_non_neg_finite(value: f32, field: &str) -> Result<f32, FormaError> {
+pub(crate) fn require_non_neg_finite(value: f32, field: &str) -> Result<f32, FormaError> {
     if !value.is_finite() || value < 0.0 {
         return Err(invalid_mod(format!(
             "{field} must be finite and non-negative, got {value}"
@@ -1066,7 +939,7 @@ fn require_non_neg_finite(value: f32, field: &str) -> Result<f32, FormaError> {
     Ok(value)
 }
 
-fn require_pos_finite(value: f32, field: &str) -> Result<f32, FormaError> {
+pub(crate) fn require_pos_finite(value: f32, field: &str) -> Result<f32, FormaError> {
     if !value.is_finite() || value <= 0.0 {
         return Err(invalid_mod(format!(
             "{field} must be finite and positive, got {value}"
@@ -1329,6 +1202,16 @@ pub fn fold_modifiers(
     min_hit_px: f32,
     reduced_motion: bool,
 ) -> Result<FoldedNode, FormaError> {
+    fold_modifier_ops(node, &modifier.ops, outer_radii, min_hit_px, reduced_motion)
+}
+
+pub(crate) fn fold_modifier_ops(
+    node: NodeId,
+    ops: &[ModifierOp],
+    outer_radii: [f32; 4],
+    min_hit_px: f32,
+    reduced_motion: bool,
+) -> Result<FoldedNode, FormaError> {
     for r in outer_radii {
         require_non_neg_finite(r, "outer_radii")?;
     }
@@ -1345,7 +1228,7 @@ pub fn fold_modifiers(
         active_radii: outer_radii,
     };
 
-    for op in &modifier.ops {
+    for op in ops {
         validate_op_recursive(op, 0)?;
         match op {
             ModifierOp::Width(s) => out.width = Some(*s),

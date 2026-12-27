@@ -102,79 +102,23 @@ impl OwnedPixelBuffer {
                     reason: "CVPixelBufferGetBaseAddress 返回空指针".to_owned(),
                 });
             }
-            let width_usize = usize::try_from(width).map_err(|_| FormaError::InvalidOperation {
-                reason: format!("iOS blit width 溢出({width})"),
-            })?;
             let height_usize =
                 usize::try_from(height).map_err(|_| FormaError::InvalidOperation {
                     reason: format!("iOS blit height 溢出({height})"),
                 })?;
-            let row_bytes =
-                width_usize
-                    .checked_mul(4)
-                    .ok_or_else(|| FormaError::InvalidOperation {
-                        reason: "iOS blit row_bytes 溢出".to_owned(),
-                    })?;
-            if stride_bytes < row_bytes {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!(
-                        "CVPixelBuffer stride_bytes({stride_bytes}) < row_bytes({row_bytes})"
-                    ),
-                });
-            }
-            if height_usize > buf_height {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!(
-                        "CVPixelBuffer height({buf_height}) < frame height({height_usize})"
-                    ),
-                });
-            }
-            let src_required = height_usize.checked_mul(row_bytes).ok_or_else(|| {
-                FormaError::InvalidOperation {
-                    reason: "iOS blit 源缓冲长度计算溢出".to_owned(),
-                }
-            })?;
-            if bgra.len() < src_required {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("iOS blit 源缓冲不足({} < {src_required})", bgra.len()),
-                });
-            }
-            let required = buf_height.checked_mul(stride_bytes).ok_or_else(|| {
-                FormaError::InvalidOperation {
-                    reason: "CVPixelBuffer 容量计算溢出".to_owned(),
-                }
-            })?;
-            if required > isize::MAX as usize {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("CVPixelBuffer 容量超出 isize::MAX({required})"),
-                });
-            }
-            for y in 0..height_usize {
-                let source_start =
-                    y.checked_mul(row_bytes)
-                        .ok_or_else(|| FormaError::InvalidOperation {
-                            reason: "iOS blit source_start 溢出".to_owned(),
-                        })?;
-                let source_end = source_start.checked_add(row_bytes).ok_or_else(|| {
-                    FormaError::InvalidOperation {
-                        reason: "iOS blit source_end 溢出".to_owned(),
-                    }
-                })?;
-                let dst_offset =
-                    y.checked_mul(stride_bytes)
-                        .ok_or_else(|| FormaError::InvalidOperation {
-                            reason: "iOS blit dst_offset 溢出".to_owned(),
-                        })?;
-                let _ = dst_offset.checked_add(row_bytes).ok_or_else(|| {
-                    FormaError::InvalidOperation {
-                        reason: "iOS blit dst_end 溢出".to_owned(),
-                    }
-                })?;
-                if source_end > bgra.len() {
-                    return Err(FormaError::InvalidOperation {
-                        reason: format!("iOS blit 源缓冲越界({} < {source_end})", bgra.len()),
-                    });
-                }
+            let span = crate::common::blit::checked_blit_span(
+                "CVPixelBuffer",
+                width,
+                height,
+                stride_bytes,
+                buf_height,
+                0,
+                height_usize,
+                bgra.len(),
+            )?;
+            for y in span.copy_y0..span.copy_y1 {
+                let (source_start, source_end, dst_offset) =
+                    span.row_offsets("iOS", y, bgra.len())?;
                 // SAFETY: 已校验目标非空、`stride_bytes >= row_bytes`、`height <= buf_height`
                 // 及源/目标偏移均无溢出且未越界。
                 unsafe {
@@ -182,7 +126,7 @@ impl OwnedPixelBuffer {
                     std::ptr::copy_nonoverlapping(
                         bgra[source_start..source_end].as_ptr(),
                         destination,
-                        row_bytes,
+                        span.row_bytes,
                     );
                 }
             }

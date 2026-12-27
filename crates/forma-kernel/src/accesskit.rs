@@ -299,85 +299,64 @@ pub struct TreeUpdate {
     pub focus: Option<NodeId>,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum WireVersion {
-    V1 = 1,
-    V2 = 2,
-    V3 = 3,
-}
-
 fn push_node(out: &mut Vec<u8>, node: NodeId) {
     out.extend_from_slice(&node.index.to_le_bytes());
     out.extend_from_slice(&node.generation.to_le_bytes());
 }
 
+/// Clamps `s` to at most `max_bytes` on a UTF-8 char boundary so wire lengths never wrap or split code points.
+fn clamp_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
 impl TreeUpdate {
-    /// 编码为确定性小端线格式(§5.2 桥接契约载荷;同输入恒同字节,
-    /// 无平台差异):v1 布局 = 版本字节 1 + changed 计数 u32 + 节点对
-    /// (index u32 + generation u32)* + removed 计数 u32 + 节点对* +
-    /// focus 存在字节 u8 + (存在时)节点对。
-    pub fn encode(&self) -> Vec<u8> {
-        self.encode_version(WireVersion::V1, None)
-    }
-
-    /// 编码为 v2 线格式(ADR-009;v1 的超集):v2 = 版本字节 2 +
-    /// 与 v1 同构的头部,但每个 changed 节点对后追加语义载荷——
-    /// role u8 + name len u16 + utf8 字节 + states u16 + intent u8。
-    /// 缺省载荷的节点会在写入计数字段前被过滤,保证头部与条目数恒一致。
-    pub fn encode_v2(&self, tree: &AccessibilityTree) -> Vec<u8> {
-        self.encode_version(WireVersion::V2, Some(tree))
-    }
-
-    /// 编码为 v3 线格式(ADR-010;v2 的超集):v3 = 版本字节 3 +
-    /// 与 v2 同构的头部与语义载荷,但每个 changed 载荷尾部追加几何
-    /// 尾块——存在字节 u8 + (存在时)x/y/width/height 4×f32(左上
-    /// 原点逻辑像素,§5.2 坐标约定)。缺省载荷的节点会在写入计数字段
-    /// 前被过滤,保证头部与条目数恒一致。
+    /// 编码为确定性小端 v3 线格式(ADR-010):版本字节 3 + changed 计数 u32 +
+    /// 每个 changed 节点对(index u32 + generation u32)及语义载荷(role u8 +
+    /// name len u16 + utf8 字节 + states u16 + intent u8 + 几何尾块:存在字节 u8 +
+    /// 可选 x/y/width/height 4×f32,左上原点逻辑像素) + removed 计数 u32 + 节点对* +
+    /// focus 存在字节 u8 + 可选节点对。
+    ///
+    /// 缺省载荷的节点会在写入计数字段前过滤,保证头部与条目数恒一致;
+    /// 超长名称按 UTF-8 字符边界截断至 `u16::MAX` 字节。
     pub fn encode_v3(&self, tree: &AccessibilityTree) -> Vec<u8> {
-        self.encode_version(WireVersion::V3, Some(tree))
-    }
-
-    fn encode_version(&self, version: WireVersion, tree: Option<&AccessibilityTree>) -> Vec<u8> {
         let mut out = Vec::new();
-        out.push(version as u8);
-        match (version, tree) {
-            (WireVersion::V1, _) | (_, None) => {
-                out.extend_from_slice(&(self.changed.len() as u32).to_le_bytes());
-                for &node in &self.changed {
-                    push_node(&mut out, node);
-                }
-            }
-            (WireVersion::V2 | WireVersion::V3, Some(ax)) => {
-                // Filter before writing the length header so count always matches payload entries.
-                let entries: Vec<(NodeId, &AxEntry)> = self
-                    .changed
-                    .iter()
-                    .filter_map(|&node| ax.entries.get(&node).map(|entry| (node, entry)))
-                    .collect();
-                out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-                for (node, entry) in entries {
-                    push_node(&mut out, node);
-                    out.push(entry.role as u8);
-                    let name = entry.name.as_bytes();
-                    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                    out.extend_from_slice(name);
-                    out.extend_from_slice(&entry.states.bits().to_le_bytes());
-                    out.push(entry.intent as u8);
-                    if version == WireVersion::V3 {
-                        match entry.rect {
-                            None => out.push(0),
-                            Some(rect) => {
-                                out.push(1);
-                                out.extend_from_slice(&rect.x.to_le_bytes());
-                                out.extend_from_slice(&rect.y.to_le_bytes());
-                                out.extend_from_slice(&rect.width.to_le_bytes());
-                                out.extend_from_slice(&rect.height.to_le_bytes());
-                            }
-                        }
-                    }
+        out.push(3);
+        // Reserve the changed count and patch it in place so the header matches emitted entries.
+        let count_offset = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut count = 0u32;
+        for &node in &self.changed {
+            let Some(entry) = tree.entries.get(&node) else {
+                continue;
+            };
+            count += 1;
+            push_node(&mut out, node);
+            out.push(entry.role as u8);
+            let name = clamp_utf8_bytes(&entry.name, usize::from(u16::MAX));
+            let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&entry.states.bits().to_le_bytes());
+            out.push(entry.intent as u8);
+            match entry.rect {
+                None => out.push(0),
+                Some(rect) => {
+                    out.push(1);
+                    out.extend_from_slice(&rect.x.to_le_bytes());
+                    out.extend_from_slice(&rect.y.to_le_bytes());
+                    out.extend_from_slice(&rect.width.to_le_bytes());
+                    out.extend_from_slice(&rect.height.to_le_bytes());
                 }
             }
         }
+        out[count_offset..count_offset + 4].copy_from_slice(&count.to_le_bytes());
         out.extend_from_slice(&(self.removed.len() as u32).to_le_bytes());
         for &node in &self.removed {
             push_node(&mut out, node);
@@ -642,43 +621,38 @@ impl AccessibilityTree {
             .map(|(node, entry)| (*node, entry.clone()))
     }
 
-    /// 按注册序回调全部条目的引用形态(仅供 crate 内的只读投影使用)。
-    ///
-    /// 回调返回 `false` 提前终止遍历;引用不得外逃到回调之外——
-    /// 公共面仍只提供 owned 的 [`Self::entries`](Flat Rust for Agents)。
     /// P7 布局矩形自动发布(E-M12u;ADR-010 §2 决策 1:几何 = 布局真相源单向镜像)。
-    /// 对每个已注册节点调用 `rect_of` 取布局矩形;与现有值逐字段相等则跳过,
-    /// 否则经 [`Self::update_rect`] 发布(即标 changed)。返回实际变更数。
-    /// 未知节点(闭包期间注销)按 `StaleNode` 短路并停止同步。
+    /// 对每个已注册节点调用 `rect_of` 取布局矩形;返回 `None` 或与现有值逐字段相等
+    /// 则跳过,否则原地写入并标 changed。返回实际变更数(保持 `Result` 签名兼容调用方)。
     pub fn sync_layout_rects(
         &mut self,
         mut rect_of: impl FnMut(NodeId) -> Option<crate::extension::Rect>,
     ) -> Result<usize, FormaError> {
         let mut changed = 0;
-        for node in self.entries.keys().copied().collect::<alloc::vec::Vec<_>>() {
+        // Iterate entries directly: `rect_of` cannot borrow or mutate `self`.
+        for (&node, entry) in &mut self.entries {
             let Some(rect) = rect_of(node) else {
                 continue;
             };
-            let same = self
-                .entries
-                .get(&node)
-                .and_then(|entry| entry.rect)
-                .is_some_and(|current| {
-                    current.x == rect.x
-                        && current.y == rect.y
-                        && current.width == rect.width
-                        && current.height == rect.height
-                });
+            let same = entry.rect.is_some_and(|current| {
+                current.x == rect.x
+                    && current.y == rect.y
+                    && current.width == rect.width
+                    && current.height == rect.height
+            });
             if same {
                 continue;
             }
-            self.update_rect(node, rect)?;
+            entry.rect = Some(rect);
+            self.changed.insert(node);
             changed += 1;
         }
         Ok(changed)
     }
 
-    /// Visit every registered accessibility entry in `NodeId` order; stop when `visit` returns `false`.
+    /// 按注册序(`NodeId` 全序)回调全部条目的引用形态,回调返回 `false` 时提前终止遍历。
+    ///
+    /// 引用不得外逃到回调之外——公共面仍只提供 owned 的 [`Self::entries`](Flat Rust for Agents)。
     pub fn each_entry(&self, mut visit: impl FnMut(NodeId, &AxEntry) -> bool) {
         for (node, entry) in &self.entries {
             if !visit(*node, entry) {
@@ -948,85 +922,31 @@ mod tests {
     }
 
     #[test]
-    fn encode_is_deterministic_and_roundtrips() {
+    fn encode_v3_clamps_long_names_on_utf8_char_boundary() {
         let mut tree = AccessibilityTree::default();
-        let a = nid(3, 7);
-        let b = nid(9, 2);
-        tree.register(a, Role::Button, "按钮").unwrap();
-        tree.register(b, Role::TextInput, "输入").unwrap();
-        tree.set_focus(Some(b)).unwrap();
-        let update = tree.take_tree_update().unwrap();
-        // 同输入恒同字节(确定性线格式)。
-        assert_eq!(update.encode(), update.encode());
-        // 测试本地按 v1 布局解码,验证载荷对称。
-        let bytes = update.encode();
-        assert_eq!(bytes[0], 1);
-        let mut i = 1usize;
-        let node_at = |i: &mut usize| {
-            let index = u32::from_le_bytes(bytes[*i..*i + 4].try_into().unwrap());
-            let generation = u32::from_le_bytes(bytes[*i + 4..*i + 8].try_into().unwrap());
-            *i += 8;
-            nid(u64::from(index), generation)
-        };
-        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        i += 4;
-        assert_eq!(changed_n, 2);
-        let mut seen = alloc::vec::Vec::new();
-        for _ in 0..changed_n {
-            seen.push(node_at(&mut i));
-        }
-        assert_eq!(seen, vec![a, b]);
-        let removed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        assert_eq!(removed_n, 0);
-        i += 4;
-        assert_eq!(bytes[i], 1);
-        i += 1;
-        assert_eq!(node_at(&mut i), b);
-        assert_eq!(i, bytes.len());
+        let node = nid(15, 1);
+        let max = usize::from(u16::MAX);
+        // 65534 ASCII bytes + 3-byte char "中" places the limit inside the multi-byte sequence.
+        let mut name = "a".repeat(max - 1);
+        name.push('中');
+        tree.register(node, Role::Button, name).unwrap();
+        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        assert_eq!(bytes[0], 3);
+        let name_len = usize::from(u16::from_le_bytes(bytes[14..16].try_into().unwrap()));
+        assert_eq!(name_len, max - 1);
+        let encoded_name = core::str::from_utf8(&bytes[16..16 + name_len]).unwrap();
+        assert_eq!(encoded_name.len(), max - 1);
+        assert!(encoded_name.bytes().all(|b| b == b'a'));
+        // Tail: states(2) + intent(1) + absent rect(1) + removed(4) + focus(1) = 9 bytes.
+        assert_eq!(16 + name_len + 9, bytes.len());
     }
 
     #[test]
-    fn encode_v2_embeds_role_name_states_intent_payload() {
-        let mut tree = AccessibilityTree::default();
-        let a = nid(4, 1);
-        tree.register(a, Role::Button, "保存").unwrap();
-        let update = tree.take_tree_update().unwrap();
-        let bytes = update.encode_v2(&tree);
-        assert_eq!(bytes[0], 2);
-        // changed 计数后紧跟节点对与载荷:role u8 + name len u16 + utf8
-        // + states u16 + intent u8。
-        let mut i = 1usize;
-        let changed_n = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
-        i += 4;
-        assert_eq!(changed_n, 1);
-        let index = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-        let generation = u32::from_le_bytes(bytes[i + 4..i + 8].try_into().unwrap());
-        assert_eq!(nid(u64::from(index), generation), a);
-        i += 8;
-        assert_eq!(bytes[i], Role::Button as u8);
-        i += 1;
-        let name_len = u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) as usize;
-        i += 2;
-        assert_eq!(&bytes[i..i + name_len], "保存".as_bytes());
-        i += name_len;
-        let states = u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap());
-        assert_eq!(states, 0);
-        i += 2;
-        assert_eq!(bytes[i], ActionIntent::default() as u8);
-        i += 1;
-        // removed 0 + focus 字节 0。
-        assert_eq!(u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()), 0);
-        i += 4;
-        assert_eq!(bytes[i], 0);
-        assert_eq!(i + 1, bytes.len());
-    }
-
-    #[test]
-    fn encode_v2_is_deterministic_for_same_input() {
+    fn encode_v3_is_deterministic_for_same_input() {
         let mut tree = AccessibilityTree::default();
         tree.register(nid(5, 1), Role::Checkbox, "勾选").unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert_eq!(update.encode_v2(&tree), update.encode_v2(&tree));
+        assert_eq!(update.encode_v3(&tree), update.encode_v3(&tree));
     }
 
     #[test]
@@ -1125,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v2_and_v3_keep_header_in_sync_when_payload_missing() {
+    fn encode_v3_keeps_header_in_sync_when_payload_missing() {
         let mut tree = AccessibilityTree::default();
         let present = nid(1, 0);
         let missing = nid(2, 0);
@@ -1135,16 +1055,10 @@ mod tests {
             removed: vec![],
             focus: None,
         };
-        let v2 = update.encode_v2(&tree);
-        assert_eq!(v2[0], 2);
-        assert_eq!(u32::from_le_bytes(v2[1..5].try_into().unwrap()), 1);
-        // 1(ver) + 4(count) + 8(node) + 1(role) + 2(len) + 2("ok") + 2(states) + 1(intent) + 4(rem) + 1(focus) = 26
-        assert_eq!(v2.len(), 26);
-
         let v3 = update.encode_v3(&tree);
         assert_eq!(v3[0], 3);
         assert_eq!(u32::from_le_bytes(v3[1..5].try_into().unwrap()), 1);
-        // v2 + 1(absent rect marker) = 27
+        // 1(ver) + 4(count) + 8(node) + 1(role) + 2(len) + 2("ok") + 2(states) + 1(intent) + 1(absent rect) + 4(rem) + 1(focus) = 27
         assert_eq!(v3.len(), 27);
     }
 

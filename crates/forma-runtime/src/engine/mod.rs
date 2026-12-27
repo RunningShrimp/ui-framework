@@ -1,0 +1,981 @@
+//! 帧循环总编门面(`FrameEngine`, SPEC-02-R2):聚合子系统并编排 P0–P7。
+//!
+//! 子模块划分:`paint`(场景录制与增量脏区)、`text`(文本/字形/视觉/树与无障碍命令)、
+//! `selection`(选择容器、焦点/浮层、命中/手势与滚动/动效)。
+
+mod paint;
+mod selection;
+mod text;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+use forma_kernel::{
+    AccessibilityTree, ActionIntent, BackendKind, CommandId, EventBus, EventType, FormaError,
+    FramePhase, FrameScheduler, FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP,
+    MAX_LAYOUT_PASSES, MotionPhysicsTable, NodeArena, NodeId, NodeTable, PassOutcome,
+    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, VirtualClock,
+    run_layout_passes,
+};
+use forma_layout::{
+    LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
+};
+use forma_text::{CacheStats, TextEngine};
+
+use crate::bridge::TextBridgeAdapter;
+use crate::geometry::GeometryIndex;
+use crate::input::{GestureOutcome, InputRouter};
+use crate::motion::{DEFAULT_PHYSICS, TransitionRuntime};
+use crate::render::NullBackend;
+use crate::scene::SceneGraph;
+use crate::state_store::NodeStateStore;
+use crate::telemetry::PhaseHistogram;
+use crate::text_edit::TextEditorService;
+use crate::visual::VisualThemeService;
+
+#[cfg(test)]
+use crate::input::GestureBinding;
+#[cfg(test)]
+use crate::paint::CustomPaint;
+#[cfg(test)]
+use forma_kernel::{
+    AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, ColorRole, EnvironmentSignal,
+    FocusKind, FocusRingSpec, PixelBuffer, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem,
+    Stroke,
+};
+#[cfg(test)]
+use forma_layout::Overflow;
+#[cfg(test)]
+use paint::{damage_between, with_alpha};
+
+/// 文本两遍测量最多额外重排轮数(§4.4:最终宽度下高度失配时收口一次)。
+const MAX_TEXT_SETTLE_ROUNDS: u32 = 1;
+
+/// 脏矩形上限:超过则退化为整视口重绘(避免宿主端逐项开销失控)。
+const MAX_DAMAGE_RECTS: usize = 32;
+
+/// 浮层类别(ADR-021:G3 Overlay Portal 栈)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum OverlayKind {
+    /// 阻断式模态对话框(默认伴随焦点陷阱)。
+    Modal,
+    /// 锚定气泡/下拉菜单。
+    Popover,
+    /// 侧滑或底部抽屉。
+    Sheet,
+    /// 悬停/聚焦说明气泡。
+    Tooltip,
+    /// 瞬态通知浮层。
+    Toast,
+}
+
+/// 顶层浮层栈条目(ADR-021:G3 Overlay Portal 栈)。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub struct OverlayEntry {
+    /// 浮层根节点句柄。
+    pub node: NodeId,
+    /// 浮层语义类别。
+    pub kind: OverlayKind,
+    /// 可选锚点节点(供 `Popover`/`Tooltip` 避障定位)。
+    pub anchor: Option<NodeId>,
+    /// 点击浮层外部是否自动关闭并吞掉事件(禁穿透)。
+    pub dismiss_on_outside: bool,
+    /// 是否绘制全屏半透明遮罩隔离层。
+    pub modal_scrim: bool,
+}
+
+/// M-8:单帧布局遍数复合硬上限 = 文本收口追加轮 × 单轮上限。
+#[must_use]
+pub const fn composite_layout_cap() -> u32 {
+    (MAX_TEXT_SETTLE_ROUNDS + 1) * MAX_LAYOUT_PASSES
+}
+
+/// 引擎级输入(详设 §8/E-M2):组合根每帧投递,P0 相位内派发。
+#[derive(Debug, Clone, Copy)]
+pub struct EngineInput {
+    /// 事件类型(内核 `EventType` 八变体)。
+    pub event_type: EventType,
+    /// 输入来源(审批盾按 Human/Agent 分流,EI-07)。
+    pub source: InputSource,
+    /// 视口坐标(布局单位 px;指针类事件经 `GeometryIndex` 逆序命中)。
+    pub at: Point<f32>,
+    /// Wheel 垂直增量(px,其他事件忽略;ADR-007 滚动步进)。
+    pub delta: f32,
+    /// 键盘键位(KeyDown/KeyUp 有效;其余 `None`)。
+    pub key: Option<Key>,
+    /// Shift 按住(Tab 反向遍历/文本扩展选区;其余事件忽略)。
+    pub shift: bool,
+}
+
+/// 单帧执行报告(详设 §6)。
+#[derive(Debug, Clone)]
+pub struct TickReport {
+    /// 引擎自增帧号(从 0 起)。
+    pub frame: u64,
+    /// P3 实际布局轮数(含首轮)。
+    pub layout_passes: u32,
+    /// P7 `@eN` 快照文本(按需惰性构建;常规 `tick` 留空,避免稳态 YAML 开销)。
+    pub compact_rendered: String,
+    /// P7 增量 Diff 文本(按需惰性构建;常规 `tick` 为 `None`)。
+    pub compact_diff: Option<String>,
+    /// 本帧场景项数(R-M3 帧间增量重绘遥测)。
+    pub scene_items: u32,
+    /// 相对上一帧变化的场景项数。
+    pub scene_changed: u32,
+    /// 本帧脏矩形(设备像素,R-M4)。
+    pub damage: Vec<Rect>,
+    /// 本帧被 EI-07 拦截的默认键盘激活次数。
+    pub blocked_actions: u32,
+    /// M-9a:帧末从响应式图汇流的诊断错误数。
+    pub reactive_errors: usize,
+    /// 本帧汇流的响应式错误详情(SPEC-02-R2.4:不丢弃错误语义)。
+    pub reactive_error_details: Vec<FormaError>,
+    /// M-10:本帧是否复用上一帧场景(P5 干净帧跳过全树录制、字形刷新与场景克隆)。
+    pub scene_reused: bool,
+}
+
+/// 引擎内部全部表的条目数快照(用于原子卸载基线验收 `SPEC-02-AC1`)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableCounts {
+    /// `styles` 样式表条目数。
+    pub styles: usize,
+    /// `leaf_texts` 文本载荷表条目数。
+    pub leaf_texts: usize,
+    /// `action_intents` 动作意图表条目数。
+    pub action_intents: usize,
+    /// `colors` 字面背景色表条目数。
+    pub colors: usize,
+    /// `color_roles` 颜色角色表条目数。
+    pub color_roles: usize,
+    /// `surface_roles` 表面角色表条目数。
+    pub surface_roles: usize,
+    /// `surface_materials` 表面材质表条目数。
+    pub surface_materials: usize,
+    /// `scroll` 滚动偏移表条目数。
+    pub scroll: usize,
+    /// `scroll_inertia` 滚动惯性表条目数。
+    pub scroll_inertia: usize,
+    /// `fades` 入场过渡表条目数。
+    pub fades: usize,
+    /// `caret` 光标请求表条目数。
+    pub caret: usize,
+    /// `selection` 选区表条目数。
+    pub selection: usize,
+    /// `text_edit_anchor` 文本编辑锚点表条目数。
+    pub text_edit_anchor: usize,
+    /// `text_history` 撤销历史表条目数。
+    pub text_history: usize,
+    /// `text_redo` 重做栈表条目数。
+    pub text_redo: usize,
+    /// `last_edit` 连续编辑合并锚点表条目数。
+    pub last_edit: usize,
+    /// `composition` 输入法组合态表条目数。
+    pub composition: usize,
+    /// `selection_rects` 选区矩形缓存条目数。
+    pub selection_rects: usize,
+    /// `caret_rects` 光标矩形缓存条目数。
+    pub caret_rects: usize,
+    /// `glyphs` 字形轮廓缓存条目数。
+    pub glyphs: usize,
+    /// `glyph_keys` 节点级字形轮廓缓存键条目数。
+    pub glyph_keys: usize,
+    /// `corner_radii` 圆角表条目数。
+    pub corner_radii: usize,
+    /// `borders` 描边表条目数。
+    pub borders: usize,
+    /// `border_roles` 描边语义颜色角色绑定表条目数。
+    pub border_roles: usize,
+    /// `shadows` 盒阴影表条目数。
+    pub shadows: usize,
+    /// `custom_paint` 自定义绘制表条目数。
+    pub custom_paint: usize,
+    /// `glyph_colors` 富文本字形前景色表条目数。
+    pub glyph_colors: usize,
+    /// `text_backgrounds` 富文本背景高亮表条目数。
+    pub text_backgrounds: usize,
+    /// `text_underlines` 富文本下划线表条目数。
+    pub text_underlines: usize,
+    /// `state_store` 类型化节点状态总条目数。
+    pub state_store_entries: usize,
+    /// `cache.final_layout` 条目数。
+    pub cache_final: usize,
+    /// `cache.unrounded` 条目数。
+    pub cache_unrounded: usize,
+    /// `cache.measure` 条目数。
+    pub cache_measure: usize,
+    /// `ax` 无障碍注册条目数。
+    pub ax: usize,
+    /// `geometry` 几何索引条目数。
+    pub geometry: usize,
+    /// 审批盾保护节点数。
+    pub protected_nodes: usize,
+}
+
+/// 观测时钟:回纳秒(AX-M18 详设 §2.1;与仿真时钟 [`VirtualClock`] 无关)。
+pub type TelemetryClock = fn() -> u64;
+
+pub(crate) fn monotonic_now_ns() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+/// 结构性内存水位(AX-M18 详设 §2.5;不是进程常驻内存)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryWatermark {
+    /// 像素缓冲字节数(视口宽 × 高 × 4,RGBA8)。
+    pub pixel_buffer_bytes: u64,
+    /// 保留的上一帧场景项字节数。
+    pub retained_scene_bytes: u64,
+    /// 当前后端类别。
+    pub backend: BackendKind,
+}
+
+/// 帧循环总编(详设 §2 + SPEC-02-R2.1):零 `pub` 内部字段聚合根门面。
+pub struct FrameEngine {
+    scene: SceneGraph,
+    geometry: GeometryIndex,
+    cache: LayoutCacheTable,
+    text: TextEngine,
+    editor: TextEditorService,
+    visual: VisualThemeService,
+    motion: TransitionRuntime,
+    motion_physics: MotionPhysicsTable,
+    state_store: NodeStateStore,
+    input: InputRouter,
+    pending_gesture_outcomes: Vec<GestureOutcome>,
+    scheduler: FrameScheduler,
+    bus: EventBus,
+    ax: AccessibilityTree,
+    backend: Box<dyn RenderBackend>,
+    viewport: Size<f32>,
+    clock: VirtualClock,
+    blocked_actions: u32,
+    frame: u64,
+    last_report: Option<TickReport>,
+    last_frame_stats: Option<FrameStats>,
+    last_reactive_errors: Vec<FormaError>,
+    last_scene: Option<Arc<RecordedSceneFrame>>,
+    last_layout_root: Option<NodeId>,
+    last_geometry_root: Option<NodeId>,
+    last_scene_root: Option<NodeId>,
+    last_scene_viewport: Size<f32>,
+    has_valid_scene: bool,
+    protected_nodes: NodeTable<()>,
+    focus_trap_stack: Vec<(NodeId, Option<NodeId>)>,
+    overlay_stack: Vec<OverlayEntry>,
+    trapped_overlay_nodes: NodeTable<()>,
+    command_handlers: NodeTable<Vec<CommandId>>,
+    telemetry: PhaseHistogram,
+    telemetry_clock: TelemetryClock,
+}
+
+impl FrameEngine {
+    /// 构造:各子系统零值初始化,后端默认占位。
+    #[must_use]
+    pub fn new(viewport: Size<f32>) -> Self {
+        let mut text = TextEngine::new();
+        text.register_embedded_noto_sans();
+        Self {
+            scene: SceneGraph::new(),
+            geometry: GeometryIndex::default(),
+            cache: LayoutCacheTable::new(),
+            text,
+            editor: TextEditorService::new(),
+            visual: VisualThemeService::new(),
+            motion: TransitionRuntime::new(),
+            motion_physics: DEFAULT_PHYSICS,
+            state_store: NodeStateStore::new(),
+            input: InputRouter::new(),
+            pending_gesture_outcomes: Vec::new(),
+            scheduler: FrameScheduler::new(),
+            bus: EventBus::new(),
+            ax: AccessibilityTree::default(),
+            backend: Box::new(NullBackend::default()),
+            viewport,
+            clock: VirtualClock::new(0),
+            blocked_actions: 0,
+            frame: 0,
+            last_report: None,
+            last_frame_stats: None,
+            last_reactive_errors: Vec::new(),
+            last_scene: None,
+            last_layout_root: None,
+            last_geometry_root: None,
+            last_scene_root: None,
+            last_scene_viewport: viewport,
+            has_valid_scene: false,
+            protected_nodes: NodeTable::new(),
+            focus_trap_stack: Vec::new(),
+            overlay_stack: Vec::new(),
+            trapped_overlay_nodes: NodeTable::new(),
+            command_handlers: NodeTable::new(),
+            telemetry: PhaseHistogram::default(),
+            telemetry_clock: monotonic_now_ns,
+        }
+    }
+
+    /// 只读访问保留树。
+    #[must_use]
+    pub fn tree(&self) -> &NodeArena {
+        &self.scene.tree
+    }
+    /// 只读访问布局样式表。
+    #[must_use]
+    pub fn styles(&self) -> &StyleTable {
+        &self.scene.styles
+    }
+    /// 查询单节点布局样式的 owned 副本。
+    #[must_use]
+    pub fn style(&self, node: NodeId) -> Option<Style> {
+        self.scene.styles.get(node).cloned()
+    }
+    /// 只读访问布局缓存表。
+    #[must_use]
+    pub fn cache(&self) -> &LayoutCacheTable {
+        &self.cache
+    }
+    /// 只读访问语义树。
+    #[must_use]
+    pub fn ax(&self) -> &AccessibilityTree {
+        &self.ax
+    }
+    /// 只读访问渲染后端。
+    #[must_use]
+    pub fn backend(&self) -> &dyn RenderBackend {
+        self.backend.as_ref()
+    }
+    /// 当前渲染后端类别。
+    #[must_use]
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend.backend_kind()
+    }
+    /// 当前视口尺寸(布局单位 px)。
+    #[must_use]
+    pub fn viewport(&self) -> Size<f32> {
+        self.viewport
+    }
+    /// 只读访问虚拟时钟(`Rc<Cell<u64>>`,支持推进)。
+    #[must_use]
+    pub fn clock(&self) -> &VirtualClock {
+        &self.clock
+    }
+    /// 当前焦点节点。
+    #[must_use]
+    pub fn focus(&self) -> Option<NodeId> {
+        self.ax.focus()
+    }
+    /// 只读访问类型化节点状态存储。
+    #[must_use]
+    pub fn state_store(&self) -> &NodeStateStore {
+        &self.state_store
+    }
+    /// 可变访问类型化节点状态存储。
+    pub fn state_store_mut(&mut self) -> &mut NodeStateStore {
+        &mut self.state_store
+    }
+    /// 当前节点滚动偏移(垂直 px)。
+    #[must_use]
+    pub fn scroll_offset(&self, node: NodeId) -> f32 {
+        self.motion.scroll.get(node).copied().unwrap_or(0.0)
+    }
+    /// 查询节点字面背景色。
+    #[must_use]
+    pub fn color(&self, node: NodeId) -> Option<[u8; 4]> {
+        self.visual.colors.get(node).copied()
+    }
+    /// 查询节点动作意图。
+    #[must_use]
+    pub fn action_intent(&self, node: NodeId) -> Option<ActionIntent> {
+        self.scene.action_intents.get(node).copied()
+    }
+    /// 查询全部非默认动作意图的 `(NodeId, ActionIntent)` 列表(无借用生命周期)。
+    #[must_use]
+    pub fn action_intent_entries(&self) -> Vec<(NodeId, ActionIntent)> {
+        let mut out = Vec::with_capacity(self.scene.action_intents.len());
+        self.scene
+            .action_intents
+            .for_each(|node, &intent| out.push((node, intent)));
+        out
+    }
+    /// 查询节点叶子文本载荷。
+    #[must_use]
+    pub fn leaf_text(&self, node: NodeId) -> Option<&LeafText> {
+        self.scene.leaf_texts.get(node)
+    }
+    /// 只读访问叶子文本载荷表。
+    #[must_use]
+    pub fn leaf_texts(&self) -> &NodeTable<LeafText> {
+        &self.scene.leaf_texts
+    }
+    /// 查询全部已绑定表面角色的 `(NodeId, SurfaceRole)` 列表(无借用生命周期)。
+    #[must_use]
+    pub fn surface_role_entries(&self) -> Vec<(NodeId, SurfaceRole)> {
+        let mut out = Vec::with_capacity(self.visual.surface_roles.len());
+        self.visual
+            .surface_roles
+            .for_each(|node, &role| out.push((node, role)));
+        out
+    }
+    /// 查询节点解析材质。
+    #[must_use]
+    pub fn surface_material(&self, node: NodeId) -> Option<forma_kernel::ResolvedMaterial> {
+        self.visual.surface_materials.get(node).copied()
+    }
+    /// 查询节点光标字节索引。
+    #[must_use]
+    pub fn caret(&self, node: NodeId) -> Option<usize> {
+        self.editor.caret.get(node).copied()
+    }
+    /// 查询节点文本选区字节区间。
+    #[must_use]
+    pub fn text_selection(&self, node: NodeId) -> Option<(usize, usize)> {
+        self.editor.selection.get(node).copied()
+    }
+    /// 查询节点文本编辑锚点字节索引。
+    #[must_use]
+    pub fn text_edit_anchor(&self, node: NodeId) -> Option<usize> {
+        self.editor.text_edit_anchor.get(node).copied()
+    }
+    /// 查询节点世界坐标光标矩形。
+    #[must_use]
+    pub fn caret_rect(&self, node: NodeId) -> Option<Rect> {
+        self.editor.caret_rects.get(node).copied()
+    }
+    /// 当前聚焦环默认色。
+    #[must_use]
+    pub fn focus_ring_color(&self) -> [u8; 4] {
+        self.visual.focus_ring_color
+    }
+    /// 当前选区高亮色。
+    #[must_use]
+    pub fn selection_color(&self) -> [u8; 4] {
+        self.visual.selection_color
+    }
+    /// 当前光标色。
+    #[must_use]
+    pub fn caret_color(&self) -> [u8; 4] {
+        self.visual.caret_color
+    }
+    /// 最近一次 `tick` 报告。
+    #[must_use]
+    pub fn last_report(&self) -> Option<&TickReport> {
+        self.last_report.as_ref()
+    }
+    /// 最近一次后端帧提交统计。
+    #[must_use]
+    pub fn last_frame_stats(&self) -> Option<&FrameStats> {
+        self.last_frame_stats.as_ref()
+    }
+    /// 最近一帧汇流的响应式错误详情(保留完整 `FormaError`)。
+    #[must_use]
+    pub fn last_reactive_errors(&self) -> &[FormaError] {
+        &self.last_reactive_errors
+    }
+    /// 文本测量缓存统计。
+    #[must_use]
+    pub fn text_cache_stats(&self) -> CacheStats {
+        self.text.cache_stats()
+    }
+    /// 检查当前相位是否允许树结构变更(P3 起至帧末禁增删节点)。
+    pub fn check_tree_mutation(&self) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()
+    }
+    /// 帧生命周期控制:检查是否允许进入新帧(供单元测试验证守卫)。
+    pub fn begin_frame_guard(&mut self) -> Result<FramePhase, FormaError> {
+        self.scheduler.begin_frame()
+    }
+    /// 推进相位机(供单元测试验证 P3 树变更守卫)。
+    pub fn advance_phase_guard(&mut self, phase: FramePhase) -> Result<FramePhase, FormaError> {
+        self.scheduler.advance_to(phase)
+    }
+    /// 结束当前帧守卫。
+    pub fn end_frame_guard(&mut self) -> Option<FramePhase> {
+        self.scheduler.end_frame()
+    }
+    /// 节点当前世界坐标包围盒(来自单一 `GeometryIndex`, SPEC-02-AC3)。
+    #[must_use]
+    pub fn world_rect(&self, node: NodeId) -> Option<Rect> {
+        self.geometry.get(node).map(|entry| entry.world_rect)
+    }
+    /// 节点当前世界坐标裁剪框(来自单一 `GeometryIndex`)。
+    #[must_use]
+    pub fn geometry_clip_rect(&self, node: NodeId) -> Option<Rect> {
+        self.geometry.get(node).and_then(|entry| entry.clip_rect)
+    }
+    /// 节点当前绘制序(来自单一 `GeometryIndex`, 后绘值更大)。
+    #[must_use]
+    pub fn paint_order(&self, node: NodeId) -> Option<u32> {
+        self.geometry.get(node).map(|entry| entry.paint_order)
+    }
+    /// 节点是否处于审批盾保护集合。
+    #[must_use]
+    pub fn is_protected(&self, node: NodeId) -> bool {
+        self.bus.is_protected(node)
+    }
+    /// 本帧被拦截的默认激活次数。
+    #[must_use]
+    pub fn blocked_actions(&self) -> u32 {
+        self.blocked_actions
+    }
+
+    /// 内部全部表条目数快照(`SPEC-02-AC1` 卸载基线验证)。
+    #[must_use]
+    pub fn table_counts(&self) -> TableCounts {
+        self.collect_table_counts()
+    }
+
+    /// 注入观测时钟。
+    pub fn set_telemetry_clock(&mut self, clock: TelemetryClock) {
+        self.telemetry_clock = clock;
+    }
+
+    /// 跨帧相位耗时直方图副本。
+    #[must_use]
+    pub fn telemetry(&self) -> PhaseHistogram {
+        self.telemetry.clone()
+    }
+
+    /// 驱动一帧:P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7。
+    pub fn tick(&mut self, graph: &ReactiveGraph, root: NodeId) -> Result<TickReport, FormaError> {
+        self.tick_with_inputs(graph, root, &[])
+    }
+
+    /// 带 P0 输入队列的 `tick`(逆绘制序命中、PointerDown→Up 捕获、单次命中 Wheel)。
+    pub fn tick_with_inputs(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+    ) -> Result<TickReport, FormaError> {
+        self.scheduler.begin_frame()?;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_frame(graph, root, inputs)
+        }));
+        graph.set_write_guard(None);
+        self.scheduler.end_frame();
+        match outcome {
+            Ok(result) => result,
+            Err(payload) => {
+                // `take_layout_dirty` runs before layout; restore full dirty state on unwind so the next tick recomputes cleanly.
+                self.scene.mark_structure_dirty();
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    /// 取消指定指针的捕获与手势竞技场跟踪;若任一状态被清除则返回 `true`。
+    pub fn cancel_pointer(&mut self, pointer_id: u32) -> bool {
+        let cleared_capture = self.input.captured_target.take().is_some();
+        let cleared_arena = self
+            .input
+            .arena
+            .captured_pointer_target(pointer_id)
+            .is_some();
+        self.input.arena.cancel_pointer(pointer_id);
+        cleared_capture || cleared_arena
+    }
+
+    /// 丢弃指针 0 捕获与手势跟踪状态。
+    fn clear_pointer_zero(&mut self) {
+        let _ = self.cancel_pointer(0);
+    }
+
+    /// P0 统一投递指针 0 事件到手势竞技场并追加待处理结果。
+    fn feed_p0_gesture(
+        &mut self,
+        event_type: EventType,
+        target: Option<NodeId>,
+        at: Point<f32>,
+        drag_threshold: f32,
+    ) -> bool {
+        let (outcomes, suppress) = self.input.arena.feed_pointer(
+            0,
+            event_type,
+            target,
+            at,
+            self.clock.now_ns(),
+            drag_threshold,
+            self.viewport.width,
+        );
+        self.pending_gesture_outcomes.extend(outcomes);
+        suppress
+    }
+
+    /// 处理单条 P0 输入;返回 `None` 表示事件被模态浮层/遮罩拦截吞掉。
+    fn route_p0_input(
+        &mut self,
+        root: NodeId,
+        input: &EngineInput,
+        drag_threshold: f32,
+    ) -> Result<Option<(Option<NodeId>, NodeId, bool)>, FormaError> {
+        match input.event_type {
+            EventType::PointerDown
+            | EventType::PointerUp
+            | EventType::PointerMove
+            | EventType::Click
+            | EventType::Wheel => {
+                let hit = self.hit_test_scrolled(root, input.at)?;
+                match input.event_type {
+                    EventType::PointerDown => {
+                        if let Some(top) = self.overlay_stack.last().copied()
+                            && (top.dismiss_on_outside || top.modal_scrim)
+                            && !hit.is_some_and(|h| self.is_node_within_subtree(h, top.node))
+                        {
+                            if top.dismiss_on_outside {
+                                let _ = self.pop_overlay();
+                            }
+                            self.clear_pointer_zero();
+                            return Ok(None);
+                        }
+                        if self.blocked_by_modal_scrim(hit) {
+                            self.clear_pointer_zero();
+                            return Ok(None);
+                        }
+                        self.input.captured_target = hit;
+                        let gesture_target = self.resolve_gesture_target(hit);
+                        self.feed_p0_gesture(
+                            EventType::PointerDown,
+                            gesture_target,
+                            input.at,
+                            drag_threshold,
+                        );
+                        Ok(Some((
+                            hit,
+                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                            false,
+                        )))
+                    }
+                    EventType::PointerMove => {
+                        if let Some(locked) = self.input.arena.captured_pointer_target(0) {
+                            if self.blocked_by_modal_scrim(Some(locked)) {
+                                self.clear_pointer_zero();
+                                return Ok(None);
+                            }
+                            self.feed_p0_gesture(
+                                EventType::PointerMove,
+                                Some(locked),
+                                input.at,
+                                drag_threshold,
+                            );
+                            Ok(Some((Some(locked), locked, false)))
+                        } else if self.blocked_by_modal_scrim(hit) {
+                            Ok(None)
+                        } else {
+                            Ok(Some((
+                                hit,
+                                hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                                false,
+                            )))
+                        }
+                    }
+                    EventType::PointerUp => {
+                        let locked = self.input.arena.captured_pointer_target(0);
+                        let locked_allowed =
+                            locked.is_some_and(|l| !self.blocked_by_modal_scrim(Some(l)));
+                        if !locked_allowed && self.blocked_by_modal_scrim(hit) {
+                            self.clear_pointer_zero();
+                            return Ok(None);
+                        }
+                        let was_dragging_before = self.input.arena.active_drag_delta().is_some();
+                        let up_target = locked.or_else(|| self.resolve_gesture_target(hit));
+                        let suppress = self.feed_p0_gesture(
+                            EventType::PointerUp,
+                            up_target,
+                            input.at,
+                            drag_threshold,
+                        );
+                        if was_dragging_before
+                            && let Some(drag_target) = locked
+                            && locked_allowed
+                        {
+                            let hit_out =
+                                (!self.blocked_by_modal_scrim(hit)).then_some(hit).flatten();
+                            Ok(Some((hit_out, drag_target, suppress)))
+                        } else if let Some(target) = hit {
+                            if self.blocked_by_modal_scrim(hit) {
+                                self.input.captured_target = None;
+                                return Ok(None);
+                            }
+                            Ok(Some((Some(target), target, suppress)))
+                        } else {
+                            self.input.captured_target = None;
+                            Ok(None)
+                        }
+                    }
+                    // Block Wheel and direct Click behind active modal scrim.
+                    EventType::Wheel | EventType::Click => {
+                        if self.blocked_by_modal_scrim(hit) {
+                            return Ok(None);
+                        }
+                        Ok(Some((
+                            hit,
+                            hit.unwrap_or_else(|| self.ax.focus().unwrap_or(root)),
+                            false,
+                        )))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            EventType::KeyDown => {
+                // 解析 Escape 真实目标以避免 run_frame 与 apply_key_action 双重派发 KeyDown。
+                let target = if input.key == Some(Key::Escape) {
+                    self.overlay_stack
+                        .last()
+                        .map(|e| e.node)
+                        .or_else(|| self.active_focus_trap())
+                        .or_else(|| self.ax.focus())
+                        .unwrap_or(root)
+                } else {
+                    self.ax.focus().unwrap_or(root)
+                };
+                Ok(Some((None, target, false)))
+            }
+            EventType::KeyUp | EventType::Input => {
+                Ok(Some((None, self.ax.focus().unwrap_or(root), false)))
+            }
+        }
+    }
+
+    fn run_frame(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+    ) -> Result<TickReport, FormaError> {
+        self.blocked_actions = 0;
+        let mut stamps = [0u64; 9];
+        stamps[0] = (self.telemetry_clock)();
+
+        // P0:输入派发(逆绘制序命中;活跃 modal_scrim 拦截后方指针事件)。
+        let drag_threshold = self.current_drag_threshold();
+        self.input
+            .arena
+            .set_viewport(self.viewport.width, self.viewport.height);
+        for input in inputs {
+            let Some((hit_target, dispatch_target, suppress_click)) =
+                self.route_p0_input(root, input, drag_threshold)?
+            else {
+                continue;
+            };
+            self.bus.dispatch(
+                &self.scene.tree,
+                input.event_type,
+                input.source,
+                dispatch_target,
+            )?;
+            if input.event_type == EventType::PointerUp {
+                let captured = self.input.captured_target.take();
+                if let Some(hit) = hit_target
+                    && captured == Some(hit)
+                    && !suppress_click
+                {
+                    self.bus
+                        .dispatch(&self.scene.tree, EventType::Click, input.source, hit)?;
+                }
+            }
+            if input.event_type == EventType::Wheel
+                && let Some(hit) = hit_target
+            {
+                self.scroll_from_hit(hit, input.delta, f32::EPSILON)?;
+            }
+            if input.event_type == EventType::KeyDown {
+                match input.key {
+                    Some(Key::Tab | Key::Enter | Key::Space | Key::Escape) => {
+                        self.apply_key_action(root, input)?;
+                    }
+                    Some(
+                        k @ (Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::Home
+                        | Key::End
+                        | Key::Backspace
+                        | Key::Delete),
+                    ) => {
+                        self.apply_text_key_to_focus(k, input.shift);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        stamps[1] = (self.telemetry_clock)();
+        self.scheduler.advance_to(FramePhase::ReactiveFlush)?;
+        if let Err(err) = graph.flush() {
+            let mut details = graph.drain_errors();
+            if !details.contains(&err) {
+                details.push(err.clone());
+            }
+            self.last_reactive_errors = details;
+            return Err(err);
+        }
+
+        stamps[2] = (self.telemetry_clock)();
+        self.scheduler.advance_to(FramePhase::TreeAdaptiveResolve)?;
+
+        stamps[3] = (self.telemetry_clock)();
+        self.scheduler.advance_to(FramePhase::LayoutTextCoPass)?;
+        graph.set_write_guard(Some(FramePhase::LayoutTextCoPass));
+        let (relayout, layout_passes) = self.run_layout_phase(root)?;
+        let geometry_rebuilt = self.scene.geometry_dirty || self.last_geometry_root != Some(root);
+        if geometry_rebuilt {
+            self.ensure_geometry(root);
+            self.scene.geometry_dirty = false;
+        }
+
+        stamps[4] = (self.telemetry_clock)();
+        self.scheduler
+            .advance_to(FramePhase::ErgonomicGeometryGuard)?;
+        stamps[5] = (self.telemetry_clock)();
+        self.scheduler
+            .advance_to(FramePhase::IncrementalPaintScene)?;
+        let resized = self.has_valid_scene && self.last_scene_viewport != self.viewport;
+        let scene_reused = self.frame > 0
+            && self.has_valid_scene
+            && !relayout
+            && !geometry_rebuilt
+            && !self.scene.paint_dirty
+            && !resized
+            && self.last_scene_root == Some(root);
+        let (scene_items, scene_changed_count, damage, frame_stats) =
+            self.run_paint_and_submit(root, scene_reused, resized, &mut stamps[6])?;
+        self.last_frame_stats = frame_stats;
+
+        stamps[7] = (self.telemetry_clock)();
+        self.scheduler
+            .advance_to(FramePhase::SemanticSyncTelemetry)?;
+        let mut intents_snapshot = BTreeMap::new();
+        self.scene.action_intents.for_each(|node, &intent| {
+            intents_snapshot.insert(node, intent);
+        });
+        self.ax.sync_action_intents(&intents_snapshot);
+        {
+            let geometry = &self.geometry;
+            self.ax.sync_layout_rects(|node| {
+                geometry.get(node).map(|entry| Rect {
+                    x: entry.world_rect.x.round(),
+                    y: entry.world_rect.y.round(),
+                    width: entry.world_rect.width.round(),
+                    height: entry.world_rect.height.round(),
+                })
+            })?;
+        }
+
+        let reactive_error_details = graph.drain_errors();
+        let reactive_errors = reactive_error_details.len();
+        self.last_reactive_errors = reactive_error_details.clone();
+        stamps[8] = (self.telemetry_clock)();
+        let mut phase_ns = [0u64; 8];
+        for (slot, pair) in phase_ns.iter_mut().zip(stamps.windows(2)) {
+            *slot = pair[1].saturating_sub(pair[0]);
+        }
+        self.telemetry.record_frame(phase_ns);
+        let frame = self.frame;
+        self.frame += 1;
+        let report = TickReport {
+            frame,
+            layout_passes,
+            compact_rendered: String::new(),
+            compact_diff: None,
+            scene_items,
+            scene_changed: scene_changed_count,
+            damage,
+            blocked_actions: self.blocked_actions,
+            reactive_errors,
+            reactive_error_details,
+            scene_reused,
+        };
+        self.last_report = Some(report.clone());
+        Ok(report)
+    }
+
+    fn run_layout_phase(&mut self, root: NodeId) -> Result<(bool, u32), FormaError> {
+        let (full_dirty, dirty_nodes) = self.scene.take_layout_dirty();
+        let root_changed = self.last_layout_root != Some(root);
+        let full_relayout = full_dirty || root_changed || self.cache.is_empty();
+        let relayout = full_relayout || !dirty_nodes.is_empty();
+        let mut layout_err: Option<FormaError> = None;
+        let mut layout_passes = 0u32;
+        let mut settle_round = 0u32;
+        if relayout {
+            let mut prev_sizes: NodeTable<(f32, f32)> = NodeTable::new();
+            if !full_relayout {
+                self.cache.for_each_final_layout(|id, layout| {
+                    prev_sizes.insert(id, (layout.size.width, layout.size.height));
+                });
+            }
+            let mut round_dirty: Option<Vec<NodeId>> = (!full_relayout).then_some(dirty_nodes);
+            loop {
+                layout_passes += run_layout_passes(|_round| {
+                    let mut bridge = TextBridgeAdapter::new(&mut self.text, &self.scene.leaf_texts)
+                        .with_text_scale(self.visual.adaptive_env.text_scale);
+                    if let Err(e) = run_layout_with_text(
+                        &self.scene.tree,
+                        root,
+                        self.viewport,
+                        &self.scene.styles,
+                        &mut self.cache,
+                        Some(&mut bridge),
+                        round_dirty.as_deref(),
+                    ) {
+                        layout_err = Some(e);
+                        return PassOutcome::Stable;
+                    }
+                    let mut max_delta = 0.0_f32;
+                    let mut next_sizes = NodeTable::new();
+                    let mut changed_nodes = Vec::new();
+                    self.cache.for_each_final_layout(|id, layout| {
+                        let sz = (layout.size.width, layout.size.height);
+                        if let Some(&(pw, ph)) = prev_sizes.get(id) {
+                            let d = (sz.0 - pw).abs().max((sz.1 - ph).abs());
+                            if d > LAYOUT_HYSTERESIS_DP {
+                                changed_nodes.push(id);
+                            }
+                            max_delta = max_delta.max(d);
+                        }
+                        next_sizes.insert(id, sz);
+                    });
+                    prev_sizes = next_sizes;
+                    if max_delta <= LAYOUT_HYSTERESIS_DP {
+                        PassOutcome::Stable
+                    } else {
+                        round_dirty = Some(changed_nodes);
+                        PassOutcome::Changed(max_delta)
+                    }
+                })?;
+                if layout_passes > composite_layout_cap() {
+                    return Err(FormaError::LayoutThrash {
+                        passes: layout_passes,
+                    });
+                }
+                if let Some(e) = layout_err.take() {
+                    return Err(e);
+                }
+                settle_round += 1;
+                if settle_round > MAX_TEXT_SETTLE_ROUNDS || !self.needs_text_resettle() {
+                    break;
+                }
+                self.cache.clear();
+                round_dirty = None;
+            }
+            self.last_layout_root = Some(root);
+            self.scene.geometry_dirty = true;
+            self.scene.paint_dirty = true;
+        }
+        Ok((relayout, layout_passes))
+    }
+}
+
+#[cfg(test)]
+#[path = "../engine_tests.rs"]
+mod tests;

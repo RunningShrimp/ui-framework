@@ -5,8 +5,7 @@
 //! - [`FbPixelLayout`] 与 [`FbdevGeometry`]:像素格式识别与行跨度校验;
 //! - [`FbdevSurface`]:`/dev/fb*` 或内存后备的 [`Surface`] + [`PresentTarget`],
 //!   支持整帧/局部脏矩形行拷贝与 [`FbdevSurface::present_rgba_strip`] 条带直写;
-//! - [`TouchAxisCalibration`] 与 [`EvdevDecoder`]:`evdev` 触摸/旋钮/按键 → [`PlatformEvent`];
-//! - [`DrmKmsCapability`]:诚实能力描述符(当前 DRM/KMS 恒为 `false`)。
+//! - [`TouchAxisCalibration`] 与 [`EvdevDecoder`]:`evdev` 触摸/旋钮/按键 → [`PlatformEvent`]。
 
 use forma_kernel::{FormaError, Key, PixelBuffer, Rect};
 use forma_layout::Size;
@@ -273,8 +272,11 @@ impl FbdevSurface {
                 reason: "fbdev 源帧缓冲字节不足".to_owned(),
             });
         }
-        let Some((x0, y0, x1, y1)) = clip_region(region, self.geometry.width, self.geometry.height)
-        else {
+        let Some((x0, y0, x1, y1)) = crate::common::blit::clamp_damage_rect(
+            region,
+            self.geometry.width,
+            self.geometry.height,
+        ) else {
             return Ok(());
         };
         let geom = self.geometry;
@@ -610,237 +612,6 @@ impl EvdevDecoder {
     }
 }
 
-/// 嵌入式 Linux 直驱显示后端能力描述符(诚实报告,不伪造未接入的 DRM/KMS)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DrmKmsCapability {
-    /// `/dev/fb*` 直驱后端是否可用。
-    pub fbdev_available: bool,
-    /// DRM/KMS 原子模式设置后端是否可用(当前未接入,恒为 `false`)。
-    pub drm_kms_available: bool,
-    /// 后端名称。
-    pub backend_name: &'static str,
-    /// 推荐像素格式。
-    pub preferred_format: FbPixelLayout,
-}
-
-impl DrmKmsCapability {
-    /// 构造仅反映 `fbdev` 可用性的能力描述符(`drm_kms_available` 恒为 `false`)。
-    #[must_use]
-    pub const fn fbdev_only(fbdev_available: bool, preferred_format: FbPixelLayout) -> Self {
-        Self {
-            fbdev_available,
-            drm_kms_available: false,
-            backend_name: if fbdev_available {
-                "fbdev"
-            } else {
-                "unavailable"
-            },
-            preferred_format,
-        }
-    }
-
-    /// 探测当前运行时环境的直驱显示后端可用性。
-    #[must_use]
-    pub fn probe() -> Self {
-        #[cfg(all(target_os = "linux", feature = "fbdev"))]
-        {
-            let exists = std::path::Path::new("/dev/fb0").exists();
-            Self::fbdev_only(exists, FbPixelLayout::Xrgb8888)
-        }
-        #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
-        {
-            Self::fbdev_only(false, FbPixelLayout::Xrgb8888)
-        }
-    }
-}
-
-impl Default for DrmKmsCapability {
-    fn default() -> Self {
-        Self::fbdev_only(false, FbPixelLayout::Xrgb8888)
-    }
-}
-
-/// DRM/KMS 显示模式描述(分辨率、毫赫兹刷新率与像素布局)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DrmMode {
-    /// 水平像素数。
-    pub width: u32,
-    /// 垂直像素数。
-    pub height: u32,
-    /// 刷新率(mHz,例如 60000 表示 60Hz)。
-    pub refresh_mhz: u32,
-    /// 目标像素布局。
-    pub format: FbPixelLayout,
-}
-
-/// 待提交至内核 DRM/KMS 原子接口的事务描述。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DrmAtomicCommit {
-    /// 绑定的帧缓冲对象 ID。
-    pub fb_id: u32,
-    /// 目标显示模式。
-    pub mode: DrmMode,
-    /// 局部脏矩形提示(`None` 表示全屏)。
-    pub damage: Option<Rect>,
-    /// 是否允许变更 CRTC 模式(modeset)。
-    pub allow_modeset: bool,
-}
-
-/// DRM/KMS 双缓冲翻页状态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PageFlipState {
-    /// 空闲,可发起下一帧原子提交。
-    Idle,
-    /// 正在等待内核 VBlank 完成事件。
-    Pending {
-        /// 递增翻页序号。
-        sequence: u64,
-        /// 本次提交的后备缓冲 ID。
-        fb_id: u32,
-    },
-}
-
-/// 纯安全 DRM/KMS 原子模式设置与双缓冲翻页状态机(零 `unsafe`,跨平台可测)。
-#[derive(Clone, Debug)]
-pub struct DrmKmsPipeline {
-    mode: DrmMode,
-    front_fb: u32,
-    back_fb: u32,
-    state: PageFlipState,
-    next_sequence: u64,
-    vblank_count: u64,
-}
-
-impl DrmKmsPipeline {
-    /// 创建双缓冲 DRM/KMS 管线(拒绝 0 分辨率或相同 front/back FB)。
-    ///
-    /// # Errors
-    /// 参数非法时返回 [`FormaError::InvalidOperation`]。
-    pub fn new(mode: DrmMode, fb0: u32, fb1: u32) -> Result<Self, FormaError> {
-        if mode.width == 0 || mode.height == 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: "DRM 模式分辨率必须大于 0".to_owned(),
-            });
-        }
-        if fb0 == fb1 {
-            return Err(FormaError::InvalidOperation {
-                reason: "DRM 双缓冲 front/back 帧缓冲 ID 必须不同".to_owned(),
-            });
-        }
-        Ok(Self {
-            mode,
-            front_fb: fb0,
-            back_fb: fb1,
-            state: PageFlipState::Idle,
-            next_sequence: 1,
-            vblank_count: 0,
-        })
-    }
-
-    /// 发起一次原子翻页提交(仅 `Idle` 状态允许)。
-    ///
-    /// # Errors
-    /// 已有未完成翻页时返回 [`FormaError::InvalidOperation`]。
-    pub fn begin_atomic_flip(
-        &mut self,
-        damage: Option<Rect>,
-    ) -> Result<DrmAtomicCommit, FormaError> {
-        if !matches!(self.state, PageFlipState::Idle) {
-            return Err(FormaError::InvalidOperation {
-                reason: "DRM 翻页仍在进行中,拒绝重叠原子提交".to_owned(),
-            });
-        }
-        let seq = self.next_sequence;
-        self.next_sequence += 1;
-        let fb_id = self.back_fb;
-        self.state = PageFlipState::Pending {
-            sequence: seq,
-            fb_id,
-        };
-        Ok(DrmAtomicCommit {
-            fb_id,
-            mode: self.mode,
-            damage,
-            allow_modeset: false,
-        })
-    }
-
-    /// 处理 VBlank 翻页完成事件,交换前/后缓冲并返回新前台 `fb_id`。
-    ///
-    /// # Errors
-    /// 无在途翻页或序号不匹配时返回 [`FormaError::InvalidOperation`]。
-    pub fn on_vblank_complete(&mut self, sequence: u64) -> Result<u32, FormaError> {
-        match self.state {
-            PageFlipState::Pending {
-                sequence: pending_seq,
-                ..
-            } if pending_seq == sequence => {
-                core::mem::swap(&mut self.front_fb, &mut self.back_fb);
-                self.state = PageFlipState::Idle;
-                self.vblank_count += 1;
-                Ok(self.front_fb)
-            }
-            _ => Err(FormaError::InvalidOperation {
-                reason: format!("DRM VBlank 序号 {sequence} 与当前翻页状态不匹配"),
-            }),
-        }
-    }
-
-    /// 切换显示模式并生成带 `allow_modeset: true` 的原子提交。
-    ///
-    /// # Errors
-    /// 尺寸为 0 或翻页在途时返回 [`FormaError::InvalidOperation`]。
-    pub fn set_mode(&mut self, mode: DrmMode) -> Result<DrmAtomicCommit, FormaError> {
-        if mode.width == 0 || mode.height == 0 {
-            return Err(FormaError::InvalidOperation {
-                reason: "DRM 模式分辨率必须大于 0".to_owned(),
-            });
-        }
-        if !matches!(self.state, PageFlipState::Idle) {
-            return Err(FormaError::InvalidOperation {
-                reason: "DRM 翻页未完成,无法切换显示模式".to_owned(),
-            });
-        }
-        self.mode = mode;
-        Ok(DrmAtomicCommit {
-            fb_id: self.front_fb,
-            mode,
-            damage: None,
-            allow_modeset: true,
-        })
-    }
-
-    /// 当前显示模式。
-    #[must_use]
-    pub const fn mode(&self) -> DrmMode {
-        self.mode
-    }
-
-    /// 当前扫描输出的前台缓冲 ID。
-    #[must_use]
-    pub const fn front_fb(&self) -> u32 {
-        self.front_fb
-    }
-
-    /// 当前可绘制的后台缓冲 ID。
-    #[must_use]
-    pub const fn back_fb(&self) -> u32 {
-        self.back_fb
-    }
-
-    /// 当前翻页状态。
-    #[must_use]
-    pub const fn state(&self) -> PageFlipState {
-        self.state
-    }
-
-    /// 累计已完成的 VBlank 次数。
-    #[must_use]
-    pub const fn vblank_count(&self) -> u64 {
-        self.vblank_count
-    }
-}
-
 fn validate_geometry(
     width: u32,
     height: u32,
@@ -868,29 +639,6 @@ fn validate_geometry(
         stride_bytes,
         layout,
     })
-}
-
-fn clip_region(
-    region: Option<Rect>,
-    max_w: u32,
-    max_h: u32,
-) -> Option<(usize, usize, usize, usize)> {
-    let mw = max_w as usize;
-    let mh = max_h as usize;
-    let Some(r) = region else {
-        return (mw > 0 && mh > 0).then_some((0, 0, mw, mh));
-    };
-    if !r.x.is_finite() || !r.y.is_finite() || !r.width.is_finite() || !r.height.is_finite() {
-        return None;
-    }
-    if r.width <= 0.0 || r.height <= 0.0 {
-        return None;
-    }
-    let x0 = (r.x.floor().max(0.0) as usize).min(mw);
-    let y0 = (r.y.floor().max(0.0) as usize).min(mh);
-    let x1 = ((r.x + r.width).ceil().max(0.0) as usize).min(mw);
-    let y1 = ((r.y + r.height).ceil().max(0.0) as usize).min(mh);
-    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,57 +972,5 @@ mod tests {
         assert_eq!(map_evdev_key(KEY_DELETE), Some(Key::Delete));
         assert_eq!(map_evdev_key(KEY_SPACE), Some(Key::Space));
         assert_eq!(dec.feed(EV_KEY, 999, 1), None);
-    }
-
-    #[test]
-    fn drm_kms_capability_reports_honest_defaults() {
-        let cap = DrmKmsCapability::default();
-        assert!(!cap.fbdev_available);
-        assert!(!cap.drm_kms_available);
-        assert_eq!(cap.backend_name, "unavailable");
-        assert_eq!(cap.preferred_format, FbPixelLayout::Xrgb8888);
-
-        let fb_cap = DrmKmsCapability::fbdev_only(true, FbPixelLayout::Rgb565);
-        assert!(fb_cap.fbdev_available);
-        assert!(!fb_cap.drm_kms_available);
-        assert_eq!(fb_cap.backend_name, "fbdev");
-        assert_eq!(fb_cap.preferred_format, FbPixelLayout::Rgb565);
-    }
-
-    #[test]
-    fn drm_kms_pipeline_enforces_double_buffer_flip_and_modeset() {
-        let mode = DrmMode {
-            width: 800,
-            height: 480,
-            refresh_mhz: 60_000,
-            format: FbPixelLayout::Xrgb8888,
-        };
-        assert!(DrmKmsPipeline::new(mode, 10, 10).is_err());
-        let mut pipe = DrmKmsPipeline::new(mode, 10, 11).unwrap();
-        assert_eq!(pipe.front_fb(), 10);
-        assert_eq!(pipe.back_fb(), 11);
-
-        let commit = pipe.begin_atomic_flip(None).unwrap();
-        assert_eq!(commit.fb_id, 11);
-        assert!(!commit.allow_modeset);
-        assert!(pipe.begin_atomic_flip(None).is_err());
-        assert!(pipe.on_vblank_complete(99).is_err());
-
-        let new_front = pipe.on_vblank_complete(1).unwrap();
-        assert_eq!(new_front, 11);
-        assert_eq!(pipe.front_fb(), 11);
-        assert_eq!(pipe.back_fb(), 10);
-        assert_eq!(pipe.vblank_count(), 1);
-        assert_eq!(pipe.state(), PageFlipState::Idle);
-
-        let hd = DrmMode {
-            width: 1280,
-            height: 720,
-            ..mode
-        };
-        let modeset = pipe.set_mode(hd).unwrap();
-        assert!(modeset.allow_modeset);
-        assert_eq!(modeset.fb_id, 11);
-        assert_eq!(pipe.mode(), hd);
     }
 }

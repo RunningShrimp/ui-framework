@@ -3,27 +3,16 @@
 //! 事件由宿主脚本化注入(缩放到 100%/200%、关闭请求等),`poll` 按注入顺序排空;
 //! 与真实壳层共享同一 [`Surface`] 契约,宿主代码无需分支。
 
-use std::collections::BTreeMap;
-
 use forma_kernel::FormaError;
 use forma_layout::Size;
 
-use crate::platform::PlatformCapabilities;
+use crate::platform::{BaseWindowTable, PlatformCapabilities, WindowEntry};
 use crate::surface::{ShellEvent, Surface, WindowId, WindowSpec};
-
-struct HeadlessWindow {
-    title: String,
-    scale_factor: f32,
-    size: Size<f32>,
-    focused: bool,
-    open: bool,
-}
 
 /// 无头表面实现(确定性、零 OS 依赖)。
 #[derive(Default)]
 pub struct HeadlessShell {
-    next_id: u64,
-    windows: BTreeMap<u64, HeadlessWindow>,
+    windows: BaseWindowTable<()>,
     queue: Vec<ShellEvent>,
     redraw_requests: Vec<WindowId>,
 }
@@ -52,9 +41,9 @@ impl HeadlessShell {
         self.windows.len()
     }
 
-    fn window_mut(&mut self, id: WindowId) -> Result<&mut HeadlessWindow, FormaError> {
+    fn window_mut(&mut self, id: WindowId) -> Result<&mut WindowEntry<()>, FormaError> {
         self.windows
-            .get_mut(&id.0)
+            .get_mut(id)
             .ok_or_else(|| invalid(format!("unknown window {:?}", id)))
     }
 }
@@ -64,17 +53,13 @@ impl Surface for HeadlessShell {
         if spec.width == 0 || spec.height == 0 {
             return Err(invalid("window size must be non-zero"));
         }
-        let id = WindowId(self.next_id);
-        self.next_id += 1;
-        self.windows.insert(
-            id.0,
-            HeadlessWindow {
-                title: spec.title.clone(),
-                scale_factor: spec.scale_factor,
-                size: spec.size(),
-                focused: true,
-                open: true,
-            },
+        let id = self.windows.insert(
+            (),
+            spec.title.clone(),
+            spec.width,
+            spec.height,
+            spec.scale_factor,
+            true,
         );
         self.queue.push(ShellEvent::Opened { id });
         Ok(id)
@@ -105,18 +90,15 @@ impl Surface for HeadlessShell {
     }
 
     fn size(&self, id: WindowId) -> Option<Size<f32>> {
-        self.windows.get(&id.0).map(|window| window.size)
+        self.windows.size(id)
     }
 
     fn scale_factor(&self, id: WindowId) -> Option<f32> {
-        self.windows.get(&id.0).map(|window| window.scale_factor)
+        self.windows.scale_factor(id)
     }
 
     fn is_open(&self, id: WindowId) -> bool {
-        self.windows
-            .get(&id.0)
-            .map(|window| window.open)
-            .unwrap_or(false)
+        self.windows.is_open(id)
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
@@ -141,8 +123,8 @@ mod tests {
         let mut shell = HeadlessShell::new();
         let first = shell.open(&WindowSpec::new("a", 480, 320)).unwrap();
         let second = shell.open(&WindowSpec::new("b", 800, 600)).unwrap();
-        assert_eq!(first, WindowId(0));
-        assert_eq!(second, WindowId(1));
+        assert_eq!(first, WindowId(1));
+        assert_eq!(second, WindowId(2));
         assert_eq!(shell.size(first).unwrap().width, 480.0);
         assert_eq!(shell.size(second).unwrap().height, 600.0);
         assert_eq!(shell.window_count(), 2);

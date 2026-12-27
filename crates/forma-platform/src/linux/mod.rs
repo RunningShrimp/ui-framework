@@ -37,94 +37,35 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(all(
 
 #[cfg(not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))))]
 mod stub {
-    use std::time::Duration;
-
     use forma_kernel::FormaError;
-    use forma_layout::Size;
-    use forma_runtime::{
-        PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
-        WindowId, WindowSpec, capability_denied,
-    };
+    use forma_runtime::capability_denied;
 
     use crate::OpaqueWindowHandle;
 
     const EXT: &str = "shell.linux";
     const REASON: &str = "Linux 后端需 target_os=linux 且启用 gtk feature";
 
-    /// 默认空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
-    #[derive(Debug, Default)]
-    pub struct LinuxSurface;
+    crate::common::stub::unsupported_surface! {
+        /// 默认空壳表面(与目标 OS 签名一致,调用返回 `CapabilityDenied`)。
+        pub struct LinuxSurface;
+        ext: EXT,
+        reason: REASON,
+        impl_body: {
+            /// 空壳构造。
+            #[must_use]
+            pub fn new() -> Self {
+                Self
+            }
 
-    impl LinuxSurface {
-        /// 空壳构造。
-        #[must_use]
-        pub fn new() -> Self {
-            Self
-        }
-
-        /// 空壳挂接窗口:返回 `CapabilityDenied`。
-        ///
-        /// # Errors
-        /// 恒返回 [`FormaError::CapabilityDenied`]。
-        pub fn attach_window(&mut self, _widget: OpaqueWindowHandle) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-    }
-
-    impl Surface for LinuxSurface {
-        fn open(&mut self, _spec: &WindowSpec) -> Result<WindowId, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn poll(&mut self) -> Vec<ShellEvent> {
-            Vec::new()
-        }
-
-        fn close(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn set_title(&mut self, _id: WindowId, _title: &str) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn request_redraw(&mut self, _id: WindowId) -> Result<(), FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-
-        fn size(&self, _id: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn scale_factor(&self, _id: WindowId) -> Option<f32> {
-            None
-        }
-
-        fn is_open(&self, _id: WindowId) -> bool {
-            false
-        }
-
-        fn capabilities(&self) -> PlatformCapabilities {
-            PlatformCapabilities::NONE
+            /// 空壳挂接窗口:返回 `CapabilityDenied`。
+            ///
+            /// # Errors
+            /// 恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn attach_window(&mut self, _widget: OpaqueWindowHandle) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
         }
     }
-
-    impl PresentTarget for LinuxSurface {
-        fn size(&self, _window: WindowId) -> Option<Size<f32>> {
-            None
-        }
-
-        fn present_frame(
-            &mut self,
-            _window: WindowId,
-            _frame: PresentFrame,
-        ) -> Result<PresentOutcome, FormaError> {
-            Err(capability_denied(EXT, REASON))
-        }
-    }
-
-    /// 轮询间隔(空壳保留常量以便调用方编译)。
-    pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 }
 
 #[cfg(test)]

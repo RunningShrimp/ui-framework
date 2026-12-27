@@ -5,13 +5,10 @@
 //! 这样 CI 与 Linux 交叉验证始终覆盖「事件 → 帧」的逻辑面,平台差异收敛到后端。
 //!
 //! # 组成
-//! - [`translate`]:平台事件 [`NativeEvent`] → 壳层事件/引擎输入(纯函数);
-//! - [`fake`]:脚本化事件源 [`FakeEventLoop`],在无窗口环境驱动同一条路径。
+//! - [`translate`]:平台事件 [`NativeEvent`] → 壳层事件/引擎输入(纯函数)。
 
 #![allow(clippy::module_name_repetitions)]
 
-pub mod fake;
 pub mod translate;
 
-pub use fake::{FakeEventLoop, ScriptReport, ScriptStep, run_script};
 pub use translate::{NativeEvent, NativeKey, event_id, input_event, shell_event, window_spec};

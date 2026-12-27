@@ -3,8 +3,6 @@
 //! 所有结构/样式/文本变更均经过本模块并精确置位 `DirtyFlags` 与布局/绘制脏标,
 //! 避免全表 FNV 指纹哈希。
 
-use std::collections::BTreeSet;
-
 use forma_kernel::{ActionIntent, DirtyFlags, FormaError, InsertPos, NodeArena, NodeId, NodeTable};
 use forma_layout::{LeafSpan, LeafText, Style, StyleTable};
 
@@ -22,7 +20,7 @@ pub(crate) struct SceneGraph {
     /// 需要全树重排(结构变更、视口/字体倍率变更、显式失效)。
     pub(crate) full_layout_dirty: bool,
     /// 需局部失效并向上传播至祖先链的布局脏节点。
-    pub(crate) dirty_layout_nodes: BTreeSet<NodeId>,
+    pub(crate) dirty_layout_nodes: NodeTable<()>,
     /// 需重绘场景(颜色/材质/焦点/文本/滚动/过渡等变化)。
     pub(crate) paint_dirty: bool,
     /// 需重建 `GeometryIndex` 与字形(布局/滚动/过渡变化)。
@@ -92,7 +90,7 @@ impl SceneGraph {
             self.styles.remove(*node);
             self.leaf_texts.remove(*node);
             self.action_intents.remove(*node);
-            self.dirty_layout_nodes.remove(node);
+            self.dirty_layout_nodes.remove(*node);
         }
         let _ = self.tree.remove_subtree(root)?;
         self.mark_structure_dirty();
@@ -188,7 +186,7 @@ impl SceneGraph {
 
     /// 标记单个节点的布局、几何与绘制失效(用于局部脏传播与 Taffy 缓存剪枝)。
     pub(crate) fn mark_layout_node_dirty(&mut self, node: NodeId) {
-        self.dirty_layout_nodes.insert(node);
+        self.dirty_layout_nodes.insert(node, ());
         self.geometry_dirty = true;
         self.paint_dirty = true;
         let _ = self.tree.propagate_dirty(node, DirtyFlags::LAYOUT);
@@ -218,9 +216,8 @@ impl SceneGraph {
         self.sync_tree_revision();
         let full = self.full_layout_dirty;
         self.full_layout_dirty = false;
-        let dirty: Vec<NodeId> = std::mem::take(&mut self.dirty_layout_nodes)
-            .into_iter()
-            .collect();
+        let dirty = self.dirty_layout_nodes.keys();
+        self.dirty_layout_nodes.clear();
         (full, dirty)
     }
 

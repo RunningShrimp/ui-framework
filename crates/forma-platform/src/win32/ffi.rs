@@ -450,13 +450,8 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
         .ok()
         .filter(|&v| v > 0)
         .ok_or_else(|| "帧尺寸非法".to_owned())?;
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "帧尺寸溢出".to_owned())?;
-    if bgra.len() < expected {
-        return Err("帧尺寸非法".to_owned());
-    }
+    let _ = crate::common::blit::checked_packed_rgba_frame("Win32", width, height, bgra.len())
+        .map_err(|err| err.to_string())?;
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

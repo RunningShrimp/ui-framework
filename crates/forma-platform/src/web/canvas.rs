@@ -13,8 +13,8 @@ use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 /// Web Canvas2D 呈现目标。
 ///
 /// 用法:`CanvasTarget::attach("view")?` 绑定页面中 `id="view"` 的画布,
-/// 由宿主按 `backing_size` 设置后备尺寸,再把 `ShellRuntime::present(id, &mut target)`
-/// 接到浏览器 `requestAnimationFrame` 循环。
+/// 由宿主按 `backing_size` 设置后备尺寸,再经 `UnifiedHostLoop` 的 `PresentTarget`
+/// 通路接入浏览器 `requestAnimationFrame` 循环。
 pub struct CanvasTarget {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,

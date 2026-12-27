@@ -1,0 +1,948 @@
+//! 文本/字形缓存、场景图与无障碍/事件总线/后端命令以及视觉主题门面。
+
+use forma_kernel::{
+    ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, ColorRole, DirtyFlags,
+    DispatchReport, EnvironmentSignal, EventPhase, EventType, FocusRingSpec, FormaError,
+    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer,
+    Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem, Stroke, SurfaceRole,
+    TreeUpdate, UiEvent,
+};
+use forma_layout::{LeafSpan, Size, Style};
+
+use super::FrameEngine;
+use crate::bridge::{text_spans_at_scale, text_style_at_scale};
+use crate::paint::CustomPaint;
+use crate::text_edit::{CachedSpanKey, GlyphCacheKey};
+use crate::visual::NodeTokenInfo;
+
+impl FrameEngine {
+    // -----------------------------------------------------------------------
+    // 场景图 / 树结构变更命令(自动维护 DirtyFlags 与原子卸载)
+    // -----------------------------------------------------------------------
+
+    /// 创建节点。
+    pub fn create_node(&mut self) -> NodeId {
+        self.scene.create_node()
+    }
+
+    /// 插入子节点。
+    pub fn insert_child(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        pos: InsertPos,
+    ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.scene.insert_child(parent, child, pos)
+    }
+
+    /// 摘除节点(保留节点本身与子树)。
+    pub fn detach_node(&mut self, id: NodeId) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.scene.detach(id)
+    }
+
+    /// 原子卸载整棵子树(含 `root`, `SPEC-02-AC1`)。
+    pub fn unmount_subtree(&mut self, root: NodeId) -> Result<usize, FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        let collected = self.scene.collect_subtree(root)?;
+        let count = collected.len();
+        let mut protected_removed = false;
+        let current_focus = self.ax.focus();
+        for &node in &collected {
+            self.visual.remove_node(node);
+            self.motion.remove_node(node);
+            self.editor.remove_node(node);
+            self.state_store.remove_all_for_node(node);
+            self.cache.remove_node(node);
+            self.geometry.remove_node(node);
+            self.command_handlers.remove(node);
+            let _ = self.ax.unregister(node);
+            self.bus.remove_node_listeners(node);
+            self.input.clear_if_captured(node);
+            if current_focus == Some(node) {
+                let _ = self.ax.set_focus(None);
+            }
+            if self.protected_nodes.remove(node).is_some() {
+                protected_removed = true;
+            }
+        }
+        if protected_removed {
+            self.bus.disarm_approval_shield();
+            if !self.protected_nodes.is_empty() {
+                self.bus.arm_approval_shield(self.protected_nodes.keys());
+            }
+        }
+        if self
+            .last_layout_root
+            .is_some_and(|r| collected.contains(&r))
+        {
+            self.last_layout_root = None;
+        }
+        if self
+            .last_geometry_root
+            .is_some_and(|r| collected.contains(&r))
+        {
+            self.last_geometry_root = None;
+        }
+        if self.last_scene_root.is_some_and(|r| collected.contains(&r)) {
+            self.last_scene_root = None;
+            self.has_valid_scene = false;
+            self.last_scene = None;
+        }
+        let top_trap_removed = self
+            .focus_trap_stack
+            .last()
+            .is_some_and(|(trap, _)| collected.contains(trap));
+        let focus_cleared_by_unmount = current_focus.is_some_and(|f| collected.contains(&f));
+        let mut restored_focus: Option<NodeId> = None;
+        if top_trap_removed {
+            // 连续卸载栈顶焦点陷阱时,取最外层被弹出陷阱保存的打开前焦点。
+            while let Some((trap, saved)) = self.focus_trap_stack.last().copied() {
+                if collected.contains(&trap) {
+                    self.focus_trap_stack.pop();
+                    restored_focus = saved;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.focus_trap_stack
+            .retain(|(trap, _)| !collected.contains(trap));
+        if top_trap_removed
+            && (focus_cleared_by_unmount || self.ax.focus().is_none())
+            && let Some(saved) = restored_focus
+            && !collected.contains(&saved)
+            && self.ax.is_registered(saved)
+        {
+            let _ = self.ax.set_focus(Some(saved));
+        }
+        self.overlay_stack
+            .retain(|entry| !collected.contains(&entry.node));
+        self.trapped_overlay_nodes
+            .retain(|node, _| !collected.contains(&node));
+        // 清理已卸载节点的积压手势结果,防止调用方拿到悬垂 NodeId。
+        self.pending_gesture_outcomes
+            .retain(|outcome| !collected.contains(&outcome.node()));
+        self.scene.remove_subtree_nodes(root, &collected)?;
+        Ok(count)
+    }
+
+    /// 显式标记节点脏位并同步引擎脏状态。
+    pub fn mark_node_dirty(&mut self, node: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
+        self.scene.tree.propagate_dirty(node, flags)?;
+        if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::TEXT) {
+            self.scene.mark_layout_node_dirty(node);
+        } else if flags.intersects(DirtyFlags::TRANSFORM_ONLY) {
+            self.scene.mark_geometry_dirty();
+        } else if flags.intersects(DirtyFlags::PAINT) {
+            self.scene.mark_paint_dirty();
+        }
+        Ok(())
+    }
+
+    /// 设置节点布局样式并精确置位脏标。
+    pub fn set_style(&mut self, node: NodeId, style: Style) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.scene.set_style(node, style)
+    }
+
+    /// 原地修改节点布局样式并精确置位脏标。
+    pub fn set_style_mut(
+        &mut self,
+        node: NodeId,
+        mutate: impl FnOnce(&mut Style),
+    ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.scene.set_style_mut(node, mutate)
+    }
+
+    /// 移除节点布局样式。
+    pub fn remove_style(&mut self, node: NodeId) {
+        if self.scene.styles.remove(node).is_some() {
+            self.scene.mark_layout_node_dirty(node);
+        }
+    }
+
+    /// 清空布局缓存表并标记全树重排。
+    pub fn clear_layout_cache(&mut self) {
+        self.cache.clear();
+        self.scene.mark_structure_dirty();
+    }
+
+    /// 显式标记布局输入失效(全树重排)。
+    pub fn invalidate_layout(&mut self) {
+        self.scene.mark_structure_dirty();
+    }
+
+    /// 设置或清除节点动作意图。
+    pub fn set_action_intent(
+        &mut self,
+        node: NodeId,
+        intent: Option<ActionIntent>,
+    ) -> Result<(), FormaError> {
+        self.scene.set_action_intent(node, intent)
+    }
+
+    // -----------------------------------------------------------------------
+    // 无障碍 / 事件总线 / 后端命令
+    // -----------------------------------------------------------------------
+
+    /// 注册无障碍节点并标记绘制脏(交互角色影响焦点环/命中)。
+    pub fn register_ax(
+        &mut self,
+        node: NodeId,
+        role: Role,
+        name: impl Into<String>,
+    ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.ax.register(node, role, name)?;
+        self.scene.mark_paint_dirty();
+        Ok(())
+    }
+
+    /// 取消无障碍注册。
+    pub fn unregister_ax(&mut self, node: NodeId) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.ax.unregister(node)?;
+        self.scene.mark_paint_dirty();
+        Ok(())
+    }
+
+    /// 更新节点无障碍名称。
+    pub fn set_ax_name(&mut self, node: NodeId, name: impl Into<String>) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.ax.update_name(node, name)
+    }
+
+    /// 更新节点无障碍状态位。
+    pub fn set_ax_states(&mut self, node: NodeId, states: AxStates) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.ax.update_states(node, states)
+    }
+
+    /// 设置或清除节点间的语义关系(`target == None` 表示解除关系)。
+    pub fn set_ax_relation(
+        &mut self,
+        node: NodeId,
+        rel: AxRelation,
+        target: Option<NodeId>,
+    ) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        self.ax.set_relation(node, rel, target)
+    }
+
+    /// 读取指定节点的语义关系目标。
+    #[must_use]
+    pub fn ax_relation(&self, node: NodeId, rel: AxRelation) -> Option<NodeId> {
+        self.ax.relation(node, rel)
+    }
+
+    /// 更新节点无障碍布局矩形。
+    pub fn update_ax_rect(&mut self, node: NodeId, rect: Rect) -> Result<(), FormaError> {
+        self.ax.update_rect(node, rect)
+    }
+
+    /// 设置焦点并标记绘制脏(焦点环变化)。
+    pub fn set_focus(&mut self, node: Option<NodeId>) -> Result<(), FormaError> {
+        let changed = self.ax.focus() != node;
+        self.ax.set_focus(node)?;
+        if changed {
+            self.scene.mark_paint_dirty();
+        }
+        Ok(())
+    }
+
+    /// 取出增量无障碍树更新(AccessKit v3)。
+    pub fn take_ax_tree_update(&mut self) -> Option<TreeUpdate> {
+        self.ax.take_tree_update()
+    }
+
+    /// 取出增量无障碍树更新并按 AccessKit v3 线格式编码。
+    pub fn take_encoded_ax_update_v3(&mut self) -> Option<Vec<u8>> {
+        let update = self.ax.take_tree_update()?;
+        Some(update.encode_v3(&self.ax))
+    }
+
+    /// 注册事件监听器。
+    pub fn add_listener(
+        &mut self,
+        node: NodeId,
+        event_type: EventType,
+        phase: EventPhase,
+        handler: impl Fn(&mut UiEvent) + 'static,
+    ) -> Result<ListenerId, FormaError> {
+        self.bus.add_listener(node, event_type, phase, handler)
+    }
+
+    /// 移除事件监听器。
+    pub fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.bus.remove_listener(id)
+    }
+
+    /// 武装审批盾并记录保护节点集合。
+    pub fn arm_approval_shield(&mut self, protected: impl IntoIterator<Item = NodeId>) {
+        let nodes: Vec<NodeId> = protected.into_iter().collect();
+        for &node in &nodes {
+            self.protected_nodes.insert(node, ());
+        }
+        self.bus.arm_approval_shield(nodes);
+    }
+
+    /// 解除审批盾。
+    pub fn disarm_approval_shield(&mut self) {
+        self.protected_nodes.clear();
+        self.bus.disarm_approval_shield();
+    }
+
+    /// 派发单个事件。
+    pub fn dispatch_event(
+        &mut self,
+        event_type: EventType,
+        source: InputSource,
+        target: NodeId,
+    ) -> Result<DispatchReport, FormaError> {
+        self.bus
+            .dispatch(&self.scene.tree, event_type, source, target)
+    }
+
+    /// 替换渲染后端并标记场景需完整提交。
+    pub fn set_backend(&mut self, backend: Box<dyn RenderBackend>) {
+        self.backend = backend;
+        self.has_valid_scene = false;
+        self.last_scene = None;
+        self.last_scene_root = None;
+        self.scene.mark_paint_dirty();
+    }
+
+    /// 通知后端画布尺寸变更(与 `set_viewport` 配套)。
+    pub fn on_backend_resize(&mut self, width: u16, height: u16) {
+        self.backend.on_resize(width, height);
+        self.has_valid_scene = false;
+        self.last_scene = None;
+        self.last_scene_root = None;
+        self.scene.mark_paint_dirty();
+    }
+
+    /// 回读指定区域像素(`None` 表示全帧)。
+    pub fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+        self.backend.readback_rgba(region)
+    }
+
+    // -----------------------------------------------------------------------
+    // 视觉与主题服务命令
+    // -----------------------------------------------------------------------
+
+    /// 当前自适应环境的 owned 副本。
+    #[must_use]
+    pub fn adaptive_environment(&self) -> AdaptiveEnvironment {
+        self.visual.adaptive_env.clone()
+    }
+    /// 注入解析后的令牌集并标记绘制脏。
+    pub fn set_resolved_tokens(&mut self, tokens: ResolvedTokenSet) {
+        self.visual.set_resolved_tokens(tokens);
+        self.scene.mark_paint_dirty();
+    }
+    /// 当前解析令牌集。
+    #[must_use]
+    pub fn resolved_tokens(&self) -> Option<ResolvedTokenSet> {
+        self.visual.resolved
+    }
+    /// 设置节点字面背景色并标记绘制脏。
+    pub fn set_color(&mut self, node: NodeId, rgba: [u8; 4]) {
+        if self.visual.set_color(node, Some(rgba)) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 清除节点字面背景色。
+    pub fn clear_color(&mut self, node: NodeId) {
+        if self.visual.set_color(node, None) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 设置节点字面前景/文本色并标记绘制脏。
+    pub fn set_ink_color(&mut self, node: NodeId, rgba: [u8; 4]) {
+        if self.visual.set_ink_color(node, Some(rgba)) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 清除节点字面前景/文本色并标记绘制脏。
+    pub fn clear_ink_color(&mut self, node: NodeId) {
+        if self.visual.clear_ink_color(node) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 设置聚焦环默认颜色。
+    pub fn set_focus_ring_color(&mut self, rgba: [u8; 4]) {
+        if self.visual.focus_ring_color != rgba {
+            self.visual.focus_ring_color = rgba;
+            self.visual.focus_ring_spec.color = rgba;
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 设置焦点环绘制规格(`Ring`/`DoubleRing`/`Glow`/`Dashed`)。
+    pub fn set_focus_ring_spec(&mut self, spec: FocusRingSpec) {
+        if self.visual.focus_ring_spec != spec {
+            self.visual.focus_ring_color = spec.color;
+            self.visual.focus_ring_spec = spec;
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 当前焦点环绘制规格。
+    #[must_use]
+    pub fn focus_ring_spec(&self) -> FocusRingSpec {
+        self.visual.focus_ring_spec
+    }
+    /// 返回最近一次成功录制场景帧对应的逻辑视口尺寸。
+    #[must_use]
+    pub const fn last_scene_viewport(&self) -> Size<f32> {
+        self.last_scene_viewport
+    }
+    /// 设置节点圆角(顺时针:左上/右上/右下/左下)。
+    pub fn set_corner_radii(&mut self, node: NodeId, radii: Option<[f32; 4]>) {
+        if self.visual.set_corner_radii(node, radii) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 查询节点圆角。
+    #[must_use]
+    pub fn corner_radii(&self, node: NodeId) -> Option<[f32; 4]> {
+        self.visual.corner_radii.get(node).copied()
+    }
+    /// 设置节点描边。
+    pub fn set_border(&mut self, node: NodeId, border: Option<Stroke>) {
+        if self.visual.set_border(node, border) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 绑定节点描边语义颜色角色(DLP/暗色/高对比度切换时自动重解析)。
+    pub fn bind_border_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_border_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 查询节点当前生效描边(若绑定语义角色且已注入令牌集,返回重解析色)。
+    #[must_use]
+    pub fn border(&self, node: NodeId) -> Option<Stroke> {
+        self.visual.node_border(node)
+    }
+    /// 设置节点盒阴影。
+    pub fn set_shadow(&mut self, node: NodeId, shadow: Option<BoxShadowSpec>) {
+        if self.visual.set_shadow(node, shadow) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 查询节点盒阴影。
+    #[must_use]
+    pub fn shadow(&self, node: NodeId) -> Option<BoxShadowSpec> {
+        self.visual.shadows.get(node).copied()
+    }
+    /// 设置节点自定义控件绘制指令(局部坐标,源自 `ControlStyleDelegate`)。
+    pub fn set_custom_paint(&mut self, node: NodeId, items: Option<Vec<SceneItem>>) {
+        self.set_custom_paint_v2(node, items.map(CustomPaint::Static));
+    }
+    /// 设置节点自定义绘制载荷(静态指令或动态回调)。
+    pub fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) {
+        if self.visual.set_custom_paint_v2(node, paint) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 设置选区高亮色。
+    pub fn set_selection_color(&mut self, rgba: [u8; 4]) {
+        if self.visual.selection_color != rgba {
+            self.visual.selection_color = rgba;
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 设置光标颜色。
+    pub fn set_caret_color(&mut self, rgba: [u8; 4]) {
+        if self.visual.caret_color != rgba {
+            self.visual.caret_color = rgba;
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 绑定节点的颜色角色;`None` 解绑。
+    pub fn bind_color_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_color_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 绑定节点的前景/文本颜色角色;`None` 解绑。
+    pub fn bind_ink_color_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_ink_color_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 节点绑定的颜色角色。
+    #[must_use]
+    pub fn color_role(&self, node: NodeId) -> Option<ColorRole> {
+        self.visual.color_roles.get(node).copied()
+    }
+    /// 绑定节点的表面角色;`None` 解绑。
+    pub fn bind_surface_role(&mut self, node: NodeId, role: Option<SurfaceRole>) {
+        if self.visual.bind_surface_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 节点绑定的表面角色。
+    #[must_use]
+    pub fn surface_role(&self, node: NodeId) -> Option<SurfaceRole> {
+        self.visual.surface_roles.get(node).copied()
+    }
+    /// 绑定节点解析表面材质;`None` 解绑。
+    pub fn bind_surface_material(&mut self, node: NodeId, material: Option<ResolvedMaterial>) {
+        if self.visual.bind_surface_material(node, material) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+    /// 表面材质填充透明度(受 `glass_opacity` 与 `Scrim` 影响)。
+    #[must_use]
+    pub fn surface_fill_alpha(&self, node: NodeId) -> f32 {
+        self.visual.surface_fill_alpha(node)
+    }
+    /// 节点当前生效颜色。
+    #[must_use]
+    pub fn node_color(&self, node: NodeId) -> Option<[u8; 4]> {
+        self.visual.node_color(node)
+    }
+    /// 节点当前生效前景/文本色。
+    #[must_use]
+    pub fn node_ink_color(&self, node: NodeId) -> Option<[u8; 4]> {
+        self.visual.node_ink_color(node)
+    }
+    /// 节点当前解析出的墨色(前景/文本色 → 节点色 → 令牌集正文色 → 黑)。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn ink_color(&self, node: NodeId) -> [u8; 4] {
+        self.visual.ink_color(node)
+    }
+    /// 节点级令牌解析事实。
+    #[must_use]
+    pub fn node_token_info(&self, node: NodeId) -> Option<NodeTokenInfo> {
+        self.visual.node_token_info(node)
+    }
+    /// 焦点环背景取色(EI-04)。
+    #[must_use]
+    pub fn focus_backdrop(&self, node: NodeId) -> Option<[u8; 4]> {
+        self.visual.focus_backdrop(&self.scene.tree, node)
+    }
+    /// 节点实际焦点环颜色(EI-04)。
+    #[must_use]
+    pub fn focus_ring_color_for(&self, node: NodeId) -> [u8; 4] {
+        self.visual.focus_ring_color_for(&self.scene.tree, node)
+    }
+
+    fn apply_env_update(&mut self, (layout_changed, paint_changed, reduced): (bool, bool, bool)) {
+        self.motion
+            .set_reduced_motion(self.visual.adaptive_env.reduced_motion);
+        if reduced {
+            self.motion.clear_active();
+            self.scene.mark_geometry_dirty();
+        }
+        if layout_changed {
+            self.scene.mark_structure_dirty();
+        } else if paint_changed {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 切换自适应环境(精确标记布局/绘制脏位,包含 `glass_opacity`)。
+    pub fn set_adaptive_environment(&mut self, env: AdaptiveEnvironment) -> Result<(), FormaError> {
+        let flags = self.visual.set_adaptive_environment(env)?;
+        self.apply_env_update(flags);
+        Ok(())
+    }
+
+    /// 应用单条环境信号。
+    pub fn apply_environment_signal(
+        &mut self,
+        signal: EnvironmentSignal,
+    ) -> Result<(), FormaError> {
+        let flags = self.visual.apply_environment_signal(signal)?;
+        self.apply_env_update(flags);
+        Ok(())
+    }
+
+    /// 改写视口尺寸(标记全树布局与绘制脏)。
+    pub fn set_viewport(&mut self, viewport: Size<f32>) -> Result<(), FormaError> {
+        let valid = viewport.width.is_finite()
+            && viewport.height.is_finite()
+            && viewport.width > 0.0
+            && viewport.height > 0.0;
+        if !valid {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("viewport must be finite and positive"),
+            });
+        }
+        if self.viewport != viewport {
+            self.viewport = viewport;
+            self.scene.mark_structure_dirty();
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 文本与编辑服务命令
+    // -----------------------------------------------------------------------
+
+    /// 注册/更新叶子文本载荷(保留既有 `multiline` 属性)。
+    pub fn set_leaf_text(
+        &mut self,
+        node: NodeId,
+        text: impl Into<String>,
+        font_size: f32,
+        weight: u16,
+        line_height_px: Option<f32>,
+    ) {
+        self.set_leaf_rich_text(node, text, font_size, weight, line_height_px, Vec::new());
+    }
+
+    /// 清除叶子文本载荷。
+    pub fn clear_leaf_text(&mut self, node: NodeId) {
+        if self.scene.leaf_texts.remove(node).is_some() {
+            self.editor.remove_node(node);
+            self.scene.mark_layout_node_dirty(node);
+        }
+    }
+
+    /// 设置叶子是否多行编辑。
+    pub fn set_leaf_multiline(&mut self, node: NodeId, multiline: bool) {
+        self.scene.set_leaf_multiline(node, multiline);
+    }
+
+    /// 设置富文本叶子载荷(保留既有 `multiline` 属性, SPEC-02-R2.5)。
+    pub fn set_leaf_rich_text(
+        &mut self,
+        node: NodeId,
+        text: impl Into<String>,
+        font_size: f32,
+        weight: u16,
+        line_height_px: Option<f32>,
+        spans: Vec<LeafSpan>,
+    ) {
+        let content = text.into();
+        let changed = self.scene.set_leaf_rich_text(
+            node,
+            content.clone(),
+            font_size,
+            weight,
+            line_height_px,
+            spans,
+        );
+        if changed {
+            self.editor.on_content_replaced(node, &content);
+        }
+    }
+
+    pub(super) fn needs_text_resettle(&mut self) -> bool {
+        let ids: Vec<NodeId> = self.scene.leaf_texts.keys();
+        for node in ids {
+            let (Some(leaf), Some(layout)) = (
+                self.scene.leaf_texts.get(node),
+                self.cache.final_layout(node),
+            ) else {
+                continue;
+            };
+            if self
+                .scene
+                .styles
+                .get(node)
+                .is_some_and(|style| !style.size.height.is_auto())
+            {
+                continue;
+            }
+            let available = (layout.size.width
+                - layout.border.left
+                - layout.border.right
+                - layout.padding.left
+                - layout.padding.right)
+                .max(0.0);
+            if available <= 0.0 {
+                continue;
+            }
+            let spec = text_style_at_scale(leaf, self.visual.adaptive_env.text_scale);
+            let measured = self.text.measure(&leaf.content, &spec, Some(available));
+            if (measured.height - layout.size.height).abs() > LAYOUT_HYSTERESIS_DP {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 返回节点级字形轮廓缓存统计 `(hits, misses)`。
+    #[must_use]
+    pub const fn glyph_outline_stats(&self) -> (u64, u64) {
+        (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
+    }
+
+    /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
+    pub(super) fn refresh_glyphs(&mut self) {
+        self.editor.selection_rects.clear();
+        self.editor.caret_rects.clear();
+        let text_scale = self.visual.adaptive_env.text_scale;
+        let order: Vec<NodeId> = self.geometry.paint_order().to_vec();
+        let mut active = NodeTable::new();
+        for &n in &order {
+            if self.scene.leaf_texts.get(n).is_some() && self.geometry.get(n).is_some() {
+                active.insert(n, ());
+            }
+        }
+        self.editor
+            .glyph_keys
+            .retain(|n, _| active.get(n).is_some());
+        self.editor.glyphs.retain(|n, _| active.get(n).is_some());
+        self.editor
+            .glyph_colors
+            .retain(|n, _| active.get(n).is_some());
+        self.editor
+            .text_backgrounds
+            .retain(|n, _| active.get(n).is_some());
+        self.editor
+            .text_underlines
+            .retain(|n, _| active.get(n).is_some());
+
+        for node in order {
+            let (Some(leaf), Some(geom)) =
+                (self.scene.leaf_texts.get(node), self.geometry.get(node))
+            else {
+                continue;
+            };
+            let x = geom.world_rect.x + geom.content_inset.0;
+            let y = geom.world_rect.y + geom.content_inset.1;
+            let available = geom.content_width;
+            let spec = text_style_at_scale(leaf, text_scale);
+            let span_specs = text_spans_at_scale(leaf, text_scale);
+            let key = GlyphCacheKey {
+                content: leaf.content.clone(),
+                font_size_bits: leaf.font_size.to_bits(),
+                font_weight: leaf.weight,
+                line_height_bits: leaf.line_height_px.map(f32::to_bits),
+                spans: leaf.spans.iter().map(CachedSpanKey::from_span).collect(),
+                text_scale_bits: text_scale.to_bits(),
+                x_bits: x.to_bits(),
+                y_bits: y.to_bits(),
+                available_bits: available.to_bits(),
+            };
+            if self.editor.glyph_keys.get(node) == Some(&key) {
+                self.editor.glyph_cache_hits = self.editor.glyph_cache_hits.saturating_add(1);
+            } else {
+                self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
+                self.editor.glyphs.remove(node);
+                self.editor.glyph_colors.remove(node);
+                self.editor.text_backgrounds.remove(node);
+                self.editor.text_underlines.remove(node);
+                if leaf.spans.is_empty() {
+                    let paths = self
+                        .text
+                        .outline(&leaf.content, &spec, Some(available), (x, y));
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                    }
+                } else {
+                    let styled = self.text.outline_styled(
+                        &leaf.content,
+                        &spec,
+                        &span_specs,
+                        Some(available),
+                        (x, y),
+                    );
+                    let mut paths = Vec::with_capacity(styled.glyphs.len());
+                    let mut colors = Vec::with_capacity(styled.glyphs.len());
+                    let mut has_custom_color = false;
+                    for g in styled.glyphs {
+                        has_custom_color |= g.color.is_some();
+                        paths.push(g.path);
+                        colors.push(g.color);
+                    }
+                    if !paths.is_empty() {
+                        self.editor.glyphs.insert(node, paths);
+                        if has_custom_color {
+                            self.editor.glyph_colors.insert(node, colors);
+                        }
+                    }
+                    if !styled.backgrounds.is_empty() {
+                        self.editor
+                            .text_backgrounds
+                            .insert(node, styled.backgrounds);
+                    }
+                    if !styled.underlines.is_empty() {
+                        self.editor.text_underlines.insert(node, styled.underlines);
+                    }
+                }
+                self.editor.glyph_keys.insert(node, key);
+            }
+            if let Some(&(sel_start, sel_end)) = self.editor.selection.get(node) {
+                let rects = self.text.selection_rects(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    sel_start,
+                    sel_end,
+                );
+                if !rects.is_empty() {
+                    self.editor.selection_rects.insert(
+                        node,
+                        rects
+                            .into_iter()
+                            .map(|r| Rect {
+                                x: x + r.x,
+                                y: y + r.y,
+                                width: r.width,
+                                height: r.height,
+                            })
+                            .collect(),
+                    );
+                }
+            }
+            if let Some(&index) = self.editor.caret.get(node)
+                && let Some(r) =
+                    self.text
+                        .caret_rect(&leaf.content, &spec, &span_specs, Some(available), index)
+            {
+                self.editor.caret_rects.insert(
+                    node,
+                    Rect {
+                        x: x + r.x,
+                        y: y + r.y,
+                        width: r.width,
+                        height: r.height,
+                    },
+                );
+            }
+        }
+    }
+
+    fn focused_text_target(&self) -> Option<NodeId> {
+        self.ax.focus().and_then(|n| {
+            self.editor
+                .text_edit_target(&self.scene.tree, &self.ax, &self.scene, n)
+        })
+    }
+
+    /// 对当前焦点文本目标执行编辑操作;无焦点目标时返回 `false`。
+    fn with_focused_editor(&mut self, op: impl FnOnce(&mut Self, NodeId) -> bool) -> bool {
+        let Some(node) = self.focused_text_target() else {
+            return false;
+        };
+        op(self, node)
+    }
+
+    /// 设置节点文本选区。
+    pub fn set_text_selection(&mut self, node: NodeId, start: usize, end: usize) {
+        self.editor.set_selection(&self.scene, node, start, end);
+        self.scene.mark_geometry_dirty();
+    }
+    /// 清除节点文本选区。
+    pub fn clear_text_selection(&mut self, node: NodeId) {
+        self.editor.clear_selection(node);
+        self.scene.mark_geometry_dirty();
+    }
+    /// 设置节点文本光标。
+    pub fn set_text_caret(&mut self, node: NodeId, byte_index: usize) {
+        self.editor.set_caret(&self.scene, node, byte_index);
+        self.scene.mark_geometry_dirty();
+    }
+    /// 清除节点文本光标。
+    pub fn clear_text_caret(&mut self, node: NodeId) {
+        self.editor.clear_caret(node);
+        self.scene.mark_geometry_dirty();
+    }
+    /// 处理文本编辑按键。
+    pub fn apply_text_key(&mut self, node: NodeId, key: Key, shift: bool) -> bool {
+        let consumed = self
+            .editor
+            .apply_text_key(&mut self.scene, node, key, shift);
+        if consumed {
+            self.scene.mark_geometry_dirty();
+        }
+        consumed
+    }
+    /// 在文本节点插入字符。
+    pub fn insert_text(&mut self, node: NodeId, text: &str) -> bool {
+        self.editor.insert_text(&mut self.scene, node, text)
+    }
+    /// 对文本节点退格。
+    pub fn backspace(&mut self, node: NodeId) -> bool {
+        self.editor.backspace(&mut self.scene, node)
+    }
+    /// 撤销最近一次文本编辑。
+    pub fn undo_text(&mut self, node: NodeId) -> bool {
+        self.editor.undo_text(&mut self.scene, node)
+    }
+    /// 重做最近一次被撤销的文本编辑。
+    pub fn redo_text(&mut self, node: NodeId) -> bool {
+        self.editor.redo_text(&mut self.scene, node)
+    }
+    /// 节点是否可撤销。
+    #[must_use]
+    pub fn can_undo_text(&self, node: NodeId) -> bool {
+        self.editor.can_undo(node)
+    }
+    /// 节点是否可重做。
+    #[must_use]
+    pub fn can_redo_text(&self, node: NodeId) -> bool {
+        self.editor.can_redo(node)
+    }
+    /// 开始输入法组合。
+    pub fn begin_composition(&mut self, node: NodeId) -> bool {
+        self.editor.begin_composition(&self.scene, node)
+    }
+    /// 更新输入法预编辑文本。
+    pub fn update_composition(&mut self, node: NodeId, preedit: &str) -> bool {
+        self.editor
+            .update_composition(&mut self.scene, node, preedit)
+    }
+    /// 提交输入法组合。
+    pub fn commit_composition(&mut self, node: NodeId, final_text: &str) -> bool {
+        self.editor
+            .commit_composition(&mut self.scene, node, final_text)
+    }
+    /// 取消输入法组合。
+    pub fn cancel_composition(&mut self, node: NodeId) -> bool {
+        self.editor.cancel_composition(&mut self.scene, node)
+    }
+    /// 对当前焦点节点应用文本编辑按键。
+    pub fn apply_text_key_to_focus(&mut self, key: Key, shift: bool) -> bool {
+        self.with_focused_editor(|s, n| s.apply_text_key(n, key, shift))
+    }
+    /// 向焦点文本节点开始输入法组合。
+    pub fn begin_composition_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::begin_composition)
+    }
+    /// 更新焦点文本节点预编辑文本。
+    pub fn update_composition_to_focus(&mut self, preedit: &str) -> bool {
+        self.with_focused_editor(|s, n| s.update_composition(n, preedit))
+    }
+    /// 提交焦点文本节点组合文本。
+    pub fn commit_composition_to_focus(&mut self, final_text: &str) -> bool {
+        self.with_focused_editor(|s, n| s.commit_composition(n, final_text))
+    }
+    /// 取消焦点文本节点组合。
+    pub fn cancel_composition_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::cancel_composition)
+    }
+    /// 向焦点文本节点插入字符。
+    pub fn insert_text_to_focus(&mut self, text: &str) -> bool {
+        self.with_focused_editor(|s, n| s.insert_text(n, text))
+    }
+    /// 对焦点文本节点退格。
+    pub fn backspace_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::backspace)
+    }
+    /// 撤销焦点文本节点的最近编辑。
+    pub fn undo_text_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::undo_text)
+    }
+    /// 重做焦点文本节点的最近撤销。
+    pub fn redo_text_to_focus(&mut self) -> bool {
+        self.with_focused_editor(Self::redo_text)
+    }
+    /// 焦点文本域的精确光标矩形。
+    #[must_use]
+    pub fn focused_caret_rect(&self) -> Option<(NodeId, Rect)> {
+        let node = self.focused_text_target()?;
+        let rect = self.editor.caret_rects.get(node).copied()?;
+        Some((node, rect))
+    }
+}
