@@ -81,6 +81,130 @@ const _: () = {
     assert!(mask == ALL_AX_STATES_MASK);
 };
 
+/// 客户端节点句柄(`UiCommand` IR 内部 ID,执行器映射为活 [`NodeId`])。
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct CommandNodeId(pub u32);
+
+/// Flex 主轴方向。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LayoutDirection {
+    /// 横排。
+    Row = 0,
+    /// 纵排。
+    Column = 1,
+}
+
+/// Flex 交叉轴对齐。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LayoutAlign {
+    /// 拉伸(默认)。
+    Stretch = 0,
+    /// 起点。
+    Start = 1,
+    /// 居中。
+    Center = 2,
+    /// 终点。
+    End = 3,
+}
+
+/// Flex 主轴对齐。
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LayoutJustify {
+    /// 起点(默认)。
+    Start = 0,
+    /// 居中。
+    Center = 1,
+    /// 终点。
+    End = 2,
+    /// 两端对齐。
+    SpaceBetween = 3,
+    /// 环绕均分对齐。
+    SpaceAround = 4,
+}
+
+/// `LayoutDirection` 线字节与名称表(`0..=1`)。
+pub const LAYOUT_DIRECTION_DISCRIMINANTS: &[(u8, &str)] = &[(0, "Row"), (1, "Column")];
+
+/// `LayoutAlign` 线字节与名称表(`0..=3`)。
+pub const LAYOUT_ALIGN_DISCRIMINANTS: &[(u8, &str)] =
+    &[(0, "Stretch"), (1, "Start"), (2, "Center"), (3, "End")];
+
+/// `LayoutJustify` 线字节与名称表(`0..=4`)。
+pub const LAYOUT_JUSTIFY_DISCRIMINANTS: &[(u8, &str)] = &[
+    (0, "Start"),
+    (1, "Center"),
+    (2, "End"),
+    (3, "SpaceBetween"),
+    (4, "SpaceAround"),
+];
+
+/// 编译期穷举编码 `LayoutDirection` 为 `FUIC` 线字节。
+#[must_use]
+pub const fn encode_layout_direction(dir: LayoutDirection) -> u8 {
+    match dir {
+        LayoutDirection::Row => 0,
+        LayoutDirection::Column => 1,
+    }
+}
+
+/// 从 `FUIC` 线字节解码 `LayoutDirection`。
+pub fn decode_layout_direction(byte: u8) -> Result<LayoutDirection, FormaError> {
+    match byte {
+        0 => Ok(LayoutDirection::Row),
+        1 => Ok(LayoutDirection::Column),
+        _ => Err(invalid_byte("LayoutDirection", u16::from(byte))),
+    }
+}
+
+/// 编译期穷举编码 `LayoutAlign` 为 `FUIC` 线字节。
+#[must_use]
+pub const fn encode_layout_align(align: LayoutAlign) -> u8 {
+    match align {
+        LayoutAlign::Stretch => 0,
+        LayoutAlign::Start => 1,
+        LayoutAlign::Center => 2,
+        LayoutAlign::End => 3,
+    }
+}
+
+/// 从 `FUIC` 线字节解码 `LayoutAlign`。
+pub fn decode_layout_align(byte: u8) -> Result<LayoutAlign, FormaError> {
+    match byte {
+        0 => Ok(LayoutAlign::Stretch),
+        1 => Ok(LayoutAlign::Start),
+        2 => Ok(LayoutAlign::Center),
+        3 => Ok(LayoutAlign::End),
+        _ => Err(invalid_byte("LayoutAlign", u16::from(byte))),
+    }
+}
+
+/// 编译期穷举编码 `LayoutJustify` 为 `FUIC` 线字节。
+#[must_use]
+pub const fn encode_layout_justify(justify: LayoutJustify) -> u8 {
+    match justify {
+        LayoutJustify::Start => 0,
+        LayoutJustify::Center => 1,
+        LayoutJustify::End => 2,
+        LayoutJustify::SpaceBetween => 3,
+        LayoutJustify::SpaceAround => 4,
+    }
+}
+
+/// 从 `FUIC` 线字节解码 `LayoutJustify`。
+pub fn decode_layout_justify(byte: u8) -> Result<LayoutJustify, FormaError> {
+    match byte {
+        0 => Ok(LayoutJustify::Start),
+        1 => Ok(LayoutJustify::Center),
+        2 => Ok(LayoutJustify::End),
+        3 => Ok(LayoutJustify::SpaceBetween),
+        4 => Ok(LayoutJustify::SpaceAround),
+        _ => Err(invalid_byte("LayoutJustify", u16::from(byte))),
+    }
+}
+
 /// `NodeKindV2` 线字节与名称表(`0..=6`)。
 pub const NODE_KIND_V2_DISCRIMINANTS: &[(u8, &str)] = &[
     (0, "View"),
@@ -780,5 +904,27 @@ mod tests {
         assert_eq!(encode_role(Role::Tooltip), 24);
         assert_eq!(encode_role(Role::TabList), 25);
         assert_eq!(encode_role(Role::Status), 26);
+    }
+
+    #[test]
+    fn ir_schema_layout_discriminants_roundtrip_and_reject_invalid() {
+        assert_eq!(LAYOUT_DIRECTION_DISCRIMINANTS.len(), 2);
+        assert_eq!(LAYOUT_ALIGN_DISCRIMINANTS.len(), 4);
+        assert_eq!(LAYOUT_JUSTIFY_DISCRIMINANTS.len(), 5);
+        for b in 0u8..=1 {
+            assert_eq!(
+                encode_layout_direction(decode_layout_direction(b).unwrap()),
+                b
+            );
+        }
+        assert!(decode_layout_direction(2).is_err());
+        for b in 0u8..=3 {
+            assert_eq!(encode_layout_align(decode_layout_align(b).unwrap()), b);
+        }
+        assert!(decode_layout_align(4).is_err());
+        for b in 0u8..=4 {
+            assert_eq!(encode_layout_justify(decode_layout_justify(b).unwrap()), b);
+        }
+        assert!(decode_layout_justify(5).is_err());
     }
 }

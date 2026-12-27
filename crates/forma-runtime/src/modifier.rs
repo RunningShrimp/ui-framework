@@ -10,8 +10,7 @@ use forma_kernel::{
 };
 
 use crate::input::{Edge, GestureAxis};
-use crate::ir::{LayoutAlign, LayoutDirection, LayoutJustify};
-use crate::ir_schema::MAX_WHEN_STATE_DEPTH;
+use crate::ir_schema::{LayoutAlign, LayoutDirection, LayoutJustify, MAX_WHEN_STATE_DEPTH};
 
 /// 过渡属性掩码:位移(空间属性,受 `EI-05` reduced motion 抑制)。
 pub const TRANSITION_TRANSLATE: u16 = 1 << 0;

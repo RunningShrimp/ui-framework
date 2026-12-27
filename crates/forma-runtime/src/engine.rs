@@ -1414,6 +1414,20 @@ impl FrameEngine {
         }
     }
 
+    /// 设置节点字面前景/文本色并标记绘制脏。
+    pub fn set_ink_color(&mut self, node: NodeId, rgba: [u8; 4]) {
+        if self.visual.set_ink_color(node, Some(rgba)) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
+    /// 清除节点字面前景/文本色并标记绘制脏。
+    pub fn clear_ink_color(&mut self, node: NodeId) {
+        if self.visual.clear_ink_color(node) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
     /// 设置聚焦环默认颜色。
     pub fn set_focus_ring_color(&mut self, rgba: [u8; 4]) {
         if self.visual.focus_ring_color != rgba {
@@ -1525,6 +1539,13 @@ impl FrameEngine {
         }
     }
 
+    /// 绑定节点的前景/文本颜色角色;`None` 解绑。
+    pub fn bind_ink_color_role(&mut self, node: NodeId, role: Option<ColorRole>) {
+        if self.visual.bind_ink_color_role(node, role) {
+            self.scene.mark_paint_dirty();
+        }
+    }
+
     /// 节点绑定的颜色角色。
     #[must_use]
     pub fn color_role(&self, node: NodeId) -> Option<ColorRole> {
@@ -1561,6 +1582,19 @@ impl FrameEngine {
     #[must_use]
     pub fn node_color(&self, node: NodeId) -> Option<[u8; 4]> {
         self.visual.node_color(node)
+    }
+
+    /// 节点当前生效前景/文本色。
+    #[must_use]
+    pub fn node_ink_color(&self, node: NodeId) -> Option<[u8; 4]> {
+        self.visual.node_ink_color(node)
+    }
+
+    /// 节点当前解析出的墨色(前景/文本色 → 节点色 → 令牌集正文色 → 黑)。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn ink_color(&self, node: NodeId) -> [u8; 4] {
+        self.visual.ink_color(node)
     }
 
     /// 节点级令牌解析事实。

@@ -18,6 +18,8 @@ use forma_layout::{
 };
 
 use crate::FrameEngine;
+pub use crate::ir_schema::{CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify};
+use crate::ir_schema::{decode_layout_align, decode_layout_direction, decode_layout_justify};
 
 /// 二进制命令批次魔数(`FUIC`)与协议版本。
 const BATCH_MAGIC: &[u8; 4] = b"FUIC";
@@ -31,10 +33,6 @@ const TAG_INSERT_CHILD: u8 = 4;
 const TAG_REMOVE_SUBTREE: u8 = 5;
 const TAG_BIND_ACTION: u8 = 6;
 const TAG_COMMIT: u8 = 7;
-
-/// 客户端节点句柄(`UiCommand` IR 内部 ID,执行器映射为活 [`NodeId`])。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct CommandNodeId(pub u32);
 
 /// 前端动作回调 ID(Rust 闭包表或 JS 回调表的稳定键,取代文本轮询)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -94,81 +92,6 @@ impl NodeKind {
             3 => Some(Self::Input),
             4 => Some(Self::Checkbox),
             5 => Some(Self::Radio),
-            _ => None,
-        }
-    }
-}
-
-/// Flex 主轴方向。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum LayoutDirection {
-    /// 横排。
-    Row = 0,
-    /// 纵排。
-    Column = 1,
-}
-
-impl LayoutDirection {
-    fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::Row),
-            1 => Some(Self::Column),
-            _ => None,
-        }
-    }
-}
-
-/// Flex 交叉轴对齐。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum LayoutAlign {
-    /// 拉伸(默认)。
-    Stretch = 0,
-    /// 起点。
-    Start = 1,
-    /// 居中。
-    Center = 2,
-    /// 终点。
-    End = 3,
-}
-
-impl LayoutAlign {
-    fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::Stretch),
-            1 => Some(Self::Start),
-            2 => Some(Self::Center),
-            3 => Some(Self::End),
-            _ => None,
-        }
-    }
-}
-
-/// Flex 主轴对齐。
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum LayoutJustify {
-    /// 起点(默认)。
-    Start = 0,
-    /// 居中。
-    Center = 1,
-    /// 终点。
-    End = 2,
-    /// 两端对齐。
-    SpaceBetween = 3,
-    /// 环绕均分对齐。
-    SpaceAround = 4,
-}
-
-impl LayoutJustify {
-    fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0 => Some(Self::Start),
-            1 => Some(Self::Center),
-            2 => Some(Self::End),
-            3 => Some(Self::SpaceBetween),
-            4 => Some(Self::SpaceAround),
             _ => None,
         }
     }
@@ -1430,22 +1353,13 @@ fn read_patch(rd: &mut Reader<'_>) -> Result<NodePropPatch, FormaError> {
         p.gap = Some(rd.read_f32()?);
     }
     if mask & BIT_DIRECTION != 0 {
-        p.direction = Some(
-            LayoutDirection::from_byte(rd.read_u8()?)
-                .ok_or_else(|| invalid_op("invalid LayoutDirection byte"))?,
-        );
+        p.direction = Some(decode_layout_direction(rd.read_u8()?)?);
     }
     if mask & BIT_ALIGN != 0 {
-        p.align = Some(
-            LayoutAlign::from_byte(rd.read_u8()?)
-                .ok_or_else(|| invalid_op("invalid LayoutAlign byte"))?,
-        );
+        p.align = Some(decode_layout_align(rd.read_u8()?)?);
     }
     if mask & BIT_JUSTIFY != 0 {
-        p.justify = Some(
-            LayoutJustify::from_byte(rd.read_u8()?)
-                .ok_or_else(|| invalid_op("invalid LayoutJustify byte"))?,
-        );
+        p.justify = Some(decode_layout_justify(rd.read_u8()?)?);
     }
     if mask & BIT_OVERFLOW_HIDDEN != 0 {
         p.overflow_hidden = Some(rd.read_bool()?);

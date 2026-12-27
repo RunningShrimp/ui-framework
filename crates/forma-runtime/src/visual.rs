@@ -26,6 +26,10 @@ pub(crate) struct VisualThemeService {
     pub(crate) colors: NodeTable<[u8; 4]>,
     /// 语义角色绑定表。
     pub(crate) color_roles: NodeTable<ColorRole>,
+    /// 前景/文本字面色表(节点 → RGBA8)。
+    pub(crate) ink_colors: NodeTable<[u8; 4]>,
+    /// 前景/文本语义颜色角色绑定表。
+    pub(crate) ink_color_roles: NodeTable<ColorRole>,
     /// 显式表面声明表。
     pub(crate) surface_roles: NodeTable<SurfaceRole>,
     /// 组合根按当前环境解析出的表面材质。
@@ -64,6 +68,8 @@ impl VisualThemeService {
             adaptive_env: AdaptiveEnvironment::default(),
             colors: NodeTable::new(),
             color_roles: NodeTable::new(),
+            ink_colors: NodeTable::new(),
+            ink_color_roles: NodeTable::new(),
             surface_roles: NodeTable::new(),
             surface_materials: NodeTable::new(),
             resolved: None,
@@ -83,6 +89,8 @@ impl VisualThemeService {
     pub(crate) fn remove_node(&mut self, node: NodeId) {
         self.colors.remove(node);
         self.color_roles.remove(node);
+        self.ink_colors.remove(node);
+        self.ink_color_roles.remove(node);
         self.surface_roles.remove(node);
         self.surface_materials.remove(node);
         self.corner_radii.remove(node);
@@ -176,6 +184,29 @@ impl VisualThemeService {
         prev != role
     }
 
+    /// 设置前景/文本字面色,返回是否发生实际变化。
+    pub(crate) fn set_ink_color(&mut self, node: NodeId, rgba: Option<[u8; 4]>) -> bool {
+        let prev = match rgba {
+            Some(c) => self.ink_colors.insert(node, c),
+            None => self.ink_colors.remove(node),
+        };
+        prev != rgba
+    }
+
+    /// 清除节点前景/文本字面色,返回是否发生实际变化。
+    pub(crate) fn clear_ink_color(&mut self, node: NodeId) -> bool {
+        self.set_ink_color(node, None)
+    }
+
+    /// 绑定节点前景/文本颜色角色,返回是否发生实际变化。
+    pub(crate) fn bind_ink_color_role(&mut self, node: NodeId, role: Option<ColorRole>) -> bool {
+        let prev = match role {
+            Some(r) => self.ink_color_roles.insert(node, r),
+            None => self.ink_color_roles.remove(node),
+        };
+        prev != role
+    }
+
     /// 绑定节点表面角色,返回是否发生实际变化。
     pub(crate) fn bind_surface_role(&mut self, node: NodeId, role: Option<SurfaceRole>) -> bool {
         let prev = match role {
@@ -246,6 +277,15 @@ impl VisualThemeService {
         self.colors.get(node).copied()
     }
 
+    /// 节点当前生效的前景/文本色:已绑角色且持有令牌集 → 令牌色;否则前景字面色。
+    #[must_use]
+    pub(crate) fn node_ink_color(&self, node: NodeId) -> Option<[u8; 4]> {
+        if let (Some(tokens), Some(role)) = (self.resolved, self.ink_color_roles.get(node)) {
+            return Some(tokens.get(*role));
+        }
+        self.ink_colors.get(node).copied()
+    }
+
     /// 节点级令牌解析事实。
     #[must_use]
     pub(crate) fn node_token_info(&self, node: NodeId) -> Option<NodeTokenInfo> {
@@ -281,9 +321,10 @@ impl VisualThemeService {
         }
     }
 
-    /// 墨色:节点色 → 令牌集正文色 → 黑。
+    /// 墨色:前景/文本色 → 节点色 → 令牌集正文色 → 黑。
     pub(crate) fn ink_color(&self, node: NodeId) -> [u8; 4] {
-        self.node_color(node)
+        self.node_ink_color(node)
+            .or_else(|| self.node_color(node))
             .or_else(|| self.resolved.map(|tokens| tokens.get(ColorRole::Text)))
             .unwrap_or([0, 0, 0, 255])
     }

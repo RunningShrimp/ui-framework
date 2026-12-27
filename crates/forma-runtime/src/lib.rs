@@ -64,8 +64,14 @@ pub use input::{
     GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
 };
 pub use ir::{
-    ActionId, ColorSpec, CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify, NodeKind,
-    NodePropPatch, UiCommand, UiCommandExecutor, decode_batch, encode_batch,
+    ActionId, ColorSpec, NodeKind, NodePropPatch, UiCommand, UiCommandExecutor, decode_batch,
+    encode_batch,
+};
+pub use ir_schema::{
+    CommandNodeId, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS,
+    LAYOUT_JUSTIFY_DISCRIMINANTS, LayoutAlign, LayoutDirection, LayoutJustify, decode_layout_align,
+    decode_layout_direction, decode_layout_justify, encode_layout_align, encode_layout_direction,
+    encode_layout_justify,
 };
 pub use ir_v2::{
     DragCommand, ModifierMode, OverlayCommand, UiCommandExecutorV2, UiCommandV2, UiEventV2,

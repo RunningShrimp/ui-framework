@@ -21,14 +21,15 @@ use forma_layout::{
 
 use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
 use crate::input::{Edge, Gesture, GestureAxis, GestureBinding, GestureOutcome, GesturePhase};
-use crate::ir::{CommandNodeId, LayoutAlign, LayoutDirection, LayoutJustify};
 use crate::ir_schema::{
-    FUEV_MAGIC, FUEV_V2_FLAGS_DEFAULT, FUEV_VERSION_V2, FUIC_MAGIC, FUIC_V2_FLAGS_DEFAULT,
-    FUIC_V2_HEADER_LEN, FUIC_VERSION_V2, MAX_WHEN_STATE_DEPTH, NodeKindV2, TEXT_ROLE_DISCRIMINANTS,
-    decode_action_intent, decode_ax_states, decode_color_role, decode_key, decode_node_kind_v2,
-    decode_overlay_kind, decode_risk_tier, decode_role, decode_surface_role, encode_action_intent,
-    encode_ax_states, encode_color_role, encode_key, encode_node_kind_v2, encode_overlay_kind,
-    encode_risk_tier, encode_role, encode_surface_role,
+    CommandNodeId, FUEV_MAGIC, FUEV_V2_FLAGS_DEFAULT, FUEV_VERSION_V2, FUIC_MAGIC,
+    FUIC_V2_FLAGS_DEFAULT, FUIC_V2_HEADER_LEN, FUIC_VERSION_V2, LayoutAlign, LayoutDirection,
+    LayoutJustify, MAX_WHEN_STATE_DEPTH, NodeKindV2, TEXT_ROLE_DISCRIMINANTS, decode_action_intent,
+    decode_ax_states, decode_color_role, decode_key, decode_layout_align, decode_layout_direction,
+    decode_layout_justify, decode_node_kind_v2, decode_overlay_kind, decode_risk_tier, decode_role,
+    decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role, encode_key,
+    encode_layout_align, encode_layout_direction, encode_layout_justify, encode_node_kind_v2,
+    encode_overlay_kind, encode_risk_tier, encode_role, encode_surface_role,
 };
 use crate::modifier::{
     BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpecV2, CursorKind, CustomPaintSpec,
@@ -630,61 +631,6 @@ fn decode_color_v2(r: &mut Reader<'_>) -> Result<ColorSpecV2, FormaError> {
             Ok(ColorSpecV2::Role { role, fallback })
         }
         b => Err(invalid_v2(format!("invalid ColorSpecV2 tag {b}"))),
-    }
-}
-
-fn encode_layout_direction(dir: LayoutDirection) -> u8 {
-    match dir {
-        LayoutDirection::Row => 0,
-        LayoutDirection::Column => 1,
-    }
-}
-
-fn decode_layout_direction(b: u8) -> Result<LayoutDirection, FormaError> {
-    match b {
-        0 => Ok(LayoutDirection::Row),
-        1 => Ok(LayoutDirection::Column),
-        _ => Err(invalid_v2(format!("invalid LayoutDirection byte {b}"))),
-    }
-}
-
-fn encode_layout_align(a: LayoutAlign) -> u8 {
-    match a {
-        LayoutAlign::Stretch => 0,
-        LayoutAlign::Start => 1,
-        LayoutAlign::Center => 2,
-        LayoutAlign::End => 3,
-    }
-}
-
-fn decode_layout_align(b: u8) -> Result<LayoutAlign, FormaError> {
-    match b {
-        0 => Ok(LayoutAlign::Stretch),
-        1 => Ok(LayoutAlign::Start),
-        2 => Ok(LayoutAlign::Center),
-        3 => Ok(LayoutAlign::End),
-        _ => Err(invalid_v2(format!("invalid LayoutAlign byte {b}"))),
-    }
-}
-
-fn encode_layout_justify(j: LayoutJustify) -> u8 {
-    match j {
-        LayoutJustify::Start => 0,
-        LayoutJustify::Center => 1,
-        LayoutJustify::End => 2,
-        LayoutJustify::SpaceBetween => 3,
-        LayoutJustify::SpaceAround => 4,
-    }
-}
-
-fn decode_layout_justify(b: u8) -> Result<LayoutJustify, FormaError> {
-    match b {
-        0 => Ok(LayoutJustify::Start),
-        1 => Ok(LayoutJustify::Center),
-        2 => Ok(LayoutJustify::End),
-        3 => Ok(LayoutJustify::SpaceBetween),
-        4 => Ok(LayoutJustify::SpaceAround),
-        _ => Err(invalid_v2(format!("invalid LayoutJustify byte {b}"))),
     }
 }
 
@@ -2160,7 +2106,7 @@ fn text_role_metrics(role_discriminant: u16) -> Result<(f32, u16), FormaError> {
     match role_discriminant {
         0 => Ok((32.0, 700)), // Display
         1 => Ok((24.0, 600)), // Headline
-        2 => Ok((18.0, 600)), // Title
+        2 => Ok((20.0, 600)), // Title
         3 => Ok((14.0, 400)), // Body
         4 => Ok((13.0, 500)), // Label
         5 => Ok((12.0, 400)), // Caption
@@ -2259,6 +2205,7 @@ pub struct UiCommandExecutorV2 {
     pending_events: Rc<RefCell<Vec<UiEventV2>>>,
     last_root: Option<CommandNodeId>,
     next_drag_ns: u64,
+    max_nodes: Option<usize>,
 }
 
 impl Default for UiCommandExecutorV2 {
@@ -2284,7 +2231,30 @@ impl UiCommandExecutorV2 {
             pending_events: Rc::new(RefCell::new(Vec::new())),
             last_root: None,
             next_drag_ns: DRAG_NS_STEP,
+            max_nodes: None,
         }
+    }
+
+    /// 创建带节点数上限守卫的 `FUIC` v2 命令执行器。
+    #[must_use]
+    pub fn with_max_nodes(max_nodes: usize) -> Self {
+        let mut exec = Self::new();
+        exec.max_nodes = Some(max_nodes);
+        exec
+    }
+
+    /// 当前执行器持有的活跃节点数量。
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.id_to_node.len()
+    }
+
+    /// 当前执行器挂接的监听器句柄总数。
+    #[must_use]
+    pub fn listener_count(&self) -> usize {
+        let mut total = 0usize;
+        self.listeners.for_each(|_, ids| total += ids.len());
+        total
     }
 
     /// 注册宿主动态自定义绘制回调(`CustomPaintSpec::DynamicRef` 引用键)。
@@ -2696,9 +2666,18 @@ impl UiCommandExecutorV2 {
         for cmd in cmds {
             match cmd {
                 UiCommandV2::CreateNode { id, .. } => {
-                    if !known.insert(*id) {
+                    if known.contains(id) {
                         return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
                     }
+                    if let Some(limit) = self.max_nodes
+                        && known.len() >= limit
+                    {
+                        return Err(invalid_v2(format!(
+                            "max_nodes limit {limit} exceeded for CommandNodeId {}",
+                            id.0
+                        )));
+                    }
+                    known.insert(*id);
                 }
                 UiCommandV2::SetModifiers { id, mode, ops } => {
                     if !known.contains(id) {
@@ -2889,7 +2868,10 @@ impl UiCommandExecutorV2 {
             engine.clear_gestures(node);
             engine.clear_color(node);
             engine.bind_color_role(node, None);
+            engine.clear_ink_color(node);
+            engine.bind_ink_color_role(node, None);
             engine.bind_surface_role(node, None);
+            engine.bind_surface_material(node, None);
             engine.bind_border_role(node, None);
             engine.set_corner_radii(node, None);
             engine.set_border(node, None);
@@ -3014,6 +2996,7 @@ impl UiCommandExecutorV2 {
             match &layer.kind {
                 PaintLayerKind::Background(ColorSpecV2::Literal(rgba)) => {
                     engine.set_color(node, *rgba);
+                    engine.bind_color_role(node, None);
                 }
                 PaintLayerKind::Background(ColorSpecV2::Role { role, fallback }) => {
                     if let Some(fb) = fallback {
@@ -3073,6 +3056,21 @@ impl UiCommandExecutorV2 {
                             invalid_v2(format!("unbound CustomPaintSpec::DynamicRef({})", cb_id.0))
                         })?;
                     engine.set_custom_paint_v2(node, Some(CustomPaint::Dynamic(cb)));
+                }
+            }
+        }
+
+        if let Some(fg) = folded.foreground {
+            match fg {
+                ColorSpecV2::Literal(rgba) => {
+                    engine.set_ink_color(node, rgba);
+                    engine.bind_ink_color_role(node, None);
+                }
+                ColorSpecV2::Role { role, fallback } => {
+                    if let Some(fb) = fallback {
+                        engine.set_ink_color(node, fb);
+                    }
+                    engine.bind_ink_color_role(node, Some(role));
                 }
             }
         }
@@ -4547,5 +4545,208 @@ mod tests {
             },
         ]);
         assert!(exec.drain_events().is_empty());
+    }
+
+    #[test]
+    fn executor_v2_enforces_max_nodes_and_reclaims_on_remove_subtree() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::with_max_nodes(2);
+        let root = CommandNodeId(1);
+        let child = CommandNodeId(2);
+        let third = CommandNodeId(3);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::CreateNode {
+                    id: child,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert_eq!(exec.node_count(), 2);
+
+        // Duplicate ID must report duplicate error *before* max_nodes limit check.
+        let dup_err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: child,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, FormaError::InvalidOperation { ref reason } if reason.contains("duplicate CommandNodeId")),
+            "expected duplicate error, got {dup_err:?}"
+        );
+        assert_eq!(exec.node_count(), 2);
+
+        // Fresh 3rd node exceeds max_nodes and leaves node_count untouched.
+        let limit_err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommandV2::CreateNode {
+                        id: third,
+                        kind: NodeKindV2::View,
+                        key: None,
+                    },
+                    UiCommandV2::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert!(matches!(limit_err, FormaError::InvalidOperation { .. }));
+        assert_eq!(exec.node_count(), 2);
+        assert_eq!(exec.node_id(third), None);
+
+        // Removing 1 subtree reclaims capacity for a new node.
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::RemoveSubtree { id: child },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert_eq!(exec.node_count(), 1);
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: third,
+                    kind: NodeKindV2::View,
+                    key: None,
+                },
+                UiCommandV2::InsertChild {
+                    parent: root,
+                    child: third,
+                    index: None,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        assert_eq!(exec.node_count(), 2);
+    }
+
+    #[test]
+    fn executor_v2_keeps_background_and_foreground_independent_and_clears_on_replace() {
+        let mut engine = test_engine();
+        let mut colors = [[0, 0, 0, 0]; forma_kernel::COLOR_ROLE_COUNT];
+        colors[ColorRole::Surface.index()] = [12, 34, 56, 255];
+        engine.set_resolved_tokens(forma_kernel::ResolvedTokenSet::from_colors(colors));
+
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::Text,
+                    key: None,
+                },
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Append,
+                    ops: vec![
+                        ModifierOp::Background(ColorSpecV2::Role {
+                            role: ColorRole::Surface,
+                            fallback: None,
+                        }),
+                        ModifierOp::Background(ColorSpecV2::Literal([240, 240, 245, 255])),
+                        ModifierOp::Foreground(ColorSpecV2::Literal([10, 20, 30, 255])),
+                        ModifierOp::BindCallback {
+                            event: CallbackEvent::Click,
+                            id: CallbackId(7),
+                        },
+                    ],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let node = exec.node_id(root).unwrap();
+        assert_eq!(engine.node_color(node), Some([240, 240, 245, 255]));
+        assert_eq!(engine.color_role(node), None);
+        assert_eq!(engine.node_ink_color(node), Some([10, 20, 30, 255]));
+        assert_eq!(engine.ink_color(node), [10, 20, 30, 255]);
+        assert!(exec.listener_count() > 0);
+
+        engine.bind_surface_material(
+            node,
+            Some(forma_kernel::ResolvedMaterial {
+                color: [100, 110, 120, 255],
+                border: None,
+            }),
+        );
+        assert!(engine.surface_material(node).is_some());
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![],
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        assert!(engine.surface_material(node).is_none());
+        assert_eq!(engine.node_color(node), None);
+        assert_eq!(engine.node_ink_color(node), None);
+        assert_eq!(exec.listener_count(), 0);
+    }
+
+    #[test]
+    fn executor_v2_title_role_matches_design_typography_20px() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutorV2::new();
+        let root = CommandNodeId(1);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommandV2::CreateNode {
+                    id: root,
+                    kind: NodeKindV2::Text,
+                    key: None,
+                },
+                UiCommandV2::SetText {
+                    id: root,
+                    text: "Heading".into(),
+                    role_discriminant: 2,
+                    multiline: false,
+                },
+                UiCommandV2::Commit { root },
+            ],
+        )
+        .unwrap();
+        let node = exec.node_id(root).unwrap();
+        let leaf = engine.leaf_text(node).unwrap();
+        assert_eq!(leaf.font_size, 20.0);
+        assert_eq!(leaf.weight, 600);
     }
 }
