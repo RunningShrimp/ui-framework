@@ -3,8 +3,12 @@ name = "forma-runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI runtime orchestrator (ADR-018): 合并帧循环总编与窗口壳层抽象,依赖收口 kernel+layout+text"
-license = "MIT OR Apache-2.0"
+license.workspace = true
+description = "FormaUI L3 frame-loop orchestrator, window shell abstraction, command registry, and input/overlay engine"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "accessibility"]
+keywords = ["formaui", "ui", "runtime", "frame-loop", "cross-platform"]
 
 [features]
 default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
@@ -16,13 +20,13 @@ embedded-latin-font = ["forma-text/embedded-latin-font"]
 embedded-cjk-font = ["forma-text/embedded-cjk-font"]
 
 [dependencies]
-forma-design = { path = "../forma-design" }
-forma-kernel = { path = "../forma-kernel" }
-forma-layout = { path = "../forma-layout" }
-forma-text = { path = "../forma-text", default-features = false }
+forma-design = { version = "0.1.0", path = "../forma-design" }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
+forma-layout = { version = "0.1.0", path = "../forma-layout" }
+forma-text = { version = "0.1.0", path = "../forma-text", default-features = false }
 
 [dev-dependencies]
-forma-render = { path = "../forma-render" }
+forma-render = { version = "0.1.0", path = "../forma-render" }
 
 [lints]
 workspace = true

@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "FormaUI Vello CPU 无头渲染后端(L1;ADR-003/ADR-005,§5.2 契约实现)"
+description = "FormaUI L1 headless Vello CPU and optional wgpu GPU rendering backends"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "rendering", "graphics"]
+keywords = ["formaui", "ui", "rendering", "vello", "wgpu"]
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel", default-features = false }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
 vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "text"], optional = true }
 png = { version = "0.17", optional = true }
 # ADR-011:GPU 后端(Level 0/1 执行体),可选依赖统一挂 gpu 特性,默认零感知。

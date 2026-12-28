@@ -28,6 +28,58 @@ struct ReadbackCache {
     latest: Option<forma_kernel::PixelBuffer>,
 }
 
+/// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿图集缓存。
+#[derive(Debug)]
+struct CachedFont {
+    bytes: Arc<[u8]>,
+    blob: vello::peniko::Blob<u8>,
+}
+
+/// 字体查找视图:同时兼容 `GpuBackend` 的稳定 `CachedFont` 缓存与 `gpu_window` 的原始字节表。
+#[derive(Clone, Copy)]
+enum FontTable<'a> {
+    Cached(&'a HashMap<u64, CachedFont>),
+    Raw(&'a HashMap<u64, Arc<[u8]>>),
+}
+
+impl FontTable<'_> {
+    fn resolve(self, font_id: u64, font_index: u32) -> Option<vello::peniko::FontData> {
+        match self {
+            Self::Cached(map) => {
+                let cached = map.get(&font_id)?;
+                if !crate::common::is_valid_font_bytes(&cached.bytes, font_index) {
+                    return None;
+                }
+                Some(vello::peniko::FontData::new(
+                    cached.blob.clone(),
+                    font_index,
+                ))
+            }
+            Self::Raw(map) => {
+                let bytes = map.get(&font_id)?;
+                if !crate::common::is_valid_font_bytes(bytes, font_index) {
+                    return None;
+                }
+                Some(vello::peniko::FontData::new(
+                    crate::common::shared_blob(bytes),
+                    font_index,
+                ))
+            }
+        }
+    }
+}
+
+fn insert_cached_font(fonts: &mut HashMap<u64, CachedFont>, font_id: u64, bytes: Arc<[u8]>) {
+    if fonts
+        .get(&font_id)
+        .is_some_and(|existing| Arc::ptr_eq(&existing.bytes, &bytes))
+    {
+        return;
+    }
+    let blob = crate::common::shared_blob(&bytes);
+    fonts.insert(font_id, CachedFont { bytes, blob });
+}
+
 /// Level 0/1 执行体(ADR-011 M3):`RenderBackend` 的 GPU 适配器。
 ///
 /// 复用持久离屏纹理与 staging buffer(SPEC-03-R1.4),仅在尺寸变化时重建。
@@ -42,7 +94,7 @@ pub struct GpuBackend {
     staging: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
-    fonts: HashMap<u64, Arc<[u8]>>,
+    fonts: HashMap<u64, CachedFont>,
     missing_font_count: u64,
     blur: DualKawasePipelines,
 }
@@ -72,6 +124,22 @@ pub(crate) fn encode_items_with_bounds(
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
     fonts: &HashMap<u64, Arc<[u8]>>,
+    missing_font_count: &mut u64,
+) -> u32 {
+    encode_items_inner(
+        scene,
+        items,
+        viewport,
+        FontTable::Raw(fonts),
+        missing_font_count,
+    )
+}
+
+fn encode_items_inner(
+    scene: &mut vello::Scene,
+    items: &[forma_kernel::SceneItem],
+    viewport: (f64, f64),
+    fonts: FontTable<'_>,
     missing_font_count: &mut u64,
 ) -> u32 {
     use forma_kernel::{ImageFit, Paint, SceneItem};
@@ -330,16 +398,10 @@ pub(crate) fn encode_items_with_bounds(
                 {
                     continue;
                 }
-                let Some(bytes) = fonts.get(&run.font_id) else {
+                let Some(font) = fonts.resolve(run.font_id, run.font_index) else {
                     *missing_font_count = missing_font_count.saturating_add(1);
                     continue;
                 };
-                if !crate::common::is_valid_font_bytes(bytes, run.font_index) {
-                    *missing_font_count = missing_font_count.saturating_add(1);
-                    continue;
-                }
-                let font =
-                    vello::peniko::FontData::new(crate::common::shared_blob(bytes), run.font_index);
                 let coords = crate::common::to_normalized_coords(&run.variations);
                 let glyphs: Vec<vello::Glyph> = run
                     .glyphs
@@ -437,6 +499,37 @@ pub(crate) fn render_items_with_blur(
     items: &[forma_kernel::SceneItem],
     extension: &str,
 ) -> Result<u32, FormaError> {
+    render_items_with_blur_inner(
+        scene,
+        renderer_mtx,
+        blur,
+        device,
+        queue,
+        target,
+        width,
+        height,
+        FontTable::Raw(fonts),
+        missing_font_count,
+        items,
+        extension,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_items_with_blur_inner(
+    scene: &mut vello::Scene,
+    renderer_mtx: &std::sync::Mutex<vello::Renderer>,
+    blur: &mut DualKawasePipelines,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    fonts: FontTable<'_>,
+    missing_font_count: &mut u64,
+    items: &[forma_kernel::SceneItem],
+    extension: &str,
+) -> Result<u32, FormaError> {
     use forma_kernel::SceneItem;
     use vello::peniko::Color;
     use vello::{AaConfig, RenderParams};
@@ -457,7 +550,7 @@ pub(crate) fn render_items_with_blur(
                          blur_slot: &mut usize|
      -> Result<u32, FormaError> {
         scene.reset();
-        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, missing);
+        let dc = encode_items_inner(scene, seg_items, viewport, fonts, missing);
         let dst_tex = if *rendered_any {
             match blur.overlay_tex.as_ref() {
                 Some(t) if t.width() == width && t.height() == height => t.clone(),
@@ -636,7 +729,7 @@ impl GpuBackend {
                 reason: format!("invalid font bytes for font_id={font_id}"),
             });
         }
-        self.fonts.insert(font_id, bytes);
+        insert_cached_font(&mut self.fonts, font_id, bytes);
         Ok(())
     }
 
@@ -689,7 +782,7 @@ impl GpuBackend {
             cache.latest = None;
         }
 
-        let draw_calls = render_items_with_blur(
+        let draw_calls = render_items_with_blur_inner(
             &mut self.scene,
             &self.renderer,
             &mut self.blur,
@@ -698,7 +791,7 @@ impl GpuBackend {
             &texture,
             width,
             height,
-            &self.fonts,
+            FontTable::Cached(&self.fonts),
             &mut self.missing_font_count,
             &frame.items,
             "render-gpu",
@@ -1416,5 +1509,48 @@ mod tests {
             blur_var <= raw_var * 0.60,
             "expected variance drop >= 40%: raw_var={raw_var} blur_var={blur_var}"
         );
+    }
+
+    #[test]
+    fn gpu_cached_font_preserves_stable_blob_id_for_atlas_cache() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let make_font = || -> Arc<[u8]> {
+            let mut f = vec![0u8; 12 + 16];
+            f[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            f[4..6].copy_from_slice(&1u16.to_be_bytes());
+            f[12..16].copy_from_slice(b"head");
+            f[20..24].copy_from_slice(&28u32.to_be_bytes());
+            f[24..28].copy_from_slice(&0u32.to_be_bytes());
+            Arc::from(f)
+        };
+
+        let font_a = make_font();
+        let font_b = make_font();
+        let mut cache = HashMap::new();
+        super::insert_cached_font(&mut cache, 7, Arc::clone(&font_a));
+        let first_id = cache.get(&7).unwrap().blob.id();
+
+        // Re-inserting the same Arc must reuse the existing Blob so GPU atlas caches hit.
+        super::insert_cached_font(&mut cache, 7, Arc::clone(&font_a));
+        let same_arc_id = cache.get(&7).unwrap().blob.id();
+        assert_eq!(first_id, same_arc_id);
+
+        // Replacing a font_id with a distinct allocation must mint a new Blob id.
+        super::insert_cached_font(&mut cache, 7, Arc::clone(&font_b));
+        let replaced_id = cache.get(&7).unwrap().blob.id();
+        assert_ne!(first_id, replaced_id);
+
+        if !super::gpu_available() {
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+        let gpu_first_id = gpu.fonts.get(&7).unwrap().blob.id();
+        gpu.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+        assert_eq!(gpu_first_id, gpu.fonts.get(&7).unwrap().blob.id());
+        gpu.register_font_bytes(7, font_b).unwrap();
+        assert_ne!(gpu_first_id, gpu.fonts.get(&7).unwrap().blob.id());
     }
 }

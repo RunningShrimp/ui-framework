@@ -12,6 +12,7 @@ pub mod codegen_ir;
 pub mod dev;
 pub mod inspect;
 pub mod mcp_serve;
+pub mod ohos_intents;
 pub mod recipe;
 pub mod scaffold;
 pub mod size_report;
@@ -111,6 +112,9 @@ enum Commands {
     /// Bake a TTF/OTF subset into a standalone no_std BakedBitmapFont Rust file
     #[command(name = "bake-font")]
     BakeFont(bake_font::BakeFontArgs),
+    /// Export HarmonyOS HMAF insight_intent.json from a JSON command manifest
+    #[command(name = "export-ohos-intents")]
+    ExportOhosIntents(ohos_intents::ExportOhosIntentsArgs),
 }
 
 #[derive(Args, Debug)]
@@ -456,6 +460,7 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
         }
         Commands::CodegenIr(args) => codegen_ir::run_codegen_ir(&args.repo, args.check),
         Commands::BakeFont(args) => bake_font::run_bake_font(&args),
+        Commands::ExportOhosIntents(args) => ohos_intents::run_export_ohos_intents(&args),
     }
 }
 
@@ -537,6 +542,7 @@ mod tests {
             "add",
             "test",
             "codegen-ir",
+            "export-ohos-intents",
         ] {
             assert!(help.contains(cmd), "help missing `{cmd}`:\n{help}");
         }

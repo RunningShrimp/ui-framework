@@ -3,19 +3,23 @@ name = "forma-ax"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI L1 embedded MCP tool surface (ADR-006): static catalog + deterministic dispatch"
-license = "MIT OR Apache-2.0"
+license.workspace = true
+description = "FormaUI L4 embedded MCP accessibility server with deterministic snapshots, HITL governance, and ergonomics audit"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "accessibility", "development-tools"]
+keywords = ["formaui", "ui", "accessibility", "mcp", "automation"]
 
 [dependencies]
 base64 = "0.22"
-forma-render = { path = "../forma-render" }
+forma-render = { version = "0.1.0", path = "../forma-render" }
 serde_json = "1"
-forma-kernel = { path = "../forma-kernel" }
-forma-runtime = { path = "../forma-runtime" }
-forma-design = { path = "../forma-design" }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
+forma-runtime = { version = "0.1.0", path = "../forma-runtime" }
+forma-design = { version = "0.1.0", path = "../forma-design" }
 
 [dev-dependencies]
-forma-layout = { path = "../forma-layout" }
+forma-layout = { version = "0.1.0", path = "../forma-layout" }
 
 [lints]
 workspace = true

@@ -4,7 +4,40 @@
 //! 保证 `"👨‍👩‍👧‍👦"`、`"🇨🇳"`、`"e\u{0301}"` 在光标移动与退格中保持完整,
 //! 且单步导航零堆分配。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::engine::TextEngine;
+
+static SHARED_FONT_REGISTRY: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+static SHARED_FONT_REGISTRY_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn shared_font_registry() -> &'static Mutex<TextEngine> {
+    SHARED_FONT_REGISTRY.get_or_init(|| {
+        SHARED_FONT_REGISTRY_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
+        let mut engine = TextEngine::new();
+        engine.register_embedded_noto_sans();
+        Mutex::new(engine)
+    })
+}
+
+/// 返回进程级共享字体注册表的初始化次数(`SPEC-V3-01-AC2`)。
+///
+/// 由 [`OnceLock`] 保护,多线程并发访问时至多完成 `1` 次初始化。
+#[must_use]
+pub fn shared_font_registry_init_count() -> usize {
+    SHARED_FONT_REGISTRY_INIT_COUNT.load(Ordering::SeqCst)
+}
+
+/// 在互斥保护下访问进程级共享 [`TextEngine`] 注册表(`SPEC-V3-01-AC2`)。
+pub fn with_shared_font_registry<R>(f: impl FnOnce(&mut TextEngine) -> R) -> R {
+    let mut guard = shared_font_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
 
 /// 将任意字节索引向下钳制到合法 UTF-8 字符边界。
 fn clamp_char_boundary(text: &str, byte_idx: usize) -> usize {
@@ -128,5 +161,23 @@ mod tests {
         assert_eq!(snap_to_grapheme_boundary(&text, text.len() + 5), text.len());
         assert_eq!(snap_to_grapheme_boundary("", 3), 0);
         assert_eq!(grapheme_boundaries(""), vec![0]);
+    }
+
+    #[test]
+    fn editing_engine_initializes_shared_registry_once_across_threads() {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    with_shared_font_registry(|engine| engine.cached_face_count())
+                })
+            })
+            .collect();
+        for handle in handles {
+            let _entries = handle.join().unwrap();
+        }
+        assert_eq!(shared_font_registry_init_count(), 1);
     }
 }
