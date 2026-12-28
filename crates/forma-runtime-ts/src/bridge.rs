@@ -106,6 +106,15 @@ impl RenderBackend for SharedBackend {
         }
     }
 
+    fn register_font_bytes(&mut self, font_id: u64, bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        self.0
+            .lock()
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: "render backend lock poisoned".to_owned(),
+            })?
+            .register_font_bytes(font_id, bytes)
+    }
+
     fn gpu_memory_bytes(&self) -> Option<u64> {
         self.0.lock().ok()?.gpu_memory_bytes()
     }
@@ -2344,6 +2353,79 @@ mod tests {
                 .unwrap()
                 .get(ColorRole::Elevated),
             expected_elevated
+        );
+    }
+
+    #[test]
+    fn shared_backend_forwards_register_font_bytes_and_errors() {
+        type FontCalls = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
+        struct RecordingFontBackend {
+            calls: FontCalls,
+            fail_id: u64,
+        }
+
+        impl RenderBackend for RecordingFontBackend {
+            fn backend_kind(&self) -> BackendKind {
+                BackendKind::Custom
+            }
+
+            fn capabilities(&self) -> RenderCapabilities {
+                RenderCapabilities {
+                    supports_readback: false,
+                    max_layers: 0,
+                }
+            }
+
+            fn submit_frame(
+                &mut self,
+                _frame: &RecordedSceneFrame,
+            ) -> Result<FrameStats, FormaError> {
+                Ok(FrameStats {
+                    raster_time_ns: 0,
+                    draw_calls: 0,
+                    gpu_time_ns: 0,
+                })
+            }
+
+            fn readback_rgba(&mut self, _region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+                Err(FormaError::InvalidOperation {
+                    reason: "unsupported".to_owned(),
+                })
+            }
+
+            fn sample_luminance_stats(&self, _region: Rect) -> Option<LuminanceStats> {
+                None
+            }
+
+            fn register_font_bytes(
+                &mut self,
+                font_id: u64,
+                bytes: Arc<[u8]>,
+            ) -> Result<(), FormaError> {
+                self.calls.lock().unwrap().push((font_id, bytes.to_vec()));
+                if font_id == self.fail_id {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "rejected font".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut shared = SharedBackend::new(Box::new(RecordingFontBackend {
+            calls: Arc::clone(&calls),
+            fail_id: 99,
+        }));
+        let payload: Arc<[u8]> = Arc::from(&b"sfnt"[..]);
+        shared.register_font_bytes(7, Arc::clone(&payload)).unwrap();
+        let err = shared
+            .register_font_bytes(99, Arc::clone(&payload))
+            .unwrap_err();
+        assert!(err.to_string().contains("rejected font"), "{err}");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![(7, b"sfnt".to_vec()), (99, b"sfnt".to_vec())]
         );
     }
 }
