@@ -652,9 +652,9 @@ mod tests {
         maxp.resize(32, 0);
 
         let mut hmtx = Vec::new();
-        for _ in 0..4 {
+        for lsb in [0i16, 0, 0, 500] {
             push_u16(&mut hmtx, 1000);
-            push_i16(&mut hmtx, 0);
+            push_i16(&mut hmtx, lsb);
         }
 
         // CPAL v0: 1 palette, 2 colors (BGRA order: red, blue)

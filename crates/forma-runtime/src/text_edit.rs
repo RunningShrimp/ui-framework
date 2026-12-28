@@ -174,6 +174,8 @@ pub(crate) struct TextEditorService {
     pub(crate) glyph_runs: NodeTable<Vec<CachedGlyphRun>>,
     /// 已向当前渲染后端注册的 `font_id` 集合（切换后端时清空）。
     pub(crate) registered_font_ids: Vec<u64>,
+    /// `backend.register_font_bytes` 失败累计次数（诊断计数，避免静默吞错）。
+    pub(crate) font_register_failures: u64,
     /// 富文本字形前景色覆盖(兼容 `TableCounts` 与既有卸载断言;已并入 `glyph_runs`)。
     pub(crate) glyph_colors: NodeTable<Vec<Option<[u8; 4]>>>,
     /// 富文本 Span 背景高亮矩形(节点 → 世界坐标矩形与 RGBA8)。

@@ -491,9 +491,6 @@ pub(crate) fn is_valid_font_bytes(bytes: &[u8], font_index: u32) -> bool {
     }
     let tag = [bytes[0], bytes[1], bytes[2], bytes[3]];
     if &tag == b"ttcf" {
-        if bytes.len() < 12 {
-            return false;
-        }
         let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
         let Some(entry_end) = 12usize.checked_add((num_fonts as usize).saturating_mul(4)) else {
             return false;
@@ -508,33 +505,48 @@ pub(crate) fn is_valid_font_bytes(bytes: &[u8], font_index: u32) -> bool {
             bytes[off_pos + 2],
             bytes[off_pos + 3],
         ]) as usize;
-        return bytes.get(sub_off..).is_some_and(is_valid_sfnt_offset_table);
+        return is_valid_sfnt_offset_table(bytes, sub_off);
     }
-    font_index == 0 && is_valid_sfnt_offset_table(bytes)
+    font_index == 0 && is_valid_sfnt_offset_table(bytes, 0)
 }
 
-fn is_valid_sfnt_offset_table(bytes: &[u8]) -> bool {
-    if bytes.len() < 12 {
+fn is_valid_sfnt_offset_table(file_bytes: &[u8], header_off: usize) -> bool {
+    let Some(header_end) = header_off.checked_add(12) else {
         return false;
-    }
-    let tag = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    };
+    let Some(header) = file_bytes.get(header_off..header_end) else {
+        return false;
+    };
+    let tag = [header[0], header[1], header[2], header[3]];
     let valid_sfnt = matches!(&tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1");
     if !valid_sfnt {
         return false;
     }
-    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-    let dir_end = match num_tables.checked_mul(16).and_then(|n| n.checked_add(12)) {
-        Some(end) if end <= bytes.len() => end,
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let dir_end = match num_tables
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(header_end))
+    {
+        Some(end) if end <= file_bytes.len() => end,
         _ => return false,
     };
-    let mut i = 12;
+    let mut i = header_end;
     while i < dir_end {
-        let off =
-            u32::from_be_bytes([bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11]]) as usize;
-        let len = u32::from_be_bytes([bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15]])
-            as usize;
+        // SFNT table offsets in a TTC are measured from the start of the TTC file.
+        let off = u32::from_be_bytes([
+            file_bytes[i + 8],
+            file_bytes[i + 9],
+            file_bytes[i + 10],
+            file_bytes[i + 11],
+        ]) as usize;
+        let len = u32::from_be_bytes([
+            file_bytes[i + 12],
+            file_bytes[i + 13],
+            file_bytes[i + 14],
+            file_bytes[i + 15],
+        ]) as usize;
         match off.checked_add(len) {
-            Some(end) if end <= bytes.len() => {}
+            Some(end) if end <= file_bytes.len() => {}
             _ => return false,
         }
         i += 16;
@@ -671,4 +683,30 @@ pub(crate) fn readback_texture(
     }
     staging.unmap();
     Ok(rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_font_bytes;
+
+    #[test]
+    fn ttc_validation_checks_table_offsets_against_full_file_len() {
+        // Layout: [0..12] ttcf header, [12..16] offset[0]=16, [16..28] sfnt header (1 table),
+        // [28..44] table entry pointing at [44..48] (off=44 > file_len - sub_off = 32).
+        let mut ttc = vec![0u8; 48];
+        ttc[0..4].copy_from_slice(b"ttcf");
+        ttc[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        ttc[12..16].copy_from_slice(&16u32.to_be_bytes());
+        ttc[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc[20..22].copy_from_slice(&1u16.to_be_bytes());
+        ttc[28..32].copy_from_slice(b"head");
+        ttc[36..40].copy_from_slice(&44u32.to_be_bytes());
+        ttc[40..44].copy_from_slice(&4u32.to_be_bytes());
+        assert!(is_valid_font_bytes(&ttc, 0));
+
+        // Exceeding total file length by 1 byte must be rejected.
+        ttc[40..44].copy_from_slice(&5u32.to_be_bytes());
+        assert!(!is_valid_font_bytes(&ttc, 0));
+    }
 }

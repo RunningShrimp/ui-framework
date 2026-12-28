@@ -5,12 +5,13 @@
 //! 「offscreen `render_to_texture` → `copy_texture_to_texture` → `present()`」
 //! (vello 0.9 无 `render_to_surface`,ADR-011「M5 补充」段已记录)。
 //!
-//! unsafe 纪律:全模块仅 `attach` 一处 `create_surface_unsafe`,
-//! 输入为平台 ffi 校验过的 CAMetalLayer 指针(ADR-011「M5 补充」受控
-//! 扩展,文件级 `unsafe_code` 豁免仅为本文件)。
+//! unsafe 纪律:全模块仅 `attach_apple` 的 `create_surface_unsafe` 与
+//! `create_pipeline_cache_if_supported` 的 `create_pipeline_cache` 两处受控 `unsafe`
+//! (`attach` / `attach_with_config` 为公开 `unsafe` 入口，其余代码保持安全)。
 
 // ADR-011「M5 补充」:本文件是 ADR-008 ffi 破例的受控扩展,
-// 唯一 unsafe 调用点见 `attach`;其余代码保持安全。
+// 受控 unsafe 调用点见 `attach` / `attach_with_config` / `attach_apple` /
+// `create_pipeline_cache_if_supported`;其余代码保持安全。
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
@@ -272,14 +273,23 @@ pub struct GpuWindowBackend {
     damage_offscreen: Option<wgpu::Texture>,
     fonts: HashMap<u64, Arc<[u8]>>,
     missing_font_count: u64,
+    blur: crate::dual_kawase::DualKawasePipelines,
+    /// 可选 `wgpu::PipelineCache`（仅适配器支持 `wgpu::Features::PIPELINE_CACHE` 且非 `wasm32` 时启用）。
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(dead_code)]
+    pipeline_cache: Option<wgpu::PipelineCache>,
 }
 
-/// 按默认能力请求设备与队列。
+/// 按适配器能力请求设备与队列（若支持 `PIPELINE_CACHE` 则一并启用）。
 #[cfg(target_vendor = "apple")]
 fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), FormaError> {
+    let mut required_features = wgpu::Features::empty();
+    if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        required_features |= wgpu::Features::PIPELINE_CACHE;
+    }
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("forma-gpu-window"),
-        required_features: wgpu::Features::empty(),
+        required_features,
         required_limits: wgpu::Limits::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::default(),
@@ -289,6 +299,25 @@ fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Q
         extension: String::from("render-gpu-window"),
         reason: format!("device request failed: {e}"),
     })
+}
+
+/// 仅在适配器支持 `wgpu::Features::PIPELINE_CACHE` 时创建管线缓存；不支持或数据无效时优雅退回 `None`。
+#[cfg(all(target_vendor = "apple", not(target_arch = "wasm32")))]
+fn create_pipeline_cache_if_supported(
+    device: &wgpu::Device,
+    initial_data: Option<&[u8]>,
+) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    let desc = wgpu::PipelineCacheDescriptor {
+        label: Some("forma-gpu-window-pipeline-cache"),
+        data: initial_data,
+        fallback: true,
+    };
+    // SAFETY: `initial_data` 已通过 `load_pipeline_cache_bytes` 的魔数/版本/FNV1a-64 校验,
+    // 且 `fallback: true` 保证驱动拒绝不匹配缓存时安全新建空缓存而非未定义行为。
+    Some(unsafe { device.create_pipeline_cache(&desc) })
 }
 
 /// 计算单条脏区的夹取拷贝矩形 `(x, y, rw, rh)`(SPEC-03-R1.3 #1)。
@@ -392,18 +421,29 @@ impl GpuWindowBackend {
         }
         let platform_name = source.validate_handle()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = cfg.pipeline_cache_path.as_deref() {
-            let _ = load_pipeline_cache_bytes(path);
-        }
+        let cached_pipeline_bytes = cfg
+            .pipeline_cache_path
+            .as_deref()
+            .and_then(load_pipeline_cache_bytes);
         let _ = cfg.enable_vello_hybrid;
         match source {
             GpuSurfaceSource::AppleMetalLayer { layer_ptr } => {
                 #[cfg(target_vendor = "apple")]
                 {
-                    Self::attach_apple(layer_ptr, width, height)
+                    Self::attach_apple(
+                        layer_ptr,
+                        width,
+                        height,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        cfg.pipeline_cache_path.as_deref(),
+                        #[cfg(not(target_arch = "wasm32"))]
+                        cached_pipeline_bytes.as_deref(),
+                    )
                 }
                 #[cfg(not(target_vendor = "apple"))]
                 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let _ = cached_pipeline_bytes;
                     let _ = layer_ptr;
                     Err(FormaError::CapabilityDenied {
                         extension: String::from("render-gpu-window"),
@@ -414,6 +454,8 @@ impl GpuWindowBackend {
                 }
             }
             other => {
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = cached_pipeline_bytes;
                 let _ = other;
                 Err(FormaError::CapabilityDenied {
                     extension: String::from("render-gpu-window"),
@@ -426,8 +468,17 @@ impl GpuWindowBackend {
     }
 
     /// apple(metal)目标的真实装配路径(见 `attach_with_config` 的平台分派)。
+    ///
+    /// 若适配器不支持 `wgpu::Features::PIPELINE_CACHE`（如部分 Metal/OpenGL 驱动），
+    /// `pipeline_cache` 优雅保持 `None` 且不中断窗口启动。
     #[cfg(target_vendor = "apple")]
-    fn attach_apple(layer_ptr: u64, width: u16, height: u16) -> Result<Self, FormaError> {
+    fn attach_apple(
+        layer_ptr: u64,
+        width: u16,
+        height: u16,
+        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_path: Option<&std::path::Path>,
+        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_bytes: Option<&[u8]>,
+    ) -> Result<Self, FormaError> {
         let instance = crate::common::create_wgpu_instance();
 
         // ADR-011「M5 补充」受控 unsafe:指针由平台 ffi 产生并保证有效。
@@ -493,6 +544,20 @@ impl GpuWindowBackend {
             &device,
             "render-gpu-window",
         )?);
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_cache = create_pipeline_cache_if_supported(&device, pipeline_cache_bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, pipeline_cache.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, None);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(cache) = pipeline_cache.as_ref()
+            && let Some(path) = pipeline_cache_path
+            && let Some(data) = cache.get_data()
+        {
+            // Cache persistence is best-effort so read-only dirs do not block window startup.
+            let _ = save_pipeline_cache_bytes(path, &data);
+        }
         Ok(Self {
             device,
             queue,
@@ -504,7 +569,16 @@ impl GpuWindowBackend {
             damage_offscreen: None,
             fonts: HashMap::new(),
             missing_font_count: 0,
+            blur,
+            #[cfg(not(target_arch = "wasm32"))]
+            pipeline_cache,
         })
+    }
+
+    /// 因缺失 `font_id` 而跳过的 `GlyphRun` 累计次数（诊断计数，SPEC-V3-01-R2）。
+    #[must_use]
+    pub fn missing_font_count(&self) -> u64 {
+        self.missing_font_count
     }
 
     /// 注册字体原始字节供窗口 GPU 路径编码 `SceneItem::GlyphRun`。
@@ -615,18 +689,7 @@ impl GpuWindowBackend {
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        use vello::peniko::Color;
-
         let start = std::time::Instant::now();
-        self.scene.reset();
-        let draw_calls = super::gpu::encode_items_with_fonts(
-            &mut self.scene,
-            &frame.items,
-            (f64::from(self.config.width), f64::from(self.config.height)),
-            &self.fonts,
-            &mut self.missing_font_count,
-        );
-
         let (w, h) = (self.config.width, self.config.height);
         let texture = match self.offscreen.as_ref() {
             Some(t) if t.width() == w && t.height() == h => t.clone(),
@@ -636,29 +699,20 @@ impl GpuWindowBackend {
                 t
             }
         };
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.renderer
-            .lock()
-            .map_err(|_| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: String::from("renderer 锁中毒"),
-            })?
-            .render_to_texture(
-                &self.device,
-                &self.queue,
-                &self.scene,
-                &view,
-                &vello::RenderParams {
-                    base_color: Color::from_rgb8(0, 0, 0),
-                    width: w,
-                    height: h,
-                    antialiasing_method: vello::AaConfig::Area,
-                },
-            )
-            .map_err(|e| FormaError::CapabilityDenied {
-                extension: String::from("render-gpu-window"),
-                reason: format!("render failed: {e}"),
-            })?;
+        let draw_calls = super::gpu::render_items_with_blur(
+            &mut self.scene,
+            &self.renderer,
+            &mut self.blur,
+            &self.device,
+            &self.queue,
+            &texture,
+            w,
+            h,
+            &self.fonts,
+            &mut self.missing_font_count,
+            &frame.items,
+            "render-gpu-window",
+        )?;
 
         // SPEC-03-R1.3 #5: 统一经 acquire_presentable() 处理 Outdated/Lost。
         let frame_tex = self.acquire_presentable()?;
@@ -697,7 +751,13 @@ impl GpuWindowBackend {
         frame: &forma_kernel::RecordedSceneFrame,
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        if self.offscreen.is_none() {
+        if self.offscreen.is_none()
+            || frame
+                .items
+                .iter()
+                .any(|item| matches!(item, forma_kernel::SceneItem::BackdropBlur { .. }))
+        {
+            // BackdropBlur samples neighboring pixels outside the damage bbox, so render full frame via Dual-Kawase.
             return self.present_frame(frame);
         }
         let (w, h) = (self.config.width, self.config.height);
@@ -828,6 +888,7 @@ impl GpuWindowBackend {
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
         self.damage_offscreen = None;
+        self.blur.clear_pool();
     }
 }
 

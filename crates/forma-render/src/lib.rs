@@ -13,6 +13,8 @@ pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
 
+#[cfg(feature = "gpu")]
+pub(crate) mod dual_kawase;
 // ADR-011:GPU 后端(Level 0/1 执行体),仅 `gpu` 特性编译。
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -2336,9 +2338,9 @@ mod cpu_backend {
             push_u16(&mut maxp, 4);
             maxp.resize(32, 0);
             let mut hmtx = Vec::new();
-            for _ in 0..4 {
+            for lsb in [0i16, 0, 0, 500] {
                 push_u16(&mut hmtx, 1000);
-                push_i16(&mut hmtx, 0);
+                push_i16(&mut hmtx, lsb);
             }
             let mut cpal = Vec::new();
             push_u16(&mut cpal, 0);
@@ -2471,16 +2473,19 @@ mod cpu_backend {
             assert_eq!(stats.draw_calls, 2);
             assert_eq!(backend.missing_font_count(), 1);
             let buf = backend.readback_rgba(None).unwrap();
-            let mut non_bg_hues: Vec<[u8; 3]> = Vec::new();
+            let mut saw_red = false;
+            let mut saw_blue = false;
             for px in buf.rgba.as_chunks::<4>().0 {
-                let rgb = [px[0], px[1], px[2]];
-                if rgb != [20, 20, 20] && !non_bg_hues.contains(&rgb) {
-                    non_bg_hues.push(rgb);
+                if px[0] > 180 && px[2] < 80 {
+                    saw_red = true;
+                }
+                if px[2] > 180 && px[0] < 80 {
+                    saw_blue = true;
                 }
             }
             assert!(
-                non_bg_hues.len() >= 2,
-                "COLR glyph must render >= 2 distinct non-bg RGB hues, got {non_bg_hues:?}"
+                saw_red && saw_blue,
+                "COLR glyph must render both red-dominant and blue-dominant pixels (saw_red={saw_red}, saw_blue={saw_blue})"
             );
         }
     }

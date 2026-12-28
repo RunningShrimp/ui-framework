@@ -10,604 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::dual_kawase::DualKawasePipelines;
 use forma_kernel::FormaError;
-
-/// 将 `blur_sigma` 映射为 Dual-Kawase 降/升采样迭代级数（夹取 `1..=5`；SPEC-V3-01-R4）。
-#[must_use]
-pub(crate) fn dual_kawase_iterations(sigma: f32) -> u32 {
-    if !sigma.is_finite() || sigma <= 0.0 {
-        return 1;
-    }
-    (sigma / 4.0).ceil().clamp(1.0, 5.0) as u32
-}
-
-const DUAL_KAWASE_WGSL: &str = r#"
-struct VsOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-    var out: VsOut;
-    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
-    let y = f32(idx & 2u) * 2.0 - 1.0;
-    out.pos = vec4<f32>(x, y, 0.0, 1.0);
-    out.uv = vec2<f32>(x * 0.5 + 0.5, 1.0 - (y * 0.5 + 0.5));
-    return out;
-}
-
-struct BlurParams {
-    halfpixel: vec2<f32>,
-    offset: f32,
-    _pad: f32,
-};
-
-@group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var src_samp: sampler;
-@group(0) @binding(2) var<uniform> params: BlurParams;
-
-@fragment
-fn fs_downsample(in: VsOut) -> @location(0) vec4<f32> {
-    let hp = params.halfpixel * params.offset;
-    var sum = textureSample(src_tex, src_samp, in.uv) * 4.0;
-    sum += textureSample(src_tex, src_samp, in.uv - hp);
-    sum += textureSample(src_tex, src_samp, in.uv + hp);
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(hp.x, -hp.y));
-    sum += textureSample(src_tex, src_samp, in.uv - vec2<f32>(hp.x, -hp.y));
-    return sum / 8.0;
-}
-
-@fragment
-fn fs_upsample(in: VsOut) -> @location(0) vec4<f32> {
-    let hp = params.halfpixel * params.offset;
-    var sum = textureSample(src_tex, src_samp, in.uv + vec2<f32>(-hp.x * 2.0, 0.0));
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-hp.x, hp.y)) * 2.0;
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, hp.y * 2.0));
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(hp.x, hp.y)) * 2.0;
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(hp.x * 2.0, 0.0));
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(hp.x, -hp.y)) * 2.0;
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(0.0, -hp.y * 2.0));
-    sum += textureSample(src_tex, src_samp, in.uv + vec2<f32>(-hp.x, -hp.y)) * 2.0;
-    return sum / 12.0;
-}
-
-@fragment
-fn fs_blit(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_samp, in.uv);
-}
-
-struct CompositeParams {
-    rect: vec4<f32>,
-    radii: vec4<f32>,
-    clip: vec4<f32>,
-    tint: vec4<f32>,
-};
-
-@group(0) @binding(2) var<uniform> comp: CompositeParams;
-
-fn rrect_coverage(px: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
-    let half_size = rect.zw * 0.5;
-    let q = px - (rect.xy + half_size);
-    let max_r = max(min(half_size.x, half_size.y), 0.0);
-    var r = radii.x;
-    if q.x >= 0.0 && q.y < 0.0 {
-        r = radii.y;
-    } else if q.x >= 0.0 && q.y >= 0.0 {
-        r = radii.z;
-    } else if q.x < 0.0 && q.y >= 0.0 {
-        r = radii.w;
-    }
-    r = clamp(r, 0.0, max_r);
-    let d = abs(q) - (half_size - vec2<f32>(r, r));
-    let outside = length(max(d, vec2<f32>(0.0, 0.0)));
-    let inside = min(max(d.x, d.y), 0.0);
-    let sd = outside + inside - r;
-    return clamp(0.5 - sd, 0.0, 1.0);
-}
-
-@fragment
-fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
-    let p = in.pos.xy;
-    if p.x < comp.clip.x || p.y < comp.clip.y || p.x > comp.clip.z || p.y > comp.clip.w {
-        discard;
-    }
-    let cov = rrect_coverage(p, comp.rect, comp.radii);
-    if cov <= 0.0 {
-        discard;
-    }
-    let blurred = textureSample(src_tex, src_samp, in.uv);
-    let tint_a = comp.tint.a;
-    let out_pm = comp.tint.rgb * tint_a + blurred.rgb * (1.0 - tint_a);
-    let out_a = tint_a + blurred.a * (1.0 - tint_a);
-    return vec4<f32>(out_pm * cov, out_a * cov);
-}
-"#;
-
-struct DualKawasePipelines {
-    sampler: wgpu::Sampler,
-    blur_bgl: wgpu::BindGroupLayout,
-    comp_bgl: wgpu::BindGroupLayout,
-    downsample: wgpu::RenderPipeline,
-    upsample: wgpu::RenderPipeline,
-    blit: wgpu::RenderPipeline,
-    composite: wgpu::RenderPipeline,
-    /// 按 `(width, height, level)` 复用的中间降/升采样纹理池。
-    pool: HashMap<(u32, u32, u32), wgpu::Texture>,
-    /// 叠加分段用透明临时纹理。
-    overlay_tex: Option<wgpu::Texture>,
-    /// 复用 uniform 缓冲（每 Pass 槽位独立，防止同 Encoder 内 `write_buffer` 相互覆盖）。
-    blur_uniforms: Vec<wgpu::Buffer>,
-    comp_uniforms: Vec<wgpu::Buffer>,
-}
-
-impl DualKawasePipelines {
-    fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("forma-dual-kawase-shader"),
-            source: wgpu::ShaderSource::Wgsl(DualKawasePipelines::wgsl_source().into()),
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("forma-dual-kawase-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-        let make_bgl = |label, min_binding_size| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: core::num::NonZeroU64::new(min_binding_size),
-                        },
-                        count: None,
-                    },
-                ],
-            })
-        };
-        let blur_bgl = make_bgl("forma-dual-kawase-blur-bgl", 16);
-        let comp_bgl = make_bgl("forma-dual-kawase-comp-bgl", 64);
-        let make_pipe = |label, bgl: &wgpu::BindGroupLayout, entry: &str, blend| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[Some(bgl)],
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let downsample = make_pipe("forma-dk-down", &blur_bgl, "fs_downsample", None);
-        let upsample = make_pipe("forma-dk-up", &blur_bgl, "fs_upsample", None);
-        let blit = make_pipe(
-            "forma-dk-blit",
-            &blur_bgl,
-            "fs_blit",
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
-        let composite = make_pipe(
-            "forma-dk-comp",
-            &comp_bgl,
-            "fs_composite",
-            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-        );
-        Self {
-            sampler,
-            blur_bgl,
-            comp_bgl,
-            downsample,
-            upsample,
-            blit,
-            composite,
-            pool: HashMap::new(),
-            overlay_tex: None,
-            blur_uniforms: Vec::new(),
-            comp_uniforms: Vec::new(),
-        }
-    }
-
-    const fn wgsl_source() -> &'static str {
-        DUAL_KAWASE_WGSL
-    }
-
-    fn pool_texture(&mut self, device: &wgpu::Device, w: u32, h: u32, level: u32) -> wgpu::Texture {
-        let key = (w.max(1), h.max(1), level);
-        self.pool
-            .entry(key)
-            .or_insert_with(|| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("forma-dk-mip"),
-                    size: wgpu::Extent3d {
-                        width: key.0,
-                        height: key.1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                })
-            })
-            .clone()
-    }
-
-    fn ensure_blur_uniform(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slot: usize,
-        vals: [f32; 4],
-    ) -> wgpu::Buffer {
-        while self.blur_uniforms.len() <= slot {
-            self.blur_uniforms
-                .push(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("forma-dk-blur-ubo"),
-                    size: 16,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-        }
-        let mut bytes = [0u8; 16];
-        for (i, v) in vals.iter().enumerate() {
-            bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        queue.write_buffer(&self.blur_uniforms[slot], 0, &bytes);
-        self.blur_uniforms[slot].clone()
-    }
-
-    fn ensure_comp_uniform(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        slot: usize,
-        vals: [f32; 16],
-    ) -> wgpu::Buffer {
-        while self.comp_uniforms.len() <= slot {
-            self.comp_uniforms
-                .push(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("forma-dk-comp-ubo"),
-                    size: 64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-        }
-        let mut bytes = [0u8; 64];
-        for (i, v) in vals.iter().enumerate() {
-            bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
-        }
-        queue.write_buffer(&self.comp_uniforms[slot], 0, &bytes);
-        self.comp_uniforms[slot].clone()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_backdrop_blur(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target: &wgpu::Texture,
-        rect: forma_kernel::Rect,
-        radii: [f32; 4],
-        sigma: f32,
-        tint: [u8; 4],
-        clip: Option<forma_kernel::Rect>,
-        blur_slot_cursor: &mut usize,
-        comp_slot: usize,
-    ) {
-        if !crate::common::is_valid_rect(rect) {
-            return;
-        }
-        let effective = match clip {
-            Some(c) => match rect.intersect(c) {
-                Some(r) => r,
-                None => return,
-            },
-            None => rect,
-        };
-        if !crate::common::is_valid_rect(effective) {
-            return;
-        }
-        let w = target.width();
-        let h = target.height();
-        if w == 0 || h == 0 {
-            return;
-        }
-        let iterations = dual_kawase_iterations(sigma);
-        let offset = if sigma.is_finite() && sigma > 0.0 {
-            (sigma / f32::from(iterations as u16) * 0.5).clamp(0.5, 4.0)
-        } else {
-            0.0
-        };
-        let mut mips: Vec<(wgpu::Texture, u32, u32)> = Vec::with_capacity(iterations as usize + 1);
-        mips.push((self.pool_texture(device, w, h, 0), w, h));
-        for lvl in 1..=iterations {
-            let mw = (w >> lvl).max(1);
-            let mh = (h >> lvl).max(1);
-            mips.push((self.pool_texture(device, mw, mh, lvl), mw, mh));
-        }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("forma-dk-encoder"),
-        });
-        let run_blur_pass = |blur_bgl: &wgpu::BindGroupLayout,
-                             sampler: &wgpu::Sampler,
-                             encoder: &mut wgpu::CommandEncoder,
-                             pipe: &wgpu::RenderPipeline,
-                             src_tex: &wgpu::Texture,
-                             dst_tex: &wgpu::Texture,
-                             ubo: &wgpu::Buffer| {
-            let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("forma-dk-bg"),
-                layout: blur_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: ubo.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forma-dk-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_pipeline(pipe);
-            rpass.set_bind_group(0, &bg, &[]);
-            rpass.draw(0..3, 0..1);
-        };
-
-        // Downsample: target -> mip[1] -> ... -> mip[iterations]
-        for lvl in 0..iterations as usize {
-            let (src_tex, sw, sh) = if lvl == 0 {
-                (target, w, h)
-            } else {
-                (&mips[lvl].0, mips[lvl].1, mips[lvl].2)
-            };
-            let dst_tex = &mips[lvl + 1].0;
-            let ubo = self.ensure_blur_uniform(
-                device,
-                queue,
-                *blur_slot_cursor,
-                [0.5 / sw as f32, 0.5 / sh as f32, offset, 0.0],
-            );
-            *blur_slot_cursor += 1;
-            run_blur_pass(
-                &self.blur_bgl,
-                &self.sampler,
-                &mut encoder,
-                &self.downsample,
-                src_tex,
-                dst_tex,
-                &ubo,
-            );
-        }
-
-        // Upsample: mip[iterations] -> ... -> mip[0]
-        for lvl in (1..=iterations as usize).rev() {
-            let (src_tex, sw, sh) = (&mips[lvl].0, mips[lvl].1, mips[lvl].2);
-            let dst_tex = &mips[lvl - 1].0;
-            let ubo = self.ensure_blur_uniform(
-                device,
-                queue,
-                *blur_slot_cursor,
-                [0.5 / sw as f32, 0.5 / sh as f32, offset, 0.0],
-            );
-            *blur_slot_cursor += 1;
-            run_blur_pass(
-                &self.blur_bgl,
-                &self.sampler,
-                &mut encoder,
-                &self.upsample,
-                src_tex,
-                dst_tex,
-                &ubo,
-            );
-        }
-
-        // Composite mip[0] back onto target with rounded-rect SDF + clip + tint.
-        let tint_f = [
-            f32::from(tint[0]) / 255.0,
-            f32::from(tint[1]) / 255.0,
-            f32::from(tint[2]) / 255.0,
-            f32::from(tint[3]) / 255.0,
-        ];
-        let comp_ubo = self.ensure_comp_uniform(
-            device,
-            queue,
-            comp_slot,
-            [
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                radii[0],
-                radii[1],
-                radii[2],
-                radii[3],
-                effective.x,
-                effective.y,
-                effective.x + effective.width,
-                effective.y + effective.height,
-                tint_f[0],
-                tint_f[1],
-                tint_f[2],
-                tint_f[3],
-            ],
-        );
-        let src_view = mips[0]
-            .0
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let dst_view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forma-dk-comp-bg"),
-            layout: &self.comp_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: comp_ubo.as_entire_binding(),
-                },
-            ],
-        });
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forma-dk-comp-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_pipeline(&self.composite);
-            rpass.set_bind_group(0, &bg, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        queue.submit([encoder.finish()]);
-    }
-
-    fn blit_over(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        src: &wgpu::Texture,
-        dst: &wgpu::Texture,
-        ubo_slot: usize,
-    ) {
-        let ubo = self.ensure_blur_uniform(device, queue, ubo_slot, [0.0, 0.0, 0.0, 0.0]);
-        let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
-        let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("forma-dk-blit-bg"),
-            layout: &self.blur_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: ubo.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("forma-dk-blit-enc"),
-        });
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("forma-dk-blit-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rpass.set_pipeline(&self.blit);
-            rpass.set_bind_group(0, &bg, &[]);
-            rpass.draw(0..3, 0..1);
-        }
-        queue.submit([encoder.finish()]);
-    }
-}
 
 /// GPU 后端就绪探针(M1):枚举主后端(Metal/Vulkan/GL)适配器,
 /// 有可用适配器才报告就绪——CI 无 GPU 环境如实返回 false,
@@ -844,7 +248,9 @@ pub(crate) fn encode_items_with_bounds(
                 clip,
                 ..
             } => {
-                // GPU 编码路径近似:半透明着色磨砂圆角背板(不阻塞回读/多 pass)。
+                // Nested `depth > 0` `PushLayer` fallback: Dual-Kawase samples the resolved
+                // backdrop texture and cannot split an active `vello::Scene` layer stack without
+                // full offscreen layer flattening, so nested blurs approximate with a tinted rounded rect.
                 if !crate::common::is_valid_rect(*rect) {
                     continue;
                 }
@@ -1012,6 +418,158 @@ pub(crate) fn encode_items_with_bounds(
     draw_calls
 }
 
+/// 将场景项分段渲染至 `target`；顶层 `BackdropBlur` 走 Dual-Kawase WGSL Pass（离屏与窗口复用）。
+///
+/// 嵌套在 `PushLayer`（`depth > 0`）内的 `BackdropBlur` 由 [`encode_items_with_bounds`]
+/// 以半透明圆角着色背板近似，避免在未展平层栈时破坏 `vello::Scene` 层语义。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_items_with_blur(
+    scene: &mut vello::Scene,
+    renderer_mtx: &std::sync::Mutex<vello::Renderer>,
+    blur: &mut DualKawasePipelines,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    fonts: &HashMap<u64, Arc<[u8]>>,
+    missing_font_count: &mut u64,
+    items: &[forma_kernel::SceneItem],
+    extension: &str,
+) -> Result<u32, FormaError> {
+    use forma_kernel::SceneItem;
+    use vello::peniko::Color;
+    use vello::{AaConfig, RenderParams};
+
+    let mut draw_calls = 0u32;
+    let mut rendered_any = false;
+    let mut depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut blur_slot = 0usize;
+    let mut comp_slot = 0usize;
+    let viewport = (f64::from(width), f64::from(height));
+
+    let flush_segment = |scene: &mut vello::Scene,
+                         blur: &mut DualKawasePipelines,
+                         missing: &mut u64,
+                         seg_items: &[SceneItem],
+                         rendered_any: &mut bool,
+                         blur_slot: &mut usize|
+     -> Result<u32, FormaError> {
+        scene.reset();
+        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, missing);
+        let dst_tex = if *rendered_any {
+            match blur.overlay_tex.as_ref() {
+                Some(t) if t.width() == width && t.height() == height => t.clone(),
+                _ => {
+                    let t = crate::common::create_offscreen_texture(
+                        device,
+                        width,
+                        height,
+                        "forma-gpu-overlay-seg",
+                    );
+                    blur.overlay_tex = Some(t.clone());
+                    t
+                }
+            }
+        } else {
+            target.clone()
+        };
+        let base_color = if *rendered_any {
+            Color::TRANSPARENT
+        } else {
+            Color::from_rgb8(0, 0, 0)
+        };
+        let view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut renderer = renderer_mtx
+                .lock()
+                .map_err(|_| FormaError::CapabilityDenied {
+                    extension: String::from(extension),
+                    reason: "renderer mutex poisoned".to_string(),
+                })?;
+            renderer
+                .render_to_texture(
+                    device,
+                    queue,
+                    scene,
+                    &view,
+                    &RenderParams {
+                        base_color,
+                        width,
+                        height,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .map_err(|e| FormaError::CapabilityDenied {
+                    extension: String::from(extension),
+                    reason: format!("render failed: {e}"),
+                })?;
+        }
+        if *rendered_any {
+            blur.blit_over(device, queue, &dst_tex, target, *blur_slot);
+            *blur_slot += 1;
+        }
+        *rendered_any = true;
+        Ok(dc)
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            SceneItem::PushLayer { .. } => depth = depth.saturating_add(1),
+            SceneItem::PopLayer => depth = depth.saturating_sub(1),
+            SceneItem::BackdropBlur {
+                rect,
+                radii,
+                sigma,
+                tint,
+                clip,
+            } if depth == 0 => {
+                if !crate::common::is_valid_rect(*rect) {
+                    continue;
+                }
+                if seg_start < idx || !rendered_any {
+                    draw_calls = draw_calls.saturating_add(flush_segment(
+                        scene,
+                        blur,
+                        missing_font_count,
+                        &items[seg_start..idx],
+                        &mut rendered_any,
+                        &mut blur_slot,
+                    )?);
+                }
+                blur.apply_backdrop_blur(
+                    device,
+                    queue,
+                    target,
+                    *rect,
+                    *radii,
+                    *sigma,
+                    *tint,
+                    *clip,
+                    &mut blur_slot,
+                    comp_slot,
+                );
+                comp_slot += 1;
+                seg_start = idx + 1;
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if seg_start < items.len() || !rendered_any {
+        draw_calls = draw_calls.saturating_add(flush_segment(
+            scene,
+            blur,
+            missing_font_count,
+            &items[seg_start..],
+            &mut rendered_any,
+            &mut blur_slot,
+        )?);
+    }
+    Ok(draw_calls)
+}
+
 impl GpuBackend {
     /// 构造 Level 0/1 执行体(构造期一次 `block_on`:adapter+device+Renderer)。
     ///
@@ -1043,7 +601,7 @@ impl GpuBackend {
         })?;
         let renderer =
             std::sync::Mutex::new(crate::common::init_vello_renderer(&device, "render-gpu")?);
-        let blur = DualKawasePipelines::new(&device);
+        let blur = DualKawasePipelines::new(&device, None);
         Ok(Self {
             device,
             queue,
@@ -1093,10 +651,6 @@ impl GpuBackend {
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<(), FormaError> {
-        use forma_kernel::SceneItem;
-        use vello::peniko::Color;
-        use vello::{AaConfig, RenderParams};
-
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         let bytes_per_row = (width * 4).next_multiple_of(256);
@@ -1135,148 +689,20 @@ impl GpuBackend {
             cache.latest = None;
         }
 
-        let mut draw_calls = 0u32;
-        let mut rendered_any = false;
-        let mut depth = 0usize;
-        let mut seg_start = 0usize;
-        let mut blur_slot = 0usize;
-        let mut comp_slot = 0usize;
-        let viewport = (f64::from(width), f64::from(height));
-
-        let flush_segment = |scene: &mut vello::Scene,
-                             renderer_mtx: &std::sync::Mutex<vello::Renderer>,
-                             blur: &mut DualKawasePipelines,
-                             device: &wgpu::Device,
-                             queue: &wgpu::Queue,
-                             target: &wgpu::Texture,
-                             fonts: &HashMap<u64, Arc<[u8]>>,
-                             missing: &mut u64,
-                             items: &[SceneItem],
-                             rendered_any: &mut bool,
-                             blur_slot: &mut usize|
-         -> Result<u32, FormaError> {
-            scene.reset();
-            let dc = encode_items_with_bounds(scene, items, viewport, fonts, missing);
-            let dst_tex = if *rendered_any {
-                match blur.overlay_tex.as_ref() {
-                    Some(t) if t.width() == width && t.height() == height => t.clone(),
-                    _ => {
-                        let t = crate::common::create_offscreen_texture(
-                            device,
-                            width,
-                            height,
-                            "forma-gpu-overlay-seg",
-                        );
-                        blur.overlay_tex = Some(t.clone());
-                        t
-                    }
-                }
-            } else {
-                target.clone()
-            };
-            let base_color = if *rendered_any {
-                Color::TRANSPARENT
-            } else {
-                Color::from_rgb8(0, 0, 0)
-            };
-            let view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            {
-                let mut renderer =
-                    renderer_mtx
-                        .lock()
-                        .map_err(|_| FormaError::CapabilityDenied {
-                            extension: String::from("render-gpu"),
-                            reason: "renderer mutex poisoned".to_string(),
-                        })?;
-                renderer
-                    .render_to_texture(
-                        device,
-                        queue,
-                        scene,
-                        &view,
-                        &RenderParams {
-                            base_color,
-                            width,
-                            height,
-                            antialiasing_method: AaConfig::Area,
-                        },
-                    )
-                    .map_err(|e| FormaError::CapabilityDenied {
-                        extension: String::from("render-gpu"),
-                        reason: format!("render failed: {e}"),
-                    })?;
-            }
-            if *rendered_any {
-                blur.blit_over(device, queue, &dst_tex, target, *blur_slot);
-                *blur_slot += 1;
-            }
-            *rendered_any = true;
-            Ok(dc)
-        };
-
-        for (idx, item) in frame.items.iter().enumerate() {
-            match item {
-                SceneItem::PushLayer { .. } => depth = depth.saturating_add(1),
-                SceneItem::PopLayer => depth = depth.saturating_sub(1),
-                SceneItem::BackdropBlur {
-                    rect,
-                    radii,
-                    sigma,
-                    tint,
-                    clip,
-                } if depth == 0 => {
-                    if !crate::common::is_valid_rect(*rect) {
-                        continue;
-                    }
-                    if seg_start < idx || !rendered_any {
-                        draw_calls = draw_calls.saturating_add(flush_segment(
-                            &mut self.scene,
-                            &self.renderer,
-                            &mut self.blur,
-                            &self.device,
-                            &self.queue,
-                            &texture,
-                            &self.fonts,
-                            &mut self.missing_font_count,
-                            &frame.items[seg_start..idx],
-                            &mut rendered_any,
-                            &mut blur_slot,
-                        )?);
-                    }
-                    self.blur.apply_backdrop_blur(
-                        &self.device,
-                        &self.queue,
-                        &texture,
-                        *rect,
-                        *radii,
-                        *sigma,
-                        *tint,
-                        *clip,
-                        &mut blur_slot,
-                        comp_slot,
-                    );
-                    comp_slot += 1;
-                    seg_start = idx + 1;
-                    draw_calls = draw_calls.saturating_add(1);
-                }
-                _ => {}
-            }
-        }
-        if seg_start < frame.items.len() || !rendered_any {
-            draw_calls = draw_calls.saturating_add(flush_segment(
-                &mut self.scene,
-                &self.renderer,
-                &mut self.blur,
-                &self.device,
-                &self.queue,
-                &texture,
-                &self.fonts,
-                &mut self.missing_font_count,
-                &frame.items[seg_start..],
-                &mut rendered_any,
-                &mut blur_slot,
-            )?);
-        }
+        let draw_calls = render_items_with_blur(
+            &mut self.scene,
+            &self.renderer,
+            &mut self.blur,
+            &self.device,
+            &self.queue,
+            &texture,
+            width,
+            height,
+            &self.fonts,
+            &mut self.missing_font_count,
+            &frame.items,
+            "render-gpu",
+        )?;
 
         self.last_draw_calls = draw_calls;
         let cache = self
@@ -1415,8 +841,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
             self.height = height;
             self.offscreen = None;
             self.staging = None;
-            self.blur.overlay_tex = None;
-            self.blur.pool.clear();
+            self.blur.clear_pool();
             let cache = self
                 .readback
                 .get_mut()
@@ -1902,11 +1327,11 @@ mod tests {
     fn dual_kawase_blur_reduces_checkerboard_variance() {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
-        assert_eq!(super::dual_kawase_iterations(0.0), 1);
-        assert_eq!(super::dual_kawase_iterations(-5.0), 1);
-        assert_eq!(super::dual_kawase_iterations(f32::NAN), 1);
-        assert_eq!(super::dual_kawase_iterations(8.0), 2);
-        assert_eq!(super::dual_kawase_iterations(100.0), 5);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(0.0), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(-5.0), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(f32::NAN), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(8.0), 2);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(100.0), 5);
 
         if !super::gpu_available() {
             return;

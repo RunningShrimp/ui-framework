@@ -672,6 +672,12 @@ impl FrameEngine {
         (self.editor.glyph_cache_hits, self.editor.glyph_cache_misses)
     }
 
+    /// 返回渲染后端字体字节注册失败累计次数（诊断面，不静默吞错）。
+    #[must_use]
+    pub const fn font_register_failures(&self) -> u64 {
+        self.editor.font_register_failures
+    }
+
     /// 增量刷新文本节点字形、选区与光标矩形(未变更节点直接复用缓存,跳过 `text.outline*`)。
     pub(super) fn refresh_glyphs(&mut self) {
         self.editor.selection_rects.clear();
@@ -731,10 +737,14 @@ impl FrameEngine {
                         .filter(|id| !self.editor.registered_font_ids.contains(id))
                         .collect();
                     for font_id in missing {
-                        if let Some(bytes) = self.text.font_bytes(font_id)
-                            && self.backend.register_font_bytes(font_id, bytes).is_ok()
-                        {
-                            self.editor.registered_font_ids.push(font_id);
+                        if let Some(bytes) = self.text.font_bytes(font_id) {
+                            match self.backend.register_font_bytes(font_id, bytes) {
+                                Ok(()) => self.editor.registered_font_ids.push(font_id),
+                                Err(_) => {
+                                    self.editor.font_register_failures =
+                                        self.editor.font_register_failures.saturating_add(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -756,9 +766,14 @@ impl FrameEngine {
                     let font_id = s.run.font_id;
                     if !self.editor.registered_font_ids.contains(&font_id)
                         && let Some(bytes) = self.text.font_bytes(font_id)
-                        && self.backend.register_font_bytes(font_id, bytes).is_ok()
                     {
-                        self.editor.registered_font_ids.push(font_id);
+                        match self.backend.register_font_bytes(font_id, bytes) {
+                            Ok(()) => self.editor.registered_font_ids.push(font_id),
+                            Err(_) => {
+                                self.editor.font_register_failures =
+                                    self.editor.font_register_failures.saturating_add(1);
+                            }
+                        }
                     }
                     runs.push(CachedGlyphRun {
                         run: s.run,
