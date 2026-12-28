@@ -1,0 +1,36 @@
+name: branch-flow
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev
+
+permissions: {}
+
+jobs:
+  branch-flow:
+    name: branch-flow
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce feature -> dev -> main merge order
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          echo "Checking PR merge flow: ${HEAD_REPO}:${HEAD_REF} -> ${BASE_REPO}:${BASE_REF}"
+          if [ "$BASE_REF" = "main" ]; then
+            if [ "$HEAD_REPO" != "$BASE_REPO" ] || [ "$HEAD_REF" != "dev" ]; then
+              echo "::error::Invalid merge target: main only accepts PRs from ${BASE_REPO}:dev (required order: feature -> dev -> main)."
+              exit 1
+            fi
+          elif [ "$BASE_REF" = "dev" ]; then
+            if [ "$HEAD_REF" = "main" ] || [ "$HEAD_REF" = "dev" ]; then
+              echo "::error::Invalid merge target: dev only accepts PRs from feature/topic branches, not '${HEAD_REF}'."
+              exit 1
+            fi
+          fi
+          echo "branch-flow: OK (${HEAD_REF} -> ${BASE_REF})"
