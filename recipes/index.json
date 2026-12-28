@@ -34,5 +34,17 @@
     "version": "1.0.0",
     "category": "data",
     "summary": "Executive KPI StatCards combined with SCADA AlarmBanner and PipelineGraph telemetry topology."
+  },
+  {
+    "id": "charts",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Zero-dependency vector micro-charts: Sparkline, BarChart, LineChart, DonutChart, Gauge, LevelMeter, and WaveformView."
+  },
+  {
+    "id": "markdown",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Zero-dependency Markdown block and inline parser plus semantic MarkdownView renderer."
   }
 ]

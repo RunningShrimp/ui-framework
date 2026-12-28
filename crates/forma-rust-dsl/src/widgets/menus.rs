@@ -1,23 +1,23 @@
-//! 菜单与命令面板控件:`MenuBar`、`MenuEntry`、`ContextMenu`、`CommandItem`、`CommandPalette`。
+//! 菜单与命令面板控件:`MenuBar`、`CommandItem`、`CommandPalette`。
 //!
-//! 共用 `overlay::portal_overlay` + [`PortalSpec`],并在 `NodeStateStore` 中持久化 [`MenuState`]。
+//! 共用 `overlay::portal_overlay` + [`OverlaySpec`],并在 `NodeStateStore` 中持久化 [`MenuState`]。
 
 use forma_design::MenuState;
 use forma_design::primitives::SurfaceRole;
 use forma_kernel::{AxStates, ColorRole, FormaError, NodeId, Role};
 use forma_runtime::{FrameEngine, OverlayKind};
 
-use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text};
-use crate::widgets::display::{Badge, Divider};
+use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, OverlaySpec, Text};
+use crate::widgets::display::Badge;
 use crate::widgets::input::SearchInput;
 use crate::widgets::overlay::portal_overlay;
-use crate::widgets::{MENU_STATE_KEY, PortalSpec, close_icon_button};
+use crate::widgets::{MENU_STATE_KEY, close_icon_button};
 
 /// 共享菜单浮层原语(委托至 [`portal_overlay`],完整保留 `trap_focus`)。
 pub(crate) fn menu_popup(
     name: impl Into<String>,
     role: Role,
-    portal: PortalSpec,
+    portal: OverlaySpec,
     width: f32,
 ) -> Element {
     let blur = if portal.kind == OverlayKind::Modal {
@@ -129,147 +129,6 @@ impl MenuBar {
             bar = bar.push(item);
         }
         bar
-    }
-}
-
-/// 上下文菜单条目(命令项或分隔线)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MenuEntry {
-    /// 条目稳定 ID。
-    pub id: String,
-    /// 显示标签(分隔线时可为空)。
-    pub label: String,
-    /// 可选快捷键提示(如 `"Cmd+K"`)。
-    pub shortcut: Option<String>,
-    /// 是否禁用。
-    pub disabled: bool,
-    /// 是否为水平分隔线。
-    pub separator: bool,
-}
-
-impl MenuEntry {
-    /// 新建普通菜单命令项。
-    #[must_use]
-    pub fn item(id: impl Into<String>, label: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            label: label.into(),
-            shortcut: None,
-            disabled: false,
-            separator: false,
-        }
-    }
-    /// 新建菜单分隔线。
-    #[must_use]
-    pub fn separator() -> Self {
-        Self {
-            id: String::from("sep"),
-            label: String::new(),
-            shortcut: None,
-            disabled: false,
-            separator: true,
-        }
-    }
-    /// 附加快捷键提示。
-    #[must_use]
-    pub fn shortcut(mut self, hint: impl Into<String>) -> Self {
-        self.shortcut = Some(hint.into());
-        self
-    }
-    /// 设置禁用态。
-    #[must_use]
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-}
-
-/// 弹出上下文菜单(`Role::Menu`, `OverlayKind::Popover` Portal 浮层)。
-#[derive(Clone, Debug, PartialEq)]
-pub struct ContextMenu {
-    /// 无障碍名。
-    pub name: String,
-    /// 菜单项列表。
-    pub entries: Vec<MenuEntry>,
-    /// 行动前缀(`"{prefix}:{id}"`)。
-    pub action_prefix: Option<String>,
-    /// 最小宽度(dp)。
-    pub width: f32,
-}
-
-impl ContextMenu {
-    /// 新建上下文菜单。
-    #[must_use]
-    pub fn new(name: impl Into<String>, entries: Vec<MenuEntry>) -> Self {
-        Self {
-            name: name.into(),
-            entries,
-            action_prefix: None,
-            width: 220.0,
-        }
-    }
-    /// 设置菜单项行动前缀(发射 `"{prefix}:{id}"`)。
-    #[must_use]
-    pub fn action_prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.action_prefix = Some(prefix.into());
-        self
-    }
-    /// 设置菜单宽度(dp)。
-    #[must_use]
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = width.max(120.0);
-        self
-    }
-    /// 展开为 `Role::Menu` 瞬态浮层容器。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let portal = PortalSpec {
-            kind: OverlayKind::Popover,
-            anchor: None,
-            dismiss_on_outside: true,
-            modal_scrim: false,
-            trap_focus: false,
-        };
-        let mut menu = menu_popup(self.name.clone(), Role::Menu, portal, self.width)
-            .states(AxStates::HAS_POPUP);
-        menu.local_state = Some(LocalStateSpec::Menu {
-            count: self.entries.iter().filter(|e| !e.separator).count(),
-            default_open: true,
-        });
-        for (i, entry) in self.entries.iter().enumerate() {
-            if entry.separator {
-                menu = menu.push(Divider::horizontal());
-                continue;
-            }
-            let fg = if entry.disabled {
-                ColorRole::TextMuted
-            } else {
-                ColorRole::Text
-            };
-            let mut row = Element::new(Role::MenuItem, entry.label.clone())
-                .key(format!("ctx-{i}-{}", entry.id))
-                .direction(Direction::Row)
-                .align(Align::Center)
-                .justify(Justify::SpaceBetween)
-                .padding_xy(8.0, 6.0)
-                .radii([4.0; 4])
-                .states(if entry.disabled {
-                    AxStates::DISABLED
-                } else {
-                    AxStates::default()
-                })
-                .push(Text::caption(entry.label.clone()).color_role(fg));
-            if let Some(ref hint) = entry.shortcut {
-                row = row.push(Text::caption(hint.clone()).color_role(ColorRole::TextMuted));
-            }
-            if !entry.disabled
-                && let Some(ref prefix) = self.action_prefix
-            {
-                row = row.action(format!("{prefix}:{}", entry.id));
-            }
-            menu = menu.push(row);
-        }
-        menu
     }
 }
 
@@ -453,9 +312,8 @@ impl CommandPalette {
                 list = list.push(self.command_row(item, i == self.active_index));
             }
         }
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Modal,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: true,
             trap_focus: true,
@@ -476,4 +334,4 @@ impl CommandPalette {
     }
 }
 
-impl_view_from!(MenuBar, ContextMenu, CommandPalette);
+impl_view_from!(MenuBar, CommandPalette);

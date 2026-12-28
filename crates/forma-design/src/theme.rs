@@ -1,21 +1,33 @@
 //! 可组合纯值 [`Theme`] 与平台控件几何皮肤 [`ControlSkinSpec`](`no_std + alloc`, 零外依)。
 //!
-//! [`Theme`] 将平台 DLP 基准令牌、控件几何参数与 W3C DTCG 局部覆盖统一为单一值对象，
-//! 便于在 Stage 1A 中与既有 `DesignLanguagePack` / `StylePackage` 并存，并在后续 Wave
-//! 平滑切换运行时引擎至 `Arc<Theme>`。
+//! [`Theme`] 将平台 DLP 基准令牌、控件几何参数、子部件样式覆盖与 W3C DTCG 局部覆盖
+//! 统一为单一值对象，并直接承担控件绘制(`paint_control`)、焦点环规范与 EI-01/EI-02/EI-05
+//! 护栏收口，取代旧版 `StylePackage` / `ControlStyleDelegate` / `PartStyleDelegate` 三重抽象。
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::vec::Vec;
 
-use forma_kernel::{ColorScheme, ContrastMode, FormaError};
+use forma_kernel::{
+    AdaptiveEnvironment, ColorRole, ColorScheme, ContrastMode, FocusKind, FocusRingSpec,
+    FormaError, Paint, PointerPrecision, Rect, ResolvedTokenSet, SceneItem, Size, SpringSpec,
+    Springs, Stroke,
+};
 
 use crate::dlp::{
     Anatomy, CornerRadii, ExtendedColors, FocusStyle, PackSpec, ShadowScale, SpacingScale, Tokens,
-    TypeScale, find_builtin_spec_owned, high_contrast_tokens,
+    TypeScale, VisualState, find_builtin_spec_owned, high_contrast_tokens,
 };
 use crate::dtcg::apply_dtcg_json;
+use crate::icons::{IconId, IconRegistry};
 use crate::math::round_f32;
 use crate::platform::Platform;
-use crate::style::DefaultStyleDelegate;
+use crate::primitives::TriggerIntent;
+use crate::resolution::{enforce_level3, tokens_to_resolved_with_ext};
+use crate::style::{
+    ControlKind, ControlVisualState, PartId, PartStyle, emit_focus_ring,
+    enforce_apca_body_contrast, enforce_hit_target,
+};
 
 /// 平台级控件几何皮肤规范(区分输入框底边线、开关尺寸/内嵌图标、胶囊控件、双层焦点环等)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -138,6 +150,8 @@ pub struct Theme {
     pub focus_style: FocusStyle,
     /// 平台解剖与文化规则。
     pub anatomy: Anatomy,
+    /// 复合控件子部件样式覆写表。
+    pub part_overrides: BTreeMap<PartId, PartStyle>,
 }
 
 fn is_dark_background(bg: [u8; 4]) -> bool {
@@ -163,6 +177,37 @@ fn opaque_tokens(mut tokens: Tokens) -> Tokens {
     tokens
 }
 
+fn platform_for_spec_id(id: &str) -> Platform {
+    match id {
+        "apple-hig-macos" => Platform::MacOS,
+        "apple-hig-ios" => Platform::Ios,
+        "windows-fluent2" => Platform::Windows,
+        "android-m3-expressive" => Platform::Android,
+        "gnome-adwaita" => Platform::LinuxGnome,
+        "harmonyos-pc" => Platform::HarmonyPc,
+        "harmonyos-mobile" => Platform::HarmonyMobile,
+        _ => Platform::Web,
+    }
+}
+
+fn shade(color: [u8; 4], factor_num: u16, factor_den: u16) -> [u8; 4] {
+    [
+        ((u16::from(color[0]) * factor_num) / factor_den).min(255) as u8,
+        ((u16::from(color[1]) * factor_num) / factor_den).min(255) as u8,
+        ((u16::from(color[2]) * factor_num) / factor_den).min(255) as u8,
+        color[3],
+    ]
+}
+
+fn state_tint(base: [u8; 4], state: VisualState) -> [u8; 4] {
+    match state {
+        VisualState::Rest => base,
+        VisualState::Hover => shade(base, 11, 12),
+        VisualState::Pressed => shade(base, 5, 6),
+        VisualState::Disabled => shade(base, 3, 4),
+    }
+}
+
 impl Theme {
     /// 按平台、配色方案与对比度模式构建基准 [`Theme`]。
     #[must_use]
@@ -180,6 +225,71 @@ impl Theme {
         let spec = find_builtin_spec_owned(dlp_id)
             .or_else(|| find_builtin_spec_owned("default"))
             .unwrap_or_else(crate::dlp::embedded_hmi_pack);
+        Self::from_pack_spec(&spec, platform, scheme, contrast)
+    }
+
+    /// 按平台与完整 [`AdaptiveEnvironment`] 解析 [`Theme`](EI-02 / EI-05)。
+    ///
+    /// 当 `env.reduced_motion` 为 `true` 时归零时长与空间弹簧刚度(`EI-05`)，
+    /// 保留临界阻尼的 `effects` 弹簧表。
+    #[must_use]
+    pub fn for_environment(platform: Platform, env: &AdaptiveEnvironment) -> Self {
+        let mut theme = if !env.dlp.is_empty() {
+            Self::by_id(&env.dlp, env.color_scheme, env.contrast_mode).unwrap_or_else(|| {
+                Self::for_platform(platform, env.color_scheme, env.contrast_mode)
+            })
+        } else {
+            Self::for_platform(platform, env.color_scheme, env.contrast_mode)
+        };
+        if env.glass_opacity == 0.0 {
+            theme.tokens.colors.background[3] = 255;
+            theme.tokens.colors.surface[3] = 255;
+            theme.tokens.colors.elevated[3] = 255;
+        }
+        if env.reduced_motion {
+            theme.tokens.motion.standard_ms = 0;
+            theme.tokens.motion.emphasized_ms = 0;
+            // Zero stiffness snaps `motion::sample` directly to 1.0 while keeping `damping_milli = 1000`.
+            let zero_spatial = SpringSpec::from_milli(1000, 0);
+            theme.tokens.physics.spatial = Springs {
+                fast: zero_spatial,
+                default: zero_spatial,
+                slow: zero_spatial,
+            };
+        }
+        theme
+    }
+
+    /// 按内置规范 ID 或兼容别名查找并构建 [`Theme`]。
+    #[must_use]
+    pub fn by_id(id: &str, scheme: ColorScheme, contrast: ContrastMode) -> Option<Self> {
+        let spec = find_builtin_spec_owned(id)?;
+        let platform = platform_for_spec_id(&spec.id);
+        let effective_contrast = if spec.id == "high-contrast" {
+            match contrast {
+                ContrastMode::ForcedColors => ContrastMode::ForcedColors,
+                ContrastMode::High | ContrastMode::Standard => ContrastMode::High,
+            }
+        } else {
+            contrast
+        };
+        Some(Self::from_pack_spec(
+            &spec,
+            platform,
+            scheme,
+            effective_contrast,
+        ))
+    }
+
+    /// 从任意 [`PackSpec`] 结合平台、配色方案与对比度模式构建 [`Theme`]。
+    #[must_use]
+    pub fn from_pack_spec(
+        spec: &PackSpec,
+        platform: Platform,
+        scheme: ColorScheme,
+        contrast: ContrastMode,
+    ) -> Self {
+        let high_contrast = matches!(contrast, ContrastMode::High | ContrastMode::ForcedColors);
         let mut tokens = if high_contrast {
             opaque_tokens(high_contrast_tokens())
         } else {
@@ -198,8 +308,17 @@ impl Theme {
         } else {
             f32::from(tokens.border_width)
         };
+        let focus_style = if high_contrast {
+            FocusStyle {
+                width: spec.focus_style.width.max(2),
+                color: tokens.colors.focus_ring,
+                ..spec.focus_style
+            }
+        } else {
+            spec.focus_style
+        };
         Self {
-            id: spec.id,
+            id: spec.id.clone(),
             tokens,
             control_skin,
             surface_border_width,
@@ -210,8 +329,9 @@ impl Theme {
                 spec.radii
             },
             shadows: spec.shadows,
-            focus_style: spec.focus_style,
+            focus_style,
             anatomy: spec.anatomy,
+            part_overrides: BTreeMap::new(),
         }
     }
 
@@ -290,6 +410,572 @@ impl Theme {
         self
     }
 
+    /// 写入指定复合控件子部件的样式覆写。
+    #[must_use]
+    pub fn with_part_style(mut self, part: PartId, style: PartStyle) -> Self {
+        self.part_overrides.insert(part, style);
+        self
+    }
+
+    /// 查询指定复合控件子部件的样式覆写。
+    #[must_use]
+    pub fn part_style(&self, part: PartId) -> Option<PartStyle> {
+        self.part_overrides.get(&part).copied()
+    }
+
+    /// 解析运行时 13 角色令牌集并强制 `EI-02` APCA `|Lc| >= 75` 与高对比描边下限。
+    #[must_use]
+    pub fn resolved_tokens(&self) -> ResolvedTokenSet {
+        let mut resolved = tokens_to_resolved_with_ext(&self.tokens, &self.extended_colors);
+        if self.control_skin == ControlSkinSpec::HighContrast {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let forced_w = round_f32(self.surface_border_width.max(2.0))
+                .clamp(2.0, f32::from(u16::MAX)) as u16;
+            resolved.surface_border_width = forced_w.max(self.tokens.border_width).max(2);
+            resolved = enforce_level3(resolved);
+        } else if self.surface_border_width >= 2.0 {
+            // Standard mode keeps `surface_border_width = 0` (ADR-021) for pixel parity
+            // unless an explicit >= 2dp border width override is configured.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                resolved.surface_border_width =
+                    round_f32(self.surface_border_width).clamp(2.0, f32::from(u16::MAX)) as u16;
+            }
+        }
+        enforce_apca_body_contrast(resolved)
+    }
+
+    /// 当前主题的焦点环绘制规范。
+    #[must_use]
+    pub fn focus_ring_spec(&self) -> FocusRingSpec {
+        let kind = if self.control_skin.focus_double_ring() {
+            FocusKind::DoubleRing
+        } else {
+            self.focus_style.kind
+        };
+        let min_width = if self.control_skin == ControlSkinSpec::HighContrast {
+            self.surface_border_width.max(2.0)
+        } else {
+            0.0
+        };
+        FocusRingSpec {
+            kind,
+            width: f32::from(self.focus_style.width).max(min_width),
+            offset: f32::from(self.focus_style.offset),
+            color: self.focus_style.color,
+        }
+    }
+
+    fn focus_ring_spec_with_tokens(&self, resolved: &ResolvedTokenSet) -> FocusRingSpec {
+        let kind = if self.control_skin.focus_double_ring() {
+            FocusKind::DoubleRing
+        } else {
+            self.focus_style.kind
+        };
+        let min_width = if self.control_skin == ControlSkinSpec::HighContrast {
+            self.surface_border_width
+                .max(2.0)
+                .max(f32::from(resolved.surface_border_width))
+        } else {
+            f32::from(resolved.surface_border_width)
+        };
+        FocusRingSpec {
+            kind,
+            width: f32::from(self.focus_style.width).max(min_width),
+            offset: f32::from(self.focus_style.offset),
+            color: resolved.get(ColorRole::FocusRing),
+        }
+    }
+
+    fn control_corner_radius(&self, kind: ControlKind) -> f32 {
+        let capsule = self.control_skin.capsule_controls();
+        match kind {
+            ControlKind::Button(_) => {
+                if capsule {
+                    self.radii.pill
+                } else {
+                    self.radii.md
+                }
+            }
+            ControlKind::Checkbox { .. } => self.radii.sm.clamp(2.0, 6.0),
+            ControlKind::Radio { .. } | ControlKind::Switch { .. } | ControlKind::Slider { .. } => {
+                self.radii.pill
+            }
+            ControlKind::TextInput { .. } | ControlKind::Tab { .. } => {
+                if capsule {
+                    self.radii.pill
+                } else {
+                    self.radii.sm
+                }
+            }
+            ControlKind::FocusRing { .. } => self.radii.sm,
+        }
+    }
+
+    /// 使用 [`Self::resolved_tokens`] 生成控件绘制指令列表。
+    #[must_use]
+    pub fn paint_control(
+        &self,
+        kind: ControlKind,
+        state: ControlVisualState,
+        rect: Rect,
+    ) -> Vec<SceneItem> {
+        let resolved = self.resolved_tokens();
+        self.paint_control_with_tokens(kind, state, rect, &resolved)
+    }
+
+    /// 使用给定解析令牌集生成控件绘制指令列表(按 [`ControlSkinSpec`]、圆角与焦点样式分化)。
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn paint_control_with_tokens(
+        &self,
+        kind: ControlKind,
+        state: ControlVisualState,
+        rect: Rect,
+        resolved: &ResolvedTokenSet,
+    ) -> Vec<SceneItem> {
+        let mut items = Vec::new();
+        let accent = resolved.get(ColorRole::Accent);
+        let on_accent = resolved.get(ColorRole::OnAccent);
+        let surface = resolved.get(ColorRole::Surface);
+        let border = resolved.get(ColorRole::Border);
+        let danger = resolved.get(ColorRole::Danger);
+        let text = resolved.get(ColorRole::Text);
+        let muted = resolved.get(ColorRole::TextMuted);
+        let focus_color = resolved.focus_ring_color_for(Some(surface));
+        let disabled = state.visual == VisualState::Disabled;
+        let forced_border_w = f32::from(resolved.surface_border_width.max(1));
+
+        match kind {
+            ControlKind::Button(intent) => {
+                let r = self.control_corner_radius(kind);
+                let (base_fill, stroke) = match intent {
+                    TriggerIntent::Primary => (
+                        state_tint(accent, state.visual),
+                        (resolved.surface_border_width > 0).then_some(Stroke {
+                            width: forced_border_w,
+                            color: border,
+                        }),
+                    ),
+                    TriggerIntent::Destructive => (
+                        state_tint(danger, state.visual),
+                        (resolved.surface_border_width > 0).then_some(Stroke {
+                            width: forced_border_w,
+                            color: border,
+                        }),
+                    ),
+                    TriggerIntent::Secondary => (
+                        state_tint(surface, state.visual),
+                        Some(Stroke {
+                            width: forced_border_w,
+                            color: border,
+                        }),
+                    ),
+                    TriggerIntent::Subtle => (
+                        state_tint(resolved.get(ColorRole::Background), state.visual),
+                        None,
+                    ),
+                    TriggerIntent::Ghost => (
+                        match state.visual {
+                            VisualState::Hover | VisualState::Pressed => {
+                                [text[0], text[1], text[2], 24]
+                            }
+                            _ => [0, 0, 0, 0],
+                        },
+                        None,
+                    ),
+                };
+                if matches!(intent, TriggerIntent::Primary | TriggerIntent::Secondary) && !disabled
+                {
+                    items.push(SceneItem::BoxShadow {
+                        rect,
+                        radii: [r; 4],
+                        color: [0, 0, 0, 28],
+                        blur: 4.0,
+                        spread: 0.0,
+                        offset: (0.0, 1.0),
+                        clip: None,
+                    });
+                }
+                items.push(SceneItem::RoundedRect {
+                    rect,
+                    radii: [r; 4],
+                    fill: Paint::Solid(base_fill),
+                    border: stroke,
+                    clip: None,
+                });
+            }
+            ControlKind::Checkbox {
+                checked,
+                indeterminate,
+            } => {
+                let r = self.control_corner_radius(kind);
+                let is_on = checked || indeterminate;
+                let fill = if disabled {
+                    muted
+                } else if is_on {
+                    state_tint(accent, state.visual)
+                } else {
+                    surface
+                };
+                let stroke_color = if state.error {
+                    danger
+                } else if is_on && !disabled {
+                    accent
+                } else {
+                    border
+                };
+                items.push(SceneItem::RoundedRect {
+                    rect,
+                    radii: [r; 4],
+                    fill: Paint::Solid(fill),
+                    border: Some(Stroke {
+                        width: forced_border_w.max(1.5),
+                        color: stroke_color,
+                    }),
+                    clip: None,
+                });
+                if checked {
+                    if let Some(check) = IconRegistry::with_builtins().to_scene_item(
+                        IconId::Check,
+                        rect,
+                        on_accent,
+                        None,
+                    ) {
+                        items.push(check);
+                    }
+                } else if indeterminate {
+                    let bar_h = (rect.height * 0.16).max(2.0);
+                    let bar_w = rect.width * 0.54;
+                    items.push(SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: rect.x + (rect.width - bar_w) * 0.5,
+                            y: rect.y + (rect.height - bar_h) * 0.5,
+                            width: bar_w,
+                            height: bar_h,
+                        },
+                        radii: [bar_h * 0.5; 4],
+                        fill: Paint::Solid(on_accent),
+                        border: None,
+                        clip: None,
+                    });
+                }
+            }
+            ControlKind::Radio { selected } => {
+                let r = rect.width.min(rect.height) * 0.5;
+                let stroke_color = if state.error {
+                    danger
+                } else if selected && !disabled {
+                    accent
+                } else {
+                    border
+                };
+                items.push(SceneItem::RoundedRect {
+                    rect,
+                    radii: [r; 4],
+                    fill: Paint::Solid(surface),
+                    border: Some(Stroke {
+                        width: forced_border_w.max(1.5),
+                        color: stroke_color,
+                    }),
+                    clip: None,
+                });
+                if selected {
+                    let dot_s = rect.width.min(rect.height) * 0.46;
+                    let dot_color = if disabled { muted } else { accent };
+                    items.push(SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: rect.x + (rect.width - dot_s) * 0.5,
+                            y: rect.y + (rect.height - dot_s) * 0.5,
+                            width: dot_s,
+                            height: dot_s,
+                        },
+                        radii: [dot_s * 0.5; 4],
+                        fill: Paint::Solid(dot_color),
+                        border: None,
+                        clip: None,
+                    });
+                }
+            }
+            ControlKind::Switch { checked } => {
+                let r = rect.height * 0.5;
+                let track_fill = if disabled {
+                    muted
+                } else if checked {
+                    state_tint(accent, state.visual)
+                } else {
+                    shade(border, 19, 20)
+                };
+                let track_border = if checked {
+                    accent
+                } else if resolved.surface_border_width > 0 {
+                    border
+                } else {
+                    muted
+                };
+                items.push(SceneItem::RoundedRect {
+                    rect,
+                    radii: [r; 4],
+                    fill: Paint::Solid(track_fill),
+                    border: Some(Stroke {
+                        width: forced_border_w.max(1.0),
+                        color: track_border,
+                    }),
+                    clip: None,
+                });
+                let pad = 2.0_f32;
+                let thumb_d = (rect.height - 2.0 * pad).max(4.0);
+                let thumb_x = if checked {
+                    rect.x + rect.width - pad - thumb_d
+                } else {
+                    rect.x + pad
+                };
+                let thumb_rect = Rect {
+                    x: thumb_x,
+                    y: rect.y + pad,
+                    width: thumb_d,
+                    height: thumb_d,
+                };
+                items.push(SceneItem::BoxShadow {
+                    rect: thumb_rect,
+                    radii: [thumb_d * 0.5; 4],
+                    color: [0, 0, 0, 40],
+                    blur: 2.0,
+                    spread: 0.0,
+                    offset: (0.0, 1.0),
+                    clip: None,
+                });
+                items.push(SceneItem::RoundedRect {
+                    rect: thumb_rect,
+                    radii: [thumb_d * 0.5; 4],
+                    fill: Paint::Solid(on_accent),
+                    border: None,
+                    clip: None,
+                });
+                if self.control_skin.switch_inner_icon() {
+                    let icon = if checked {
+                        IconId::Check
+                    } else {
+                        IconId::Close
+                    };
+                    let icon_pad = (thumb_d * 0.18).max(1.0);
+                    let icon_rect = Rect {
+                        x: thumb_rect.x + icon_pad,
+                        y: thumb_rect.y + icon_pad,
+                        width: (thumb_rect.width - 2.0 * icon_pad).max(1.0),
+                        height: (thumb_rect.height - 2.0 * icon_pad).max(1.0),
+                    };
+                    let icon_color = if disabled {
+                        surface
+                    } else if checked {
+                        accent
+                    } else {
+                        border
+                    };
+                    if let Some(item) = IconRegistry::with_builtins()
+                        .to_scene_item(icon, icon_rect, icon_color, None)
+                    {
+                        items.push(item);
+                    }
+                }
+            }
+            ControlKind::Slider { ratio } => {
+                let t = if ratio.is_finite() {
+                    ratio.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let track_h = 4.0_f32;
+                let track_y = rect.y + (rect.height - track_h) * 0.5;
+                let thumb_d = 16.0_f32.min(rect.height);
+                let track_w = (rect.width - thumb_d).max(1.0);
+                let track_x = rect.x + thumb_d * 0.5;
+                items.push(SceneItem::RoundedRect {
+                    rect: Rect {
+                        x: track_x,
+                        y: track_y,
+                        width: track_w,
+                        height: track_h,
+                    },
+                    radii: [track_h * 0.5; 4],
+                    fill: Paint::Solid(border),
+                    border: None,
+                    clip: None,
+                });
+                if t > 0.0 {
+                    items.push(SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: track_x,
+                            y: track_y,
+                            width: track_w * t,
+                            height: track_h,
+                        },
+                        radii: [track_h * 0.5; 4],
+                        fill: Paint::Solid(if disabled { muted } else { accent }),
+                        border: None,
+                        clip: None,
+                    });
+                }
+                let thumb_rect = Rect {
+                    x: track_x + track_w * t - thumb_d * 0.5,
+                    y: rect.y + (rect.height - thumb_d) * 0.5,
+                    width: thumb_d,
+                    height: thumb_d,
+                };
+                items.push(SceneItem::RoundedRect {
+                    rect: thumb_rect,
+                    radii: [thumb_d * 0.5; 4],
+                    fill: Paint::Solid(on_accent),
+                    border: Some(Stroke {
+                        width: forced_border_w.max(2.0),
+                        color: if disabled { muted } else { accent },
+                    }),
+                    clip: None,
+                });
+            }
+            ControlKind::TextInput { focused, .. } => {
+                let r = self.control_corner_radius(kind);
+                let is_focused = focused || state.focused;
+                let stroke_color = if state.error {
+                    danger
+                } else if is_focused {
+                    accent
+                } else {
+                    border
+                };
+                if self.control_skin.input_border_bottom_only() {
+                    let bar_h = if is_focused || state.error {
+                        forced_border_w.max(2.0)
+                    } else {
+                        forced_border_w
+                    };
+                    items.push(SceneItem::RoundedRect {
+                        rect,
+                        radii: [r; 4],
+                        fill: Paint::Solid(surface),
+                        border: None,
+                        clip: None,
+                    });
+                    items.push(SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: rect.x,
+                            y: rect.y + (rect.height - bar_h).max(0.0),
+                            width: rect.width,
+                            height: bar_h.min(rect.height.max(0.0)),
+                        },
+                        radii: [bar_h * 0.5; 4],
+                        fill: Paint::Solid(stroke_color),
+                        border: None,
+                        clip: None,
+                    });
+                } else {
+                    let stroke_w = if is_focused || state.error {
+                        forced_border_w.max(1.5)
+                    } else {
+                        forced_border_w
+                    };
+                    items.push(SceneItem::RoundedRect {
+                        rect,
+                        radii: [r; 4],
+                        fill: Paint::Solid(surface),
+                        border: Some(Stroke {
+                            width: stroke_w,
+                            color: stroke_color,
+                        }),
+                        clip: None,
+                    });
+                }
+            }
+            ControlKind::Tab { selected } => {
+                let r = self.control_corner_radius(kind);
+                if selected {
+                    let bar_h = 2.5_f32;
+                    items.push(SceneItem::RoundedRect {
+                        rect,
+                        radii: [r; 4],
+                        fill: Paint::Solid([accent[0], accent[1], accent[2], 24]),
+                        border: None,
+                        clip: None,
+                    });
+                    items.push(SceneItem::RoundedRect {
+                        rect: Rect {
+                            x: rect.x + 6.0,
+                            y: rect.y + rect.height - bar_h,
+                            width: (rect.width - 12.0).max(2.0),
+                            height: bar_h,
+                        },
+                        radii: [bar_h * 0.5; 4],
+                        fill: Paint::Solid(accent),
+                        border: None,
+                        clip: None,
+                    });
+                } else if state.visual == VisualState::Hover {
+                    items.push(SceneItem::RoundedRect {
+                        rect,
+                        radii: [r; 4],
+                        fill: Paint::Solid([text[0], text[1], text[2], 14]),
+                        border: None,
+                        clip: None,
+                    });
+                }
+            }
+            ControlKind::FocusRing { kind: ring_kind } => {
+                let mut spec = self.focus_ring_spec_with_tokens(resolved);
+                spec.kind = ring_kind;
+                spec.color = focus_color;
+                emit_focus_ring(&mut items, rect, spec);
+            }
+        }
+
+        if state.focused && !matches!(kind, ControlKind::FocusRing { .. }) {
+            emit_focus_ring(&mut items, rect, self.focus_ring_spec_with_tokens(resolved));
+        }
+
+        items
+    }
+
+    /// 控件建议固有尺寸(dp),对交互控件强制执行 `EI-01` 命中热区下限。
+    #[must_use]
+    pub fn preferred_control_size(
+        &self,
+        kind: ControlKind,
+        precision: PointerPrecision,
+    ) -> Size<f32> {
+        let base = match kind {
+            ControlKind::Button(_) => Size {
+                width: 88.0,
+                height: 36.0,
+            },
+            ControlKind::Checkbox { .. } | ControlKind::Radio { .. } => Size {
+                width: 16.0,
+                height: 16.0,
+            },
+            ControlKind::Switch { .. } => Size {
+                width: self.control_skin.switch_width_dp(),
+                height: self.control_skin.switch_height_dp(),
+            },
+            ControlKind::Slider { .. } => Size {
+                width: 160.0,
+                height: 24.0,
+            },
+            ControlKind::TextInput { .. } => Size {
+                width: 200.0,
+                height: 36.0,
+            },
+            ControlKind::Tab { .. } => Size {
+                width: 80.0,
+                height: 32.0,
+            },
+            ControlKind::FocusRing { .. } => {
+                return Size {
+                    width: 0.0,
+                    height: 0.0,
+                };
+            }
+        };
+        enforce_hit_target(base, precision)
+    }
+
     /// 使用 W3C DTCG 2025.10 JSON 局部覆盖当前主题(`$id` 可选)。
     ///
     /// # Errors
@@ -300,7 +986,7 @@ impl Theme {
         let prev_border_width = self.tokens.border_width;
         let base = PackSpec {
             id: self.id.clone(),
-            aliases: alloc::vec::Vec::new(),
+            aliases: Vec::new(),
             light: self.tokens,
             dark: self.tokens,
             light_ext: self.extended_colors,
@@ -312,12 +998,6 @@ impl Theme {
             idiom_pack: self.id,
             force_focus_ring: false,
             secondary_elevated: false,
-            delegate: DefaultStyleDelegate {
-                radii: self.radii,
-                focus_kind: self.focus_style.kind,
-                focus_width: f32::from(self.focus_style.width),
-                focus_offset: f32::from(self.focus_style.offset),
-            },
         };
         let patched = apply_dtcg_json(base, json, false)?;
         let (tokens, extended_colors) = if dark_mode {
@@ -336,6 +1016,11 @@ impl Theme {
         } else {
             self.surface_border_width
         };
+        let surface_border_width = if self.control_skin == ControlSkinSpec::HighContrast {
+            surface_border_width.max(2.0)
+        } else {
+            surface_border_width
+        };
         Ok(Self {
             id: patched.id,
             tokens,
@@ -346,6 +1031,7 @@ impl Theme {
             shadows: patched.shadows,
             focus_style,
             anatomy: patched.anatomy,
+            part_overrides: self.part_overrides,
         })
     }
 }
@@ -358,6 +1044,7 @@ mod tests {
 
     use super::*;
     use crate::dlp::{ButtonOrder, PrimaryModifier, ScrollPhysics};
+    use crate::style::APCA_BODY_MIN_LC;
 
     #[test]
     fn platform_dlps_and_control_skins_are_authentically_distinct() {
@@ -371,19 +1058,17 @@ mod tests {
             Platform::Web,
             Platform::Ios,
         ];
-        let themes: alloc::vec::Vec<Theme> = platforms
+        let themes: Vec<Theme> = platforms
             .iter()
             .map(|&p| Theme::for_platform(p, ColorScheme::Light, ContrastMode::Standard))
             .collect();
 
-        // Windows Fluent 2 places primary confirmation on the leading side with bottom-border inputs.
         let win = &themes[1];
         assert_eq!(win.anatomy.button_order, ButtonOrder::PrimaryLeading);
         assert_eq!(win.control_skin, ControlSkinSpec::FluentUnderline);
         assert!(win.control_skin.input_border_bottom_only());
         assert!(win.control_skin.focus_double_ring());
 
-        // Every platform DLP carries distinct spacing, type scale, radii, focus, and spring physics.
         for i in 0..themes.len() {
             assert!(
                 themes[i].tokens.physics.validate().is_ok(),
@@ -418,7 +1103,6 @@ mod tests {
             }
         }
 
-        // ControlSkinSpec exposes distinct geometry parameters across platform families.
         assert!(ControlSkinSpec::MaterialExpressive.switch_inner_icon());
         assert!(ControlSkinSpec::MaterialExpressive.capsule_controls());
         assert!(ControlSkinSpec::HarmonyCapsule.capsule_controls());
@@ -438,6 +1122,11 @@ mod tests {
 
     #[test]
     fn fluent_theme_builder_customizes_tokens_without_mutating_base() {
+        let part_override = PartStyle {
+            fill: Some(ColorRole::Accent),
+            radius: Some(16.0),
+            ..PartStyle::default()
+        };
         let base = Theme::for_platform(Platform::MacOS, ColorScheme::Light, ContrastMode::Standard);
         let custom = base
             .extend()
@@ -467,7 +1156,8 @@ mod tests {
                 primary_modifier: PrimaryModifier::Ctrl,
                 scroll_physics: ScrollPhysics::Clamp,
             })
-            .with_control_skin(ControlSkinSpec::HarmonyCapsule);
+            .with_control_skin(ControlSkinSpec::HarmonyCapsule)
+            .with_part_style(PartId::Header, part_override);
 
         assert_eq!(custom.id, "acme-desktop");
         assert_eq!(custom.tokens.colors.accent, [124, 58, 237, 255]);
@@ -477,17 +1167,25 @@ mod tests {
         assert_eq!(custom.tokens.focus_ring_width, 3);
         assert_eq!(custom.anatomy.button_order, ButtonOrder::PrimaryLeading);
         assert_eq!(custom.control_skin, ControlSkinSpec::HarmonyCapsule);
+        assert_eq!(custom.part_style(PartId::Header), Some(part_override));
+        assert_eq!(base.part_style(PartId::Header), None);
         assert_eq!(base.id, "apple-hig-macos");
         assert_eq!(base.control_skin, ControlSkinSpec::AppleLiquid);
     }
 
     #[test]
-    fn with_dtcg_json_overlays_partial_tokens_and_preserves_platform_skin() {
+    fn with_dtcg_json_overlays_partial_tokens_and_preserves_part_overrides() {
+        let override_style = PartStyle {
+            border_width: Some(2.0),
+            padding_x: Some(12.0),
+            ..PartStyle::default()
+        };
         let base = Theme::for_platform(
             Platform::Windows,
             ColorScheme::Light,
             ContrastMode::Standard,
-        );
+        )
+        .with_part_style(PartId::Trigger, override_style);
         let patched = base
             .extend()
             .with_dtcg_json(
@@ -506,6 +1204,7 @@ mod tests {
         assert!((patched.surface_border_width - 2.0).abs() < 0.01);
         assert_eq!(patched.anatomy.button_order, ButtonOrder::PrimaryLeading);
         assert_eq!(patched.control_skin, ControlSkinSpec::FluentUnderline);
+        assert_eq!(patched.part_style(PartId::Trigger), Some(override_style));
         assert_eq!(patched.tokens.physics, base.tokens.physics);
         assert!(base.with_dtcg_json("{bad-json").is_err());
     }
@@ -560,5 +1259,249 @@ mod tests {
             "omitted shadow.md must preserve base dark shadow color"
         );
         assert!(is_dark_background(patched_dark.tokens.colors.background));
+    }
+
+    #[test]
+    fn for_environment_zeroes_spatial_motion_and_enforces_high_contrast() {
+        let env = AdaptiveEnvironment {
+            color_scheme: ColorScheme::Dark,
+            contrast_mode: ContrastMode::ForcedColors,
+            reduced_motion: true,
+            ..AdaptiveEnvironment::default()
+        };
+        let theme = Theme::for_environment(Platform::Android, &env);
+        assert_eq!(theme.control_skin, ControlSkinSpec::HighContrast);
+        assert_eq!(theme.tokens.motion.standard_ms, 0);
+        assert_eq!(theme.tokens.motion.emphasized_ms, 0);
+        assert_eq!(theme.tokens.physics.spatial.fast.stiffness, 0);
+        assert_eq!(theme.tokens.physics.spatial.default.stiffness, 0);
+        assert_eq!(theme.tokens.physics.spatial.slow.stiffness, 0);
+        assert!(theme.tokens.physics.validate().is_ok());
+        assert!(
+            (crate::motion::sample(theme.tokens.physics.spatial.default, 0.001) - 1.0).abs()
+                < f32::EPSILON
+        );
+
+        let resolved = theme.resolved_tokens();
+        assert!(resolved.surface_border_width >= 2);
+        let lc = crate::style::apca_lc(
+            resolved.get(ColorRole::Text),
+            resolved.get(ColorRole::Background),
+        )
+        .abs();
+        assert!(lc >= APCA_BODY_MIN_LC);
+    }
+
+    #[test]
+    fn by_id_and_from_pack_spec_resolve_builtin_and_alias_ids() {
+        let fluent = Theme::by_id(
+            "dlp-windows-fluent2",
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        )
+        .expect("legacy alias must resolve");
+        assert_eq!(fluent.id, "windows-fluent2");
+        assert_eq!(fluent.control_skin, ControlSkinSpec::FluentUnderline);
+
+        let hc = Theme::by_id("high-contrast", ColorScheme::Light, ContrastMode::Standard)
+            .expect("high-contrast must resolve");
+        assert_eq!(hc.control_skin, ControlSkinSpec::HighContrast);
+        assert!(hc.surface_border_width >= 2.0);
+        assert!(
+            Theme::by_id(
+                "nonexistent-theme",
+                ColorScheme::Light,
+                ContrastMode::Standard
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn paint_control_differentiates_skins_and_preserves_web_parity() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 36.0,
+        };
+        let web = Theme::for_platform(Platform::Web, ColorScheme::Light, ContrastMode::Standard);
+        let fluent = Theme::for_platform(
+            Platform::Windows,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        let m3 = Theme::for_platform(
+            Platform::Android,
+            ColorScheme::Light,
+            ContrastMode::Standard,
+        );
+        let hc = Theme::for_platform(Platform::Web, ColorScheme::Dark, ContrastMode::ForcedColors);
+
+        // WebAdaptive keeps ADR-021 borderless primary buttons and 4-sided TextInput border.
+        let web_resolved = web.resolved_tokens();
+        assert_eq!(web_resolved.surface_border_width, 0);
+        let web_input = web.paint_control(
+            ControlKind::TextInput {
+                focused: true,
+                has_value: false,
+            },
+            ControlVisualState::rest(),
+            rect,
+        );
+        assert_eq!(web_input.len(), 1);
+        assert!(matches!(
+            web_input[0],
+            SceneItem::RoundedRect {
+                radii,
+                border: Some(_),
+                ..
+            } if (radii[0] - web.radii.sm).abs() < f32::EPSILON
+        ));
+
+        // WebAdaptive checkbox emits IconId::Check matching IconRegistry.
+        let cb_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        };
+        let web_cb = web.paint_control(
+            ControlKind::Checkbox {
+                checked: true,
+                indeterminate: false,
+            },
+            ControlVisualState::rest(),
+            cb_rect,
+        );
+        let expected_check = IconRegistry::with_builtins()
+            .to_scene_item(
+                IconId::Check,
+                cb_rect,
+                web_resolved.get(ColorRole::OnAccent),
+                None,
+            )
+            .expect("IconId::Check exists");
+        assert!(web_cb.iter().any(|item| item == &expected_check));
+
+        // FluentUnderline draws borderless input fill + bottom accent bar + double focus ring.
+        let fluent_input = fluent.paint_control(
+            ControlKind::TextInput {
+                focused: true,
+                has_value: true,
+            },
+            ControlVisualState::focused(),
+            rect,
+        );
+        assert!(matches!(
+            fluent_input[0],
+            SceneItem::RoundedRect { border: None, .. }
+        ));
+        assert!(matches!(
+            fluent_input[1],
+            SceneItem::RoundedRect {
+                rect: bar,
+                border: None,
+                ..
+            } if bar.height <= 3.0 && (bar.y + bar.height - (rect.y + rect.height)).abs() < 0.01
+        ));
+        assert_eq!(fluent_input.len(), 4, "fill + bottom bar + 2 focus rings");
+        assert_eq!(fluent.focus_ring_spec().kind, FocusKind::DoubleRing);
+
+        // MaterialExpressive & HighContrast switches embed an icon inside the thumb.
+        let web_switch = web.paint_control(
+            ControlKind::Switch { checked: true },
+            ControlVisualState::rest(),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 44.0,
+                height: 24.0,
+            },
+        );
+        let m3_switch = m3.paint_control(
+            ControlKind::Switch { checked: true },
+            ControlVisualState::rest(),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 52.0,
+                height: 32.0,
+            },
+        );
+        let hc_switch = hc.paint_control(
+            ControlKind::Switch { checked: false },
+            ControlVisualState::rest(),
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 52.0,
+                height: 28.0,
+            },
+        );
+        assert_eq!(web_switch.len(), 3, "track + shadow + thumb");
+        assert_eq!(m3_switch.len(), 4, "track + shadow + thumb + check icon");
+        assert_eq!(hc_switch.len(), 4, "track + shadow + thumb + close icon");
+
+        // MaterialExpressive buttons use capsule pill radius.
+        let m3_btn = m3.paint_control(
+            ControlKind::Button(TriggerIntent::Primary),
+            ControlVisualState::rest(),
+            rect,
+        );
+        assert!(m3_btn.iter().any(|item| matches!(
+            item,
+            SceneItem::RoundedRect { radii, .. } if (radii[0] - m3.radii.pill).abs() < f32::EPSILON
+        )));
+    }
+
+    #[test]
+    fn slider_nan_ratio_focus_ring_border_floor_and_hc_dtcg_border_floor() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 120.0,
+            height: 24.0,
+        };
+        let web = Theme::for_platform(Platform::Web, ColorScheme::Light, ContrastMode::Standard);
+        let nan_slider = web.paint_control(
+            ControlKind::Slider { ratio: f32::NAN },
+            ControlVisualState::rest(),
+            rect,
+        );
+        let zero_slider = web.paint_control(
+            ControlKind::Slider { ratio: 0.0 },
+            ControlVisualState::rest(),
+            rect,
+        );
+        assert_eq!(nan_slider, zero_slider);
+
+        // FocusRing enforces resolved.surface_border_width minimum.
+        let mut thick_tokens = web.resolved_tokens();
+        thick_tokens.surface_border_width = 5;
+        let ring = web.paint_control_with_tokens(
+            ControlKind::FocusRing {
+                kind: FocusKind::Ring,
+            },
+            ControlVisualState::rest(),
+            rect,
+            &thick_tokens,
+        );
+        assert!(matches!(
+            ring[0],
+            SceneItem::RoundedRect {
+                border: Some(Stroke { width, .. }),
+                ..
+            } if (width - 5.0).abs() < f32::EPSILON
+        ));
+
+        // HighContrast theme retains >= 2dp border floor even if DTCG requests 1px.
+        let hc = Theme::for_platform(Platform::Web, ColorScheme::Dark, ContrastMode::ForcedColors);
+        let patched_hc = hc
+            .with_dtcg_json(
+                r##"{ "border": { "width": { "$type": "dimension", "$value": "1px" } } }"##,
+            )
+            .expect("valid DTCG border override");
+        assert!(patched_hc.surface_border_width >= 2.0);
     }
 }

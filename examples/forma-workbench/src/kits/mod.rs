@@ -7,15 +7,21 @@
 //! - `settings-shell`: System Settings / Onboarding recipes (`SettingsSection`, `SettingsRow`, `Wizard`)
 //!
 //! Remaining workbench-only kits:
+//! - [`charts`]: Zero-dep vector chart recipes (`Sparkline`, `RealtimeSparkline`, `BarChart`, `LineSeries`, `LineChart`, `DonutSegment`, `DonutChart`, `Gauge`, `LevelMeter`, `WaveformView`)
 //! - [`collab`]: Collaborative Docs & Kanban recipes (`KanbanBoard`, `KanbanColumn`, `TaskCard`, `CommentThread`, `PresenceAvatarStack`)
 //! - [`forms`]: E-commerce / Finance recipes (`RadioCardGroup`, `CheckoutStepper`, `PriceTag`)
 //! - [`ide`]: IDE / DevTools recipes (`PropertyGrid`, `Timeline`)
+//! - [`markdown`]: Markdown block/inline parser & view recipe (`MarkdownView`, `MarkdownBlock`, `ParsedInline`, `parse_inline_markdown`, `parse_markdown_blocks`)
 //! - [`media`]: Media / RTC studio recipes (`TransportControls`, `VolumeControl`, `VideoTile`, `ParticipantGrid`, `CallControlBar`, `SubtitleOverlay`)
 //! - [`mobile`]: Mobile / Social feed recipes (`SocialFeedCard`)
 
+#[path = "../../../../recipes/charts/mod.rs"]
+pub mod charts;
 pub mod collab;
 pub mod forms;
 pub mod ide;
+#[path = "../../../../recipes/markdown/mod.rs"]
+pub mod markdown;
 pub mod media;
 pub mod mobile;
 

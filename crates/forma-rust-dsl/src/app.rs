@@ -8,12 +8,12 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use forma_kernel::{
     EventType, FormaError, InputSource, Key, ListenerId, NodeId, ReactiveGraph, Role,
 };
-use forma_layout::{Point, Size};
-use forma_runtime::{EngineInput, FrameEngine, TickReport, UiEventV2};
+use forma_runtime::{EngineInput, FrameEngine, Point, Size, Theme, TickReport, UiEvent};
 
 use crate::context::ViewContext;
 use crate::mount::{LocalStateBinding, Mounted, bind, mount, sync_mounted, update};
@@ -135,7 +135,7 @@ impl MountedApp {
         Ok(())
     }
 
-    /// 推进一帧:派发输入、排空手势与 `UiEventV2`、执行回调/命令,若有变化则 `refresh` 并补跑一帧。
+    /// 推进一帧:派发输入、排空手势与 `UiEvent`、执行回调/命令,若有变化则 `refresh` 并补跑一帧。
     ///
     /// # Errors
     /// 引擎帧推进或视图刷新失败时返回 [`FormaError`]。
@@ -166,13 +166,13 @@ impl MountedApp {
         let events = self.mounted.drain_events();
         for event in events {
             match event {
-                UiEventV2::Callback(cb_id) => {
+                UiEvent::Callback(cb_id) => {
                     dirty |= self.cx.invoke_callback(cb_id);
                 }
-                UiEventV2::Command(cmd_id) | UiEventV2::KeyShortcut(cmd_id) => {
+                UiEvent::Command(cmd_id) | UiEvent::KeyShortcut(cmd_id) => {
                     dirty |= self.cx.invoke_command(cmd_id);
                 }
-                UiEventV2::Drag { .. } | UiEventV2::OverlayClosed(_) => {}
+                UiEvent::Drag { .. } | UiEvent::OverlayClosed(_) => {}
             }
         }
 
@@ -271,6 +271,17 @@ impl MountedApp {
     /// 可变访问底层 [`FrameEngine`]。
     pub fn engine_mut(&mut self) -> &mut FrameEngine {
         &mut self.engine
+    }
+
+    /// 切换应用运行时主题(转发至 [`FrameEngine::set_theme`])。
+    pub fn set_theme(&mut self, theme: Arc<Theme>) {
+        self.engine.set_theme(theme);
+    }
+
+    /// 返回当前应用运行时主题(`&Arc<Theme>`)。
+    #[must_use]
+    pub fn theme(&self) -> &Arc<Theme> {
+        self.engine.theme()
     }
 
     /// 只读访问底层 [`ReactiveGraph`]。
@@ -556,8 +567,7 @@ mod tests {
                 root.height = Some(240.0);
                 root.children
                     .push(View::Text(Text::new(format!("Count: {value}"))));
-                root.children
-                    .push(View::Button(Button::new("+1").action("inc")));
+                root.children.push(Button::new("+1").action("inc").into());
                 View::Element(root)
             },
         )
@@ -591,10 +601,9 @@ mod tests {
                 let mut root = Element::new(Role::Generic, "form");
                 root.width = Some(320.0);
                 root.height = Some(240.0);
+                root.children.push(Input::new("用户名", "init").into());
                 root.children
-                    .push(View::Input(Input::new("用户名", "init")));
-                root.children
-                    .push(View::Button(Button::new("提交").action("submit")));
+                    .push(Button::new("提交").action("submit").into());
                 View::Element(root)
             },
         )

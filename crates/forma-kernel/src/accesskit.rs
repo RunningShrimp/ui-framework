@@ -325,7 +325,7 @@ impl TreeUpdate {
     ///
     /// 缺省载荷的节点会在写入计数字段前过滤,保证头部与条目数恒一致;
     /// 超长名称按 UTF-8 字符边界截断至 `u16::MAX` 字节。
-    pub fn encode_v3(&self, tree: &AccessibilityTree) -> Vec<u8> {
+    pub fn encode(&self, tree: &AccessibilityTree) -> Vec<u8> {
         let mut out = Vec::new();
         out.push(3);
         // Reserve the changed count and patch it in place so the header matches emitted entries.
@@ -634,11 +634,12 @@ impl AccessibilityTree {
             let Some(rect) = rect_of(node) else {
                 continue;
             };
+            // Compare bit patterns so identical NaN payloads do not re-dirty every frame.
             let same = entry.rect.is_some_and(|current| {
-                current.x == rect.x
-                    && current.y == rect.y
-                    && current.width == rect.width
-                    && current.height == rect.height
+                current.x.to_bits() == rect.x.to_bits()
+                    && current.y.to_bits() == rect.y.to_bits()
+                    && current.width.to_bits() == rect.width.to_bits()
+                    && current.height.to_bits() == rect.height.to_bits()
             });
             if same {
                 continue;
@@ -922,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v3_clamps_long_names_on_utf8_char_boundary() {
+    fn encode_clamps_long_names_on_utf8_char_boundary() {
         let mut tree = AccessibilityTree::default();
         let node = nid(15, 1);
         let max = usize::from(u16::MAX);
@@ -930,7 +931,7 @@ mod tests {
         let mut name = "a".repeat(max - 1);
         name.push('中');
         tree.register(node, Role::Button, name).unwrap();
-        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        let bytes = tree.take_tree_update().unwrap().encode(&tree);
         assert_eq!(bytes[0], 3);
         let name_len = usize::from(u16::from_le_bytes(bytes[14..16].try_into().unwrap()));
         assert_eq!(name_len, max - 1);
@@ -942,11 +943,11 @@ mod tests {
     }
 
     #[test]
-    fn encode_v3_is_deterministic_for_same_input() {
+    fn encode_is_deterministic_for_same_input() {
         let mut tree = AccessibilityTree::default();
         tree.register(nid(5, 1), Role::Checkbox, "勾选").unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert_eq!(update.encode_v3(&tree), update.encode_v3(&tree));
+        assert_eq!(update.encode(&tree), update.encode(&tree));
     }
 
     #[test]
@@ -985,6 +986,23 @@ mod tests {
     }
 
     #[test]
+    fn sync_layout_rects_treats_identical_nan_bits_as_unchanged() {
+        let mut tree = AccessibilityTree::default();
+        tree.register(nid(1, 0), Role::Button, "按钮").unwrap();
+        let _ = tree.take_tree_update();
+        let nan_rect = Rect {
+            x: f32::NAN,
+            y: 1.0,
+            width: 10.0,
+            height: 20.0,
+        };
+        assert_eq!(tree.sync_layout_rects(|_| Some(nan_rect)).unwrap(), 1);
+        let _ = tree.take_tree_update();
+        assert_eq!(tree.sync_layout_rects(|_| Some(nan_rect)).unwrap(), 0);
+        assert!(tree.take_tree_update().is_none());
+    }
+
+    #[test]
     fn update_rect_marks_node_changed_and_rejects_stale() {
         let mut tree = AccessibilityTree::default();
         let a = nid(6, 1);
@@ -1018,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v3_embeds_rect_payload_after_semantics() {
+    fn encode_embeds_rect_payload_after_semantics() {
         let mut tree = AccessibilityTree::default();
         let a = nid(8, 1);
         tree.register(a, Role::Button, "保存").unwrap();
@@ -1032,7 +1050,7 @@ mod tests {
             },
         )
         .unwrap();
-        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        let bytes = tree.take_tree_update().unwrap().encode(&tree);
         assert_eq!(bytes[0], 3);
         // 载荷尾部:存在字节 1 + 4×f32(x,y,width,height);其后是
         // removed 计数 u32 + focus 字节(本用例均空,共 5 字节)。
@@ -1045,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_v3_keeps_header_in_sync_when_payload_missing() {
+    fn encode_keeps_header_in_sync_when_payload_missing() {
         let mut tree = AccessibilityTree::default();
         let present = nid(1, 0);
         let missing = nid(2, 0);
@@ -1055,7 +1073,7 @@ mod tests {
             removed: vec![],
             focus: None,
         };
-        let v3 = update.encode_v3(&tree);
+        let v3 = update.encode(&tree);
         assert_eq!(v3[0], 3);
         assert_eq!(u32::from_le_bytes(v3[1..5].try_into().unwrap()), 1);
         // 1(ver) + 4(count) + 8(node) + 1(role) + 2(len) + 2("ok") + 2(states) + 1(intent) + 1(absent rect) + 4(rem) + 1(focus) = 27
@@ -1063,10 +1081,10 @@ mod tests {
     }
 
     #[test]
-    fn encode_v3_writes_absent_rect_marker_without_geometry() {
+    fn encode_writes_absent_rect_marker_without_geometry() {
         let mut tree = AccessibilityTree::default();
         tree.register(nid(9, 1), Role::Button, "保存").unwrap();
-        let bytes = tree.take_tree_update().unwrap().encode_v3(&tree);
+        let bytes = tree.take_tree_update().unwrap().encode(&tree);
         // 无几何:存在字节 0,其后直接进 removed 计数。
         assert_eq!(bytes[bytes.len() - 6], 0);
     }

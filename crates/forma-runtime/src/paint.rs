@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
+use forma_design::Theme;
 use forma_kernel::{Rect, ResolvedTokenSet, SceneItem};
 
-/// 动态自定义绘制回调类型(节点局部包围盒 + 当前解析令牌集 → 局部绘制指令)。
-pub type CustomPaintFn = Arc<dyn Fn(Rect, &ResolvedTokenSet) -> Vec<SceneItem> + Send + Sync>;
+/// 动态自定义绘制回调类型(节点局部包围盒 + 当前主题 + 当前解析令牌集 → 局部绘制指令)。
+pub type CustomPaintFn =
+    Arc<dyn Fn(Rect, &Theme, &ResolvedTokenSet) -> Vec<SceneItem> + Send + Sync>;
 
 /// 节点自定义绘制载荷(节点局部坐标系)。
 #[derive(Clone)]
@@ -63,14 +65,14 @@ mod tests {
         assert_eq!(s1, s2);
         assert_ne!(s1, s3);
 
-        let cb1: CustomPaintFn = Arc::new(|r, t| {
+        let cb1: CustomPaintFn = Arc::new(|r, _theme, t| {
             vec![SceneItem::Rect {
                 rect: r,
                 rgba: t.get(ColorRole::Accent),
                 clip: None,
             }]
         });
-        let cb2: CustomPaintFn = Arc::new(|_, _| vec![]);
+        let cb2: CustomPaintFn = Arc::new(|_, _, _| vec![]);
         let d1 = CustomPaint::Dynamic(Arc::clone(&cb1));
         let d1_clone = CustomPaint::Dynamic(cb1);
         let d2 = CustomPaint::Dynamic(cb2);

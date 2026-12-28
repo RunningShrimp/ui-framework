@@ -1,20 +1,19 @@
-//! Wire-level 1:1 parity tests between `forma-uniffi` v2 enums and `forma_runtime::ir_schema`.
+//! Wire-level 1:1 parity tests between `forma-uniffi` enums and `forma_runtime::ir_schema`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_kernel::{ActionIntent, ColorRole, Key, RiskTier, Role, SurfaceRole};
 use forma_runtime::OverlayKind;
 use forma_runtime::ir_schema::{
-    ALL_AX_STATES_MASK, COLOR_ROLE_DISCRIMINANTS, KEY_DISCRIMINANTS, NODE_KIND_V2_DISCRIMINANTS,
-    NodeKindV2, OVERLAY_KIND_DISCRIMINANTS, ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS,
-    decode_action_intent, decode_ax_states, decode_color_role, decode_key, decode_node_kind_v2,
+    ALL_AX_STATES_MASK, COLOR_ROLE_DISCRIMINANTS, KEY_DISCRIMINANTS, NODE_KIND_DISCRIMINANTS,
+    NodeKind, OVERLAY_KIND_DISCRIMINANTS, ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS,
+    decode_action_intent, decode_ax_states, decode_color_role, decode_key, decode_node_kind,
     decode_overlay_kind, decode_risk_tier, decode_role, decode_surface_role, encode_action_intent,
-    encode_ax_states, encode_color_role, encode_key, encode_node_kind_v2, encode_overlay_kind,
+    encode_ax_states, encode_color_role, encode_key, encode_node_kind, encode_overlay_kind,
     encode_risk_tier, encode_role, encode_surface_role,
 };
 use forma_uniffi::{
     FfiActionIntent, FfiAxRole, FfiColorRole, FfiKey, FfiOverlayKind, FfiRiskTier, FfiSurfaceRole,
-    FfiViewNodeKindV2,
 };
 
 #[test]
@@ -165,26 +164,23 @@ fn overlay_kind_parity_covers_all_5_variants() {
 }
 
 #[test]
-fn view_node_kind_v2_parity_covers_all_7_variants() {
+fn node_kind_wire_table_covers_all_7_variants() {
     let all = [
-        FfiViewNodeKindV2::View,
-        FfiViewNodeKindV2::Text,
-        FfiViewNodeKindV2::Button,
-        FfiViewNodeKindV2::Input,
-        FfiViewNodeKindV2::Checkbox,
-        FfiViewNodeKindV2::Radio,
-        FfiViewNodeKindV2::Overlay,
+        NodeKind::View,
+        NodeKind::Text,
+        NodeKind::Button,
+        NodeKind::Input,
+        NodeKind::Checkbox,
+        NodeKind::Radio,
+        NodeKind::Overlay,
     ];
     assert_eq!(all.len(), 7);
-    assert_eq!(NODE_KIND_V2_DISCRIMINANTS.len(), 7);
+    assert_eq!(NODE_KIND_DISCRIMINANTS.len(), 7);
 
-    for (idx, ffi_kind) in all.iter().copied().enumerate() {
-        let ir_kind: NodeKindV2 = ffi_kind.into();
-        let roundtrip: FfiViewNodeKindV2 = ir_kind.into();
-        assert_eq!(roundtrip, ffi_kind);
-        let wire = encode_node_kind_v2(ir_kind);
+    for (idx, kind) in all.iter().copied().enumerate() {
+        let wire = encode_node_kind(kind);
         assert_eq!(usize::from(wire), idx);
-        assert_eq!(decode_node_kind_v2(wire).unwrap(), ir_kind);
+        assert_eq!(decode_node_kind(wire).unwrap(), kind);
     }
 }
 

@@ -756,7 +756,6 @@ dependencies = [
  "forma-runtime",
  "forma-runtime-ts",
  "forma-rust-dsl",
- "forma-text",
 ]
 
 [[package]]
@@ -801,6 +800,7 @@ dependencies = [
 name = "forma-runtime"
 version = "0.1.0"
 dependencies = [
+ "forma-design",
  "forma-kernel",
  "forma-layout",
  "forma-render",
@@ -880,7 +880,6 @@ dependencies = [
  "forma-layout",
  "forma-render",
  "forma-runtime",
- "forma-rust-dsl",
  "forma-text",
  "serde_json",
  "uniffi",

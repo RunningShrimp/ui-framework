@@ -18,10 +18,10 @@ pub mod ui;
 
 pub use addons::{
     ALL_PLATFORMS, AddonState, AlignmentAddon, AlignmentOption, BrandMode, BrandStrategyAddon,
-    CyberpunkControlDelegate, CyberpunkWorkbenchStyle, DeviceFrameAddon, DevicePreset,
-    InspectorFlags, InspectorOverlayAddon, LayoutGuidesAddon, LocaleAddon, LocaleOption,
-    PlatformDlpAddon, SUNSET_DTCG_JSON, TextScaleAddon, ThemeMode, ThemeModeAddon, WorkbenchAddon,
-    ZoomPanAddon, default_host_platform, load_sunset_dtcg_pack, parse_platform, platform_slug,
+    CyberpunkWorkbenchStyle, DeviceFrameAddon, DevicePreset, InspectorFlags, InspectorOverlayAddon,
+    LayoutGuidesAddon, LocaleAddon, LocaleOption, PlatformDlpAddon, SUNSET_DTCG_JSON,
+    TextScaleAddon, ThemeMode, ThemeModeAddon, WorkbenchAddon, ZoomPanAddon, default_host_platform,
+    load_sunset_dtcg_pack, parse_platform, platform_slug,
 };
 pub use catalog::{DefaultCatalog, FrontendKind, UseCaseCatalog, UseCaseEntry};
 pub use knobs::{KnobSpec, KnobState, KnobValue};

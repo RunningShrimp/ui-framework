@@ -55,7 +55,11 @@ fn main() -> Result<(), forma_kernel::FormaError> {
     })?;
 
     let mut surface = MacSurface::new(mtm);
-    let runtime = TsRuntime::new(WIDTH, HEIGHT);
+    let runtime = TsRuntime::with_backend(
+        WIDTH,
+        HEIGHT,
+        forma_render::make_backend(WIDTH, HEIGHT, forma_render::gpu_env_requested()),
+    );
 
     // TS 源(M6 同链路):oxc 剥型 → QuickJS 脚本求值;挂载与 __formaFlush
     // 都由 main.ts 定义。

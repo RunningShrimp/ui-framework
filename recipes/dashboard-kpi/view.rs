@@ -3,7 +3,9 @@
 use forma_design::dlp::DefaultPack;
 use forma_design::tokens_to_resolved;
 use forma_kernel::{ColorRole, Paint, Rect, Role, SceneItem, Stroke};
-use forma_rust_dsl::prelude::{Badge, BadgeTone, Card, Direction, Element, StatusDot, Text, View};
+use forma_rust_dsl::prelude::{
+    Badge, BadgeTone, Card, CustomPaint, Direction, Element, StatusDot, Text, View,
+};
 use forma_rust_dsl::{Align, Justify};
 
 /// KPI metric card displaying title, headline value, trend [`Badge`], and optional comparison note.
@@ -304,7 +306,7 @@ impl PipelineGraph {
                     Element::new(Role::Image, format!("Edge to {}", node.label))
                         .width(26.0)
                         .height(20.0)
-                        .custom_paint(edge_items),
+                        .custom_paint(CustomPaint::Static(edge_items)),
                 );
             }
 

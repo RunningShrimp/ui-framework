@@ -54,6 +54,11 @@ fn rust_named(engine: &FrameEngine, root: NodeId) -> Vec<(Role, String)> {
     named_preorder(engine, root)
 }
 
+/// 构建带光栅后端的 Forma-TS 运行时(生产 `TsRuntime::new` 默认 `NullBackend`)。
+fn ts_runtime(width: u16, height: u16) -> TsRuntime {
+    TsRuntime::with_backend(width, height, Box::new(CpuBackend::new(width, height)))
+}
+
 /// 两缓冲首个差异字节位置。
 fn first_diff(a: &PixelBuffer, b: &PixelBuffer) -> Option<usize> {
     a.rgba.iter().zip(&b.rgba).position(|(x, y)| x != y)
@@ -61,7 +66,7 @@ fn first_diff(a: &PixelBuffer, b: &PixelBuffer) -> Option<usize> {
 
 #[test]
 fn declare_produces_same_named_semantics_on_both_frontends() {
-    let runtime = TsRuntime::new(480, 320);
+    let runtime = ts_runtime(480, 320);
     runtime
         .eval(
             r#"
@@ -88,7 +93,7 @@ fn declare_produces_same_named_semantics_on_both_frontends() {
         .push(Text::title("Parity").color(tokens.colors.text))
         .push(Text::new("same tree").color(tokens.colors.text))
         .push(Button::new("Add one"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
 
@@ -101,7 +106,7 @@ fn declare_produces_same_named_semantics_on_both_frontends() {
 
 #[test]
 fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
-    let runtime = TsRuntime::new(480, 320);
+    let runtime = ts_runtime(480, 320);
     runtime
         .eval(
             r#"
@@ -134,7 +139,7 @@ fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
         .push(Text::new("alpha").color(tokens.colors.text))
         .push(Text::new("beta").color(tokens.colors.text))
         .push(Text::new("gamma").color(tokens.colors.text));
-    let mut mounted = mount(&mut engine, None, &View::Element(initial)).unwrap();
+    let mut mounted = mount(&mut engine, None, &View::from(initial)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
 
@@ -142,7 +147,7 @@ fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
         .push(Text::new("gamma").color(tokens.colors.text))
         .push(Text::new("alpha").color(tokens.colors.text))
         .push(Text::new("beta").color(tokens.colors.text));
-    update(&mut engine, &mut mounted, &View::Element(reordered)).unwrap();
+    update(&mut engine, &mut mounted, &View::from(reordered)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
 
@@ -155,7 +160,7 @@ fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
 
 #[test]
 fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
-    let runtime = TsRuntime::new(200, 120);
+    let runtime = ts_runtime(200, 120);
     runtime
         .eval(
             r#"
@@ -200,7 +205,7 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
     let initial = Element::column(0.0)
         .padding(10.0)
         .push(Text::title("Parity").color(tokens.colors.text));
-    let mut mounted = mount(&mut engine, None, &View::Element(initial)).unwrap();
+    let mut mounted = mount(&mut engine, None, &View::from(initial)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rust_before = rust_named(&engine, mounted.root);
@@ -208,7 +213,7 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
     let patched = Element::column(0.0)
         .padding(10.0)
         .push(Text::title("Parity v2").color(tokens.colors.text));
-    update(&mut engine, &mut mounted, &View::Element(patched)).unwrap();
+    update(&mut engine, &mut mounted, &View::from(patched)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rust_after = rust_named(&engine, mounted.root);
@@ -219,7 +224,7 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
 
 #[test]
 fn accent_rect_and_title_pixels_match_byte_for_byte() {
-    let runtime = TsRuntime::new(160, 100);
+    let runtime = ts_runtime(160, 100);
     runtime
         .eval(
             r#"
@@ -251,7 +256,7 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
                 .height(40.0)
                 .fill(tokens.colors.text),
         );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs = engine.capture_rgba().unwrap();
 
@@ -268,7 +273,7 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
 /// 后,文本叶子参与逐字节比较——此前像素对拍只覆盖定宽色块与单行标题。
 #[test]
 fn labeled_buttons_pixels_match_byte_for_byte() {
-    let ts = TsRuntime::new(200, 120);
+    let ts = ts_runtime(200, 120);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -295,7 +300,7 @@ fn labeled_buttons_pixels_match_byte_for_byte() {
         .height(120.0)
         .push(button("保存"))
         .push(button("删除"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs = engine.capture_rgba().unwrap();
@@ -329,7 +334,7 @@ fn labeled_buttons_pixels_match_byte_for_byte() {
 /// 选择控件的 16×16 视觉标记两侧同构——标记占位决定标签的横向位置。
 #[test]
 fn form_controls_pixels_match_byte_for_byte() {
-    let ts = TsRuntime::new(200, 120);
+    let ts = ts_runtime(200, 120);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -363,7 +368,7 @@ fn form_controls_pixels_match_byte_for_byte() {
         .push(Checkbox::new("接收通知"))
         .push(Checkbox::new("已选").checked(true))
         .push(Radio::new("标准版").disabled(true));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs = engine.capture_rgba().unwrap();
@@ -388,7 +393,7 @@ fn form_controls_pixels_match_byte_for_byte() {
 
 #[test]
 fn wheel_scroll_shifts_content_identically_on_both_frontends() {
-    let runtime = TsRuntime::new(160, 100);
+    let runtime = ts_runtime(160, 100);
     runtime
         .eval(
             r#"
@@ -419,7 +424,7 @@ fn wheel_scroll_shifts_content_identically_on_both_frontends() {
             .push(Text::new("row one").color(tokens.colors.text))
             .push(Text::new("row two").color(tokens.colors.text)),
     );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     let rust_root = mounted.root;
     let rust_content = engine.tree().children(rust_root).unwrap()[0];
     engine
@@ -459,7 +464,7 @@ fn wheel_scroll_shifts_content_identically_on_both_frontends() {
 
 #[test]
 fn focus_lands_on_same_semantic_node_on_both_frontends() {
-    let runtime = TsRuntime::new(160, 100);
+    let runtime = ts_runtime(160, 100);
     runtime
         .eval(
             r#"
@@ -488,7 +493,7 @@ fn focus_lands_on_same_semantic_node_on_both_frontends() {
         .width(160.0)
         .height(100.0)
         .push(Button::new("Go"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rust_btn = mounted
@@ -513,7 +518,7 @@ fn focus_lands_on_same_semantic_node_on_both_frontends() {
 
 #[test]
 fn approval_shield_blocks_agent_click_on_both_frontends() {
-    let runtime = TsRuntime::new(160, 100);
+    let runtime = ts_runtime(160, 100);
     runtime
         .eval(
             r#"
@@ -542,7 +547,7 @@ fn approval_shield_blocks_agent_click_on_both_frontends() {
         .width(160.0)
         .height(100.0)
         .push(Button::new("Pay"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rust_btn = mounted
@@ -587,7 +592,7 @@ fn rust_focus_name(engine: &FrameEngine) -> Option<String> {
 /// 产生相同的焦点遍历顺序与键盘激活派发。
 #[test]
 fn keyboard_focus_traversal_and_activation_match_on_both_frontends() {
-    let runtime = TsRuntime::new(160, 120);
+    let runtime = ts_runtime(160, 120);
     runtime
         .eval(
             r#"
@@ -611,7 +616,7 @@ fn keyboard_focus_traversal_and_activation_match_on_both_frontends() {
         .height(120.0)
         .push(Button::new("A"))
         .push(Button::new("B"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
 
@@ -723,7 +728,7 @@ fn interactive_triples(engine: &FrameEngine, root: NodeId) -> Vec<(Role, String,
 /// 且 TextInput/Checkbox/Radio 三族节点都按文档序进入无障碍树。
 #[test]
 fn form_controls_match_roles_names_and_states_on_both_frontends() {
-    let runtime = TsRuntime::new(300, 220);
+    let runtime = ts_runtime(300, 220);
     runtime
         .eval(
             r#"
@@ -749,7 +754,7 @@ fn form_controls_match_roles_names_and_states_on_both_frontends() {
         .push(Input::new("昵称", "张三"))
         .push(Checkbox::new("接收通知").checked(true))
         .push(Radio::new("标准版").disabled(true));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
 
@@ -775,7 +780,7 @@ fn count_pixels(buffer: &PixelBuffer, rgba: [u8; 4]) -> usize {
 
 #[test]
 fn focus_ring_pixels_match_on_both_frontends() {
-    let runtime = TsRuntime::new(160, 100);
+    let runtime = ts_runtime(160, 100);
     runtime
         .eval(
             r#"
@@ -815,7 +820,7 @@ fn focus_ring_pixels_match_on_both_frontends() {
             .fill(tokens.colors.accent)
             .push(Text::new("Go").color(tokens.colors.on_accent)),
     );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     let rust_btn = mounted
         .semantics
@@ -878,7 +883,7 @@ fn form_button(name: &str) -> Element {
 }
 
 fn destructive_form() -> DestructiveForm {
-    let ts = TsRuntime::new(200, 120);
+    let ts = ts_runtime(200, 120);
     ts.eval(
         r#"
         globalThis.__form_mounted = FormaTS.mount(FormaTS.h(
@@ -913,7 +918,7 @@ fn destructive_form() -> DestructiveForm {
         .height(120.0)
         .push(form_button("保存"))
         .push(form_button("删除"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rust_node = |name: &str| {
@@ -1225,12 +1230,7 @@ fn hit_rect_follows_relayout_on_both_frontends() {
         .height(120.0)
         .push(form_button("保存"))
         .push(form_button("删除").intent(ActionIntent::Destructive));
-    forma_rust_dsl::update(
-        &mut form.engine,
-        &mut form.rust_mounted,
-        &View::Element(view),
-    )
-    .unwrap();
+    forma_rust_dsl::update(&mut form.engine, &mut form.rust_mounted, &View::from(view)).unwrap();
     form.ts.tick_with_inputs(&[]).unwrap();
     form.engine
         .tick(&ReactiveGraph::new(), form.rust_root)
@@ -1265,7 +1265,7 @@ fn hit_rect_follows_relayout_on_both_frontends() {
 /// 原记录「DSL 子项 flex_shrink = 0」不成立:反压缩只用于 ScrollView 内容。
 #[test]
 fn overflow_shrinks_identically_on_both_frontends() {
-    let ts = TsRuntime::new(200, 60);
+    let ts = ts_runtime(200, 60);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1288,7 +1288,7 @@ fn overflow_shrinks_identically_on_both_frontends() {
         .height(60.0)
         .push(form_button("保存"))
         .push(form_button("删除"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     // 内容高 40+8+40=88 > 内容区 60-20=40:两个按钮收缩到各自的最小内容高
@@ -1318,7 +1318,7 @@ fn overflow_shrinks_identically_on_both_frontends() {
 /// 匿名根两侧都不计,紧凑快照全文一致。
 #[test]
 fn named_containers_register_identically_on_both_frontends() {
-    let ts = TsRuntime::new(160, 100);
+    let ts = ts_runtime(160, 100);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1347,7 +1347,7 @@ fn named_containers_register_identically_on_both_frontends() {
             .height(60.0)
             .push(Text::new("标题")),
     );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     // 语义面:带名节点的文档序 (Role, Name) 两侧一致(匿名根不计)。
@@ -1377,7 +1377,7 @@ fn named_containers_register_identically_on_both_frontends() {
 // 对拍 M10:列表容器的条目数与选中项引用在两侧同构(AX-M13,core-engine §7.3)。
 #[test]
 fn list_selection_renders_identically_on_both_frontends() {
-    let ts = TsRuntime::new(160, 120);
+    let ts = ts_runtime(160, 120);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1422,7 +1422,7 @@ fn list_selection_renders_identically_on_both_frontends() {
                 .height(24.0),
         );
     let view = Element::column(0.0).width(160.0).height(120.0).push(list);
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let ts_engine = ts.engine();
@@ -1447,7 +1447,7 @@ fn list_selection_renders_identically_on_both_frontends() {
 // 对拍 M14:多选容器的引用数组在两侧同构(AX-M19,规范 §7.3 多选样例)。
 #[test]
 fn multi_select_list_publishes_identical_references() {
-    let ts = TsRuntime::new(160, 120);
+    let ts = ts_runtime(160, 120);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1494,7 +1494,7 @@ fn multi_select_list_publishes_identical_references() {
                 .states(AxStates::SELECTED),
         );
     let view = Element::column(0.0).width(160.0).height(120.0).push(list);
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let ts_engine = ts.engine();
@@ -1519,7 +1519,7 @@ fn multi_select_list_publishes_identical_references() {
 // 对拍 M14:选择联动两侧同构——单选列表里后选的顶掉先选的,切到多选后选择累加(AX-M19)。
 #[test]
 fn selection_linkage_matches_between_frontends() {
-    let runtime = TsRuntime::new(160, 120);
+    let runtime = ts_runtime(160, 120);
     runtime
         .eval(
             r#"
@@ -1570,7 +1570,7 @@ fn selection_linkage_matches_between_frontends() {
                 .states(AxStates::SELECTED),
         );
     let view = Element::column(0.0).width(160.0).height(120.0).push(list);
-    let mut mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mut mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let ts_engine = runtime.engine();
@@ -1619,7 +1619,7 @@ fn selection_linkage_matches_between_frontends() {
                 .states(AxStates::SELECTED),
         );
     let view = Element::column(0.0).width(160.0).height(120.0).push(list);
-    update(&mut engine, &mut mounted, &View::Element(view)).unwrap();
+    update(&mut engine, &mut mounted, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let ts_engine = runtime.engine();
@@ -1636,7 +1636,7 @@ fn selection_linkage_matches_between_frontends() {
 // 对拍 M9:语义容器(列表与子项)两侧都进紧凑锚点,渲染全文一致(规范 §7.3 样例的 listbox 条目)。
 #[test]
 fn semantic_containers_render_identically_on_both_frontends() {
-    let ts = TsRuntime::new(160, 120);
+    let ts = ts_runtime(160, 120);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1674,7 +1674,7 @@ fn semantic_containers_render_identically_on_both_frontends() {
                 .height(24.0),
         );
     let view = Element::column(0.0).width(160.0).height(120.0).push(list);
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let ts_engine = ts.engine();
@@ -1698,7 +1698,7 @@ fn semantic_containers_render_identically_on_both_frontends() {
 #[test]
 fn text_scale_reflows_both_frontends_identically() {
     const TEXT: &str = "倍率重排验证文字";
-    let ts = TsRuntime::new(100, 160);
+    let ts = ts_runtime(100, 160);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1724,7 +1724,7 @@ fn text_scale_reflows_both_frontends_identically() {
             .width(60.0)
             .push(Text::new(TEXT).color(tokens.colors.text)),
     );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs_body = engine
@@ -1775,7 +1775,7 @@ fn text_scale_reflows_both_frontends_identically() {
 /// 且与切换前不同:绑了角色的底色与墨色随令牌集变化,字面色表不被改写。
 #[test]
 fn environment_switch_recolors_both_frontends_identically() {
-    let ts = TsRuntime::new(120, 80);
+    let ts = ts_runtime(120, 80);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1800,7 +1800,7 @@ fn environment_switch_recolors_both_frontends_identically() {
         .height(80.0)
         .fill(tokens.colors.background)
         .push(Button::new("确认").to_element().width(100.0).height(40.0));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs_before = engine.capture_rgba().unwrap();
@@ -1874,7 +1874,7 @@ fn environment_switch_recolors_both_frontends_identically() {
 /// 环境档变化后按新档重绑,两端仍逐字节一致。
 #[test]
 fn surface_materials_render_identically_on_both_frontends() {
-    let ts = TsRuntime::new(120, 80);
+    let ts = ts_runtime(120, 80);
     ts.eval(
         r#"
         FormaTS.mount(FormaTS.h(
@@ -1916,7 +1916,7 @@ fn surface_materials_render_identically_on_both_frontends() {
                 .height(80.0)
                 .surface(forma_design::SurfaceRole::Elevated),
         );
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     sync_semantics(&mut engine, &mounted.semantics).unwrap();
     engine.tick(&ReactiveGraph::new(), mounted.root).unwrap();
     let rs_before = engine.capture_rgba().unwrap();

@@ -2,11 +2,12 @@
 //!
 //! - 全部协议常量、枚举映射与编解码器均来自生成的 `generated_ir.js`(`globalThis.FormaIR`),
 //!   零手写重复枚举表。
-//! - 响应式(`signal`/`memo`/`computed`/`effect`/`createRoot`)直接绑定 Rust
-//!   `forma-kernel::ReactiveGraph`(`Owner` 级联释放、写守卫与 `MAX_REACTIVE_DEPTH` 熔断回滚)。
+//! - 响应式(`signal`/`memo`/`computed`/`effect`/`createRoot`)为纯 JS Push-Pull DAG
+//!   (QuickJS / Node / Web 同构),每次 `signal.set` 先调用 `forma.checkWriteGuard()`
+//!   (若宿主提供),强制 `MAX_REACTIVE_DEPTH = 64` 熔断并回滚信号与下游 `memo` 缓存。
 //! - 声明式渲染(`h`/`column`/`row`/`stack`/`scroll`/`text`/`title`/`caption`/`button`/
 //!   `input`/`checkbox`/`radio`/`Modifier`/`mount`/`defineView`/`app`)将整批变更编码为单个
-//!   `FUIC` v2 `ArrayBuffer`,经 `forma.submitBatch(buf)` 提交至 `UiCommandExecutorV2`。
+//!   `FUIC` v2 `ArrayBuffer`,经 `forma.submitBatch(buf)` 提交至 `UiCommandExecutor`。
 //! - 事件回传(`dispatchEvents`/`dispatchActions`)从 `forma.drainEvents()` 解码 `FUEV` v2
 //!   帧并分发 `Callback` / `Command` / `KeyShortcut` / `Drag` / `OverlayClosed` 处理器。
 //! - 键控 diff 使用 `Map`/`Set`(杜绝 `{}` 原型链键名碰撞)。
@@ -576,13 +577,40 @@
   }
 
   // -------------------------------------------------------------------------
+  // 宿主环境辅助(Web / Node 无 globalThis.forma 时安全加载,可经 attachWebHost 挂载)
+  // -------------------------------------------------------------------------
+  function hasHost() {
+    return typeof global.forma !== "undefined" && global.forma !== null;
+  }
+
+  function hostLastError(fallback) {
+    if (hasHost() && typeof global.forma.lastError === "function") {
+      return global.forma.lastError() || fallback;
+    }
+    return fallback;
+  }
+
+  function checkWriteGuard() {
+    if (hasHost() && typeof global.forma.checkWriteGuard === "function") {
+      if (global.forma.checkWriteGuard() < 0) {
+        const err = new Error(hostLastError("GuardViolation"));
+        err.code = "GuardViolation";
+        throw err;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // FUIC v2 批次提交辅助
   // -------------------------------------------------------------------------
   function flushBatch(batch) {
     if (batch.count === 0) return;
+    if (!hasHost() || typeof global.forma.submitBatch !== "function") {
+      throw new Error("Forma host is not attached; call FormaTS.attachWebHost(wasmHost) first");
+    }
     const buf = batch.finish();
-    if (forma.submitBatch(buf) < 0) {
-      const msg = (typeof forma.lastError === "function" && forma.lastError()) || "submitBatch failed";
+    if (global.forma.submitBatch(buf) < 0) {
+      const msg = hostLastError("submitBatch failed");
       const err = new Error(msg);
       err.__formaHostError = true;
       throw err;
@@ -590,15 +618,47 @@
   }
 
   // -------------------------------------------------------------------------
-  // 内核驱动的响应式 API(全部经 forma.__rx* 委托 Rust ReactiveGraph)
-  // + 可选命名信号与 snapshotSignals / restoreSignals
+  // 纯 JS Push-Pull 响应式 DAG(QuickJS / Node / Web 同构)
+  // + 宿主写守卫(`forma.checkWriteGuard`)与命名信号快照(`snapshotSignals`/`restoreSignals`)
   // -------------------------------------------------------------------------
-  const rxValues = new Map();
-  const rxCallbacks = new Map();
-  const rxPrevValues = new Map();
+  const MAX_REACTIVE_DEPTH = 64;
+  const RX_SIGNAL = 0;
+  const RX_MEMO = 1;
+  const RX_EFFECT = 2;
+  const RX_CLEAN = 0;
+  const RX_CHECK = 1;
+  const RX_DIRTY = 2;
+  const RX_TAG_NAME = ["signal", "memo", "effect"];
+
+  const rxOwners = new Map();
+  const rxNodes = new Map();
   const rxMeta = new Map();
+  const rxEvalStack = [];
+  const rxFlushUndo = new Map();
+  const rxFlushParticipants = new Set();
+  let rxNextOwnerId = 1;
+  let rxNextNodeId = 1;
+  let rxNextSeq = 0;
+  let rxNextVer = 1;
   let currentOwner = 0;
   let flushActive = false;
+  let flushRound = 0;
+
+  rxOwners.set(0, { depth: 0, children: [], nodes: [] });
+
+  function formatRxNode(id) {
+    const node = rxNodes.get(id);
+    const meta = rxMeta.get(id);
+    const tag = node ? RX_TAG_NAME[node.tag] : "node";
+    return meta ? tag + "(" + meta.key + ")#" + id : tag + "#" + id;
+  }
+
+  function cycleError(chain) {
+    const msg = "ReactiveCycleDetected: " + chain.map(formatRxNode).join(" -> ");
+    const err = new Error(msg);
+    err.code = "ReactiveCycleDetected";
+    return err;
+  }
 
   function detectTypeTag(value) {
     if (value === null) return "null";
@@ -614,21 +674,79 @@
     }
   }
 
-  function createRoot(fn) {
-    const owner = forma.__rxCreateOwner(currentOwner);
-    if (owner < 0) throw new Error(forma.lastError());
-    const dispose = function () {
-      const disposed = forma.__rxDisposeOwner(owner);
-      for (let i = 0; i < disposed.length; i += 1) {
-        const id = disposed[i];
-        rxValues.delete(id);
-        rxCallbacks.delete(id);
-        rxPrevValues.delete(id);
-        rxMeta.delete(id);
-      }
+  function allocNode(ownerId, tag, state, ready) {
+    const owner = rxOwners.get(ownerId);
+    if (!owner) throw new Error("Disposed");
+    const id = rxNextNodeId++;
+    const node = {
+      id: id,
+      tag: tag,
+      ownerDepth: owner.depth,
+      seq: rxNextSeq++,
+      version: tag === RX_SIGNAL ? rxNextVer++ : 0,
+      state: state,
+      ready: ready,
+      running: false,
+      disposed: false,
+      hasValue: false,
+      value: undefined,
+      fn: null,
+      cleanup: null,
+      deps: [],
+      subs: [],
     };
+    rxNodes.set(id, node);
+    owner.nodes.push(id);
+    return node;
+  }
+
+  function runCleanup(node) {
+    const fn = node.cleanup;
+    if (typeof fn !== "function") return;
+    node.cleanup = null;
+    fn();
+  }
+
+  function disposeOwnerTree(ownerId) {
+    const owner = rxOwners.get(ownerId);
+    if (!owner) return;
+    rxOwners.delete(ownerId);
+    for (let i = 0; i < owner.children.length; i += 1) {
+      disposeOwnerTree(owner.children[i]);
+    }
+    for (let i = 0; i < owner.nodes.length; i += 1) {
+      const id = owner.nodes[i];
+      const node = rxNodes.get(id);
+      if (node) {
+        node.disposed = true;
+        try {
+          runCleanup(node);
+        } catch (err) {
+          warnSnapshot("effect cleanup error during dispose: " + String((err && err.message) || err));
+        }
+        for (let d = 0; d < node.deps.length; d += 1) {
+          const dep = rxNodes.get(node.deps[d].id);
+          if (dep) dep.subs = dep.subs.filter(function (s) { return s !== id; });
+        }
+        for (let s = 0; s < node.subs.length; s += 1) {
+          const sub = rxNodes.get(node.subs[s]);
+          if (sub) sub.deps = sub.deps.filter(function (d) { return d.id !== id; });
+        }
+        rxNodes.delete(id);
+      }
+      rxMeta.delete(id);
+    }
+  }
+
+  function createRoot(fn) {
+    const parent = rxOwners.get(currentOwner);
+    if (!parent) throw new Error("Disposed");
+    const ownerId = rxNextOwnerId++;
+    rxOwners.set(ownerId, { depth: parent.depth + 1, children: [], nodes: [] });
+    parent.children.push(ownerId);
+    const dispose = function () { disposeOwnerTree(ownerId); };
     const prev = currentOwner;
-    currentOwner = owner;
+    currentOwner = ownerId;
     try {
       return fn(dispose);
     } finally {
@@ -636,113 +754,308 @@
     }
   }
 
-  function runEval(id, isMemo) {
-    if (forma.__rxBeginEval(id) < 0) {
-      throw new Error(forma.lastError());
+  function recordDep(dep) {
+    if (rxEvalStack.length === 0) return;
+    const obsId = rxEvalStack[rxEvalStack.length - 1];
+    if (obsId === dep.id) throw cycleError([obsId, dep.id]);
+    const obs = rxNodes.get(obsId);
+    if (!obs || obs.disposed) return;
+    let found = false;
+    for (let i = 0; i < obs.deps.length; i += 1) {
+      if (obs.deps[i].id === dep.id) {
+        obs.deps[i].version = dep.version;
+        found = true;
+        break;
+      }
     }
-    const cb = rxCallbacks.get(id);
-    if (!cb) {
-      forma.__rxEndEval(id, false, false);
-      throw new Error("Disposed");
+    if (!found) obs.deps.push({ id: dep.id, version: dep.version });
+    if (dep.subs.indexOf(obsId) === -1) dep.subs.push(obsId);
+  }
+
+  function clearDeps(node) {
+    const oldDeps = node.deps;
+    node.deps = [];
+    for (let i = 0; i < oldDeps.length; i += 1) {
+      const dep = rxNodes.get(oldDeps[i].id);
+      if (dep) dep.subs = dep.subs.filter(function (s) { return s !== node.id; });
     }
+  }
+
+  function anyDepChanged(node) {
+    if (!node.ready) return true;
+    for (let i = 0; i < node.deps.length; i += 1) {
+      const d = node.deps[i];
+      const dep = rxNodes.get(d.id);
+      if (!dep || dep.version !== d.version) return true;
+    }
+    return false;
+  }
+
+  function markDownstream(seeds) {
+    const stack = [];
+    const seen = new Set();
+    for (let i = 0; i < seeds.length; i += 1) {
+      stack.push({ id: seeds[i], direct: true });
+    }
+    while (stack.length > 0) {
+      const entry = stack.pop();
+      const node = rxNodes.get(entry.id);
+      if (!node || node.disposed) continue;
+      if (node.tag === RX_EFFECT) {
+        if (entry.direct) {
+          node.state = RX_DIRTY;
+          if (flushActive) rxFlushParticipants.add(node.id);
+        } else if (node.state === RX_CLEAN) {
+          node.state = RX_CHECK;
+          if (flushActive) rxFlushParticipants.add(node.id);
+        }
+      } else if (node.tag === RX_MEMO) {
+        if (node.state === RX_CLEAN) node.state = RX_CHECK;
+        if (!seen.has(node.id)) {
+          seen.add(node.id);
+          for (let j = 0; j < node.subs.length; j += 1) {
+            stack.push({ id: node.subs[j], direct: false });
+          }
+        }
+      }
+    }
+  }
+
+  function checkCycle(id, node) {
+    const idx = rxEvalStack.indexOf(id);
+    if (idx !== -1) {
+      const chain = rxEvalStack.slice(idx).concat([id]);
+      const err = cycleError(chain);
+      err.__rxCycleIds = chain;
+      throw err;
+    }
+    if (node.running) {
+      const chain = [id, id];
+      const err = cycleError(chain);
+      err.__rxCycleIds = chain;
+      throw err;
+    }
+    if (rxEvalStack.length >= MAX_REACTIVE_DEPTH) {
+      const chain = rxEvalStack.concat([id]);
+      const err = cycleError(chain);
+      err.__rxCycleIds = chain;
+      throw err;
+    }
+  }
+
+  function runEval(node) {
+    checkCycle(node.id, node);
+    clearDeps(node);
+    node.running = true;
+    // Reset to Clean before running so indirect Memo->Effect writes during execution stay Check/Dirty.
+    node.state = RX_CLEAN;
     let ok = false;
     let changed = false;
+    let pushed = false;
     try {
-      const next = cb();
-      if (isMemo) {
-        const hasPrev = rxValues.has(id);
-        const prev = rxValues.get(id);
-        changed = !hasPrev || !Object.is(prev, next);
-        rxValues.set(id, next);
+      if (node.tag === RX_EFFECT) {
+        runCleanup(node);
+      }
+      rxEvalStack.push(node.id);
+      pushed = true;
+      const next = node.fn();
+      if (node.tag === RX_MEMO) {
+        changed = !node.hasValue || !Object.is(node.value, next);
+        node.value = next;
+        node.hasValue = true;
+      } else if (node.tag === RX_EFFECT) {
+        node.cleanup = typeof next === "function" ? next : null;
       }
       ok = true;
     } finally {
-      forma.__rxEndEval(id, ok, changed);
+      if (pushed) rxEvalStack.pop();
+      node.running = false;
+      if (ok) {
+        node.ready = true;
+        if (changed) node.version = rxNextVer++;
+        if (node.tag === RX_MEMO && changed) {
+          for (let i = 0; i < node.subs.length; i += 1) {
+            const sub = rxNodes.get(node.subs[i]);
+            if (sub && sub.state === RX_CLEAN) sub.state = RX_CHECK;
+          }
+        }
+      } else if (node.tag === RX_MEMO) {
+        node.ready = false;
+        node.state = RX_DIRTY;
+      } else {
+        // Unqueue throwing effects so subsequent unrelated signal writes are not poisoned.
+        node.ready = true;
+        node.state = RX_CLEAN;
+      }
     }
   }
 
-  function readMemo(id) {
-    for (let guard = 0; guard < 128; guard += 1) {
-      const res = forma.__rxPrepareReadMemo(id);
-      const status = res[0];
-      if (status === 3) throw new Error(forma.lastError());
-      if (status === 0) return rxValues.get(id);
-      if (status === 1) {
-        runEval(id, true);
-        return rxValues.get(id);
+  function stabilizeNode(node, isMemo) {
+    for (let guard = 0; guard < MAX_REACTIVE_DEPTH; guard += 1) {
+      if (node.disposed) throw new Error("Disposed");
+      checkCycle(node.id, node);
+      if (!node.ready || node.state === RX_DIRTY) {
+        runEval(node);
+        return isMemo ? node.value : undefined;
       }
-      for (let i = 1; i < res.length; i += 1) {
-        readMemo(res[i]);
+      if (node.state === RX_CLEAN) {
+        return isMemo ? node.value : undefined;
       }
+      const pendingMemos = [];
+      for (let i = 0; i < node.deps.length; i += 1) {
+        const dep = rxNodes.get(node.deps[i].id);
+        if (dep && dep.tag === RX_MEMO && dep.state !== RX_CLEAN) {
+          pendingMemos.push(dep);
+        }
+      }
+      if (pendingMemos.length > 0) {
+        for (let i = 0; i < pendingMemos.length; i += 1) {
+          stabilizeNode(pendingMemos[i], true);
+        }
+        continue;
+      }
+      if (anyDepChanged(node)) {
+        runEval(node);
+        return isMemo ? node.value : undefined;
+      }
+      node.state = RX_CLEAN;
+      return isMemo ? node.value : undefined;
     }
-    throw new Error("ReactiveCycleDetected");
+    const chain = rxEvalStack.concat([node.id, node.id]);
+    const err = cycleError(chain);
+    err.__rxCycleIds = chain;
+    throw err;
   }
 
-  function runEffectIfDirty(id) {
-    for (let guard = 0; guard < 128; guard += 1) {
-      const res = forma.__rxPrepareReadMemo(id);
-      const status = res[0];
-      if (status === 3) throw new Error(forma.lastError());
-      if (status === 0) return;
-      if (status === 1) {
-        runEval(id, false);
-        return;
-      }
-      for (let i = 1; i < res.length; i += 1) {
-        readMemo(res[i]);
+  function depDepth(id, cache, visiting) {
+    if (cache.has(id)) return cache.get(id);
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const node = rxNodes.get(id);
+    let maxD = 0;
+    if (node) {
+      for (let i = 0; i < node.deps.length; i += 1) {
+        const d = depDepth(node.deps[i].id, cache, visiting) + 1;
+        if (d > maxD) maxD = d;
       }
     }
-    throw new Error("ReactiveCycleDetected");
+    visiting.delete(id);
+    cache.set(id, maxD);
+    return maxD;
+  }
+
+  function rollbackFlush(cycleIds) {
+    const stack = [];
+    const seenMemos = new Set();
+    rxFlushUndo.forEach(function (saved, sigId) {
+      const sig = rxNodes.get(sigId);
+      if (!sig) return;
+      sig.value = saved.value;
+      sig.version = saved.version;
+      for (let i = 0; i < sig.subs.length; i += 1) {
+        stack.push(sig.subs[i]);
+      }
+    });
+    // Mark all transitive downstream Memos Dirty so stale values cached mid-cycle are never served.
+    while (stack.length > 0) {
+      const id = stack.pop();
+      if (seenMemos.has(id)) continue;
+      const node = rxNodes.get(id);
+      if (!node || node.disposed) continue;
+      if (node.tag === RX_MEMO) {
+        seenMemos.add(id);
+        node.state = RX_DIRTY;
+        for (let i = 0; i < node.subs.length; i += 1) {
+          stack.push(node.subs[i]);
+        }
+      }
+    }
+    const resetIds = new Set(cycleIds);
+    rxFlushParticipants.forEach(function (id) {
+      resetIds.add(id);
+    });
+    for (let i = 0; i < rxEvalStack.length; i += 1) {
+      resetIds.add(rxEvalStack[i]);
+    }
+    // Reset only flush/cycle participants so unrelated pre-existing dirty effects stay queued.
+    resetIds.forEach(function (id) {
+      const node = rxNodes.get(id);
+      if (!node) return;
+      if (node.tag === RX_EFFECT) node.state = RX_CLEAN;
+      node.running = false;
+    });
+    const chain = cycleIds.length > 0 ? cycleIds.concat([cycleIds[0]]) : [];
+    return cycleError(chain);
   }
 
   function flushRx() {
-    if (!forma.__rxBeginFlush()) return;
+    if (flushActive) return;
     flushActive = true;
+    flushRound = 0;
+    rxFlushUndo.clear();
+    rxFlushParticipants.clear();
     try {
       while (true) {
-        const res = forma.__rxNextFlushBatch();
-        if (res[0] === 1) {
-          for (let i = 1; i < res.length; i += 1) {
-            const sigId = res[i];
-            if (rxPrevValues.has(sigId)) {
-              rxValues.set(sigId, rxPrevValues.get(sigId));
-            }
+        const candidates = [];
+        rxNodes.forEach(function (node) {
+          if (!node.disposed && node.tag === RX_EFFECT && node.state !== RX_CLEAN) {
+            candidates.push(node);
           }
-          throw new Error(forma.lastError() || "ReactiveCycleDetected");
+        });
+        if (candidates.length === 0) break;
+        if (flushRound >= MAX_REACTIVE_DEPTH) {
+          throw rollbackFlush(candidates.map(function (n) { return n.id; }));
         }
-        if (res.length === 1) break;
-        for (let i = 1; i < res.length; i += 1) {
-          runEffectIfDirty(res[i]);
+        flushRound += 1;
+        const depthCache = new Map();
+        const visiting = new Set();
+        candidates.sort(function (a, b) {
+          if (a.ownerDepth !== b.ownerDepth) return a.ownerDepth - b.ownerDepth;
+          const da = depDepth(a.id, depthCache, visiting);
+          const db = depDepth(b.id, depthCache, visiting);
+          if (da !== db) return da - db;
+          return a.seq - b.seq;
+        });
+        for (let i = 0; i < candidates.length; i += 1) {
+          stabilizeNode(candidates[i], false);
         }
       }
+    } catch (err) {
+      if (err && err.code === "ReactiveCycleDetected") {
+        rollbackFlush(err.__rxCycleIds || []);
+      }
+      throw err;
     } finally {
-      rxPrevValues.clear();
+      rxFlushUndo.clear();
+      rxFlushParticipants.clear();
       flushActive = false;
-      forma.__rxEndFlush();
+      flushRound = 0;
     }
   }
 
   function signal(initial, options) {
-    const id = forma.__rxSignalCreate(currentOwner);
-    if (id < 0) throw new Error(forma.lastError());
-    rxValues.set(id, initial);
+    const node = allocNode(currentOwner, RX_SIGNAL, RX_CLEAN, true);
+    node.value = initial;
+    node.hasValue = true;
     const read = function () {
-      if (forma.__rxSignalGet(id) < 0) throw new Error(forma.lastError());
-      return rxValues.get(id);
+      if (node.disposed) throw new Error("Disposed");
+      recordDep(node);
+      return node.value;
     };
     const write = function (next) {
-      if (forma.__rxSignalGet(id) < 0) throw new Error(forma.lastError());
-      const prev = rxValues.get(id);
+      checkWriteGuard();
+      if (node.disposed) throw new Error("Disposed");
+      // Read raw node.value without calling read() so writing a signal never subscribes the observer.
+      const prev = node.value;
       if (Object.is(prev, next)) return;
-      const rc = forma.__rxSignalSet(id);
-      if (rc < 0) throw new Error(forma.lastError());
-      if (rc > 0) {
-        if (flushActive && !rxPrevValues.has(id)) {
-          rxPrevValues.set(id, prev);
-        }
-        rxValues.set(id, next);
-        flushRx();
+      // Top-level signal.set() commits before flushRx() (not undone on cycle), matching reactive.rs.
+      if (flushActive && !rxFlushUndo.has(node.id)) {
+        rxFlushUndo.set(node.id, { value: prev, version: node.version });
       }
+      node.value = next;
+      node.version = rxNextVer++;
+      markDownstream(node.subs);
+      flushRx();
     };
     const handle = {
       get value() { return read(); },
@@ -751,14 +1064,14 @@
       set: write,
     };
     if (typeof options === "string" && options.length > 0) {
-      rxMeta.set(id, { scope_id: currentOwner, key: options, handle: handle });
+      rxMeta.set(node.id, { scope_id: currentOwner, key: options, handle: handle });
     } else if (options && typeof options === "object") {
       const key = options.key != null ? options.key : options.name;
       if (key != null && String(key).length > 0) {
         const scope = options.scope_id != null
           ? options.scope_id
           : (options.scope != null ? options.scope : currentOwner);
-        rxMeta.set(id, { scope_id: scope, key: String(key), handle: handle });
+        rxMeta.set(node.id, { scope_id: scope, key: String(key), handle: handle });
       }
     }
     return handle;
@@ -767,8 +1080,9 @@
   function snapshotSignals() {
     const entries = [];
     rxMeta.forEach(function (meta, id) {
-      if (!rxValues.has(id)) return;
-      const val = rxValues.get(id);
+      const node = rxNodes.get(id);
+      if (!node || node.disposed) return;
+      const val = node.value;
       const tag = detectTypeTag(val);
       if (tag === null) return;
       if (tag === "number" && !Number.isFinite(val)) return;
@@ -798,9 +1112,10 @@
     }
     const index = new Map();
     rxMeta.forEach(function (meta, id) {
-      if (!rxValues.has(id)) return;
+      const node = rxNodes.get(id);
+      if (!node || node.disposed) return;
       const composite = String(meta.scope_id) + "\0" + meta.key;
-      index.set(composite, { id: id, meta: meta });
+      index.set(composite, { node: node, meta: meta });
     });
     let restored = 0;
     for (let i = 0; i < snapshot.entries.length; i += 1) {
@@ -817,7 +1132,7 @@
         continue;
       }
       const parsedTag = detectTypeTag(parsed);
-      const currentTag = detectTypeTag(rxValues.get(target.id));
+      const currentTag = detectTypeTag(target.node.value);
       if (parsedTag !== entry.type_tag || (currentTag !== null && currentTag !== entry.type_tag)) {
         warnSnapshot(
           "restoreSignals: type_tag mismatch for '" + entry.key + "' (expected " +
@@ -832,10 +1147,13 @@
   }
 
   function memo(fn) {
-    const id = forma.__rxMemoCreate(currentOwner);
-    if (id < 0) throw new Error(forma.lastError());
-    rxCallbacks.set(id, fn);
-    const read = function () { return readMemo(id); };
+    const node = allocNode(currentOwner, RX_MEMO, RX_DIRTY, false);
+    node.fn = fn;
+    const read = function () {
+      stabilizeNode(node, true);
+      recordDep(node);
+      return node.value;
+    };
     return {
       get value() { return read(); },
       get: read,
@@ -843,11 +1161,10 @@
   }
 
   function effect(fn) {
-    const id = forma.__rxEffectCreate(currentOwner);
-    if (id < 0) throw new Error(forma.lastError());
-    rxCallbacks.set(id, fn);
+    const node = allocNode(currentOwner, RX_EFFECT, RX_DIRTY, false);
+    node.fn = fn;
     if (flushActive) {
-      runEval(id, false);
+      runEval(node);
     } else {
       flushRx();
     }
@@ -984,16 +1301,14 @@
         modCbs.push(cbId);
         outOps.push(normalizeGestureOp(b.spec, cbId));
       } else if (b.kind === "drag") {
-        const cbId = nextCallbackId++;
-        pendingCallbacks.push([cbId, b.fn]);
-        modCbs.push(cbId);
+        // Dispatch Modifier.drag callback solely via UiEvent::Drag so each drag fires once.
         modDrags.push(b.fn);
         outOps.push({
           op: "Drag",
           axis: b.axis,
           thresholdDp: b.thresholdDp,
           command: b.command,
-          callback: cbId,
+          callback: null,
         });
       } else if (b.kind === "command") {
         const ck = commandMapKey(b.id);
@@ -1057,7 +1372,8 @@
   }
 
   function dispatchEvents() {
-    const buf = forma.drainEvents();
+    if (!hasHost() || typeof global.forma.drainEvents !== "function") return 0;
+    const buf = global.forma.drainEvents();
     if (!buf || buf.byteLength === 0) return 0;
     const events = IR.decodeEventsV2(buf);
     let invoked = 0;
@@ -1106,8 +1422,83 @@
     return invoked;
   }
 
-  forma.dispatchEvents = dispatchEvents;
-  forma.dispatchActions = dispatchEvents;
+  if (hasHost()) {
+    global.forma.dispatchEvents = dispatchEvents;
+    global.forma.dispatchActions = dispatchEvents;
+  }
+
+  function attachWebHost(wasmHost) {
+    if (!wasmHost || typeof wasmHost.submit_fuic !== "function") {
+      throw new TypeError("attachWebHost requires a wasmHost exposing submit_fuic");
+    }
+    let lastErrorMessage = "";
+    const host = {
+      submitBatch: function (buf) {
+        try {
+          const bytes = buf instanceof Uint8Array
+            ? buf
+            : (ArrayBuffer.isView(buf)
+                ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+                : new Uint8Array(buf));
+          const rc = wasmHost.submit_fuic(bytes);
+          lastErrorMessage = "";
+          return typeof rc === "number" ? rc : 0;
+        } catch (err) {
+          lastErrorMessage = String((err && err.message) || err);
+          return -1;
+        }
+      },
+      drainEvents: function () {
+        if (typeof wasmHost.drain_events !== "function") {
+          return new ArrayBuffer(0);
+        }
+        try {
+          const out = wasmHost.drain_events();
+          lastErrorMessage = "";
+          if (out instanceof ArrayBuffer) return out;
+          if (ArrayBuffer.isView(out)) {
+            return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+          }
+          return new ArrayBuffer(0);
+        } catch (err) {
+          lastErrorMessage = String((err && err.message) || err);
+          return new ArrayBuffer(0);
+        }
+      },
+      tick: function () {
+        if (typeof wasmHost.tick_fuic_web_host !== "function") {
+          return 0;
+        }
+        try {
+          const rc = wasmHost.tick_fuic_web_host();
+          lastErrorMessage = "";
+          return typeof rc === "number" ? rc : 0;
+        } catch (err) {
+          lastErrorMessage = String((err && err.message) || err);
+          return -1;
+        }
+      },
+      lastError: function () {
+        return lastErrorMessage;
+      },
+      dispatchEvents: dispatchEvents,
+      dispatchActions: dispatchEvents,
+    };
+    if (typeof wasmHost.check_write_guard === "function") {
+      host.checkWriteGuard = function () {
+        try {
+          const rc = wasmHost.check_write_guard();
+          lastErrorMessage = "";
+          return typeof rc === "number" ? rc : 0;
+        } catch (err) {
+          lastErrorMessage = String((err && err.message) || err);
+          return -1;
+        }
+      };
+    }
+    global.forma = host;
+    return host;
+  }
 
   // -------------------------------------------------------------------------
   // Agent Action(HITL 台账对接)
@@ -1476,6 +1867,18 @@
     }
 
     if (typeof p.onDrag === "function") {
+      const hasDragOp = ops.some(function (op) {
+        return op && (op.op === "Drag" || (op.op === "Gesture" && op.kind === "Drag"));
+      });
+      if (!hasDragOp) {
+        ops.push({
+          op: "Drag",
+          axis: resolveEnum(GESTURE_AXIS_MAP, "Free", "gesture axis"),
+          thresholdDp: 0,
+          command: null,
+          callback: null,
+        });
+      }
       tx.commits.push(function () { dragHandlers.set(handle, p.onDrag); });
     } else {
       tx.commits.push(function () { dragHandlers.delete(handle); });
@@ -1992,6 +2395,7 @@
     agentAction,
     dispatchEvents,
     dispatchActions: dispatchEvents,
+    attachWebHost,
     formSchema,
     field,
     useForm,

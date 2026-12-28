@@ -7,13 +7,13 @@ import dev.formaui.uniffi.FfiEdgeInsets
 import dev.formaui.uniffi.FfiFlexDirection
 import dev.formaui.uniffi.FfiFlexWrap
 import dev.formaui.uniffi.FfiJustify
+import dev.formaui.uniffi.FfiKey
 import dev.formaui.uniffi.FfiLayoutStyle
+import dev.formaui.uniffi.FfiModifiers
 import dev.formaui.uniffi.FfiOverflow
 import dev.formaui.uniffi.FfiPlatform
 import dev.formaui.uniffi.FfiPointerPhase
 import dev.formaui.uniffi.FfiSize
-import dev.formaui.uniffi.FfiViewNode
-import dev.formaui.uniffi.FfiViewNodeKind
 import dev.formaui.uniffi.ForeignTextMeasurer
 import dev.formaui.uniffi.FormaFfiError
 import dev.formaui.uniffi.FormaLayoutEngine
@@ -21,6 +21,8 @@ import dev.formaui.uniffi.FormaSession
 import dev.formaui.uniffi.contrastRatio
 import dev.formaui.uniffi.formaUniffiVersion
 import dev.formaui.uniffi.safeAreaInsets
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class SampleTextMeasurer : ForeignTextMeasurer {
     override fun measureText(text: String, fontSize: Float, maxWidth: Float?): FfiSize {
@@ -32,6 +34,30 @@ class SampleTextMeasurer : ForeignTextMeasurer {
             FfiSize(width = naturalW, height = lineH)
         }
     }
+}
+
+private fun encodeSampleFuic(accent: FfiColor, fg: FfiColor): ByteArray {
+    val label = "Continue".encodeToByteArray()
+    val buf = ByteBuffer.allocate(10 + 256).order(ByteOrder.LITTLE_ENDIAN)
+    buf.put("FUIC".encodeToByteArray())
+    buf.put(2).put(0).putInt(4)
+
+    // 1. CreateNode(id=1, Button, key=None)
+    buf.put(0x01).putInt(1).put(2).put(0)
+    // 2. SetModifiers(id=1, Replace, 6 ops)
+    buf.put(0x02).putInt(1).put(0).putInt(6)
+    buf.put(0x01).put(0).putFloat(412f)
+    buf.put(0x02).put(0).putFloat(64f)
+    buf.put(0x10).put(0).put(accent.r.toByte()).put(accent.g.toByte()).put(accent.b.toByte()).put(accent.a.toByte())
+    buf.put(0x11).put(0).put(fg.r.toByte()).put(fg.g.toByte()).put(fg.b.toByte()).put(fg.a.toByte())
+    buf.put(0x50).put(1)
+    buf.put(0x51).putInt(label.size).put(label)
+    // 3. SetText(id=1, "Continue", Body=3, multiline=false)
+    buf.put(0x03).putInt(1).putInt(label.size).put(label).putShort(3).put(0)
+    // 4. Commit(root=1)
+    buf.put(0x0A).putInt(1)
+
+    return buf.array().copyOf(buf.position())
 }
 
 fun main() {
@@ -66,31 +92,17 @@ fun main() {
 
     val session = FormaSession(412u, 915u, FfiPlatform.ANDROID)
     try {
-        session.mountViewTree(
-            FfiViewNode(
-                kind = FfiViewNodeKind.BUTTON,
-                key = "kt-btn",
-                text = "Continue",
-                role = "button",
-                accessibleName = "Continue",
-                actionName = "continue",
-                style = baseStyle,
-                background = null,
-                foreground = null,
-                disabled = false,
-                checked = false,
-                selected = false,
-                children = emptyList(),
-            )
-        )
+        val tokens = session.resolveTokens()
+        val batchRoot = session.applyFuic(encodeSampleFuic(tokens.accent, tokens.onAccent))
         val report = session.tick()
         val png = session.renderPng()
         val ax = session.exportAxTreeJson()
         session.dispatchPointer(FfiPointerPhase.DOWN, 40f, 40f)
         session.dispatchPointer(FfiPointerPhase.UP, 40f, 40f)
-        val batchRoot = session.applyFuicV2(byteArrayOf())
+        session.dispatchKey(FfiKey.TAB, true, FfiModifiers(shift = false, ctrl = false, alt = false, meta = false))
+        val events = session.drainEvents()
         val themeId = session.loadDtcgThemeJson("{}")
-        println("version=$version ratio=$ratio layouts=${layouts.size} frame=${report.frameIndex} png=${png.size} ax=${ax.length} batch=$batchRoot theme=$themeId")
+        println("version=$version ratio=$ratio layouts=${layouts.size} root=$batchRoot frame=${report.frameIndex} png=${png.size} ax=${ax.length} events=${events.size} theme=$themeId")
     } catch (err: FormaFfiError) {
         println("FormaFfiError: $err")
     }

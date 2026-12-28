@@ -13,7 +13,6 @@ doctest = false
 forma-ax = { path = "../../crates/forma-ax" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-layout = { path = "../../crates/forma-layout" }
-forma-text = { path = "../../crates/forma-text" }
 forma-runtime = { path = "../../crates/forma-runtime" }
 forma-render = { path = "../../crates/forma-render" }
 forma-design = { path = "../../crates/forma-design" }

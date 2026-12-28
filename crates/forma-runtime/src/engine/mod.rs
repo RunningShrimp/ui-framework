@@ -14,9 +14,10 @@ use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+use forma_design::Theme;
 use forma_kernel::{
-    AccessibilityTree, ActionIntent, BackendKind, CommandId, EventBus, EventType, FormaError,
-    FramePhase, FrameScheduler, FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP,
+    AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
+    FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP,
     MAX_LAYOUT_PASSES, MotionPhysicsTable, NodeArena, NodeId, NodeTable, PassOutcome,
     ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, VirtualClock,
     run_layout_passes,
@@ -43,9 +44,8 @@ use crate::input::GestureBinding;
 use crate::paint::CustomPaint;
 #[cfg(test)]
 use forma_kernel::{
-    AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, ColorRole, EnvironmentSignal,
-    FocusKind, FocusRingSpec, PixelBuffer, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem,
-    Stroke,
+    AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, EnvironmentSignal, FocusKind,
+    FocusRingSpec, PixelBuffer, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem, Stroke,
 };
 #[cfg(test)]
 use forma_layout::Overflow;
@@ -487,8 +487,31 @@ impl FrameEngine {
     pub fn text_cache_stats(&self) -> CacheStats {
         self.text.cache_stats()
     }
+    /// 切换运行时主题并同步解析令牌集、焦点环规格与动效物理参数。
+    pub fn set_theme(&mut self, theme: Arc<Theme>) {
+        let tokens = theme.resolved_tokens();
+        let mut focus_spec = theme.focus_ring_spec();
+        // Preserve resolved-token clamping (e.g. HighContrast opaque FocusRing) over raw theme color.
+        focus_spec.color = tokens.get(ColorRole::FocusRing);
+        self.visual.theme = Arc::clone(&theme);
+        self.visual.set_resolved_tokens(tokens);
+        self.visual.focus_ring_spec = focus_spec;
+        self.visual.focus_ring_color = focus_spec.color;
+        self.motion_physics = theme.tokens.physics;
+        self.scene.mark_structure_dirty();
+    }
+    /// 当前运行时主题(`Arc<Theme>`)。
+    #[must_use]
+    pub fn theme(&self) -> &Arc<Theme> {
+        &self.visual.theme
+    }
     /// 检查当前相位是否允许树结构变更(P3 起至帧末禁增删节点)。
     pub fn check_tree_mutation(&self) -> Result<(), FormaError> {
+        self.scheduler.check_tree_mutation()
+    }
+    /// 检查当前帧相位是否允许写操作(委托 [`FrameScheduler::check_tree_mutation`]:
+    /// Idle 与 P0–P2 返回 `Ok(())`,P3–P7 返回 `Err(FormaError::GuardViolation(phase))`)。
+    pub fn check_write_guard(&self) -> Result<(), FormaError> {
         self.scheduler.check_tree_mutation()
     }
     /// 帧生命周期控制:检查是否允许进入新帧(供单元测试验证守卫)。

@@ -49,7 +49,11 @@ if (list.mount() < 0) throw new Error(forma.lastError());
 "#;
 
 fn main() {
-    let runtime = TsRuntime::new(480, 320);
+    let runtime = TsRuntime::with_backend(
+        480,
+        320,
+        forma_render::make_backend(480, 320, forma_render::gpu_env_requested()),
+    );
     runtime.eval(SCRIPT).expect("declarative script mounts");
 
     let first = runtime.render().expect("first frame renders");
@@ -92,7 +96,11 @@ fn main() {
     println!("removed → target/declarative-demo/declarative-removed.png");
 
     // M5:键控列表重排——节点复用(身份不变),像素随 key 移动。
-    let keyed = TsRuntime::new(480, 320);
+    let keyed = TsRuntime::with_backend(
+        480,
+        320,
+        forma_render::make_backend(480, 320, forma_render::gpu_env_requested()),
+    );
     keyed.eval(KEYED_SCRIPT).expect("keyed script mounts");
     let keyed_before = keyed.render().expect("keyed before renders");
     fs::write(

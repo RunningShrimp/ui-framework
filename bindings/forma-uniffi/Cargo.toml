@@ -26,7 +26,6 @@ forma-text = { path = "../../crates/forma-text" }
 forma-render = { path = "../../crates/forma-render" }
 forma-design = { path = "../../crates/forma-design" }
 forma-runtime = { path = "../../crates/forma-runtime" }
-forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }
 serde_json = "1"
 
 [lints]

@@ -5,9 +5,9 @@
 //! 所有载荷视为不可信输入:版本不符、截断、非法 UTF-8、越界存在字节或尾部多余字节
 //! 一律整体拒绝返回 `None`,绝不做部分应用。
 
-/// 解码后的 v3 节点语义载荷。
+/// 解码后的节点语义载荷。
 #[derive(Clone, Debug, PartialEq)]
-pub struct DecodedNodeV2 {
+pub struct DecodedNode {
     /// 节点 ID(`index << 32 | generation`)。
     pub id: u64,
     /// 角色(`forma_kernel::Role as u8`)。
@@ -22,11 +22,11 @@ pub struct DecodedNodeV2 {
     pub rect: Option<[f32; 4]>,
 }
 
-/// 解码后的 v3 语义更新。
+/// 解码后的语义更新。
 #[derive(Clone, Debug, PartialEq)]
-pub struct DecodedTreeUpdateV2 {
+pub struct DecodedTreeUpdate {
     /// 窗口内语义变更的存活节点(带语义载荷)。
-    pub changed: Vec<DecodedNodeV2>,
+    pub changed: Vec<DecodedNode>,
     /// 已注销节点 ID。
     pub removed: Vec<u64>,
     /// 变更后的焦点;未变更为 `None`。
@@ -44,8 +44,8 @@ pub struct DecodedTreeUpdateV2 {
 pub fn merge_ax_update<T>(
     elements: &mut Vec<T>,
     focus: &mut Option<u64>,
-    decoded: &DecodedTreeUpdateV2,
-    map_node: impl Fn(&DecodedNodeV2) -> T,
+    decoded: &DecodedTreeUpdate,
+    map_node: impl Fn(&DecodedNode) -> T,
     node_id: impl Fn(&T) -> u64,
 ) {
     if !decoded.removed.is_empty() {
@@ -71,7 +71,7 @@ pub fn merge_ax_update<T>(
 
 /// 解码 ADR-010 v3 线格式载荷(changed 节点尾部附带可选 `[x, y, w, h]`)。
 #[must_use]
-pub fn decode_tree_update_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
+pub fn decode_tree_update(bytes: &[u8]) -> Option<DecodedTreeUpdate> {
     let mut cur = Cursor::new(bytes);
     if cur.next_u8()? != 3 {
         return None;
@@ -102,7 +102,7 @@ pub fn decode_tree_update_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
         } else {
             None
         };
-        changed.push(DecodedNodeV2 {
+        changed.push(DecodedNode {
             id,
             role,
             name,
@@ -128,7 +128,7 @@ pub fn decode_tree_update_v3(bytes: &[u8]) -> Option<DecodedTreeUpdateV2> {
     if cur.pos != bytes.len() {
         return None;
     }
-    Some(DecodedTreeUpdateV2 {
+    Some(DecodedTreeUpdate {
         changed,
         removed,
         focus,
@@ -225,28 +225,28 @@ mod tests {
         )
         .unwrap();
         let update = tree.take_tree_update().unwrap();
-        let v3_bytes = update.encode_v3(&tree);
-        let decoded = decode_tree_update_v3(&v3_bytes).expect("valid v3");
+        let v3_bytes = update.encode(&tree);
+        let decoded = decode_tree_update(&v3_bytes).expect("valid v3");
         assert_eq!(decoded.changed.len(), 1);
         assert_eq!(decoded.changed[0].name, "保存");
         assert_eq!(decoded.changed[0].rect, Some([1.0, 2.0, 30.0, 40.0]));
         let mut v1_version = v3_bytes.clone();
         v1_version[0] = 1;
-        assert!(decode_tree_update_v3(&v1_version).is_none());
+        assert!(decode_tree_update(&v1_version).is_none());
         let mut v2_version = v3_bytes.clone();
         v2_version[0] = 2;
-        assert!(decode_tree_update_v3(&v2_version).is_none());
-        assert!(decode_tree_update_v3(&[99, 0, 0]).is_none());
-        assert!(decode_tree_update_v3(&v3_bytes[..v3_bytes.len() - 1]).is_none());
+        assert!(decode_tree_update(&v2_version).is_none());
+        assert!(decode_tree_update(&[99, 0, 0]).is_none());
+        assert!(decode_tree_update(&v3_bytes[..v3_bytes.len() - 1]).is_none());
         let height_offset = v3_bytes.len() - 9;
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let mut non_finite = v3_bytes.clone();
             non_finite[height_offset..height_offset + 4].copy_from_slice(&bad.to_le_bytes());
-            assert!(decode_tree_update_v3(&non_finite).is_none());
+            assert!(decode_tree_update(&non_finite).is_none());
         }
         let mut trailing = v3_bytes;
         trailing.push(0);
-        assert!(decode_tree_update_v3(&trailing).is_none());
+        assert!(decode_tree_update(&trailing).is_none());
     }
 
     #[test]
@@ -261,9 +261,9 @@ mod tests {
         let mut focus = None;
 
         // 初始帧: 节点 1, 2, 3, 焦点在节点 2。
-        let initial = DecodedTreeUpdateV2 {
+        let initial = DecodedTreeUpdate {
             changed: vec![
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 1,
                     role: Role::Button as u8,
                     name: "保存".to_owned(),
@@ -271,7 +271,7 @@ mod tests {
                     intent: 0,
                     rect: None,
                 },
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 2,
                     role: Role::TextInput as u8,
                     name: "标题".to_owned(),
@@ -279,7 +279,7 @@ mod tests {
                     intent: 0,
                     rect: None,
                 },
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 3,
                     role: Role::Checkbox as u8,
                     name: "启用".to_owned(),
@@ -305,9 +305,9 @@ mod tests {
         assert_eq!(focus, Some(2));
 
         // 增量帧: 只改节点 1 名称, 删除节点 2(焦点应被清空), 新增节点 4, 保留节点 3 不动。
-        let delta = DecodedTreeUpdateV2 {
+        let delta = DecodedTreeUpdate {
             changed: vec![
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 1,
                     role: Role::Button as u8,
                     name: "提交".to_owned(),
@@ -315,7 +315,7 @@ mod tests {
                     intent: 0,
                     rect: None,
                 },
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 4,
                     role: Role::Switch as u8,
                     name: "夜间".to_owned(),

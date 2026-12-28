@@ -9,8 +9,6 @@ description = "FormaUI Forma-TS 宿主运行时 M1(零 JIT QuickJS-NG 嵌入 + �
 forma-design = { path = "../forma-design" }
 forma-runtime = { path = "../forma-runtime" }
 forma-kernel = { path = "../forma-kernel" }
-forma-layout = { path = "../forma-layout" }
-forma-render = { path = "../forma-render" }
 # M6:TS 直跑管线(oxc 解析并重渲 JS,类型随 AST 丢弃 → 脚本模式 eval)详见
 # PHASE-4-FORMA-TS-M6-PRODUCT-SURFACE.md;dev-dependencies 为示例/测试专用。
 # oxc 0.126:swc_fast_ts_strip 与本仓 serde 地板(zerovec ^1.0.220)冲突的替代路线。
@@ -22,6 +20,8 @@ serde_json = "1.0"
 workspace = true
 
 [dev-dependencies]
+forma-layout = { path = "../forma-layout" }
+forma-render = { path = "../forma-render" }
 # M7:窗口宿主示例组合 MacSurface(不搬引擎,详设 PHASE-4-FORMA-TS-M7-WINDOW-HOST.md)。
 forma-platform = { path = "../forma-platform" }
 oxc_allocator = "=0.126.0"

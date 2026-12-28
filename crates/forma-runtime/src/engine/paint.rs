@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use forma_kernel::{
-    COLOR_ROLE_COUNT, ColorRole, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameStats,
-    NodeId, NodeTable, Paint, Path, PathCommand, PixelBuffer, RecordedSceneFrame, Rect,
-    ResolvedTokenSet, SCRIM_ALPHA, SceneItem, Stroke,
+    ColorRole, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameStats, NodeId, NodeTable,
+    Paint, Path, PathCommand, PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem,
+    Stroke,
 };
 
 use super::{FrameEngine, MAX_DAMAGE_RECTS, MemoryWatermark, TableCounts};
@@ -597,10 +597,11 @@ impl FrameEngine {
                         width,
                         height,
                     };
-                    let fallback =
-                        ResolvedTokenSet::from_colors([[0, 0, 0, 255]; COLOR_ROLE_COUNT]);
-                    let tokens = self.visual.resolved.as_ref().unwrap_or(&fallback);
-                    for item in cb(local_rect, tokens) {
+                    let tokens = self
+                        .visual
+                        .resolved
+                        .unwrap_or_else(|| self.visual.theme.resolved_tokens());
+                    for item in cb(local_rect, &self.visual.theme, &tokens) {
                         items.push(translate_scene_item(&item, node_rect.x, node_rect.y, clip));
                     }
                 }

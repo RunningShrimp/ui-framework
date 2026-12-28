@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "charts",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Zero-dependency vector micro-charts: Sparkline, BarChart, LineChart, DonutChart, Gauge, LevelMeter, and WaveformView.",
+    "default_slice": "charts",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["Surface"],
+    "tier2_widgets": ["Chart", "Sparkline"],
+    "icons": [],
+    "tokens": [
+      "color.accent",
+      "color.border",
+      "color.danger",
+      "color.info",
+      "color.success",
+      "color.text",
+      "color.text_muted",
+      "color.warning"
+    ],
+    "commands": [],
+    "requires_hitl": []
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/charts/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}

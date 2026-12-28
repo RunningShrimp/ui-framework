@@ -1,64 +1,20 @@
-//! 零外依纯矢量微图表(合并 `charts_extra`, ADR-021 Tier 2 / Wave 8D / `SPEC-V2-03-AC2`):
-//! `Sparkline`、`RealtimeSparkline`、`BarChart`、`LineSeries`、`LineChart`、
-//! `DonutSegment`、`DonutChart`、`Gauge`、`LevelMeter`、`WaveformView`。
+//! Zero-dependency pure-vector micro-chart views for the {{SLICE}} recipe.
 //!
-//! 全部图表通过 [`ChartFrame`] + [`adapt_paint_hook`] 生成 [`CustomPaint::Dynamic`],
-//! 每次 P5 记录阶段均从实时 `&ResolvedTokenSet` 解析颜色,切换主题无需重建控件。
+//! Every dynamic chart binds directly to `CustomPaint::Dynamic` receiving the
+//! live `(&Theme, &ResolvedTokenSet)` pair during P5 scene recording so theme
+//! switches take effect without rebuilding views.
 
 use core::f32::consts::PI;
 use std::sync::Arc;
 
-use forma_design::{
-    Anatomy, ButtonOrder, ControlVisualState, CornerRadii, FocusKind, FocusStyle, MaterialTier,
-    PaintTokens, PrimaryModifier, ScrollPhysics, ShadowScale, SpacingScale, TypeScale,
-};
-use forma_kernel::{ColorRole, Paint, Path, Rect, ResolvedTokenSet, Role, SceneItem};
+use forma_kernel::{ColorRole, Path, Role, SceneItem};
+use forma_runtime::CustomPaint;
+use forma_rust_dsl::prelude::{Direction, Element, Text, View};
+use forma_rust_dsl::{Align, Justify};
 
-use crate::view::{Align, Direction, Element, Justify, Text};
-use crate::widgets::{PaintHook, adapt_paint_hook};
+use super::{solid_rect, solid_rrect};
 
-const CHART_BASE_TOKENS: PaintTokens = PaintTokens {
-    tokens: ResolvedTokenSet::from_colors([[0; 4]; forma_kernel::COLOR_ROLE_COUNT]),
-    radii: CornerRadii {
-        sm: 4.0,
-        md: 8.0,
-        lg: 12.0,
-        pill: 999.0,
-    },
-    shadows: ShadowScale::standard([0; 4]),
-    focus_style: FocusStyle {
-        kind: FocusKind::Ring,
-        width: 2,
-        offset: 2,
-        color: [0; 4],
-    },
-    type_scale: TypeScale {
-        display: 32,
-        headline: 24,
-        title: 20,
-        body: 14,
-        label: 13,
-        caption: 12,
-        mono: 13,
-        line_height_pct: 140,
-    },
-    spacing: SpacingScale {
-        xs: 4,
-        sm: 8,
-        md: 12,
-        lg: 20,
-    },
-    anatomy: Anatomy {
-        button_order: ButtonOrder::PrimaryTrailing,
-        primary_modifier: PrimaryModifier::Ctrl,
-        scroll_physics: ScrollPhysics::Clamp,
-    },
-    material_tier: MaterialTier::Solid,
-    forced_high_contrast: false,
-    min_hit_target_dp: 24.0,
-};
-
-/// 共享图表画布容器(经 [`adapt_paint_hook`] 绑定实时主题令牌)。
+/// Shared chart canvas wrapper attaching a live `CustomPaint::Dynamic` closure.
 struct ChartFrame {
     name: String,
     width: f32,
@@ -74,66 +30,22 @@ impl ChartFrame {
         }
     }
 
-    fn build(self, hook: PaintHook) -> Element {
+    fn build(self, paint: CustomPaint) -> Element {
         Element::new(Role::Image, self.name)
             .width(self.width)
             .height(self.height)
-            .custom_paint_v2(adapt_paint_hook(
-                hook,
-                CHART_BASE_TOKENS,
-                ControlVisualState::rest(),
-            ))
+            .custom_paint(paint)
     }
 }
 
-/// 生成单色矩形场景项(减少矢量图表中 `SceneItem::Rect` 样板)。
 #[inline]
-pub(crate) fn solid_rect(x: f32, y: f32, width: f32, height: f32, rgba: [u8; 4]) -> SceneItem {
-    SceneItem::Rect {
-        rect: Rect {
-            x,
-            y,
-            width,
-            height,
-        },
-        rgba,
-        clip: None,
-    }
-}
-
-/// 生成单色圆角矩形场景项(`charts` 与 `SeekBar` 共用)。
-#[inline]
-pub(crate) fn solid_rrect(
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    radii: [f32; 4],
-    rgba: [u8; 4],
-) -> SceneItem {
-    SceneItem::RoundedRect {
-        rect: Rect {
-            x,
-            y,
-            width,
-            height,
-        },
-        radii,
-        fill: Paint::Solid(rgba),
-        border: None,
-        clip: None,
-    }
-}
-
-/// 过滤非有限浮点数(`NaN`/`Inf`)。
-#[inline]
-pub(crate) fn sanitize_value(v: f32) -> Option<f32> {
+fn sanitize_value(v: f32) -> Option<f32> {
     v.is_finite().then_some(v)
 }
 
-/// 生成两点间的闭环矩形线段多边形(适配后端 `fill_path` 填充约定)。
+/// Build a closed ribbon polygon joining `(x0, y0)` and `(x1, y1)` for `fill_path` backends.
 #[must_use]
-pub(crate) fn segment_ribbon(x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32) -> Path {
+fn segment_ribbon(x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32) -> Path {
     let (dx, dy) = (x1 - x0, y1 - y0);
     let len = (dx * dx + dy * dy).sqrt();
     let half = (thickness * 0.5).max(0.5);
@@ -232,27 +144,27 @@ fn swatch_row(label: String, role: ColorRole, w: f32, h: f32, r: f32) -> Element
         .push(Text::caption(label).color_role(ColorRole::TextMuted))
 }
 
-/// 迷你折线/面积图(`Sparkline`: 空数据/单点/常量/NaN 安全,零外依纯矢量)。
+/// Compact line/area sparkline safe for empty, single-point, constant, and NaN/Inf inputs.
 #[derive(Clone, Debug)]
 pub struct Sparkline {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 数据点序列。
+    /// Data point sequence.
     pub data: Vec<f32>,
-    /// 图表宽度(dp)。
+    /// Chart width (dp).
     pub width: f32,
-    /// 图表高度(dp)。
+    /// Chart height (dp).
     pub height: f32,
-    /// 折线语义色角色。
+    /// Semantic color role for the line and area fill.
     pub color_role: ColorRole,
-    /// 是否绘制半透明面积填充。
+    /// Whether to paint a translucent area fill under the line.
     pub area_fill: bool,
-    /// 线宽(dp)。
+    /// Stroke ribbon thickness (dp).
     pub line_width: f32,
 }
 
 impl Sparkline {
-    /// 新建折线微图。
+    /// Create a sparkline view.
     #[must_use]
     pub fn new(name: impl Into<String>, data: &[f32]) -> Self {
         Self {
@@ -265,32 +177,37 @@ impl Sparkline {
             line_width: 2.0,
         }
     }
-    /// 设置尺寸(dp)。
+
+    /// Set chart dimensions (dp).
     #[must_use]
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.width = width.max(8.0);
         self.height = height.max(8.0);
         self
     }
-    /// 设置语义色角色。
+
+    /// Set semantic color role.
     #[must_use]
     pub fn color_role(mut self, role: ColorRole) -> Self {
         self.color_role = role;
         self
     }
-    /// 是否填充折线下方区域。
+
+    /// Toggle translucent fill beneath the line.
     #[must_use]
     pub fn area_fill(mut self, enabled: bool) -> Self {
         self.area_fill = enabled;
         self
     }
-    /// 设置线宽(dp)。
+
+    /// Set line thickness (dp).
     #[must_use]
     pub fn line_width(mut self, width: f32) -> Self {
         self.line_width = width.max(1.0);
         self
     }
-    /// 展开为动态主题响应纯矢量元素。
+
+    /// Expand into a theme-reactive vector element.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (data, w, h, role, area_fill, lw) = (
@@ -301,66 +218,70 @@ impl Sparkline {
             self.area_fill,
             self.line_width,
         );
-        ChartFrame::new(self.name.clone(), w, h).build(Arc::new(move |pt, _rect, _st, items| {
-            let Some((min_v, max_v, clean)) = data_bounds(&data) else {
-                return;
-            };
-            let line_rgba = pt.tokens.get(role);
-            let pad = 3.0_f32;
-            let pts = project_points(
-                &clean,
-                min_v,
-                max_v,
-                pad,
-                (w - pad * 2.0).max(1.0),
-                (h - pad * 2.0).max(1.0),
-            );
-            if area_fill && pts.len() >= 2 {
-                let mut area = Path::new();
-                area.move_to(pts[0].0, h - pad);
-                for &(x, y) in &pts {
-                    area.line_to(x, y);
+        ChartFrame::new(self.name.clone(), w, h).build(CustomPaint::Dynamic(Arc::new(
+            move |_rect, _theme, resolved| {
+                let mut items = Vec::new();
+                let Some((min_v, max_v, clean)) = data_bounds(&data) else {
+                    return items;
+                };
+                let line_rgba = resolved.get(role);
+                let pad = 3.0_f32;
+                let pts = project_points(
+                    &clean,
+                    min_v,
+                    max_v,
+                    pad,
+                    (w - pad * 2.0).max(1.0),
+                    (h - pad * 2.0).max(1.0),
+                );
+                if area_fill && pts.len() >= 2 {
+                    let mut area = Path::new();
+                    area.move_to(pts[0].0, h - pad);
+                    for &(x, y) in &pts {
+                        area.line_to(x, y);
+                    }
+                    area.line_to(pts[pts.len() - 1].0, h - pad);
+                    area.close();
+                    items.push(SceneItem::Path {
+                        path: area,
+                        rgba: [line_rgba[0], line_rgba[1], line_rgba[2], 46],
+                        clip: None,
+                    });
                 }
-                area.line_to(pts[pts.len() - 1].0, h - pad);
-                area.close();
-                items.push(SceneItem::Path {
-                    path: area,
-                    rgba: [line_rgba[0], line_rgba[1], line_rgba[2], 46],
-                    clip: None,
-                });
-            }
-            for pair in pts.windows(2) {
-                items.push(SceneItem::Path {
-                    path: segment_ribbon(pair[0].0, pair[0].1, pair[1].0, pair[1].1, lw),
-                    rgba: line_rgba,
-                    clip: None,
-                });
-            }
-            if let Some(&(lx, ly)) = pts.last() {
-                items.push(solid_rrect(
-                    lx - 3.0,
-                    ly - 3.0,
-                    6.0,
-                    6.0,
-                    [3.0; 4],
-                    line_rgba,
-                ));
-            }
-        }))
+                for pair in pts.windows(2) {
+                    items.push(SceneItem::Path {
+                        path: segment_ribbon(pair[0].0, pair[0].1, pair[1].0, pair[1].1, lw),
+                        rgba: line_rgba,
+                        clip: None,
+                    });
+                }
+                if let Some(&(lx, ly)) = pts.last() {
+                    items.push(solid_rrect(
+                        lx - 3.0,
+                        ly - 3.0,
+                        6.0,
+                        6.0,
+                        [3.0; 4],
+                        line_rgba,
+                    ));
+                }
+                items
+            },
+        )))
     }
 }
 
-/// 实时环形缓冲微折线(`RealtimeSparkline`: 自动截取最近 `capacity` 个采样点)。
+/// Rolling-window sparkline retaining only the last `capacity` samples.
 #[derive(Clone, Debug)]
 pub struct RealtimeSparkline {
-    /// 内部折线配置。
+    /// Underlying sparkline configuration.
     pub inner: Sparkline,
-    /// 环形窗口最大采样点容量。
+    /// Maximum sample count retained.
     pub capacity: usize,
 }
 
 impl RealtimeSparkline {
-    /// 新建实时微折线(仅保留末尾 `capacity` 个点)。
+    /// Create a rolling-window sparkline.
     #[must_use]
     pub fn new(name: impl Into<String>, samples: &[f32], capacity: usize) -> Self {
         let cap = capacity.max(2);
@@ -370,42 +291,45 @@ impl RealtimeSparkline {
             capacity: cap,
         }
     }
-    /// 设置尺寸(dp)。
+
+    /// Set chart dimensions (dp).
     #[must_use]
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.inner = self.inner.size(width, height);
         self
     }
-    /// 设置语义色角色。
+
+    /// Set semantic color role.
     #[must_use]
     pub fn color_role(mut self, role: ColorRole) -> Self {
         self.inner = self.inner.color_role(role);
         self
     }
-    /// 展开为折线元素。
+
+    /// Expand into the inner sparkline element.
     #[must_use]
     pub fn to_element(&self) -> Element {
         self.inner.to_element()
     }
 }
 
-/// 柱状图(`BarChart`: 圆角柱体 + 归一化缩放 + 标签行)。
+/// Normalized rounded bar chart with category labels.
 #[derive(Clone, Debug)]
 pub struct BarChart {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 数据柱 `(label, value)` 列表。
+    /// `(label, value)` bars.
     pub bars: Vec<(String, f32)>,
-    /// 图表宽度(dp)。
+    /// Chart width (dp).
     pub width: f32,
-    /// 绘图区高度(dp)。
+    /// Plot area height (dp).
     pub height: f32,
-    /// 柱体语义色角色。
+    /// Semantic color role for bars.
     pub color_role: ColorRole,
 }
 
 impl BarChart {
-    /// 新建柱状图。
+    /// Create a bar chart.
     #[must_use]
     pub fn new<S: Into<String>>(
         name: impl Into<String>,
@@ -419,20 +343,23 @@ impl BarChart {
             color_role: ColorRole::Accent,
         }
     }
-    /// 设置图表尺寸(dp)。
+
+    /// Set chart dimensions (dp).
     #[must_use]
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.width = width.max(24.0);
         self.height = height.max(24.0);
         self
     }
-    /// 设置柱体语义色角色。
+
+    /// Set semantic bar color role.
     #[must_use]
     pub fn color_role(mut self, role: ColorRole) -> Self {
         self.color_role = role;
         self
     }
-    /// 展开为圆角柱体图与底部标签行。
+
+    /// Expand into a bar canvas plus caption label row.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (values, w, h, role) = (
@@ -441,15 +368,16 @@ impl BarChart {
             self.height,
             self.color_role,
         );
-        let canvas =
-            ChartFrame::new(self.name.clone(), w, h).build(Arc::new(move |pt, _r, _s, items| {
-                let bar_rgba = pt.tokens.get(role);
-                let grid_rgba = pt.tokens.get(ColorRole::Border);
+        let canvas = ChartFrame::new(self.name.clone(), w, h).build(CustomPaint::Dynamic(
+            Arc::new(move |_rect, _theme, resolved| {
+                let mut items = Vec::new();
+                let bar_rgba = resolved.get(role);
+                let grid_rgba = resolved.get(ColorRole::Border);
                 for frac in [0.25_f32, 0.5, 0.75, 1.0] {
                     items.push(solid_rect(0.0, h * frac, w, 1.0, grid_rgba));
                 }
                 if values.is_empty() {
-                    return;
+                    return items;
                 }
                 let max_v = values
                     .iter()
@@ -473,7 +401,9 @@ impl BarChart {
                         bar_rgba,
                     ));
                 }
-            }));
+                items
+            }),
+        ));
         let labels = self.bars.iter().fold(
             Element::row(4.0).width(w).justify(Justify::SpaceAround),
             |r, (lbl, _)| r.push(Text::caption(lbl.clone()).color_role(ColorRole::TextMuted)),
@@ -485,19 +415,19 @@ impl BarChart {
     }
 }
 
-/// 多序列折线图的数据序列。
+/// Data series inside a [`LineChart`].
 #[derive(Clone, Debug)]
 pub struct LineSeries {
-    /// 图例名称。
+    /// Legend label.
     pub label: String,
-    /// 数据点序列。
+    /// Sample sequence.
     pub values: Vec<f32>,
-    /// 语义色角色。
+    /// Semantic color role.
     pub color_role: ColorRole,
 }
 
 impl LineSeries {
-    /// 新建折线序列。
+    /// Create a line chart series.
     #[must_use]
     pub fn new(label: impl Into<String>, values: &[f32], color_role: ColorRole) -> Self {
         Self {
@@ -508,21 +438,21 @@ impl LineSeries {
     }
 }
 
-/// 多序列折线图(`LineChart`: 水平网格线 + 多色矢量折线 + 图例徽章)。
+/// Multi-series vector line chart with horizontal grid lines and legend.
 #[derive(Clone, Debug)]
 pub struct LineChart {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 序列集合。
+    /// Series collection.
     pub series: Vec<LineSeries>,
-    /// 宽度(dp)。
+    /// Chart width (dp).
     pub width: f32,
-    /// 高度(dp)。
+    /// Chart height (dp).
     pub height: f32,
 }
 
 impl LineChart {
-    /// 新建多序列折线图。
+    /// Create a multi-series line chart.
     #[must_use]
     pub fn new(name: impl Into<String>, series: Vec<LineSeries>) -> Self {
         Self {
@@ -532,61 +462,69 @@ impl LineChart {
             height: 120.0,
         }
     }
-    /// 设置图表尺寸(dp)。
+
+    /// Set chart dimensions (dp).
     #[must_use]
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.width = width.max(24.0);
         self.height = height.max(24.0);
         self
     }
-    /// 展开为网格折线画布 + 图例行。
+
+    /// Expand into grid canvas plus legend row.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (series, w, h) = (self.series.clone(), self.width, self.height);
         let canvas = ChartFrame::new(self.name.clone(), w, h)
-            .build(Arc::new(move |pt, _r, _s, items| {
-                let grid_rgba = pt.tokens.get(ColorRole::Border);
-                let pad = 6.0_f32;
-                let (iw, ih) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
-                for i in 0..=3 {
-                    items.push(solid_rect(
-                        pad,
-                        pad + ih * (i as f32 / 3.0),
-                        iw,
-                        1.0,
-                        grid_rgba,
-                    ));
-                }
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-                for s in &series {
-                    for v in s.values.iter().copied().filter_map(sanitize_value) {
-                        lo = lo.min(v);
-                        hi = hi.max(v);
+            .build(CustomPaint::Dynamic(Arc::new(
+                move |_rect, _theme, resolved| {
+                    let mut items = Vec::new();
+                    let grid_rgba = resolved.get(ColorRole::Border);
+                    let pad = 6.0_f32;
+                    let (iw, ih) = ((w - pad * 2.0).max(1.0), (h - pad * 2.0).max(1.0));
+                    for i in 0..=3 {
+                        items.push(solid_rect(
+                            pad,
+                            pad + ih * (i as f32 / 3.0),
+                            iw,
+                            1.0,
+                            grid_rgba,
+                        ));
                     }
-                }
-                if !lo.is_finite() || !hi.is_finite() {
-                    return;
-                }
-                for s in &series {
-                    let clean: Vec<f32> = s
-                        .values
-                        .iter()
-                        .copied()
-                        .filter_map(sanitize_value)
-                        .collect();
-                    if clean.is_empty() {
-                        continue;
+                    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                    for s in &series {
+                        for v in s.values.iter().copied().filter_map(sanitize_value) {
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
                     }
-                    let rgba = pt.tokens.get(s.color_role);
-                    for pair in project_points(&clean, lo, hi, pad, iw, ih).windows(2) {
-                        items.push(SceneItem::Path {
-                            path: segment_ribbon(pair[0].0, pair[0].1, pair[1].0, pair[1].1, 2.0),
-                            rgba,
-                            clip: None,
-                        });
+                    if !lo.is_finite() || !hi.is_finite() {
+                        return items;
                     }
-                }
-            }))
+                    for s in &series {
+                        let clean: Vec<f32> = s
+                            .values
+                            .iter()
+                            .copied()
+                            .filter_map(sanitize_value)
+                            .collect();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let rgba = resolved.get(s.color_role);
+                        for pair in project_points(&clean, lo, hi, pad, iw, ih).windows(2) {
+                            items.push(SceneItem::Path {
+                                path: segment_ribbon(
+                                    pair[0].0, pair[0].1, pair[1].0, pair[1].1, 2.0,
+                                ),
+                                rgba,
+                                clip: None,
+                            });
+                        }
+                    }
+                    items
+                },
+            )))
             .border_role(1.0, ColorRole::Border)
             .radii([8.0; 4]);
         let legend = self.series.iter().fold(
@@ -600,19 +538,19 @@ impl LineChart {
     }
 }
 
-/// 环图分片数据。
+/// Slice inside a [`DonutChart`].
 #[derive(Clone, Debug)]
 pub struct DonutSegment {
-    /// 图例标签。
+    /// Legend label.
     pub label: String,
-    /// 非负数值。
+    /// Non-negative weight value.
     pub value: f32,
-    /// 语义色角色。
+    /// Semantic color role.
     pub color_role: ColorRole,
 }
 
 impl DonutSegment {
-    /// 新建环图分片。
+    /// Create a donut slice.
     #[must_use]
     pub fn new(label: impl Into<String>, value: f32, color_role: ColorRole) -> Self {
         Self {
@@ -623,23 +561,23 @@ impl DonutSegment {
     }
 }
 
-/// 环形比例图(`DonutChart`: 矢量环弧分片 + 中心文案 + 图例)。
+/// Vector ring chart with centered label and percentage legend.
 #[derive(Clone, Debug)]
 pub struct DonutChart {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 分片集合。
+    /// Ring slices.
     pub segments: Vec<DonutSegment>,
-    /// 外径尺寸(dp)。
+    /// Outer diameter (dp).
     pub size: f32,
-    /// 环宽(dp)。
+    /// Ring thickness (dp).
     pub thickness: f32,
-    /// 中心摘要文本。
+    /// Center summary text.
     pub center_label: String,
 }
 
 impl DonutChart {
-    /// 新建环图。
+    /// Create a donut chart.
     #[must_use]
     pub fn new(name: impl Into<String>, segments: Vec<DonutSegment>) -> Self {
         Self {
@@ -650,19 +588,22 @@ impl DonutChart {
             center_label: String::new(),
         }
     }
-    /// 设置外径尺寸(dp)。
+
+    /// Set outer diameter (dp).
     #[must_use]
     pub fn size(mut self, size: f32) -> Self {
         self.size = size.max(36.0);
         self
     }
-    /// 设置中心标签文案。
+
+    /// Set center label text.
     #[must_use]
     pub fn center_label(mut self, label: impl Into<String>) -> Self {
         self.center_label = label.into();
         self
     }
-    /// 展开为环图画布与摘要图例。
+
+    /// Expand into ring canvas plus percentage legend.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let total: f32 = self
@@ -672,36 +613,40 @@ impl DonutChart {
             .sum();
         let (segs, sz, thick) = (self.segments.clone(), self.size, self.thickness);
         let ring = ChartFrame::new(self.name.clone(), sz, sz)
-            .build(Arc::new(move |pt, _r, _s, items| {
-                let (cx, cy) = (sz * 0.5, sz * 0.5);
-                let outer_r = (sz * 0.5 - 4.0).max(8.0);
-                let inner_r = (outer_r - thick).max(2.0);
-                if total <= 1e-4 {
-                    items.push(SceneItem::Path {
-                        path: arc_ribbon(cx, cy, inner_r, outer_r, 0.0, PI * 2.0, 28),
-                        rgba: pt.tokens.get(ColorRole::Border),
-                        clip: None,
-                    });
-                    return;
-                }
-                let (mut angle, gap) = (-PI * 0.5, if segs.len() > 1 { 0.04 } else { 0.0 });
-                for seg in &segs {
-                    let sweep =
-                        (sanitize_value(seg.value).unwrap_or(0.0).max(0.0) / total) * PI * 2.0;
-                    if sweep <= 0.01 {
-                        continue;
+            .build(CustomPaint::Dynamic(Arc::new(
+                move |_rect, _theme, resolved| {
+                    let mut items = Vec::new();
+                    let (cx, cy) = (sz * 0.5, sz * 0.5);
+                    let outer_r = (sz * 0.5 - 4.0).max(8.0);
+                    let inner_r = (outer_r - thick).max(2.0);
+                    if total <= 1e-4 {
+                        items.push(SceneItem::Path {
+                            path: arc_ribbon(cx, cy, inner_r, outer_r, 0.0, PI * 2.0, 28),
+                            rgba: resolved.get(ColorRole::Border),
+                            clip: None,
+                        });
+                        return items;
                     }
-                    let start = angle + gap * 0.5;
-                    let end = (angle + sweep - gap * 0.5).max(start + 0.01);
-                    let steps = ((sweep / (PI * 2.0)) * 32.0).ceil() as usize;
-                    items.push(SceneItem::Path {
-                        path: arc_ribbon(cx, cy, inner_r, outer_r, start, end, steps),
-                        rgba: pt.tokens.get(seg.color_role),
-                        clip: None,
-                    });
-                    angle += sweep;
-                }
-            }))
+                    let (mut angle, gap) = (-PI * 0.5, if segs.len() > 1 { 0.04 } else { 0.0 });
+                    for seg in &segs {
+                        let sweep =
+                            (sanitize_value(seg.value).unwrap_or(0.0).max(0.0) / total) * PI * 2.0;
+                        if sweep <= 0.01 {
+                            continue;
+                        }
+                        let start = angle + gap * 0.5;
+                        let end = (angle + sweep - gap * 0.5).max(start + 0.01);
+                        let steps = ((sweep / (PI * 2.0)) * 32.0).ceil() as usize;
+                        items.push(SceneItem::Path {
+                            path: arc_ribbon(cx, cy, inner_r, outer_r, start, end, steps),
+                            rgba: resolved.get(seg.color_role),
+                            clip: None,
+                        });
+                        angle += sweep;
+                    }
+                    items
+                },
+            )))
             .align(Align::Center)
             .justify(Justify::Center)
             .push(Text::caption(self.center_label.clone()).color_role(ColorRole::Text));
@@ -727,25 +672,25 @@ impl DonutChart {
     }
 }
 
-/// 半圆仪表盘(`Gauge`: `Success`/`Warning`/`Danger` 三色阈值弧 + 矢量指针 + 中心读数)。
+/// Semi-circular threshold gauge with needle and numeric readout.
 #[derive(Clone, Debug)]
 pub struct Gauge {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 当前读数。
+    /// Current value.
     pub value: f32,
-    /// 量程下限。
+    /// Range lower bound.
     pub min: f32,
-    /// 量程上限。
+    /// Range upper bound.
     pub max: f32,
-    /// 显示单位(如 `"°C"` / `"%"` / `"PSI"`)。
+    /// Optional unit suffix (e.g. `"°C"`, `"%"`, `"PSI"`).
     pub unit: String,
-    /// 宽度(dp)。
+    /// Gauge width (dp).
     pub width: f32,
 }
 
 impl Gauge {
-    /// 新建半圆仪表盘。
+    /// Create a semi-circular gauge.
     #[must_use]
     pub fn new(name: impl Into<String>, value: f32, min: f32, max: f32) -> Self {
         let lo = if min.is_finite() { min } else { 0.0 };
@@ -763,26 +708,30 @@ impl Gauge {
             width: 164.0,
         }
     }
-    /// 设置单位后缀。
+
+    /// Set display unit suffix.
     #[must_use]
     pub fn unit(mut self, unit: impl Into<String>) -> Self {
         self.unit = unit.into();
         self
     }
-    /// 设置仪表盘宽度(dp)。
+
+    /// Set gauge width (dp).
     #[must_use]
     pub fn width(mut self, width: f32) -> Self {
         self.width = width.max(72.0);
         self
     }
-    /// 展开为阈值弧仪表盘 + 数值读数。
+
+    /// Expand into threshold arc canvas plus readout label.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (w, h) = (self.width, self.width * 0.62);
         let ratio = ((self.value - self.min) / (self.max - self.min)).clamp(0.0, 1.0);
         let readout = format!("{:.0}{}", self.value, self.unit);
-        let meter = ChartFrame::new(format!("{}: {readout}", self.name), w, h).build(Arc::new(
-            move |pt, _r, _s, items| {
+        let meter = ChartFrame::new(format!("{}: {readout}", self.name), w, h).build(
+            CustomPaint::Dynamic(Arc::new(move |_rect, _theme, resolved| {
+                let mut items = Vec::new();
                 let (cx, cy) = (w * 0.5, h - 10.0);
                 let outer_r = (w * 0.44).max(16.0);
                 let inner_r = (outer_r - 12.0).max(6.0);
@@ -801,7 +750,7 @@ impl Gauge {
                             PI + a1 * PI - 0.02,
                             14,
                         ),
-                        rgba: pt.tokens.get(role),
+                        rgba: resolved.get(role),
                         clip: None,
                     });
                 }
@@ -812,7 +761,7 @@ impl Gauge {
                 needle.line_to(cx + px, cy + py);
                 needle.line_to(cx - px, cy - py);
                 needle.close();
-                let text_rgba = pt.tokens.get(ColorRole::Text);
+                let text_rgba = resolved.get(ColorRole::Text);
                 items.push(SceneItem::Path {
                     path: needle,
                     rgba: text_rgba,
@@ -826,8 +775,9 @@ impl Gauge {
                     [5.0; 4],
                     text_rgba,
                 ));
-            },
-        ));
+                items
+            })),
+        );
         Element::column(2.0)
             .align(Align::Center)
             .push(meter)
@@ -836,23 +786,23 @@ impl Gauge {
     }
 }
 
-/// 分段电平表(`LevelMeter`: 支持横/纵向,按阈值着 `Success`/`Warning`/`Danger` + 峰值指示)。
+/// Segmented horizontal or vertical level meter with optional peak hold indicator.
 #[derive(Clone, Debug)]
 pub struct LevelMeter {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 当前归一化电平 `[0.0, 1.0]`。
+    /// Normalized level `[0.0, 1.0]`.
     pub level: f32,
-    /// 可选峰值保持位置 `[0.0, 1.0]`。
+    /// Optional peak hold position `[0.0, 1.0]`.
     pub peak: Option<f32>,
-    /// 分段数量。
+    /// Number of discrete segments.
     pub segments: usize,
-    /// 是否纵向排列。
+    /// Whether to stack segments vertically.
     pub vertical: bool,
 }
 
 impl LevelMeter {
-    /// 新建分段电平表。
+    /// Create a segmented level meter.
     #[must_use]
     pub fn new(name: impl Into<String>, level: f32) -> Self {
         Self {
@@ -863,25 +813,29 @@ impl LevelMeter {
             vertical: false,
         }
     }
-    /// 设置峰值保持位置 `[0.0, 1.0]`。
+
+    /// Set peak hold position `[0.0, 1.0]`.
     #[must_use]
     pub fn peak(mut self, peak: f32) -> Self {
         self.peak = sanitize_value(peak).map(|v| v.clamp(0.0, 1.0));
         self
     }
-    /// 设置分段数量。
+
+    /// Set segment count (clamped to `4..=32`).
     #[must_use]
     pub fn segments(mut self, count: usize) -> Self {
         self.segments = count.clamp(4, 32);
         self
     }
-    /// 切换纵向(`true`)或横向(`false`)排列。
+
+    /// Switch vertical (`true`) or horizontal (`false`) orientation.
     #[must_use]
     pub fn vertical(mut self, vertical: bool) -> Self {
         self.vertical = vertical;
         self
     }
-    /// 展开为语义分段条。
+
+    /// Expand into semantic threshold segments.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let active = (self.level * self.segments as f32).round() as usize;
@@ -930,23 +884,23 @@ impl LevelMeter {
     }
 }
 
-/// 音频振幅波形图(`WaveformView`: 柱状波形按播放进度 `[0.0, 1.0]` 双色着色)。
+/// Audio amplitude bar waveform colored by playback progress `[0.0, 1.0]`.
 #[derive(Clone, Debug)]
 pub struct WaveformView {
-    /// 无障碍名。
+    /// Accessible name.
     pub name: String,
-    /// 归一化振幅样本 `[0.0, 1.0]`。
+    /// Normalized amplitude peaks `[0.0, 1.0]`.
     pub peaks: Vec<f32>,
-    /// 已播放进度比例 `[0.0, 1.0]`。
+    /// Played progress ratio `[0.0, 1.0]`.
     pub progress: f32,
-    /// 宽度(dp)。
+    /// Width (dp).
     pub width: f32,
-    /// 高度(dp)。
+    /// Height (dp).
     pub height: f32,
 }
 
 impl WaveformView {
-    /// 新建音频波形图。
+    /// Create a waveform view.
     #[must_use]
     pub fn new(name: impl Into<String>, peaks: &[f32], progress: f32) -> Self {
         Self {
@@ -957,14 +911,16 @@ impl WaveformView {
             height: 48.0,
         }
     }
-    /// 设置尺寸(dp)。
+
+    /// Set chart dimensions (dp).
     #[must_use]
     pub fn size(mut self, width: f32, height: f32) -> Self {
         self.width = width.max(24.0);
         self.height = height.max(16.0);
         self
     }
-    /// 展开为双色振幅柱矢量画布。
+
+    /// Expand into dual-tone amplitude bar canvas.
     #[must_use]
     pub fn to_element(&self) -> Element {
         let (peaks, progress, w, h) = (self.peaks.clone(), self.progress, self.width, self.height);
@@ -973,38 +929,52 @@ impl WaveformView {
             w,
             h,
         )
-        .build(Arc::new(move |pt, _r, _s, items| {
-            if peaks.is_empty() {
-                return;
-            }
-            let (played_rgba, unplayed_rgba) = (
-                pt.tokens.get(ColorRole::Accent),
-                pt.tokens.get(ColorRole::Border),
-            );
-            let n = peaks.len() as f32;
-            let bar_w = ((w - 2.0 * (n - 1.0)) / n).max(2.0);
-            let played = (progress * n).round() as usize;
-            for (i, raw) in peaks.iter().enumerate() {
-                let bh =
-                    (sanitize_value(*raw).unwrap_or(0.0).clamp(0.05, 1.0) * (h - 4.0)).max(3.0);
-                items.push(solid_rrect(
-                    i as f32 * (bar_w + 2.0),
-                    (h - bh) * 0.5,
-                    bar_w,
-                    bh,
-                    [bar_w * 0.5; 4],
-                    if i < played {
-                        played_rgba
-                    } else {
-                        unplayed_rgba
-                    },
-                ));
-            }
-        }))
+        .build(CustomPaint::Dynamic(Arc::new(
+            move |_rect, _theme, resolved| {
+                let mut items = Vec::new();
+                if peaks.is_empty() {
+                    return items;
+                }
+                let (played_rgba, unplayed_rgba) = (
+                    resolved.get(ColorRole::Accent),
+                    resolved.get(ColorRole::Border),
+                );
+                let n = peaks.len() as f32;
+                let bar_w = ((w - 2.0 * (n - 1.0)) / n).max(2.0);
+                let played = (progress * n).round() as usize;
+                for (i, raw) in peaks.iter().enumerate() {
+                    let bh =
+                        (sanitize_value(*raw).unwrap_or(0.0).clamp(0.05, 1.0) * (h - 4.0)).max(3.0);
+                    items.push(solid_rrect(
+                        i as f32 * (bar_w + 2.0),
+                        (h - bh) * 0.5,
+                        bar_w,
+                        bh,
+                        [bar_w * 0.5; 4],
+                        if i < played {
+                            played_rgba
+                        } else {
+                            unplayed_rgba
+                        },
+                    ));
+                }
+                items
+            },
+        )))
     }
 }
 
-impl_view_from!(
+macro_rules! impl_chart_view_from {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for View {
+            fn from(v: $ty) -> Self {
+                Self::Element(v.to_element())
+            }
+        })+
+    };
+}
+
+impl_chart_view_from!(
     Sparkline,
     RealtimeSparkline,
     BarChart,
@@ -1014,94 +984,3 @@ impl_view_from!(
     LevelMeter,
     WaveformView
 );
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-
-    use super::*;
-
-    fn eval_paint(el: &Element) -> Vec<SceneItem> {
-        let mut colors = [[120u8, 120, 120, 255]; forma_kernel::COLOR_ROLE_COUNT];
-        colors[ColorRole::Accent.index()] = [37, 99, 235, 255];
-        let tokens = ResolvedTokenSet::from_colors(colors);
-        match el.custom_paint.as_ref().unwrap() {
-            forma_runtime::CustomPaint::Dynamic(cb) => cb(
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 160.0,
-                    height: 60.0,
-                },
-                &tokens,
-            ),
-            forma_runtime::CustomPaint::Static(items) => items.clone(),
-        }
-    }
-
-    #[test]
-    fn sparkline_handles_empty_single_and_nan_without_panic() {
-        let empty = Sparkline::new("Empty", &[]).to_element();
-        assert_eq!(empty.role, Role::Image);
-        assert!(eval_paint(&empty).is_empty());
-        assert!(!eval_paint(&Sparkline::new("Single", &[42.0]).to_element()).is_empty());
-        assert!(
-            eval_paint(
-                &Sparkline::new("Mixed", &[1.0, f32::NAN, f32::INFINITY, 3.0, 2.0]).to_element()
-            )
-            .len()
-                >= 3
-        );
-    }
-
-    #[test]
-    fn realtime_sparkline_caps_window_length() {
-        let samples: Vec<f32> = (0..50).map(|i| i as f32).collect();
-        let rt = RealtimeSparkline::new("CPU", &samples, 10);
-        assert_eq!(rt.inner.data.len(), 10);
-        assert_eq!(rt.inner.data[0], 40.0);
-    }
-
-    #[test]
-    fn bar_line_donut_gauge_meter_and_waveform_render_safely() {
-        assert_eq!(
-            BarChart::new("EmptyBars", Vec::<(&str, f32)>::new())
-                .to_element()
-                .children
-                .len(),
-            2
-        );
-        let chart = LineChart::new(
-            "Traffic",
-            vec![
-                LineSeries::new("RPS", &[10.0, f32::NAN, 18.0], ColorRole::Accent),
-                LineSeries::new("Err", &[5.0], ColorRole::Danger),
-            ],
-        )
-        .to_element();
-        assert_eq!(chart.children.len(), 2);
-        assert_eq!(
-            DonutChart::new("Zero", vec![DonutSegment::new("A", 0.0, ColorRole::Accent)])
-                .center_label("0%")
-                .to_element()
-                .children
-                .len(),
-            2
-        );
-        assert_eq!(
-            Gauge::new("Temp", f32::NAN, 0.0, 100.0)
-                .unit("C")
-                .to_element()
-                .children
-                .len(),
-            3
-        );
-        let meter = LevelMeter::new("Signal", 0.75)
-            .peak(0.9)
-            .vertical(true)
-            .to_element();
-        assert_eq!((meter.role, meter.children.len()), (Role::Image, 12));
-        let wave = WaveformView::new("Audio", &[0.2, 0.8, f32::NAN, 0.5], 0.5).to_element();
-        assert_eq!((wave.role, eval_paint(&wave).len()), (Role::Image, 4));
-    }
-}

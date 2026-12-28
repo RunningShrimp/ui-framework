@@ -5,33 +5,20 @@
 
 use std::sync::Arc;
 
-use forma_design::dlp::{ShadowLevel, TypeScale};
+use forma_design::dlp::{DefaultPack, ShadowLevel, TypeScale};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
-    ControlKind, ControlVisualState, DefaultStyleDelegate, ScrollOrientation, ScrollViewProps,
-    TriggerIntent, VisualState,
+    ControlKind, ControlVisualState, ScrollOrientation, ScrollViewProps, TriggerIntent, VisualState,
 };
 use forma_kernel::{
-    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, RiskTier, Role,
-    SceneItem, Stroke,
+    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, RiskTier, Role, Stroke,
 };
 use forma_runtime::{
-    CallbackEvent, CallbackId, ColorSpecV2, CustomPaint, GestureBinding, Insets, Modifier,
+    CallbackEvent, CallbackId, ColorSpec, CustomPaint, GestureBinding, Insets, Modifier,
     OverlayKind, RadiusSpec, SizeSpec,
 };
 
 use crate::context::ViewContext;
-
-const BASE_TYPE_SCALE: TypeScale = TypeScale {
-    display: 32,
-    headline: 24,
-    title: 20,
-    body: 14,
-    label: 13,
-    caption: 12,
-    mono: 13,
-    line_height_pct: 140,
-};
 
 /// 声明式 DSL v2 对外来 [`Modifier`] 的人体工学扩展 trait(`SPEC-V2-02` §4.2)。
 pub trait ModifierExt: Sized {
@@ -83,7 +70,7 @@ impl ModifierExt for Modifier {
     }
 
     fn background_role(self, role: ColorRole) -> Self {
-        self.background(ColorSpecV2::Role {
+        self.background(ColorSpec::Role {
             role,
             fallback: None,
         })
@@ -180,13 +167,13 @@ pub fn stack(children: impl IntoViews) -> View {
     View::Element(el)
 }
 
-/// 自由构造函数:垂直滚动容器(`View::ScrollView`)。
+/// 自由构造函数:垂直滚动容器(`View::Element`)。
 #[must_use]
 pub fn scroll(name: impl Into<String>, height: f32, children: impl IntoViews) -> View {
     let props = ScrollViewProps::new(ScrollOrientation::Vertical).with_name(name);
     let mut sv = ScrollView::new(props, height);
     sv.children = children.into_views();
-    View::ScrollView(sv)
+    sv.into()
 }
 
 /// 自由构造函数:正文文本(`View::Text`)。
@@ -382,24 +369,14 @@ pub enum Direction {
     Column,
 }
 
-/// 视图形状。
+/// 视图形状(唯一容器变体 [`View::Element`] 与文本叶子 [`View::Text`])。
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum View {
-    /// 容器元素(布局 + 语义 + 可选底色)。
+    /// 容器元素(布局 + 语义 + 控件/交互元数据 + 可选底色)。
     Element(Element),
     /// 文本叶子。
     Text(Text),
-    /// 按钮快捷件(内部展开为「容器 + 文本」并带默认强调底色)。
-    Button(Button),
-    /// 滚动容器快捷件(按 [`ScrollViewProps`] 契约展开为裁剪容器)。
-    ScrollView(ScrollView),
-    /// 文本输入框快捷件(M8:表单元数据跨端一致)。
-    Input(Input),
-    /// 复选快捷件(M8;展开为「行容器 + 标签文本」)。
-    Checkbox(Checkbox),
-    /// 单选快捷件(M8;展开为「行容器 + 标签文本」)。
-    Radio(Radio),
 }
 
 impl From<Element> for View {
@@ -416,47 +393,283 @@ impl From<Text> for View {
 
 impl From<Button> for View {
     fn from(button: Button) -> Self {
-        Self::Button(button)
+        Self::Element(button.to_element())
     }
 }
 
 impl From<Input> for View {
     fn from(input: Input) -> Self {
-        Self::Input(input)
+        Self::Element(input.to_element())
     }
 }
 
 impl From<Checkbox> for View {
     fn from(checkbox: Checkbox) -> Self {
-        Self::Checkbox(checkbox)
+        Self::Element(checkbox.to_element())
     }
 }
 
 impl From<Radio> for View {
     fn from(radio: Radio) -> Self {
-        Self::Radio(radio)
+        Self::Element(radio.to_element())
     }
 }
 
 impl From<ScrollView> for View {
     fn from(scroll: ScrollView) -> Self {
-        Self::ScrollView(scroll)
+        Self::Element(scroll.to_element())
     }
 }
 
 impl View {
-    /// 列表键(M5 键控差量;`ScrollView` 恒为 `None`,混入列表即退索引语义)。
+    /// 读取列表键(M5 键控差量)。
     #[must_use]
-    pub fn key(&self) -> Option<&str> {
+    pub fn key_ref(&self) -> Option<&str> {
         match self {
             View::Element(element) => element.key.as_deref(),
             View::Text(text) => text.key.as_deref(),
-            View::Button(button) => button.key.as_deref(),
-            View::Input(input) => input.key.as_deref(),
-            View::Checkbox(checkbox) => checkbox.key.as_deref(),
-            View::Radio(radio) => radio.key.as_deref(),
-            View::ScrollView(_) => None,
         }
+    }
+
+    /// 转为容器元素以便挂接容器级修饰;对 `View::Text` 会将其包入无语义 `Role::Generic`
+    /// 容器并上提原有 `key` 以保留键控差量语义。
+    fn into_element(self) -> Element {
+        match self {
+            Self::Element(el) => el,
+            Self::Text(mut text) => {
+                let key = text.key.take();
+                let mut el = Element::new(Role::Generic, "");
+                el.key = key;
+                el.push(text)
+            }
+        }
+    }
+
+    /// 设置列表键(M5 键控差量;直接写入 `Element` 或 `Text`)。
+    #[must_use]
+    pub fn key(self, key: impl Into<String>) -> Self {
+        match self {
+            Self::Element(el) => Self::Element(el.key(key)),
+            Self::Text(text) => Self::Text(text.key(key)),
+        }
+    }
+
+    /// 追加正交 [`Modifier`] 操作链(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn modifier(self, modifier: Modifier) -> Self {
+        Self::Element(self.into_element().modifier(modifier))
+    }
+
+    /// 设置四边等值内边距(dp;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn padding(self, padding: f32) -> Self {
+        Self::Element(self.into_element().padding(padding))
+    }
+
+    /// 设置四边独立内边距(dp;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn padding_insets(self, insets: EdgeInsets) -> Self {
+        Self::Element(self.into_element().padding_insets(insets))
+    }
+
+    /// 设置水平/垂直对称内边距(dp;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn padding_xy(self, horizontal: f32, vertical: f32) -> Self {
+        Self::Element(self.into_element().padding_xy(horizontal, vertical))
+    }
+
+    /// 设置固定宽度(px;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn width(self, px: f32) -> Self {
+        Self::Element(self.into_element().width(px))
+    }
+
+    /// 设置固定高度(px;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn height(self, px: f32) -> Self {
+        Self::Element(self.into_element().height(px))
+    }
+
+    /// 设置最小宽度(px;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn min_width(self, px: f32) -> Self {
+        Self::Element(self.into_element().min_width(px))
+    }
+
+    /// 设置最大宽度(px;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn max_width(self, px: f32) -> Self {
+        Self::Element(self.into_element().max_width(px))
+    }
+
+    /// 设置最大高度(px;`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn max_height(self, px: f32) -> Self {
+        Self::Element(self.into_element().max_height(px))
+    }
+
+    /// 设置 flex 拉伸系数(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn flex_grow(self, factor: f32) -> Self {
+        Self::Element(self.into_element().flex_grow(factor))
+    }
+
+    /// 设置 flex 收缩系数(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn flex_shrink(self, factor: f32) -> Self {
+        Self::Element(self.into_element().flex_shrink(factor))
+    }
+
+    /// 禁止 flex 压缩(等价于 `.flex_shrink(0.0)`)。
+    #[must_use]
+    pub fn no_shrink(self) -> Self {
+        Self::Element(self.into_element().no_shrink())
+    }
+
+    /// 设置底色 RGBA8(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn fill(self, rgba: [u8; 4]) -> Self {
+        Self::Element(self.into_element().fill(rgba))
+    }
+
+    /// 显式绑定底色语义角色(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn fill_role(self, role: ColorRole) -> Self {
+        Self::Element(self.into_element().fill_role(role))
+    }
+
+    /// 设置四角圆角(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn radii(self, radii: [f32; 4]) -> Self {
+        Self::Element(self.into_element().radii(radii))
+    }
+
+    /// 设置描边(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn border(self, border: Stroke) -> Self {
+        Self::Element(self.into_element().border(border))
+    }
+
+    /// 绑定语义描边颜色角色(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn border_role(self, width: f32, role: ColorRole) -> Self {
+        Self::Element(self.into_element().border_role(width, role))
+    }
+
+    /// 设置盒阴影(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn shadow(self, shadow: BoxShadowSpec) -> Self {
+        Self::Element(self.into_element().shadow(shadow))
+    }
+
+    /// 设置语义阴影阶梯(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn shadow_level(self, level: ShadowLevel) -> Self {
+        Self::Element(self.into_element().shadow_level(level))
+    }
+
+    /// 声明表面角色(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn surface(self, role: forma_design::SurfaceRole) -> Self {
+        Self::Element(self.into_element().surface(role))
+    }
+
+    /// 裁剪溢出内容(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn clip(self) -> Self {
+        Self::Element(self.into_element().clip())
+    }
+
+    /// 设置交叉轴对齐(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn align(self, align: Align) -> Self {
+        Self::Element(self.into_element().align(align))
+    }
+
+    /// 设置主轴对齐(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn justify(self, justify: Justify) -> Self {
+        Self::Element(self.into_element().justify(justify))
+    }
+
+    /// 设置子项间距(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn with_gap(self, gap: f32) -> Self {
+        Self::Element(self.into_element().with_gap(gap))
+    }
+
+    /// 绑定点击行动名(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn action(self, name: impl Into<String>) -> Self {
+        Self::Element(self.into_element().action(name))
+    }
+
+    /// 设置无障碍状态位(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn states(self, states: AxStates) -> Self {
+        Self::Element(self.into_element().states(states))
+    }
+
+    /// 声明动作意图(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn intent(self, intent: ActionIntent) -> Self {
+        Self::Element(self.into_element().intent(intent))
+    }
+
+    /// 标记为破坏性操作(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn destructive(self) -> Self {
+        Self::Element(self.into_element().destructive())
+    }
+
+    /// 绑定手势识别器(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn gesture(
+        self,
+        binding: GestureBinding,
+        command: Option<CommandId>,
+        callback: Option<CallbackId>,
+    ) -> Self {
+        Self::Element(self.into_element().gesture(binding, command, callback))
+    }
+
+    /// 设置节点局部坐标自定义绘制载荷(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn custom_paint(self, paint: CustomPaint) -> Self {
+        Self::Element(self.into_element().custom_paint(paint))
+    }
+
+    /// 设置前景色 RGBA8:对 `View::Text` 写入文本色,对 `View::Element` 追加
+    /// `Modifier::foreground(ColorSpec::Literal(...))` 以避免覆写深层子文本。
+    #[must_use]
+    pub fn color(self, rgba: [u8; 4]) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(text.color(rgba)),
+            Self::Element(el) => {
+                Self::Element(el.modifier(Modifier::new().foreground(ColorSpec::Literal(rgba))))
+            }
+        }
+    }
+
+    /// 绑定前景语义颜色角色:对 `View::Text` 写入 `color_role`,对 `View::Element`
+    /// 追加 `Modifier::foreground(ColorSpec::Role { .. })` 以避免覆写深层子文本。
+    #[must_use]
+    pub fn color_role(self, role: ColorRole) -> Self {
+        match self {
+            Self::Text(text) => Self::Text(text.color_role(role)),
+            Self::Element(el) => {
+                Self::Element(el.modifier(Modifier::new().foreground(ColorSpec::Role {
+                    role,
+                    fallback: None,
+                })))
+            }
+        }
+    }
+
+    /// 追加子视图(`View::Text` 自动包入无语义容器)。
+    #[must_use]
+    pub fn push(self, child: impl Into<View>) -> Self {
+        Self::Element(self.into_element().push(child))
     }
 }
 
@@ -499,13 +712,13 @@ pub struct Element {
     pub shadow: Option<BoxShadowSpec>,
     /// 语义阴影阶梯(由挂载层对照活跃 `PaintTokens::shadows` 解析为 `engine.set_shadow`)。
     pub shadow_level: Option<ShadowLevel>,
-    /// 控件外观代理分发种类(供 `ControlStyleDelegate` 完整接管绘制,`SPEC-03-R3.5`)。
+    /// 控件绘制分发种类(供 `Theme::paint_control_with_tokens` 按主题皮肤渲染,`SPEC-03-R3.5`)。
     pub control_kind: Option<ControlKind>,
     /// 控件外观代理交互态。
     pub control_state: ControlVisualState,
     /// 直接附加的局部坐标绘制指令(静态指令或按实时令牌求值的动态闭包)。
     pub custom_paint: Option<CustomPaint>,
-    /// 正交值语义修饰链(由 `mount` 经 `UiCommandExecutorV2` / `fold_modifiers` 折算)。
+    /// 正交值语义修饰链(由 `mount` 经 `UiCommandExecutor` / `fold_modifiers` 折算)。
     pub modifier: Modifier,
     /// 直接注册的手势绑定(完整保留 `Option<GestureA11yFallback>`)。
     pub gestures: Vec<(GestureBinding, Option<CommandId>, Option<CallbackId>)>,
@@ -539,6 +752,10 @@ pub struct Element {
     pub(crate) local_state: Option<LocalStateSpec>,
     /// 行动名(可点击容器注册 `ActionRef`,子文本点击经冒泡到达)。
     pub action: Option<String>,
+    /// UI-as-API 行动声明(供 `Button::to_element` 无损保留至挂载管线)。
+    pub agent: Option<AgentActionTool>,
+    /// 是否将直属子项 `flex_shrink` 钳制为 `0.0`(供 `ScrollView::to_element` 无损保留)。
+    pub(crate) pin_children: bool,
     /// 子视图。
     pub children: Vec<View>,
 }
@@ -586,6 +803,8 @@ impl Element {
             overlay: None,
             local_state: None,
             action: None,
+            agent: None,
+            pin_children: false,
             children: Vec::new(),
         }
     }
@@ -714,6 +933,13 @@ impl Element {
         self
     }
 
+    /// 挂 UI-as-API 声明(与 [`Self::action`] 独立)。
+    #[must_use]
+    pub fn agent_action(mut self, tool: AgentActionTool) -> Self {
+        self.agent = Some(tool);
+        self
+    }
+
     /// 设置无障碍状态位(选中/禁用等;M8 表单元数据)。
     #[must_use]
     pub fn states(mut self, states: AxStates) -> Self {
@@ -783,16 +1009,9 @@ impl Element {
         self
     }
 
-    /// 设置节点局部坐标静态自定义绘制指令。
+    /// 设置节点局部坐标自定义绘制载荷(支持 [`CustomPaint::Static`] 与 [`CustomPaint::Dynamic`])。
     #[must_use]
-    pub fn custom_paint(mut self, items: Vec<SceneItem>) -> Self {
-        self.custom_paint = Some(CustomPaint::Static(items));
-        self
-    }
-
-    /// 设置节点局部坐标自定义绘制载荷(支持 [`CustomPaint::Dynamic`])。
-    #[must_use]
-    pub fn custom_paint_v2(mut self, paint: CustomPaint) -> Self {
+    pub fn custom_paint(mut self, paint: CustomPaint) -> Self {
         self.custom_paint = Some(paint);
         self
     }
@@ -932,7 +1151,13 @@ impl TextKind {
     /// 字号、字重与行高(px):取基线排版阶梯,与 Forma-TS 同源(对拍 M11)。
     #[must_use]
     pub fn style(self) -> (f32, u16, f32) {
-        text_metrics(BASE_TYPE_SCALE, self.role())
+        self.style_with_scale(DefaultPack.tokens().type_scale)
+    }
+
+    /// 使用给定主题的 [`TypeScale`] 计算字号、字重与行高(px)。
+    #[must_use]
+    pub fn style_with_scale(self, type_scale: TypeScale) -> (f32, u16, f32) {
+        text_metrics(type_scale, self.role())
     }
 }
 
@@ -1225,6 +1450,8 @@ impl Button {
                     .color_role(text_role),
             );
         el.fill_role = self.fill_role;
+        el.action = self.action.clone();
+        el.agent = self.agent.clone();
         el
     }
 }
@@ -1242,7 +1469,10 @@ impl Element {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_design::{dlp::DefaultPack, tokens_to_resolved};
+    use forma_design::{
+        ColorScheme, ContrastMode, Platform, Theme, dlp::DefaultPack, tokens_to_resolved,
+    };
+    use forma_kernel::SceneItem;
 
     use super::*;
 
@@ -1260,6 +1490,7 @@ mod tests {
             cb_marker.control_kind,
             Some(ControlKind::Checkbox { checked: true, .. })
         ));
+        let theme = Theme::for_platform(Platform::Web, ColorScheme::Light, ContrastMode::Standard);
         let resolved = tokens_to_resolved(&DefaultPack.tokens());
         let cb_items = match cb_marker.custom_paint.as_ref().unwrap() {
             CustomPaint::Static(items) => items.clone(),
@@ -1270,6 +1501,7 @@ mod tests {
                     width: 16.0,
                     height: 16.0,
                 },
+                &theme,
                 &resolved,
             ),
         };
@@ -1299,6 +1531,7 @@ mod tests {
                     width: 16.0,
                     height: 16.0,
                 },
+                &theme,
                 &resolved,
             ),
         };
@@ -1419,6 +1652,55 @@ mod tests {
         assert_static::<crate::context::MemoHandle<u32>>();
         assert_static::<crate::app::MountedApp>();
     }
+
+    #[test]
+    fn view_chainable_methods_forward_cleanly() {
+        let chained = column(6.0, text("hello"))
+            .padding(8.0)
+            .fill_role(ColorRole::Surface)
+            .key("card-1")
+            .color_role(ColorRole::Text);
+        let View::Element(el) = chained else {
+            panic!("expected View::Element");
+        };
+        assert_eq!(el.gap, 6.0);
+        assert_eq!(el.padding, 8.0);
+        assert_eq!(el.fill_role, Some(ColorRole::Surface));
+        assert_eq!(el.key.as_deref(), Some("card-1"));
+        assert!(!el.modifier.ops.is_empty());
+
+        let wrapped = text("hi").key("row-key").padding(4.0);
+        let View::Element(w) = wrapped else {
+            panic!("expected View::Text to wrap into View::Element");
+        };
+        assert_eq!(w.key.as_deref(), Some("row-key"));
+        assert_eq!(w.padding, 4.0);
+        assert!(matches!(&w.children[0], View::Text(t) if t.key.is_none() && t.content == "hi"));
+
+        let tinted = text("note").color_role(ColorRole::TextMuted);
+        assert!(matches!(tinted, View::Text(t) if t.color_role == Some(ColorRole::TextMuted)));
+    }
+
+    #[test]
+    fn button_to_element_preserves_action_and_agent() {
+        let tool = AgentActionTool::new("deploy", RiskTier::Destructive).description("Deploy app");
+        let btn = Button::new("Deploy")
+            .action("do_deploy")
+            .agent_action(tool.clone())
+            .key("deploy-btn");
+        let el = btn.to_element();
+        assert_eq!(el.action.as_deref(), Some("do_deploy"));
+        assert_eq!(el.agent, Some(tool.clone()));
+        assert_eq!(el.key.as_deref(), Some("deploy-btn"));
+
+        let view: View = btn.into();
+        let View::Element(from_view) = view else {
+            panic!("Button must convert into View::Element");
+        };
+        assert_eq!(from_view.action.as_deref(), Some("do_deploy"));
+        assert_eq!(from_view.agent, Some(tool));
+        assert_eq!(from_view.key.as_deref(), Some("deploy-btn"));
+    }
 }
 
 /// 滚动容器快捷件:按 [`ScrollViewProps`] 契约展开为「裁剪容器 + 内容子项」。
@@ -1466,6 +1748,7 @@ impl ScrollView {
             .padding(self.props.padding_dp)
             .height(self.height)
             .clip();
+        element.pin_children = true;
         element.children = self.children.clone();
         element
     }
@@ -1644,10 +1927,9 @@ impl Checkbox {
         self
     }
 
-    /// 展开为容器元素(方框 + 描边 + 对勾路径,通过 `ControlStyleDelegate` 渲染)。
+    /// 展开为容器元素(方框 + 描边 + 对勾路径,通过 `Theme::paint_control_with_tokens` 渲染)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        use forma_design::ControlStyleDelegate;
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -1668,16 +1950,14 @@ impl Checkbox {
             focused: false,
             error: false,
         };
-        let delegate = DefaultStyleDelegate::default();
-        let (mw, mh) = delegate.suggested_size(kind);
-        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-            delegate.paint_control(kind, state, resolved, rect)
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, theme, resolved| {
+            theme.paint_control_with_tokens(kind, state, rect, resolved)
         }));
         let marker = Element::new(Role::Generic, "")
-            .width(mw)
-            .height(mh)
+            .width(16.0)
+            .height(16.0)
             .control_style(kind, state)
-            .custom_paint_v2(paint);
+            .custom_paint(paint);
         Element::new(Role::Checkbox, self.label.clone())
             .key_opt_view(self.key.clone())
             .direction(Direction::Row)
@@ -1740,10 +2020,9 @@ impl Radio {
         self
     }
 
-    /// 展开为容器元素(圆形描边 + 实心内点,通过 `ControlStyleDelegate` 渲染)。
+    /// 展开为容器元素(圆形描边 + 实心内点,通过 `Theme::paint_control_with_tokens` 渲染)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        use forma_design::ControlStyleDelegate;
         let mut states = AxStates::default();
         if self.checked {
             states = states.union(AxStates::CHECKED);
@@ -1763,16 +2042,14 @@ impl Radio {
             focused: false,
             error: false,
         };
-        let delegate = DefaultStyleDelegate::default();
-        let (mw, mh) = delegate.suggested_size(kind);
-        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-            delegate.paint_control(kind, state, resolved, rect)
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, theme, resolved| {
+            theme.paint_control_with_tokens(kind, state, rect, resolved)
         }));
         let marker = Element::new(Role::Generic, "")
-            .width(mw)
-            .height(mh)
+            .width(16.0)
+            .height(16.0)
             .control_style(kind, state)
-            .custom_paint_v2(paint);
+            .custom_paint(paint);
         Element::new(Role::Radio, self.label.clone())
             .key_opt_view(self.key.clone())
             .direction(Direction::Row)

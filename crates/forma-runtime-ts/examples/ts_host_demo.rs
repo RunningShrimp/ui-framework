@@ -71,7 +71,11 @@ if (forma.pendingApprovals() !== 1) throw new Error("expected one pending approv
 "#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = TsRuntime::new(480, 320);
+    let runtime = TsRuntime::with_backend(
+        480,
+        320,
+        forma_render::make_backend(480, 320, forma_render::gpu_env_requested()),
+    );
     runtime.eval(SCRIPT)?;
     let pixels = runtime.render()?;
     let png = encode_png(&pixels)?;

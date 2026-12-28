@@ -17,8 +17,8 @@ use crate::form::{FieldBinding, FormController};
 use crate::primitives::Toggle;
 use crate::view::{Button, Checkbox, Element, Input, Text, View};
 use crate::widgets::{
-    Combobox, DatePicker, FileUploadDropzone, FormField, NumberInput, OtpInput, RangeSlider,
-    Rating, Select, TagInput,
+    Combobox, DatePicker, FileUploadDropzone, FilterBar, FormField, NumberInput, OtpInput,
+    RangeSlider, Rating, Select,
 };
 
 type FieldOverrideFn = Rc<dyn Fn(&FieldBinding) -> View + 'static>;
@@ -190,12 +190,14 @@ impl AutoForm {
                 if *multiline {
                     View::Element(inp.to_element().height(72.0))
                 } else {
-                    View::Input(inp)
+                    inp.into()
                 }
             }
             FieldKind::Email => {
                 let raw = form_value_to_string(value);
-                View::Input(Input::new(schema.label.clone(), raw).placeholder("name@example.com"))
+                Input::new(schema.label.clone(), raw)
+                    .placeholder("name@example.com")
+                    .into()
             }
             FieldKind::Number {
                 min,
@@ -308,7 +310,7 @@ impl AutoForm {
             }
             FieldKind::Tags { placeholder } => {
                 let tags = form_value_to_string_list(value);
-                let mut widget = TagInput::new(schema.label.clone(), tags)
+                let mut widget = FilterBar::new(schema.label.clone(), tags)
                     .remove_action_prefix(format!("form:{full_path}:tag_remove"))
                     .add_action(format!("form:{full_path}:tag_add"));
                 if let Some(ph) = placeholder {

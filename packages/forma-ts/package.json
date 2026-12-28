@@ -8,10 +8,14 @@
   "exports": {
     ".": {
       "types": "./types/forma-ts.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/forma.js",
       "default": "./src/forma.js"
     },
     "./ui": {
       "types": "./types/forma-ts.d.ts",
+      "import": "./src/index.mjs",
+      "require": "./src/forma.js",
       "default": "./src/forma.js"
     },
     "./ir": {
@@ -21,6 +25,7 @@
   },
   "files": [
     "src/forma.js",
+    "src/index.mjs",
     "src/generated_ir.js",
     "types/forma-ts.d.ts",
     "types/generated_ir.d.ts",

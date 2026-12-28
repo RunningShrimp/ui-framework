@@ -1,592 +1,15 @@
-//! E5 组件层快捷件:M1 原语全集的可实例化形态 + CollectionView 虚拟化。
+//! E5 保留原语快捷件:[`Toggle`]、[`RichEditor`] 与 [`CollectionView`] 虚拟化。
 //!
-//! 设计:`docs/design/PHASE-9-COMPONENTS-E5-M1.md`。展开式快捷件——每件
-//! `to_element()` 后经 `impl From<T> for View` 在 `Element::push` 处展开,
-//! 复用既有 Element/键控差量(M5)基础设施;不为新件加 View 变体。
-//! `catalog` 对拍 `PrimitiveKind` 全部变体可实例化(K6),
-//! `CollectionView` 按 scroll_offset/row_height 窗口化行(强制虚拟化回收)。
+//! 展开式快捷件:每件 `to_element()` 后经 `impl From<T> for View` 展开为 `View::Element`,
+//! 复用既有 `Element` / 键控差量(M5)基础设施。
 
 use std::sync::Arc;
 
-use crate::view::{Align, Button, Checkbox, Direction, Element, Input, Justify, Text, View};
-use forma_design::primitives::{PrimitiveKind, SurfaceRole};
-use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, VisualState,
-};
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
+use crate::view::{Align, Direction, Element, Input, Text, View};
+use forma_design::{ControlKind, ControlVisualState, VisualState};
+use forma_kernel::{AxStates, ColorRole, Role};
 use forma_runtime::CustomPaint;
 
-/// 顶栏/标题 + 内容槽的顶级结构容器(`PrimitiveKind::AppScaffold`)。
-#[derive(Clone, Debug)]
-pub struct AppScaffold {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 顶栏标题。
-    pub title: String,
-    /// 内容子项(调用方 push)。
-    pub children: Vec<View>,
-}
-
-impl AppScaffold {
-    /// 新脚手架(名字 + 顶栏标题)。
-    #[must_use]
-    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            title: title.into(),
-            children: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加内容子项。
-    #[must_use]
-    pub fn push(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
-    }
-
-    /// 展开为纵排容器元素。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut element = Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Column)
-            .with_gap(8.0)
-            .push(Text::title(self.title.clone()));
-        for child in &self.children {
-            element = element.push(child.clone());
-        }
-        element
-    }
-}
-
-impl From<AppScaffold> for View {
-    fn from(value: AppScaffold) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 主从分栏拓扑容器(`PrimitiveKind::SplitNavigation`)。
-#[derive(Clone, Debug)]
-pub struct SplitNavigation {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 主栏子项。
-    pub primary: Vec<View>,
-    /// 从栏(详情)子项。
-    pub detail: Vec<View>,
-}
-
-impl SplitNavigation {
-    /// 新分栏(名字)。
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            primary: Vec::new(),
-            detail: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加主栏子项。
-    #[must_use]
-    pub fn push_primary(mut self, child: impl Into<View>) -> Self {
-        self.primary.push(child.into());
-        self
-    }
-
-    /// 追加从栏子项。
-    #[must_use]
-    pub fn push_detail(mut self, child: impl Into<View>) -> Self {
-        self.detail.push(child.into());
-        self
-    }
-
-    /// 展开为「横排容器 + 主/从两个槽」。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut primary = Element::new(Role::Generic, format!("{} 主栏", self.name));
-        for child in &self.primary {
-            primary = primary.push(child.clone());
-        }
-        let mut detail = Element::new(Role::Generic, format!("{} 详情", self.name));
-        for child in &self.detail {
-            detail = detail.push(child.clone());
-        }
-        Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Row)
-            .with_gap(8.0)
-            .push(primary)
-            .push(detail)
-    }
-}
-
-impl From<SplitNavigation> for View {
-    fn from(value: SplitNavigation) -> Self {
-        View::Element(value.to_element())
-    }
-}
-/// 一级目的地集合(`PrimitiveKind::DestinationSet`):Navigation 容器,
-/// 子项为 Tab;超过 8 项静默截断(§3.2 的 8 项上界钳制；3 项下界由调用方保证)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DestinationSet {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 目的地标签(最多取 8 个)。
-    pub items: Vec<String>,
-    /// 当前选中的目的地下标。
-    pub selected: Option<usize>,
-}
-
-impl DestinationSet {
-    /// 目的地项数上限。
-    pub const MAX_ITEMS: usize = 8;
-
-    /// 新目的地集合(名字 + 标签)。
-    #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        items: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            items: items.into_iter().map(Into::into).collect(),
-            selected: None,
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 设置选中下标。
-    #[must_use]
-    pub fn selected(mut self, index: usize) -> Self {
-        self.selected = Some(index);
-        self
-    }
-
-    /// 展开为 Navigation 容器(子项 Tab,含可见标签与选中指示器,超 8 截断)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let delegate = DefaultStyleDelegate::default();
-        let mut element = Element::new(Role::Navigation, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Column)
-            .with_gap(4.0);
-        for (index, item) in self.items.iter().take(Self::MAX_ITEMS).enumerate() {
-            let is_selected = self.selected == Some(index);
-            let states = if is_selected {
-                AxStates::SELECTED
-            } else {
-                AxStates::default()
-            };
-            let kind = ControlKind::Tab {
-                selected: is_selected,
-            };
-            let state = ControlVisualState::rest();
-            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-                delegate.paint_control(kind, state, resolved, rect)
-            }));
-            element = element.push(
-                Element::new(Role::Tab, item.clone())
-                    .key(format!("destination-{index}"))
-                    .align(Align::Center)
-                    .padding(6.0)
-                    .height(28.0)
-                    .states(states)
-                    .control_style(kind, state)
-                    .custom_paint_v2(paint)
-                    .push(Text::new(item.clone()).color_role(if is_selected {
-                        ColorRole::Accent
-                    } else {
-                        ColorRole::Text
-                    })),
-            );
-        }
-        element
-    }
-}
-
-impl From<DestinationSet> for View {
-    fn from(value: DestinationSet) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 顶层命令集容器(`PrimitiveKind::CommandSurface`)。
-#[derive(Clone, Debug)]
-pub struct CommandSurface {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 命令子项。
-    pub children: Vec<View>,
-}
-
-impl CommandSurface {
-    /// 新命令面板(名字)。
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            children: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加命令子项。
-    #[must_use]
-    pub fn push(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
-    }
-
-    /// 展开为 Navigation 纵排容器。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut element = Element::new(Role::Navigation, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Column)
-            .with_gap(4.0)
-            .clip();
-        for child in &self.children {
-            element = element.push(child.clone());
-        }
-        element
-    }
-}
-
-impl From<CommandSurface> for View {
-    fn from(value: CommandSurface) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 阻断式任务容器(`PrimitiveKind::ModalPresentation`):Dialog 角色,
-/// 表面角色为抬升面(`SurfaceRole::Elevated`)。
-#[derive(Clone, Debug)]
-pub struct ModalPresentation {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 标题。
-    pub title: String,
-    /// 内容子项。
-    pub children: Vec<View>,
-}
-
-impl ModalPresentation {
-    /// 新模态(名字 + 标题)。
-    #[must_use]
-    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            title: title.into(),
-            children: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加内容子项。
-    #[must_use]
-    pub fn push(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
-    }
-
-    /// 展开为 Dialog 纵排容器(抬升面 + 圆角 + 描边 + 阴影 + 标题)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut element = Element::new(Role::Dialog, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Column)
-            .with_gap(8.0)
-            .padding(16.0)
-            .radii([12.0; 4])
-            .border_role(1.0, ColorRole::Border)
-            .shadow(BoxShadowSpec {
-                color: [0, 0, 0, 48],
-                blur: 24.0,
-                spread: 0.0,
-                offset: (0.0, 12.0),
-            })
-            .surface(SurfaceRole::Elevated)
-            .push(Text::title(self.title.clone()));
-        for child in &self.children {
-            element = element.push(child.clone());
-        }
-        element
-    }
-}
-
-impl From<ModalPresentation> for View {
-    fn from(value: ModalPresentation) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 锚定浮层容器(`PrimitiveKind::AnchoredOverlay`):浮层表面 + 裁剪。
-#[derive(Clone, Debug)]
-pub struct AnchoredOverlay {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 浮层内容子项。
-    pub children: Vec<View>,
-}
-
-impl AnchoredOverlay {
-    /// 新锚定浮层(名字)。
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            children: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加浮层子项。
-    #[must_use]
-    pub fn push(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
-    }
-
-    /// 展开为浮层容器(Transient 面 + 裁剪)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut element = Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Column)
-            .with_gap(4.0)
-            .surface(SurfaceRole::Transient)
-            .clip();
-        for child in &self.children {
-            element = element.push(child.clone());
-        }
-        element
-    }
-}
-
-impl From<AnchoredOverlay> for View {
-    fn from(value: AnchoredOverlay) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 非阻断即时反馈(`PrimitiveKind::TransientFeedback`)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TransientFeedback {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 反馈文本。
-    pub message: String,
-}
-
-impl TransientFeedback {
-    /// 新反馈(名字 + 文本)。
-    #[must_use]
-    pub fn new(name: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            message: message.into(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 展开为浮层面容器 + 文本。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Row)
-            .align(Align::Center)
-            .padding(10.0)
-            .surface(SurfaceRole::Transient)
-            .push(Text::new(self.message.clone()))
-    }
-}
-
-impl From<TransientFeedback> for View {
-    fn from(value: TransientFeedback) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 关联动作组容器(`PrimitiveKind::ActionBar`):横排,子项放动作按钮。
-#[derive(Clone, Debug)]
-pub struct ActionBar {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 动作子项(调用方 push Button)。
-    pub children: Vec<View>,
-}
-
-impl ActionBar {
-    /// 新动作条(名字)。
-    #[must_use]
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            children: Vec::new(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 追加动作子项。
-    #[must_use]
-    pub fn push(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
-    }
-
-    /// 展开为横排容器。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut element = Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Row)
-            .with_gap(8.0);
-        for child in &self.children {
-            element = element.push(child.clone());
-        }
-        element
-    }
-}
-
-impl From<ActionBar> for View {
-    fn from(value: ActionBar) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 主动作 + 下拉扩展(`PrimitiveKind::SplitAction`)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SplitAction {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 主动作标签。
-    pub primary: String,
-    /// 下拉动作标签。
-    pub menu: String,
-}
-
-impl SplitAction {
-    /// 下拉箭头前缀。
-    pub const MENU_MARK: &str = "\u{25be} ";
-
-    /// 新分割动作(名字 + 主动作 + 下拉动作)。
-    #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        primary: impl Into<String>,
-        menu: impl Into<String>,
-    ) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            primary: primary.into(),
-            menu: menu.into(),
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 展开为横排:主动作按钮 + 下拉按钮。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Row)
-            .with_gap(4.0)
-            .push(Button::new(self.primary.clone()))
-            .push(Button::new(format!("{}{}", Self::MENU_MARK, self.menu)))
-    }
-}
-
-impl From<SplitAction> for View {
-    fn from(value: SplitAction) -> Self {
-        View::Element(value.to_element())
-    }
-}
 /// 二态开关(`PrimitiveKind::SelectionControl` 的布尔形态):Switch 角色。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Toggle {
@@ -655,16 +78,14 @@ impl Toggle {
             focused: false,
             error: false,
         };
-        let delegate = DefaultStyleDelegate::default();
-        let (mw, mh) = delegate.suggested_size(kind);
-        let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-            delegate.paint_control(kind, state, resolved, rect)
+        let paint = CustomPaint::Dynamic(Arc::new(move |rect, theme, resolved| {
+            theme.paint_control_with_tokens(kind, state, rect, resolved)
         }));
         let track = Element::new(Role::Generic, "")
-            .width(mw)
-            .height(mh)
+            .width(36.0)
+            .height(20.0)
             .control_style(kind, state)
-            .custom_paint_v2(paint);
+            .custom_paint(paint);
         Element::new(Role::Switch, self.label.clone())
             .key_opt(self.key.clone())
             .direction(Direction::Row)
@@ -683,100 +104,6 @@ impl Toggle {
 
 impl From<Toggle> for View {
     fn from(value: Toggle) -> Self {
-        View::Element(value.to_element())
-    }
-}
-
-/// 分段单选(`PrimitiveKind::SegmentedSelection`):横排段元,
-/// 每段为 Radio 角色,选中段带 SELECTED 状态位。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SegmentedSelection {
-    /// 列表键。
-    pub key: Option<String>,
-    /// 无障碍名。
-    pub name: String,
-    /// 段元标签。
-    pub segments: Vec<String>,
-    /// 选中段下标(展开时饱和钳制)。
-    pub selected: usize,
-}
-
-impl SegmentedSelection {
-    /// 新分段选择(名字 + 段元标签)。
-    #[must_use]
-    pub fn new(
-        name: impl Into<String>,
-        segments: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        Self {
-            key: None,
-            name: name.into(),
-            segments: segments.into_iter().map(Into::into).collect(),
-            selected: 0,
-        }
-    }
-
-    /// 设置列表键。
-    #[must_use]
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.key = Some(key.into());
-        self
-    }
-
-    /// 设置选中段。
-    #[must_use]
-    pub fn selected(mut self, index: usize) -> Self {
-        self.selected = index;
-        self
-    }
-
-    /// 展开为横排分段容器(选中段带可见高亮指示器)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let delegate = DefaultStyleDelegate::default();
-        let last = self.segments.len().saturating_sub(1);
-        let selected = self.selected.min(last);
-        let mut element = Element::new(Role::Generic, self.name.clone())
-            .key_opt(self.key.clone())
-            .direction(Direction::Row)
-            .with_gap(4.0);
-        for (index, segment) in self.segments.iter().enumerate() {
-            let is_selected = index == selected;
-            let states = if is_selected {
-                AxStates::SELECTED
-            } else {
-                AxStates::default()
-            };
-            let kind = ControlKind::Tab {
-                selected: is_selected,
-            };
-            let state = ControlVisualState::rest();
-            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-                delegate.paint_control(kind, state, resolved, rect)
-            }));
-            element = element.push(
-                Element::new(Role::Radio, segment.clone())
-                    .key(format!("segment-{index}"))
-                    .align(Align::Center)
-                    .justify(Justify::Center)
-                    .padding(6.0)
-                    .height(28.0)
-                    .states(states)
-                    .control_style(kind, state)
-                    .custom_paint_v2(paint)
-                    .push(Text::new(segment.clone()).color_role(if is_selected {
-                        ColorRole::Accent
-                    } else {
-                        ColorRole::Text
-                    })),
-            );
-        }
-        element
-    }
-}
-
-impl From<SegmentedSelection> for View {
-    fn from(value: SegmentedSelection) -> Self {
         View::Element(value.to_element())
     }
 }
@@ -842,6 +169,7 @@ impl From<RichEditor> for View {
         View::Element(value.to_element())
     }
 }
+
 /// 可选键构建器补丁(快捷件共享;键为 `None` 时不设键)。
 trait KeyOpt {
     /// 按可选值设置列表键。
@@ -879,11 +207,8 @@ pub struct CollectionView {
     /// 视口外多渲染的行数(缓冲)。
     pub overscan: usize,
     /// 行构建闭包(下标 → 行视图)。
-    pub row: RowBuilder,
+    pub row: Box<dyn Fn(usize) -> View>,
 }
-
-/// 行构建闭包类型。
-pub type RowBuilder = Box<dyn Fn(usize) -> View>;
 
 impl CollectionView {
     /// 默认视口高度。
@@ -1017,50 +342,6 @@ fn spacer(height: f32) -> Element {
     Element::new(Role::Generic, "").height(height).no_shrink()
 }
 
-/// `PrimitiveKind` 全部变体的示例实例化(K6「可实例化」对拍入口)。
-/// 每个变体映射到本模块或 M8 既有快捷件;期望角色见 [`catalog_role`]。
-#[must_use]
-pub fn catalog(kind: PrimitiveKind) -> View {
-    match kind {
-        PrimitiveKind::AppScaffold => AppScaffold::new("脚手架", "标题").into(),
-        PrimitiveKind::SplitNavigation => SplitNavigation::new("分栏导航").into(),
-        PrimitiveKind::DestinationSet => {
-            DestinationSet::new("目的地", ["首页", "发现", "我的"]).into()
-        }
-        PrimitiveKind::CommandSurface => CommandSurface::new("命令面板").into(),
-        PrimitiveKind::ModalPresentation => ModalPresentation::new("对话框", "确认").into(),
-        PrimitiveKind::AnchoredOverlay => AnchoredOverlay::new("锚定浮层").into(),
-        PrimitiveKind::TransientFeedback => TransientFeedback::new("提示", "已保存").into(),
-        PrimitiveKind::ActionTrigger => Button::new("动作").into(),
-        PrimitiveKind::ActionBar => ActionBar::new("动作条").into(),
-        PrimitiveKind::SplitAction => SplitAction::new("分割动作", "主要", "更多").into(),
-        PrimitiveKind::SelectionControl(_) => Checkbox::new("选项").into(),
-        PrimitiveKind::SegmentedSelection => {
-            SegmentedSelection::new("分段", ["日", "周", "月"]).into()
-        }
-        PrimitiveKind::TextField => Input::new("文本", "").into(),
-        PrimitiveKind::RichEditor => RichEditor::new("富文本", "").into(),
-        PrimitiveKind::CollectionView => CollectionView::new("列表", 100, |index| {
-            Text::new(format!("行 {index}")).into()
-        })
-        .into(),
-        PrimitiveKind::Surface(role) => Element::new(Role::Generic, "表面").surface(role).into(),
-    }
-}
-
-/// 目录项的期望 AX 角色(与 M1 详设的角色映射一致)。
-#[must_use]
-pub fn catalog_role(kind: PrimitiveKind) -> Role {
-    match kind {
-        PrimitiveKind::ActionTrigger => Role::Button,
-        PrimitiveKind::TextField | PrimitiveKind::RichEditor => Role::TextInput,
-        PrimitiveKind::SelectionControl(_) => Role::Checkbox,
-        PrimitiveKind::ModalPresentation => Role::Dialog,
-        PrimitiveKind::DestinationSet | PrimitiveKind::CommandSurface => Role::Navigation,
-        PrimitiveKind::CollectionView => Role::List,
-        _ => Role::Generic,
-    }
-}
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1068,8 +349,7 @@ mod tests {
     use super::*;
     use crate::mount::{mount, update};
     use forma_kernel::NodeId;
-    use forma_layout::Size;
-    use forma_runtime::FrameEngine;
+    use forma_runtime::{FrameEngine, Size};
 
     fn engine() -> FrameEngine {
         FrameEngine::new(Size {
@@ -1099,31 +379,6 @@ mod tests {
         .height(320.0)
         .row_height(40.0)
         .scroll_offset(offset)
-    }
-
-    #[test]
-    fn catalog_covers_every_primitive_kind() {
-        for kind in PrimitiveKind::ALL {
-            let view = catalog(kind);
-            // 直配快捷件落在专属 View 变体(Button/Input/Checkbox),
-            // 其余展开为容器元素——两种形态都算「可实例化」。
-            match (&view, kind) {
-                (View::Button(button), PrimitiveKind::ActionTrigger) => {
-                    assert!(!button.label.is_empty());
-                }
-                (View::Input(input), PrimitiveKind::TextField) => {
-                    assert!(!input.name.is_empty());
-                }
-                (View::Checkbox(checkbox), PrimitiveKind::SelectionControl(_)) => {
-                    assert!(!checkbox.label.is_empty());
-                }
-                (View::Element(element), _) => {
-                    assert_eq!(element.role, catalog_role(kind));
-                    assert!(!element.name.is_empty());
-                }
-                _ => panic!("目录项形态与预期不符: {kind:?}"),
-            }
-        }
     }
 
     #[test]
@@ -1266,7 +521,7 @@ mod tests {
         update(&mut engine, &mut mounted, &make(20.0)).unwrap();
         check(
             &mut engine,
-            &mounted,
+            &mut mounted,
             20.0,
             0,
             8,
@@ -1278,29 +533,13 @@ mod tests {
         update(&mut engine, &mut mounted, &make(396_000.0)).unwrap();
         check(
             &mut engine,
-            &mounted,
+            &mut mounted,
             396_000.0,
             9900,
             9907,
             &mut seen_spacer_ids,
             &mut seen_row_ids,
         );
-    }
-
-    #[test]
-    fn segmented_selection_marks_exactly_one_segment() {
-        let element = SegmentedSelection::new("分段", ["日", "周", "月"])
-            .selected(1)
-            .to_element();
-        let View::Element(first) = &element.children[0] else {
-            panic!("首段应为 Radio 元素");
-        };
-        let View::Element(second) = &element.children[1] else {
-            panic!("第二段应为 Radio 元素");
-        };
-        assert_eq!(first.role, Role::Radio);
-        assert_eq!(first.states, AxStates::default());
-        assert_eq!(second.states, AxStates::SELECTED);
     }
 
     #[test]
@@ -1316,45 +555,5 @@ mod tests {
             track.control_kind,
             Some(ControlKind::Switch { checked: true })
         ));
-    }
-
-    #[test]
-    fn modal_and_overlay_declare_surface_roles() {
-        let modal = ModalPresentation::new("对话框", "确认").to_element();
-        assert_eq!(modal.role, Role::Dialog);
-        assert_eq!(modal.surface, Some(SurfaceRole::Elevated));
-        let overlay = AnchoredOverlay::new("锚定浮层").to_element();
-        assert_eq!(overlay.surface, Some(SurfaceRole::Transient));
-    }
-
-    #[test]
-    fn destination_set_truncates_beyond_eight_tabs() {
-        let element = DestinationSet::new(
-            "目的地",
-            [
-                "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
-            ],
-        )
-        .selected(7)
-        .to_element();
-        assert_eq!(element.children.len(), DestinationSet::MAX_ITEMS);
-        let View::Element(last) = &element.children[7] else {
-            panic!("末位应为第 8 个 Tab");
-        };
-        assert_eq!(last.states, AxStates::SELECTED);
-    }
-
-    #[test]
-    fn split_action_pairs_primary_and_menu_buttons() {
-        let element = SplitAction::new("分享", "发送", "更多").to_element();
-        assert_eq!(element.children.len(), 2);
-        let View::Button(primary) = &element.children[0] else {
-            panic!("首子项应为主动作按钮");
-        };
-        assert_eq!(primary.label, "发送");
-        let View::Button(menu) = &element.children[1] else {
-            panic!("次子项应为下拉按钮");
-        };
-        assert!(menu.label.starts_with(SplitAction::MENU_MARK));
     }
 }

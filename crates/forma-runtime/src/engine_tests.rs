@@ -4843,7 +4843,7 @@ fn node_table_rejects_stale_generation_and_unmount_clears_all() {
             offset: (0.0, 2.0),
         }),
     );
-    engine.set_custom_paint_v2(child, Some(CustomPaint::Static(vec![])));
+    engine.set_custom_paint(child, Some(CustomPaint::Static(vec![])));
     static STATE_KEY: NodeStateKey<u64> = NodeStateKey::new("test.state");
     *engine
         .state_store_mut()
@@ -4920,9 +4920,9 @@ fn custom_paint_dynamic_receives_resolved_rect_and_tokens() {
     };
     engine.set_style(child, style).unwrap();
     engine.insert_child(root, child, InsertPos::Append).unwrap();
-    engine.set_custom_paint_v2(
+    engine.set_custom_paint(
         child,
-        Some(CustomPaint::Dynamic(Arc::new(|rect, tokens| {
+        Some(CustomPaint::Dynamic(Arc::new(|rect, _theme, tokens| {
             vec![SceneItem::Rect {
                 rect,
                 rgba: tokens.get(ColorRole::Accent),
@@ -5413,10 +5413,10 @@ fn tick_panic_releases_frame_and_write_guards() {
     engine.set_style(root, fixed_style(100.0, 40.0)).unwrap();
     let panic_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let flag = std::sync::Arc::clone(&panic_once);
-    engine.set_custom_paint_v2(
+    engine.set_custom_paint(
         root,
         Some(crate::CustomPaint::Dynamic(std::sync::Arc::new(
-            move |_rect, _tokens| {
+            move |_rect, _theme, _tokens| {
                 if flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     panic!("simulated dynamic paint panic");
                 }
@@ -5983,4 +5983,112 @@ fn geometry_index_applies_motion_scale_around_node_center() {
     assert!((settled.height - base.height).abs() < 0.01);
     assert!((settled_gc.width - base_gc.width).abs() < 0.01);
     assert!((settled_gc.height - base_gc.height).abs() < 0.01);
+}
+
+#[test]
+fn set_theme_updates_tokens_focus_ring_physics_and_custom_paint_theme() {
+    use forma_design::{Platform, Theme};
+    use forma_kernel::{ColorScheme, ContrastMode};
+    use std::sync::{Arc, Mutex};
+
+    let mut engine = FrameEngine::new(Size {
+        width: 240.0,
+        height: 120.0,
+    });
+    assert_eq!(engine.theme().id, "default");
+    assert!(
+        engine.resolved_tokens().is_none(),
+        "unconfigured FrameEngine keeps resolved_tokens = None for pixel parity"
+    );
+
+    let custom_theme = Arc::new(
+        Theme::for_platform(Platform::Windows, ColorScheme::Dark, ContrastMode::Standard)
+            .with_id("custom-win-dark")
+            .with_accent([255, 64, 128, 255]),
+    );
+    let expected_tokens = custom_theme.resolved_tokens();
+    let mut expected_focus = custom_theme.focus_ring_spec();
+    expected_focus.color = expected_tokens.get(ColorRole::FocusRing);
+    let expected_physics = custom_theme.tokens.physics;
+
+    engine.set_theme(Arc::clone(&custom_theme));
+    assert!(Arc::ptr_eq(engine.theme(), &custom_theme));
+    assert_eq!(engine.resolved_tokens(), Some(expected_tokens));
+    assert_eq!(engine.focus_ring_spec(), expected_focus);
+    assert_eq!(engine.focus_ring_color(), expected_focus.color);
+    assert_eq!(engine.motion_physics, expected_physics);
+
+    let seen_id = Arc::new(Mutex::new(String::new()));
+    let seen_id_cb = Arc::clone(&seen_id);
+    let root = engine.create_node();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(40.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine.set_custom_paint(
+        root,
+        Some(CustomPaint::Dynamic(Arc::new(
+            move |rect, theme, tokens| {
+                *seen_id_cb.lock().unwrap() = theme.id.clone();
+                vec![SceneItem::Rect {
+                    rect,
+                    rgba: tokens.get(ColorRole::Accent),
+                    clip: None,
+                }]
+            },
+        ))),
+    );
+    let graph = ReactiveGraph::new();
+    engine.tick(&graph, root).unwrap();
+    assert_eq!(*seen_id.lock().unwrap(), "custom-win-dark");
+    let frame = engine.record_scene(root).unwrap();
+    assert!(frame.items.iter().any(|item| matches!(
+        item,
+        SceneItem::Rect { rgba, .. } if *rgba == [255, 64, 128, 255]
+    )));
+
+    // Ensure resolved-token focus ring color wins over raw translucent theme.focus_style.color.
+    let mut hc = Theme::for_platform(Platform::Windows, ColorScheme::Dark, ContrastMode::High);
+    hc.focus_style.color = [1, 2, 3, 128];
+    let hc = Arc::new(hc);
+    let hc_expected = hc.resolved_tokens().get(ColorRole::FocusRing);
+    engine.set_theme(hc);
+    assert_eq!(engine.focus_ring_spec().color, hc_expected);
+    assert_eq!(engine.focus_ring_color(), hc_expected);
+}
+
+#[test]
+fn check_write_guard_tracks_frame_scheduler_phase() {
+    let mut engine = FrameEngine::new(Size {
+        width: 100.0,
+        height: 100.0,
+    });
+    assert_eq!(engine.check_write_guard(), Ok(()));
+    engine.begin_frame_guard().unwrap();
+    assert_eq!(engine.check_write_guard(), Ok(()));
+    engine
+        .advance_phase_guard(FramePhase::ReactiveFlush)
+        .unwrap();
+    assert_eq!(engine.check_write_guard(), Ok(()));
+    engine
+        .advance_phase_guard(FramePhase::TreeAdaptiveResolve)
+        .unwrap();
+    assert_eq!(engine.check_write_guard(), Ok(()));
+    engine
+        .advance_phase_guard(FramePhase::LayoutTextCoPass)
+        .unwrap();
+    assert_eq!(
+        engine.check_write_guard(),
+        Err(FormaError::GuardViolation(FramePhase::LayoutTextCoPass))
+    );
+    engine.end_frame_guard();
+    assert_eq!(engine.check_write_guard(), Ok(()));
 }

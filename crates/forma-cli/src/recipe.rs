@@ -200,9 +200,7 @@ const KNOWN_TIER2_WIDGETS: &[&str] = &[
     "Checkbox",
     "Chip",
     "CodeBlock",
-    "ColorPicker",
     "Combobox",
-    "ContextMenu",
     "DataTable",
     "DatePicker",
     "Divider",
@@ -1849,6 +1847,8 @@ mod tests {
             "auth-form",
             "master-detail",
             "dashboard-kpi",
+            "charts",
+            "markdown",
         ]
         .into_iter()
         .collect();
@@ -1860,7 +1860,7 @@ mod tests {
                     .expect("each index entry must have string id")
             })
             .collect();
-        assert_eq!(entries.len(), 6, "expected exactly 6 starter recipes");
+        assert_eq!(entries.len(), 8, "expected exactly 8 starter recipes");
         assert_eq!(actual_ids, expected_ids);
 
         let cargo_original = "[package]\nname = \"sample-app\"\nversion = \"0.1.0\"\n";

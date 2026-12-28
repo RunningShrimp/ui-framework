@@ -13,16 +13,13 @@ pub mod types;
 
 pub use error::FormaFfiError;
 pub use layout::{ForeignTextMeasurer, FormaLayoutEngine};
-pub use session::{FfiActionHandler, FfiActionListener, FormaSession};
+pub use session::{FfiActionHandler, FormaSession};
 pub use types::{
-    FfiActionIntent, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiClipShape, FfiColor, FfiColorRole,
-    FfiColorSpec, FfiCursorKind, FfiDisplay, FfiDragPhase, FfiEdgeInsets, FfiFlexDirection,
-    FfiFlexWrap, FfiFrameReport, FfiGestureAxis, FfiJustify, FfiKey, FfiLayoutBox, FfiLayoutStyle,
-    FfiLiveRegion, FfiModifierOp, FfiNodeLayout, FfiOverflow, FfiOverlayKind, FfiPixelBuffer,
-    FfiPlatform, FfiPoint, FfiPointerPhase, FfiRadiusSpec, FfiRect, FfiResolvedTokens,
-    FfiResolvedTokensV2, FfiRiskTier, FfiScrollAxis, FfiSize, FfiSizeSpec, FfiSurfaceRole,
-    FfiThemeMode, FfiTreeDiffReport, FfiViewNode, FfiViewNodeKind, FfiViewNodeKindV2,
-    FfiViewNodeV2, FfiVisualState,
+    FfiActionIntent, FfiAlign, FfiAxRole, FfiCallbackEvent, FfiColor, FfiColorRole, FfiDisplay,
+    FfiDragPhase, FfiEdgeInsets, FfiFlexDirection, FfiFlexWrap, FfiFrameReport, FfiJustify, FfiKey,
+    FfiLayoutBox, FfiLayoutStyle, FfiModifiers, FfiNodeLayout, FfiOverflow, FfiOverlayKind,
+    FfiPixelBuffer, FfiPlatform, FfiPoint, FfiPointerPhase, FfiRect, FfiResolvedTokens,
+    FfiRiskTier, FfiSize, FfiSurfaceRole, FfiThemeMode,
 };
 
 uniffi::setup_scaffolding!();

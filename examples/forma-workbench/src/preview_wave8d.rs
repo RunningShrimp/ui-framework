@@ -5,12 +5,15 @@ use forma_design::SafeAreaInsets;
 use forma_kernel::ColorRole;
 use forma_rust_dsl::Align;
 use forma_rust_dsl::prelude::{
-    Avatar, Badge, BadgeTone, BarChart, BottomNavItem, BottomNavigationBar, Card, Carousel,
-    DonutChart, DonutSegment, Element, FloatingActionButton, Gauge, LevelMeter, LineChart,
-    LineSeries, ListTile, LogEntry, LogLevel, LogViewer, NavigationHeader, PullToRefresh,
-    RealtimeSparkline, SeekBar, Sparkline, SwipeActionRow, Text, View, WaveformView,
+    Avatar, Badge, BadgeTone, BottomNavItem, BottomNavigationBar, Card, Carousel, Element,
+    FloatingActionButton, ListTile, LogEntry, LogLevel, LogViewer, NavigationHeader, PullToRefresh,
+    SeekBar, SwipeActionRow, Text, View,
 };
 
+use crate::kits::charts::{
+    BarChart, DonutChart, DonutSegment, Gauge, LevelMeter, LineChart, LineSeries,
+    RealtimeSparkline, Sparkline, WaveformView,
+};
 use crate::kits::{
     AlarmBanner, CallControlBar, ParticipantGrid, PipelineGraph, SocialFeedCard, SubtitleOverlay,
     TopologyNode, TransportControls, VideoTile, VolumeControl,

@@ -316,7 +316,7 @@ impl FrameEngine {
         Ok(self.feed_targeted_pointer_event(pointer_id, event_type, gesture_target, at, now_ns))
     }
 
-    /// 定向喂入单指针事件到统一手势竞技场(供 `UiCommandExecutorV2::DragOp` 复用)。
+    /// 定向喂入单指针事件到统一手势竞技场(供 `UiCommandExecutor::DragOp` 复用)。
     pub(crate) fn feed_targeted_pointer_event(
         &mut self,
         pointer_id: u32,
@@ -342,7 +342,7 @@ impl FrameEngine {
         outcomes
     }
 
-    /// 取消指定指针跟踪(供 `UiCommandExecutorV2::DragOp::Cancel` 复用)。
+    /// 取消指定指针跟踪(供 `UiCommandExecutor::DragOp::Cancel` 复用)。
     pub(crate) fn cancel_pointer_event(&mut self, pointer_id: u32) {
         self.input.arena.cancel_pointer(pointer_id);
     }

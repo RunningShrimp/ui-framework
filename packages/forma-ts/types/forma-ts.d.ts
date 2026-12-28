@@ -110,12 +110,21 @@ export interface SignalSnapshot {
 export function signal<T>(initial: T, options?: string | SignalOptions): Signal<T>;
 export function memo<T>(fn: () => T): Memo<T>;
 export function computed<T>(fn: () => T): Computed<T>;
-export function effect(fn: () => void): void;
+export function effect(fn: () => void | (() => void)): void;
 export function createRoot<T>(fn: (dispose: () => void) => T): T;
 export function dispatchEvents(): number;
 export function dispatchActions(): number;
+export function attachWebHost(wasmHost: WebFuicHost): FormaHost;
 export function snapshotSignals(): SignalSnapshot;
 export function restoreSignals(snapshot: SignalSnapshot): number;
+
+/** `wasm-bindgen` 暴露的 `FuicWebHost` 绑定接口(`submit_fuic` / `drain_events` / `tick_fuic_web_host`)。 */
+export interface WebFuicHost {
+  submit_fuic(bytes: Uint8Array): number;
+  drain_events?(): Uint8Array | ArrayBuffer;
+  tick_fuic_web_host?(): number | void;
+  check_write_guard?(): number | void;
+}
 
 /** 宽松名称联合(同时接受 PascalCase / snake_case / camelCase 字符串或原始数值鉴别值)。 */
 export type EnumInput<T extends string> = T | Lowercase<T> | Uncapitalize<T> | string | number;
@@ -444,6 +453,8 @@ declare global {
     dispatchEvents(): number;
     /** `dispatchEvents` 别名。 */
     dispatchActions(): number;
+    /** 校验当前帧相位写守卫(P3–P7 拒绝写入并写入 `lastError()`)。 */
+    checkWriteGuard?(): number;
     tick(): number;
     lastError(): string;
     requestApproval(name: string): number;

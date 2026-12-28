@@ -7,7 +7,7 @@ use forma_kernel::{
 use forma_runtime::FrameEngine;
 use forma_rust_dsl::prelude::{
     Accordion, AgentActionTool, Badge, BadgeTone, Button, Card, Chip, CodeView, Element, Input,
-    Mounted, SyntaxLang, Text, View,
+    Mounted, Text, View,
 };
 use forma_rust_dsl::{Align, Direction, Justify};
 
@@ -284,10 +284,10 @@ impl ToolCallCard {
                     .push(Text::new(&self.tool_name).color_role(ColorRole::Text))
                     .push(badges),
             )
-            .push(
-                CodeView::new(format!("{} args", self.tool_name), &self.args_snippet)
-                    .language(SyntaxLang::Json),
-            )
+            .push(CodeView::new(
+                format!("{} args", self.tool_name),
+                &self.args_snippet,
+            ))
             .to_element()
     }
 }
@@ -395,7 +395,7 @@ impl HitlApprovalCard {
         ledger.confirm(self.request_id, source)
     }
 
-    /// Expand into an approval card carrying a `View::Button` with `ActionIntent::Destructive`
+    /// Expand into an approval card carrying a `Button` with `ActionIntent::Destructive`
     /// and `AgentActionTool` metadata intact for `mount`.
     #[must_use]
     pub fn to_element(&self) -> Element {
@@ -422,7 +422,7 @@ impl HitlApprovalCard {
             )
             .push(Text::caption(&self.description).color_role(ColorRole::TextMuted));
         if let Some(ref diff) = self.diff_preview {
-            card = card.push(CodeView::new("Approval Diff", diff).language(SyntaxLang::Rust));
+            card = card.push(CodeView::new("Approval Diff", diff));
         }
         if self.approved {
             card = card.push(Badge::new("Approved & Redeemed").tone(BadgeTone::Success));

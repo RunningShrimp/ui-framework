@@ -1,57 +1,11 @@
-//! 文本、代码与 Markdown 视图控件(合并 `markdown`, ADR-021 Wave 8C / `SPEC-V2-03-AC9`):
-//! `SyntaxLang`、`CodeView`、`InlineEditableText`、
-//! `ParsedInline`、`MarkdownBlock`、`MarkdownView`、`parse_inline_markdown`、`parse_markdown_blocks`。
+//! 文本与代码视图控件(`SPEC-V2-03-AC9`):
+//! `CodeView` 与 `InlineEditableText`。
+//!
+//! 语法高亮与 Markdown 解析已分别外提至 `packages/forma-syntax` 与 `recipes/markdown`。
 
 use forma_kernel::{ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Input, RichSpan, Text};
-use crate::widgets::display::BadgeTone;
-
-/// 轻量零外依语法高亮语言预设。
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub enum SyntaxLang {
-    /// 纯文本(无着色)。
-    #[default]
-    Plain,
-    /// Rust 语法关键词/注释/字符串着色。
-    Rust,
-    /// TypeScript/JavaScript 语法着色。
-    TypeScript,
-    /// Python 语法着色。
-    Python,
-    /// C / C++ 语法着色。
-    Cpp,
-    /// Go 语法着色。
-    Go,
-    /// JSON 键值/字符串/布尔/数字着色。
-    Json,
-    /// TOML 配置节/键/值着色。
-    Toml,
-}
-
-impl SyntaxLang {
-    /// 由围栏代码块语言标识解析枚举。
-    #[must_use]
-    pub fn from_fence(tag: &str) -> Self {
-        match tag.trim().to_ascii_lowercase().as_str() {
-            "rs" | "rust" => Self::Rust,
-            "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "typescript" | "javascript" => {
-                Self::TypeScript
-            }
-            "py" | "pyi" | "python" => Self::Python,
-            "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "c++" => Self::Cpp,
-            "go" | "golang" => Self::Go,
-            "json" | "jsonc" => Self::Json,
-            "toml" => Self::Toml,
-            _ => Self::Plain,
-        }
-    }
-    /// 由文件扩展名(可带或不带前导 `.`)解析枚举。
-    #[must_use]
-    pub fn from_extension(ext: &str) -> Self {
-        Self::from_fence(ext.trim().trim_start_matches('.'))
-    }
-}
 
 fn diagnostic_priority(role: ColorRole) -> u8 {
     match role {
@@ -62,10 +16,10 @@ fn diagnostic_priority(role: ColorRole) -> u8 {
     }
 }
 
-/// 等宽代码/令牌视图(`CodeView`: 虚拟化窗口、行号槽、语义色回退与可选外部预高亮 `RichSpan`)。
+/// 等宽代码/令牌视图(`CodeView`: 虚拟化窗口、行号槽、诊断标记与外部预高亮 `RichSpan`)。
 ///
-/// 与词法高亮器完全解耦: 默认按 [`Self::line_color_role`] 使用语义 `ColorRole` 着色;
-/// 若宿主启用可选的 `forma-syntax`,可将预计算 span 经 [`Self::highlighted_lines`] 传入。
+/// 与词法高亮器完全解耦: 默认以 [`ColorRole::Text`] 渲染;
+/// 宿主通过 `packages/forma-syntax` 生成的 span 经 [`Self::highlighted_lines`] 传入。
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeView {
     /// 无障碍名。
@@ -74,8 +28,6 @@ pub struct CodeView {
     pub code: String,
     /// 是否显示右对齐行号槽。
     pub line_numbers: bool,
-    /// 语法高亮语言(用于零外依行级语义着色回退)。
-    pub language: SyntaxLang,
     /// 虚拟化起始行(0-indexed)。
     pub scroll_line: usize,
     /// 虚拟化可见行数(`None` = 全量渲染)。
@@ -92,7 +44,7 @@ pub struct CodeView {
     pub active_line_bg: Option<[u8; 4]>,
     /// 可选行号前景色覆盖(`None` 时使用 `ColorRole::TextMuted`)。
     pub gutter_color: Option<[u8; 4]>,
-    /// 可选默认代码前景色覆盖(`None` 时按 `ColorRole` 渲染)。
+    /// 可选默认代码前景色覆盖(`None` 时使用 `ColorRole::Text`)。
     pub text_color: Option<[u8; 4]>,
 }
 
@@ -104,7 +56,6 @@ impl CodeView {
             name: name.into(),
             code: code.into(),
             line_numbers: false,
-            language: SyntaxLang::Plain,
             scroll_line: 0,
             viewport_lines: None,
             active_line: None,
@@ -120,12 +71,6 @@ impl CodeView {
     #[must_use]
     pub fn line_numbers(mut self, enabled: bool) -> Self {
         self.line_numbers = enabled;
-        self
-    }
-    /// 设置轻量语法高亮语言。
-    #[must_use]
-    pub fn language(mut self, lang: SyntaxLang) -> Self {
-        self.language = lang;
         self
     }
     /// 设置虚拟化滚动起始行(0-indexed)。
@@ -183,87 +128,7 @@ impl CodeView {
         self
     }
 
-    /// 返回某行在当前语言下对应的语义颜色角色(向后兼容查询)。
-    #[must_use]
-    pub fn line_color_role(&self, line: &str) -> ColorRole {
-        let t = line.trim_start();
-        let has_kw = |kws: &[&str]| kws.iter().any(|k| t.starts_with(k));
-        match self.language {
-            SyntaxLang::Plain => ColorRole::Text,
-            SyntaxLang::Rust => {
-                if t.starts_with("//") {
-                    ColorRole::TextMuted
-                } else if t.starts_with("#[") || t.starts_with("#!") {
-                    ColorRole::Warning
-                } else if has_kw(&[
-                    "fn ", "pub ", "let ", "struct ", "enum ", "impl ", "use ", "match ",
-                    "return ", "const ", "mod ", "if ", "else", "for ", "while ",
-                ]) {
-                    ColorRole::Accent
-                } else if t.contains('"') {
-                    ColorRole::Success
-                } else {
-                    ColorRole::Text
-                }
-            }
-            SyntaxLang::TypeScript | SyntaxLang::Cpp | SyntaxLang::Go => {
-                if t.starts_with("//") || t.starts_with("/*") {
-                    ColorRole::TextMuted
-                } else if has_kw(&[
-                    "export ",
-                    "import ",
-                    "const ",
-                    "let ",
-                    "function ",
-                    "func ",
-                    "interface ",
-                    "type ",
-                    "return ",
-                    "class ",
-                    "struct ",
-                    "if ",
-                ]) {
-                    ColorRole::Accent
-                } else if t.contains('"') || t.contains('\'') || t.contains('`') {
-                    ColorRole::Success
-                } else {
-                    ColorRole::Text
-                }
-            }
-            SyntaxLang::Python | SyntaxLang::Toml => {
-                if t.starts_with('#') {
-                    ColorRole::TextMuted
-                } else if t.starts_with('[') || t.starts_with('@') {
-                    ColorRole::Warning
-                } else if has_kw(&[
-                    "def ", "class ", "import ", "from ", "return ", "if ", "for ", "while ",
-                ]) {
-                    ColorRole::Accent
-                } else if t.contains('"') || t.contains('\'') {
-                    ColorRole::Success
-                } else {
-                    ColorRole::Text
-                }
-            }
-            SyntaxLang::Json => {
-                if t.contains(':') && t.starts_with('"') {
-                    ColorRole::Accent
-                } else if t.starts_with('"') {
-                    ColorRole::Success
-                } else if t.starts_with("true")
-                    || t.starts_with("false")
-                    || t.starts_with("null")
-                    || t.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    ColorRole::Warning
-                } else {
-                    ColorRole::Text
-                }
-            }
-        }
-    }
-
-    /// 展开为每可见行 1 个语义着色或预高亮富文本节点的虚拟化代码容器。
+    /// 展开为每可见行 1 个语义或预高亮富文本节点的虚拟化代码容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
         let all_lines: Vec<&str> = self.code.lines().collect();
@@ -285,20 +150,14 @@ impl CodeView {
         };
         for (idx, line_text) in all_lines.iter().copied().enumerate().take(end).skip(start) {
             let mut code_node = Text::caption(line_text);
-            if let Some(spans) = self.highlighted_lines.get(idx) {
-                code_node = match self.text_color {
-                    Some(fg) => code_node.color(fg),
-                    None => code_node.color_role(ColorRole::Text),
-                };
-                if !spans.is_empty() {
-                    code_node = code_node.spans(spans.clone());
-                }
-            } else {
-                // 未提供外部预高亮 span 时回退到零外依行级语义颜色。
-                code_node = match self.text_color {
-                    Some(fg) => code_node.color(fg),
-                    None => code_node.color_role(self.line_color_role(line_text)),
-                };
+            code_node = match self.text_color {
+                Some(fg) => code_node.color(fg),
+                None => code_node.color_role(ColorRole::Text),
+            };
+            if let Some(spans) = self.highlighted_lines.get(idx)
+                && !spans.is_empty()
+            {
+                code_node = code_node.spans(spans.clone());
             }
             let is_active = self.active_line == Some(idx);
             if self.line_numbers || is_active {
@@ -435,328 +294,7 @@ impl InlineEditableText {
     }
 }
 
-/// 解析后的行内 Markdown 结果(纯文本 + UTF-8 精确偏移 `RichSpan` + 超链接表)。
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedInline {
-    /// 剥离行内标记后的纯文本。
-    pub plain: String,
-    /// 行内样式 span 列表(字节偏移对齐 `plain`)。
-    pub spans: Vec<RichSpan>,
-    /// 提取出的 `(label, url)` 超链接列表。
-    pub links: Vec<(String, String)>,
-}
-
-/// 解析行内 Markdown(`**bold**`、`*italic*`、`` `code` ``、`[label](url)`)。
-/// 未闭合分隔符按字面量保留,严禁在多字节 UTF-8 边界上越界切片。
-#[must_use]
-pub fn parse_inline_markdown(source: &str, base_size: f32) -> ParsedInline {
-    let (mut plain, mut spans, mut links, mut pos) = (
-        String::with_capacity(source.len()),
-        Vec::new(),
-        Vec::new(),
-        0_usize,
-    );
-    while pos < source.len() {
-        let rest = &source[pos..];
-        let mut push_span = |content: &str,
-                             weight: u16,
-                             color: Option<[u8; 4]>,
-                             italic: bool,
-                             underline: bool,
-                             background: Option<[u8; 4]>| {
-            let start = plain.len() as u32;
-            plain.push_str(content);
-            spans.push(RichSpan {
-                start,
-                end: plain.len() as u32,
-                weight,
-                size: base_size,
-                color,
-                italic,
-                underline,
-                background,
-            });
-        };
-        if let Some(a) = rest.strip_prefix("**")
-            && let Some(e) = a.find("**")
-            && e > 0
-        {
-            push_span(&a[..e], 700, None, false, false, None);
-            pos += e + 4;
-        } else if let Some(a) = rest.strip_prefix('*')
-            && !a.starts_with('*')
-            && let Some(e) = a.find('*')
-            && e > 0
-        {
-            push_span(&a[..e], 400, None, true, false, None);
-            pos += e + 2;
-        } else if let Some(a) = rest.strip_prefix('`')
-            && let Some(e) = a.find('`')
-            && e > 0
-        {
-            push_span(&a[..e], 500, None, false, false, Some([229, 231, 235, 255]));
-            pos += e + 2;
-        } else if let Some(a) = rest.strip_prefix('[')
-            && let Some(m) = a.find("](")
-            && m > 0
-            && let Some(c) = a[m + 2..].find(')')
-        {
-            let (label, url) = (&a[..m], &a[m + 2..m + 2 + c]);
-            push_span(label, 400, Some([29, 78, 216, 255]), false, true, None);
-            links.push((label.to_owned(), url.to_owned()));
-            pos += m + c + 4;
-        } else if let Some(ch) = rest.chars().next() {
-            plain.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    ParsedInline {
-        plain,
-        spans,
-        links,
-    }
-}
-
-fn inline_text(source: &str, base_size: f32, caption: bool, color_role: ColorRole) -> Text {
-    let parsed = parse_inline_markdown(source, base_size);
-    let node = if caption {
-        Text::caption(parsed.plain)
-    } else {
-        Text::new(parsed.plain)
-    }
-    .color_role(color_role);
-    if parsed.spans.is_empty() {
-        node
-    } else {
-        node.spans(parsed.spans)
-    }
-}
-
-/// 解析后的 Markdown 块级节点。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MarkdownBlock {
-    /// 标题(`#`/`##`/`###`,级别 `1..=3`)。
-    Heading {
-        /// 标题级别。
-        level: u8,
-        /// 标题文本。
-        text: String,
-    },
-    /// 无序列表项。
-    ListItem(String),
-    /// 引用块。
-    Blockquote(String),
-    /// GitHub 风格提示横幅(`[!NOTE]`/`[!WARNING]`/`[!IMPORTANT]`)。
-    Callout {
-        /// 提示类型标签。
-        kind: String,
-        /// 语义色调。
-        tone: BadgeTone,
-        /// 正文内容。
-        body: String,
-    },
-    /// 围栏代码块。
-    CodeBlock {
-        /// 语法高亮语言。
-        language: SyntaxLang,
-        /// 代码内容。
-        code: String,
-    },
-    /// 普通段落。
-    Paragraph(String),
-}
-
-/// 轻量零外依 Markdown 块解析器。
-#[must_use]
-pub fn parse_markdown_blocks(source: &str) -> Vec<MarkdownBlock> {
-    let mut blocks = Vec::new();
-    let mut lines = source.lines().peekable();
-    while let Some(line) = lines.next() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("```") {
-            let mut code_lines = Vec::new();
-            for next in lines.by_ref() {
-                if next.trim_start().starts_with("```") {
-                    break;
-                }
-                code_lines.push(next);
-            }
-            blocks.push(MarkdownBlock::CodeBlock {
-                language: SyntaxLang::from_fence(rest),
-                code: code_lines.join("\n"),
-            });
-        } else if let Some(h) = t.strip_prefix("### ") {
-            blocks.push(MarkdownBlock::Heading {
-                level: 3,
-                text: h.to_owned(),
-            });
-        } else if let Some(h) = t.strip_prefix("## ") {
-            blocks.push(MarkdownBlock::Heading {
-                level: 2,
-                text: h.to_owned(),
-            });
-        } else if let Some(h) = t.strip_prefix("# ") {
-            blocks.push(MarkdownBlock::Heading {
-                level: 1,
-                text: h.to_owned(),
-            });
-        } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-            blocks.push(MarkdownBlock::ListItem(item.to_owned()));
-        } else if let Some(q) = t.strip_prefix('>').map(str::trim) {
-            let marker = match q {
-                "[!NOTE]" => Some(("NOTE", BadgeTone::Info)),
-                "[!WARNING]" => Some(("WARNING", BadgeTone::Warning)),
-                "[!IMPORTANT]" => Some(("IMPORTANT", BadgeTone::Accent)),
-                _ => None,
-            };
-            if let Some((kind, tone)) = marker {
-                let mut body = Vec::new();
-                while let Some(nq) = lines.peek().and_then(|p| p.trim().strip_prefix('>')) {
-                    body.push(nq.trim().to_owned());
-                    lines.next();
-                }
-                blocks.push(MarkdownBlock::Callout {
-                    kind: kind.to_owned(),
-                    tone,
-                    body: body.join(" "),
-                });
-            } else {
-                blocks.push(MarkdownBlock::Blockquote(q.to_owned()));
-            }
-        } else {
-            blocks.push(MarkdownBlock::Paragraph(t.to_owned()));
-        }
-    }
-    blocks
-}
-
-/// Markdown 语义文档渲染组件(`MarkdownView`: 支持标题/列表/引用/Callout/围栏代码块)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MarkdownView {
-    /// 无障碍名。
-    pub name: String,
-    /// Markdown 原文。
-    pub source: String,
-    /// 代码块是否显示行号。
-    pub code_line_numbers: bool,
-}
-
-impl MarkdownView {
-    /// 新建 Markdown 视图。
-    #[must_use]
-    pub fn new(name: impl Into<String>, source: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            source: source.into(),
-            code_line_numbers: true,
-        }
-    }
-    /// 设置围栏代码块是否显示行号。
-    #[must_use]
-    pub fn code_line_numbers(mut self, enabled: bool) -> Self {
-        self.code_line_numbers = enabled;
-        self
-    }
-    /// 展开为语义化 `Element` 纵排文档树(零硬编码反馈 RGB)。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let mut root = Element::new(Role::Generic, self.name.clone())
-            .direction(Direction::Column)
-            .with_gap(8.0);
-        let mut list_buf: Vec<String> = Vec::new();
-        let flush = |root: &mut Element, items: &mut Vec<String>| {
-            if items.is_empty() {
-                return;
-            }
-            let list = items.drain(..).fold(
-                Element::new(Role::List, "Markdown List")
-                    .direction(Direction::Column)
-                    .with_gap(3.0)
-                    .padding_xy(8.0, 2.0),
-                |l, item| {
-                    l.push(Element::new(Role::ListItem, item.clone()).push(inline_text(
-                        &format!("- {item}"),
-                        14.0,
-                        false,
-                        ColorRole::Text,
-                    )))
-                },
-            );
-            *root = root.clone().push(list);
-        };
-        for block in parse_markdown_blocks(&self.source) {
-            if !matches!(block, MarkdownBlock::ListItem(_)) {
-                flush(&mut root, &mut list_buf);
-            }
-            match block {
-                MarkdownBlock::Heading { level, text } => {
-                    let tn = if level <= 1 {
-                        Text::title(text.clone())
-                    } else {
-                        Text::new(text.clone())
-                    };
-                    root = root.push(
-                        Element::new(Role::Heading, text).push(tn.color_role(ColorRole::Text)),
-                    );
-                }
-                MarkdownBlock::ListItem(item) => list_buf.push(item),
-                MarkdownBlock::Blockquote(text) => {
-                    root = root.push(
-                        Element::new(Role::Generic, "Blockquote")
-                            .direction(Direction::Row)
-                            .with_gap(8.0)
-                            .padding_xy(10.0, 6.0)
-                            .fill_role(ColorRole::Surface)
-                            .push(
-                                Element::new(Role::Generic, "")
-                                    .width(3.0)
-                                    .fill_role(ColorRole::Border),
-                            )
-                            .push(inline_text(&text, 12.0, true, ColorRole::TextMuted)),
-                    );
-                }
-                MarkdownBlock::Callout { kind, tone, body } => {
-                    let sr = tone.stripe_role();
-                    root = root.push(
-                        Element::new(Role::Alert, format!("{kind} Callout"))
-                            .direction(Direction::Row)
-                            .with_gap(8.0)
-                            .padding(10.0)
-                            .radii([6.0; 4])
-                            .fill_role(ColorRole::Surface)
-                            .border_role(1.0, ColorRole::Border)
-                            .push(Element::new(Role::Generic, "").width(4.0).fill_role(sr))
-                            .push(
-                                Element::column(2.0)
-                                    .push(Text::caption(kind).color_role(sr))
-                                    .push(inline_text(&body, 12.0, true, ColorRole::Text)),
-                            ),
-                    );
-                }
-                MarkdownBlock::CodeBlock { language, code } => {
-                    root = root.push(
-                        CodeView::new("Code Block", code)
-                            .line_numbers(self.code_line_numbers)
-                            .language(language)
-                            .to_element(),
-                    );
-                }
-                MarkdownBlock::Paragraph(text) => {
-                    root = root.push(inline_text(&text, 14.0, false, ColorRole::Text))
-                }
-            }
-        }
-        flush(&mut root, &mut list_buf);
-        root
-    }
-}
-
-impl_view_from!(CodeView, InlineEditableText, MarkdownView);
+impl_view_from!(CodeView, InlineEditableText);
 
 #[cfg(test)]
 mod tests {
@@ -769,15 +307,9 @@ mod tests {
     use forma_runtime::FrameEngine;
 
     #[test]
-    fn code_view_supports_line_numbers_and_zero_dep_syntax_colors() {
-        assert_eq!(SyntaxLang::from_fence("rs"), SyntaxLang::Rust);
-        assert_eq!(SyntaxLang::from_extension(".tsx"), SyntaxLang::TypeScript);
+    fn code_view_supports_line_numbers_and_mounts_semantics() {
         let code = CodeView::new("Snippet", "// comment\nfn main() {\n    let s = \"ok\";\n}")
-            .line_numbers(true)
-            .language(SyntaxLang::Rust);
-        assert_eq!(code.line_color_role("// comment"), ColorRole::TextMuted);
-        assert_eq!(code.line_color_role("fn main() {"), ColorRole::Accent);
-        assert_eq!(code.line_color_role("    \"ok\""), ColorRole::Success);
+            .line_numbers(true);
         let mut engine = FrameEngine::new(Size {
             width: 640.0,
             height: 400.0,
@@ -806,7 +338,6 @@ mod tests {
             }],
         ];
         let el = CodeView::new("IDE", "line 0\nfn demo() {\n    let foo = 1;\n}\nline 4")
-            .language(SyntaxLang::Rust)
             .line_numbers(true)
             .scroll_line(1)
             .viewport_lines(Some(3))
@@ -845,9 +376,7 @@ mod tests {
             height: 600.0,
         });
         let lines: Vec<String> = (0..500).map(|i| format!("let v{i} = {i};")).collect();
-        let cv = CodeView::new("BigFile", lines.join("\n"))
-            .language(SyntaxLang::Rust)
-            .viewport_lines(Some(20));
+        let cv = CodeView::new("BigFile", lines.join("\n")).viewport_lines(Some(20));
         let mounted = mount(&mut engine, None, &View::from(cv)).unwrap();
         assert_eq!(engine.table_counts().state_store_entries, 0);
         unmount(&mut engine, mounted).unwrap();
@@ -855,7 +384,7 @@ mod tests {
 
         // Verify combined CodeView + LogViewer + Tabs eviction returns NodeStateStore to 0.
         let combo: View = Element::column(8.0)
-            .push(CodeView::new("ComboCode", "fn a() {}\nfn b() {}").language(SyntaxLang::Rust))
+            .push(CodeView::new("ComboCode", "fn a() {}\nfn b() {}"))
             .push(crate::widgets::LogViewer::new(
                 "ComboLogs",
                 vec![crate::widgets::LogEntry::new(
@@ -882,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_editable_text_and_markdown_view_work() {
+    fn inline_editable_text_exposes_edit_action_in_view_mode() {
         let view_mode = InlineEditableText::new("Doc Title", "Roadmap", false)
             .edit_action("title:edit")
             .to_element();
@@ -890,31 +419,5 @@ mod tests {
             (view_mode.role, view_mode.action.as_deref()),
             (Role::Button, Some("title:edit"))
         );
-        let src = "# FormaUI Spec\n- Fast kernel\n- Zero deps\n> Plain quote\n> [!NOTE]\n> Uses **bold** *italic* `code` [doc](https://forma.ui).\n```rust\nfn run() {}\n```";
-        assert_eq!(parse_markdown_blocks(src).len(), 6);
-        let parsed = parse_inline_markdown(
-            "支持 **粗体**、*斜体*、`cargo test` 与 [文档](https://forma.ui) *未闭合",
-            14.0,
-        );
-        assert_eq!(parsed.spans.len(), 4);
-        assert_eq!(
-            parsed.links,
-            vec![("文档".to_owned(), "https://forma.ui".to_owned())]
-        );
-        let mut engine = FrameEngine::new(Size {
-            width: 720.0,
-            height: 600.0,
-        });
-        let mounted = mount(
-            &mut engine,
-            None,
-            &View::from(MarkdownView::new("Spec", src)),
-        )
-        .unwrap();
-        sync_semantics(&mut engine, &mounted.semantics).unwrap();
-        let roles: Vec<Role> = mounted.semantics.iter().map(|s| s.role).collect();
-        for r in [Role::Heading, Role::List, Role::ListItem, Role::Alert] {
-            assert!(roles.contains(&r), "missing {r:?}");
-        }
     }
 }

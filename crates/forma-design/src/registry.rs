@@ -14,13 +14,11 @@ use forma_kernel::{DesignLanguagePack, FormaError};
 
 use crate::dlp::{PackSpec, builtin_specs};
 use crate::dtcg::load_dtcg_json;
-use crate::style::StylePackage;
 
-/// 运行时设计语言包与样式包注册表(SPEC-03-R3.2)。
+/// 运行时设计语言包注册表(SPEC-03-R3.2)。
 #[derive(Default)]
 pub struct DlpRegistry {
     packs: BTreeMap<String, Arc<dyn DesignLanguagePack>>,
-    styles: BTreeMap<String, Arc<dyn StylePackage>>,
     aliases: BTreeMap<String, String>,
 }
 
@@ -42,13 +40,9 @@ impl DlpRegistry {
             for alias in &spec.aliases {
                 registry.aliases.insert(alias.clone(), canonical.clone());
             }
-            registry.packs.insert(
-                canonical.clone(),
-                arc.clone() as Arc<dyn DesignLanguagePack>,
-            );
             registry
-                .styles
-                .insert(canonical, arc as Arc<dyn StylePackage>);
+                .packs
+                .insert(canonical, arc as Arc<dyn DesignLanguagePack>);
         }
         registry
     }
@@ -57,14 +51,6 @@ impl DlpRegistry {
     pub fn register(&mut self, pack: Arc<dyn DesignLanguagePack>) {
         let id = pack.id();
         self.packs.insert(id, pack);
-    }
-
-    /// 注册完整第三方 `StylePackage`(同时注册为 `DesignLanguagePack`)。
-    pub fn register_style(&mut self, style: Arc<dyn StylePackage>) {
-        let id = style.id();
-        let pack_ref: Arc<dyn DesignLanguagePack> = style.clone();
-        self.styles.insert(id.clone(), style);
-        self.packs.insert(id, pack_ref);
     }
 
     /// 从 W3C DTCG 2025.10 JSON 解析并注册 `PackSpec`,返回规范包 ID。
@@ -76,7 +62,7 @@ impl DlpRegistry {
         let spec = load_dtcg_json(json)?;
         let id = spec.id.clone();
         let arc: Arc<PackSpec> = Arc::new(spec);
-        self.register_style(arc);
+        self.register(arc);
         Ok(id)
     }
 
@@ -106,21 +92,6 @@ impl DlpRegistry {
             .cloned()
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: format!("unknown DLP pack `{id}`"),
-            })
-    }
-
-    /// 解析完整样式包;未知 ID 或仅注册 `DesignLanguagePack` 时返回显式 `Err`。
-    ///
-    /// # Errors
-    ///
-    /// 未注册或无 `StylePackage` 实现时返回 [`FormaError::InvalidOperation`]。
-    pub fn resolve_style(&self, id: &str) -> Result<Arc<dyn StylePackage>, FormaError> {
-        let key = self.canonical_id(id);
-        self.styles
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| FormaError::InvalidOperation {
-                reason: format!("unknown style package `{id}`"),
             })
     }
 

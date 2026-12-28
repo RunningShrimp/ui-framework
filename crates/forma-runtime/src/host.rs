@@ -563,7 +563,7 @@ fn push_accesskit_update(bridge: Option<&Arc<dyn OsShellBridge>>, engine: &mut F
     let Some(bridge) = bridge else {
         return;
     };
-    if let Some(serialized) = engine.take_encoded_ax_update_v3() {
+    if let Some(serialized) = engine.take_encoded_ax_update() {
         bridge.push_accesskit_update(&AccessKitTreeUpdate { serialized });
     }
 }

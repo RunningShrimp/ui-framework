@@ -310,21 +310,6 @@ impl ActiveTransition {
     }
 }
 
-/// 通用弹簧驱动的节点动效属性。
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum MotionProperty {
-    /// 不透明度(`0.0..=1.0`)。
-    Opacity,
-    /// X 轴位移(px)。
-    OffsetX,
-    /// Y 轴位移(px)。
-    OffsetY,
-    /// 等比缩放倍率。
-    Scale,
-    /// 业务自定义数值轨道。
-    Custom(u16),
-}
-
 /// 统一过渡与滚动动效运行时(取代旧 `MotionRuntime` / `EnterFade`)。
 #[derive(Default)]
 pub struct TransitionRuntime {

@@ -1,24 +1,18 @@
 //! 导航类控件:`Tabs`、`SegmentedControl`、`Breadcrumb`、`Pagination`、`Stepper`。
 //!
-//! `Tabs` 支持 [`Controllable<usize>`]、插槽、`PartOverride` 与 `NodeStateStore` 持久化,
+//! `Tabs` 支持 [`Controllable<usize>`]、插槽与 `NodeStateStore` 持久化,
 //! 并经 `CustomPaint::Dynamic` 实时响应 Light/Dark/HighContrast 主题切换。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, IconId,
-    PaginationState, PartId, TabsState, TriggerIntent,
-};
+use forma_design::{ControlKind, ControlVisualState, IconId, PaginationState, TabsState};
 use forma_kernel::{AxStates, ColorRole, Role};
-use forma_runtime::{CustomPaint, Modifier};
+use forma_runtime::CustomPaint;
 
 use crate::context::Binding;
 use crate::view::{Align, Direction, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::pill;
-use crate::widgets::{
-    Controllable, Icon, PartOverride, Slot, apply_agent_and_modifier, merge_default_part,
-};
+use crate::widgets::{Controllable, Icon, Slot};
 
 /// 自定义页签渲染闭包(`(index, label, selected) -> View`)。
 pub type TabRenderer = Arc<dyn Fn(usize, &str, bool) -> View + Send + Sync>;
@@ -47,9 +41,6 @@ pub struct Tabs {
     trailing_slot: Option<Slot>,
     panel_slot: Option<Slot>,
     renderer: Option<TabRenderer>,
-    parts: BTreeMap<PartId, PartOverride>,
-    agent_action_id: Option<String>,
-    extra_modifier: Modifier,
 }
 
 impl std::fmt::Debug for Tabs {
@@ -93,9 +84,6 @@ impl Tabs {
             trailing_slot: None,
             panel_slot: None,
             renderer: None,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
         }
     }
 
@@ -178,30 +166,19 @@ impl Tabs {
     /// 展开为 `Role::TabList` 横排页签条(若含 `panel` 插槽则包于纵排容器内)。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let control = ControlKind::Button(TriggerIntent::Secondary);
         let state = ControlVisualState::rest();
         let selected = self
             .selection
             .resolve_with(|| self.selected)
             .min(self.labels.len().saturating_sub(1));
-        let custom_paint = matches!(
-            self.parts.get(&PartId::Tab),
-            Some(PartOverride::Delegate(_))
-        );
         let custom_renderer = self.renderer.is_some();
 
-        let mut bar = merge_default_part(
-            selectable_bar(self.name.clone(), Role::TabList, 4.0),
-            control,
-            PartId::TabList,
-            state,
-            self.parts.get(&PartId::TabList),
-        );
+        let mut bar = selectable_bar(self.name.clone(), Role::TabList, 4.0);
         if self.persist_local {
             bar.local_state = Some(LocalStateSpec::Tabs {
                 count: self.labels.len(),
                 default_index: selected,
-                custom_paint,
+                custom_paint: false,
                 custom_renderer,
             });
         }
@@ -211,8 +188,8 @@ impl Tabs {
         for (i, label) in self.labels.iter().enumerate() {
             let active = i == selected;
             let kind = ControlKind::Tab { selected: active };
-            let paint = CustomPaint::Dynamic(Arc::new(move |rect, resolved| {
-                DefaultStyleDelegate::default().paint_control(kind, state, resolved, rect)
+            let paint = CustomPaint::Dynamic(Arc::new(move |rect, theme, resolved| {
+                theme.paint_control_with_tokens(kind, state, rect, resolved)
             }));
             let content = match &self.renderer {
                 Some(r) => r(i, label, active),
@@ -236,34 +213,22 @@ impl Tabs {
                     AxStates::default()
                 })
                 .control_style(kind, state)
-                .custom_paint_v2(paint)
+                .custom_paint(paint)
                 .push(content);
             if let Some(ref prefix) = self.action_prefix {
                 tab = tab.action(format!("{prefix}:{i}"));
             }
-            bar = bar.push(merge_default_part(
-                tab,
-                kind,
-                PartId::Tab,
-                state,
-                self.parts.get(&PartId::Tab),
-            ));
+            bar = bar.push(tab);
         }
         if let Some(ref slot) = self.trailing_slot {
             bar = bar.push(slot.clone().into_view());
         }
-        let root = match &self.panel_slot {
+        match &self.panel_slot {
             Some(panel) => Element::column(8.0)
                 .push(bar)
                 .push(panel.clone().into_view()),
             None => bar,
-        };
-        apply_agent_and_modifier(
-            root,
-            self.agent_action_id.as_deref(),
-            &self.name,
-            &self.extra_modifier,
-        )
+        }
     }
 }
 
@@ -617,5 +582,4 @@ impl Stepper {
     }
 }
 
-impl_compound_widget!(Tabs);
 impl_view_from!(Tabs, SegmentedControl, Breadcrumb, Pagination, Stepper);

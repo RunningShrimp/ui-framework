@@ -35,7 +35,11 @@ fn main() {
     );
     println!("ts → js: {} bytes → {} bytes", ts_source.len(), js.len());
 
-    let runtime = TsRuntime::new(480, 320);
+    let runtime = TsRuntime::with_backend(
+        480,
+        320,
+        forma_render::make_backend(480, 320, forma_render::gpu_env_requested()),
+    );
     runtime.eval(&js).expect("typescript demo mounts");
 
     let first = runtime.render().expect("first frame renders");

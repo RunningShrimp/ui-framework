@@ -1,16 +1,11 @@
 //! 展示型基础控件:`BadgeTone`、`Badge`、`Chip`、`Divider`、`Card`、
-//! `SkeletonShape`、`Skeleton`、`EmptyState`、`StatusDot`、`Avatar`、`AvatarGroup`。
+//! `Skeleton`、`EmptyState`、`StatusDot`、`Avatar`、`AvatarGroup`。
 //!
 //! 全部配色与描边均绑定实时 [`ColorRole`],随 Light/Dark/HighContrast 主题动态解析。
 
-use std::collections::BTreeMap;
-
-use forma_design::{ControlKind, ControlVisualState, PartId, TriggerIntent};
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
-use forma_runtime::Modifier;
 
 use crate::view::{Align, Button, Direction, EdgeInsets, Element, Justify, Text, View};
-use crate::widgets::{PartOverride, apply_agent_and_modifier, merge_default_part};
 
 /// 徽章/标签/横幅的语义色调(映射至 [`ColorRole`],零硬编码反馈 RGB)。
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -235,7 +230,7 @@ impl Divider {
     }
 }
 
-/// 现代复合卡片容器(支持 `CompoundWidget`、实时 `border_role` 与可选点击行动)。
+/// 现代复合卡片容器(实时 `border_role` 与可选点击行动)。
 #[derive(Clone, Debug)]
 pub struct Card {
     /// 无障碍名。
@@ -256,9 +251,6 @@ pub struct Card {
     pub action: Option<String>,
     /// 子视图。
     pub children: Vec<View>,
-    parts: BTreeMap<PartId, PartOverride>,
-    agent_action_id: Option<String>,
-    extra_modifier: Modifier,
 }
 
 impl Card {
@@ -275,9 +267,6 @@ impl Card {
             fill_role: ColorRole::Surface,
             action: None,
             children: Vec::new(),
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
         }
     }
     /// 设置四边独立内边距。
@@ -356,34 +345,9 @@ impl Card {
         if let Some(ref action) = self.action {
             base = base.action(action.clone());
         }
-        let el = merge_default_part(
-            base,
-            ControlKind::Button(TriggerIntent::Secondary),
-            PartId::Root,
-            ControlVisualState::rest(),
-            self.parts.get(&PartId::Root),
-        );
-        let mut el = apply_agent_and_modifier(
-            el,
-            self.agent_action_id.as_deref(),
-            &self.name,
-            &self.extra_modifier,
-        );
-        el.children.extend(self.children.iter().cloned());
-        el
+        base.children.extend(self.children.iter().cloned());
+        base
     }
-}
-
-/// 骨架屏形状预设。
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub enum SkeletonShape {
-    /// 圆角横条占位。
-    #[default]
-    Bar,
-    /// 圆形头像占位。
-    Circle,
-    /// 卡片块占位。
-    Card,
 }
 
 /// 骨架屏加载占位(`Role::Generic`,静音表面填充,非空无障碍名)。
@@ -391,52 +355,53 @@ pub enum SkeletonShape {
 pub struct Skeleton {
     /// 无障碍名。
     pub name: String,
-    /// 形状预设。
-    pub shape: SkeletonShape,
     /// 宽度(dp)。
     pub width: f32,
     /// 高度(dp)。
     pub height: f32,
+    radius: f32,
 }
 
 impl Skeleton {
-    /// 新建骨架屏占位块。
-    #[must_use]
-    pub fn new(name: impl Into<String>, shape: SkeletonShape, width: f32, height: f32) -> Self {
-        Self {
-            name: name.into(),
-            shape,
-            width: width.max(4.0),
-            height: height.max(4.0),
-        }
-    }
     /// 横条骨架占位。
     #[must_use]
     pub fn bar(width: f32, height: f32) -> Self {
-        Self::new("Loading", SkeletonShape::Bar, width, height)
+        let h = height.max(4.0);
+        Self {
+            name: String::from("Loading"),
+            width: width.max(4.0),
+            height: h,
+            radius: h * 0.5,
+        }
     }
     /// 圆形骨架占位。
     #[must_use]
     pub fn circle(size: f32) -> Self {
-        Self::new("Loading avatar", SkeletonShape::Circle, size, size)
+        let s = size.max(4.0);
+        Self {
+            name: String::from("Loading avatar"),
+            width: s,
+            height: s,
+            radius: s * 0.5,
+        }
     }
     /// 卡片骨架占位。
     #[must_use]
     pub fn card(width: f32, height: f32) -> Self {
-        Self::new("Loading card", SkeletonShape::Card, width, height)
+        Self {
+            name: String::from("Loading card"),
+            width: width.max(4.0),
+            height: height.max(4.0),
+            radius: 10.0,
+        }
     }
     /// 展开为静音表面占位元素。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let r = match self.shape {
-            SkeletonShape::Bar => self.height * 0.5,
-            SkeletonShape::Circle => self.width.min(self.height) * 0.5,
-            SkeletonShape::Card => 10.0,
-        };
         Element::new(Role::Generic, self.name.clone())
             .width(self.width)
             .height(self.height)
-            .radii([r; 4])
+            .radii([self.radius; 4])
             .fill_role(ColorRole::Border)
     }
 }
@@ -654,7 +619,6 @@ impl AvatarGroup {
     }
 }
 
-impl_compound_widget!(Card);
 impl_view_from!(
     Badge,
     Chip,

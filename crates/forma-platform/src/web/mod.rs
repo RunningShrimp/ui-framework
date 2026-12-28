@@ -25,7 +25,7 @@ pub mod web_surface;
 pub use canvas::CanvasTarget;
 
 #[cfg(target_arch = "wasm32")]
-pub use fuic_host::{drain_events_v2, init_fuic_web_host, submit_fuic_v2, tick_fuic_web_host};
+pub use fuic_host::{drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host};
 
 #[cfg(target_arch = "wasm32")]
 pub use web_surface::WebSurface;

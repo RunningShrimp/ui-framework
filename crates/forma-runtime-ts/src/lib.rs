@@ -16,6 +16,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    fn test_runtime(width: u16, height: u16) -> TsRuntime {
+        TsRuntime::with_backend(
+            width,
+            height,
+            forma_render::make_backend(width, height, forma_render::gpu_env_requested()),
+        )
+    }
+
     #[test]
     fn quickjs_embeds_and_evaluates_arithmetic() {
         let runtime = TsRuntime::new(64, 48);
@@ -126,7 +134,7 @@ mod tests {
 
     #[test]
     fn js_builds_tree_and_renders_without_platform_window() {
-        let runtime = TsRuntime::new(120, 90);
+        let runtime = test_runtime(120, 90);
         runtime
             .eval(
                 r#"
@@ -155,7 +163,7 @@ mod tests {
 
     #[test]
     fn js_defineview_mounts_declarative_tree() {
-        let runtime = TsRuntime::new(200, 120);
+        let runtime = test_runtime(200, 120);
         runtime
             .eval(
                 r#"
@@ -186,7 +194,7 @@ mod tests {
 
     #[test]
     fn js_defineview_state_change_patches_text_in_place() {
-        let runtime = TsRuntime::new(200, 120);
+        let runtime = test_runtime(200, 120);
         runtime
             .eval(
                 r#"
@@ -210,7 +218,7 @@ mod tests {
 
     #[test]
     fn js_defineview_grows_children_on_state_switch() {
-        let runtime = TsRuntime::new(120, 90);
+        let runtime = test_runtime(120, 90);
         runtime
             .eval(
                 r#"
@@ -249,7 +257,7 @@ mod tests {
 
     #[test]
     fn js_insert_before_moves_child_to_front() {
-        let runtime = TsRuntime::new(80, 100);
+        let runtime = test_runtime(80, 100);
         runtime
             .eval(
                 r#"
@@ -282,7 +290,7 @@ mod tests {
 
     #[test]
     fn js_remove_node_frees_subtree_and_repaints_background() {
-        let runtime = TsRuntime::new(80, 100);
+        let runtime = test_runtime(80, 100);
         runtime
             .eval(
                 r#"
@@ -317,7 +325,7 @@ mod tests {
 
     #[test]
     fn js_defineview_shrinks_children_on_state_switch() {
-        let runtime = TsRuntime::new(120, 90);
+        let runtime = test_runtime(120, 90);
         runtime
             .eval(
                 r#"
@@ -346,7 +354,7 @@ mod tests {
 
     #[test]
     fn js_destructive_prop_registers_intent_and_update_clears_it() {
-        let runtime = TsRuntime::new(160, 90);
+        let runtime = test_runtime(160, 90);
         runtime
             .eval(
                 r#"
@@ -384,7 +392,7 @@ mod tests {
 
     #[test]
     fn js_destructive_button_blocks_default_enter_but_not_pointer() {
-        let runtime = TsRuntime::new(160, 90);
+        let runtime = test_runtime(160, 90);
         runtime
             .eval(
                 r#"
@@ -438,7 +446,7 @@ mod tests {
 
     #[test]
     fn js_keyed_reorder_reuses_identity_and_swaps_pixels() {
-        let runtime = TsRuntime::new(200, 120);
+        let runtime = test_runtime(200, 120);
         runtime
             .eval(
                 r#"
@@ -490,7 +498,7 @@ mod tests {
 
     #[test]
     fn js_keyed_delete_and_insert_keep_survivors() {
-        let runtime = TsRuntime::new(200, 120);
+        let runtime = test_runtime(200, 120);
         runtime
             .eval(
                 r#"
@@ -526,7 +534,7 @@ mod tests {
 
     #[test]
     fn js_duplicate_keys_fall_back_to_index_reconcile() {
-        let runtime = TsRuntime::new(160, 80);
+        let runtime = test_runtime(160, 80);
         runtime
             .eval(
                 r#"
@@ -566,7 +574,7 @@ mod tests {
 
     #[test]
     fn js_reactive_effect_and_destructive_approval_flow() {
-        let runtime = TsRuntime::new(200, 120);
+        let runtime = test_runtime(200, 120);
         runtime
             .eval(
                 r#"

@@ -1,5 +1,5 @@
 //! `SPEC-02-AC10`:高层 `FormaTS`(`defineView`/`h`/`signal`/`onTrigger`)与 `forma-rust-dsl`
-//! 端到端对拍测试(全部经统一 `UiCommandV2` IR 与 `UiCommandExecutorV2` 执行)。
+//! 端到端对拍测试(全部经统一 `UiCommand` IR 与 `UiCommandExecutor` 执行)。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use forma_design::dlp::DefaultPack;
@@ -43,6 +43,10 @@ fn key_input(key: Key) -> EngineInput {
     }
 }
 
+fn ts_runtime(width: u16, height: u16) -> TsRuntime {
+    TsRuntime::with_backend(width, height, Box::new(CpuBackend::new(width, height)))
+}
+
 fn rust_engine(width: u16, height: u16) -> FrameEngine {
     let mut engine = FrameEngine::new(Size {
         width: f32::from(width),
@@ -54,7 +58,7 @@ fn rust_engine(width: u16, height: u16) -> FrameEngine {
 
 #[test]
 fn parity_dynamic_button_label_updates_text_and_ax_name() {
-    let ts = TsRuntime::new(240, 120);
+    let ts = ts_runtime(240, 120);
     ts.eval(
         r#"
         globalThis.renderCount = 0;
@@ -145,7 +149,7 @@ fn parity_dynamic_button_label_updates_text_and_ax_name() {
 
 #[test]
 fn parity_dynamic_checked_disabled_value_update() {
-    let ts = TsRuntime::new(260, 160);
+    let ts = ts_runtime(260, 160);
     ts.eval(
         r#"
         globalThis.app = FormaTS.defineView({
@@ -225,7 +229,7 @@ fn parity_dynamic_checked_disabled_value_update() {
 
 #[test]
 fn parity_keyed_reorder_reuses_node_ids_and_order() {
-    let ts = TsRuntime::new(320, 120);
+    let ts = ts_runtime(320, 120);
     ts.eval(
         r#"
         globalThis.app = FormaTS.defineView({
@@ -284,7 +288,7 @@ fn parity_keyed_reorder_reuses_node_ids_and_order() {
 #[test]
 fn parity_1000_cycle_mount_unmount_zero_leak_both_frontends() {
     // TS side: 1,000 cycles of defineView mount -> signal update -> unmount.
-    let ts = TsRuntime::new(240, 120);
+    let ts = ts_runtime(240, 120);
     let ts_baseline = ts.engine().table_counts();
     ts.eval(
         r#"
@@ -320,13 +324,13 @@ fn parity_1000_cycle_mount_unmount_zero_leak_both_frontends() {
     let graph = ReactiveGraph::new();
     for i in 0..1000 {
         let mut mounted =
-            mount(&mut rs, None, &View::Button(Button::new(format!("Go {i}")))).unwrap();
+            mount(&mut rs, None, &View::from(Button::new(format!("Go {i}")))).unwrap();
         sync_semantics(&mut rs, &mounted.semantics).unwrap();
         rs.tick(&graph, mounted.root).unwrap();
         update(
             &mut rs,
             &mut mounted,
-            &View::Button(Button::new(format!("Go {}", i + 1))),
+            &View::from(Button::new(format!("Go {}", i + 1))),
         )
         .unwrap();
         sync_semantics(&mut rs, &mounted.semantics).unwrap();
@@ -342,7 +346,7 @@ fn parity_1000_cycle_mount_unmount_zero_leak_both_frontends() {
 
 #[test]
 fn parity_dlp_theme_switch_high_level() {
-    let ts = TsRuntime::new(200, 100);
+    let ts = ts_runtime(200, 100);
     ts.eval(
         r#"
         globalThis.app = FormaTS.defineView({

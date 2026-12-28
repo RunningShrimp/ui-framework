@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "recipe": {
+    "id": "markdown",
+    "version": "1.0.0",
+    "category": "data",
+    "summary": "Zero-dependency Markdown block and inline parser plus semantic MarkdownView renderer.",
+    "default_slice": "markdown",
+    "frontends": ["rust"]
+  },
+  "deps": {
+    "tier1_primitives": ["Surface"],
+    "tier2_widgets": ["Card", "CodeBlock"],
+    "icons": [],
+    "tokens": [
+      "color.accent",
+      "color.border",
+      "color.info",
+      "color.surface",
+      "color.text",
+      "color.text_muted",
+      "color.warning"
+    ],
+    "commands": [],
+    "requires_hitl": []
+  },
+  "files": [
+    {
+      "src": "mod.rs",
+      "dest": "src/features/{{SLICE}}/mod.rs",
+      "kind": "source"
+    },
+    {
+      "src": "view.rs",
+      "dest": "src/features/{{SLICE}}/view.rs",
+      "kind": "source"
+    },
+    {
+      "src": "state.rs",
+      "dest": "src/features/{{SLICE}}/state.rs",
+      "kind": "source"
+    },
+    {
+      "src": "behavior_test.rs",
+      "dest": "tests/{{SLICE}}_behavior.rs",
+      "kind": "test"
+    },
+    {
+      "src": "SKILL.md",
+      "dest": ".forma/llms-cache/recipes/markdown/SKILL.md",
+      "kind": "skill"
+    }
+  ],
+  "audit": {
+    "min_target_px": 24.0,
+    "verify_dlps": ["default"]
+  }
+}

@@ -734,7 +734,7 @@ globalThis.__wb_toggle = () => {
                 ],
                 frontend: FrontendKind::Rust,
                 source_snippet: String::from(
-                    "MenuBar::new(\"IDE Menu\", [\"File\", \"Edit\", \"View\", \"Run\"])\nToolBar::new(\"IDE Toolbar\").group(...)\nSplitPane::new(\"IdeSplit\", ..., editor, inspector).ratio(ratio)\nCodeView::new(\"Code Editor\", code).line_numbers(true).language(SyntaxLang::Rust)\nCommandPalette::new(\"IDE Command Palette\", \"\", items)\nStatusBar::new(\"IDE Status Bar\")",
+                    "MenuBar::new(\"IDE Menu\", [\"File\", \"Edit\", \"View\", \"Run\"])\nToolBar::new(\"IDE Toolbar\").group(...)\nSplitPane::new(\"IdeSplit\", ..., editor, inspector).ratio(ratio)\nCodeView::new(\"Code Editor\", code).line_numbers(true).highlighted_lines(spans)\nCommandPalette::new(\"IDE Command Palette\", \"\", items)\nStatusBar::new(\"IDE Status Bar\")",
                 ),
                 ts_script: None,
                 knobs: vec![

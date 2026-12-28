@@ -1,7 +1,7 @@
-//! 一次性挂载与增量更新:经统一 `FUIC` v2 命令 IR 与 [`UiCommandExecutorV2`] 落到 `FrameEngine`。
+//! 一次性挂载与增量更新:经统一 `FUIC` v2 命令 IR 与 [`UiCommandExecutor`] 落到 `FrameEngine`。
 //!
 //! 语义登记表、行动表与手势回调表交给宿主(`sync_semantics` 做 AX 校验与选择联动收口),
-//! 所有节点创建/修饰流/文本/插入/重排/卸载统一通过 [`UiCommandV2`] 批次执行(`SPEC-V2-02` §4.3)。
+//! 所有节点创建/修饰流/文本/插入/重排/卸载统一通过 [`UiCommand`] 批次执行(`SPEC-V2-02` §4.3)。
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,23 +13,18 @@ use forma_kernel::{
     FormaError, InsertPos, ListenerId, NodeId, ResolvedMaterial, ResolvedTokenSet, RiskTier, Role,
     SurfaceRole,
 };
-use forma_layout::Point;
-use forma_runtime::ir_schema::NodeKindV2;
+use forma_runtime::ir_schema::NodeKind;
 use forma_runtime::modifier::CustomPaintSpec;
 use forma_runtime::{
-    BorderSpec, CallbackId, ColorSpecV2, CommandNodeId, CustomPaint, FrameEngine, Gesture,
-    GestureBinding, GestureOutcome, Insets, LayoutAlign, LayoutDirection, LayoutJustify,
-    ModifierMode, ModifierOp, OverlayEntry, RadiusSpec, SizeSpec, UiCommandExecutorV2, UiCommandV2,
-    UiEventV2,
+    BorderSpec, CallbackId, ColorSpec, CommandNodeId, CustomPaint, FrameEngine, Gesture,
+    GestureBinding, GestureOutcome, Insets, LayoutAlign, LayoutDirection, LayoutJustify, LeafSpan,
+    ModifierMode, ModifierOp, OverlayEntry, Point, RadiusSpec, SizeSpec, UiCommand,
+    UiCommandExecutor, UiEvent,
 };
 
 use crate::view::{
     Align, Direction, Element, Justify, LocalStateSpec, OverlaySpec, Text, TextKind, View,
 };
-
-fn default_resolved_tokens() -> ResolvedTokenSet {
-    forma_design::tokens_to_resolved(&forma_design::dlp::DefaultPack.tokens())
-}
 
 /// 语义登记项(节点 + 角色 + 名字;宿主据此落 AX 树)。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,7 +33,7 @@ pub struct Semantic {
     pub node: NodeId,
     /// 无障碍角色。
     pub role: Role,
-    /// 无障碍名(交互节点的空名由 [`sync_semantics`] / `UiCommandExecutorV2` 拒绝)。
+    /// 无障碍名(交互节点的空名由 [`sync_semantics`] / `UiCommandExecutor` 拒绝)。
     pub name: String,
     /// 无障碍状态位掩码(选中/禁用等;M8 表单元数据)。
     pub states: AxStates,
@@ -209,7 +204,7 @@ pub(crate) enum LocalStateBinding {
     },
 }
 
-/// 挂载结果(保留视图快照与 [`UiCommandExecutorV2`] 供增量更新/原子卸载/事件排空)。
+/// 挂载结果(保留视图快照与 [`UiCommandExecutor`] 供增量更新/原子卸载/事件排空)。
 pub struct Mounted {
     /// 挂载出的子树根。
     pub root: NodeId,
@@ -225,7 +220,7 @@ pub struct Mounted {
     pub gesture_callbacks: Vec<GestureCallbackRef>,
     pub(crate) local_state_bindings: Vec<LocalStateBinding>,
     view: View,
-    executor: UiCommandExecutorV2,
+    executor: UiCommandExecutor,
     cmd_root: CommandNodeId,
     next_cmd_id: u32,
     node_keys: BTreeMap<NodeId, String>,
@@ -267,33 +262,34 @@ impl Mounted {
         self.cmd_root
     }
 
-    /// 排空 [`UiCommandExecutorV2`] 中累积的待发 [`UiEventV2`]。
-    pub fn drain_events(&mut self) -> Vec<UiEventV2> {
+    /// 排空 [`UiCommandExecutor`] 中累积的待发 [`UiEvent`]。
+    pub fn drain_events(&mut self) -> Vec<UiEvent> {
         self.executor.drain_events()
     }
 
-    /// 将引擎手势识别结果路由至 [`UiCommandExecutorV2`] 的待发事件队列。
+    /// 将引擎手势识别结果路由至 [`UiCommandExecutor`] 的待发事件队列。
     pub fn dispatch_gesture_outcomes(&mut self, outcomes: &[GestureOutcome]) {
         self.executor.dispatch_gesture_outcomes(outcomes);
     }
 }
 
-/// 把视图树挂到 `parent` 之下(`None` 表示独立根);经 [`UiCommandExecutorV2`] 批量落地。
+/// 把视图树挂到 `parent` 之下(`None` 表示独立根);经 [`UiCommandExecutor`] 批量落地。
 pub fn mount(
     engine: &mut FrameEngine,
     parent: Option<NodeId>,
     view: &View,
 ) -> Result<Mounted, FormaError> {
     if engine.resolved_tokens().is_none() {
-        engine.set_resolved_tokens(default_resolved_tokens());
+        let tokens = engine.theme().resolved_tokens();
+        engine.set_resolved_tokens(tokens);
     }
-    let mut executor = UiCommandExecutorV2::new();
+    let mut executor = UiCommandExecutor::new();
     let mut next_cmd_id = 1u32;
     let mut draft = MountDraft::new(engine, &mut next_cmd_id);
     let mut ctx = EmitCtx::default();
     let cmd_root = draft.emit_mount_view(None, view, FillBinding::None, &mut ctx)?;
     validate_ax_relations(&ctx)?;
-    draft.commands.push(UiCommandV2::Commit { root: cmd_root });
+    draft.commands.push(UiCommand::Commit { root: cmd_root });
     executor.apply_batch(engine, &draft.commands)?;
     let finalized = apply_post_batch(engine, &executor, ctx, &[], draft.resolved_tokens)?;
     let root = executor
@@ -322,14 +318,15 @@ pub fn mount(
     })
 }
 
-/// 增量更新:经 [`UiCommandV2`] IR 将已挂载子树就地差量更新为新视图。
+/// 增量更新:经 [`UiCommand`] IR 将已挂载子树就地差量更新为新视图。
 pub fn update(
     engine: &mut FrameEngine,
     mounted: &mut Mounted,
     view: &View,
 ) -> Result<(), FormaError> {
     if engine.resolved_tokens().is_none() {
-        engine.set_resolved_tokens(default_resolved_tokens());
+        let tokens = engine.theme().resolved_tokens();
+        engine.set_resolved_tokens(tokens);
     }
     let resolved_view = resolve_view_states(
         engine,
@@ -350,7 +347,7 @@ pub fn update(
         &mut ctx,
     )?;
     validate_ax_relations(&ctx)?;
-    draft.commands.push(UiCommandV2::Commit {
+    draft.commands.push(UiCommand::Commit {
         root: mounted.cmd_root,
     });
     mounted.executor.apply_batch(engine, &draft.commands)?;
@@ -374,11 +371,11 @@ pub fn update(
     Ok(())
 }
 
-/// 原子卸载整棵已挂载子树(`UiCommandV2::RemoveSubtree` → `FrameEngine::unmount_subtree`)。
+/// 原子卸载整棵已挂载子树(`UiCommand::RemoveSubtree` → `FrameEngine::unmount_subtree`)。
 pub fn unmount(engine: &mut FrameEngine, mut mounted: Mounted) -> Result<(), FormaError> {
     mounted.executor.apply_batch(
         engine,
-        &[UiCommandV2::RemoveSubtree {
+        &[UiCommand::RemoveSubtree {
             id: mounted.cmd_root,
         }],
     )?;
@@ -420,8 +417,8 @@ struct PendingTextPayload {
     font_size: f32,
     weight: u16,
     line_height: f32,
-    spans: Vec<forma_layout::LeafSpan>,
-    color: Option<ColorSpecV2>,
+    spans: Vec<LeafSpan>,
+    color: Option<ColorSpec>,
 }
 
 struct PendingElementExtras {
@@ -464,7 +461,7 @@ enum LocalStateTrigger {
 
 fn resolve_view_states(
     engine: &FrameEngine,
-    executor: &UiCommandExecutorV2,
+    executor: &UiCommandExecutor,
     old_view: &View,
     new_view: &View,
     cmd_id: CommandNodeId,
@@ -592,10 +589,8 @@ fn apply_tabs_selected(
                 tab.control_kind = Some(kind);
                 let state = tab.control_state;
                 tab.custom_paint = Some(CustomPaint::Dynamic(std::sync::Arc::new(
-                    move |rect, resolved| {
-                        use forma_design::ControlStyleDelegate;
-                        forma_design::DefaultStyleDelegate::default()
-                            .paint_control(kind, state, resolved, rect)
+                    move |rect, theme, resolved| {
+                        theme.paint_control_with_tokens(kind, state, rect, resolved)
                     },
                 )));
             }
@@ -737,7 +732,7 @@ fn validate_ax_relations(ctx: &EmitCtx) -> Result<(), FormaError> {
 
 fn apply_post_batch(
     engine: &mut FrameEngine,
-    executor: &UiCommandExecutorV2,
+    executor: &UiCommandExecutor,
     ctx: EmitCtx,
     prev_ax_relations: &[(CommandNodeId, AxRelation)],
     resolved_tokens: ResolvedTokenSet,
@@ -766,13 +761,13 @@ fn apply_post_batch(
             );
         }
         match entry.color {
-            Some(ColorSpecV2::Role { role, fallback }) => {
+            Some(ColorSpec::Role { role, fallback }) => {
                 if let Some(rgba) = fallback {
                     engine.set_color(node, rgba);
                 }
                 engine.bind_color_role(node, Some(role));
             }
-            Some(ColorSpecV2::Literal(rgba)) => {
+            Some(ColorSpec::Literal(rgba)) => {
                 engine.bind_color_role(node, None);
                 engine.set_color(node, rgba);
             }
@@ -798,13 +793,13 @@ fn apply_post_batch(
             engine.set_shadow(node, Some(shadow));
         }
         if let Some(paint) = extra.dynamic_paint {
-            engine.set_custom_paint_v2(node, Some(paint));
+            engine.set_custom_paint(node, Some(paint));
         }
         if let Some(offset) = extra.scroll_offset {
             let _ = engine.set_scroll_offset(node, offset);
         }
         if !extra.gestures.is_empty() {
-            // UiCommandExecutorV2 已在 ModifierMode::Replace 时清空旧手势并注册了
+            // UiCommandExecutor 已在 ModifierMode::Replace 时清空旧手势并注册了
             // Modifier::{drag, gesture},此处仅追加 Element.gestures 以免抹掉它们。
             for (binding, command, callback) in extra.gestures {
                 let gesture = binding.gesture.clone();
@@ -1165,23 +1160,40 @@ impl EmitCtx {
     }
 }
 
+fn node_kind_of(element: &Element) -> NodeKind {
+    if element.overlay.is_some() {
+        NodeKind::Overlay
+    } else {
+        match element.role {
+            Role::Button => NodeKind::Button,
+            Role::TextInput => NodeKind::Input,
+            Role::Checkbox => NodeKind::Checkbox,
+            Role::Radio => NodeKind::Radio,
+            _ => NodeKind::View,
+        }
+    }
+}
+
 struct MountDraft<'a> {
-    commands: Vec<UiCommandV2>,
+    commands: Vec<UiCommand>,
     material_tier: MaterialTier,
     resolved_tokens: ResolvedTokenSet,
+    type_scale: forma_design::TypeScale,
     next_cmd_id: &'a mut u32,
 }
 
 impl<'a> MountDraft<'a> {
     fn new(engine: &FrameEngine, next_cmd_id: &'a mut u32) -> Self {
         let env = engine.adaptive_environment();
+        let theme = engine.theme();
         let resolved_tokens = engine
             .resolved_tokens()
-            .unwrap_or_else(default_resolved_tokens);
+            .unwrap_or_else(|| theme.resolved_tokens());
         Self {
             commands: Vec::new(),
             material_tier: forma_design::material_tier(&env),
             resolved_tokens,
+            type_scale: theme.tokens.type_scale,
             next_cmd_id,
         }
     }
@@ -1213,13 +1225,13 @@ impl<'a> MountDraft<'a> {
         match view {
             View::Text(text) => {
                 let id = self.alloc_fresh();
-                self.commands.push(UiCommandV2::CreateNode {
+                self.commands.push(UiCommand::CreateNode {
                     id,
-                    kind: NodeKindV2::Text,
+                    kind: NodeKind::Text,
                     key: text.key.clone(),
                 });
                 if let Some(parent_id) = parent {
-                    self.commands.push(UiCommandV2::InsertChild {
+                    self.commands.push(UiCommand::InsertChild {
                         parent: parent_id,
                         child: id,
                         index: None,
@@ -1229,81 +1241,15 @@ impl<'a> MountDraft<'a> {
                 self.emit_text_update(id, text, backdrop, override_shrink, ctx);
                 Ok(id)
             }
-            View::Element(element) => {
-                let kind = if element.overlay.is_some() {
-                    NodeKindV2::Overlay
-                } else {
-                    NodeKindV2::View
-                };
-                self.emit_mount_element(
-                    parent,
-                    kind,
-                    element,
-                    backdrop,
-                    false,
-                    override_shrink,
-                    ctx,
-                )
-            }
-            View::Input(input) => self.emit_mount_element(
+            View::Element(element) => self.emit_mount_element(
                 parent,
-                NodeKindV2::Input,
-                &input.to_element(),
+                node_kind_of(element),
+                element,
                 backdrop,
-                false,
+                element.pin_children,
                 override_shrink,
                 ctx,
             ),
-            View::Checkbox(checkbox) => self.emit_mount_element(
-                parent,
-                NodeKindV2::Checkbox,
-                &checkbox.to_element(),
-                backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
-            View::Radio(radio) => self.emit_mount_element(
-                parent,
-                NodeKindV2::Radio,
-                &radio.to_element(),
-                backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
-            View::ScrollView(scroll) => self.emit_mount_element(
-                parent,
-                NodeKindV2::View,
-                &scroll.to_element(),
-                backdrop,
-                true,
-                override_shrink,
-                ctx,
-            ),
-            View::Button(button) => {
-                let id = self.emit_mount_element(
-                    parent,
-                    NodeKindV2::Button,
-                    &button.to_element(),
-                    backdrop,
-                    false,
-                    override_shrink,
-                    ctx,
-                )?;
-                if let Some(name) = &button.action {
-                    ctx.actions.push((name.clone(), id));
-                }
-                if let Some(tool) = &button.agent {
-                    ctx.agent_actions.push((
-                        tool.name.clone(),
-                        tool.description.clone(),
-                        tool.risk,
-                        id,
-                    ));
-                }
-                Ok(id)
-            }
         }
     }
 
@@ -1311,7 +1257,7 @@ impl<'a> MountDraft<'a> {
     fn emit_mount_element(
         &mut self,
         parent: Option<CommandNodeId>,
-        kind: NodeKindV2,
+        kind: NodeKind,
         element: &Element,
         backdrop: FillBinding,
         pin_children: bool,
@@ -1319,13 +1265,13 @@ impl<'a> MountDraft<'a> {
         ctx: &mut EmitCtx,
     ) -> Result<CommandNodeId, FormaError> {
         let id = self.alloc_fresh();
-        self.commands.push(UiCommandV2::CreateNode {
+        self.commands.push(UiCommand::CreateNode {
             id,
             kind,
             key: element.key.clone(),
         });
         if let Some(parent_id) = parent {
-            self.commands.push(UiCommandV2::InsertChild {
+            self.commands.push(UiCommand::InsertChild {
                 parent: parent_id,
                 child: id,
                 index: None,
@@ -1339,6 +1285,10 @@ impl<'a> MountDraft<'a> {
         }
         if let Some(name) = &element.action {
             ctx.actions.push((name.clone(), id));
+        }
+        if let Some(tool) = &element.agent {
+            ctx.agent_actions
+                .push((tool.name.clone(), tool.description.clone(), tool.risk, id));
         }
         let child_shrink = pin_children.then_some(0.0);
         for (idx, child) in element.children.iter().enumerate() {
@@ -1362,20 +1312,20 @@ impl<'a> MountDraft<'a> {
         override_shrink: Option<f32>,
         ctx: &mut EmitCtx,
     ) {
-        let (size, weight, line_height) = text.kind.style();
+        let (size, weight, line_height) = text.kind.style_with_scale(self.type_scale);
         let color = if let Some(role) = text.color_role {
-            Some(ColorSpecV2::Role {
+            Some(ColorSpec::Role {
                 role,
                 fallback: text.color,
             })
         } else {
             text.color.map(|rgba| {
                 match ink_role_from_resolved(&self.resolved_tokens, rgba, backdrop) {
-                    Some(role) => ColorSpecV2::Role {
+                    Some(role) => ColorSpec::Role {
                         role,
                         fallback: Some(rgba),
                     },
-                    None => ColorSpecV2::Literal(rgba),
+                    None => ColorSpec::Literal(rgba),
                 }
             })
         };
@@ -1391,7 +1341,7 @@ impl<'a> MountDraft<'a> {
         if let Some(fg) = color {
             ops.push(ModifierOp::Foreground(fg));
         }
-        self.commands.push(UiCommandV2::SetModifiers {
+        self.commands.push(UiCommand::SetModifiers {
             id,
             mode: ModifierMode::Replace,
             ops,
@@ -1401,7 +1351,7 @@ impl<'a> MountDraft<'a> {
             TextKind::Body => 3,
             TextKind::Caption => 5,
         };
-        self.commands.push(UiCommandV2::SetText {
+        self.commands.push(UiCommand::SetText {
             id,
             text: text.content.clone(),
             role_discriminant,
@@ -1411,7 +1361,7 @@ impl<'a> MountDraft<'a> {
             .spans
             .iter()
             .map(|s| {
-                forma_layout::LeafSpan::styled(
+                LeafSpan::styled(
                     s.start,
                     s.end,
                     s.weight,
@@ -1511,7 +1461,7 @@ impl<'a> MountDraft<'a> {
         });
 
         let next_backdrop = if let Some(role) = element.fill_role {
-            ops.push(ModifierOp::Background(ColorSpecV2::Role {
+            ops.push(ModifierOp::Background(ColorSpec::Role {
                 role,
                 fallback: element.fill,
             }));
@@ -1519,14 +1469,14 @@ impl<'a> MountDraft<'a> {
         } else if let Some(fill) = element.fill {
             match fill_role_from_resolved(&self.resolved_tokens, fill) {
                 Some(role) => {
-                    ops.push(ModifierOp::Background(ColorSpecV2::Role {
+                    ops.push(ModifierOp::Background(ColorSpec::Role {
                         role,
                         fallback: Some(fill),
                     }));
                     FillBinding::Role(role)
                 }
                 None => {
-                    ops.push(ModifierOp::Background(ColorSpecV2::Literal(fill)));
+                    ops.push(ModifierOp::Background(ColorSpec::Literal(fill)));
                     FillBinding::Custom
                 }
             }
@@ -1541,19 +1491,19 @@ impl<'a> MountDraft<'a> {
             let width = element.border.map_or(1.0, |b| b.width);
             ops.push(ModifierOp::Border(BorderSpec {
                 width,
-                color: ColorSpecV2::Role {
+                color: ColorSpec::Role {
                     role,
                     fallback: None,
                 },
             }));
         } else if let Some(stroke) = element.border {
             let color = if stroke.color == self.resolved_tokens.get(ColorRole::Border) {
-                ColorSpecV2::Role {
+                ColorSpec::Role {
                     role: ColorRole::Border,
                     fallback: Some(stroke.color),
                 }
             } else {
-                ColorSpecV2::Literal(stroke.color)
+                ColorSpec::Literal(stroke.color)
             };
             ops.push(ModifierOp::Border(BorderSpec {
                 width: stroke.width,
@@ -1600,7 +1550,7 @@ impl<'a> MountDraft<'a> {
         // 追加调用方正交 Modifier(左到右折算,允许覆盖或叠加以上字段)。
         ops.extend(element.modifier.ops.iter().cloned());
 
-        self.commands.push(UiCommandV2::SetModifiers {
+        self.commands.push(UiCommand::SetModifiers {
             id,
             mode: ModifierMode::Replace,
             ops,
@@ -1626,7 +1576,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_view(
         &mut self,
         engine: &FrameEngine,
-        executor: &UiCommandExecutorV2,
+        executor: &UiCommandExecutor,
         old: &View,
         new: &View,
         id: CommandNodeId,
@@ -1640,7 +1590,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_view_with_shrink(
         &mut self,
         engine: &FrameEngine,
-        executor: &UiCommandExecutorV2,
+        executor: &UiCommandExecutor,
         old: &View,
         new: &View,
         id: CommandNodeId,
@@ -1661,76 +1611,7 @@ impl<'a> MountDraft<'a> {
                 new_el,
                 id,
                 backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
-            (View::ScrollView(old_sc), View::ScrollView(new_sc)) => self.emit_diff_element(
-                engine,
-                executor,
-                &old_sc.to_element(),
-                &new_sc.to_element(),
-                id,
-                backdrop,
-                true,
-                override_shrink,
-                ctx,
-            ),
-            (View::Button(old_btn), View::Button(new_btn)) => {
-                self.emit_diff_element(
-                    engine,
-                    executor,
-                    &old_btn.to_element(),
-                    &new_btn.to_element(),
-                    id,
-                    backdrop,
-                    false,
-                    override_shrink,
-                    ctx,
-                )?;
-                if let Some(name) = &new_btn.action {
-                    ctx.actions.push((name.clone(), id));
-                }
-                if let Some(tool) = &new_btn.agent {
-                    ctx.agent_actions.push((
-                        tool.name.clone(),
-                        tool.description.clone(),
-                        tool.risk,
-                        id,
-                    ));
-                }
-                Ok(())
-            }
-            (View::Input(old_in), View::Input(new_in)) => self.emit_diff_element(
-                engine,
-                executor,
-                &old_in.to_element(),
-                &new_in.to_element(),
-                id,
-                backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
-            (View::Checkbox(old_cb), View::Checkbox(new_cb)) => self.emit_diff_element(
-                engine,
-                executor,
-                &old_cb.to_element(),
-                &new_cb.to_element(),
-                id,
-                backdrop,
-                false,
-                override_shrink,
-                ctx,
-            ),
-            (View::Radio(old_rd), View::Radio(new_rd)) => self.emit_diff_element(
-                engine,
-                executor,
-                &old_rd.to_element(),
-                &new_rd.to_element(),
-                id,
-                backdrop,
-                false,
+                new_el.pin_children,
                 override_shrink,
                 ctx,
             ),
@@ -1744,7 +1625,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_element(
         &mut self,
         engine: &FrameEngine,
-        executor: &UiCommandExecutorV2,
+        executor: &UiCommandExecutor,
         old_element: &Element,
         new_element: &Element,
         id: CommandNodeId,
@@ -1762,6 +1643,10 @@ impl<'a> MountDraft<'a> {
         }
         if let Some(name) = &new_element.action {
             ctx.actions.push((name.clone(), id));
+        }
+        if let Some(tool) = &new_element.agent {
+            ctx.agent_actions
+                .push((tool.name.clone(), tool.description.clone(), tool.risk, id));
         }
         let child_shrink = pin_children.then_some(0.0);
 
@@ -1820,7 +1705,7 @@ impl<'a> MountDraft<'a> {
         }
         for &stale_id in &old_child_ids[prefix..] {
             self.commands
-                .push(UiCommandV2::RemoveSubtree { id: stale_id });
+                .push(UiCommand::RemoveSubtree { id: stale_id });
         }
         for (offset, child) in new_element.children[prefix..].iter().enumerate() {
             let child_id = self.emit_mount_view_with_shrink(
@@ -1839,7 +1724,7 @@ impl<'a> MountDraft<'a> {
     fn emit_diff_element_keyed(
         &mut self,
         engine: &FrameEngine,
-        executor: &UiCommandExecutorV2,
+        executor: &UiCommandExecutor,
         old: &Element,
         new: &Element,
         parent_id: CommandNodeId,
@@ -1851,14 +1736,14 @@ impl<'a> MountDraft<'a> {
         let mut by_key: BTreeMap<String, (CommandNodeId, usize)> = BTreeMap::new();
         for (index, (view, &child_id)) in old.children.iter().zip(old_child_ids.iter()).enumerate()
         {
-            if let Some(key) = view.key() {
+            if let Some(key) = view.key_ref() {
                 by_key.insert(key.to_owned(), (child_id, index));
             }
         }
         let mut desired: Vec<CommandNodeId> = Vec::with_capacity(new.children.len());
         let mut order: Vec<CommandNodeId> = old_child_ids.to_vec();
         for (new_idx, view) in new.children.iter().enumerate() {
-            let key = view.key().unwrap_or_default();
+            let key = view.key_ref().unwrap_or_default();
             let resolved_child = match by_key.remove(key) {
                 Some((child_id, old_index)) => {
                     let old_view = &old.children[old_index];
@@ -1877,7 +1762,7 @@ impl<'a> MountDraft<'a> {
                         child_id
                     } else {
                         self.commands
-                            .push(UiCommandV2::RemoveSubtree { id: child_id });
+                            .push(UiCommand::RemoveSubtree { id: child_id });
                         order.retain(|&x| x != child_id);
                         let new_child = self.emit_mount_view_with_shrink(
                             Some(parent_id),
@@ -1908,7 +1793,7 @@ impl<'a> MountDraft<'a> {
         }
         for (stale_id, _) in by_key.values() {
             self.commands
-                .push(UiCommandV2::RemoveSubtree { id: *stale_id });
+                .push(UiCommand::RemoveSubtree { id: *stale_id });
             order.retain(|x| x != stale_id);
         }
         for (index, &want) in desired.iter().enumerate() {
@@ -1918,7 +1803,7 @@ impl<'a> MountDraft<'a> {
             let wire_index = u32::try_from(index).map_err(|_| FormaError::InvalidOperation {
                 reason: format!("child index {index} exceeds u32::MAX"),
             })?;
-            self.commands.push(UiCommandV2::InsertChild {
+            self.commands.push(UiCommand::InsertChild {
                 parent: parent_id,
                 child: want,
                 index: Some(wire_index),
@@ -2016,15 +1901,15 @@ fn can_key(old_len: usize, old: &Element, new: &Element) -> bool {
     if old.children.is_empty() || new.children.is_empty() || old_len != old.children.len() {
         return false;
     }
-    if !old.children.iter().all(|view| view.key().is_some())
-        || !new.children.iter().all(|view| view.key().is_some())
+    if !old.children.iter().all(|view| view.key_ref().is_some())
+        || !new.children.iter().all(|view| view.key_ref().is_some())
     {
         return false;
     }
     let unique = |views: &[View]| {
         let mut keys = BTreeSet::new();
         views.iter().all(|view| {
-            view.key()
+            view.key_ref()
                 .map(|k| keys.insert(k.to_owned()))
                 .unwrap_or(false)
         })
@@ -2032,17 +1917,11 @@ fn can_key(old_len: usize, old: &Element, new: &Element) -> bool {
     unique(&old.children) && unique(&new.children)
 }
 
-/// 同形判定:文本对文本、容器对容器、按钮对按钮才可复用节点。
+/// 同形判定:文本对文本、容器对容器才可复用节点。
 fn same_kind(old: &View, new: &View) -> bool {
     matches!(
         (old, new),
-        (View::Text(_), View::Text(_))
-            | (View::Element(_), View::Element(_))
-            | (View::Button(_), View::Button(_))
-            | (View::Input(_), View::Input(_))
-            | (View::Checkbox(_), View::Checkbox(_))
-            | (View::Radio(_), View::Radio(_))
-            | (View::ScrollView(_), View::ScrollView(_))
+        (View::Text(_), View::Text(_)) | (View::Element(_), View::Element(_))
     )
 }
 
@@ -2124,7 +2003,7 @@ mod tests {
     fn mount_injects_default_tokens_and_binds_button_palette() {
         let mut engine = engine();
         let root = engine.create_node();
-        let mounted = mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        let mounted = mount(&mut engine, Some(root), &Button::new("运行").into()).unwrap();
         assert!(engine.resolved_tokens().is_some(), "挂载应注入基线令牌集");
         assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Accent));
         let label = engine.tree().children(mounted.root).unwrap()[0];
@@ -2135,7 +2014,7 @@ mod tests {
     fn token_change_recolors_dsl_button_without_restyle() {
         let mut engine = engine();
         let root = engine.create_node();
-        let mounted = mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        let mounted = mount(&mut engine, Some(root), &Button::new("运行").into()).unwrap();
         let before = engine.node_color(mounted.root).unwrap();
         engine.set_resolved_tokens(forma_design::resolve_tokens(
             &DefaultPack,
@@ -2153,7 +2032,8 @@ mod tests {
     fn update_rebinds_fill_between_token_and_custom() {
         let mut engine = engine();
         let root = engine.create_node();
-        let view = View::Element(Element::row(4.0).fill(Button::ACCENT));
+        let accent = engine.theme().tokens.colors.accent;
+        let view = View::Element(Element::row(4.0).fill(accent));
         let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
         assert_eq!(engine.color_role(mounted.root), Some(ColorRole::Accent));
         update(
@@ -2171,9 +2051,10 @@ mod tests {
     fn same_white_binds_differently_by_parent_fill() {
         let mut engine = engine();
         let root = engine.create_node();
+        let accent = engine.theme().tokens.colors.accent;
         let view = View::Element(
             Element::column(4.0)
-                .fill(Button::ACCENT)
+                .fill(accent)
                 .push(Element::row(4.0).push(Text::new("甲").color(Button::ON_ACCENT))),
         );
         let mut mounted = mount(&mut engine, Some(root), &view).unwrap();
@@ -2205,20 +2086,18 @@ mod tests {
         let view = View::Text(Text::caption("说明"));
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         let leaf = engine.leaf_text(mounted.root).unwrap();
+        let expected = crate::TextKind::Caption.style_with_scale(engine.theme().tokens.type_scale);
         assert_eq!(leaf.content, "说明");
-        assert_eq!(leaf.font_size, 12.0);
-        assert_eq!(leaf.weight, 400);
-        assert_eq!(
-            leaf.line_height_px,
-            Some(crate::TextKind::Caption.style().2)
-        );
+        assert_eq!(leaf.font_size, expected.0);
+        assert_eq!(leaf.weight, expected.1);
+        assert_eq!(leaf.line_height_px, Some(expected.2));
     }
 
     #[test]
     fn mount_button_maps_to_button_role_with_label() {
         let mut engine = engine();
         let root = engine.create_node();
-        let view = View::Button(Button::new("运行"));
+        let view: View = Button::new("运行").into();
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         assert_eq!(mounted.semantics[0].role, Role::Button);
         assert_eq!(mounted.semantics[0].name, "运行");
@@ -2259,7 +2138,7 @@ mod tests {
     fn destructive_button_registers_intent_on_mount() {
         let mut engine = engine();
         let root = engine.create_node();
-        let view = View::Button(Button::new("删除").destructive());
+        let view: View = Button::new("删除").destructive().into();
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         assert_eq!(
             engine.action_intent(mounted.root),
@@ -2272,25 +2151,19 @@ mod tests {
     fn update_syncs_intent_when_button_flips() {
         let mut engine = engine();
         let root = engine.create_node();
-        let mut mounted =
-            mount(&mut engine, Some(root), &View::Button(Button::new("运行"))).unwrap();
+        let mut mounted = mount(&mut engine, Some(root), &Button::new("运行").into()).unwrap();
         let node = mounted.root;
         assert!(engine.action_intent(node).is_none());
 
         update(
             &mut engine,
             &mut mounted,
-            &View::Button(Button::new("运行").destructive()),
+            &Button::new("运行").destructive().into(),
         )
         .unwrap();
         assert_eq!(engine.action_intent(node), Some(ActionIntent::Destructive));
 
-        update(
-            &mut engine,
-            &mut mounted,
-            &View::Button(Button::new("运行")),
-        )
-        .unwrap();
+        update(&mut engine, &mut mounted, &Button::new("运行").into()).unwrap();
         assert!(engine.action_intent(node).is_none());
     }
 
@@ -2410,11 +2283,10 @@ mod tests {
         let root = engine.create_node();
         let props = forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical)
             .with_name("列表");
-        let view = View::ScrollView(
-            ScrollView::new(props, 100.0)
-                .push(Text::new("一"))
-                .push(Text::new("二")),
-        );
+        let view: View = ScrollView::new(props, 100.0)
+            .push(Text::new("一"))
+            .push(Text::new("二"))
+            .into();
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         let style = engine.styles().get(mounted.root).unwrap();
         assert_eq!(style.overflow.y, Overflow::Hidden, "容器裁剪溢出");
@@ -2435,11 +2307,10 @@ mod tests {
         let root = engine.create_node();
         let props = forma_design::ScrollViewProps::new(forma_design::ScrollOrientation::Vertical)
             .with_name("列表");
-        let view = View::ScrollView(
-            ScrollView::new(props, 100.0)
-                .push(Element::column(0.0).height(80.0))
-                .push(Element::column(0.0).height(80.0)),
-        );
+        let view: View = ScrollView::new(props, 100.0)
+            .push(Element::column(0.0).height(80.0))
+            .push(Element::column(0.0).height(80.0))
+            .into();
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         let graph = ReactiveGraph::new();
         engine.tick(&graph, root).unwrap();
@@ -2459,15 +2330,17 @@ mod tests {
         let mut mounted = mount(
             &mut engine,
             Some(root),
-            &View::ScrollView(ScrollView::new(props.clone(), 100.0).push(Text::new("一"))),
+            &ScrollView::new(props.clone(), 100.0)
+                .push(Text::new("一"))
+                .into(),
         )
         .unwrap();
         update(
             &mut engine,
             &mut mounted,
-            &View::ScrollView(
-                ScrollView::new(props.with_name("更新后列表"), 100.0).push(Text::new("一")),
-            ),
+            &ScrollView::new(props.with_name("更新后列表"), 100.0)
+                .push(Text::new("一"))
+                .into(),
         )
         .unwrap();
         assert_eq!(mounted.semantics[0].name, "更新后列表");
@@ -2479,7 +2352,7 @@ mod tests {
         let root = engine.create_node();
         let tool =
             AgentActionTool::new("increment", RiskTier::ReversibleMutation).description("计数加一");
-        let view = View::Button(Button::new("加一").agent_action(tool));
+        let view: View = Button::new("加一").agent_action(tool).into();
         let mounted = mount(&mut engine, Some(root), &view).unwrap();
         assert_eq!(mounted.agent_actions.len(), 1);
         let action = &mounted.agent_actions[0];
@@ -2496,17 +2369,17 @@ mod tests {
         let mut mounted = mount(
             &mut engine,
             Some(root),
-            &View::Button(
-                Button::new("旧").agent_action(AgentActionTool::new("old", RiskTier::ReadOnly)),
-            ),
+            &Button::new("旧")
+                .agent_action(AgentActionTool::new("old", RiskTier::ReadOnly))
+                .into(),
         )
         .unwrap();
         update(
             &mut engine,
             &mut mounted,
-            &View::Button(
-                Button::new("新").agent_action(AgentActionTool::new("new", RiskTier::Destructive)),
-            ),
+            &Button::new("新")
+                .agent_action(AgentActionTool::new("new", RiskTier::Destructive))
+                .into(),
         )
         .unwrap();
         assert_eq!(mounted.agent_actions.len(), 1);
@@ -2715,11 +2588,11 @@ mod tests {
         let baseline = engine.table_counts();
         let graph = ReactiveGraph::new();
         for i in 0..1000 {
-            let v1 = View::Button(Button::new(format!("Run {i}")).action("run"));
+            let v1: View = Button::new(format!("Run {i}")).action("run").into();
             let mut mounted = mount(&mut engine, None, &v1).unwrap();
             sync_semantics(&mut engine, &mounted.semantics).unwrap();
             engine.tick(&graph, mounted.root).unwrap();
-            let v2 = View::Button(Button::new(format!("Stop {i}")).action("run"));
+            let v2: View = Button::new(format!("Stop {i}")).action("run").into();
             update(&mut engine, &mut mounted, &v2).unwrap();
             sync_semantics(&mut engine, &mounted.semantics).unwrap();
             engine.tick(&graph, mounted.root).unwrap();
@@ -3016,12 +2889,12 @@ mod tests {
         assert!(states.intersects(AxStates::SELECTED));
         assert!(!states.intersects(AxStates::DISABLED));
 
-        // 确认 crate root 与 prelude 同时导出 ColorSpecV2。
-        let _root_color: crate::ColorSpecV2 = ColorSpecV2::Role {
+        // 确认 crate root 与 prelude 同时导出 ColorSpec。
+        let _root_color: crate::ColorSpec = ColorSpec::Role {
             role: ColorRole::Accent,
             fallback: None,
         };
-        let _prelude_color: crate::prelude::ColorSpecV2 = _root_color;
+        let _prelude_color: crate::prelude::ColorSpec = _root_color;
     }
 
     #[test]

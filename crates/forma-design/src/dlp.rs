@@ -21,7 +21,6 @@ use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
 use crate::resolution::{
     enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
 };
-use crate::style::{DefaultStyleDelegate, PartStyleDelegate, StylePackage};
 
 /// 核心语义色板(RGBA8;与 `forma_kernel::ColorRole` 10 个核心槽位一一对应)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -362,7 +361,7 @@ pub struct MaterialSpec {
 
 /// 数据驱动设计语言包规范(SPEC-03-R3.2)。
 ///
-/// 同时实现 [`DesignLanguagePack`] 与 [`StylePackage`],可从内置静态表构建或经
+/// 实现 [`DesignLanguagePack`],可从内置静态表构建或经
 /// [`crate::load_dtcg_json`] 在运行时从 W3C DTCG JSON 加载。
 #[derive(Clone, Debug)]
 pub struct PackSpec {
@@ -392,8 +391,6 @@ pub struct PackSpec {
     pub force_focus_ring: bool,
     /// 非主/非危险按钮是否用 `elevated` 底色(M3 / 高对比风格)。
     pub secondary_elevated: bool,
-    /// 默认控件外观代理。
-    pub(crate) delegate: DefaultStyleDelegate,
 }
 
 impl PackSpec {
@@ -410,6 +407,21 @@ impl PackSpec {
     #[must_use]
     pub fn tokens(&self) -> Tokens {
         self.light
+    }
+
+    /// 按表面角色与材质档位解析表面材质规范。
+    #[must_use]
+    pub fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
+        let color = if self.force_focus_ring {
+            self.material_color(role, tier)
+        } else {
+            match role {
+                SurfaceRole::Canvas => self.light.colors.background,
+                SurfaceRole::Chrome | SurfaceRole::Elevated => self.light.colors.elevated,
+                SurfaceRole::Transient | SurfaceRole::Scrim => self.light.colors.surface,
+            }
+        };
+        MaterialSpec { tier, color }
     }
 
     /// 根据降级档位解析表面颜色。
@@ -577,65 +589,6 @@ impl DesignLanguagePack for PackSpec {
     }
 }
 
-impl StylePackage for PackSpec {
-    fn tokens_for(&self, scheme: ColorScheme) -> Tokens {
-        self.tokens_for_scheme(scheme)
-    }
-
-    fn extended_colors(&self, scheme: ColorScheme) -> ExtendedColors {
-        match scheme {
-            ColorScheme::Light => self.light_ext,
-            ColorScheme::Dark => self.dark_ext,
-        }
-    }
-
-    fn radii(&self) -> CornerRadii {
-        self.radii
-    }
-
-    fn shadows(&self) -> ShadowScale {
-        self.shadows
-    }
-
-    fn focus_style(&self) -> FocusStyle {
-        self.focus_style
-    }
-
-    fn anatomy(&self) -> Anatomy {
-        self.anatomy
-    }
-
-    fn directive(
-        &self,
-        kind: PrimitiveKind,
-        state: VisualState,
-        intent: Option<TriggerIntent>,
-    ) -> SlotDirective {
-        self.directive_for(kind, state, intent)
-    }
-
-    fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
-        let color = if self.force_focus_ring {
-            self.material_color(role, tier)
-        } else {
-            match role {
-                SurfaceRole::Canvas => self.light.colors.background,
-                SurfaceRole::Chrome | SurfaceRole::Elevated => self.light.colors.elevated,
-                SurfaceRole::Transient | SurfaceRole::Scrim => self.light.colors.surface,
-            }
-        };
-        MaterialSpec { tier, color }
-    }
-
-    fn delegate(&self) -> &dyn PartStyleDelegate {
-        &self.delegate
-    }
-
-    fn pack_spec(&self) -> Option<&PackSpec> {
-        Some(self)
-    }
-}
-
 /// 生成深色模式令牌(以浅色为基础保持品牌强调色、字阶、圆角与弹簧一致)。
 fn derive_dark(
     light: Tokens,
@@ -682,12 +635,6 @@ fn make_spec(
     };
     let light_ext = ExtendedColors::light_default();
     let dark_ext = ExtendedColors::dark_default();
-    let delegate = DefaultStyleDelegate {
-        radii,
-        focus_kind,
-        focus_width: f32::from(focus_style.width),
-        focus_offset: f32::from(focus_offset),
-    };
     PackSpec {
         id: String::from(id),
         aliases: aliases.iter().map(|s| String::from(*s)).collect(),
@@ -702,7 +649,6 @@ fn make_spec(
         idiom_pack: String::from(id),
         force_focus_ring,
         secondary_elevated,
-        delegate,
     }
 }
 
@@ -1458,12 +1404,6 @@ pub fn embedded_hmi_pack() -> PackSpec {
         offset: 2,
         color: tokens.colors.focus_ring,
     };
-    let delegate = DefaultStyleDelegate {
-        radii,
-        focus_kind: FocusKind::Ring,
-        focus_width: f32::from(focus_style.width),
-        focus_offset: 2.0,
-    };
     PackSpec {
         id: String::from("embedded-hmi"),
         aliases: vec![String::from("dlp-embedded-hmi")],
@@ -1478,7 +1418,6 @@ pub fn embedded_hmi_pack() -> PackSpec {
         idiom_pack: String::from("embedded-hmi"),
         force_focus_ring: true,
         secondary_elevated: true,
-        delegate,
     }
 }
 
@@ -1537,7 +1476,7 @@ macro_rules! define_builtin_pack {
             /// 角色材质。
             #[must_use]
             pub fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
-                StylePackage::material(self.spec(), role, tier)
+                self.spec().material(role, tier)
             }
 
             /// 按降级档位解析表面颜色。
@@ -1582,53 +1521,6 @@ macro_rules! define_builtin_pack {
 
             fn idioms(&self) -> PlatformIdioms {
                 self.spec().idioms()
-            }
-        }
-
-        impl StylePackage for $name {
-            fn tokens_for(&self, scheme: ColorScheme) -> Tokens {
-                self.spec().tokens_for(scheme)
-            }
-
-            fn extended_colors(&self, scheme: ColorScheme) -> ExtendedColors {
-                self.spec().extended_colors(scheme)
-            }
-
-            fn radii(&self) -> CornerRadii {
-                self.spec().radii()
-            }
-
-            fn shadows(&self) -> ShadowScale {
-                self.spec().shadows()
-            }
-
-            fn focus_style(&self) -> FocusStyle {
-                self.spec().focus_style()
-            }
-
-            fn anatomy(&self) -> Anatomy {
-                self.spec().anatomy()
-            }
-
-            fn directive(
-                &self,
-                kind: PrimitiveKind,
-                state: VisualState,
-                intent: Option<TriggerIntent>,
-            ) -> SlotDirective {
-                StylePackage::directive(self.spec(), kind, state, intent)
-            }
-
-            fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
-                StylePackage::material(self.spec(), role, tier)
-            }
-
-            fn delegate(&self) -> &dyn PartStyleDelegate {
-                self.spec().delegate()
-            }
-
-            fn pack_spec(&self) -> Option<&PackSpec> {
-                Some(self.spec())
             }
         }
     };

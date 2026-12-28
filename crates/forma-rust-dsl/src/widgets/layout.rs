@@ -4,23 +4,17 @@
 //! `SplitPane` 接入 `Gesture::Drag` + `GestureA11yFallback`;
 //! `Accordion` 采用 [`IconId::{ChevronDown, ChevronRight}`] 与 `NodeStateStore` 持久化。
 
-use std::collections::BTreeMap;
-
 use forma_design::responsive::{ContainerSizeClass, FluidScale, ViewportMetrics};
-use forma_design::{
-    ControlKind, ControlVisualState, IconId, NavigationMode, PartId, TriggerIntent,
-};
+use forma_design::{IconId, NavigationMode};
 use forma_kernel::{AxStates, ColorRole, NodeId, Role};
 use forma_runtime::{
-    Gesture, GestureA11yFallback, GestureAxis, GestureBinding, GestureOutcome, Modifier,
+    Gesture, GestureA11yFallback, GestureAxis, GestureBinding, GestureOutcome, Point,
 };
 
 use crate::context::Binding;
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, LocalStateSpec, Text, View};
 use crate::widgets::display::Divider;
-use crate::widgets::{
-    Controllable, Icon, PartOverride, apply_agent_and_modifier, merge_default_part,
-};
+use crate::widgets::{Controllable, Icon};
 
 /// `Accordion` 展开主体容器(供 `Accordion::to_element` 与 `mount::apply_accordion_open` 共用)。
 pub(crate) fn accordion_body_column(body: &[View]) -> Element {
@@ -96,7 +90,7 @@ impl SplitPane {
         self.split_px = px.clamp(self.min_px, self.max_px);
     }
     /// 按位移增量调整分栏比例(`0.1..=0.9`)或像素宽度。
-    pub fn apply_drag_delta(&mut self, delta: forma_layout::Point<f32>, total_extent: f32) {
+    pub fn apply_drag_delta(&mut self, delta: Point<f32>, total_extent: f32) {
         let axis = if self.vertical { delta.y } else { delta.x };
         if !axis.is_finite() {
             return;
@@ -224,9 +218,6 @@ pub struct Accordion {
     pub children: Vec<View>,
     open_state: Controllable<bool>,
     persist_local: bool,
-    parts: BTreeMap<PartId, PartOverride>,
-    agent_action_id: Option<String>,
-    extra_modifier: Modifier,
 }
 
 impl Accordion {
@@ -243,9 +234,6 @@ impl Accordion {
             children: Vec::new(),
             open_state,
             persist_local,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
         }
     }
     /// 新建手风琴面板(兼容既有快照构造)。
@@ -289,8 +277,6 @@ impl Accordion {
     /// 展开为标题按钮 + 可选内容容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let control = ControlKind::Button(TriggerIntent::Secondary);
-        let state = ControlVisualState::rest();
         let expanded = self.open_state.resolve_with(|| self.expanded);
         let chevron = Icon::new(if expanded {
             IconId::ChevronDown
@@ -301,7 +287,7 @@ impl Accordion {
         .color_role(ColorRole::TextMuted)
         .to_element()
         .key("acc-chevron");
-        let mut header_base = Element::new(Role::Button, self.title.clone())
+        let mut header = Element::new(Role::Button, self.title.clone())
             .direction(Direction::Row)
             .align(Align::Center)
             .with_gap(6.0)
@@ -315,28 +301,15 @@ impl Accordion {
             .push(chevron)
             .push(Text::new(self.title.clone()).color_role(ColorRole::Text));
         if let Some(ref action) = self.action {
-            header_base = header_base.action(action.clone());
+            header = header.action(action.clone());
         }
-        let header = merge_default_part(
-            header_base,
-            control,
-            PartId::Header,
-            state,
-            self.parts.get(&PartId::Header),
-        );
-        let mut root = merge_default_part(
-            Element::new(Role::Generic, format!("{} Accordion", self.title))
-                .direction(Direction::Column)
-                .radii([8.0; 4])
-                .border_role(1.0, ColorRole::Border)
-                .fill_role(ColorRole::Background)
-                .clip()
-                .push(header),
-            control,
-            PartId::Root,
-            state,
-            self.parts.get(&PartId::Root),
-        );
+        let mut root = Element::new(Role::Generic, format!("{} Accordion", self.title))
+            .direction(Direction::Column)
+            .radii([8.0; 4])
+            .border_role(1.0, ColorRole::Border)
+            .fill_role(ColorRole::Background)
+            .clip()
+            .push(header);
         if self.persist_local {
             root.local_state = Some(LocalStateSpec::Accordion {
                 default_open: expanded,
@@ -348,12 +321,7 @@ impl Accordion {
                 .push(Divider::horizontal())
                 .push(accordion_body_column(&self.children));
         }
-        apply_agent_and_modifier(
-            root,
-            self.agent_action_id.as_deref(),
-            &self.title,
-            &self.extra_modifier,
-        )
+        root
     }
 }
 
@@ -757,7 +725,6 @@ impl ContainerQueryBox {
     }
 }
 
-impl_compound_widget!(Accordion);
 impl_view_from!(
     SplitPane,
     Accordion,

@@ -5,21 +5,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use forma_design::dlp::{ButtonOrder, DefaultPack};
+use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::schema::{FieldSchema, FormSchema};
-use forma_design::{
-    BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState, DlpRegistry,
-    ResolvedBrand, StylePackage, TabsState, resolve_with_brand,
-};
+use forma_design::{ControlKind, ControlVisualState, TabsState, Theme};
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, ColorRole, EventType, FocusRingSpec, FormaError,
-    InputSource, Key, ListenerId, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem,
-    contrast_ratio,
+    ActionIntent, AdaptiveEnvironment, ColorRole, EventType, FormaError, InputSource, Key,
+    ListenerId, PixelBuffer, ReactiveGraph, Rect, ResolvedTokenSet, Role, contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{EngineInput, FrameEngine};
+use forma_runtime::{CustomPaint, EngineInput, FrameEngine};
 #[cfg(feature = "ts")]
 use forma_runtime_ts::TsRuntime;
 use forma_rust_dsl::context::ViewContext;
@@ -70,10 +66,9 @@ pub struct PreviewViewport {
     pending_actions: Rc<RefCell<Vec<String>>>,
     #[cfg(feature = "ts")]
     ts_runtime: Option<TsRuntime>,
-    registry: DlpRegistry,
     env: AdaptiveEnvironment,
-    brand: BrandStrategy,
-    resolved: ResolvedBrand,
+    theme: Arc<Theme>,
+    resolved_tokens: ResolvedTokenSet,
     active_case: UseCaseEntry,
     knobs: KnobState,
     addons: AddonState,
@@ -94,21 +89,16 @@ impl PreviewViewport {
     pub fn new(entry: UseCaseEntry, addons: AddonState) -> Result<Self, FormaError> {
         let (width, height) = addons.device.dimensions();
         let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let mut registry = DlpRegistry::with_builtins();
-        if let Ok(spec) = load_sunset_dtcg_pack() {
-            registry.register_style(Arc::new(spec));
-        }
-        let (env, brand, _) = addons.apply_all();
-        let host_style = resolve_host_style(&registry, &addons)?;
-        let resolved = resolve_with_brand(host_style.as_ref(), &brand, &env);
+        let (env, theme, _) = addons.apply_all();
+        let theme = Arc::new(theme);
+        let resolved_tokens = theme.resolved_tokens();
         let mut engine = FrameEngine::new(Size {
             width: width as f32,
             height: height as f32,
         });
         engine.set_backend(Box::new(CpuBackend::new(width as u16, height as u16)));
         engine.set_adaptive_environment(env.clone())?;
-        engine.set_resolved_tokens(resolved.tokens);
-        engine.set_focus_ring_spec(focus_spec_from_brand(&resolved));
+        engine.set_theme(Arc::clone(&theme));
         let knobs = KnobState::from_specs(&entry.knobs);
 
         let mut viewport = Self {
@@ -120,10 +110,9 @@ impl PreviewViewport {
             pending_actions: Rc::new(RefCell::new(Vec::new())),
             #[cfg(feature = "ts")]
             ts_runtime: None,
-            registry,
             env,
-            brand,
-            resolved,
+            theme,
+            resolved_tokens,
             active_case: entry,
             knobs,
             addons,
@@ -172,10 +161,22 @@ impl PreviewViewport {
         self.addons
     }
 
-    /// Effective resolved brand snapshot after ergonomic guards.
+    /// Active composed [`Theme`] snapshot after ergonomic guards.
     #[must_use]
-    pub fn resolved_brand(&self) -> &ResolvedBrand {
-        &self.resolved
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    /// Cheap shared handle to the active [`Theme`].
+    #[must_use]
+    pub fn theme_arc(&self) -> Arc<Theme> {
+        Arc::clone(&self.theme)
+    }
+
+    /// Cached 13-role resolved token set derived from [`Self::theme`].
+    #[must_use]
+    pub const fn resolved_tokens(&self) -> &ResolvedTokenSet {
+        &self.resolved_tokens
     }
 
     /// Effective adaptive environment.
@@ -271,11 +272,10 @@ impl PreviewViewport {
     pub fn apply_addons(&mut self, addons: AddonState) -> Result<(), FormaError> {
         let prev = self.addons;
         self.addons = addons;
-        let (env, brand, _) = addons.apply_all();
+        let (env, theme, _) = addons.apply_all();
         self.env = env;
-        self.brand = brand;
-        let host_style = resolve_host_style(&self.registry, &addons)?;
-        self.resolved = resolve_with_brand(host_style.as_ref(), &self.brand, &self.env);
+        self.theme = Arc::new(theme);
+        self.resolved_tokens = self.theme.resolved_tokens();
 
         let (new_w, new_h) = addons.device.dimensions();
         if new_w != self.width || new_h != self.height {
@@ -299,16 +299,13 @@ impl PreviewViewport {
         }
 
         self.engine.set_adaptive_environment(self.env.clone())?;
-        self.engine.set_resolved_tokens(self.resolved.tokens);
-        self.engine
-            .set_focus_ring_spec(focus_spec_from_brand(&self.resolved));
+        self.engine.set_theme(Arc::clone(&self.theme));
 
         #[cfg(feature = "ts")]
         if let Some(ts) = self.ts_runtime.as_mut() {
             let mut ts_eng = ts.engine_mut();
             ts_eng.set_adaptive_environment(self.env.clone())?;
-            ts_eng.set_resolved_tokens(self.resolved.tokens);
-            ts_eng.set_focus_ring_spec(focus_spec_from_brand(&self.resolved));
+            ts_eng.set_theme(Arc::clone(&self.theme));
         }
 
         if prev.platform != addons.platform {
@@ -592,8 +589,8 @@ impl PreviewViewport {
             forma_ax::overlay::paint_voronoi_overlay(&mut copy, &hit_rects, (0, 0));
         }
         if flags.apca {
-            let fg = self.resolved.tokens.get(ColorRole::Text);
-            let bg = self.resolved.tokens.get(ColorRole::Background);
+            let fg = self.resolved_tokens.get(ColorRole::Text);
+            let bg = self.resolved_tokens.get(ColorRole::Background);
             let lc = forma_ax::audit::apca_lc(fg, bg);
             let color = apca_overlay_color(lc.abs());
             let label = format!("{}", lc.round() as i32);
@@ -729,7 +726,7 @@ impl PreviewViewport {
     /// Export semantic token table values currently applied to the preview, including WCAG ratios.
     #[must_use]
     pub fn token_summary_lines(&self) -> Vec<String> {
-        let tokens = &self.resolved.tokens;
+        let tokens = &self.resolved_tokens;
         let hex = |c: [u8; 4]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
         let bg = tokens.get(ColorRole::Background);
         let surface = tokens.get(ColorRole::Surface);
@@ -761,8 +758,8 @@ impl PreviewViewport {
                 contrast_ratio(muted, surface),
                 wcag_grade(contrast_ratio(muted, surface))
             ),
-            format!("motion: {}ms", self.resolved.motion_ms),
-            format!("min_hit: {:.0}dp", self.resolved.min_hit_target_dp),
+            format!("motion: {}ms", self.theme.tokens.motion.standard_ms),
+            format!("min_hit: {:.0}dp", self.env.primary_pointer.min_hit_px()),
         ]
     }
 
@@ -1018,12 +1015,19 @@ impl PreviewViewport {
             FrontendKind::TypeScript => {
                 #[cfg(feature = "ts")]
                 {
-                    let ts = TsRuntime::new(self.width as u16, self.height as u16);
+                    let ts = TsRuntime::with_backend(
+                        self.width as u16,
+                        self.height as u16,
+                        forma_render::make_backend(
+                            self.width as u16,
+                            self.height as u16,
+                            forma_render::gpu_env_requested(),
+                        ),
+                    );
                     {
                         let mut ts_eng = ts.engine_mut();
                         ts_eng.set_adaptive_environment(self.env.clone())?;
-                        ts_eng.set_resolved_tokens(self.resolved.tokens);
-                        ts_eng.set_focus_ring_spec(focus_spec_from_brand(&self.resolved));
+                        ts_eng.set_theme(Arc::clone(&self.theme));
                     }
                     if let Some(script) = self.active_case.ts_script.as_deref() {
                         ts.eval(script)?;
@@ -1094,11 +1098,11 @@ impl PreviewViewport {
         let Some(ts) = self.ts_runtime.as_ref() else {
             return Ok(());
         };
-        let bg = self.resolved.tokens.get(ColorRole::Background);
+        let bg = self.resolved_tokens.get(ColorRole::Background);
         let root = ts.root_node();
         {
             let mut ts_eng = ts.engine_mut();
-            ts_eng.set_resolved_tokens(self.resolved.tokens);
+            ts_eng.set_theme(Arc::clone(&self.theme));
             ts_eng.set_adaptive_environment(self.env.clone())?;
             if let Some(root) = root {
                 ts_eng.set_color(root, bg);
@@ -1144,7 +1148,7 @@ impl PreviewViewport {
 
     #[cfg(not(feature = "ts"))]
     fn build_ts_disabled_view(&self) -> View {
-        let tokens = &self.resolved.tokens;
+        let tokens = &self.resolved_tokens;
         let bg = tokens.get(ColorRole::Background);
         let surface = tokens.get(ColorRole::Surface);
         let text = tokens.get(ColorRole::Text);
@@ -1158,7 +1162,7 @@ impl PreviewViewport {
             .push(
                 Element::column(8.0)
                     .padding(18.0)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1177,7 +1181,7 @@ impl PreviewViewport {
     }
 
     fn build_rust_story_view(&self) -> View {
-        let tokens = &self.resolved.tokens;
+        let tokens = &self.resolved_tokens;
         let bg = tokens.get(ColorRole::Background);
         let surface = tokens.get(ColorRole::Surface);
         let text = tokens.get(ColorRole::Text);
@@ -1270,7 +1274,7 @@ impl PreviewViewport {
                     .max_width(card_w)
                     .align(align)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1285,31 +1289,30 @@ impl PreviewViewport {
                 let switch_on = self.knobs.bool_or("switch_on", true);
                 let disabled = self.knobs.bool_or("disabled", false);
                 let radio_idx = self.knobs.enum_index_or("radio_option", 0);
-                let style_delegate = self.effective_delegate();
-                let sw_items = style_delegate.paint_control(
+                let sw_items = self.theme.paint_control_with_tokens(
                     ControlKind::Switch { checked: switch_on },
                     if disabled {
                         ControlVisualState::disabled()
                     } else {
                         ControlVisualState::rest()
                     },
-                    tokens,
                     Rect {
                         x: 0.0,
                         y: 0.0,
                         width: 48.0,
                         height: 24.0,
                     },
+                    tokens,
                 );
                 let switch_visual = Element::new(Role::Switch, "Custom Styled Switch")
                     .width(48.0)
                     .height(24.0)
-                    .custom_paint(sw_items);
+                    .custom_paint(CustomPaint::Static(sw_items));
                 Element::column(gap)
                     .max_width(card_w)
                     .align(align)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1341,27 +1344,26 @@ impl PreviewViewport {
                 let value = self.knobs.string_or("text", "FormaUI Studio");
                 let disabled = self.knobs.bool_or("disabled", false);
                 let slider_w = ctrl_w.min(240.0);
-                let delegate = self.effective_delegate();
-                let slider_paint = delegate.paint_control(
+                let slider_paint = self.theme.paint_control_with_tokens(
                     ControlKind::Slider { ratio },
                     if disabled {
                         ControlVisualState::disabled()
                     } else {
                         ControlVisualState::rest()
                     },
-                    tokens,
                     Rect {
                         x: 0.0,
                         y: 0.0,
                         width: slider_w,
                         height: 24.0,
                     },
+                    tokens,
                 );
                 Element::column(gap)
                     .max_width(card_w)
                     .align(align)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1372,7 +1374,7 @@ impl PreviewViewport {
                         Element::new(Role::Slider, "Styled Volume Slider")
                             .width(slider_w)
                             .height(24.0)
-                            .custom_paint(slider_paint),
+                            .custom_paint(CustomPaint::Static(slider_paint)),
                     )
                     .push(
                         Slider::new("Default Slider", ratio)
@@ -1398,7 +1400,7 @@ impl PreviewViewport {
                         Text::new("Applies resolved tokens to all active native windows.")
                             .color(muted),
                     );
-                    if self.resolved.anatomy.button_order == ButtonOrder::PrimaryLeading {
+                    if self.theme.anatomy.button_order == ButtonOrder::PrimaryLeading {
                         dialog = dialog.action(confirm).action(cancel);
                     } else {
                         dialog = dialog.action(cancel).action(confirm);
@@ -1434,7 +1436,7 @@ impl PreviewViewport {
                     .max_width(card_w)
                     .align(align)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1509,7 +1511,7 @@ impl PreviewViewport {
                     .width(card_w)
                     .max_width(card_w)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1588,7 +1590,7 @@ impl PreviewViewport {
                     .width(card_w)
                     .max_width(card_w)
                     .padding(pad)
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .fill(surface)
                     .border(forma_kernel::Stroke {
                         width: 1.5,
@@ -1642,7 +1644,7 @@ impl PreviewViewport {
                 let sync = self.knobs.bool_or("cloud_sync", true);
                 let hz = self.knobs.number_or("refresh_hz", 60.0) as f32;
                 let hz_ratio = ((hz - 30.0) / 90.0).clamp(0.0, 1.0);
-                let button_order = self.resolved.anatomy.button_order;
+                let button_order = self.theme.anatomy.button_order;
                 let valid = !name.trim().is_empty() && terms;
                 let validation = if valid {
                     AlertBanner::new(
@@ -1684,7 +1686,7 @@ impl PreviewViewport {
                     actions_row = actions_row.push(cancel_btn).push(submit_btn);
                 }
                 let card = Card::new("Preferences Card")
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .border(forma_kernel::Stroke {
                         width: 1.5,
                         color: border,
@@ -1762,7 +1764,7 @@ impl PreviewViewport {
                     );
                 }
                 let mut card = Card::new("Adaptive Design Gallery")
-                    .radii([self.resolved.radii.md; 4])
+                    .radii([self.theme.radii.md; 4])
                     .border(forma_kernel::Stroke {
                         width: 1.5,
                         color: border,
@@ -1926,27 +1928,7 @@ impl PreviewViewport {
             dir_badge
         );
         root = root.push(Text::caption(marker_label).color(muted));
-        let _ = (
-            DefaultPack,
-            SceneItem::Rect {
-                rect: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 0.0,
-                },
-                rgba: [0; 4],
-                clip: None,
-            },
-        );
         root.into()
-    }
-
-    fn effective_delegate(&self) -> Box<dyn ControlStyleDelegate> {
-        match self.addons.brand {
-            BrandMode::CustomStyle => Box::new(crate::addons::CyberpunkControlDelegate),
-            _ => Box::new(forma_design::DefaultStyleDelegate::default()),
-        }
     }
 }
 
@@ -1986,30 +1968,6 @@ fn order_label(order: ButtonOrder) -> &'static str {
     match order {
         ButtonOrder::PrimaryLeading => "PrimaryLeading",
         ButtonOrder::PrimaryTrailing => "PrimaryTrailing",
-    }
-}
-
-fn resolve_host_style(
-    registry: &DlpRegistry,
-    addons: &AddonState,
-) -> Result<Arc<dyn StylePackage>, FormaError> {
-    if addons.theme == ThemeMode::HighContrast
-        && let Ok(pkg) = registry.resolve_style("dlp-high-contrast")
-    {
-        return Ok(pkg);
-    }
-    let id = addons.platform_dlp_id();
-    registry
-        .resolve_style(id)
-        .or_else(|_| registry.resolve_style("dlp-default"))
-}
-
-fn focus_spec_from_brand(resolved: &ResolvedBrand) -> FocusRingSpec {
-    FocusRingSpec {
-        kind: resolved.focus_style.kind,
-        width: f32::from(resolved.focus_style.width).max(2.0),
-        offset: f32::from(resolved.focus_style.offset).max(2.0),
-        color: resolved.tokens.get(ColorRole::FocusRing),
     }
 }
 

@@ -117,9 +117,9 @@ impl core::ops::Add for Insets {
     }
 }
 
-/// `FUIC` v2 颜色规格。
+/// `FUIC` 颜色规格。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum ColorSpecV2 {
+pub enum ColorSpec {
     /// 字面非预乘 RGBA8。
     Literal([u8; 4]),
     /// 语义颜色角色及可选回退 RGBA8。
@@ -137,7 +137,7 @@ pub struct BorderSpec {
     /// 描边宽度(dp)。
     pub width: f32,
     /// 描边颜色。
-    pub color: ColorSpecV2,
+    pub color: ColorSpec,
 }
 
 impl BorderSpec {
@@ -146,7 +146,7 @@ impl BorderSpec {
     pub const fn role(width: f32, role: ColorRole) -> Self {
         Self {
             width,
-            color: ColorSpecV2::Role {
+            color: ColorSpec::Role {
                 role,
                 fallback: None,
             },
@@ -158,7 +158,7 @@ impl BorderSpec {
     pub const fn literal(width: f32, rgba: [u8; 4]) -> Self {
         Self {
             width,
-            color: ColorSpecV2::Literal(rgba),
+            color: ColorSpec::Literal(rgba),
         }
     }
 }
@@ -403,9 +403,9 @@ pub enum ModifierOp {
     },
     // ── 2. 表面 / 视觉 ──────────────────────────────────────────────────────
     /// 背景色。
-    Background(ColorSpecV2),
+    Background(ColorSpec),
     /// 前景/文本色。
-    Foreground(ColorSpecV2),
+    Foreground(ColorSpec),
     /// 表面材质角色。
     Surface(SurfaceRole),
     /// 描边。
@@ -507,12 +507,6 @@ pub enum ModifierOp {
     CustomPaint(CustomPaintSpec),
 }
 
-/// 可组合的复合修饰器契约。
-pub trait ViewModifier {
-    /// 基于传入修饰链返回追加或变换后的新修饰链。
-    fn apply(&self, base: Modifier) -> Modifier;
-}
-
 /// 有序、值语义修饰链(零借用生命周期,纯数据)。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Modifier {
@@ -575,12 +569,6 @@ impl Modifier {
         self
     }
 
-    /// 应用复合 [`ViewModifier`]。
-    #[must_use]
-    pub fn apply(self, custom: impl ViewModifier) -> Self {
-        custom.apply(self)
-    }
-
     modifier_builders! {
         // ── 1. 布局 / 盒模型构建器 ──────────────────────────────────────────
         /// 设置宽度。
@@ -602,9 +590,9 @@ impl Modifier {
 
         // ── 2. 表面 / 视觉构建器 ────────────────────────────────────────────
         /// 设置背景色。
-        fn background(color: ColorSpecV2) => Background;
+        fn background(color: ColorSpec) => Background;
         /// 设置前景色。
-        fn foreground(color: ColorSpecV2) => Foreground;
+        fn foreground(color: ColorSpec) => Foreground;
         /// 设置表面角色。
         fn surface(role: SurfaceRole) => Surface;
         /// 设置描边。
@@ -733,7 +721,7 @@ impl Modifier {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaintLayerKind {
     /// 背景填充层。
-    Background(ColorSpecV2),
+    Background(ColorSpec),
     /// 表面材质层。
     Surface(SurfaceRole),
     /// 描边层。
@@ -816,7 +804,7 @@ pub struct FoldedNode {
     /// 行宽字符上限。
     pub content_clamp_ch: Option<u16>,
     /// 前景/文本色。
-    pub foreground: Option<ColorSpecV2>,
+    pub foreground: Option<ColorSpec>,
     /// 整体不透明度。
     pub opacity: f32,
     /// 解析后的最终圆角。
@@ -1432,23 +1420,13 @@ mod tests {
         }
     }
 
-    struct CardPaddingBorder;
-
-    impl ViewModifier for CardPaddingBorder {
-        fn apply(&self, base: Modifier) -> Modifier {
-            base.surface(SurfaceRole::Elevated)
-                .border(BorderSpec::role(1.0, ColorRole::Border))
-                .padding(Insets::all(12.0))
-        }
-    }
-
     #[test]
     fn modifier_padding_background_order_semantics() {
         let a = Modifier::new()
             .padding(Insets::all(16.0))
-            .background(ColorSpecV2::Literal([255, 0, 0, 255]));
+            .background(ColorSpec::Literal([255, 0, 0, 255]));
         let b = Modifier::new()
-            .background(ColorSpecV2::Literal([255, 0, 0, 255]))
+            .background(ColorSpec::Literal([255, 0, 0, 255]))
             .padding(Insets::all(16.0));
         let fa = fold_modifiers(test_node(), &a, [0.0; 4], 44.0, false).unwrap();
         let fb = fold_modifiers(test_node(), &b, [0.0; 4], 44.0, false).unwrap();
@@ -1510,7 +1488,9 @@ mod tests {
     fn modifier_margin_does_not_inset_paint_and_multiple_layers_exit_fast_path() {
         let m = Modifier::new()
             .margin(Insets::all(20.0))
-            .apply(CardPaddingBorder);
+            .surface(SurfaceRole::Elevated)
+            .border(BorderSpec::role(1.0, ColorRole::Border))
+            .padding(Insets::all(12.0));
         let f = fold_modifiers(test_node(), &m, [0.0; 4], 44.0, false).unwrap();
         assert_eq!(f.margin, Insets::all(20.0));
         assert_eq!(f.padding, Insets::all(12.0));

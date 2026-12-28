@@ -429,7 +429,7 @@ fn ergonomic_form_card_obeys_platform_button_order() {
             .expect("mac");
     mac.select_case("ergonomic-form-card").expect("mac story");
     assert_eq!(
-        mac.preview().resolved_brand().anatomy.button_order,
+        mac.preview().theme().anatomy.button_order,
         ButtonOrder::PrimaryTrailing
     );
     let (mac_submit_x, _) = mac
@@ -450,18 +450,18 @@ fn ergonomic_form_card_obeys_platform_button_order() {
             .expect("win");
     win.select_case("ergonomic-form-card").expect("win story");
     assert_eq!(
-        win.preview().resolved_brand().anatomy.button_order,
+        win.preview().theme().anatomy.button_order,
         Platform::Windows.profile().anatomy.button_order
     );
     assert_eq!(
-        win.preview().resolved_brand().focus_style.kind,
+        win.preview().theme().focus_style.kind,
         FocusKind::DoubleRing
     );
 
     // HighContrast DLP binds ButtonOrder::PrimaryLeading, flipping Submit left of Cancel.
     win.set_theme(ThemeMode::HighContrast).expect("hc theme");
     assert_eq!(
-        win.preview().resolved_brand().anatomy.button_order,
+        win.preview().theme().anatomy.button_order,
         ButtonOrder::PrimaryLeading
     );
     let (hc_submit_x, _) = win

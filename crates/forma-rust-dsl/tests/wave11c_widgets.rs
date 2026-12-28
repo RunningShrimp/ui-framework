@@ -4,23 +4,21 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use forma_design::{
-    PartId, PartStyle, SafeAreaInsets, TabsState, ToastQueueState, ViewportMetrics,
-};
+use forma_design::{SafeAreaInsets, TabsState, ToastQueueState, ViewportMetrics};
 use forma_kernel::{
     AdaptiveEnvironment, AxStates, COLOR_ROLE_COUNT, ColorRole, EventType, InputSource, Key, Paint,
     PointerPrecision, ReactiveGraph, ResolvedTokenSet, Role, SceneItem,
 };
-use forma_layout::{Point, Size};
-use forma_runtime::{EngineInput, FrameEngine, GestureOutcome, GesturePhase, SizeSpec};
+use forma_layout::Size;
+use forma_runtime::{EngineInput, FrameEngine, GestureOutcome, GesturePhase, Point};
 use forma_rust_dsl::widgets::{ACCORDION_STATE_KEY, TABS_STATE_KEY};
 use forma_rust_dsl::{
     Accordion, AdaptiveShell, AlertBanner, Avatar, AvatarGroup, Badge, BadgeTone, BottomSheet,
-    Breadcrumb, Button, Card, CommandItem, CommandPalette, CompoundWidget, ConfirmPopover,
-    ContainerQueryBox, ContextMenu, Controllable, Drawer, DrawerSide, Element, EmptyState, MenuBar,
-    MenuEntry, ModalDialog, Modifier, MountedApp, Pagination, PartOverride, Popover, ProgressBar,
-    ResponsiveGrid, Select, SheetDetent, Skeleton, Slot, SplitPane, StatusDot, Stepper, Tabs, Text,
-    ToastStack, Tooltip, View, bind, mount, sync_mounted,
+    Breadcrumb, Button, Card, CommandItem, CommandPalette, ConfirmPopover, ContainerQueryBox,
+    Controllable, Drawer, DrawerSide, Element, EmptyState, MenuBar, ModalDialog, MountedApp,
+    Pagination, Popover, ProgressBar, ResponsiveGrid, Select, SheetDetent, Skeleton, Slot,
+    SplitPane, StatusDot, Stepper, Tabs, Text, ToastStack, Tooltip, View, bind, mount,
+    sync_mounted,
 };
 
 fn test_engine() -> FrameEngine {
@@ -383,18 +381,7 @@ fn compound_select_slots_preserve_combobox_role_and_ei01_hit_floor() {
         .footer(Slot::new(Text::caption("End")))
         .item_renderer(Arc::new(|idx, label, selected| {
             Text::new(format!("{idx}:{label}:{selected}")).into()
-        }))
-        .part(
-            PartId::Trigger,
-            PartOverride::Modifier(Modifier::new().height(SizeSpec::Fixed(10.0))),
-        )
-        .part(
-            PartId::Popup,
-            PartOverride::Style(PartStyle {
-                fill: Some(ColorRole::Elevated),
-                ..PartStyle::default()
-            }),
-        );
+        }));
 
     let mut engine = test_engine();
     let _ = engine.set_adaptive_environment(AdaptiveEnvironment {
@@ -482,9 +469,10 @@ fn batch1_merged_widgets_smoke() {
             1,
         ))
         .push(MenuBar::new("Menu", ["File", "Edit"]).action_prefix("mb"))
-        .push(ContextMenu::new(
-            "Ctx",
-            vec![MenuEntry::item("copy", "Copy")],
+        .push(CommandPalette::new(
+            "Cmd",
+            "",
+            vec![CommandItem::new("copy", "Copy")],
         ))
         .push(ProgressBar::new("Job", 0.5).show_label(true))
         .push(AlertBanner::new(BadgeTone::Warning, "Warn", "Msg").dismiss_action("alert:x"))
@@ -616,41 +604,7 @@ fn trap_focus_activates_for_drawer_modal_sheet_and_modal_confirm_popover() {
 }
 
 #[test]
-fn tabs_delegate_and_custom_renderer_preserved_on_update() {
-    use forma_design::{ControlKind, ControlStyleDelegate, ControlVisualState, FocusKind};
-    use forma_kernel::FocusRingSpec;
-
-    struct CustomTabDelegate;
-    impl ControlStyleDelegate for CustomTabDelegate {
-        fn paint_control(
-            &self,
-            _kind: ControlKind,
-            _state: ControlVisualState,
-            _tokens: &ResolvedTokenSet,
-            rect: forma_kernel::Rect,
-        ) -> Vec<SceneItem> {
-            vec![SceneItem::Rect {
-                rect,
-                rgba: [12, 234, 156, 255],
-                clip: None,
-            }]
-        }
-        fn suggested_size(&self, _kind: ControlKind) -> (f32, f32) {
-            (80.0, 32.0)
-        }
-        fn focus_ring_spec(&self, tokens: &ResolvedTokenSet) -> FocusRingSpec {
-            FocusRingSpec {
-                kind: FocusKind::Ring,
-                width: 2.0,
-                offset: 2.0,
-                color: tokens.get(ColorRole::FocusRing),
-            }
-        }
-        fn corner_radius(&self, _kind: ControlKind) -> f32 {
-            4.0
-        }
-    }
-
+fn tabs_custom_renderer_preserved_on_update() {
     let graph = ReactiveGraph::new();
     let mut app = MountedApp::new(
         Size {
@@ -660,10 +614,6 @@ fn tabs_delegate_and_custom_renderer_preserved_on_update() {
         graph,
         || {
             Tabs::uncontrolled("StyledTabs", ["First", "Second"], 0)
-                .part(
-                    PartId::Tab,
-                    PartOverride::Delegate(Arc::new(CustomTabDelegate)),
-                )
                 .tab_renderer(Arc::new(|_i, label, _sel| {
                     Text::new(label).color_role(ColorRole::Danger).into()
                 }))
@@ -686,14 +636,6 @@ fn tabs_delegate_and_custom_renderer_preserved_on_update() {
     }))
     .unwrap();
 
-    let scene = app.engine().record_scene(app.root()).unwrap();
-    assert!(
-        scene.items.iter().any(|item| matches!(
-            item,
-            SceneItem::Rect { rgba, .. } if *rgba == [12, 234, 156, 255]
-        )),
-        "PartOverride::Delegate paint on PartId::Tab must not be overwritten"
-    );
     let second_after = app
         .mounted()
         .semantics
@@ -1248,34 +1190,25 @@ fn log_viewer_persists_bottom_sticky_and_emits_spacers() {
 }
 
 #[test]
-fn charts_and_rating_track_runtime_theme_changes() {
-    use forma_rust_dsl::{
-        BarChart, DonutChart, DonutSegment, Gauge, LineChart, LineSeries, Rating, Sparkline,
-        WaveformView,
-    };
+fn rating_tracks_runtime_theme_changes() {
+    use forma_rust_dsl::Rating;
 
     let light = token_set(
         [200, 205, 215, 255],
         [37, 99, 235, 255],
         [250, 250, 252, 255],
     );
-    let dark = token_set([60, 68, 82, 255], [244, 114, 182, 255], [24, 26, 32, 255]);
+    let mut dark = token_set([60, 68, 82, 255], [244, 114, 182, 255], [24, 26, 32, 255]);
+    dark = {
+        let mut colors = [[0u8; 4]; COLOR_ROLE_COUNT];
+        for role in ColorRole::ALL {
+            colors[role.index()] = dark.get(role);
+        }
+        colors[ColorRole::Warning.index()] = [251, 146, 60, 255];
+        ResolvedTokenSet::from_colors(colors)
+    };
 
-    let view: View = Element::column(6.0)
-        .push(Sparkline::new("CPU", &[1.0, 4.0, 2.0, 6.0]))
-        .push(BarChart::new("Sales", [("Q1", 10.0), ("Q2", 25.0)]))
-        .push(LineChart::new(
-            "Traffic",
-            vec![LineSeries::new("RPS", &[5.0, 9.0, 7.0], ColorRole::Accent)],
-        ))
-        .push(DonutChart::new(
-            "Share",
-            vec![DonutSegment::new("A", 60.0, ColorRole::Accent)],
-        ))
-        .push(Gauge::new("Load", 50.0, 0.0, 100.0))
-        .push(WaveformView::new("Audio", &[0.3, 0.9, 0.5], 0.5))
-        .push(Rating::new("Score", 3, 5))
-        .into();
+    let view: View = Rating::new("Score", 3, 5).into();
 
     let mut engine = test_engine();
     let mounted = mount(&mut engine, None, &view).unwrap();
@@ -1285,59 +1218,22 @@ fn charts_and_rating_track_runtime_theme_changes() {
     engine.set_resolved_tokens(light);
     engine.tick(&graph, mounted.root).unwrap();
     let light_scene = engine.record_scene(mounted.root).unwrap();
-    let light_accent = light.get(ColorRole::Accent);
+    let light_warn = light.get(ColorRole::Warning);
 
     engine.set_resolved_tokens(dark);
     engine.tick(&graph, mounted.root).unwrap();
     let dark_scene = engine.record_scene(mounted.root).unwrap();
-    let dark_accent = dark.get(ColorRole::Accent);
+    let dark_warn = dark.get(ColorRole::Warning);
 
-    let has_path_or_rect_color = |items: &[SceneItem], target: [u8; 4]| {
+    let count_path_color = |items: &[SceneItem], target: [u8; 4]| {
         items
             .iter()
             .filter(|item| matches!(item, SceneItem::Path { rgba, .. } if *rgba == target))
             .count()
     };
-    assert!(
-        has_path_or_rect_color(&light_scene.items, light_accent) >= 3,
-        "expected >= 3 Path items (Sparkline/LineChart/DonutChart) using light accent {light_accent:?}"
-    );
-    assert!(
-        has_path_or_rect_color(&dark_scene.items, dark_accent) >= 3,
-        "expected >= 3 Path items (Sparkline/LineChart/DonutChart) updating to dark accent {dark_accent:?} without rebuild"
-    );
-    assert_eq!(
-        has_path_or_rect_color(&dark_scene.items, light_accent),
-        0,
-        "no stale light accent Paths may remain after switching to dark tokens"
-    );
-    let count_rrect_fill = |items: &[SceneItem], target: [u8; 4]| {
-        items
-            .iter()
-            .filter(|item| matches!(item, SceneItem::RoundedRect { fill: Paint::Solid(rgba), .. } if *rgba == target))
-            .count()
-    };
-    assert!(count_rrect_fill(&light_scene.items, light_accent) >= 2);
-    assert!(count_rrect_fill(&dark_scene.items, dark_accent) >= 2);
-    assert_eq!(count_rrect_fill(&dark_scene.items, light_accent), 0);
-}
-
-#[test]
-fn markdown_inline_spans_preserved() {
-    use forma_rust_dsl::parse_inline_markdown;
-
-    let src = "Use **bold**, *italic*, `code`, and [Forma](https://forma.ui).";
-    let parsed = parse_inline_markdown(src, 14.0);
-    assert_eq!(parsed.plain, "Use bold, italic, code, and Forma.");
-    assert_eq!(parsed.spans.len(), 4);
-    assert_eq!(parsed.spans[0].weight, 700);
-    assert!(parsed.spans[1].italic);
-    assert!(parsed.spans[2].background.is_some());
-    assert!(parsed.spans[3].underline);
-    assert_eq!(
-        parsed.links,
-        vec![("Forma".to_owned(), "https://forma.ui".to_owned())]
-    );
+    assert_eq!(count_path_color(&light_scene.items, light_warn), 3);
+    assert_eq!(count_path_color(&dark_scene.items, dark_warn), 3);
+    assert_eq!(count_path_color(&dark_scene.items, light_warn), 0);
 }
 
 #[test]

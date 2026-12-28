@@ -6,10 +6,12 @@ use forma_kernel::{ColorRole, HitlLedger, RiskTier};
 use forma_rust_dsl::Align;
 use forma_rust_dsl::prelude::{
     Avatar, Badge, BadgeTone, CalendarEvent, CalendarView, CodeView, CommandItem, CommandPalette,
-    DockTab, DockTabs, Element, InlineEditableText, MarkdownView, MenuBar, SplitPane, StatusBar,
-    SyntaxLang, Text, ToolBar, ToolBarItem, View,
+    DockTab, DockTabs, Element, InlineEditableText, MenuBar, RichSpan, SplitPane, StatusBar, Text,
+    TextKind, ToolBar, ToolBarItem, View,
 };
+use forma_syntax::{HighlightLang, IncrementalHighlighter, SyntaxTheme};
 
+use crate::kits::markdown::MarkdownView;
 use crate::kits::{
     ArtifactPreviewCard, ChatMessageBubble, ChatRole, CitationBadge, CommentEntry, CommentThread,
     HitlApprovalCard, KanbanBoard, KanbanColumn, KanbanTask, PresenceAvatarStack, PromptComposer,
@@ -173,14 +175,14 @@ fn build_ide_devtools_studio(knobs: &KnobState, compact_w: bool, card_w: f32) ->
         }
     };
     let lang = if active_tab == "cargo" {
-        SyntaxLang::Json
+        HighlightLang::Json
     } else {
-        SyntaxLang::Rust
+        HighlightLang::Rust
     };
     let editor = Element::column(6.0).push(tabs).push(
         CodeView::new("Code Editor", code_sample)
             .line_numbers(true)
-            .language(lang),
+            .highlighted_lines(highlight_code_lines(code_sample, lang)),
     );
 
     let inspector = PropertyGrid::new("Inspector")
@@ -401,4 +403,29 @@ pub fn render_doc() -> &'static str {
         .push(cal)
         .push(comments)
         .into()
+}
+
+fn highlight_code_lines(code: &str, lang: HighlightLang) -> Vec<Vec<RichSpan>> {
+    let lines: Vec<String> = code.lines().map(ToOwned::to_owned).collect();
+    let mut highlighter = IncrementalHighlighter::new(lang);
+    highlighter.set_document(lang, lines.clone());
+    let caption_size = TextKind::Caption.style().0;
+    (0..lines.len())
+        .map(|idx| {
+            highlighter
+                .line_spans(idx, caption_size, SyntaxTheme::DarkPlus, &[], "", None)
+                .into_iter()
+                .map(|s| RichSpan {
+                    start: s.start,
+                    end: s.end,
+                    weight: s.weight,
+                    size: s.size,
+                    color: s.color,
+                    italic: s.italic,
+                    underline: s.underline,
+                    background: s.background,
+                })
+                .collect()
+        })
+        .collect()
 }

@@ -121,10 +121,6 @@ impl FormField {
         if self.error.is_some() || self.helper.is_some() || !states.is_empty() {
             let mut el = match child_view {
                 View::Element(el) => el,
-                View::Input(inp) => inp.to_element(),
-                View::Button(b) => b.to_element(),
-                View::Checkbox(c) => c.to_element(),
-                View::Radio(r) => r.to_element(),
                 other => {
                     child_view = other;
                     return self.build_field_root(states, child_view, &err_key, &help_key);

@@ -14,10 +14,10 @@ cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 forma-design = { path = "../forma-design" }
 forma-runtime = { path = "../forma-runtime", default-features = false }
 forma-kernel = { path = "../forma-kernel" }
-forma-layout = { path = "../forma-layout" }
 
 [dev-dependencies]
 forma-ax = { path = "../forma-ax" }
+forma-layout = { path = "../forma-layout" }
 forma-render = { path = "../forma-render" }
 
 [lints]

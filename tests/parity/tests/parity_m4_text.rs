@@ -11,6 +11,10 @@ use forma_runtime::FrameEngine;
 use forma_runtime_ts::TsRuntime;
 use forma_rust_dsl::prelude::*;
 
+fn ts_runtime(width: u16, height: u16) -> TsRuntime {
+    TsRuntime::with_backend(width, height, Box::new(CpuBackend::new(width, height)))
+}
+
 fn find_role(engine: &FrameEngine, node: NodeId, want: Role) -> Option<NodeId> {
     if engine.ax().role(node).ok() == Some(want) {
         return Some(node);
@@ -57,7 +61,7 @@ fn anchor_of(engine: &FrameEngine, node: NodeId) -> Option<usize> {
 #[test]
 fn text_editing_state_matches_on_both_frontends() {
     // TS:声明树并完成首帧。
-    let runtime = TsRuntime::new(300, 220);
+    let runtime = ts_runtime(300, 220);
     runtime
         .eval(
             r#"
@@ -82,7 +86,7 @@ fn text_editing_state_matches_on_both_frontends() {
         .width(300.0)
         .padding(12.0)
         .push(Input::new("昵称", "ab"));
-    let mounted = mount(&mut engine, None, &View::Element(view)).unwrap();
+    let mounted = mount(&mut engine, None, &View::from(view)).unwrap();
     for sem in &mounted.semantics {
         engine.register_ax(sem.node, sem.role, &sem.name).unwrap();
         if !sem.states.is_empty() {

@@ -10,23 +10,23 @@ use forma_kernel::{
 
 use crate::engine::OverlayKind;
 
-/// `FUIC` v2 命令批次魔数。
+/// `FUIC` 命令批次魔数。
 pub const FUIC_MAGIC: &[u8; 4] = b"FUIC";
-/// `FUIC` v2 协议版本号。
-pub const FUIC_VERSION_V2: u8 = 2;
-/// `FUIC` v2 保留标志位默认值。
-pub const FUIC_V2_FLAGS_DEFAULT: u8 = 0;
-/// `FUIC` v2 固定头字节长度(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)。
-pub const FUIC_V2_HEADER_LEN: usize = 10;
+/// `FUIC` 协议版本号(线协议版本值保持 `2`)。
+pub const FUIC_VERSION: u8 = 2;
+/// `FUIC` 保留标志位默认值。
+pub const FUIC_FLAGS_DEFAULT: u8 = 0;
+/// `FUIC` 固定头字节长度(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)。
+pub const FUIC_HEADER_LEN: usize = 10;
 
-/// `FUEV` v2 事件回传帧魔数。
+/// `FUEV` 事件回传帧魔数。
 pub const FUEV_MAGIC: &[u8; 4] = b"FUEV";
-/// `FUEV` v2 协议版本号。
-pub const FUEV_VERSION_V2: u8 = 2;
-/// `FUEV` v2 保留标志位默认值。
-pub const FUEV_V2_FLAGS_DEFAULT: u8 = 0;
-/// `FUEV` v2 固定头字节长度(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)。
-pub const FUEV_V2_HEADER_LEN: usize = 10;
+/// `FUEV` 协议版本号(线协议版本值保持 `2`)。
+pub const FUEV_VERSION: u8 = 2;
+/// `FUEV` 保留标志位默认值。
+pub const FUEV_FLAGS_DEFAULT: u8 = 0;
+/// `FUEV` 固定头字节长度(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)。
+pub const FUEV_HEADER_LEN: usize = 10;
 
 /// 内核全部 14 个 `AxStates` 语义位掩码(`0..=13`)。
 pub const ALL_AX_STATES_MASK: u16 = 0x3FFF;
@@ -81,7 +81,7 @@ const _: () = {
     assert!(mask == ALL_AX_STATES_MASK);
 };
 
-/// 客户端节点句柄(`UiCommandV2` IR 内部 ID,执行器映射为活 [`NodeId`])。
+/// 客户端节点句柄(`UiCommand` IR 内部 ID,执行器映射为活 [`NodeId`])。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct CommandNodeId(pub u32);
 
@@ -235,10 +235,10 @@ wire_enum! {
 }
 
 wire_enum! {
-    /// `FUIC` v2 节点种类(`0..=6`)。
+    /// `FUIC` 节点种类(`0..=6`)。
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     #[repr(u8)]
-    pub enum NodeKindV2 {
+    pub enum NodeKind {
         /// 通用容器。
         View = 0,
         /// 文本叶子。
@@ -254,9 +254,9 @@ wire_enum! {
         /// 浮层门户节点。
         Overlay = 6,
     }
-    table = NODE_KIND_V2_DISCRIMINANTS,
-    encode = encode_node_kind_v2,
-    decode = decode_node_kind_v2,
+    table = NODE_KIND_DISCRIMINANTS,
+    encode = encode_node_kind,
+    decode = decode_node_kind,
 }
 
 // Role 字节序严格对齐 ir.rs 历史顺序(0..=26)以保持向后兼容。
@@ -480,8 +480,8 @@ pub const ICON_ID_DISCRIMINANTS: &[(u16, &str)] = &[
     (24, "Globe"),
 ];
 
-/// `FUIC` v2 命令帧标签表(`0x01..=0x0A`,`SPEC-V2-02` §4.3)。
-pub const FUIC_V2_CMD_TAGS: &[(u8, &str)] = &[
+/// `FUIC` 命令帧标签表(`0x01..=0x0A`,`SPEC-V2-02` §4.3)。
+pub const FUIC_CMD_TAGS: &[(u8, &str)] = &[
     (0x01, "CreateNode"),
     (0x02, "SetModifiers"),
     (0x03, "SetText"),
@@ -494,8 +494,8 @@ pub const FUIC_V2_CMD_TAGS: &[(u8, &str)] = &[
     (0x0A, "Commit"),
 ];
 
-/// `FUEV` v2 事件回传帧标签表(`0x01..=0x05`,`SPEC-V2-02` §4.3)。
-pub const FUEV_V2_EVENT_TAGS: &[(u8, &str)] = &[
+/// `FUEV` 事件回传帧标签表(`0x01..=0x05`,`SPEC-V2-02` §4.3)。
+pub const FUEV_EVENT_TAGS: &[(u8, &str)] = &[
     (0x01, "Command"),
     (0x02, "Callback"),
     (0x03, "Drag"),
@@ -587,13 +587,13 @@ mod tests {
     #[test]
     fn ir_schema_covers_all_kernel_enums_and_rejects_invalid_bytes() {
         assert_eq!(FUIC_MAGIC, b"FUIC");
-        assert_eq!(FUIC_VERSION_V2, 2);
-        assert_eq!(FUIC_V2_FLAGS_DEFAULT, 0);
-        assert_eq!(FUIC_V2_HEADER_LEN, 10);
+        assert_eq!(FUIC_VERSION, 2);
+        assert_eq!(FUIC_FLAGS_DEFAULT, 0);
+        assert_eq!(FUIC_HEADER_LEN, 10);
         assert_eq!(FUEV_MAGIC, b"FUEV");
-        assert_eq!(FUEV_VERSION_V2, 2);
-        assert_eq!(FUEV_V2_FLAGS_DEFAULT, 0);
-        assert_eq!(FUEV_V2_HEADER_LEN, 10);
+        assert_eq!(FUEV_VERSION, 2);
+        assert_eq!(FUEV_FLAGS_DEFAULT, 0);
+        assert_eq!(FUEV_HEADER_LEN, 10);
         assert_eq!(ALL_AX_STATES_MASK, 0x3FFF);
         assert_eq!(MAX_WHEN_STATE_DEPTH, 2);
         assert_eq!(ICON_CUSTOM_TAG, 0xFFFF);
@@ -606,13 +606,13 @@ mod tests {
         assert_eq!(COLOR_ROLE_DISCRIMINANTS.len(), 13);
         assert_eq!(SURFACE_ROLE_DISCRIMINANTS.len(), 5);
         assert_eq!(KEY_DISCRIMINANTS.len(), 12);
-        assert_eq!(NODE_KIND_V2_DISCRIMINANTS.len(), 7);
+        assert_eq!(NODE_KIND_DISCRIMINANTS.len(), 7);
         assert_eq!(OVERLAY_KIND_DISCRIMINANTS.len(), 5);
 
-        assert_unique_u8_tags(FUIC_V2_CMD_TAGS, "FUIC_V2_CMD_TAGS");
-        assert_eq!(FUIC_V2_CMD_TAGS.len(), 10);
-        assert_unique_u8_tags(FUEV_V2_EVENT_TAGS, "FUEV_V2_EVENT_TAGS");
-        assert_eq!(FUEV_V2_EVENT_TAGS.len(), 5);
+        assert_unique_u8_tags(FUIC_CMD_TAGS, "FUIC_CMD_TAGS");
+        assert_eq!(FUIC_CMD_TAGS.len(), 10);
+        assert_unique_u8_tags(FUEV_EVENT_TAGS, "FUEV_EVENT_TAGS");
+        assert_eq!(FUEV_EVENT_TAGS.len(), 5);
         assert_unique_u8_tags(MODIFIER_OP_TAGS, "MODIFIER_OP_TAGS");
         assert_eq!(MODIFIER_OP_TAGS.len(), 42);
 
@@ -641,10 +641,10 @@ mod tests {
         assert!(decode_key(12).is_err());
 
         for b in 0u8..=6 {
-            let kind = decode_node_kind_v2(b).unwrap();
-            assert_eq!(encode_node_kind_v2(kind), b);
+            let kind = decode_node_kind(b).unwrap();
+            assert_eq!(encode_node_kind(kind), b);
         }
-        assert!(decode_node_kind_v2(7).is_err());
+        assert!(decode_node_kind(7).is_err());
 
         for b in 0u8..=4 {
             let kind = decode_overlay_kind(b).unwrap();

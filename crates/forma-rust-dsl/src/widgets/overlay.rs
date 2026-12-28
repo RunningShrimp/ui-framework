@@ -4,28 +4,24 @@
 //! 统一通过 `portal_overlay` 接入 `FrameEngine::overlay_stack`(保留 `trap_focus`),
 //! 所有关闭与下拉图标采用 [`IconId`] 矢量绘制(零 ASCII/Unicode 伪图标)。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_design::primitives::SurfaceRole;
-use forma_design::{ControlKind, ControlVisualState, IconId, PartId, TriggerIntent};
+use forma_design::{IconId, TriggerIntent};
 use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
-use forma_runtime::{Modifier, OverlayKind};
+use forma_runtime::OverlayKind;
 
-use crate::view::{Align, Button, Direction, Element, Justify, Text, View};
-use crate::widgets::{
-    Controllable, Icon, PartOverride, PortalSpec, Slot, apply_agent_and_modifier,
-    close_icon_button, merge_default_part,
-};
+use crate::view::{Align, Button, Direction, Element, Justify, OverlaySpec, Text, View};
+use crate::widgets::{Controllable, Icon, Slot, close_icon_button};
 
 /// 自定义列表项渲染闭包(`(index, label, selected) -> View`)。
 pub type SelectItemRenderer = Arc<dyn Fn(usize, &str, bool) -> View + Send + Sync>;
 
-/// 统一 Portal 浮层原语(挂 `SurfaceRole`、`border_role`、阴影与完整 [`PortalSpec`])。
+/// 统一 Portal 浮层原语(挂 `SurfaceRole`、`border_role`、阴影与完整 [`OverlaySpec`])。
 pub(crate) fn portal_overlay(
     role: Role,
     name: impl Into<String>,
-    portal: PortalSpec,
+    portal: OverlaySpec,
     surface: SurfaceRole,
     blur: f32,
 ) -> Element {
@@ -38,7 +34,7 @@ pub(crate) fn portal_overlay(
             offset: (0.0, if portal.modal_scrim { 8.0 } else { 4.0 }),
         })
         .surface(surface)
-        .overlay_spec(portal.into())
+        .overlay_spec(portal)
 }
 
 /// `ModalDialog`、`Drawer`、`BottomSheet` 共用标题栏(+ 可选 `IconId::Close` 关闭按钮)。
@@ -53,7 +49,7 @@ fn sheet_header(title: &str, close_action: Option<&str>) -> Element {
     header
 }
 
-/// 复合下拉选择框(`Role::ComboBox`: 双态 [`Controllable`]、插槽与 `PartOverride`)。
+/// 复合下拉选择框(`Role::ComboBox`: 双态 [`Controllable`] 与插槽)。
 #[derive(Clone)]
 pub struct Select {
     /// 无障碍名。
@@ -72,9 +68,6 @@ pub struct Select {
     header_slot: Option<Slot>,
     footer_slot: Option<Slot>,
     renderer: Option<SelectItemRenderer>,
-    parts: BTreeMap<PartId, PartOverride>,
-    agent_action_id: Option<String>,
-    extra_modifier: Modifier,
 }
 
 impl std::fmt::Debug for Select {
@@ -122,9 +115,6 @@ impl Select {
             header_slot: None,
             footer_slot: None,
             renderer: None,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
         }
     }
     /// 设置展开态。
@@ -188,16 +178,13 @@ impl Select {
     }
 
     fn build_popup(&self, sel_idx: Option<usize>) -> Element {
-        let control = ControlKind::Button(TriggerIntent::Secondary);
-        let state = ControlVisualState::rest();
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Popover,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: false,
             trap_focus: false,
         };
-        let popup_base = portal_overlay(
+        let mut popup = portal_overlay(
             Role::List,
             format!("{} options", self.name),
             portal,
@@ -207,13 +194,6 @@ impl Select {
         .direction(Direction::Column)
         .padding(4.0)
         .radii([8.0; 4]);
-        let mut popup = merge_default_part(
-            popup_base,
-            control,
-            PartId::Popup,
-            state,
-            self.parts.get(&PartId::Popup),
-        );
         if let Some(ref hdr) = self.header_slot {
             popup = popup.push(hdr.clone().into_view());
         }
@@ -236,7 +216,7 @@ impl Select {
                         })
                         .into(),
                 };
-                let mut item_base = Element::new(Role::ListItem, opt.clone())
+                let mut item = Element::new(Role::ListItem, opt.clone())
                     .key(format!("opt-{i}"))
                     .padding(6.0)
                     .action(format!("{}:select:{i}", self.name))
@@ -247,20 +227,9 @@ impl Select {
                     })
                     .push(content);
                 if is_sel {
-                    item_base = item_base.fill_role(ColorRole::Background);
+                    item = item.fill_role(ColorRole::Background);
                 }
-                let part_id = if is_sel {
-                    PartId::ItemActive
-                } else {
-                    PartId::Item
-                };
-                popup = popup.push(merge_default_part(
-                    item_base,
-                    control,
-                    part_id,
-                    state,
-                    self.parts.get(&part_id),
-                ));
+                popup = popup.push(item);
             }
         }
         if let Some(ref ftr) = self.footer_slot {
@@ -272,8 +241,6 @@ impl Select {
     /// 展开为 `Role::ComboBox` 触发容器 + 可选 `OverlayKind::Popover` 浮层列表。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let control = ControlKind::Button(TriggerIntent::Secondary);
-        let state = ControlVisualState::rest();
         let sel_idx = self.selected_state.resolve_with(|| Some(self.selected));
         let is_open = self.open_state.resolve_with(|| self.open);
         let current = sel_idx
@@ -286,7 +253,7 @@ impl Select {
             AxStates::HAS_POPUP
         };
 
-        let mut trigger_base = Element::new(Role::Button, format!("{} {}", self.name, current))
+        let mut trigger = Element::new(Role::Button, format!("{} {}", self.name, current))
             .direction(Direction::Row)
             .align(Align::Center)
             .justify(Justify::SpaceBetween)
@@ -299,42 +266,22 @@ impl Select {
             .fill_role(ColorRole::Surface)
             .action(format!("{}:toggle", self.name));
         if let Some(ref slot) = self.leading_slot {
-            trigger_base = trigger_base.push(slot.clone().into_view());
+            trigger = trigger.push(slot.clone().into_view());
         }
-        trigger_base = trigger_base.push(Text::new(current).color_role(ColorRole::Text));
+        trigger = trigger.push(Text::new(current).color_role(ColorRole::Text));
         if let Some(ref slot) = self.trailing_slot {
-            trigger_base = trigger_base.push(slot.clone().into_view());
+            trigger = trigger.push(slot.clone().into_view());
         }
-        trigger_base = trigger_base.push(
+        trigger = trigger.push(
             Icon::new(IconId::ChevronDown)
                 .size(14.0)
                 .color_role(ColorRole::TextMuted),
         );
-        let trigger = merge_default_part(
-            trigger_base,
-            control,
-            PartId::Trigger,
-            state,
-            self.parts.get(&PartId::Trigger),
-        );
-        let root_base = Element::new(Role::ComboBox, self.name.clone())
+        let mut root = Element::new(Role::ComboBox, self.name.clone())
             .direction(Direction::Column)
             .with_gap(4.0)
-            .states(states);
-        let root = merge_default_part(
-            root_base,
-            control,
-            PartId::Root,
-            state,
-            self.parts.get(&PartId::Root),
-        )
-        .push(trigger);
-        let mut root = apply_agent_and_modifier(
-            root,
-            self.agent_action_id.as_deref(),
-            &self.name,
-            &self.extra_modifier,
-        );
+            .states(states)
+            .push(trigger);
         if is_open {
             root = root.push(self.build_popup(sel_idx));
         }
@@ -355,9 +302,6 @@ pub struct ModalDialog {
     pub actions: Vec<Button>,
     /// 可选右上角关闭行动名。
     pub close_action: Option<String>,
-    parts: BTreeMap<PartId, PartOverride>,
-    agent_action_id: Option<String>,
-    extra_modifier: Modifier,
 }
 
 impl ModalDialog {
@@ -370,9 +314,6 @@ impl ModalDialog {
             children: Vec::new(),
             actions: Vec::new(),
             close_action: None,
-            parts: BTreeMap::new(),
-            agent_action_id: None,
-            extra_modifier: Modifier::new(),
         }
     }
     /// 追加内容子项。
@@ -396,14 +337,13 @@ impl ModalDialog {
     /// 展开为「全屏 Scrim 遮罩 + 居中抬升 `Role::Dialog` 面板」。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Modal,
-            anchor: None,
             dismiss_on_outside: false,
             modal_scrim: true,
             trap_focus: true,
         };
-        let dialog_base = portal_overlay(
+        let mut dialog = portal_overlay(
             Role::Dialog,
             self.name.clone(),
             portal,
@@ -417,19 +357,6 @@ impl ModalDialog {
         .radii([12.0; 4])
         .states(AxStates::MODAL)
         .push(sheet_header(&self.title, self.close_action.as_deref()));
-        let dialog = merge_default_part(
-            dialog_base,
-            ControlKind::Button(TriggerIntent::Secondary),
-            PartId::Root,
-            ControlVisualState::rest(),
-            self.parts.get(&PartId::Root),
-        );
-        let mut dialog = apply_agent_and_modifier(
-            dialog,
-            self.agent_action_id.as_deref(),
-            &self.name,
-            &self.extra_modifier,
-        );
         dialog.children.extend(self.children.iter().cloned());
         if !self.actions.is_empty() {
             let mut bar = Element::row(8.0).justify(Justify::End);
@@ -468,9 +395,8 @@ impl Popover {
     /// 展开为浮层容器。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Popover,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: false,
             trap_focus: false,
@@ -522,9 +448,8 @@ impl Tooltip {
             .align(Align::Start)
             .push(Text::caption(self.anchor_label.clone()).color_role(ColorRole::TextMuted));
         if self.open {
-            let portal = PortalSpec {
+            let portal = OverlaySpec {
                 kind: OverlayKind::Tooltip,
-                anchor: None,
                 dismiss_on_outside: false,
                 modal_scrim: false,
                 trap_focus: false,
@@ -640,9 +565,8 @@ impl ConfirmPopover {
         } else {
             AxStates::HAS_POPUP
         };
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Popover,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: self.modal,
             trap_focus: self.modal,
@@ -738,9 +662,8 @@ impl Drawer {
     /// 展开为 Scrim 遮罩 + 侧靠 `Role::Dialog` 抽屉面板。
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Sheet,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: true,
             trap_focus: true,
@@ -853,9 +776,8 @@ impl BottomSheet {
                 .radii([2.0; 4])
                 .fill_role(ColorRole::Border),
         );
-        let portal = PortalSpec {
+        let portal = OverlaySpec {
             kind: OverlayKind::Sheet,
-            anchor: None,
             dismiss_on_outside: true,
             modal_scrim: self.modal,
             trap_focus: self.modal,
@@ -884,7 +806,6 @@ impl BottomSheet {
     }
 }
 
-impl_compound_widget!(Select, ModalDialog);
 impl_view_from!(
     Select,
     ModalDialog,

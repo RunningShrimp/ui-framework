@@ -11,14 +11,14 @@ use std::path::Path;
 use forma_design::{IconId, PartId, TextRole};
 use forma_kernel::{ActionIntent, FormaError, RiskTier};
 use forma_runtime::ir_schema::{
-    ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_MAGIC, FUEV_V2_EVENT_TAGS,
-    FUEV_V2_FLAGS_DEFAULT, FUEV_V2_HEADER_LEN, FUEV_VERSION_V2, FUIC_MAGIC, FUIC_V2_CMD_TAGS,
-    FUIC_V2_FLAGS_DEFAULT, FUIC_V2_HEADER_LEN, FUIC_VERSION_V2, ICON_CUSTOM_TAG,
+    ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_EVENT_TAGS,
+    FUEV_FLAGS_DEFAULT, FUEV_HEADER_LEN, FUEV_MAGIC, FUEV_VERSION, FUIC_CMD_TAGS,
+    FUIC_FLAGS_DEFAULT, FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, ICON_CUSTOM_TAG,
     ICON_ID_DISCRIMINANTS, KEY_DISCRIMINANTS, LAYOUT_ALIGN_DISCRIMINANTS,
     LAYOUT_DIRECTION_DISCRIMINANTS, LAYOUT_JUSTIFY_DISCRIMINANTS, MAX_WHEN_STATE_DEPTH,
-    MODIFIER_OP_TAGS, NODE_KIND_V2_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS,
-    PART_ID_DISCRIMINANTS, ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS,
-    encode_action_intent, encode_risk_tier,
+    MODIFIER_OP_TAGS, NODE_KIND_DISCRIMINANTS, OVERLAY_KIND_DISCRIMINANTS, PART_ID_DISCRIMINANTS,
+    ROLE_DISCRIMINANTS, SURFACE_ROLE_DISCRIMINANTS, TEXT_ROLE_DISCRIMINANTS, encode_action_intent,
+    encode_risk_tier,
 };
 
 use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK};
@@ -422,23 +422,17 @@ fn render_js() -> String {
         "  const FUIC_MAGIC = [{}, {}, {}, {}];",
         FUIC_MAGIC[0], FUIC_MAGIC[1], FUIC_MAGIC[2], FUIC_MAGIC[3]
     );
-    let _ = writeln!(out, "  const FUIC_VERSION_V2 = {FUIC_VERSION_V2};");
-    let _ = writeln!(
-        out,
-        "  const FUIC_V2_FLAGS_DEFAULT = {FUIC_V2_FLAGS_DEFAULT};"
-    );
-    let _ = writeln!(out, "  const FUIC_V2_HEADER_LEN = {FUIC_V2_HEADER_LEN};");
+    let _ = writeln!(out, "  const FUIC_VERSION_V2 = {FUIC_VERSION};");
+    let _ = writeln!(out, "  const FUIC_V2_FLAGS_DEFAULT = {FUIC_FLAGS_DEFAULT};");
+    let _ = writeln!(out, "  const FUIC_V2_HEADER_LEN = {FUIC_HEADER_LEN};");
     let _ = writeln!(
         out,
         "  const FUEV_MAGIC = [{}, {}, {}, {}];",
         FUEV_MAGIC[0], FUEV_MAGIC[1], FUEV_MAGIC[2], FUEV_MAGIC[3]
     );
-    let _ = writeln!(out, "  const FUEV_VERSION_V2 = {FUEV_VERSION_V2};");
-    let _ = writeln!(
-        out,
-        "  const FUEV_V2_FLAGS_DEFAULT = {FUEV_V2_FLAGS_DEFAULT};"
-    );
-    let _ = writeln!(out, "  const FUEV_V2_HEADER_LEN = {FUEV_V2_HEADER_LEN};");
+    let _ = writeln!(out, "  const FUEV_VERSION_V2 = {FUEV_VERSION};");
+    let _ = writeln!(out, "  const FUEV_V2_FLAGS_DEFAULT = {FUEV_FLAGS_DEFAULT};");
+    let _ = writeln!(out, "  const FUEV_V2_HEADER_LEN = {FUEV_HEADER_LEN};");
     let _ = writeln!(
         out,
         "  const ALL_AX_STATES_MASK = 0x{ALL_AX_STATES_MASK:04X};"
@@ -455,7 +449,7 @@ fn render_js() -> String {
     push_js_u8_map(&mut out, "SURFACE_ROLE", SURFACE_ROLE_DISCRIMINANTS, false);
     push_js_ax_state_map(&mut out);
     push_js_u8_map(&mut out, "KEY", KEY_DISCRIMINANTS, false);
-    push_js_u8_map(&mut out, "NODE_KIND", NODE_KIND_V2_DISCRIMINANTS, false);
+    push_js_u8_map(&mut out, "NODE_KIND", NODE_KIND_DISCRIMINANTS, false);
     push_js_u8_map(&mut out, "OVERLAY_KIND", OVERLAY_KIND_DISCRIMINANTS, false);
     push_js_u8_map(
         &mut out,
@@ -480,8 +474,8 @@ fn render_js() -> String {
         LAYOUT_JUSTIFY_DISCRIMINANTS,
         false,
     );
-    push_js_u8_map(&mut out, "CMD_TAG", FUIC_V2_CMD_TAGS, true);
-    push_js_u8_map(&mut out, "EVENT_TAG", FUEV_V2_EVENT_TAGS, true);
+    push_js_u8_map(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);
+    push_js_u8_map(&mut out, "EVENT_TAG", FUEV_EVENT_TAGS, true);
     push_js_u8_map(&mut out, "MODIFIER_OP", MODIFIER_OP_TAGS, true);
 
     push_js_u8_map(
@@ -532,7 +526,7 @@ fn render_dts() -> String {
     out.push_str("/** 14-bit accessibility state bitmask (`0x0000..=0x3FFF`). */\n");
     out.push_str("export type AxStateBits = number;\n\n");
     push_dts_union_u8(&mut out, "KeyName", KEY_DISCRIMINANTS);
-    push_dts_union_u8(&mut out, "NodeKindV2Name", NODE_KIND_V2_DISCRIMINANTS);
+    push_dts_union_u8(&mut out, "NodeKindV2Name", NODE_KIND_DISCRIMINANTS);
     push_dts_union_u8(&mut out, "OverlayKindName", OVERLAY_KIND_DISCRIMINANTS);
     push_dts_union_u8(&mut out, "ActionIntentName", ACTION_INTENT_DISCRIMINANTS);
     push_dts_union_u8(&mut out, "RiskTierName", RISK_TIER_DISCRIMINANTS);
@@ -568,7 +562,7 @@ fn render_dts() -> String {
     );
     let _ = writeln!(out, "  readonly ICON_CUSTOM_TAG: 0x{ICON_CUSTOM_TAG:04X};");
     push_dts_const_map_u8(&mut out, "KEY", KEY_DISCRIMINANTS, false);
-    push_dts_const_map_u8(&mut out, "NODE_KIND", NODE_KIND_V2_DISCRIMINANTS, false);
+    push_dts_const_map_u8(&mut out, "NODE_KIND", NODE_KIND_DISCRIMINANTS, false);
     push_dts_const_map_u8(&mut out, "OVERLAY_KIND", OVERLAY_KIND_DISCRIMINANTS, false);
     push_dts_const_map_u8(
         &mut out,
@@ -593,8 +587,8 @@ fn render_dts() -> String {
         LAYOUT_JUSTIFY_DISCRIMINANTS,
         false,
     );
-    push_dts_const_map_u8(&mut out, "CMD_TAG", FUIC_V2_CMD_TAGS, true);
-    push_dts_const_map_u8(&mut out, "EVENT_TAG", FUEV_V2_EVENT_TAGS, true);
+    push_dts_const_map_u8(&mut out, "CMD_TAG", FUIC_CMD_TAGS, true);
+    push_dts_const_map_u8(&mut out, "EVENT_TAG", FUEV_EVENT_TAGS, true);
     push_dts_const_map_u8(&mut out, "MODIFIER_OP", MODIFIER_OP_TAGS, true);
     push_dts_const_map_u8(
         &mut out,

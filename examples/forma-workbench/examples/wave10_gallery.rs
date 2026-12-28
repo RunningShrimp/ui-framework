@@ -26,7 +26,7 @@ use forma_render::{CpuBackend, encode_png};
 use forma_runtime::FrameEngine;
 use forma_rust_dsl::prelude::{
     AdaptiveShell, CodeView, ContainerQueryBox, Direction, EdgeInsets, Element, ResponsiveGrid,
-    RichSpan, SyntaxLang, Text, TextKind, View, mount, sync_semantics,
+    RichSpan, Text, TextKind, View, mount, sync_semantics,
 };
 use forma_rust_dsl::{Align, Justify};
 use forma_syntax::{
@@ -398,7 +398,6 @@ fn build_ide_view() -> Result<View, FormaError> {
         .collect();
 
     let code_view = CodeView::new("IDE Rust Editor", RUST_SAMPLE)
-        .language(SyntaxLang::Rust)
         .line_numbers(true)
         .active_line(Some(active_line))
         .highlighted_lines(highlighted_lines)

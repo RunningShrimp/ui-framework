@@ -4,8 +4,8 @@ use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, ColorRole, DirtyFlags,
     DispatchReport, EnvironmentSignal, EventPhase, EventType, FocusRingSpec, FormaError,
     InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer,
-    Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem, Stroke, SurfaceRole,
-    TreeUpdate, UiEvent,
+    Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, Stroke, SurfaceRole, TreeUpdate,
+    UiEvent,
 };
 use forma_layout::{LeafSpan, Size, Style};
 
@@ -259,9 +259,9 @@ impl FrameEngine {
     }
 
     /// 取出增量无障碍树更新并按 AccessKit v3 线格式编码。
-    pub fn take_encoded_ax_update_v3(&mut self) -> Option<Vec<u8>> {
+    pub fn take_encoded_ax_update(&mut self) -> Option<Vec<u8>> {
         let update = self.ax.take_tree_update()?;
-        Some(update.encode_v3(&self.ax))
+        Some(update.encode(&self.ax))
     }
 
     /// 注册事件监听器。
@@ -437,13 +437,9 @@ impl FrameEngine {
     pub fn shadow(&self, node: NodeId) -> Option<BoxShadowSpec> {
         self.visual.shadows.get(node).copied()
     }
-    /// 设置节点自定义控件绘制指令(局部坐标,源自 `ControlStyleDelegate`)。
-    pub fn set_custom_paint(&mut self, node: NodeId, items: Option<Vec<SceneItem>>) {
-        self.set_custom_paint_v2(node, items.map(CustomPaint::Static));
-    }
-    /// 设置节点自定义绘制载荷(静态指令或动态回调)。
-    pub fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) {
-        if self.visual.set_custom_paint_v2(node, paint) {
+    /// 设置节点自定义绘制载荷(静态指令或动态回调,节点局部坐标)。
+    pub fn set_custom_paint(&mut self, node: NodeId, paint: Option<CustomPaint>) {
+        if self.visual.set_custom_paint(node, paint) {
             self.scene.mark_paint_dirty();
         }
     }

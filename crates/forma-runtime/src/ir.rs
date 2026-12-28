@@ -2,7 +2,7 @@
 //!
 //! 所有解码路径严格校验 10 字节头(`magic[4] + version: u8 + flags: u8 + count: u32 LE`)、
 //! 枚举字节范围、`AxStates` 保留位、`WhenState` 嵌套深度、有限非负尺寸与尾随字节,
-//! 并在 [`UiCommandExecutorV2::apply_batch`] 中于任何引擎变更前完成整批预检与 P3 守卫校验。
+//! 并在 [`UiCommandExecutor::apply_batch`] 中于任何引擎变更前完成整批预检与 P3 守卫校验。
 
 use core::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,17 +21,17 @@ use forma_layout::{
 use crate::engine::{FrameEngine, OverlayEntry, OverlayKind};
 use crate::input::{Edge, Gesture, GestureAxis, GestureBinding, GestureOutcome, GesturePhase};
 use crate::ir_schema::{
-    CommandNodeId, FUEV_MAGIC, FUEV_V2_FLAGS_DEFAULT, FUEV_VERSION_V2, FUIC_MAGIC,
-    FUIC_V2_FLAGS_DEFAULT, FUIC_V2_HEADER_LEN, FUIC_VERSION_V2, LayoutAlign, LayoutDirection,
-    LayoutJustify, MAX_WHEN_STATE_DEPTH, NodeKindV2, TEXT_ROLE_DISCRIMINANTS, decode_action_intent,
+    CommandNodeId, FUEV_FLAGS_DEFAULT, FUEV_MAGIC, FUEV_VERSION, FUIC_FLAGS_DEFAULT,
+    FUIC_HEADER_LEN, FUIC_MAGIC, FUIC_VERSION, LayoutAlign, LayoutDirection, LayoutJustify,
+    MAX_WHEN_STATE_DEPTH, NodeKind, TEXT_ROLE_DISCRIMINANTS, decode_action_intent,
     decode_ax_states, decode_color_role, decode_key, decode_layout_align, decode_layout_direction,
-    decode_layout_justify, decode_node_kind_v2, decode_overlay_kind, decode_risk_tier, decode_role,
+    decode_layout_justify, decode_node_kind, decode_overlay_kind, decode_risk_tier, decode_role,
     decode_surface_role, encode_action_intent, encode_ax_states, encode_color_role, encode_key,
-    encode_layout_align, encode_layout_direction, encode_layout_justify, encode_node_kind_v2,
+    encode_layout_align, encode_layout_direction, encode_layout_justify, encode_node_kind,
     encode_overlay_kind, encode_risk_tier, encode_role, encode_surface_role,
 };
 use crate::modifier::{
-    BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpecV2, CursorKind, CustomPaintSpec,
+    BorderSpec, CallbackEvent, CallbackId, ClipShape, ColorSpec, CursorKind, CustomPaintSpec,
     EnvOverride, FoldedNode, GestureKind, Insets, LiveRegion, ModifierOp, ModifierTransition,
     PaintLayerKind, RadiusSpec, ScrollAxis, SizeSpec, VisualStateSelector, fold_modifier_ops,
     require_non_neg_finite, require_pos_finite,
@@ -101,8 +101,8 @@ const OP_ENV_OVERRIDE: u8 = 0x60;
 const OP_CUSTOM_PAINT: u8 = 0x70;
 
 const DRAG_NS_STEP: u64 = 16_000_000;
-const MIN_CMD_V2_BYTES: usize = 5;
-const MIN_EVT_V2_BYTES: usize = 5;
+const MIN_CMD_BYTES: usize = 5;
+const MIN_EVT_BYTES: usize = 5;
 const MIN_MODIFIER_OP_BYTES: usize = 2;
 const MAX_INITIAL_DECODE_CAP: usize = 64;
 
@@ -134,7 +134,7 @@ pub enum OverlayCommand {
         /// 是否绘制模态遮罩层。
         modal_scrim: bool,
     },
-    /// 关闭指定浮层并回传 `UiEventV2::OverlayClosed`。
+    /// 关闭指定浮层并回传 `UiEvent::OverlayClosed`。
     Close,
 }
 
@@ -163,13 +163,13 @@ pub enum DragCommand {
 
 /// `FUIC` v2 单条前端命令(`SPEC-V2-02` §4.3)。
 #[derive(Clone, Debug, PartialEq)]
-pub enum UiCommandV2 {
+pub enum UiCommand {
     /// 创建节点。
     CreateNode {
         /// 客户端节点 ID。
         id: CommandNodeId,
         /// 节点种类。
-        kind: NodeKindV2,
+        kind: NodeKind,
         /// 可选稳定协调键。
         key: Option<String>,
     },
@@ -246,7 +246,7 @@ pub enum UiCommandV2 {
 
 /// `FUEV` v2 宿主回传事件帧(`SPEC-V2-02` §4.3)。
 #[derive(Clone, Debug, PartialEq)]
-pub enum UiEventV2 {
+pub enum UiEvent {
     /// 命令被触发。
     Command(CommandId),
     /// 宿主局部回调被触发。
@@ -268,7 +268,7 @@ pub enum UiEventV2 {
     KeyShortcut(CommandId),
 }
 
-fn invalid_v2(reason: impl Into<String>) -> FormaError {
+fn invalid_ir(reason: impl Into<String>) -> FormaError {
     FormaError::InvalidOperation {
         reason: reason.into(),
     }
@@ -276,14 +276,14 @@ fn invalid_v2(reason: impl Into<String>) -> FormaError {
 
 fn require_finite(value: f32, field: &str) -> Result<f32, FormaError> {
     if !value.is_finite() {
-        return Err(invalid_v2(format!("{field} must be finite, got {value}")));
+        return Err(invalid_ir(format!("{field} must be finite, got {value}")));
     }
     Ok(value)
 }
 
 fn require_finite_f64(value: f64, field: &str) -> Result<f64, FormaError> {
     if !value.is_finite() {
-        return Err(invalid_v2(format!("{field} must be finite, got {value}")));
+        return Err(invalid_ir(format!("{field} must be finite, got {value}")));
     }
     Ok(value)
 }
@@ -301,8 +301,8 @@ impl WireWriter {
         count: usize,
     ) -> Result<Self, FormaError> {
         let count_u32 = u32::try_from(count)
-            .map_err(|_| invalid_v2(format!("frame item count {count} exceeds u32::MAX")))?;
-        let mut buf = Vec::with_capacity(FUIC_V2_HEADER_LEN + count.saturating_mul(8));
+            .map_err(|_| invalid_ir(format!("frame item count {count} exceeds u32::MAX")))?;
+        let mut buf = Vec::with_capacity(FUIC_HEADER_LEN + count.saturating_mul(8));
         buf.extend_from_slice(magic);
         buf.push(version);
         buf.push(flags);
@@ -368,7 +368,7 @@ impl WireWriter {
 
     fn str(&mut self, s: &str) -> Result<(), FormaError> {
         let len = u32::try_from(s.len())
-            .map_err(|_| invalid_v2(format!("string length {} exceeds u32::MAX", s.len())))?;
+            .map_err(|_| invalid_ir(format!("string length {} exceeds u32::MAX", s.len())))?;
         self.u32(len);
         self.buf.extend_from_slice(s.as_bytes());
         Ok(())
@@ -413,7 +413,7 @@ impl WireWriter {
 
     fn len_u32(&mut self, len: usize, label: &str) -> Result<(), FormaError> {
         let n = u32::try_from(len)
-            .map_err(|_| invalid_v2(format!("{label} count {len} exceeds u32::MAX")))?;
+            .map_err(|_| invalid_ir(format!("{label} count {len} exceeds u32::MAX")))?;
         self.u32(n);
         Ok(())
     }
@@ -437,11 +437,11 @@ impl<'a> WireReader<'a> {
         let end = self
             .pos
             .checked_add(len)
-            .ok_or_else(|| invalid_v2("wire cursor overflow"))?;
+            .ok_or_else(|| invalid_ir("wire cursor overflow"))?;
         let slice = self
             .bytes
             .get(self.pos..end)
-            .ok_or_else(|| invalid_v2("unexpected end of FUIC/FUEV v2 frame"))?;
+            .ok_or_else(|| invalid_ir("unexpected end of FUIC/FUEV v2 frame"))?;
         self.pos = end;
         Ok(slice)
     }
@@ -463,17 +463,17 @@ impl<'a> WireReader<'a> {
     ) -> Result<usize, FormaError> {
         let magic = self.read_bytes(4)?;
         if magic != expected_magic {
-            return Err(invalid_v2(format!("invalid {label} magic")));
+            return Err(invalid_ir(format!("invalid {label} magic")));
         }
         let version = self.u8()?;
         if version != expected_version {
-            return Err(invalid_v2(format!(
+            return Err(invalid_ir(format!(
                 "unsupported {label} version {version}, expected {expected_version}"
             )));
         }
         let flags = self.u8()?;
         if flags != expected_flags {
-            return Err(invalid_v2(format!(
+            return Err(invalid_ir(format!(
                 "unsupported {label} flags 0x{flags:02X}"
             )));
         }
@@ -482,7 +482,7 @@ impl<'a> WireReader<'a> {
 
     fn finish(&self, label: &str) -> Result<(), FormaError> {
         if self.pos != self.bytes.len() {
-            return Err(invalid_v2(format!(
+            return Err(invalid_ir(format!(
                 "trailing bytes in {label}: {}",
                 self.bytes.len().saturating_sub(self.pos)
             )));
@@ -498,7 +498,7 @@ impl<'a> WireReader<'a> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            b => Err(invalid_v2(format!("invalid bool wire byte {b}"))),
+            b => Err(invalid_ir(format!("invalid bool wire byte {b}"))),
         }
     }
 
@@ -551,7 +551,7 @@ impl<'a> WireReader<'a> {
         let bytes = self.read_bytes(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
-            .map_err(|_| invalid_v2("invalid UTF-8 string in FUIC/FUEV v2 frame"))
+            .map_err(|_| invalid_ir("invalid UTF-8 string in FUIC/FUEV v2 frame"))
     }
 
     fn opt<T>(
@@ -561,7 +561,7 @@ impl<'a> WireReader<'a> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(f(self)?)),
-            b => Err(invalid_v2(format!("invalid Option tag byte {b}"))),
+            b => Err(invalid_ir(format!("invalid Option tag byte {b}"))),
         }
     }
 
@@ -569,7 +569,7 @@ impl<'a> WireReader<'a> {
         let count = self.u32()? as usize;
         let max_possible = self.remaining() / min_elem_bytes.max(1);
         if count > max_possible {
-            return Err(invalid_v2(format!(
+            return Err(invalid_ir(format!(
                 "{label} count {count} exceeds remaining payload capacity {max_possible}"
             )));
         }
@@ -592,7 +592,7 @@ macro_rules! local_wire_enum {
         fn $decode(b: u8) -> Result<$ty, FormaError> {
             match b {
                 $($val => Ok($ty::$variant),)+
-                _ => Err(invalid_v2(concat!("invalid ", stringify!($ty), " byte ").to_owned() + &b.to_string())),
+                _ => Err(invalid_ir(concat!("invalid ", stringify!($ty), " byte ").to_owned() + &b.to_string())),
             }
         }
     };
@@ -635,17 +635,17 @@ fn decode_size_spec(r: &mut WireReader<'_>) -> Result<SizeSpec, FormaError> {
         0 => Ok(SizeSpec::Fixed(r.non_neg_f32("size.fixed")?)),
         1 => Ok(SizeSpec::Percent(r.non_neg_f32("size.percent")?)),
         2 => Ok(SizeSpec::Auto),
-        b => Err(invalid_v2(format!("invalid SizeSpec tag {b}"))),
+        b => Err(invalid_ir(format!("invalid SizeSpec tag {b}"))),
     }
 }
 
-fn encode_color_v2(w: &mut WireWriter, color: ColorSpecV2) {
+fn encode_color(w: &mut WireWriter, color: ColorSpec) {
     match color {
-        ColorSpecV2::Literal(rgba) => {
+        ColorSpec::Literal(rgba) => {
             w.u8(0);
             w.bytes4(rgba);
         }
-        ColorSpecV2::Role { role, fallback } => {
+        ColorSpec::Role { role, fallback } => {
             w.u8(1);
             w.u8(encode_color_role(role));
             match fallback {
@@ -659,15 +659,15 @@ fn encode_color_v2(w: &mut WireWriter, color: ColorSpecV2) {
     }
 }
 
-fn decode_color_v2(r: &mut WireReader<'_>) -> Result<ColorSpecV2, FormaError> {
+fn decode_color(r: &mut WireReader<'_>) -> Result<ColorSpec, FormaError> {
     match r.u8()? {
-        0 => Ok(ColorSpecV2::Literal(r.bytes4()?)),
+        0 => Ok(ColorSpec::Literal(r.bytes4()?)),
         1 => {
             let role = decode_color_role(r.u8()?)?;
             let fallback = r.opt(WireReader::bytes4)?;
-            Ok(ColorSpecV2::Role { role, fallback })
+            Ok(ColorSpec::Role { role, fallback })
         }
-        b => Err(invalid_v2(format!("invalid ColorSpecV2 tag {b}"))),
+        b => Err(invalid_ir(format!("invalid ColorSpec tag {b}"))),
     }
 }
 
@@ -790,19 +790,19 @@ fn decode_env_override(r: &mut WireReader<'_>) -> Result<EnvOverride, FormaError
         0 => Ok(EnvOverride::ColorScheme(match r.u8()? {
             0 => ColorScheme::Light,
             1 => ColorScheme::Dark,
-            b => return Err(invalid_v2(format!("invalid ColorScheme byte {b}"))),
+            b => return Err(invalid_ir(format!("invalid ColorScheme byte {b}"))),
         })),
         1 => Ok(EnvOverride::ContrastMode(match r.u8()? {
             0 => ContrastMode::Standard,
             1 => ContrastMode::High,
             2 => ContrastMode::ForcedColors,
-            b => return Err(invalid_v2(format!("invalid ContrastMode byte {b}"))),
+            b => return Err(invalid_ir(format!("invalid ContrastMode byte {b}"))),
         })),
         2 => Ok(EnvOverride::Density(match r.u8()? {
             0 => Density::Compact,
             1 => Density::Comfortable,
             2 => Density::Spacious,
-            b => return Err(invalid_v2(format!("invalid Density byte {b}"))),
+            b => return Err(invalid_ir(format!("invalid Density byte {b}"))),
         })),
         3 => Ok(EnvOverride::StylePackageId(r.str()?)),
         4 => Ok(EnvOverride::TextScale(r.pos_f32("env.text_scale")?)),
@@ -811,7 +811,7 @@ fn decode_env_override(r: &mut WireReader<'_>) -> Result<EnvOverride, FormaError
             key: r.str()?,
             value: r.str()?,
         }),
-        b => Err(invalid_v2(format!("invalid EnvOverride tag {b}"))),
+        b => Err(invalid_ir(format!("invalid EnvOverride tag {b}"))),
     }
 }
 
@@ -1008,7 +1008,7 @@ fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaEr
                 encode_radii(w, c.radii)
             })?;
             if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
-                return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
+                return Err(invalid_ir(format!("layer opacity out of range: {opacity}")));
             }
             w.f32(*opacity);
             for coeff in transform.0 {
@@ -1055,7 +1055,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                         r.finite_f32("path.y")?,
                     )),
                     4 => path.push(PathCommand::Close),
-                    b => return Err(invalid_v2(format!("invalid PathCommand tag {b}"))),
+                    b => return Err(invalid_ir(format!("invalid PathCommand tag {b}"))),
                 }
             }
             Ok(SceneItem::Path {
@@ -1096,7 +1096,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                         stops,
                     }
                 }
-                b => return Err(invalid_v2(format!("invalid Paint tag {b}"))),
+                b => return Err(invalid_ir(format!("invalid Paint tag {b}"))),
             };
             let border = r.opt(|r| {
                 Ok(Stroke {
@@ -1142,7 +1142,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                 .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
                 .and_then(|px| px.checked_mul(4));
             if expected_len != Some(len) {
-                return Err(invalid_v2(format!(
+                return Err(invalid_ir(format!(
                     "ImageBuffer size mismatch: {width}x{height} requires {expected_len:?} bytes, got {len}"
                 )));
             }
@@ -1152,7 +1152,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
                 0 => ImageFit::Fill,
                 1 => ImageFit::Contain,
                 2 => ImageFit::Cover,
-                b => return Err(invalid_v2(format!("invalid ImageFit byte {b}"))),
+                b => return Err(invalid_ir(format!("invalid ImageFit byte {b}"))),
             };
             let radii = decode_radii(r)?;
             let clip = r.opt(decode_rect)?;
@@ -1173,7 +1173,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
             })?;
             let opacity = r.f32()?;
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-                return Err(invalid_v2(format!("layer opacity out of range: {opacity}")));
+                return Err(invalid_ir(format!("layer opacity out of range: {opacity}")));
             }
             let transform = Affine2D([
                 r.finite_f64("transform[0]")?,
@@ -1190,7 +1190,7 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
             })
         }
         7 => Ok(SceneItem::PopLayer),
-        b => Err(invalid_v2(format!("invalid SceneItem tag {b}"))),
+        b => Err(invalid_ir(format!("invalid SceneItem tag {b}"))),
     }
 }
 
@@ -1283,11 +1283,11 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
         }
         ModifierOp::Background(color) => {
             w.u8(OP_BACKGROUND);
-            encode_color_v2(w, *color);
+            encode_color(w, *color);
         }
         ModifierOp::Foreground(color) => {
             w.u8(OP_FOREGROUND);
-            encode_color_v2(w, *color);
+            encode_color(w, *color);
         }
         ModifierOp::Surface(role) => {
             w.u8(OP_SURFACE);
@@ -1296,7 +1296,7 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
         ModifierOp::Border(spec) => {
             w.u8(OP_BORDER);
             w.non_neg_f32(spec.width, "border.width")?;
-            encode_color_v2(w, spec.color);
+            encode_color(w, spec.color);
         }
         ModifierOp::CornerRadius(radius) => {
             w.u8(OP_CORNER_RADIUS);
@@ -1322,7 +1322,7 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
         ModifierOp::Opacity(opacity) => {
             w.u8(OP_OPACITY);
             if !opacity.is_finite() || !(0.0..=1.0).contains(opacity) {
-                return Err(invalid_v2(format!("opacity out of range: {opacity}")));
+                return Err(invalid_ir(format!("opacity out of range: {opacity}")));
             }
             w.f32(*opacity);
         }
@@ -1333,7 +1333,7 @@ fn encode_modifier_op(w: &mut WireWriter, op: &ModifierOp, depth: usize) -> Resu
         ModifierOp::WhenState { state, ops } => {
             let next_depth = depth + 1;
             if next_depth > MAX_WHEN_STATE_DEPTH {
-                return Err(invalid_v2(format!(
+                return Err(invalid_ir(format!(
                     "WhenState nesting depth {next_depth} exceeds MAX_WHEN_STATE_DEPTH ({MAX_WHEN_STATE_DEPTH})"
                 )));
             }
@@ -1525,12 +1525,12 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
         }),
         OP_Z_INDEX => Ok(ModifierOp::ZIndex(r.i16()?)),
         OP_CONTENT_CLAMP => Ok(ModifierOp::ContentClamp { max_ch: r.u16()? }),
-        OP_BACKGROUND => Ok(ModifierOp::Background(decode_color_v2(r)?)),
-        OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color_v2(r)?)),
+        OP_BACKGROUND => Ok(ModifierOp::Background(decode_color(r)?)),
+        OP_FOREGROUND => Ok(ModifierOp::Foreground(decode_color(r)?)),
         OP_SURFACE => Ok(ModifierOp::Surface(decode_surface_role(r.u8()?)?)),
         OP_BORDER => Ok(ModifierOp::Border(BorderSpec {
             width: r.non_neg_f32("border.width")?,
-            color: decode_color_v2(r)?,
+            color: decode_color(r)?,
         })),
         OP_CORNER_RADIUS => {
             let kind = match r.u8()? {
@@ -1538,7 +1538,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
                 1 => RadiusSpec::Concentric {
                     min_radius: r.non_neg_f32("concentric.min_radius")?,
                 },
-                b => return Err(invalid_v2(format!("invalid RadiusSpec tag {b}"))),
+                b => return Err(invalid_ir(format!("invalid RadiusSpec tag {b}"))),
             };
             Ok(ModifierOp::CornerRadius(kind))
         }
@@ -1554,7 +1554,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
         OP_OPACITY => {
             let opacity = r.f32()?;
             if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
-                return Err(invalid_v2(format!("opacity out of range: {opacity}")));
+                return Err(invalid_ir(format!("opacity out of range: {opacity}")));
             }
             Ok(ModifierOp::Opacity(opacity))
         }
@@ -1562,7 +1562,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
         OP_WHEN_STATE => {
             let next_depth = depth + 1;
             if next_depth > MAX_WHEN_STATE_DEPTH {
-                return Err(invalid_v2(format!(
+                return Err(invalid_ir(format!(
                     "WhenState nesting depth {next_depth} exceeds MAX_WHEN_STATE_DEPTH ({MAX_WHEN_STATE_DEPTH})"
                 )));
             }
@@ -1600,7 +1600,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
                 },
                 5 => GestureKind::Pinch,
                 6 => GestureKind::Pan,
-                b => return Err(invalid_v2(format!("invalid GestureKind tag {b}"))),
+                b => return Err(invalid_ir(format!("invalid GestureKind tag {b}"))),
             };
             Ok(ModifierOp::Gesture {
                 kind,
@@ -1634,7 +1634,7 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
                     property_mask: r.u16()?,
                     duration_ms: r.u16()?,
                 },
-                b => return Err(invalid_v2(format!("invalid ModifierTransition tag {b}"))),
+                b => return Err(invalid_ir(format!("invalid ModifierTransition tag {b}"))),
             };
             Ok(ModifierOp::Transition(spec))
         }
@@ -1660,31 +1660,26 @@ fn decode_modifier_op(r: &mut WireReader<'_>, depth: usize) -> Result<ModifierOp
                     CustomPaintSpec::Static(items)
                 }
                 1 => CustomPaintSpec::DynamicRef(CallbackId(r.u32()?)),
-                b => return Err(invalid_v2(format!("invalid CustomPaintSpec tag {b}"))),
+                b => return Err(invalid_ir(format!("invalid CustomPaintSpec tag {b}"))),
             };
             Ok(ModifierOp::CustomPaint(spec))
         }
-        tag => Err(invalid_v2(format!("unknown ModifierOp tag 0x{tag:02X}"))),
+        tag => Err(invalid_ir(format!("unknown ModifierOp tag 0x{tag:02X}"))),
     }
 }
 
-/// 将 [`UiCommandV2`] 批次编码为确定性小端 `FUIC` v2 字节帧。
-pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
-    let mut w = WireWriter::with_header(
-        FUIC_MAGIC,
-        FUIC_VERSION_V2,
-        FUIC_V2_FLAGS_DEFAULT,
-        cmds.len(),
-    )?;
+/// 将 [`UiCommand`] 批次编码为确定性小端 `FUIC` v2 字节帧。
+pub fn encode_batch(cmds: &[UiCommand]) -> Result<Vec<u8>, FormaError> {
+    let mut w = WireWriter::with_header(FUIC_MAGIC, FUIC_VERSION, FUIC_FLAGS_DEFAULT, cmds.len())?;
     for cmd in cmds {
         match cmd {
-            UiCommandV2::CreateNode { id, kind, key } => {
+            UiCommand::CreateNode { id, kind, key } => {
                 w.u8(CMD_CREATE_NODE);
                 w.u32(id.0);
-                w.u8(encode_node_kind_v2(*kind));
+                w.u8(encode_node_kind(*kind));
                 w.opt(key.as_deref(), WireWriter::str)?;
             }
-            UiCommandV2::SetModifiers { id, mode, ops } => {
+            UiCommand::SetModifiers { id, mode, ops } => {
                 w.u8(CMD_SET_MODIFIERS);
                 w.u32(id.0);
                 w.u8(match mode {
@@ -1696,14 +1691,14 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                     encode_modifier_op(&mut w, op, 0)?;
                 }
             }
-            UiCommandV2::SetText {
+            UiCommand::SetText {
                 id,
                 text,
                 role_discriminant,
                 multiline,
             } => {
                 if usize::from(*role_discriminant) >= TEXT_ROLE_DISCRIMINANTS.len() {
-                    return Err(invalid_v2(format!(
+                    return Err(invalid_ir(format!(
                         "invalid TextRole discriminant {role_discriminant}"
                     )));
                 }
@@ -1713,7 +1708,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                 w.u16(*role_discriminant);
                 w.bool(*multiline);
             }
-            UiCommandV2::InsertChild {
+            UiCommand::InsertChild {
                 parent,
                 child,
                 index,
@@ -1723,11 +1718,11 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                 w.u32(child.0);
                 w.opt_u32(*index);
             }
-            UiCommandV2::RemoveSubtree { id } => {
+            UiCommand::RemoveSubtree { id } => {
                 w.u8(CMD_REMOVE_SUBTREE);
                 w.u32(id.0);
             }
-            UiCommandV2::OverlayOp { id, op } => {
+            UiCommand::OverlayOp { id, op } => {
                 w.u8(CMD_OVERLAY_OP);
                 w.u32(id.0);
                 match *op {
@@ -1746,7 +1741,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                     OverlayCommand::Close => w.u8(1),
                 }
             }
-            UiCommandV2::DragOp { id, op } => {
+            UiCommand::DragOp { id, op } => {
                 w.u8(CMD_DRAG_OP);
                 w.u32(id.0);
                 match *op {
@@ -1767,7 +1762,7 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                     DragCommand::Cancel => w.u8(3),
                 }
             }
-            UiCommandV2::SetEnv { id, overrides } => {
+            UiCommand::SetEnv { id, overrides } => {
                 w.u8(CMD_SET_ENV);
                 w.u32(id.0);
                 w.len_u32(overrides.len(), "env.overrides")?;
@@ -1775,13 +1770,13 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
                     encode_env_override(&mut w, ov)?;
                 }
             }
-            UiCommandV2::BindCommand { id, command, event } => {
+            UiCommand::BindCommand { id, command, event } => {
                 w.u8(CMD_BIND_COMMAND);
                 w.u32(id.0);
                 w.u64(command.0);
                 w.u8(encode_callback_event(*event));
             }
-            UiCommandV2::Commit { root } => {
+            UiCommand::Commit { root } => {
                 w.u8(CMD_COMMIT);
                 w.u32(root.0);
             }
@@ -1791,21 +1786,21 @@ pub fn encode_batch_v2(cmds: &[UiCommandV2]) -> Result<Vec<u8>, FormaError> {
 }
 
 /// 从确定性小端 `FUIC` v2 字节帧解码命令批次(严格拒绝 v1 与任何畸形/尾随字节)。
-pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
+pub fn decode_batch(bytes: &[u8]) -> Result<Vec<UiCommand>, FormaError> {
     let mut r = WireReader::new(bytes);
     let count = r.read_header(
         FUIC_MAGIC,
-        FUIC_VERSION_V2,
-        FUIC_V2_FLAGS_DEFAULT,
-        MIN_CMD_V2_BYTES,
+        FUIC_VERSION,
+        FUIC_FLAGS_DEFAULT,
+        MIN_CMD_BYTES,
         "FUIC v2",
     )?;
     let mut cmds = capped_vec(count);
     for _ in 0..count {
         let cmd = match r.u8()? {
-            CMD_CREATE_NODE => UiCommandV2::CreateNode {
+            CMD_CREATE_NODE => UiCommand::CreateNode {
                 id: CommandNodeId(r.u32()?),
-                kind: decode_node_kind_v2(r.u8()?)?,
+                kind: decode_node_kind(r.u8()?)?,
                 key: r.opt(WireReader::str)?,
             },
             CMD_SET_MODIFIERS => {
@@ -1813,38 +1808,38 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                 let mode = match r.u8()? {
                     0 => ModifierMode::Replace,
                     1 => ModifierMode::Append,
-                    b => return Err(invalid_v2(format!("invalid ModifierMode byte {b}"))),
+                    b => return Err(invalid_ir(format!("invalid ModifierMode byte {b}"))),
                 };
                 let op_count = r.read_count(MIN_MODIFIER_OP_BYTES, "modifiers.ops")?;
                 let mut ops = capped_vec(op_count);
                 for _ in 0..op_count {
                     ops.push(decode_modifier_op(&mut r, 0)?);
                 }
-                UiCommandV2::SetModifiers { id, mode, ops }
+                UiCommand::SetModifiers { id, mode, ops }
             }
             CMD_SET_TEXT => {
                 let id = CommandNodeId(r.u32()?);
                 let text = r.str()?;
                 let role_discriminant = r.u16()?;
                 if usize::from(role_discriminant) >= TEXT_ROLE_DISCRIMINANTS.len() {
-                    return Err(invalid_v2(format!(
+                    return Err(invalid_ir(format!(
                         "invalid TextRole discriminant {role_discriminant}"
                     )));
                 }
                 let multiline = r.bool()?;
-                UiCommandV2::SetText {
+                UiCommand::SetText {
                     id,
                     text,
                     role_discriminant,
                     multiline,
                 }
             }
-            CMD_INSERT_CHILD => UiCommandV2::InsertChild {
+            CMD_INSERT_CHILD => UiCommand::InsertChild {
                 parent: CommandNodeId(r.u32()?),
                 child: CommandNodeId(r.u32()?),
                 index: r.opt(WireReader::u32)?,
             },
-            CMD_REMOVE_SUBTREE => UiCommandV2::RemoveSubtree {
+            CMD_REMOVE_SUBTREE => UiCommand::RemoveSubtree {
                 id: CommandNodeId(r.u32()?),
             },
             CMD_OVERLAY_OP => {
@@ -1857,9 +1852,9 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                         modal_scrim: r.bool()?,
                     },
                     1 => OverlayCommand::Close,
-                    b => return Err(invalid_v2(format!("invalid OverlayCommand tag {b}"))),
+                    b => return Err(invalid_ir(format!("invalid OverlayCommand tag {b}"))),
                 };
-                UiCommandV2::OverlayOp { id, op }
+                UiCommand::OverlayOp { id, op }
             }
             CMD_DRAG_OP => {
                 let id = CommandNodeId(r.u32()?);
@@ -1874,9 +1869,9 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                     },
                     2 => DragCommand::End,
                     3 => DragCommand::Cancel,
-                    b => return Err(invalid_v2(format!("invalid DragCommand tag {b}"))),
+                    b => return Err(invalid_ir(format!("invalid DragCommand tag {b}"))),
                 };
-                UiCommandV2::DragOp { id, op }
+                UiCommand::DragOp { id, op }
             }
             CMD_SET_ENV => {
                 let id = CommandNodeId(r.u32()?);
@@ -1885,17 +1880,17 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
                 for _ in 0..ov_count {
                     overrides.push(decode_env_override(&mut r)?);
                 }
-                UiCommandV2::SetEnv { id, overrides }
+                UiCommand::SetEnv { id, overrides }
             }
-            CMD_BIND_COMMAND => UiCommandV2::BindCommand {
+            CMD_BIND_COMMAND => UiCommand::BindCommand {
                 id: CommandNodeId(r.u32()?),
                 command: CommandId(r.u64()?),
                 event: decode_callback_event(r.u8()?)?,
             },
-            CMD_COMMIT => UiCommandV2::Commit {
+            CMD_COMMIT => UiCommand::Commit {
                 root: CommandNodeId(r.u32()?),
             },
-            tag => return Err(invalid_v2(format!("unknown UiCommandV2 tag 0x{tag:02X}"))),
+            tag => return Err(invalid_ir(format!("unknown UiCommand tag 0x{tag:02X}"))),
         };
         cmds.push(cmd);
     }
@@ -1903,32 +1898,28 @@ pub fn decode_batch_v2(bytes: &[u8]) -> Result<Vec<UiCommandV2>, FormaError> {
     Ok(cmds)
 }
 
-/// 将 [`UiEventV2`] 批次编码为确定性小端 `FUEV` v2 字节帧。
-pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
-    let mut w = WireWriter::with_header(
-        FUEV_MAGIC,
-        FUEV_VERSION_V2,
-        FUEV_V2_FLAGS_DEFAULT,
-        events.len(),
-    )?;
+/// 将 [`UiEvent`] 批次编码为确定性小端 `FUEV` v2 字节帧。
+pub fn encode_events(events: &[UiEvent]) -> Result<Vec<u8>, FormaError> {
+    let mut w =
+        WireWriter::with_header(FUEV_MAGIC, FUEV_VERSION, FUEV_FLAGS_DEFAULT, events.len())?;
     for event in events {
         match event {
-            UiEventV2::Command(id) => {
+            UiEvent::Command(id) => {
                 w.u8(EVT_COMMAND);
                 w.u64(id.0);
             }
-            UiEventV2::Callback(id) => {
+            UiEvent::Callback(id) => {
                 w.u8(EVT_CALLBACK);
                 w.u32(id.0);
             }
-            UiEventV2::Drag {
+            UiEvent::Drag {
                 node,
                 phase,
                 dx,
                 dy,
             } => {
                 if *phase > 3 {
-                    return Err(invalid_v2(format!("invalid Drag event phase {phase}")));
+                    return Err(invalid_ir(format!("invalid Drag event phase {phase}")));
                 }
                 w.u8(EVT_DRAG);
                 w.u32(node.0);
@@ -1936,11 +1927,11 @@ pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
                 w.finite_f32(*dx, "drag.event.dx")?;
                 w.finite_f32(*dy, "drag.event.dy")?;
             }
-            UiEventV2::OverlayClosed(id) => {
+            UiEvent::OverlayClosed(id) => {
                 w.u8(EVT_OVERLAY_CLOSED);
                 w.u32(id.0);
             }
-            UiEventV2::KeyShortcut(id) => {
+            UiEvent::KeyShortcut(id) => {
                 w.u8(EVT_KEY_SHORTCUT);
                 w.u64(id.0);
             }
@@ -1950,38 +1941,38 @@ pub fn encode_events_v2(events: &[UiEventV2]) -> Result<Vec<u8>, FormaError> {
 }
 
 /// 从确定性小端 `FUEV` v2 字节帧解码宿主事件批次。
-pub fn decode_events_v2(bytes: &[u8]) -> Result<Vec<UiEventV2>, FormaError> {
+pub fn decode_events(bytes: &[u8]) -> Result<Vec<UiEvent>, FormaError> {
     let mut r = WireReader::new(bytes);
     let count = r.read_header(
         FUEV_MAGIC,
-        FUEV_VERSION_V2,
-        FUEV_V2_FLAGS_DEFAULT,
-        MIN_EVT_V2_BYTES,
+        FUEV_VERSION,
+        FUEV_FLAGS_DEFAULT,
+        MIN_EVT_BYTES,
         "FUEV v2",
     )?;
     let mut events = capped_vec(count);
     for _ in 0..count {
         let ev = match r.u8()? {
-            EVT_COMMAND => UiEventV2::Command(CommandId(r.u64()?)),
-            EVT_CALLBACK => UiEventV2::Callback(CallbackId(r.u32()?)),
+            EVT_COMMAND => UiEvent::Command(CommandId(r.u64()?)),
+            EVT_CALLBACK => UiEvent::Callback(CallbackId(r.u32()?)),
             EVT_DRAG => {
                 let node = CommandNodeId(r.u32()?);
                 let phase = r.u8()?;
                 if phase > 3 {
-                    return Err(invalid_v2(format!("invalid Drag event phase {phase}")));
+                    return Err(invalid_ir(format!("invalid Drag event phase {phase}")));
                 }
                 let dx = r.finite_f32("drag.event.dx")?;
                 let dy = r.finite_f32("drag.event.dy")?;
-                UiEventV2::Drag {
+                UiEvent::Drag {
                     node,
                     phase,
                     dx,
                     dy,
                 }
             }
-            EVT_OVERLAY_CLOSED => UiEventV2::OverlayClosed(CommandNodeId(r.u32()?)),
-            EVT_KEY_SHORTCUT => UiEventV2::KeyShortcut(CommandId(r.u64()?)),
-            tag => return Err(invalid_v2(format!("unknown UiEventV2 tag 0x{tag:02X}"))),
+            EVT_OVERLAY_CLOSED => UiEvent::OverlayClosed(CommandNodeId(r.u32()?)),
+            EVT_KEY_SHORTCUT => UiEvent::KeyShortcut(CommandId(r.u64()?)),
+            tag => return Err(invalid_ir(format!("unknown UiEvent tag 0x{tag:02X}"))),
         };
         events.push(ev);
     }
@@ -1999,7 +1990,7 @@ fn text_role_metrics(role_discriminant: u16) -> Result<(f32, u16), FormaError> {
         4 => Ok((13.0, 500)), // Label
         5 => Ok((12.0, 400)), // Caption
         6 => Ok((13.0, 400)), // Mono
-        _ => Err(invalid_v2(format!(
+        _ => Err(invalid_ir(format!(
             "invalid TextRole discriminant {role_discriminant}"
         ))),
     }
@@ -2043,7 +2034,7 @@ fn check_dynamic_paint_callbacks(
         match op {
             ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
                 if !callbacks.contains_key(cb_id) {
-                    return Err(invalid_v2(format!(
+                    return Err(invalid_ir(format!(
                         "unbound CustomPaintSpec::DynamicRef({})",
                         cb_id.0
                     )));
@@ -2080,10 +2071,10 @@ fn gesture_phase_byte(phase: GesturePhase) -> u8 {
 }
 
 /// `FUIC` v2 命令执行器(仅对活跃 `NodeId` 使用 `NodeTable`,绝不引入 `BTreeMap<NodeId, _>`)。
-pub struct UiCommandExecutorV2 {
+pub struct UiCommandExecutor {
     id_to_node: BTreeMap<CommandNodeId, NodeId>,
     node_to_id: NodeTable<CommandNodeId>,
-    node_kinds: BTreeMap<CommandNodeId, NodeKindV2>,
+    node_kinds: BTreeMap<CommandNodeId, NodeKind>,
     listeners: NodeTable<Vec<ListenerId>>,
     gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
@@ -2091,13 +2082,13 @@ pub struct UiCommandExecutorV2 {
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
     custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
     active_drags: BTreeMap<CommandNodeId, (f32, f32, f32, f32)>,
-    pending_events: Rc<RefCell<Vec<UiEventV2>>>,
+    pending_events: Rc<RefCell<Vec<UiEvent>>>,
     last_root: Option<CommandNodeId>,
     next_drag_ns: u64,
     max_nodes: Option<usize>,
 }
 
-impl Default for UiCommandExecutorV2 {
+impl Default for UiCommandExecutor {
     fn default() -> Self {
         Self::new()
     }
@@ -2107,7 +2098,7 @@ impl Default for UiCommandExecutorV2 {
 enum ValidatedCommand<'a> {
     CreateNode {
         id: CommandNodeId,
-        kind: NodeKindV2,
+        kind: NodeKind,
     },
     SetModifiers {
         id: CommandNodeId,
@@ -2152,7 +2143,7 @@ enum ValidatedCommand<'a> {
     },
 }
 
-impl UiCommandExecutorV2 {
+impl UiCommandExecutor {
     /// 创建空的 `FUIC` v2 命令执行器。
     #[must_use]
     pub fn new() -> Self {
@@ -2219,7 +2210,7 @@ impl UiCommandExecutorV2 {
         self.last_root
     }
 
-    /// 将 `FrameEngine` 产出的手势结果路由为待发的 [`UiEventV2`]。
+    /// 将 `FrameEngine` 产出的手势结果路由为待发的 [`UiEvent`]。
     pub fn dispatch_gesture_outcomes(&mut self, outcomes: &[GestureOutcome]) {
         for outcome in outcomes {
             let node = match outcome {
@@ -2244,13 +2235,13 @@ impl UiCommandExecutorV2 {
                         GestureOutcome::Drag { phase, delta, .. },
                     ) => {
                         if let Some(cmd) = command {
-                            events.push(UiEventV2::Command(*cmd));
+                            events.push(UiEvent::Command(*cmd));
                         }
                         if let Some(cb) = callback {
-                            events.push(UiEventV2::Callback(*cb));
+                            events.push(UiEvent::Callback(*cb));
                         }
                         if !emitted_drag && let Some(node_id) = cmd_id {
-                            events.push(UiEventV2::Drag {
+                            events.push(UiEvent::Drag {
                                 node: node_id,
                                 phase: gesture_phase_byte(*phase),
                                 dx: delta.x,
@@ -2294,7 +2285,7 @@ impl UiCommandExecutorV2 {
                         },
                         GestureOutcome::Pan { .. },
                     ) => {
-                        events.push(UiEventV2::Callback(*callback));
+                        events.push(UiEvent::Callback(*callback));
                     }
                     (
                         GestureDispatchEntry::Gesture {
@@ -2303,9 +2294,9 @@ impl UiCommandExecutorV2 {
                         },
                         GestureOutcome::Drag { phase, delta, .. },
                     ) => {
-                        events.push(UiEventV2::Callback(*callback));
+                        events.push(UiEvent::Callback(*callback));
                         if !emitted_drag && let Some(node_id) = cmd_id {
-                            events.push(UiEventV2::Drag {
+                            events.push(UiEvent::Drag {
                                 node: node_id,
                                 phase: gesture_phase_byte(*phase),
                                 dx: delta.x,
@@ -2321,7 +2312,7 @@ impl UiCommandExecutorV2 {
                         },
                         GestureOutcome::EdgeSwipe { edge, .. },
                     ) if expected == edge => {
-                        events.push(UiEventV2::Callback(*callback));
+                        events.push(UiEvent::Callback(*callback));
                     }
                     _ => {}
                 }
@@ -2362,15 +2353,15 @@ impl UiCommandExecutorV2 {
         })
     }
 
-    /// 取走自上次调用以来记录的全部 [`UiEventV2`]。
-    pub fn drain_events(&mut self) -> Vec<UiEventV2> {
+    /// 取走自上次调用以来记录的全部 [`UiEvent`]。
+    pub fn drain_events(&mut self) -> Vec<UiEvent> {
         std::mem::take(&mut *self.pending_events.borrow_mut())
     }
 
     /// 取走全部待发事件并编码为 `FUEV` v2 字节帧。
     pub fn drain_events_bytes(&mut self) -> Result<Vec<u8>, FormaError> {
         let events = self.drain_events();
-        encode_events_v2(&events)
+        encode_events(&events)
     }
 
     /// 解码 `FUIC` v2 字节帧并原子预检执行。
@@ -2379,7 +2370,7 @@ impl UiCommandExecutorV2 {
         engine: &mut FrameEngine,
         bytes: &[u8],
     ) -> Result<CommandNodeId, FormaError> {
-        let cmds = decode_batch_v2(bytes)?;
+        let cmds = decode_batch(bytes)?;
         self.apply_batch(engine, &cmds)
     }
 
@@ -2387,7 +2378,7 @@ impl UiCommandExecutorV2 {
     pub fn apply_batch(
         &mut self,
         engine: &mut FrameEngine,
-        cmds: &[UiCommandV2],
+        cmds: &[UiCommand],
     ) -> Result<CommandNodeId, FormaError> {
         let validated = self.validate_and_fold_batch(engine, cmds)?;
 
@@ -2456,7 +2447,7 @@ impl UiCommandExecutorV2 {
                             if self.close_overlay_node(engine, node)? {
                                 self.pending_events
                                     .borrow_mut()
-                                    .push(UiEventV2::OverlayClosed(id));
+                                    .push(UiEvent::OverlayClosed(id));
                             }
                         }
                     }
@@ -2482,7 +2473,7 @@ impl UiCommandExecutorV2 {
                                 },
                                 now_ns,
                             );
-                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                            self.pending_events.borrow_mut().push(UiEvent::Drag {
                                 node: id,
                                 phase: 0,
                                 dx: 0.0,
@@ -2493,7 +2484,7 @@ impl UiCommandExecutorV2 {
                             let entry = self
                                 .active_drags
                                 .get_mut(&id)
-                                .ok_or_else(|| invalid_v2("DragOp::Update without active Begin"))?;
+                                .ok_or_else(|| invalid_ir("DragOp::Update without active Begin"))?;
                             entry.2 = dx;
                             entry.3 = dy;
                             let (start_x, start_y) = (entry.0, entry.1);
@@ -2507,7 +2498,7 @@ impl UiCommandExecutorV2 {
                                 },
                                 now_ns,
                             );
-                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                            self.pending_events.borrow_mut().push(UiEvent::Drag {
                                 node: id,
                                 phase: 1,
                                 dx,
@@ -2518,7 +2509,7 @@ impl UiCommandExecutorV2 {
                             let (start_x, start_y, last_dx, last_dy) = self
                                 .active_drags
                                 .remove(&id)
-                                .ok_or_else(|| invalid_v2("DragOp::End without active Begin"))?;
+                                .ok_or_else(|| invalid_ir("DragOp::End without active Begin"))?;
                             let _ = engine.feed_targeted_pointer_event(
                                 id.0,
                                 EventType::PointerUp,
@@ -2529,7 +2520,7 @@ impl UiCommandExecutorV2 {
                                 },
                                 now_ns,
                             );
-                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                            self.pending_events.borrow_mut().push(UiEvent::Drag {
                                 node: id,
                                 phase: 2,
                                 dx: last_dx,
@@ -2539,7 +2530,7 @@ impl UiCommandExecutorV2 {
                         DragCommand::Cancel => {
                             self.active_drags.remove(&id);
                             engine.cancel_pointer_event(id.0);
-                            self.pending_events.borrow_mut().push(UiEventV2::Drag {
+                            self.pending_events.borrow_mut().push(UiEvent::Drag {
                                 node: id,
                                 phase: 3,
                                 dx: 0.0,
@@ -2568,23 +2559,23 @@ impl UiCommandExecutorV2 {
         committed_root
             .or(self.last_root)
             .or(fallback_root)
-            .ok_or_else(|| invalid_v2("FUIC v2 batch missing Commit command"))
+            .ok_or_else(|| invalid_ir("FUIC v2 batch missing Commit command"))
     }
 
     fn validate_and_fold_batch<'a>(
         &self,
         engine: &FrameEngine,
-        cmds: &'a [UiCommandV2],
+        cmds: &'a [UiCommand],
     ) -> Result<Vec<ValidatedCommand<'a>>, FormaError> {
         let has_guarded = cmds.iter().any(|cmd| {
             matches!(
                 cmd,
-                UiCommandV2::CreateNode { .. }
-                    | UiCommandV2::SetModifiers { .. }
-                    | UiCommandV2::SetText { .. }
-                    | UiCommandV2::InsertChild { .. }
-                    | UiCommandV2::RemoveSubtree { .. }
-                    | UiCommandV2::OverlayOp { .. }
+                UiCommand::CreateNode { .. }
+                    | UiCommand::SetModifiers { .. }
+                    | UiCommand::SetText { .. }
+                    | UiCommand::InsertChild { .. }
+                    | UiCommand::RemoveSubtree { .. }
+                    | UiCommand::OverlayOp { .. }
             )
         });
         if has_guarded {
@@ -2593,9 +2584,9 @@ impl UiCommandExecutorV2 {
 
         let has_commit = cmds
             .iter()
-            .any(|cmd| matches!(cmd, UiCommandV2::Commit { .. }));
+            .any(|cmd| matches!(cmd, UiCommand::Commit { .. }));
         if !has_commit && self.last_root.is_none() {
-            return Err(invalid_v2("FUIC v2 batch missing Commit command"));
+            return Err(invalid_ir("FUIC v2 batch missing Commit command"));
         }
 
         let mut known: BTreeSet<CommandNodeId> = self.id_to_node.keys().copied().collect();
@@ -2603,7 +2594,7 @@ impl UiCommandExecutorV2 {
         let mut active_drags: BTreeSet<CommandNodeId> = self.active_drags.keys().copied().collect();
         let mut ax_names: BTreeMap<CommandNodeId, String> = BTreeMap::new();
         let mut pending_roles: BTreeMap<CommandNodeId, Role> = BTreeMap::new();
-        let mut pending_kinds: BTreeMap<CommandNodeId, NodeKindV2> = BTreeMap::new();
+        let mut pending_kinds: BTreeMap<CommandNodeId, NodeKind> = BTreeMap::new();
         let mut pending_children: BTreeMap<CommandNodeId, Vec<CommandNodeId>> = BTreeMap::new();
         let env = engine.adaptive_environment();
         let min_hit = env.primary_pointer.min_hit_px();
@@ -2611,14 +2602,14 @@ impl UiCommandExecutorV2 {
 
         for cmd in cmds {
             let entry = match cmd {
-                UiCommandV2::CreateNode { id, kind, .. } => {
+                UiCommand::CreateNode { id, kind, .. } => {
                     if known.contains(id) {
-                        return Err(invalid_v2(format!("duplicate CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("duplicate CommandNodeId {}", id.0)));
                     }
                     if let Some(limit) = self.max_nodes
                         && known.len() >= limit
                     {
-                        return Err(invalid_v2(format!(
+                        return Err(invalid_ir(format!(
                             "max_nodes limit {limit} exceeded for CommandNodeId {}",
                             id.0
                         )));
@@ -2632,9 +2623,9 @@ impl UiCommandExecutorV2 {
                         kind: *kind,
                     }
                 }
-                UiCommandV2::SetModifiers { id, mode, ops } => {
+                UiCommand::SetModifiers { id, mode, ops } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     check_dynamic_paint_callbacks(ops, &self.custom_paint_callbacks)?;
                     let check_node = self.id_to_node.get(id).copied().unwrap_or(NodeId {
@@ -2685,9 +2676,9 @@ impl UiCommandExecutorV2 {
                     // `DataTable` 在 `Role::Grid` 上合法使用 `MULTISELECTABLE`。
                     if folded.ax_states_set.intersects(AxStates::MULTISELECTABLE)
                         && (!matches!(effective_role, Some(Role::List | Role::Grid))
-                            || effective_kind.is_some_and(|k| k != NodeKindV2::View))
+                            || effective_kind.is_some_and(|k| k != NodeKind::View))
                     {
-                        return Err(invalid_v2("`multiselectable` requires role \"list\""));
+                        return Err(invalid_ir("`multiselectable` requires role \"list\""));
                     }
                     ValidatedCommand::SetModifiers {
                         id: *id,
@@ -2696,14 +2687,14 @@ impl UiCommandExecutorV2 {
                         existed_before: !created_in_batch.contains(id),
                     }
                 }
-                UiCommandV2::SetText {
+                UiCommand::SetText {
                     id,
                     text,
                     role_discriminant,
                     multiline,
                 } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     let (font_size, weight) = text_role_metrics(*role_discriminant)?;
                     ValidatedCommand::SetText {
@@ -2714,25 +2705,25 @@ impl UiCommandExecutorV2 {
                         multiline: *multiline,
                     }
                 }
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent,
                     child,
                     index,
                 } => {
                     if !known.contains(parent) {
-                        return Err(invalid_v2(format!(
+                        return Err(invalid_ir(format!(
                             "unknown parent CommandNodeId {}",
                             parent.0
                         )));
                     }
                     if !known.contains(child) {
-                        return Err(invalid_v2(format!(
+                        return Err(invalid_ir(format!(
                             "unknown child CommandNodeId {}",
                             child.0
                         )));
                     }
                     if parent == child {
-                        return Err(invalid_v2("cannot insert node as its own child"));
+                        return Err(invalid_ir("cannot insert node as its own child"));
                     }
                     if self.would_create_cycle(
                         engine,
@@ -2742,7 +2733,7 @@ impl UiCommandExecutorV2 {
                         &created_in_batch,
                         &known,
                     ) {
-                        return Err(invalid_v2("InsertChild would create a cycle"));
+                        return Err(invalid_ir("InsertChild would create a cycle"));
                     }
                     pending_children.entry(*parent).or_default().push(*child);
                     ValidatedCommand::InsertChild {
@@ -2751,9 +2742,9 @@ impl UiCommandExecutorV2 {
                         pos: index.map_or(InsertPos::Append, InsertPos::At),
                     }
                 }
-                UiCommandV2::RemoveSubtree { id } => {
+                UiCommand::RemoveSubtree { id } => {
                     if !known.remove(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     let mut cmd_stack = vec![*id];
                     let mut visited_cmd = BTreeSet::new();
@@ -2781,9 +2772,9 @@ impl UiCommandExecutorV2 {
                     }
                     ValidatedCommand::RemoveSubtree { id: *id }
                 }
-                UiCommandV2::OverlayOp { id, op } => {
+                UiCommand::OverlayOp { id, op } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     if let OverlayCommand::Open {
                         anchor: Some(anchor),
@@ -2791,16 +2782,16 @@ impl UiCommandExecutorV2 {
                     } = op
                         && !known.contains(anchor)
                     {
-                        return Err(invalid_v2(format!(
+                        return Err(invalid_ir(format!(
                             "unknown overlay anchor CommandNodeId {}",
                             anchor.0
                         )));
                     }
                     ValidatedCommand::OverlayOp { id: *id, op: *op }
                 }
-                UiCommandV2::DragOp { id, op } => {
+                UiCommand::DragOp { id, op } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     match *op {
                         DragCommand::Begin {
@@ -2815,12 +2806,12 @@ impl UiCommandExecutorV2 {
                             require_finite(dx, "drag.dx")?;
                             require_finite(dy, "drag.dy")?;
                             if !active_drags.contains(id) {
-                                return Err(invalid_v2("DragOp::Update without active Begin"));
+                                return Err(invalid_ir("DragOp::Update without active Begin"));
                             }
                         }
                         DragCommand::End => {
                             if !active_drags.remove(id) {
-                                return Err(invalid_v2("DragOp::End without active Begin"));
+                                return Err(invalid_ir("DragOp::End without active Begin"));
                             }
                         }
                         DragCommand::Cancel => {
@@ -2829,9 +2820,9 @@ impl UiCommandExecutorV2 {
                     }
                     ValidatedCommand::DragOp { id: *id, op: *op }
                 }
-                UiCommandV2::SetEnv { id, overrides } => {
+                UiCommand::SetEnv { id, overrides } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     for ov in overrides {
                         if let EnvOverride::TextScale(scale) = ov {
@@ -2843,9 +2834,9 @@ impl UiCommandExecutorV2 {
                         overrides: overrides.as_slice(),
                     }
                 }
-                UiCommandV2::BindCommand { id, command, event } => {
+                UiCommand::BindCommand { id, command, event } => {
                     if !known.contains(id) {
-                        return Err(invalid_v2(format!("unknown CommandNodeId {}", id.0)));
+                        return Err(invalid_ir(format!("unknown CommandNodeId {}", id.0)));
                     }
                     ValidatedCommand::BindCommand {
                         id: *id,
@@ -2853,9 +2844,9 @@ impl UiCommandExecutorV2 {
                         event: *event,
                     }
                 }
-                UiCommandV2::Commit { root } => {
+                UiCommand::Commit { root } => {
                     if !known.contains(root) {
-                        return Err(invalid_v2(format!(
+                        return Err(invalid_ir(format!(
                             "unknown Commit root CommandNodeId {}",
                             root.0
                         )));
@@ -2915,7 +2906,7 @@ impl UiCommandExecutorV2 {
         self.id_to_node
             .get(&id)
             .copied()
-            .ok_or_else(|| invalid_v2(format!("unknown CommandNodeId {}", id.0)))
+            .ok_or_else(|| invalid_ir(format!("unknown CommandNodeId {}", id.0)))
     }
 
     fn apply_folded_modifiers(
@@ -2939,7 +2930,7 @@ impl UiCommandExecutorV2 {
             engine.set_corner_radii(node, None);
             engine.set_border(node, None);
             engine.set_shadow(node, None);
-            engine.set_custom_paint_v2(node, None);
+            engine.set_custom_paint(node, None);
             engine.set_action_intent(node, None)?;
             self.hit_slop.remove(node);
             Style::default()
@@ -3057,11 +3048,11 @@ impl UiCommandExecutorV2 {
 
         for layer in &folded.paint_layers {
             match &layer.kind {
-                PaintLayerKind::Background(ColorSpecV2::Literal(rgba)) => {
+                PaintLayerKind::Background(ColorSpec::Literal(rgba)) => {
                     engine.set_color(node, *rgba);
                     engine.bind_color_role(node, None);
                 }
-                PaintLayerKind::Background(ColorSpecV2::Role { role, fallback }) => {
+                PaintLayerKind::Background(ColorSpec::Role { role, fallback }) => {
                     if let Some(fb) = fallback {
                         engine.set_color(node, *fb);
                     }
@@ -3072,11 +3063,11 @@ impl UiCommandExecutorV2 {
                 }
                 PaintLayerKind::Border(spec) => {
                     let color = match spec.color {
-                        ColorSpecV2::Literal(rgba) => {
+                        ColorSpec::Literal(rgba) => {
                             engine.bind_border_role(node, None);
                             rgba
                         }
-                        ColorSpecV2::Role { role, fallback } => {
+                        ColorSpec::Role { role, fallback } => {
                             engine.bind_border_role(node, Some(role));
                             engine
                                 .resolved_tokens()
@@ -3100,15 +3091,18 @@ impl UiCommandExecutorV2 {
                     let clip = *shape != ClipShape::None;
                     if clip {
                         engine.set_style_mut(node, |s| {
-                            s.overflow = Point {
-                                x: Overflow::Hidden,
-                                y: Overflow::Hidden,
-                            };
+                            // Only upgrade Visible to Hidden so an earlier Scroll axis stays scrollable.
+                            if s.overflow.x == Overflow::Visible {
+                                s.overflow.x = Overflow::Hidden;
+                            }
+                            if s.overflow.y == Overflow::Visible {
+                                s.overflow.y = Overflow::Hidden;
+                            }
                         })?;
                     }
                 }
                 PaintLayerKind::CustomPaint(CustomPaintSpec::Static(items)) => {
-                    engine.set_custom_paint_v2(node, Some(CustomPaint::Static(items.clone())));
+                    engine.set_custom_paint(node, Some(CustomPaint::Static(items.clone())));
                 }
                 PaintLayerKind::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)) => {
                     let cb = self
@@ -3116,20 +3110,20 @@ impl UiCommandExecutorV2 {
                         .get(cb_id)
                         .cloned()
                         .ok_or_else(|| {
-                            invalid_v2(format!("unbound CustomPaintSpec::DynamicRef({})", cb_id.0))
+                            invalid_ir(format!("unbound CustomPaintSpec::DynamicRef({})", cb_id.0))
                         })?;
-                    engine.set_custom_paint_v2(node, Some(CustomPaint::Dynamic(cb)));
+                    engine.set_custom_paint(node, Some(CustomPaint::Dynamic(cb)));
                 }
             }
         }
 
         if let Some(fg) = folded.foreground {
             match fg {
-                ColorSpecV2::Literal(rgba) => {
+                ColorSpec::Literal(rgba) => {
                     engine.set_ink_color(node, rgba);
                     engine.bind_ink_color_role(node, None);
                 }
-                ColorSpecV2::Role { role, fallback } => {
+                ColorSpec::Role { role, fallback } => {
                     if let Some(fb) = fallback {
                         engine.set_ink_color(node, fb);
                     }
@@ -3291,7 +3285,7 @@ impl UiCommandExecutorV2 {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
-                events.borrow_mut().push(UiEventV2::Command(command));
+                events.borrow_mut().push(UiEvent::Command(command));
             })?;
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
@@ -3317,7 +3311,7 @@ impl UiCommandExecutorV2 {
         if let Some(ev_type) = callback_event_to_engine_event(event) {
             let events = Rc::clone(&self.pending_events);
             let listener = engine.add_listener(node, ev_type, EventPhase::Bubble, move |_| {
-                events.borrow_mut().push(UiEventV2::Callback(cb_id));
+                events.borrow_mut().push(UiEvent::Callback(cb_id));
             })?;
             if let Some(list) = self.listeners.get_mut(node) {
                 list.push(listener);
@@ -3404,7 +3398,7 @@ mod tests {
             ops.push(ModifierOp::AxRole(decode_role(b).unwrap()));
         }
         for b in 0u8..=12 {
-            ops.push(ModifierOp::Background(ColorSpecV2::Role {
+            ops.push(ModifierOp::Background(ColorSpec::Role {
                 role: decode_color_role(b).unwrap(),
                 fallback: Some([b, 10, 20, 255]),
             }));
@@ -3451,28 +3445,28 @@ mod tests {
         });
 
         let cmds = vec![
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(1),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: Some("root".into()),
             },
-            UiCommandV2::SetModifiers {
+            UiCommand::SetModifiers {
                 id: CommandNodeId(1),
                 mode: ModifierMode::Replace,
                 ops,
             },
-            UiCommandV2::SetText {
+            UiCommand::SetText {
                 id: CommandNodeId(1),
                 text: "Hello v2".into(),
                 role_discriminant: 6,
                 multiline: true,
             },
-            UiCommandV2::InsertChild {
+            UiCommand::InsertChild {
                 parent: CommandNodeId(1),
                 child: CommandNodeId(2),
                 index: Some(0),
             },
-            UiCommandV2::OverlayOp {
+            UiCommand::OverlayOp {
                 id: CommandNodeId(2),
                 op: OverlayCommand::Open {
                     kind: OverlayKind::Modal,
@@ -3481,30 +3475,30 @@ mod tests {
                     modal_scrim: true,
                 },
             },
-            UiCommandV2::OverlayOp {
+            UiCommand::OverlayOp {
                 id: CommandNodeId(2),
                 op: OverlayCommand::Close,
             },
-            UiCommandV2::DragOp {
+            UiCommand::DragOp {
                 id: CommandNodeId(2),
                 op: DragCommand::Begin {
                     pointer_x: 10.0,
                     pointer_y: 20.0,
                 },
             },
-            UiCommandV2::DragOp {
+            UiCommand::DragOp {
                 id: CommandNodeId(2),
                 op: DragCommand::Update { dx: 12.0, dy: 4.0 },
             },
-            UiCommandV2::DragOp {
+            UiCommand::DragOp {
                 id: CommandNodeId(2),
                 op: DragCommand::End,
             },
-            UiCommandV2::DragOp {
+            UiCommand::DragOp {
                 id: CommandNodeId(2),
                 op: DragCommand::Cancel,
             },
-            UiCommandV2::SetEnv {
+            UiCommand::SetEnv {
                 id: CommandNodeId(1),
                 overrides: vec![
                     EnvOverride::ColorScheme(ColorScheme::Dark),
@@ -3519,20 +3513,20 @@ mod tests {
                     },
                 ],
             },
-            UiCommandV2::BindCommand {
+            UiCommand::BindCommand {
                 id: CommandNodeId(1),
                 command: CommandId::from_name("app.save"),
                 event: CallbackEvent::Click,
             },
-            UiCommandV2::RemoveSubtree {
+            UiCommand::RemoveSubtree {
                 id: CommandNodeId(2),
             },
-            UiCommandV2::Commit {
+            UiCommand::Commit {
                 root: CommandNodeId(1),
             },
         ];
 
-        let encoded = encode_batch_v2(&cmds).unwrap();
+        let encoded = encode_batch(&cmds).unwrap();
         assert_eq!(&encoded[0..4], b"FUIC");
         assert_eq!(encoded[4], 2);
         assert_eq!(encoded[5], 0);
@@ -3540,27 +3534,27 @@ mod tests {
             u32::from_le_bytes([encoded[6], encoded[7], encoded[8], encoded[9]]) as usize,
             cmds.len()
         );
-        let decoded = decode_batch_v2(&encoded).unwrap();
+        let decoded = decode_batch(&encoded).unwrap();
         assert_eq!(decoded, cmds);
 
-        // Verify FUEV v2 round-trip for all 5 UiEventV2 variants.
+        // Verify FUEV v2 round-trip for all 5 UiEvent variants.
         let events = vec![
-            UiEventV2::Command(CommandId::from_name("cmd.a")),
-            UiEventV2::Callback(CallbackId(7)),
-            UiEventV2::Drag {
+            UiEvent::Command(CommandId::from_name("cmd.a")),
+            UiEvent::Callback(CallbackId(7)),
+            UiEvent::Drag {
                 node: CommandNodeId(2),
                 phase: 1,
                 dx: 12.0,
                 dy: -4.5,
             },
-            UiEventV2::OverlayClosed(CommandNodeId(2)),
-            UiEventV2::KeyShortcut(CommandId::from_name("cmd.key")),
+            UiEvent::OverlayClosed(CommandNodeId(2)),
+            UiEvent::KeyShortcut(CommandId::from_name("cmd.key")),
         ];
-        let ev_bytes = encode_events_v2(&events).unwrap();
+        let ev_bytes = encode_events(&events).unwrap();
         assert_eq!(&ev_bytes[0..4], b"FUEV");
         assert_eq!(ev_bytes[4], 2);
         assert_eq!(ev_bytes[5], 0);
-        assert_eq!(decode_events_v2(&ev_bytes).unwrap(), events);
+        assert_eq!(decode_events(&ev_bytes).unwrap(), events);
     }
 
     #[test]
@@ -3680,8 +3674,8 @@ mod tests {
             },
             ModifierOp::ZIndex(-3),
             ModifierOp::ContentClamp { max_ch: 68 },
-            ModifierOp::Background(ColorSpecV2::Literal([10, 20, 30, 255])),
-            ModifierOp::Foreground(ColorSpecV2::Role {
+            ModifierOp::Background(ColorSpec::Literal([10, 20, 30, 255])),
+            ModifierOp::Foreground(ColorSpec::Role {
                 role: ColorRole::Text,
                 fallback: None,
             }),
@@ -3753,19 +3747,19 @@ mod tests {
             ModifierOp::CustomPaint(CustomPaintSpec::Static(scene_items)),
         ];
         assert_eq!(all_ops.len(), 42);
-        let cmds = vec![UiCommandV2::SetModifiers {
+        let cmds = vec![UiCommand::SetModifiers {
             id: CommandNodeId(1),
             mode: ModifierMode::Append,
             ops: all_ops,
         }];
-        let bytes = encode_batch_v2(&cmds).unwrap();
-        assert_eq!(decode_batch_v2(&bytes).unwrap(), cmds);
+        let bytes = encode_batch(&cmds).unwrap();
+        assert_eq!(decode_batch(&bytes).unwrap(), cmds);
     }
 
     #[test]
     fn fuic_v2_rejects_malformed_and_v1_frames() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let baseline = engine.table_counts();
 
         // v1 header
@@ -3776,7 +3770,7 @@ mod tests {
         ));
         // trailing byte
         let trailing = [b'F', b'U', b'I', b'C', 2, 0, 0, 0, 0, 0, 0xFF];
-        assert!(decode_batch_v2(&trailing).is_err());
+        assert!(decode_batch(&trailing).is_err());
 
         // reserved AxStates bit (1 << 14)
         let mut bad_ax_bits = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
@@ -3795,12 +3789,12 @@ mod tests {
         ]);
         bad_ax_bits.extend_from_slice(&(1u16 << 14).to_le_bytes());
         bad_ax_bits.extend_from_slice(&0u16.to_le_bytes());
-        assert!(decode_batch_v2(&bad_ax_bits).is_err());
+        assert!(decode_batch(&bad_ax_bits).is_err());
 
         // Role byte 27
         let mut bad_role = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
         bad_role.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 1, 0, 0, 0, OP_AX_ROLE, 27]);
-        assert!(decode_batch_v2(&bad_role).is_err());
+        assert!(decode_batch(&bad_role).is_err());
 
         // Key byte 12
         let mut bad_key = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
@@ -3822,18 +3816,18 @@ mod tests {
             12,
         ]);
         bad_key.extend_from_slice(&1u64.to_le_bytes());
-        assert!(decode_batch_v2(&bad_key).is_err());
+        assert!(decode_batch(&bad_key).is_err());
 
         // NaN and negative width
         for bad_w in [f32::NAN, -1.0] {
             let mut buf = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
             buf.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 1, 0, 0, 0, OP_WIDTH, 0]);
             buf.extend_from_slice(&bad_w.to_le_bytes());
-            assert!(decode_batch_v2(&buf).is_err());
+            assert!(decode_batch(&buf).is_err());
         }
 
         // WhenState depth 3
-        let deep = vec![UiCommandV2::SetModifiers {
+        let deep = vec![UiCommand::SetModifiers {
             id: CommandNodeId(1),
             mode: ModifierMode::Replace,
             ops: vec![ModifierOp::WhenState {
@@ -3847,16 +3841,16 @@ mod tests {
                 }],
             }],
         }];
-        assert!(encode_batch_v2(&deep).is_err());
+        assert!(encode_batch(&deep).is_err());
 
         // Interactive Role::Button with empty AxName leaves engine untouched.
         let invalid_ax = vec![
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(1),
-                kind: NodeKindV2::Button,
+                kind: NodeKind::Button,
                 key: None,
             },
-            UiCommandV2::SetModifiers {
+            UiCommand::SetModifiers {
                 id: CommandNodeId(1),
                 mode: ModifierMode::Replace,
                 ops: vec![
@@ -3864,7 +3858,7 @@ mod tests {
                     ModifierOp::AxName("".into()),
                 ],
             },
-            UiCommandV2::Commit {
+            UiCommand::Commit {
                 root: CommandNodeId(1),
             },
         ];
@@ -3878,7 +3872,7 @@ mod tests {
     #[test]
     fn overlay_portal_and_drag_session_wired() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         let modal = CommandNodeId(2);
         let draggable = CommandNodeId(3);
@@ -3886,27 +3880,27 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: modal,
-                    kind: NodeKindV2::Overlay,
+                    kind: NodeKind::Overlay,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: draggable,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child: draggable,
                     index: None,
                 },
-                UiCommandV2::OverlayOp {
+                UiCommand::OverlayOp {
                     id: modal,
                     op: OverlayCommand::Open {
                         kind: OverlayKind::Modal,
@@ -3915,7 +3909,7 @@ mod tests {
                         modal_scrim: true,
                     },
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -3926,7 +3920,7 @@ mod tests {
 
         exec.apply_batch(
             &mut engine,
-            &[UiCommandV2::OverlayOp {
+            &[UiCommand::OverlayOp {
                 id: modal,
                 op: OverlayCommand::Close,
             }],
@@ -3934,23 +3928,20 @@ mod tests {
         .unwrap();
         assert_eq!(engine.overlay_count(), 0);
         assert_eq!(engine.active_focus_trap(), None);
-        assert!(
-            exec.drain_events()
-                .contains(&UiEventV2::OverlayClosed(modal))
-        );
+        assert!(exec.drain_events().contains(&UiEvent::OverlayClosed(modal)));
 
         // DragOp Begin -> Update(12.0, 4.0) -> End
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: draggable,
                     op: DragCommand::Begin {
                         pointer_x: 50.0,
                         pointer_y: 60.0,
                     },
                 },
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: draggable,
                     op: DragCommand::Update { dx: 12.0, dy: 4.0 },
                 },
@@ -3965,7 +3956,7 @@ mod tests {
 
         exec.apply_batch(
             &mut engine,
-            &[UiCommandV2::DragOp {
+            &[UiCommand::DragOp {
                 id: draggable,
                 op: DragCommand::End,
             }],
@@ -3977,7 +3968,7 @@ mod tests {
     #[test]
     fn executor_v2_rejects_structural_mutation_during_p3_guard() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let baseline = engine.table_counts();
 
         engine.begin_frame_guard().unwrap();
@@ -3995,12 +3986,12 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: CommandNodeId(1),
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::Commit {
+                    UiCommand::Commit {
                         root: CommandNodeId(1),
                     },
                 ],
@@ -4018,7 +4009,7 @@ mod tests {
     #[test]
     fn executor_v2_env_bind_command_drag_cancel_and_unmount_cleanly() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let baseline = engine.table_counts();
         let root = CommandNodeId(1);
         let child = CommandNodeId(2);
@@ -4028,21 +4019,21 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: Some("root".into()),
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: child,
-                    kind: NodeKindV2::Button,
+                    kind: NodeKind::Button,
                     key: None,
                 },
-                UiCommandV2::SetEnv {
+                UiCommand::SetEnv {
                     id: root,
                     overrides: vec![EnvOverride::ColorScheme(ColorScheme::Dark)],
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: child,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4054,23 +4045,23 @@ mod tests {
                         },
                     ],
                 },
-                UiCommandV2::BindCommand {
+                UiCommand::BindCommand {
                     id: child,
                     command: save_cmd,
                     event: CallbackEvent::Click,
                 },
-                UiCommandV2::SetText {
+                UiCommand::SetText {
                     id: child,
                     text: "Save".into(),
                     role_discriminant: 4,
                     multiline: false,
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4089,22 +4080,22 @@ mod tests {
             )
             .unwrap();
         let ev_bytes = exec.drain_events_bytes().unwrap();
-        let decoded_evs = decode_events_v2(&ev_bytes).unwrap();
-        assert!(decoded_evs.contains(&UiEventV2::Callback(cb_id)));
-        assert!(decoded_evs.contains(&UiEventV2::Command(save_cmd)));
+        let decoded_evs = decode_events(&ev_bytes).unwrap();
+        assert!(decoded_evs.contains(&UiEvent::Callback(cb_id)));
+        assert!(decoded_evs.contains(&UiEvent::Command(save_cmd)));
 
         // DragOp Begin -> Update -> Cancel clears active drag.
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: child,
                     op: DragCommand::Begin {
                         pointer_x: 10.0,
                         pointer_y: 10.0,
                     },
                 },
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: child,
                     op: DragCommand::Update { dx: 10.0, dy: 0.0 },
                 },
@@ -4114,7 +4105,7 @@ mod tests {
         assert!(engine.active_drag_delta().is_some());
         exec.apply_batch(
             &mut engine,
-            &[UiCommandV2::DragOp {
+            &[UiCommand::DragOp {
                 id: child,
                 op: DragCommand::Cancel,
             }],
@@ -4123,7 +4114,7 @@ mod tests {
         assert_eq!(engine.active_drag_delta(), None);
 
         // Atomic unmount returns all engine tables to baseline.
-        exec.apply_batch(&mut engine, &[UiCommandV2::RemoveSubtree { id: root }])
+        exec.apply_batch(&mut engine, &[UiCommand::RemoveSubtree { id: root }])
             .unwrap();
         assert_eq!(engine.table_counts(), baseline);
         assert_eq!(exec.node_id(root), None);
@@ -4133,7 +4124,7 @@ mod tests {
     #[test]
     fn executor_v2_custom_paint_callback_and_ei01_floor() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let cb_id = CallbackId(77);
         let root = CommandNodeId(1);
         let btn = CommandNodeId(2);
@@ -4144,17 +4135,17 @@ mod tests {
             exec.apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: root,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::SetModifiers {
+                    UiCommand::SetModifiers {
                         id: root,
                         mode: ModifierMode::Replace,
                         ops: vec![ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id))],
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             ),
             Err(FormaError::InvalidOperation { .. })
@@ -4162,7 +4153,7 @@ mod tests {
         assert_eq!(engine.table_counts(), baseline);
 
         // Register dynamic callback and apply with small button + HitSlop.
-        let paint_cb: CustomPaintFn = Arc::new(|rect, tokens| {
+        let paint_cb: CustomPaintFn = Arc::new(|rect, _theme, tokens| {
             vec![SceneItem::Rect {
                 rect,
                 rgba: tokens.get(ColorRole::Accent),
@@ -4174,17 +4165,17 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: btn,
-                    kind: NodeKindV2::Button,
+                    kind: NodeKind::Button,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4193,7 +4184,7 @@ mod tests {
                         ModifierOp::CustomPaint(CustomPaintSpec::DynamicRef(cb_id)),
                     ],
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: btn,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4204,12 +4195,12 @@ mod tests {
                         ModifierOp::AxName("Icon".into()),
                     ],
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child: btn,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4230,30 +4221,30 @@ mod tests {
         let mut bogus_fuic = vec![b'F', b'U', b'I', b'C', 2, 0];
         bogus_fuic.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
-            decode_batch_v2(&bogus_fuic),
+            decode_batch(&bogus_fuic),
             Err(FormaError::InvalidOperation { .. })
         ));
 
-        // 4 bytes cannot hold 1 UiCommandV2 (min 5 bytes).
+        // 4 bytes cannot hold 1 UiCommand (min 5 bytes).
         let mut short_fuic = vec![b'F', b'U', b'I', b'C', 2, 0];
         short_fuic.extend_from_slice(&1u32.to_le_bytes());
         short_fuic.extend_from_slice(&[CMD_COMMIT, 1, 0, 0]);
-        assert!(decode_batch_v2(&short_fuic).is_err());
+        assert!(decode_batch(&short_fuic).is_err());
 
         // Oversized FUEV count & sub-5-byte event rejected.
         let mut bogus_fuev = vec![b'F', b'U', b'E', b'V', 2, 0];
         bogus_fuev.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert!(decode_events_v2(&bogus_fuev).is_err());
+        assert!(decode_events(&bogus_fuev).is_err());
 
         let mut short_fuev = vec![b'F', b'U', b'E', b'V', 2, 0];
         short_fuev.extend_from_slice(&1u32.to_le_bytes());
         short_fuev.extend_from_slice(&[EVT_CALLBACK, 1, 0, 0]);
-        assert!(decode_events_v2(&short_fuev).is_err());
+        assert!(decode_events(&short_fuev).is_err());
 
         // ModifierOp count exceeding remaining / 2 rejected.
         let mut bad_ops = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
         bad_ops.extend_from_slice(&[CMD_SET_MODIFIERS, 1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0]);
-        assert!(decode_batch_v2(&bad_ops).is_err());
+        assert!(decode_batch(&bad_ops).is_err());
 
         // SceneItem::Image with u32::MAX x u32::MAX and empty rgba rejected.
         let mut bad_img = vec![b'F', b'U', b'I', b'C', 2, 0, 1, 0, 0, 0];
@@ -4288,7 +4279,7 @@ mod tests {
         }
         bad_img.push(0); // no clip
         assert!(matches!(
-            decode_batch_v2(&bad_img),
+            decode_batch(&bad_img),
             Err(FormaError::InvalidOperation { .. })
         ));
     }
@@ -4296,22 +4287,22 @@ mod tests {
     #[test]
     fn executor_v2_preflight_ax_name_subtree_remove_drag_end_and_last_root() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let baseline = engine.table_counts();
 
         // 1. Interactive AxRole with omitted AxName fails in pre-flight leaving table_counts unchanged.
         let omitted_name = vec![
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(1),
-                kind: NodeKindV2::Button,
+                kind: NodeKind::Button,
                 key: None,
             },
-            UiCommandV2::SetModifiers {
+            UiCommand::SetModifiers {
                 id: CommandNodeId(1),
                 mode: ModifierMode::Replace,
                 ops: vec![ModifierOp::AxRole(Role::Button)],
             },
-            UiCommandV2::Commit {
+            UiCommand::Commit {
                 root: CommandNodeId(1),
             },
         ];
@@ -4327,17 +4318,17 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: child,
-                    kind: NodeKindV2::Button,
+                    kind: NodeKind::Button,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: child,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4345,12 +4336,12 @@ mod tests {
                         ModifierOp::AxName("OK".into()),
                     ],
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4358,7 +4349,7 @@ mod tests {
         // Append with interactive AxRole preserves existing AxName.
         exec.apply_batch(
             &mut engine,
-            &[UiCommandV2::SetModifiers {
+            &[UiCommand::SetModifiers {
                 id: child,
                 mode: ModifierMode::Append,
                 ops: vec![ModifierOp::AxRole(Role::Button)],
@@ -4370,7 +4361,7 @@ mod tests {
         assert!(matches!(
             exec.apply_batch(
                 &mut engine,
-                &[UiCommandV2::DragOp {
+                &[UiCommand::DragOp {
                     id: child,
                     op: DragCommand::End,
                 }],
@@ -4381,18 +4372,18 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: child,
                     op: DragCommand::Begin {
                         pointer_x: 10.0,
                         pointer_y: 20.0,
                     },
                 },
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: child,
                     op: DragCommand::Update { dx: 15.0, dy: -6.0 },
                 },
-                UiCommandV2::DragOp {
+                UiCommand::DragOp {
                     id: child,
                     op: DragCommand::End,
                 },
@@ -4402,7 +4393,7 @@ mod tests {
         let drag_events = exec.drain_events();
         assert_eq!(
             drag_events.last(),
-            Some(&UiEventV2::Drag {
+            Some(&UiEvent::Drag {
                 node: child,
                 phase: 2,
                 dx: 15.0,
@@ -4416,8 +4407,8 @@ mod tests {
             exec.apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::RemoveSubtree { id: root },
-                    UiCommandV2::SetModifiers {
+                    UiCommand::RemoveSubtree { id: root },
+                    UiCommand::SetModifiers {
                         id: child,
                         mode: ModifierMode::Append,
                         ops: vec![ModifierOp::Opacity(0.5)],
@@ -4431,16 +4422,16 @@ mod tests {
         assert!(exec.node_id(child).is_some());
 
         // 4. RemoveSubtree(last_root) clears last_root cleanly and subsequent Commit-less batch fails.
-        exec.apply_batch(&mut engine, &[UiCommandV2::RemoveSubtree { id: root }])
+        exec.apply_batch(&mut engine, &[UiCommand::RemoveSubtree { id: root }])
             .unwrap();
         assert_eq!(exec.last_root, None);
         assert_eq!(engine.table_counts(), baseline);
         assert!(matches!(
             exec.apply_batch(
                 &mut engine,
-                &[UiCommandV2::CreateNode {
+                &[UiCommand::CreateNode {
                     id: CommandNodeId(9),
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 }],
             ),
@@ -4452,18 +4443,18 @@ mod tests {
     #[test]
     fn executor_v2_exposes_command_id_of_and_root_command_id() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(7);
         assert_eq!(exec.root_command_id(), None);
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4476,7 +4467,7 @@ mod tests {
     fn executor_v2_binds_and_clears_border_role_on_theme_change_and_replace() {
         let mut engine = test_engine();
         let graph = ReactiveGraph::new();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         let mut colors_a = [[10, 10, 10, 255]; forma_kernel::COLOR_ROLE_COUNT];
         colors_a[ColorRole::Border.index()] = [10, 20, 30, 255];
@@ -4492,17 +4483,17 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Append,
                     ops: vec![ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border))],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4517,12 +4508,12 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Replace,
                     ops: vec![],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4536,7 +4527,7 @@ mod tests {
     #[test]
     fn executor_v2_dispatches_drag_and_gesture_events() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(3);
         let cmd = CommandId(41);
         let cb = CallbackId(52);
@@ -4544,12 +4535,12 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::Button,
+                    kind: NodeKind::Button,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Append,
                     ops: vec![
@@ -4567,7 +4558,7 @@ mod tests {
                         },
                     ],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4584,26 +4575,26 @@ mod tests {
             },
         ]);
         let events = exec.drain_events();
-        assert!(events.contains(&UiEventV2::Command(cmd)));
-        assert!(events.contains(&UiEventV2::Callback(cb)));
-        assert!(events.contains(&UiEventV2::Drag {
+        assert!(events.contains(&UiEvent::Command(cmd)));
+        assert!(events.contains(&UiEvent::Callback(cb)));
+        assert!(events.contains(&UiEvent::Drag {
             node: root,
             phase: 1,
             dx: 12.0,
             dy: 0.0,
         }));
-        assert!(events.contains(&UiEventV2::Callback(cb2)));
+        assert!(events.contains(&UiEvent::Callback(cb2)));
 
         // Replace must clear both gesture_dispatch and GestureArena bindings.
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Replace,
                     ops: vec![],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4625,7 +4616,7 @@ mod tests {
     #[test]
     fn executor_v2_enforces_max_nodes_and_reclaims_on_remove_subtree() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::with_max_nodes(2);
+        let mut exec = UiCommandExecutor::with_max_nodes(2);
         let root = CommandNodeId(1);
         let child = CommandNodeId(2);
         let third = CommandNodeId(3);
@@ -4633,22 +4624,22 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: child,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4659,12 +4650,12 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: child,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
@@ -4679,12 +4670,12 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: third,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
@@ -4696,8 +4687,8 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::RemoveSubtree { id: child },
-                UiCommandV2::Commit { root },
+                UiCommand::RemoveSubtree { id: child },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4706,17 +4697,17 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: third,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child: third,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4730,33 +4721,33 @@ mod tests {
         colors[ColorRole::Surface.index()] = [12, 34, 56, 255];
         engine.set_resolved_tokens(forma_kernel::ResolvedTokenSet::from_colors(colors));
 
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::Text,
+                    kind: NodeKind::Text,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Append,
                     ops: vec![
-                        ModifierOp::Background(ColorSpecV2::Role {
+                        ModifierOp::Background(ColorSpec::Role {
                             role: ColorRole::Surface,
                             fallback: None,
                         }),
-                        ModifierOp::Background(ColorSpecV2::Literal([240, 240, 245, 255])),
-                        ModifierOp::Foreground(ColorSpecV2::Literal([10, 20, 30, 255])),
+                        ModifierOp::Background(ColorSpec::Literal([240, 240, 245, 255])),
+                        ModifierOp::Foreground(ColorSpec::Literal([10, 20, 30, 255])),
                         ModifierOp::BindCallback {
                             event: CallbackEvent::Click,
                             id: CallbackId(7),
                         },
                     ],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4780,12 +4771,12 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Replace,
                     ops: vec![],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4799,23 +4790,23 @@ mod tests {
     #[test]
     fn executor_v2_title_role_matches_design_typography_20px() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::Text,
+                    kind: NodeKind::Text,
                     key: None,
                 },
-                UiCommandV2::SetText {
+                UiCommand::SetText {
                     id: root,
                     text: "Heading".into(),
                     role_discriminant: 2,
                     multiline: false,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4828,19 +4819,19 @@ mod tests {
     #[test]
     fn executor_v2_rejects_multiselectable_on_non_list_atomically() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         let btn = CommandNodeId(2);
         let err = exec
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: root,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::SetModifiers {
+                    UiCommand::SetModifiers {
                         id: root,
                         mode: ModifierMode::Replace,
                         ops: vec![
@@ -4852,7 +4843,7 @@ mod tests {
                             },
                         ],
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
@@ -4868,12 +4859,12 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: btn,
-                        kind: NodeKindV2::Button,
+                        kind: NodeKind::Button,
                         key: None,
                     },
-                    UiCommandV2::SetModifiers {
+                    UiCommand::SetModifiers {
                         id: btn,
                         mode: ModifierMode::Replace,
                         ops: vec![
@@ -4885,7 +4876,7 @@ mod tests {
                             },
                         ],
                     },
-                    UiCommandV2::Commit { root: btn },
+                    UiCommand::Commit { root: btn },
                 ],
             )
             .unwrap_err();
@@ -4901,12 +4892,12 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4914,14 +4905,14 @@ mod tests {
                         ModifierOp::AxName("list".into()),
                     ],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: root,
                     mode: ModifierMode::Append,
                     ops: vec![ModifierOp::AxStates {
@@ -4929,7 +4920,7 @@ mod tests {
                         clear: AxStates::default(),
                     }],
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -4943,7 +4934,7 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::SetModifiers {
+                    UiCommand::SetModifiers {
                         id: root,
                         mode: ModifierMode::Replace,
                         ops: vec![
@@ -4955,7 +4946,7 @@ mod tests {
                             },
                         ],
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
@@ -4974,7 +4965,7 @@ mod tests {
     #[test]
     fn executor_v2_normalizes_and_switches_single_select_list_items() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let list = CommandNodeId(1);
         let a = CommandNodeId(2);
         let b = CommandNodeId(3);
@@ -4983,12 +4974,12 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: list,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: list,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -4996,12 +4987,12 @@ mod tests {
                         ModifierOp::AxName("items".into()),
                     ],
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: a,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: Some("a".into()),
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: a,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -5013,12 +5004,12 @@ mod tests {
                         },
                     ],
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: b,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: Some("b".into()),
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: b,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -5030,17 +5021,17 @@ mod tests {
                         },
                     ],
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: list,
                     child: a,
                     index: None,
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: list,
                     child: b,
                     index: None,
                 },
-                UiCommandV2::Commit { root: list },
+                UiCommand::Commit { root: list },
             ],
         )
         .unwrap();
@@ -5053,7 +5044,7 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: b,
                     mode: ModifierMode::Append,
                     ops: vec![ModifierOp::AxStates {
@@ -5061,7 +5052,7 @@ mod tests {
                         clear: AxStates::default(),
                     }],
                 },
-                UiCommandV2::Commit { root: list },
+                UiCommand::Commit { root: list },
             ],
         )
         .unwrap();
@@ -5071,7 +5062,7 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: b,
                     mode: ModifierMode::Append,
                     ops: vec![ModifierOp::AxStates {
@@ -5079,7 +5070,7 @@ mod tests {
                         clear: AxStates::SELECTED,
                     }],
                 },
-                UiCommandV2::Commit { root: list },
+                UiCommand::Commit { root: list },
             ],
         )
         .unwrap();
@@ -5089,7 +5080,7 @@ mod tests {
     #[test]
     fn executor_v2_append_empty_ax_name_on_existing_interactive_node_is_atomic() {
         let mut engine = test_engine();
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root = CommandNodeId(1);
         let btn = CommandNodeId(2);
         let sibling = CommandNodeId(3);
@@ -5097,17 +5088,17 @@ mod tests {
         exec.apply_batch(
             &mut engine,
             &[
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: root,
-                    kind: NodeKindV2::View,
+                    kind: NodeKind::View,
                     key: None,
                 },
-                UiCommandV2::CreateNode {
+                UiCommand::CreateNode {
                     id: btn,
-                    kind: NodeKindV2::Button,
+                    kind: NodeKind::Button,
                     key: None,
                 },
-                UiCommandV2::SetModifiers {
+                UiCommand::SetModifiers {
                     id: btn,
                     mode: ModifierMode::Replace,
                     ops: vec![
@@ -5115,12 +5106,12 @@ mod tests {
                         ModifierOp::AxName("Submit".into()),
                     ],
                 },
-                UiCommandV2::InsertChild {
+                UiCommand::InsertChild {
                     parent: root,
                     child: btn,
                     index: None,
                 },
-                UiCommandV2::Commit { root },
+                UiCommand::Commit { root },
             ],
         )
         .unwrap();
@@ -5131,17 +5122,17 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: sibling,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::SetModifiers {
+                    UiCommand::SetModifiers {
                         id: btn,
                         mode: ModifierMode::Append,
                         ops: vec![ModifierOp::AxName("".into())],
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
@@ -5158,22 +5149,58 @@ mod tests {
             .apply_batch(
                 &mut engine,
                 &[
-                    UiCommandV2::CreateNode {
+                    UiCommand::CreateNode {
                         id: sibling,
-                        kind: NodeKindV2::View,
+                        kind: NodeKind::View,
                         key: None,
                     },
-                    UiCommandV2::InsertChild {
+                    UiCommand::InsertChild {
                         parent: btn,
                         child: root,
                         index: None,
                     },
-                    UiCommandV2::Commit { root },
+                    UiCommand::Commit { root },
                 ],
             )
             .unwrap_err();
         assert!(matches!(cycle_err, FormaError::InvalidOperation { .. }));
         assert_eq!(engine.table_counts(), baseline);
         assert_eq!(exec.node_id(sibling), None);
+    }
+
+    #[test]
+    fn clip_after_scroll_preserves_scroll_axis_and_hides_visible_axis() {
+        let mut engine = FrameEngine::new(Size {
+            width: 200.0,
+            height: 200.0,
+        });
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![
+                        ModifierOp::Scroll {
+                            axis: ScrollAxis::Vertical,
+                            offset: None,
+                        },
+                        ModifierOp::Clip(ClipShape::Rect),
+                    ],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+        let style = engine.style(exec.node_id(root).unwrap()).unwrap();
+        assert_eq!(style.overflow.x, Overflow::Hidden);
+        assert_eq!(style.overflow.y, Overflow::Scroll);
     }
 }

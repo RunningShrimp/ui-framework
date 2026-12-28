@@ -1,13 +1,10 @@
 //! 输入类控件(合并 `input_advanced` + `media_input`, `SPEC-V2-03-AC7`):
-//! `Slider`、`SeekBar`、`SearchInput`、`ColorPicker`、`Rating`、
-//! `FilterBar`/`TagInput`、`FileUploadDropzone`、`ShortcutRecorder`。
+//! `Slider`、`SeekBar`、`SearchInput`、`Rating`、
+//! `FilterBar`、`FileUploadDropzone`、`ShortcutRecorder`。
 
 use std::sync::Arc;
 
-use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, SliderState,
-    TriggerIntent,
-};
+use forma_design::{ControlKind, ControlVisualState, SliderState, TriggerIntent};
 use forma_kernel::{AxStates, ColorRole, NodeId, Paint, Path, Rect, Role, SceneItem, Stroke};
 use forma_runtime::{
     CustomPaint, Gesture, GestureA11yFallback, GestureAxis, GestureBinding, GestureOutcome,
@@ -16,9 +13,8 @@ use forma_runtime::{
 
 use crate::context::Binding;
 use crate::view::{Align, Button, Direction, Element, Justify, Text};
-use crate::widgets::Controllable;
-use crate::widgets::charts::{solid_rect, solid_rrect};
 use crate::widgets::display::{Badge, BadgeTone, Chip};
+use crate::widgets::{Controllable, solid_rect, solid_rrect};
 
 /// 共享水平拖拽轨道辅助(`Gesture::Drag` + `EI-08` 无障碍退路,供 `Slider`/`SeekBar`/`RangeSlider` 复用)。
 pub(crate) struct DragTrack {
@@ -238,9 +234,11 @@ impl Slider {
             .height(24.0)
             .control_style(kind, state)
             .gesture(DragTrack::new(fallback.clone()).binding(), None, None)
-            .custom_paint_v2(CustomPaint::Dynamic(Arc::new(move |rect, tokens| {
-                DefaultStyleDelegate::default().paint_control(kind, state, tokens, rect)
-            })));
+            .custom_paint(CustomPaint::Dynamic(Arc::new(
+                move |rect, theme, tokens| {
+                    theme.paint_control_with_tokens(kind, state, rect, tokens)
+                },
+            )));
         if let Some(ref key) = self.key {
             track = track.key(key.clone());
         }
@@ -391,62 +389,64 @@ impl SeekBar {
         .width(w)
         .height(20.0)
         .gesture(DragTrack::new(fallback.clone()).binding(), None, None)
-        .custom_paint_v2(CustomPaint::Dynamic(Arc::new(move |_rect, resolved| {
-            let (track_h, canvas_h, thumb_r) = (6.0_f32, 20.0_f32, 6.5_f32);
-            let track_y = (canvas_h - track_h) * 0.5;
-            let thumb_x = (w * played_ratio).clamp(thumb_r, (w - thumb_r).max(thumb_r));
-            let mut items = vec![
-                solid_rrect(
-                    0.0,
-                    track_y,
-                    w,
-                    track_h,
-                    [3.0; 4],
-                    resolved.get(ColorRole::Border),
-                ),
-                solid_rrect(
-                    0.0,
-                    track_y,
-                    (w * buf_ratio).max(track_h),
-                    track_h,
-                    [3.0; 4],
-                    resolved.get(ColorRole::TextMuted),
-                ),
-                solid_rrect(
-                    0.0,
-                    track_y,
-                    (w * played_ratio).max(0.0),
-                    track_h,
-                    [3.0; 4],
-                    resolved.get(ColorRole::Accent),
-                ),
-            ];
-            for &ch in &chapters {
-                items.push(solid_rect(
-                    (w * ch).clamp(1.0, (w - 2.0).max(1.0)),
-                    track_y - 2.0,
-                    2.0,
-                    track_h + 4.0,
-                    resolved.get(ColorRole::Background),
-                ));
-            }
-            items.push(SceneItem::RoundedRect {
-                rect: Rect {
-                    x: thumb_x - thumb_r,
-                    y: canvas_h * 0.5 - thumb_r,
-                    width: thumb_r * 2.0,
-                    height: thumb_r * 2.0,
-                },
-                radii: [thumb_r; 4],
-                fill: Paint::Solid(resolved.get(ColorRole::OnAccent)),
-                border: Some(Stroke {
-                    width: 2.0,
-                    color: resolved.get(ColorRole::Accent),
-                }),
-                clip: None,
-            });
-            items
-        })));
+        .custom_paint(CustomPaint::Dynamic(Arc::new(
+            move |_rect, _theme, resolved| {
+                let (track_h, canvas_h, thumb_r) = (6.0_f32, 20.0_f32, 6.5_f32);
+                let track_y = (canvas_h - track_h) * 0.5;
+                let thumb_x = (w * played_ratio).clamp(thumb_r, (w - thumb_r).max(thumb_r));
+                let mut items = vec![
+                    solid_rrect(
+                        0.0,
+                        track_y,
+                        w,
+                        track_h,
+                        [3.0; 4],
+                        resolved.get(ColorRole::Border),
+                    ),
+                    solid_rrect(
+                        0.0,
+                        track_y,
+                        (w * buf_ratio).max(track_h),
+                        track_h,
+                        [3.0; 4],
+                        resolved.get(ColorRole::TextMuted),
+                    ),
+                    solid_rrect(
+                        0.0,
+                        track_y,
+                        (w * played_ratio).max(0.0),
+                        track_h,
+                        [3.0; 4],
+                        resolved.get(ColorRole::Accent),
+                    ),
+                ];
+                for &ch in &chapters {
+                    items.push(solid_rect(
+                        (w * ch).clamp(1.0, (w - 2.0).max(1.0)),
+                        track_y - 2.0,
+                        2.0,
+                        track_h + 4.0,
+                        resolved.get(ColorRole::Background),
+                    ));
+                }
+                items.push(SceneItem::RoundedRect {
+                    rect: Rect {
+                        x: thumb_x - thumb_r,
+                        y: canvas_h * 0.5 - thumb_r,
+                        width: thumb_r * 2.0,
+                        height: thumb_r * 2.0,
+                    },
+                    radii: [thumb_r; 4],
+                    fill: Paint::Solid(resolved.get(ColorRole::OnAccent)),
+                    border: Some(Stroke {
+                        width: 2.0,
+                        color: resolved.get(ColorRole::Accent),
+                    }),
+                    clip: None,
+                });
+                items
+            },
+        )));
         let mut bar_row = Element::row(8.0).align(Align::Center);
         if let Some(ref prefix) = self.action_prefix {
             slider = slider.action(fallback);
@@ -534,64 +534,6 @@ impl SearchInput {
     }
 }
 
-/// 颜色选择器(色板预览块 + HEX 文本读数)。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ColorPicker {
-    /// 无障碍名。
-    pub name: String,
-    /// 当前选中颜色。
-    pub selected: [u8; 4],
-    /// 预设色板。
-    pub palette: Vec<[u8; 4]>,
-}
-
-impl ColorPicker {
-    /// 新建颜色选择器。
-    #[must_use]
-    pub fn new(name: impl Into<String>, selected: [u8; 4], palette: Vec<[u8; 4]>) -> Self {
-        Self {
-            name: name.into(),
-            selected,
-            palette,
-        }
-    }
-    /// 展开为色块行 + HEX 文本。
-    #[must_use]
-    pub fn to_element(&self) -> Element {
-        let hex = format!(
-            "#{:02X}{:02X}{:02X}",
-            self.selected[0], self.selected[1], self.selected[2]
-        );
-        let swatches =
-            self.palette
-                .iter()
-                .enumerate()
-                .fold(Element::row(6.0), |row, (i, &rgba)| {
-                    let active = rgba == self.selected;
-                    row.push(
-                        Element::new(Role::Button, format!("{} swatch {}", self.name, i + 1))
-                            .width(24.0)
-                            .height(24.0)
-                            .radii([12.0; 4])
-                            .fill(rgba)
-                            .border_role(
-                                if active { 2.0 } else { 1.0 },
-                                if active {
-                                    ColorRole::FocusRing
-                                } else {
-                                    ColorRole::Border
-                                },
-                            ),
-                    )
-                });
-        Element::new(Role::Generic, self.name.clone())
-            .direction(Direction::Column)
-            .with_gap(6.0)
-            .push(swatches)
-            .push(Text::caption(hex).color_role(ColorRole::TextMuted))
-    }
-}
-
 /// 星级评分控件(`Rating`: `CustomPaint::Dynamic` 五角星 + 可点击行动 `"{prefix}:{1..=max}"`)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Rating {
@@ -638,19 +580,21 @@ impl Rating {
             let icon = Element::new(Role::Generic, "")
                 .width(18.0)
                 .height(18.0)
-                .custom_paint_v2(CustomPaint::Dynamic(Arc::new(move |_rect, resolved| {
-                    let rgba = if active {
-                        resolved.get(ColorRole::Warning)
-                    } else {
-                        let m = resolved.get(ColorRole::TextMuted);
-                        [m[0], m[1], m[2], 76]
-                    };
-                    vec![SceneItem::Path {
-                        path: star_polygon(18.0),
-                        rgba,
-                        clip: None,
-                    }]
-                })));
+                .custom_paint(CustomPaint::Dynamic(Arc::new(
+                    move |_rect, _theme, resolved| {
+                        let rgba = if active {
+                            resolved.get(ColorRole::Warning)
+                        } else {
+                            let m = resolved.get(ColorRole::TextMuted);
+                            [m[0], m[1], m[2], 76]
+                        };
+                        vec![SceneItem::Path {
+                            path: star_polygon(18.0),
+                            rgba,
+                            clip: None,
+                        }]
+                    },
+                )));
             let mut btn = Element::new(Role::Button, format!("{} {} stars", self.name, star))
                 .key(format!("star-{star}"))
                 .width(24.0)
@@ -689,7 +633,7 @@ fn star_polygon(size: f32) -> Path {
     path
 }
 
-/// 可移除标签筛选条(`FilterBar` / `TagInput`)。
+/// 可移除标签筛选条(`FilterBar`)。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilterBar {
     /// 无障碍名。
@@ -703,9 +647,6 @@ pub struct FilterBar {
     /// 可选添加标签行动名。
     pub add_action: Option<String>,
 }
-
-/// 标签输入条别名(语义与 [`FilterBar`] 共享)。
-pub type TagInput = FilterBar;
 
 impl FilterBar {
     /// 新建筛选/标签条。
@@ -941,7 +882,6 @@ impl_view_from!(
     Slider,
     SeekBar,
     SearchInput,
-    ColorPicker,
     Rating,
     FilterBar,
     FileUploadDropzone,

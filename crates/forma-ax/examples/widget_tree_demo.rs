@@ -10,9 +10,9 @@ use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
 use forma_ax::typography::text_style;
-use forma_design::StylePackage;
-use forma_design::dlp::{CjkPack, DefaultPack, Tokens};
+use forma_design::dlp::Tokens;
 use forma_design::typography::TextRole;
+use forma_design::{ColorScheme, ContrastMode, Theme};
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::{
     AlignItems, Dimension, Display, FlexDirection, JustifyContent, LengthPercentage, Overflow,
@@ -32,21 +32,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or_else(|| PathBuf::from("target/widget-demo"), PathBuf::from);
     std::fs::create_dir_all(&out_dir)?;
 
-    let default_png = render_pack(&DefaultPack, "widget-tree-default", &out_dir)?;
-    let cjk_png = render_pack(&CjkPack, "widget-tree-cjk", &out_dir)?;
+    let default_theme = Theme::by_id("default", ColorScheme::Light, ContrastMode::Standard)
+        .ok_or("missing builtin theme: default")?;
+    let cjk_theme = Theme::by_id("cjk", ColorScheme::Light, ContrastMode::Standard)
+        .ok_or("missing builtin theme: cjk")?;
+    let default_png = render_theme(&default_theme, "widget-tree-default", &out_dir)?;
+    let cjk_png = render_theme(&cjk_theme, "widget-tree-cjk", &out_dir)?;
 
     println!("default 皮肤 → {}", default_png.display());
     println!("cjk 皮肤    → {}", cjk_png.display());
     Ok(())
 }
 
-/// 用指定皮肤渲染同一棵组件树并写出 PNG。
-fn render_pack(
-    pack: &dyn StylePackage,
+/// 用指定主题渲染同一棵组件树并写出 PNG。
+fn render_theme(
+    theme: &Theme,
     name: &str,
     out_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let tokens = pack.tokens_for(forma_design::ColorScheme::Light);
+    let tokens = &theme.tokens;
     let mut engine = FrameEngine::new(Size {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),
@@ -56,7 +60,7 @@ fn render_pack(
     let graph = ReactiveGraph::new();
     let _owner = graph.owner();
 
-    let root = build_tree(&mut engine, &tokens)?;
+    let root = build_tree(&mut engine, tokens)?;
     engine.tick(&graph, root)?;
     // 第二帧:验证增量路径(缓存命中)后的录制仍一致。
     engine.tick(&graph, root)?;

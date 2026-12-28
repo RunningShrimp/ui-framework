@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
 use forma_layout::Size;
-use forma_runtime::accesskit_decode::{decode_tree_update_v3, merge_ax_update};
+use forma_runtime::accesskit_decode::{decode_tree_update, merge_ax_update};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
@@ -72,17 +72,17 @@ pub struct MacSurface {
     pending_shell: VecDeque<ShellEvent>,
     pending_native: Vec<NativeEvent>,
     active: Option<WindowId>,
-    /// v3 载荷通路是否已被成功解码过(ADR-010)。
-    accesskit_v2: bool,
+    /// AccessKit 载荷通路是否已被成功解码过(ADR-010)。
+    accesskit_snapshot: bool,
     /// AX 元素表(增量合并,保留未变更节点并移除 deleted)。
-    ax_elements: Vec<AxElementV2>,
+    ax_elements: Vec<AxElement>,
     /// 当前无障碍焦点节点 ID。
     ax_focus: Option<u64>,
 }
 
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
 #[derive(Clone, Debug, PartialEq)]
-pub struct AxElementV2 {
+pub struct AxElement {
     /// 节点 id(`index<<32 | generation`)。
     pub id: u64,
     /// AX 角色串。
@@ -168,7 +168,7 @@ fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
 
 /// 把 AX 元素表转成 `NSAccessibilityElement` 列表(集中 unsafe 写入至 `ffi`)。
 fn build_ax_elements(
-    elements: &[AxElementV2],
+    elements: &[AxElement],
     frame: objc2_foundation::NSRect,
 ) -> Vec<Retained<NSAccessibilityElement>> {
     let container = [
@@ -208,7 +208,7 @@ impl MacSurface {
             pending_shell: VecDeque::new(),
             pending_native: Vec::new(),
             active: None,
-            accesskit_v2: false,
+            accesskit_snapshot: false,
             ax_elements: Vec::new(),
             ax_focus: None,
         }
@@ -263,15 +263,15 @@ impl MacSurface {
         self.app.setMainMenu(Some(&menu));
     }
 
-    /// 应用一条 AccessKit v3 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
+    /// 应用一条 AccessKit 语义更新(通过共享解码器增量合并,保留未变更节点并处理 removed/focus)。
     pub fn apply_accesskit(&mut self, update: &forma_kernel::AccessKitTreeUpdate) {
-        if let Some(decoded) = decode_tree_update_v3(&update.serialized) {
-            self.accesskit_v2 = true;
+        if let Some(decoded) = decode_tree_update(&update.serialized) {
+            self.accesskit_snapshot = true;
             merge_ax_update(
                 &mut self.ax_elements,
                 &mut self.ax_focus,
                 &decoded,
-                |n| AxElementV2 {
+                |n| AxElement {
                     id: n.id,
                     role: ax_role_string(n.role),
                     label: n.name.clone(),
@@ -285,15 +285,15 @@ impl MacSurface {
         }
     }
 
-    /// 最近一次 v3 载荷是否成功通过解码(ADR-010 通路状态探针)。
+    /// 最近一次 AccessKit 载荷是否成功通过解码(ADR-010 通路状态探针)。
     #[must_use]
-    pub fn accesskit_v2_live(&self) -> bool {
-        self.accesskit_v2
+    pub fn accesskit_live(&self) -> bool {
+        self.accesskit_snapshot
     }
 
     /// AX 元素表快照(owned 返回)。
     #[must_use]
-    pub fn accessibility_elements(&self) -> Vec<AxElementV2> {
+    pub fn accessibility_elements(&self) -> Vec<AxElement> {
         self.ax_elements.clone()
     }
 
@@ -776,7 +776,7 @@ mod tests {
     use crate::macos::ffi;
     use forma_kernel::{AccessibilityTree, NodeId, Role};
     use forma_runtime::accesskit_decode::{
-        DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v3, merge_ax_update,
+        DecodedNode, DecodedTreeUpdate, decode_tree_update, merge_ax_update,
     };
     use objc2::MainThreadMarker;
 
@@ -810,10 +810,10 @@ mod tests {
 
     #[test]
     fn macos_accesskit_delta_preserves_unchanged_and_removes_deleted() {
-        let mut elements: Vec<super::AxElementV2> = Vec::new();
+        let mut elements: Vec<super::AxElement> = Vec::new();
         let mut focus = None;
 
-        let map_el = |n: &DecodedNodeV2| super::AxElementV2 {
+        let map_el = |n: &DecodedNode| super::AxElement {
             id: n.id,
             role: super::ax_role_string(n.role),
             label: n.name.clone(),
@@ -822,9 +822,9 @@ mod tests {
             rect: n.rect,
         };
 
-        let first = DecodedTreeUpdateV2 {
+        let first = DecodedTreeUpdate {
             changed: vec![
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 10,
                     role: Role::Button as u8,
                     name: "确定".to_owned(),
@@ -832,7 +832,7 @@ mod tests {
                     intent: 0,
                     rect: Some([0.0, 0.0, 80.0, 32.0]),
                 },
-                DecodedNodeV2 {
+                DecodedNode {
                     id: 20,
                     role: Role::Checkbox as u8,
                     name: "记住".to_owned(),
@@ -848,8 +848,8 @@ mod tests {
         assert_eq!(elements.len(), 2);
         assert_eq!(focus, Some(10));
 
-        let delta = DecodedTreeUpdateV2 {
-            changed: vec![DecodedNodeV2 {
+        let delta = DecodedTreeUpdate {
+            changed: vec![DecodedNode {
                 id: 30,
                 role: Role::Switch as u8,
                 name: "暗色".to_owned(),
@@ -875,7 +875,7 @@ mod tests {
         let mut tree = AccessibilityTree::default();
         tree.register(node(1), Role::Button, "保存").unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert!(decode_tree_update_v3(&update.encode_v3(&tree)).is_some());
+        assert!(decode_tree_update(&update.encode(&tree)).is_some());
     }
 
     #[test]

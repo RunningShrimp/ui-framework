@@ -25,7 +25,7 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ("forma-design", "forma-kernel", ""),
     (
         "forma-runtime",
-        "forma-kernel forma-layout forma-text",
+        "forma-design forma-kernel forma-layout forma-text",
         "forma-render",
     ),
     (
@@ -35,13 +35,13 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "forma-rust-dsl",
-        "forma-design forma-kernel forma-layout forma-runtime",
-        "forma-ax forma-render",
+        "forma-design forma-kernel forma-runtime",
+        "forma-ax forma-layout forma-render",
     ),
     (
         "forma-runtime-ts",
-        "forma-design forma-kernel forma-layout forma-render forma-runtime rquickjs serde serde_json",
-        "forma-platform oxc_allocator oxc_codegen oxc_parser oxc_semantic oxc_span oxc_transformer",
+        "forma-design forma-kernel forma-runtime rquickjs serde serde_json",
+        "forma-layout forma-platform forma-render oxc_allocator oxc_codegen oxc_parser oxc_semantic oxc_span oxc_transformer",
     ),
     (
         "forma-ax",

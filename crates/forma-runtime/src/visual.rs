@@ -1,10 +1,13 @@
 //! 视觉与主题服务(`VisualThemeService`, SPEC-02-R2.1):
 //! 令牌解析、颜色/角色/表面材质与自适应环境,所有变更精确标记绘制/布局脏位。
 
+use std::sync::Arc;
+
+use forma_design::{Platform, Theme};
 use forma_kernel::{
-    AdaptiveEnvironment, BoxShadowSpec, ColorRole, EnvironmentSignal, FocusRingSpec, FormaError,
-    NodeArena, NodeId, NodeTable, ResolvedMaterial, ResolvedTokenSet, SCRIM_ALPHA, Stroke,
-    SurfaceRole,
+    AdaptiveEnvironment, BoxShadowSpec, ColorRole, ColorScheme, ContrastMode, EnvironmentSignal,
+    FocusRingSpec, FormaError, NodeArena, NodeId, NodeTable, ResolvedMaterial, ResolvedTokenSet,
+    SCRIM_ALPHA, Stroke, SurfaceRole,
 };
 
 use crate::paint::CustomPaint;
@@ -34,7 +37,9 @@ pub(crate) struct VisualThemeService {
     pub(crate) surface_roles: NodeTable<SurfaceRole>,
     /// 组合根按当前环境解析出的表面材质。
     pub(crate) surface_materials: NodeTable<ResolvedMaterial>,
-    /// 当前解析令牌集(`None` = 未注入)。
+    /// 当前主题对象(默认 `Web/Light/Standard`,与未注入 `resolved` 时保持解耦)。
+    pub(crate) theme: Arc<Theme>,
+    /// 当前解析令牌集(`None` = 未注入,保持未配置引擎像素对拍)。
     pub(crate) resolved: Option<ResolvedTokenSet>,
     /// 聚焦环颜色(设备 RGBA8)。
     pub(crate) focus_ring_color: [u8; 4],
@@ -48,7 +53,7 @@ pub(crate) struct VisualThemeService {
     pub(crate) border_roles: NodeTable<ColorRole>,
     /// 节点盒阴影表。
     pub(crate) shadows: NodeTable<BoxShadowSpec>,
-    /// 节点自定义控件绘制指令(源自 `ControlStyleDelegate`;节点局部坐标)。
+    /// 节点自定义控件绘制指令(源自 `Theme::paint_control`;节点局部坐标)。
     pub(crate) custom_paint: NodeTable<CustomPaint>,
     /// 光标颜色(预乘 RGBA)。
     pub(crate) caret_color: [u8; 4],
@@ -72,6 +77,17 @@ impl VisualThemeService {
             ink_color_roles: NodeTable::new(),
             surface_roles: NodeTable::new(),
             surface_materials: NodeTable::new(),
+            theme: Arc::new(
+                Theme::by_id("default", ColorScheme::Light, ContrastMode::Standard).unwrap_or_else(
+                    || {
+                        Theme::for_platform(
+                            Platform::Web,
+                            ColorScheme::Light,
+                            ContrastMode::Standard,
+                        )
+                    },
+                ),
+            ),
             resolved: None,
             focus_ring_color: [24, 24, 27, 255],
             focus_ring_spec: FocusRingSpec::default(),
@@ -131,7 +147,7 @@ impl VisualThemeService {
     }
 
     /// 设置节点自定义绘制载荷(静态或动态回调),返回是否变化。
-    pub(crate) fn set_custom_paint_v2(&mut self, node: NodeId, paint: Option<CustomPaint>) -> bool {
+    pub(crate) fn set_custom_paint(&mut self, node: NodeId, paint: Option<CustomPaint>) -> bool {
         set_opt_table(&mut self.custom_paint, node, paint)
     }
 

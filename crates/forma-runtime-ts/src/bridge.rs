@@ -1,28 +1,24 @@
 //! Forma-TS 宿主运行时(`SPEC-V2-02` §4.3 / `ADR-024`):统一经
-//! [`UiCommandExecutorV2`] 与二进制 `FUIC` v2 / `FUEV` v2 `ArrayBuffer` 通道
-//! 驱动 [`FrameEngine`],并经 `forma-kernel::ReactiveGraph` 承载信号存储、
-//! 所有者释放、写守卫与循环熔断。
+//! [`UiCommandExecutor`] 与二进制 `FUIC` v2 / `FUEV` v2 `ArrayBuffer` 通道
+//! 驱动 [`FrameEngine`],并向纯 JS Push-Pull 响应式 DAG 暴露 `forma.checkWriteGuard()`。
 
 use core::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use forma_design::dlp::{DefaultPack, Tokens};
 use forma_design::typography::{TextRole, text_metrics};
-use forma_design::{
-    ControlKind, ControlStyleDelegate, ControlVisualState, DefaultStyleDelegate, VisualState,
-    tokens_to_resolved,
-};
+use forma_design::{ControlKind, ControlVisualState, VisualState, tokens_to_resolved};
 use forma_kernel::{
-    ApprovalRequestId, AxStates, ColorRole, FormaError, HitlLedger, InputSource,
-    MAX_REACTIVE_DEPTH, NodeId, Owner, PixelBuffer, ReactiveGraph, Rect, Signal, Stroke,
-    SurfaceRole,
+    ApprovalRequestId, AxStates, BackendKind, ColorRole, FormaError, FrameStats, HitlLedger,
+    InputSource, LuminanceStats, NodeId, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect,
+    RenderBackend, RenderCapabilities, Stroke, SurfaceRole,
 };
-use forma_layout::Size;
-use forma_runtime::ir_schema::NodeKindV2;
+use forma_runtime::ir_schema::NodeKind;
 use forma_runtime::{
-    ColorSpecV2, CommandNodeId, EngineInput, FrameEngine, ModifierMode, ModifierOp, TickReport,
-    UiCommandExecutorV2, UiCommandV2, decode_batch_v2,
+    ColorSpec, CommandNodeId, EngineInput, FrameEngine, ModifierMode, ModifierOp, NullBackend,
+    Size, TickReport, UiCommand, UiCommandExecutor, decode_batch,
 };
 use rquickjs::{ArrayBuffer, Context, Ctx, Function, Object, Runtime};
 
@@ -37,518 +33,77 @@ const GENERATED_IR_JS: &str = include_str!("../../../packages/forma-ts/src/gener
 /// 内嵌 Forma-TS 运行时(SSOT:`packages/forma-ts/src/forma.js`)。
 const FORMA_JS: &str = include_str!("../../../packages/forma-ts/src/forma.js");
 
-// ---------------------------------------------------------------------------
-// 内核驱动的响应式桥(Signal 与 Owner 直接落在 forma_kernel::ReactiveGraph;
-// rquickjs 的 Context::with 借用 RefCell<RawRuntime> 不可重入且 Function<'js>
-// 非 'static,因此 Memo/Effect 依赖图与拓扑调度由本结构托管并经 JS trampoline 执行)。
-// ---------------------------------------------------------------------------
+/// 可共享后端包装:使 `TsRuntime::reload_script` 在原子重建上下文后继续复用同一渲染后端。
+#[derive(Clone)]
+struct SharedBackend(Arc<Mutex<Box<dyn RenderBackend>>>);
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum RxTag {
-    Signal,
-    Memo,
-    Effect,
+impl SharedBackend {
+    fn new(backend: Box<dyn RenderBackend>) -> Self {
+        Self(Arc::new(Mutex::new(backend)))
+    }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum RxState {
-    Clean,
-    Check,
-    Dirty,
-}
-
-struct RxNode {
-    tag: RxTag,
-    owner_depth: u32,
-    creation_seq: u64,
-    version: u64,
-    state: RxState,
-    deps: Vec<(u32, u64)>,
-    subs: Vec<u32>,
-    running: bool,
-    ready: bool,
-    disposed: bool,
-}
-
-/// Rust 托管的 JS 响应式状态(Signal/Owner 直接绑定 `forma_kernel::ReactiveGraph`)。
-struct ReactiveBridge {
-    owners: BTreeMap<u32, Owner>,
-    owner_depths: BTreeMap<u32, u32>,
-    owner_children: BTreeMap<u32, Vec<u32>>,
-    owner_nodes: BTreeMap<u32, Vec<u32>>,
-    signals: BTreeMap<u32, Signal<u64>>,
-    nodes: BTreeMap<u32, RxNode>,
-    eval_stack: Vec<u32>,
-    flush_undo: Vec<(u32, u64)>,
-    flushing: bool,
-    flush_round: usize,
-    next_owner_id: u32,
-    next_node_id: u32,
-    next_seq: u64,
-    next_ver: u64,
-}
-
-impl ReactiveBridge {
-    fn new(graph: &ReactiveGraph) -> Self {
-        let mut owners = BTreeMap::new();
-        let mut owner_depths = BTreeMap::new();
-        owners.insert(0, graph.owner());
-        owner_depths.insert(0, 0);
-        Self {
-            owners,
-            owner_depths,
-            owner_children: BTreeMap::new(),
-            owner_nodes: BTreeMap::new(),
-            signals: BTreeMap::new(),
-            nodes: BTreeMap::new(),
-            eval_stack: Vec::new(),
-            flush_undo: Vec::new(),
-            flushing: false,
-            flush_round: 0,
-            next_owner_id: 1,
-            next_node_id: 1,
-            next_seq: 0,
-            next_ver: 1,
-        }
+impl RenderBackend for SharedBackend {
+    fn backend_kind(&self) -> BackendKind {
+        self.0
+            .lock()
+            .map(|b| b.backend_kind())
+            .unwrap_or(BackendKind::Custom)
     }
 
-    fn alloc_seq(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        seq
-    }
-
-    fn alloc_ver(&mut self) -> u64 {
-        let v = self.next_ver;
-        self.next_ver = self.next_ver.saturating_add(1);
-        v
-    }
-
-    fn create_owner(&mut self, parent_id: u32) -> Result<u32, FormaError> {
-        let parent = self.owners.get(&parent_id).ok_or(FormaError::Disposed)?;
-        let child = parent.child()?;
-        let depth = self
-            .owner_depths
-            .get(&parent_id)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let id = self.next_owner_id;
-        self.next_owner_id = self.next_owner_id.saturating_add(1);
-        self.owners.insert(id, child);
-        self.owner_depths.insert(id, depth);
-        self.owner_children.entry(parent_id).or_default().push(id);
-        Ok(id)
-    }
-
-    fn dispose_owner(&mut self, owner_id: u32) -> Result<Vec<u32>, FormaError> {
-        let Some(owner) = self.owners.remove(&owner_id) else {
-            return Ok(Vec::new());
-        };
-        let mut disposed_ids = Vec::new();
-        let children = self.owner_children.remove(&owner_id).unwrap_or_default();
-        for child_id in children {
-            disposed_ids.extend(self.dispose_owner(child_id)?);
-        }
-        let owned_nodes = self.owner_nodes.remove(&owner_id).unwrap_or_default();
-        for id in owned_nodes {
-            self.signals.remove(&id);
-            if let Some(node) = self.nodes.remove(&id) {
-                for (dep_id, _) in node.deps {
-                    if let Some(dep) = self.nodes.get_mut(&dep_id) {
-                        dep.subs.retain(|&s| s != id);
-                    }
-                }
-                for sub_id in node.subs {
-                    if let Some(sub) = self.nodes.get_mut(&sub_id) {
-                        sub.deps.retain(|&(d, _)| d != id);
-                    }
-                }
-            }
-            disposed_ids.push(id);
-        }
-        self.owner_depths.remove(&owner_id);
-        owner.dispose()?;
-        Ok(disposed_ids)
-    }
-
-    fn create_signal(&mut self, owner_id: u32) -> Result<u32, FormaError> {
-        let init_ver = self.alloc_ver();
-        let owner = self.owners.get(&owner_id).ok_or(FormaError::Disposed)?;
-        let signal = owner.signal(init_ver)?;
-        let depth = self.owner_depths.get(&owner_id).copied().unwrap_or(0);
-        let seq = self.alloc_seq();
-        let id = self.next_node_id;
-        self.next_node_id = self.next_node_id.saturating_add(1);
-        self.signals.insert(id, signal);
-        self.nodes.insert(
-            id,
-            RxNode {
-                tag: RxTag::Signal,
-                owner_depth: depth,
-                creation_seq: seq,
-                version: init_ver,
-                state: RxState::Clean,
-                deps: Vec::new(),
-                subs: Vec::new(),
-                running: false,
-                ready: true,
-                disposed: false,
-            },
-        );
-        self.owner_nodes.entry(owner_id).or_default().push(id);
-        Ok(id)
-    }
-
-    fn create_derived(&mut self, owner_id: u32, tag: RxTag) -> Result<u32, FormaError> {
-        if !self.owners.contains_key(&owner_id) {
-            return Err(FormaError::Disposed);
-        }
-        let depth = self.owner_depths.get(&owner_id).copied().unwrap_or(0);
-        let seq = self.alloc_seq();
-        let id = self.next_node_id;
-        self.next_node_id = self.next_node_id.saturating_add(1);
-        self.nodes.insert(
-            id,
-            RxNode {
-                tag,
-                owner_depth: depth,
-                creation_seq: seq,
-                version: 0,
-                state: RxState::Dirty,
-                deps: Vec::new(),
-                subs: Vec::new(),
-                running: false,
-                ready: false,
-                disposed: false,
-            },
-        );
-        self.owner_nodes.entry(owner_id).or_default().push(id);
-        Ok(id)
-    }
-
-    fn read_signal(&mut self, graph: &ReactiveGraph, id: u32) -> Result<(), FormaError> {
-        let signal = self.signals.get(&id).ok_or(FormaError::Disposed)?;
-        let _ = signal.get(&graph.context())?;
-        let ver = self.nodes.get(&id).ok_or(FormaError::Disposed)?.version;
-        self.record_dep(id, ver);
-        Ok(())
-    }
-
-    fn write_signal(&mut self, id: u32) -> Result<bool, FormaError> {
-        let next_ver = self.alloc_ver();
-        let signal = self.signals.get(&id).ok_or(FormaError::Disposed)?;
-        let prev_ver = self.nodes.get(&id).ok_or(FormaError::Disposed)?.version;
-        let changed = signal.set(next_ver)?;
-        if !changed {
-            return Ok(false);
-        }
-        if self.flushing && !self.flush_undo.iter().any(|&(sid, _)| sid == id) {
-            self.flush_undo.push((id, prev_ver));
-        }
-        let direct_subs = {
-            let node = self.nodes.get_mut(&id).ok_or(FormaError::Disposed)?;
-            node.version = next_ver;
-            node.subs.clone()
-        };
-        self.mark_downstream(&direct_subs);
-        Ok(true)
-    }
-
-    fn mark_downstream(&mut self, seeds: &[u32]) {
-        // Direct Effect subscribers become Dirty; Memos become Check and propagate.
-        let mut stack: Vec<(u32, bool)> = seeds.iter().map(|&id| (id, true)).collect();
-        while let Some((cur, is_direct)) = stack.pop() {
-            let Some(node) = self.nodes.get_mut(&cur) else {
-                continue;
-            };
-            if node.disposed {
-                continue;
-            }
-            match node.tag {
-                RxTag::Signal => {}
-                RxTag::Effect => {
-                    if is_direct {
-                        node.state = RxState::Dirty;
-                    } else if node.state == RxState::Clean {
-                        node.state = RxState::Check;
-                    }
-                }
-                RxTag::Memo => {
-                    if node.state == RxState::Clean {
-                        node.state = RxState::Check;
-                        let subs = node.subs.clone();
-                        for sub in subs {
-                            stack.push((sub, false));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn record_dep(&mut self, dep_id: u32, dep_ver: u64) {
-        let Some(&observer_id) = self.eval_stack.last() else {
-            return;
-        };
-        if observer_id == dep_id {
-            return;
-        }
-        if let Some(obs) = self.nodes.get_mut(&observer_id)
-            && !obs.deps.iter().any(|&(d, _)| d == dep_id)
-        {
-            obs.deps.push((dep_id, dep_ver));
-        }
-        if let Some(dep) = self.nodes.get_mut(&dep_id)
-            && !dep.subs.contains(&observer_id)
-        {
-            dep.subs.push(observer_id);
-        }
-    }
-
-    fn clear_deps(&mut self, id: u32) {
-        let old_deps = match self.nodes.get_mut(&id) {
-            Some(node) => core::mem::take(&mut node.deps),
-            None => return,
-        };
-        for (dep_id, _) in old_deps {
-            if let Some(dep) = self.nodes.get_mut(&dep_id) {
-                dep.subs.retain(|&s| s != id);
-            }
-        }
-    }
-
-    /// 0 = Clean(直接返回值), 1 = 需立即重算, 2 = 存在 Check 态先稳定上游。
-    fn prepare_read_memo(&mut self, id: u32) -> Result<(u8, Vec<u32>), FormaError> {
-        let (node_tag, running, state, ready, dep_ids) = {
-            let node = self.nodes.get(&id).ok_or(FormaError::Disposed)?;
-            if node.disposed {
-                return Err(FormaError::Disposed);
-            }
-            (
-                node.tag,
-                node.running,
-                node.state,
-                node.ready,
-                node.deps.iter().map(|&(d, _)| d).collect::<Vec<_>>(),
-            )
-        };
-        if running || self.eval_stack.len() >= MAX_REACTIVE_DEPTH as usize {
-            return Err(FormaError::ReactiveCycleDetected { cycle: vec![id] });
-        }
-        if !ready || state == RxState::Dirty {
-            return Ok((1, Vec::new()));
-        }
-        if state == RxState::Clean {
-            if node_tag == RxTag::Memo {
-                let ver = self.nodes.get(&id).map(|n| n.version).unwrap_or(0);
-                self.record_dep(id, ver);
-            }
-            return Ok((0, Vec::new()));
-        }
-        let pending_memos: Vec<u32> = dep_ids
-            .into_iter()
-            .filter(|dep_id| {
-                self.nodes
-                    .get(dep_id)
-                    .is_some_and(|n| n.tag == RxTag::Memo && n.state != RxState::Clean)
+    fn capabilities(&self) -> RenderCapabilities {
+        self.0
+            .lock()
+            .map(|b| b.capabilities())
+            .unwrap_or(RenderCapabilities {
+                supports_readback: false,
+                max_layers: 0,
             })
-            .collect();
-        if !pending_memos.is_empty() {
-            return Ok((2, pending_memos));
-        }
-        if self.any_dep_changed(id) {
-            Ok((1, Vec::new()))
-        } else {
-            if let Some(node) = self.nodes.get_mut(&id) {
-                node.state = RxState::Clean;
-            }
-            if node_tag == RxTag::Memo {
-                let ver = self.nodes.get(&id).map(|n| n.version).unwrap_or(0);
-                self.record_dep(id, ver);
-            }
-            Ok((0, Vec::new()))
+    }
+
+    fn submit_frame(&mut self, frame: &RecordedSceneFrame) -> Result<FrameStats, FormaError> {
+        self.0
+            .lock()
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: "render backend lock poisoned".to_owned(),
+            })?
+            .submit_frame(frame)
+    }
+
+    fn submit_frame_damaged(
+        &mut self,
+        frame: &RecordedSceneFrame,
+        damage: &[Rect],
+    ) -> Result<FrameStats, FormaError> {
+        self.0
+            .lock()
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: "render backend lock poisoned".to_owned(),
+            })?
+            .submit_frame_damaged(frame, damage)
+    }
+
+    fn readback_rgba(&mut self, region: Option<Rect>) -> Result<PixelBuffer, FormaError> {
+        self.0
+            .lock()
+            .map_err(|_| FormaError::InvalidOperation {
+                reason: "render backend lock poisoned".to_owned(),
+            })?
+            .readback_rgba(region)
+    }
+
+    fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
+        self.0.lock().ok()?.sample_luminance_stats(region)
+    }
+
+    fn on_resize(&mut self, width: u16, height: u16) {
+        if let Ok(mut b) = self.0.lock() {
+            b.on_resize(width, height);
         }
     }
 
-    fn any_dep_changed(&self, id: u32) -> bool {
-        let Some(node) = self.nodes.get(&id) else {
-            return true;
-        };
-        if !node.ready {
-            return true;
-        }
-        for &(dep_id, prev_ver) in &node.deps {
-            let cur_ver = self.nodes.get(&dep_id).map(|d| d.version).unwrap_or(0);
-            if cur_ver != prev_ver {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn begin_eval(&mut self, id: u32) -> Result<(), FormaError> {
-        if self.eval_stack.len() >= MAX_REACTIVE_DEPTH as usize {
-            return Err(FormaError::ReactiveCycleDetected { cycle: vec![id] });
-        }
-        let node = self.nodes.get(&id).ok_or(FormaError::Disposed)?;
-        if node.running || node.disposed {
-            return Err(FormaError::ReactiveCycleDetected { cycle: vec![id] });
-        }
-        self.clear_deps(id);
-        if let Some(node) = self.nodes.get_mut(&id) {
-            node.running = true;
-        }
-        self.eval_stack.push(id);
-        Ok(())
-    }
-
-    fn end_eval(&mut self, id: u32, ok: bool, value_changed: bool) {
-        self.eval_stack.pop();
-        let next_ver = if value_changed {
-            Some(self.alloc_ver())
-        } else {
-            None
-        };
-        let dirty_effect = self.nodes.get(&id).is_some_and(|n| {
-            n.tag == RxTag::Effect
-                && n.deps.iter().any(|&(dep_id, prev_ver)| {
-                    self.nodes.get(&dep_id).map(|d| d.version).unwrap_or(0) != prev_ver
-                })
-        });
-        let Some(node) = self.nodes.get_mut(&id) else {
-            return;
-        };
-        node.running = false;
-        if ok {
-            node.ready = true;
-            node.state = if dirty_effect {
-                RxState::Dirty
-            } else {
-                RxState::Clean
-            };
-            if let Some(ver) = next_ver {
-                node.version = ver;
-            }
-            let final_ver = node.version;
-            if node.tag == RxTag::Memo {
-                let subs = node.subs.clone();
-                if value_changed {
-                    for sub_id in subs {
-                        if let Some(sub) = self.nodes.get_mut(&sub_id)
-                            && sub.state == RxState::Clean
-                        {
-                            sub.state = RxState::Check;
-                        }
-                    }
-                }
-                self.record_dep(id, final_ver);
-            }
-        } else {
-            node.ready = false;
-            node.state = RxState::Dirty;
-        }
-    }
-
-    fn begin_flush(&mut self) -> bool {
-        if self.flushing {
-            return false;
-        }
-        self.flushing = true;
-        self.flush_round = 0;
-        self.flush_undo.clear();
-        true
-    }
-
-    fn end_flush(&mut self) {
-        self.flushing = false;
-        self.flush_round = 0;
-        self.flush_undo.clear();
-    }
-
-    fn dep_depth(
-        &self,
-        id: u32,
-        memo: &mut BTreeMap<u32, u32>,
-        visiting: &mut BTreeSet<u32>,
-    ) -> u32 {
-        if let Some(&d) = memo.get(&id) {
-            return d;
-        }
-        if !visiting.insert(id) {
-            return 0;
-        }
-        let deps: Vec<u32> = self
-            .nodes
-            .get(&id)
-            .map(|n| n.deps.iter().map(|&(d, _)| d).collect())
-            .unwrap_or_default();
-        let mut max_d = 0u32;
-        for dep in deps {
-            max_d = max_d.max(self.dep_depth(dep, memo, visiting).saturating_add(1));
-        }
-        visiting.remove(&id);
-        memo.insert(id, max_d);
-        max_d
-    }
-
-    /// 返回下一批拓扑序脏 Effect ID;若超 `MAX_REACTIVE_DEPTH` 则回滚信号并返回错误。
-    fn next_flush_batch(&mut self) -> Result<Vec<u32>, (FormaError, Vec<u32>)> {
-        let mut candidates: Vec<(u32, u64, u32)> =
-            self.nodes
-                .iter()
-                .filter_map(|(&id, n)| {
-                    (!n.disposed && n.tag == RxTag::Effect && n.state != RxState::Clean)
-                        .then_some((n.owner_depth, n.creation_seq, id))
-                })
-                .collect();
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self.flush_round >= MAX_REACTIVE_DEPTH as usize {
-            let cycle: Vec<u32> = candidates.iter().map(|&(_, _, id)| id).collect();
-            let rolled_back = self.rollback_flush();
-            return Err((FormaError::ReactiveCycleDetected { cycle }, rolled_back));
-        }
-        self.flush_round += 1;
-        let mut memo = BTreeMap::new();
-        let mut visiting = BTreeSet::new();
-        let mut keyed: Vec<(u32, u32, u64, u32)> = candidates
-            .drain(..)
-            .map(|(owner_d, seq, id)| {
-                (
-                    owner_d,
-                    self.dep_depth(id, &mut memo, &mut visiting),
-                    seq,
-                    id,
-                )
-            })
-            .collect();
-        keyed.sort_by_key(|&(od, dd, seq, _)| (od, dd, seq));
-        Ok(keyed.into_iter().map(|(_, _, _, id)| id).collect())
-    }
-
-    fn rollback_flush(&mut self) -> Vec<u32> {
-        let undo = core::mem::take(&mut self.flush_undo);
-        let mut restored = Vec::with_capacity(undo.len());
-        for (id, prev_ver) in undo {
-            if let Some(signal) = self.signals.get(&id) {
-                let _ = signal.set(prev_ver);
-            }
-            if let Some(node) = self.nodes.get_mut(&id) {
-                node.version = prev_ver;
-            }
-            restored.push(id);
-        }
-        for node in self.nodes.values_mut() {
-            if node.tag == RxTag::Effect {
-                node.state = RxState::Clean;
-            }
-            node.running = false;
-        }
-        self.eval_stack.clear();
-        self.end_flush();
-        restored
+    fn gpu_memory_bytes(&self) -> Option<u64> {
+        self.0.lock().ok()?.gpu_memory_bytes()
     }
 }
 
@@ -567,11 +122,11 @@ struct TextPostHook {
     multiline: bool,
 }
 
-/// 桥接状态:引擎 + [`UiCommandExecutorV2`] + 反应式图 + HITL 台账。
+/// 桥接状态:引擎 + [`UiCommandExecutor`] + 反应式图 + HITL 台账。
 pub struct BridgeState {
     /// 帧循环总编。
     pub engine: FrameEngine,
-    /// 内核反应式图(Signal/Owner/写守卫真源)。
+    /// 内核反应式图(引擎帧循环执行用)。
     pub graph: ReactiveGraph,
     /// 当前皮肤令牌(默认浅色)。
     pub tokens: Tokens,
@@ -582,30 +137,35 @@ pub struct BridgeState {
     /// HITL 审批台账(确认仅人类通道,核销一次性)。
     pub hitl: HitlLedger,
     /// 统一 `FUIC` v2 / `FUEV` v2 命令执行器。
-    executor: UiCommandExecutorV2,
-    /// 记录节点创建时的 `NodeKindV2` 以补齐与 Rust DSL 同构的控件默认圆角/描边/标记绘制。
-    node_kinds: BTreeMap<CommandNodeId, NodeKindV2>,
-    /// 内核驱动的 JS 响应式桥。
-    reactive: ReactiveBridge,
+    executor: UiCommandExecutor,
+    /// 记录节点创建时的 `NodeKind` 以补齐与 Rust DSL 同构的控件默认圆角/描边/标记绘制。
+    node_kinds: BTreeMap<CommandNodeId, NodeKind>,
+    /// 共享后端句柄(热重载重建上下文时保留宿主注入的后端)。
+    shared_backend: SharedBackend,
 }
 
 impl BridgeState {
-    /// 创建指定视口的桥接状态(P4 后端默认 CPU 光栅,产物可回读)。
+    /// 创建指定视口与默认 [`NullBackend`] 的桥接状态(零 `forma-render` 生产依赖)。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
+        Self::with_backend(width, height, Box::new(NullBackend::default()))
+    }
+
+    /// 创建指定视口并注入自定义 [`RenderBackend`] 的桥接状态。
+    #[must_use]
+    pub fn with_backend(width: u16, height: u16, backend: Box<dyn RenderBackend>) -> Self {
+        Self::with_shared_backend(width, height, SharedBackend::new(backend))
+    }
+
+    fn with_shared_backend(width: u16, height: u16, shared_backend: SharedBackend) -> Self {
         let mut engine = FrameEngine::new(Size {
             width: f32::from(width),
             height: f32::from(height),
         });
-        engine.set_backend(forma_render::make_backend(
-            width,
-            height,
-            forma_render::gpu_env_requested(),
-        ));
+        engine.set_backend(Box::new(shared_backend.clone()));
         let default_tokens = DefaultPack.tokens();
         engine.set_resolved_tokens(tokens_to_resolved(&default_tokens));
         let graph = ReactiveGraph::new();
-        let reactive = ReactiveBridge::new(&graph);
         Self {
             engine,
             graph,
@@ -613,13 +173,13 @@ impl BridgeState {
             root: None,
             last_error: None,
             hitl: HitlLedger::new(),
-            executor: UiCommandExecutorV2::with_max_nodes(MAX_JS_NODES),
+            executor: UiCommandExecutor::with_max_nodes(MAX_JS_NODES),
             node_kinds: BTreeMap::new(),
-            reactive,
+            shared_backend,
         }
     }
 
-    /// 当前由 [`UiCommandExecutorV2`] 追踪的活跃节点数。
+    /// 当前由 [`UiCommandExecutor`] 追踪的活跃节点数。
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.executor.node_count()
@@ -647,9 +207,16 @@ impl BridgeState {
         -1.0
     }
 
+    fn forward_gesture_outcomes(&mut self) {
+        let outcomes = self.engine.drain_gesture_outcomes();
+        if !outcomes.is_empty() {
+            self.executor.dispatch_gesture_outcomes(&outcomes);
+        }
+    }
+
     /// 解码并执行二进制 `FUIC` v2 批次(`ArrayBuffer` 单通道传输)。
     pub fn submit_batch(&mut self, bytes: &[u8]) -> Result<CommandNodeId, FormaError> {
-        let mut commands = decode_batch_v2(bytes)?;
+        let mut commands = decode_batch(bytes)?;
 
         let mut hooks = Vec::new();
         let mut text_hooks = Vec::new();
@@ -663,10 +230,10 @@ impl BridgeState {
 
         for cmd in &mut commands {
             match cmd {
-                UiCommandV2::CreateNode { id, kind, .. } => {
+                UiCommand::CreateNode { id, kind, .. } => {
                     created_kinds.push((*id, *kind));
                 }
-                UiCommandV2::SetModifiers { id, mode, ops } => {
+                UiCommand::SetModifiers { id, mode, ops } => {
                     hydrate_ops(ops, &resolved_palette);
                     let mut surface = None;
                     let mut has_corner_radius = false;
@@ -687,7 +254,7 @@ impl BridgeState {
                         has_border,
                     });
                 }
-                UiCommandV2::SetText {
+                UiCommand::SetText {
                     id,
                     text,
                     role_discriminant,
@@ -713,8 +280,6 @@ impl BridgeState {
             .retain(|id, _| self.executor.node_id(*id).is_some());
 
         let env = self.engine.adaptive_environment();
-        let tier = forma_design::material_tier(&env);
-        let delegate = DefaultStyleDelegate::default();
         let mut selection_controls = Vec::new();
         for hook in hooks {
             let Some(node) = self.executor.node_id(hook.id) else {
@@ -723,10 +288,10 @@ impl BridgeState {
             let kind = self.node_kinds.get(&hook.id).copied();
             if hook.mode == ModifierMode::Replace {
                 match kind {
-                    Some(NodeKindV2::Button) if !hook.has_corner_radius => {
+                    Some(NodeKind::Button) if !hook.has_corner_radius => {
                         self.engine.set_corner_radii(node, Some([8.0; 4]));
                     }
-                    Some(NodeKindV2::Input) => {
+                    Some(NodeKind::Input) => {
                         if !hook.has_corner_radius {
                             self.engine.set_corner_radii(node, Some([4.0; 4]));
                         }
@@ -744,17 +309,26 @@ impl BridgeState {
                     _ => {}
                 }
             }
-            if matches!(kind, Some(NodeKindV2::Checkbox | NodeKindV2::Radio)) {
-                selection_controls.push((node, kind.unwrap_or(NodeKindV2::Checkbox)));
+            if matches!(kind, Some(NodeKind::Checkbox | NodeKind::Radio)) {
+                selection_controls.push((node, kind.unwrap_or(NodeKind::Checkbox)));
             }
             if let Some(surface_role) = hook.surface {
                 let design_role = design_surface_role(surface_role);
-                let material = forma_design::resolve_material(&DefaultPack, design_role, tier);
+                let theme = self.engine.theme();
+                let color = match design_role {
+                    forma_design::SurfaceRole::Canvas => theme.tokens.colors.background,
+                    forma_design::SurfaceRole::Elevated => theme.tokens.colors.elevated,
+                    forma_design::SurfaceRole::Chrome | forma_design::SurfaceRole::Transient => {
+                        theme.tokens.colors.surface
+                    }
+                    forma_design::SurfaceRole::Scrim => theme.extended_colors.scrim,
+                };
+                let material = forma_design::guard_resolved_material(design_role, color, &env);
                 self.engine.bind_surface_material(node, Some(material));
             }
         }
 
-        // 同步 checkbox/radio 标记子节点的 ControlStyleDelegate 矢量绘制(与 Rust DSL 逐像素对齐)。
+        // 同步 checkbox/radio 标记子节点的动态主题矢量绘制(与 Rust DSL 逐像素对齐)。
         for (node, kind) in selection_controls {
             let Ok(children) = self.engine.tree().children(node) else {
                 continue;
@@ -768,7 +342,7 @@ impl BridgeState {
             let states = self.engine.ax().states(node).unwrap_or_default();
             let is_checked = states.intersects(AxStates::CHECKED);
             let is_disabled = states.intersects(AxStates::DISABLED);
-            let ctrl_kind = if kind == NodeKindV2::Checkbox {
+            let ctrl_kind = if kind == NodeKind::Checkbox {
                 ControlKind::Checkbox {
                     checked: is_checked,
                     indeterminate: false,
@@ -787,25 +361,19 @@ impl BridgeState {
                 focused: false,
                 error: false,
             };
-            let (mw, mh) = delegate.suggested_size(ctrl_kind);
-            let custom = delegate.paint_control(
-                ctrl_kind,
-                ctrl_state,
-                &resolved_palette,
-                Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    width: mw,
-                    height: mh,
-                },
-            );
             self.engine.bind_color_role(marker, None);
             self.engine.clear_color(marker);
-            self.engine
-                .set_custom_paint_v2(marker, Some(forma_runtime::CustomPaint::Static(custom)));
+            self.engine.set_custom_paint(
+                marker,
+                Some(forma_runtime::CustomPaint::Dynamic(Arc::new(
+                    move |rect, theme, resolved| {
+                        theme.paint_control_with_tokens(ctrl_kind, ctrl_state, rect, resolved)
+                    },
+                ))),
+            );
         }
 
-        // 补齐 SetText 行高(ir_v2 执行器不依 forma-design,这里对齐 DLP typography 令牌)。
+        // 补齐 SetText 行高(ir 执行器不依 forma-design,这里对齐 DLP typography 令牌)。
         for text_hook in text_hooks {
             let Some(node) = self.executor.node_id(text_hook.id) else {
                 continue;
@@ -841,7 +409,10 @@ impl BridgeState {
         };
         match self.engine.tick_with_inputs(&self.graph, root, &[]) {
             #[allow(clippy::cast_precision_loss)]
-            Ok(report) => report.frame as f64,
+            Ok(report) => {
+                self.forward_gesture_outcomes();
+                report.frame as f64
+            }
             Err(err) => self.fail_err(&err),
         }
     }
@@ -883,12 +454,13 @@ impl BridgeState {
             reason: "Commit must be called before render()".to_owned(),
         })?;
         self.engine.tick(&self.graph, root)?;
+        self.forward_gesture_outcomes();
         self.engine.capture_rgba()
     }
 }
 
-fn hydrate_color(color: &mut ColorSpecV2, resolved: &forma_kernel::ResolvedTokenSet) {
-    if let ColorSpecV2::Role { role, fallback } = color
+fn hydrate_color(color: &mut ColorSpec, resolved: &forma_kernel::ResolvedTokenSet) {
+    if let ColorSpec::Role { role, fallback } = color
         && fallback.is_none()
     {
         *fallback = Some(resolved.get(*role));
@@ -941,11 +513,19 @@ pub struct TsRuntime {
 }
 
 impl TsRuntime {
-    /// 新建运行时(视口宽高为逻辑 px;首次 `eval` 时惰性创建 QuickJS 上下文)。
+    /// 新建运行时(视口宽高为逻辑 px;默认 [`NullBackend`],首次 `eval` 时惰性创建 QuickJS 上下文)。
     #[must_use]
     pub fn new(width: u16, height: u16) -> Self {
+        Self::with_backend(width, height, Box::new(NullBackend::default()))
+    }
+
+    /// 新建运行时并注入自定义 [`RenderBackend`](热重载时会继续复用同一后端)。
+    #[must_use]
+    pub fn with_backend(width: u16, height: u16, backend: Box<dyn RenderBackend>) -> Self {
         Self {
-            state: Rc::new(RefCell::new(BridgeState::new(width, height))),
+            state: Rc::new(RefCell::new(BridgeState::with_backend(
+                width, height, backend,
+            ))),
             ctx: RefCell::new(None),
         }
     }
@@ -984,8 +564,12 @@ impl TsRuntime {
         let root = state.root.ok_or_else(|| FormaError::InvalidOperation {
             reason: "Commit must be called before tick".to_owned(),
         })?;
-        let BridgeState { engine, graph, .. } = &mut *state;
-        engine.tick_with_inputs(graph, root, inputs)
+        let report = {
+            let BridgeState { engine, graph, .. } = &mut *state;
+            engine.tick_with_inputs(graph, root, inputs)?
+        };
+        state.forward_gesture_outcomes();
+        Ok(report)
     }
 
     /// 排干已触发的 `FUEV` v2 事件并同步分发至 JS 处理器。
@@ -1021,7 +605,17 @@ impl TsRuntime {
     pub fn reload_script(&mut self, script: &str) -> Result<ReloadReport, FormaError> {
         let snapshot = self.snapshot_signals()?;
 
-        let (had_root, width, height, tokens, adaptive_env, resolved_tokens, focus_ring_spec) = {
+        let (
+            had_root,
+            width,
+            height,
+            tokens,
+            adaptive_env,
+            theme,
+            resolved_tokens,
+            focus_ring_spec,
+            shared_backend,
+        ) = {
             let prev = self.state.borrow();
             let vp = prev.engine.viewport();
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1034,14 +628,17 @@ impl TsRuntime {
                 h,
                 prev.tokens,
                 prev.engine.adaptive_environment(),
+                Arc::clone(prev.engine.theme()),
                 prev.engine.resolved_tokens(),
                 prev.engine.focus_ring_spec(),
+                prev.shared_backend.clone(),
             )
         };
 
-        let mut fresh_state = BridgeState::new(width, height);
+        let mut fresh_state = BridgeState::with_shared_backend(width, height, shared_backend);
         fresh_state.tokens = tokens;
         fresh_state.engine.set_adaptive_environment(adaptive_env)?;
+        fresh_state.engine.set_theme(theme);
         if let Some(resolved) = resolved_tokens {
             fresh_state.engine.set_resolved_tokens(resolved);
         }
@@ -1174,7 +771,7 @@ fn js_err(err: rquickjs::Error) -> FormaError {
     }
 }
 
-/// 注册 `forma` 全局对象(`FUIC` v2 / `FUEV` v2 二进制通道 + 内核响应式桥 + HITL 审批)。
+/// 注册 `forma` 全局对象(`FUIC` v2 / `FUEV` v2 二进制通道 + 写守卫 + HITL 审批)。
 fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), FormaError> {
     let forma = Object::new(ctx.clone()).map_err(js_err)?;
 
@@ -1220,194 +817,16 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         )
         .map_err(js_err)?;
 
-    // --- 内核驱动响应式桥(`forma-kernel::ReactiveGraph`) ---
+    // --- 帧相位写守卫(P3–P7 拒绝 signal.set) ---
     let s = Rc::clone(&state);
     forma
         .set(
-            "__rxCreateOwner",
-            Function::new(ctx.clone(), move |parent: u32| -> f64 {
+            "checkWriteGuard",
+            Function::new(ctx.clone(), move || -> f64 {
                 let mut st = s.borrow_mut();
-                match st.reactive.create_owner(parent) {
-                    Ok(id) => f64::from(id),
-                    Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxDisposeOwner",
-            Function::new(ctx.clone(), move |owner: u32| -> Vec<u32> {
-                let mut st = s.borrow_mut();
-                match st.reactive.dispose_owner(owner) {
-                    Ok(ids) => ids,
-                    Err(err) => {
-                        st.fail_err(&err);
-                        Vec::new()
-                    }
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxSignalCreate",
-            Function::new(ctx.clone(), move |owner: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                match st.reactive.create_signal(owner) {
-                    Ok(id) => f64::from(id),
-                    Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxMemoCreate",
-            Function::new(ctx.clone(), move |owner: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                match st.reactive.create_derived(owner, RxTag::Memo) {
-                    Ok(id) => f64::from(id),
-                    Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxEffectCreate",
-            Function::new(ctx.clone(), move |owner: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                match st.reactive.create_derived(owner, RxTag::Effect) {
-                    Ok(id) => f64::from(id),
-                    Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxSignalGet",
-            Function::new(ctx.clone(), move |id: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                let BridgeState {
-                    graph, reactive, ..
-                } = &mut *st;
-                match reactive.read_signal(graph, id) {
-                    Ok(()) => 0.0,
-                    Err(err) => {
-                        st.last_error = Some(err.to_string());
-                        -1.0
-                    }
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxSignalSet",
-            Function::new(ctx.clone(), move |id: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                match st.reactive.write_signal(id) {
-                    Ok(true) => 1.0,
-                    Ok(false) => 0.0,
-                    Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxPrepareReadMemo",
-            Function::new(ctx.clone(), move |id: u32| -> Vec<u32> {
-                let mut st = s.borrow_mut();
-                match st.reactive.prepare_read_memo(id) {
-                    Ok((status, deps)) => {
-                        let mut out = Vec::with_capacity(1 + deps.len());
-                        out.push(u32::from(status));
-                        out.extend(deps);
-                        out
-                    }
-                    Err(err) => {
-                        st.fail_err(&err);
-                        vec![3]
-                    }
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxBeginEval",
-            Function::new(ctx.clone(), move |id: u32| -> f64 {
-                let mut st = s.borrow_mut();
-                match st.reactive.begin_eval(id) {
+                match st.engine.check_write_guard() {
                     Ok(()) => 0.0,
                     Err(err) => st.fail_err(&err),
-                }
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxEndEval",
-            Function::new(ctx.clone(), move |id: u32, ok: bool, changed: bool| {
-                s.borrow_mut().reactive.end_eval(id, ok, changed);
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxBeginFlush",
-            Function::new(ctx.clone(), move || -> bool {
-                s.borrow_mut().reactive.begin_flush()
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxEndFlush",
-            Function::new(ctx.clone(), move || {
-                s.borrow_mut().reactive.end_flush();
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "__rxNextFlushBatch",
-            Function::new(ctx.clone(), move || -> Vec<u32> {
-                let mut st = s.borrow_mut();
-                match st.reactive.next_flush_batch() {
-                    Ok(batch) => {
-                        let mut out = Vec::with_capacity(1 + batch.len());
-                        out.push(0);
-                        out.extend(batch);
-                        out
-                    }
-                    Err((err, restored)) => {
-                        st.last_error = Some(match err {
-                            FormaError::ReactiveCycleDetected { .. } => {
-                                "ReactiveCycleDetected".to_owned()
-                            }
-                            other => other.to_string(),
-                        });
-                        let mut out = Vec::with_capacity(1 + restored.len());
-                        out.push(1);
-                        out.extend(restored);
-                        out
-                    }
                 }
             }),
         )
@@ -1480,7 +899,15 @@ mod tests {
     use super::*;
     use forma_kernel::{AxStates, EventType, Role};
     use forma_layout::{Dimension, Point};
-    use forma_runtime::ir_schema::NodeKindV2;
+    use forma_runtime::ir_schema::NodeKind;
+
+    fn test_runtime(width: u16, height: u16) -> TsRuntime {
+        TsRuntime::with_backend(
+            width,
+            height,
+            forma_render::make_backend(width, height, forma_render::gpu_env_requested()),
+        )
+    }
 
     #[test]
     fn embedded_runtime_matches_npm_package_ssot() {
@@ -1536,33 +963,33 @@ mod tests {
     fn fuic_v2_max_nodes_rejects_overflow_and_reclaims_removed() {
         let mut state = BridgeState::new(120, 80);
         let mut cmds = Vec::with_capacity(MAX_JS_NODES * 2);
-        cmds.push(UiCommandV2::CreateNode {
+        cmds.push(UiCommand::CreateNode {
             id: CommandNodeId(1),
-            kind: NodeKindV2::View,
+            kind: NodeKind::View,
             key: None,
         });
         for idx in 2..=MAX_JS_NODES as u32 {
-            cmds.push(UiCommandV2::CreateNode {
+            cmds.push(UiCommand::CreateNode {
                 id: CommandNodeId(idx),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: None,
             });
-            cmds.push(UiCommandV2::InsertChild {
+            cmds.push(UiCommand::InsertChild {
                 parent: CommandNodeId(1),
                 child: CommandNodeId(idx),
                 index: None,
             });
         }
-        cmds.push(UiCommandV2::Commit {
+        cmds.push(UiCommand::Commit {
             root: CommandNodeId(1),
         });
-        let bytes = forma_runtime::encode_batch_v2(&cmds).unwrap();
+        let bytes = forma_runtime::encode_batch(&cmds).unwrap();
         state.submit_batch(&bytes).expect("exact limit succeeds");
         assert_eq!(state.node_count(), MAX_JS_NODES);
 
-        let overflow = forma_runtime::encode_batch_v2(&[UiCommandV2::CreateNode {
+        let overflow = forma_runtime::encode_batch(&[UiCommand::CreateNode {
             id: CommandNodeId((MAX_JS_NODES + 1) as u32),
-            kind: NodeKindV2::View,
+            kind: NodeKind::View,
             key: None,
         }])
         .unwrap();
@@ -1570,7 +997,7 @@ mod tests {
         assert!(err.to_string().contains("max_nodes"), "{err}");
         assert_eq!(state.node_count(), MAX_JS_NODES);
 
-        let remove_one = forma_runtime::encode_batch_v2(&[UiCommandV2::RemoveSubtree {
+        let remove_one = forma_runtime::encode_batch(&[UiCommand::RemoveSubtree {
             id: CommandNodeId(2),
         }])
         .unwrap();
@@ -1584,7 +1011,7 @@ mod tests {
 
     #[test]
     fn hot_reload_preserves_matching_signals_and_skips_type_mismatch() {
-        let mut runtime = TsRuntime::new(240, 120);
+        let mut runtime = test_runtime(240, 120);
         let initial = r#"
             const count = FormaTS.signal(42, "count");
             const label = FormaTS.signal("ok", "label");
@@ -1637,7 +1064,7 @@ mod tests {
 
     #[test]
     fn hot_reload_keeps_previous_healthy_frame_on_syntax_error() {
-        let mut runtime = TsRuntime::new(200, 100);
+        let mut runtime = test_runtime(200, 100);
         let healthy = r#"
             const count = FormaTS.signal(7, "count");
             globalThis.count = count;
@@ -1673,7 +1100,7 @@ mod tests {
 
     #[test]
     fn hot_reload_rejects_unmounted_or_failed_mount_without_throwing() {
-        let mut runtime = TsRuntime::new(200, 100);
+        let mut runtime = test_runtime(200, 100);
         let healthy = r#"
             const count = FormaTS.signal(7, "count");
             globalThis.count = count;
@@ -1931,26 +1358,26 @@ mod tests {
     fn tick_advances_frame_after_finish() {
         let mut state = BridgeState::new(120, 90);
         let cmds = [
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(1),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: None,
             },
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(2),
-                kind: NodeKindV2::Text,
+                kind: NodeKind::Text,
                 key: None,
             },
-            UiCommandV2::InsertChild {
+            UiCommand::InsertChild {
                 parent: CommandNodeId(1),
                 child: CommandNodeId(2),
                 index: None,
             },
-            UiCommandV2::Commit {
+            UiCommand::Commit {
                 root: CommandNodeId(1),
             },
         ];
-        let bytes = forma_runtime::encode_batch_v2(&cmds).unwrap();
+        let bytes = forma_runtime::encode_batch(&cmds).unwrap();
         state.submit_batch(&bytes).unwrap();
         let first = state.tick();
         let second = state.tick();
@@ -2020,13 +1447,17 @@ mod tests {
             style.size.height,
             Dimension::length(forma_design::SELECTION_MARKER_PX)
         );
+        // P3 布局后 marker 才持有真实 16x16 local_rect 供 CustomPaint::Dynamic 绘制对勾。
+        drop(engine);
+        runtime.tick_with_inputs(&[]).unwrap();
+        let engine = runtime.engine();
         let scene = engine.record_scene(controls[0]).unwrap();
         assert!(
             scene
                 .items
                 .iter()
                 .any(|item| matches!(item, forma_kernel::SceneItem::Path { .. })),
-            "checked checkbox must emit checkmark Path via ControlStyleDelegate"
+            "checked checkbox must emit checkmark Path via Theme::paint_control_with_tokens"
         );
         assert!(!engine.ax().is_registered(marker));
         assert!(engine.leaf_texts().get(label).is_some());
@@ -2039,7 +1470,7 @@ mod tests {
                 .items
                 .iter()
                 .any(|item| matches!(item, forma_kernel::SceneItem::RoundedRect { .. })),
-            "radio must emit RoundedRect via ControlStyleDelegate"
+            "radio must emit RoundedRect via Theme::paint_control_with_tokens"
         );
         assert!(!engine.ax().is_registered(radio_kids[0]));
         assert!(engine.leaf_texts().get(radio_kids[1]).is_some());
@@ -2184,27 +1615,27 @@ mod tests {
     fn bridge_mutations_reject_during_write_guard() {
         let mut state = BridgeState::new(200, 120);
         let init_cmds = [
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(1),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: None,
             },
-            UiCommandV2::CreateNode {
+            UiCommand::CreateNode {
                 id: CommandNodeId(2),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: None,
             },
-            UiCommandV2::InsertChild {
+            UiCommand::InsertChild {
                 parent: CommandNodeId(1),
                 child: CommandNodeId(2),
                 index: None,
             },
-            UiCommandV2::Commit {
+            UiCommand::Commit {
                 root: CommandNodeId(1),
             },
         ];
         state
-            .submit_batch(&forma_runtime::encode_batch_v2(&init_cmds).unwrap())
+            .submit_batch(&forma_runtime::encode_batch(&init_cmds).unwrap())
             .unwrap();
         assert_eq!(state.node_count(), 2);
 
@@ -2222,13 +1653,13 @@ mod tests {
             .advance_phase_guard(forma_kernel::FramePhase::LayoutTextCoPass)
             .unwrap();
 
-        let later_bytes = forma_runtime::encode_batch_v2(&[
-            UiCommandV2::CreateNode {
+        let later_bytes = forma_runtime::encode_batch(&[
+            UiCommand::CreateNode {
                 id: CommandNodeId(3),
-                kind: NodeKindV2::View,
+                kind: NodeKind::View,
                 key: None,
             },
-            UiCommandV2::InsertChild {
+            UiCommand::InsertChild {
                 parent: CommandNodeId(1),
                 child: CommandNodeId(3),
                 index: None,
@@ -2296,7 +1727,7 @@ mod tests {
 
     #[test]
     fn pointer_click_on_button_reports_action() {
-        let runtime = TsRuntime::new(240, 160);
+        let runtime = test_runtime(240, 160);
         runtime
             .eval(
                 r#"
@@ -2360,7 +1791,7 @@ mod tests {
 
     #[test]
     fn window_flush_loop_updates_state_and_pixels() {
-        let runtime = TsRuntime::new(240, 160);
+        let runtime = test_runtime(240, 160);
         let script = [
             "const app = FormaTS.defineView({",
             "  state: () => ({ hits: 0 }),",
@@ -2490,6 +1921,420 @@ mod tests {
                 Role::TabList,
                 Role::Tooltip,
             ]
+        );
+    }
+
+    #[test]
+    fn modifier_drag_and_on_drag_each_invoke_once_per_drag_event() {
+        let runtime = test_runtime(240, 160);
+        runtime
+            .eval(
+                r#"
+                globalThis.modCalls = 0;
+                globalThis.propCalls = 0;
+                globalThis.lastModEv = null;
+                globalThis.lastPropEv = null;
+                FormaTS.mount(FormaTS.h(
+                    "view",
+                    { name: "root", width: 240, height: 160 },
+                    FormaTS.h("view", {
+                        name: "mod_drag",
+                        role: "generic",
+                        width: 100,
+                        height: 60,
+                        modifier: FormaTS.Modifier.new().drag({
+                            axis: "Horizontal",
+                            thresholdDp: 4,
+                            callback: (ev) => {
+                                globalThis.modCalls += 1;
+                                globalThis.lastModEv = ev;
+                            },
+                        }),
+                    }),
+                    FormaTS.h("view", {
+                        name: "prop_drag",
+                        role: "generic",
+                        width: 100,
+                        height: 60,
+                        onDrag: (ev) => {
+                            globalThis.propCalls += 1;
+                            globalThis.lastPropEv = ev;
+                        },
+                    })
+                ));
+                "#,
+            )
+            .unwrap();
+        runtime.render().unwrap();
+
+        let pointer = |event_type, x, y| EngineInput {
+            event_type,
+            source: InputSource::Human,
+            at: Point { x, y },
+            delta: 0.0,
+            key: None,
+            shift: false,
+        };
+        // Drag the Modifier.drag target horizontally past thresholdDp=4.
+        runtime
+            .tick_with_inputs(&[
+                pointer(EventType::PointerDown, 20.0, 20.0),
+                pointer(EventType::PointerMove, 40.0, 20.0),
+            ])
+            .unwrap();
+        let mod_dispatched = runtime.dispatch_events().unwrap();
+        assert_eq!(
+            mod_dispatched, 1,
+            "Modifier.drag must emit a single Drag event"
+        );
+        runtime
+            .eval(
+                r#"
+                if (globalThis.modCalls !== 1) throw new Error("modCalls=" + globalThis.modCalls);
+                if (!globalThis.lastModEv || globalThis.lastModEv.tag !== "Drag") {
+                    throw new Error("expected Drag event, got " + JSON.stringify(globalThis.lastModEv));
+                }
+                "#,
+            )
+            .unwrap();
+        // Finish first drag gesture cleanly before starting second.
+        runtime
+            .tick_with_inputs(&[pointer(EventType::PointerUp, 40.0, 20.0)])
+            .unwrap();
+        let _ = runtime.dispatch_events().unwrap();
+
+        // Drag the orphan onDrag prop target (second child at y=60..120).
+        runtime
+            .tick_with_inputs(&[
+                pointer(EventType::PointerDown, 20.0, 80.0),
+                pointer(EventType::PointerMove, 45.0, 80.0),
+            ])
+            .unwrap();
+        let prop_dispatched = runtime.dispatch_events().unwrap();
+        assert_eq!(
+            prop_dispatched, 1,
+            "onDrag must auto-emit Drag and fire once"
+        );
+        runtime
+            .eval(
+                r#"
+                if (globalThis.propCalls !== 1) throw new Error("propCalls=" + globalThis.propCalls);
+                if (!globalThis.lastPropEv || globalThis.lastPropEv.tag !== "Drag") {
+                    throw new Error("expected Drag event, got " + JSON.stringify(globalThis.lastPropEv));
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn write_only_effect_does_not_self_subscribe_or_cycle() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, effect } = FormaTS;
+                const a = signal(1);
+                const b = signal({ v: 0 });
+                let runs = 0;
+                effect(() => {
+                    runs += 1;
+                    b.set({ v: a.get() });
+                });
+                if (runs !== 1) throw new Error("initial runs=" + runs);
+                if (b.get().v !== 1) throw new Error("b.v=" + b.get().v);
+                a.set(2);
+                if (runs !== 2) throw new Error("after a.set runs=" + runs);
+                if (b.get().v !== 2) throw new Error("b.v=" + b.get().v);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn self_cycle_and_indirect_memo_cycle_include_full_chain() {
+        let err = TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const n = FormaTS.signal(0);
+                FormaTS.effect(() => { n.set(n.get() + 1); });
+                "#,
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ReactiveCycleDetected"), "{msg}");
+        assert!(msg.contains("->"), "expected full cycle chain in: {msg}");
+
+        let memo_err = TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const a = FormaTS.computed(() => b.get() + 1);
+                const b = FormaTS.computed(() => a.get() + 1);
+                a.get();
+                "#,
+            )
+            .unwrap_err();
+        let memo_msg = memo_err.to_string();
+        assert!(memo_msg.contains("ReactiveCycleDetected"), "{memo_msg}");
+        assert!(
+            memo_msg.contains("->"),
+            "expected indirect memo cycle chain in: {memo_msg}"
+        );
+    }
+
+    #[test]
+    fn write_guard_rejects_noop_signal_set_during_p3_to_p7() {
+        let runtime = TsRuntime::new(64, 48);
+        runtime.eval("globalThis.s = FormaTS.signal(42);").unwrap();
+        {
+            let mut engine = runtime.engine_mut();
+            engine.begin_frame_guard().unwrap();
+            engine
+                .advance_phase_guard(forma_kernel::FramePhase::ReactiveFlush)
+                .unwrap();
+            engine
+                .advance_phase_guard(forma_kernel::FramePhase::TreeAdaptiveResolve)
+                .unwrap();
+            engine
+                .advance_phase_guard(forma_kernel::FramePhase::LayoutTextCoPass)
+                .unwrap();
+        }
+        let err = runtime.eval("globalThis.s.set(42);").unwrap_err();
+        assert!(
+            err.to_string().contains("guard violation")
+                || err.to_string().contains("GuardViolation"),
+            "{err}"
+        );
+        runtime.engine_mut().end_frame_guard();
+        runtime.eval("globalThis.s.set(42);").unwrap();
+    }
+
+    #[test]
+    fn cycle_rollback_restores_signals_and_invalidates_downstream_memo() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, computed, effect } = FormaTS;
+                const s = signal(1);
+                const m = computed(() => s.get() * 10);
+                const m2 = computed(() => m.get() + 1);
+                if (m2.get() !== 11) throw new Error("init m2=" + m2.get());
+                let threw = "";
+                try {
+                    effect(() => {
+                        const v = m.get();
+                        s.set(v + 1);
+                    });
+                } catch (e) {
+                    threw = String((e && e.message) || e);
+                }
+                if (!threw.includes("ReactiveCycleDetected")) {
+                    throw new Error("expected ReactiveCycleDetected, got " + threw);
+                }
+                if (s.get() !== 1) throw new Error("signal not rolled back: " + s.get());
+                if (m.get() !== 10) throw new Error("stale memo m=" + m.get());
+                if (m2.get() !== 11) throw new Error("stale memo m2=" + m2.get());
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn transitive_memo_filtering_does_not_leak_subscription() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, computed, effect } = FormaTS;
+                const grandparent = signal(0);
+                let childRuns = 0;
+                let parentRuns = 0;
+                let effectRuns = 0;
+                const child = computed(() => {
+                    childRuns += 1;
+                    return grandparent.get() % 2;
+                });
+                const parent = computed(() => {
+                    parentRuns += 1;
+                    return child.get() * 10;
+                });
+                effect(() => {
+                    effectRuns += 1;
+                    void parent.get();
+                });
+                if (childRuns !== 1 || parentRuns !== 1 || effectRuns !== 1) {
+                    throw new Error(`init=${childRuns},${parentRuns},${effectRuns}`);
+                }
+                // Parity unchanged (0 -> 2): child recomputes, parent and effect stay clean.
+                grandparent.set(2);
+                if (childRuns !== 2 || parentRuns !== 1 || effectRuns !== 1) {
+                    throw new Error(`same parity=${childRuns},${parentRuns},${effectRuns}`);
+                }
+                // Parity changed (2 -> 3): child, parent, and effect each run once.
+                grandparent.set(3);
+                if (childRuns !== 3 || parentRuns !== 2 || effectRuns !== 2) {
+                    throw new Error(`changed parity=${childRuns},${parentRuns},${effectRuns}`);
+                }
+                // Second unchanged parity write confirms no leaked child->effect subscription.
+                grandparent.set(5);
+                if (childRuns !== 4 || parentRuns !== 2 || effectRuns !== 2) {
+                    throw new Error(`second same=${childRuns},${parentRuns},${effectRuns}`);
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn cycle_rollback_preserves_unrelated_dirty_effect() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, computed, effect } = FormaTS;
+                const trigger = signal(0);
+                const other = signal(0);
+                const rolled = signal(10);
+                let unrelatedRuns = 0;
+                const a = computed(() => b.get() + 1);
+                const b = computed(() => a.get() + 1);
+                effect(() => {
+                    if (trigger.get() === 1) {
+                        rolled.set(99);
+                        a.get();
+                    }
+                });
+                effect(() => {
+                    void trigger.get();
+                    unrelatedRuns += 1;
+                });
+                if (unrelatedRuns !== 1) throw new Error("init=" + unrelatedRuns);
+                let threw = "";
+                try {
+                    trigger.set(1);
+                } catch (e) {
+                    threw = String((e && e.message) || e);
+                }
+                if (!threw.includes("ReactiveCycleDetected")) {
+                    throw new Error("expected ReactiveCycleDetected, got " + threw);
+                }
+                if (rolled.get() !== 10) throw new Error("rolled=" + rolled.get());
+                if (unrelatedRuns !== 1) throw new Error("premature unrelated=" + unrelatedRuns);
+                // Unrelated dirty effect must remain queued and run on the next flush.
+                other.set(1);
+                if (unrelatedRuns !== 2) throw new Error("lost dirty effect=" + unrelatedRuns);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn effect_cleanup_runs_on_rerun_and_dispose_with_error_isolation() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, effect, createRoot } = FormaTS;
+                const log = [];
+                const count = signal(0);
+                const dispose = createRoot((d) => {
+                    effect(() => {
+                        const v = count.get();
+                        log.push("run:" + v);
+                        return () => { log.push("cleanup:" + v); };
+                    });
+                    effect(() => {
+                        return () => {
+                            log.push("boom-cleanup");
+                            throw new Error("cleanup boom");
+                        };
+                    });
+                    effect(() => {
+                        return () => { log.push("sibling-cleanup"); };
+                    });
+                    return d;
+                });
+                count.set(1);
+                if (log.join(",") !== "run:0,cleanup:0,run:1") {
+                    throw new Error("rerun log=" + log.join(","));
+                }
+                dispose();
+                if (!log.includes("cleanup:1") || !log.includes("boom-cleanup") || !log.includes("sibling-cleanup")) {
+                    throw new Error("dispose log=" + log.join(","));
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn throwing_effect_does_not_poison_unrelated_signal_writes() {
+        TsRuntime::new(64, 48)
+            .eval(
+                r#"
+                const { signal, effect } = FormaTS;
+                const bad = signal(0);
+                const good = signal(0);
+                let badRuns = 0;
+                const seen = [];
+                let fail = true;
+                try {
+                    effect(() => {
+                        badRuns += 1;
+                        void bad.get();
+                        if (fail) throw new Error("user boom");
+                    });
+                } catch (_e) {}
+                if (badRuns !== 1) throw new Error("init badRuns=" + badRuns);
+                effect(() => { seen.push(good.get()); });
+                good.set(1);
+                good.set(2);
+                if (badRuns !== 1) throw new Error("poisoned badRuns=" + badRuns);
+                if (seen.join(",") !== "0,1,2") throw new Error("seen=" + seen.join(","));
+                fail = false;
+                bad.set(1);
+                if (badRuns !== 2) throw new Error("bad did not recover: " + badRuns);
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn reload_script_preserves_active_theme_arc_and_surface_material() {
+        let mut runtime = test_runtime(160, 100);
+        let dark_theme = Arc::new(forma_design::Theme::for_platform(
+            forma_design::Platform::MacOS,
+            forma_design::ColorScheme::Dark,
+            forma_design::ContrastMode::Standard,
+        ));
+        runtime.engine_mut().set_theme(Arc::clone(&dark_theme));
+        let script = r#"
+            FormaTS.mount(FormaTS.h("view", { width: 160, height: 100, surface: "elevated" }));
+        "#;
+        runtime.eval(script).unwrap();
+        let before_root = runtime.root_node().unwrap();
+        let before_alpha = runtime.engine().surface_fill_alpha(before_root);
+        let expected_elevated = dark_theme.tokens.colors.elevated;
+        assert_ne!(
+            expected_elevated,
+            DefaultPack.tokens().colors.elevated,
+            "dark theme elevated color must differ from DefaultPack"
+        );
+        assert!(before_alpha > 0.0);
+
+        runtime.reload_script(script).unwrap();
+        assert!(
+            Arc::ptr_eq(runtime.engine().theme(), &dark_theme),
+            "reload_script must preserve active Arc<Theme>"
+        );
+        let after_root = runtime.root_node().unwrap();
+        assert_eq!(
+            runtime.engine().surface_role(after_root),
+            Some(SurfaceRole::Elevated)
+        );
+        assert_eq!(
+            runtime
+                .engine()
+                .resolved_tokens()
+                .unwrap()
+                .get(ColorRole::Elevated),
+            expected_elevated
         );
     }
 }

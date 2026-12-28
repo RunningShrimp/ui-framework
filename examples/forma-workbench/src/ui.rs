@@ -13,17 +13,16 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use forma_design::dlp::{ButtonOrder, FocusKind};
+use forma_design::dlp::ButtonOrder;
 use forma_design::primitives::TriggerIntent;
 use forma_design::{Platform, SafeAreaInsets, TabsState, WindowDecoration};
 use forma_kernel::{
-    AccessibilityTree, ColorRole, FocusRingSpec, FormaError, ImageBuffer, ImageFit, Key,
-    ListenerId, NodeId, Paint, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, Stroke,
-    contrast_ratio,
+    AccessibilityTree, ColorRole, FormaError, ImageBuffer, ImageFit, Key, ListenerId, NodeId,
+    Paint, PixelBuffer, ReactiveGraph, Rect, Role, SceneItem, Stroke, contrast_ratio,
 };
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
-use forma_runtime::{EngineInput, FrameEngine};
+use forma_runtime::{CustomPaint, EngineInput, FrameEngine};
 use forma_rust_dsl::mount::{Mounted, bind, mount, sync_semantics, unmount, update};
 use forma_rust_dsl::view::{Align, Button, Direction, Element, Justify, Text, View};
 use forma_rust_dsl::widgets::{
@@ -97,14 +96,13 @@ struct ShellPalette {
     radius_sm: f32,
     radius_md: f32,
     border_w: f32,
-    focus_kind: FocusKind,
     window_decoration: WindowDecoration,
     button_order: ButtonOrder,
 }
 
 impl ShellPalette {
     fn from_preview(preview: &PreviewViewport) -> Self {
-        let tokens = &preview.resolved_brand().tokens;
+        let tokens = preview.resolved_tokens();
         let addons = preview.addons();
         let profile = addons.platform.profile();
         let bg = tokens.get(ColorRole::Background);
@@ -117,7 +115,7 @@ impl ShellPalette {
         } else {
             tokens.get(ColorRole::Border)
         };
-        let radii = preview.resolved_brand().radii;
+        let radii = preview.theme().radii;
         let border_w =
             if addons.theme == ThemeMode::HighContrast || addons.brand == BrandMode::CustomStyle {
                 2.0
@@ -137,7 +135,6 @@ impl ShellPalette {
             radius_sm: radii.sm.max(0.0),
             radius_md: radii.md.max(0.0),
             border_w,
-            focus_kind: preview.resolved_brand().focus_style.kind,
             window_decoration: profile.window_decoration,
             button_order: profile.anatomy.button_order,
         }
@@ -1372,19 +1369,9 @@ fn point_in_rect(p: Point<f32>, r: Rect) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
 }
 
-fn apply_shell_theme(engine: &mut FrameEngine, preview: &PreviewViewport, palette: &ShellPalette) {
+fn apply_shell_theme(engine: &mut FrameEngine, preview: &PreviewViewport, _palette: &ShellPalette) {
     let _ = engine.set_adaptive_environment(preview.env());
-    engine.set_resolved_tokens(preview.resolved_brand().tokens);
-    engine.set_focus_ring_spec(FocusRingSpec {
-        kind: palette.focus_kind,
-        width: if palette.focus_kind == FocusKind::DoubleRing {
-            3.0
-        } else {
-            2.0
-        },
-        offset: 2.0,
-        color: preview.resolved_brand().tokens.get(ColorRole::FocusRing),
-    });
+    engine.set_theme(preview.theme_arc());
 }
 
 fn build_shell_view(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette) -> View {
@@ -2147,7 +2134,7 @@ fn build_preview_canvas(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, w: f32, h:
                     width: pal.border_w,
                     color: pal.border,
                 })
-                .custom_paint(paint_items),
+                .custom_paint(CustomPaint::Static(paint_items)),
         )
         .into()
 }
@@ -2563,7 +2550,7 @@ fn build_addons_controls(ctx: &ShellRenderCtx<'_>, pal: &ShellPalette, _touch: b
 }
 
 fn build_wcag_badges(ctx: &ShellRenderCtx<'_>, _pal: &ShellPalette) -> View {
-    let tokens = &ctx.preview.resolved_brand().tokens;
+    let tokens = ctx.preview.resolved_tokens();
     let pairs = [
         (
             "Txt/Bg",

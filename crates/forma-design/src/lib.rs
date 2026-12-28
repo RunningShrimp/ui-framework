@@ -78,11 +78,9 @@ pub use state::{
 };
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba};
 pub use style::{
-    APCA_BODY_MIN_LC, BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate,
-    ControlVisualState, DefaultStyleDelegate, PaintTokens, PartId, PartStyle, PartStyleDelegate,
-    ResolvedBrand, StylePackage, allows_default_submit, apca_lc, default_delegate_for,
-    emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target, guard_resolved_material,
-    resolve_with_brand,
+    APCA_BODY_MIN_LC, ControlKind, ControlVisualState, PartId, PartStyle, allows_default_submit,
+    apca_lc, emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target,
+    guard_resolved_material,
 };
 pub use theme::{ControlSkinSpec, Theme};
 pub use typography::{TextRole, role_weight, text_metrics};

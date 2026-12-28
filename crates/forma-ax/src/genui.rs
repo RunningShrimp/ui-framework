@@ -2,7 +2,7 @@
 //!
 //! 严格按宿主 [`TrustCatalog`] 白名单解析声明式组件树(拒绝任何 `<script` / `<iframe` /
 //! `javascript:` / `data:text/html` / 内联 `on*=` 事件处理器 / 未注册组件或属性),
-//! 编译为 [`UiCommandV2`] 命令批次并经 [`UiCommandExecutorV2`] 物化为 `FrameEngine`
+//! 编译为 [`UiCommand`] 命令批次并经 [`UiCommandExecutor`] 物化为 `FrameEngine`
 //! 原生节点,自动运行 EI-01..08 人机工学审计,破坏性动作经 [`HitlLedger`] 挂起/核销审批证明。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,11 +13,11 @@ use forma_kernel::{
     HitlLedger, Key, KeyChord, NodeId, ReactiveGraph, RiskTier, Role,
 };
 use forma_runtime::FrameEngine;
+use forma_runtime::ir::{ModifierMode, UiCommand, UiCommandExecutor};
 use forma_runtime::ir_schema::{
-    CommandNodeId, LayoutAlign, LayoutDirection, NodeKindV2, TEXT_ROLE_DISCRIMINANTS,
+    CommandNodeId, LayoutAlign, LayoutDirection, NodeKind, TEXT_ROLE_DISCRIMINANTS,
 };
-use forma_runtime::ir_v2::{ModifierMode, UiCommandExecutorV2, UiCommandV2};
-use forma_runtime::modifier::{ColorSpecV2, Insets, ModifierOp, SizeSpec};
+use forma_runtime::modifier::{ColorSpec, Insets, ModifierOp, SizeSpec};
 use serde_json::Value;
 
 use crate::audit::{ErgonomicsReport, audit};
@@ -153,11 +153,11 @@ pub struct A2uiDiagnostic {
     pub node_id: Option<String>,
 }
 
-/// A2UI → `UiCommandV2` 编译输出。
+/// A2UI → `UiCommand` 编译输出。
 #[derive(Clone, Debug, PartialEq)]
 pub struct A2uiCompileOutput {
     /// 编译生成的 `FUIC` v2 命令批次(非空树以 `Commit` 结尾)。
-    pub commands: Vec<UiCommandV2>,
+    pub commands: Vec<UiCommand>,
     /// 根节点对应的 [`CommandNodeId`]。
     pub root: CommandNodeId,
     /// 编译的节点总数。
@@ -839,17 +839,17 @@ impl A2uiCompiler {
     }
 }
 
-/// 将已解析的 [`GenUiSurface`] 编译为经过校验的 `UiCommandV2` 命令批次。
+/// 将已解析的 [`GenUiSurface`] 编译为经过校验的 `UiCommand` 命令批次。
 ///
-/// 10 → 7 [`NodeKindV2`] 映射:
-/// - `Column` / `Row` / `Card` / `Divider` → [`NodeKindV2::View`] (`Role::Generic`)
-/// - `Text` / `Badge` → [`NodeKindV2::Text`] (`Role::Text`)
-/// - `Status` → [`NodeKindV2::Text`] (`Role::Status`)
-/// - `Button` → [`NodeKindV2::Button`] (`Role::Button`)
-/// - `Input` → [`NodeKindV2::Input`] (`Role::TextInput`)
-/// - `Checkbox` → [`NodeKindV2::Checkbox`] (`Role::Checkbox`)
+/// 10 → 7 [`NodeKind`] 映射:
+/// - `Column` / `Row` / `Card` / `Divider` → [`NodeKind::View`] (`Role::Generic`)
+/// - `Text` / `Badge` → [`NodeKind::Text`] (`Role::Text`)
+/// - `Status` → [`NodeKind::Text`] (`Role::Status`)
+/// - `Button` → [`NodeKind::Button`] (`Role::Button`)
+/// - `Input` → [`NodeKind::Input`] (`Role::TextInput`)
+/// - `Checkbox` → [`NodeKind::Checkbox`] (`Role::Checkbox`)
 ///
-/// `NodeKindV2::Radio` 与 `NodeKindV2::Overlay` 在基线 A2UI 组件集中保留不用。
+/// `NodeKind::Radio` 与 `NodeKind::Overlay` 在基线 A2UI 组件集中保留不用。
 ///
 /// # Errors
 /// 命中未授权组件、未知属性、未授权命令、缺失交互无障碍名(`EI-08`)、超预算或
@@ -878,7 +878,7 @@ pub fn compile_surface_to_ir(
         &mut hitl_required_commands,
         &mut diagnostics,
     )?;
-    commands.push(UiCommandV2::Commit { root });
+    commands.push(UiCommand::Commit { root });
     Ok(A2uiCompileOutput {
         commands,
         root,
@@ -950,7 +950,7 @@ pub fn parse_genui_json(raw: &str) -> Result<GenUiSurface, FormaError> {
     Ok(surface)
 }
 
-/// 将已解析的 [`GenUiSurface`] 编译为 [`UiCommandV2`],经 [`UiCommandExecutorV2`]
+/// 将已解析的 [`GenUiSurface`] 编译为 [`UiCommand`],经 [`UiCommandExecutor`]
 /// 渲染到 `FrameEngine` 并自动运行 EI-01..08 审计。
 ///
 /// # Errors
@@ -962,7 +962,7 @@ pub fn render_genui_surface(
     catalog: &TrustCatalog,
 ) -> Result<GenUiRenderOutcome, FormaError> {
     let out = compile_surface_to_ir(surface, catalog, 1)?;
-    let mut exec = UiCommandExecutorV2::new();
+    let mut exec = UiCommandExecutor::new();
     let root_cmd = exec.apply_batch(engine, &out.commands)?;
     let root = exec
         .node_id(root_cmd)
@@ -1066,15 +1066,15 @@ fn risk_rank(tier: RiskTier) -> u8 {
     }
 }
 
-fn component_kind_mapping(kind: GenUiComponentKind) -> (NodeKindV2, Role, bool) {
+fn component_kind_mapping(kind: GenUiComponentKind) -> (NodeKind, Role, bool) {
     use GenUiComponentKind as K;
     match kind {
-        K::Column | K::Row | K::Card | K::Divider => (NodeKindV2::View, Role::Generic, false),
-        K::Text | K::Badge => (NodeKindV2::Text, Role::Text, false),
-        K::Status => (NodeKindV2::Text, Role::Status, false),
-        K::Button => (NodeKindV2::Button, Role::Button, true),
-        K::Input => (NodeKindV2::Input, Role::TextInput, true),
-        K::Checkbox => (NodeKindV2::Checkbox, Role::Checkbox, true),
+        K::Column | K::Row | K::Card | K::Divider => (NodeKind::View, Role::Generic, false),
+        K::Text | K::Badge => (NodeKind::Text, Role::Text, false),
+        K::Status => (NodeKind::Text, Role::Status, false),
+        K::Button => (NodeKind::Button, Role::Button, true),
+        K::Input => (NodeKind::Input, Role::TextInput, true),
+        K::Checkbox => (NodeKind::Checkbox, Role::Checkbox, true),
     }
 }
 
@@ -1112,7 +1112,7 @@ fn compile_node_to_ir(
     is_root: bool,
     catalog: &TrustCatalog,
     next_id: &mut u32,
-    commands: &mut Vec<UiCommandV2>,
+    commands: &mut Vec<UiCommand>,
     actions: &mut Vec<(CommandNodeId, String, RiskTier)>,
     hitl_required_commands: &mut Vec<String>,
     diagnostics: &mut Vec<A2uiDiagnostic>,
@@ -1126,7 +1126,7 @@ fn compile_node_to_ir(
     let (node_kind, role, is_interactive) = component_kind_mapping(spec.kind);
     let ax_name = resolve_ax_name(spec)?;
 
-    commands.push(UiCommandV2::CreateNode {
+    commands.push(UiCommand::CreateNode {
         id,
         kind: node_kind,
         key: Some(spec.id.clone()),
@@ -1146,17 +1146,17 @@ fn compile_node_to_ir(
 
     if is_root {
         ops.push(ModifierOp::Padding(Insets::all(12.0)));
-        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+        ops.push(ModifierOp::Background(ColorSpec::Literal([
             255, 255, 255, 255,
         ])));
     } else if spec.kind == K::Card {
         ops.push(ModifierOp::Padding(Insets::all(12.0)));
-        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+        ops.push(ModifierOp::Background(ColorSpec::Literal([
             244, 246, 248, 255,
         ])));
     } else if spec.kind == K::Divider {
         ops.push(ModifierOp::Height(SizeSpec::Fixed(1.0)));
-        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+        ops.push(ModifierOp::Background(ColorSpec::Literal([
             209, 213, 219, 255,
         ])));
     } else if is_interactive {
@@ -1164,7 +1164,7 @@ fn compile_node_to_ir(
             width: SizeSpec::Fixed(64.0),
             height: SizeSpec::Fixed(36.0),
         });
-        ops.push(ModifierOp::Background(ColorSpecV2::Literal([
+        ops.push(ModifierOp::Background(ColorSpec::Literal([
             17, 24, 39, 255,
         ])));
     }
@@ -1242,7 +1242,7 @@ fn compile_node_to_ir(
         actions.push((id, action_name.clone(), effective_risk));
     }
 
-    commands.push(UiCommandV2::SetModifiers {
+    commands.push(UiCommand::SetModifiers {
         id,
         mode: ModifierMode::Replace,
         ops,
@@ -1258,7 +1258,7 @@ fn compile_node_to_ir(
         K::Text | K::Badge | K::Status | K::Button | K::Input | K::Checkbox
     ) && let Some(content) = text_content
     {
-        commands.push(UiCommandV2::SetText {
+        commands.push(UiCommand::SetText {
             id,
             text: content.to_owned(),
             role_discriminant: body_text_role_discriminant(),
@@ -1277,7 +1277,7 @@ fn compile_node_to_ir(
             hitl_required_commands,
             diagnostics,
         )?;
-        commands.push(UiCommandV2::InsertChild {
+        commands.push(UiCommand::InsertChild {
             parent: id,
             child: child_id,
             index: None,
@@ -1913,7 +1913,7 @@ mod tests {
             width: 360.0,
             height: 240.0,
         });
-        let mut exec = UiCommandExecutorV2::new();
+        let mut exec = UiCommandExecutor::new();
         let root_cmd = exec.apply_batch(&mut engine, &out.commands).unwrap();
         let root = exec.node_id(root_cmd).unwrap();
         engine.tick(&graph, root).unwrap();
@@ -2084,14 +2084,14 @@ mod tests {
             out.diagnostics
         );
         let has_destructive_intent = out.commands.iter().any(|cmd| match cmd {
-            UiCommandV2::SetModifiers { ops, .. } => ops
+            UiCommand::SetModifiers { ops, .. } => ops
                 .iter()
                 .any(|op| matches!(op, ModifierOp::ActionIntent(ActionIntent::Destructive))),
             _ => false,
         });
         assert!(has_destructive_intent, "expected ActionIntent::Destructive");
         let has_confirm_shortcut = out.commands.iter().any(|cmd| match cmd {
-            UiCommandV2::SetModifiers { ops, .. } => ops.iter().any(|op| {
+            UiCommand::SetModifiers { ops, .. } => ops.iter().any(|op| {
                 matches!(
                     op,
                     ModifierOp::Shortcut { chord, .. }
@@ -2180,7 +2180,7 @@ mod tests {
                 "expected EI07_HITL_GATED for {variant:?}"
             );
             let has_destructive = out.commands.iter().any(|cmd| match cmd {
-                UiCommandV2::SetModifiers { ops, .. } => ops
+                UiCommand::SetModifiers { ops, .. } => ops
                     .iter()
                     .any(|op| matches!(op, ModifierOp::ActionIntent(ActionIntent::Destructive))),
                 _ => false,
@@ -2190,7 +2190,7 @@ mod tests {
                 "expected Destructive intent for {variant:?}"
             );
             let has_confirm_shortcut = out.commands.iter().any(|cmd| match cmd {
-                UiCommandV2::SetModifiers { ops, .. } => ops.iter().any(|op| {
+                UiCommand::SetModifiers { ops, .. } => ops.iter().any(|op| {
                     matches!(
                         op,
                         ModifierOp::Shortcut { chord, .. }

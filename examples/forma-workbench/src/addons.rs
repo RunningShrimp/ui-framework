@@ -1,24 +1,13 @@
-//! Ten built-in workbench addons plus custom `CyberpunkWorkbenchStyle` and embedded W3C DTCG
-//! 2025.10 JSON theme (`SPEC-04-R3.3`).
-
-use std::sync::Arc;
+//! Ten built-in workbench addons plus composable `CyberpunkWorkbenchStyle` preset and embedded
+//! W3C DTCG 2025.10 JSON theme (`SPEC-04-R3.3`).
 
 use forma_design::dlp::{
     Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusKind, FocusStyle,
-    MaterialSpec, PackSpec, PrimaryModifier, ScrollPhysics, ShadowScale, SlotDirective, Tokens,
-    VisualState,
+    PackSpec, PrimaryModifier, ScrollPhysics, ShadowScale, Tokens,
 };
 use forma_design::dtcg::load_dtcg_json;
-use forma_design::primitives::{MaterialTier, PrimitiveKind, SurfaceRole, TriggerIntent};
-use forma_design::{
-    BrandOverlay, BrandStrategy, ControlKind, ControlStyleDelegate, ControlVisualState,
-    PartStyleDelegate, Platform, StylePackage, tokens_to_resolved,
-};
-use forma_kernel::{
-    AdaptiveEnvironment, ColorRole, ContrastMode, DesignLanguagePack, FocusRingSpec, FormaError,
-    MotionPhysicsTable, Paint, PlatformIdioms, Rect, ResolvedMaterial, ResolvedTokenSet, SceneItem,
-    Stroke,
-};
+use forma_design::{ControlSkinSpec, PartId, PartStyle, Platform, Theme};
+use forma_kernel::{AdaptiveEnvironment, ColorRole, ContrastMode, FormaError};
 use forma_rust_dsl::view::{Button, Checkbox, Element, Text, View};
 
 /// Embedded W3C DTCG 2025.10 JSON theme ("Sunset Amber / Teal") proving live JSON token loading.
@@ -252,32 +241,47 @@ impl BrandMode {
         }
     }
 
-    /// Materialize the corresponding [`BrandStrategy`].
+    /// Compose this brand mode onto `base` as a single [`Theme`].
     #[must_use]
-    pub fn to_strategy(self) -> BrandStrategy {
+    pub fn apply_to_theme(self, base: Theme) -> Theme {
         match self {
-            Self::NativeFirst => BrandStrategy::NativeFirst,
-            Self::BrandAdaptive => BrandStrategy::BrandAdaptive(BrandOverlay {
-                name: Some(String::from("Forma Indigo Brand")),
-                accent: Some([124, 58, 237, 255]),
-                on_accent: Some([255, 255, 255, 255]),
-                focus_ring: Some([167, 139, 250, 255]),
-                corner_radii: Some(CornerRadii {
-                    sm: 8.0,
-                    md: 12.0,
-                    lg: 18.0,
-                    pill: 999.0,
-                }),
-                ..BrandOverlay::default()
-            }),
-            Self::DtcgJson => {
-                if let Ok(spec) = load_sunset_dtcg_pack() {
-                    BrandStrategy::CustomStyle(Arc::new(spec))
-                } else {
-                    BrandStrategy::NativeFirst
+            Self::NativeFirst => base,
+            Self::BrandAdaptive => {
+                if base.control_skin == ControlSkinSpec::HighContrast {
+                    return base;
                 }
+                let focus_color = [167, 139, 250, 255];
+                let mut theme = base
+                    .extend()
+                    .with_id("forma-indigo-brand")
+                    .with_accent([124, 58, 237, 255])
+                    .with_radii(CornerRadii {
+                        sm: 8.0,
+                        md: 12.0,
+                        lg: 18.0,
+                        pill: 999.0,
+                    })
+                    .with_focus(FocusStyle {
+                        color: focus_color,
+                        ..base.focus_style
+                    });
+                theme.tokens.colors.on_accent = [255, 255, 255, 255];
+                theme
             }
-            Self::CustomStyle => BrandStrategy::CustomStyle(Arc::new(CyberpunkWorkbenchStyle)),
+            Self::DtcgJson => {
+                if base.control_skin == ControlSkinSpec::HighContrast {
+                    return base;
+                }
+                base.clone()
+                    .with_dtcg_json(SUNSET_DTCG_JSON)
+                    .unwrap_or(base)
+            }
+            Self::CustomStyle => {
+                if base.control_skin == ControlSkinSpec::HighContrast {
+                    return base;
+                }
+                CyberpunkWorkbenchStyle::apply_to(base)
+            }
         }
     }
 }
@@ -490,8 +494,8 @@ pub const ALL_PLATFORMS: [Platform; 8] = [
     Platform::Web,
 ];
 
-/// Third-party custom style package demonstrating complete delegate takeover
-/// without altering any widget state machine (`BrandStrategy::CustomStyle`).
+/// Third-party preset demonstrating full [`Theme`] composition without altering any widget
+/// state machine.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CyberpunkWorkbenchStyle;
 
@@ -506,160 +510,21 @@ impl CyberpunkWorkbenchStyle {
     const INK_MUTED: [u8; 4] = [138, 170, 200, 255];
     const BORDER: [u8; 4] = [0, 220, 240, 255];
     const DANGER: [u8; 4] = [255, 48, 96, 255];
-}
 
-/// Control delegate that paints sharp chamfered neon controls for [`CyberpunkWorkbenchStyle`].
-#[derive(Copy, Clone, Debug, Default)]
-pub struct CyberpunkControlDelegate;
-
-impl PartStyleDelegate for CyberpunkControlDelegate {}
-
-impl ControlStyleDelegate for CyberpunkControlDelegate {
-    fn paint_control(
-        &self,
-        kind: ControlKind,
-        state: ControlVisualState,
-        tokens: &ResolvedTokenSet,
-        rect: Rect,
-    ) -> Vec<SceneItem> {
-        let mut items = Vec::new();
-        let border_color = if state.focused {
-            CyberpunkWorkbenchStyle::NEON_YELLOW
-        } else {
-            CyberpunkWorkbenchStyle::NEON_CYAN
-        };
-        let fill = match kind {
-            ControlKind::Button(TriggerIntent::Destructive) => CyberpunkWorkbenchStyle::DANGER,
-            ControlKind::Button(TriggerIntent::Primary) => CyberpunkWorkbenchStyle::NEON_MAGENTA,
-            ControlKind::Button(_) => CyberpunkWorkbenchStyle::ELEVATED_DARK,
-            ControlKind::Switch { checked: true } => CyberpunkWorkbenchStyle::NEON_MAGENTA,
-            ControlKind::Switch { checked: false } => CyberpunkWorkbenchStyle::SURFACE_DARK,
-            ControlKind::Checkbox { checked: true, .. } | ControlKind::Radio { selected: true } => {
-                CyberpunkWorkbenchStyle::NEON_CYAN
-            }
-            ControlKind::Slider { .. } => CyberpunkWorkbenchStyle::SURFACE_DARK,
-            _ => tokens.get(ColorRole::Surface),
-        };
-        items.push(SceneItem::RoundedRect {
-            rect,
-            radii: [0.0; 4],
-            fill: Paint::Solid(fill),
-            border: Some(Stroke {
-                width: 2.0,
-                color: border_color,
-            }),
-            clip: None,
-        });
-        match kind {
-            ControlKind::Switch { checked } => {
-                let thumb_w = (rect.height - 6.0).max(8.0);
-                let x = if checked {
-                    rect.x + rect.width - thumb_w - 3.0
-                } else {
-                    rect.x + 3.0
-                };
-                items.push(SceneItem::Rect {
-                    rect: Rect {
-                        x,
-                        y: rect.y + 3.0,
-                        width: thumb_w,
-                        height: (rect.height - 6.0).max(8.0),
-                    },
-                    rgba: CyberpunkWorkbenchStyle::NEON_YELLOW,
-                    clip: None,
-                });
-            }
-            ControlKind::Slider { ratio } => {
-                let t = ratio.clamp(0.0, 1.0);
-                let track_h = 6.0;
-                let y = rect.y + (rect.height - track_h) * 0.5;
-                items.push(SceneItem::Rect {
-                    rect: Rect {
-                        x: rect.x + 2.0,
-                        y,
-                        width: (rect.width - 4.0) * t,
-                        height: track_h,
-                    },
-                    rgba: CyberpunkWorkbenchStyle::NEON_MAGENTA,
-                    clip: None,
-                });
-                let thumb_x = rect.x + (rect.width - 12.0) * t;
-                items.push(SceneItem::Rect {
-                    rect: Rect {
-                        x: thumb_x,
-                        y: rect.y + 2.0,
-                        width: 12.0,
-                        height: (rect.height - 4.0).max(8.0),
-                    },
-                    rgba: CyberpunkWorkbenchStyle::NEON_YELLOW,
-                    clip: None,
-                });
-            }
-            _ => {}
-        }
-        items
+    /// Build the standalone chamfered neon Cyberpunk [`Theme`].
+    #[must_use]
+    pub fn to_theme() -> Theme {
+        Self::apply_to(Theme::for_platform(
+            Platform::Web,
+            ColorScheme::Dark,
+            ContrastMode::Standard,
+        ))
     }
 
-    fn suggested_size(&self, kind: ControlKind) -> (f32, f32) {
-        match kind {
-            ControlKind::Button(_) => (116.0, 38.0),
-            ControlKind::Switch { .. } => (52.0, 26.0),
-            ControlKind::Slider { .. } => (180.0, 26.0),
-            _ => (24.0, 24.0),
-        }
-    }
-
-    fn focus_ring_spec(&self, _tokens: &ResolvedTokenSet) -> FocusRingSpec {
-        FocusRingSpec {
-            kind: FocusKind::DoubleRing,
-            width: 3.0,
-            offset: 2.0,
-            color: CyberpunkWorkbenchStyle::NEON_YELLOW,
-        }
-    }
-
-    fn corner_radius(&self, _kind: ControlKind) -> f32 {
-        0.0
-    }
-}
-
-static CYBER_DELEGATE: CyberpunkControlDelegate = CyberpunkControlDelegate;
-
-impl DesignLanguagePack for CyberpunkWorkbenchStyle {
-    fn id(&self) -> String {
-        String::from("dlp-cyberpunk-custom")
-    }
-
-    fn resolve_tokens(&self, env: &AdaptiveEnvironment) -> ResolvedTokenSet {
-        tokens_to_resolved(&self.tokens_for(env.color_scheme))
-    }
-
-    fn resolve_material(&self, role: SurfaceRole, _env: &AdaptiveEnvironment) -> ResolvedMaterial {
-        let color = match role {
-            SurfaceRole::Canvas => Self::BG_DARK,
-            SurfaceRole::Chrome | SurfaceRole::Elevated => Self::ELEVATED_DARK,
-            SurfaceRole::Transient | SurfaceRole::Scrim => Self::SURFACE_DARK,
-        };
-        ResolvedMaterial {
-            color,
-            border: Some(Self::NEON_CYAN),
-        }
-    }
-
-    fn motion_table(&self, _env: &AdaptiveEnvironment) -> MotionPhysicsTable {
-        MotionPhysicsTable::web()
-    }
-
-    fn idioms(&self) -> PlatformIdioms {
-        PlatformIdioms::default()
-    }
-}
-
-impl StylePackage for CyberpunkWorkbenchStyle {
-    fn tokens_for(&self, scheme: ColorScheme) -> Tokens {
-        let _ = scheme;
-        let base = forma_design::dlp::DefaultPack.tokens();
-        Tokens {
+    /// Compose chamfered neon Cyberpunk tokens and part overrides onto `base`.
+    #[must_use]
+    pub fn apply_to(base: Theme) -> Theme {
+        let tokens = Tokens {
             colors: Colors {
                 background: Self::BG_DARK,
                 surface: Self::SURFACE_DARK,
@@ -674,12 +539,70 @@ impl StylePackage for CyberpunkWorkbenchStyle {
             },
             corner_radius: 0,
             border_width: 2,
-            ..base
-        }
-    }
-
-    fn extended_colors(&self, _scheme: ColorScheme) -> ExtendedColors {
-        ExtendedColors {
+            focus_ring_width: 3,
+            ..base.tokens
+        };
+        let mut theme = base
+            .with_id("dlp-cyberpunk-custom")
+            .with_radii(CornerRadii {
+                sm: 0.0,
+                md: 0.0,
+                lg: 0.0,
+                pill: 0.0,
+            })
+            .with_focus(FocusStyle {
+                kind: FocusKind::DoubleRing,
+                width: 3,
+                offset: 2,
+                color: Self::NEON_YELLOW,
+            })
+            .with_anatomy(Anatomy {
+                button_order: ButtonOrder::PrimaryTrailing,
+                primary_modifier: PrimaryModifier::Ctrl,
+                scroll_physics: ScrollPhysics::Clamp,
+            })
+            .with_part_style(
+                PartId::Root,
+                PartStyle {
+                    fill: Some(ColorRole::Surface),
+                    border_role: Some(ColorRole::Border),
+                    border_width: Some(2.0),
+                    radius: Some(0.0),
+                    ..PartStyle::default()
+                },
+            )
+            .with_part_style(
+                PartId::Trigger,
+                PartStyle {
+                    fill: Some(ColorRole::Accent),
+                    foreground: Some(ColorRole::OnAccent),
+                    border_role: Some(ColorRole::FocusRing),
+                    border_width: Some(2.0),
+                    radius: Some(0.0),
+                    ..PartStyle::default()
+                },
+            )
+            .with_part_style(
+                PartId::Track,
+                PartStyle {
+                    fill: Some(ColorRole::Surface),
+                    border_role: Some(ColorRole::Border),
+                    border_width: Some(2.0),
+                    radius: Some(0.0),
+                    ..PartStyle::default()
+                },
+            )
+            .with_part_style(
+                PartId::Thumb,
+                PartStyle {
+                    fill: Some(ColorRole::FocusRing),
+                    radius: Some(0.0),
+                    ..PartStyle::default()
+                },
+            );
+        theme.tokens = tokens;
+        theme.surface_border_width = 2.0;
+        theme.extended_colors = ExtendedColors {
             surface_container: Self::ELEVATED_DARK,
             outline: Self::NEON_CYAN,
             warning: Self::NEON_YELLOW,
@@ -687,65 +610,9 @@ impl StylePackage for CyberpunkWorkbenchStyle {
             info: Self::NEON_CYAN,
             scrim: [6, 8, 18, 210],
             shadow: [255, 0, 170, 96],
-        }
-    }
-
-    fn radii(&self) -> CornerRadii {
-        CornerRadii {
-            sm: 0.0,
-            md: 0.0,
-            lg: 0.0,
-            pill: 0.0,
-        }
-    }
-
-    fn shadows(&self) -> ShadowScale {
-        ShadowScale::standard([255, 0, 170, 96])
-    }
-
-    fn focus_style(&self) -> FocusStyle {
-        FocusStyle {
-            kind: FocusKind::DoubleRing,
-            width: 3,
-            offset: 2,
-            color: Self::NEON_YELLOW,
-        }
-    }
-
-    fn anatomy(&self) -> Anatomy {
-        Anatomy {
-            button_order: ButtonOrder::PrimaryTrailing,
-            primary_modifier: PrimaryModifier::Ctrl,
-            scroll_physics: ScrollPhysics::Clamp,
-        }
-    }
-
-    fn directive(
-        &self,
-        kind: PrimitiveKind,
-        state: VisualState,
-        intent: Option<TriggerIntent>,
-    ) -> SlotDirective {
-        let _ = (kind, state, intent);
-        SlotDirective {
-            fill: Self::SURFACE_DARK,
-            foreground: Self::INK_LIGHT,
-            border: Self::NEON_CYAN,
-            radius: 0,
-            padding: 10,
-            focus_ring: true,
-        }
-    }
-
-    fn material(&self, _role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
-        MaterialSpec {
-            tier,
-            color: Self::SURFACE_DARK,
-        }
-    }
-
-    fn delegate(&self) -> &dyn PartStyleDelegate {
-        &CYBER_DELEGATE
+        };
+        theme.shadows = ShadowScale::standard([255, 0, 170, 96]);
+        theme
     }
 }
 
@@ -757,13 +624,8 @@ pub trait WorkbenchAddon {
     /// Render FormaUI controls for the inspector Addons tab.
     fn controls(&self) -> View;
 
-    /// Apply this addon's state onto the preview environment, brand, and overlay flags.
-    fn apply(
-        &self,
-        env: &mut AdaptiveEnvironment,
-        brand: &mut BrandStrategy,
-        overlay: &mut InspectorFlags,
-    );
+    /// Apply this addon's state onto the preview environment, theme, and overlay flags.
+    fn apply(&self, env: &mut AdaptiveEnvironment, theme: &mut Theme, overlay: &mut InspectorFlags);
 }
 
 /// 1. Platform DLP selector across all 8 official OS packs.
@@ -790,11 +652,11 @@ impl WorkbenchAddon for PlatformDlpAddon {
 
     fn apply(
         &self,
-        _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        env: &mut AdaptiveEnvironment,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
-        // Platform DLP ID is read directly via `platform.profile().dlp_id`.
+        env.platform = String::from(platform_slug(self.platform));
     }
 }
 
@@ -820,7 +682,7 @@ impl WorkbenchAddon for ThemeModeAddon {
     fn apply(
         &self,
         env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         match self.mode {
@@ -837,10 +699,12 @@ impl WorkbenchAddon for ThemeModeAddon {
                 env.contrast_mode = ContrastMode::High;
             }
         }
+        let platform = parse_platform(&env.platform).unwrap_or_else(default_host_platform);
+        *theme = Theme::for_environment(platform, env);
     }
 }
 
-/// 3. Brand strategy selector (`NativeFirst` / `BrandAdaptive` / `CustomStyle`).
+/// 3. Brand strategy selector (`NativeFirst` / `BrandAdaptive` / `DtcgJson` / `CustomStyle`).
 #[derive(Copy, Clone, Debug)]
 pub struct BrandStrategyAddon {
     /// Active brand strategy mode.
@@ -862,10 +726,10 @@ impl WorkbenchAddon for BrandStrategyAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        brand: &mut BrandStrategy,
+        theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
-        *brand = self.mode.to_strategy();
+        *theme = self.mode.apply_to_theme(theme.clone());
     }
 }
 
@@ -890,7 +754,7 @@ impl WorkbenchAddon for DeviceFrameAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         // Dimensions applied by `PreviewViewport`.
@@ -921,7 +785,7 @@ impl WorkbenchAddon for TextScaleAddon {
     fn apply(
         &self,
         env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         env.text_scale = self.scale.clamp(0.8, 3.0);
@@ -953,7 +817,7 @@ impl WorkbenchAddon for LocaleAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         // Explicitly does NOT modify platform DLP (`SPEC-04-R3.3`).
@@ -983,7 +847,7 @@ impl WorkbenchAddon for InspectorOverlayAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         overlay: &mut InspectorFlags,
     ) {
         *overlay = self.flags;
@@ -1020,7 +884,7 @@ impl WorkbenchAddon for ZoomPanAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         // Transform applied by the preview stage compositor.
@@ -1051,7 +915,7 @@ impl WorkbenchAddon for AlignmentAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         _overlay: &mut InspectorFlags,
     ) {
         // Alignment is applied by the stage compositor.
@@ -1082,7 +946,7 @@ impl WorkbenchAddon for LayoutGuidesAddon {
     fn apply(
         &self,
         _env: &mut AdaptiveEnvironment,
-        _brand: &mut BrandStrategy,
+        _theme: &mut Theme,
         overlay: &mut InspectorFlags,
     ) {
         overlay.grid = self.grid;
@@ -1149,11 +1013,11 @@ pub const fn default_host_platform() -> Platform {
 }
 
 impl AddonState {
-    /// Apply all 10 addons to produce the effective environment, brand strategy, and overlays.
+    /// Apply all 10 addons to produce the effective environment, composed theme, and overlays.
     #[must_use]
-    pub fn apply_all(&self) -> (AdaptiveEnvironment, BrandStrategy, InspectorFlags) {
+    pub fn apply_all(&self) -> (AdaptiveEnvironment, Theme, InspectorFlags) {
         let mut env = AdaptiveEnvironment::default();
-        let mut brand = BrandStrategy::NativeFirst;
+        let mut theme = Theme::for_platform(self.platform, env.color_scheme, env.contrast_mode);
         let mut overlay = InspectorFlags::default();
         let addons: [&dyn WorkbenchAddon; 10] = [
             &PlatformDlpAddon {
@@ -1187,9 +1051,9 @@ impl AddonState {
             },
         ];
         for addon in addons {
-            addon.apply(&mut env, &mut brand, &mut overlay);
+            addon.apply(&mut env, &mut theme, &mut overlay);
         }
-        (env, brand, overlay)
+        (env, theme, overlay)
     }
 
     /// Return the active canonical DLP pack ID matching `self.platform`.

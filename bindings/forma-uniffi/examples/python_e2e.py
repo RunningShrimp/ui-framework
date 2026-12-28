@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -12,6 +13,90 @@ PY_OUT = ROOT / "bindings" / "forma-uniffi" / "generated" / "python"
 sys.path.insert(0, str(PY_OUT))
 
 import forma_uniffi as fu  # noqa: E402
+
+
+def _enc_str(buf: bytearray, text: str) -> None:
+    raw = text.encode("utf-8")
+    buf += struct.pack("<I", len(raw)) + raw
+
+
+def _enc_opt_str(buf: bytearray, text: str | None) -> None:
+    if text is None:
+        buf.append(0)
+    else:
+        buf.append(1)
+        _enc_str(buf, text)
+
+
+def _encode_sample_fuic(bg: fu.FfiColor, accent: fu.FfiColor, fg: fu.FfiColor) -> bytes:
+    """Encode a minimal FUIC v2 batch: View(400x300) -> Button('Run Agent', cmd=42)."""
+    cmds: list[bytes] = []
+
+    # 1. CreateNode(id=1, View, key="py-root")
+    c = bytearray([0x01]) + bytearray(struct.pack("<IB", 1, 0))
+    _enc_opt_str(c, "py-root")
+    cmds.append(bytes(c))
+
+    # 2. SetModifiers(id=1, Replace, [Width(400), Height(300), Padding(16), Direction(Col), Bg, AxRole(Generic)])
+    c = bytearray([0x02]) + bytearray(struct.pack("<IBI", 1, 0, 6))
+    c += struct.pack("<BBf", 0x01, 0, 400.0)
+    c += struct.pack("<BBf", 0x02, 0, 300.0)
+    c += struct.pack("<Bffff", 0x06, 16.0, 16.0, 16.0, 16.0)
+    c += struct.pack("<BB", 0x09, 1)
+    c += struct.pack("<BBBBBB", 0x10, 0, bg.r, bg.g, bg.b, bg.a)
+    c += struct.pack("<BB", 0x50, 0)
+    cmds.append(bytes(c))
+
+    # 3. CreateNode(id=2, Button, key="py-btn")
+    c = bytearray([0x01]) + bytearray(struct.pack("<IB", 2, 2))
+    _enc_opt_str(c, "py-btn")
+    cmds.append(bytes(c))
+
+    # 4. SetModifiers(id=2, Replace, [Width(180), Height(48), Bg, Fg, AxRole(Button), AxName])
+    c = bytearray([0x02]) + bytearray(struct.pack("<IBI", 2, 0, 6))
+    c += struct.pack("<BBf", 0x01, 0, 180.0)
+    c += struct.pack("<BBf", 0x02, 0, 48.0)
+    c += struct.pack("<BBBBBB", 0x10, 0, accent.r, accent.g, accent.b, accent.a)
+    c += struct.pack("<BBBBBB", 0x11, 0, fg.r, fg.g, fg.b, fg.a)
+    c += struct.pack("<BB", 0x50, 1)
+    c.append(0x51)
+    _enc_str(c, "Run Agent")
+    cmds.append(bytes(c))
+
+    # 5. SetText(id=2, "Run Agent", Body=3, multiline=False)
+    c = bytearray([0x03]) + bytearray(struct.pack("<I", 2))
+    _enc_str(c, "Run Agent")
+    c += struct.pack("<HB", 3, 0)
+    cmds.append(bytes(c))
+
+    # 6. BindCommand(id=2, cmd=42, Click=0)
+    cmds.append(struct.pack("<BIQB", 0x09, 2, 42, 0))
+
+    # 7. InsertChild(parent=1, child=2, index=None)
+    cmds.append(struct.pack("<BIIB", 0x04, 1, 2, 0))
+
+    # 8. Commit(root=1)
+    cmds.append(struct.pack("<BI", 0x0A, 1))
+
+    header = b"FUIC" + struct.pack("<BBI", 2, 0, len(cmds))
+    return header + b"".join(cmds)
+
+
+def _decode_command_events(data: bytes) -> list[int]:
+    assert data[:4] == b"FUEV", f"invalid FUEV header: {data[:4]!r}"
+    version, _flags, count = struct.unpack("<BBI", data[4:10])
+    assert version == 2
+    offset = 10
+    cmds: list[int] = []
+    for _ in range(count):
+        tag = data[offset]
+        offset += 1
+        if tag == 0x01:
+            cmds.append(struct.unpack("<Q", data[offset : offset + 8])[0])
+            offset += 8
+        else:
+            break
+    return cmds
 
 
 class PythonTextMeasurer(fu.ForeignTextMeasurer):
@@ -90,7 +175,7 @@ def main() -> None:
     assert abs(leaf_layout.world_rect.y - 12.0) < 0.01
     assert leaf_layout.rect.height > 20.0
 
-    # Session runtime: DTCG theme + mount + click + fired_actions + PNG + AX JSON
+    # Session runtime: DTCG theme + apply_fuic + pointer click + drain_events + typed key + PNG + AX JSON
     session = fu.FormaSession(400, 300, fu.FfiPlatform.LINUX_GNOME)
     dtcg = json.dumps(
         {
@@ -115,52 +200,21 @@ def main() -> None:
     tokens = session.resolve_tokens()
     assert (tokens.accent.r, tokens.accent.g, tokens.accent.b) == (0x10, 0xB9, 0x81)
 
-    view = fu.FfiViewNode(
-        kind=fu.FfiViewNodeKind.VIEW,
-        key="py-root",
-        text=None,
-        role="generic",
-        accessible_name="",
-        action_name=None,
-        style=default_style(
-            width=400.0,
-            height=300.0,
-            padding=fu.FfiEdgeInsets(top=16.0, right=16.0, bottom=16.0, left=16.0),
-            gap=10.0,
-        ),
-        background=tokens.background,
-        foreground=None,
-        disabled=False,
-        checked=False,
-        selected=False,
-        children=[
-            fu.FfiViewNode(
-                kind=fu.FfiViewNodeKind.BUTTON,
-                key="py-btn",
-                text="Run Agent",
-                role="button",
-                accessible_name="Run Agent",
-                action_name="run_agent",
-                style=default_style(),
-                background=tokens.accent,
-                foreground=tokens.on_accent,
-                disabled=False,
-                checked=False,
-                selected=False,
-                children=[],
-            )
-        ],
-    )
-    session.mount_view_tree(view)
+    fuic = _encode_sample_fuic(tokens.background, tokens.accent, tokens.on_accent)
+    session.apply_fuic(fuic)
     r0 = session.tick()
     assert r0.frame_index == 0 and r0.layout_passes >= 1
 
-    center = session.action_center("run_agent")
-    assert center is not None, "expected run_agent center"
-    session.dispatch_pointer(fu.FfiPointerPhase.DOWN, center.x, center.y)
-    session.dispatch_pointer(fu.FfiPointerPhase.UP, center.x, center.y)
-    r1 = session.tick()
-    assert r1.fired_actions == ["run_agent"], f"unexpected actions: {r1.fired_actions}"
+    session.dispatch_pointer(fu.FfiPointerPhase.DOWN, 60.0, 40.0)
+    session.dispatch_pointer(fu.FfiPointerPhase.UP, 60.0, 40.0)
+    session.dispatch_key(
+        fu.FfiKey.TAB,
+        True,
+        fu.FfiModifiers(shift=False, ctrl=False, alt=False, meta=False),
+    )
+    _ = session.tick()
+    fired_cmds = _decode_command_events(session.drain_events())
+    assert fired_cmds == [42], f"unexpected commands: {fired_cmds}"
 
     png = session.render_png()
     assert png[:8] == b"\x89PNG\r\n\x1a\n", "invalid PNG magic bytes"
@@ -171,7 +225,7 @@ def main() -> None:
     print(
         f"python_e2e OK: version={version}, contrast={ratio:.2f}, "
         f"measurer_calls={measurer.calls}, png_bytes={len(png)}, "
-        f"ax_nodes={len(ax['nodes'])}, fired={r1.fired_actions}"
+        f"ax_nodes={len(ax['nodes'])}, commands={fired_cmds}"
     )
 
 

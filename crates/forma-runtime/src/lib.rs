@@ -15,8 +15,8 @@ mod geometry;
 pub mod headless;
 pub mod host;
 mod input;
+pub mod ir;
 pub mod ir_schema;
-pub mod ir_v2;
 pub mod modifier;
 mod motion;
 pub mod native;
@@ -32,9 +32,7 @@ pub mod telemetry;
 mod text_edit;
 mod visual;
 
-pub use accesskit_decode::{
-    DecodedNodeV2, DecodedTreeUpdateV2, decode_tree_update_v3, merge_ax_update,
-};
+pub use accesskit_decode::{DecodedNode, DecodedTreeUpdate, decode_tree_update, merge_ax_update};
 pub use bridge::TextBridgeAdapter;
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
@@ -44,7 +42,9 @@ pub use engine::{
     EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
     TelemetryClock, TickReport,
 };
+pub use forma_design::{ControlSkinSpec, Theme};
 pub use forma_kernel::{RenderBackend, SpringSpec};
+pub use forma_layout::{LeafSpan, Point, Size};
 pub use headless::HeadlessShell;
 pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{
@@ -52,23 +52,23 @@ pub use input::{
     Edge, Gesture, GestureA11yFallback, GestureArena, GestureAxis, GestureBinding,
     GestureCombinator, GestureOutcome, GesturePhase, LONG_PRESS_DURATION_NS,
 };
+pub use ir::{
+    DragCommand, ModifierMode, OverlayCommand, UiCommand, UiCommandExecutor, UiEvent, decode_batch,
+    decode_events, encode_batch, encode_events,
+};
 pub use ir_schema::{
     CommandNodeId, LAYOUT_ALIGN_DISCRIMINANTS, LAYOUT_DIRECTION_DISCRIMINANTS,
     LAYOUT_JUSTIFY_DISCRIMINANTS, LayoutAlign, LayoutDirection, LayoutJustify, decode_layout_align,
     decode_layout_direction, decode_layout_justify, encode_layout_align, encode_layout_direction,
     encode_layout_justify,
 };
-pub use ir_v2::{
-    DragCommand, ModifierMode, OverlayCommand, UiCommandExecutorV2, UiCommandV2, UiEventV2,
-    decode_batch_v2, decode_events_v2, encode_batch_v2, encode_events_v2,
-};
 pub use modifier::{
-    BorderSpec, CallbackEvent, CallbackId, ColorSpecV2, EnvOverride, FoldedNode, Insets, Modifier,
-    ModifierOp, PaintLayer, RadiusSpec, SizeSpec, ViewModifier, fold_modifiers,
+    BorderSpec, CallbackEvent, CallbackId, ColorSpec, EnvOverride, FoldedNode, Insets, Modifier,
+    ModifierOp, PaintLayer, RadiusSpec, SizeSpec, fold_modifiers,
 };
 pub use motion::{
-    DEFAULT_PHYSICS, MotionProperty, ScrollInertia, SpringSolver, SpringState, SpringTier,
-    TransitionRuntime, TransitionSpec,
+    DEFAULT_PHYSICS, ScrollInertia, SpringSolver, SpringState, SpringTier, TransitionRuntime,
+    TransitionSpec,
 };
 pub use paint::{CustomPaint, CustomPaintFn};
 pub use platform::{
