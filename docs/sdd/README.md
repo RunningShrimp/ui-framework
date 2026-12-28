@@ -40,6 +40,18 @@
 | Wave 11D | [SPEC-V2-02](./v2/SPEC-V2-02-MODIFIER-PIPELINE-AND-VIEW-DSL-V2.md)、[SPEC-V2-04](./v2/SPEC-V2-04-FORMS-MOTION-AND-ESCAPE-HATCHES.md)、[SPEC-V2-05](./v2/SPEC-V2-05-CLI-RECIPES-WORKBENCH-AND-LIVE-AX.md) | `forma codegen-ir [--check]`、`Forma-TS` 原生 `FUIC` v2 + `SignalSnapshot` 热重载、无 `rquickjs` 的 `wasm32` 宿主、UniFFI `sync_tree`、删除旧 `ir.rs` v1 | ✅ Completed (`9acf57f`) |
 | Wave 11E | [SPEC-V2-05](./v2/SPEC-V2-05-CLI-RECIPES-WORKBENCH-AND-LIVE-AX.md) | `LiveAxBridge`（Unix `0600` + `resources/subscribe` + 30 Hz SSE）、`CommandRegistry` 单源 `UiActionRegistry`、零 iframe A2UI 1.0 → `UiCommandV2`（`EI-07` `implemented`）、13 命令 `forma-cli`（12 规格命令 + 保留 `attach`）、6 份 `recipes/`、Live DX Workbench（`CORE_WIDGET_META` / `EI-01..08` 叠层 / `Attach` 标签 / `--export-llms`） | ✅ Completed (`966a027` + 本次文档同步) |
 
+### SDD v3（未来 18 个月演进路线图）— Wave 12–16 规划状态
+
+总任务书见 [v3/TASK-CHARTER.md](./v3/TASK-CHARTER.md)，总览与波次拓扑见 [v3/README.md](./v3/README.md)。基线锚定 `HEAD 558a51a`，承接 [FUTURE-DIRECTION-AND-ROADMAP.md](../research/FUTURE-DIRECTION-AND-ROADMAP.md) §7 三锚战略（2026-12-27 拍板）。
+
+| 波次 | 对应规格 | 可执行计划 | 交付范围 | 状态 |
+| --- | --- | --- | --- | --- |
+| Wave 12 | [SPEC-V3-01](./v3/SPEC-V3-01-RENDER-GPU-GLYPHRUN-AND-ENGINE-MODULARIZATION.md) | [wave-12-render-gpu-glyphrun-and-engine-split.md](../superpowers/plans/2026-12-28-wave-12-render-gpu-glyphrun-and-engine-split.md) | `SceneItem::GlyphRun`、共享字体/彩色 Emoji、`glifo`/GPU `draw_glyphs`、跨端 `GpuSurfaceSource`、`PipelineCache`、Dual-Kawase、120 Hz VSync、`engine.rs` 拆 6 子模块、DPR `round_layout` | 📋 Planned |
+| Wave 13 | [SPEC-V3-02](./v3/SPEC-V3-02-DESKTOP-IME-A11Y-AND-WEB-SLIMMING.md) | [wave-13-desktop-ime-a11y-and-web-slimming.md](../superpowers/plans/2026-12-28-wave-13-desktop-ime-a11y-and-web-slimming.md) | 修饰键/右键/多指、桌面 CJK IME、剪贴板/文件框、P7 AccessKit v3 自动同步、UIA/AT-SPI2/VoiceOver 反向动作、Wayland `<40 MB` RSS、Web `matchMedia` / WebGPU / `<1.5 MB` gzip | 📋 Planned |
+| Wave 14 | [SPEC-V3-03](./v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) | [wave-14-harmonyos-next-native-and-multilang-api.md](../superpowers/plans/2026-12-28-wave-14-harmonyos-next-native-and-multilang-api.md) | `OH_ArkUI_SurfaceHolder`/`VK_OHOS_SURFACE`（含 CPU 回退）、`OH_InputMethod`、`OH_ArkUI_AccessibilityProvider`、PC `2in1`/UDMF/`onContinue`/HMAF/AGC、Python UniFFI wheel、ArkTS `ohos-rs` NAPI | 📋 Planned |
+| Wave 15 | [SPEC-V3-04](./v3/SPEC-V3-04-EMBEDDED-PHASE-E2-DRMKMS-AND-MCU-HARDWARE.md) | [wave-15-embedded-drmkms-cjk-font-and-mcu-ci.md](../superpowers/plans/2026-12-28-wave-15-embedded-drmkms-cjk-font-and-mcu-ci.md) | 真实 DRM/KMS `ioctl` + 降级、`evdev` 热插拔、离线 CJK 位图 `bake-font`、裸机双架构 CI、RPi + RP2350/ESP32-S3 `<100 ms` 硬件实证 | 📋 Planned |
+| Wave 16 | [SPEC-V3-05](./v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md) | [wave-16-flagship-apps-oss-release-and-v1.md](../superpowers/plans/2026-12-28-wave-16-flagship-apps-oss-release-and-v1.md) | `Forma-Inspect` & `Forma-HMI-Twin` 双旗舰、`INSTANCE.md`/过期治理文档清理、`llms.txt`/Skills、`LICENSE-*`、`crates.io`、`forma-test` Action、`ADR-025` `v1.0` 契约冻结 | 📋 Planned |
+
 ---
 
 ## 3. 编号与措辞规范
