@@ -5,6 +5,7 @@
 pub mod arch_lint;
 pub mod attach;
 pub mod audit;
+pub mod bake_font;
 pub mod bench;
 pub mod capture;
 pub mod codegen_ir;
@@ -107,6 +108,9 @@ enum Commands {
     /// Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)
     #[command(name = "codegen-ir")]
     CodegenIr(CodegenIrArgs),
+    /// Bake a TTF/OTF subset into a standalone no_std BakedBitmapFont Rust file
+    #[command(name = "bake-font")]
+    BakeFont(bake_font::BakeFontArgs),
 }
 
 #[derive(Args, Debug)]
@@ -451,6 +455,7 @@ fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
             Ok((format!("{}\n", outcome.text), code))
         }
         Commands::CodegenIr(args) => codegen_ir::run_codegen_ir(&args.repo, args.check),
+        Commands::BakeFont(args) => bake_font::run_bake_font(&args),
     }
 }
 
