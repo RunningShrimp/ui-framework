@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "forma-embedded-mcu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "FormaUI RP2350 / ESP32-S3 no_std StripRenderer + baked 1bpp CJK font reference demo"
+
+[lib]
+name = "hmi_cjk_16"
+path = "src/generated_font.rs"
+
+[[bin]]
+name = "forma-embedded-mcu"
+path = "src/main.rs"
+
+[dependencies]
+forma-design = { path = "../../crates/forma-design", default-features = false }
+forma-kernel = { path = "../../crates/forma-kernel", default-features = false }
+forma-layout = { path = "../../crates/forma-layout", default-features = false }
+forma-render-embedded = { path = "../../packages/forma-render-embedded" }
