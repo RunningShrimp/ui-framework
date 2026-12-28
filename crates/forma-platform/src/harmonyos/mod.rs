@@ -1,23 +1,50 @@
-//! FormaUI 鸿蒙(HarmonyOS Mobile & PC 2in1)平台后端(ADR-008 / `SPEC-04-R2`)。
+//! FormaUI 鸿蒙(HarmonyOS NEXT Mobile & PC 2in1)平台后端(ADR-008 / `SPEC-V3-03`)。
 //!
 //! 分层:
-//! - [`ffi`]:OHOS NativeWindow capi 绑定的全部 `unsafe`(ADR-008 受控破例);
+//! - [`ffi`]:OHOS `OH_ArkUI_SurfaceHolder`、`VK_OHOS_SURFACE`、`OH_InputMethod`、
+//!   `OH_ArkUI_AccessibilityProvider` 与 NativeWindow capi 绑定的全部 `unsafe`(ADR-008 受控破例);
+//! - [`stage`]:纯安全生命周期状态机、避让区与 `VulkanDirect -> NativeWindowCpu` 自动回退;
+//! - [`ime_a11y`]:`OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` 纯安全映射层;
+//! - [`desktop_2in1`]:PC `2in1` 严格 5 步沉浸式标题栏守卫与 UDMF 拖拽载荷桥;
+//! - [`continuity`]:`onContinue` `FHMC` 有界序列化编解码(上限 `128 KiB` + 路由白名单);
+//! - [`intents`]:纯 Rust HMAF `insight_intent.json` 生成器(高风险/破坏性强制 `require_hitl: true`);
 //! - [`framebuffer`]:按 stride 拷贝 RGBA8 像素与 `HarmonyFormFactor::{Mobile, Pc2In1}` 能力配置;
-//! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`present()` 真实写缓冲与 `fence_fd` 管理;
+//! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`present()` 回退提交与 `fence_fd` 管理;
 //! - [`keymap`]:OHOS KeyCode → `Option<NativeKey>` 纯映射(未知键返回 `None`)。
 //!
-//! 非 ohos 目标编译为空壳,签名与目标 OS 保持一致,未实现能力返回
-//! [`forma_kernel::FormaError::CapabilityDenied`]。
+//! 非 ohos 目标的 `HarmonyosSurface` 编译为空壳,未实现能力返回
+//! [`forma_kernel::FormaError::CapabilityDenied`];纯安全子模块在全部宿主平台编译并单测。
 
+pub mod continuity;
+pub mod desktop_2in1;
 pub mod framebuffer;
+pub mod ime_a11y;
+pub mod intents;
 pub mod keymap;
+pub mod stage;
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 mod ffi;
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 mod surface;
 
+pub use continuity::{
+    CONTINUITY_MAGIC, CONTINUITY_VERSION, ContinuityEnvelope, MAX_CONTINUITY_BYTES,
+};
+pub use desktop_2in1::{
+    HarmonyDragDropEvent, ImmersiveTitlebarChain, TitlebarStep, UdmfDropPayload,
+};
 pub use framebuffer::{HarmonyFormFactor, copy_rgba_rows_by_stride};
+pub use ime_a11y::{
+    ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
+    OhosImeBridge, OhosImeEvent, OhosSemanticAction, map_ohos_a11y_action, map_ohos_ime_event,
+    project_accesskit_to_ohos_elements,
+};
+pub use intents::{InsightIntentDescriptor, IntentRiskTier, generate_insight_intents_json};
+pub use stage::{
+    HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,
+    HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosPresentPath, TitlebarAvoidRect,
+};
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use ffi::{OHNativeWindow, window_handle_from_raw};

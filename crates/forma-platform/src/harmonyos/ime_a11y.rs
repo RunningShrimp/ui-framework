@@ -1,0 +1,548 @@
+//! HarmonyOS `OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` 纯安全映射层(`SPEC-V3-03-R2`)。
+//!
+//! 全部 `extern "C"` 与 `unsafe` 收口于 [`super::ffi`];本模块在所有宿主平台上可编译与单测。
+
+use forma_kernel::{AxStates, FormaError, Role};
+use forma_runtime::ImeEvent;
+
+/// IME 光标矩形(逻辑 dp,用于候选窗定位)。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImeCursorRect {
+    /// 左边缘 X。
+    pub x: f32,
+    /// 顶边缘 Y。
+    pub y: f32,
+    /// 光标宽。
+    pub width: f32,
+    /// 光标高。
+    pub height: f32,
+}
+
+impl ImeCursorRect {
+    /// 构造并校验非负有限光标矩形。
+    ///
+    /// # Errors
+    /// 分量非有限或宽高为负时返回 [`FormaError::InvalidOperation`]。
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Result<Self, FormaError> {
+        let rect = Self {
+            x,
+            y,
+            width,
+            height,
+        };
+        rect.validate()?;
+        Ok(rect)
+    }
+
+    /// 校验矩形分量合法性。
+    ///
+    /// # Errors
+    /// 非有限浮点或负宽高时返回 [`FormaError::InvalidOperation`]。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+        {
+            return Err(invalid_ime_a11y("ImeCursorRect 含非有限浮点值"));
+        }
+        if self.width < 0.0 || self.height < 0.0 {
+            return Err(invalid_ime_a11y("ImeCursorRect 宽高不可为负"));
+        }
+        Ok(())
+    }
+}
+
+/// 来自 `OH_InputMethod` 回调的原始输入法事件。
+#[derive(Clone, Debug, PartialEq)]
+pub enum OhosImeEvent {
+    /// 开始组合输入。
+    Begin,
+    /// 更新预编辑文本与光标字符偏移。
+    Preedit {
+        /// 预编辑 UTF-8 文本。
+        text: String,
+        /// 光标在预编辑字符串中的 UTF-8 字符索引。
+        cursor_offset: u32,
+    },
+    /// 提交最终文本。
+    Commit {
+        /// 最终提交文本。
+        text: String,
+    },
+    /// 删除光标前后字符。
+    DeleteSurrounding {
+        /// 光标前删除字符数。
+        before_len: u32,
+        /// 光标后删除字符数。
+        after_len: u32,
+    },
+    /// 取消当前组合。
+    Cancel,
+    /// 宿主请求同步光标矩形。
+    CursorRect(ImeCursorRect),
+}
+
+/// 映射后的平台无关输入法动作(对齐 `forma_runtime::ImeEvent` 与扩展编辑操作)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum OhosImeAction {
+    /// 直接复用的运行时输入法事件。
+    Ime(ImeEvent),
+    /// 删除光标前后文本。
+    DeleteSurrounding {
+        /// 光标前删除字符数。
+        before_len: u32,
+        /// 光标后删除字符数。
+        after_len: u32,
+    },
+    /// 同步输入法候选窗光标矩形。
+    UpdateCursorRect(ImeCursorRect),
+}
+
+/// 将 `OH_InputMethod` 事件映射为平台无关动作。
+///
+/// # Errors
+/// 预编辑光标越界、删除长度全零或光标矩形非法时返回 [`FormaError::InvalidOperation`]。
+pub fn map_ohos_ime_event(event: OhosImeEvent) -> Result<OhosImeAction, FormaError> {
+    match event {
+        OhosImeEvent::Begin => Ok(OhosImeAction::Ime(ImeEvent::Begin)),
+        OhosImeEvent::Preedit {
+            text,
+            cursor_offset,
+        } => {
+            let char_count = text.chars().count();
+            if usize::try_from(cursor_offset).unwrap_or(usize::MAX) > char_count {
+                return Err(invalid_ime_a11y(format!(
+                    "IME preedit cursor_offset={cursor_offset} 超过字符数 {char_count}"
+                )));
+            }
+            Ok(OhosImeAction::Ime(ImeEvent::Preedit(text)))
+        }
+        OhosImeEvent::Commit { text } => Ok(OhosImeAction::Ime(ImeEvent::Commit(text))),
+        OhosImeEvent::DeleteSurrounding {
+            before_len,
+            after_len,
+        } => {
+            if before_len == 0 && after_len == 0 {
+                return Err(invalid_ime_a11y(
+                    "IME DeleteSurrounding before_len 与 after_len 不可同时为 0",
+                ));
+            }
+            Ok(OhosImeAction::DeleteSurrounding {
+                before_len,
+                after_len,
+            })
+        }
+        OhosImeEvent::Cancel => Ok(OhosImeAction::Ime(ImeEvent::Cancel)),
+        OhosImeEvent::CursorRect(rect) => {
+            rect.validate()?;
+            Ok(OhosImeAction::UpdateCursorRect(rect))
+        }
+    }
+}
+
+/// `OH_InputMethod` 状态桥:跟踪组合态、预编辑串与光标矩形。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OhosImeBridge {
+    composing: bool,
+    preedit: String,
+    cursor_rect: Option<ImeCursorRect>,
+}
+
+impl OhosImeBridge {
+    /// 创建空闲输入法桥。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 是否处于组合输入中。
+    #[must_use]
+    pub const fn is_composing(&self) -> bool {
+        self.composing
+    }
+
+    /// 当前预编辑文本快照。
+    #[must_use]
+    pub fn preedit(&self) -> String {
+        self.preedit.clone()
+    }
+
+    /// 当前光标矩形快照。
+    #[must_use]
+    pub const fn cursor_rect(&self) -> Option<ImeCursorRect> {
+        self.cursor_rect
+    }
+
+    /// 消费一条 `OH_InputMethod` 事件并更新内部状态。
+    ///
+    /// # Errors
+    /// 透传 [`map_ohos_ime_event`] 校验错误。
+    pub fn apply_event(&mut self, event: OhosImeEvent) -> Result<OhosImeAction, FormaError> {
+        let action = map_ohos_ime_event(event)?;
+        match &action {
+            OhosImeAction::Ime(ImeEvent::Begin) => {
+                self.composing = true;
+                self.preedit.clear();
+            }
+            OhosImeAction::Ime(ImeEvent::Preedit(text)) => {
+                self.composing = true;
+                self.preedit.clone_from(text);
+            }
+            OhosImeAction::Ime(ImeEvent::Commit(_)) | OhosImeAction::Ime(ImeEvent::Cancel) => {
+                self.composing = false;
+                self.preedit.clear();
+            }
+            OhosImeAction::UpdateCursorRect(rect) => {
+                self.cursor_rect = Some(*rect);
+            }
+            OhosImeAction::DeleteSurrounding { .. } => {}
+        }
+        Ok(action)
+    }
+}
+
+/// OHOS `ArkUI_AccessibilityActionType` 稳定操作码(对应 NDK 枚举)。
+pub mod a11y_action_code {
+    /// 点击激活(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_CLICK`)。
+    pub const CLICK: u32 = 1 << 0;
+    /// 长按激活(`ARKUI_ACCESSIBILITY_NATIVE_ACTION_TYPE_LONG_CLICK`)。
+    pub const LONG_CLICK: u32 = 1 << 1;
+    /// 获取无障碍焦点。
+    pub const GAIN_FOCUS: u32 = 1 << 2;
+    /// 清除无障碍焦点。
+    pub const CLEAR_FOCUS: u32 = 1 << 3;
+    /// 向前滚动。
+    pub const SCROLL_FORWARD: u32 = 1 << 4;
+    /// 向后滚动。
+    pub const SCROLL_BACKWARD: u32 = 1 << 5;
+    /// 设置文本内容。
+    pub const SET_TEXT: u32 = 1 << 6;
+}
+
+/// 映射自 OHOS 无障碍反向操作的语义动作(对齐 `SPEC-V3-03-R2`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OhosSemanticAction {
+    /// 点击/激活。
+    Press,
+    /// 长按。
+    LongPress,
+    /// 获取焦点。
+    Focus,
+    /// 清除焦点。
+    ClearFocus,
+    /// 向前滚动。
+    ScrollForward,
+    /// 向后滚动。
+    ScrollBackward,
+    /// 设置文本。
+    SetText(String),
+}
+
+/// 供引擎消费的无障碍反向输入载荷。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OhosA11yInput {
+    /// 目标节点 ID(`index << 32 | generation`,与 AccessKit v3 线格式一致)。
+    pub node_id: u64,
+    /// 语义动作。
+    pub action: OhosSemanticAction,
+}
+
+/// 将 `OH_ArkUI_AccessibilityProvider` 反向动作码映射为 [`OhosA11yInput`]。
+///
+/// # Errors
+/// 未知动作码或 `SET_TEXT` 缺失文本参数时返回 [`FormaError::InvalidOperation`]。
+pub fn map_ohos_a11y_action(
+    element_id: u64,
+    action_code: u32,
+    text_arg: Option<String>,
+) -> Result<OhosA11yInput, FormaError> {
+    let action = match action_code {
+        a11y_action_code::CLICK => OhosSemanticAction::Press,
+        a11y_action_code::LONG_CLICK => OhosSemanticAction::LongPress,
+        a11y_action_code::GAIN_FOCUS => OhosSemanticAction::Focus,
+        a11y_action_code::CLEAR_FOCUS => OhosSemanticAction::ClearFocus,
+        a11y_action_code::SCROLL_FORWARD => OhosSemanticAction::ScrollForward,
+        a11y_action_code::SCROLL_BACKWARD => OhosSemanticAction::ScrollBackward,
+        a11y_action_code::SET_TEXT => {
+            let Some(text) = text_arg else {
+                return Err(invalid_ime_a11y("OHOS SET_TEXT 无障碍动作缺少文本参数"));
+            };
+            OhosSemanticAction::SetText(text)
+        }
+        other => {
+            return Err(invalid_ime_a11y(format!(
+                "未知的 OHOS 无障碍动作码: {other:#x}"
+            )));
+        }
+    };
+    Ok(OhosA11yInput {
+        node_id: element_id,
+        action,
+    })
+}
+
+/// 投射给 `ArkUI_AccessibilityElementInfo` 的无障碍节点快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct OhosA11yElement {
+    /// 与 AccessKit v3 一致的打包节点 ID(`index << 32 | generation`)。
+    pub element_id: u64,
+    /// `forma_kernel::Role as u8` 原始角色值。
+    pub role: u8,
+    /// ArkUI 组件类型字符串(例如 `"Button"` / `"TextInput"`)。
+    pub component_type: String,
+    /// 节点无障碍文本名称。
+    pub text: String,
+    /// 是否聚焦。
+    pub focused: bool,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 是否选中/勾选。
+    pub checked: bool,
+    /// 是否展开。
+    pub expanded: bool,
+    /// 是否处于选择态。
+    pub selected: bool,
+    /// 逻辑矩形 `[x, y, width, height]`。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// 解码 AccessKit v3 增量线格式字节并投射为 [`OhosA11yElement`] 列表。
+///
+/// # Errors
+/// 载荷版本不符、截断、非法 UTF-8 或尾部有残留字节时返回 [`FormaError::InvalidOperation`]。
+pub fn project_accesskit_to_ohos_elements(
+    bytes: &[u8],
+) -> Result<Vec<OhosA11yElement>, FormaError> {
+    let Some(decoded) = crate::common::accesskit_decode::decode_tree_update(bytes) else {
+        return Err(invalid_ime_a11y("AccessKit v3 语义更新载荷非法"));
+    };
+    Ok(decoded
+        .changed
+        .iter()
+        .map(|node| element_from_wire(node.id, node.role, &node.name, node.states, node.rect))
+        .collect())
+}
+
+/// 维护鸿蒙无障碍元素镜像表并支持 AccessKit v3 增量合并。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OhosAccessibilityBridge {
+    elements: Vec<OhosA11yElement>,
+    focus: Option<u64>,
+}
+
+impl OhosAccessibilityBridge {
+    /// 创建空无障碍桥。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 合并一段 AccessKit v3 增量线格式载荷并返回当前活跃元素数。
+    ///
+    /// # Errors
+    /// 载荷非法时整体拒绝并返回 [`FormaError::InvalidOperation`],不污染既有表。
+    pub fn apply_v3_update(&mut self, bytes: &[u8]) -> Result<usize, FormaError> {
+        let Some(decoded) = crate::common::accesskit_decode::decode_tree_update(bytes) else {
+            return Err(invalid_ime_a11y("AccessKit v3 语义更新载荷非法"));
+        };
+        crate::common::accesskit_decode::merge_ax_update(
+            &mut self.elements,
+            &mut self.focus,
+            &decoded,
+            |node| element_from_wire(node.id, node.role, &node.name, node.states, node.rect),
+            |el| el.element_id,
+        );
+        Ok(self.elements.len())
+    }
+
+    /// 返回当前全部元素快照。
+    #[must_use]
+    pub fn elements(&self) -> Vec<OhosA11yElement> {
+        self.elements.clone()
+    }
+
+    /// 返回当前无障碍焦点元素 ID。
+    #[must_use]
+    pub const fn focus(&self) -> Option<u64> {
+        self.focus
+    }
+}
+
+fn element_from_wire(
+    id: u64,
+    role: u8,
+    name: &str,
+    states: u16,
+    rect: Option<[f32; 4]>,
+) -> OhosA11yElement {
+    OhosA11yElement {
+        element_id: id,
+        role,
+        component_type: arkui_component_type(role).to_owned(),
+        text: name.to_owned(),
+        focused: (states & AxStates::FOCUSED.bits()) != 0,
+        enabled: (states & AxStates::DISABLED.bits()) == 0,
+        checked: (states & AxStates::CHECKED.bits()) != 0,
+        expanded: (states & AxStates::EXPANDED.bits()) != 0,
+        selected: (states & AxStates::SELECTED.bits()) != 0,
+        rect,
+    }
+}
+
+const fn arkui_component_type(role_byte: u8) -> &'static str {
+    if role_byte == Role::Button as u8 {
+        "Button"
+    } else if role_byte == Role::TextInput as u8 {
+        "TextInput"
+    } else if role_byte == Role::Switch as u8 {
+        "Toggle"
+    } else if role_byte == Role::Checkbox as u8 {
+        "Checkbox"
+    } else if role_byte == Role::Radio as u8 {
+        "Radio"
+    } else if role_byte == Role::Link as u8 {
+        "Hyperlink"
+    } else if role_byte == Role::Slider as u8 {
+        "Slider"
+    } else if role_byte == Role::Tab as u8 || role_byte == Role::TabList as u8 {
+        "Tabs"
+    } else if role_byte == Role::Dialog as u8 {
+        "Dialog"
+    } else if role_byte == Role::Image as u8 {
+        "Image"
+    } else if role_byte == Role::Text as u8 || role_byte == Role::Heading as u8 {
+        "Text"
+    } else if role_byte == Role::List as u8 {
+        "List"
+    } else if role_byte == Role::ListItem as u8 {
+        "ListItem"
+    } else if role_byte == Role::ProgressBar as u8 {
+        "Progress"
+    } else if role_byte == Role::Menu as u8 || role_byte == Role::MenuItem as u8 {
+        "Menu"
+    } else {
+        "Column"
+    }
+}
+
+fn invalid_ime_a11y(reason: impl Into<String>) -> FormaError {
+    FormaError::InvalidOperation {
+        reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use forma_kernel::{AccessibilityTree, NodeId, Rect, Role};
+    use forma_runtime::encode_tree_update;
+
+    use super::*;
+
+    #[test]
+    fn ohos_ime_and_a11y_abi_stubs_map_roundtrip() {
+        let mut ime = OhosImeBridge::new();
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::Begin).unwrap(),
+            OhosImeAction::Ime(ImeEvent::Begin)
+        );
+        assert!(ime.is_composing());
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::Preedit {
+                text: "你好".to_owned(),
+                cursor_offset: 2,
+            })
+            .unwrap(),
+            OhosImeAction::Ime(ImeEvent::Preedit("你好".to_owned()))
+        );
+        assert_eq!(ime.preedit(), "你好");
+        assert!(
+            ime.apply_event(OhosImeEvent::Preedit {
+                text: "你好".to_owned(),
+                cursor_offset: 3,
+            })
+            .is_err()
+        );
+        let cursor = ImeCursorRect::new(12.0, 48.0, 2.0, 20.0).unwrap();
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::CursorRect(cursor)).unwrap(),
+            OhosImeAction::UpdateCursorRect(cursor)
+        );
+        assert_eq!(ime.cursor_rect(), Some(cursor));
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::Commit {
+                text: "你好世界".to_owned()
+            })
+            .unwrap(),
+            OhosImeAction::Ime(ImeEvent::Commit("你好世界".to_owned()))
+        );
+        assert!(!ime.is_composing());
+        assert_eq!(ime.preedit(), "");
+        assert_eq!(
+            ime.apply_event(OhosImeEvent::DeleteSurrounding {
+                before_len: 1,
+                after_len: 0,
+            })
+            .unwrap(),
+            OhosImeAction::DeleteSurrounding {
+                before_len: 1,
+                after_len: 0,
+            }
+        );
+        assert!(
+            ime.apply_event(OhosImeEvent::DeleteSurrounding {
+                before_len: 0,
+                after_len: 0,
+            })
+            .is_err()
+        );
+
+        let mut tree = AccessibilityTree::default();
+        let node = NodeId {
+            index: 7,
+            generation: 2,
+        };
+        tree.register(node, Role::Button, "确认").unwrap();
+        tree.update_rect(
+            node,
+            Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 120.0,
+                height: 44.0,
+            },
+        )
+        .unwrap();
+        let update = tree.take_tree_update().unwrap();
+        let bytes = encode_tree_update(&update, &tree);
+
+        let mut ax_bridge = OhosAccessibilityBridge::new();
+        assert_eq!(ax_bridge.apply_v3_update(&bytes).unwrap(), 1);
+        let elements = ax_bridge.elements();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].component_type, "Button");
+        assert_eq!(elements[0].text, "确认");
+        assert_eq!(elements[0].rect, Some([10.0, 20.0, 120.0, 44.0]));
+        assert!(elements[0].enabled);
+
+        let projected = project_accesskit_to_ohos_elements(&bytes).unwrap();
+        assert_eq!(projected, elements);
+
+        let mapped =
+            map_ohos_a11y_action(elements[0].element_id, a11y_action_code::CLICK, None).unwrap();
+        assert_eq!(
+            mapped,
+            OhosA11yInput {
+                node_id: elements[0].element_id,
+                action: OhosSemanticAction::Press,
+            }
+        );
+        assert!(
+            map_ohos_a11y_action(elements[0].element_id, a11y_action_code::SET_TEXT, None).is_err()
+        );
+        assert!(map_ohos_a11y_action(elements[0].element_id, 0xFFFF, None).is_err());
+        assert!(ax_bridge.apply_v3_update(&[0xFF]).is_err());
+    }
+}

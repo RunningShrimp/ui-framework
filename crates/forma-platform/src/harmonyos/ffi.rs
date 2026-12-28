@@ -1,11 +1,13 @@
-//! OHOS NativeWindow capi 绑定(全部 `unsafe` 集中于此;ADR-008/018 受控破例)。
+//! OHOS 原生 CAPI 绑定(全部 `unsafe` 集中于此;ADR-008/018 受控破例)。
 //!
-//! 补齐 `OH_NativeWindow_GetBufferHandleFromNative` + POSIX `mmap`/`munmap`/`close`
-//! 以支持真实像素写入与 `fence_fd` 安全释放(零新增外部依赖)。
+//! 涵盖:
+//! - `OH_ArkUI_SurfaceHolder` 表面生命周期回调与 `VK_OHOS_SURFACE` 探测回退(`SPEC-V3-03-R1`);
+//! - `OH_NativeWindow` + POSIX `mmap`/`munmap`/`poll`/`close` CPU 回退提交;
+//! - `OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` CAPI 桥接(`SPEC-V3-03-R2`)。
 #![allow(unsafe_code)]
 #![allow(dead_code)]
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,9 @@ use forma_kernel::{FormaError, PixelBuffer};
 use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
+use crate::harmonyos::ime_a11y::{
+    ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action,
+};
 
 /// OHOS 原生窗口句柄(不透明)。
 pub type OHNativeWindow = c_void;
@@ -219,7 +224,8 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    /// 查询 XComponent 当前尺寸。
+    /// 查询 XComponent 当前尺寸(已弃用;默认入口改用 `OH_ArkUI_SurfaceHolder`)。
+    #[deprecated(note = "use OH_ArkUI_SurfaceHolder APIs (SPEC-V3-03)")]
     pub fn OH_NativeXComponent_GetXComponentSize(
         component: *mut OHXComponent,
         window: *mut OHNativeWindow,
@@ -245,6 +251,279 @@ unsafe extern "C" {
 
     /// POSIX `poll`(等待同步栅栏 `fence_fd` 就绪)。
     pub fn poll(fds: *mut PollFd, nfds: usize, timeout: c_int) -> c_int;
+}
+
+// ---------------------------------------------------------------------------
+// OH_ArkUI_SurfaceHolder & VK_OHOS_SURFACE (SPEC-V3-03-R1)
+// ---------------------------------------------------------------------------
+
+/// `OH_ArkUI_SurfaceHolder` 不透明句柄。
+pub type ArkUISurfaceHolder = c_void;
+/// `OH_ArkUI_SurfaceCallback` 不透明句柄。
+pub type ArkUISurfaceCallback = c_void;
+/// `ArkUI_NodeHandle` 不透明句柄。
+pub type ArkUINodeHandle = c_void;
+/// `VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS` 常量。
+pub const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1_000_685_000;
+
+/// `VkSurfaceCreateInfoOHOS` ABI 结构(对齐 Vulkan `VK_OHOS_surface` 规范)。
+#[repr(C)]
+pub struct VkSurfaceCreateInfoOHOS {
+    /// 结构类型(`VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS`)。
+    pub s_type: i32,
+    /// 扩展链表指针。
+    pub p_next: *const c_void,
+    /// 保留标志位。
+    pub flags: u32,
+    /// 目标 `OHNativeWindow` 指针。
+    pub window: *mut OHNativeWindow,
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[link(name = "ace_ndk.z")]
+unsafe extern "C" {
+    /// 为 XComponent 节点创建 `OH_ArkUI_SurfaceHolder`。
+    pub fn OH_ArkUI_SurfaceHolder_Create(node: *mut ArkUINodeHandle) -> *mut ArkUISurfaceHolder;
+    /// 释放 `OH_ArkUI_SurfaceHolder`。
+    pub fn OH_ArkUI_SurfaceHolder_Dispose(holder: *mut ArkUISurfaceHolder);
+    /// 向 `OH_ArkUI_SurfaceHolder` 注册生命周期回调。
+    pub fn OH_ArkUI_SurfaceHolder_AddSurfaceCallback(
+        holder: *mut ArkUISurfaceHolder,
+        callback: *mut ArkUISurfaceCallback,
+    ) -> i32;
+    /// 获取底层 `OHNativeWindow`。
+    pub fn OH_ArkUI_SurfaceHolder_GetNativeWindow(
+        holder: *mut ArkUISurfaceHolder,
+    ) -> *mut OHNativeWindow;
+
+    /// 创建表面生命周期回调对象。
+    pub fn OH_ArkUI_SurfaceCallback_Create() -> *mut ArkUISurfaceCallback;
+    /// 释放表面生命周期回调对象。
+    pub fn OH_ArkUI_SurfaceCallback_Dispose(callback: *mut ArkUISurfaceCallback);
+    /// 绑定 `OnSurfaceCreated` 回调。
+    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceCreatedEvent(
+        callback: *mut ArkUISurfaceCallback,
+        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
+    );
+    /// 绑定 `OnSurfaceChanged` 回调。
+    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceChangedEvent(
+        callback: *mut ArkUISurfaceCallback,
+        handler: Option<
+            unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder, width: u64, height: u64),
+        >,
+    );
+    /// 绑定 `OnSurfaceDestroyed` 回调。
+    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceDestroyedEvent(
+        callback: *mut ArkUISurfaceCallback,
+        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
+    );
+}
+
+/// 探测给定 `OHNativeWindow` 是否满足 `VK_OHOS_SURFACE` 建面条件。
+///
+/// 当前未在 `forma-platform` 直接链接 Vulkan ICD;在真机管线接入前显式返回
+/// 错误以触发 [`crate::harmonyos::stage::HarmonySurfaceAdapter`] 自动回退
+/// `OH_NativeWindow` CPU 拷贝路径,严禁假成功黑屏。
+pub(crate) fn probe_vulkan_ohos_surface(native_window_ptr: u64) -> Result<(), FormaError> {
+    if native_window_ptr == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: "VK_OHOS_SURFACE 探测收到空 native_window 句柄".to_owned(),
+        });
+    }
+    Err(FormaError::InvalidOperation {
+        reason: "VK_OHOS_SURFACE 交换链尚待设备 Vulkan 驱动接线,自动回退 OH_NativeWindow CPU"
+            .to_owned(),
+    })
+}
+
+/// 从 `OH_ArkUI_SurfaceHolder` 查询底层 `OHNativeWindow` 并转为安全不透明句柄。
+///
+/// # Safety
+/// 调用方须保证 `holder` 指向有效且存活的 `ArkUISurfaceHolder`。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub unsafe fn surface_holder_native_window(
+    holder: *mut ArkUISurfaceHolder,
+) -> Option<OpaqueWindowHandle> {
+    if holder.is_null() {
+        return None;
+    }
+    // SAFETY: 调用方保证 `holder` 有效;返回空指针时 `window_handle_from_raw` 返回 `None`。
+    let raw = unsafe { OH_ArkUI_SurfaceHolder_GetNativeWindow(holder) };
+    // SAFETY: 透传有效性契约至 `window_handle_from_raw`。
+    unsafe { window_handle_from_raw(raw) }
+}
+
+// ---------------------------------------------------------------------------
+// OH_InputMethod & OH_ArkUI_AccessibilityProvider (SPEC-V3-03-R2)
+// ---------------------------------------------------------------------------
+
+/// `OH_InputMethod` 控制器不透明句柄。
+pub type InputMethodProxy = c_void;
+/// `OH_ArkUI_AccessibilityProvider` 不透明句柄。
+pub type ArkUIAccessibilityProvider = c_void;
+/// `ArkUI_AccessibilityElementInfo` 不透明句柄。
+pub type ArkUIAccessibilityElementInfo = c_void;
+
+/// OHOS `InputMethod_CursorInfo` ABI 结构。
+#[repr(C)]
+pub struct OhosCursorInfo {
+    /// 左边缘(px/vp)。
+    pub left: f64,
+    /// 顶边缘(px/vp)。
+    pub top: f64,
+    /// 光标宽。
+    pub width: f64,
+    /// 光标高。
+    pub height: f64,
+}
+
+/// OHOS `ArkUI_Rect` 无障碍矩形 ABI 结构。
+#[repr(C)]
+pub struct ArkUIA11yRect {
+    /// 左 X。
+    pub left_top_x: i32,
+    /// 顶 Y。
+    pub left_top_y: i32,
+    /// 右下 X。
+    pub right_bottom_x: i32,
+    /// 右下 Y。
+    pub right_bottom_y: i32,
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[link(name = "ohinputmethod")]
+unsafe extern "C" {
+    /// 通知系统显示软键盘。
+    pub fn OH_InputMethodProxy_ShowKeyboard(proxy: *mut InputMethodProxy) -> i32;
+    /// 通知系统隐藏软键盘。
+    pub fn OH_InputMethodProxy_HideKeyboard(proxy: *mut InputMethodProxy) -> i32;
+    /// 上报最新光标位置以驱动候选窗定位。
+    pub fn OH_InputMethodProxy_NotifyCursorUpdate(
+        proxy: *mut InputMethodProxy,
+        cursor_info: *const OhosCursorInfo,
+    ) -> i32;
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[link(name = "ace_ndk.z")]
+unsafe extern "C" {
+    /// 设置无障碍元素唯一 ID。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetElementId(
+        element: *mut ArkUIAccessibilityElementInfo,
+        element_id: i64,
+    ) -> i32;
+    /// 设置无障碍元素组件类型字符串。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetComponentType(
+        element: *mut ArkUIAccessibilityElementInfo,
+        component_type: *const c_char,
+    ) -> i32;
+    /// 设置无障碍文本名称。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(
+        element: *mut ArkUIAccessibilityElementInfo,
+        text: *const c_char,
+    ) -> i32;
+    /// 设置焦点态。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetFocused(
+        element: *mut ArkUIAccessibilityElementInfo,
+        focused: bool,
+    ) -> i32;
+    /// 设置启用态。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetEnabled(
+        element: *mut ArkUIAccessibilityElementInfo,
+        enabled: bool,
+    ) -> i32;
+    /// 设置屏幕空间矩形。
+    pub fn OH_ArkUI_AccessibilityElementInfoSetScreenRect(
+        element: *mut ArkUIAccessibilityElementInfo,
+        rect: *const ArkUIA11yRect,
+    ) -> i32;
+    /// 向无障碍服务异步发送事件通知。
+    pub fn OH_ArkUI_SendAccessibilityAsyncEvent(
+        provider: *mut ArkUIAccessibilityProvider,
+        event_info: *mut c_void,
+        callback: Option<unsafe extern "C" fn(error_code: i32)>,
+    );
+}
+
+/// 将安全 [`ImeCursorRect`] 同步给 `OH_InputMethodProxy`。
+///
+/// # Safety
+/// 调用方须保证 `proxy` 指向有效的 `InputMethodProxy`。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub unsafe fn notify_ime_cursor_update(
+    proxy: *mut InputMethodProxy,
+    rect: &ImeCursorRect,
+) -> Result<(), FormaError> {
+    if proxy.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "InputMethodProxy 为空指针".to_owned(),
+        });
+    }
+    rect.validate()?;
+    let info = OhosCursorInfo {
+        left: f64::from(rect.x),
+        top: f64::from(rect.y),
+        width: f64::from(rect.width),
+        height: f64::from(rect.height),
+    };
+    // SAFETY: `proxy` 非空且由调用方保活,`info` 在本次调用期间驻留栈上。
+    let rc = unsafe { OH_InputMethodProxy_NotifyCursorUpdate(proxy, &info) };
+    if rc != 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OH_InputMethodProxy_NotifyCursorUpdate 失败({rc})"),
+        });
+    }
+    Ok(())
+}
+
+/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`。
+///
+/// # Safety
+/// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub unsafe fn write_ohos_a11y_element(
+    target: *mut ArkUIAccessibilityElementInfo,
+    el: &OhosA11yElement,
+) -> Result<(), FormaError> {
+    if target.is_null() {
+        return Err(FormaError::InvalidOperation {
+            reason: "ArkUIAccessibilityElementInfo 为空指针".to_owned(),
+        });
+    }
+    let comp =
+        CString::new(el.component_type.as_str()).map_err(|_| FormaError::InvalidOperation {
+            reason: "无障碍组件类型含 NUL 字节".to_owned(),
+        })?;
+    let text = CString::new(el.text.as_str()).map_err(|_| FormaError::InvalidOperation {
+        reason: "无障碍文本含 NUL 字节".to_owned(),
+    })?;
+    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效。
+    unsafe {
+        let _ = OH_ArkUI_AccessibilityElementInfoSetElementId(target, el.element_id as i64);
+        let _ = OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr());
+        let _ = OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr());
+        let _ = OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused);
+        let _ = OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled);
+        if let Some([x, y, w, h]) = el.rect {
+            let rect = ArkUIA11yRect {
+                left_top_x: x.round() as i32,
+                left_top_y: y.round() as i32,
+                right_bottom_x: (x + w).round() as i32,
+                right_bottom_y: (y + h).round() as i32,
+            };
+            let _ = OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &rect);
+        }
+    }
+    Ok(())
+}
+
+/// 从 CAPI 反向无障碍动作回调构造安全 [`OhosA11yInput`]。
+pub(crate) fn dispatch_a11y_action_from_capi(
+    element_id: i64,
+    action_code: u32,
+    text_arg: Option<String>,
+) -> Result<OhosA11yInput, FormaError> {
+    map_ohos_a11y_action(element_id as u64, action_code, text_arg)
 }
 
 /// 等待同步栅栏 `fence_fd` 可读并在所有退出路径关闭它。
