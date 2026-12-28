@@ -15,14 +15,14 @@ default = ["cjk-segmentation"]
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
 
 [dependencies]
-forma-design = { path = "../forma-design" }
-forma-runtime = { path = "../forma-runtime", default-features = false }
-forma-kernel = { path = "../forma-kernel" }
+forma-design = { version = "0.1.0", path = "../forma-design" }
+forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features = false }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 
 [dev-dependencies]
-forma-ax = { path = "../forma-ax" }
-forma-layout = { path = "../forma-layout" }
-forma-render = { path = "../forma-render" }
+forma-ax = { version = "0.1.0", path = "../forma-ax" }
+forma-layout = { version = "0.1.0", path = "../forma-layout" }
+forma-render = { version = "0.1.0", path = "../forma-render" }
 
 [lints]
 workspace = true

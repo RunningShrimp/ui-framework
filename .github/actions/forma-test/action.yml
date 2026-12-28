@@ -116,6 +116,10 @@ runs:
         CODE=$?
         set -e
 
+        if [[ ! -s "${REPORT}" ]]; then
+          printf '{"passed":false,"error":"forma test exited without emitting a report","exit_code":%d}\n' "${CODE}" > "${REPORT}"
+        fi
+
         BYTES=$(wc -c < "${REPORT}" | tr -d ' ')
         echo "forma-test report bytes: ${BYTES} (budget <= ${FORMA_MAX_DIAG_CHARS})"
         echo "report-path=${REPORT}" >> "${GITHUB_OUTPUT}"
@@ -128,5 +132,5 @@ runs:
       with:
         name: ${{ inputs.artifact-name }}
         path: ${{ inputs.artifact-dir }}/forma-test-report.json
-        if-no-files-found: warn
+        if-no-files-found: ignore
         retention-days: 14

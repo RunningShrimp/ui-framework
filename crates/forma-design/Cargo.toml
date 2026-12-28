@@ -11,7 +11,7 @@ categories = ["gui", "no-std", "accessibility"]
 keywords = ["formaui", "ui", "design-tokens", "dtcg", "no-std"]
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel", default-features = false }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
 
 [features]
 default = ["std"]

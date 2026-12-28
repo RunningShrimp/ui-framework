@@ -20,9 +20,9 @@ use forma_design::{
     embedded_hmi_pack, load_dtcg_json,
 };
 use forma_kernel::{
-    AxStates, COLOR_ROLE_COUNT, ColorRole, DirtyFlags, FormaError, FramePhase, ImageBuffer,
-    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, MAX_REACTIVE_DEPTH, NodeId, NodeStateKey, NodeTable,
-    ReactiveGraph, RiskTier, Role, SurfaceRole,
+    AxStates, COLOR_ROLE_COUNT, CheckpointId, ColorRole, DirtyFlags, FormaError, FramePhase,
+    ImageBuffer, LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, MAX_REACTIVE_DEPTH, NodeId, NodeStateKey,
+    NodeTable, ReactiveGraph, RiskTier, Role, SurfaceRole,
 };
 use forma_runtime::ir_schema::{
     ALL_AX_STATES_MASK, AX_STATE_BITS, COLOR_ROLE_DISCRIMINANTS, FUEV_EVENT_TAGS,
@@ -191,6 +191,12 @@ fn v1_contract_freeze_forma_kernel_forma_error_variants() {
             "CapabilityDenied",
         ),
         (
+            FormaError::TransactionStale {
+                checkpoint: CheckpointId(1),
+            },
+            "TransactionStale",
+        ),
+        (
             FormaError::SyntheticInputBlocked {
                 node: NodeId {
                     index: 0,
@@ -223,6 +229,11 @@ fn v1_contract_freeze_forma_kernel_forma_error_variants() {
             "InvalidOperation",
         ),
     ];
+    assert_eq!(
+        samples.len(),
+        17,
+        "must exercise all 17 FormaError variants"
+    );
     for (err, tag) in samples {
         assert_eq!(variant_tag(&err), tag);
         assert!(!err.to_string().is_empty());
@@ -452,12 +463,119 @@ fn v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes() {
     assert_eq!(LAYOUT_DIRECTION_DISCRIMINANTS.len(), 2);
     assert_eq!(LAYOUT_ALIGN_DISCRIMINANTS.len(), 4);
     assert_eq!(LAYOUT_JUSTIFY_DISCRIMINANTS.len(), 5);
-    assert_eq!(NODE_KIND_DISCRIMINANTS.len(), 7);
-    assert_eq!(ROLE_DISCRIMINANTS.len(), 27);
+    assert_eq!(
+        NODE_KIND_DISCRIMINANTS,
+        &[
+            (0, "View"),
+            (1, "Text"),
+            (2, "Button"),
+            (3, "Input"),
+            (4, "Checkbox"),
+            (5, "Radio"),
+            (6, "Overlay"),
+        ]
+    );
+    assert_eq!(
+        ROLE_DISCRIMINANTS,
+        &[
+            (0, "Generic"),
+            (1, "Button"),
+            (2, "TextInput"),
+            (3, "Switch"),
+            (4, "Checkbox"),
+            (5, "Radio"),
+            (6, "Link"),
+            (7, "Slider"),
+            (8, "Tab"),
+            (9, "TabPanel"),
+            (10, "Dialog"),
+            (11, "Image"),
+            (12, "Text"),
+            (13, "Heading"),
+            (14, "List"),
+            (15, "ListItem"),
+            (16, "Navigation"),
+            (17, "ProgressBar"),
+            (18, "Alert"),
+            (19, "Menu"),
+            (20, "MenuItem"),
+            (21, "Tree"),
+            (22, "Grid"),
+            (23, "ComboBox"),
+            (24, "Tooltip"),
+            (25, "TabList"),
+            (26, "Status"),
+        ]
+    );
     assert_eq!(COLOR_ROLE_DISCRIMINANTS.len(), 13);
     assert_eq!(TEXT_ROLE_DISCRIMINANTS.len(), 7);
-    assert_eq!(PART_ID_DISCRIMINANTS.len(), 32);
-    assert_eq!(ICON_ID_DISCRIMINANTS.len(), 25);
+    assert_eq!(
+        PART_ID_DISCRIMINANTS,
+        &[
+            (0, "Root"),
+            (1, "Header"),
+            (2, "Title"),
+            (3, "Subtitle"),
+            (4, "Body"),
+            (5, "Footer"),
+            (6, "Leading"),
+            (7, "Trailing"),
+            (8, "Trigger"),
+            (9, "Indicator"),
+            (10, "CloseButton"),
+            (11, "Popup"),
+            (12, "Scrim"),
+            (13, "Item"),
+            (14, "ItemActive"),
+            (15, "Empty"),
+            (16, "Track"),
+            (17, "BufferTrack"),
+            (18, "FillTrack"),
+            (19, "Thumb"),
+            (20, "Handle"),
+            (21, "Row"),
+            (22, "RowSelected"),
+            (23, "Cell"),
+            (24, "HeaderCell"),
+            (25, "Gutter"),
+            (26, "TabList"),
+            (27, "Tab"),
+            (28, "TabPanel"),
+            (29, "Chevron"),
+            (30, "SearchInput"),
+            (31, "Separator"),
+        ]
+    );
+    assert_eq!(
+        ICON_ID_DISCRIMINANTS,
+        &[
+            (0, "Check"),
+            (1, "Minus"),
+            (2, "Plus"),
+            (3, "Close"),
+            (4, "ChevronUp"),
+            (5, "ChevronDown"),
+            (6, "ChevronLeft"),
+            (7, "ChevronRight"),
+            (8, "ArrowUp"),
+            (9, "ArrowDown"),
+            (10, "Search"),
+            (11, "MoreHorizontal"),
+            (12, "MoreVertical"),
+            (13, "Info"),
+            (14, "Warning"),
+            (15, "Error"),
+            (16, "Success"),
+            (17, "Calendar"),
+            (18, "Folder"),
+            (19, "FolderOpen"),
+            (20, "File"),
+            (21, "Copy"),
+            (22, "Trash"),
+            (23, "Settings"),
+            (24, "Globe"),
+        ]
+    );
 
     assert_eq!(
         FUIC_CMD_TAGS,
@@ -484,11 +602,52 @@ fn v1_contract_freeze_fuic_v2_and_fuev_v2_wire_magic_headers_and_opcodes() {
             (0x05, "KeyShortcut"),
         ]
     );
-    assert_eq!(MODIFIER_OP_TAGS.len(), 42);
-    assert_eq!(MODIFIER_OP_TAGS[0], (0x01, "Width"));
     assert_eq!(
-        MODIFIER_OP_TAGS[MODIFIER_OP_TAGS.len() - 1],
-        (0x70, "CustomPaint")
+        MODIFIER_OP_TAGS,
+        &[
+            (0x01, "Width"),
+            (0x02, "Height"),
+            (0x03, "MinSize"),
+            (0x04, "MaxSize"),
+            (0x05, "AspectRatio"),
+            (0x06, "Padding"),
+            (0x07, "Margin"),
+            (0x08, "Gap"),
+            (0x09, "Direction"),
+            (0x0A, "Flex"),
+            (0x0B, "Align"),
+            (0x0C, "Scroll"),
+            (0x0D, "ZIndex"),
+            (0x0E, "ContentClamp"),
+            (0x10, "Background"),
+            (0x11, "Foreground"),
+            (0x12, "Surface"),
+            (0x13, "Border"),
+            (0x14, "CornerRadius"),
+            (0x15, "Shadow"),
+            (0x16, "Opacity"),
+            (0x17, "Clip"),
+            (0x20, "WhenState"),
+            (0x30, "Command"),
+            (0x31, "BindCallback"),
+            (0x32, "Drag"),
+            (0x33, "Gesture"),
+            (0x34, "Shortcut"),
+            (0x35, "ActionIntent"),
+            (0x36, "AgentAction"),
+            (0x37, "Cursor"),
+            (0x38, "HitSlop"),
+            (0x40, "Transition"),
+            (0x50, "AxRole"),
+            (0x51, "AxName"),
+            (0x52, "AxStates"),
+            (0x53, "AxLive"),
+            (0x54, "FocusOrder"),
+            (0x55, "Focusable"),
+            (0x56, "FocusTrap"),
+            (0x60, "EnvOverride"),
+            (0x70, "CustomPaint"),
+        ]
     );
 
     // Golden byte header check for FUIC v2 batch & FUEV v2 event frame.

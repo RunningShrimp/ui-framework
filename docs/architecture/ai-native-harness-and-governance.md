@@ -102,9 +102,9 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 │      FormaUI AI-Native 控制面（已按 ADR-018 收敛至 forma-ax + forma-cli）                │
 │  ┌─────────────────────┐  ┌─────────────────────┐  ┌──────────────────────────────────┐  │
 │  │  垂直切片边界门禁     │  │  行为优先无头测试引擎 │  │  沙箱编排与三级检查点引擎         │  │
-│  │  crates/forma-arch- │  │  crates/forma-test  │  │  · Git Worktree 并发池           │  │
-│  │  lint + @formaui/   │  │  · VirtualClock     │  │  · Docker / Microsandbox 隔离    │  │
-│  │  lint               │  │  · vello_cpu 光栅   │  │  · Shadow Ref / Kernel / Session │  │
+│  │  forma-cli arch-lint│  │  forma-cli test     │  │  · Git Worktree 并发池           │  │
+│  │  （原 forma-arch-   │  │  （原 forma-test    │  │  · Docker / Microsandbox 隔离    │  │
+│  │  lint 已收敛）      │  │  已收敛）           │  │  · Shadow Ref / Kernel / Session │  │
 │  │  · --mode diff/audit│  │  · 5 DLP 四轴矩阵   │  │  · 步数/Token/重复指纹熔断器      │  │
 │  │  · Ratchet Baseline │  │  · EI-01~08 断言器  │  │  · Doer / Reviewer 双上下文分离   │  │
 │  └──────────┬──────────┘  └──────────┬──────────┘  └────────────────┬─────────────────┘  │
@@ -471,7 +471,7 @@ required_invariants = ["EI-01", "EI-02", "EI-03", "EI-04", "EI-07", "EI-08"]
 - **类型检查不捕获行为 Bug**：Evil Martians 实测表明，类型工具消耗 20%–28% 额外运行时间却未能捕获任何测试套件漏掉的缺陷，99% 的失败集中在**交互状态流转、竞态、焦点丢失、权限拦截缺失与自适应破版**。
 - **脆性实现测试扼杀重构**：断言内部私有变量名或全屏逐像素字节完全一致的测试，在微调字体 Hinting 或升级 DLP Token 时会大面积误报，迫使 Agent 在无意义的“更新快照”循环中烧光 Token。
 
-因此，FormaUI 测试引擎 (`crates/forma-test`) 确立三大原则：**① 面向语义意图交互（通过 Role / `AccessibleName` / `@eN` 驱动，不碰私有状态）**；**② 零显示器位级可复现（纯内存 `VirtualClock` + `vello_cpu`）**；**③ 把 `EI-01 ~ EI-08` 与四轴自适应直接固化为可执行的自动化不变量断言**。
+因此，FormaUI 测试引擎（历史名 `crates/forma-test`，现已收敛至 `forma-ax` + `forma-cli test`）确立三大原则：**① 面向语义意图交互（通过 Role / `AccessibleName` / `@eN` 驱动，不碰私有状态）**；**② 零显示器位级可复现（纯内存 `VirtualClock` + `vello_cpu`）**；**③ 把 `EI-01 ~ EI-08` 与四轴自适应直接固化为可执行的自动化不变量断言**。
 
 ### 4.2 无头确定性内核底座：`VirtualClock` + `vello_cpu` + `MockOsShellBridge`
 
