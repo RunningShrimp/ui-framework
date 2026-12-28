@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "project": "FormaUI",
+  "budget_chars": 12000,
+  "total_chars": 9760,
+  "skills": [
+    {
+      "id": "forma-kernel",
+      "kind": "crate",
+      "path": "crates/forma-kernel/SKILL.md",
+      "chars": 550,
+      "summary": "Zero-dependency no_std microkernel invariants, frozen constants, and frame-loop guardrails."
+    },
+    {
+      "id": "forma-rust-dsl",
+      "kind": "crate",
+      "path": "crates/forma-rust-dsl/SKILL.md",
+      "chars": 955,
+      "summary": "Isomorphic Forma-Rust DSL: ViewContext, 2-variant View, Modifier, and reactive mounting."
+    },
+    {
+      "id": "forma-runtime-ts",
+      "kind": "crate",
+      "path": "crates/forma-runtime-ts/SKILL.md",
+      "chars": 540,
+      "summary": "QuickJS-NG host bridge contract for Forma-TS components, approvals, and error handling."
+    },
+    {
+      "id": "ai-chat-stream",
+      "kind": "recipe",
+      "path": "recipes/ai-chat-stream/SKILL.md",
+      "chars": 1147,
+      "summary": "AI agent chat transcript, reasoning disclosure, tool calls, composer, and HITL approval card."
+    },
+    {
+      "id": "auth-form",
+      "kind": "recipe",
+      "path": "recipes/auth-form/SKILL.md",
+      "chars": 891,
+      "summary": "Schema-driven AutoForm authentication flow with password toggle and MFA/OTP step."
+    },
+    {
+      "id": "charts",
+      "kind": "recipe",
+      "path": "recipes/charts/SKILL.md",
+      "chars": 1103,
+      "summary": "Zero-dependency vector micro-charts: Sparkline, BarChart, LineChart, DonutChart, Gauge, LevelMeter, WaveformView."
+    },
+    {
+      "id": "crud-table",
+      "kind": "recipe",
+      "path": "recipes/crud-table/SKILL.md",
+      "chars": 970,
+      "summary": "Filterable, paginated DataTable slice with multi-select and snapshot-bound HITL delete confirmation."
+    },
+    {
+      "id": "dashboard-kpi",
+      "kind": "recipe",
+      "path": "recipes/dashboard-kpi/SKILL.md",
+      "chars": 894,
+      "summary": "Executive KPI StatCards combined with SCADA AlarmBanner and PipelineGraph topology."
+    },
+    {
+      "id": "markdown",
+      "kind": "recipe",
+      "path": "recipes/markdown/SKILL.md",
+      "chars": 1005,
+      "summary": "Zero-dependency Markdown block/inline parser and semantic MarkdownView renderer."
+    },
+    {
+      "id": "master-detail",
+      "kind": "recipe",
+      "path": "recipes/master-detail/SKILL.md",
+      "chars": 823,
+      "summary": "Responsive SplitPane master-detail workspace collapsing to single-column stack at Compact width."
+    },
+    {
+      "id": "settings-shell",
+      "kind": "recipe",
+      "path": "recipes/settings-shell/SKILL.md",
+      "chars": 882,
+      "summary": "Grouped settings sections, adaptive rows, and multi-step Stepper onboarding wizard."
+    }
+  ]
+}

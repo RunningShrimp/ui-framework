@@ -60,7 +60,7 @@ FormaUI 严格执行**自顶向下单向依赖**（L1 严禁反向引用上层�
 ║  └────────────────┬────────────────┘  └────────────────┬─────────────────┘  ║
 ║                   └──────── Flat Command Buffer ───────┘                    ║
 ╠══════════════════════════════════════════════════════════════════════════════╣
-║  L6. AI-Native Harness & AX 协议层（forma-mcp / forma-harness / forma-test） ║
+║  L4（历史图称 L6）. AI-Native MCP & CLI 层（forma-ax / forma-cli）            ║
 ║  · 应用内嵌 MCP Server + 无头 CLI 同源双接口（确定性退出码 0–6 + JSON 诊断）  ║
 ║  · @eN 紧凑语义快照（≤150节点/≤2.5k Tokens）+ 增量 Diff + 近 5 轮观察折叠     ║
 ║  · UI-as-API @action 注册表（ReadOnly/Mutating/Destructive + 内核 HITL 盾）  ║
@@ -205,7 +205,9 @@ my-app/
     └── llms-cache/            # 与锁文件严格版本同步的依赖包 SKILL.md 与精简 API 文档
 ```
 
-### 4.2 框架自身核心仓结构
+### 4.2 框架自身核心仓结构（历史规划归档 — 现行 11 crate 以 ADR-018 / §8 为准）
+
+> **归档说明（2026-12-28）**：下方目录树为 `ADR-018` 重构前的早期蓝图，其中 `crates/forma-harness/`、`crates/forma-arch-lint/`、`crates/forma-test/` 与拆分壳层已收敛删除；现行唯一有效拓扑为 `crates/` 严格 `11` 个核心 crate（`forma-kernel`, `forma-layout`, `forma-text`, `forma-render`, `forma-design`, `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts`, `forma-ax`, `forma-cli`）。
 
 ```text
 forma-workspace/
@@ -222,10 +224,10 @@ forma-workspace/
 │   ├── forma-ui/              # L5 24 核心语义原语 + 四轴自适应（含一多 15 格断点）+ EI-01~08 守卫
 │   ├── forma-dlp/             # L5 七大官方 W3C DTCG 2025.10 设计语言包（含 harmonyos-mobile & harmonyos-pc）
 │   ├── forma-ts-host/         # QuickJS-NG 零 JIT 宿主（全商店合规）与亚秒热重载
-│   ├── forma-mcp/             # L6 应用内嵌 MCP Server + 鸿蒙 Intents/HMAF 投影 + HITL 盾
-│   ├── forma-harness/         # L6 沙箱编排、熔断器、Checkpoints、AX 指标采集
-│   ├── forma-arch-lint/       # L6 垂直切片与平台合规门禁（--mode diff / --mode audit）
-│   ├── forma-test/            # L6 行为优先无头测试引擎（VirtualClock + 七套 DLP 矩阵）
+│   ├── forma-mcp/             # [已收敛 → forma-ax] 应用内嵌 MCP Server + HITL 盾
+│   ├── forma-harness/         # [已删除 → forma-ax + forma-cli] 历史沙箱/治理规划
+│   ├── forma-arch-lint/       # [已收敛 → forma-cli arch-lint] 依赖与 unsafe 门禁
+│   ├── forma-test/            # [已收敛 → forma-cli test] 无头 DLP 矩阵测试
 │   └── forma-cli/             # 统一无头优先 CLI（集成 hvigorw/hdc/SwiftPM/NDK 自动化编排）
 └── docs/
     ├── research/              # 主流 UI 框架调研报告
@@ -256,7 +258,7 @@ FormaUI 将《AI 友好型开发框架特征》中的五大支柱与 `Constrain 
 | **Phase 0** | **契约与脚手架奠基** | 初始化 Monorepo、`AGENTS.md`（≤3k 字符）、`forma-arch-lint`（`--mode diff`/`audit` + 棘轮基线）、CI 门禁与 `FormaBench-10` 种子任务集 | 架构分层依赖检查自动化上线，空壳单向依赖 100% 锁定 |
 | **Phase 1** | **微内核与零抖动渲染闭环** | 完成 `forma-kernel`（Signals + SoA 保留树）、`Taffy`、`Parley/HarfBuzz`、`wgpu/Vello Sparse Strips` 与 `vello_cpu` Headless 后端 | 桌面冷启动 `<150 ms`、单窗空闲 `<25 MB`、120Hz 滚动零掉帧与零着色器编译抖动；Headless 毫秒截屏可用 |
 | **Phase 2** | **双端设计语言、人体工学与同构 TS 宿主** | 上线 24 核心语义原语、四轴自适应引擎、首批两套桌面 DLP（`apple-hig-2026` + `windows-fluent2`）、OS Shell Bridge、`AccessKit`、`EI-01~08` 守卫与 QuickJS-NG `Forma-TS` 宿主 | 同一 10 行代码在 macOS/Windows 自动呈现真实原生菜单/材质/快捷键；热重载 `<80 ms`；`EI-01~08` 探针全绿 |
-| **Phase 3** | **AI-Native Harness 全闭环** | 交付应用内嵌 `forma-mcp`（`@eN` 快照 + 观察折叠 + HITL 盾）、`forma-test` 行为无头引擎、`forma-harness` 熔断/Checkpoints/6 大 AX 指标、白名单 `GenUiCatalog` 与 `FormaBench-50` | 在无显示器 Linux 容器内，编码 Agent 端到端独立完成“建项→实现业务切片→通过 DLP+EI 行为测试→提交 PR”，对比无 Harness 底座验证 **HCE 正收益且验证税下降 ≥50%** |
+| **Phase 3** | **AI-Native 闭环（已收敛至 `forma-ax` + `forma-cli`）** | 交付应用内嵌 `forma-ax`（11 工具 MCP + `@eN` 快照 + HITL 盾 + `TransactionLog`/`AuditJournal`）、`forma-cli test --matrix-dlp` 无头矩阵引擎与 `arch-lint` 门禁（原 `forma-harness` 规划已归档） | 在无显示器 Linux 容器内，编码 Agent 端到端独立完成“建项→实现业务切片→通过 DLP+EI 行为测试→提交 PR”，对比无护栏底座验证 **HCE 正收益且验证税下降 ≥50%** |
 | **Phase 4** | **移动端、鸿蒙全场景与开源生态发布** | 交付 `forma-shell-ios`（iOS 27）、`forma-shell-android`（Android 16/17 + 16KB 对齐）、`forma-shell-ohos`（`SurfaceHolder` + `ohos-rs` + `Desktop Extension Kit` + UDMF + `onContinue`）、补齐 `gnome-adwaita` / `android-m3-expressive` / `web-adaptive` / **`harmonyos-mobile`** / **`harmonyos-pc`** 全部 7 套官方 DLP，打通 MCP × HMAF 双协议投影与 `hvigorw`/`hdc` 无头 CI | 8 端 7 DLP 全覆盖，三大商店零 JIT / 16KB / `arm64-v8a` 门禁 100% 通过，第三方按 `forma-extension.toml` 可无痛发布插件与设计语言包 |
 
 ---

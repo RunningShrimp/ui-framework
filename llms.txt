@@ -1,0 +1,69 @@
+# FormaUI
+
+> Zero-WebView Rust microkernel cross-platform UI framework (`MIT OR Apache-2.0`) with deterministic headless `vello_cpu` verification, native MCP/AX tooling, and a strict 11-crate `L0–L4` DAG.
+
+## Architecture Principles
+
+- **11 Core Crates (`ADR-018`)**: `crates/` is locked at 11 crates with downward-only dependencies verified by `forma-cli arch-lint`:
+  - `L0`: `forma-kernel` (`no_std + alloc`, zero external dependencies)
+  - `L1`: `forma-layout` (Taffy), `forma-text` (Parley + highlighting), `forma-render` (`vello_cpu`, optional `gpu` via `wgpu`/`vello`)
+  - `L2`: `forma-design` (`no_std + alloc`, zero external dependencies; DTCG 2025.10, composable `Theme` + `ControlSkinSpec`, 11 built-in `PackSpec`s + `embedded_hmi_pack()`, 25 vector `IconId`s)
+  - `L3`: `forma-runtime` (`FrameEngine`, `UnifiedHostLoop`, `CommandRegistry`, `HitlLedger`, `FUIC v2`/`FUEV v2` IR), `forma-platform` (unified OS backends), `forma-rust-dsl` (isomorphic Rust DSL), `forma-runtime-ts` (QuickJS-NG host)
+  - `L4`: `forma-ax` (11 MCP tools, `@eN` compact snapshots, `LiveAxBridge`, `EI-01..08` audit, `TransactionLog`, `AuditJournal`), `forma-cli` (13 commands)
+- **Supporting Directories (outside `crates/`)**: `bindings/forma-uniffi`, `packages/{forma-render-embedded,forma-syntax,forma-ts}`, `examples/`, `recipes/`, `tests/parity/`.
+- **Edition & MSRV**: Rust Edition 2024, MSRV `1.92` (CI pinned to `1.99`).
+- **Safety**: `unsafe_code = deny` (isolated FFI boundaries only), `unwrap_used = deny`, `expect_used = deny`, unified `forma_kernel::FormaError`.
+
+## Quick Start
+
+```sh
+cargo test --workspace
+cargo build -p forma-kernel --no-default-features
+cargo check -p forma-render --features gpu
+cargo build -p forma-platform --target wasm32-unknown-unknown
+cargo run -q -p forma-cli -- arch-lint
+cargo run -q -p forma-cli -- codegen-ir --check
+```
+
+## CLI Commands (13 commands via `forma-cli`)
+
+- `forma mcp serve` — Start stdio or loopback HTTP + SSE JSON-RPC 2.0 MCP server.
+- `forma attach` — Attach to a running app `LiveAxBridge` over loopback HTTP MCP.
+- `forma inspect` — Emit `@eN` compact semantic snapshot (`--attach`, `--story`, `--diff`, `--watch`, `--json`).
+- `forma audit` — Run `EI-01..08` and APCA contrast audit (`--attach`, `--story`, `--dlp`, `--json`).
+- `forma capture` — Render `vello_cpu` offscreen frame and diagnostic overlays (`--overlay`, `--check`).
+- `forma bench` — Benchmark public `CollectionView` across `>=3` runs (`--json`).
+- `forma arch-lint` — Validate `cargo metadata` DAG, dependency registry, and `unsafe` boundaries (`--json`).
+- `forma size-report` — Report binary and embedded font sizes vs budgets (`--path`, `--repo`, `--json`).
+- `forma new` — Scaffold a starter FormaUI app (`--template`, `--with-ts`, `--dir`).
+- `forma dev` — Watch sources, hot-reload `Forma-TS`, or launch workbench (`--attach-port`, `--workbench`).
+- `forma add` — Eject a Tier-3 recipe slice from `recipes/` (`--slice`, `--registry`, `--dry-run`, `--json`).
+- `forma test` — Run headless semantic + `EI-01..08` audit (`--matrix-dlp`, `--scale`, `--attach`, `--json`).
+- `forma codegen-ir` — Generate and drift-check `Forma-TS` `FUIC v2` artifacts (`--check`, `--repo`).
+
+## Recipes (`recipes/index.json`)
+
+- `settings-shell` (`shell`) — Grouped settings sections, adaptive rows, and multi-step onboarding wizard.
+- `crud-table` (`data`) — Filterable, paginated `DataTable` slice with multi-select and HITL delete confirmation.
+- `ai-chat-stream` (`ai`) — AI agent chat transcript, reasoning disclosure, tool calls, composer, and HITL approval card.
+- `auth-form` (`forms`) — Schema-driven `AutoForm` authentication flow with password toggle and MFA/OTP step.
+- `master-detail` (`layout`) — Responsive `SplitPane` master-detail workspace collapsing to single-column at `Compact`.
+- `dashboard-kpi` (`data`) — Executive KPI `StatCard`s with SCADA `AlarmBanner` and `PipelineGraph` topology.
+- `charts` (`data`) — Zero-dependency vector micro-charts (`Sparkline`, `BarChart`, `LineChart`, `DonutChart`, `Gauge`, `LevelMeter`, `WaveformView`).
+- `markdown` (`data`) — Zero-dependency Markdown block/inline parser and `MarkdownView` renderer.
+
+## Core API Entry Points & Stability Contract
+
+- `crates/forma-kernel/src/lib.rs` — `NodeId`, `DirtyFlags`, `FormaError`, `SceneItem`, `ImageBuffer`, `NodeTable`, `Signal`/`Memo`/`Effect`/`Owner`, `Role`, `ColorRole`, `AxStates`.
+- `crates/forma-design/src/lib.rs` — `Theme`, `ControlSkinSpec`, `PackSpec`, `load_dtcg_json`, `TextRole`, `IconId::BUILTINS` (25), `ComponentMeta`.
+- `crates/forma-ax/src/lib.rs` — 11 MCP tools (`forma/{inspect_tree,inspect_node,dispatch_input,invoke_agent_action,escalate_to_human,advance_clock,query_telemetry,capture_frame,audit_ergonomics,patch_nodes,set_adaptive_env}`), `"ui-state-not-instructions"` boundary, `LiveAxBridge`, `EI-01..08`.
+- `crates/forma-runtime/src/ir_schema.rs` — `FUIC v2` (`b"FUIC"`, v2, 10-byte header, tags `0x01..=0x0A`) & `FUEV v2` (`b"FUEV"`, v2, 10-byte header, tags `0x01..=0x05`).
+- Stability contract: [`docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md`](docs/adr/ADR-025-V1-API-STABILITY-CONTRACT.md) (pinned by `tests/parity/tests/v1_contract_freeze.rs`).
+
+## Agent Skills & Governance Docs
+
+- [AGENTS.md](AGENTS.md) — Repository agent contract (`<= 3000` chars).
+- [.well-known/skills/index.json](.well-known/skills/index.json) — Machine-readable catalog of all 11 `SKILL.md` files (3 crate cards + 8 recipe cards).
+- [CONTRIBUTING.md](CONTRIBUTING.md) — 4-step workflow, crate boundaries, and PR gates.
+- [SECURITY.md](SECURITY.md) — Vulnerability reporting, `unsafe` isolation, HITL/EI-07, and prompt-injection boundaries.
+- [LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE) — Dual `MIT OR Apache-2.0`.

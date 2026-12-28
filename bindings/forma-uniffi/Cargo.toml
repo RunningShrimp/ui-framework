@@ -3,8 +3,12 @@ name = "forma-uniffi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 description = "FormaUI unified multi-language UniFFI binding and cross-language layout engine (ADR-019)"
-publish = false
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "api-bindings"]
+keywords = ["formaui", "uniffi", "ffi", "bindings", "ui"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]

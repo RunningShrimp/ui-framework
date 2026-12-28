@@ -3,8 +3,12 @@ name = "forma-rust-dsl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI Forma-Rust 前端:同构 DSL(core-engine §7.2 示例 B 的可运行子集;M1 挂载 + M2 增量更新与事件)"
-publish = false
+license.workspace = true
+description = "FormaUI isomorphic Rust UI DSL with reactive signals, chainable View builders, and semantic modifiers"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "accessibility"]
+keywords = ["formaui", "ui", "dsl", "reactive", "cross-platform"]
 
 [features]
 default = ["cjk-segmentation"]
