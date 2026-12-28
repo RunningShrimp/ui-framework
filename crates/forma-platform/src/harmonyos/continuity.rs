@@ -166,6 +166,8 @@ fn validate_route(route: &str, allowed_routes: &[&str]) -> Result<(), FormaError
     Ok(())
 }
 
+/// 仅校验 UTF-8 与外层 JSON 定界符(`{...}` 或 `[...]`);完整语法校验由上层反序列化器承担
+/// (`forma-platform` 保持零 `serde_json` 依赖)。
 fn validate_state_json(state_json: &[u8]) -> Result<(), FormaError> {
     let text = std::str::from_utf8(state_json)
         .map_err(|_| invalid_continuity("FHMC state_json 非合法 UTF-8"))?;

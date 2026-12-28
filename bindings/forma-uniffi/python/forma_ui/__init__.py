@@ -184,7 +184,12 @@ class HilHarness:
         name: str,
         modifiers: Sequence[str] | Mapping[str, bool] = (),
     ) -> None:
-        """Send a validated key press + release via ``FormaSession.dispatch_key``."""
+        """Send a validated key press + release via ``FormaSession.dispatch_key``.
+
+        Note: ``shift`` is forwarded directly to ``EngineInput::shift``; ``ctrl``, ``alt``,
+        and ``meta`` are validated and carried in ``FfiModifiers`` but deferred in Rust until
+        Wave 13 introduces ``dispatch_key_v2``.
+        """
         key = _resolve_key(name, self._native)
         mods = _normalize_modifiers(modifiers, self._native)
         _call_session(self.session.dispatch_key, key, True, mods)
@@ -211,11 +216,12 @@ class HilHarness:
         raise AssertionError(f"Expected text {text!r} in AX tree; saw names={names!r}")
 
     def apply_a2ui_jsonl(self, payload: str) -> list[dict[str, Any]]:
-        """Validate all A2UI JSONL records atomically before dispatching to ``FormaSession``."""
+        """Validate and decode all A2UI JSONL records atomically before mutating ``FormaSession``."""
         if not isinstance(payload, str):
             raise ValueError("apply_a2ui_jsonl expects a str payload")
 
         parsed: list[dict[str, Any]] = []
+        planned: list[tuple[str, Any]] = []
         for lineno, raw_line in enumerate(payload.splitlines(), start=1):
             line = raw_line.strip()
             if not line:
@@ -231,26 +237,89 @@ class HilHarness:
                 raise ValueError(
                     f"A2UI JSONL line {lineno} has unsupported op {op!r}; allowed={sorted(_ALLOWED_A2UI_OPS)}"
                 )
-            parsed.append(record)
 
-        for record in parsed:
-            op = record["op"]
             if op in ("fuic", "fuic_v2"):
                 encoded = record.get("bytes_b64")
-                if not isinstance(encoded, str):
-                    raise ValueError(f"A2UI op {op!r} requires string field 'bytes_b64'")
-                raw_bytes = base64.b64decode(encoded, validate=True)
-                _call_session(self.session.apply_fuic, raw_bytes)
+                if not isinstance(encoded, str) or not encoded:
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op {op!r} requires non-empty string 'bytes_b64'"
+                    )
+                try:
+                    raw_bytes = base64.b64decode(encoded, validate=True)
+                except (ValueError, base64.binascii.Error) as exc:
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op {op!r} has invalid base64: {exc}"
+                    ) from exc
+                planned.append((op, raw_bytes))
             elif op == "click":
-                self.click_role(str(record["role"]), str(record["name"]))
+                role = record.get("role")
+                name = record.get("name")
+                if not isinstance(role, str) or not role.strip():
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'click' requires non-empty string 'role'"
+                    )
+                if not isinstance(name, str) or not name:
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'click' requires non-empty string 'name'"
+                    )
+                planned.append((op, (role, name)))
             elif op == "key":
-                self.send_key(str(record["key"]), record.get("modifiers", ()))
+                key_name = record.get("key")
+                if not isinstance(key_name, str) or not key_name.strip():
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'key' requires non-empty string 'key'"
+                    )
+                resolved_key = _resolve_key(key_name, self._native)
+                resolved_mods = _normalize_modifiers(record.get("modifiers", ()), self._native)
+                planned.append((op, (resolved_key, resolved_mods)))
             elif op == "ime":
-                self.inject_ime(preedit=record.get("preedit"), commit=record.get("commit"))
+                preedit = record.get("preedit")
+                commit = record.get("commit")
+                if preedit is not None and not isinstance(preedit, str):
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'ime' field 'preedit' must be str or null"
+                    )
+                if commit is not None and not isinstance(commit, str):
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'ime' field 'commit' must be str or null"
+                    )
+                if preedit is None and commit is None:
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'ime' requires 'preedit' and/or 'commit'"
+                    )
+                planned.append((op, (preedit, commit)))
             elif op == "text":
-                _call_session(self.session.dispatch_text_input, str(record["text"]))
+                text = record.get("text")
+                if not isinstance(text, str):
+                    raise ValueError(f"A2UI JSONL line {lineno} op 'text' requires string 'text'")
+                planned.append((op, text))
             elif op == "tick":
-                self.step_frames(int(record.get("frames", 1)))
+                frames = record.get("frames", 1)
+                if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+                    raise ValueError(
+                        f"A2UI JSONL line {lineno} op 'tick' requires integer 'frames' >= 1, got {frames!r}"
+                    )
+                planned.append((op, frames))
+
+            parsed.append(record)
+
+        for op, data in planned:
+            if op in ("fuic", "fuic_v2"):
+                _call_session(self.session.apply_fuic, data)
+            elif op == "click":
+                role, name = data
+                self.click_role(role, name)
+            elif op == "key":
+                resolved_key, resolved_mods = data
+                _call_session(self.session.dispatch_key, resolved_key, True, resolved_mods)
+                _call_session(self.session.dispatch_key, resolved_key, False, resolved_mods)
+            elif op == "ime":
+                preedit, commit = data
+                self.inject_ime(preedit=preedit, commit=commit)
+            elif op == "text":
+                _call_session(self.session.dispatch_text_input, data)
+            elif op == "tick":
+                self.step_frames(data)
 
         return parsed
 

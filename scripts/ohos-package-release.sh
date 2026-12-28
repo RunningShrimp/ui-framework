@@ -128,7 +128,10 @@ if [[ ! -f "$UNSIGNED_HAP" ]]; then
   exit 1
 fi
 
-# Pass passwords via environment reference rather than printing command arguments.
+# NOTE (residual CLI argv risk): `hap-sign-tool sign-app` expects `-keystorePwd` and `-keyPwd`
+# on argv without a documented stdin/env-var password flag in current DevEco CLI releases.
+# Never run with `set -x` or echo the expanded command line; restrict CI logs and prefer
+# ephemeral runner credentials until an upstream env/stdin option is available.
 hap-sign-tool sign-app \
   -keyAlias "$OHOS_SIGN_KEY_ALIAS" \
   -signAlg "SHA256withECDSA" \

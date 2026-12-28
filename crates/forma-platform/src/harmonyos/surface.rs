@@ -18,6 +18,7 @@ use crate::common::surface_core::SurfaceCore;
 use crate::harmonyos::desktop_2in1::ImmersiveTitlebarChain;
 use crate::harmonyos::ffi;
 use crate::harmonyos::framebuffer::HarmonyFormFactor;
+use crate::harmonyos::ime_a11y::OhosA11yInput;
 use crate::harmonyos::keymap::map_harmonyos_key;
 use crate::harmonyos::stage::{
     HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter, OhosPresentPath,
@@ -143,14 +144,38 @@ impl HarmonyosSurface {
             .push_native(NativeEvent::Wheel { id, x, y, delta_y });
     }
 
-    /// 焦点/可见态变化(宿主回调):同步生命周期状态机并推 `FocusChanged`。
+    /// 焦点变化(宿主回调):仅推 `FocusChanged`,不隐藏表面(确保 PC `2in1` 失焦窗口仍可正常渲染)。
     pub fn set_focus(&mut self, id: WindowId, focused: bool) {
-        if focused {
-            let _ = self.adapter.on_surface_shown();
-        } else {
-            let _ = self.adapter.on_surface_hidden();
-        }
         self.core.set_focus(id, focused);
+    }
+
+    /// 表面进入可见态(对应 `OnSurfaceShow`):允许后续帧提交。
+    ///
+    /// # Errors
+    /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_surface_shown(&mut self) -> Result<(), FormaError> {
+        self.adapter.on_surface_shown()
+    }
+
+    /// 表面进入隐藏态(对应 `OnSurfaceHide`):暂停后续帧提交。
+    ///
+    /// # Errors
+    /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_surface_hidden(&mut self) -> Result<(), FormaError> {
+        self.adapter.on_surface_hidden()
+    }
+
+    /// 将来自 `OH_ArkUI_AccessibilityProvider` 的反向动作码映射为安全输入 DTO。
+    ///
+    /// # Errors
+    /// 未知动作码或 `SET_TEXT` 缺失文本参数时返回 [`FormaError::InvalidOperation`]。
+    pub fn map_a11y_action(
+        &self,
+        element_id: i64,
+        action_code: u32,
+        text_arg: Option<String>,
+    ) -> Result<OhosA11yInput, FormaError> {
+        ffi::dispatch_a11y_action_from_capi(element_id, action_code, text_arg)
     }
 
     /// 视口变化(宿主 SurfaceHolder 尺寸回调):更新状态机尺寸并推 `Resized`。
@@ -193,8 +218,9 @@ impl Surface for HarmonyosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        self.adapter.on_surface_destroyed();
-        let _ = self.core.close_window(id);
+        if self.core.close_window(id).is_some() {
+            self.adapter.on_surface_destroyed();
+        }
         Ok(())
     }
 
@@ -250,18 +276,14 @@ impl PresentTarget for HarmonyosSurface {
             return Ok(PresentOutcome::SkippedStatic);
         }
         let native_window = self.core.open_handle(window, "鸿蒙")?;
-        if self.adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect) {
-            if let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64) {
-                self.adapter.fallback_to_cpu(err.to_string());
-            }
+        if self.adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
+            && let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64)
+        {
+            self.adapter.fallback_to_cpu(err.to_string());
         }
-        // Vulkan 直通交换链提交待真机 VK_OHOS_SURFACE 管线接线;当前统一经 NativeWindow CPU 安全回退上屏。
+        // `ffi::flush_frame` 当前提交 `Region { rectangles: null, rect_number: 0 }`(全帧),
+        // 故须如实上报 `PresentedFull`,直至局部脏区矩形直通 NativeWindow。
         ffi::flush_frame(native_window, &pixels, FENCE_WAIT_TIMEOUT_MS)?;
-        match decision {
-            PresentDecision::Partial(rects) => Ok(PresentOutcome::PresentedPartial {
-                rects: u32::try_from(rects.len()).unwrap_or(u32::MAX),
-            }),
-            PresentDecision::Full | PresentDecision::Skip => Ok(PresentOutcome::PresentedFull),
-        }
+        Ok(PresentOutcome::PresentedFull)
     }
 }

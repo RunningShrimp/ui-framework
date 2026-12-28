@@ -47,7 +47,11 @@ pub use stage::{
 };
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
-pub use ffi::{OHNativeWindow, window_handle_from_raw};
+pub use ffi::{
+    ArkUIAccessibilityElementInfo, ArkUISurfaceHolder, InputMethodProxy, OHNativeWindow,
+    notify_ime_cursor_update, surface_holder_native_window, window_handle_from_raw,
+    write_ohos_a11y_element,
+};
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use surface::{HarmonyosSurface, POLL_INTERVAL};
 

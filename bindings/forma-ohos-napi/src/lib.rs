@@ -25,7 +25,7 @@ pub struct OhosNapiSession {
     last_state_json: Vec<u8>,
 }
 
-/// Thread-safe registry of live NAPI sessions keyed by monotonic `u32` ID.
+/// Single-thread / thread-local registry of live NAPI sessions keyed by monotonic `u32` ID.
 pub struct OhosNapiHost {
     next_id: u32,
     sessions: BTreeMap<u32, OhosNapiSession>,
@@ -292,19 +292,28 @@ fn parse_avoid_area_json(
     };
     let mut area_type = HarmonyAvoidAreaType::System;
     let mut insets = HarmonySafeInsets::ZERO;
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok((area_type, insets));
+    }
+    if inner.ends_with(',') || inner.starts_with(',') {
+        return Err(invalid_napi(
+            "avoid area JSON must not have leading/trailing commas",
+        ));
+    }
     for pair in inner.split(',') {
         let pair = pair.trim();
         if pair.is_empty() {
-            continue;
+            return Err(invalid_napi("avoid area JSON contains an empty entry"));
         }
         let Some((raw_k, raw_v)) = pair.split_once(':') else {
             return Err(invalid_napi(format!("invalid avoid area field: {pair}")));
         };
-        let key = raw_k.trim().trim_matches('"');
+        let key = parse_json_string(raw_k.trim(), "key")?;
         let val = raw_v.trim();
         match key {
             "type" => {
-                let name = val.trim_matches('"');
+                let name = parse_json_string(val, "type")?;
                 area_type = match name {
                     "system" => HarmonyAvoidAreaType::System,
                     "cutout" => HarmonyAvoidAreaType::Cutout,
@@ -325,9 +334,30 @@ fn parse_avoid_area_json(
     Ok((area_type, insets))
 }
 
+fn parse_json_string<'a>(raw: &'a str, label: &str) -> Result<&'a str, FormaError> {
+    let Some(unquoted) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Err(invalid_napi(format!(
+            "avoid area {label} must be a quoted JSON string: {raw}"
+        )));
+    };
+    if unquoted.contains('"') || unquoted.contains('\\') {
+        return Err(invalid_napi(format!(
+            "avoid area {label} contains disallowed quote or escape: {raw}"
+        )));
+    }
+    Ok(unquoted)
+}
+
 fn parse_inset_number(val: &str, label: &str) -> Result<f32, FormaError> {
-    val.parse::<f32>()
-        .map_err(|_| invalid_napi(format!("invalid avoid area number for '{label}': {val}")))
+    let parsed = val
+        .parse::<f32>()
+        .map_err(|_| invalid_napi(format!("invalid avoid area number for '{label}': {val}")))?;
+    if !parsed.is_finite() {
+        return Err(invalid_napi(format!(
+            "non-finite avoid area number for '{label}': {val}"
+        )));
+    }
+    Ok(parsed)
 }
 
 fn invalid_napi(reason: impl Into<String>) -> FormaError {
@@ -422,6 +452,23 @@ mod tests {
         assert_eq!(host.merged_safe_insets(sid).unwrap().top, 40.0);
         assert!(
             host.on_avoid_area(sid, r#"{"type":"ime","bottom":-5}"#)
+                .is_err()
+        );
+        assert!(host.on_avoid_area(sid, r#"{"type":system}"#).is_err());
+        assert!(
+            host.on_avoid_area(sid, r#"{type:"ime","bottom":8}"#)
+                .is_err()
+        );
+        assert!(
+            host.on_avoid_area(sid, r#"{"type":"ime","bottom":8,}"#)
+                .is_err()
+        );
+        assert!(
+            host.on_avoid_area(sid, r#"{"type":"ime",,"bottom":8}"#)
+                .is_err()
+        );
+        assert!(
+            host.on_avoid_area(sid, r#"{"type":"ime","bottom":NaN}"#)
                 .is_err()
         );
 

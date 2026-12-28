@@ -5,6 +5,7 @@ Runs under both ``pytest`` and stdlib ``python3 -m unittest``.
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 import tempfile
@@ -29,6 +30,7 @@ class _FakeSession:
         self.pointers: list[tuple[str, float, float]] = []
         self.keys: list[tuple[str, bool, object]] = []
         self.ime_log: list[tuple[str, str]] = []
+        self.fuic_batches: list[bytes] = []
         self.ax_nodes = [
             {
                 "id": 1,
@@ -71,6 +73,10 @@ class _FakeSession:
     def dispatch_text_input(self, text: str) -> bool:
         self.ime_log.append(("text", text))
         return True
+
+    def apply_fuic(self, bytes_payload: bytes) -> int:
+        self.fuic_batches.append(bytes_payload)
+        return 1
 
     def render_png(self) -> bytes:
         # Minimal deterministic PNG header + chunk bytes for harness validation.
@@ -140,6 +146,46 @@ class HilHarnessTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.harness.apply_a2ui_jsonl('{"op": "unknown_op"}')
+
+        # Atomic validation must reject invalid base64, bool frames, or missing required keys
+        # on later lines BEFORE executing line 1's `tick`.
+        with self.assertRaises(ValueError):
+            self.harness.apply_a2ui_jsonl('{"op": "tick"}\n{"op": "fuic_v2", "bytes_b64": "!!!"}')
+        self.assertEqual(self.session.frames, 0)
+        self.assertEqual(self.session.fuic_batches, [])
+
+        with self.assertRaises(ValueError):
+            self.harness.apply_a2ui_jsonl('{"op": "tick"}\n{"op": "tick", "frames": true}')
+        self.assertEqual(self.session.frames, 0)
+
+        with self.assertRaises(ValueError):
+            self.harness.apply_a2ui_jsonl('{"op": "tick"}\n{"op": "key", "key": "Enter", "modifiers": ["bogus"]}')
+        self.assertEqual(self.session.frames, 0)
+        self.assertEqual(self.session.keys, [])
+
+    def test_apply_a2ui_jsonl_happy_path(self) -> None:
+        encoded = base64.b64encode(b"FUIC").decode("ascii")
+        payload = "\n".join(
+            [
+                json.dumps({"op": "fuic_v2", "bytes_b64": encoded}),
+                json.dumps({"op": "click", "role": "button", "name": "Submit"}),
+                json.dumps({"op": "key", "key": "Enter", "modifiers": ["shift"]}),
+                json.dumps({"op": "ime", "preedit": "ni", "commit": "你"}),
+                json.dumps({"op": "text", "text": "ok"}),
+                json.dumps({"op": "tick", "frames": 2}),
+            ]
+        )
+        records = self.harness.apply_a2ui_jsonl(payload)
+        self.assertEqual(len(records), 6)
+        self.assertEqual(self.session.fuic_batches, [b"FUIC"])
+        self.assertEqual(self.session.pointers, [("DOWN", 70.0, 56.0), ("UP", 70.0, 56.0)])
+        self.assertEqual(len(self.session.keys), 2)
+        self.assertEqual(
+            self.session.ime_log,
+            [("begin", ""), ("preedit", "ni"), ("commit", "你"), ("text", "ok")],
+        )
+        # 1 tick from click_role + 2 ticks from final tick op.
+        self.assertEqual(self.session.frames, 3)
 
     def test_maps_ffi_error_to_forma_ui_error(self) -> None:
         def boom() -> str:

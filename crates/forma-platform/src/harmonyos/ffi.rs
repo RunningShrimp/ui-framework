@@ -5,7 +5,6 @@
 //! - `OH_NativeWindow` + POSIX `mmap`/`munmap`/`poll`/`close` CPU 回退提交;
 //! - `OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` CAPI 桥接(`SPEC-V3-03-R2`)。
 #![allow(unsafe_code)]
-#![allow(dead_code)]
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
@@ -30,6 +29,7 @@ pub type OHXComponent = c_void;
 /// `OH_NativeWindow_*` 成功码。
 pub const OH_NATIVE_WINDOW_SUCCESS: i32 = 0;
 /// `OH_NativeXComponent_GetXComponentSize` 成功码。
+#[allow(dead_code)] // pending-hardware: legacy XComponent compat symbol awaiting OHOS NDK linkage.
 pub const OH_NATIVEXCOMPONENT_RESULT_SUCCESS: i32 = 0;
 /// `PROT_READ | PROT_WRITE`。
 pub const PROT_READ_WRITE: c_int = 0x3;
@@ -77,6 +77,7 @@ pub(crate) fn flush_frame(
     };
     if status != OH_NATIVE_WINDOW_SUCCESS || buffer.is_null() {
         if fence_fd >= 0 {
+            // SAFETY: `fence_fd >= 0` was returned by `RequestBuffer` and is exclusively owned here.
             unsafe { close(fence_fd) };
         }
         return Err(FormaError::InvalidOperation {
@@ -86,6 +87,7 @@ pub(crate) fn flush_frame(
 
     // 写入映射缓冲前必须先等待并关闭 fence_fd,确保上一个消费者已释放该缓冲。
     if let Err(err) = wait_and_close_fence(fence_fd, fence_timeout_ms) {
+        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
         unsafe {
             let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
         }
@@ -93,6 +95,7 @@ pub(crate) fn flush_frame(
     }
 
     if let Err(err) = write_buffer(buffer, frame) {
+        // SAFETY: `native_window` is valid while open and `buffer` was acquired from it without flush/abort.
         unsafe {
             let _ = OH_NativeWindow_NativeWindowAbortBuffer(native_window, buffer);
         }
@@ -104,6 +107,7 @@ pub(crate) fn flush_frame(
         rect_number: 0,
     };
     // fence_fd 已等待并关闭,必须向 FlushBuffer 传入 -1。
+    // SAFETY: `native_window` is valid while open, `buffer` is still checked out, and `region` signals full-frame present.
     let status =
         unsafe { OH_NativeWindow_NativeWindowFlushBuffer(native_window, buffer, -1, region) };
     if status != OH_NATIVE_WINDOW_SUCCESS {
@@ -122,6 +126,7 @@ fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Resul
             reason: "OH_NativeWindow_GetBufferHandleFromNative 返回空指针".to_owned(),
         });
     }
+    // SAFETY: `handle_ptr` was checked non-null and originates from a live `OHNativeWindowBuffer`.
     let handle = unsafe { &*handle_ptr };
     let stride = handle.stride.max(0) as usize;
     let map_len = handle.size.max(0) as usize;
@@ -130,6 +135,7 @@ fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Resul
             reason: "BufferHandle 大小或 fd 非法".to_owned(),
         });
     }
+    // SAFETY: `handle.fd >= 0` and `map_len > 0` come from a live `BufferHandle`; mapping is unmapped below.
     let mapped = unsafe {
         mmap(
             ptr::null_mut(),
@@ -145,8 +151,10 @@ fn write_buffer(buffer: *mut OHNativeWindowBuffer, frame: &PixelBuffer) -> Resul
             reason: "mmap 鸿蒙窗口缓冲失败".to_owned(),
         });
     }
+    // SAFETY: `mmap` succeeded for `map_len` writable bytes and `dst` is dropped before `munmap`.
     let dst = unsafe { std::slice::from_raw_parts_mut(mapped.cast::<u8>(), map_len) };
     let copy_res = copy_rgba_rows_by_stride(&frame.rgba, frame.width, frame.height, dst, stride);
+    // SAFETY: `mapped` and `map_len` match the live `mmap` call above; `dst` is no longer used.
     unsafe { munmap(mapped, map_len) };
     copy_res
 }
@@ -226,6 +234,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// 查询 XComponent 当前尺寸(已弃用;默认入口改用 `OH_ArkUI_SurfaceHolder`)。
     #[deprecated(note = "use OH_ArkUI_SurfaceHolder APIs (SPEC-V3-03)")]
+    #[allow(dead_code)]
+    // pending-hardware: legacy compat extern declaration retained for migration.
     pub fn OH_NativeXComponent_GetXComponentSize(
         component: *mut OHXComponent,
         window: *mut OHNativeWindow,
@@ -260,14 +270,18 @@ unsafe extern "C" {
 /// `OH_ArkUI_SurfaceHolder` 不透明句柄。
 pub type ArkUISurfaceHolder = c_void;
 /// `OH_ArkUI_SurfaceCallback` 不透明句柄。
+#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceCallback externs on OHOS SDK.
 pub type ArkUISurfaceCallback = c_void;
 /// `ArkUI_NodeHandle` 不透明句柄。
+#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceHolder externs on OHOS SDK.
 pub type ArkUINodeHandle = c_void;
 /// `VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS` 常量。
+#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
 pub const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1_000_685_000;
 
 /// `VkSurfaceCreateInfoOHOS` ABI 结构(对齐 Vulkan `VK_OHOS_surface` 规范)。
 #[repr(C)]
+#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
 pub struct VkSurfaceCreateInfoOHOS {
     /// 结构类型(`VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS`)。
     pub s_type: i32,
@@ -283,10 +297,13 @@ pub struct VkSurfaceCreateInfoOHOS {
 #[link(name = "ace_ndk.z")]
 unsafe extern "C" {
     /// 为 XComponent 节点创建 `OH_ArkUI_SurfaceHolder`。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceHolder_Create(node: *mut ArkUINodeHandle) -> *mut ArkUISurfaceHolder;
     /// 释放 `OH_ArkUI_SurfaceHolder`。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceHolder_Dispose(holder: *mut ArkUISurfaceHolder);
     /// 向 `OH_ArkUI_SurfaceHolder` 注册生命周期回调。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceHolder_AddSurfaceCallback(
         holder: *mut ArkUISurfaceHolder,
         callback: *mut ArkUISurfaceCallback,
@@ -297,15 +314,19 @@ unsafe extern "C" {
     ) -> *mut OHNativeWindow;
 
     /// 创建表面生命周期回调对象。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceCallback_Create() -> *mut ArkUISurfaceCallback;
     /// 释放表面生命周期回调对象。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceCallback_Dispose(callback: *mut ArkUISurfaceCallback);
     /// 绑定 `OnSurfaceCreated` 回调。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceCallback_SetSurfaceCreatedEvent(
         callback: *mut ArkUISurfaceCallback,
         handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
     );
     /// 绑定 `OnSurfaceChanged` 回调。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceCallback_SetSurfaceChangedEvent(
         callback: *mut ArkUISurfaceCallback,
         handler: Option<
@@ -313,6 +334,7 @@ unsafe extern "C" {
         >,
     );
     /// 绑定 `OnSurfaceDestroyed` 回调。
+    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
     pub fn OH_ArkUI_SurfaceCallback_SetSurfaceDestroyedEvent(
         callback: *mut ArkUISurfaceCallback,
         handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
@@ -360,6 +382,7 @@ pub unsafe fn surface_holder_native_window(
 /// `OH_InputMethod` 控制器不透明句柄。
 pub type InputMethodProxy = c_void;
 /// `OH_ArkUI_AccessibilityProvider` 不透明句柄。
+#[allow(dead_code)] // pending-hardware: consumed by async a11y provider extern on OHOS SDK.
 pub type ArkUIAccessibilityProvider = c_void;
 /// `ArkUI_AccessibilityElementInfo` 不透明句柄。
 pub type ArkUIAccessibilityElementInfo = c_void;
@@ -394,8 +417,12 @@ pub struct ArkUIA11yRect {
 #[link(name = "ohinputmethod")]
 unsafe extern "C" {
     /// 通知系统显示软键盘。
+    #[allow(dead_code)]
+    // pending-hardware: awaits live OH_InputMethod session hookup on device.
     pub fn OH_InputMethodProxy_ShowKeyboard(proxy: *mut InputMethodProxy) -> i32;
     /// 通知系统隐藏软键盘。
+    #[allow(dead_code)]
+    // pending-hardware: awaits live OH_InputMethod session hookup on device.
     pub fn OH_InputMethodProxy_HideKeyboard(proxy: *mut InputMethodProxy) -> i32;
     /// 上报最新光标位置以驱动候选窗定位。
     pub fn OH_InputMethodProxy_NotifyCursorUpdate(
@@ -438,6 +465,8 @@ unsafe extern "C" {
         rect: *const ArkUIA11yRect,
     ) -> i32;
     /// 向无障碍服务异步发送事件通知。
+    #[allow(dead_code)]
+    // pending-hardware: awaits OH_ArkUI_AccessibilityProvider callback registration on device.
     pub fn OH_ArkUI_SendAccessibilityAsyncEvent(
         provider: *mut ArkUIAccessibilityProvider,
         event_info: *mut c_void,
