@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "forma-ohos-napi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "Thin HarmonyOS NEXT ArkTS NAPI facade over FormaUI FUIC v2 / FUEV v2 / FHMC SSOT (SPEC-V3-03-R6)"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
+forma-platform = { path = "../../crates/forma-platform", features = ["cpu"] }
+
+[features]
+default = []
+# Enable on HarmonyOS NEXT SDK builds after registering `napi-ohos` and
+# `napi-derive-ohos` in `docs/design/DEPENDENCY-REGISTRY.md` and adding them
+# under `[target.'cfg(all(target_os = "linux", target_env = "ohos"))'.dependencies]`:
+#   napi-ohos = "1"
+#   napi-derive-ohos = "1"
+# Kept out of active dependencies here so host builds perform zero network fetches.
+ohos-napi = []
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
