@@ -570,7 +570,8 @@ impl StripRenderer {
                 &state,
                 &self.layer_stack,
             ),
-            SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
+            // Contract: embedded StripRenderer requires path/bitmap lowering; GlyphRun is skipped without panicking.
+            SceneItem::GlyphRun { .. } | SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
         }
     }
 

@@ -123,6 +123,22 @@ fn translate_scene_item(item: &SceneItem, dx: f32, dy: f32, clip: Option<Rect>) 
             radii: *radii,
             clip: merge_clip(*inner),
         },
+        SceneItem::GlyphRun {
+            run,
+            bounds,
+            clip: inner,
+        } => {
+            let mut shifted = run.clone();
+            for g in &mut shifted.glyphs {
+                g.x += dx;
+                g.y += dy;
+            }
+            SceneItem::GlyphRun {
+                run: shifted,
+                bounds: shift_rect(*bounds),
+                clip: merge_clip(*inner),
+            }
+        }
         other => other.clone(),
     }
 }
@@ -290,7 +306,10 @@ fn scene_item_bounds(item: &SceneItem) -> Rect {
     let (bounds, clip) = match item {
         SceneItem::Rect { rect, clip, .. }
         | SceneItem::BackdropBlur { rect, clip, .. }
-        | SceneItem::Image { rect, clip, .. } => (*rect, *clip),
+        | SceneItem::Image { rect, clip, .. }
+        | SceneItem::GlyphRun {
+            bounds: rect, clip, ..
+        } => (*rect, *clip),
         SceneItem::Path { path, clip, .. } => (path_bounds(path), *clip),
         SceneItem::RoundedRect {
             rect, border, clip, ..
@@ -564,7 +583,7 @@ impl FrameEngine {
         let (width, height) = (node_rect.width, node_rect.height);
         let node_alpha = entry.node_alpha;
         let fill_alpha = node_alpha * self.visual.surface_fill_alpha(node);
-        let glyph_paths = self.editor.glyphs.get(node);
+        let glyph_runs = self.editor.glyph_runs.get(node);
         let material = self.visual.surface_materials.get(node);
         let node_radii = self.visual.corner_radii.get(node).copied();
         let node_border = self.visual.node_border(node);
@@ -606,7 +625,7 @@ impl FrameEngine {
                     }
                 }
             }
-        } else if glyph_paths.is_none()
+        } else if glyph_runs.is_none()
             && width > 0.0
             && height > 0.0
             && let Some(rgba) = material
@@ -632,7 +651,7 @@ impl FrameEngine {
                     clip,
                 });
             }
-        } else if glyph_paths.is_none()
+        } else if glyph_runs.is_none()
             && width > 0.0
             && height > 0.0
             && let Some(border) = node_border
@@ -693,19 +712,16 @@ impl FrameEngine {
             node_alpha,
             clip,
         );
-        if let Some(paths) = glyph_paths {
+        if let Some(runs) = glyph_runs {
             let default_rgba = self.visual.ink_color(node);
-            let colors = self.editor.glyph_colors.get(node);
-            for (idx, path) in paths.iter().enumerate() {
-                let rgba = colors
-                    .and_then(|c| c.get(idx))
-                    .copied()
-                    .flatten()
-                    .unwrap_or(default_rgba);
-                if rgba[3] > 0 {
-                    items.push(SceneItem::Path {
-                        path: path.clone(),
-                        rgba: with_alpha(rgba, node_alpha),
+            for entry in runs {
+                let rgba = entry.color_override.unwrap_or(default_rgba);
+                if rgba[3] > 0 && !entry.run.glyphs.is_empty() {
+                    let mut run = entry.run.clone();
+                    run.rgba = with_alpha(rgba, node_alpha);
+                    items.push(SceneItem::GlyphRun {
+                        run,
+                        bounds: entry.bounds,
                         clip,
                     });
                 }
@@ -850,7 +866,7 @@ impl FrameEngine {
             composition: self.editor.composition.len(),
             selection_rects: self.editor.selection_rects.len(),
             caret_rects: self.editor.caret_rects.len(),
-            glyphs: self.editor.glyphs.len(),
+            glyphs: self.editor.glyph_runs.len(),
             glyph_keys: self.editor.glyph_keys.len(),
             corner_radii: self.visual.corner_radii.len(),
             borders: self.visual.borders.len(),

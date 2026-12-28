@@ -7,6 +7,10 @@
 //! 红线对齐:无 `unsafe`(wgpu 安全封装);错误统一 `FormaError`;依赖仅在
 //! `gpu` 特性下编译,默认特性零感知。
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::dual_kawase::DualKawasePipelines;
 use forma_kernel::FormaError;
 
 /// GPU 后端就绪探针(M1):枚举主后端(Metal/Vulkan/GL)适配器,
@@ -38,11 +42,28 @@ pub struct GpuBackend {
     staging: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<ReadbackCache>,
     last_draw_calls: u32,
+    fonts: HashMap<u64, Arc<[u8]>>,
+    missing_font_count: u64,
+    blur: DualKawasePipelines,
 }
 
-/// 场景项闭集 → vello 场景(§5.2 + SPEC-03-R1 Paint IR)。
+/// 场景项闭集 → vello 场景(§5.2 + SPEC-03-R1 / SPEC-V3-01-R2 Paint IR)。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn encode_items(scene: &mut vello::Scene, items: &[forma_kernel::SceneItem]) -> u32 {
-    encode_items_with_bounds(scene, items, (16_384.0, 16_384.0))
+    let empty = HashMap::new();
+    let mut missing = 0u64;
+    encode_items_with_bounds(scene, items, (16_384.0, 16_384.0), &empty, &mut missing)
+}
+
+/// 携带字体表与缺失计数器的场景编码（`gpu_window` / `gpu` 共用）。
+pub(crate) fn encode_items_with_fonts(
+    scene: &mut vello::Scene,
+    items: &[forma_kernel::SceneItem],
+    viewport: (f64, f64),
+    fonts: &HashMap<u64, Arc<[u8]>>,
+    missing_font_count: &mut u64,
+) -> u32 {
+    encode_items_with_bounds(scene, items, viewport, fonts, missing_font_count)
 }
 
 /// 携带视口尺寸的场景编码(无裁剪 `PushLayer` 使用准确视口矩形作为合成边界)。
@@ -50,6 +71,8 @@ pub(crate) fn encode_items_with_bounds(
     scene: &mut vello::Scene,
     items: &[forma_kernel::SceneItem],
     viewport: (f64, f64),
+    fonts: &HashMap<u64, Arc<[u8]>>,
+    missing_font_count: &mut u64,
 ) -> u32 {
     use forma_kernel::{ImageFit, Paint, SceneItem};
     use vello::peniko::kurbo::{Affine, Rect as KRect, Stroke as KurboStroke};
@@ -225,7 +248,9 @@ pub(crate) fn encode_items_with_bounds(
                 clip,
                 ..
             } => {
-                // GPU 编码路径近似:半透明着色磨砂圆角背板(不阻塞回读/多 pass)。
+                // Nested `depth > 0` `PushLayer` fallback: Dual-Kawase samples the resolved
+                // backdrop texture and cannot split an active `vello::Scene` layer stack without
+                // full offscreen layer flattening, so nested blurs approximate with a tinted rounded rect.
                 if !crate::common::is_valid_rect(*rect) {
                     continue;
                 }
@@ -296,6 +321,57 @@ pub(crate) fn encode_items_with_bounds(
                 }
                 draw_calls = draw_calls.saturating_add(1);
             }
+            SceneItem::GlyphRun { run, bounds, clip } => {
+                if !crate::common::is_valid_rect(*bounds)
+                    || run.glyphs.is_empty()
+                    || !run.font_size.is_finite()
+                    || run.font_size <= 0.0
+                    || run.rgba[3] == 0
+                {
+                    continue;
+                }
+                let Some(bytes) = fonts.get(&run.font_id) else {
+                    *missing_font_count = missing_font_count.saturating_add(1);
+                    continue;
+                };
+                if !crate::common::is_valid_font_bytes(bytes, run.font_index) {
+                    *missing_font_count = missing_font_count.saturating_add(1);
+                    continue;
+                }
+                let font =
+                    vello::peniko::FontData::new(crate::common::shared_blob(bytes), run.font_index);
+                let coords = crate::common::to_normalized_coords(&run.variations);
+                let glyphs: Vec<vello::Glyph> = run
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.x.is_finite() && g.y.is_finite())
+                    .map(|g| vello::Glyph {
+                        id: g.glyph_id,
+                        x: g.x,
+                        y: g.y,
+                    })
+                    .collect();
+                if glyphs.is_empty() {
+                    continue;
+                }
+                if let Some(c) = clip {
+                    scene.push_clip_layer(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        &crate::common::to_kurbo_rect(*c),
+                    );
+                }
+                scene
+                    .draw_glyphs(&font)
+                    .font_size(run.font_size)
+                    .normalized_coords(&coords)
+                    .brush(crate::common::to_color(run.rgba))
+                    .draw(Fill::NonZero, glyphs.into_iter());
+                if clip.is_some() {
+                    scene.pop_layer();
+                }
+                draw_calls = draw_calls.saturating_add(1);
+            }
             SceneItem::PushLayer {
                 clip,
                 opacity,
@@ -342,6 +418,158 @@ pub(crate) fn encode_items_with_bounds(
     draw_calls
 }
 
+/// 将场景项分段渲染至 `target`；顶层 `BackdropBlur` 走 Dual-Kawase WGSL Pass（离屏与窗口复用）。
+///
+/// 嵌套在 `PushLayer`（`depth > 0`）内的 `BackdropBlur` 由 [`encode_items_with_bounds`]
+/// 以半透明圆角着色背板近似，避免在未展平层栈时破坏 `vello::Scene` 层语义。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_items_with_blur(
+    scene: &mut vello::Scene,
+    renderer_mtx: &std::sync::Mutex<vello::Renderer>,
+    blur: &mut DualKawasePipelines,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    fonts: &HashMap<u64, Arc<[u8]>>,
+    missing_font_count: &mut u64,
+    items: &[forma_kernel::SceneItem],
+    extension: &str,
+) -> Result<u32, FormaError> {
+    use forma_kernel::SceneItem;
+    use vello::peniko::Color;
+    use vello::{AaConfig, RenderParams};
+
+    let mut draw_calls = 0u32;
+    let mut rendered_any = false;
+    let mut depth = 0usize;
+    let mut seg_start = 0usize;
+    let mut blur_slot = 0usize;
+    let mut comp_slot = 0usize;
+    let viewport = (f64::from(width), f64::from(height));
+
+    let flush_segment = |scene: &mut vello::Scene,
+                         blur: &mut DualKawasePipelines,
+                         missing: &mut u64,
+                         seg_items: &[SceneItem],
+                         rendered_any: &mut bool,
+                         blur_slot: &mut usize|
+     -> Result<u32, FormaError> {
+        scene.reset();
+        let dc = encode_items_with_bounds(scene, seg_items, viewport, fonts, missing);
+        let dst_tex = if *rendered_any {
+            match blur.overlay_tex.as_ref() {
+                Some(t) if t.width() == width && t.height() == height => t.clone(),
+                _ => {
+                    let t = crate::common::create_offscreen_texture(
+                        device,
+                        width,
+                        height,
+                        "forma-gpu-overlay-seg",
+                    );
+                    blur.overlay_tex = Some(t.clone());
+                    t
+                }
+            }
+        } else {
+            target.clone()
+        };
+        let base_color = if *rendered_any {
+            Color::TRANSPARENT
+        } else {
+            Color::from_rgb8(0, 0, 0)
+        };
+        let view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        {
+            let mut renderer = renderer_mtx
+                .lock()
+                .map_err(|_| FormaError::CapabilityDenied {
+                    extension: String::from(extension),
+                    reason: "renderer mutex poisoned".to_string(),
+                })?;
+            renderer
+                .render_to_texture(
+                    device,
+                    queue,
+                    scene,
+                    &view,
+                    &RenderParams {
+                        base_color,
+                        width,
+                        height,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .map_err(|e| FormaError::CapabilityDenied {
+                    extension: String::from(extension),
+                    reason: format!("render failed: {e}"),
+                })?;
+        }
+        if *rendered_any {
+            blur.blit_over(device, queue, &dst_tex, target, *blur_slot);
+            *blur_slot += 1;
+        }
+        *rendered_any = true;
+        Ok(dc)
+    };
+
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            SceneItem::PushLayer { .. } => depth = depth.saturating_add(1),
+            SceneItem::PopLayer => depth = depth.saturating_sub(1),
+            SceneItem::BackdropBlur {
+                rect,
+                radii,
+                sigma,
+                tint,
+                clip,
+            } if depth == 0 => {
+                if !crate::common::is_valid_rect(*rect) {
+                    continue;
+                }
+                if seg_start < idx || !rendered_any {
+                    draw_calls = draw_calls.saturating_add(flush_segment(
+                        scene,
+                        blur,
+                        missing_font_count,
+                        &items[seg_start..idx],
+                        &mut rendered_any,
+                        &mut blur_slot,
+                    )?);
+                }
+                blur.apply_backdrop_blur(
+                    device,
+                    queue,
+                    target,
+                    *rect,
+                    *radii,
+                    *sigma,
+                    *tint,
+                    *clip,
+                    &mut blur_slot,
+                    comp_slot,
+                );
+                comp_slot += 1;
+                seg_start = idx + 1;
+                draw_calls = draw_calls.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    if seg_start < items.len() || !rendered_any {
+        draw_calls = draw_calls.saturating_add(flush_segment(
+            scene,
+            blur,
+            missing_font_count,
+            &items[seg_start..],
+            &mut rendered_any,
+            &mut blur_slot,
+        )?);
+    }
+    Ok(draw_calls)
+}
+
 impl GpuBackend {
     /// 构造 Level 0/1 执行体(构造期一次 `block_on`:adapter+device+Renderer)。
     ///
@@ -373,6 +601,7 @@ impl GpuBackend {
         })?;
         let renderer =
             std::sync::Mutex::new(crate::common::init_vello_renderer(&device, "render-gpu")?);
+        let blur = DualKawasePipelines::new(&device, None);
         Ok(Self {
             device,
             queue,
@@ -387,28 +616,45 @@ impl GpuBackend {
                 latest: None,
             }),
             last_draw_calls: 0,
+            fonts: HashMap::new(),
+            missing_font_count: 0,
+            blur,
         })
     }
 
-    /// 渲染一帧到持久离屏纹理(仅置 `readback.dirty`,不在此阻塞回读)。
+    /// 注册字体字节供 `SceneItem::GlyphRun` 通过 `vello::Scene::draw_glyphs` 直接编码。
+    ///
+    /// # Errors
+    /// `font_id == 0` 或字节不是合法 SFNT/TTC 字体时返回 [`FormaError::InvalidOperation`]。
+    pub fn register_font_bytes(
+        &mut self,
+        font_id: u64,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), FormaError> {
+        if font_id == 0 || !crate::common::is_valid_font_bytes(&bytes, 0) {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("invalid font bytes for font_id={font_id}"),
+            });
+        }
+        self.fonts.insert(font_id, bytes);
+        Ok(())
+    }
+
+    /// 因缺失 `font_id` 而跳过的 `GlyphRun` 累计次数（诊断计数，SPEC-V3-01-R2）。
+    #[must_use]
+    pub fn missing_font_count(&self) -> u64 {
+        self.missing_font_count
+    }
+
+    /// 渲染一帧到持久离屏纹理(顶层 `BackdropBlur` 经 Dual-Kawase WGSL Pass 合成)。
     fn render_offscreen(
         &mut self,
         frame: &forma_kernel::RecordedSceneFrame,
     ) -> Result<(), FormaError> {
-        use vello::peniko::Color;
-        use vello::{AaConfig, RenderParams};
-
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         let bytes_per_row = (width * 4).next_multiple_of(256);
         let staging_size = u64::from(bytes_per_row) * u64::from(height);
-
-        self.scene.reset();
-        let draw_calls = encode_items_with_bounds(
-            &mut self.scene,
-            &frame.items,
-            (f64::from(width), f64::from(height)),
-        );
 
         let mut reallocated = false;
         let texture = match self.offscreen.as_ref() {
@@ -435,7 +681,6 @@ impl GpuBackend {
             ));
         }
         if reallocated {
-            // Invalidate cached pixels before rendering so a failure cannot expose stale data from the old size.
             let cache = self
                 .readback
                 .get_mut()
@@ -444,35 +689,22 @@ impl GpuBackend {
             cache.latest = None;
         }
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        {
-            let mut renderer = self
-                .renderer
-                .lock()
-                .map_err(|_| FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu"),
-                    reason: "renderer mutex poisoned".to_string(),
-                })?;
-            renderer
-                .render_to_texture(
-                    &self.device,
-                    &self.queue,
-                    &self.scene,
-                    &view,
-                    &RenderParams {
-                        base_color: Color::from_rgb8(0, 0, 0),
-                        width,
-                        height,
-                        antialiasing_method: AaConfig::Area,
-                    },
-                )
-                .map_err(|e| FormaError::CapabilityDenied {
-                    extension: String::from("render-gpu"),
-                    reason: format!("render failed: {e}"),
-                })?;
-        }
+        let draw_calls = render_items_with_blur(
+            &mut self.scene,
+            &self.renderer,
+            &mut self.blur,
+            &self.device,
+            &self.queue,
+            &texture,
+            width,
+            height,
+            &self.fonts,
+            &mut self.missing_font_count,
+            &frame.items,
+            "render-gpu",
+        )?;
+
         self.last_draw_calls = draw_calls;
-        // Defer GPU->CPU copy + poll(Wait) until readback_rgba/sample_luminance_stats.
         let cache = self
             .readback
             .get_mut()
@@ -609,6 +841,7 @@ impl forma_kernel::RenderBackend for GpuBackend {
             self.height = height;
             self.offscreen = None;
             self.staging = None;
+            self.blur.clear_pool();
             let cache = self
                 .readback
                 .get_mut()
@@ -616,6 +849,10 @@ impl forma_kernel::RenderBackend for GpuBackend {
             cache.dirty = false;
             cache.latest = None;
         }
+    }
+
+    fn register_font_bytes(&mut self, font_id: u64, bytes: Arc<[u8]>) -> Result<(), FormaError> {
+        GpuBackend::register_font_bytes(self, font_id, bytes)
     }
 
     fn sample_luminance_stats(
@@ -997,6 +1234,187 @@ mod tests {
             px.rgba[idx] > 180 && px.rgba[idx + 1] < 60,
             "tl={:?}",
             &px.rgba[idx..idx + 4]
+        );
+    }
+
+    #[test]
+    fn gpu_backend_encodes_glyph_run_without_path_fallback() {
+        use forma_kernel::{GlyphRunData, PositionedGlyph, RecordedSceneFrame, Rect, SceneItem};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let font_bytes = {
+            let mut f = vec![0u8; 12 + 16];
+            f[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            f[4..6].copy_from_slice(&1u16.to_be_bytes());
+            f[12..16].copy_from_slice(b"head");
+            f[20..24].copy_from_slice(&28u32.to_be_bytes());
+            f[24..28].copy_from_slice(&0u32.to_be_bytes());
+            f
+        };
+        let mut fonts = HashMap::new();
+        fonts.insert(11u64, Arc::<[u8]>::from(font_bytes));
+        let mut missing = 0u64;
+        let mut scene = vello::Scene::new();
+        let unknown = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 999_999,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [255, 255, 255, 255],
+                is_color: false,
+                variations: Vec::new(),
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: 1,
+                    x: 4.0,
+                    y: 20.0,
+                }],
+            },
+            bounds: Rect {
+                x: 4.0,
+                y: 4.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            clip: None,
+        };
+        let dc = super::encode_items_with_bounds(
+            &mut scene,
+            &[unknown],
+            (64.0, 64.0),
+            &fonts,
+            &mut missing,
+        );
+        assert_eq!(dc, 0);
+        assert_eq!(missing, 1);
+
+        if !super::gpu_available() {
+            return;
+        }
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        let valid = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 999_999,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [255, 255, 255, 255],
+                is_color: false,
+                variations: Vec::new(),
+                glyphs: vec![PositionedGlyph {
+                    glyph_id: 1,
+                    x: 4.0,
+                    y: 20.0,
+                }],
+            },
+            bounds: Rect {
+                x: 4.0,
+                y: 4.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            clip: None,
+        };
+        let frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: vec![valid],
+        };
+        let stats = gpu.submit_frame(&frame).expect("submit");
+        assert_eq!(stats.draw_calls, 0);
+        assert_eq!(gpu.missing_font_count(), 1);
+    }
+
+    #[test]
+    fn dual_kawase_blur_reduces_checkerboard_variance() {
+        use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
+
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(0.0), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(-5.0), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(f32::NAN), 1);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(8.0), 2);
+        assert_eq!(crate::dual_kawase::dual_kawase_iterations(100.0), 5);
+
+        if !super::gpu_available() {
+            return;
+        }
+        let mut items = Vec::new();
+        let tile = 8.0_f32;
+        for gy in 0..8 {
+            for gx in 0..8 {
+                let c = if (gx + gy) % 2 == 0 { 0 } else { 255 };
+                items.push(SceneItem::Rect {
+                    rect: Rect {
+                        x: gx as f32 * tile,
+                        y: gy as f32 * tile,
+                        width: tile,
+                        height: tile,
+                    },
+                    rgba: [c, c, c, 255],
+                    clip: None,
+                });
+            }
+        }
+        let raw_frame = RecordedSceneFrame {
+            frame_index: 0,
+            items: items.clone(),
+        };
+        let mut blur_items = items;
+        // Zero-area rect should safely no-op.
+        blur_items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 0.0,
+                height: 32.0,
+            },
+            radii: [0.0; 4],
+            sigma: 8.0,
+            tint: [0, 0, 0, 0],
+            clip: None,
+        });
+        blur_items.push(SceneItem::BackdropBlur {
+            rect: Rect {
+                x: 8.0,
+                y: 8.0,
+                width: 48.0,
+                height: 48.0,
+            },
+            radii: [0.0; 4],
+            sigma: 8.0,
+            tint: [255, 255, 255, 16],
+            clip: None,
+        });
+        let blur_frame = RecordedSceneFrame {
+            frame_index: 1,
+            items: blur_items,
+        };
+        let stats_pair = |buf: &forma_kernel::PixelBuffer| -> (f64, f64) {
+            let mut vals = Vec::new();
+            for y in 16..48u32 {
+                for x in 16..48u32 {
+                    let i = ((y * buf.width + x) * 4) as usize;
+                    vals.push(f64::from(buf.rgba[i]));
+                }
+            }
+            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+            let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64;
+            (mean, var)
+        };
+        let mut gpu = super::GpuBackend::new(64, 64).expect("device");
+        gpu.submit_frame(&raw_frame).expect("raw");
+        let raw_px = gpu.readback_rgba(None).expect("raw rb");
+        let (_raw_mean, raw_var) = stats_pair(&raw_px);
+
+        gpu.submit_frame(&blur_frame).expect("blur");
+        let blur_px = gpu.readback_rgba(None).expect("blur rb");
+        let (blur_mean, blur_var) = stats_pair(&blur_px);
+
+        assert!(
+            blur_mean > 20.0 && blur_mean < 235.0,
+            "mean={blur_mean} must lie strictly between black and white"
+        );
+        assert!(
+            blur_var <= raw_var * 0.60,
+            "expected variance drop >= 40%: raw_var={raw_var} blur_var={blur_var}"
         );
     }
 }

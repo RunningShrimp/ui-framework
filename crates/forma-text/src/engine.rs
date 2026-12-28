@@ -28,6 +28,35 @@ pub struct StyledGlyph {
     pub color: Option<[u8; 4]>,
 }
 
+/// 单条已定位字形运行批次及其可选富文本色覆盖与保守包围盒（SPEC-V3-01-R2）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedGlyphRun {
+    /// 连续字形运行批次数据（直接装入 `SceneItem::GlyphRun`）。
+    pub run: forma_kernel::GlyphRunData,
+    /// 保守包围盒（设备像素，左上原点）。
+    pub bounds: forma_kernel::Rect,
+    /// 可选富文本前景色覆盖（`None` = 渲染期取节点默认墨色）。
+    pub color_override: Option<[u8; 4]>,
+}
+
+/// 多 Span 富文本字形运行输出（SPEC-V3-01-R2）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedGlyphRuns {
+    /// 已定位字形运行批次序列。
+    pub runs: Vec<ShapedGlyphRun>,
+    /// 连续 Span 背景高亮矩形与颜色(RGBA8)。
+    pub backgrounds: Vec<(forma_kernel::Rect, [u8; 4])>,
+    /// 连续 Span 下划线矩形与颜色(RGBA8)。
+    pub underlines: Vec<(forma_kernel::Rect, [u8; 4])>,
+}
+
+/// 将 `fontique::Blob::id()` 映射为非零单调字体 ID。
+#[inline]
+fn non_zero_font_id(raw_id: u64) -> u64 {
+    let id = raw_id.wrapping_add(1);
+    if id == 0 { 1 } else { id }
+}
+
 /// 多 Span 富文本塑形输出:字形前景色、背景高亮与下划线矩形(ADR-021)。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyledOutline {
@@ -176,6 +205,8 @@ pub struct TextEngine {
     cache: ShapeCache,
     /// 已解析字体面元数据缓存,键为 `(font.data.id(), font.index)`。
     face_cache: HashMap<(u64, u32), FontFaceMeta>,
+    /// 按非零 `font_id` 索引的字体原始字节共享句柄(仅在首次塑形命中时拷贝一次)。
+    font_blobs: HashMap<u64, Arc<[u8]>>,
 }
 
 impl Default for TextEngine {
@@ -198,7 +229,14 @@ impl TextEngine {
             layout_ctx: LayoutContext::new(),
             cache: ShapeCache::new(capacity),
             face_cache: HashMap::new(),
+            font_blobs: HashMap::new(),
         }
+    }
+
+    /// 按 `font_id` 读取已塑形字体的共享原始字节（供 CPU/GPU 渲染后端注册；SPEC-V3-01-R2）。
+    #[must_use]
+    pub fn font_bytes(&self, font_id: u64) -> Option<Arc<[u8]>> {
+        self.font_blobs.get(&font_id).map(Arc::clone)
     }
 
     /// 注册内嵌 Noto Sans 拉丁字体,并把内嵌 Noto Sans SC 设为 Han 脚本
@@ -750,6 +788,209 @@ impl TextEngine {
             OutlineSink::Meta(&mut outlines),
         );
         outlines
+    }
+
+    /// 提取多 Span 富文本的 [`GlyphRunData`](forma_kernel::GlyphRunData) 批次与装饰矩形（SPEC-V3-01-R2）。
+    ///
+    /// 与 `outline_styled` 共享 `ShapeCache::layout`，但不再逐字形提取矢量 `Path`。
+    pub fn shape_glyph_runs(
+        &mut self,
+        text: &str,
+        spec: &TextStyleSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> ShapedGlyphRuns {
+        self.shape_glyph_runs_spec(text, &TextSpec::from(spec), spans, available_width, origin)
+    }
+
+    /// 以完整 [`TextSpec`] 提取 [`GlyphRunData`](forma_kernel::GlyphRunData) 批次（SPEC-V3-01-R2）。
+    pub fn shape_glyph_runs_spec(
+        &mut self,
+        text: &str,
+        spec: &TextSpec,
+        spans: &[TextSpanSpec],
+        available_width: Option<f32>,
+        origin: (f32, f32),
+    ) -> ShapedGlyphRuns {
+        let mut out = ShapedGlyphRuns::default();
+        if text.is_empty() {
+            return out;
+        }
+        let width_opt = available_width.or(spec.available_width);
+        let cache_key = TextCacheKey::from_spec_with_spans(text, spec, spans);
+        let (effective_text, layout) =
+            if let Some(cached) = self.cache.layout(&cache_key, width_opt) {
+                (text.to_owned(), cached)
+            } else {
+                let (eff, lay, truncated) = self.layout_with_overflow(text, spec, spans, width_opt);
+                if !truncated {
+                    self.cache.store_layout(cache_key, width_opt, lay.clone());
+                }
+                (eff, lay)
+            };
+        let scale = spec.effective_scale();
+        let force_mono = spec.font_family == FontFamily::Monospace && !spec.embedded_noto;
+
+        for line in layout.lines() {
+            let lm = line.metrics();
+            let line_top = origin.1 + lm.block_min_coord;
+            let line_height =
+                (lm.block_max_coord - lm.block_min_coord).max(spec.effective_font_size());
+            let baseline_y = origin.1 + lm.baseline;
+            let y_top = line_top;
+            let y_bot = line_top + line_height;
+            let mut cursor_x = lm.offset + lm.inline_min_coord;
+
+            for run in line.runs() {
+                let font = run.font();
+                let Some(meta) = self.face_meta_for_font(font) else {
+                    cursor_x += run.advance();
+                    continue;
+                };
+                let font_id = non_zero_font_id(font.data.id());
+                self.font_blobs
+                    .entry(font_id)
+                    .or_insert_with(|| Arc::<[u8]>::from(font.data.as_ref()));
+                let size = run.font_size();
+                if !size.is_finite() || size <= 0.0 {
+                    cursor_x += run.advance();
+                    continue;
+                }
+                let variations: Vec<(u32, f32)> = {
+                    let coords = run.normalized_coords();
+                    if coords.is_empty() {
+                        Vec::new()
+                    } else {
+                        coords
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &c)| (i as u32, c.to_f32()))
+                            .collect()
+                    }
+                };
+
+                let mut active_color: Option<[u8; 4]> = None;
+                let mut cur_glyphs: Vec<forma_kernel::PositionedGlyph> = Vec::new();
+                let mut min_x = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let flush_run = |out: &mut ShapedGlyphRuns,
+                                 glyphs: &mut Vec<forma_kernel::PositionedGlyph>,
+                                 color: Option<[u8; 4]>,
+                                 lo_x: &mut f32,
+                                 hi_x: &mut f32| {
+                    if glyphs.is_empty() {
+                        return;
+                    }
+                    let x0 = if lo_x.is_finite() { *lo_x } else { origin.0 };
+                    let x1 = if hi_x.is_finite() { *hi_x } else { x0 };
+                    out.runs.push(ShapedGlyphRun {
+                        run: forma_kernel::GlyphRunData {
+                            font_id,
+                            font_index: font.index,
+                            font_size: size,
+                            rgba: color.unwrap_or([0, 0, 0, 255]),
+                            is_color: meta.is_color_font,
+                            variations: variations.clone(),
+                            glyphs: core::mem::take(glyphs),
+                        },
+                        bounds: forma_kernel::Rect {
+                            x: x0,
+                            y: y_top,
+                            width: (x1 - x0).max(0.0),
+                            height: (y_bot - y_top).max(size),
+                        },
+                        color_override: color,
+                    });
+                    *lo_x = f32::INFINITY;
+                    *hi_x = f32::NEG_INFINITY;
+                };
+
+                for cluster in run.visual_clusters() {
+                    let span = if spans.is_empty() {
+                        None
+                    } else {
+                        active_span_at(spans, &effective_text, cluster.text_range().start)
+                    };
+                    let fg_color = span.and_then(|s| s.color);
+                    let (cluster_x, cluster_w, glyph_base_x) = if force_mono && !meta.monospaced {
+                        let cell_advance = spec.effective_font_size() * MONO_CELL_EM * scale;
+                        let units = effective_text
+                            .get(cluster.text_range())
+                            .map_or(1.0, mono_cell_units);
+                        let cell_w = units * cell_advance;
+                        let cx = cursor_x;
+                        cursor_x += cell_w;
+                        (cx, cell_w, cx + (cell_w - cluster.advance()) * 0.5)
+                    } else {
+                        let cx = cursor_x;
+                        let cw = cluster.advance();
+                        cursor_x += cw;
+                        (cx, cw, cx)
+                    };
+
+                    if let Some(bg) = span.and_then(|s| s.background) {
+                        push_merged_rect(
+                            &mut out.backgrounds,
+                            forma_kernel::Rect {
+                                x: origin.0 + cluster_x,
+                                y: line_top,
+                                width: cluster_w,
+                                height: line_height,
+                            },
+                            bg,
+                        );
+                    }
+                    if span.is_some_and(|s| s.underline) {
+                        push_merged_rect(
+                            &mut out.underlines,
+                            forma_kernel::Rect {
+                                x: origin.0 + cluster_x,
+                                y: baseline_y + 2.0,
+                                width: cluster_w,
+                                height: 1.25,
+                            },
+                            fg_color.unwrap_or(DEFAULT_UNDERLINE_RGBA),
+                        );
+                    }
+
+                    if !cur_glyphs.is_empty() && fg_color != active_color {
+                        flush_run(
+                            &mut out,
+                            &mut cur_glyphs,
+                            active_color,
+                            &mut min_x,
+                            &mut max_x,
+                        );
+                    }
+                    active_color = fg_color;
+
+                    let mut gx = glyph_base_x;
+                    for glyph in cluster.glyphs() {
+                        let x = origin.0 + gx + glyph.x;
+                        let y = baseline_y + glyph.y;
+                        if x.is_finite() && y.is_finite() {
+                            cur_glyphs.push(forma_kernel::PositionedGlyph {
+                                glyph_id: glyph.id,
+                                x,
+                                y,
+                            });
+                            min_x = min_x.min(x);
+                            max_x = max_x.max(x + glyph.advance.max(size * 0.5));
+                        }
+                        gx += glyph.advance;
+                    }
+                }
+                flush_run(
+                    &mut out,
+                    &mut cur_glyphs,
+                    active_color,
+                    &mut min_x,
+                    &mut max_x,
+                );
+            }
+        }
+        out
     }
 
     /// `outline_styled_spec` 与 `outline_spec_meta` 共享的字形轮廓提取实现。
@@ -1682,5 +1923,50 @@ mod tests {
             first_x(&end_out).unwrap() > first_x(&start_out).unwrap() + 100.0,
             "End 对齐字形 x 应显著大于 Start 对齐"
         );
+    }
+
+    #[test]
+    fn shape_glyph_runs_caches_font_blobs_and_splits_color_spans() {
+        let mut e = engine();
+        let spec = TextSpec::body().with_font_size(16.0);
+        let red = [220, 40, 40, 255];
+        let blue = [40, 80, 220, 255];
+        let spans = [
+            TextSpanSpec {
+                start: 0,
+                end: 2,
+                weight: 400,
+                size: 16.0,
+                color: Some(red),
+                italic: false,
+                underline: false,
+                background: None,
+            },
+            TextSpanSpec {
+                start: 2,
+                end: 8,
+                weight: 400,
+                size: 16.0,
+                color: Some(blue),
+                italic: false,
+                underline: false,
+                background: None,
+            },
+        ];
+        let shaped = e.shape_glyph_runs_spec("Hi中文", &spec, &spans, Some(240.0), (10.0, 20.0));
+        assert!(
+            shaped.runs.len() >= 2,
+            "expected split runs for Latin/CJK/color spans, got {}",
+            shaped.runs.len()
+        );
+        assert!(shaped.runs.iter().any(|r| r.color_override == Some(red)));
+        assert!(shaped.runs.iter().any(|r| r.color_override == Some(blue)));
+        for r in &shaped.runs {
+            assert_ne!(r.run.font_id, 0);
+            let bytes = e.font_bytes(r.run.font_id).expect("cached font bytes");
+            assert!(!bytes.is_empty());
+            assert!(!r.run.glyphs.is_empty());
+            assert!(r.bounds.width > 0.0 && r.bounds.height > 0.0);
+        }
     }
 }

@@ -403,7 +403,10 @@ pub(crate) fn scene_item_region(item: &SceneItem) -> Option<(Rect, Option<Rect>)
     match item {
         SceneItem::Rect { rect, clip, .. }
         | SceneItem::BackdropBlur { rect, clip, .. }
-        | SceneItem::Image { rect, clip, .. } => Some((*rect, *clip)),
+        | SceneItem::Image { rect, clip, .. }
+        | SceneItem::GlyphRun {
+            bounds: rect, clip, ..
+        } => Some((*rect, *clip)),
         SceneItem::Path { path, clip, .. } => Some((path_bounds(path), *clip)),
         SceneItem::RoundedRect {
             rect, border, clip, ..
@@ -481,6 +484,96 @@ pub(crate) fn init_vello_renderer(
     })
 }
 
+/// 校验字体字节头与 TTC 索引边界,防止底层 `skrifa::FontRef::from_index` unwrap panic。
+pub(crate) fn is_valid_font_bytes(bytes: &[u8], font_index: u32) -> bool {
+    if bytes.len() < 12 {
+        return false;
+    }
+    let tag = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if &tag == b"ttcf" {
+        let num_fonts = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let Some(entry_end) = 12usize.checked_add((num_fonts as usize).saturating_mul(4)) else {
+            return false;
+        };
+        if font_index >= num_fonts || bytes.len() < entry_end {
+            return false;
+        }
+        let off_pos = 12 + (font_index as usize) * 4;
+        let sub_off = u32::from_be_bytes([
+            bytes[off_pos],
+            bytes[off_pos + 1],
+            bytes[off_pos + 2],
+            bytes[off_pos + 3],
+        ]) as usize;
+        return is_valid_sfnt_offset_table(bytes, sub_off);
+    }
+    font_index == 0 && is_valid_sfnt_offset_table(bytes, 0)
+}
+
+fn is_valid_sfnt_offset_table(file_bytes: &[u8], header_off: usize) -> bool {
+    let Some(header_end) = header_off.checked_add(12) else {
+        return false;
+    };
+    let Some(header) = file_bytes.get(header_off..header_end) else {
+        return false;
+    };
+    let tag = [header[0], header[1], header[2], header[3]];
+    let valid_sfnt = matches!(&tag, b"\x00\x01\x00\x00" | b"OTTO" | b"true" | b"typ1");
+    if !valid_sfnt {
+        return false;
+    }
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let dir_end = match num_tables
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(header_end))
+    {
+        Some(end) if end <= file_bytes.len() => end,
+        _ => return false,
+    };
+    let mut i = header_end;
+    while i < dir_end {
+        // SFNT table offsets in a TTC are measured from the start of the TTC file.
+        let off = u32::from_be_bytes([
+            file_bytes[i + 8],
+            file_bytes[i + 9],
+            file_bytes[i + 10],
+            file_bytes[i + 11],
+        ]) as usize;
+        let len = u32::from_be_bytes([
+            file_bytes[i + 12],
+            file_bytes[i + 13],
+            file_bytes[i + 14],
+            file_bytes[i + 15],
+        ]) as usize;
+        match off.checked_add(len) {
+            Some(end) if end <= file_bytes.len() => {}
+            _ => return false,
+        }
+        i += 16;
+    }
+    true
+}
+
+/// 将归一化浮点轴坐标转为 `glifo`/`vello` 共用的 F2Dot14 `i16`。
+#[inline]
+pub(crate) fn to_normalized_coords(variations: &[(u32, f32)]) -> Vec<i16> {
+    if variations.is_empty() {
+        return Vec::new();
+    }
+    variations
+        .iter()
+        .map(|&(_, v)| {
+            let clamped = if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            (clamped * 16_384.0).round() as i16
+        })
+        .collect()
+}
+
+/// 创建离屏纹理(Rgba8Unorm,STORAGE_BINDING | TEXTURE_BINDING | RENDER_ATTACHMENT | COPY_SRC | COPY_DST)。
 #[cfg(feature = "gpu")]
 pub(crate) fn create_offscreen_texture(
     device: &wgpu::Device,
@@ -499,8 +592,10 @@ pub(crate) fn create_offscreen_texture(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        // SPEC-03-R1.3 #2: 持久离屏纹理必须包含 COPY_DST 以支持局部脏区写入。
+        // SPEC-03-R1.3 #2 / SPEC-V3-01-R4: 持久离屏纹理支持脏区写入与 Dual-Kawase 采样/合成。
         usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
@@ -588,4 +683,30 @@ pub(crate) fn readback_texture(
     }
     staging.unmap();
     Ok(rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_font_bytes;
+
+    #[test]
+    fn ttc_validation_checks_table_offsets_against_full_file_len() {
+        // Layout: [0..12] ttcf header, [12..16] offset[0]=16, [16..28] sfnt header (1 table),
+        // [28..44] table entry pointing at [44..48] (off=44 > file_len - sub_off = 32).
+        let mut ttc = vec![0u8; 48];
+        ttc[0..4].copy_from_slice(b"ttcf");
+        ttc[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc[8..12].copy_from_slice(&1u32.to_be_bytes());
+        ttc[12..16].copy_from_slice(&16u32.to_be_bytes());
+        ttc[16..20].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        ttc[20..22].copy_from_slice(&1u16.to_be_bytes());
+        ttc[28..32].copy_from_slice(b"head");
+        ttc[36..40].copy_from_slice(&44u32.to_be_bytes());
+        ttc[40..44].copy_from_slice(&4u32.to_be_bytes());
+        assert!(is_valid_font_bytes(&ttc, 0));
+
+        // Exceeding total file length by 1 byte must be rejected.
+        ttc[40..44].copy_from_slice(&5u32.to_be_bytes());
+        assert!(!is_valid_font_bytes(&ttc, 0));
+    }
 }
