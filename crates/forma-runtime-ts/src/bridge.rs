@@ -7,18 +7,19 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use forma_design::dlp::{DefaultPack, Tokens};
+use forma_design::dlp::Tokens;
 use forma_design::typography::{TextRole, text_metrics};
-use forma_design::{ControlKind, ControlVisualState, VisualState, tokens_to_resolved};
+use forma_design::{ControlKind, ControlVisualState, Theme, VisualState, tokens_to_resolved};
 use forma_kernel::{
-    ApprovalRequestId, AxStates, BackendKind, ColorRole, FormaError, FrameStats, HitlLedger,
-    InputSource, LuminanceStats, NodeId, PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect,
-    RenderBackend, RenderCapabilities, Stroke, SurfaceRole,
+    AxStates, BackendKind, ColorRole, FormaError, FrameStats, InputSource, LuminanceStats, NodeId,
+    PixelBuffer, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities,
+    Stroke, SurfaceRole,
 };
 use forma_runtime::ir_schema::NodeKind;
 use forma_runtime::{
-    ColorSpec, CommandNodeId, EngineInput, FrameEngine, ModifierMode, ModifierOp, NullBackend,
-    Size, TickReport, UiCommand, UiCommandExecutor, decode_batch,
+    ApprovalRequestId, ColorSpec, CommandNodeId, EngineInput, FrameEngine, HitlLedger,
+    ModifierMode, ModifierOp, NullBackend, Size, TickReport, UiCommand, UiCommandExecutor,
+    decode_batch,
 };
 use rquickjs::{ArrayBuffer, Context, Ctx, Function, Object, Runtime};
 
@@ -27,8 +28,11 @@ use crate::hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalSnap
 /// JS 侧节点句柄上限(实现护栏:桥接表不无限增长)。
 pub const MAX_JS_NODES: usize = 4096;
 
-/// 生成的 `FUIC` v2 / `FUEV` v2 单一真相源运行时(SSOT:`packages/forma-ts/src/generated_ir.js`)。
+/// 生成的 `FUIC` v2 / `FUEV` v2 常量单一真相源(SSOT:`packages/forma-ts/src/generated_ir.js`)。
 const GENERATED_IR_JS: &str = include_str!("../../../packages/forma-ts/src/generated_ir.js");
+
+/// 手维护的 `FUIC` v2 / `FUEV` v2 二进制编解码器(SSOT:`packages/forma-ts/src/ir_codec.js`)。
+const IR_CODEC_JS: &str = include_str!("../../../packages/forma-ts/src/ir_codec.js");
 
 /// 内嵌 Forma-TS 运行时(SSOT:`packages/forma-ts/src/forma.js`)。
 const FORMA_JS: &str = include_str!("../../../packages/forma-ts/src/forma.js");
@@ -163,7 +167,7 @@ impl BridgeState {
             height: f32::from(height),
         });
         engine.set_backend(Box::new(shared_backend.clone()));
-        let default_tokens = DefaultPack.tokens();
+        let default_tokens = Theme::default().tokens;
         engine.set_resolved_tokens(tokens_to_resolved(&default_tokens));
         let graph = ReactiveGraph::new();
         Self {
@@ -222,7 +226,7 @@ impl BridgeState {
         let mut text_hooks = Vec::new();
         let mut created_kinds = Vec::new();
 
-        // 在执行前补齐语义角色默认回退色(优先使用当前 resolved_tokens,避免暗色/高对比主题泄漏 DefaultPack)。
+        // 在执行前补齐语义角色默认回退色(优先使用当前 resolved_tokens,避免暗色/高对比主题泄漏 Theme::default())。
         let resolved_palette = self
             .engine
             .resolved_tokens()
@@ -880,8 +884,9 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         .map_err(js_err)?;
 
     ctx.globals().set("forma", forma).map_err(js_err)?;
-    // generated_ir.js 必须在 forma.js 之前加载(暴露 globalThis.FormaIR)。
+    // generated_ir.js -> ir_codec.js -> forma.js 依次挂载 FormaIR 常量与编解码器。
     ctx.eval::<(), _>(GENERATED_IR_JS).map_err(js_err)?;
+    ctx.eval::<(), _>(IR_CODEC_JS).map_err(js_err)?;
     ctx.eval::<(), _>(FORMA_JS).map_err(js_err)?;
     Ok(())
 }
@@ -923,6 +928,10 @@ mod tests {
             .join("../../packages/forma-ts/src/generated_ir.js");
         let on_disk_ir = std::fs::read_to_string(ir_ssot).expect("generated_ir.js exists");
         assert_eq!(GENERATED_IR_JS, on_disk_ir);
+        let codec_ssot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/forma-ts/src/ir_codec.js");
+        let on_disk_codec = std::fs::read_to_string(codec_ssot).expect("ir_codec.js exists");
+        assert_eq!(IR_CODEC_JS, on_disk_codec);
         let forma_ssot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/forma-ts/src/forma.js");
         let on_disk_forma = std::fs::read_to_string(forma_ssot).expect("forma.js exists");
@@ -1506,7 +1515,7 @@ mod tests {
             Some(default_tokens.colors.on_accent)
         );
 
-        let high = forma_design::resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+        let high = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
         assert_ne!(
             high.get(ColorRole::OnAccent),
             default_tokens.colors.on_accent
@@ -2313,8 +2322,8 @@ mod tests {
         let expected_elevated = dark_theme.tokens.colors.elevated;
         assert_ne!(
             expected_elevated,
-            DefaultPack.tokens().colors.elevated,
-            "dark theme elevated color must differ from DefaultPack"
+            Theme::default().tokens.colors.elevated,
+            "dark theme elevated color must differ from Theme::default()"
         );
         assert!(before_alpha > 0.0);
 

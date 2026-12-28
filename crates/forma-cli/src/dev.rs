@@ -15,12 +15,48 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use clap::{Args, Parser};
 use serde_json::{Value, json};
 
 use crate::attach::{
     self, AttachTarget, DEFAULT_ATTACH_TOKEN_ENV, ProtocolSession, SignalSnapshotWire,
 };
 use crate::{CliError, EXIT_IO, EXIT_OK, EXIT_USAGE};
+
+/// CLI arguments for `forma dev` (`clap` derive).
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct DevArgs {
+    /// Directories watched recursively for source, script, and token changes (repeatable).
+    #[arg(long = "watch", value_name = "DIR")]
+    pub watch: Vec<PathBuf>,
+    /// Loopback TCP attach port preserved across Rust rebuild restarts.
+    #[arg(long = "attach-port", value_name = "PORT")]
+    pub attach_port: Option<u16>,
+    /// Recursive mtime polling interval in milliseconds.
+    #[arg(long = "poll-ms", default_value_t = DEFAULT_POLL_INTERVAL_MS, value_name = "MS")]
+    pub poll_ms: u64,
+    /// Enable MCP endpoint hint/flag when spawning managed child processes.
+    #[arg(long = "mcp")]
+    pub mcp: bool,
+    /// Spawn outer `forma-workbench` binary instead of a bare dev watcher.
+    #[arg(long = "workbench")]
+    pub workbench: bool,
+    /// Export component `llms-api.md` cache via `forma-workbench`.
+    #[arg(long = "export-llms", value_name = "DIR")]
+    pub export_llms: Option<PathBuf>,
+    /// Attach over `unix://<path>` or loopback `tcp://<host:port>`.
+    #[arg(long = "attach", value_name = "URI")]
+    pub attach: Option<String>,
+    /// Headless driver executable path.
+    #[arg(long = "bin", value_name = "PATH")]
+    pub bin: Option<PathBuf>,
+    /// Environment variable holding the Bearer token.
+    #[arg(long = "token-env", value_name = "VAR")]
+    pub token_env: Option<String>,
+    /// Additional argument passed to `--bin` (repeatable).
+    #[arg(long = "arg", value_name = "VAL")]
+    pub arg: Vec<String>,
+}
 
 /// Default recursive mtime polling interval in milliseconds (`ADR-024`).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 200;
@@ -118,7 +154,7 @@ impl MtimeSnapshot {
     }
 }
 
-/// Result of attempting a stateful Forma-TS hot reload over `AttachProtocol`.
+/// Result of attempting a stateful Forma-TS hot reload over MCP JSON-RPC 2.0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadSummary {
     /// Script or token file passed to `hot_reload.reload`.
@@ -223,7 +259,7 @@ fn failed_reload(script_path: &Path, skipped: usize, error: String) -> ReloadSum
     }
 }
 
-/// Perform stateful hot reload over a single `AttachProtocol` v1 session
+/// Perform stateful hot reload over a single MCP JSON-RPC 2.0 session
 /// (`ProtocolSession` reuses one TCP socket, Unix socket, or `PersistentDriver` process):
 /// 1. `hot_reload.snapshot_signals`
 /// 2. `hot_reload.reload`
@@ -251,7 +287,7 @@ pub fn reload_ts_via_attach(
         Err(err) => return Ok(failed_reload(script_path, 0, err.message)),
     };
 
-    let snapshot_reply = match session.send_op("hot_reload.snapshot_signals", json!({})) {
+    let snapshot_reply = match session.send_request("hot_reload.snapshot_signals", json!({})) {
         Ok(reply) => reply,
         Err(err) => return Ok(failed_reload(script_path, 0, err.message)),
     };
@@ -264,7 +300,7 @@ pub fn reload_ts_via_attach(
         "path": script_path.display().to_string(),
         "source": source,
     });
-    if let Err(err) = session.send_op("hot_reload.reload", reload_params) {
+    if let Err(err) = session.send_request("hot_reload.reload", reload_params) {
         return Ok(failed_reload(
             script_path,
             snapshot.entries.len(),
@@ -272,7 +308,7 @@ pub fn reload_ts_via_attach(
         ));
     }
 
-    let restore_reply = match session.send_op(
+    let restore_reply = match session.send_request(
         "hot_reload.restore_signals",
         json!({ "snapshot": snapshot }),
     ) {
@@ -319,93 +355,70 @@ pub fn validate(cfg: &DevConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse CLI arguments for `forma dev`.
-pub fn parse_args(args: &[String]) -> Result<DevConfig, CliError> {
-    let mut cfg = DevConfig::default();
-    let mut watch_dirs = Vec::new();
-    let mut target_args = Vec::new();
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--watch" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--watch requires a directory path"))?;
-                watch_dirs.push(PathBuf::from(val));
-            }
-            "--attach-port" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--attach-port requires a port number"))?;
-                let port = raw
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|p| *p > 0)
-                    .ok_or_else(|| CliError::usage(format!("invalid --attach-port `{raw}`")))?;
-                cfg.attach_port = Some(port);
-            }
-            "--poll-ms" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--poll-ms requires milliseconds"))?;
-                cfg.poll_interval_ms = raw
-                    .parse::<u64>()
-                    .map_err(|_| CliError::usage(format!("invalid --poll-ms `{raw}`")))?;
-            }
-            "--mcp" => cfg.mcp = true,
-            "--workbench" => cfg.workbench = true,
-            "--export-llms" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--export-llms requires a directory path"))?;
-                cfg.export_llms = Some(PathBuf::from(val));
-            }
-            flag @ ("--attach" | "--bin" | "--token-env" | "--arg") => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
-                target_args.push(flag.to_owned());
-                target_args.push(val.clone());
-            }
-            other => return Err(CliError::usage(format!("unknown dev flag `{other}`"))),
-        }
-        i += 1;
+/// Convert parsed [`DevArgs`] into [`DevConfig`].
+pub fn config_from_args(parsed: DevArgs) -> Result<DevConfig, CliError> {
+    if parsed.attach_port == Some(0) {
+        return Err(CliError::usage("invalid --attach-port `0`"));
     }
-
-    if !watch_dirs.is_empty() {
-        cfg.watch_dirs = watch_dirs;
-    }
+    let mut cfg = DevConfig {
+        watch_dirs: if parsed.watch.is_empty() {
+            vec![PathBuf::from("src")]
+        } else {
+            parsed.watch
+        },
+        attach: None,
+        attach_port: parsed.attach_port,
+        mcp: parsed.mcp,
+        workbench: parsed.workbench,
+        poll_interval_ms: parsed.poll_ms,
+        export_llms: parsed.export_llms,
+    };
+    let target_args = attach::TargetArgs {
+        attach: parsed.attach,
+        bin: parsed.bin,
+        story: None,
+        token_env: parsed.token_env,
+        arg: parsed.arg,
+    };
     if !target_args.is_empty() {
-        cfg.attach = Some(attach::parse_target_args(&target_args)?);
+        cfg.attach = Some(attach::resolve_target(&target_args)?);
     } else if let Some(port) = cfg.attach_port {
         cfg.attach = Some(AttachTarget::LoopbackTcp {
             addr: format!("127.0.0.1:{port}"),
             token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
         });
     }
-
     validate(&cfg).map_err(|msg| CliError::new(EXIT_USAGE, msg))?;
     Ok(cfg)
 }
 
-fn spawn_workbench(cfg: &DevConfig) -> Result<i32, CliError> {
+/// Parse CLI arguments for `forma dev` via `clap`.
+pub fn parse_args(args: &[String]) -> Result<DevConfig, CliError> {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: DevArgs,
+    }
+
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    config_from_args(parsed.args)
+}
+
+/// Build the `cargo run -p forma-workbench` command with only supported workbench flags.
+fn build_workbench_command(cfg: &DevConfig) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args(["run", "-p", "forma-workbench", "--"]);
-    if let Some(port) = cfg.attach_port {
-        cmd.args(["--attach-port", &port.to_string()]);
-    }
-    if cfg.mcp {
-        cmd.arg("--mcp");
-    }
+    // forma-workbench does not support --attach-port or --mcp; forward only supported flags.
     if let Some(export_dir) = &cfg.export_llms {
         cmd.args(["--export-llms", &export_dir.display().to_string()]);
     }
+    cmd
+}
+
+fn spawn_workbench(cfg: &DevConfig) -> Result<i32, CliError> {
+    let mut cmd = build_workbench_command(cfg);
     let status = cmd
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -547,23 +560,23 @@ pub fn format_startup_banner(cfg: &DevConfig) -> String {
 /// Execute `forma dev` from parsed CLI arguments.
 pub fn run_from_args(args: &[String]) -> Result<(String, i32), CliError> {
     let cfg = parse_args(args)?;
-    let _banner = format_startup_banner(&cfg);
-    if cfg.workbench {
-        let code = spawn_workbench(&cfg)?;
-        return Ok((String::new(), code));
-    }
+    let banner = format_startup_banner(&cfg);
+    eprint!("{banner}");
     let (_, code) = run_dev(&cfg)?;
-    Ok((String::new(), code.max(EXIT_OK)))
+    Ok((banner, code.max(EXIT_OK)))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
+    #[cfg(unix)]
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::UNIX_EPOCH;
 
     static NEXT_DEV_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
@@ -627,12 +640,19 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn spawn_mock_hot_reload_server(fail_reload: bool) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+    #[cfg(unix)]
+    fn spawn_mock_hot_reload_server(fail_reload: bool) -> (PathBuf, thread::JoinHandle<()>) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let id = NEXT_DEV_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let sock_path = PathBuf::from(format!("/tmp/fc-dev-{}-{id}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
         let fail = Arc::new(AtomicBool::new(fail_reload));
         let handle = thread::spawn(move || {
-            let expected_ops = if fail.load(Ordering::Relaxed) { 2 } else { 3 };
+            let expected_ops = if fail.load(Ordering::Relaxed) { 3 } else { 4 };
             // Accept exactly ONE connection to verify single-session reuse.
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -640,13 +660,18 @@ mod tests {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["jsonrpc"], "2.0");
                 assert_eq!(req["id"].as_u64(), Some(expected_id as u64));
-                let op = req["op"].as_str().unwrap_or("");
-                let reply = match op {
-                    "hot_reload.snapshot_signals" => json!({
-                        "v": 1,
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": true,
+                        "result": { "protocolVersion": "2025-03-26" }
+                    }),
+                    "hot_reload.snapshot_signals" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
                         "result": {
                             "schema_version": 1,
                             "entries": [
@@ -668,16 +693,14 @@ mod tests {
                     "hot_reload.reload" => {
                         if fail.load(Ordering::Relaxed) {
                             json!({
-                                "v": 1,
+                                "jsonrpc": "2.0",
                                 "id": req["id"],
-                                "ok": false,
-                                "error": "SyntaxError: unexpected token"
+                                "error": { "code": -32000, "message": "SyntaxError: unexpected token" }
                             })
                         } else {
                             json!({
-                                "v": 1,
+                                "jsonrpc": "2.0",
                                 "id": req["id"],
-                                "ok": true,
                                 "result": { "reloaded": true }
                             })
                         }
@@ -685,7 +708,6 @@ mod tests {
                     "hot_reload.restore_signals" => {
                         let entries = req["params"]["snapshot"]["entries"].as_array().unwrap();
                         assert_eq!(entries.len(), 2);
-                        // Simulate matching `count: number` and mismatched `mode: string -> number`.
                         let mut restored = 0usize;
                         let mut skipped = 0usize;
                         for entry in entries {
@@ -696,26 +718,25 @@ mod tests {
                             }
                         }
                         json!({
-                            "v": 1,
+                            "jsonrpc": "2.0",
                             "id": req["id"],
-                            "ok": true,
                             "result": { "restored": restored, "skipped": skipped }
                         })
                     }
                     other => json!({
-                        "v": 1,
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": false,
-                        "error": format!("unexpected op {other}")
+                        "error": { "code": -32601, "message": format!("unexpected method {other}") }
                     }),
                 };
                 writeln!(stream, "{reply}").unwrap();
                 stream.flush().unwrap();
             }
         });
-        (addr, handle)
+        (sock_path, handle)
     }
 
+    #[cfg(unix)]
     #[test]
     fn reload_ts_via_attach_keeps_healthy_frame_on_syntax_error_and_reports_skipped() {
         let dir = temp_dir("reload");
@@ -723,26 +744,28 @@ mod tests {
         fs::write(&script, "export function render() { return null; }\n").unwrap();
 
         // (a) Valid reload restores matching signal and skips mismatched type_tag.
-        let (ok_addr, ok_server) = spawn_mock_hot_reload_server(false);
-        let ok_target = AttachTarget::LoopbackTcp {
-            addr: ok_addr,
-            token_env: "PATH".into(),
+        let (ok_sock, ok_server) = spawn_mock_hot_reload_server(false);
+        let ok_target = AttachTarget::UnixSocket {
+            path: ok_sock.clone(),
+            token: None,
         };
         let ok_summary = reload_ts_via_attach(&ok_target, &script).unwrap();
         ok_server.join().unwrap();
+        let _ = fs::remove_file(&ok_sock);
         assert!(!ok_summary.kept_previous_frame);
         assert_eq!(ok_summary.error, None);
         assert_eq!(ok_summary.restored, 1);
         assert_eq!(ok_summary.skipped, 1);
 
         // (b) Syntax error preserves previous healthy frame without panicking or stopping watcher.
-        let (err_addr, err_server) = spawn_mock_hot_reload_server(true);
-        let err_target = AttachTarget::LoopbackTcp {
-            addr: err_addr,
-            token_env: "PATH".into(),
+        let (err_sock, err_server) = spawn_mock_hot_reload_server(true);
+        let err_target = AttachTarget::UnixSocket {
+            path: err_sock.clone(),
+            token: None,
         };
         let err_summary = reload_ts_via_attach(&err_target, &script).unwrap();
         err_server.join().unwrap();
+        let _ = fs::remove_file(&err_sock);
         assert!(err_summary.kept_previous_frame);
         assert!(
             err_summary
@@ -758,28 +781,40 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn reload_ts_via_attach_marks_frame_not_kept_when_restore_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
         let dir = temp_dir("reload-restore-fail");
         let script = dir.join("app.ts");
         fs::write(&script, "export function render() { return null; }\n").unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let id = NEXT_DEV_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let sock_path = PathBuf::from(format!("/tmp/fc-dev-rf-{}-{id}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            for expected_id in 1..=3_u64 {
+            for expected_id in 1..=4_u64 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["jsonrpc"], "2.0");
                 assert_eq!(req["id"].as_u64(), Some(expected_id));
-                let op = req["op"].as_str().unwrap_or("");
-                let reply = match op {
-                    "hot_reload.snapshot_signals" => json!({
-                        "v": 1,
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "initialize" => json!({
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": true,
+                        "result": { "protocolVersion": "2025-03-26" }
+                    }),
+                    "hot_reload.snapshot_signals" => json!({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
                         "result": {
                             "schema_version": 1,
                             "entries": [
@@ -789,22 +824,19 @@ mod tests {
                         }
                     }),
                     "hot_reload.reload" => json!({
-                        "v": 1,
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": true,
                         "result": { "reloaded": true }
                     }),
                     "hot_reload.restore_signals" => json!({
-                        "v": 1,
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": false,
-                        "error": "restore failed: type mismatch"
+                        "error": { "code": -32000, "message": "restore failed: type mismatch" }
                     }),
                     other => json!({
-                        "v": 1,
+                        "jsonrpc": "2.0",
                         "id": req["id"],
-                        "ok": false,
-                        "error": format!("unexpected op {other}")
+                        "error": { "code": -32601, "message": format!("unexpected method {other}") }
                     }),
                 };
                 writeln!(stream, "{reply}").unwrap();
@@ -812,12 +844,13 @@ mod tests {
             }
         });
 
-        let target = AttachTarget::LoopbackTcp {
-            addr,
-            token_env: "PATH".into(),
+        let target = AttachTarget::UnixSocket {
+            path: sock_path.clone(),
+            token: None,
         };
         let summary = reload_ts_via_attach(&target, &script).unwrap();
         server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
         assert!(!summary.kept_previous_frame, "{summary:?}");
         assert_eq!(summary.restored, 0);
         assert_eq!(summary.skipped, 2);
@@ -880,7 +913,7 @@ mod tests {
         let driver_path = dir.join("mock_driver.sh");
         fs::write(&script, "export const x = 1;\n").unwrap();
         let driver_src = format!(
-            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *hot_reload.snapshot_signals*)\n      echo \"$$ snapshot\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":1,\"ok\":true,\"result\":{{\"schema_version\":1,\"entries\":[{{\"scope_id\":\"s\",\"key\":\"k\",\"value_json\":\"1\",\"type_tag\":\"number\"}}]}}}}\\n'\n      ;;\n    *hot_reload.reload*)\n      echo \"$$ reload\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":2,\"ok\":true,\"result\":{{\"reloaded\":true}}}}\\n'\n      ;;\n    *hot_reload.restore_signals*)\n      echo \"$$ restore\" >> \"{log}\"\n      printf '{{\"v\":1,\"id\":3,\"ok\":true,\"result\":{{\"restored\":1,\"skipped\":0}}}}\\n'\n      ;;\n  esac\ndone\n",
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *initialize*)\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":\"2025-03-26\"}}}}\\n'\n      ;;\n    *hot_reload.snapshot_signals*)\n      echo \"$$ snapshot\" >> \"{log}\"\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"schema_version\":1,\"entries\":[{{\"scope_id\":\"s\",\"key\":\"k\",\"value_json\":\"1\",\"type_tag\":\"number\"}}]}}}}\\n'\n      ;;\n    *hot_reload.reload*)\n      echo \"$$ reload\" >> \"{log}\"\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"reloaded\":true}}}}\\n'\n      ;;\n    *hot_reload.restore_signals*)\n      echo \"$$ restore\" >> \"{log}\"\n      printf '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{\"restored\":1,\"skipped\":0}}}}\\n'\n      ;;\n  esac\ndone\n",
             log = log_file.display()
         );
         fs::write(&driver_path, driver_src).unwrap();
@@ -928,5 +961,30 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success(), "child pid {pid} still alive after drop");
+    }
+
+    #[test]
+    fn workbench_command_omits_unsupported_flags_and_forwards_export_llms() {
+        let cfg = parse_args(&[
+            "--workbench".into(),
+            "--attach-port".into(),
+            "9345".into(),
+            "--mcp".into(),
+            "--export-llms".into(),
+            ".forma/llms-cache".into(),
+        ])
+        .unwrap();
+        let cmd = build_workbench_command(&cfg);
+        let argv: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!argv.iter().any(|a| a == "--attach-port"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--mcp"), "{argv:?}");
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--export-llms", ".forma/llms-cache"]),
+            "{argv:?}"
+        );
     }
 }

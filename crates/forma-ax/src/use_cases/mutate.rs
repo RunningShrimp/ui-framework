@@ -2,11 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use forma_kernel::{
-    ActionIntent, AxStates, EventType, FormaError, InputSource, Key, NodeId, PayloadValue, Role,
-};
-use forma_layout::Point;
-use forma_runtime::{EngineInput, FrameEngine};
+use forma_kernel::{ActionIntent, AxStates, EventType, FormaError, InputSource, Key, NodeId, Role};
+use forma_runtime::{EngineInput, FrameEngine, PayloadValue, Point};
 
 use crate::use_cases::{
     UI_STATE_BOUNDARY, as_map, denied, eid_label, eid_ref, node_for_eid, param_bool, param_str,
@@ -445,6 +442,26 @@ pub(crate) fn invoke_agent_action(
         out.insert("result".into(), result);
     }
     Ok(PayloadValue::Map(out))
+}
+
+/// Execute a business action after `GovernanceGate` has already redeemed a single-use proof.
+pub(crate) fn invoke_agent_action_approved(
+    ctx: &mut AxContext<'_>,
+    payload: &PayloadValue,
+) -> Result<PayloadValue, FormaError> {
+    let map = as_map(payload)?;
+    let action = require_str(map, "action")?;
+    let call_payload = map.get("payload").cloned().unwrap_or(PayloadValue::Null);
+    let _spec = ctx
+        .actions
+        .describe(action)
+        .ok_or_else(|| denied(format!("action `{action}` is not registered")))?;
+    let result = ctx.actions.invoke(action, &call_payload)?;
+    Ok(PayloadValue::Map(BTreeMap::from([
+        ("executed".into(), PayloadValue::Bool(true)),
+        ("action".into(), PayloadValue::Str(action.into())),
+        ("result".into(), result),
+    ])))
 }
 
 fn duration_ns(value: Option<&PayloadValue>, name: &str) -> Result<Option<u64>, FormaError> {

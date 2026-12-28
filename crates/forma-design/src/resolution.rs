@@ -1,12 +1,11 @@
-//! 环境裁决 → 令牌/材质解析(core-engine §5.2 `resolve_tokens` / `resolve_material`
-//! 与 platform-design-languages §6.2 降级阶梯的落点)。
+//! 环境裁决 → 令牌/材质解析(core-engine §5.2 与 platform-design-languages §6.2 降级阶梯)。
 //!
 //! 规范契约的 `env` 形参在这里拆成两步:环境 → 材质档位 → 令牌集。档位有两条
 //! 阶梯——内核环境只承载对比度这一根轴 4 输入([`material_tier`]),设计层环境
 //! 输入承载完整四轴(`crate::environment::resolve`)——两条阶梯产出同一个
 //! [`MaterialTier`],解析函数只吃档位,所以两条路径得到同一份令牌。
 
-use crate::dlp::{DesignLanguagePack, ExtendedColors, Tokens, high_contrast_tokens};
+use crate::dlp::{ExtendedColors, Tokens, high_contrast_tokens};
 use crate::primitives::MaterialTier;
 use forma_kernel::extension::{AdaptiveEnvironment, COLOR_ROLE_COUNT};
 use forma_kernel::{ColorRole, ContrastMode, ResolvedMaterial, ResolvedTokenSet, SurfaceRole};
@@ -67,25 +66,12 @@ pub fn material_tier(env: &AdaptiveEnvironment) -> MaterialTier {
     MaterialTier::Full
 }
 
-/// 将材质档位投影到最小内核环境(供统一 `DesignLanguagePack` 契约调用)。
-fn env_for_tier(tier: MaterialTier) -> AdaptiveEnvironment {
-    match tier {
-        MaterialTier::HighContrast => AdaptiveEnvironment {
-            contrast_mode: ContrastMode::High,
-            ..AdaptiveEnvironment::default()
-        },
-        MaterialTier::Solid => AdaptiveEnvironment {
-            glass_opacity: 0.0,
-            ..AdaptiveEnvironment::default()
-        },
-        MaterialTier::Full | MaterialTier::Balanced => AdaptiveEnvironment::default(),
-    }
-}
-
-/// 按材质档位解析包的令牌集(规范 §6.2 降级底线)。
-#[must_use]
-pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> ResolvedTokenSet {
-    let raw = pack.resolve_tokens(&env_for_tier(tier));
+/// 按材质档位与显式扩展语义色解析令牌集(`PackSpec` 与 `Theme` 共享真源)。
+pub(crate) fn resolve_tokens_for_tokens(
+    base: &Tokens,
+    ext: &ExtendedColors,
+    tier: MaterialTier,
+) -> ResolvedTokenSet {
     match tier {
         MaterialTier::HighContrast => {
             let system = high_contrast_tokens();
@@ -94,9 +80,10 @@ pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> Reso
             enforce_level3(resolved)
         }
         MaterialTier::Solid => {
+            let plain = tokens_to_resolved_with_ext(base, ext);
             let mut colors = [[0, 0, 0, 255]; COLOR_ROLE_COUNT];
             for role in ColorRole::ALL {
-                let mut rgba = raw.get(role);
+                let mut rgba = plain.get(role);
                 if matches!(
                     role,
                     ColorRole::Background | ColorRole::Surface | ColorRole::Elevated
@@ -107,7 +94,53 @@ pub fn resolve_tokens(pack: &dyn DesignLanguagePack, tier: MaterialTier) -> Reso
             }
             ResolvedTokenSet::from_colors(colors)
         }
-        MaterialTier::Full | MaterialTier::Balanced => raw,
+        MaterialTier::Full | MaterialTier::Balanced => tokens_to_resolved_with_ext(base, ext),
+    }
+}
+
+/// 按表面角色与材质档位解析材质(`PackSpec` 与 `Theme` 共享真源)。
+///
+/// 描边只在高对比档下出现在浮层类表面(规范 §6.2:Elevated/Transient)。
+pub(crate) fn resolve_material_for_tokens(
+    base: &Tokens,
+    role: SurfaceRole,
+    tier: MaterialTier,
+) -> ResolvedMaterial {
+    match tier {
+        MaterialTier::HighContrast => {
+            let hc = high_contrast_tokens().colors;
+            let mut color = match role {
+                SurfaceRole::Canvas => hc.background,
+                SurfaceRole::Elevated => hc.elevated,
+                SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => hc.surface,
+            };
+            color[3] = 255;
+            let border = matches!(role, SurfaceRole::Elevated | SurfaceRole::Transient)
+                .then_some([hc.border[0], hc.border[1], hc.border[2], 255]);
+            ResolvedMaterial { color, border }
+        }
+        MaterialTier::Solid => {
+            let mut color = match role {
+                SurfaceRole::Canvas => base.colors.background,
+                _ => base.colors.surface,
+            };
+            color[3] = 255;
+            ResolvedMaterial {
+                color,
+                border: None,
+            }
+        }
+        MaterialTier::Full | MaterialTier::Balanced => {
+            let color = match role {
+                SurfaceRole::Canvas => base.colors.background,
+                SurfaceRole::Chrome | SurfaceRole::Elevated => base.colors.elevated,
+                SurfaceRole::Transient | SurfaceRole::Scrim => base.colors.surface,
+            };
+            ResolvedMaterial {
+                color,
+                border: None,
+            }
+        }
     }
 }
 
@@ -129,69 +162,19 @@ pub fn enforce_level3(tokens: ResolvedTokenSet) -> ResolvedTokenSet {
     resolved
 }
 
-/// [`resolve_tokens`] 的令牌表入参版:`base` 是包在满档下的令牌表。
+/// 按材质档位解析令牌表:`base` 是满档下的令牌表。
 ///
-/// - `HighContrast`:任何包都落到系统高对比调色板(`HighContrastPack` 的令牌),
-///   并带上它的描边宽度;经 [`enforce_level3`] 收口(零透明 + 描边下限 2)。
+/// - `HighContrast`:落到系统高对比调色板并带上描边宽度;经 [`enforce_level3`] 收口(零透明 + 描边下限 2)。
 /// - `Solid`:包自身令牌,但三个表面角色强制不透明。
 /// - `Full` / `Balanced`:包自身令牌(平面色管线里两档同色)。
 #[must_use]
 pub fn resolve_tokens_from(base: &Tokens, tier: MaterialTier) -> ResolvedTokenSet {
-    match tier {
-        MaterialTier::HighContrast => {
-            let system = high_contrast_tokens();
-            let mut resolved = tokens_to_resolved(&system);
-            resolved.surface_border_width = system.border_width;
-            enforce_level3(resolved)
-        }
-        MaterialTier::Solid => {
-            let plain = tokens_to_resolved(base);
-            let mut colors = [[0, 0, 0, 0]; COLOR_ROLE_COUNT];
-            for role in ColorRole::ALL {
-                let mut rgba = plain.get(role);
-                if matches!(
-                    role,
-                    ColorRole::Background | ColorRole::Surface | ColorRole::Elevated
-                ) {
-                    rgba[3] = 255;
-                }
-                colors[role.index()] = rgba;
-            }
-            ResolvedTokenSet::from_colors(colors)
-        }
-        MaterialTier::Full | MaterialTier::Balanced => tokens_to_resolved(base),
-    }
-}
-
-/// 按表面角色与材质档位解析材质。描边只在高对比档下出现在浮层类表面
-/// (规范 §6.2:Elevated「纯色 + 2px 高对比实边框」、Transient「不透明高对比
-/// 浮层 + 明显外描边」);Chrome 的高对比「分割线」是分隔件,不在这里出。
-#[must_use]
-pub fn resolve_material(
-    pack: &dyn DesignLanguagePack,
-    role: SurfaceRole,
-    tier: MaterialTier,
-) -> ResolvedMaterial {
-    let border = match (tier, role) {
-        (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
-            let mut border = high_contrast_tokens().colors.border;
-            border[3] = 255;
-            Some(border)
-        }
-        _ => None,
+    let ext = if is_dark_background(base.colors.background) {
+        ExtendedColors::dark_default()
+    } else {
+        ExtendedColors::light_default()
     };
-    let mut color = pack.resolve_material(role, &env_for_tier(tier)).color;
-    // L3 零透明:高对比档下材质实色不透明(规范 §6.2 HighContrastSafe)。
-    if tier == MaterialTier::HighContrast {
-        let hc = high_contrast_tokens().colors;
-        color = match role {
-            SurfaceRole::Canvas => hc.background,
-            SurfaceRole::Elevated => hc.elevated,
-            SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => hc.surface,
-        };
-        color[3] = 255;
-    }
-    ResolvedMaterial { color, border }
+    resolve_tokens_for_tokens(base, &ext, tier)
 }
 
 /// EI-02 自适应 Scrim 遮罩不透明度上限(实现护栏,非规范常量):
@@ -236,7 +219,7 @@ pub enum FillBinding {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use crate::dlp::{CjkPack, DefaultPack, HighContrastPack, M3ExpressivePack, pack};
+    use crate::dlp::{ColorScheme, pack_spec};
     use crate::environment::{EnvironmentInput, resolve};
     use crate::primitives::{MaterialTier, SurfaceRole};
     use forma_kernel::extension::{AdaptiveEnvironment, ContrastMode};
@@ -246,8 +229,9 @@ mod tests {
 
     #[test]
     fn tokens_to_resolved_carries_every_role() {
-        let c = DefaultPack.tokens().colors;
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let default = pack_spec("default").expect("default spec");
+        let c = default.tokens().colors;
+        let resolved = tokens_to_resolved(&default.tokens());
         assert_eq!(resolved.get(ColorRole::Background), c.background);
         assert_eq!(resolved.get(ColorRole::Surface), c.surface);
         assert_eq!(resolved.get(ColorRole::Elevated), c.elevated);
@@ -275,15 +259,18 @@ mod tests {
 
     #[test]
     fn tokens_to_resolved_with_ext_uses_ext_info() {
+        let default = pack_spec("default").expect("default spec");
         let mut ext = ExtendedColors::light_default();
         ext.info = [10, 20, 30, 255];
-        let resolved = tokens_to_resolved_with_ext(&DefaultPack.tokens(), &ext);
+        let resolved = tokens_to_resolved_with_ext(&default.tokens(), &ext);
         assert_eq!(resolved.get(ColorRole::Info), [10, 20, 30, 255]);
     }
 
     #[test]
     fn high_contrast_tier_yields_system_palette_for_every_pack() {
-        let system = tokens_to_resolved(&HighContrastPack.tokens());
+        let hc_spec = pack_spec("high-contrast").expect("high-contrast spec");
+        let default = pack_spec("default").expect("default spec");
+        let system = tokens_to_resolved(&hc_spec.tokens());
         for id in [
             "dlp-default",
             "dlp-cjk",
@@ -296,29 +283,31 @@ mod tests {
             "dlp-harmonyos-mobile",
             "dlp-web-adaptive",
         ] {
-            let p = pack(id).expect("内置包 id 必须可解析");
-            let resolved = resolve_tokens(p, MaterialTier::HighContrast);
+            let p = pack_spec(id).expect("内置包 id 必须可解析");
+            let resolved =
+                p.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::HighContrast);
             for role in ColorRole::ALL {
                 assert_eq!(resolved.get(role), system.get(role), "{id} {}", role.name());
             }
             assert_eq!(resolved.surface_border_width, 2, "{id}");
         }
         assert_ne!(
-            resolve_tokens(&DefaultPack, MaterialTier::Full),
-            resolve_tokens(&DefaultPack, MaterialTier::HighContrast)
+            default.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::Full),
+            default.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::HighContrast)
         );
     }
 
     #[test]
     fn solid_tier_forces_opaque_surfaces() {
+        let default = pack_spec("default").expect("default spec");
         let base = Tokens {
             colors: crate::dlp::Colors {
                 background: [250, 250, 250, 120],
                 surface: [255, 255, 255, 0],
                 elevated: [255, 255, 255, 200],
-                ..DefaultPack.tokens().colors
+                ..default.tokens().colors
             },
-            ..DefaultPack.tokens()
+            ..default.tokens()
         };
         let solid = resolve_tokens_from(&base, MaterialTier::Solid);
         assert_eq!(solid.get(ColorRole::Background), [250, 250, 250, 255]);
@@ -331,6 +320,7 @@ mod tests {
 
     #[test]
     fn high_contrast_material_borders_elevated_and_transient_only() {
+        let default = pack_spec("default").expect("default spec");
         for (role, bordered) in [
             (SurfaceRole::Canvas, false),
             (SurfaceRole::Elevated, true),
@@ -338,25 +328,34 @@ mod tests {
             (SurfaceRole::Transient, true),
             (SurfaceRole::Scrim, false),
         ] {
-            let hc = resolve_material(&DefaultPack, role, MaterialTier::HighContrast);
+            let hc = default.resolve_material_for_tier(
+                role,
+                ColorScheme::Light,
+                MaterialTier::HighContrast,
+            );
             assert_eq!(hc.border.is_some(), bordered, "{role:?}");
             assert_eq!(hc.border, bordered.then_some([255, 255, 255, 255]));
             assert_eq!(
-                resolve_material(&DefaultPack, role, MaterialTier::Full).border,
+                default
+                    .resolve_material_for_tier(role, ColorScheme::Light, MaterialTier::Full)
+                    .border,
                 None
             );
             assert_eq!(
-                resolve_material(&DefaultPack, role, MaterialTier::Solid).border,
+                default
+                    .resolve_material_for_tier(role, ColorScheme::Light, MaterialTier::Solid)
+                    .border,
                 None
             );
         }
         assert_eq!(
-            resolve_material(
-                &DefaultPack,
-                SurfaceRole::Elevated,
-                MaterialTier::HighContrast
-            )
-            .color,
+            default
+                .resolve_material_for_tier(
+                    SurfaceRole::Elevated,
+                    ColorScheme::Light,
+                    MaterialTier::HighContrast
+                )
+                .color,
             [32, 32, 32, 255]
         );
     }
@@ -405,10 +404,14 @@ mod tests {
 
     #[test]
     fn full_tier_keeps_each_pack_identity() {
-        let by_fn: ResolvedTokenSet = resolve_tokens(&CjkPack, MaterialTier::Full);
-        assert_eq!(by_fn, tokens_to_resolved(&CjkPack.tokens()));
+        let cjk = pack_spec("cjk").expect("cjk spec");
+        let m3e = pack_spec("android-m3-expressive").expect("m3e spec");
+        let by_fn: ResolvedTokenSet =
+            cjk.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::Full);
+        assert_eq!(by_fn, tokens_to_resolved(&cjk.tokens()));
         assert_eq!(
-            resolve_tokens(&M3ExpressivePack, MaterialTier::Balanced).get(ColorRole::Accent),
+            m3e.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::Balanced)
+                .get(ColorRole::Accent),
             [103, 80, 164, 255]
         );
     }
@@ -438,19 +441,23 @@ mod tests {
 
     #[test]
     fn high_contrast_resolution_is_opaque_for_every_pack() {
-        let packs: [&dyn crate::dlp::DesignLanguagePack; 4] =
-            [&DefaultPack, &CjkPack, &M3ExpressivePack, &HighContrastPack];
-        for pack in packs {
-            let resolved = resolve_tokens(pack, MaterialTier::HighContrast);
+        for id in ["default", "cjk", "android-m3-expressive", "high-contrast"] {
+            let pack = pack_spec(id).expect("builtin spec");
+            let resolved =
+                pack.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::HighContrast);
             for role in ColorRole::ALL {
-                assert_eq!(resolved.get(role)[3], 255, "{:?} {role:?}", pack.id());
+                assert_eq!(resolved.get(role)[3], 255, "{} {role:?}", pack.id);
             }
             assert!(resolved.surface_border_width >= 2);
             for role in SurfaceRole::ALL {
-                let m = resolve_material(pack, role, MaterialTier::HighContrast);
-                assert_eq!(m.color[3], 255, "{:?} {role:?}", pack.id());
+                let m = pack.resolve_material_for_tier(
+                    role,
+                    ColorScheme::Light,
+                    MaterialTier::HighContrast,
+                );
+                assert_eq!(m.color[3], 255, "{} {role:?}", pack.id);
                 if let Some(border) = m.border {
-                    assert_eq!(border[3], 255, "{:?} {role:?} border", pack.id());
+                    assert_eq!(border[3], 255, "{} {role:?} border", pack.id);
                 }
             }
         }
@@ -458,7 +465,8 @@ mod tests {
 
     #[test]
     fn solid_keeps_non_surface_alpha() {
-        let mut tokens = DefaultPack.tokens();
+        let default = pack_spec("default").expect("default spec");
+        let mut tokens = default.tokens();
         tokens.colors.text = [9, 9, 9, 128];
         let resolved = resolve_tokens_from(&tokens, MaterialTier::Solid);
         assert_eq!(resolved.get(ColorRole::Text)[3], 128);

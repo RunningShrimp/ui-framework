@@ -10,10 +10,10 @@ use forma_ax::{
     AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, GovernedSession, SessionProfile,
     TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES,
 };
-use forma_kernel::{FormaError, HitlLedger, PayloadValue, ReactiveGraph};
+use forma_kernel::{FormaError, ReactiveGraph};
 use forma_layout::Size;
 use forma_render::CpuBackend;
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 use forma_rust_dsl::prelude::*;
 use serde_json::{Value, json};
 
@@ -31,13 +31,16 @@ struct AgentPanelReport {
     diff_chars: usize,
     diff_changed: bool,
     host_action_audited: bool,
+    approve_reached_workbench: bool,
     destructive_rejected_by_gate: bool,
+    destructive_reached_workbench: bool,
     destructive_blocked_audited: usize,
     store_changes: usize,
     readonly_listed: usize,
     readonly_blocks_patch: bool,
     audit_matched: bool,
     audit_rows: usize,
+    audit_verdicts: Vec<(String, String)>,
 }
 
 struct NoActions;
@@ -162,6 +165,7 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
     let patch_applied;
     let diff_chars;
     let diff_changed;
+    let approve_reached_workbench;
     let suspension_required;
     {
         let mut ctx = AxContext {
@@ -254,13 +258,23 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
                 }),
             ),
         )?;
-        suspension_required = [invoke, rollback].iter().all(|response| {
-            response
-                .get("error")
-                .and_then(|error| error.get("code"))
-                .and_then(Value::as_i64)
-                .is_some_and(|code| code == -32_000)
-        });
+        fn error_code_and_kind(response: &Value) -> Option<(i64, Option<&str>)> {
+            let error = response.get("error")?;
+            let code = error.get("code")?.as_i64()?;
+            let kind = error
+                .get("data")
+                .and_then(|data| data.get("forma_error"))
+                .and_then(Value::as_str);
+            Some((code, kind))
+        }
+        // `TOOL_APPROVE` is `ReversibleMutation`: dynamic risk resolution lets it reach
+        // `WorkbenchActions`, where repeating `Pending -> Approved` on order 0 fails cleanly.
+        approve_reached_workbench =
+            error_code_and_kind(&invoke) == Some((-32_000, Some("InvalidOperation")));
+        // `TOOL_ROLLBACK_PURGE` is `Destructive`: gate must block it with `HitlApprovalRequired`
+        // before `WorkbenchActions` is invoked.
+        suspension_required =
+            error_code_and_kind(&rollback) == Some((-32_000, Some("HitlApprovalRequired")));
     }
 
     let patch_record = session
@@ -319,6 +333,13 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
     let host_action_audited = records
         .iter()
         .any(|record| record.tool == RiskPolicy::TOOL_APPROVE);
+    let destructive_reached_workbench = records
+        .iter()
+        .any(|record| record.tool == RiskPolicy::TOOL_ROLLBACK_PURGE);
+    let audit_verdicts = records
+        .iter()
+        .map(|record| (record.tool.clone(), record.verdict.as_str().to_owned()))
+        .collect();
 
     let export: Vec<Value> = serde_json::from_str(&workbench.export_audit())
         .map_err(|error| invalid(format!("审计导出非法 JSON: {error}")))?;
@@ -341,13 +362,16 @@ fn run_agent_panel_scenario() -> Result<AgentPanelReport, FormaError> {
         diff_chars,
         diff_changed,
         host_action_audited,
+        approve_reached_workbench,
         destructive_rejected_by_gate: suspension_required,
+        destructive_reached_workbench,
         destructive_blocked_audited,
         store_changes,
         readonly_listed,
         readonly_blocks_patch,
         audit_matched,
         audit_rows: records.len(),
+        audit_verdicts,
     })
 }
 
@@ -382,8 +406,23 @@ fn controlled_mutation_audits_with_transaction_checkpoint() {
 fn host_seed_audits_and_export_reconciles() {
     let report = run_agent_panel_scenario().unwrap();
     assert!(report.host_action_audited);
+    assert!(report.approve_reached_workbench);
     assert!(report.audit_matched);
-    assert_eq!(report.audit_rows, 1);
+    // Row 0: host seed approve (allowed); row 1: dynamic ReversibleMutation approve on already-approved order 0 (blocked).
+    assert_eq!(report.audit_rows, 2);
+    assert_eq!(
+        report.audit_verdicts,
+        vec![
+            (
+                String::from(RiskPolicy::TOOL_APPROVE),
+                String::from("allowed"),
+            ),
+            (
+                String::from(RiskPolicy::TOOL_APPROVE),
+                String::from("blocked"),
+            ),
+        ]
+    );
     assert_eq!(report.store_changes, 1);
 }
 
@@ -391,6 +430,7 @@ fn host_seed_audits_and_export_reconciles() {
 fn destructive_invokes_rejected_by_gate_without_store_mutation() {
     let report = run_agent_panel_scenario().unwrap();
     assert!(report.destructive_rejected_by_gate);
+    assert!(!report.destructive_reached_workbench);
     assert_eq!(report.destructive_blocked_audited, 2);
     assert_eq!(report.store_changes, 1);
 }

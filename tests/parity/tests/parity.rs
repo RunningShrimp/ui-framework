@@ -10,9 +10,8 @@
 //!   表单控件面(对拍 M11 §4)。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use forma_design::dlp::DefaultPack;
 use forma_design::primitives::MaterialTier;
-use forma_design::{material_tier, resolve_material, resolve_tokens};
+use forma_design::{Theme, material_tier};
 use forma_kernel::{
     ActionIntent, AdaptiveEnvironment, AxStates, ColorRole, ContrastMode, EventPhase, EventType,
     InputSource, Key, NodeId, PixelBuffer, ReactiveGraph, Role,
@@ -83,7 +82,7 @@ fn declare_produces_same_named_semantics_on_both_frontends() {
         .unwrap();
     runtime.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 480.0,
         height: 320.0,
@@ -130,7 +129,7 @@ fn keyed_reorder_keeps_semantic_order_on_both_frontends() {
         .unwrap();
     runtime.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 480.0,
         height: 320.0,
@@ -197,7 +196,7 @@ fn in_place_text_patch_keeps_named_nodes_on_both_frontends() {
     assert_eq!(before.len(), after.len(), "就地补丁不应增删命名节点");
     assert_ne!(before, after, "文本补丁应更新语义名");
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 200.0,
         height: 120.0,
@@ -239,7 +238,7 @@ fn accent_rect_and_title_pixels_match_byte_for_byte() {
         .unwrap();
     let ts = runtime.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 160.0,
         height: 100.0,
@@ -287,7 +286,7 @@ fn labeled_buttons_pixels_match_byte_for_byte() {
     .unwrap();
     let ts = ts.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 200.0,
         height: 120.0,
@@ -350,7 +349,7 @@ fn form_controls_pixels_match_byte_for_byte() {
     .unwrap();
     let ts = ts.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 200.0,
         height: 120.0,
@@ -413,7 +412,7 @@ fn wheel_scroll_shifts_content_identically_on_both_frontends() {
     runtime.render().unwrap();
     let ts_root = runtime.root_node().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 160.0,
         height: 100.0,
@@ -807,7 +806,7 @@ fn focus_ring_pixels_match_on_both_frontends() {
     runtime.set_focus(Some(ts_btn)).unwrap();
     let ts = runtime.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 160.0,
         height: 100.0,
@@ -1712,7 +1711,7 @@ fn text_scale_reflows_both_frontends_identically() {
     let ts_body = ts.node_of_handle(2.0).unwrap();
     let ts_first = ts.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 100.0,
         height: 160.0,
@@ -1788,7 +1787,7 @@ fn environment_switch_recolors_both_frontends_identically() {
     .unwrap();
     let ts_before = ts.render().unwrap();
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: 120.0,
         height: 80.0,
@@ -1822,7 +1821,7 @@ fn environment_switch_recolors_both_frontends_identically() {
     };
     let ts_root = ts.root_node().unwrap();
     // 令牌重解析属于组合根(引擎不依赖设计层;ax 的 `set_adaptive_env` 是参考实现)。
-    let high_tokens = resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+    let high_tokens = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
     ts.engine_mut()
         .set_adaptive_environment(high.clone())
         .unwrap();
@@ -1945,7 +1944,7 @@ fn surface_materials_render_identically_on_both_frontends() {
         contrast_mode: ContrastMode::High,
         ..AdaptiveEnvironment::default()
     };
-    let high_tokens = resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+    let high_tokens = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
     ts.engine_mut()
         .set_adaptive_environment(env.clone())
         .unwrap();
@@ -1987,7 +1986,7 @@ fn rebind_materials(engine: &mut FrameEngine, nodes: &[forma_kernel::NodeId], ti
             forma_kernel::SurfaceRole::Transient => forma_design::SurfaceRole::Transient,
             forma_kernel::SurfaceRole::Scrim => forma_design::SurfaceRole::Scrim,
         };
-        let material = resolve_material(&DefaultPack, design_role, tier);
+        let material = Theme::default().resolve_material(design_role, tier);
         engine.bind_surface_material(*node, Some(material));
     }
 }

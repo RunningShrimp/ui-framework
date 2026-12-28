@@ -10,6 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
+use clap::{Args, Parser};
 use forma_design::{IconId, load_dtcg_json, pack_spec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,46 @@ use serde_json::Value;
 use crate::attach::{self, AttachTarget};
 use crate::audit::{self, AuditConfig};
 use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK, EXIT_SECURITY};
+
+/// CLI arguments for `forma add` (`clap` derive).
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct AddArgs {
+    /// Recipe identifier inside the catalog directory.
+    pub recipe_id: String,
+    /// Override `recipe.default_slice`.
+    #[arg(long = "slice", value_name = "NAME")]
+    pub slice: Option<String>,
+    /// Explicit recipes catalog directory.
+    #[arg(long = "registry", value_name = "DIR")]
+    pub registry: Option<PathBuf>,
+    /// Target application root directory.
+    #[arg(long = "target", default_value = ".", value_name = "DIR")]
+    pub target: PathBuf,
+    /// Validate and report planned writes without modifying disk.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Allow overwriting existing destination files.
+    #[arg(long = "overwrite")]
+    pub overwrite: bool,
+    /// Skip post-install ergonomics audit.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+    /// Emit structured JSON output.
+    #[arg(long = "json")]
+    pub json: bool,
+    /// Attach over `unix://<path>` or loopback `tcp://<host:port>`.
+    #[arg(long = "attach", value_name = "URI")]
+    pub attach: Option<String>,
+    /// Headless driver executable path.
+    #[arg(long = "bin", value_name = "PATH")]
+    pub bin: Option<PathBuf>,
+    /// Environment variable holding the Bearer token.
+    #[arg(long = "token-env", value_name = "VAR")]
+    pub token_env: Option<String>,
+    /// Additional argument passed to `--bin` (repeatable).
+    #[arg(long = "arg", value_name = "VAL")]
+    pub arg: Vec<String>,
+}
 
 /// Current supported `recipe.json` schema version.
 pub const RECIPE_SCHEMA_VERSION: u32 = 1;
@@ -137,7 +178,7 @@ pub struct RecipeInstallOptions {
     pub overwrite: bool,
     /// Run post-install `forma audit` when `audit_target` is provided.
     pub verify_audit: bool,
-    /// Explicit live app target for post-install `audit` over `AttachProtocol`.
+    /// Explicit live app target for post-install `audit` over MCP JSON-RPC 2.0.
     pub audit_target: Option<AttachTarget>,
     /// Emit structured JSON output.
     pub json: bool,
@@ -1090,86 +1131,46 @@ pub fn install_recipe(opts: &RecipeInstallOptions) -> Result<RecipeInstallReport
     })
 }
 
-/// Parse CLI arguments for `forma add <recipe> [options]`.
+/// Convert parsed [`AddArgs`] into [`RecipeInstallOptions`].
+pub fn options_from_args(parsed: AddArgs) -> Result<RecipeInstallOptions, CliError> {
+    let target_args = attach::TargetArgs {
+        attach: parsed.attach,
+        bin: parsed.bin,
+        story: None,
+        token_env: parsed.token_env,
+        arg: parsed.arg,
+    };
+    let audit_target = attach::resolve_optional_target(&target_args)?;
+    Ok(RecipeInstallOptions {
+        recipe_id: parsed.recipe_id,
+        target_root: parsed.target,
+        slice_override: parsed.slice,
+        catalog_dir: parsed.registry,
+        dry_run: parsed.dry_run,
+        overwrite: parsed.overwrite,
+        verify_audit: !parsed.no_verify,
+        audit_target,
+        json: parsed.json,
+    })
+}
+
+/// Parse CLI arguments for `forma add <recipe> [options]` via `clap`.
 pub fn parse_args(args: &[String]) -> Result<RecipeInstallOptions, CliError> {
-    let Some(recipe_id) = args.first().cloned() else {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AddArgs,
+    }
+
+    if args.is_empty() {
         return Err(CliError::usage(
             "usage: forma add <recipe> [--slice <name>] [--registry <dir>] [--target <dir>] [--dry-run] [--overwrite] [--no-verify] [--attach <uri> | --bin <path>] [--token-env <VAR>] [--json]",
         ));
-    };
-    if recipe_id.starts_with('-') {
-        return Err(CliError::usage(format!(
-            "expected recipe id before flag `{recipe_id}`"
-        )));
     }
-
-    let mut slice_override = None;
-    let mut catalog_dir = None;
-    let mut target_root = PathBuf::from(".");
-    let mut dry_run = false;
-    let mut overwrite = false;
-    let mut verify_audit = true;
-    let mut json = false;
-    let mut target_args = Vec::new();
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--slice" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--slice requires a value"))?;
-                slice_override = Some(val.clone());
-            }
-            "--registry" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--registry requires a directory path"))?;
-                catalog_dir = Some(PathBuf::from(val));
-            }
-            "--target" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--target requires a directory path"))?;
-                target_root = PathBuf::from(val);
-            }
-            "--dry-run" => dry_run = true,
-            "--overwrite" => overwrite = true,
-            "--no-verify" => verify_audit = false,
-            "--json" => json = true,
-            flag @ ("--attach" | "--bin" | "--token-env" | "--arg") => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
-                target_args.push(flag.to_owned());
-                target_args.push(val.clone());
-            }
-            other => return Err(CliError::usage(format!("unknown add flag `{other}`"))),
-        }
-        i += 1;
-    }
-
-    let audit_target = if target_args.is_empty() {
-        None
-    } else {
-        Some(attach::parse_target_args(&target_args)?)
-    };
-
-    Ok(RecipeInstallOptions {
-        recipe_id,
-        target_root,
-        slice_override,
-        catalog_dir,
-        dry_run,
-        overwrite,
-        verify_audit,
-        audit_target,
-        json,
-    })
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    options_from_args(parsed.args)
 }
 
 /// Execute `forma add` and format stdout output.
@@ -1210,11 +1211,12 @@ pub fn run_add(opts: &RecipeInstallOptions) -> Result<(String, i32), CliError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
     use forma_ax::audit::audit_with;
 
     static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(1);
@@ -1582,50 +1584,80 @@ mod tests {
         .unwrap_err();
         assert_eq!(collision_err.code, EXIT_IO, "{}", collision_err.message);
 
-        // 4. With --overwrite and an explicit loopback AttachProtocol host running real audit_with.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let req: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["op"], "audit");
-            let min_px = req["params"]["min_target_px"].as_f64().unwrap_or(24.0) as f32;
+        // 4. With --overwrite and an explicit 0600 Unix MCP JSON-RPC 2.0 host running real audit_with.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
 
-            let (engine, _root) =
-                crate::inspect::build_story(crate::inspect::DEFAULT_STORY, 4).unwrap();
-            let report = audit_with(&engine, min_px);
-            let result: Value = serde_json::from_str(&report.to_json()).unwrap();
-            let reply = serde_json::json!({
-                "v": 1,
-                "id": req["id"],
-                "ok": true,
-                "result": result,
+            let sock_path = PathBuf::from(format!("/tmp/fc-recipe-{}.sock", std::process::id()));
+            let _ = fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+                let mut init_line = String::new();
+                reader.read_line(&mut init_line).unwrap();
+                let init_req: Value = serde_json::from_str(&init_line).unwrap();
+                assert_eq!(init_req["jsonrpc"], "2.0");
+                assert_eq!(init_req["method"], "initialize");
+                writeln!(
+                    stream,
+                    "{}",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": "2025-03-26" }
+                    })
+                )
+                .unwrap();
+                stream.flush().unwrap();
+
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(req["jsonrpc"], "2.0");
+                assert_eq!(req["method"], "tools/call");
+                assert_eq!(req["params"]["name"], forma_ax::TOOL_AUDIT_ERGONOMICS);
+                let min_px = req["params"]["arguments"]["min_target_px"]
+                    .as_f64()
+                    .unwrap_or(24.0) as f32;
+
+                let (engine, _root) =
+                    crate::inspect::build_story(crate::inspect::DEFAULT_STORY, 4).unwrap();
+                let report = audit_with(&engine, min_px);
+                let result: Value = serde_json::from_str(&report.to_json()).unwrap();
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": result,
+                });
+                writeln!(stream, "{reply}").unwrap();
+                stream.flush().unwrap();
             });
-            writeln!(stream, "{reply}").unwrap();
-            stream.flush().unwrap();
-        });
 
-        let audited_report = install_recipe(&RecipeInstallOptions {
-            recipe_id: "crud-sample".into(),
-            target_root: target.clone(),
-            slice_override: Some("orders".into()),
-            catalog_dir: Some(catalog.clone()),
-            dry_run: false,
-            overwrite: true,
-            verify_audit: true,
-            audit_target: Some(AttachTarget::LoopbackTcp {
-                addr,
-                token_env: "PATH".into(),
-            }),
-            json: false,
-        })
-        .unwrap();
-        server.join().unwrap();
-        assert!(audited_report.audit_ran);
-        assert_eq!(audited_report.audit_violations, 0);
+            let audited_report = install_recipe(&RecipeInstallOptions {
+                recipe_id: "crud-sample".into(),
+                target_root: target.clone(),
+                slice_override: Some("orders".into()),
+                catalog_dir: Some(catalog.clone()),
+                dry_run: false,
+                overwrite: true,
+                verify_audit: true,
+                audit_target: Some(AttachTarget::UnixSocket {
+                    path: sock_path.clone(),
+                    token: None,
+                }),
+                json: false,
+            })
+            .unwrap();
+            server.join().unwrap();
+            let _ = fs::remove_file(&sock_path);
+            assert!(audited_report.audit_ran);
+            assert_eq!(audited_report.audit_violations, 0);
+        }
 
         let _ = fs::remove_dir_all(catalog);
         let _ = fs::remove_dir_all(target);

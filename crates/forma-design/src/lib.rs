@@ -24,7 +24,6 @@ pub mod meta;
 pub mod motion;
 pub mod platform;
 pub mod primitives;
-pub mod registry;
 pub mod resolution;
 pub mod responsive;
 pub mod schema;
@@ -34,17 +33,13 @@ pub mod style;
 pub mod theme;
 pub mod typography;
 
-pub use dlp::{
-    Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, DesignLanguagePack, ExtendedColors,
-    FocusKind, FocusStyle, MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics,
-    ShadowLevel, ShadowScale, SlotDirective, SpacingScale, Tokens, TypeScale, VisualState,
-    builtin_specs, contrast_ratio, embedded_hmi_pack,
-};
 #[cfg(feature = "std")]
+pub use dlp::pack_spec;
 pub use dlp::{
-    AppleHigIosPack, AppleHigPack, CjkPack, DefaultPack, GnomeAdwaitaPack, HarmonyMobilePack,
-    HarmonyPcPack, HighContrastPack, M3ExpressivePack, WebAdaptivePack, WindowsFluent2Pack, pack,
-    pack_spec,
+    Anatomy, ButtonOrder, ColorScheme, Colors, CornerRadii, ExtendedColors, FocusStyle,
+    MaterialSpec, Motion, PackSpec, PrimaryModifier, ScrollPhysics, ShadowLevel, ShadowScale,
+    SlotDirective, SpacingScale, Tokens, TypeScale, VisualState, builtin_specs, contrast_ratio,
+    embedded_hmi_pack,
 };
 pub use dtcg::load_dtcg_json;
 pub use environment::{
@@ -56,10 +51,9 @@ pub use meta::{BehaviorProbeMeta, ComponentMeta, PartMeta, PropKind, PropMeta, S
 pub use motion::{MotionPhysicsTable, SpringSpec, Springs, duration_ms, sample};
 pub use platform::{Platform, PlatformProfile, WindowDecoration};
 pub use primitives::{MaterialTier, PrimitiveKind, SelectionMode, SurfaceRole, TriggerIntent};
-pub use registry::DlpRegistry;
 pub use resolution::{
-    FillBinding, SCRIM_ALPHA_CEILING, material_tier, resolve_material, resolve_tokens,
-    resolve_tokens_from, scrim_alpha_from_stats, tokens_to_resolved,
+    FillBinding, SCRIM_ALPHA_CEILING, material_tier, resolve_tokens_from, scrim_alpha_from_stats,
+    tokens_to_resolved, tokens_to_resolved_with_ext,
 };
 pub use responsive::{
     AspectCategory, ContainerSizeClass, FluidScale, HeightSizeClass, Orientation, ViewportMetrics,
@@ -78,9 +72,9 @@ pub use state::{
 };
 pub use state::{SELECTION_MARKER_PX, selection_label_rgba};
 pub use style::{
-    APCA_BODY_MIN_LC, ControlKind, ControlVisualState, PartId, PartStyle, allows_default_submit,
-    apca_lc, emit_focus_ring, enforce_apca_body_contrast, enforce_hit_target,
-    guard_resolved_material,
+    APCA_BODY_MIN_LC, BoxShadowSpec, ControlKind, ControlVisualState, FocusKind, FocusRingSpec,
+    PartId, PartStyle, allows_default_submit, apca_lc, emit_focus_ring, enforce_apca_body_contrast,
+    enforce_hit_target, guard_resolved_material,
 };
 pub use theme::{ControlSkinSpec, Theme};
 pub use typography::{TextRole, role_weight, text_metrics};

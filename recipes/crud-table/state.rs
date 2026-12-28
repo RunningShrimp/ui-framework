@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use forma_design::PaginationState;
-use forma_kernel::{ApprovalRequestId, FormaError, HitlApprovalProof, HitlLedger, InputSource};
+use forma_kernel::{FormaError, InputSource};
+use forma_runtime::{ApprovalRequestId, HitlApprovalProof, HitlLedger};
 
 /// Single table record owned by the CRUD slice.
 #[derive(Clone, Debug, Eq, PartialEq)]

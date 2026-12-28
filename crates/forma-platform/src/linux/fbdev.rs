@@ -8,10 +8,9 @@
 //! - [`TouchAxisCalibration`] 与 [`EvdevDecoder`]:`evdev` 触摸/旋钮/按键 → [`PlatformEvent`]。
 
 use forma_kernel::{FormaError, Key, PixelBuffer, Rect};
-use forma_layout::Size;
 use forma_runtime::{
     Modifiers, PlatformCapabilities, PlatformEvent, PointerKind, PresentFrame, PresentOutcome,
-    PresentTarget, ShellEvent, Surface, WindowId, WindowSpec, capability_denied,
+    PresentTarget, ShellEvent, Size, Surface, WindowId, WindowSpec, capability_denied,
 };
 
 const EXT: &str = "shell.linux.fbdev";

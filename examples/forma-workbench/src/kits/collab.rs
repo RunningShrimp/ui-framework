@@ -237,9 +237,9 @@ impl KanbanBoard {
                 .border(Stroke {
                     width: 1.0,
                     color: if is_drop {
-                        forma_design::dlp::DefaultPack.tokens().colors.accent
+                        forma_design::Theme::default().tokens.colors.accent
                     } else {
-                        forma_design::dlp::DefaultPack.tokens().colors.border
+                        forma_design::Theme::default().tokens.colors.border
                     },
                 })
                 .push(
@@ -448,7 +448,7 @@ impl CommentThread {
         if depth > 0 {
             box_el = box_el.border(Stroke {
                 width: 1.0,
-                color: forma_design::dlp::DefaultPack.tokens().colors.border,
+                color: forma_design::Theme::default().tokens.colors.border,
             });
         }
         box_el.push(body_col)

@@ -278,7 +278,7 @@ mod tests {
             )
             .unwrap();
         let before = runtime.render().unwrap();
-        assert_eq!(pixel_at(&before, 4, 4), [59, 130, 246, 255], "accent first");
+        assert_eq!(pixel_at(&before, 4, 4), [29, 78, 216, 255], "accent first");
         runtime.eval("app.state.swapped.set(true);").unwrap();
         let after = runtime.render().unwrap();
         assert_eq!(

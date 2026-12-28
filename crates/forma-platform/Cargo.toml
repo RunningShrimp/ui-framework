@@ -26,7 +26,6 @@ embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 
 [dependencies]
 forma-kernel = { path = "../forma-kernel" }
-forma-layout = { path = "../forma-layout" }
 forma-runtime = { path = "../forma-runtime", default-features = false }
 forma-render = { path = "../forma-render", optional = true }
 

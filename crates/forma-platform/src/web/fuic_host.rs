@@ -6,8 +6,7 @@
 //! 仅 `thread_local!` 与 `#[wasm_bindgen]` 导出函数门控在 `target_arch = "wasm32"`。
 
 use forma_kernel::{FormaError, NodeId, ReactiveGraph};
-use forma_layout::Size;
-use forma_runtime::{EngineInput, FrameEngine, UiCommandExecutor};
+use forma_runtime::{EngineInput, FrameEngine, Size, UiCommandExecutor};
 
 /// 直连 `FUIC` v2 / `FUEV` v2 的平台无关 Web 宿主(`SPEC-V2-02` §4.3)。
 pub struct FuicWebHost {

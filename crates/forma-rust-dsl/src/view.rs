@@ -5,13 +5,14 @@
 
 use std::sync::Arc;
 
-use forma_design::dlp::{DefaultPack, ShadowLevel, TypeScale};
+use forma_design::dlp::{ShadowLevel, TypeScale};
 use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{
-    ControlKind, ControlVisualState, ScrollOrientation, ScrollViewProps, TriggerIntent, VisualState,
+    BoxShadowSpec, ControlKind, ControlVisualState, ScrollOrientation, ScrollViewProps, Theme,
+    TriggerIntent, VisualState,
 };
 use forma_kernel::{
-    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, RiskTier, Role, Stroke,
+    ActionIntent, AxRelation, AxStates, ColorRole, CommandId, RiskTier, Role, Stroke,
 };
 use forma_runtime::{
     CallbackEvent, CallbackId, ColorSpec, CustomPaint, GestureBinding, Insets, Modifier,
@@ -1151,7 +1152,7 @@ impl TextKind {
     /// 字号、字重与行高(px):取基线排版阶梯,与 Forma-TS 同源(对拍 M11)。
     #[must_use]
     pub fn style(self) -> (f32, u16, f32) {
-        self.style_with_scale(DefaultPack.tokens().type_scale)
+        self.style_with_scale(Theme::default().tokens.type_scale)
     }
 
     /// 使用给定主题的 [`TypeScale`] 计算字号、字重与行高(px)。
@@ -1322,7 +1323,7 @@ pub struct Button {
 
 impl Button {
     /// 默认强调色按钮。
-    pub const ACCENT: [u8; 4] = [59, 130, 246, 255];
+    pub const ACCENT: [u8; 4] = [29, 78, 216, 255];
     /// 强调色上的前景色。
     pub const ON_ACCENT: [u8; 4] = [255, 255, 255, 255];
 
@@ -1469,9 +1470,7 @@ impl Element {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_design::{
-        ColorScheme, ContrastMode, Platform, Theme, dlp::DefaultPack, tokens_to_resolved,
-    };
+    use forma_design::{ColorScheme, ContrastMode, Platform, Theme, tokens_to_resolved};
     use forma_kernel::SceneItem;
 
     use super::*;
@@ -1491,7 +1490,7 @@ mod tests {
             Some(ControlKind::Checkbox { checked: true, .. })
         ));
         let theme = Theme::for_platform(Platform::Web, ColorScheme::Light, ContrastMode::Standard);
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = tokens_to_resolved(&Theme::default().tokens);
         let cb_items = match cb_marker.custom_paint.as_ref().unwrap() {
             CustomPaint::Static(items) => items.clone(),
             CustomPaint::Dynamic(cb) => cb(
@@ -1594,7 +1593,7 @@ mod tests {
     // 对拍 M11:三档的字号/字重/行高等于 DLP 令牌折算值(与 Forma-TS 同源)。
     #[test]
     fn text_kinds_carry_distinct_type_scale() {
-        let scale = DefaultPack.tokens().type_scale;
+        let scale = Theme::default().tokens.type_scale;
         assert_eq!(
             TextKind::Title.style(),
             text_metrics(scale, TextRole::Title)

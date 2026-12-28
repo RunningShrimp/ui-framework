@@ -9,9 +9,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use forma_kernel::{
-    AdaptiveEnvironment, ColorRole, ColorScheme, ContrastMode, FocusKind, FocusRingSpec,
-    FormaError, Paint, PointerPrecision, Rect, ResolvedTokenSet, SceneItem, Size, SpringSpec,
-    Springs, Stroke,
+    AdaptiveEnvironment, ColorRole, ColorScheme, ContrastMode, FormaError, Paint, PointerPrecision,
+    Rect, ResolvedMaterial, ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
 };
 
 use crate::dlp::{
@@ -21,11 +20,15 @@ use crate::dlp::{
 use crate::dtcg::apply_dtcg_json;
 use crate::icons::{IconId, IconRegistry};
 use crate::math::round_f32;
+use crate::motion::{SpringSpec, Springs};
 use crate::platform::Platform;
-use crate::primitives::TriggerIntent;
-use crate::resolution::{enforce_level3, tokens_to_resolved_with_ext};
+use crate::primitives::{MaterialTier, TriggerIntent};
+use crate::resolution::{
+    enforce_level3, resolve_material_for_tokens, resolve_tokens_for_tokens,
+    tokens_to_resolved_with_ext,
+};
 use crate::style::{
-    ControlKind, ControlVisualState, PartId, PartStyle, emit_focus_ring,
+    ControlKind, ControlVisualState, FocusKind, FocusRingSpec, PartId, PartStyle, emit_focus_ring,
     enforce_apca_body_contrast, enforce_hit_target,
 };
 
@@ -205,6 +208,21 @@ fn state_tint(base: [u8; 4], state: VisualState) -> [u8; 4] {
         VisualState::Hover => shade(base, 11, 12),
         VisualState::Pressed => shade(base, 5, 6),
         VisualState::Disabled => shade(base, 3, 4),
+    }
+}
+
+impl Default for Theme {
+    /// 默认 `"default"` 浅色标准主题(零 panic 回退至 [`crate::dlp::embedded_hmi_pack`])。
+    fn default() -> Self {
+        Self::by_id("default", ColorScheme::Light, ContrastMode::Standard).unwrap_or_else(|| {
+            let spec = crate::dlp::embedded_hmi_pack();
+            Self::from_pack_spec(
+                &spec,
+                Platform::Web,
+                ColorScheme::Light,
+                ContrastMode::Standard,
+            )
+        })
     }
 }
 
@@ -421,6 +439,18 @@ impl Theme {
     #[must_use]
     pub fn part_style(&self, part: PartId) -> Option<PartStyle> {
         self.part_overrides.get(&part).copied()
+    }
+
+    /// 按表面角色与材质档位解析当前主题材质(高对比档强制不透明并在浮层加 2px 实边框)。
+    #[must_use]
+    pub fn resolve_material(&self, role: SurfaceRole, tier: MaterialTier) -> ResolvedMaterial {
+        resolve_material_for_tokens(&self.tokens, role, tier)
+    }
+
+    /// 按材质档位解析当前主题的 13 角色令牌集(规范 §6.2 降级底线)。
+    #[must_use]
+    pub fn tokens_for_tier(&self, tier: MaterialTier) -> ResolvedTokenSet {
+        resolve_tokens_for_tokens(&self.tokens, &self.extended_colors, tier)
     }
 
     /// 解析运行时 13 角色令牌集并强制 `EI-02` APCA `|Lc| >= 75` 与高对比描边下限。
@@ -1040,8 +1070,6 @@ impl Theme {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_kernel::FocusKind;
-
     use super::*;
     use crate::dlp::{ButtonOrder, PrimaryModifier, ScrollPhysics};
     use crate::style::APCA_BODY_MIN_LC;
@@ -1503,5 +1531,42 @@ mod tests {
             )
             .expect("valid DTCG border override");
         assert!(patched_hc.surface_border_width >= 2.0);
+    }
+
+    #[test]
+    fn default_theme_matches_default_spec_and_resolves_material_and_tier() {
+        let theme = Theme::default();
+        let default_spec = crate::dlp::pack_spec("default").expect("default spec");
+        assert_eq!(theme.id, "default");
+        assert_eq!(theme.tokens, default_spec.tokens());
+        assert_eq!(
+            theme.tokens_for_tier(MaterialTier::Full),
+            default_spec.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::Full)
+        );
+
+        let mut translucent = theme.extend();
+        translucent.tokens.colors.surface[3] = 128;
+        translucent.tokens.colors.text[3] = 200;
+        let solid_tokens = translucent.tokens_for_tier(MaterialTier::Solid);
+        assert_eq!(solid_tokens.get(ColorRole::Surface)[3], 255);
+        assert_eq!(solid_tokens.get(ColorRole::Text)[3], 200);
+        let solid_mat = translucent.resolve_material(SurfaceRole::Elevated, MaterialTier::Solid);
+        assert_eq!(solid_mat.color[3], 255);
+        assert_eq!(solid_mat.border, None);
+
+        let hc_tokens = theme.tokens_for_tier(MaterialTier::HighContrast);
+        assert!(hc_tokens.surface_border_width >= 2);
+        for role in ColorRole::ALL {
+            assert_eq!(hc_tokens.get(role)[3], 255, "{role:?}");
+        }
+        let hc_elev = theme.resolve_material(SurfaceRole::Elevated, MaterialTier::HighContrast);
+        assert_eq!(hc_elev.color[3], 255);
+        assert!(hc_elev.border.is_some());
+        assert_eq!(
+            theme
+                .resolve_material(SurfaceRole::Canvas, MaterialTier::HighContrast)
+                .border,
+            None
+        );
     }
 }

@@ -70,7 +70,7 @@ macro_rules! unsupported_surface {
                 Err(forma_runtime::capability_denied($ext, $reason))
             }
 
-            fn size(&self, _id: forma_runtime::WindowId) -> Option<forma_layout::Size<f32>> {
+            fn size(&self, _id: forma_runtime::WindowId) -> Option<forma_runtime::Size<f32>> {
                 None
             }
 
@@ -88,7 +88,7 @@ macro_rules! unsupported_surface {
         }
 
         impl forma_runtime::PresentTarget for $name {
-            fn size(&self, _window: forma_runtime::WindowId) -> Option<forma_layout::Size<f32>> {
+            fn size(&self, _window: forma_runtime::WindowId) -> Option<forma_runtime::Size<f32>> {
                 None
             }
 

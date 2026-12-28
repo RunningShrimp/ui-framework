@@ -3,14 +3,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use forma_ax::journal::sha256_hex;
 use forma_ax::{AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_CAPTURE_FRAME};
-use forma_kernel::{FormaError, HitlLedger, PayloadValue, ReactiveGraph};
+use forma_kernel::{FormaError, ReactiveGraph};
 use forma_render::{CpuBackend, encode_png};
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 use serde_json::{Map, Value, json};
 
-use crate::attach::{AttachTarget, send_protocol_op};
+use crate::attach::{AttachTarget, send_tool_call};
 use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story};
 use crate::{CliError, EXIT_GATE, EXIT_IO, EXIT_OK};
 
@@ -194,9 +196,13 @@ fn capture_attached(target: &AttachTarget, overlays: &[String]) -> Result<Captur
     if !overlay_csv.is_empty() {
         params["overlay"] = Value::String(overlay_csv.clone());
     }
-    let result = send_protocol_op(target, "capture", params)?;
+    let result = send_tool_call(target, TOOL_CAPTURE_FRAME, params)?;
     let b64 = result
-        .get("data")
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("data"))
+        .or_else(|| result.get("data"))
         .or_else(|| result.get("png_base64"))
         .and_then(Value::as_str)
         .ok_or_else(|| CliError::new(EXIT_IO, "attach capture reply missing PNG base64"))?;
@@ -386,37 +392,10 @@ fn check_baseline(dir: &Path, frame: &CapturedFrame) -> Result<(String, i32), Cl
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, CliError> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for byte in input.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        if byte == b'=' {
-            break;
-        }
-        let val = match byte {
-            b'A'..=b'Z' => u32::from(byte - b'A'),
-            b'a'..=b'z' => u32::from(byte - b'a' + 26),
-            b'0'..=b'9' => u32::from(byte - b'0' + 52),
-            b'+' => 62,
-            b'/' => 63,
-            other => {
-                return Err(CliError::new(
-                    EXIT_IO,
-                    format!("invalid base64 byte {other:#x}"),
-                ));
-            }
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
+    let cleaned: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    BASE64_STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|err| CliError::new(EXIT_IO, format!("invalid base64: {err}")))
 }
 
 fn luma(rgba: &[u8], pixel: usize) -> f64 {

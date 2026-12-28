@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use forma_design::MotionPhysicsTable;
 use forma_kernel::{
-    AxStates, CommandId, EventType, FormaError, Key, MotionPhysicsTable, NodeId, NodeTable,
-    PointerPrecision, Rect, Role, is_anchor,
+    AxStates, CommandId, EventType, FormaError, Key, NodeId, NodeTable, PointerPrecision, Rect,
+    Role, is_anchor,
 };
 use forma_layout::{Overflow, Point};
 

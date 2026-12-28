@@ -1,12 +1,11 @@
 //! FormaUI 微内核(Phase 0 / M1,M2 前置基建起步)。
 //!
-//! 十六模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
+//! 十五模块:保留节点树([`tree`])、Push-Pull 反应式图([`reactive`])、
 //! 帧调度状态机([`schedule`])、脏标记位掩码([`dirty`])、代际句柄([`id`])、
 //! 错误分类([`error`])、扩展契约([`extension`])、确定性基元([`determinism`])、
 //! 事件总线三段派发与审批盾([`events`])、无障碍语义树([`accesskit`])、
-//! HITL 审批核销台账([`hitl`])、矢量路径基元([`paint`])、
-//! 统一命令注册表([`command`])、环境作用域([`env`])、节点侧表([`table`])、
-//! 与纯 `core` 对比度数学([`math`])。
+//! 矢量路径基元([`paint`])、命令标识与快捷键句柄([`command`])、
+//! 环境作用域([`env`])、节点侧表([`table`])与纯 `core` 对比度数学([`math`])。
 //!
 //! 约束:零外部依赖(仅 `core` + `alloc`;`std` 特性只用于 panic 隔离,
 //! 见 core-engine §6);`unsafe_code = deny`;错误统一 [`FormaError`]。
@@ -25,7 +24,6 @@ pub mod env;
 pub mod error;
 pub mod events;
 pub mod extension;
-pub mod hitl;
 pub mod id;
 pub mod math;
 pub mod paint;
@@ -34,15 +32,9 @@ pub mod schedule;
 pub mod table;
 pub mod tree;
 
-pub use command::{
-    CommandContext, CommandHandler, CommandId, CommandOutcome, CommandRegistry, CommandSpec,
-    KeyChord,
-};
+pub use command::{CommandId, KeyChord};
 pub use dirty::DirtyFlags;
-pub use env::{
-    Density, ENV_DENSITY, ENV_DISABLED, ENV_LOCALE, ENV_RESOLVED_TOKENS, EnvKey, EnvKeyId,
-    EnvironmentScope,
-};
+pub use env::{Density, ENV_DENSITY, EnvKey, EnvKeyId, EnvironmentScope};
 pub use error::FormaError;
 pub use id::NodeId;
 pub use paint::{Path, PathCommand};
@@ -60,19 +52,15 @@ pub use events::{
     MAX_EVENT_LISTENERS, UiEvent,
 };
 pub use extension::{
-    AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, AgentToolCall, AgentToolProvider,
-    AgentToolResult, AgentToolSpec, BackendKind, BoxShadowSpec, COARSE_MIN_HIT_DP,
+    AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackendKind, COARSE_MIN_HIT_DP,
     COLOR_ROLE_COUNT, ColorRole, ColorScheme, CommandItem, CommandTree, ContrastMode,
-    DesignLanguagePack, EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST,
-    FilePickerRequest, FocusKind, FocusRingSpec, FrameStats, HitlApprovalProof, ImageBuffer,
-    ImageFit, LuminanceStats, MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES, MotionPhysicsTable,
-    NativeBackdrop, OsShellBridge, Paint, PayloadValue, PickerFuture, PixelBuffer, PlatformIdioms,
+    EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST, FilePickerRequest,
+    FrameStats, ImageBuffer, ImageFit, LuminanceStats, MAX_MENU_DEPTH,
+    MAX_PENDING_ACCESSKIT_UPDATES, NativeBackdrop, OsShellBridge, Paint, PickerFuture, PixelBuffer,
     PointerPrecision, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities,
     ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA, SceneItem, Size,
-    SpringSpec, Springs, Stroke, SurfaceRole, WindowChromeSpec, contrast_ratio,
-    require_hitl_approval,
+    Stroke, SurfaceRole, WindowChromeSpec, contrast_ratio,
 };
-pub use hitl::{ApprovalRequestId, HitlLedger, MAX_PENDING_APPROVALS};
 
 /// P1 冲刺最大重入深度(core-engine §4.1;超出即熔断 `ReactiveCycleDetected`)。
 pub const MAX_REACTIVE_DEPTH: u32 = 64;

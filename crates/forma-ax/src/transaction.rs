@@ -50,7 +50,7 @@ pub struct TransactionHandle {
 ///
 /// 只对 `RiskTier::ReversibleMutation` 记账:`ReadOnly` 无副作用不入账,
 /// `Destructive` 不可逆、HITL 闸门在调用入口拦截(见
-/// [`forma_kernel::require_hitl_approval`])。
+/// [`crate::require_hitl_approval`])。
 #[derive(Clone, Debug, Default)]
 pub struct TransactionLog {
     records: Vec<TransactionRecord>,

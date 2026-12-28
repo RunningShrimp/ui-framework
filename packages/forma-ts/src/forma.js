@@ -1,7 +1,7 @@
 //! Forma-TS 运行时核心(SSOT:`packages/forma-ts/src/forma.js`,ADR-024 / SPEC-V2-02 / SPEC-V2-04)。
 //!
-//! - 全部协议常量、枚举映射与编解码器均来自生成的 `generated_ir.js`(`globalThis.FormaIR`),
-//!   零手写重复枚举表。
+//! - 全部协议常量与枚举映射来自生成的 `generated_ir.js`,编解码器来自 `ir_codec.js`
+//!   (统一挂载至 `globalThis.FormaIR`),零手写重复枚举表。
 //! - 响应式(`signal`/`memo`/`computed`/`effect`/`createRoot`)为纯 JS Push-Pull DAG
 //!   (QuickJS / Node / Web 同构),每次 `signal.set` 先调用 `forma.checkWriteGuard()`
 //!   (若宿主提供),强制 `MAX_REACTIVE_DEPTH = 64` 熔断并回滚信号与下游 `memo` 缓存。
@@ -16,19 +16,31 @@
   "use strict";
 
   // -------------------------------------------------------------------------
-  // 加载单一真相源 generated_ir.js(Node/CJS 自动 require,QuickJS/浏览器预加载)
+  // 加载单一真相源 generated_ir.js + ir_codec.js(Node/CJS 自动 require,QuickJS/浏览器预加载)
   // -------------------------------------------------------------------------
   const IR = (function resolveFormaIR() {
-    if (global.FormaIR) return global.FormaIR;
-    if (typeof require === "function") {
-      const loaded = require("./generated_ir.js");
-      if (loaded) {
-        if (!global.FormaIR) global.FormaIR = loaded;
-        return loaded;
-      }
-      if (global.FormaIR) return global.FormaIR;
+    if (global.FormaIR && typeof global.FormaIR.FuicBatch === "function") {
+      return global.FormaIR;
     }
-    throw new Error("FormaIR is not loaded; load generated_ir.js before forma.js");
+    if (typeof require === "function") {
+      if (!global.FormaIR) {
+        const base = require("./generated_ir.js");
+        if (base && !global.FormaIR) global.FormaIR = base;
+      }
+      if (!global.FormaIR || typeof global.FormaIR.FuicBatch !== "function") {
+        const codec = require("./ir_codec.js");
+        if (codec) {
+          global.FormaIR = codec;
+          return codec;
+        }
+      }
+      if (global.FormaIR && typeof global.FormaIR.FuicBatch === "function") {
+        return global.FormaIR;
+      }
+    }
+    throw new Error(
+      "FormaIR codec is not loaded; load generated_ir.js and ir_codec.js before forma.js"
+    );
   })();
 
   // -------------------------------------------------------------------------
@@ -324,7 +336,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Modifier 不可变值构造器(覆盖全部 8 类 ModifierOpV2)
+  // Modifier 不可变值构造器(覆盖全部 8 类 ModifierOp)
   // -------------------------------------------------------------------------
   class Modifier {
     constructor(ops, bindings) {
@@ -1375,7 +1387,7 @@
     if (!hasHost() || typeof global.forma.drainEvents !== "function") return 0;
     const buf = global.forma.drainEvents();
     if (!buf || buf.byteLength === 0) return 0;
-    const events = IR.decodeEventsV2(buf);
+    const events = IR.decodeEvents(buf);
     let invoked = 0;
     for (let i = 0; i < events.length; i += 1) {
       const ev = events[i];
@@ -2054,7 +2066,7 @@
 
   function mount(vnode, parent) {
     const tx = createTx();
-    const batch = new IR.FuicV2Batch();
+    const batch = new IR.FuicBatch();
     const tree = emitCreateSubtree(batch, vnode, tx);
     if (parent != null && parent > 0) {
       batch.insertChild(parent, tree.handle, null);
@@ -2066,7 +2078,7 @@
       root: tree.handle,
       patch: function (next) {
         const patchTx = createTx();
-        const patchBatch = new IR.FuicV2Batch();
+        const patchBatch = new IR.FuicBatch();
         const updated = emitPatchNode(patchBatch, tree, next, patchTx);
         patchBatch.commit(updated.handle);
         flushBatch(patchBatch);
@@ -2075,7 +2087,7 @@
       },
       unmount: function () {
         const rmTx = createTx();
-        const rmBatch = new IR.FuicV2Batch();
+        const rmBatch = new IR.FuicBatch();
         emitRemoveSubtree(rmBatch, tree, rmTx);
         flushBatch(rmBatch);
         commitTx(rmTx);
@@ -2117,7 +2129,7 @@
               // 首帧与后续更新均在同一 effect 内单次执行 render(消除 defineView 双重渲染)。
               const nextVnode = def.render(vm);
               const tx = createTx();
-              const batch = new IR.FuicV2Batch();
+              const batch = new IR.FuicBatch();
               if (!mounted) {
                 const nextTree = emitCreateSubtree(batch, nextVnode, tx);
                 if (parent != null && parent > 0) {
@@ -2157,7 +2169,7 @@
       update: function () {
         if (!mounted || !tree) throw new Error("defineView.mount() first");
         const tx = createTx();
-        const batch = new IR.FuicV2Batch();
+        const batch = new IR.FuicBatch();
         const nextTree = emitPatchNode(batch, tree, def.render(vm), tx);
         batch.commit(nextTree.handle);
         flushBatch(batch);
@@ -2171,7 +2183,7 @@
         }
         if (mounted && tree) {
           const tx = createTx();
-          const batch = new IR.FuicV2Batch();
+          const batch = new IR.FuicBatch();
           emitRemoveSubtree(batch, tree, tx);
           flushBatch(batch);
           commitTx(tx);

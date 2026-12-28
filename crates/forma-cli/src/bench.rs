@@ -7,8 +7,7 @@
 use std::time::Instant;
 
 use forma_kernel::{FormaError, ReactiveGraph};
-use forma_layout::Size;
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, Size};
 use forma_rust_dsl::{CollectionView, Text, View, mount, sync_semantics, update};
 use serde::Serialize;
 

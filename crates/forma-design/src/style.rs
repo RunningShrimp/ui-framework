@@ -12,13 +12,63 @@
 use alloc::vec::Vec;
 
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, ColorRole, ContrastMode, FocusKind, FocusRingSpec, Paint,
-    PointerPrecision, Rect, ResolvedMaterial, ResolvedTokenSet, SceneItem, Size, Stroke,
-    SurfaceRole,
+    ActionIntent, AdaptiveEnvironment, ColorRole, ContrastMode, Paint, PointerPrecision, Rect,
+    ResolvedMaterial, ResolvedTokenSet, SceneItem, Size, Stroke, SurfaceRole,
 };
 
 use crate::dlp::{ShadowLevel, VisualState};
 use crate::primitives::TriggerIntent;
+
+/// 焦点指示器的绘制方式(§3.3 第 5 维 / SPEC-03-R3.2)。
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub enum FocusKind {
+    /// 单描边环。
+    #[default]
+    Ring,
+    /// 双描边环(Fluent 风格:内描边 + 外描边)。
+    DoubleRing,
+    /// 强调色外晕(Apple 风格)。
+    Glow,
+    /// 虚线框(高对比/复古风格)。
+    Dashed,
+}
+
+/// 焦点环渲染规格(SPEC-03-R3.5)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct FocusRingSpec {
+    /// 绘制方式。
+    pub kind: FocusKind,
+    /// 环宽(设备像素)。
+    pub width: f32,
+    /// 与节点边缘的外扩偏移(设备像素)。
+    pub offset: f32,
+    /// 环颜色(非预乘 RGBA8)。
+    pub color: [u8; 4],
+}
+
+impl Default for FocusRingSpec {
+    fn default() -> Self {
+        Self {
+            kind: FocusKind::Ring,
+            width: 2.0,
+            offset: 0.0,
+            color: [24, 24, 27, 255],
+        }
+    }
+}
+
+/// 盒阴影规格(SPEC-03-R3.2/R3.5)。
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BoxShadowSpec {
+    /// 阴影颜色(非预乘 RGBA8)。
+    pub color: [u8; 4],
+    /// 模糊直径(设备像素)。
+    pub blur: f32,
+    /// 扩散半径(设备像素)。
+    pub spread: f32,
+    /// 偏移 `(dx, dy)`(设备像素)。
+    pub offset: (f32, f32),
+}
 
 /// EI-02 正文最小 APCA 对比度阈值(`|Lc| >= 75`)。
 pub const APCA_BODY_MIN_LC: f32 = 75.0;

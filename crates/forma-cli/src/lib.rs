@@ -1,6 +1,6 @@
-//! `forma-cli`: lean table-driven developer & agent CLI (`ADR-024`, `SPEC-V2-05` 12 + retained `attach` = 13 commands).
+//! `forma-cli`: lean `clap`-driven developer & agent CLI (`ADR-024`, `SPEC-V2-05` 12 + retained `attach` = 13 commands).
 //!
-//! Table-driven dispatch with deterministic exit codes `0..6`.
+//! Structured subcommand dispatch with deterministic exit codes `0..6`.
 
 pub mod arch_lint;
 pub mod attach;
@@ -18,7 +18,9 @@ pub mod test_cmd;
 
 use std::path::PathBuf;
 
-use attach::AttachTarget;
+use attach::{AttachArgs, TargetArgs, resolve_optional_target};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use mcp_serve::McpTransportKind;
 
 /// Exit code `0`: success.
@@ -62,497 +64,458 @@ impl CliError {
     }
 }
 
-type CommandHandler = fn(&[String]) -> Result<(String, i32), CliError>;
-
-struct CommandSpec {
-    name: &'static str,
-    summary: &'static str,
-    handler: CommandHandler,
+#[derive(Parser, Debug)]
+#[command(
+    name = "forma",
+    version,
+    about = "FormaUI developer & agent CLI",
+    disable_help_subcommand = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
 }
 
-const COMMANDS: &[CommandSpec] = &[
-    CommandSpec {
-        name: "mcp",
-        summary: "mcp serve    Start stdio or loopback HTTP + SSE JSON-RPC MCP server",
-        handler: cmd_mcp,
-    },
-    CommandSpec {
-        name: "attach",
-        summary: "attach       Attach to a running app LiveAxBridge over loopback HTTP MCP",
-        handler: cmd_attach,
-    },
-    CommandSpec {
-        name: "inspect",
-        summary: "inspect      Emit @eN compact semantic snapshot (--attach, --story, --diff, --watch, --json)",
-        handler: cmd_inspect,
-    },
-    CommandSpec {
-        name: "audit",
-        summary: "audit        Run EI-01..08 & APCA contrast audit (--attach, --story, --dlp, --json)",
-        handler: cmd_audit,
-    },
-    CommandSpec {
-        name: "capture",
-        summary: "capture      Render vello_cpu offscreen frame & overlays (--overlay, --check)",
-        handler: cmd_capture,
-    },
-    CommandSpec {
-        name: "bench",
-        summary: "bench        Benchmark public CollectionView across >=3 runs (--json)",
-        handler: cmd_bench,
-    },
-    CommandSpec {
-        name: "arch-lint",
-        summary: "arch-lint    Validate cargo metadata deps, cycles, and unsafe rules (--json)",
-        handler: cmd_arch_lint,
-    },
-    CommandSpec {
-        name: "size-report",
-        summary: "size-report  Report binary & embedded font sizes vs budgets (--path, --repo, --json)",
-        handler: cmd_size_report,
-    },
-    CommandSpec {
-        name: "new",
-        summary: "new          Scaffold a starter FormaUI app (--template, --with-ts, --dir)",
-        handler: cmd_new,
-    },
-    CommandSpec {
-        name: "dev",
-        summary: "dev          Watch sources, hot-reload Forma-TS, or launch workbench (--attach-port, --workbench)",
-        handler: cmd_dev,
-    },
-    CommandSpec {
-        name: "add",
-        summary: "add          Eject a Tier-3 recipe.json v1 slice (--slice, --registry, --dry-run, --json)",
-        handler: cmd_add,
-    },
-    CommandSpec {
-        name: "test",
-        summary: "test         Run headless semantic + EI-01..08 audit (--matrix-dlp, --scale, --attach, --json)",
-        handler: cmd_test,
-    },
-    CommandSpec {
-        name: "codegen-ir",
-        summary: "codegen-ir   Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)",
-        handler: cmd_codegen_ir,
-    },
-];
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// mcp serve: Start stdio or loopback HTTP + SSE JSON-RPC MCP server
+    Mcp(McpCommand),
+    /// Attach to a running app LiveAxBridge over loopback HTTP MCP
+    Attach(AttachArgs),
+    /// Emit @eN compact semantic snapshot (--attach, --story, --diff, --watch, --json)
+    Inspect(InspectArgs),
+    /// Run EI-01..08 & APCA contrast audit (--attach, --story, --dlp, --json)
+    Audit(AuditArgs),
+    /// Render vello_cpu offscreen frame & overlays (--overlay, --check)
+    Capture(CaptureArgs),
+    /// Benchmark public CollectionView across >=3 runs (--json)
+    Bench(BenchArgs),
+    /// Validate cargo metadata deps, cycles, and unsafe rules (--json)
+    #[command(name = "arch-lint")]
+    ArchLint(RepoJsonArgs),
+    /// Report binary & embedded font sizes vs budgets (--path, --repo, --json)
+    #[command(name = "size-report")]
+    SizeReport(SizeReportArgs),
+    /// Scaffold a starter FormaUI app (--template, --with-ts, --dir)
+    New(scaffold::NewArgs),
+    /// Watch sources, hot-reload Forma-TS, or launch workbench (--attach-port, --workbench)
+    Dev(dev::DevArgs),
+    /// Eject a Tier-3 recipe.json v1 slice (--slice, --registry, --dry-run, --json)
+    Add(recipe::AddArgs),
+    /// Run headless semantic + EI-01..08 audit (--matrix-dlp, --scale, --attach, --json)
+    Test(TestArgs),
+    /// Generate & drift-check Forma-TS FUIC v2 artifacts (--check, --repo)
+    #[command(name = "codegen-ir")]
+    CodegenIr(CodegenIrArgs),
+}
 
-/// Render `--help` listing the supported commands and exit codes.
+#[derive(Args, Debug)]
+struct McpCommand {
+    #[command(subcommand)]
+    sub: McpSubcommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum McpSubcommand {
+    /// Start stdio or loopback HTTP + SSE JSON-RPC MCP server
+    Serve(McpServeArgs),
+}
+
+#[derive(Args, Debug)]
+struct McpServeArgs {
+    #[arg(long = "transport", value_name = "MODE")]
+    transport: Option<String>,
+    #[arg(long = "profile", value_name = "PROFILE")]
+    profile: Option<String>,
+    #[arg(long = "http", value_name = "ADDR")]
+    http: Option<String>,
+    #[arg(long = "token-env", value_name = "VAR")]
+    token_env: Option<String>,
+    #[arg(long = "attach-token-env", value_name = "VAR")]
+    attach_token_env: Option<String>,
+    #[arg(long = "audit-dir", value_name = "DIR")]
+    audit_dir: Option<PathBuf>,
+    #[arg(long = "attach", value_name = "URI")]
+    attach: Option<String>,
+    #[arg(long = "bin", value_name = "PATH")]
+    bin: Option<PathBuf>,
+    #[arg(long = "story", value_name = "ID")]
+    story: Option<String>,
+    #[arg(long = "arg", value_name = "VAL")]
+    arg: Vec<String>,
+    #[arg(long = "gpu")]
+    gpu: bool,
+}
+
+#[derive(Args, Debug)]
+struct InspectArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long = "max-nodes", default_value_t = 80)]
+    max_nodes: usize,
+    #[arg(long = "since-gen", default_value_t = 0)]
+    since_gen: u64,
+    #[arg(long = "diff")]
+    diff: bool,
+    #[arg(long = "watch")]
+    watch: bool,
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct AuditArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long = "items", default_value_t = 4)]
+    items: usize,
+    #[arg(long = "min-target-px", default_value_t = 24.0)]
+    min_target_px: f32,
+    #[arg(long = "dlp")]
+    dlp: Option<String>,
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CaptureArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long = "baseline", value_name = "DIR")]
+    baseline: PathBuf,
+    #[arg(long = "overlay", value_name = "CSV")]
+    overlay: Option<String>,
+    #[arg(long = "check")]
+    check: bool,
+}
+
+#[derive(Args, Debug)]
+struct BenchArgs {
+    #[arg(long = "runs", default_value_t = bench::MIN_RUNS)]
+    runs: usize,
+    #[arg(long = "items", default_value_t = 1000)]
+    items: usize,
+    #[arg(long = "frames", default_value_t = 24)]
+    frames: usize,
+    #[arg(long = "gpu")]
+    gpu: bool,
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct RepoJsonArgs {
+    #[arg(long = "json")]
+    json: bool,
+    #[arg(long = "repo", default_value = ".")]
+    repo: PathBuf,
+}
+
+#[derive(Args, Debug)]
+struct SizeReportArgs {
+    #[arg(long = "path", value_name = "FILE")]
+    path: Option<PathBuf>,
+    #[arg(long = "repo", default_value = ".")]
+    repo: PathBuf,
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct TestArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    #[arg(long = "matrix-dlp")]
+    matrix_dlp: bool,
+    #[arg(long = "include-web")]
+    include_web: bool,
+    #[arg(long = "include-hmi")]
+    include_hmi: bool,
+    #[arg(long = "include-hc")]
+    include_hc: bool,
+    #[arg(long = "scale", value_name = "CSV")]
+    scale: Option<String>,
+    #[arg(long = "min-target-px", default_value_t = 24.0)]
+    min_target_px: f32,
+    #[arg(long = "max-diagnostic-chars", default_value_t = test_cmd::DEFAULT_MAX_DIAGNOSTIC_CHARS)]
+    max_diagnostic_chars: usize,
+    #[arg(long = "json")]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct CodegenIrArgs {
+    #[arg(long = "check")]
+    check: bool,
+    #[arg(long = "repo", default_value = ".")]
+    repo: PathBuf,
+}
+
+/// Render `--help` listing the supported commands and options.
 #[must_use]
 pub fn help_text() -> String {
-    let mut out = String::from("Usage: forma <command> [options]\n\nCommands:\n");
-    for spec in COMMANDS {
-        out.push_str(&format!("  {}\n", spec.summary));
-    }
-    out.push_str("\nOptions:\n  -h, --help     Show help\n  -V, --version  Show version\n");
-    out
+    Cli::command().render_help().to_string()
 }
 
 /// Dispatch CLI arguments and return `(stdout_text, exit_code)`.
 pub fn run_with_status(args: &[String]) -> Result<(String, i32), CliError> {
-    let Some(cmd) = args.first().map(String::as_str) else {
+    if args.is_empty() {
         return Ok((help_text(), EXIT_USAGE));
-    };
-    match cmd {
-        "-h" | "--help" => return Ok((help_text(), EXIT_OK)),
-        "-V" | "--version" => {
-            return Ok((format!("forma {}\n", env!("CARGO_PKG_VERSION")), EXIT_OK));
+    }
+    let iter = std::iter::once("forma").chain(args.iter().map(String::as_str));
+    let cli = match Cli::try_parse_from(iter) {
+        Ok(cli) => cli,
+        Err(err) => {
+            return match err.kind() {
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    Ok((err.to_string(), EXIT_OK))
+                }
+                ErrorKind::InvalidSubcommand => {
+                    Err(CliError::usage(format!("unknown command: {err}")))
+                }
+                _ => Err(CliError::usage(err.to_string().trim_end().to_owned())),
+            };
         }
-        _ => {}
-    }
-    let Some(spec) = COMMANDS.iter().find(|c| c.name == cmd) else {
-        return Err(CliError::usage(format!(
-            "unknown command `{cmd}` (run `forma --help`)"
-        )));
     };
-    (spec.handler)(&args[1..])
+    dispatch(cli.command)
 }
 
-fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, CliError> {
-    *i += 1;
-    args.get(*i)
-        .map(String::as_str)
-        .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))
-}
-
-fn parse_usize(raw: &str, flag: &str) -> Result<usize, CliError> {
-    raw.parse::<usize>()
-        .map_err(|_| CliError::usage(format!("{flag} expects a positive integer, got `{raw}`")))
-}
-
-fn parse_u64(raw: &str, flag: &str) -> Result<u64, CliError> {
-    raw.parse::<u64>().map_err(|_| {
-        CliError::usage(format!(
-            "{flag} expects a non-negative integer, got `{raw}`"
-        ))
-    })
-}
-
-fn resolve_optional_target(target_args: &[String]) -> Result<Option<AttachTarget>, CliError> {
-    if target_args.is_empty() {
-        return Ok(None);
-    }
-    attach::parse_target_args(target_args).map(Some)
-}
-
-fn push_target_flag(
-    target_args: &mut Vec<String>,
-    args: &[String],
-    i: &mut usize,
-    flag: &str,
-) -> Result<(), CliError> {
-    let val = next_val(args, i, flag)?;
-    target_args.push(flag.to_owned());
-    target_args.push(val.to_owned());
-    Ok(())
-}
-
-fn cmd_attach(args: &[String]) -> Result<(String, i32), CliError> {
-    let cfg = attach::parse_args(args)?;
-    attach::run(&cfg)
-}
-
-/// Parse arguments for `forma mcp serve` (after the `serve` subcommand keyword).
-pub(crate) fn parse_mcp_serve_args(args: &[String]) -> Result<mcp_serve::McpServeConfig, CliError> {
-    let mut cfg = mcp_serve::McpServeConfig::default();
-    let mut target_args = Vec::new();
-    let mut attach_token_env: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--transport" => {
-                cfg.transport = mcp_serve::parse_transport(next_val(args, &mut i, "--transport")?)?;
-            }
-            "--profile" => {
-                cfg.profile = Some(mcp_serve::parse_profile(next_val(
-                    args,
-                    &mut i,
-                    "--profile",
-                )?)?);
-            }
-            "--http" => {
-                cfg.transport = McpTransportKind::Http;
-                cfg.http_addr = next_val(args, &mut i, "--http")?.to_owned();
-            }
-            "--token-env" => {
-                cfg.token_env = Some(next_val(args, &mut i, "--token-env")?.to_owned())
-            }
-            "--attach-token-env" => {
-                attach_token_env = Some(next_val(args, &mut i, "--attach-token-env")?.to_owned())
-            }
-            "--audit-dir" => {
-                cfg.audit_dir = Some(PathBuf::from(next_val(args, &mut i, "--audit-dir")?))
-            }
-            flag @ ("--attach" | "--bin" | "--story" | "--arg") => {
-                push_target_flag(&mut target_args, args, &mut i, flag)?;
-            }
-            "--gpu" => cfg.gpu = true,
-            other => return Err(CliError::usage(format!("unknown mcp serve flag `{other}`"))),
+fn dispatch(command: Commands) -> Result<(String, i32), CliError> {
+    match command {
+        Commands::Mcp(McpCommand {
+            sub: McpSubcommand::Serve(args),
+        }) => {
+            let cfg = build_mcp_serve_config(args)?;
+            let code = match cfg.transport {
+                McpTransportKind::Stdio => {
+                    let stdin = std::io::stdin();
+                    let stdout = std::io::stdout();
+                    mcp_serve::run_stdio(&cfg, stdin.lock(), stdout.lock())?
+                }
+                McpTransportKind::Http => mcp_serve::run_http(&cfg)?,
+            };
+            Ok((String::new(), code))
         }
-        i += 1;
+        Commands::Attach(args) => attach::run(&attach::config_from_args(args)),
+        Commands::Inspect(args) => {
+            let mut cfg = inspect::InspectConfig {
+                diff: args.diff,
+                since_gen: args.since_gen,
+                watch: args.watch,
+                json: args.json,
+                max_nodes: args.max_nodes,
+                ..inspect::InspectConfig::default()
+            };
+            if let Some(target) = resolve_optional_target(&args.target)? {
+                cfg.target = target;
+            }
+            inspect::validate(&cfg).map_err(CliError::usage)?;
+            let out = inspect::run_inspect(&cfg)?;
+            Ok((format!("{out}\n"), EXIT_OK))
+        }
+        Commands::Audit(args) => {
+            let mut cfg = audit::AuditConfig {
+                items: args.items,
+                min_target_px: args.min_target_px,
+                dlp: args.dlp,
+                json: args.json,
+                ..audit::AuditConfig::default()
+            };
+            if let Some(target) = resolve_optional_target(&args.target)? {
+                cfg.target = target;
+            }
+            audit::validate(&cfg).map_err(CliError::usage)?;
+            let outcome = audit::run_audit(&cfg)?;
+            let code = if outcome.violations == 0 {
+                EXIT_OK
+            } else {
+                EXIT_GATE
+            };
+            Ok((outcome.text, code))
+        }
+        Commands::Capture(args) => {
+            let overlays = match args.overlay.as_deref() {
+                Some(raw) => capture::parse_overlay_csv(raw)?,
+                None => Vec::new(),
+            };
+            let mut cfg = capture::CaptureConfig {
+                baseline_dir: args.baseline,
+                check: args.check,
+                overlays,
+                ..capture::CaptureConfig::default()
+            };
+            if let Some(target) = resolve_optional_target(&args.target)? {
+                cfg.target = target;
+            }
+            capture::run_capture(&cfg)
+        }
+        Commands::Bench(args) => {
+            let cfg = bench::BenchConfig {
+                runs: args.runs,
+                items: args.items,
+                frames: args.frames,
+                gpu: args.gpu,
+                json: args.json,
+            };
+            bench::validate(&cfg).map_err(CliError::usage)?;
+            let report =
+                bench::run_bench(&cfg).map_err(|e| CliError::new(EXIT_GATE, e.to_string()))?;
+            let text = if cfg.json {
+                format!(
+                    "{}\n",
+                    bench::render_json(&report)
+                        .map_err(|e| CliError::new(EXIT_GATE, e.to_string()))?
+                )
+            } else {
+                bench::render_text(&report)
+            };
+            Ok((text, EXIT_OK))
+        }
+        Commands::ArchLint(args) => {
+            let report = arch_lint::run_arch_lint(&args.repo)
+                .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+            let code = if report.violations.is_empty() {
+                EXIT_OK
+            } else {
+                EXIT_GATE
+            };
+            let text = if args.json {
+                format!(
+                    "{}\n",
+                    arch_lint::render_json(&report)
+                        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
+                )
+            } else {
+                arch_lint::render_text(&report)
+            };
+            Ok((text, code))
+        }
+        Commands::SizeReport(args) => {
+            let cfg = size_report::SizeReportConfig {
+                path: args.path,
+                repo_root: args.repo,
+                json: args.json,
+            };
+            let report = size_report::run_size_report(&cfg)
+                .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+            let text = if cfg.json {
+                format!(
+                    "{}\n",
+                    size_report::render_json(&report)
+                        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
+                )
+            } else {
+                size_report::render_text(&report)
+            };
+            Ok((text, EXIT_OK))
+        }
+        Commands::New(args) => {
+            let cfg = scaffold::config_from_args(args)?;
+            let out = scaffold::run_scaffold(&cfg)?;
+            Ok((out, EXIT_OK))
+        }
+        Commands::Dev(args) => {
+            let cfg = dev::config_from_args(args)?;
+            let banner = dev::format_startup_banner(&cfg);
+            eprint!("{banner}");
+            let (_, code) = dev::run_dev(&cfg)?;
+            Ok((banner, code.max(EXIT_OK)))
+        }
+        Commands::Add(args) => {
+            let opts = recipe::options_from_args(args)?;
+            recipe::run_add(&opts)
+        }
+        Commands::Test(args) => {
+            let scales = match args.scale.as_deref() {
+                Some(raw) => test_cmd::parse_scales_csv(raw)?,
+                None => test_cmd::TestConfig::default().scales,
+            };
+            let mut cfg = test_cmd::TestConfig {
+                matrix_dlp: args.matrix_dlp,
+                include_web: args.include_web,
+                include_hmi: args.include_hmi,
+                include_hc: args.include_hc,
+                scales,
+                min_target_px: args.min_target_px,
+                json: args.json,
+                max_diagnostic_chars: args.max_diagnostic_chars,
+                target: None,
+            };
+            if let Some(target) = resolve_optional_target(&args.target)? {
+                cfg.target = Some(target);
+            }
+            test_cmd::validate(&cfg).map_err(CliError::usage)?;
+            let outcome =
+                test_cmd::run_test(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+            let code = if outcome.passed { EXIT_OK } else { EXIT_GATE };
+            Ok((format!("{}\n", outcome.text), code))
+        }
+        Commands::CodegenIr(args) => codegen_ir::run_codegen_ir(&args.repo, args.check),
     }
-    if let Some(env_var) = attach_token_env {
-        target_args.push("--token-env".to_owned());
-        target_args.push(env_var);
-    } else if cfg.transport == McpTransportKind::Stdio
-        && let Some(env_var) = &cfg.token_env
-        && !target_args.is_empty()
-    {
-        target_args.push("--token-env".to_owned());
-        target_args.push(env_var.clone());
+}
+
+fn build_mcp_serve_config(args: McpServeArgs) -> Result<mcp_serve::McpServeConfig, CliError> {
+    let mut cfg = mcp_serve::McpServeConfig {
+        audit_dir: args.audit_dir,
+        token_env: args.token_env.clone(),
+        gpu: args.gpu,
+        ..mcp_serve::McpServeConfig::default()
+    };
+    if let Some(raw_transport) = args.transport.as_deref() {
+        cfg.transport = mcp_serve::parse_transport(raw_transport)?;
     }
+    if let Some(raw_profile) = args.profile.as_deref() {
+        cfg.profile = Some(mcp_serve::parse_profile(raw_profile)?);
+    }
+    if let Some(http_addr) = args.http {
+        cfg.transport = McpTransportKind::Http;
+        cfg.http_addr = http_addr;
+    }
+    let has_target = args.attach.is_some() || args.bin.is_some() || args.story.is_some();
+    let forwarded_token_env = if args.attach_token_env.is_some() {
+        args.attach_token_env
+    } else if cfg.transport == McpTransportKind::Stdio && has_target {
+        args.token_env
+    } else {
+        None
+    };
+    let target_args = TargetArgs {
+        attach: args.attach,
+        bin: args.bin,
+        story: args.story,
+        token_env: forwarded_token_env,
+        arg: args.arg,
+    };
     if let Some(target) = resolve_optional_target(&target_args)? {
         cfg.target = target;
     }
     Ok(cfg)
 }
 
-fn cmd_mcp(args: &[String]) -> Result<(String, i32), CliError> {
-    if args.first().map(String::as_str) != Some("serve") {
-        return Err(CliError::usage("usage: forma mcp serve [options]"));
+/// Parse arguments for `forma mcp serve` (after the `serve` subcommand keyword).
+#[cfg(test)]
+pub(crate) fn parse_mcp_serve_args(args: &[String]) -> Result<mcp_serve::McpServeConfig, CliError> {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: McpServeArgs,
     }
-    let cfg = parse_mcp_serve_args(&args[1..])?;
-    let code = match cfg.transport {
-        McpTransportKind::Stdio => {
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            mcp_serve::run_stdio(&cfg, stdin.lock(), stdout.lock())?
-        }
-        McpTransportKind::Http => mcp_serve::run_http(&cfg)?,
-    };
-    Ok((String::new(), code))
-}
 
-fn cmd_inspect(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = inspect::InspectConfig::default();
-    let mut target_args = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
-                push_target_flag(&mut target_args, args, &mut i, flag)?;
-            }
-            "--max-nodes" => {
-                cfg.max_nodes = parse_usize(next_val(args, &mut i, "--max-nodes")?, "--max-nodes")?
-            }
-            "--since-gen" => {
-                cfg.since_gen = parse_u64(next_val(args, &mut i, "--since-gen")?, "--since-gen")?
-            }
-            "--diff" => cfg.diff = true,
-            "--watch" => cfg.watch = true,
-            "--json" => cfg.json = true,
-            other => return Err(CliError::usage(format!("unknown inspect flag `{other}`"))),
-        }
-        i += 1;
-    }
-    if let Some(target) = resolve_optional_target(&target_args)? {
-        cfg.target = target;
-    }
-    inspect::validate(&cfg).map_err(CliError::usage)?;
-    let out = inspect::run_inspect(&cfg)?;
-    Ok((format!("{out}\n"), EXIT_OK))
-}
-
-fn cmd_audit(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = audit::AuditConfig::default();
-    let mut target_args = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
-                push_target_flag(&mut target_args, args, &mut i, flag)?;
-            }
-            "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
-            "--min-target-px" => {
-                let raw = next_val(args, &mut i, "--min-target-px")?;
-                cfg.min_target_px = raw
-                    .parse::<f32>()
-                    .map_err(|_| CliError::usage(format!("invalid --min-target-px `{raw}`")))?;
-            }
-            "--dlp" => cfg.dlp = Some(next_val(args, &mut i, "--dlp")?.to_owned()),
-            "--json" => cfg.json = true,
-            other => return Err(CliError::usage(format!("unknown audit flag `{other}`"))),
-        }
-        i += 1;
-    }
-    if let Some(target) = resolve_optional_target(&target_args)? {
-        cfg.target = target;
-    }
-    audit::validate(&cfg).map_err(CliError::usage)?;
-    let outcome = audit::run_audit(&cfg)?;
-    let code = if outcome.violations == 0 {
-        EXIT_OK
-    } else {
-        EXIT_GATE
-    };
-    Ok((outcome.text, code))
-}
-
-fn cmd_capture(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = capture::CaptureConfig::default();
-    let mut target_args = Vec::new();
-    let mut baseline: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
-                push_target_flag(&mut target_args, args, &mut i, flag)?;
-            }
-            "--baseline" => baseline = Some(PathBuf::from(next_val(args, &mut i, "--baseline")?)),
-            "--overlay" => {
-                let raw = next_val(args, &mut i, "--overlay")?;
-                cfg.overlays = capture::parse_overlay_csv(raw)?;
-            }
-            "--check" => cfg.check = true,
-            other => return Err(CliError::usage(format!("unknown capture flag `{other}`"))),
-        }
-        i += 1;
-    }
-    if let Some(target) = resolve_optional_target(&target_args)? {
-        cfg.target = target;
-    }
-    cfg.baseline_dir =
-        baseline.ok_or_else(|| CliError::usage("capture requires --baseline <dir>"))?;
-    capture::run_capture(&cfg)
-}
-
-fn cmd_bench(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = bench::BenchConfig::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--runs" => cfg.runs = parse_usize(next_val(args, &mut i, "--runs")?, "--runs")?,
-            "--items" => cfg.items = parse_usize(next_val(args, &mut i, "--items")?, "--items")?,
-            "--frames" => {
-                cfg.frames = parse_usize(next_val(args, &mut i, "--frames")?, "--frames")?
-            }
-            "--gpu" => cfg.gpu = true,
-            "--json" => cfg.json = true,
-            other => return Err(CliError::usage(format!("unknown bench flag `{other}`"))),
-        }
-        i += 1;
-    }
-    bench::validate(&cfg).map_err(CliError::usage)?;
-    let report = bench::run_bench(&cfg).map_err(|e| CliError::new(EXIT_GATE, e.to_string()))?;
-    let text = if cfg.json {
-        format!(
-            "{}\n",
-            bench::render_json(&report).map_err(|e| CliError::new(EXIT_GATE, e.to_string()))?
-        )
-    } else {
-        bench::render_text(&report)
-    };
-    Ok((text, EXIT_OK))
-}
-
-fn cmd_arch_lint(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut json = false;
-    let mut root = PathBuf::from(".");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json = true,
-            "--repo" => root = PathBuf::from(next_val(args, &mut i, "--repo")?),
-            other => return Err(CliError::usage(format!("unknown arch-lint flag `{other}`"))),
-        }
-        i += 1;
-    }
-    let report =
-        arch_lint::run_arch_lint(&root).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    let code = if report.violations.is_empty() {
-        EXIT_OK
-    } else {
-        EXIT_GATE
-    };
-    let text = if json {
-        format!(
-            "{}\n",
-            arch_lint::render_json(&report).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
-        )
-    } else {
-        arch_lint::render_text(&report)
-    };
-    Ok((text, code))
-}
-
-fn cmd_new(args: &[String]) -> Result<(String, i32), CliError> {
-    let cfg = scaffold::parse_args(args)?;
-    let out = scaffold::run_scaffold(&cfg)?;
-    Ok((out, EXIT_OK))
-}
-
-fn cmd_dev(args: &[String]) -> Result<(String, i32), CliError> {
-    dev::run_from_args(args)
-}
-
-fn cmd_add(args: &[String]) -> Result<(String, i32), CliError> {
-    let opts = recipe::parse_args(args)?;
-    recipe::run_add(&opts)
-}
-
-fn cmd_test(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = test_cmd::TestConfig::default();
-    let mut target_args = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            flag @ ("--attach" | "--bin" | "--story" | "--token-env" | "--arg") => {
-                push_target_flag(&mut target_args, args, &mut i, flag)?;
-            }
-            "--matrix-dlp" => cfg.matrix_dlp = true,
-            "--include-web" => cfg.include_web = true,
-            "--include-hmi" => cfg.include_hmi = true,
-            "--include-hc" => cfg.include_hc = true,
-            "--scale" => {
-                cfg.scales = test_cmd::parse_scales_csv(next_val(args, &mut i, "--scale")?)?;
-            }
-            "--min-target-px" => {
-                let raw = next_val(args, &mut i, "--min-target-px")?;
-                cfg.min_target_px = raw
-                    .parse::<f32>()
-                    .map_err(|_| CliError::usage(format!("invalid --min-target-px `{raw}`")))?;
-            }
-            "--max-diagnostic-chars" => {
-                cfg.max_diagnostic_chars = parse_usize(
-                    next_val(args, &mut i, "--max-diagnostic-chars")?,
-                    "--max-diagnostic-chars",
-                )?;
-            }
-            "--json" => cfg.json = true,
-            other => return Err(CliError::usage(format!("unknown test flag `{other}`"))),
-        }
-        i += 1;
-    }
-    if let Some(target) = resolve_optional_target(&target_args)? {
-        cfg.target = Some(target);
-    }
-    test_cmd::validate(&cfg).map_err(CliError::usage)?;
-    let outcome = test_cmd::run_test(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    let code = if outcome.passed { EXIT_OK } else { EXIT_GATE };
-    Ok((format!("{}\n", outcome.text), code))
-}
-
-fn cmd_codegen_ir(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut check = false;
-    let mut repo_root = PathBuf::from(".");
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--check" => check = true,
-            "--repo" => repo_root = PathBuf::from(next_val(args, &mut i, "--repo")?),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unknown codegen-ir flag `{other}`"
-                )));
-            }
-        }
-        i += 1;
-    }
-    codegen_ir::run_codegen_ir(&repo_root, check)
-}
-
-fn cmd_size_report(args: &[String]) -> Result<(String, i32), CliError> {
-    let mut cfg = size_report::SizeReportConfig {
-        path: None,
-        repo_root: PathBuf::from("."),
-        json: false,
-    };
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--path" => cfg.path = Some(PathBuf::from(next_val(args, &mut i, "--path")?)),
-            "--repo" => cfg.repo_root = PathBuf::from(next_val(args, &mut i, "--repo")?),
-            "--json" => cfg.json = true,
-            other => {
-                return Err(CliError::usage(format!(
-                    "unknown size-report flag `{other}`"
-                )));
-            }
-        }
-        i += 1;
-    }
-    let report =
-        size_report::run_size_report(&cfg).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-    let text = if cfg.json {
-        format!(
-            "{}\n",
-            size_report::render_json(&report).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
-        )
-    } else {
-        size_report::render_text(&report)
-    };
-    Ok((text, EXIT_OK))
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    build_mcp_serve_config(parsed.args)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use attach::AttachTarget;
+
     use super::*;
 
     #[test]
     fn help_lists_all_commands_and_unknown_exits_two() {
-        assert_eq!(COMMANDS.len(), 13);
         let (help, code) = run_with_status(&["--help".into()]).unwrap();
         assert_eq!(code, EXIT_OK);
         for cmd in [
@@ -572,6 +535,10 @@ mod tests {
         ] {
             assert!(help.contains(cmd), "help missing `{cmd}`:\n{help}");
         }
+        let (ver, ver_code) = run_with_status(&["--version".into()]).unwrap();
+        assert_eq!(ver_code, EXIT_OK);
+        assert!(ver.contains("forma"), "{ver}");
+
         let err = run_with_status(&["unknown-cmd".into()]).unwrap_err();
         assert_eq!(err.code, EXIT_USAGE);
         assert!(err.message.contains("unknown command"), "{}", err.message);

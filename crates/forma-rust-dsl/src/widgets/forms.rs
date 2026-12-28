@@ -2,8 +2,10 @@
 //! `FormField`、`NumberInput`、`OtpInput`、`Combobox`(另重导出 `DatePicker`、`RangeSlider`)。
 
 use forma_design::primitives::SurfaceRole;
-use forma_design::{ComboboxState, ControlKind, ControlVisualState, IconId, NumberInputState};
-use forma_kernel::{AxRelation, AxStates, BoxShadowSpec, ColorRole, Role};
+use forma_design::{
+    BoxShadowSpec, ComboboxState, ControlKind, ControlVisualState, IconId, NumberInputState,
+};
+use forma_kernel::{AxRelation, AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, Element, Justify, Text, View};
 use crate::widgets::Icon;

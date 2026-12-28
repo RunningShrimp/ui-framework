@@ -2,7 +2,8 @@
 //! `ide-devtools-studio`, `kanban-project-board`, `markdown-collab-doc`).
 
 use forma_design::DragDropState;
-use forma_kernel::{ColorRole, HitlLedger, RiskTier};
+use forma_kernel::{ColorRole, RiskTier};
+use forma_runtime::{ApprovalRequestId, HitlLedger};
 use forma_rust_dsl::Align;
 use forma_rust_dsl::prelude::{
     Avatar, Badge, BadgeTone, CalendarEvent, CalendarView, CodeView, CommandItem, CommandPalette,
@@ -44,7 +45,7 @@ fn build_ai_agent_workspace(knobs: &KnobState, compact_w: bool, card_w: f32) -> 
     let mut ledger = HitlLedger::new();
     let req_id = ledger
         .request_approval("apply_schema_migration")
-        .unwrap_or(forma_kernel::ApprovalRequestId(0));
+        .unwrap_or(ApprovalRequestId(0));
 
     let hitl_card = HitlApprovalCard::new(
         req_id,

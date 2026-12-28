@@ -8,11 +8,12 @@ name = "forma"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
 forma-ax = { path = "../forma-ax" }
 forma-design = { path = "../forma-design" }
 forma-runtime = { path = "../forma-runtime" }
 forma-kernel = { path = "../forma-kernel", default-features = false }
-forma-layout = { path = "../forma-layout" }
 forma-render = { path = "../forma-render" }
 forma-rust-dsl = { path = "../forma-rust-dsl" }
 serde = { version = "1.0", features = ["derive"] }

@@ -8,12 +8,13 @@ use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
 
-use forma_kernel::{FormaError, PayloadValue, RiskTier};
+use forma_kernel::{FormaError, RiskTier};
+use forma_runtime::PayloadValue;
 use serde_json::{Value, json};
 
 use crate::governance::GovernanceGate;
 use crate::journal::AuditJournal;
-use crate::{AxContext, AxServer};
+use crate::{AxContext, AxServer, TOOL_INVOKE_AGENT_ACTION};
 
 /// 传输抽象:读一行 = 收一条 JSON-RPC 消息;写一行 = 回一条响应。
 pub trait AxTransport {
@@ -121,8 +122,9 @@ impl AxServer {
     ///
     /// 纯函数式:解析/分发/封包一步完成,便于宿主与测试直接驱动。
     pub fn handle_line(&mut self, ctx: &mut AxContext<'_>, line: &str) -> Option<Value> {
-        dispatch_json_rpc(self, ctx, line, None, |server, ctx, name, payload| {
-            server.call(ctx, name, payload)
+        dispatch_json_rpc(self, ctx, line, None, |server, ctx, action| match action {
+            ToolAction::Call { name, payload } => server.call(ctx, name, payload),
+            ToolAction::ProfileBlocked { .. } => Ok(PayloadValue::Null),
         })
     }
 
@@ -161,20 +163,31 @@ impl AxServer {
     }
 }
 
+enum ToolAction<'a> {
+    Call {
+        name: &'a str,
+        payload: &'a PayloadValue,
+    },
+    ProfileBlocked {
+        name: &'a str,
+        risk: RiskTier,
+        arguments: &'a Value,
+    },
+}
+
 /// 唯一 JSON-RPC 2.0 主循环(`SPEC-02-R3.1`):`AxServer` 与 `GovernedSession` 共用。
 fn dispatch_json_rpc<F>(
     server: &mut AxServer,
     ctx: &mut AxContext<'_>,
     line: &str,
     profile: Option<SessionProfile>,
-    call_tool: F,
+    on_tool: F,
 ) -> Option<Value>
 where
     F: FnOnce(
         &mut AxServer,
         &mut AxContext<'_>,
-        &str,
-        &PayloadValue,
+        ToolAction<'_>,
     ) -> Result<PayloadValue, FormaError>,
 {
     let value: Value = match serde_json::from_str(line) {
@@ -221,7 +234,7 @@ where
         }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(server.tools_list_result(profile)),
-        "tools/call" => dispatch_tools_call(server, ctx, &params, profile, call_tool),
+        "tools/call" => dispatch_tools_call(server, ctx, &params, profile, on_tool),
         "resources/list" => Ok(resources_list_result(server)),
         "resources/read" => dispatch_resources_read(server, ctx, &params),
         "resources/subscribe" => dispatch_resources_subscribe(server, &params),
@@ -243,14 +256,13 @@ fn dispatch_tools_call<F>(
     ctx: &mut AxContext<'_>,
     params: &Value,
     profile: Option<SessionProfile>,
-    call_tool: F,
+    on_tool: F,
 ) -> Result<Value, RpcError>
 where
     F: FnOnce(
         &mut AxServer,
         &mut AxContext<'_>,
-        &str,
-        &PayloadValue,
+        ToolAction<'_>,
     ) -> Result<PayloadValue, FormaError>,
 {
     let Some(obj) = params.as_object() else {
@@ -267,12 +279,38 @@ where
             None,
         ));
     };
+    let arguments = obj
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let payload = crate::governance::json_to_payload(&arguments);
     if profile == Some(SessionProfile::ReadOnly) {
-        let allowed = server
-            .tools()
-            .into_iter()
-            .any(|spec| spec.name == name && spec.risk_tier == RiskTier::ReadOnly);
-        if !allowed {
+        let effective_risk = if name == TOOL_INVOKE_AGENT_ACTION {
+            Some(crate::server::action_risk_for(ctx, &payload))
+        } else {
+            server
+                .tools()
+                .into_iter()
+                .find(|spec| spec.name == name)
+                .map(|spec| spec.risk_tier)
+        };
+        if effective_risk != Some(RiskTier::ReadOnly) {
+            on_tool(
+                server,
+                ctx,
+                ToolAction::ProfileBlocked {
+                    name,
+                    risk: effective_risk.unwrap_or(RiskTier::Destructive),
+                    arguments: &arguments,
+                },
+            )
+            .map_err(|err| {
+                RpcError::new(
+                    -32000,
+                    err.to_string(),
+                    Some(json!({ "forma_error": forma_error_kind(&err) })),
+                )
+            })?;
             return Err(RpcError::new(
                 -32604,
                 format!("tool blocked by session profile (readonly): {name}"),
@@ -280,12 +318,14 @@ where
             ));
         }
     }
-    let arguments = obj
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
-    let payload = crate::governance::json_to_payload(&arguments);
-    match call_tool(server, ctx, name, &payload) {
+    match on_tool(
+        server,
+        ctx,
+        ToolAction::Call {
+            name,
+            payload: &payload,
+        },
+    ) {
         Ok(output) => Ok(tool_result(&output)),
         Err(err) => Err(RpcError::new(
             -32000,
@@ -383,8 +423,13 @@ impl GovernedSession {
     /// 磁盘 JSONL 段(哈希链)。`Arc<Mutex<..>>` 使同一进程内多个会话共享一条链。
     #[must_use]
     pub fn with_journal(mut self, journal: Arc<Mutex<AuditJournal>>) -> Self {
-        self.journal = Some(journal);
+        self.set_journal(journal);
         self
+    }
+
+    /// Replace the attached audit journal in place (used by `LiveAxBridge::with_journal`).
+    pub(crate) fn set_journal(&mut self, journal: Arc<Mutex<AuditJournal>>) {
+        self.journal = Some(journal);
     }
 
     /// 会话 profile(只读)。
@@ -451,17 +496,31 @@ impl GovernedSession {
             ctx,
             line,
             profile,
-            |server, ctx, name, payload| {
-                // MCP 通道不携带 HITL 证明:破坏性工具在此必然被治理门拒绝。
+            |server, ctx, action| {
                 *tick_ns = tick_ns.saturating_add(1_000_000);
-                let outcome = server.call_governed(ctx, gate, name, payload, None, *tick_ns);
+                let result = match action {
+                    ToolAction::Call { name, payload } => {
+                        // MCP 通道不携带 HITL 证明:破坏性工具在此必然被治理门拒绝。
+                        server
+                            .call_governed(ctx, gate, name, payload, None, *tick_ns)
+                            .map(|outcome| outcome.value)
+                    }
+                    ToolAction::ProfileBlocked {
+                        name,
+                        risk,
+                        arguments,
+                    } => {
+                        gate.record_blocked(name, risk, arguments, *tick_ns);
+                        Ok(PayloadValue::Null)
+                    }
+                };
                 // K9:每次工具调用后密封新增审计记录(含被拒调用——审计先于响应)。
                 flush_journal_inner(gate, journal.as_deref(), actor, session, watermark).map_err(
                     |error| FormaError::InvalidOperation {
                         reason: format!("audit journal write failed: {error}"),
                     },
                 )?;
-                outcome.map(|outcome| outcome.value)
+                result
             },
         )
     }
@@ -734,9 +793,8 @@ mod tests {
         AgentActionDispatcher, AgentActionSpec, TOOL_CAPTURE_FRAME, TOOL_INSPECT_TREE,
         TOOL_INVOKE_AGENT_ACTION,
     };
-    use forma_kernel::extension::RiskTier;
-    use forma_kernel::{HitlLedger, InsertPos, NodeId, ReactiveGraph, Role};
-    use forma_runtime::FrameEngine;
+    use forma_kernel::{InsertPos, NodeId, ReactiveGraph, RiskTier, Role};
+    use forma_runtime::{FrameEngine, HitlLedger};
 
     fn viewport() -> forma_layout::Size<f32> {
         forma_layout::Size {
@@ -1347,7 +1405,7 @@ mod tests {
         let mut hitl = HitlLedger::new();
         let mut actions = NullActions;
         let mut server = AxServer::new();
-        server.set_command_specs(vec![forma_kernel::AgentToolSpec {
+        server.set_command_specs(vec![crate::AgentToolSpec {
             name: "app/refresh".into(),
             description: "Refresh dashboard".into(),
             input_schema: r#"{"type":"object"}"#.into(),
@@ -1484,5 +1542,188 @@ mod tests {
             .unwrap();
         assert_eq!(overflow["error"]["code"], -32000);
         assert!(!server.is_subscribed("ui://cap/overflow"));
+    }
+
+    #[test]
+    fn readonly_profile_blocked_call_records_audit_and_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "forma-ax-ro-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let journal = Arc::new(Mutex::new(AuditJournal::open(&dir).unwrap()));
+
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = NullActions;
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0)
+            .with_profile(SessionProfile::ReadOnly)
+            .with_journal(Arc::clone(&journal));
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": crate::TOOL_DISPATCH_INPUT, "arguments": { "kind": "click", "at": [10, 10] } },
+        });
+        let resp = session.handle_line(&mut ctx, &req.to_string()).unwrap();
+        assert_eq!(resp["error"]["code"], -32604);
+
+        let records = session.gate().audit().records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].tool, crate::TOOL_DISPATCH_INPUT);
+        assert_eq!(records[0].risk, RiskTier::ReversibleMutation);
+        assert_eq!(records[0].verdict, AuditVerdict::Blocked);
+
+        drop(journal);
+        let report = crate::journal::verify_dir(&dir);
+        assert!(report.first_break.is_none(), "{report:?}");
+        assert_eq!(report.records, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_action_risk_allows_readonly_and_gates_destructive() {
+        use forma_kernel::InputSource;
+
+        struct CatalogActions {
+            read_calls: u32,
+            destructive_calls: u32,
+        }
+
+        impl AgentActionDispatcher for CatalogActions {
+            fn describe(&self, action: &str) -> Option<AgentActionSpec> {
+                match action {
+                    "get_status" => Some(AgentActionSpec {
+                        action: action.into(),
+                        risk: RiskTier::ReadOnly,
+                    }),
+                    "purge_all" => Some(AgentActionSpec {
+                        action: action.into(),
+                        risk: RiskTier::Destructive,
+                    }),
+                    _ => None,
+                }
+            }
+
+            fn invoke(
+                &mut self,
+                action: &str,
+                _payload: &PayloadValue,
+            ) -> Result<PayloadValue, FormaError> {
+                match action {
+                    "get_status" => {
+                        self.read_calls += 1;
+                        Ok(PayloadValue::Str("healthy".into()))
+                    }
+                    "purge_all" => {
+                        self.destructive_calls += 1;
+                        Ok(PayloadValue::Bool(true))
+                    }
+                    _ => Err(FormaError::InvalidOperation {
+                        reason: "unknown action".into(),
+                    }),
+                }
+            }
+        }
+
+        let mut engine = FrameEngine::new(viewport());
+        let root = sample_tree(&mut engine);
+        let graph = ReactiveGraph::new();
+        let _owner = graph.owner();
+        let mut hitl = HitlLedger::new();
+        let mut actions = CatalogActions {
+            read_calls: 0,
+            destructive_calls: 0,
+        };
+        let mut session = GovernedSession::new(AxServer::with_initialized_session(), 0)
+            .with_profile(SessionProfile::ReadOnly);
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        // ReadOnly action executes without HITL even under ReadOnly profile.
+        let ro_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": TOOL_INVOKE_AGENT_ACTION, "arguments": { "action": "get_status" } },
+        });
+        let ro_resp = session.handle_line(&mut ctx, &ro_req.to_string()).unwrap();
+        assert!(ro_resp.get("result").is_some(), "{ro_resp}");
+        assert_eq!(
+            ctx.actions.describe("get_status").unwrap().risk,
+            RiskTier::ReadOnly
+        );
+        assert_eq!(session.gate().audit().records()[0].risk, RiskTier::ReadOnly);
+        assert_eq!(
+            session.gate().audit().records()[0].verdict,
+            AuditVerdict::Allowed
+        );
+
+        // Destructive action is still blocked without HITL.
+        let dest_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": TOOL_INVOKE_AGENT_ACTION, "arguments": { "action": "purge_all" } },
+        });
+        let dest_resp = session
+            .handle_line(&mut ctx, &dest_req.to_string())
+            .unwrap();
+        assert_eq!(dest_resp["error"]["code"], -32604);
+        assert_eq!(
+            session.gate().audit().records()[1].risk,
+            RiskTier::Destructive
+        );
+        assert_eq!(
+            session.gate().audit().records()[1].verdict,
+            AuditVerdict::Blocked
+        );
+
+        // Direct call_governed on the single gate ledger succeeds with human proof and leaves ctx.hitl untouched.
+        let mut gate = GovernanceGate::new(0);
+        let mut server = AxServer::with_initialized_session();
+        gate.register_specs(&server.tools());
+        let payload = crate::governance::json_to_payload(&json!({ "action": "purge_all" }));
+        let req_id = gate
+            .ledger_mut()
+            .request_approval(TOOL_INVOKE_AGENT_ACTION)
+            .unwrap();
+        let proof = gate
+            .ledger_mut()
+            .confirm(req_id, InputSource::Human)
+            .unwrap();
+        let outcome = server
+            .call_governed(
+                &mut ctx,
+                &mut gate,
+                TOOL_INVOKE_AGENT_ACTION,
+                &payload,
+                Some(&proof),
+                10,
+            )
+            .unwrap();
+        assert_eq!(gate.audit().records()[0].verdict, AuditVerdict::Approved);
+        assert_eq!(ctx.hitl.pending_len(), 0);
+        assert!(matches!(outcome.value, PayloadValue::Map(_)));
+        assert_eq!(actions.read_calls, 1);
+        assert_eq!(actions.destructive_calls, 1);
     }
 }

@@ -1,10 +1,11 @@
-//! 动效运行时(platform-dlp §3.3 / EI-05):直接基于 `forma_kernel::{SpringSpec, Springs,
+//! 动效运行时(platform-dlp §3.3 / EI-05):直接基于 `forma_design::{SpringSpec, Springs,
 //! MotionPhysicsTable}` 实现半隐式欧拉弹簧求解器与统一过渡状态机 [`TransitionRuntime`]。
 //!
 //! 空间弹簧(位移/缩放)允许轻微过冲;效果弹簧(透明度)强制钳制为临界/过阻尼(ζ ≥ 1.0)。
 //! 中途重设目标保留当前速度与位置以支持可中断过渡。
 
-use forma_kernel::{MotionPhysicsTable, NodeId, NodeTable, SpringSpec, Springs};
+use forma_design::{MotionPhysicsTable, SpringSpec, Springs};
+use forma_kernel::{NodeId, NodeTable};
 
 /// 默认物理弹簧表(Liquid Glass 预设,const fn)。
 pub const DEFAULT_PHYSICS: MotionPhysicsTable = MotionPhysicsTable::liquid_glass();

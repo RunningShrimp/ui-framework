@@ -10,6 +10,7 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use forma_kernel::FormaError;
@@ -18,9 +19,10 @@ use forma_runtime::reactor::AsyncSignal;
 
 use crate::compact::{CompactDiff, CompactProjector};
 use crate::http::{
-    MAX_BODY_BYTES, MAX_HEADER_BYTES, check_bearer, check_host, check_origin, parse_request,
-    response, sse_frame, sse_headers,
+    MAX_BODY_BYTES, MAX_HEADER_BYTES, parse_request, response, sse_frame, sse_headers,
+    validate_http_request,
 };
+use crate::journal::AuditJournal;
 use crate::{AxContext, AxServer, GovernedSession, SessionProfile};
 
 /// Minimum interval between emitted SSE `semantics_diff` frames (30 Hz cap).
@@ -317,6 +319,13 @@ impl LiveAxBridge {
         self
     }
 
+    /// Attach an append-only hash-chained [`AuditJournal`] to persist all tool-call audit records.
+    #[must_use]
+    pub fn with_journal(mut self, journal: AuditJournal) -> Self {
+        self.session.set_journal(Arc::new(Mutex::new(journal)));
+        self
+    }
+
     /// 返回实际监听的回环地址(支持端口 `0` 自动分配)。
     ///
     /// Note: only valid when a TCP listener is bound. For Unix-only [`LiveAxConfig`] instances,
@@ -470,30 +479,36 @@ impl LiveAxBridge {
         stream: &ClientStream,
         req: &crate::http::HttpRequest,
     ) -> Option<(&'static str, &'static [u8])> {
-        let host = req.header("host");
-        if stream.is_tcp() {
-            if !check_host(host) {
-                return Some(("403 Forbidden", br#"{"error":"host must be loopback"}"#));
-            }
-        } else if let Some(present_host) = host
-            && !check_host(Some(present_host))
-        {
-            return Some(("403 Forbidden", br#"{"error":"host must be loopback"}"#));
-        }
-        if let Some(port) = self.local_addr.map(|addr| addr.port())
-            && !check_origin(req.header("origin"), port)
-        {
-            return Some(("403 Forbidden", br#"{"error":"origin not allowed"}"#));
-        } else if self.local_addr.is_none() && req.header("origin").is_some() {
-            return Some(("403 Forbidden", br#"{"error":"origin not allowed"}"#));
-        }
-        if !check_bearer(&self.bearer_token, req.header("authorization")) {
-            return Some((
+        let expected_host = self
+            .local_addr
+            .map_or_else(String::new, |addr| addr.to_string());
+        let result = if !stream.is_tcp() && req.header("host").is_none() {
+            // Unix socket clients may omit `Host`; supply a loopback sentinel matching
+            // `expected_host` so port, Origin, and Bearer guards still run through
+            // `validate_http_request`.
+            let mut synthetic = req.clone();
+            let sentinel = if expected_host.is_empty() {
+                "127.0.0.1".to_owned()
+            } else {
+                expected_host.clone()
+            };
+            synthetic.headers.push(("host".to_owned(), sentinel));
+            validate_http_request(&synthetic, &self.bearer_token, &expected_host)
+        } else {
+            validate_http_request(req, &self.bearer_token, &expected_host)
+        };
+        match result {
+            Ok(()) => None,
+            Err((401, _)) => Some((
                 "401 Unauthorized",
                 br#"{"error":"missing or invalid bearer token"}"#,
-            ));
+            )),
+            Err((403, "origin not allowed")) => {
+                Some(("403 Forbidden", br#"{"error":"origin not allowed"}"#))
+            }
+            Err((403, _)) => Some(("403 Forbidden", br#"{"error":"host must be loopback"}"#)),
+            Err(_) => Some(("403 Forbidden", br#"{"error":"forbidden"}"#)),
         }
-        None
     }
 
     fn prune_sse_clients(&mut self) {
@@ -831,9 +846,9 @@ mod tests {
 
     use std::thread;
 
-    use forma_kernel::{HitlLedger, PayloadValue, ReactiveGraph, Role};
+    use forma_kernel::{ReactiveGraph, Role};
     use forma_layout::Size;
-    use forma_runtime::FrameEngine;
+    use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 
     use super::*;
     use crate::AgentActionSpec;
@@ -1372,5 +1387,84 @@ mod tests {
             elapsed < Duration::from_millis(550),
             "slow-drip stalled poll_once for {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn live_ax_bridge_with_journal_persists_tool_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "forma-ax-live-journal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let journal = AuditJournal::open(&dir).unwrap();
+        let mut bridge = LiveAxBridge::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "journal-token",
+            SessionProfile::ReadOnly,
+        )
+        .unwrap()
+        .with_journal(journal);
+        let addr = bridge.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let graph = ReactiveGraph::new();
+        let mut engine = FrameEngine::new(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        let root = engine.create_node();
+        engine.register_ax(root, Role::Button, "Save").unwrap();
+        engine.tick(&graph, root).unwrap();
+
+        let mut hitl = HitlLedger::new();
+        let mut actions = NoopActions;
+        let mut ctx = AxContext {
+            graph: &graph,
+            engine: &mut engine,
+            root,
+            hitl: &mut hitl,
+            actions: &mut actions,
+        };
+
+        let client = thread::spawn(move || {
+            let init = send_http(
+                addr,
+                &host,
+                Some("journal-token"),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            );
+            let allowed = send_http(
+                addr,
+                &host,
+                Some("journal-token"),
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+            );
+            let blocked = send_http(
+                addr,
+                &host,
+                Some("journal-token"),
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"forma/dispatch_input","arguments":{"kind":"click","at":[1,1]}}}"#,
+            );
+            (init, allowed, blocked)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.is_finished() && std::time::Instant::now() < deadline {
+            let _ = bridge.poll_once(&mut ctx).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (init, allowed, blocked) = client.join().unwrap();
+        assert!(init.starts_with("HTTP/1.1 200"), "{init}");
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        assert!(blocked.contains("-32604"), "{blocked}");
+
+        drop(bridge);
+        let report = crate::journal::verify_dir(&dir);
+        assert!(report.first_break.is_none(), "{report:?}");
+        assert_eq!(report.records, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,7 @@
 //! 数据驱动设计语言包(DLP)规范(`PackSpec`, `SPEC-03-R3.1`–`R3.2`)。
 //!
-//! 统一复用 [`forma_kernel::DesignLanguagePack`]、[`forma_kernel::SurfaceRole`]、
-//! [`forma_kernel::ColorScheme`] 与 [`forma_kernel::FocusKind`],消除内核与设计层双套契约。
+//! 统一复用 [`forma_kernel::SurfaceRole`]、[`forma_kernel::ColorScheme`] 与
+//! [`crate::style::FocusKind`],并由 [`crate::Theme`] 直接承载运行时解析与绘制。
 //! 内置 11 套规范(`default`/`cjk`/`high-contrast`/`apple-hig-macos`/`apple-hig-ios`/
 //! `windows-fluent2`/`android-m3-expressive`/`gnome-adwaita`/`harmonyos-mobile`/
 //! `harmonyos-pc`/`web-adaptive`),同时保留 `dlp-*` 历史别名兼容。
@@ -12,15 +12,14 @@ use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
-use forma_kernel::{AdaptiveEnvironment, PlatformIdioms, ResolvedMaterial, ResolvedTokenSet};
+use forma_kernel::{AdaptiveEnvironment, ResolvedMaterial, ResolvedTokenSet};
 
-pub use forma_kernel::{ColorScheme, DesignLanguagePack, FocusKind, SurfaceRole};
+pub use crate::style::FocusKind;
+pub use forma_kernel::{ColorScheme, SurfaceRole};
 
 use crate::motion::MotionPhysicsTable;
 use crate::primitives::{MaterialTier, PrimitiveKind, TriggerIntent};
-use crate::resolution::{
-    enforce_level3, material_tier, tokens_to_resolved, tokens_to_resolved_with_ext,
-};
+use crate::resolution::{material_tier, resolve_material_for_tokens, resolve_tokens_for_tokens};
 
 /// 核心语义色板(RGBA8;与 `forma_kernel::ColorRole` 10 个核心槽位一一对应)。
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -361,8 +360,8 @@ pub struct MaterialSpec {
 
 /// 数据驱动设计语言包规范(SPEC-03-R3.2)。
 ///
-/// 实现 [`DesignLanguagePack`],可从内置静态表构建或经
-/// [`crate::load_dtcg_json`] 在运行时从 W3C DTCG JSON 加载。
+/// 可从内置静态表构建或经 [`crate::load_dtcg_json`] 在运行时从 W3C DTCG JSON 加载,
+/// 并直接通过固有方法或 [`crate::Theme`] 完成令牌与材质解析。
 #[derive(Clone, Debug)]
 pub struct PackSpec {
     /// 规范包 ID(如 `"apple-hig-macos"` / `"windows-fluent2"`)。
@@ -495,97 +494,35 @@ impl PackSpec {
             focus_ring: self.force_focus_ring,
         }
     }
-}
-
-impl DesignLanguagePack for PackSpec {
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn resolve_tokens(&self, env: &AdaptiveEnvironment) -> ResolvedTokenSet {
-        let tier = material_tier(env);
-        match tier {
-            MaterialTier::HighContrast => {
-                let hc = high_contrast_tokens();
-                let mut resolved = tokens_to_resolved(&hc);
-                resolved.surface_border_width = hc.border_width.max(2);
-                enforce_level3(resolved)
-            }
-            MaterialTier::Solid => {
-                let ext = match env.color_scheme {
-                    ColorScheme::Light => &self.light_ext,
-                    ColorScheme::Dark => &self.dark_ext,
-                };
-                let plain =
-                    tokens_to_resolved_with_ext(&self.tokens_for_scheme(env.color_scheme), ext);
-                let mut colors = [[0, 0, 0, 255]; forma_kernel::COLOR_ROLE_COUNT];
-                for role in forma_kernel::ColorRole::ALL {
-                    let mut rgba = plain.get(role);
-                    if matches!(
-                        role,
-                        forma_kernel::ColorRole::Background
-                            | forma_kernel::ColorRole::Surface
-                            | forma_kernel::ColorRole::Elevated
-                    ) {
-                        rgba[3] = 255;
-                    }
-                    colors[role.index()] = rgba;
-                }
-                ResolvedTokenSet::from_colors(colors)
-            }
-            MaterialTier::Full | MaterialTier::Balanced => {
-                let ext = match env.color_scheme {
-                    ColorScheme::Light => &self.light_ext,
-                    ColorScheme::Dark => &self.dark_ext,
-                };
-                tokens_to_resolved_with_ext(&self.tokens_for_scheme(env.color_scheme), ext)
-            }
-        }
-    }
-
-    fn resolve_material(&self, role: SurfaceRole, env: &AdaptiveEnvironment) -> ResolvedMaterial {
-        let tier = material_tier(env);
-        let base = self.tokens_for_scheme(env.color_scheme);
-        let border = match (tier, role) {
-            (MaterialTier::HighContrast, SurfaceRole::Elevated | SurfaceRole::Transient) => {
-                let b = high_contrast_tokens().colors.border;
-                Some([b[0], b[1], b[2], 255])
-            }
-            _ => None,
+    /// 按配色方案与材质档位解析 13 角色令牌集(规范 §6.2 降级底线)。
+    #[must_use]
+    pub fn resolve_tokens_for_tier(
+        &self,
+        scheme: ColorScheme,
+        tier: MaterialTier,
+    ) -> ResolvedTokenSet {
+        let ext = match scheme {
+            ColorScheme::Light => &self.light_ext,
+            ColorScheme::Dark => &self.dark_ext,
         };
-        let mut color = match tier {
-            MaterialTier::HighContrast => {
-                let hc = high_contrast_tokens().colors;
-                match role {
-                    SurfaceRole::Canvas => hc.background,
-                    SurfaceRole::Elevated => hc.elevated,
-                    SurfaceRole::Chrome | SurfaceRole::Transient | SurfaceRole::Scrim => hc.surface,
-                }
-            }
-            MaterialTier::Solid => match role {
-                SurfaceRole::Canvas => base.colors.background,
-                _ => base.colors.surface,
-            },
-            MaterialTier::Full | MaterialTier::Balanced => match role {
-                SurfaceRole::Canvas => base.colors.background,
-                SurfaceRole::Chrome | SurfaceRole::Elevated => base.colors.elevated,
-                SurfaceRole::Transient | SurfaceRole::Scrim => base.colors.surface,
-            },
-        };
-        if tier == MaterialTier::HighContrast {
-            color[3] = 255;
-        }
-        ResolvedMaterial { color, border }
+        resolve_tokens_for_tokens(&self.tokens_for_scheme(scheme), ext, tier)
     }
 
-    fn motion_table(&self, _env: &AdaptiveEnvironment) -> MotionPhysicsTable {
-        self.light.physics
+    /// 按完整内核环境解析 13 角色令牌集。
+    #[must_use]
+    pub fn resolve_for_env(&self, env: &AdaptiveEnvironment) -> ResolvedTokenSet {
+        self.resolve_tokens_for_tier(env.color_scheme, material_tier(env))
     }
 
-    fn idioms(&self) -> PlatformIdioms {
-        PlatformIdioms {
-            idiom_pack: self.idiom_pack.clone(),
-        }
+    /// 按表面角色、配色方案与材质档位解析材质。
+    #[must_use]
+    pub fn resolve_material_for_tier(
+        &self,
+        role: SurfaceRole,
+        scheme: ColorScheme,
+        tier: MaterialTier,
+    ) -> ResolvedMaterial {
+        resolve_material_for_tokens(&self.tokens_for_scheme(scheme), role, tier)
     }
 }
 
@@ -702,7 +639,7 @@ const HIGH_CONTRAST_ANATOMY: Anatomy = Anatomy {
 };
 
 fn spring_table(spatial: [(u16, u16); 3], effects: [(u16, u16); 3]) -> MotionPhysicsTable {
-    use forma_kernel::{SpringSpec, Springs};
+    use crate::motion::{SpringSpec, Springs};
     MotionPhysicsTable {
         spatial: Springs {
             fast: SpringSpec::from_milli(spatial[0].0, spatial[0].1),
@@ -725,11 +662,11 @@ fn default_tokens() -> Tokens {
             elevated: [255, 255, 255, 255],
             text: [24, 24, 27, 255],
             text_muted: [107, 114, 128, 255],
-            accent: [59, 130, 246, 255],
+            accent: [29, 78, 216, 255],
             on_accent: [255, 255, 255, 255],
             danger: [220, 38, 38, 255],
             border: [229, 231, 235, 255],
-            focus_ring: [59, 130, 246, 255],
+            focus_ring: [29, 78, 216, 255],
         },
         spacing: DEFAULT_SPACING,
         type_scale: DEFAULT_TYPE,
@@ -858,11 +795,11 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             elevated: [255, 255, 255, 255],
             text: [0, 0, 0, 255],
             text_muted: [110, 110, 115, 255],
-            accent: [0, 122, 255, 255],
+            accent: [0, 88, 208, 255],
             on_accent: [255, 255, 255, 255],
             danger: [255, 59, 48, 255],
             border: [210, 210, 215, 255],
-            focus_ring: [0, 122, 255, 255],
+            focus_ring: [0, 88, 208, 255],
         },
         spacing: SpacingScale {
             xs: 4,
@@ -878,7 +815,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             label: 12,
             caption: 11,
             mono: 12,
-            line_height_pct: 135,
+            line_height_pct: 140,
         },
         motion: Motion {
             standard_ms: 150,
@@ -904,7 +841,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             label: 15,
             caption: 12,
             mono: 14,
-            line_height_pct: 130,
+            line_height_pct: 140,
         },
         physics: spring_table(
             [(820, 560), (850, 400), (880, 280)],
@@ -958,11 +895,11 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             elevated: [255, 255, 255, 255],
             text: [45, 45, 45, 255],
             text_muted: [115, 115, 115, 255],
-            accent: [53, 132, 228, 255],
+            accent: [26, 95, 180, 255],
             on_accent: [255, 255, 255, 255],
             danger: [224, 27, 36, 255],
             border: [222, 221, 218, 255],
-            focus_ring: [53, 132, 228, 255],
+            focus_ring: [26, 95, 180, 255],
         },
         spacing: SpacingScale {
             xs: 6,
@@ -978,7 +915,7 @@ fn build_builtin_specs() -> Vec<PackSpec> {
             label: 13,
             caption: 11,
             mono: 13,
-            line_height_pct: 133,
+            line_height_pct: 140,
         },
         motion: Motion {
             standard_ms: 150,
@@ -1317,6 +1254,9 @@ pub fn builtin_specs() -> Vec<PackSpec> {
 
 /// 按规范 ID 或历史别名查找内置 [`PackSpec`](`std` / `no_std` 通用,按值克隆)。
 pub(crate) fn find_builtin_spec_owned(id: &str) -> Option<PackSpec> {
+    if matches!(id, "embedded-hmi" | "dlp-embedded-hmi") {
+        return Some(embedded_hmi_pack());
+    }
     #[cfg(feature = "std")]
     {
         pack_spec(id).cloned()
@@ -1331,6 +1271,10 @@ pub(crate) fn find_builtin_spec_owned(id: &str) -> Option<PackSpec> {
 
 /// 按规范 ID 或历史别名查找内置包的解剖与焦点样式(`std` / `no_std` 通用)。
 pub(crate) fn find_builtin_anatomy(id: &str) -> Option<(Anatomy, FocusKind)> {
+    if matches!(id, "embedded-hmi" | "dlp-embedded-hmi") {
+        let hmi = embedded_hmi_pack();
+        return Some((hmi.anatomy, hmi.focus_style.kind));
+    }
     #[cfg(feature = "std")]
     {
         pack_spec(id).map(|s| (s.anatomy, s.focus_style.kind))
@@ -1360,8 +1304,8 @@ pub fn embedded_hmi_pack() -> PackSpec {
             elevated: [32, 38, 50, 255],
             text: [244, 247, 252, 255],
             text_muted: [188, 198, 214, 255],
-            accent: [56, 189, 248, 255],
-            on_accent: [8, 12, 18, 255],
+            accent: [144, 220, 255, 255],
+            on_accent: [4, 8, 14, 255],
             danger: [248, 113, 113, 255],
             border: [92, 108, 130, 255],
             focus_ring: [250, 204, 21, 255],
@@ -1430,169 +1374,6 @@ pub fn pack_spec(id: &str) -> Option<&'static PackSpec> {
         .find(|s| s.id == id || s.aliases.iter().any(|a| a == id))
 }
 
-/// 按 id 查内置皮肤包(支持规范 ID 与 `dlp-*` 别名;未知 id 返回 `None`)。
-#[cfg(feature = "std")]
-#[must_use]
-pub fn pack(id: &str) -> Option<&'static dyn DesignLanguagePack> {
-    pack_spec(id).map(|s| s as &dyn DesignLanguagePack)
-}
-
-/// 辅助宏:生成薄包装 ZST,全部逻辑单一收口到 [`PackSpec`]。
-#[cfg(feature = "std")]
-macro_rules! define_builtin_pack {
-    ($(#[$doc:meta])* $name:ident, $canonical:literal) => {
-        $(#[$doc])*
-        #[derive(Copy, Clone, Debug, Default)]
-        pub struct $name;
-
-        impl $name {
-            /// 对应的静态 [`PackSpec`]。
-            #[must_use]
-            pub fn spec(&self) -> &'static PackSpec {
-                // Builtin canonical IDs are statically registered in `builtin_specs()`.
-                builtin_specs()
-                    .iter()
-                    .find(|s| s.id == $canonical)
-                    .unwrap_or_else(|| &builtin_specs()[0])
-            }
-
-            /// 浅色令牌。
-            #[must_use]
-            pub fn tokens(&self) -> Tokens {
-                self.spec().tokens()
-            }
-
-            /// 原语槽位指令。
-            #[must_use]
-            pub fn directive(
-                &self,
-                kind: PrimitiveKind,
-                state: VisualState,
-                intent: Option<TriggerIntent>,
-            ) -> SlotDirective {
-                self.spec().directive_for(kind, state, intent)
-            }
-
-            /// 角色材质。
-            #[must_use]
-            pub fn material(&self, role: SurfaceRole, tier: MaterialTier) -> MaterialSpec {
-                self.spec().material(role, tier)
-            }
-
-            /// 按降级档位解析表面颜色。
-            #[must_use]
-            pub fn material_color(&self, role: SurfaceRole, tier: MaterialTier) -> [u8; 4] {
-                self.spec().material_color(role, tier)
-            }
-
-            /// 焦点外观。
-            #[must_use]
-            pub fn focus_style(&self) -> FocusStyle {
-                self.spec().focus_style
-            }
-
-            /// 平台解剖。
-            #[must_use]
-            pub fn anatomy(&self) -> Anatomy {
-                self.spec().anatomy
-            }
-        }
-
-        impl DesignLanguagePack for $name {
-            fn id(&self) -> String {
-                self.spec().id()
-            }
-
-            fn resolve_tokens(&self, env: &AdaptiveEnvironment) -> ResolvedTokenSet {
-                self.spec().resolve_tokens(env)
-            }
-
-            fn resolve_material(
-                &self,
-                role: SurfaceRole,
-                env: &AdaptiveEnvironment,
-            ) -> ResolvedMaterial {
-                self.spec().resolve_material(role, env)
-            }
-
-            fn motion_table(&self, env: &AdaptiveEnvironment) -> MotionPhysicsTable {
-                self.spec().motion_table(env)
-            }
-
-            fn idioms(&self) -> PlatformIdioms {
-                self.spec().idioms()
-            }
-        }
-    };
-}
-
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// 中性浅色皮肤(默认;`default`, 别名 `dlp-default`)。
-    DefaultPack,
-    "default"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// 东亚排版皮肤(`cjk`, 别名 `dlp-cjk`)。
-    CjkPack,
-    "cjk"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// Android Material 3 Expressive 皮肤(`android-m3-expressive`, 别名 `dlp-android-m3e`)。
-    M3ExpressivePack,
-    "android-m3-expressive"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// 高对比皮肤(`high-contrast`, 别名 `dlp-high-contrast`)。
-    HighContrastPack,
-    "high-contrast"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// Apple HIG macOS 皮肤(`apple-hig-macos`, 别名 `dlp-apple-hig`)。
-    AppleHigPack,
-    "apple-hig-macos"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// Apple HIG iOS 皮肤(`apple-hig-ios`, 别名 `dlp-apple-hig-ios`)。
-    AppleHigIosPack,
-    "apple-hig-ios"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// Windows Fluent 2 皮肤(`windows-fluent2`, 别名 `dlp-windows-fluent2`)。
-    WindowsFluent2Pack,
-    "windows-fluent2"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// GNOME Libadwaita 皮肤(`gnome-adwaita`, 别名 `dlp-gnome-adwaita`)。
-    GnomeAdwaitaPack,
-    "gnome-adwaita"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// HarmonyOS PC 皮肤(`harmonyos-pc`, 别名 `dlp-harmonyos-pc`)。
-    HarmonyPcPack,
-    "harmonyos-pc"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// HarmonyOS 移动皮肤(`harmonyos-mobile`, 别名 `dlp-harmonyos-mobile`)。
-    HarmonyMobilePack,
-    "harmonyos-mobile"
-);
-#[cfg(feature = "std")]
-define_builtin_pack!(
-    /// Web Adaptive 皮肤(`web-adaptive`, 别名 `dlp-web-adaptive`)。
-    WebAdaptivePack,
-    "web-adaptive"
-);
-
 /// 两色对比度(1.0..=21.0;委托内核唯一实现)。
 #[must_use]
 pub fn contrast_ratio(a: [u8; 4], b: [u8; 4]) -> f32 {
@@ -1617,8 +1398,8 @@ mod tests {
 
     #[test]
     fn default_pack_keeps_business_text_on_surface() {
-        let p = DefaultPack;
-        let d = p.directive(
+        let p = pack_spec("default").expect("default spec");
+        let d = p.directive_for(
             PrimitiveKind::Surface(SurfaceRole::Elevated),
             VisualState::Rest,
             None,
@@ -1629,8 +1410,8 @@ mod tests {
 
     #[test]
     fn destructive_intent_uses_danger_fill() {
-        let p = DefaultPack;
-        let d = p.directive(
+        let p = pack_spec("default").expect("default spec");
+        let d = p.directive_for(
             PrimitiveKind::ActionTrigger,
             VisualState::Rest,
             Some(TriggerIntent::Destructive),
@@ -1640,13 +1421,13 @@ mod tests {
 
     #[test]
     fn disabled_dim_is_three_quarters() {
-        let p = DefaultPack;
-        let rest = p.directive(
+        let p = pack_spec("default").expect("default spec");
+        let rest = p.directive_for(
             PrimitiveKind::ActionTrigger,
             VisualState::Rest,
             Some(TriggerIntent::Primary),
         );
-        let disabled = p.directive(
+        let disabled = p.directive_for(
             PrimitiveKind::ActionTrigger,
             VisualState::Disabled,
             Some(TriggerIntent::Primary),
@@ -1657,20 +1438,22 @@ mod tests {
 
     #[test]
     fn cjk_pack_scales_type_and_spacing() {
-        let d = DefaultPack.tokens();
-        let c = CjkPack.tokens();
+        let d = pack_spec("default").expect("default spec").tokens();
+        let cjk = pack_spec("cjk").expect("cjk spec");
+        let c = cjk.tokens();
         assert!(c.type_scale.body > d.type_scale.body);
         assert!(c.type_scale.line_height_pct > d.type_scale.line_height_pct);
         assert!(c.spacing.md > d.spacing.md);
-        assert_eq!(CjkPack.id(), "cjk");
-        assert!(pack("dlp-cjk").is_some());
+        assert_eq!(cjk.id, "cjk");
+        assert!(pack_spec("dlp-cjk").is_some());
     }
 
     #[test]
     fn material_tier_is_carried_through_resolution() {
-        let spec = DefaultPack.material(SurfaceRole::Elevated, MaterialTier::Solid);
+        let p = pack_spec("default").expect("default spec");
+        let spec = p.material(SurfaceRole::Elevated, MaterialTier::Solid);
         assert_eq!(spec.tier, MaterialTier::Solid);
-        assert_eq!(spec.color, DefaultPack.tokens().colors.elevated);
+        assert_eq!(spec.color, p.tokens().colors.elevated);
     }
 
     #[test]
@@ -1698,10 +1481,10 @@ mod tests {
             "web-adaptive",
             "dlp-web-adaptive",
         ] {
-            assert!(pack(id).is_some(), "pack `{id}` must resolve");
+            assert!(pack_spec(id).is_some(), "pack `{id}` must resolve");
         }
-        assert!(pack("dlp-unknown").is_none());
-        assert!(pack("unknown-pack").is_none());
+        assert!(pack_spec("dlp-unknown").is_none());
+        assert!(pack_spec("unknown-pack").is_none());
     }
 
     #[test]
@@ -1712,6 +1495,22 @@ mod tests {
             "builtin_specs length must remain 11"
         );
         let hmi = embedded_hmi_pack();
+        assert_eq!(
+            find_builtin_spec_owned("embedded-hmi").map(|s| s.id),
+            Some(hmi.id.clone())
+        );
+        assert_eq!(
+            find_builtin_spec_owned("dlp-embedded-hmi").map(|s| s.id),
+            Some(hmi.id.clone())
+        );
+        assert_eq!(
+            find_builtin_anatomy("embedded-hmi"),
+            Some((hmi.anatomy, hmi.focus_style.kind))
+        );
+        assert_eq!(
+            find_builtin_anatomy("dlp-embedded-hmi"),
+            Some((hmi.anatomy, hmi.focus_style.kind))
+        );
         assert_eq!(hmi.id, "embedded-hmi");
         assert_eq!(hmi.light.motion.standard_ms, 0);
         assert_eq!(hmi.light.motion.emphasized_ms, 0);
@@ -1731,7 +1530,30 @@ mod tests {
     }
 
     #[test]
+    fn all_builtin_and_hmi_packs_meet_accent_contrast_and_line_height() {
+        let mut specs: Vec<PackSpec> = builtin_specs().to_vec();
+        specs.push(embedded_hmi_pack());
+        let mut failures = Vec::new();
+        for spec in &specs {
+            for scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                let t = spec.tokens_for_scheme(scheme);
+                let wcag = contrast_ratio(t.colors.on_accent, t.colors.accent);
+                let lc = crate::style::apca_lc(t.colors.on_accent, t.colors.accent);
+                let lh = t.type_scale.line_height_pct;
+                if wcag < 4.5 || lc.abs() < crate::style::APCA_BODY_MIN_LC || lh < 140 {
+                    failures.push(alloc::format!(
+                        "{} {scheme:?}: on_accent={:?} accent={:?} wcag={wcag:.2} apca={lc:.2} lh={lh}",
+                        spec.id, t.colors.on_accent, t.colors.accent
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
     fn light_and_dark_schemes_differ_for_standard_packs() {
+        let p = pack_spec("default").expect("default spec");
         let env_light = AdaptiveEnvironment {
             color_scheme: ColorScheme::Light,
             ..AdaptiveEnvironment::default()
@@ -1740,8 +1562,8 @@ mod tests {
             color_scheme: ColorScheme::Dark,
             ..AdaptiveEnvironment::default()
         };
-        let light = DefaultPack.resolve_tokens(&env_light);
-        let dark = DefaultPack.resolve_tokens(&env_dark);
+        let light = p.resolve_for_env(&env_light);
+        let dark = p.resolve_for_env(&env_dark);
         assert_ne!(
             light.get(forma_kernel::ColorRole::Background),
             dark.get(forma_kernel::ColorRole::Background)

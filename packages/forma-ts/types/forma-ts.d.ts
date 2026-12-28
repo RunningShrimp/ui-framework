@@ -1,7 +1,7 @@
 /**
  * FormaUI Forma-TS — 类型契约(`"forma/ui"` 与全局 `FormaTS` 同源)。
  *
- * SSOT 关系:枚举与 wire 协议类型全部从 `./generated_ir` 导入/再导出(零手写重复枚举);
+ * SSOT 关系:枚举与 wire 协议类型全部从 `./ir_codec` 导入/再导出(零手写重复枚举);
  * 运行时行为真源是 `src/forma.js`(Rust 宿主经 `include_str!` 内嵌)。
  */
 
@@ -11,30 +11,30 @@ import type {
   AxStateBits,
   AxStateName,
   ColorRoleName,
-  ColorSpecV2,
-  EnvOverrideV2,
+  ColorSpec,
+  EnvOverride,
   FormaIRNamespace,
-  FuicV2Batch,
+  FuicBatch,
   IconIdName,
-  InsetsV2,
+  Insets,
   KeyName,
   LayoutAlignName,
   LayoutDirectionName,
   LayoutJustifyName,
-  ModifierOpV2,
-  NodeKindV2Name,
+  ModifierOp,
+  NodeKindName,
   OverlayKindName,
   PartIdName,
   Radii4,
   Rgba8,
   RiskTierName,
-  SceneItemV2,
-  SizeSpecV2,
+  SceneItem,
+  SizeSpec,
   SurfaceRoleName,
   TextRoleName,
   U64Value,
-  UiEventV2,
-} from "./generated_ir";
+  UiEvent,
+} from "./ir_codec";
 
 export type {
   ActionIntentName,
@@ -42,30 +42,30 @@ export type {
   AxStateBits,
   AxStateName,
   ColorRoleName,
-  ColorSpecV2,
-  EnvOverrideV2,
+  ColorSpec,
+  EnvOverride,
   FormaIRNamespace,
-  FuicV2Batch,
+  FuicBatch,
   IconIdName,
-  InsetsV2,
+  Insets,
   KeyName,
   LayoutAlignName,
   LayoutDirectionName,
   LayoutJustifyName,
-  ModifierOpV2,
-  NodeKindV2Name,
+  ModifierOp,
+  NodeKindName,
   OverlayKindName,
   PartIdName,
   Radii4,
   Rgba8,
   RiskTierName,
-  SceneItemV2,
-  SizeSpecV2,
+  SceneItem,
+  SizeSpec,
   SurfaceRoleName,
   TextRoleName,
   U64Value,
-  UiEventV2,
-} from "./generated_ir";
+  UiEvent,
+} from "./ir_codec";
 
 export as namespace FormaTS;
 
@@ -129,8 +129,8 @@ export interface WebFuicHost {
 /** 宽松名称联合(同时接受 PascalCase / snake_case / camelCase 字符串或原始数值鉴别值)。 */
 export type EnumInput<T extends string> = T | Lowercase<T> | Uncapitalize<T> | string | number;
 
-/** 颜色输入:角色索引(0..=12)、语义 `ColorRoleName`、RGBA8 数组或 `ColorSpecV2`。 */
-export type ColorInput = number | ColorRoleName | Rgba8 | ColorSpecV2;
+/** 颜色输入:角色索引(0..=12)、语义 `ColorRoleName`、RGBA8 数组或 `ColorSpec`。 */
+export type ColorInput = number | ColorRoleName | Rgba8 | ColorSpec;
 
 /** 阴影属性规格。 */
 export interface ShadowSpec {
@@ -146,30 +146,30 @@ export interface BorderSpec {
   color: ColorInput;
 }
 
-/** 不可变 `Modifier` 值构造器(覆盖全部 8 类 `ModifierOpV2`)。 */
+/** 不可变 `Modifier` 值构造器(覆盖全部 8 类 `ModifierOp`)。 */
 export declare class Modifier {
   static new(): Modifier;
-  readonly ops: ModifierOpV2[];
-  toOps(): ModifierOpV2[];
-  merge(other: Modifier | ModifierOpV2[]): Modifier;
-  append(other: Modifier | ModifierOpV2[]): Modifier;
+  readonly ops: ModifierOp[];
+  toOps(): ModifierOp[];
+  merge(other: Modifier | ModifierOp[]): Modifier;
+  append(other: Modifier | ModifierOp[]): Modifier;
 
   // 1. 布局
-  width(v: number | "auto" | `${number}%` | SizeSpecV2): Modifier;
+  width(v: number | "auto" | `${number}%` | SizeSpec): Modifier;
   widthPercent(p: number): Modifier;
   widthAuto(): Modifier;
-  height(v: number | "auto" | `${number}%` | SizeSpecV2): Modifier;
+  height(v: number | "auto" | `${number}%` | SizeSpec): Modifier;
   heightPercent(p: number): Modifier;
   heightAuto(): Modifier;
-  size(w: number | "auto" | `${number}%` | SizeSpecV2, h: number | "auto" | `${number}%` | SizeSpecV2): Modifier;
-  minSize(w: number | "auto" | `${number}%` | SizeSpecV2, h: number | "auto" | `${number}%` | SizeSpecV2): Modifier;
-  maxSize(w: number | "auto" | `${number}%` | SizeSpecV2, h: number | "auto" | `${number}%` | SizeSpecV2): Modifier;
+  size(w: number | "auto" | `${number}%` | SizeSpec, h: number | "auto" | `${number}%` | SizeSpec): Modifier;
+  minSize(w: number | "auto" | `${number}%` | SizeSpec, h: number | "auto" | `${number}%` | SizeSpec): Modifier;
+  maxSize(w: number | "auto" | `${number}%` | SizeSpec, h: number | "auto" | `${number}%` | SizeSpec): Modifier;
   aspectRatio(r: number): Modifier;
-  padding(v: number | Partial<InsetsV2>): Modifier;
-  margin(v: number | Partial<InsetsV2>): Modifier;
+  padding(v: number | Partial<Insets>): Modifier;
+  margin(v: number | Partial<Insets>): Modifier;
   gap(v: number): Modifier;
   direction(dir: EnumInput<LayoutDirectionName>): Modifier;
-  flex(opts: { grow?: number | null; shrink?: number | null; basis?: number | SizeSpecV2 | null; wrap?: boolean | null }): Modifier;
+  flex(opts: { grow?: number | null; shrink?: number | null; basis?: number | SizeSpec | null; wrap?: boolean | null }): Modifier;
   flexGrow(g: number): Modifier;
   flexShrink(s: number): Modifier;
   align(opts: {
@@ -193,18 +193,18 @@ export declare class Modifier {
   clip(shape: boolean | string | number): Modifier;
 
   // 3. 状态选择器
-  whenState(state: string | number, modOrFn: Modifier | ModifierOpV2[] | ((m: Modifier) => Modifier)): Modifier;
+  whenState(state: string | number, modOrFn: Modifier | ModifierOp[] | ((m: Modifier) => Modifier)): Modifier;
 
   // 4. 输入 / 命令 / 快捷键 / 拖拽 / 手势 / AgentAction
-  command(id: U64Value, handler?: (ev: UiEventV2) => void): Modifier;
+  command(id: U64Value, handler?: (ev: UiEvent) => void): Modifier;
   bindCallback(event: string | number, id: number): Modifier;
-  on(event: string | number, fnOrId: number | ((ev: UiEventV2) => void)): Modifier;
-  onClick(fnOrId: number | ((ev: UiEventV2) => void)): Modifier;
+  on(event: string | number, fnOrId: number | ((ev: UiEvent) => void)): Modifier;
+  onClick(fnOrId: number | ((ev: UiEvent) => void)): Modifier;
   drag(spec: {
     axis?: string | number;
     thresholdDp?: number;
     command?: U64Value | null;
-    callback?: number | ((ev: UiEventV2) => void) | null;
+    callback?: number | ((ev: UiEvent) => void) | null;
   }): Modifier;
   gesture(spec: GestureSpec): Modifier;
   shortcut(spec: {
@@ -213,12 +213,12 @@ export declare class Modifier {
     alt?: boolean;
     key: EnumInput<KeyName>;
     command: U64Value;
-    handler?: (ev: UiEventV2) => void;
+    handler?: (ev: UiEvent) => void;
   }): Modifier;
   actionIntent(intent: EnumInput<ActionIntentName>): Modifier;
   agentAction(name: string, description?: string, risk?: EnumInput<RiskTierName>): Modifier;
   cursor(kind: string | number): Modifier;
-  hitSlop(v: number | Partial<InsetsV2>): Modifier;
+  hitSlop(v: number | Partial<Insets>): Modifier;
 
   // 5. 过渡动效
   transition(spec: TransitionSpec): Modifier;
@@ -233,10 +233,10 @@ export declare class Modifier {
   focusTrap(val: boolean): Modifier;
 
   // 7. 环境覆盖
-  envOverride(ov: EnvOverrideV2): Modifier;
+  envOverride(ov: EnvOverride): Modifier;
 
   // 8. 自定义绘制
-  customPaint(itemsOrCallback: SceneItemV2[] | number | { kind: "Static"; items: SceneItemV2[] } | { kind: "DynamicRef"; callback: number }): Modifier;
+  customPaint(itemsOrCallback: SceneItem[] | number | { kind: "Static"; items: SceneItem[] } | { kind: "DynamicRef"; callback: number }): Modifier;
 }
 
 export interface GestureSpec {
@@ -245,7 +245,7 @@ export interface GestureSpec {
   thresholdDp?: number;
   edge?: string | number;
   zoneDp?: number;
-  callback?: number | ((ev: UiEventV2) => void);
+  callback?: number | ((ev: UiEvent) => void);
 }
 
 export type TransitionSpec =
@@ -255,10 +255,10 @@ export type TransitionSpec =
 export function gesture(spec: GestureSpec): Modifier;
 export function transition(spec: TransitionSpec): Modifier;
 export function customPaint(
-  itemsOrCallback: SceneItemV2[] | number | { kind: "Static"; items: SceneItemV2[] } | { kind: "DynamicRef"; callback: number }
+  itemsOrCallback: SceneItem[] | number | { kind: "Static"; items: SceneItem[] } | { kind: "DynamicRef"; callback: number }
 ): Modifier;
 
-/** 节点属性(编码至 `FUIC` v2 `ModifierOpV2` 与 `SetText`)。 */
+/** 节点属性(编码至 `FUIC` v2 `ModifierOp` 与 `SetText`)。 */
 export interface VNodeProps {
   /** 键控差量身份(使用 `Map`/`Set`,无原型链键名碰撞)。 */
   key?: string;
@@ -270,13 +270,13 @@ export interface VNodeProps {
   multiline?: boolean;
   /** 按钮标签(同步更新可见文本与 AX `AccessibleName`)。 */
   label?: string;
-  width?: number | "auto" | `${number}%` | SizeSpecV2;
-  height?: number | "auto" | `${number}%` | SizeSpecV2;
-  minHeight?: number | "auto" | `${number}%` | SizeSpecV2;
+  width?: number | "auto" | `${number}%` | SizeSpec;
+  height?: number | "auto" | `${number}%` | SizeSpec;
+  minHeight?: number | "auto" | `${number}%` | SizeSpec;
   /** 内边距(px 或四边对象)。 */
-  padding?: number | Partial<InsetsV2>;
+  padding?: number | Partial<Insets>;
   /** 外边距(px 或四边对象)。 */
-  margin?: number | Partial<InsetsV2>;
+  margin?: number | Partial<Insets>;
   /** 子项间距(px)。 */
   gap?: number;
   direction?: "row" | "column" | LayoutDirectionName;
@@ -319,14 +319,14 @@ export interface VNodeProps {
   modalScrim?: boolean;
   modifier?: Modifier;
   /** 动作回调(`FUEV` v2 `Callback(id)` 同步分发)。 */
-  onTrigger?: (ev?: UiEventV2) => void;
-  onDrag?: (ev: UiEventV2) => void;
-  onOverlayClose?: (ev: UiEventV2) => void;
+  onTrigger?: (ev?: UiEvent) => void;
+  onDrag?: (ev: UiEvent) => void;
+  onOverlayClose?: (ev: UiEvent) => void;
 }
 
 /** 虚拟节点(`h` 的产物)。 */
 export interface VNode {
-  kind: Lowercase<NodeKindV2Name> | NodeKindV2Name | string;
+  kind: Lowercase<NodeKindName> | NodeKindName | string;
   props: VNodeProps;
   children: VNode[];
 }
@@ -342,7 +342,7 @@ export function text(content: string | number | boolean, props?: VNodeProps | nu
 export function text(props: VNodeProps): VNode;
 export function title(content: string | number | boolean, props?: VNodeProps | null): VNode;
 export function caption(content: string | number | boolean, props?: VNodeProps | null): VNode;
-export function button(label: string, propsOrOnTrigger?: VNodeProps | ((ev?: UiEventV2) => void)): VNode;
+export function button(label: string, propsOrOnTrigger?: VNodeProps | ((ev?: UiEvent) => void)): VNode;
 export function button(props: VNodeProps): VNode;
 export function input(props?: VNodeProps | null): VNode;
 export function checkbox(props?: VNodeProps | null): VNode;

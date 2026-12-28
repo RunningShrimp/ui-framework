@@ -4,7 +4,25 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use clap::{Args, Parser};
+
 use crate::{CliError, EXIT_IO, EXIT_USAGE};
+
+/// CLI arguments for `forma new` (`clap` derive).
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct NewArgs {
+    /// Crate/application name.
+    pub name: String,
+    /// Target directory to initialize (defaults to `<name>`).
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+    /// Template flavor (`desktop`, `hmi`, or `agent-tool`).
+    #[arg(long, default_value = "desktop")]
+    pub template: String,
+    /// Also emit a starter Forma-TS `src/app.ts` counter stub.
+    #[arg(long)]
+    pub with_ts: bool,
+}
 
 /// Project template selected by `forma new --template`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -111,7 +129,7 @@ pub fn run_scaffold(cfg: &ScaffoldConfig) -> Result<String, CliError> {
         cfg.template.as_str()
     );
     let llms_readme = format!(
-        "# `.forma/llms-cache` ({})\n\nLocal cache of component `SKILL.md` and `llms-api.md` files synchronized with your lockfile.\n\n- Populate component docs with `forma dev --workbench --export-llms`.\n- Recipe docs are written here automatically by `forma add <recipe>`.\n",
+        "# `.forma/llms-cache` ({})\n\nLocal cache of component `SKILL.md` and `llms-api.md` files synchronized with your lockfile.\n\n- Populate component docs with `forma dev --workbench --export-llms .forma/llms-cache`.\n- Recipe docs are written here automatically by `forma add <recipe>`.\n",
         cfg.name
     );
 
@@ -149,7 +167,7 @@ fn template_main_rs(template: ScaffoldTemplate) -> &'static str {
         ScaffoldTemplate::Desktop => {
             r#"//! Starter FormaUI desktop application using `ViewContext` + `MountedApp::mount`.
 
-use forma_kernel::{ReactiveGraph, Role};
+use forma_kernel::ReactiveGraph;
 use forma_layout::Size;
 use forma_rust_dsl::prelude::*;
 
@@ -188,6 +206,8 @@ fn main() -> Result<(), FormaError> {
 
 #[cfg(test)]
 mod tests {
+    use forma_kernel::Role;
+
     use super::*;
 
     #[test]
@@ -204,7 +224,7 @@ mod tests {
             root.children
                 .push(View::Text(Text::new(format!("Count: {value}"))));
             root.children
-                .push(View::Button(Button::new("Increment").action("inc")));
+                .push(Button::new("Increment").action("inc").into());
             View::Element(root)
         })
         .expect("mount");
@@ -221,7 +241,7 @@ mod tests {
         ScaffoldTemplate::Hmi => {
             r#"//! Starter FormaUI embedded/HMI application (high contrast, reduced motion).
 
-use forma_kernel::{ReactiveGraph, Role};
+use forma_kernel::ReactiveGraph;
 use forma_layout::Size;
 use forma_rust_dsl::prelude::*;
 
@@ -260,6 +280,8 @@ fn main() -> Result<(), FormaError> {
 
 #[cfg(test)]
 mod tests {
+    use forma_kernel::Role;
+
     use super::*;
 
     #[test]
@@ -280,7 +302,7 @@ mod tests {
             root.children
                 .push(View::Text(Text::new(format!("Status: {status}"))));
             root.children
-                .push(View::Button(Button::new("Toggle Power").action("toggle")));
+                .push(Button::new("Toggle Power").action("toggle").into());
             View::Element(root)
         })
         .expect("mount");
@@ -297,7 +319,7 @@ mod tests {
         ScaffoldTemplate::AgentTool => {
             r#"//! Starter FormaUI agent-tool application with explicit semantic roles and actions.
 
-use forma_kernel::{ReactiveGraph, Role};
+use forma_kernel::ReactiveGraph;
 use forma_layout::Size;
 use forma_rust_dsl::prelude::*;
 
@@ -336,6 +358,8 @@ fn main() -> Result<(), FormaError> {
 
 #[cfg(test)]
 mod tests {
+    use forma_kernel::Role;
+
     use super::*;
 
     #[test]
@@ -352,7 +376,7 @@ mod tests {
             root.children
                 .push(View::Text(Text::new(format!("Completed runs: {count}"))));
             root.children
-                .push(View::Button(Button::new("Run Audit").action("run_audit")));
+                .push(Button::new("Run Audit").action("run_audit").into());
             View::Element(root)
         })
         .expect("mount");
@@ -447,27 +471,21 @@ fn template_app_ts(name: &str) -> String {
         r#"// Starter Forma-TS counter module for `{name}`.
 // Build & hot-reload with `forma dev`.
 
-export function createCounterApp(signal: <T>(initial: T, key?: string) => [() => T, (next: T) => void]) {{
-  const [count, setCount] = signal(0, "count");
+const count = FormaTS.signal(0, "count");
 
-  return {{
-    title: "{name}",
-    role: "application",
-    render() {{
-      return {{
-        type: "column",
-        gap: 12,
-        children: [
-          {{ type: "text", content: `Count: ${{count()}}` }},
-          {{
-            type: "button",
-            label: "Increment",
-            onClick: () => setCount(count() + 1),
-          }},
-        ],
-      }};
-    }},
-  }};
+const app = FormaTS.defineView({{
+  render: () =>
+    FormaTS.column(
+      {{ name: "{name}", role: "application", gap: 12, padding: 16 }},
+      FormaTS.text(`Count: ${{count.get()}}`),
+      FormaTS.button("Increment", () => {{
+        count.set(count.get() + 1);
+      }}),
+    ),
+}});
+
+if (app.mount() < 0) {{
+  throw new Error(forma.lastError());
 }}
 "#
     )
@@ -494,48 +512,37 @@ fn ensure_empty_dir(dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Parse `forma new` CLI arguments.
+/// Convert parsed [`NewArgs`] into [`ScaffoldConfig`].
+pub fn config_from_args(parsed: NewArgs) -> Result<ScaffoldConfig, CliError> {
+    validate_app_name(&parsed.name)?;
+    let template = ScaffoldTemplate::parse(&parsed.template)?;
+    let dir = parsed.dir.unwrap_or_else(|| PathBuf::from(&parsed.name));
+    Ok(ScaffoldConfig {
+        name: parsed.name,
+        dir,
+        template,
+        with_ts: parsed.with_ts,
+    })
+}
+
+/// Parse `forma new` CLI arguments via `clap`.
 pub fn parse_args(args: &[String]) -> Result<ScaffoldConfig, CliError> {
-    let Some(name) = args.first().map(String::as_str) else {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: NewArgs,
+    }
+
+    if args.is_empty() {
         return Err(CliError::new(
             EXIT_USAGE,
             "usage: forma new <name> [--template desktop|hmi|agent-tool] [--with-ts] [--dir <path>]",
         ));
-    };
-    validate_app_name(name)?;
-    let mut dir = PathBuf::from(name);
-    let mut template = ScaffoldTemplate::default();
-    let mut with_ts = false;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dir" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--dir requires a value"))?;
-                dir = PathBuf::from(raw);
-            }
-            "--template" => {
-                i += 1;
-                let raw = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--template requires a value"))?;
-                template = ScaffoldTemplate::parse(raw)?;
-            }
-            "--with-ts" => {
-                with_ts = true;
-            }
-            other => return Err(CliError::usage(format!("unknown new flag `{other}`"))),
-        }
-        i += 1;
     }
-    Ok(ScaffoldConfig {
-        name: name.to_owned(),
-        dir,
-        template,
-        with_ts,
-    })
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    config_from_args(parsed.args)
 }
 
 #[cfg(test)]
@@ -632,5 +639,44 @@ mod tests {
 
         let err = parse_args(&["my-app".into(), "--template".into(), "bogus".into()]).unwrap_err();
         assert_eq!(err.code, EXIT_USAGE);
+    }
+
+    #[test]
+    fn generated_templates_avoid_view_button_and_emit_real_forma_ts() {
+        for template in [
+            ScaffoldTemplate::Desktop,
+            ScaffoldTemplate::Hmi,
+            ScaffoldTemplate::AgentTool,
+        ] {
+            let dir = temp_dir(&format!("api-{}", template.as_str()));
+            let cfg = ScaffoldConfig {
+                name: format!("api-{}", template.as_str()),
+                dir: dir.clone(),
+                template,
+                with_ts: true,
+            };
+            run_scaffold(&cfg).unwrap();
+            let main_rs = fs::read_to_string(dir.join("src/main.rs")).unwrap();
+            assert!(!main_rs.contains("View::Button"), "{main_rs}");
+            assert!(main_rs.contains(".into()"), "{main_rs}");
+            assert!(
+                !main_rs.contains("use forma_kernel::{ReactiveGraph, Role};"),
+                "{main_rs}"
+            );
+            let readme = fs::read_to_string(dir.join(".forma/llms-cache/README.md")).unwrap();
+            assert!(
+                readme.contains("--export-llms .forma/llms-cache"),
+                "{readme}"
+            );
+            let app_ts = fs::read_to_string(dir.join("src/app.ts")).unwrap();
+            assert!(app_ts.contains("signal(0"), "{app_ts}");
+            assert!(app_ts.contains(".get()"), "{app_ts}");
+            assert!(app_ts.contains(".set("), "{app_ts}");
+            assert!(app_ts.contains("column("), "{app_ts}");
+            assert!(app_ts.contains("text("), "{app_ts}");
+            assert!(app_ts.contains("button("), "{app_ts}");
+            assert!(app_ts.contains("mount()"), "{app_ts}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

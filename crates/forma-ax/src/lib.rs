@@ -3,28 +3,23 @@
 //! 把内核三基元(`@eN` 紧凑树、accesskit 语义树、HITL 台账)包装为 Agent 可调用的
 //! [`AxServer`]。M1 只做工具面内核;JSON-RPC 传输层属 AX-M2。
 //!
-//! 依赖收口:kernel + layout + engine + design + text(排版适配);禁依赖 harness/test/shell/前端。
+//! 依赖收口:kernel + render + runtime + design;禁依赖 harness/test/shell/前端。
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod actions;
 pub mod audit;
 pub mod compact;
-pub mod genui;
 pub mod governance;
 pub mod http;
 pub mod journal;
 pub mod live;
 pub mod overlay;
-pub mod project;
 pub mod server;
 pub mod transaction;
 pub mod transport;
-pub mod typography;
 mod use_cases;
 
-pub use actions::{ActionHandler, UiActionRegistry};
 pub use audit::{
     ErgonomicsReport, ErgonomicsViolation, TextContrast, apca_lc, audit, audit_with, text_contrast,
 };
@@ -32,14 +27,6 @@ pub use compact::{
     CompactDiff, CompactEntry, CompactProjector, CompactSnapshot, MAX_COMPACT_NODES,
     MAX_COMPACT_TOKENS, MAX_SELECTED_REFS, Projection, is_anchor, render_compact,
     render_compact_from, render_compact_with, render_diff,
-};
-pub use genui::{
-    A2uiCompileOutput, A2uiCompiler, A2uiDiagnostic, A2uiHitlRule, DIAG_EI07_HITL_GATED,
-    GenUiActionDecision, GenUiBoundAction, GenUiComponentKind, GenUiNode, GenUiProtocol,
-    GenUiRenderOutcome, GenUiSurface, MAX_GENUI_DATA_MODEL_ENTRIES, MAX_GENUI_DEPTH,
-    MAX_GENUI_JSONL_LINE_BYTES, MAX_GENUI_NODES, MAX_GENUI_SURFACES, TrustCatalog,
-    TrustedComponentRule, compile_surface_to_ir, invoke_genui_action, parse_genui_json,
-    render_genui_surface,
 };
 pub use governance::{
     AuditLog, AuditRecord, AuditVerdict, GovernanceGate, MAX_AUDIT_RECORDS, ToolOutcome,
@@ -52,21 +39,17 @@ pub use journal::{
 #[cfg(unix)]
 pub use live::validate_unix_socket_mode;
 pub use live::{LiveAxBridge, LiveAxConfig, SSE_MIN_INTERVAL_NS, SemanticsEvent};
-pub use project::{
-    project_android_app_functions, project_apple_app_intents, project_harmony_hmaf_intents,
-    project_mcp_tools, project_webmcp_script,
+pub use server::{
+    AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec, AxServer, UiResourceSpec,
+    require_hitl_approval,
 };
-pub use server::{AxServer, UiResourceSpec};
 pub use transaction::{
     MAX_TRANSACTION_RECORDS, TransactionHandle, TransactionLog, TransactionRecord, TxState,
 };
 pub use transport::{AxTransport, GovernedSession, SessionProfile, StdioTransport};
-pub use typography::text_style;
 
-use forma_kernel::{
-    FormaError, HitlLedger, NodeId, PayloadValue, PixelBuffer, ReactiveGraph, RiskTier,
-};
-use forma_runtime::FrameEngine;
+use forma_kernel::{FormaError, NodeId, PixelBuffer, ReactiveGraph, RiskTier};
+use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 
 /// `inspect_tree` 工具名(治理规范 §2.3 工具族 1)。
 pub const TOOL_INSPECT_TREE: &str = "forma/inspect_tree";
@@ -139,25 +122,6 @@ fn png_error() -> FormaError {
 
 /// 标准 base64 编码(RFC 4648,带 `=` 填充)。
 pub(crate) fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(char::from(TABLE[((n >> 18) & 63) as usize]));
-        out.push(char::from(TABLE[((n >> 12) & 63) as usize]));
-        out.push(if chunk.len() > 1 {
-            char::from(TABLE[((n >> 6) & 63) as usize])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(TABLE[(n & 63) as usize])
-        } else {
-            '='
-        });
-    }
-    out
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(data)
 }

@@ -14,13 +14,12 @@ use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
-use forma_design::Theme;
+use forma_design::{MotionPhysicsTable, Theme};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
     FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP,
-    MAX_LAYOUT_PASSES, MotionPhysicsTable, NodeArena, NodeId, NodeTable, PassOutcome,
-    ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, VirtualClock,
-    run_layout_passes,
+    MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome, ReactiveGraph,
+    RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -43,9 +42,11 @@ use crate::input::GestureBinding;
 #[cfg(test)]
 use crate::paint::CustomPaint;
 #[cfg(test)]
+use forma_design::{BoxShadowSpec, FocusKind, FocusRingSpec};
+#[cfg(test)]
 use forma_kernel::{
-    AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, EnvironmentSignal, FocusKind,
-    FocusRingSpec, PixelBuffer, ResolvedMaterial, ResolvedTokenSet, Role, SceneItem, Stroke,
+    AdaptiveEnvironment, AxRelation, AxStates, EnvironmentSignal, PixelBuffer, ResolvedMaterial,
+    ResolvedTokenSet, Role, SceneItem, Stroke,
 };
 #[cfg(test)]
 use forma_layout::Overflow;

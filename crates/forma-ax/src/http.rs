@@ -100,6 +100,9 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
 /// K8 守卫:Bearer 令牌精确匹配(逐字节异或折叠,长度差异也不提前返回)。
 #[must_use]
 pub fn check_bearer(expected: &str, provided: Option<&str>) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
     let Some(provided) = provided.and_then(|raw| raw.strip_prefix("Bearer ")) else {
         return false;
     };
@@ -148,6 +151,71 @@ pub fn check_origin(origin: Option<&str>, port: u16) -> bool {
         return true;
     };
     origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+}
+
+fn parse_host_port(host: &str) -> Option<u16> {
+    let port_str = if let Some(rest) = host.strip_prefix('[') {
+        let (_, after_bracket) = rest.split_once(']')?;
+        after_bracket.strip_prefix(':')?
+    } else {
+        let (_, port) = host.rsplit_once(':')?;
+        port
+    };
+    port_str.parse::<u16>().ok()
+}
+
+fn single_header<'a>(req: &'a HttpRequest, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut found = None;
+    for (key, value) in &req.headers {
+        if key.eq_ignore_ascii_case(name) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(value.as_str());
+        }
+    }
+    Ok(found)
+}
+
+/// K8 HTTP request guard wrapping [`check_host`], [`check_origin`], and [`check_bearer`].
+///
+/// Rejects:
+/// - `(403, "host must be loopback")` when `Host` is missing, duplicated, non-loopback, omits a
+///   port when `expected_host` specifies one, or carries a port that disagrees with `expected_host`;
+/// - `(403, "origin not allowed")` when `Origin` is duplicated, or present and not loopback on
+///   `expected_host`'s port (or when `expected_host` has no port, e.g. Unix domain sockets);
+/// - `(401, "missing or invalid bearer token")` when `Authorization` is duplicated, missing, or
+///   does not match non-empty `bearer_token` in constant time.
+pub fn validate_http_request(
+    req: &HttpRequest,
+    bearer_token: &str,
+    expected_host: &str,
+) -> Result<(), (u16, &'static str)> {
+    let host = single_header(req, "host").map_err(|()| (403, "host must be loopback"))?;
+    if !check_host(host) {
+        return Err((403, "host must be loopback"));
+    }
+    let expected_port = parse_host_port(expected_host);
+    // Reject missing or mismatched numeric port on loopback Host headers when expected_host has one.
+    if let Some(expected) = expected_port
+        && host.and_then(parse_host_port) != Some(expected)
+    {
+        return Err((403, "host must be loopback"));
+    }
+    let origin = single_header(req, "origin").map_err(|()| (403, "origin not allowed"))?;
+    let origin_ok = match expected_port {
+        Some(port) => check_origin(origin, port),
+        None => origin.is_none(),
+    };
+    if !origin_ok {
+        return Err((403, "origin not allowed"));
+    }
+    let authorization = single_header(req, "authorization")
+        .map_err(|()| (401, "missing or invalid bearer token"))?;
+    if !check_bearer(bearer_token, authorization) {
+        return Err((401, "missing or invalid bearer token"));
+    }
+    Ok(())
 }
 
 /// 序列化一条 `Connection: close` 的 JSON 响应。
@@ -288,6 +356,7 @@ mod tests {
         assert!(!check_bearer("s3cret", Some("s3cret")));
         assert!(!check_bearer("s3cret", Some("Bearer s3cret2")));
         assert!(!check_bearer("s3cret", None));
+        assert!(!check_bearer("", Some("Bearer ")));
     }
 
     #[test]
@@ -360,5 +429,112 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(headers.contains("Content-Type: text/event-stream\r\n"));
         assert!(headers.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn validate_http_request_rejects_missing_bearer_bad_host_and_bad_origin() {
+        let make_req = |headers: Vec<(&str, &str)>| HttpRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            headers: headers
+                .into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_owned()))
+                .collect(),
+            body: Vec::new(),
+        };
+
+        let ok = make_req(vec![
+            ("Host", "127.0.0.1:9345"),
+            ("Origin", "http://localhost:9345"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&ok, "s3cret", "127.0.0.1:9345"),
+            Ok(())
+        );
+
+        let missing_bearer = make_req(vec![("Host", "127.0.0.1:9345")]);
+        assert_eq!(
+            validate_http_request(&missing_bearer, "s3cret", "127.0.0.1:9345"),
+            Err((401, "missing or invalid bearer token"))
+        );
+
+        let bad_host = make_req(vec![
+            ("Host", "evil.example.com:9345"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&bad_host, "s3cret", "127.0.0.1:9345"),
+            Err((403, "host must be loopback"))
+        );
+
+        let wrong_port_host = make_req(vec![
+            ("Host", "127.0.0.1:9999"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&wrong_port_host, "s3cret", "127.0.0.1:9345"),
+            Err((403, "host must be loopback"))
+        );
+
+        let bad_origin = make_req(vec![
+            ("Host", "127.0.0.1:9345"),
+            ("Origin", "http://127.0.0.1:9999"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&bad_origin, "s3cret", "127.0.0.1:9345"),
+            Err((403, "origin not allowed"))
+        );
+
+        let origin_without_port = make_req(vec![
+            ("Host", "127.0.0.1"),
+            ("Origin", "http://127.0.0.1:9345"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&origin_without_port, "s3cret", ""),
+            Err((403, "origin not allowed"))
+        );
+
+        let host_without_port = make_req(vec![
+            ("Host", "127.0.0.1"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&host_without_port, "s3cret", "127.0.0.1:9345"),
+            Err((403, "host must be loopback"))
+        );
+
+        let dup_host = make_req(vec![
+            ("Host", "127.0.0.1:9345"),
+            ("Host", "evil.example.com:9345"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&dup_host, "s3cret", "127.0.0.1:9345"),
+            Err((403, "host must be loopback"))
+        );
+
+        let dup_origin = make_req(vec![
+            ("Host", "127.0.0.1:9345"),
+            ("Origin", "http://localhost:9345"),
+            ("Origin", "http://evil.example.com"),
+            ("Authorization", "Bearer s3cret"),
+        ]);
+        assert_eq!(
+            validate_http_request(&dup_origin, "s3cret", "127.0.0.1:9345"),
+            Err((403, "origin not allowed"))
+        );
+
+        let dup_auth = make_req(vec![
+            ("Host", "127.0.0.1:9345"),
+            ("Authorization", "Bearer s3cret"),
+            ("Authorization", "Bearer wrong"),
+        ]);
+        assert_eq!(
+            validate_http_request(&dup_auth, "s3cret", "127.0.0.1:9345"),
+            Err((401, "missing or invalid bearer token"))
+        );
     }
 }

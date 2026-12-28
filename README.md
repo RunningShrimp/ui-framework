@@ -5,6 +5,7 @@ FormaUI is a Rust microkernel cross-platform UI framework with dual isomorphic f
 - **Rust**: Edition 2024, MSRV `1.92` (CI uses `1.99`)
 - **Architecture**: L0–L4 DAG ([ADR-018](docs/adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md)) and ergonomic v2 design ([ADR-024](docs/adr/ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md))
 - **Safety defaults**: workspace-wide `unsafe_code = deny` (isolated FFI boundaries only), `unwrap_used = deny`, `expect_used = deny`
+- **API & protocol hygiene**: zero `*V2`/`*V3` public Rust APIs; remote inspection uses a single MCP JSON-RPC 2.0 protocol (phantom `AttachProtocol` v1 removed)
 
 ## Architecture (L0–L4)
 
@@ -12,18 +13,19 @@ Core crates live under `crates/` with strict downward-only dependencies enforced
 
 | Layer | Crates | Responsibility |
 | --- | --- | --- |
-| **L0** | `forma-kernel` | Zero-dependency `no_std` microkernel: reactive DAG, retained node tree, dirty flags, environment keys, command registry, and error contracts (`FormaError`). |
+| **L0** | `forma-kernel` | Zero-dependency `no_std` microkernel: reactive DAG, retained node tree, dirty flags, environment keys, command IDs/chords, accesskit semantics tree, event bus, and error contracts (`FormaError`). L0 purification moves `HitlLedger`/`CommandRegistry`/`accesskit_wire` to `forma-runtime`, `MotionPhysicsTable`/`FocusKind`/`BoxShadowSpec` to `forma-design`, and `AgentTool*` to `forma-ax`. |
 | **L1** | `forma-layout`, `forma-text`, `forma-render` | Independent engines depending only on `forma-kernel`: Taffy-based layout, text shaping/layout, and `vello_cpu` headless rendering (plus optional `gpu` feature via `wgpu`/`vello`). |
-| **L2** | `forma-design` | Semantic primitive catalog, DTCG tokens, `DlpRegistry`, headless behavior state machines, and form schemas (depends only on `forma-kernel`). |
-| **L3** | `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts` | Frame-loop orchestrator, unified cross-platform shell backends (`rlib`), `Forma-Rust` isomorphic DSL, and `Forma-TS` QuickJS-NG host runtime. |
-| **L4** | `forma-ax`, `forma-cli` | Embedded MCP/AX tool surface and developer CLI (`arch-lint`, `codegen-ir`, diagnostics, scaffolding). |
+| **L2** | `forma-design` | Semantic primitive catalog, DTCG tokens, pure composable `Theme` + `ControlSkinSpec` (replacing `DlpRegistry`; all 4 legacy traits removed), motion/focus/shadow specs, headless behavior state machines, and form schemas (depends only on `forma-kernel`). |
+| **L3** | `forma-runtime`, `forma-platform`, `forma-rust-dsl`, `forma-runtime-ts` | Frame-loop orchestrator (with `HitlLedger`, `CommandRegistry`, `accesskit_wire`), unified cross-platform shell backends (`rlib`), `Forma-Rust` isomorphic DSL, and `Forma-TS` QuickJS-NG host runtime. |
+| **L4** | `forma-ax`, `forma-cli` | Embedded MCP/AX tool surface (single MCP JSON-RPC 2.0 protocol; phantom `AttachProtocol` v1 removed; `AgentTool*` hosted here) and developer CLI (`arch-lint`, `codegen-ir`, diagnostics, scaffolding). |
 
 Supporting directories outside `crates/`:
 
 - `bindings/`: UniFFI bindings (`forma-uniffi`) for multi-language hosts.
+- `packages/`: Extracted optional packages (`forma-syntax`, `forma-render-embedded`, `forma-ts`).
 - `examples/`: Demo and verification apps (`forma-workbench`, `forma-shell-web-demo`, `forma-embedded-demo`, `forma-acceptance-app`, `android-e2e`, `forma-demo-ts`, `forma-window-demo`).
 - `tests/`: E2E and dual-frontend parity suites (`tests/e2e`, `tests/parity`).
-- `recipes/`: Reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `crud-table`, `dashboard-kpi`, `master-detail`, `settings-shell`).
+- `recipes/`: 8 reusable UI recipe definitions (`ai-chat-stream`, `auth-form`, `charts`, `crud-table`, `dashboard-kpi`, `markdown`, `master-detail`, `settings-shell`).
 
 See [docs/sdd/README.md](docs/sdd/README.md) and [AGENTS.md](AGENTS.md) for specifications and repository invariants.
 

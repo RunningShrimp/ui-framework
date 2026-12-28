@@ -2,8 +2,7 @@
 //! `TransportControls`, `VolumeControl`, `VideoTile`, `ParticipantGrid`,
 //! `CallControlBar`, `SubtitleOverlay`.
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
+use forma_design::{Theme, tokens_to_resolved};
 use forma_kernel::{ColorRole, Role, Stroke};
 use forma_rust_dsl::prelude::{
     Avatar, Badge, BadgeTone, Direction, Element, ProgressBar, Text, View,
@@ -43,7 +42,7 @@ impl TransportControls {
     /// Render the transport button bar.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let pill = |text: &str, name: &str, act: String, accent: bool| {
             Element::new(Role::Button, name)
                 .height(32.0)
@@ -138,7 +137,7 @@ impl VolumeControl {
     /// Render the mute toggle and volume progress bar.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let shown = if self.muted { 0.0 } else { self.volume };
         Element::row(8.0)
             .align(Align::Center)
@@ -224,7 +223,7 @@ impl VideoTile {
     /// Render the tile element.
     #[must_use]
     pub fn to_element(&self, width: f32) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let resolved = tokens_to_resolved(&tokens);
         let border_color = if self.speaking {
             resolved.get(ColorRole::Accent)
@@ -348,7 +347,7 @@ impl CallControlBar {
     /// Render the control bar with EI-07 destructive protection on Hangup.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let pill = |label: &str, name: &str, act: String, role: ColorRole, fg: ColorRole| {
             Element::new(Role::Button, name)
                 .height(34.0)
@@ -469,7 +468,7 @@ impl SubtitleOverlay {
     /// Render the subtitle bar as a `Role::Status` container.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let resolved = tokens_to_resolved(&DefaultPack.tokens());
+        let resolved = tokens_to_resolved(&Theme::default().tokens);
         Element::new(
             Role::Status,
             format!("Subtitle {}: {}", self.speaker, self.caption),

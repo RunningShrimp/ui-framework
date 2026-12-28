@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use forma_design::{FocusKind, FocusRingSpec};
 use forma_kernel::{
-    ColorRole, FocusKind, FocusRingSpec, FormaError, FramePhase, FrameStats, NodeId, NodeTable,
-    Paint, Path, PathCommand, PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem,
-    Stroke,
+    ColorRole, FormaError, FramePhase, FrameStats, NodeId, NodeTable, Paint, Path, PathCommand,
+    PixelBuffer, RecordedSceneFrame, Rect, SCRIM_ALPHA, SceneItem, Stroke,
 };
 
 use super::{FrameEngine, MAX_DAMAGE_RECTS, MemoryWatermark, TableCounts};

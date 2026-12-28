@@ -16,14 +16,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AccessKitTreeUpdate, CommandContext, CommandId, CommandRegistry, EventType, FormaError,
-    HitlLedger, InputSource, Key, NodeId, OsShellBridge, PayloadValue, ReactiveContext,
-    ReactiveGraph, Rect, VirtualClock, WindowChromeSpec,
+    AccessKitTreeUpdate, CommandId, EventType, FormaError, InputSource, Key, NodeId, OsShellBridge,
+    ReactiveContext, ReactiveGraph, Rect, VirtualClock, WindowChromeSpec,
 };
 use forma_layout::{Point, Size};
 
+use crate::command::{CommandContext, CommandRegistry, PayloadValue};
 use crate::compute::ComputePool;
 use crate::engine::{EngineInput, FrameEngine};
+use crate::hitl::HitlLedger;
 use crate::platform::{ImeEvent, Modifiers, PlatformEvent, PointerKind, WindowEvent};
 use crate::present::{PresentFrame, PresentTarget};
 use crate::reactor::{Reactor, ReactorConfig, ReactorTickStats, ReactorWaiter, VirtualWaiter};
@@ -576,14 +577,15 @@ mod tests {
     use std::rc::Rc;
 
     use forma_kernel::{
-        BackendKind, CommandHandler, CommandOutcome, CommandSpec, EventPhase, FrameStats,
-        HitlApprovalProof, InsertPos, LuminanceStats, PixelBuffer, RecordedSceneFrame,
-        RenderBackend, RenderCapabilities, RiskTier, Role,
+        BackendKind, EventPhase, FrameStats, InsertPos, LuminanceStats, PixelBuffer,
+        RecordedSceneFrame, RenderBackend, RenderCapabilities, RiskTier, Role,
     };
 
     use super::*;
+    use crate::command::{CommandHandler, CommandOutcome, CommandSpec};
     use crate::engine::{OverlayEntry, OverlayKind};
     use crate::headless::HeadlessShell;
+    use crate::hitl::HitlApprovalProof;
     use crate::present::{MemoryTarget, PresentOutcome};
 
     struct CountingHandler(Rc<Cell<u32>>);

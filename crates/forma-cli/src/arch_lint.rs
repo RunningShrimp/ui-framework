@@ -30,7 +30,7 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "forma-platform",
-        "forma-kernel forma-layout forma-render forma-runtime js-sys objc2 objc2-app-kit objc2-core-foundation objc2-foundation objc2-quartz-core wasm-bindgen web-sys windows-sys",
+        "forma-kernel forma-render forma-runtime js-sys objc2 objc2-app-kit objc2-core-foundation objc2-foundation objc2-quartz-core wasm-bindgen web-sys windows-sys",
         "",
     ),
     (
@@ -45,12 +45,12 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "forma-ax",
-        "forma-design forma-kernel forma-layout forma-render forma-runtime forma-text serde_json",
-        "",
+        "base64 forma-design forma-kernel forma-render forma-runtime serde_json",
+        "forma-layout",
     ),
     (
         "forma-cli",
-        "forma-ax forma-design forma-kernel forma-layout forma-render forma-runtime forma-rust-dsl serde serde_json",
+        "base64 clap forma-ax forma-design forma-kernel forma-render forma-runtime forma-rust-dsl serde serde_json",
         "",
     ),
 ];

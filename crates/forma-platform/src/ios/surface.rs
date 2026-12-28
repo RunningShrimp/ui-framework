@@ -3,10 +3,9 @@
 use std::time::Duration;
 
 use forma_kernel::FormaError;
-use forma_layout::Size;
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, Surface,
     WindowId, WindowSpec,
 };
 

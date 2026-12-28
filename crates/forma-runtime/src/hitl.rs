@@ -1,22 +1,20 @@
-//! HITL 审批盾内核侧:一次性审批证明的签发与核销台账(core-engine §6.3)。
+//! HITL 审批盾运行时侧:一次性审批证明的签发与核销台账(core-engine §6.3)。
 //!
-//! 出处:core-engine §6.3 条 3(`RiskTier::Destructive` 调用时内核挂起执行,
-//! 绘制受保护审批盾;**审批盾确认按钮在内核层屏蔽一切 Agent/MCP 合成点击,
+//! 出处:core-engine §6.3 条 3(`RiskTier::Destructive` 调用时挂起执行,
+//! 绘制受保护审批盾;**审批盾确认按钮屏蔽一切 Agent/MCP 合成点击,
 //! 仅接受人类真实硬件键鼠/触控确认后签发一次性 `HitlApprovalProof`**)、
-//! §5.2(`require_hitl_approval` 闸,extension.rs 已落)。本模块补齐证明的
-//! 生命周期台账:签发(仅人类源)→ 串绑工具 → **一次性核销**(重放即失效)。
+//! §5.2(`require_hitl_approval` 闸)。本模块维护证明的生命周期台账:
+//! 签发(仅人类源)→ 串绑工具 → **一次性核销**(重放即失效)。
 //!
-//! 与 [`crate::events`] 审批盾的分工:events 盾在事件派发层拦截合成点击;
+//! 与 `forma_kernel::events` 审批盾的分工:内核 events 盾在事件派发层拦截合成点击;
 //! 本模块在工具调用层核销证明。两层共同保证「合成路径拿不到有效批准」。
 //!
 //! 护栏常量 [`MAX_PENDING_APPROVALS`]:待决审批队列上界,防人类不响应时
 //! 请求无限堆积(超限拒绝新请求,不静默淘汰旧请求)。
 
-use crate::error::FormaError;
-use crate::events::InputSource;
-use crate::extension::HitlApprovalProof;
-use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use std::collections::BTreeMap;
+
+use forma_kernel::{FormaError, InputSource};
 
 /// 待决审批请求队列上界(实现护栏:人类长期不响应时熔断新请求)。
 pub const MAX_PENDING_APPROVALS: usize = 64;
@@ -24,6 +22,36 @@ pub const MAX_PENDING_APPROVALS: usize = 64;
 /// 审批请求句柄(Copy 代际无关:请求 id 单调递增不复用)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ApprovalRequestId(pub u64);
+
+/// HITL 一次性审批证明(规范 §6.3:仅人类真实键鼠/触控确认后经 [`HitlLedger`] 签发)。
+///
+/// 字段私有:外部 crate 无法伪造字面量构造(SPEC-02-R3.3)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HitlApprovalProof {
+    /// 证明序号(签发方保证一次性消费)。
+    serial: u64,
+    /// 被批准的工具名(串绑工具,不可转用)。
+    tool: String,
+}
+
+impl HitlApprovalProof {
+    /// 构造证明(仅限 `hitl::HitlLedger` 签发路径)。
+    pub(crate) fn new(serial: u64, tool: String) -> Self {
+        Self { serial, tool }
+    }
+
+    /// 证明序号(只读)。
+    #[must_use]
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// 被批准的工具名(只读)。
+    #[must_use]
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
+}
 
 /// HITL 核销台账:签发仅限人类源,证明串绑工具,核销一次性。
 ///
@@ -224,7 +252,7 @@ mod tests {
     fn pending_queue_cap_fuses_new_requests_without_eviction() {
         let mut ledger = HitlLedger::new();
         for i in 0..MAX_PENDING_APPROVALS {
-            assert!(ledger.request_approval(&alloc::format!("tool_{i}")).is_ok());
+            assert!(ledger.request_approval(&format!("tool_{i}")).is_ok());
         }
         let err = ledger.request_approval("overflow").unwrap_err();
         assert_eq!(

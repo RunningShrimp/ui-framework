@@ -6,13 +6,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use forma_ax::governance::payload_to_json;
 use forma_ax::{
     AgentActionDispatcher, AgentActionSpec, AuditJournal, AuditRecord, GovernanceGate, ToolOutcome,
 };
-use forma_kernel::{
-    ApprovalRequestId, CheckpointId, FormaError, HitlApprovalProof, InputSource, PayloadValue,
-    RiskTier,
-};
+use forma_kernel::{CheckpointId, FormaError, InputSource, RiskTier};
+use forma_runtime::{ApprovalRequestId, HitlApprovalProof, PayloadValue};
 use serde_json::Value;
 
 use crate::domain::{OrderSnapshot, OrderState, Store};
@@ -401,23 +400,6 @@ fn dispatch_tool(
     let saved =
         (RiskPolicy::tier_of(tool) == Some(RiskTier::ReversibleMutation)).then_some(snapshot);
     Ok((value, saved))
-}
-
-fn payload_to_json(payload: &PayloadValue) -> Value {
-    match payload {
-        PayloadValue::Null => Value::Null,
-        PayloadValue::Bool(flag) => Value::Bool(*flag),
-        PayloadValue::Num(number) => serde_json::json!(number),
-        PayloadValue::Str(text) => Value::String(text.clone()),
-        PayloadValue::List(items) => Value::Array(items.iter().map(payload_to_json).collect()),
-        PayloadValue::Map(entries) => {
-            let mut out = serde_json::Map::new();
-            for (key, value) in entries {
-                out.insert(key.clone(), payload_to_json(value));
-            }
-            Value::Object(out)
-        }
-    }
 }
 
 #[cfg(test)]

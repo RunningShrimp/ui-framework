@@ -3,22 +3,16 @@
 
 use forma_design::{
     APCA_BODY_MIN_LC, ColorScheme, ContrastMode, ControlKind, ControlSkinSpec, ControlVisualState,
-    DlpRegistry, PartId, PartStyle, Platform, PointerPrecision, Theme, TriggerIntent, apca_lc,
-    enforce_hit_target,
+    FocusKind, MaterialTier, PartId, PartStyle, Platform, PointerPrecision, SurfaceRole, Theme,
+    TriggerIntent, apca_lc, enforce_hit_target, load_dtcg_json, pack_spec,
 };
-use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, ColorRole, FocusKind, Rect, SceneItem, Size,
-};
+use forma_kernel::{ActionIntent, AdaptiveEnvironment, ColorRole, Rect, SceneItem, Size};
 
 #[test]
-fn dlp_registry_loads_external_dtcg_and_rejects_unknown() {
-    let mut registry = DlpRegistry::with_builtins();
-
-    // Unknown pack MUST return explicit Err (never silent DefaultPack fallback).
-    assert!(
-        registry.resolve("unknown-pack").is_err(),
-        "unknown pack must return Err"
-    );
+fn dtcg_spec_and_theme_resolve_and_reject_unknown_id() {
+    // Unknown pack MUST return None (never silent fallback).
+    assert!(pack_spec("unknown-pack").is_none());
+    assert!(Theme::by_id("unknown-pack", ColorScheme::Light, ContrastMode::Standard).is_none());
 
     // Load external W3C DTCG 2025.10 JSON at runtime.
     let dtcg = r##"{
@@ -48,15 +42,10 @@ fn dlp_registry_loads_external_dtcg_and_rejects_unknown() {
         }
     }"##;
 
-    let id = registry
-        .register_dtcg_json(dtcg)
-        .expect("valid DTCG JSON must register");
-    assert_eq!(id, "acme-brand");
+    let spec = load_dtcg_json(dtcg).expect("valid DTCG JSON must parse");
+    assert_eq!(spec.id, "acme-brand");
 
-    let pack = registry
-        .resolve("acme-brand")
-        .expect("registered pack resolves");
-    let light_tokens = pack.resolve_tokens(&AdaptiveEnvironment {
+    let light_tokens = spec.resolve_for_env(&AdaptiveEnvironment {
         color_scheme: ColorScheme::Light,
         ..AdaptiveEnvironment::default()
     });
@@ -71,7 +60,7 @@ fn dlp_registry_loads_external_dtcg_and_rejects_unknown() {
         [0xF5, 0xF3, 0xFF, 255]
     );
 
-    let dark_tokens = pack.resolve_tokens(&AdaptiveEnvironment {
+    let dark_tokens = spec.resolve_for_env(&AdaptiveEnvironment {
         color_scheme: ColorScheme::Dark,
         ..AdaptiveEnvironment::default()
     });
@@ -80,7 +69,6 @@ fn dlp_registry_loads_external_dtcg_and_rejects_unknown() {
         [0x0F, 0x0A, 0x1E, 255]
     );
 
-    let spec = forma_design::load_dtcg_json(dtcg).expect("DTCG spec parses");
     let theme = Theme::from_pack_spec(
         &spec,
         Platform::MacOS,
@@ -98,10 +86,24 @@ fn dlp_registry_loads_external_dtcg_and_rejects_unknown() {
         theme.anatomy.scroll_physics,
         forma_design::ScrollPhysics::RubberBand
     );
+    assert_eq!(
+        Theme::default().tokens,
+        pack_spec("default").expect("default spec").tokens()
+    );
+    assert_eq!(
+        theme.tokens_for_tier(MaterialTier::Full),
+        spec.resolve_tokens_for_tier(ColorScheme::Light, MaterialTier::Full)
+    );
+    assert!(
+        theme
+            .resolve_material(SurfaceRole::Elevated, MaterialTier::HighContrast)
+            .border
+            .is_some()
+    );
 
     // Invalid JSON and missing id are rejected cleanly.
-    assert!(registry.register_dtcg_json("{\"color\":{}}").is_err());
-    assert!(registry.register_dtcg_json("{invalid").is_err());
+    assert!(load_dtcg_json("{\"color\":{}}").is_err());
+    assert!(load_dtcg_json("{invalid").is_err());
 }
 
 #[test]

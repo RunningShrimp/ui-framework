@@ -5,13 +5,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use forma_design::BoxShadowSpec;
 use forma_design::FillBinding;
 use forma_design::dlp::ShadowLevel;
 use forma_design::primitives::MaterialTier;
 use forma_kernel::{
-    ActionIntent, AxRelation, AxStates, BoxShadowSpec, ColorRole, CommandId, EventPhase, EventType,
-    FormaError, InsertPos, ListenerId, NodeId, ResolvedMaterial, ResolvedTokenSet, RiskTier, Role,
-    SurfaceRole,
+    ActionIntent, AxRelation, AxStates, ColorRole, CommandId, EventPhase, EventType, FormaError,
+    InsertPos, ListenerId, NodeId, ResolvedMaterial, ResolvedTokenSet, RiskTier, Role, SurfaceRole,
 };
 use forma_runtime::ir_schema::NodeKind;
 use forma_runtime::modifier::CustomPaintSpec;
@@ -1931,7 +1931,7 @@ mod tests {
 
     use super::*;
     use crate::view::{AgentActionTool, Button, Input, ModifierExt, ScrollView, Text};
-    use forma_design::dlp::DefaultPack;
+    use forma_design::Theme;
     use forma_kernel::{COLOR_ROLE_COUNT, ColorRole, InputSource, Key, ReactiveGraph};
     use forma_layout::{
         AlignItems, Dimension, FlexDirection, JustifyContent, LengthPercentage, Overflow, Point,
@@ -2016,10 +2016,7 @@ mod tests {
         let root = engine.create_node();
         let mounted = mount(&mut engine, Some(root), &Button::new("运行").into()).unwrap();
         let before = engine.node_color(mounted.root).unwrap();
-        engine.set_resolved_tokens(forma_design::resolve_tokens(
-            &DefaultPack,
-            MaterialTier::HighContrast,
-        ));
+        engine.set_resolved_tokens(Theme::default().tokens_for_tier(MaterialTier::HighContrast));
         assert_ne!(engine.node_color(mounted.root), Some(before));
         assert_eq!(
             engine.color(mounted.root),

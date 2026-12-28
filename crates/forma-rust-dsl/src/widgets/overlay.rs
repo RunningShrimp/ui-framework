@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use forma_design::primitives::SurfaceRole;
-use forma_design::{IconId, TriggerIntent};
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
+use forma_design::{BoxShadowSpec, IconId, TriggerIntent};
+use forma_kernel::{AxStates, ColorRole, Role};
 use forma_runtime::OverlayKind;
 
 use crate::view::{Align, Button, Direction, Element, Justify, OverlaySpec, Text, View};

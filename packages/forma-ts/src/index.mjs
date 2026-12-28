@@ -1,4 +1,5 @@
 import "./generated_ir.js";
+import "./ir_codec.js";
 import FormaTS from "./forma.js";
 
 export const {

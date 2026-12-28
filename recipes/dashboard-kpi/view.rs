@@ -1,7 +1,6 @@
 //! View builders for the {{SLICE}} KPI & SCADA telemetry dashboard recipe.
 
-use forma_design::dlp::DefaultPack;
-use forma_design::tokens_to_resolved;
+use forma_design::{Theme, tokens_to_resolved};
 use forma_kernel::{ColorRole, Paint, Rect, Role, SceneItem, Stroke};
 use forma_rust_dsl::prelude::{
     Badge, BadgeTone, Card, CustomPaint, Direction, Element, StatusDot, Text, View,
@@ -141,7 +140,7 @@ impl AlarmBanner {
     /// Render the alarm banner as a `Role::Alert` container.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let resolved = tokens_to_resolved(&tokens);
         let accent_role = match self.severity {
             BadgeTone::Danger => ColorRole::Danger,
@@ -266,7 +265,7 @@ impl PipelineGraph {
     /// Render the pipeline graph as horizontal stage cards joined by vector arrows.
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let resolved = tokens_to_resolved(&tokens);
         let edge_rgba = resolved.get(ColorRole::TextMuted);
 

@@ -2,23 +2,22 @@
 //!
 //! Guarantees:
 //! - Unknown DLP IDs return explicit `Err(FormaError::InvalidOperation)` (no silent
-//!   `DefaultPack` fallback).
+//!   fallback to default theme).
 //! - Platform is preserved from the engine's existing environment (or updated explicitly
 //!   via `platform`), never silently pinned to macOS via `..EnvironmentInput::default()`.
 
 use std::collections::BTreeMap;
 
-use forma_design::dlp;
 use forma_design::environment::{
     ActiveInputMode, EnvironmentInput, GpuTier, resolve as resolve_environment,
 };
 use forma_design::platform::Platform;
-use forma_design::{material_tier, resolve_material};
+use forma_design::{Theme, material_tier};
 use forma_kernel::{
-    AdaptiveEnvironment, ColorScheme, ContrastMode, FormaError, NodeId, PayloadValue,
-    PointerPrecision, SurfaceRole,
+    AdaptiveEnvironment, ColorScheme, ContrastMode, FormaError, NodeId, PointerPrecision,
+    SurfaceRole,
 };
-use forma_layout::Size;
+use forma_runtime::{PayloadValue, Size};
 
 use crate::AxContext;
 use crate::use_cases::{as_map, denied, untrusted};
@@ -218,18 +217,27 @@ fn resolve_host_platform(raw: &str) -> Result<Platform, FormaError> {
     }
 }
 
-fn resolve_pack(
+fn resolve_theme(
     dlp_id: &str,
     fallback_id: &str,
-) -> Result<&'static dyn forma_design::dlp::DesignLanguagePack, FormaError> {
+    env: &AdaptiveEnvironment,
+    platform: Platform,
+) -> Result<Theme, FormaError> {
     let target = if dlp_id.is_empty() {
         fallback_id
     } else {
         dlp_id
     };
-    dlp::pack(target).ok_or_else(|| FormaError::InvalidOperation {
-        reason: format!("unknown DLP pack `{target}`"),
-    })
+    if Theme::by_id(target, env.color_scheme, env.contrast_mode).is_none() {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("unknown DLP pack `{target}`"),
+        });
+    }
+    let mut effective = env.clone();
+    if effective.dlp.is_empty() {
+        effective.dlp = target.to_string();
+    }
+    Ok(Theme::for_environment(platform, &effective))
 }
 
 /// `forma/set_adaptive_env`: validate atomically, resolve via `forma-design`, and apply.
@@ -317,7 +325,7 @@ pub(crate) fn set_adaptive_env(
     let platform = resolve_host_platform(&next.platform)?;
     let target_width = window.map_or_else(|| ctx.engine.viewport().width, |s| s.width);
     let resolution = resolve_environment(&environment_input(&next, target_width, platform));
-    let pack = resolve_pack(next.dlp.as_str(), resolution.dlp_id)?;
+    let theme = resolve_theme(next.dlp.as_str(), resolution.dlp_id, &next, platform)?;
 
     // All validation passed; mutate engine state only now.
     if let Some(window) = window {
@@ -334,10 +342,10 @@ pub(crate) fn set_adaptive_env(
             SurfaceRole::Transient => forma_design::SurfaceRole::Transient,
             SurfaceRole::Scrim => forma_design::SurfaceRole::Scrim,
         };
-        let material = resolve_material(pack, design_role, tier);
+        let material = theme.resolve_material(design_role, tier);
         ctx.engine.bind_surface_material(node, Some(material));
     }
-    let tokens = pack.resolve_tokens(&next);
+    let tokens = theme.tokens_for_tier(tier);
     let tokens_changed = ctx.engine.resolved_tokens() != Some(tokens);
     ctx.engine.set_resolved_tokens(tokens);
     let report = ctx.engine.tick(ctx.graph, ctx.root)?;
@@ -453,9 +461,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use crate::{AgentActionDispatcher, AgentActionSpec};
-    use forma_design::tokens_to_resolved;
-    use forma_kernel::{HitlLedger, ReactiveGraph, Role};
-    use forma_runtime::FrameEngine;
+    use forma_kernel::{ReactiveGraph, Role};
+    use forma_runtime::{FrameEngine, HitlLedger};
 
     struct NullActions;
     impl AgentActionDispatcher for NullActions {
@@ -523,7 +530,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             engine.resolved_tokens(),
-            Some(tokens_to_resolved(&forma_design::dlp::CjkPack.tokens()))
+            Some(
+                Theme::by_id("cjk", ColorScheme::Light, ContrastMode::Standard)
+                    .unwrap()
+                    .resolved_tokens()
+            )
         );
     }
 

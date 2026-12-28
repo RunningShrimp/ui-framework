@@ -2,8 +2,8 @@
 //! `ListTile`、`Carousel`、`FloatingActionButton`、`SwipeActionRow`、`PullToRefresh`、
 //! `NavigationHeader`、`BottomNavItem`、`BottomNavigationBar`。
 
-use forma_design::{IconId, SafeAreaInsets};
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role};
+use forma_design::{BoxShadowSpec, IconId, SafeAreaInsets};
+use forma_kernel::{AxStates, ColorRole, Role};
 
 use crate::view::{Align, Direction, EdgeInsets, Element, Justify, Text, View};
 use crate::widgets::display::{Badge, BadgeTone};

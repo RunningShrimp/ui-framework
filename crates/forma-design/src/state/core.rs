@@ -201,7 +201,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::dlp::DefaultPack;
+    use crate::dlp::pack_spec;
 
     #[test]
     fn slider_quantizes_to_step_and_clamps() {
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn selection_label_prefers_disabled_color() {
-        let tokens = DefaultPack.tokens();
+        let tokens = pack_spec("default").expect("default spec").tokens();
         assert_eq!(SELECTION_MARKER_PX, 16.0);
         assert_eq!(selection_label_rgba(&tokens, false), tokens.colors.text);
         assert_eq!(

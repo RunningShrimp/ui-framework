@@ -11,11 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
-use forma_layout::Size;
-use forma_runtime::accesskit_decode::{decode_tree_update, merge_ax_update};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Surface,
+    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, Surface,
     WindowId, WindowSpec,
 };
 use objc2::AnyThread;
@@ -27,6 +25,7 @@ use objc2_app_kit::{
 };
 use objc2_quartz_core::CAMetalLayer;
 
+use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 use crate::macos::ffi;
 
 /// 一个 Cocoa 窗口的内部状态(测试与诊断可读;字段修改仍走安全方法)。
@@ -773,11 +772,11 @@ fn appkit_rect(region: Rect, window_height: f32) -> objc2_foundation::NSRect {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use crate::macos::ffi;
-    use forma_kernel::{AccessibilityTree, NodeId, Role};
-    use forma_runtime::accesskit_decode::{
+    use crate::common::accesskit_decode::{
         DecodedNode, DecodedTreeUpdate, decode_tree_update, merge_ax_update,
     };
+    use crate::macos::ffi;
+    use forma_kernel::{AccessibilityTree, NodeId, Role};
     use objc2::MainThreadMarker;
 
     fn node(index: u32) -> NodeId {
@@ -875,7 +874,7 @@ mod tests {
         let mut tree = AccessibilityTree::default();
         tree.register(node(1), Role::Button, "保存").unwrap();
         let update = tree.take_tree_update().unwrap();
-        assert!(decode_tree_update(&update.encode(&tree)).is_some());
+        assert!(decode_tree_update(&forma_runtime::encode_tree_update(&update, &tree)).is_some());
     }
 
     #[test]

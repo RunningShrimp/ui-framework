@@ -1,10 +1,173 @@
-//! 统一弹簧物理动效求解辅助(platform-dlp §3.3 第三支柱 / §5 EI-05)。
+//! 统一弹簧物理动效数据模型与无 `std` 解析求解辅助(platform-dlp §3.3 第三支柱 / §5 EI-05)。
 //!
 //! 规范数据模型([`SpringSpec`]、[`Springs`]、[`MotionPhysicsTable`])
-//! 已上收至 `forma-kernel`;本模块重导出并按 orphan rule 提供无 `std`
-//! 依赖的解析求解自由函数。
+//! 归属 L2 设计层(`forma-design`)并在此定义;同时提供解析阶跃响应求解函数。
 
-pub use forma_kernel::{MotionPhysicsTable, SpringSpec, Springs};
+use alloc::string::String;
+
+use forma_kernel::FormaError;
+
+/// 弹簧参数(质量 m = 1;platform-dlp §3.3 第三支柱 / §5 EI-05)。
+///
+/// 参数以千分比整数存储(`damping_milli`,如 0.84 → 840),保证 `Tokens`
+/// 仍是 `Eq + Hash` 且 DLP 预设可为 `const`;求解时再转 f32。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpringSpec {
+    /// 阻尼比 ζ 的千分比(840 = 0.84;ζ<1 允许过冲,=1 临界,>1 过阻尼)。
+    pub damping_milli: u16,
+    /// 刚度 k(ω₀ = √k)。
+    pub stiffness: u16,
+}
+
+impl SpringSpec {
+    /// 常量构造(千分比),供 DLP 预设使用。
+    #[must_use]
+    pub const fn from_milli(damping_milli: u16, stiffness: u16) -> Self {
+        Self {
+            damping_milli,
+            stiffness,
+        }
+    }
+
+    /// 阻尼比 ζ。
+    #[must_use]
+    pub fn damping_ratio(&self) -> f32 {
+        f32::from(self.damping_milli) / 1000.0
+    }
+
+    /// 是否为临界/过阻尼(Effects 弹簧要求 ζ ≥ 1.0)。
+    #[must_use]
+    pub const fn is_critically_damped(&self) -> bool {
+        self.damping_milli >= 1000
+    }
+}
+
+/// 一组三档弹簧(fast/default/slow;platform-dlp §3.3)。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Springs {
+    /// 快速档(交互反馈)。
+    pub fast: SpringSpec,
+    /// 默认档(页面/组件过渡)。
+    pub default: SpringSpec,
+    /// 慢速档(强调/大面积形变)。
+    pub slow: SpringSpec,
+}
+
+/// 统一物理弹簧契约(platform-dlp §3.3 / §5 EI-05):空间与效果各三档。
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MotionPhysicsTable {
+    /// 空间弹簧(位置/尺寸/缩放/旋转/圆角,允许过冲)。
+    pub spatial: Springs,
+    /// 效果弹簧(颜色/透明度/阴影,强制 ζ≥1.0)。
+    pub effects: Springs,
+}
+
+impl Default for MotionPhysicsTable {
+    fn default() -> Self {
+        Self::web()
+    }
+}
+
+impl MotionPhysicsTable {
+    /// Apple Liquid Glass 预设(空间轻过冲,效果临界阻尼)。
+    #[must_use]
+    pub const fn liquid_glass() -> Self {
+        Self {
+            spatial: Springs {
+                fast: SpringSpec::from_milli(840, 520),
+                default: SpringSpec::from_milli(860, 380),
+                slow: SpringSpec::from_milli(900, 260),
+            },
+            effects: Springs {
+                fast: SpringSpec::from_milli(1000, 600),
+                default: SpringSpec::from_milli(1000, 420),
+                slow: SpringSpec::from_milli(1000, 300),
+            },
+        }
+    }
+
+    /// Android M3 Expressive 预设(空间允许明显过冲 ζ=0.6)。
+    #[must_use]
+    pub const fn material3_expressive() -> Self {
+        Self {
+            spatial: Springs {
+                fast: SpringSpec::from_milli(600, 800),
+                default: SpringSpec::from_milli(700, 450),
+                slow: SpringSpec::from_milli(800, 220),
+            },
+            effects: Springs {
+                fast: SpringSpec::from_milli(1000, 700),
+                default: SpringSpec::from_milli(1000, 480),
+                slow: SpringSpec::from_milli(1000, 320),
+            },
+        }
+    }
+
+    /// Windows Fluent 预设(克制动效,少过冲)。
+    #[must_use]
+    pub const fn fluent() -> Self {
+        Self {
+            spatial: Springs {
+                fast: SpringSpec::from_milli(900, 500),
+                default: SpringSpec::from_milli(940, 360),
+                slow: SpringSpec::from_milli(1000, 240),
+            },
+            effects: Springs {
+                fast: SpringSpec::from_milli(1000, 550),
+                default: SpringSpec::from_milli(1000, 400),
+                slow: SpringSpec::from_milli(1000, 280),
+            },
+        }
+    }
+
+    /// GNOME / Web 预设(轻量流畅,近临界)。
+    #[must_use]
+    pub const fn web() -> Self {
+        Self {
+            spatial: Springs {
+                fast: SpringSpec::from_milli(950, 550),
+                default: SpringSpec::from_milli(980, 380),
+                slow: SpringSpec::from_milli(1000, 250),
+            },
+            effects: Springs {
+                fast: SpringSpec::from_milli(1000, 600),
+                default: SpringSpec::from_milli(1000, 420),
+                slow: SpringSpec::from_milli(1000, 300),
+            },
+        }
+    }
+
+    /// 校验 EI-05 约束:Effects 三档必须 ζ≥1.0(禁止颜色/透明度过冲闪烁)。
+    pub fn validate(&self) -> Result<(), FormaError> {
+        for spec in [self.effects.fast, self.effects.default, self.effects.slow] {
+            if !spec.is_critically_damped() {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "Effects spring must be critically damped (damping_ratio >= 1.0)",
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 按 `Reduced Motion` 降级并选择弹簧(§5 EI-05):
+    /// 空间位移归零(返回 `None` 表示瞬时完成);效果降级为 fast 档。
+    #[must_use]
+    pub fn effective(&self, spatial: bool, reduced_motion: bool) -> Option<SpringSpec> {
+        if spatial {
+            if reduced_motion {
+                None
+            } else {
+                Some(self.spatial.default)
+            }
+        } else if reduced_motion {
+            Some(self.effects.fast)
+        } else {
+            Some(self.effects.default)
+        }
+    }
+}
 
 /// 由 ζ、k 构造 [`SpringSpec`](便于阅读与测试)。
 #[must_use]
@@ -137,6 +300,30 @@ mod tests {
         assert_eq!(table.effective(true, false), Some(table.spatial.default));
         assert_eq!(table.effective(false, true), Some(table.effects.fast));
         assert_eq!(table.effective(false, false), Some(table.effects.default));
+    }
+
+    #[test]
+    fn motion_physics_presets_validate_and_reject_subcritical_effects() {
+        for table in [
+            MotionPhysicsTable::liquid_glass(),
+            MotionPhysicsTable::material3_expressive(),
+            MotionPhysicsTable::fluent(),
+            MotionPhysicsTable::web(),
+        ] {
+            assert!(table.validate().is_ok());
+            assert_eq!(table.effective(true, true), None);
+            assert_eq!(table.effective(true, false), Some(table.spatial.default));
+            assert_eq!(table.effective(false, true), Some(table.effects.fast));
+            assert_eq!(table.effective(false, false), Some(table.effects.default));
+        }
+        assert_eq!(MotionPhysicsTable::default(), MotionPhysicsTable::web());
+
+        let mut bad = MotionPhysicsTable::liquid_glass();
+        bad.effects.default = SpringSpec::from_milli(950, 400);
+        assert!(matches!(
+            bad.validate(),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 
     #[test]

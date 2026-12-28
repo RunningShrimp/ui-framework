@@ -1,7 +1,7 @@
 //! Tier 3 Mobile / Social domain recipe kit (`ADR-021` / Scenario 4):
 //! `SocialFeedCard`.
 
-use forma_design::dlp::DefaultPack;
+use forma_design::Theme;
 use forma_kernel::{ColorRole, Role, Stroke};
 use forma_rust_dsl::prelude::{Avatar, Badge, BadgeTone, Direction, Element, Text, View};
 use forma_rust_dsl::{Align, Justify};
@@ -76,7 +76,7 @@ impl SocialFeedCard {
     /// Render the card as a declarative [`Element`].
     #[must_use]
     pub fn to_element(&self) -> Element {
-        let tokens = DefaultPack.tokens();
+        let tokens = Theme::default().tokens;
         let header = Element::row(10.0)
             .align(Align::Center)
             .justify(Justify::SpaceBetween)

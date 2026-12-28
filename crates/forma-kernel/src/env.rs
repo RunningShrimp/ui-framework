@@ -5,12 +5,10 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::String;
 use core::any::{Any, TypeId};
 use core::marker::PhantomData;
 
 use crate::error::FormaError;
-use crate::extension::{COLOR_ROLE_COUNT, ResolvedTokenSet};
 use crate::reactive::{Memo, Owner, ReactiveContext, Signal};
 
 /// 环境键标识:按 `(TypeId, &'static str)` 值比较,跨独立字符串字面量保持一致。
@@ -242,31 +240,9 @@ impl EnvironmentScope {
     }
 }
 
-fn default_resolved_tokens() -> ResolvedTokenSet {
-    ResolvedTokenSet::from_colors([[0, 0, 0, 255]; COLOR_ROLE_COUNT])
-}
-
-fn default_disabled() -> bool {
-    false
-}
-
-fn default_locale() -> String {
-    String::from("en-US")
-}
-
 fn default_density() -> Density {
     Density::Comfortable
 }
-
-/// 内置环境键:已解析的语义设计令牌集。
-pub static ENV_RESOLVED_TOKENS: EnvKey<ResolvedTokenSet> =
-    EnvKey::new("forma.env.resolved_tokens", default_resolved_tokens);
-
-/// 内置环境键:禁用态传播标志。
-pub static ENV_DISABLED: EnvKey<bool> = EnvKey::new("forma.env.disabled", default_disabled);
-
-/// 内置环境键:当前区域设置(BCP 47,默认 `"en-US"`)。
-pub static ENV_LOCALE: EnvKey<String> = EnvKey::new("forma.env.locale", default_locale);
 
 /// 内置环境键:界面密度语义(默认 [`Density::Comfortable`])。
 pub static ENV_DENSITY: EnvKey<Density> = EnvKey::new("forma.env.density", default_density);
@@ -275,8 +251,18 @@ pub static ENV_DENSITY: EnvKey<Density> = EnvKey::new("forma.env.density", defau
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use alloc::string::String;
+
     use super::*;
+    use crate::extension::{COLOR_ROLE_COUNT, ResolvedTokenSet};
     use crate::reactive::ReactiveGraph;
+
+    static TEST_DISABLED: EnvKey<bool> = EnvKey::new("test.env.disabled", || false);
+    static TEST_LOCALE: EnvKey<String> = EnvKey::new("test.env.locale", || String::from("en-US"));
+    static TEST_RESOLVED_TOKENS: EnvKey<ResolvedTokenSet> =
+        EnvKey::new("test.env.resolved_tokens", || {
+            ResolvedTokenSet::from_colors([[0, 0, 0, 255]; COLOR_ROLE_COUNT])
+        });
 
     #[test]
     fn env_scope_propagates_reactively_and_middle_dispose_returns_disposed() {
@@ -288,7 +274,7 @@ mod tests {
             .env()
             .provide(&ENV_DENSITY, Density::Comfortable)
             .unwrap();
-        let _mid_disabled = mid.env().provide(&ENV_DISABLED, true).unwrap();
+        let _mid_disabled = mid.env().provide(&TEST_DISABLED, true).unwrap();
         let observed = root
             .memo({
                 let leaf_env = leaf.env();
@@ -296,12 +282,12 @@ mod tests {
             })
             .unwrap();
         assert_eq!(observed.get(&g.context()).unwrap(), Density::Comfortable);
-        assert!(leaf.env().get(&g.context(), &ENV_DISABLED).unwrap());
+        assert!(leaf.env().get(&g.context(), &TEST_DISABLED).unwrap());
         density.set(Density::Compact).unwrap();
         assert_eq!(observed.get(&g.context()).unwrap(), Density::Compact);
         mid.dispose().unwrap();
         assert_eq!(
-            mid.env().get(&g.context(), &ENV_DISABLED),
+            mid.env().get(&g.context(), &TEST_DISABLED),
             Err(FormaError::Disposed)
         );
         assert_eq!(
@@ -330,16 +316,16 @@ mod tests {
         let env = g.owner().env();
         let base = env.provide(&ENV_DENSITY, Density::Compact).unwrap();
         let disabled_memo = env
-            .provide_derived(&ENV_DISABLED, {
+            .provide_derived(&TEST_DISABLED, {
                 let env = env.clone();
                 move |ctx| Ok(env.get(ctx, &ENV_DENSITY)? == Density::Compact)
             })
             .unwrap();
         assert!(disabled_memo.get(&g.context()).unwrap());
         assert!(env.lookup_signal(&ENV_DENSITY).is_some());
-        assert!(env.lookup_signal(&ENV_DISABLED).is_none());
+        assert!(env.lookup_signal(&TEST_DISABLED).is_none());
         base.set(Density::Spacious).unwrap();
-        assert!(!env.get(&g.context(), &ENV_DISABLED).unwrap());
+        assert!(!env.get(&g.context(), &TEST_DISABLED).unwrap());
     }
 
     #[test]
@@ -348,35 +334,35 @@ mod tests {
         let root_env = g.owner().env();
         let child_env = root_env.child().unwrap();
 
-        assert_eq!(root_env.get(&g.context(), &ENV_LOCALE).unwrap(), "en-US");
-        assert!(!root_env.get(&g.context(), &ENV_DISABLED).unwrap());
+        assert_eq!(root_env.get(&g.context(), &TEST_LOCALE).unwrap(), "en-US");
+        assert!(!root_env.get(&g.context(), &TEST_DISABLED).unwrap());
         assert_eq!(
             root_env.get(&g.context(), &ENV_DENSITY).unwrap(),
             Density::Comfortable
         );
         assert_eq!(
-            root_env.get(&g.context(), &ENV_RESOLVED_TOKENS).unwrap(),
+            root_env.get(&g.context(), &TEST_RESOLVED_TOKENS).unwrap(),
             ResolvedTokenSet::from_colors([[0, 0, 0, 255]; COLOR_ROLE_COUNT])
         );
 
-        let root_sig = root_env.provide(&ENV_DISABLED, false).unwrap();
+        let root_sig = root_env.provide(&TEST_DISABLED, false).unwrap();
         assert!(matches!(
-            root_env.provide(&ENV_DISABLED, true),
+            root_env.provide(&TEST_DISABLED, true),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            root_env.provide_derived(&ENV_DISABLED, |_| Ok(true)),
+            root_env.provide_derived(&TEST_DISABLED, |_| Ok(true)),
             Err(FormaError::InvalidOperation { .. })
         ));
 
         child_env
-            .provide_derived(&ENV_DISABLED, |_| Ok(true))
+            .provide_derived(&TEST_DISABLED, |_| Ok(true))
             .unwrap();
-        assert!(!root_env.get(&g.context(), &ENV_DISABLED).unwrap());
-        assert!(child_env.get(&g.context(), &ENV_DISABLED).unwrap());
-        assert!(root_env.lookup_signal(&ENV_DISABLED).is_some());
-        assert!(child_env.lookup_signal(&ENV_DISABLED).is_none());
+        assert!(!root_env.get(&g.context(), &TEST_DISABLED).unwrap());
+        assert!(child_env.get(&g.context(), &TEST_DISABLED).unwrap());
+        assert!(root_env.lookup_signal(&TEST_DISABLED).is_some());
+        assert!(child_env.lookup_signal(&TEST_DISABLED).is_none());
         root_sig.set(true).unwrap();
-        assert!(root_env.get(&g.context(), &ENV_DISABLED).unwrap());
+        assert!(root_env.get(&g.context(), &TEST_DISABLED).unwrap());
     }
 }

@@ -7,12 +7,14 @@
 
 #![forbid(unsafe_code)]
 
-pub mod accesskit_decode;
+pub mod accesskit_wire;
 mod bridge;
+pub mod command;
 pub mod compute;
 mod engine;
 mod geometry;
 pub mod headless;
+pub mod hitl;
 pub mod host;
 mod input;
 pub mod ir;
@@ -32,8 +34,11 @@ pub mod telemetry;
 mod text_edit;
 mod visual;
 
-pub use accesskit_decode::{DecodedNode, DecodedTreeUpdate, decode_tree_update, merge_ax_update};
+pub use accesskit_wire::encode_tree_update;
 pub use bridge::TextBridgeAdapter;
+pub use command::{
+    CommandContext, CommandHandler, CommandOutcome, CommandRegistry, CommandSpec, PayloadValue,
+};
 pub use compute::{
     CancellationToken, CommitReport, ComputeBridge, ComputeEvent, ComputePool, JobHandle, JobId,
     TaskPriority,
@@ -42,10 +47,14 @@ pub use engine::{
     EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
     TelemetryClock, TickReport,
 };
-pub use forma_design::{ControlSkinSpec, Theme};
-pub use forma_kernel::{RenderBackend, SpringSpec};
+pub use forma_design::{
+    BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SpringSpec,
+    Springs, Theme,
+};
+pub use forma_kernel::RenderBackend;
 pub use forma_layout::{LeafSpan, Point, Size};
 pub use headless::HeadlessShell;
+pub use hitl::{ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_PENDING_APPROVALS};
 pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,

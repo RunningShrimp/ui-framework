@@ -5,10 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use forma_kernel::{
-    AgentToolCall, AgentToolProvider, AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof,
-    PayloadValue, RiskTier,
-};
+use forma_kernel::{CheckpointId, FormaError, RiskTier};
+use forma_runtime::{HitlApprovalProof, PayloadValue};
 
 use crate::compact::CompactProjector;
 use crate::governance::GovernanceGate;
@@ -18,6 +16,103 @@ use crate::{
     TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION,
     TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
 };
+
+/// 工具规格(含风险分级;input_schema 为 JSON Schema 文本)。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentToolSpec {
+    /// 工具名。
+    pub name: String,
+    /// 描述(受 §6.3 约束:界面文本禁止覆盖此 Schema 描述)。
+    pub description: String,
+    /// 输入 JSON Schema。
+    pub input_schema: String,
+    /// 风险分级。
+    pub risk_tier: RiskTier,
+}
+
+/// 一次工具调用。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentToolCall {
+    /// 目标工具名。
+    pub tool: String,
+    /// 入参载荷。
+    pub payload: PayloadValue,
+}
+
+/// 工具执行结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentToolResult {
+    /// 出参载荷。
+    pub output: PayloadValue,
+}
+
+/// AI 工具与安全生成式 UI 契约(规范 §5.2:WebMCP UI-as-API + A2UI/AG-UI 沙箱)。
+pub trait AgentToolProvider: Send + Sync {
+    /// 列出工具(含 name / description / input_schema / risk_tier)。
+    fn list_tools(&self) -> Vec<AgentToolSpec>;
+    /// 执行工具;`RiskTier::Destructive` 缺失有效证明必返回
+    /// [`FormaError::HitlApprovalRequired`]。
+    fn execute_tool(
+        &self,
+        call: &AgentToolCall,
+        approval: Option<HitlApprovalProof>,
+    ) -> Result<AgentToolResult, FormaError>;
+}
+
+/// HITL 强制闸:按规范 §6.3 语义校验审批证明。
+///
+/// `ReadOnly` / `ReversibleMutation` 直接放行;`Destructive` 要求证明存在
+/// 且串绑同一工具。所有 `AgentToolProvider` 实现应在入口调用本函数。
+pub fn require_hitl_approval(
+    risk: RiskTier,
+    tool: &str,
+    approval: Option<&HitlApprovalProof>,
+) -> Result<(), FormaError> {
+    if !risk.requires_hitl() {
+        return Ok(());
+    }
+    match approval {
+        Some(proof) if proof.tool() == tool => Ok(()),
+        _ => Err(FormaError::HitlApprovalRequired {
+            tool: String::from(tool),
+        }),
+    }
+}
+
+/// Extract the target business action name for `forma/invoke_agent_action`.
+///
+/// Prefers `action` exclusively when present so callers cannot smuggle a different
+/// `action_id`/`id` past risk resolution; falls back to `action_id` or `id` only
+/// when `action` is absent.
+fn action_name_from_payload(payload: &PayloadValue) -> Option<&str> {
+    let PayloadValue::Map(map) = payload else {
+        return None;
+    };
+    if let Some(value) = map.get("action") {
+        return match value {
+            PayloadValue::Str(name) => Some(name.as_str()),
+            _ => None,
+        };
+    }
+    for key in ["action_id", "id"] {
+        if let Some(value) = map.get(key) {
+            return match value {
+                PayloadValue::Str(name) => Some(name.as_str()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Dynamically resolve `TOOL_INVOKE_AGENT_ACTION`'s effective [`RiskTier`] from the
+/// registered dispatcher catalog, failing closed to [`RiskTier::Destructive`] for
+/// missing or unknown action names.
+pub(crate) fn action_risk_for(ctx: &AxContext<'_>, payload: &PayloadValue) -> RiskTier {
+    action_name_from_payload(payload)
+        .and_then(|name| ctx.actions.describe(name))
+        .map_or(RiskTier::Destructive, |spec| spec.risk)
+}
 
 /// Maximum number of concurrent resource URI subscriptions per [`AxServer`].
 pub const MAX_SUBSCRIPTIONS: usize = 64;
@@ -324,11 +419,28 @@ impl AxServer {
         tick_ns: u64,
     ) -> Result<GovernedCall, FormaError> {
         let params = crate::governance::payload_to_json(payload);
-        let outcome = gate.execute(tool, &params, proof, tick_ns, |params| {
-            let payload = crate::governance::json_to_payload(params);
-            self.call(ctx, tool, &payload)
-                .map(|value| crate::governance::payload_to_json(&value))
-        })?;
+        let dynamic_risk = (tool == TOOL_INVOKE_AGENT_ACTION && gate.risk_of(tool).is_some())
+            .then(|| action_risk_for(ctx, payload));
+        let outcome = match dynamic_risk {
+            Some(risk) => {
+                gate.execute_with_risk(tool, risk, &params, proof, tick_ns, |params| {
+                    let payload = crate::governance::json_to_payload(params);
+                    let result = if risk.requires_hitl() {
+                        // `gate.execute_with_risk` already redeemed `proof` from the single
+                        // `GovernanceGate` ledger; execute directly instead of touching `ctx.hitl`.
+                        mutate::invoke_agent_action_approved(ctx, &payload)
+                    } else {
+                        self.call(ctx, tool, &payload)
+                    };
+                    result.map(|value| crate::governance::payload_to_json(&value))
+                })?
+            }
+            None => gate.execute(tool, &params, proof, tick_ns, |params| {
+                let payload = crate::governance::json_to_payload(params);
+                self.call(ctx, tool, &payload)
+                    .map(|value| crate::governance::payload_to_json(&value))
+            })?,
+        };
         Ok(GovernedCall {
             value: crate::governance::json_to_payload(&outcome.value),
             audit_seq: outcome.audit_seq,

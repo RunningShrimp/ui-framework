@@ -2,6 +2,8 @@
 //!
 //! Pins the `!Send`/`!Sync` `LiveMcpSession` onto a single dedicated owner thread so HTTP
 //! state persists across sequential POSTs and semantic diffs fan out over `GET /events` SSE.
+//! External proxy targets flow through `GovernanceGate`, `SessionProfile`, and `AuditJournal`
+//! on both stdio and HTTP transports.
 
 use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -14,25 +16,55 @@ use std::time::{Duration, Instant};
 
 use forma_ax::compact::CompactProjector;
 use forma_ax::{
-    AuditJournal, AxContext, AxServer, GovernedSession, SessionProfile, StdioTransport,
+    AgentActionDispatcher, AgentActionSpec, AuditJournal, AuditRecord, AxContext, AxServer,
+    AxTransport, GovernanceGate, GovernedSession, SessionProfile, StdioTransport,
 };
-use forma_kernel::{HitlLedger, NodeId, ReactiveGraph};
-use forma_layout::Size;
-use forma_runtime::FrameEngine;
+use forma_kernel::{FormaError, NodeId, ReactiveGraph, RiskTier};
+use forma_runtime::{FrameEngine, HitlLedger, PayloadValue, Size};
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, PersistentDriver, UI_STATE_BOUNDARY, send_protocol_op};
+use crate::attach::{AttachTarget, MCP_PROTOCOL_VERSION, ProtocolSession, UI_STATE_BOUNDARY};
 use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story_on};
 use crate::{CliError, EXIT_AUTH, EXIT_IO, EXIT_OK, EXIT_USAGE};
 
 /// Default loopback HTTP bind address.
 pub const HTTP_DEFAULT_ADDR: &str = "127.0.0.1:9345";
-const HTTP_BODY_LIMIT: usize = 1024 * 1024;
+const MAX_HTTP_REQUEST_BYTES: usize =
+    forma_ax::http::MAX_HEADER_BYTES + forma_ax::http::MAX_BODY_BYTES + 4;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_CONNS: usize = 16;
 const MAX_SSE_SUBSCRIBERS: usize = 8;
 const SSE_CHANNEL_CAP: usize = 64;
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const RESOURCE_LIST_POLICY: &str = "resources/list";
+const RESOURCE_READ_POLICY: &str = "resources/read";
+
+const ALLOWED_RESOURCE_URIS: &[&str] = &[
+    "forma://tree/compact",
+    "forma://tree/diff",
+    "forma://commands",
+    "forma://telemetry",
+    "forma://audit/ergonomics",
+];
+
+/// Empty action dispatcher used when hosting standalone in-process stories without app actions.
+struct EmptyDispatcher;
+
+impl AgentActionDispatcher for EmptyDispatcher {
+    fn describe(&self, _action: &str) -> Option<AgentActionSpec> {
+        None
+    }
+
+    fn invoke(
+        &mut self,
+        _action: &str,
+        _payload: &PayloadValue,
+    ) -> Result<PayloadValue, FormaError> {
+        Err(FormaError::InvalidOperation {
+            reason: "no registered actions".into(),
+        })
+    }
+}
 
 /// MCP transport channel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,19 +165,96 @@ fn open_journal(dir: &Option<PathBuf>) -> Result<Option<Arc<Mutex<AuditJournal>>
     Ok(Some(Arc::new(Mutex::new(journal))))
 }
 
+fn flush_proxy_journal(
+    gate: &GovernanceGate,
+    journal: Option<&Mutex<AuditJournal>>,
+    actor: &str,
+    session: &str,
+    watermark: &mut u64,
+) -> Result<(), CliError> {
+    let pending: Vec<AuditRecord> = gate
+        .audit()
+        .records()
+        .iter()
+        .filter(|record| record.seq >= *watermark)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(journal) = journal else {
+        return Ok(());
+    };
+    let mut guard = journal
+        .lock()
+        .map_err(|err| CliError::new(EXIT_IO, format!("journal lock poisoned: {err}")))?;
+    for record in pending {
+        guard
+            .append(actor, session, &record)
+            .map_err(|err| CliError::new(EXIT_IO, format!("audit journal write failed: {err}")))?;
+        *watermark = record.seq + 1;
+    }
+    Ok(())
+}
+
+fn error_json(id: Value, code: i32, message: impl Into<String>) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message.into() },
+    })
+    .to_string()
+}
+
+fn default_init_result(params: &Value) -> Value {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    let version = match requested {
+        Some("2025-03-26" | "2024-11-05") => requested.unwrap_or(MCP_PROTOCOL_VERSION),
+        _ => MCP_PROTOCOL_VERSION,
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+        },
+        "serverInfo": { "name": "forma-cli-proxy", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
 /// `!Send`/`!Sync` persistent MCP session pinned to a single owner thread.
 struct LiveMcpSession {
     graph: ReactiveGraph,
     engine: FrameEngine,
     root: NodeId,
-    hitl: HitlLedger,
-    actions: forma_ax::UiActionRegistry,
+    actions: EmptyDispatcher,
     session: GovernedSession,
     projector: CompactProjector,
     semantics_gen: u64,
     started: Instant,
     last_sse_emit_ns: Option<u64>,
     sse_subscribers: Vec<SyncSender<Vec<u8>>>,
+}
+
+/// RAII guard that swaps `GovernedSession`'s single `HitlLedger` out for `AxContext`
+/// and restores it unconditionally on drop (including unwinds).
+struct LedgerSwapGuard<'a> {
+    session: &'a mut GovernedSession,
+    ledger: HitlLedger,
+}
+
+impl<'a> LedgerSwapGuard<'a> {
+    fn enter(session: &'a mut GovernedSession) -> Self {
+        let ledger = std::mem::replace(session.gate_mut().ledger_mut(), HitlLedger::new());
+        Self { session, ledger }
+    }
+}
+
+impl Drop for LedgerSwapGuard<'_> {
+    fn drop(&mut self) {
+        let ledger = std::mem::replace(&mut self.ledger, HitlLedger::new());
+        *self.session.gate_mut().ledger_mut() = ledger;
+    }
 }
 
 impl LiveMcpSession {
@@ -185,8 +294,7 @@ impl LiveMcpSession {
             graph,
             engine,
             root,
-            hitl: HitlLedger::default(),
-            actions: forma_ax::UiActionRegistry::new(),
+            actions: EmptyDispatcher,
             session,
             projector,
             semantics_gen: 0,
@@ -199,14 +307,19 @@ impl LiveMcpSession {
     fn handle_rpc_batch(&mut self, body: &str) -> String {
         let mut replies = Vec::new();
         for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let mut ctx = AxContext {
-                graph: &self.graph,
-                engine: &mut self.engine,
-                root: self.root,
-                hitl: &mut self.hitl,
-                actions: &mut self.actions,
+            // Reuse the single `HitlLedger` inside `GovernanceGate` with unwind-safe restoration.
+            let maybe_reply = {
+                let mut guard = LedgerSwapGuard::enter(&mut self.session);
+                let mut ctx = AxContext {
+                    graph: &self.graph,
+                    engine: &mut self.engine,
+                    root: self.root,
+                    hitl: &mut guard.ledger,
+                    actions: &mut self.actions,
+                };
+                guard.session.handle_request(&mut ctx, line)
             };
-            if let Some(reply) = self.session.handle_request(&mut ctx, line) {
+            if let Some(reply) = maybe_reply {
                 replies.push(reply);
             }
             self.emit_semantics_diff_if_changed();
@@ -273,279 +386,397 @@ impl LiveMcpSession {
     }
 }
 
-const READONLY_PROXY_TOOLS: &[&str] = &[
-    forma_ax::TOOL_INSPECT_TREE,
-    forma_ax::TOOL_INSPECT_NODE,
-    forma_ax::TOOL_QUERY_TELEMETRY,
-    forma_ax::TOOL_CAPTURE_FRAME,
-    forma_ax::TOOL_AUDIT_ERGONOMICS,
-    forma_ax::TOOL_ESCALATE_TO_HUMAN,
-];
-
-const READONLY_PROXY_METHODS: &[&str] = &[
-    "tools/list",
-    "resources/list",
-    "resources/templates/list",
-    "resources/subscribe",
-    "resources/unsubscribe",
-    "ping",
-    "hello",
-    "inspect",
-    "inspect_node",
-    "diff_since",
-    "audit",
-    "capture",
-    "commands.list",
-];
-
 struct ProxySession {
     target: AttachTarget,
     profile: SessionProfile,
-    driver: Option<PersistentDriver>,
+    session: Option<ProtocolSession>,
+    driver_started: bool,
+    gate: GovernanceGate,
+    journal: Option<Arc<Mutex<AuditJournal>>>,
+    journal_watermark: u64,
+    actor: String,
+    session_name: String,
+    tick_ns: u64,
+    initialized: bool,
+    init_result: Option<Value>,
 }
 
 impl ProxySession {
-    fn open(target: AttachTarget, profile: SessionProfile) -> Result<Self, CliError> {
-        let driver = match &target {
-            AttachTarget::HeadlessDriver { binary, args } => {
-                Some(PersistentDriver::spawn(binary, args)?)
-            }
-            AttachTarget::Story {
-                id,
-                driver: Some(binary),
-            } => {
-                let args = vec!["--story".to_owned(), id.clone()];
-                Some(PersistentDriver::spawn(binary, &args)?)
-            }
-            AttachTarget::UnixSocket { .. }
-            | AttachTarget::LoopbackTcp { .. }
-            | AttachTarget::Story { driver: None, .. } => None,
+    fn open(
+        target: AttachTarget,
+        profile: SessionProfile,
+        session_name: &str,
+        journal: Option<Arc<Mutex<AuditJournal>>>,
+    ) -> Result<Self, CliError> {
+        let eager_driver = matches!(
+            &target,
+            AttachTarget::HeadlessDriver { .. }
+                | AttachTarget::Story {
+                    driver: Some(_),
+                    ..
+                }
+        );
+        let (session, init_result) = if eager_driver {
+            let s = ProtocolSession::connect(&target)?;
+            let init = s.init_result().clone();
+            (Some(s), Some(init))
+        } else {
+            (None, None)
         };
+
+        let mut gate = GovernanceGate::new(0);
+        gate.register_specs(&AxServer::default().tools());
+        gate.register_tool(RESOURCE_LIST_POLICY, RiskTier::ReadOnly);
+        gate.register_tool(RESOURCE_READ_POLICY, RiskTier::ReadOnly);
+
         Ok(Self {
             target,
             profile,
-            driver,
+            session,
+            driver_started: eager_driver,
+            gate,
+            journal,
+            journal_watermark: 0,
+            actor: "local".to_owned(),
+            session_name: session_name.to_owned(),
+            tick_ns: 0,
+            initialized: false,
+            init_result,
         })
     }
 
-    fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
-        if let Some(driver) = self.driver.as_mut() {
-            let result = driver.send_op(op, params);
-            if let Err(ref err) = result
-                && err.code != crate::EXIT_GATE
-            {
-                driver.kill_and_wait();
-                self.driver = None;
-            }
-            return result;
-        }
-        match &self.target {
-            AttachTarget::HeadlessDriver { .. }
-            | AttachTarget::Story {
-                driver: Some(_), ..
-            } => Err(CliError::new(EXIT_IO, "driver process already terminated")),
-            AttachTarget::UnixSocket { .. }
-            | AttachTarget::LoopbackTcp { .. }
-            | AttachTarget::Story { driver: None, .. } => {
-                send_protocol_op(&self.target, op, params)
-            }
-        }
+    fn record_blocked(&mut self, tool: &str, params: &Value) -> Result<(), CliError> {
+        self.tick_ns = self.tick_ns.saturating_add(1_000_000);
+        let _ = self.gate.execute(tool, params, None, self.tick_ns, |_| {
+            Err(FormaError::CapabilityDenied {
+                extension: tool.to_owned(),
+                reason: "blocked by proxy governance policy".into(),
+            })
+        });
+        flush_proxy_journal(
+            &self.gate,
+            self.journal.as_deref(),
+            &self.actor,
+            &self.session_name,
+            &mut self.journal_watermark,
+        )
     }
 
     fn handle_json_rpc_line(&mut self, line: &str) -> Option<String> {
         let req: Value = match serde_json::from_str(line) {
             Ok(v) => v,
             Err(err) => {
-                return Some(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": { "code": -32700, "message": format!("parse error: {err}") },
-                    })
-                    .to_string(),
-                );
+                return Some(error_json(
+                    Value::Null,
+                    -32700,
+                    format!("parse error: {err}"),
+                ));
             }
         };
+        let Some(obj) = req.as_object() else {
+            return Some(error_json(
+                Value::Null,
+                -32600,
+                "invalid request: object expected",
+            ));
+        };
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            let id = obj.get("id").cloned().unwrap_or(Value::Null);
+            return Some(error_json(id, -32600, "invalid request: missing method"));
+        };
+        if method.starts_with("notifications/") {
+            return None;
+        }
         // JSON-RPC notifications omit `id` and must not receive a response frame.
-        let id = req.get("id")?.clone();
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-        let (op, op_params, resource_uri) = match method {
-            "initialize" => ("hello", json!({}), None),
-            "tools/call" => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                if self.profile == SessionProfile::ReadOnly && !READONLY_PROXY_TOOLS.contains(&name)
-                {
-                    return Some(
+        let id = obj.get("id")?.clone();
+        let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        if method != "initialize" && !self.initialized {
+            if let Err(err) = self.record_blocked(method, &params) {
+                return Some(error_json(id, -32000, err.message));
+            }
+            return Some(error_json(
+                id,
+                -32002,
+                "server not initialized: send initialize first",
+            ));
+        }
+
+        match method {
+            "initialize" => {
+                self.initialized = true;
+                let result = self
+                    .init_result
+                    .clone()
+                    .unwrap_or_else(|| default_init_result(&params));
+                Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string())
+            }
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string()),
+            "tools/list" => {
+                let tools: Vec<Value> = AxServer::default()
+                    .tools()
+                    .into_iter()
+                    .filter(|spec| {
+                        self.profile != SessionProfile::ReadOnly
+                            || spec.risk_tier == RiskTier::ReadOnly
+                    })
+                    .map(|spec| {
+                        let schema = serde_json::from_str::<Value>(&spec.input_schema)
+                            .unwrap_or_else(|_| json!({ "type": "object" }));
                         json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32000,
-                                "message": format!("tool blocked by session profile (readonly): {name}"),
-                            },
+                            "name": spec.name,
+                            "description": spec.description,
+                            "inputSchema": schema,
                         })
-                        .to_string(),
-                    );
-                }
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let mapped = match name {
-                    forma_ax::TOOL_INSPECT_TREE => "inspect",
-                    forma_ax::TOOL_INSPECT_NODE => "inspect_node",
-                    forma_ax::TOOL_AUDIT_ERGONOMICS => "audit",
-                    forma_ax::TOOL_CAPTURE_FRAME => "capture",
-                    forma_ax::TOOL_INVOKE_AGENT_ACTION => "commands.invoke",
-                    forma_ax::TOOL_SET_ADAPTIVE_ENV => "env.set",
-                    other => other,
-                };
-                (mapped, args, None)
+                    })
+                    .collect();
+                Some(
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } }).to_string(),
+                )
             }
-            "resources/read" => {
-                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                let (mapped, args) = match uri {
-                    "forma://tree/compact" => ("inspect", json!({})),
-                    "forma://tree/diff" => ("diff_since", json!({ "semantics_gen": 0 })),
-                    "forma://commands" => ("commands.list", json!({})),
-                    other => ("resources/read", json!({ "uri": other })),
-                };
-                (mapped, args, Some(uri.to_owned()))
+            "resources/list" => {
+                Some(self.forward_read_only_op(id, RESOURCE_LIST_POLICY, "resources/list", params))
             }
+            "tools/call" => Some(self.handle_tools_call(id, &params)),
+            "resources/read" => Some(self.handle_resources_read(id, &params)),
             other => {
-                if self.profile == SessionProfile::ReadOnly
-                    && !READONLY_PROXY_METHODS.contains(&other)
-                {
-                    return Some(
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "error": {
-                                "code": -32000,
-                                "message": format!("method blocked by session profile (readonly): {other}"),
-                            },
-                        })
-                        .to_string(),
-                    );
+                if let Err(err) = self.record_blocked(other, &params) {
+                    return Some(error_json(id, -32000, err.message));
                 }
-                (other, params, None)
+                Some(error_json(id, -32601, format!("method not found: {other}")))
             }
+        }
+    }
+
+    fn handle_tools_call(&mut self, id: Value, params: &Value) -> String {
+        let Some(obj) = params.as_object() else {
+            return error_json(id, -32602, "invalid params: object expected");
         };
-        let reply = match self.send_op(op, op_params) {
-            Ok(result) => {
-                let wrapped = if let Some(uri) = resource_uri {
-                    let (mime_type, text) = match uri.as_str() {
-                        "forma://tree/compact" => (
-                            "text/plain",
-                            result
-                                .get("snapshot")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| result.to_string()),
-                        ),
-                        "forma://tree/diff" => (
-                            "text/plain",
-                            result
-                                .get("diff")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| result.to_string()),
-                        ),
-                        _ => ("application/json", result.to_string()),
-                    };
-                    json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": mime_type,
-                            "text": text,
-                            "boundary": UI_STATE_BOUNDARY,
-                        }]
-                    })
-                } else if method == "tools/call" {
-                    let text = result
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| result.to_string());
-                    json!({
-                        "content": [{
-                            "type": "text",
-                            "text": text,
-                        }],
-                        "isError": false,
-                    })
-                } else {
-                    result
-                };
-                json!({ "jsonrpc": "2.0", "id": id, "result": wrapped })
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            return error_json(id, -32602, "invalid params: missing `name`");
+        };
+        let arguments = obj.get("arguments").cloned().unwrap_or_else(|| json!({}));
+
+        let Some(risk) = self.gate.risk_of(name) else {
+            if let Err(err) = self.record_blocked(name, &arguments) {
+                return error_json(id, -32000, err.message);
             }
-            Err(err) => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32000, "message": err.message },
-            }),
+            return error_json(id, -32604, format!("tool blocked (unregistered): {name}"));
         };
-        Some(reply.to_string())
+
+        if self.profile == SessionProfile::ReadOnly && risk != RiskTier::ReadOnly {
+            if let Err(err) = self.record_blocked(name, &arguments) {
+                return error_json(id, -32000, err.message);
+            }
+            return error_json(
+                id,
+                -32604,
+                format!("tool blocked by session profile (readonly): {name}"),
+            );
+        }
+
+        if self.session.is_none() && self.driver_started {
+            if let Err(err) = self.record_blocked(name, &arguments) {
+                return error_json(id, -32000, err.message);
+            }
+            return error_json(id, -32000, "driver process already terminated");
+        }
+
+        self.tick_ns = self.tick_ns.saturating_add(1_000_000);
+        let tick_ns = self.tick_ns;
+        let forward_params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        let target = &self.target;
+        let session_slot = &mut self.session;
+        let exec_res = self.gate.execute(name, &arguments, None, tick_ns, |_| {
+            if session_slot.is_none() {
+                let connected = ProtocolSession::connect(target).map_err(|err| {
+                    FormaError::InvalidOperation {
+                        reason: err.message,
+                    }
+                })?;
+                *session_slot = Some(connected);
+            }
+            let Some(session) = session_slot.as_mut() else {
+                return Err(FormaError::InvalidOperation {
+                    reason: "upstream session unavailable".into(),
+                });
+            };
+            let res = session.send_request("tools/call", forward_params);
+            match res {
+                Ok(val) => Ok(val),
+                Err(err) => {
+                    if err.code != crate::EXIT_GATE
+                        && let Some(mut s) = session_slot.take()
+                    {
+                        s.shutdown();
+                    }
+                    Err(FormaError::InvalidOperation {
+                        reason: err.message,
+                    })
+                }
+            }
+        });
+        if let Err(err) = flush_proxy_journal(
+            &self.gate,
+            self.journal.as_deref(),
+            &self.actor,
+            &self.session_name,
+            &mut self.journal_watermark,
+        ) {
+            return error_json(id, -32000, err.message);
+        }
+        match exec_res {
+            Ok(outcome) => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": outcome.value }).to_string()
+            }
+            Err(FormaError::HitlApprovalRequired { tool }) => {
+                error_json(id, -32604, format!("tool blocked (HITL required): {tool}"))
+            }
+            Err(err) => error_json(id, -32000, err.to_string()),
+        }
+    }
+
+    fn handle_resources_read(&mut self, id: Value, params: &Value) -> String {
+        let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+            return error_json(id, -32602, "invalid params: missing `uri`");
+        };
+        if !ALLOWED_RESOURCE_URIS.contains(&uri) {
+            if let Err(err) = self.record_blocked(RESOURCE_READ_POLICY, params) {
+                return error_json(id, -32000, err.message);
+            }
+            return error_json(id, -32604, format!("resource blocked: {uri}"));
+        }
+        self.forward_read_only_op(
+            id,
+            RESOURCE_READ_POLICY,
+            "resources/read",
+            json!({ "uri": uri }),
+        )
+    }
+
+    fn forward_read_only_op(
+        &mut self,
+        id: Value,
+        policy: &str,
+        method: &str,
+        params: Value,
+    ) -> String {
+        if self.session.is_none() && self.driver_started {
+            if let Err(err) = self.record_blocked(policy, &params) {
+                return error_json(id, -32000, err.message);
+            }
+            return error_json(id, -32000, "driver process already terminated");
+        }
+        self.tick_ns = self.tick_ns.saturating_add(1_000_000);
+        let tick_ns = self.tick_ns;
+        let target = &self.target;
+        let session_slot = &mut self.session;
+        let init_result_slot = &mut self.init_result;
+        let exec_res = self.gate.execute(policy, &params, None, tick_ns, |_| {
+            if session_slot.is_none() {
+                let connected = ProtocolSession::connect(target).map_err(|err| {
+                    FormaError::InvalidOperation {
+                        reason: err.message,
+                    }
+                })?;
+                *init_result_slot = Some(connected.init_result().clone());
+                *session_slot = Some(connected);
+            }
+            let Some(session) = session_slot.as_mut() else {
+                return Err(FormaError::InvalidOperation {
+                    reason: "upstream session unavailable".into(),
+                });
+            };
+            match session.send_request(method, params.clone()) {
+                Ok(val) => Ok(val),
+                Err(err) => {
+                    if err.code != crate::EXIT_GATE
+                        && let Some(mut s) = session_slot.take()
+                    {
+                        s.shutdown();
+                    }
+                    Err(FormaError::InvalidOperation {
+                        reason: err.message,
+                    })
+                }
+            }
+        });
+        if let Err(err) = flush_proxy_journal(
+            &self.gate,
+            self.journal.as_deref(),
+            &self.actor,
+            &self.session_name,
+            &mut self.journal_watermark,
+        ) {
+            return error_json(id, -32000, err.message);
+        }
+        match exec_res {
+            Ok(outcome) => {
+                json!({ "jsonrpc": "2.0", "id": id, "result": outcome.value }).to_string()
+            }
+            Err(err) => error_json(id, -32000, err.to_string()),
+        }
     }
 }
 
 fn run_stdio_proxy<R: BufRead, W: Write>(
     target: &AttachTarget,
     profile: SessionProfile,
-    mut reader: R,
-    mut writer: W,
+    journal: Option<Arc<Mutex<AuditJournal>>>,
+    reader: R,
+    writer: W,
 ) -> Result<i32, CliError> {
-    let mut proxy = ProxySession::open(target.clone(), profile)?;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
-        if read == 0 {
-            break;
-        }
+    let mut proxy = ProxySession::open(target.clone(), profile, "stdio", journal)?;
+    let mut transport = StdioTransport::new(reader, writer);
+    while let Some(line) = transport
+        .read_line()
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some(reply) = proxy.handle_json_rpc_line(trimmed) {
-            writer
-                .write_all(reply.as_bytes())
-                .and_then(|()| writer.write_all(b"\n"))
-                .and_then(|()| writer.flush())
+            transport
+                .write_line(&reply)
                 .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
         }
     }
     Ok(EXIT_OK)
 }
 
-/// Serve a stdio MCP JSON-RPC session.
+/// Serve a stdio MCP JSON-RPC session (opens `--audit-dir` for both local and proxy targets).
 pub fn run_stdio<R: BufRead, W: Write>(
     config: &McpServeConfig,
     reader: R,
     writer: W,
 ) -> Result<i32, CliError> {
+    let journal = open_journal(&config.audit_dir)?;
     match &config.target {
         AttachTarget::Story { id, driver: None } => {
-            let journal = open_journal(&config.audit_dir)?;
             let mut live = LiveMcpSession::open(config, id, "stdio", journal)?;
-            let mut ctx = AxContext {
-                graph: &live.graph,
-                engine: &mut live.engine,
-                root: live.root,
-                hitl: &mut live.hitl,
-                actions: &mut live.actions,
+            let res = {
+                let mut guard = LedgerSwapGuard::enter(&mut live.session);
+                let mut ctx = AxContext {
+                    graph: &live.graph,
+                    engine: &mut live.engine,
+                    root: live.root,
+                    hitl: &mut guard.ledger,
+                    actions: &mut live.actions,
+                };
+                let mut transport = StdioTransport::new(reader, writer);
+                guard.session.serve(&mut ctx, &mut transport)
             };
-            let mut transport = StdioTransport::new(reader, writer);
-            live.session
-                .serve(&mut ctx, &mut transport)
-                .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+            res.map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
             Ok(EXIT_OK)
         }
         external => run_stdio_proxy(
             external,
             config.profile.unwrap_or(SessionProfile::Sandbox),
+            journal,
             reader,
             writer,
         ),
@@ -614,6 +845,8 @@ fn owner_loop(
         other => match ProxySession::open(
             other.clone(),
             config.profile.unwrap_or(SessionProfile::Sandbox),
+            "http",
+            journal,
         ) {
             Ok(p) => OwnerBackend::Proxy(Box::new(p)),
             Err(err) => {
@@ -662,7 +895,7 @@ fn owner_loop(
 #[derive(Clone)]
 struct HttpGuard {
     token: Arc<String>,
-    port: u16,
+    expected_host: Arc<String>,
 }
 
 fn check_guards(
@@ -670,52 +903,64 @@ fn check_guards(
     req: &forma_ax::http::HttpRequest,
     guard: &HttpGuard,
 ) -> bool {
-    if !forma_ax::http::check_bearer(&guard.token, req.header("authorization")) {
-        reply(
-            stream,
-            "401 Unauthorized",
-            br#"{"error":"missing or invalid bearer token"}"#,
-        );
-        return false;
+    match forma_ax::http::validate_http_request(req, &guard.token, &guard.expected_host) {
+        Ok(()) => true,
+        Err((code, msg)) => {
+            let status = match code {
+                401 => "401 Unauthorized",
+                403 => "403 Forbidden",
+                _ => "400 Bad Request",
+            };
+            let body = json!({ "error": msg }).to_string();
+            reply(stream, status, body.as_bytes());
+            false
+        }
     }
-    if !forma_ax::http::check_host(req.header("host")) {
-        reply(
-            stream,
-            "403 Forbidden",
-            br#"{"error":"host must be loopback"}"#,
-        );
-        return false;
-    }
-    if !forma_ax::http::check_origin(req.header("origin"), guard.port) {
-        reply(
-            stream,
-            "403 Forbidden",
-            br#"{"error":"origin not allowed"}"#,
-        );
-        return false;
-    }
-    true
 }
 
 fn serve_connection(mut stream: TcpStream, owner: &Sender<McpCommand>, guard: &HttpGuard) {
+    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            reply(
+                &mut stream,
+                "408 Request Timeout",
+                br#"{"error":"request timeout"}"#,
+            );
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > HTTP_BODY_LIMIT {
+                if buf.len() > MAX_HTTP_REQUEST_BYTES {
                     reply(
                         &mut stream,
                         "413 Payload Too Large",
-                        br#"{"error":"body too large"}"#,
+                        br#"{"error":"request too large"}"#,
                     );
                     return;
                 }
                 if matches!(forma_ax::http::parse_request(&buf), Ok(Some(_)) | Err(_)) {
                     break;
                 }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                reply(
+                    &mut stream,
+                    "408 Request Timeout",
+                    br#"{"error":"request timeout"}"#,
+                );
+                return;
             }
             Err(_) => return,
         }
@@ -882,9 +1127,14 @@ pub fn start_http_server(
 
     let journal = open_journal(&config.audit_dir)?;
     let (owner_tx, owner_thread) = spawn_owner_thread(config.clone(), journal)?;
+    let expected_host = if addr.ip().is_ipv6() {
+        format!("[{}]:{}", addr.ip(), addr.port())
+    } else {
+        format!("{}:{}", addr.ip(), addr.port())
+    };
     let guard = HttpGuard {
         token: Arc::new(token),
-        port: addr.port(),
+        expected_host: Arc::new(expected_host),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let active = Arc::new(AtomicUsize::new(0));
@@ -963,6 +1213,17 @@ pub fn run_http(config: &McpServeConfig) -> Result<i32, CliError> {
 mod tests {
     use super::*;
 
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "forma-mcp-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
     #[test]
     fn stdio_answers_initialize_and_inspect() {
         let input = concat!(
@@ -998,10 +1259,11 @@ mod tests {
         };
         let handle = start_http_server(&cfg, "secret".into()).unwrap();
         let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
         let mut s = TcpStream::connect(addr).unwrap();
         let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{}}\n";
         let req = format!(
-            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer secret\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -1150,7 +1412,6 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(headers.contains("text/event-stream"), "{headers}");
 
-        // Initialize session, read tree, then trigger a semantic mutation via POST.
         let mut init_post = TcpStream::connect(addr).unwrap();
         let init_body = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}"#;
         let init_req = format!(
@@ -1205,14 +1466,7 @@ mod tests {
 
     #[test]
     fn forma_tree_diff_requires_initialize_and_is_journaled() {
-        let dir = std::env::temp_dir().join(format!(
-            "forma-mcp-diff-journal-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = unique_temp_dir("diff-journal");
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = McpServeConfig {
             profile: Some(SessionProfile::Sandbox),
@@ -1266,15 +1520,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn proxy_wraps_mcp_envelopes_and_skips_notifications() {
+    fn proxy_enforces_initialize_blocks_readonly_and_unknown_and_journals_calls() {
+        let dir = unique_temp_dir("proxy-journal");
+        let _ = std::fs::remove_dir_all(&dir);
         let script = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"id":1'*)
-      printf '{"v":1,"id":1,"ok":true,"result":{"snapshot":"@e1 button Save"}}\n'
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"mock"}}}\n'
       ;;
     *'"id":2'*)
-      printf '{"v":1,"id":2,"ok":true,"result":{"ok":true}}\n'
+      printf '{"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"forma://tree/compact","mimeType":"text/plain","text":"@e1 button Save"}]}}\n'
+      ;;
+    *'"id":3'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"@e1 button Save"}],"isError":false}}\n'
+      ;;
+    *'"id":4'*)
+      printf '{"jsonrpc":"2.0","id":4,"result":{"resources":[{"uri":"forma://tree/compact"}]}}\n'
       ;;
   esac
 done
@@ -1283,147 +1545,214 @@ done
             binary: PathBuf::from("/bin/sh"),
             args: vec!["-c".into(), script.into()],
         };
-        let mut proxy = ProxySession::open(target, SessionProfile::Sandbox).unwrap();
+        let journal = open_journal(&Some(dir.clone())).unwrap();
+        let mut proxy =
+            ProxySession::open(target, SessionProfile::ReadOnly, "stdio", journal).unwrap();
+
+        // Notifications are silently ignored.
         assert!(
             proxy
                 .handle_json_rpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
                 .is_none()
         );
-        let res_reply = proxy
+
+        // Calls before `initialize` fail with -32002.
+        let pre_init = proxy
             .handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
             )
             .unwrap();
-        let res_json: Value = serde_json::from_str(&res_reply).unwrap();
-        assert_eq!(
-            res_json["result"]["contents"][0]["uri"],
-            "forma://tree/compact"
-        );
-        assert_eq!(res_json["result"]["contents"][0]["text"], "@e1 button Save");
-        assert_eq!(
-            res_json["result"]["contents"][0]["boundary"],
-            UI_STATE_BOUNDARY
-        );
+        let pre_json: Value = serde_json::from_str(&pre_init).unwrap();
+        assert_eq!(pre_json["error"]["code"], -32002, "{pre_init}");
 
-        let tool_reply = proxy
+        // `initialize` completes handshake.
+        let init_reply = proxy
+            .handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":11,"method":"initialize","params":{}}"#)
+            .unwrap();
+        let init_json: Value = serde_json::from_str(&init_reply).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
+
+        // Unknown methods return -32601.
+        let unknown_method = proxy
             .handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":12,"method":"bogus/method","params":{}}"#,
             )
             .unwrap();
-        let tool_json: Value = serde_json::from_str(&tool_reply).unwrap();
-        assert_eq!(tool_json["result"]["content"][0]["type"], "text");
-        assert_eq!(tool_json["result"]["isError"], false);
+        let unknown_json: Value = serde_json::from_str(&unknown_method).unwrap();
+        assert_eq!(unknown_json["error"]["code"], -32601, "{unknown_method}");
 
-        // Once terminated, ProxySession must fail closed instead of respawning the driver.
-        proxy.driver = None;
-        let err = proxy.send_op("inspect", json!({})).unwrap_err();
-        assert_eq!(err.code, EXIT_IO);
-        assert!(
-            err.message.contains("already terminated"),
-            "{}",
-            err.message
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn proxy_readonly_profile_blocks_mutations_and_unknown_tools() {
-        let script = r#"
-while IFS= read -r line; do
-  case "$line" in
-    *'"id":1'*)
-      printf '{"v":1,"id":1,"ok":true,"result":{"snapshot":"@e1 button Save"}}\n'
-      ;;
-    *'"id":2'*)
-      printf '{"v":1,"id":2,"ok":true,"result":{"tools":[]}}\n'
-      ;;
-    *'"id":3'*)
-      printf '{"v":1,"id":3,"ok":true,"result":{"commands":[]}}\n'
-      ;;
-    *)
-      printf '{"v":1,"id":99,"ok":true,"result":{"unexpected":true}}\n'
-      ;;
-  esac
-done
-"#;
-        let target = AttachTarget::HeadlessDriver {
-            binary: PathBuf::from("/bin/sh"),
-            args: vec!["-c".into(), script.into()],
-        };
-        let mut proxy = ProxySession::open(target, SessionProfile::ReadOnly).unwrap();
-
+        // Blocked mutating/destructive/unknown tools return -32604 without hitting upstream.
         for (id, tool) in [
-            (2, "forma/patch_nodes"),
-            (3, "forma/invoke_agent_action"),
-            (4, "forma/dispatch_input"),
-            (5, "forma/unknown_tool"),
-            (6, "unknown_tool"),
+            (13, "forma/patch_nodes"),
+            (14, "forma/invoke_agent_action"),
+            (15, "forma/dispatch_input"),
+            (16, "forma/unknown_tool"),
         ] {
             let req = format!(
                 r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#
             );
             let reply = proxy.handle_json_rpc_line(&req).unwrap();
             let parsed: Value = serde_json::from_str(&reply).unwrap();
-            assert_eq!(parsed["error"]["code"], -32000, "{tool}: {reply}");
-            assert!(
-                parsed["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("blocked by session profile (readonly)"),
-                "{tool}: {reply}"
-            );
+            assert_eq!(parsed["error"]["code"], -32604, "{tool}: {reply}");
         }
 
-        // Direct non-allowlisted JSON-RPC methods must fail closed before reaching the driver.
-        for (id, method) in [
-            (7, "commands.invoke"),
-            (8, "env.set"),
-            (9, "hot_reload.reload"),
-            (10, "hot_reload.restore_signals"),
-            (11, "unknown.op"),
-        ] {
-            let req = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{}}}}"#);
-            let reply = proxy.handle_json_rpc_line(&req).unwrap();
-            let parsed: Value = serde_json::from_str(&reply).unwrap();
-            assert_eq!(parsed["error"]["code"], -32000, "{method}: {reply}");
-            assert!(
-                parsed["error"]["message"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("method blocked by session profile (readonly)"),
-                "{method}: {reply}"
-            );
-        }
-
-        // Read-only tool remains allowed and reaches the driver as id=1.
-        let ok_reply = proxy
+        // Unknown resource URI is blocked with -32604.
+        let bad_res = proxy
             .handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"forma://secret"}}"#,
             )
             .unwrap();
-        let ok_json: Value = serde_json::from_str(&ok_reply).unwrap();
-        assert_eq!(ok_json["result"]["isError"], false, "{ok_reply}");
-        assert!(
-            ok_json["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap_or("")
-                .contains("@e1 button Save"),
-            "{ok_reply}"
+        let bad_res_json: Value = serde_json::from_str(&bad_res).unwrap();
+        assert_eq!(bad_res_json["error"]["code"], -32604, "{bad_res}");
+
+        // Allowed resource read and read-only tool call reach upstream and succeed.
+        let res_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":18,"method":"resources/read","params":{"uri":"forma://tree/compact"}}"#,
+            )
+            .unwrap();
+        let res_json: Value = serde_json::from_str(&res_reply).unwrap();
+        assert_eq!(res_json["result"]["contents"][0]["text"], "@e1 button Save");
+
+        let tool_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
+            )
+            .unwrap();
+        let tool_json: Value = serde_json::from_str(&tool_reply).unwrap();
+        assert_eq!(tool_json["result"]["isError"], false);
+
+        // `resources/list` routes through GovernanceGate and AuditJournal.
+        let list_reply = proxy
+            .handle_json_rpc_line(
+                r#"{"jsonrpc":"2.0","id":20,"method":"resources/list","params":{}}"#,
+            )
+            .unwrap();
+        let list_json: Value = serde_json::from_str(&list_reply).unwrap();
+        assert_eq!(
+            list_json["result"]["resources"][0]["uri"], "forma://tree/compact",
+            "{list_reply}"
         );
 
-        // Allowlisted read-only direct methods remain allowed and reach the driver (id=2, id=3).
-        let tools_reply = proxy
-            .handle_json_rpc_line(r#"{"jsonrpc":"2.0","id":12,"method":"tools/list","params":{}}"#)
-            .unwrap();
-        let tools_json: Value = serde_json::from_str(&tools_reply).unwrap();
-        assert_eq!(tools_json["result"]["tools"], json!([]), "{tools_reply}");
-
-        let cmds_reply = proxy
+        // Once terminated, ProxySession must fail closed and still record audit.
+        proxy.session = None;
+        let dead_reply = proxy
             .handle_json_rpc_line(
-                r#"{"jsonrpc":"2.0","id":13,"method":"commands.list","params":{}}"#,
+                r#"{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"forma/inspect_tree","arguments":{}}}"#,
             )
             .unwrap();
-        let cmds_json: Value = serde_json::from_str(&cmds_reply).unwrap();
-        assert_eq!(cmds_json["result"]["commands"], json!([]), "{cmds_reply}");
+        assert!(dead_reply.contains("already terminated"), "{dead_reply}");
+
+        // Verify AuditJournal hash chain captured BOTH allowed and blocked calls.
+        let report = forma_ax::journal::verify_dir(&dir);
+        assert!(report.first_break.is_none(), "{report:?}");
+        assert!(
+            report.records >= 10,
+            "expected >=10 sealed entries, got {report:?}"
+        );
+        let entries_text = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect::<String>();
+        assert!(
+            entries_text.contains("\"verdict\":\"allowed\""),
+            "{entries_text}"
+        );
+        assert!(
+            entries_text.contains("\"verdict\":\"blocked\""),
+            "{entries_text}"
+        );
+        assert!(entries_text.contains("forma/patch_nodes"), "{entries_text}");
+        assert!(
+            entries_text.contains("forma/inspect_tree"),
+            "{entries_text}"
+        );
+        assert!(entries_text.contains("resources/list"), "{entries_text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_and_http_proxy_both_open_and_seal_audit_journal() {
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}}\n'
+      ;;
+    *'"id":2'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}\n'
+      ;;
+  esac
+done
+"#;
+        let target = AttachTarget::HeadlessDriver {
+            binary: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script.into()],
+        };
+
+        // 1. stdio proxy honors --audit-dir.
+        let stdio_dir = unique_temp_dir("stdio-proxy-audit");
+        let _ = std::fs::remove_dir_all(&stdio_dir);
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"forma/inspect_tree\",\"arguments\":{}}}\n"
+        );
+        let mut out = Vec::new();
+        run_stdio(
+            &McpServeConfig {
+                profile: Some(SessionProfile::ReadOnly),
+                transport: McpTransportKind::Stdio,
+                target: target.clone(),
+                audit_dir: Some(stdio_dir.clone()),
+                ..McpServeConfig::default()
+            },
+            std::io::Cursor::new(input),
+            &mut out,
+        )
+        .unwrap();
+        let stdio_report = forma_ax::journal::verify_dir(&stdio_dir);
+        assert!(stdio_report.first_break.is_none(), "{stdio_report:?}");
+        assert_eq!(stdio_report.records, 1, "{stdio_report:?}");
+        let _ = std::fs::remove_dir_all(&stdio_dir);
+
+        // 2. HTTP proxy honors --audit-dir.
+        let http_dir = unique_temp_dir("http-proxy-audit");
+        let _ = std::fs::remove_dir_all(&http_dir);
+        let cfg = McpServeConfig {
+            profile: Some(SessionProfile::ReadOnly),
+            transport: McpTransportKind::Http,
+            http_addr: "127.0.0.1:0".into(),
+            target,
+            audit_dir: Some(http_dir.clone()),
+            ..McpServeConfig::default()
+        };
+        let handle = start_http_server(&cfg, "proxy-secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
+        let post = |body: &str| {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer proxy-secret\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        };
+        let _ = post(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+        let blocked = post(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"forma/patch_nodes","arguments":{}}}"#,
+        );
+        assert!(blocked.contains("-32604"), "{blocked}");
+        drop(handle);
+
+        let http_report = forma_ax::journal::verify_dir(&http_dir);
+        assert!(http_report.first_break.is_none(), "{http_report:?}");
+        assert_eq!(http_report.records, 1, "{http_report:?}");
+        let _ = std::fs::remove_dir_all(&http_dir);
     }
 }

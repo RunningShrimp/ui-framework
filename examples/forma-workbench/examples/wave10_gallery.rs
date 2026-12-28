@@ -13,10 +13,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use forma_design::dlp::DefaultPack;
 use forma_design::{
-    ColorScheme, ContainerSizeClass, DesignLanguagePack, FluidScale, SafeAreaInsets,
-    ViewportMetrics,
+    ColorScheme, ContainerSizeClass, FluidScale, Platform, SafeAreaInsets, Theme, ViewportMetrics,
 };
 use forma_kernel::{
     AdaptiveEnvironment, ColorRole, FormaError, PixelBuffer, ReactiveGraph, Role, Stroke,
@@ -179,7 +177,7 @@ fn render_view(
         },
         ..AdaptiveEnvironment::default()
     };
-    let resolved = DefaultPack.resolve_tokens(&env);
+    let resolved = Theme::for_environment(Platform::Web, &env).resolved_tokens();
     let mut engine = FrameEngine::new(Size {
         width: width as f32,
         height: height as f32,

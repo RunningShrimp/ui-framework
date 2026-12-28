@@ -80,7 +80,7 @@ pub enum FormaError {
         /// 未通过校验的节点。
         node: crate::id::NodeId,
     },
-    /// HITL 待决审批队列达到上限 [`crate::hitl::MAX_PENDING_APPROVALS`]
+    /// HITL 待决审批队列达到上限(上限 `MAX_PENDING_APPROVALS` 定义于 `forma-runtime`)
     /// (实现护栏:人类长期不响应时熔断新请求,不静默淘汰在决请求)。
     ApprovalQueueFull {
         /// 当前上限值。

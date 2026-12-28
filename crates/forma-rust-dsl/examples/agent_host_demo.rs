@@ -1,19 +1,45 @@
 //! Forma-Rust M4 宿主接线演示:UI-as-API 行动 → MCP 工具面(含 HITL 挂起)。
 //!
 //! 链路:视图树声明 `agent_action` → 挂载产出 `Mounted.agent_actions` →
-//! 宿主注册进 [`UiActionRegistry`] → [`AxServer`] 的 `forma/invoke_agent_action`
+//! 宿主实现 [`AgentActionDispatcher`] → [`AxServer`] 的 `forma/invoke_agent_action`
 //! 分发:`ReversibleMutation` 直接执行,`Destructive` 挂 HITL 审批(返回 request_id)。
 //!
 //! 运行:`cargo run -p forma-rust-dsl --example agent_host_demo`
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
-use forma_ax::{AxContext, AxServer, TOOL_INVOKE_AGENT_ACTION, UiActionRegistry};
-use forma_kernel::{HitlLedger, PayloadValue, ReactiveGraph, RiskTier};
+use forma_ax::{
+    AgentActionDispatcher, AgentActionSpec, AxContext, AxServer, TOOL_INVOKE_AGENT_ACTION,
+};
+use forma_kernel::{ReactiveGraph, RiskTier};
 use forma_layout::Size;
+use forma_runtime::{HitlLedger, PayloadValue};
 use forma_rust_dsl::prelude::*;
+
+struct DemoActions {
+    specs: BTreeMap<String, AgentActionSpec>,
+    count: SignalHandle<u32>,
+}
+
+impl AgentActionDispatcher for DemoActions {
+    fn describe(&self, action: &str) -> Option<AgentActionSpec> {
+        self.specs.get(action).cloned()
+    }
+
+    fn invoke(
+        &mut self,
+        action: &str,
+        _payload: &PayloadValue,
+    ) -> Result<PayloadValue, FormaError> {
+        if action == "increment" {
+            let next = self.count.get()? + 1;
+            self.count.set(next);
+            Ok(PayloadValue::Num(f64::from(next)))
+        } else {
+            Ok(PayloadValue::Null)
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut engine = FrameEngine::new(Size {
@@ -52,24 +78,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 宿主接线:每个行动注册一个处理器(此处 increment 写回信号,wipe 只演示挂起)。
-    let mut actions = UiActionRegistry::new();
-    for tool in &mounted.agent_actions {
-        let name = tool.name.clone();
-        let risk = tool.risk;
-        let count_in = count.clone();
-        let handler: forma_ax::ActionHandler =
-            Rc::new(RefCell::new(move |_payload: &PayloadValue| {
-                if name == "increment" {
-                    let next = count_in.get().unwrap_or(0) + 1;
-                    count_in.set(next);
-                    Ok(PayloadValue::Num(f64::from(next)))
-                } else {
-                    Ok(PayloadValue::Null)
-                }
-            }));
-        actions.register(tool.name.clone(), tool.description.clone(), risk, handler)?;
-    }
+    // 宿主接线:直接实现 `AgentActionDispatcher`(此处 increment 写回信号,wipe 只演示挂起)。
+    let specs = mounted
+        .agent_actions
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.clone(),
+                AgentActionSpec {
+                    action: tool.name.clone(),
+                    risk: tool.risk,
+                },
+            )
+        })
+        .collect();
+    let mut actions = DemoActions {
+        specs,
+        count: count.clone(),
+    };
 
     let mut server = AxServer::with_initialized_session();
     let mut hitl = HitlLedger::new();

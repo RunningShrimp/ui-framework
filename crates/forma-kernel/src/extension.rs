@@ -1,13 +1,11 @@
-//! 扩展契约:保留的标准端口 Trait + 风险分级 + HITL 审批(core-engine §5.2)。
+//! 扩展契约:保留的标准端口 Trait、自适应环境/语义令牌值对象与风险分级(core-engine §5.2)。
 //!
-//! 本模块保留活跃端口(`RenderBackend` / `OsShellBridge` / `DesignLanguagePack`
-//! / `AgentToolProvider`)与相关值对象。`DesignLanguagePack::id` 返回
-//! [`String`],遵循 Flat Rust 约定(公共 API 禁返回借用)。
+//! 本模块保留活跃端口(`RenderBackend` / `OsShellBridge`)与相关值对象。
+//! 设计语言令牌、动效物理表、载荷值与 Agent/HITL 契约已上收至 L2/L3/L4。
 //!
 //! 错误统一 [`FormaError`](crate::FormaError)(红线 3),规范中的
-//! `RenderError` / `ExtensionError` / `AgentToolError` 均映射到统一类型。
+//! `RenderError` / `ExtensionError` 均映射到统一类型。
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -588,7 +586,7 @@ pub trait OsShellBridge: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// 3. DesignLanguagePack
+// 3. 自适应环境与语义令牌基元
 // ---------------------------------------------------------------------------
 
 /// 动态字体倍率合法区间下界(platform-dlp §4.1 轴 4:0.8× ~ 3.0×)。
@@ -647,57 +645,6 @@ pub enum ColorScheme {
     Light,
     /// 深色方案。
     Dark,
-}
-
-/// 焦点指示器的绘制方式(§3.3 第 5 维 / SPEC-03-R3.2)。
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
-pub enum FocusKind {
-    /// 单描边环。
-    #[default]
-    Ring,
-    /// 双描边环(Fluent 风格:内描边 + 外描边)。
-    DoubleRing,
-    /// 强调色外晕(Apple 风格)。
-    Glow,
-    /// 虚线框(高对比/复古风格)。
-    Dashed,
-}
-
-/// 焦点环渲染规格(SPEC-03-R3.5)。
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct FocusRingSpec {
-    /// 绘制方式。
-    pub kind: FocusKind,
-    /// 环宽(设备像素)。
-    pub width: f32,
-    /// 与节点边缘的外扩偏移(设备像素)。
-    pub offset: f32,
-    /// 环颜色(非预乘 RGBA8)。
-    pub color: [u8; 4],
-}
-
-impl Default for FocusRingSpec {
-    fn default() -> Self {
-        Self {
-            kind: FocusKind::Ring,
-            width: 2.0,
-            offset: 0.0,
-            color: [24, 24, 27, 255],
-        }
-    }
-}
-
-/// 盒阴影规格(SPEC-03-R3.2/R3.5)。
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct BoxShadowSpec {
-    /// 阴影颜色(非预乘 RGBA8)。
-    pub color: [u8; 4],
-    /// 模糊直径(设备像素)。
-    pub blur: f32,
-    /// 扩散半径(设备像素)。
-    pub spread: f32,
-    /// 偏移 `(dx, dy)`(设备像素)。
-    pub offset: (f32, f32),
 }
 
 /// 自适应环境快照(platform-dlp §4.1 四轴;AX-M17 承载运行时可切项)。
@@ -961,211 +908,9 @@ pub struct ResolvedMaterial {
     pub border: Option<[u8; 4]>,
 }
 
-/// 弹簧参数(质量 m = 1;platform-dlp §3.3 第三支柱 / §5 EI-05)。
-///
-/// 参数以千分比整数存储(`damping_milli`,如 0.84 → 840),保证 `Tokens`
-/// 仍是 `Eq + Hash` 且 DLP 预设可为 `const`;求解时再转 f32。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SpringSpec {
-    /// 阻尼比 ζ 的千分比(840 = 0.84;ζ<1 允许过冲,=1 临界,>1 过阻尼)。
-    pub damping_milli: u16,
-    /// 刚度 k(ω₀ = √k)。
-    pub stiffness: u16,
-}
-
-impl SpringSpec {
-    /// 常量构造(千分比),供 DLP 预设使用。
-    #[must_use]
-    pub const fn from_milli(damping_milli: u16, stiffness: u16) -> Self {
-        Self {
-            damping_milli,
-            stiffness,
-        }
-    }
-
-    /// 阻尼比 ζ。
-    #[must_use]
-    pub fn damping_ratio(&self) -> f32 {
-        f32::from(self.damping_milli) / 1000.0
-    }
-
-    /// 是否为临界/过阻尼(Effects 弹簧要求 ζ ≥ 1.0)。
-    #[must_use]
-    pub const fn is_critically_damped(&self) -> bool {
-        self.damping_milli >= 1000
-    }
-}
-
-/// 一组三档弹簧(fast/default/slow;platform-dlp §3.3)。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Springs {
-    /// 快速档(交互反馈)。
-    pub fast: SpringSpec,
-    /// 默认档(页面/组件过渡)。
-    pub default: SpringSpec,
-    /// 慢速档(强调/大面积形变)。
-    pub slow: SpringSpec,
-}
-
-/// 统一物理弹簧契约(platform-dlp §3.3 / §5 EI-05):空间与效果各三档。
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MotionPhysicsTable {
-    /// 空间弹簧(位置/尺寸/缩放/旋转/圆角,允许过冲)。
-    pub spatial: Springs,
-    /// 效果弹簧(颜色/透明度/阴影,强制 ζ≥1.0)。
-    pub effects: Springs,
-}
-
-impl Default for MotionPhysicsTable {
-    fn default() -> Self {
-        Self::web()
-    }
-}
-
-impl MotionPhysicsTable {
-    /// Apple Liquid Glass 预设(空间轻过冲,效果临界阻尼)。
-    #[must_use]
-    pub const fn liquid_glass() -> Self {
-        Self {
-            spatial: Springs {
-                fast: SpringSpec::from_milli(840, 520),
-                default: SpringSpec::from_milli(860, 380),
-                slow: SpringSpec::from_milli(900, 260),
-            },
-            effects: Springs {
-                fast: SpringSpec::from_milli(1000, 600),
-                default: SpringSpec::from_milli(1000, 420),
-                slow: SpringSpec::from_milli(1000, 300),
-            },
-        }
-    }
-
-    /// Android M3 Expressive 预设(空间允许明显过冲 ζ=0.6)。
-    #[must_use]
-    pub const fn material3_expressive() -> Self {
-        Self {
-            spatial: Springs {
-                fast: SpringSpec::from_milli(600, 800),
-                default: SpringSpec::from_milli(700, 450),
-                slow: SpringSpec::from_milli(800, 220),
-            },
-            effects: Springs {
-                fast: SpringSpec::from_milli(1000, 700),
-                default: SpringSpec::from_milli(1000, 480),
-                slow: SpringSpec::from_milli(1000, 320),
-            },
-        }
-    }
-
-    /// Windows Fluent 预设(克制动效,少过冲)。
-    #[must_use]
-    pub const fn fluent() -> Self {
-        Self {
-            spatial: Springs {
-                fast: SpringSpec::from_milli(900, 500),
-                default: SpringSpec::from_milli(940, 360),
-                slow: SpringSpec::from_milli(1000, 240),
-            },
-            effects: Springs {
-                fast: SpringSpec::from_milli(1000, 550),
-                default: SpringSpec::from_milli(1000, 400),
-                slow: SpringSpec::from_milli(1000, 280),
-            },
-        }
-    }
-
-    /// GNOME / Web 预设(轻量流畅,近临界)。
-    #[must_use]
-    pub const fn web() -> Self {
-        Self {
-            spatial: Springs {
-                fast: SpringSpec::from_milli(950, 550),
-                default: SpringSpec::from_milli(980, 380),
-                slow: SpringSpec::from_milli(1000, 250),
-            },
-            effects: Springs {
-                fast: SpringSpec::from_milli(1000, 600),
-                default: SpringSpec::from_milli(1000, 420),
-                slow: SpringSpec::from_milli(1000, 300),
-            },
-        }
-    }
-
-    /// 校验 EI-05 约束:Effects 三档必须 ζ≥1.0(禁止颜色/透明度过冲闪烁)。
-    pub fn validate(&self) -> Result<(), FormaError> {
-        for spec in [self.effects.fast, self.effects.default, self.effects.slow] {
-            if !spec.is_critically_damped() {
-                return Err(FormaError::InvalidOperation {
-                    reason: String::from(
-                        "Effects spring must be critically damped (damping_ratio >= 1.0)",
-                    ),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// 按 `Reduced Motion` 降级并选择弹簧(§5 EI-05):
-    /// 空间位移归零(返回 `None` 表示瞬时完成);效果降级为 fast 档。
-    #[must_use]
-    pub fn effective(&self, spatial: bool, reduced_motion: bool) -> Option<SpringSpec> {
-        if spatial {
-            if reduced_motion {
-                None
-            } else {
-                Some(self.spatial.default)
-            }
-        } else if reduced_motion {
-            Some(self.effects.fast)
-        } else {
-            Some(self.effects.default)
-        }
-    }
-}
-
-/// 平台习语集(M1 占位)。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PlatformIdioms {
-    /// 习语包名。
-    pub idiom_pack: String,
-}
-
-/// 4. 设计语言包契约(规范 §5.2:W3C DTCG 2025.10 + 五维热插拔)。
-///
-/// 偏差注记:`id` 返回 [`String`] 而非 `&str`(红线 4,见模块文档)。
-pub trait DesignLanguagePack: Send + Sync {
-    /// 包 id(如 `dlp-apple-liquid-glass`)。
-    fn id(&self) -> String;
-    /// 解析 Token 集。
-    fn resolve_tokens(&self, env: &AdaptiveEnvironment) -> ResolvedTokenSet;
-    /// 解析指定角色的材质。
-    fn resolve_material(&self, role: SurfaceRole, env: &AdaptiveEnvironment) -> ResolvedMaterial;
-    /// 动效物理表。
-    fn motion_table(&self, env: &AdaptiveEnvironment) -> MotionPhysicsTable;
-    /// 平台习语。
-    fn idioms(&self) -> PlatformIdioms;
-}
-
 // ---------------------------------------------------------------------------
-// 4. 跨值载荷 & AgentToolProvider + 风险分级 + HITL
+// 4. 风险分级
 // ---------------------------------------------------------------------------
-
-/// 跨值载荷(JSON 同构子集;M1 内核零依赖,不引 serde)。
-#[derive(Clone, Debug, PartialEq)]
-pub enum PayloadValue {
-    /// 空。
-    Null,
-    /// 布尔。
-    Bool(bool),
-    /// 数值。
-    Num(f64),
-    /// 字符串。
-    Str(String),
-    /// 列表。
-    List(Vec<PayloadValue>),
-    /// 映射(键序确定,保证重放一致)。
-    Map(BTreeMap<String, PayloadValue>),
-}
 
 /// 工具风险分级(规范 §5.2 / §6.3)。
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1186,98 +931,6 @@ impl RiskTier {
     }
 }
 
-/// 工具规格(含风险分级;input_schema 为 JSON Schema 文本)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AgentToolSpec {
-    /// 工具名。
-    pub name: String,
-    /// 描述(受 §6.3 约束:界面文本禁止覆盖此 Schema 描述)。
-    pub description: String,
-    /// 输入 JSON Schema。
-    pub input_schema: String,
-    /// 风险分级。
-    pub risk_tier: RiskTier,
-}
-
-/// 一次工具调用。
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgentToolCall {
-    /// 目标工具名。
-    pub tool: String,
-    /// 入参载荷。
-    pub payload: PayloadValue,
-}
-
-/// 工具执行结果。
-#[derive(Clone, Debug, PartialEq)]
-pub struct AgentToolResult {
-    /// 出参载荷。
-    pub output: PayloadValue,
-}
-
-/// HITL 一次性审批证明(规范 §6.3:仅人类真实键鼠/触控确认后经 `HitlLedger` 签发)。
-///
-/// 字段私有:外部 crate 无法伪造字面量构造(SPEC-02-R3.3)。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HitlApprovalProof {
-    /// 证明序号(签发方保证一次性消费)。
-    serial: u64,
-    /// 被批准的工具名(串绑工具,不可转用)。
-    tool: String,
-}
-
-impl HitlApprovalProof {
-    /// 构造证明(仅限内核 `hitl::HitlLedger` 签发路径)。
-    pub(crate) fn new(serial: u64, tool: String) -> Self {
-        Self { serial, tool }
-    }
-
-    /// 证明序号(只读)。
-    #[must_use]
-    pub const fn serial(&self) -> u64 {
-        self.serial
-    }
-
-    /// 被批准的工具名(只读)。
-    #[must_use]
-    pub fn tool(&self) -> &str {
-        &self.tool
-    }
-}
-
-/// 6. AI 工具与安全生成式 UI 契约(规范 §5.2:WebMCP UI-as-API + A2UI/AG-UI 沙箱)。
-pub trait AgentToolProvider: Send + Sync {
-    /// 列出工具(含 name / description / input_schema / risk_tier)。
-    fn list_tools(&self) -> Vec<AgentToolSpec>;
-    /// 执行工具;`RiskTier::Destructive` 缺失有效证明必返回
-    /// [`FormaError::HitlApprovalRequired`](crate::FormaError)。
-    fn execute_tool(
-        &self,
-        call: &AgentToolCall,
-        approval: Option<HitlApprovalProof>,
-    ) -> Result<AgentToolResult, crate::FormaError>;
-}
-
-/// HITL 强制闸:按规范 §6.3 语义校验审批证明。
-///
-/// `ReadOnly` / `ReversibleMutation` 直接放行;`Destructive` 要求证明存在
-/// 且串绑同一工具。所有 `AgentToolProvider` 实现应在入口调用本函数。
-pub fn require_hitl_approval(
-    risk: RiskTier,
-    tool: &str,
-    approval: Option<&HitlApprovalProof>,
-) -> Result<(), crate::FormaError> {
-    if !risk.requires_hitl() {
-        return Ok(());
-    }
-    match approval {
-        Some(proof) if proof.tool == tool => Ok(()),
-        _ => Err(crate::FormaError::HitlApprovalRequired {
-            tool: String::from(tool),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -1288,35 +941,6 @@ mod tests {
         assert!(!RiskTier::ReadOnly.requires_hitl());
         assert!(!RiskTier::ReversibleMutation.requires_hitl());
         assert!(RiskTier::Destructive.requires_hitl());
-    }
-
-    #[test]
-    fn destructive_without_proof_is_rejected() {
-        let err = require_hitl_approval(RiskTier::Destructive, "delete_project", None)
-            .expect_err("缺失证明必须被拒绝");
-        assert_eq!(
-            err,
-            crate::FormaError::HitlApprovalRequired {
-                tool: String::from("delete_project")
-            }
-        );
-    }
-
-    #[test]
-    fn destructive_with_matching_proof_passes() {
-        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
-        require_hitl_approval(RiskTier::Destructive, "delete_project", Some(&proof)).unwrap();
-    }
-
-    #[test]
-    fn proof_bound_to_another_tool_is_rejected() {
-        let proof = HitlApprovalProof::new(7, String::from("delete_project"));
-        assert!(require_hitl_approval(RiskTier::Destructive, "purge_cache", Some(&proof)).is_err());
-    }
-
-    #[test]
-    fn read_only_tier_needs_no_proof() {
-        require_hitl_approval(RiskTier::ReadOnly, "read_scene", None).unwrap();
     }
 
     // AX-M17 详设 §3:默认值与越界拒绝。
@@ -1410,11 +1034,11 @@ mod tests {
             [255, 255, 255, 255],
             [24, 24, 27, 255],
             [107, 114, 128, 255],
-            [59, 130, 246, 255],
+            [29, 78, 216, 255],
             [255, 255, 255, 255],
             [220, 38, 38, 255],
             [229, 231, 235, 255],
-            [59, 130, 246, 255],
+            [29, 78, 216, 255],
             [22, 163, 74, 255],
             [217, 119, 6, 255],
             [2, 132, 199, 255],
@@ -1531,29 +1155,5 @@ mod tests {
             }
         }
         assert!(CpuLike.gpu_memory_bytes().is_none());
-    }
-
-    #[test]
-    fn motion_physics_presets_validate_and_reject_subcritical_effects() {
-        for table in [
-            MotionPhysicsTable::liquid_glass(),
-            MotionPhysicsTable::material3_expressive(),
-            MotionPhysicsTable::fluent(),
-            MotionPhysicsTable::web(),
-        ] {
-            assert!(table.validate().is_ok());
-            assert_eq!(table.effective(true, true), None);
-            assert_eq!(table.effective(true, false), Some(table.spatial.default));
-            assert_eq!(table.effective(false, true), Some(table.effects.fast));
-            assert_eq!(table.effective(false, false), Some(table.effects.default));
-        }
-        assert_eq!(MotionPhysicsTable::default(), MotionPhysicsTable::web());
-
-        let mut bad = MotionPhysicsTable::liquid_glass();
-        bad.effects.default = SpringSpec::from_milli(950, 400);
-        assert!(matches!(
-            bad.validate(),
-            Err(crate::FormaError::InvalidOperation { .. })
-        ));
     }
 }

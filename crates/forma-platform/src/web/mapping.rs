@@ -6,8 +6,7 @@
 //! 规范锚点:core-engine §4.1 P0(输入源)、EI-07(输入来源 HITL 分流)。
 
 use forma_kernel::{EventType, InputSource, Key};
-use forma_layout::Point;
-use forma_runtime::EngineInput;
+use forma_runtime::{EngineInput, Point};
 
 /// 指针/点击类输入(坐标取事件相对画布的 CSS px;逻辑 px 与布局单位一致)。
 #[must_use]

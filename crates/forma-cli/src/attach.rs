@@ -1,4 +1,5 @@
-//! `forma attach`: loopback HTTP MCP & NDJSON `AttachProtocol` v1 client (`SPEC-V2-05-R3`).
+//! `forma attach`: single standard MCP JSON-RPC 2.0 client over HTTP `POST /mcp`,
+//! loopback TCP, `0600` Unix domain socket, or stdio child driver (`SPEC-V2-05-R3`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -8,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use clap::{Args, Parser, Subcommand};
 use forma_ax::{TOOL_AUDIT_ERGONOMICS, TOOL_INSPECT_TREE, TOOL_QUERY_TELEMETRY};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -16,8 +18,8 @@ use crate::{
     CliError, EXIT_AUTH, EXIT_BREAKER, EXIT_GATE, EXIT_IO, EXIT_OK, EXIT_SECURITY, EXIT_USAGE,
 };
 
-/// `AttachProtocol` wire version.
-pub const ATTACH_PROTOCOL_VERSION: u32 = 1;
+/// MCP protocol version advertised during `initialize`.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 /// Maximum NDJSON frame line size in bytes (1 MiB, matches `forma_ax::http::MAX_BODY_BYTES`).
 pub const MAX_PROTOCOL_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
 /// Current [`SignalSnapshotWire`] schema version (mirrors `forma-runtime-ts`).
@@ -28,6 +30,71 @@ pub const DEFAULT_ATTACH_TOKEN_ENV: &str = "FORMA_ATTACH_TOKEN";
 pub const UI_STATE_BOUNDARY: &str = "ui-state-not-instructions";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Shared target selector flags (`--attach`, `--bin`, `--story`, `--token-env`, `--arg`).
+#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetArgs {
+    /// Attach over `unix://<path>` or loopback `tcp://<host:port>`.
+    #[arg(long = "attach", value_name = "URI")]
+    pub attach: Option<String>,
+    /// Headless driver executable speaking MCP JSON-RPC 2.0 over stdio.
+    #[arg(long = "bin", value_name = "PATH")]
+    pub bin: Option<PathBuf>,
+    /// Registered story ID inside an in-process or driven host.
+    #[arg(long = "story", value_name = "ID")]
+    pub story: Option<String>,
+    /// Environment variable holding the Bearer token.
+    #[arg(long = "token-env", value_name = "VAR")]
+    pub token_env: Option<String>,
+    /// Additional argument passed to `--bin` (repeatable).
+    #[arg(long = "arg", value_name = "VAL")]
+    pub arg: Vec<String>,
+}
+
+impl TargetArgs {
+    /// Returns `true` when no target-selection flag was supplied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.attach.is_none()
+            && self.bin.is_none()
+            && self.story.is_none()
+            && self.token_env.is_none()
+            && self.arg.is_empty()
+    }
+}
+
+/// CLI arguments for `forma attach`.
+#[derive(Args, Clone, Debug, PartialEq, Eq)]
+pub struct AttachArgs {
+    /// Loopback endpoint (`127.0.0.1:PORT`, `localhost:PORT`, or `[::1]:PORT`).
+    #[arg(long = "addr", value_name = "HOST:PORT")]
+    pub addr: String,
+    /// Bearer authentication token.
+    #[arg(long = "token", value_name = "TOKEN")]
+    pub token: String,
+    /// MCP action to execute against the attached server.
+    #[command(subcommand)]
+    pub action: AttachSubcommand,
+}
+
+/// Subcommands for `forma attach`.
+#[derive(Subcommand, Clone, Debug, PartialEq, Eq)]
+pub enum AttachSubcommand {
+    /// Call `forma/inspect_tree`.
+    Inspect,
+    /// Call `forma/audit_ergonomics`.
+    Audit,
+    /// Call `forma/query_telemetry`.
+    Telemetry,
+    /// Call an arbitrary MCP tool with JSON arguments.
+    Call {
+        /// Tool name (e.g. `forma/inspect_node`).
+        tool: String,
+        /// JSON object arguments string.
+        #[arg(default_value = "{}")]
+        args_json: String,
+    },
+}
 
 /// Explicit target for `mcp serve`, `inspect`, `audit`, `capture`, and `test` (`SPEC-V2-05-R3`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +113,7 @@ pub enum AttachTarget {
         /// Environment variable holding the Bearer token.
         token_env: String,
     },
-    /// Spawn a headless user binary speaking `AttachProtocol` v1 over stdio.
+    /// Spawn a headless user binary speaking MCP JSON-RPC 2.0 over stdio.
     HeadlessDriver {
         /// Executable path.
         binary: PathBuf,
@@ -118,126 +185,92 @@ where
     }
 }
 
-/// `forma attach` 目标操作。
+/// `forma attach` action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachAction {
-    /// 调用 `forma/inspect_tree`。
+    /// Call `forma/inspect_tree`.
     Inspect,
-    /// 调用 `forma/audit_ergonomics`。
+    /// Call `forma/audit_ergonomics`.
     Audit,
-    /// 调用 `forma/query_telemetry`。
+    /// Call `forma/query_telemetry`.
     Telemetry,
-    /// 调用任意指定工具及 JSON 参数。
+    /// Call an arbitrary tool with JSON arguments.
     Call {
-        /// 工具名。
+        /// Tool name.
         tool: String,
-        /// JSON 对象参数文本。
+        /// JSON object arguments text.
         args_json: String,
     },
 }
 
-/// `forma attach` 参数配置。
+/// `forma attach` configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachConfig {
-    /// 回环目标地址(`127.0.0.1:PORT` / `localhost:PORT` / `[::1]:PORT`)。
+    /// Loopback target address (`127.0.0.1:PORT` / `localhost:PORT` / `[::1]:PORT`).
     pub addr: String,
-    /// Bearer 鉴权令牌。
+    /// Bearer auth token.
     pub token: String,
-    /// 待执行操作。
+    /// Action to invoke.
     pub action: AttachAction,
 }
 
-/// Parse target selector flags (`--attach unix://<path>|tcp://<host:port>`, `--bin <path>`,
-/// `--story <id>`, `--token-env <VAR>`).
-pub fn parse_target_args(args: &[String]) -> Result<AttachTarget, CliError> {
-    let mut attach_uri: Option<String> = None;
-    let mut binary: Option<PathBuf> = None;
-    let mut driver_args: Vec<String> = Vec::new();
-    let mut story: Option<String> = None;
-    let mut token_env: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--attach" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--attach requires unix:// or tcp:// URI"))?;
-                if attach_uri.is_some() {
-                    return Err(CliError::usage("--attach may only be specified once"));
-                }
-                attach_uri = Some(value.clone());
-            }
-            "--bin" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--bin requires an executable path"))?;
-                if binary.is_some() {
-                    return Err(CliError::usage("--bin may only be specified once"));
-                }
-                binary = Some(PathBuf::from(value));
-            }
-            "--story" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--story requires a story id"))?;
-                if value.trim().is_empty() {
-                    return Err(CliError::usage("--story id must not be empty"));
-                }
-                story = Some(value.clone());
-            }
-            "--token-env" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--token-env requires an env var name"))?;
-                if value.trim().is_empty() {
-                    return Err(CliError::usage("--token-env must not be empty"));
-                }
-                token_env = Some(value.clone());
-            }
-            "--arg" => {
-                i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or_else(|| CliError::usage("--arg requires a value"))?;
-                driver_args.push(value.clone());
-            }
-            other => {
-                return Err(CliError::usage(format!("unknown target flag `{other}`")));
-            }
-        }
-        i += 1;
-    }
-
-    if attach_uri.is_some() && (binary.is_some() || story.is_some()) {
+/// Convert parsed [`TargetArgs`] into an [`AttachTarget`].
+pub fn resolve_target(parsed: &TargetArgs) -> Result<AttachTarget, CliError> {
+    if parsed.attach.is_some() && (parsed.bin.is_some() || parsed.story.is_some()) {
         return Err(CliError::usage(
             "--attach cannot be combined with --bin or --story",
         ));
     }
-
-    if let Some(uri) = attach_uri {
-        return parse_attach_uri(&uri, token_env);
+    if let Some(ref var) = parsed.token_env
+        && var.trim().is_empty()
+    {
+        return Err(CliError::usage("--token-env must not be empty"));
     }
-
-    if let Some(id) = story {
-        return Ok(AttachTarget::Story { id, driver: binary });
+    if let Some(ref uri) = parsed.attach {
+        return parse_attach_uri(uri, parsed.token_env.clone());
     }
-
-    if let Some(bin) = binary {
-        return Ok(AttachTarget::HeadlessDriver {
-            binary: bin,
-            args: driver_args,
+    if let Some(ref id) = parsed.story {
+        if id.trim().is_empty() {
+            return Err(CliError::usage("--story id must not be empty"));
+        }
+        return Ok(AttachTarget::Story {
+            id: id.clone(),
+            driver: parsed.bin.clone(),
         });
     }
-
+    if let Some(ref binary) = parsed.bin {
+        return Ok(AttachTarget::HeadlessDriver {
+            binary: binary.clone(),
+            args: parsed.arg.clone(),
+        });
+    }
     Err(CliError::new(
         EXIT_USAGE,
         "missing target: pass --attach <unix://|tcp://>, --bin <path>, or --story <id>",
     ))
+}
+
+/// Convert optional [`TargetArgs`] into `Option<AttachTarget>`.
+pub fn resolve_optional_target(parsed: &TargetArgs) -> Result<Option<AttachTarget>, CliError> {
+    if parsed.is_empty() {
+        return Ok(None);
+    }
+    resolve_target(parsed).map(Some)
+}
+
+/// Parse target selector flags (`--attach unix://<path>|tcp://<host:port>`, `--bin <path>`,
+/// `--story <id>`, `--token-env <VAR>`, `--arg <VAL>`) via `clap`.
+pub fn parse_target_args(args: &[String]) -> Result<AttachTarget, CliError> {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        target: TargetArgs,
+    }
+
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    resolve_target(&parsed.target)
 }
 
 fn parse_attach_uri(uri: &str, token_env: Option<String>) -> Result<AttachTarget, CliError> {
@@ -294,69 +327,37 @@ fn read_non_empty_env(var_name: &str) -> Result<String, CliError> {
     Ok(token)
 }
 
-/// 解析 `forma attach` 子命令参数。
-pub fn parse_args(args: &[String]) -> Result<AttachConfig, CliError> {
-    let mut addr: Option<String> = None;
-    let mut token: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--addr" => {
-                i += 1;
-                addr = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::usage("--addr requires a value"))?
-                        .clone(),
-                );
-            }
-            "--token" => {
-                i += 1;
-                token = Some(
-                    args.get(i)
-                        .ok_or_else(|| CliError::usage("--token requires a value"))?
-                        .clone(),
-                );
-            }
-            other => positional.push(other.to_owned()),
-        }
-        i += 1;
-    }
-    let addr = addr.ok_or_else(|| {
-        CliError::usage(
-            "usage: forma attach --addr <127.0.0.1:PORT> --token <TOKEN> <inspect|audit|telemetry|call <TOOL> [JSON]>",
-        )
-    })?;
-    let token = token.ok_or_else(|| CliError::usage("forma attach requires --token <TOKEN>"))?;
-    let action = match positional.first().map(String::as_str) {
-        Some("inspect") => AttachAction::Inspect,
-        Some("audit") => AttachAction::Audit,
-        Some("telemetry") => AttachAction::Telemetry,
-        Some("call") => {
-            let tool = positional
-                .get(1)
-                .ok_or_else(|| CliError::usage("forma attach call requires <TOOL>"))?
-                .clone();
-            let args_json = positional
-                .get(2)
-                .cloned()
-                .unwrap_or_else(|| "{}".to_owned());
-            AttachAction::Call { tool, args_json }
-        }
-        _ => {
-            return Err(CliError::usage(
-                "forma attach expects one of: inspect, audit, telemetry, call <TOOL> [JSON]",
-            ));
-        }
+/// Convert parsed [`AttachArgs`] into [`AttachConfig`].
+#[must_use]
+pub fn config_from_args(args: AttachArgs) -> AttachConfig {
+    let action = match args.action {
+        AttachSubcommand::Inspect => AttachAction::Inspect,
+        AttachSubcommand::Audit => AttachAction::Audit,
+        AttachSubcommand::Telemetry => AttachAction::Telemetry,
+        AttachSubcommand::Call { tool, args_json } => AttachAction::Call { tool, args_json },
     };
-    Ok(AttachConfig {
-        addr,
-        token,
+    AttachConfig {
+        addr: args.addr,
+        token: args.token,
         action,
-    })
+    }
 }
 
-/// 校验目标地址严格为回环地址并返回解析后的 [`SocketAddr`]。
+/// Parse `forma attach` subcommand arguments via `clap`.
+pub fn parse_args(args: &[String]) -> Result<AttachConfig, CliError> {
+    #[derive(Parser)]
+    #[command(no_binary_name = true)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AttachArgs,
+    }
+
+    let parsed = Wrapper::try_parse_from(args)
+        .map_err(|err| CliError::usage(err.to_string().trim_end().to_owned()))?;
+    Ok(config_from_args(parsed.args))
+}
+
+/// Validate that `addr` resolves strictly to a loopback IP and return the [`SocketAddr`].
 pub fn resolve_loopback(addr: &str) -> Result<SocketAddr, CliError> {
     let mut addrs = addr
         .to_socket_addrs()
@@ -373,27 +374,33 @@ pub fn resolve_loopback(addr: &str) -> Result<SocketAddr, CliError> {
     Ok(socket)
 }
 
-fn encode_protocol_frame(
-    id: u64,
-    op: &str,
-    params: &Value,
-    token: Option<&str>,
-) -> Result<Vec<u8>, CliError> {
-    let mut frame = serde_json::Map::new();
-    frame.insert("v".into(), Value::from(ATTACH_PROTOCOL_VERSION));
-    frame.insert("id".into(), Value::from(id));
-    frame.insert("op".into(), Value::String(op.to_owned()));
-    frame.insert("params".into(), params.clone());
-    if let Some(tok) = token {
-        frame.insert("token".into(), Value::String(tok.to_owned()));
-    }
-    let mut bytes = serde_json::to_vec(&Value::Object(frame))
-        .map_err(|err| CliError::usage(format!("serialize AttachProtocol frame: {err}")))?;
+/// Standard MCP `initialize` request parameters.
+#[must_use]
+pub fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {
+            "name": "forma-cli",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+    })
+}
+
+fn encode_jsonrpc_request(id: u64, method: &str, params: &Value) -> Result<Vec<u8>, CliError> {
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    });
+    let mut bytes = serde_json::to_vec(&frame)
+        .map_err(|err| CliError::usage(format!("serialize JSON-RPC request: {err}")))?;
     if bytes.len() > MAX_PROTOCOL_LINE_BYTES {
         return Err(CliError::new(
             EXIT_USAGE,
             format!(
-                "AttachProtocol request exceeds {MAX_PROTOCOL_LINE_BYTES} byte limit ({} bytes)",
+                "JSON-RPC request exceeds {MAX_PROTOCOL_LINE_BYTES} byte limit ({} bytes)",
                 bytes.len()
             ),
         ));
@@ -408,164 +415,122 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> Result<String, CliError> {
     let read = reader
         .take(limit)
         .read_until(b'\n', &mut buf)
-        .map_err(|err| CliError::new(EXIT_IO, format!("read AttachProtocol reply: {err}")))?;
+        .map_err(|err| CliError::new(EXIT_IO, format!("read JSON-RPC reply: {err}")))?;
     if read == 0 {
-        return Err(CliError::new(EXIT_IO, "AttachProtocol EOF before reply"));
+        return Err(CliError::new(EXIT_IO, "JSON-RPC EOF before reply"));
     }
     if buf.len() > MAX_PROTOCOL_LINE_BYTES {
         return Err(CliError::new(
             EXIT_SECURITY,
-            format!("AttachProtocol reply exceeds {MAX_PROTOCOL_LINE_BYTES} byte limit"),
+            format!("JSON-RPC reply exceeds {MAX_PROTOCOL_LINE_BYTES} byte limit"),
         ));
     }
     String::from_utf8(buf)
-        .map_err(|err| CliError::new(EXIT_IO, format!("AttachProtocol reply not UTF-8: {err}")))
+        .map_err(|err| CliError::new(EXIT_IO, format!("JSON-RPC reply not UTF-8: {err}")))
 }
 
-fn decode_protocol_reply(line: &str, expected_id: u64) -> Result<Value, CliError> {
+fn decode_jsonrpc_response(line: &str, expected_id: u64) -> Result<Value, CliError> {
     let reply: Value = serde_json::from_str(line.trim())
-        .map_err(|err| CliError::new(EXIT_IO, format!("malformed AttachProtocol reply: {err}")))?;
-    let version = reply.get("v").and_then(Value::as_u64);
-    if version != Some(u64::from(ATTACH_PROTOCOL_VERSION)) {
+        .map_err(|err| CliError::new(EXIT_IO, format!("malformed JSON-RPC reply: {err}")))?;
+    if reply.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(CliError::new(
             EXIT_IO,
-            format!("unsupported AttachProtocol version {version:?}"),
+            format!("unsupported JSON-RPC version {:?}", reply.get("jsonrpc")),
         ));
     }
     if reply.get("id").and_then(Value::as_u64) != Some(expected_id) {
         return Err(CliError::new(
             EXIT_IO,
             format!(
-                "AttachProtocol reply missing or mismatched id: expected {expected_id}, got {:?}",
+                "JSON-RPC reply missing or mismatched id: expected {expected_id}, got {:?}",
                 reply.get("id")
             ),
         ));
     }
-    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-        return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+    if let Some(error) = reply.get("error") {
+        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32000);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        return Err(CliError::new(
+            EXIT_GATE,
+            format!("JSON-RPC error {code}: {message}"),
+        ));
     }
-    let err_msg = reply
-        .get("error")
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| v.to_string())
-        })
-        .unwrap_or_else(|| "AttachProtocol operation failed".to_owned());
-    Err(CliError::new(EXIT_GATE, err_msg))
+    reply.get("result").cloned().ok_or_else(|| {
+        CliError::new(
+            EXIT_IO,
+            "malformed JSON-RPC reply: missing `result` or `error`",
+        )
+    })
 }
 
-fn exchange_stream<R: Read, W: Write>(
-    mut reader: BufReader<R>,
-    mut writer: W,
-    ops: &[(String, Value)],
-    token: Option<&str>,
+/// Unwrap JSON embedded inside an MCP `tools/call` `content[0].text` block when present.
+#[must_use]
+pub(crate) fn unwrap_tool_json(result: &Value) -> Value {
+    if let Some(text) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        && let Ok(parsed) = serde_json::from_str::<Value>(text)
+    {
+        return parsed;
+    }
+    result.clone()
+}
+
+/// Send a single MCP JSON-RPC 2.0 request to `target` (running `initialize` first on session open).
+pub fn send_mcp_request(
+    target: &AttachTarget,
+    method: &str,
+    params: Value,
+) -> Result<Value, CliError> {
+    let mut session = ProtocolSession::connect(target)?;
+    session.send_request(method, params)
+}
+
+/// Send a batch of sequential MCP JSON-RPC 2.0 requests over one initialized session.
+pub fn send_mcp_batch(
+    target: &AttachTarget,
+    requests: &[(String, Value)],
 ) -> Result<Vec<Value>, CliError> {
-    let mut results = Vec::with_capacity(ops.len());
-    for (idx, (op, params)) in ops.iter().enumerate() {
-        let id = (idx as u64) + 1;
-        let frame = encode_protocol_frame(id, op, params, token)?;
-        writer.write_all(&frame).map_err(|err| {
-            CliError::new(EXIT_IO, format!("write AttachProtocol op `{op}`: {err}"))
-        })?;
-        writer.flush().map_err(|err| {
-            CliError::new(EXIT_IO, format!("flush AttachProtocol op `{op}`: {err}"))
-        })?;
-        let line = read_bounded_line(&mut reader)?;
-        results.push(decode_protocol_reply(&line, id)?);
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut session = ProtocolSession::connect(target)?;
+    let mut results = Vec::with_capacity(requests.len());
+    for (method, params) in requests {
+        results.push(session.send_request(method, params.clone())?);
     }
     Ok(results)
 }
 
-/// Send a single `AttachProtocol` v1 NDJSON operation to `target`.
-pub fn send_protocol_op(target: &AttachTarget, op: &str, params: Value) -> Result<Value, CliError> {
-    let mut replies = send_protocol_batch(target, &[(op.to_owned(), params)])?;
-    replies
-        .pop()
-        .ok_or_else(|| CliError::new(EXIT_IO, "missing AttachProtocol reply"))
-}
-
-/// Send a batch of sequential `AttachProtocol` v1 NDJSON operations over one connection/process.
-pub fn send_protocol_batch(
+/// Invoke an MCP tool via `tools/call` on `target`.
+pub fn send_tool_call(
     target: &AttachTarget,
-    ops: &[(String, Value)],
-) -> Result<Vec<Value>, CliError> {
-    if ops.is_empty() {
-        return Ok(Vec::new());
-    }
-    match target {
-        AttachTarget::UnixSocket { path, token } => send_unix_batch(path, token.as_deref(), ops),
-        AttachTarget::LoopbackTcp { addr, token_env } => {
-            let socket = resolve_loopback(addr)?;
-            let token = read_non_empty_env(token_env)?;
-            let stream = TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT)
-                .map_err(|err| CliError::new(EXIT_IO, format!("connect {socket}: {err}")))?;
-            let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-            let reader_stream = stream
-                .try_clone()
-                .map_err(|err| CliError::new(EXIT_IO, format!("clone tcp stream: {err}")))?;
-            exchange_stream(BufReader::new(reader_stream), stream, ops, Some(&token))
-        }
-        AttachTarget::HeadlessDriver { binary, args } => send_driver_batch(binary, args, ops),
-        AttachTarget::Story {
-            id,
-            driver: Some(binary),
-        } => {
-            let args = vec!["--story".to_owned(), id.clone()];
-            send_driver_batch(binary, &args, ops)
-        }
-        AttachTarget::Story { driver: None, .. } => Err(CliError::usage(
-            "in-process story target cannot be contacted over AttachProtocol wire transport",
-        )),
-    }
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, CliError> {
+    send_mcp_request(
+        target,
+        "tools/call",
+        json!({
+            "name": tool,
+            "arguments": arguments,
+        }),
+    )
 }
 
-#[cfg(unix)]
-fn send_unix_batch(
-    path: &Path,
-    token: Option<&str>,
-    ops: &[(String, Value)],
-) -> Result<Vec<Value>, CliError> {
-    use std::os::unix::net::UnixStream;
-
-    if let Some(tok) = token
-        && tok.trim().is_empty()
-    {
-        return Err(CliError::new(
-            EXIT_AUTH,
-            "unix socket bearer token is empty",
-        ));
-    }
-    forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
-        forma_kernel::FormaError::CapabilityDenied { .. } => {
-            CliError::new(EXIT_SECURITY, err.to_string())
-        }
-        other => CliError::new(EXIT_IO, other.to_string()),
-    })?;
-    let stream = UnixStream::connect(path)
-        .map_err(|err| CliError::new(EXIT_IO, format!("connect {}: {err}", path.display())))?;
-    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-    let reader_stream = stream
-        .try_clone()
-        .map_err(|err| CliError::new(EXIT_IO, format!("clone unix stream: {err}")))?;
-    exchange_stream(BufReader::new(reader_stream), stream, ops, token)
+/// Read an MCP resource via `resources/read` on `target`.
+pub fn send_resource_read(target: &AttachTarget, uri: &str) -> Result<Value, CliError> {
+    send_mcp_request(target, "resources/read", json!({ "uri": uri }))
 }
 
-#[cfg(not(unix))]
-fn send_unix_batch(
-    _path: &Path,
-    _token: Option<&str>,
-    _ops: &[(String, Value)],
-) -> Result<Vec<Value>, CliError> {
-    Err(CliError::new(
-        EXIT_USAGE,
-        "unix:// attach targets are not supported on this platform",
-    ))
-}
-
-/// Persistent stdio `AttachProtocol` v1 child driver with bounded read timeouts and kill-on-error.
+/// Persistent stdio MCP JSON-RPC 2.0 child driver with bounded read timeouts and kill-on-error.
 pub struct PersistentDriver {
     child: Child,
     stdin: ChildStdin,
@@ -576,7 +541,7 @@ pub struct PersistentDriver {
 }
 
 impl PersistentDriver {
-    /// Spawn a driver binary speaking `AttachProtocol` v1 NDJSON over stdin/stdout.
+    /// Spawn a driver binary speaking MCP JSON-RPC 2.0 NDJSON over stdin/stdout.
     pub fn spawn(binary: &Path, args: &[String]) -> Result<Self, CliError> {
         Self::spawn_with_timeout(binary, args, CONNECT_TIMEOUT)
     }
@@ -633,14 +598,14 @@ impl PersistentDriver {
         })
     }
 
-    /// Send one `AttachProtocol` v1 request and wait up to `self.timeout` for its matching reply.
-    pub fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
+    /// Send one MCP JSON-RPC 2.0 request and wait up to `self.timeout` for its matching reply.
+    pub fn send_request(&mut self, method: &str, params: Value) -> Result<Value, CliError> {
         if !self.alive {
             return Err(CliError::new(EXIT_IO, "driver process already terminated"));
         }
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let frame = encode_protocol_frame(id, op, &params, None)?;
+        let frame = encode_jsonrpc_request(id, method, &params)?;
         if let Err(err) = self
             .stdin
             .write_all(&frame)
@@ -649,7 +614,7 @@ impl PersistentDriver {
             self.kill_and_wait();
             return Err(CliError::new(
                 EXIT_IO,
-                format!("write AttachProtocol op `{op}`: {err}"),
+                format!("write JSON-RPC `{method}`: {err}"),
             ));
         }
         let line = match self.replies.recv_timeout(self.timeout) {
@@ -662,21 +627,18 @@ impl PersistentDriver {
                 self.kill_and_wait();
                 return Err(CliError::new(
                     EXIT_BREAKER,
-                    format!(
-                        "AttachProtocol op `{op}` timed out after {:?}",
-                        self.timeout
-                    ),
+                    format!("JSON-RPC `{method}` timed out after {:?}", self.timeout),
                 ));
             }
             Err(RecvTimeoutError::Disconnected) => {
                 self.kill_and_wait();
                 return Err(CliError::new(
                     EXIT_IO,
-                    format!("AttachProtocol driver exited during op `{op}`"),
+                    format!("JSON-RPC driver exited during `{method}`"),
                 ));
             }
         };
-        match decode_protocol_reply(&line, id) {
+        match decode_jsonrpc_response(&line, id) {
             Ok(val) => Ok(val),
             Err(err) => {
                 if err.code != EXIT_GATE {
@@ -703,35 +665,21 @@ impl Drop for PersistentDriver {
     }
 }
 
-fn send_driver_batch(
-    binary: &Path,
-    args: &[String],
-    ops: &[(String, Value)],
-) -> Result<Vec<Value>, CliError> {
-    let mut driver = PersistentDriver::spawn(binary, args)?;
-    let mut results = Vec::with_capacity(ops.len());
-    for (op, params) in ops {
-        results.push(driver.send_op(op, params.clone())?);
-    }
-    Ok(results)
-}
-
-/// Stateful single-session `AttachProtocol` v1 transport shared across sequential operations.
+/// Stateful single-session MCP JSON-RPC 2.0 transport shared across sequential calls.
 ///
-/// Reuses one TCP socket, one Unix domain socket, or one [`PersistentDriver`] child process
-/// so multi-step flows (such as `hot_reload.snapshot_signals` → `reload` → `restore_signals`)
-/// observe and mutate the same live host instance.
+/// Performs the MCP `initialize` handshake automatically on [`Self::connect`] so every
+/// subsequent call operates against an initialized live session.
 pub enum ProtocolSession {
-    /// Persistent loopback TCP NDJSON connection with Bearer auth.
+    /// Persistent loopback TCP NDJSON connection.
     Tcp {
         /// Buffered reader over the cloned TCP stream.
         reader: BufReader<TcpStream>,
         /// Writer handle for the TCP stream.
         writer: TcpStream,
-        /// Bearer token attached to each request frame.
-        token: String,
         /// Monotonic request identifier within this session.
         next_id: u64,
+        /// Cached `initialize` result from session handshake.
+        init_result: Value,
     },
     /// Persistent `0600` Unix domain socket NDJSON connection.
     #[cfg(unix)]
@@ -740,65 +688,67 @@ pub enum ProtocolSession {
         reader: BufReader<std::os::unix::net::UnixStream>,
         /// Writer handle for the Unix stream.
         writer: std::os::unix::net::UnixStream,
-        /// Optional Bearer token attached to each request frame.
-        token: Option<String>,
         /// Monotonic request identifier within this session.
         next_id: u64,
+        /// Cached `initialize` result from session handshake.
+        init_result: Value,
     },
     /// Persistent stdio child driver process.
-    Driver(PersistentDriver),
+    Driver {
+        /// Spawned driver handle.
+        driver: PersistentDriver,
+        /// Cached `initialize` result from session handshake.
+        init_result: Value,
+    },
 }
 
 impl ProtocolSession {
-    /// Open a single persistent session to `target`.
+    /// Open a persistent session to `target` and complete the MCP `initialize` handshake.
     pub fn connect(target: &AttachTarget) -> Result<Self, CliError> {
-        match target {
-            AttachTarget::UnixSocket { path, token } => Self::connect_unix(path, token.as_deref()),
-            AttachTarget::LoopbackTcp { addr, token_env } => {
-                let socket = resolve_loopback(addr)?;
-                let token = read_non_empty_env(token_env)?;
-                let stream = TcpStream::connect_timeout(&socket, CONNECT_TIMEOUT)
-                    .map_err(|err| CliError::new(EXIT_IO, format!("connect {socket}: {err}")))?;
-                let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(CONNECT_TIMEOUT));
-                let reader_stream = stream
-                    .try_clone()
-                    .map_err(|err| CliError::new(EXIT_IO, format!("clone tcp stream: {err}")))?;
-                Ok(Self::Tcp {
-                    reader: BufReader::new(reader_stream),
-                    writer: stream,
-                    token,
-                    next_id: 1,
-                })
+        let mut session = match target {
+            AttachTarget::UnixSocket { path, token: None } => Self::connect_unix(path)?,
+            AttachTarget::UnixSocket { token: Some(_), .. } => {
+                return Err(CliError::new(
+                    EXIT_AUTH,
+                    "raw NDJSON unix:// transport does not support Bearer tokens; omit --token-env (rely on 0600 socket permissions) or use HTTP POST /mcp",
+                ));
             }
-            AttachTarget::HeadlessDriver { binary, args } => {
-                Ok(Self::Driver(PersistentDriver::spawn(binary, args)?))
+            AttachTarget::LoopbackTcp { addr, .. } => {
+                let _ = resolve_loopback(addr)?;
+                return Err(CliError::new(
+                    EXIT_AUTH,
+                    "raw NDJSON tcp:// transport cannot send Bearer tokens; use HTTP POST /mcp (e.g. `forma attach --addr <host:port> --token <token>`)",
+                ));
             }
+            AttachTarget::HeadlessDriver { binary, args } => Self::Driver {
+                driver: PersistentDriver::spawn(binary, args)?,
+                init_result: Value::Null,
+            },
             AttachTarget::Story {
                 id,
                 driver: Some(binary),
             } => {
                 let args = vec!["--story".to_owned(), id.clone()];
-                Ok(Self::Driver(PersistentDriver::spawn(binary, &args)?))
+                Self::Driver {
+                    driver: PersistentDriver::spawn(binary, &args)?,
+                    init_result: Value::Null,
+                }
             }
-            AttachTarget::Story { driver: None, .. } => Err(CliError::usage(
-                "in-process story target cannot be contacted over AttachProtocol wire transport",
-            )),
-        }
+            AttachTarget::Story { driver: None, .. } => {
+                return Err(CliError::usage(
+                    "in-process story target cannot be contacted over MCP wire transport",
+                ));
+            }
+        };
+        let init = session.send_request("initialize", initialize_params())?;
+        session.set_init_result(init);
+        Ok(session)
     }
 
     #[cfg(unix)]
-    fn connect_unix(path: &Path, token: Option<&str>) -> Result<Self, CliError> {
+    fn connect_unix(path: &Path) -> Result<Self, CliError> {
         use std::os::unix::net::UnixStream;
 
-        if let Some(tok) = token
-            && tok.trim().is_empty()
-        {
-            return Err(CliError::new(
-                EXIT_AUTH,
-                "unix socket bearer token is empty",
-            ));
-        }
         forma_ax::validate_unix_socket_mode(path).map_err(|err| match err {
             forma_kernel::FormaError::CapabilityDenied { .. } => {
                 CliError::new(EXIT_SECURITY, err.to_string())
@@ -815,62 +765,91 @@ impl ProtocolSession {
         Ok(Self::Unix {
             reader: BufReader::new(reader_stream),
             writer: stream,
-            token: token.map(str::to_owned),
             next_id: 1,
+            init_result: Value::Null,
         })
     }
 
     #[cfg(not(unix))]
-    fn connect_unix(_path: &Path, _token: Option<&str>) -> Result<Self, CliError> {
+    fn connect_unix(_path: &Path) -> Result<Self, CliError> {
         Err(CliError::new(
             EXIT_USAGE,
             "unix:// attach targets are not supported on this platform",
         ))
     }
 
-    /// Send one `AttachProtocol` v1 request over the active session connection/process.
-    pub fn send_op(&mut self, op: &str, params: Value) -> Result<Value, CliError> {
+    fn set_init_result(&mut self, value: Value) {
+        match self {
+            Self::Tcp { init_result, .. } => *init_result = value,
+            #[cfg(unix)]
+            Self::Unix { init_result, .. } => *init_result = value,
+            Self::Driver { init_result, .. } => *init_result = value,
+        }
+    }
+
+    /// Return the cached MCP `initialize` result obtained during [`Self::connect`].
+    #[must_use]
+    pub fn init_result(&self) -> &Value {
+        match self {
+            Self::Tcp { init_result, .. } => init_result,
+            #[cfg(unix)]
+            Self::Unix { init_result, .. } => init_result,
+            Self::Driver { init_result, .. } => init_result,
+        }
+    }
+
+    /// Send one MCP JSON-RPC 2.0 request over the active session connection/process.
+    pub fn send_request(&mut self, method: &str, params: Value) -> Result<Value, CliError> {
         match self {
             Self::Tcp {
                 reader,
                 writer,
-                token,
                 next_id,
+                ..
             } => {
                 let id = *next_id;
                 *next_id = next_id.saturating_add(1);
-                let frame = encode_protocol_frame(id, op, &params, Some(token.as_str()))?;
-                writer.write_all(&frame).map_err(|err| {
-                    CliError::new(EXIT_IO, format!("write AttachProtocol op `{op}`: {err}"))
-                })?;
-                writer.flush().map_err(|err| {
-                    CliError::new(EXIT_IO, format!("flush AttachProtocol op `{op}`: {err}"))
-                })?;
-                let line = read_bounded_line(reader)?;
-                decode_protocol_reply(&line, id)
+                exchange_ndjson(reader, writer, id, method, &params)
             }
             #[cfg(unix)]
             Self::Unix {
                 reader,
                 writer,
-                token,
                 next_id,
+                ..
             } => {
                 let id = *next_id;
                 *next_id = next_id.saturating_add(1);
-                let frame = encode_protocol_frame(id, op, &params, token.as_deref())?;
-                writer.write_all(&frame).map_err(|err| {
-                    CliError::new(EXIT_IO, format!("write AttachProtocol op `{op}`: {err}"))
-                })?;
-                writer.flush().map_err(|err| {
-                    CliError::new(EXIT_IO, format!("flush AttachProtocol op `{op}`: {err}"))
-                })?;
-                let line = read_bounded_line(reader)?;
-                decode_protocol_reply(&line, id)
+                exchange_ndjson(reader, writer, id, method, &params)
             }
-            Self::Driver(driver) => driver.send_op(op, params),
+            Self::Driver { driver, .. } => driver.send_request(method, params),
         }
     }
+
+    /// Terminate any underlying child driver process immediately.
+    pub fn shutdown(&mut self) {
+        if let Self::Driver { driver, .. } = self {
+            driver.kill_and_wait();
+        }
+    }
+}
+
+fn exchange_ndjson<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    id: u64,
+    method: &str,
+    params: &Value,
+) -> Result<Value, CliError> {
+    let frame = encode_jsonrpc_request(id, method, params)?;
+    writer
+        .write_all(&frame)
+        .map_err(|err| CliError::new(EXIT_IO, format!("write JSON-RPC `{method}`: {err}")))?;
+    writer
+        .flush()
+        .map_err(|err| CliError::new(EXIT_IO, format!("flush JSON-RPC `{method}`: {err}")))?;
+    let line = read_bounded_line(reader)?;
+    decode_jsonrpc_response(&line, id)
 }
 
 /// Convenience helper for sending a typed `hot_reload` snapshot restore request.
@@ -878,10 +857,11 @@ pub fn send_restore_signals(
     target: &AttachTarget,
     snapshot: &SignalSnapshotWire,
 ) -> Result<Value, CliError> {
-    let params = json!({
-        "snapshot": snapshot,
-    });
-    send_protocol_op(target, "hot_reload.restore_signals", params)
+    send_mcp_request(
+        target,
+        "hot_reload.restore_signals",
+        json!({ "snapshot": snapshot }),
+    )
 }
 
 fn post_mcp(
@@ -935,30 +915,25 @@ fn post_mcp(
     Ok((status, body_out.to_owned()))
 }
 
-/// 执行 `forma attach`:经 `AttachTarget::LoopbackTcp` 校验回环地址,握手 `initialize` 后调用 MCP 工具。
+/// Execute `forma attach`: verify loopback address, perform `initialize`, then call MCP tool.
 pub fn run(config: &AttachConfig) -> Result<(String, i32), CliError> {
-    let target = AttachTarget::LoopbackTcp {
-        addr: config.addr.clone(),
-        token_env: DEFAULT_ATTACH_TOKEN_ENV.to_owned(),
-    };
-    let AttachTarget::LoopbackTcp { addr, .. } = target else {
-        return Err(CliError::usage("invalid attach target"));
-    };
     if config.token.trim().is_empty() {
         return Err(CliError::new(EXIT_AUTH, "bearer token must not be empty"));
     }
-    let socket = resolve_loopback(&addr)?;
+    let socket = resolve_loopback(&config.addr)?;
     let host = if socket.ip().is_ipv6() {
         format!("[{}]:{}", socket.ip(), socket.port())
     } else {
         format!("{}:{}", socket.ip(), socket.port())
     };
-    let (init_status, init_body) = post_mcp(
-        socket,
-        &host,
-        &config.token,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-    )?;
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": initialize_params(),
+    })
+    .to_string();
+    let (init_status, init_body) = post_mcp(socket, &host, &config.token, &init_req)?;
     if init_status == 401 {
         return Err(CliError::new(
             EXIT_AUTH,
@@ -1016,9 +991,8 @@ mod tests {
     use forma_ax::{
         AgentActionDispatcher, AgentActionSpec, AxContext, LiveAxBridge, SessionProfile,
     };
-    use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
-    use forma_layout::Size;
-    use forma_runtime::FrameEngine;
+    use forma_kernel::{FormaError, InsertPos, ReactiveGraph, Role};
+    use forma_runtime::{FrameEngine, HitlLedger, PayloadValue, Size};
 
     use super::*;
 
@@ -1114,16 +1088,37 @@ mod tests {
             parse_target_args(&["--attach".into(), "tcp://10.0.0.1:9000".into()]).unwrap_err();
         assert_eq!(err.code, EXIT_SECURITY);
 
-        let unset_err = send_protocol_op(
+        let tcp_err = send_mcp_request(
             &AttachTarget::LoopbackTcp {
                 addr: "127.0.0.1:9".into(),
                 token_env: "FORMA_DEFINITELY_UNSET_ATTACH_TOKEN_XYZ".into(),
             },
-            "hello",
+            "ping",
             json!({}),
         )
         .unwrap_err();
-        assert_eq!(unset_err.code, EXIT_AUTH);
+        assert_eq!(tcp_err.code, EXIT_AUTH);
+        assert!(
+            tcp_err.message.contains("HTTP POST /mcp"),
+            "{}",
+            tcp_err.message
+        );
+
+        let unix_tok_err = send_mcp_request(
+            &AttachTarget::UnixSocket {
+                path: PathBuf::from("/tmp/unused-forma.sock"),
+                token: Some("secret".into()),
+            },
+            "ping",
+            json!({}),
+        )
+        .unwrap_err();
+        assert_eq!(unix_tok_err.code, EXIT_AUTH);
+        assert!(
+            unix_tok_err.message.contains("HTTP POST /mcp"),
+            "{}",
+            unix_tok_err.message
+        );
 
         #[cfg(unix)]
         {
@@ -1155,19 +1150,32 @@ mod tests {
     }
 
     #[test]
-    fn decode_protocol_reply_rejects_missing_or_mismatched_id() {
-        let missing = decode_protocol_reply(r#"{"v":1,"ok":true,"result":{}}"#, 1).unwrap_err();
+    fn decode_jsonrpc_response_rejects_missing_or_mismatched_id_and_legacy_v1() {
+        let legacy =
+            decode_jsonrpc_response(r#"{"v":1,"id":1,"ok":true,"result":{}}"#, 1).unwrap_err();
+        assert_eq!(legacy.code, EXIT_IO);
+
+        let missing = decode_jsonrpc_response(r#"{"jsonrpc":"2.0","result":{}}"#, 1).unwrap_err();
         assert_eq!(missing.code, EXIT_IO);
 
         let null_id =
-            decode_protocol_reply(r#"{"v":1,"id":null,"ok":true,"result":{}}"#, 1).unwrap_err();
+            decode_jsonrpc_response(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#, 1).unwrap_err();
         assert_eq!(null_id.code, EXIT_IO);
 
         let wrong_id =
-            decode_protocol_reply(r#"{"v":1,"id":99,"ok":true,"result":{}}"#, 1).unwrap_err();
+            decode_jsonrpc_response(r#"{"jsonrpc":"2.0","id":99,"result":{}}"#, 1).unwrap_err();
         assert_eq!(wrong_id.code, EXIT_IO);
 
-        let ok = decode_protocol_reply(r#"{"v":1,"id":1,"ok":true,"result":{"n":7}}"#, 1).unwrap();
+        let rpc_err = decode_jsonrpc_response(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#,
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(rpc_err.code, EXIT_GATE);
+        assert!(rpc_err.message.contains("-32601"), "{}", rpc_err.message);
+
+        let ok =
+            decode_jsonrpc_response(r#"{"jsonrpc":"2.0","id":1,"result":{"n":7}}"#, 1).unwrap();
         assert_eq!(ok["n"], 7);
     }
 
@@ -1178,16 +1186,16 @@ mod tests {
 count=0
 while IFS= read -r line; do
   case "$line" in
-    *'"op":"hang"'*)
+    *'"method":"hang"'*)
       sleep 5
       ;;
     *'"id":1'*)
       count=$((count+1))
-      printf '{"v":1,"id":1,"ok":true,"result":{"count":%d}}\n' "$count"
+      printf '{"jsonrpc":"2.0","id":1,"result":{"count":%d}}\n' "$count"
       ;;
     *'"id":2'*)
       count=$((count+1))
-      printf '{"v":1,"id":2,"ok":true,"result":{"count":%d}}\n' "$count"
+      printf '{"jsonrpc":"2.0","id":2,"result":{"count":%d}}\n' "$count"
       ;;
   esac
 done
@@ -1198,15 +1206,15 @@ done
             Duration::from_millis(200),
         )
         .unwrap();
-        let first = driver.send_op("inc", json!({})).unwrap();
-        let second = driver.send_op("inc", json!({})).unwrap();
+        let first = driver.send_request("inc", json!({})).unwrap();
+        let second = driver.send_request("inc", json!({})).unwrap();
         assert_eq!(first["count"], 1);
         assert_eq!(second["count"], 2);
 
-        let timeout_err = driver.send_op("hang", json!({})).unwrap_err();
+        let timeout_err = driver.send_request("hang", json!({})).unwrap_err();
         assert_eq!(timeout_err.code, EXIT_BREAKER);
 
-        let after_err = driver.send_op("inc", json!({})).unwrap_err();
+        let after_err = driver.send_request("inc", json!({})).unwrap_err();
         assert_eq!(after_err.code, EXIT_IO);
         assert!(
             after_err.message.contains("already terminated"),
@@ -1258,7 +1266,6 @@ done
         server.join().unwrap();
         assert_eq!(err.code, EXIT_SECURITY, "{err:?}");
 
-        // A multi-byte UTF-8 sequence split across max_reply_bytes + 1 must still report EXIT_SECURITY.
         let listener_utf8 = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr_utf8 = listener_utf8.local_addr().unwrap();
         let host_utf8 = format!("127.0.0.1:{}", addr_utf8.port());
@@ -1266,7 +1273,6 @@ done
             let (mut stream, _) = listener_utf8.accept().unwrap();
             let mut req_buf = [0u8; 512];
             let _ = stream.read(&mut req_buf);
-            // Compute prefix length so the 3-byte char '中' straddles the cap boundary.
             let sample_hdr = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {max_reply_bytes}\r\nConnection: close\r\n\r\n"
             );

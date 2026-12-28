@@ -5,8 +5,9 @@
 //! 材质窗口底板);导航形态还依赖轴 1 宽度档与轴 2 输入模态,由
 //! [`Platform::navigation_mode`] 裁决。差异全部收口在数据面,业务层不出现端特判。
 
-use crate::dlp::{Anatomy, ButtonOrder, FocusKind, PrimaryModifier, ScrollPhysics};
+use crate::dlp::{Anatomy, ButtonOrder, PrimaryModifier, ScrollPhysics};
 use crate::environment::{NavigationMode, WindowSizeClass};
+use crate::style::FocusKind;
 use forma_kernel::NativeBackdrop;
 
 /// 运行端身份(§1.1 八端取值域;§4.1 轴 3 `host_platform`)。
@@ -193,7 +194,7 @@ mod tests {
         for p in all {
             let profile = p.profile();
             assert!(
-                crate::dlp::pack(profile.dlp_id).is_some(),
+                crate::dlp::pack_spec(profile.dlp_id).is_some(),
                 "平台基包必须可在注册表解析:{p:?} -> {}",
                 profile.dlp_id
             );
@@ -404,7 +405,7 @@ mod tests {
             let platform = row.platform;
             let profile = platform.profile();
             assert!(
-                crate::dlp::pack(profile.dlp_id).is_some(),
+                crate::dlp::pack_spec(profile.dlp_id).is_some(),
                 "{platform:?}: dlp pack must be registered"
             );
             assert_eq!(profile.dlp_id, row.dlp_id, "{platform:?}: dlp_id");

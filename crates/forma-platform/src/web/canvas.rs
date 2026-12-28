@@ -4,9 +4,8 @@
 //! 平台栈(web-sys)只在本文件、且仅在 wasm32 目标编译;宿主构建不引入。
 
 use forma_kernel::{FormaError, PixelBuffer};
-use forma_layout::Size;
-use forma_runtime::WindowId;
 use forma_runtime::present::{PresentFrame, PresentOutcome, PresentTarget};
+use forma_runtime::{Size, WindowId};
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, HtmlCanvasElement};
 

@@ -11,10 +11,9 @@
 //! - **审计宁可多记**:拒绝(未登记/缺证明/证明失效/执行失败)同样落审计记录。
 
 use crate::transaction::{TransactionHandle, TransactionLog};
-use forma_kernel::{
-    AgentToolSpec, CheckpointId, FormaError, HitlApprovalProof, HitlLedger, PayloadValue, RiskTier,
-    require_hitl_approval,
-};
+use crate::{AgentToolSpec, require_hitl_approval};
+use forma_kernel::{CheckpointId, FormaError, RiskTier};
+use forma_runtime::{HitlApprovalProof, HitlLedger, PayloadValue};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -205,6 +204,19 @@ impl GovernanceGate {
         &self.transactions
     }
 
+    /// Append a blocked audit record without invoking a tool handler (e.g. session profile denial).
+    pub(crate) fn record_blocked(
+        &mut self,
+        tool: &str,
+        risk: RiskTier,
+        params: &Value,
+        tick_ns: u64,
+    ) -> u64 {
+        let digest = params_digest(params);
+        self.audit
+            .push(tick_ns, tool, risk, AuditVerdict::Blocked, None, digest)
+    }
+
     /// 统一执行入口。
     ///
     /// 未登记工具直接拒绝并落审计;破坏性工具必须携带有效证明并核销;
@@ -220,21 +232,29 @@ impl GovernanceGate {
     where
         F: FnOnce(&Value) -> Result<Value, FormaError>,
     {
-        let digest = params_digest(params);
         let Some(risk) = self.policies.get(tool).copied() else {
-            self.audit.push(
-                tick_ns,
-                tool,
-                RiskTier::ReadOnly,
-                AuditVerdict::Blocked,
-                None,
-                digest,
-            );
+            self.record_blocked(tool, RiskTier::Destructive, params, tick_ns);
             return Err(FormaError::InvalidOperation {
                 reason: format!("工具未登记风险等级: {tool}"),
             });
         };
+        self.execute_with_risk(tool, risk, params, proof, tick_ns, handler)
+    }
 
+    /// Execute `tool` under an explicit resolved [`RiskTier`] (used for dynamic action dispatch).
+    pub(crate) fn execute_with_risk<F>(
+        &mut self,
+        tool: &str,
+        risk: RiskTier,
+        params: &Value,
+        proof: Option<&HitlApprovalProof>,
+        tick_ns: u64,
+        handler: F,
+    ) -> Result<ToolOutcome, FormaError>
+    where
+        F: FnOnce(&Value) -> Result<Value, FormaError>,
+    {
+        let digest = params_digest(params);
         match risk {
             RiskTier::ReadOnly => match handler(params) {
                 Ok(value) => {
@@ -354,7 +374,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// `PayloadValue` → `serde_json::Value`(治理门与 MCP JSON-RPC 共用同一数据面)。
-pub(crate) fn payload_to_json(value: &PayloadValue) -> Value {
+pub fn payload_to_json(value: &PayloadValue) -> Value {
     match value {
         PayloadValue::Null => Value::Null,
         PayloadValue::Bool(v) => Value::Bool(*v),

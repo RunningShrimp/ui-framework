@@ -1,5 +1,9 @@
 # FormaUI AI-Native Harness、双接口协议、垂直切片门禁、无头行为测试与 AX 治理规范
 
+> **SSOT 对账说明（ADR-018 / Wave R0–R4）**：本文为历史架构设计基线，现行分层拓扑、依赖边界与命名均以 [FORMAUI-ARCHITECTURE-MASTER.md](./FORMAUI-ARCHITECTURE-MASTER.md) 为准。  
+> 多端壳层已收敛至统一 `crates/forma-platform`，设计语言体系收口为可组合 `Theme` + `ControlSkinSpec`（移除旧版 4 个遗留 trait）。  
+> 工具面、MCP（单一 JSON-RPC 2.0 协议）与工程门禁统一由 `forma-ax` / `forma-cli` 承载。
+
 > **基准日期**：2026 年 12 月 9 日  
 > **上游关联文档**：
 > - [2026 主流跨平台 UI 框架体系深度调研与 AI 友好度评估报告](../research/ui-frameworks-survey-report.md)

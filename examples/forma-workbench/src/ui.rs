@@ -641,7 +641,8 @@ impl WorkbenchApp {
         )
     }
 
-    /// Send a single NDJSON `AttachProtocol` v1 `inspect` request to the configured loopback endpoint.
+    /// Send a single NDJSON MCP JSON-RPC 2.0 `tools/call` (`forma/inspect_tree`) request to the
+    /// configured loopback endpoint.
     ///
     /// # Errors
     /// Returns [`FormaError::CapabilityDenied`] if the endpoint is non-loopback or
@@ -693,13 +694,29 @@ impl WorkbenchApp {
                     reason: format!("set write timeout: {e}"),
                 }
             })?;
+        let request = serde_json::json!({
+            "jsonrpc": ATTACH_JSONRPC_VERSION,
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": forma_ax::TOOL_INSPECT_TREE,
+                "arguments": {}
+            }
+        });
+        let mut wire = serde_json::to_vec(&request).map_err(|e| {
+            self.attach_status = format!("Encode error: {e}");
+            FormaError::InvalidOperation {
+                reason: format!("encode MCP JSON-RPC request: {e}"),
+            }
+        })?;
+        wire.push(b'\n');
         stream
-            .write_all(b"{\"v\":1,\"id\":1,\"op\":\"inspect\",\"params\":{}}\n")
+            .write_all(&wire)
             .and_then(|()| stream.flush())
             .map_err(|e| {
                 self.attach_status = format!("Write error: {e}");
                 FormaError::InvalidOperation {
-                    reason: format!("write AttachProtocol request: {e}"),
+                    reason: format!("write MCP JSON-RPC request: {e}"),
                 }
             })?;
         let mut reader = BufReader::new(&stream);
@@ -1258,7 +1275,7 @@ struct ShellRenderCtx<'a> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const ATTACH_PROTOCOL_VERSION: u64 = 1;
+const ATTACH_JSONRPC_VERSION: &str = "2.0";
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ATTACH_LINE_BYTES: usize = forma_ax::http::MAX_BODY_BYTES;
 
@@ -1272,20 +1289,20 @@ fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<Strin
         .take(limit)
         .read_until(b'\n', &mut buf)
         .map_err(|e| FormaError::InvalidOperation {
-            reason: format!("read AttachProtocol reply: {e}"),
+            reason: format!("read MCP JSON-RPC reply: {e}"),
         })?;
     if read == 0 {
         return Err(FormaError::InvalidOperation {
-            reason: String::from("AttachProtocol EOF before reply"),
+            reason: String::from("MCP JSON-RPC EOF before reply"),
         });
     }
     if buf.len() > MAX_ATTACH_LINE_BYTES {
         return Err(FormaError::InvalidOperation {
-            reason: format!("AttachProtocol reply exceeds {MAX_ATTACH_LINE_BYTES} byte limit"),
+            reason: format!("MCP JSON-RPC reply exceeds {MAX_ATTACH_LINE_BYTES} byte limit"),
         });
     }
     String::from_utf8(buf).map_err(|e| FormaError::InvalidOperation {
-        reason: format!("AttachProtocol reply not UTF-8: {e}"),
+        reason: format!("MCP JSON-RPC reply not UTF-8: {e}"),
     })
 }
 
@@ -1293,32 +1310,34 @@ fn read_bounded_attach_line<R: std::io::BufRead>(reader: &mut R) -> Result<Strin
 fn decode_attach_reply(line: &str, expected_id: u64) -> Result<String, FormaError> {
     let trimmed = line.trim();
     let reply: Value = serde_json::from_str(trimmed).map_err(|e| FormaError::InvalidOperation {
-        reason: format!("malformed AttachProtocol reply: {e}"),
+        reason: format!("malformed MCP JSON-RPC reply: {e}"),
     })?;
-    let version = reply.get("v").and_then(Value::as_u64);
-    if version != Some(ATTACH_PROTOCOL_VERSION) {
+    let version = reply.get("jsonrpc").and_then(Value::as_str);
+    if version != Some(ATTACH_JSONRPC_VERSION) {
         return Err(FormaError::InvalidOperation {
-            reason: format!("unsupported AttachProtocol version {version:?}"),
+            reason: format!("unsupported JSON-RPC version {version:?}"),
         });
     }
     if reply.get("id").and_then(Value::as_u64) != Some(expected_id) {
         return Err(FormaError::InvalidOperation {
             reason: format!(
-                "AttachProtocol reply missing or mismatched id: expected {expected_id}, got {:?}",
+                "MCP JSON-RPC reply missing or mismatched id: expected {expected_id}, got {:?}",
                 reply.get("id")
             ),
         });
     }
-    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-        let err_msg = reply
-            .get("error")
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string())
-            })
-            .unwrap_or_else(|| String::from("AttachProtocol operation failed"));
+    if let Some(error) = reply.get("error") {
+        let err_msg = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
         return Err(FormaError::InvalidOperation { reason: err_msg });
+    }
+    if reply.get("result").is_none() {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("MCP JSON-RPC reply missing result"),
+        });
     }
     Ok(trimmed.to_owned())
 }

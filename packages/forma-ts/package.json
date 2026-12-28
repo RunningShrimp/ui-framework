@@ -19,6 +19,10 @@
       "default": "./src/forma.js"
     },
     "./ir": {
+      "types": "./types/ir_codec.d.ts",
+      "default": "./src/ir_codec.js"
+    },
+    "./ir/constants": {
       "types": "./types/generated_ir.d.ts",
       "default": "./src/generated_ir.js"
     }
@@ -27,8 +31,10 @@
     "src/forma.js",
     "src/index.mjs",
     "src/generated_ir.js",
+    "src/ir_codec.js",
     "types/forma-ts.d.ts",
     "types/generated_ir.d.ts",
+    "types/ir_codec.d.ts",
     "README.md"
   ],
   "repository": {

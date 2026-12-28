@@ -1,11 +1,11 @@
 //! 文本/字形缓存、场景图与无障碍/事件总线/后端命令以及视觉主题门面。
 
+use forma_design::{BoxShadowSpec, FocusRingSpec};
 use forma_kernel::{
-    ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, BoxShadowSpec, ColorRole, DirtyFlags,
-    DispatchReport, EnvironmentSignal, EventPhase, EventType, FocusRingSpec, FormaError,
-    InputSource, InsertPos, Key, LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer,
-    Rect, RenderBackend, ResolvedMaterial, ResolvedTokenSet, Role, Stroke, SurfaceRole, TreeUpdate,
-    UiEvent,
+    ActionIntent, AdaptiveEnvironment, AxRelation, AxStates, ColorRole, DirtyFlags, DispatchReport,
+    EnvironmentSignal, EventPhase, EventType, FormaError, InputSource, InsertPos, Key,
+    LAYOUT_HYSTERESIS_DP, ListenerId, NodeId, NodeTable, PixelBuffer, Rect, RenderBackend,
+    ResolvedMaterial, ResolvedTokenSet, Role, Stroke, SurfaceRole, TreeUpdate, UiEvent,
 };
 use forma_layout::{LeafSpan, Size, Style};
 
@@ -261,7 +261,7 @@ impl FrameEngine {
     /// 取出增量无障碍树更新并按 AccessKit v3 线格式编码。
     pub fn take_encoded_ax_update(&mut self) -> Option<Vec<u8>> {
         let update = self.ax.take_tree_update()?;
-        Some(update.encode(&self.ax))
+        Some(crate::accesskit_wire::encode_tree_update(&update, &self.ax))
     }
 
     /// 注册事件监听器。

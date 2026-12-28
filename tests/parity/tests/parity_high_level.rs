@@ -2,9 +2,8 @@
 //! 端到端对拍测试(全部经统一 `UiCommand` IR 与 `UiCommandExecutor` 执行)。
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use forma_design::dlp::DefaultPack;
+use forma_design::Theme;
 use forma_design::primitives::MaterialTier;
-use forma_design::resolve_tokens;
 use forma_kernel::{AxStates, ColorRole, EventType, InputSource, Key, NodeId, ReactiveGraph, Role};
 use forma_layout::{Point, Size};
 use forma_render::CpuBackend;
@@ -94,7 +93,7 @@ fn parity_dynamic_button_label_updates_text_and_ax_name() {
     // Rust DSL equivalent.
     let mut rs = rust_engine(240, 120);
     let graph = ReactiveGraph::new();
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let make_rs = |count: u32| -> View {
         Element::column(0.0)
             .padding(12.0)
@@ -178,7 +177,7 @@ fn parity_dynamic_checked_disabled_value_update() {
 
     let mut rs = rust_engine(260, 160);
     let graph = ReactiveGraph::new();
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let make_rs = |checked: bool, disabled: bool, value: &str| -> View {
         Element::column(8.0)
             .padding(12.0)
@@ -372,7 +371,7 @@ fn parity_dlp_theme_switch_high_level() {
 
     let mut rs = rust_engine(200, 100);
     let graph = ReactiveGraph::new();
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let view: View = Element::column(0.0)
         .padding(10.0)
         .fill(tokens.colors.background)
@@ -397,7 +396,7 @@ fn parity_dlp_theme_switch_high_level() {
     assert_eq!(ts_default.rgba, rs_default.rgba, "default DLP pixel parity");
 
     // Switch BOTH frontends to HighContrast resolved token set!
-    let high_contrast = resolve_tokens(&DefaultPack, MaterialTier::HighContrast);
+    let high_contrast = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
     assert_ne!(
         high_contrast.get(ColorRole::Accent),
         tokens.colors.accent,

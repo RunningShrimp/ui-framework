@@ -16,9 +16,8 @@
 )]
 mod inner {
     use forma_kernel::FormaError;
-    use forma_layout::Size;
     use forma_runtime::native::NativeEvent;
-    use forma_runtime::{BaseWindowTable, ShellEvent, WindowEntry, WindowId, WindowSpec};
+    use forma_runtime::{BaseWindowTable, ShellEvent, Size, WindowEntry, WindowId, WindowSpec};
 
     /// 跨平台表面共用的窗口状态与事件队列核心。
     #[derive(Debug)]
@@ -315,9 +314,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use forma_kernel::FormaError;
-    use forma_layout::Size;
     use forma_runtime::native::{NativeEvent, NativeKey};
-    use forma_runtime::{ShellEvent, WindowId, WindowSpec};
+    use forma_runtime::{ShellEvent, Size, WindowId, WindowSpec};
 
     use super::SurfaceCore;
 

@@ -823,11 +823,9 @@ fn hitl_approval_card_blocks_agent_allows_human() {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use forma_kernel::{
-        ActionIntent, EventType, FormaError, HitlLedger, InputSource, ReactiveGraph, RiskTier,
-    };
+    use forma_kernel::{ActionIntent, EventType, FormaError, InputSource, ReactiveGraph, RiskTier};
     use forma_layout::{Point, Size};
-    use forma_runtime::{EngineInput, FrameEngine};
+    use forma_runtime::{EngineInput, FrameEngine, HitlLedger};
     use forma_rust_dsl::View;
     use forma_rust_dsl::mount::{bind, mount, sync_semantics};
     use forma_workbench::kits::HitlApprovalCard;
@@ -1249,14 +1247,17 @@ fn attach_snapshot_enforces_bounded_line_and_protocol_envelope() {
         (req, res)
     };
 
-    // Valid AttachProtocol v1 reply; verify request contains `"params":{}`.
-    let (req, ok_res) =
-        run_mock(b"{\"v\":1,\"id\":1,\"ok\":true,\"result\":{\"nodes\":[]}}\n".to_vec());
+    // Valid MCP JSON-RPC 2.0 reply; verify request envelope uses `tools/call` + `forma/inspect_tree`.
+    let (req, ok_res) = run_mock(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false}}\n"
+            .to_vec(),
+    );
     let req_json: serde_json::Value = serde_json::from_str(req.trim()).expect("valid request json");
-    assert_eq!(req_json["v"], 1);
+    assert_eq!(req_json["jsonrpc"], "2.0");
     assert_eq!(req_json["id"], 1);
-    assert_eq!(req_json["op"], "inspect");
-    assert_eq!(req_json["params"], serde_json::json!({}));
+    assert_eq!(req_json["method"], "tools/call");
+    assert_eq!(req_json["params"]["name"], forma_ax::TOOL_INSPECT_TREE);
+    assert_eq!(req_json["params"]["arguments"], serde_json::json!({}));
     assert!(
         ok_res.is_ok(),
         "expected valid envelope to succeed: {ok_res:?}"
@@ -1271,11 +1272,12 @@ fn attach_snapshot_enforces_bounded_line_and_protocol_envelope() {
         "expected byte limit error, got {big_err}"
     );
 
-    // Invalid envelopes: wrong version, wrong id, ok=false, malformed JSON.
+    // Invalid envelopes: wrong jsonrpc version, wrong id, error object, missing result, malformed JSON.
     for bad_reply in [
-        &b"{\"v\":2,\"id\":1,\"ok\":true,\"result\":{}}\n"[..],
-        &b"{\"v\":1,\"id\":99,\"ok\":true,\"result\":{}}\n"[..],
-        &b"{\"v\":1,\"id\":1,\"ok\":false,\"error\":\"denied\"}\n"[..],
+        &b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}\n"[..],
+        &b"{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\n"[..],
+        &b"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}\n"[..],
+        &b"{\"jsonrpc\":\"2.0\",\"id\":1}\n"[..],
         &b"not-json\n"[..],
     ] {
         let (_, res) = run_mock(bad_reply.to_vec());

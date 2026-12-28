@@ -1493,7 +1493,7 @@ fn auto_form_renders_all_13_field_kinds_with_keyed_ax_links() {
 #[test]
 fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
     use forma_design::{
-        ContrastMode, DefaultPack, FieldSchema, FormSchema, FormValue, HighContrastPack, SyncRule,
+        ColorScheme, ContrastMode, FieldSchema, FormSchema, FormValue, SyncRule, Theme,
         tokens_to_resolved,
     };
     use forma_kernel::{ActionIntent, EnvironmentSignal};
@@ -1527,8 +1527,12 @@ fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
             ContrastMode::ForcedColors,
         ))
         .unwrap();
-    let hc_tokens = tokens_to_resolved(&HighContrastPack.tokens());
-    let default_tokens = tokens_to_resolved(&DefaultPack.tokens());
+    let hc_tokens = tokens_to_resolved(
+        &Theme::by_id("high-contrast", ColorScheme::Dark, ContrastMode::High)
+            .unwrap()
+            .tokens,
+    );
+    let default_tokens = tokens_to_resolved(&Theme::default().tokens);
     engine.set_resolved_tokens(hc_tokens);
 
     let graph = ReactiveGraph::new();
@@ -1552,7 +1556,7 @@ fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
     let report = app.tick(&[key_input(Key::Enter)]).unwrap();
     assert_eq!(report.blocked_actions, 1);
 
-    // Under ForcedColors with HighContrast tokens, rendered scene must not leak DefaultPack Accent/Danger fills.
+    // Under ForcedColors with HighContrast tokens, rendered scene must not leak default theme Accent/Danger fills.
     let frame = app.engine().record_scene(app.root()).unwrap();
     let default_accent = default_tokens.get(ColorRole::Accent);
     let default_danger = default_tokens.get(ColorRole::Danger);
@@ -1567,13 +1571,13 @@ fn auto_form_destructive_submit_blocks_enter_and_respects_high_contrast() {
             if default_accent != hc_accent {
                 assert_ne!(
                     *rgba, default_accent,
-                    "DefaultPack Accent color leaked under ForcedColors"
+                    "default theme Accent color leaked under ForcedColors"
                 );
             }
             if default_danger != hc_danger {
                 assert_ne!(
                     *rgba, default_danger,
-                    "DefaultPack Danger color leaked under ForcedColors"
+                    "default theme Danger color leaked under ForcedColors"
                 );
             }
         }

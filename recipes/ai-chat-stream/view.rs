@@ -1,10 +1,7 @@
 //! View builders for the {{SLICE}} AI chat & HITL workspace recipe.
 
-use forma_kernel::{
-    ApprovalRequestId, ColorRole, FormaError, HitlApprovalProof, HitlLedger, InputSource, RiskTier,
-    Role, Stroke,
-};
-use forma_runtime::FrameEngine;
+use forma_kernel::{ColorRole, FormaError, InputSource, RiskTier, Role, Stroke};
+use forma_runtime::{ApprovalRequestId, FrameEngine, HitlApprovalProof, HitlLedger};
 use forma_rust_dsl::prelude::{
     Accordion, AgentActionTool, Badge, BadgeTone, Button, Card, Chip, CodeView, Element, Input,
     Mounted, Text, View,
@@ -122,7 +119,7 @@ impl ChatMessageBubble {
             .fill_role(fill)
             .border(Stroke {
                 width: 1.0,
-                color: forma_design::dlp::DefaultPack.tokens().colors.border,
+                color: forma_design::Theme::default().tokens.colors.border,
             })
             .push(header)
             .push(Text::new(&self.content).color_role(ColorRole::Text));

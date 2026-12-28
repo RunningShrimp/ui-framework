@@ -2,11 +2,17 @@
 //!
 //! Never injects synthetic failing widgets; exit code reflects actual violations only.
 
+use std::sync::Arc;
+
+use forma_ax::TOOL_AUDIT_ERGONOMICS;
 use forma_ax::audit::audit_with;
+use forma_design::{ContrastMode, Theme};
+use forma_kernel::ReactiveGraph;
+use forma_runtime::{FrameEngine, Size};
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_protocol_op};
-use crate::inspect::{DEFAULT_STORY, build_story};
+use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_tool_call, unwrap_tool_json};
+use crate::inspect::{DEFAULT_STORY, VIEWPORT_H, VIEWPORT_W, build_story_on};
 use crate::{CliError, EXIT_IO};
 
 /// `forma audit` configuration.
@@ -57,7 +63,7 @@ pub fn validate(config: &AuditConfig) -> Result<(), String> {
         return Err("--items must be >= 1".into());
     }
     if let Some(dlp_id) = &config.dlp
-        && forma_design::dlp::pack(dlp_id).is_none()
+        && crate::test_cmd::resolve_dlp_spec(dlp_id).is_err()
     {
         return Err(format!("unknown DLP `{dlp_id}`"));
     }
@@ -73,18 +79,34 @@ pub fn run_audit(config: &AuditConfig) -> Result<AuditOutcome, CliError> {
 }
 
 fn run_story_audit(config: &AuditConfig, story_id: &str) -> Result<AuditOutcome, CliError> {
-    let (mut engine, _root) =
-        build_story(story_id, config.items).map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let mut engine = FrameEngine::new(Size {
+        width: VIEWPORT_W,
+        height: VIEWPORT_H,
+    });
     if let Some(dlp_id) = &config.dlp {
-        if forma_design::dlp::pack(dlp_id).is_none() {
-            return Err(CliError::usage(format!("unknown DLP `{dlp_id}`")));
-        }
+        let spec = crate::test_cmd::resolve_dlp_spec(dlp_id)
+            .map_err(|_| CliError::usage(format!("unknown DLP `{dlp_id}`")))?;
         let mut env = engine.adaptive_environment();
-        env.dlp = dlp_id.clone();
+        env.dlp = spec.id.clone();
+        if spec.id == "high-contrast" {
+            env.contrast_mode = ContrastMode::High;
+        }
+        if spec.id == "embedded-hmi" {
+            env.reduced_motion = true;
+        }
+        let platform = crate::test_cmd::platform_for_dlp(&spec.id);
+        let theme = Theme::for_environment(platform, &env);
         engine
             .set_adaptive_environment(env)
             .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+        engine.set_theme(Arc::new(theme));
     }
+    let root = build_story_on(&mut engine, story_id, config.items)
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
+    let graph = ReactiveGraph::new();
+    engine
+        .tick(&graph, root)
+        .map_err(|e| CliError::new(EXIT_IO, e.to_string()))?;
     let report = audit_with(&engine, config.min_target_px);
     let violations = report.violations.len();
     let text = if config.json {
@@ -125,26 +147,30 @@ fn run_attached_audit(
     if let Some(dlp_id) = &config.dlp {
         params["dlp"] = Value::String(dlp_id.clone());
     }
-    let result = send_protocol_op(target, "audit", params)?;
-    let violations = match result.get("violations") {
-        Some(Value::Array(items)) => items.len(),
-        Some(Value::Number(n)) => {
-            let count = n.as_u64().ok_or_else(|| {
-                CliError::new(
+    let raw = send_tool_call(target, TOOL_AUDIT_ERGONOMICS, params)?;
+    let result = unwrap_tool_json(&raw);
+    let violations = match &result {
+        Value::Array(items) => items.len(),
+        _ => match result.get("violations") {
+            Some(Value::Array(items)) => items.len(),
+            Some(Value::Number(n)) => {
+                let count = n.as_u64().ok_or_else(|| {
+                    CliError::new(
+                        EXIT_IO,
+                        "attach audit reply `violations` must be a non-negative integer",
+                    )
+                })?;
+                usize::try_from(count).map_err(|_| {
+                    CliError::new(EXIT_IO, "attach audit reply `violations` overflowed usize")
+                })?
+            }
+            _ => {
+                return Err(CliError::new(
                     EXIT_IO,
-                    "attach audit reply `violations` must be a non-negative integer",
-                )
-            })?;
-            usize::try_from(count).map_err(|_| {
-                CliError::new(EXIT_IO, "attach audit reply `violations` overflowed usize")
-            })?
-        }
-        _ => {
-            return Err(CliError::new(
-                EXIT_IO,
-                "attach audit reply missing `violations` field",
-            ));
-        }
+                    "attach audit reply missing `violations` field",
+                ));
+            }
+        },
     };
     let text = if config.json {
         format!(
@@ -208,23 +234,48 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn attached_audit_fails_closed_when_violations_missing() {
         use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let sock_path = PathBuf::from(format!("/tmp/fc-audit-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            let mut init_line = String::new();
+            reader.read_line(&mut init_line).unwrap();
+            let init_req: Value = serde_json::from_str(&init_line).unwrap();
+            assert_eq!(init_req["jsonrpc"], "2.0");
+            assert_eq!(init_req["method"], "initialize");
+            writeln!(
+                stream,
+                "{}",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": init_req["id"],
+                    "result": { "protocolVersion": "2025-03-26" }
+                })
+            )
+            .unwrap();
+            stream.flush().unwrap();
+
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
             let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["jsonrpc"], "2.0");
+            assert_eq!(req["method"], "tools/call");
+            assert_eq!(req["params"]["name"], TOOL_AUDIT_ERGONOMICS);
             let reply = json!({
-                "v": 1,
+                "jsonrpc": "2.0",
                 "id": req["id"],
-                "ok": true,
                 "result": { "checked": 3 }
             });
             writeln!(stream, "{reply}").unwrap();
@@ -232,15 +283,27 @@ mod tests {
         });
 
         let err = run_audit(&AuditConfig {
-            target: AttachTarget::LoopbackTcp {
-                addr,
-                token_env: "PATH".into(),
+            target: AttachTarget::UnixSocket {
+                path: sock_path.clone(),
+                token: None,
             },
             ..AuditConfig::default()
         })
         .unwrap_err();
+        let _ = std::fs::remove_file(&sock_path);
         assert_eq!(err.code, EXIT_IO);
         assert!(err.message.contains("violations"), "{}", err.message);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn embedded_hmi_dlp_is_accepted_and_applied_before_tick() {
+        let cfg = AuditConfig {
+            dlp: Some("embedded-hmi".into()),
+            ..AuditConfig::default()
+        };
+        validate(&cfg).unwrap();
+        let outcome = run_audit(&cfg).unwrap();
+        assert!(outcome.text.contains("audit:"), "{}", outcome.text);
     }
 }

@@ -220,7 +220,7 @@ impl Timeline {
                 .fill_role(ColorRole::Surface)
                 .border(Stroke {
                     width: 1.0,
-                    color: forma_design::dlp::DefaultPack.tokens().colors.border,
+                    color: forma_design::Theme::default().tokens.colors.border,
                 })
                 .push(Element::new(Role::Generic, "").width(lead_w).height(14.0))
                 .push(

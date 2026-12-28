@@ -4,9 +4,10 @@
 //! 自定义绘制统一为有序、纯数据、无借用生命周期的 [`ModifierOp`] 流,并在
 //! [`fold_modifiers`] 中执行左到右(由外向内)折算与不可绕过的 `EI-01..08` 守卫。
 
+use forma_design::{BoxShadowSpec, SpringSpec};
 use forma_kernel::{
-    ActionIntent, AxStates, BoxShadowSpec, ColorRole, ColorScheme, CommandId, ContrastMode,
-    Density, FormaError, Key, KeyChord, NodeId, RiskTier, Role, SceneItem, SpringSpec, SurfaceRole,
+    ActionIntent, AxStates, ColorRole, ColorScheme, CommandId, ContrastMode, Density, FormaError,
+    Key, KeyChord, NodeId, RiskTier, Role, SceneItem, SurfaceRole,
 };
 
 use crate::input::{Edge, GestureAxis};

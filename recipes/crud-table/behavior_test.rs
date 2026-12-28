@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 
-use forma_kernel::{FormaError, HitlLedger, InputSource};
+use forma_kernel::{FormaError, InputSource};
+use forma_runtime::HitlLedger;
 
 // When ejected to `tests/{{SLICE}}_behavior.rs`, replace `super::` with
 // `use <your_crate>::features::{{SLICE}}::{state, ...};`.

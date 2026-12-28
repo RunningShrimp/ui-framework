@@ -4,9 +4,10 @@
 //! 供 DLP 与引擎消费。仲裁顺序按 §4.2 五级链:P1 无障碍 > P2 输入模态 >
 //! P3 空间几何 > P4 平台文化;本层不渲染,不依赖 layout/render。
 
-use crate::dlp::{Anatomy, FocusKind};
+use crate::dlp::Anatomy;
 use crate::platform::{Platform, WindowDecoration};
 use crate::primitives::MaterialTier;
+use crate::style::FocusKind;
 use forma_kernel::NativeBackdrop;
 
 /// 窗口宽度分类(§4.1 决策矩阵:Compact <600 / Medium 600–839 / Expanded 840–1199 / Large 1200–1599 / XLarge ≥1600)。
@@ -310,7 +311,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::dlp::{ButtonOrder, M3ExpressivePack, PrimaryModifier, ScrollPhysics};
+    use crate::dlp::{ButtonOrder, PrimaryModifier, ScrollPhysics};
 
     #[test]
     fn width_class_boundaries_match_matrix() {
@@ -574,7 +575,12 @@ mod tests {
             platform: Platform::Android,
             ..EnvironmentInput::default()
         });
-        assert_eq!(r.anatomy, M3ExpressivePack.anatomy());
+        assert_eq!(
+            r.anatomy,
+            crate::dlp::pack_spec("android-m3-expressive")
+                .expect("m3e spec")
+                .anatomy
+        );
         assert_eq!(r.focus_kind, FocusKind::DoubleRing);
     }
 

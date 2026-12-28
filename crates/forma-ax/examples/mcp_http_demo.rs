@@ -9,8 +9,10 @@
 //!
 //! 跑法:
 //! ```text
-//! cargo run -p forma-ax --example mcp_http_demo &
-//! curl -s -X POST localhost:8095/mcp -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+//! FORMA_HTTP_TOKEN=dev-secret cargo run -p forma-ax --example mcp_http_demo &
+//! curl -s -X POST http://127.0.0.1:8095/mcp \
+//!   -H "Authorization: Bearer dev-secret" \
+//!   -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
 //! ```
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -18,10 +20,10 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use forma_ax::http::{HttpRequest, parse_request, response};
+use forma_ax::http::{HttpRequest, parse_request, response, validate_http_request};
 use forma_ax::{AgentActionDispatcher, AxContext, AxServer, GovernedSession};
-use forma_kernel::{FormaError, HitlLedger, InsertPos, PayloadValue, ReactiveGraph, Role};
-use forma_runtime::FrameEngine;
+use forma_kernel::{FormaError, InsertPos, ReactiveGraph, Role};
+use forma_runtime::{FrameEngine, HitlLedger, PayloadValue};
 
 struct NoActions;
 
@@ -61,6 +63,16 @@ fn main() -> std::io::Result<()> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(8095);
+    let bearer_token = std::env::var("FORMA_HTTP_TOKEN")
+        .ok()
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "FORMA_HTTP_TOKEN must be set to a non-empty bearer token",
+            )
+        })?;
+    let expected_host = format!("127.0.0.1:{port}");
 
     let mut engine = FrameEngine::new(forma_layout::Size {
         width: 320.0,
@@ -130,6 +142,17 @@ fn main() -> std::io::Result<()> {
         }
         if request.method != "POST" || !request.path.starts_with("/mcp") {
             stream.write_all(&response("404 Not Found", br#"{"error":"not found"}"#))?;
+            continue;
+        }
+        if let Err((code, message)) = validate_http_request(&request, &bearer_token, &expected_host)
+        {
+            let status = match code {
+                401 => "401 Unauthorized",
+                403 => "403 Forbidden",
+                _ => "400 Bad Request",
+            };
+            let body = format!(r#"{{"error":"{message}"}}"#);
+            stream.write_all(&response(status, body.as_bytes()))?;
             continue;
         }
         let body = String::from_utf8_lossy(&request.body).into_owned();

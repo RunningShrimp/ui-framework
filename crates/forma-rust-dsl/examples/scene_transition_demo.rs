@@ -12,7 +12,7 @@
 
 use std::path::PathBuf;
 
-use forma_design::dlp::{DefaultPack, Tokens};
+use forma_design::{Theme, dlp::Tokens};
 use forma_kernel::{FormaError, ReactiveGraph, Role};
 use forma_layout::Size;
 use forma_render::{CpuBackend, encode_png};
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or_else(|| PathBuf::from("target/scene-demo"), PathBuf::from);
     std::fs::create_dir_all(&out_dir)?;
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),

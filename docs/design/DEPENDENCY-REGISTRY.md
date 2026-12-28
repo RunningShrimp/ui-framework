@@ -23,12 +23,14 @@
 | `objc2` / `objc2-app-kit` / `objc2-core-foundation` / `objc2-foundation` | forma-platform | E-M12 系列:AppKit/NSWindow 原生窗口后端(事件/视图层级/字体度量),仅 macOS 目标编译;ADR-008/018 受控 `unsafe` 破例区(`src/macos/ffi.rs`) |
 | `uniffi` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:统一多语言绑定(Swift / Kotlin / Python 与社区生成器)与跨语言布局引擎导出;proc-macro 零 `.udl`,严格隔离于 `crates/` 11 核心 crate 之外 |
 | `serde_json` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:`bindings/forma-uniffi/src/session.rs` 的 AX 树 JSON 导出;纯 Rust 无 FFI,严格隔离于 `crates/` 11 核心 crate 之外 |
+| `clap` | forma-cli | Wave R4 / CLI 参数解析(`derive`):替换手写命令行解析,复用 `Cargo.lock` 已锁版本(`v4.6.10`),纯 Rust 无 FFI;仅 L4 CLI 层引入,kernel 红线不动 |
+| `base64` | forma-ax / forma-cli | Wave R4 / RFC 4648 Base64 编解码:替换手写编解码实现,复用 `Cargo.lock` 已锁版本(`v0.22.1`),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
 
 > **已退役依赖（ADR-018）**：`forma-harness` 专用外部依赖 `syn`（原 AST 抽取语义检查）已移出登记表，随 `forma-harness` 在 Wave 1 一并退役。
 
 ## 组件工作台内部依赖（ADR-015）
 
-`forma-shell-web-demo` 的 `explorer` 示例通过开发依赖 `forma-design` 解析平台、颜色和高对比策略。生产壳层依赖不变，详见 [组件工作台](COMPONENT-EXPLORER.md)。
+`forma-shell-web-demo`（含 `explorer` 示例）在 `[dependencies]` 中直接依赖内部 crate `forma-design` 以解析平台、颜色和高对比策略（非 dev-dependency）；详见 [组件工作台](COMPONENT-EXPLORER.md)。
 
 ## 平台构建期依赖(非 Cargo,不进依赖图)
 
@@ -37,4 +39,4 @@
 | Android NDK `android_native_app_glue.c`(NDK r27.2.12479018,经 `scripts/check-android-run.sh` 固定) | forma-android-e2e (`examples/android-e2e/build.rs`) | E4:NativeActivity 宿主线程/生命周期泵(build.rs 静态链入,入口 `-D` 重命名契约);仅构建期依赖,不进 Cargo 依赖图,不影响其他 crate |
 ## 目录速览
 
-`docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 实现
+`docs/architecture/` 规范 · `docs/adr/` 决策记录 · `docs/design/` 实现设计 · `crates/` 核心实现 · `packages/{forma-syntax, forma-render-embedded, forma-ts}` 可选扩展包 · `recipes/{charts, markdown}` 等 8 份 UI 配方 · `bindings/` · `examples/` · `tests/`

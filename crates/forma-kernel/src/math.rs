@@ -137,7 +137,7 @@ pub fn sqrt_f32(x: f32) -> f32 {
 /// Raise `x` to the sRGB gamma exponent `2.4` in pure `core`.
 #[must_use]
 #[inline]
-pub fn pow_2_4(x: f32) -> f32 {
+fn pow_2_4(x: f32) -> f32 {
     powf_f32(x, 2.4)
 }
 

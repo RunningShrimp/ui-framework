@@ -9,9 +9,8 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use forma_ax::typography::text_style;
 use forma_design::dlp::Tokens;
-use forma_design::typography::TextRole;
+use forma_design::typography::{TextRole, text_metrics};
 use forma_design::{ColorScheme, ContrastMode, Theme};
 use forma_kernel::{FormaError, InsertPos, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::{
@@ -296,6 +295,12 @@ fn add_node(
     Ok(node)
 }
 
+/// Derive `(font_size, weight, line_height_px)` from design tokens for a semantic text role.
+fn text_style(tokens: &Tokens, role: TextRole) -> (f32, u16, Option<f32>) {
+    let (font_size, weight, line_height) = text_metrics(tokens.type_scale, role);
+    (font_size, weight, Some(line_height))
+}
+
 /// 叶子文本节点(高度由文本测量桥给出);`color` 是文字色,
 /// 字形轮廓经 P5 场景以 `SceneItem::Path` 光栅化。
 fn text_node(
@@ -306,15 +311,9 @@ fn text_node(
     text: &str,
     color: Option<[u8; 4]>,
 ) -> Result<NodeId, FormaError> {
-    let style = text_style(tokens, role);
+    let (font_size, weight, line_height_px) = text_style(tokens, role);
     let node = add_node(engine, Some(parent), Style::default(), color)?;
-    engine.set_leaf_text(
-        node,
-        text,
-        style.font_size,
-        style.weight,
-        style.line_height_px,
-    );
+    engine.set_leaf_text(node, text, font_size, weight, line_height_px);
     Ok(node)
 }
 

@@ -13,7 +13,7 @@
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-use forma_design::dlp::{DefaultPack, Tokens};
+use forma_design::{Theme, dlp::Tokens};
 use forma_kernel::{FormaError, NodeId, PixelBuffer, ReactiveGraph, Role};
 use forma_layout::Size;
 use forma_render::{CpuBackend, encode_png};
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_or_else(|| PathBuf::from("target/list-demo"), PathBuf::from);
     std::fs::create_dir_all(&out_dir)?;
 
-    let tokens = DefaultPack.tokens();
+    let tokens = Theme::default().tokens;
     let mut engine = FrameEngine::new(Size {
         width: f32::from(VIEWPORT_W),
         height: f32::from(VIEWPORT_H),

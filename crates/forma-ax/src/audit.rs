@@ -221,7 +221,7 @@ pub const EI_STATUS_TABLE: &[EiStatus] = &[
     EiStatus {
         invariant: "EI-07",
         state: EiState::Implemented,
-        evidence: "CommandRegistry::invoke_with_ledger (HitlLedger::redeem), Modifier EI-07 shortcut guard, AutoForm destructive confirm, and genui A2uiHitlRule",
+        evidence: "CommandRegistry::invoke_with_ledger (HitlLedger::redeem), Modifier EI-07 shortcut guard, and AutoForm destructive confirm",
     },
 ];
 

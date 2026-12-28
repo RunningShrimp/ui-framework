@@ -11,19 +11,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use forma_ax::governance::{AuditVerdict, GovernanceGate};
 use forma_ax::server::AxServer;
 use forma_ax::{
-    AgentActionDispatcher, AgentActionSpec, AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS,
-    TOOL_CAPTURE_FRAME, TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE,
-    TOOL_INSPECT_TREE, TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY,
-    TOOL_SET_ADAPTIVE_ENV,
+    AgentActionDispatcher, AgentActionSpec, AgentToolCall, AgentToolProvider, AgentToolResult,
+    AgentToolSpec, AxContext, TOOL_ADVANCE_CLOCK, TOOL_AUDIT_ERGONOMICS, TOOL_CAPTURE_FRAME,
+    TOOL_DISPATCH_INPUT, TOOL_ESCALATE_TO_HUMAN, TOOL_INSPECT_NODE, TOOL_INSPECT_TREE,
+    TOOL_INVOKE_AGENT_ACTION, TOOL_PATCH_NODES, TOOL_QUERY_TELEMETRY, TOOL_SET_ADAPTIVE_ENV,
 };
-use forma_design::dlp::DefaultPack;
-use forma_design::{resolve_tokens, tokens_to_resolved};
+use forma_design::{ColorScheme, ContrastMode, MaterialTier, Theme};
 use forma_kernel::{
-    ActionIntent, AgentToolCall, AgentToolProvider, AgentToolResult, AgentToolSpec, AxStates,
-    ColorRole, EventPhase, EventType, FormaError, FramePhase, HitlApprovalProof, HitlLedger,
-    InputSource, InsertPos, NodeId, PayloadValue, ReactiveGraph, RiskTier, Role,
+    ActionIntent, AxStates, ColorRole, EventPhase, EventType, FormaError, FramePhase, InputSource,
+    InsertPos, NodeId, ReactiveGraph, RiskTier, Role,
 };
-use forma_runtime::FrameEngine;
+use forma_runtime::{FrameEngine, HitlApprovalProof, HitlLedger, PayloadValue};
 
 fn viewport() -> forma_layout::Size<f32> {
     forma_layout::Size {
@@ -2129,7 +2127,7 @@ fn set_adaptive_env_reports_previous_and_resolution() {
 fn set_adaptive_env_contrast_re_resolves_tokens() {
     let mut engine = FrameEngine::new(viewport());
     let (root, _b) = sample_tree(&mut engine);
-    let tokens = tokens_to_resolved(&DefaultPack.tokens());
+    let tokens = Theme::default().resolved_tokens();
     let literal = tokens.get(ColorRole::Text);
     engine.set_color(root, literal);
     engine.bind_color_role(root, Some(ColorRole::Text));
@@ -2150,10 +2148,7 @@ fn set_adaptive_env_contrast_re_resolves_tokens() {
         &PayloadValue::Bool(true),
         "高对比令牌集与默认不同"
     );
-    let high = resolve_tokens(
-        &DefaultPack,
-        forma_design::primitives::MaterialTier::HighContrast,
-    );
+    let high = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
     assert_eq!(
         engine.node_color(root),
         Some(high.get(ColorRole::Text)),
@@ -2178,10 +2173,7 @@ fn set_adaptive_env_rebinds_surface_materials_to_new_tier() {
     // High/ForcedColors 档:Elevated 出高对比描边,底色切 hc.elevated。
     let payload = map(&[("contrast_mode", PayloadValue::Str("high".into()))]);
     let _ = call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
-    let high = resolve_tokens(
-        &DefaultPack,
-        forma_design::primitives::MaterialTier::HighContrast,
-    );
+    let high = Theme::default().tokens_for_tier(MaterialTier::HighContrast);
     let material = engine.surface_material(root);
     assert_eq!(
         material.map(|m| m.border),
@@ -2219,7 +2211,11 @@ fn set_adaptive_env_unknown_dlp_returns_invalid_operation() {
     call_tool(&graph, &mut engine, root, TOOL_SET_ADAPTIVE_ENV, &payload).unwrap();
     assert_eq!(
         engine.resolved_tokens(),
-        Some(tokens_to_resolved(&forma_design::dlp::CjkPack.tokens())),
+        Some(
+            Theme::by_id("cjk", ColorScheme::Light, ContrastMode::Standard)
+                .unwrap()
+                .resolved_tokens()
+        ),
         "已知 dlp 按该包解析"
     );
 }
@@ -2383,7 +2379,7 @@ fn query_telemetry_reports_structural_memory_watermark() {
 #[test]
 fn ei04_passes_on_accent_button_under_default_tokens() {
     let mut engine = FrameEngine::new(viewport());
-    let tokens = tokens_to_resolved(&DefaultPack.tokens());
+    let tokens = Theme::default().resolved_tokens();
     engine.set_resolved_tokens(tokens);
     let (root, button) = sample_tree(&mut engine);
     engine.set_color(button, tokens.get(ColorRole::Accent));

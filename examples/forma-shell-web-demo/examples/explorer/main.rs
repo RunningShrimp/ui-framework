@@ -3,7 +3,7 @@
 mod cases;
 
 use forma_design::{
-    ContrastMode, DefaultPack, EnvironmentInput, Platform, contrast_ratio, pack_spec, resolve,
+    ContrastMode, EnvironmentInput, Platform, Theme, contrast_ratio, pack_spec, resolve,
     resolve_tokens_from,
 };
 use forma_kernel::{ColorRole, ReactiveGraph};
@@ -95,7 +95,7 @@ pub fn render(
     engine.set_resolved_tokens(palette);
     let error = |err: FormaError| err.to_string();
     // DSL 以基准色匹配语义角色，实际像素由引擎中的当前调色板决定。
-    let roles = DefaultPack.tokens().colors;
+    let roles = Theme::default().tokens.colors;
     let case = cases::story(component, label.trim(), alternate, roles).map_err(error)?;
     let root = Element::column(0.0)
         .width(width_dp)

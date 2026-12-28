@@ -1,13 +1,15 @@
 //! `forma inspect`: `@eN` compact semantic snapshot and `diff_since` over `AttachTarget`.
 
 use forma_ax::compact::{CompactProjector, MAX_COMPACT_NODES, render_compact_from};
-use forma_kernel::accesskit::AxStates;
-use forma_kernel::{FormaError, InsertPos, NodeId, ReactiveGraph, Role};
-use forma_layout::{Dimension, FlexDirection, LengthPercentage, Size, Style};
-use forma_runtime::FrameEngine;
+use forma_design::{ControlKind, TriggerIntent};
+use forma_kernel::{ColorRole, FormaError, InsertPos, NodeId, ReactiveGraph, Role};
+use forma_runtime::{FrameEngine, Size};
+use forma_rust_dsl::{
+    Button, Checkbox, Direction, Element, Input, Text, View, mount, sync_semantics,
+};
 use serde_json::{Value, json};
 
-use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_protocol_op};
+use crate::attach::{AttachTarget, UI_STATE_BOUNDARY, send_mcp_request, send_resource_read};
 use crate::{CliError, EXIT_IO};
 
 /// Default viewport width for in-process stories (logical px).
@@ -90,112 +92,79 @@ fn build_items_story(engine: &mut FrameEngine, items: usize) -> Result<NodeId, F
 }
 
 fn build_controls_story(engine: &mut FrameEngine) -> Result<NodeId, FormaError> {
-    let root = engine.create_node();
-    engine.register_ax(root, Role::Generic, "story-root")?;
-    let _ = engine.set_style(
-        root,
-        Style {
-            flex_direction: FlexDirection::Column,
-            gap: Size {
-                width: LengthPercentage::length(8.0),
-                height: LengthPercentage::length(8.0),
-            },
-            ..Style::default()
-        },
-    );
-    let _header = push_box(
-        engine,
-        root,
-        Role::Generic,
-        "story-header",
-        [230, 230, 235, 255],
-        Dimension::auto(),
-        Dimension::length(40.0),
-    )?;
-    let _action = push_box(
-        engine,
-        root,
-        Role::Button,
-        "story-action",
-        [59, 130, 246, 255],
-        Dimension::length(48.0),
-        Dimension::length(48.0),
-    )?;
-    let option = push_box(
-        engine,
-        root,
-        Role::Checkbox,
-        "story-option",
-        [34, 197, 94, 255],
-        Dimension::length(24.0),
-        Dimension::length(24.0),
-    )?;
-    engine.set_ax_states(option, AxStates::CHECKED)?;
-    let _field = push_box(
-        engine,
-        root,
-        Role::TextInput,
-        "story-field",
-        [255, 255, 255, 255],
-        Dimension::length(120.0),
-        Dimension::length(32.0),
-    )?;
-    let list = push_box(
-        engine,
-        root,
-        Role::List,
-        "story-list",
-        [244, 244, 248, 255],
-        Dimension::auto(),
-        Dimension::auto(),
-    )?;
-    let _ = engine.set_style(
-        list,
-        Style {
-            flex_direction: FlexDirection::Column,
-            gap: Size {
-                width: LengthPercentage::length(4.0),
-                height: LengthPercentage::length(4.0),
-            },
-            ..Style::default()
-        },
-    );
-    for index in 0..3u8 {
-        let shade = 200 - index * 10;
-        let _item = push_box(
-            engine,
-            list,
-            Role::ListItem,
-            &format!("Item {}", index + 1),
-            [shade, shade, shade, 255],
-            Dimension::auto(),
-            Dimension::length(16.0),
-        )?;
-    }
-    Ok(root)
-}
+    let env = engine.adaptive_environment();
+    let theme = engine.theme().clone();
+    let precision = env.primary_pointer;
 
-fn push_box(
-    engine: &mut FrameEngine,
-    parent: NodeId,
-    role: Role,
-    name: &str,
-    rgba: [u8; 4],
-    width: Dimension,
-    height: Dimension,
-) -> Result<NodeId, FormaError> {
-    let node = engine.create_node();
-    engine.insert_child(parent, node, InsertPos::Append)?;
-    engine.register_ax(node, role, name)?;
-    engine.set_color(node, rgba);
-    let _ = engine.set_style(
-        node,
-        Style {
-            size: Size { width, height },
-            ..Style::default()
+    let btn_size =
+        theme.preferred_control_size(ControlKind::Button(TriggerIntent::Primary), precision);
+    let cb_size = theme.preferred_control_size(
+        ControlKind::Checkbox {
+            checked: true,
+            indeterminate: false,
         },
+        precision,
     );
-    Ok(node)
+    let input_size = theme.preferred_control_size(
+        ControlKind::TextInput {
+            focused: false,
+            has_value: true,
+        },
+        precision,
+    );
+
+    let mut list = Element::new(Role::List, "story-list")
+        .direction(Direction::Column)
+        .with_gap(4.0)
+        .padding(4.0)
+        .fill_role(ColorRole::Surface);
+    for index in 0..3 {
+        let label = format!("Item {}", index + 1);
+        let item = Element::new(Role::ListItem, label.clone())
+            .push(Text::new(label).color_role(ColorRole::Text));
+        list = list.push(item);
+    }
+
+    let action = Button::new("story-action")
+        .to_element()
+        .width(btn_size.width)
+        .height(btn_size.height);
+    let option = Checkbox::new("story-option")
+        .checked(true)
+        .to_element()
+        .width(input_size.width.max(cb_size.width))
+        .height(cb_size.height);
+    let field = Input::new("story-field", "Sample")
+        .to_element()
+        .fill_role(ColorRole::Surface)
+        .width(input_size.width)
+        .height(input_size.height);
+
+    let root_view = Element::new(Role::Generic, "story-root")
+        .direction(Direction::Column)
+        .with_gap(12.0)
+        .padding(12.0)
+        .fill_role(ColorRole::Background)
+        .push(Text::title("Story Controls").color_role(ColorRole::Text))
+        .push(action)
+        .push(option)
+        .push(field)
+        .push(list);
+
+    let mounted = mount(engine, None, &View::Element(root_view))?;
+    sync_semantics(engine, &mounted.semantics)?;
+
+    // Focus the primary action so EI-04 validates focus ring contrast against its backdrop.
+    let focus_target = engine
+        .ax()
+        .entries()
+        .find(|(_, entry)| entry.role == Role::Button && entry.name == "story-action")
+        .map(|(node, _)| node);
+    if let Some(node) = focus_target {
+        engine.set_focus(Some(node))?;
+    }
+
+    Ok(mounted.root)
 }
 
 /// Build and tick an explicit in-process story on a fresh `FrameEngine`.
@@ -258,21 +227,14 @@ fn run_story_inspect(config: &InspectConfig, story_id: &str) -> Result<String, C
 
 fn run_attached_inspect(config: &InspectConfig, target: &AttachTarget) -> Result<String, CliError> {
     let (mode, result) = if config.diff || config.watch {
-        let res = send_protocol_op(
+        let res = send_mcp_request(
             target,
             "diff_since",
             json!({ "semantics_gen": config.since_gen }),
         )?;
         (if config.watch { "watch" } else { "diff" }, res)
     } else {
-        let res = send_protocol_op(
-            target,
-            "inspect",
-            json!({
-                "max_nodes": config.max_nodes,
-                "interactive_only": false,
-            }),
-        )?;
+        let res = send_resource_read(target, "forma://tree/compact")?;
         ("snapshot", res)
     };
     let text = extract_text(&result, mode);
@@ -291,6 +253,24 @@ fn run_attached_inspect(config: &InspectConfig, target: &AttachTarget) -> Result
 }
 
 fn extract_text(result: &Value, mode: &str) -> String {
+    if let Some(s) = result
+        .get("contents")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+    {
+        return s.to_owned();
+    }
+    if let Some(s) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+    {
+        return s.to_owned();
+    }
     if mode == "snapshot"
         && let Some(s) = result.get("snapshot").and_then(Value::as_str)
     {
@@ -361,26 +341,44 @@ mod tests {
         assert!(validate(&InspectConfig::default()).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn inspect_diff_reads_real_diff_since_without_mutating_target() {
         use std::io::{BufRead, BufReader, Write};
-        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::path::PathBuf;
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
+        let sock_path = PathBuf::from(format!("/tmp/fc-insp-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            let mut init_line = String::new();
+            reader.read_line(&mut init_line).unwrap();
+            let init_req: Value = serde_json::from_str(&init_line).unwrap();
+            assert_eq!(init_req["jsonrpc"], "2.0");
+            assert_eq!(init_req["method"], "initialize");
+            let init_reply = json!({
+                "jsonrpc": "2.0",
+                "id": init_req["id"],
+                "result": { "protocolVersion": "2025-03-26" }
+            });
+            writeln!(stream, "{init_reply}").unwrap();
+            stream.flush().unwrap();
+
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(req["v"], 1);
-            assert_eq!(req["op"], "diff_since");
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["jsonrpc"], "2.0");
+            assert_eq!(req["method"], "diff_since");
             assert_eq!(req["params"]["semantics_gen"], 3);
-            let reply = serde_json::json!({
-                "v": 1,
+            let reply = json!({
+                "jsonrpc": "2.0",
                 "id": req["id"],
-                "ok": true,
                 "result": {
                     "semantics_gen": 7,
                     "diff": "+ @e9: { role: button, name: \"Applied\" }\n",
@@ -392,10 +390,9 @@ mod tests {
         });
 
         let out = run_inspect(&InspectConfig {
-            target: AttachTarget::LoopbackTcp {
-                addr,
-                // Use an existing standard env var so zero unsafe set_var is needed in tests.
-                token_env: "PATH".into(),
+            target: AttachTarget::UnixSocket {
+                path: sock_path.clone(),
+                token: None,
             },
             diff: true,
             since_gen: 3,
@@ -404,6 +401,7 @@ mod tests {
             watch: false,
         })
         .unwrap();
+        let _ = std::fs::remove_file(&sock_path);
         let parsed: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(parsed["mode"], "diff");
         assert_eq!(parsed["semantics_gen"], 7);

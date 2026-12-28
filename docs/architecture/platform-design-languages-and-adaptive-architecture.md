@@ -1,5 +1,9 @@
 # 2026 五大平台设计语言深度调研与“语义原语 + DLP + OS 壳层桥接”四轴自适应架构规范
 
+> **SSOT 对账说明（ADR-018 / Wave R0–R4）**：本文为历史架构设计基线，现行分层拓扑、依赖边界与命名均以 [FORMAUI-ARCHITECTURE-MASTER.md](./FORMAUI-ARCHITECTURE-MASTER.md) 为准。  
+> 多端壳层已收敛至统一 `crates/forma-platform`，设计语言体系收口为可组合 `Theme` + `ControlSkinSpec`（移除旧版 4 个遗留 trait）。  
+> 工具面、MCP（单一 JSON-RPC 2.0 协议）与工程门禁统一由 `forma-ax` / `forma-cli` 承载。
+
 > **基准日期**：2026 年 12 月 9 日  
 > **上游关联文档**：[2026 主流跨平台 UI 框架体系深度调研与 AI 友好度评估报告](../research/ui-frameworks-survey-report.md)  
 > **文档定位**：承接新一代跨平台 UI 框架六层架构蓝图（L1 平台抽象层、L5 设计系统层、L6 AX-First 语义层），系统调研 2026 年五大主流平台设计语言最新演进，提出**“语义原语（Semantic Primitives）+ 平台设计语言包（DLP）+ OS 壳层桥接（OS Shell Bridge）”**三层解耦模型、**四轴自适应引擎（Four-Axis Adaptive Matrix）**与**八大人体工学不变量（Ergonomic Invariants）**可执行工程规范。

@@ -3,7 +3,8 @@
 //!
 //! 全部配色与描边均绑定实时 [`ColorRole`],随 Light/Dark/HighContrast 主题动态解析。
 
-use forma_kernel::{AxStates, BoxShadowSpec, ColorRole, Role, Stroke};
+use forma_design::BoxShadowSpec;
+use forma_kernel::{AxStates, ColorRole, Role, Stroke};
 
 use crate::view::{Align, Button, Direction, EdgeInsets, Element, Justify, Text, View};
 

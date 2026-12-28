@@ -10,8 +10,8 @@ pub(crate) mod query;
 
 use std::collections::BTreeMap;
 
-use forma_kernel::{FormaError, NodeId, PayloadValue};
-use forma_runtime::FrameEngine;
+use forma_kernel::{FormaError, NodeId};
+use forma_runtime::{FrameEngine, PayloadValue};
 
 use crate::compact::{CompactSnapshot, render_compact_from};
 
