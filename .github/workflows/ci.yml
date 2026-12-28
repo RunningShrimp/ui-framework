@@ -124,3 +124,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # 只交叉检查纯 Rust 层;rquickjs(C 工具链)与 wasm demo 由原生矩阵覆盖。
       - run: bash scripts/cross-check.sh
+
+  embedded-bare-metal:
+    name: embedded bare-metal (thumbv7em + riscv32imac)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+          targets: thumbv7em-none-eabihf riscv32imac-unknown-none-elf
+      - uses: Swatinem/rust-cache@v2
+      - name: build no_std embedded core crates
+        run: |
+          set -euo pipefail
+          for target in thumbv7em-none-eabihf riscv32imac-unknown-none-elf; do
+            echo "=== target: ${target} ==="
+            RUSTFLAGS="-D warnings" cargo build --target "${target}" --release \
+              -p forma-kernel -p forma-layout -p forma-design --no-default-features
+            RUSTFLAGS="-D warnings" cargo build --target "${target}" --release \
+              -p forma-render-embedded
+            if command -v rust-size >/dev/null 2>&1; then
+              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec rust-size {} + || true
+            elif command -v size >/dev/null 2>&1; then
+              find "target/${target}/release" -maxdepth 1 -name 'libforma_*.rlib' -exec size -t {} + || true
+            else
+              echo "size tool not available; reporting artifact byte lengths"
+              ls -lh "target/${target}/release"/deps/libforma_*.rlib || true
+            fi
+          done
