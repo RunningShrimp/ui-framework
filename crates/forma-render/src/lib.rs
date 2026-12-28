@@ -46,7 +46,7 @@ mod cpu_backend {
         color::{AlphaColor, PremulRgba8},
         kurbo::{Affine, Stroke as KurboStroke},
         peniko::{
-            Fill, FontData, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler,
+            Blob, Fill, FontData, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler,
         },
     };
 
@@ -183,6 +183,13 @@ mod cpu_backend {
         RenderContext::new_with(width, height, settings)
     }
 
+    /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿 `glifo` 图集缓存。
+    #[derive(Debug)]
+    struct CachedFont {
+        bytes: Arc<[u8]>,
+        blob: Blob<u8>,
+    }
+
     /// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
     /// 归入 `Mutex` 以满足 `RenderBackend: Send + Sync`;热路径经 `get_mut()` 零锁访问。
     #[derive(Debug)]
@@ -192,7 +199,7 @@ mod cpu_backend {
         damage_ctx: Option<RenderContext>,
         damage_pixmap: Option<Pixmap>,
         image_cache: ImageSourceCache,
-        fonts: HashMap<u64, Arc<[u8]>>,
+        fonts: HashMap<u64, CachedFont>,
         missing_font_count: u64,
     }
 
@@ -244,7 +251,15 @@ mod cpu_backend {
                 .scratch
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            scratch.fonts.insert(font_id, bytes);
+            if scratch
+                .fonts
+                .get(&font_id)
+                .is_some_and(|existing| Arc::ptr_eq(&existing.bytes, &bytes))
+            {
+                return Ok(());
+            }
+            let blob = common::shared_blob(&bytes);
+            scratch.fonts.insert(font_id, CachedFont { bytes, blob });
             Ok(())
         }
 
@@ -311,7 +326,7 @@ mod cpu_backend {
             ctx: &mut RenderContext,
             resources: &mut Resources,
             image_cache: &mut ImageSourceCache,
-            fonts: &HashMap<u64, Arc<[u8]>>,
+            fonts: &HashMap<u64, CachedFont>,
             missing_font_count: &mut u64,
             item: &SceneItem,
         ) -> bool {
@@ -500,15 +515,15 @@ mod cpu_backend {
                     {
                         return false;
                     }
-                    let Some(bytes) = fonts.get(&run.font_id) else {
+                    let Some(cached_font) = fonts.get(&run.font_id) else {
                         *missing_font_count = missing_font_count.saturating_add(1);
                         return false;
                     };
-                    if !common::is_valid_font_bytes(bytes, run.font_index) {
+                    if !common::is_valid_font_bytes(&cached_font.bytes, run.font_index) {
                         *missing_font_count = missing_font_count.saturating_add(1);
                         return false;
                     }
-                    let font = FontData::new(common::shared_blob(bytes), run.font_index);
+                    let font = FontData::new(cached_font.blob.clone(), run.font_index);
                     let coords = common::to_normalized_coords(&run.variations);
                     let glyphs: Vec<Glyph> = run
                         .glyphs
@@ -2487,6 +2502,50 @@ mod cpu_backend {
                 saw_red && saw_blue,
                 "COLR glyph must render both red-dominant and blue-dominant pixels (saw_red={saw_red}, saw_blue={saw_blue})"
             );
+        }
+
+        #[test]
+        fn register_font_bytes_preserves_stable_blob_id_for_atlas_cache() {
+            let mut backend = CpuBackend::new(64, 64);
+            let font_a: Arc<[u8]> = Arc::from(build_test_colr_font());
+            let font_b: Arc<[u8]> = Arc::from(build_test_colr_font());
+
+            backend.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+            let first_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+
+            // Re-registering the same Arc must reuse the existing Blob so glifo's atlas cache hits.
+            backend.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+            let same_arc_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+            assert_eq!(first_id, same_arc_id);
+
+            // Replacing a font_id with a distinct allocation must mint a new Blob id so stale glyphs are not served.
+            backend.register_font_bytes(7, font_b).unwrap();
+            let replaced_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+            assert_ne!(first_id, replaced_id);
         }
     }
 }
