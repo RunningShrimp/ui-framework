@@ -3,11 +3,15 @@ name = "forma-layout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI L1 布局引擎:Taffy 零拷贝适配(core-engine §4.4)"
-publish = false
+license.workspace = true
+description = "FormaUI L1 zero-copy Taffy layout engine adapter for Flexbox, Grid, and Block layout"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "no-std", "rendering"]
+keywords = ["formaui", "ui", "layout", "taffy", "flexbox"]
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel", default-features = false }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
 taffy = { version = "0.9", default-features = false, features = ["alloc", "flexbox", "grid", "block_layout"] }
 
 [features]

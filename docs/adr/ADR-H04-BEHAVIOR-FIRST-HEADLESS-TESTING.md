@@ -1,6 +1,8 @@
 # ADR-H04: 无头自动化测试采用行为优先语义定位器 + vello_cpu EI 矩阵
 
-状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §4/§8.2、ADR-003、ADR-011(Level 2 vello_cpu)
+状态:Superseded by ADR-018 / ADR-024 (2026-12-28) · 原状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §4/§8.2、ADR-003、ADR-011(Level 2 vello_cpu)
+
+> **历史归档说明**：行为优先无头验证思想已延续落地；原 `forma-harness` 与旧 `forma audit --matrix` 入口已由 `crates/forma-ax` 与 `crates/forma-cli` 的 `forma test --matrix-dlp --scale 1.0,2.0,3.0`（结合 `VirtualClock` 与 `vello_cpu`）替代。
 
 ## 背景
 无显示器容器内必须能跑完整行为验证;类型体操式测试框架实证耗时占比 <1% 却拖慢 1.4–2.6× 且漏行为 Bug;真实桌面/模拟器逐像素比对慢、脆、无法进轻容器。

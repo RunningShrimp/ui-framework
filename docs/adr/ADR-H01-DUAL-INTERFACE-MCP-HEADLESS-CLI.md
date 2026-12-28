@@ -1,6 +1,8 @@
 # ADR-H01: Agent 交互协议采用同源双接口(MCP + 无头 CLI 共享 forma-harness 内核)
 
-状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §2/§8.2、ADR-003、ADR-006
+状态:Superseded by ADR-018 / ADR-024 (2026-12-28) · 原状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §2/§8.2、ADR-003、ADR-006
+
+> **历史归档说明**：原 `crates/forma-harness` 已按 `ADR-018` 删除收敛；同源双接口现由 L4 `crates/forma-ax`（单一 MCP JSON-RPC 2.0 工具面）与 `crates/forma-cli`（13 命令无头 CLI）承载。
 
 ## 背景
 Agent 需要同时服务三类调用方:IDE 内 MCP 客户端(运行态自省、长会话观察折叠)、CI/Git Hook(无头、单进程、JSON 信封)、人类终端(纯文本)。若只走 MCP,CI 集成要拉起服务进程且不可脱离运行态;若只走 CLI,丢失运行态实时自省与工具挂载。
