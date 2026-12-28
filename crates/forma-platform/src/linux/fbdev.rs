@@ -742,6 +742,480 @@ fn map_axis(raw: i32, min: i32, max: i32, extent: f32) -> f32 {
     (norm * f64::from(extent)) as f32
 }
 
+/// Active display presentation path selected by [`EmbeddedDisplayBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrmFlipMode {
+    /// Atomic KMS page flip (`DRM_IOCTL_MODE_ATOMIC`).
+    Atomic,
+    /// Legacy CRTC page flip (`DRM_IOCTL_MODE_PAGE_FLIP`).
+    LegacyPageFlip,
+    /// Software framebuffer fallback (`/dev/fb*` or memory-backed [`FbdevSurface`]).
+    FbdevFallback,
+}
+
+/// Preferred DRM/KMS display mode and object IDs discovered via `GETRESOURCES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmMode {
+    /// Active horizontal resolution (px).
+    pub width: u32,
+    /// Active vertical resolution (px).
+    pub height: u32,
+    /// Refresh rate (Hz).
+    pub refresh_hz: u32,
+    /// Connected DRM connector ID.
+    pub connector_id: u32,
+    /// Bound DRM CRTC ID.
+    pub crtc_id: u32,
+    /// Primary DRM plane ID (`0` if unavailable; forces legacy page flip).
+    pub plane_id: u32,
+    /// Plane `FB_ID` property ID (`0` if unavailable; forces legacy page flip).
+    pub fb_prop_id: u32,
+}
+
+/// Atomic page-flip commit descriptor (`SPEC-V3-04` §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmAtomicCommit {
+    /// Target CRTC ID.
+    pub crtc_id: u32,
+    /// Target primary plane ID.
+    pub plane_id: u32,
+    /// Target connector ID.
+    pub connector_id: u32,
+    /// Framebuffer ID registered via `ADDFB2`.
+    pub fb_id: u32,
+    /// Plane `FB_ID` property ID.
+    pub fb_prop_id: u32,
+    /// Optional atomic commit flags (`0` uses `PAGE_FLIP_EVENT | ATOMIC_NONBLOCK`).
+    pub flags: u32,
+    /// Opaque user cookie echoed in `DRM_EVENT_FLIP_COMPLETE`.
+    pub user_data: u64,
+}
+
+/// Error classification returned by [`DrmDriverOps`] to drive automatic fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrmDriverError {
+    /// Card node missing or disconnected (`ENOENT` / `ENODEV`).
+    Unavailable,
+    /// Kernel driver rejected atomic modesetting (`EOPNOTSUPP` / `ENOSYS` / `EINVAL`).
+    AtomicUnsupported,
+    /// Transient retryable condition (`EBUSY` / `EAGAIN` / `EINTR`).
+    Retry,
+    /// Fatal I/O or driver error with POSIX errno.
+    Io(i32),
+}
+
+/// Safe abstraction over DRM/KMS operations enabling deterministic fallback tests without hardware.
+pub trait DrmDriverOps {
+    /// Queries the preferred connected mode and KMS object IDs.
+    fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError>;
+    /// Returns whether the driver advertises atomic modesetting support.
+    fn supports_atomic(&self) -> bool;
+    /// Allocates a double-buffered dumb framebuffer pair, returning `(fb_ids, pitch_bytes)`.
+    fn create_dumb_pair(
+        &mut self,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<([u32; 2], usize), DrmDriverError>;
+    /// Submits an atomic page flip (`DRM_IOCTL_MODE_ATOMIC`).
+    fn submit_atomic_flip(&mut self, commit: &DrmAtomicCommit) -> Result<(), DrmDriverError>;
+    /// Submits a legacy CRTC page flip (`DRM_IOCTL_MODE_PAGE_FLIP`).
+    fn submit_legacy_page_flip(
+        &mut self,
+        crtc_id: u32,
+        fb_id: u32,
+        user_data: u64,
+    ) -> Result<(), DrmDriverError>;
+    /// Waits up to `timeout_ms` for a VBlank flip-complete sequence number.
+    fn wait_vblank(&mut self, timeout_ms: u32) -> Result<u64, DrmDriverError>;
+    /// Converts and writes an RGBA8 frame into backbuffer slot `0` or `1`.
+    fn write_backbuffer_rgba(
+        &mut self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), DrmDriverError>;
+}
+
+/// Probed DRM/KMS runtime capability snapshot (`SPEC-V3-04-R1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmKmsCapability {
+    /// Whether a usable DRM/KMS card node with a connected mode was found.
+    pub available: bool,
+    /// Whether `DRM_CLIENT_CAP_ATOMIC` was accepted by the kernel driver.
+    pub atomic_supported: bool,
+    /// Preferred mode when `available` is `true`.
+    pub preferred_mode: Option<DrmMode>,
+    /// Card node path that responded (or primary probed path when unavailable).
+    pub card_path: &'static str,
+}
+
+impl DrmKmsCapability {
+    /// Probes `/dev/dri/card0` (then `/dev/dri/card1`) on Linux with `fbdev` enabled.
+    ///
+    /// Returns `available: false` honestly on non-Linux hosts or when no card responds.
+    #[must_use]
+    pub fn probe() -> Self {
+        #[cfg(all(target_os = "linux", feature = "fbdev"))]
+        {
+            for path in ["/dev/dri/card0", "/dev/dri/card1"] {
+                if let Ok(handle) = crate::linux::ffi::DrmCardHandle::open_primary_card_raw(path)
+                    && let Ok(mode) = handle.query_preferred_mode_raw()
+                {
+                    return Self {
+                        available: true,
+                        atomic_supported: handle.supports_atomic()
+                            && mode.plane_id != 0
+                            && mode.fb_prop_id != 0,
+                        preferred_mode: Some(mode),
+                        card_path: path,
+                    };
+                }
+            }
+        }
+        Self {
+            available: false,
+            atomic_supported: false,
+            preferred_mode: None,
+            card_path: "/dev/dri/card0",
+        }
+    }
+
+    /// Computes capability snapshot from an injected driver implementation (for host tests).
+    #[must_use]
+    pub fn from_driver(card_path: &'static str, driver: &mut dyn DrmDriverOps) -> Self {
+        match driver.query_preferred_mode() {
+            Ok(mode) => Self {
+                available: true,
+                atomic_supported: driver.supports_atomic()
+                    && mode.plane_id != 0
+                    && mode.fb_prop_id != 0,
+                preferred_mode: Some(mode),
+                card_path,
+            },
+            Err(_) => Self {
+                available: false,
+                atomic_supported: false,
+                preferred_mode: None,
+                card_path,
+            },
+        }
+    }
+}
+
+/// Safe double-buffered DRM/KMS presentation pipeline with atomic-to-legacy fallback.
+pub struct DrmKmsPipeline {
+    driver: Box<dyn DrmDriverOps>,
+    mode: DrmMode,
+    fb_ids: [u32; 2],
+    pitch_bytes: usize,
+    front_slot: usize,
+    flip_mode: DrmFlipMode,
+    frame_seq: u64,
+}
+
+impl std::fmt::Debug for DrmKmsPipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrmKmsPipeline")
+            .field("mode", &self.mode)
+            .field("fb_ids", &self.fb_ids)
+            .field("pitch_bytes", &self.pitch_bytes)
+            .field("front_slot", &self.front_slot)
+            .field("flip_mode", &self.flip_mode)
+            .field("frame_seq", &self.frame_seq)
+            .finish()
+    }
+}
+
+impl DrmKmsPipeline {
+    /// Initializes a double-buffered pipeline from any [`DrmDriverOps`] backend.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] when mode query or dumb-buffer allocation fails.
+    pub fn new(mut driver: Box<dyn DrmDriverOps>) -> Result<Self, FormaError> {
+        let mode = driver
+            .query_preferred_mode()
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("DRM 查询首选模式失败: {err:?}"),
+            })?;
+        let (fb_ids, pitch_bytes) = driver
+            .create_dumb_pair(mode.width, mode.height, 32)
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("DRM 分配双缓冲 dumb buffer 失败: {err:?}"),
+            })?;
+        let flip_mode = if driver.supports_atomic() && mode.plane_id != 0 && mode.fb_prop_id != 0 {
+            DrmFlipMode::Atomic
+        } else {
+            DrmFlipMode::LegacyPageFlip
+        };
+        Ok(Self {
+            driver,
+            mode,
+            fb_ids,
+            pitch_bytes,
+            front_slot: 0,
+            flip_mode,
+            frame_seq: 0,
+        })
+    }
+
+    /// Active display mode.
+    #[must_use]
+    pub const fn mode(&self) -> DrmMode {
+        self.mode
+    }
+
+    /// Active flip mode (`Atomic` or latched `LegacyPageFlip`).
+    #[must_use]
+    pub const fn flip_mode(&self) -> DrmFlipMode {
+        self.flip_mode
+    }
+
+    /// Submits a page flip commit, latching down from `ATOMIC` to legacy `PAGE_FLIP` on `AtomicUnsupported`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if the flip ioctl fails fatally.
+    pub fn submit_flip(&mut self, commit: &DrmAtomicCommit) -> Result<DrmFlipMode, FormaError> {
+        if self.flip_mode == DrmFlipMode::Atomic {
+            match self.driver.submit_atomic_flip(commit) {
+                Ok(()) => return Ok(DrmFlipMode::Atomic),
+                Err(DrmDriverError::AtomicUnsupported) => {
+                    self.flip_mode = DrmFlipMode::LegacyPageFlip;
+                }
+                Err(err) => {
+                    return Err(FormaError::InvalidOperation {
+                        reason: format!("DRM ATOMIC 翻页失败: {err:?}"),
+                    });
+                }
+            }
+        }
+        self.driver
+            .submit_legacy_page_flip(commit.crtc_id, commit.fb_id, commit.user_data)
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("DRM legacy PAGE_FLIP 失败: {err:?}"),
+            })?;
+        Ok(DrmFlipMode::LegacyPageFlip)
+    }
+
+    /// Writes an RGBA8 frame into the backbuffer, flips (atomic -> legacy fallback), and waits for VBlank.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on dimension mismatch, buffer overflow, or driver error.
+    pub fn present_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<u64, FormaError> {
+        if width != self.mode.width || height != self.mode.height {
+            return Err(FormaError::InvalidOperation {
+                reason: format!(
+                    "DRM 帧尺寸 {width}x{height} 与模式 {}x{} 不一致",
+                    self.mode.width, self.mode.height
+                ),
+            });
+        }
+        let back_slot = 1 - self.front_slot;
+        self.driver
+            .write_backbuffer_rgba(back_slot, width, height, rgba)
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("写入 DRM 后备缓冲失败: {err:?}"),
+            })?;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        let commit = DrmAtomicCommit {
+            crtc_id: self.mode.crtc_id,
+            plane_id: self.mode.plane_id,
+            connector_id: self.mode.connector_id,
+            fb_id: self.fb_ids[back_slot],
+            fb_prop_id: self.mode.fb_prop_id,
+            flags: 0,
+            user_data: self.frame_seq,
+        };
+        let _ = self.submit_flip(&commit)?;
+        let vblank_seq =
+            self.driver
+                .wait_vblank(100)
+                .map_err(|err| FormaError::InvalidOperation {
+                    reason: format!("等待 DRM VBlank 失败: {err:?}"),
+                })?;
+        self.front_slot = back_slot;
+        Ok(vblank_seq)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "fbdev"))]
+struct LinuxDrmDriver {
+    handle: crate::linux::ffi::DrmCardHandle,
+    buffers: Option<[crate::linux::ffi::DumbBuffer; 2]>,
+}
+
+#[cfg(all(target_os = "linux", feature = "fbdev"))]
+impl DrmDriverOps for LinuxDrmDriver {
+    fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+        self.handle.query_preferred_mode_raw()
+    }
+
+    fn supports_atomic(&self) -> bool {
+        self.handle.supports_atomic()
+    }
+
+    fn create_dumb_pair(
+        &mut self,
+        width: u32,
+        height: u32,
+        bpp: u32,
+    ) -> Result<([u32; 2], usize), DrmDriverError> {
+        let pair = self.handle.create_dumb_pair_raw(width, height, bpp)?;
+        let ids = [pair[0].fb_id(), pair[1].fb_id()];
+        let pitch = pair[0].pitch();
+        self.buffers = Some(pair);
+        Ok((ids, pitch))
+    }
+
+    fn submit_atomic_flip(&mut self, commit: &DrmAtomicCommit) -> Result<(), DrmDriverError> {
+        self.handle.submit_atomic_flip_raw(commit)
+    }
+
+    fn submit_legacy_page_flip(
+        &mut self,
+        crtc_id: u32,
+        fb_id: u32,
+        user_data: u64,
+    ) -> Result<(), DrmDriverError> {
+        self.handle
+            .submit_legacy_page_flip_raw(crtc_id, fb_id, user_data)
+    }
+
+    fn wait_vblank(&mut self, timeout_ms: u32) -> Result<u64, DrmDriverError> {
+        self.handle.wait_vblank_raw(timeout_ms)
+    }
+
+    fn write_backbuffer_rgba(
+        &mut self,
+        slot: usize,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<(), DrmDriverError> {
+        let Some(buffers) = self.buffers.as_mut() else {
+            return Err(DrmDriverError::Unavailable);
+        };
+        let Some(buf) = buffers.get_mut(slot) else {
+            return Err(DrmDriverError::Io(22));
+        };
+        let pitch = buf.pitch();
+        let src_stride = (width as usize)
+            .checked_mul(4)
+            .ok_or(DrmDriverError::Io(22))?;
+        blit_rows(
+            buf.as_mut_slice(),
+            pitch,
+            0,
+            0,
+            FbPixelLayout::Xrgb8888,
+            rgba,
+            src_stride,
+            0,
+            0,
+            width as usize,
+            height as usize,
+        )
+        .map_err(|_| DrmDriverError::Io(22))
+    }
+}
+
+/// Embedded Linux display backend selecting DRM/KMS (`ATOMIC` -> legacy `PAGE_FLIP`) or `FbdevSurface`.
+#[derive(Debug)]
+pub enum EmbeddedDisplayBackend {
+    /// Hardware DRM/KMS double-buffered pipeline.
+    DrmKms(DrmKmsPipeline),
+    /// Software framebuffer fallback (`/dev/fb*` or memory-backed).
+    Fbdev(FbdevSurface),
+}
+
+impl EmbeddedDisplayBackend {
+    /// Opens the best available Linux embedded display backend:
+    /// `/dev/dri/card0` -> `/dev/dri/card1` -> `/dev/fb0`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::CapabilityDenied`] on non-Linux hosts or without the `fbdev` feature,
+    /// or [`FormaError::InvalidOperation`] if neither DRM/KMS nor fbdev can be opened.
+    pub fn open_best_effort() -> Result<Self, FormaError> {
+        #[cfg(all(target_os = "linux", feature = "fbdev"))]
+        {
+            for card_path in ["/dev/dri/card0", "/dev/dri/card1"] {
+                if let Ok(handle) =
+                    crate::linux::ffi::DrmCardHandle::open_primary_card_raw(card_path)
+                    && let Ok(pipeline) = DrmKmsPipeline::new(Box::new(LinuxDrmDriver {
+                        handle,
+                        buffers: None,
+                    }))
+                {
+                    return Ok(Self::DrmKms(pipeline));
+                }
+            }
+            return FbdevSurface::open("/dev/fb0").map(Self::Fbdev);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "fbdev")))]
+        {
+            Err(capability_denied(
+                EXT,
+                "EmbeddedDisplayBackend::open_best_effort requires target_os=linux and feature=fbdev",
+            ))
+        }
+    }
+
+    /// Opens a display backend using injected DRM and fbdev probes (deterministic fallback testing).
+    ///
+    /// # Errors
+    /// Returns the fbdev probe error when both DRM/KMS and fbdev fallback fail.
+    pub fn open_with_probes(
+        open_drm: impl FnOnce(&str) -> Result<Box<dyn DrmDriverOps>, DrmDriverError>,
+        open_fbdev: impl FnOnce(&str) -> Result<FbdevSurface, FormaError>,
+    ) -> Result<Self, FormaError> {
+        if let Ok(driver) = open_drm("/dev/dri/card0")
+            && let Ok(pipeline) = DrmKmsPipeline::new(driver)
+        {
+            return Ok(Self::DrmKms(pipeline));
+        }
+        open_fbdev("/dev/fb0").map(Self::Fbdev)
+    }
+
+    /// Returns the currently active flip/presentation mode.
+    #[must_use]
+    pub fn active_mode(&self) -> DrmFlipMode {
+        match self {
+            Self::DrmKms(pipeline) => pipeline.flip_mode(),
+            Self::Fbdev(_) => DrmFlipMode::FbdevFallback,
+        }
+    }
+
+    /// Presents an RGBA8 frame matching the active display geometry.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] on geometry mismatch or presentation failure.
+    pub fn present_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<u64, FormaError> {
+        match self {
+            Self::DrmKms(pipeline) => pipeline.present_rgba(width, height, rgba),
+            Self::Fbdev(fb) => {
+                let frame = PixelBuffer {
+                    width,
+                    height,
+                    rgba: rgba.to_vec(),
+                };
+                fb.present_region(&frame, None)?;
+                Ok(0)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -971,5 +1445,121 @@ mod tests {
         assert_eq!(map_evdev_key(KEY_DELETE), Some(Key::Delete));
         assert_eq!(map_evdev_key(KEY_SPACE), Some(Key::Space));
         assert_eq!(dec.feed(EV_KEY, 999, 1), None);
+    }
+
+    #[test]
+    fn drm_kms_degrades_atomic_to_page_flip_and_missing_card_to_fbdev() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubDrm {
+            atomic_calls: Arc<AtomicUsize>,
+            legacy_calls: Arc<AtomicUsize>,
+            vblank_seq: u64,
+        }
+        impl DrmDriverOps for StubDrm {
+            fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+                Ok(DrmMode {
+                    width: 4,
+                    height: 2,
+                    refresh_hz: 60,
+                    connector_id: 10,
+                    crtc_id: 20,
+                    plane_id: 30,
+                    fb_prop_id: 40,
+                })
+            }
+            fn supports_atomic(&self) -> bool {
+                true
+            }
+            fn create_dumb_pair(
+                &mut self,
+                _width: u32,
+                _height: u32,
+                _bpp: u32,
+            ) -> Result<([u32; 2], usize), DrmDriverError> {
+                Ok(([101, 102], 16))
+            }
+            fn submit_atomic_flip(
+                &mut self,
+                _commit: &DrmAtomicCommit,
+            ) -> Result<(), DrmDriverError> {
+                self.atomic_calls.fetch_add(1, Ordering::Relaxed);
+                Err(DrmDriverError::AtomicUnsupported)
+            }
+            fn submit_legacy_page_flip(
+                &mut self,
+                crtc_id: u32,
+                fb_id: u32,
+                _user_data: u64,
+            ) -> Result<(), DrmDriverError> {
+                assert_eq!(crtc_id, 20);
+                assert!(fb_id == 101 || fb_id == 102);
+                self.legacy_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn wait_vblank(&mut self, _timeout_ms: u32) -> Result<u64, DrmDriverError> {
+                self.vblank_seq += 1;
+                Ok(self.vblank_seq)
+            }
+            fn write_backbuffer_rgba(
+                &mut self,
+                _slot: usize,
+                _width: u32,
+                _height: u32,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+        }
+
+        // Case 1: ATOMIC rejected -> degrades cleanly to legacy PAGE_FLIP and stays latched.
+        let atomic_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = EmbeddedDisplayBackend::open_with_probes(
+            |_| {
+                Ok(Box::new(StubDrm {
+                    atomic_calls: Arc::clone(&atomic_calls),
+                    legacy_calls: Arc::clone(&legacy_calls),
+                    vblank_seq: 0,
+                }))
+            },
+            |_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "unused".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(backend.active_mode(), DrmFlipMode::Atomic);
+        let rgba = vec![255u8; 4 * 2 * 4];
+        let seq1 = backend.present_rgba(4, 2, &rgba).unwrap();
+        assert_eq!(seq1, 1);
+        assert_eq!(backend.active_mode(), DrmFlipMode::LegacyPageFlip);
+        let seq2 = backend.present_rgba(4, 2, &rgba).unwrap();
+        assert_eq!(seq2, 2);
+        assert_eq!(backend.active_mode(), DrmFlipMode::LegacyPageFlip);
+        assert_eq!(atomic_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(legacy_calls.load(Ordering::Relaxed), 2);
+
+        // Case 2: Missing /dev/dri/card0 -> degrades cleanly to FbdevSurface.
+        let mut fb_backend = EmbeddedDisplayBackend::open_with_probes(
+            |_| Err(DrmDriverError::Unavailable),
+            |_| FbdevSurface::from_memory(4, 2, 16, FbPixelLayout::Xrgb8888),
+        )
+        .unwrap();
+        assert_eq!(fb_backend.active_mode(), DrmFlipMode::FbdevFallback);
+        let _ = fb_backend.present_rgba(4, 2, &rgba).unwrap();
+
+        // Case 3: Both DRM and fbdev unavailable -> honest error, no panic.
+        assert!(matches!(
+            EmbeddedDisplayBackend::open_with_probes(
+                |_| Err(DrmDriverError::Unavailable),
+                |_| Err(FormaError::InvalidOperation {
+                    reason: "no fb0".into(),
+                }),
+            ),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 }
