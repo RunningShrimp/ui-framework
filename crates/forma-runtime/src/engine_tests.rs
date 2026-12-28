@@ -577,8 +577,8 @@ fn text_selection_draws_overlay_after_glyphs() {
     let glyph_pos = scene
         .items
         .iter()
-        .position(|item| matches!(item, SceneItem::Path { .. }))
-        .expect("字形路径存在");
+        .position(|item| matches!(item, SceneItem::GlyphRun { .. }))
+        .expect("字形运行批次存在");
     let overlay_pos = scene
             .items
             .iter()
@@ -637,8 +637,8 @@ fn text_caret_draws_after_glyphs() {
     let glyph_pos = scene
         .items
         .iter()
-        .position(|item| matches!(item, SceneItem::Path { .. }))
-        .expect("字形路径存在");
+        .position(|item| matches!(item, SceneItem::GlyphRun { .. }))
+        .expect("字形运行批次存在");
     let caret_pos = scene
         .items
         .iter()
@@ -1641,16 +1641,14 @@ fn scroll_offset_translates_glyph_paths() {
     engine.tick(&graph, root).unwrap();
 
     let first_y = |engine: &FrameEngine| -> f32 {
-        let path = engine
+        engine
             .editor
-            .glyphs
+            .glyph_runs
             .get(row_a)
-            .and_then(|paths| paths.first())
-            .expect("row_a 应有字形路径");
-        match path.commands.first() {
-            Some(forma_kernel::PathCommand::MoveTo(_, y)) => *y,
-            _ => panic!("首条指令应为 MoveTo"),
-        }
+            .and_then(|runs| runs.first())
+            .and_then(|r| r.run.glyphs.first())
+            .map(|g| g.y)
+            .expect("row_a 应有字形运行批次")
     };
     let before = first_y(&engine);
 
@@ -2240,8 +2238,8 @@ fn rich_span_emits_background_colored_glyphs_and_underline_in_order() {
     let fg_pos = frame
         .items
         .iter()
-        .position(|it| matches!(it, SceneItem::Path { rgba, .. } if rgba == &fg))
-        .expect("colored glyph path emitted");
+        .position(|it| matches!(it, SceneItem::GlyphRun { run, .. } if run.rgba == fg))
+        .expect("colored glyph run emitted");
     let ul_pos = frame
         .items
         .iter()
@@ -2982,29 +2980,12 @@ fn line_height_fixture(line_height: Option<f32>) -> (FrameEngine, NodeId, NodeId
     (engine, root, text)
 }
 
-/// 每个字形轮廓的最高点,按行聚类(同一行内字形顶点差 < 0.5px)后的行顶序列。
+/// 每个字形运行的顶边,按行聚类(同一行内字形顶差 < 0.5px)后的行顶序列。
 fn glyph_line_tops(engine: &FrameEngine, text: NodeId) -> Vec<f32> {
     let mut tops: Vec<f32> = Vec::new();
-    if let Some(paths) = engine.editor.glyphs.get(text) {
-        for path in paths {
-            let mut min_y = f32::MAX;
-            for command in &path.commands {
-                let ys: Vec<f32> = match command {
-                    forma_kernel::PathCommand::MoveTo(_, y)
-                    | forma_kernel::PathCommand::LineTo(_, y) => vec![*y],
-                    forma_kernel::PathCommand::QuadTo(_, y1, _, y2) => vec![*y1, *y2],
-                    forma_kernel::PathCommand::CubicTo(_, y1, _, y2, _, y3) => {
-                        vec![*y1, *y2, *y3]
-                    }
-                    forma_kernel::PathCommand::Close => Vec::new(),
-                };
-                for y in ys {
-                    min_y = min_y.min(y);
-                }
-            }
-            if min_y < f32::MAX {
-                tops.push(min_y);
-            }
+    if let Some(runs) = engine.editor.glyph_runs.get(text) {
+        for entry in runs {
+            tops.push(entry.bounds.y);
         }
     }
     tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -6091,4 +6072,57 @@ fn check_write_guard_tracks_frame_scheduler_phase() {
     );
     engine.end_frame_guard();
     assert_eq!(engine.check_write_guard(), Ok(()));
+}
+
+#[test]
+fn record_node_items_emits_glyph_run_for_200_char_cjk_latin() {
+    let mut engine = FrameEngine::new(Size {
+        width: 640.0,
+        height: 480.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(640.0),
+                    height: Dimension::length(480.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(560.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    let sample = "中文混排EnglishText渲染性能验证GlyphRun批处理".repeat(7);
+    assert!(sample.chars().count() >= 200);
+    engine.set_leaf_text(text, sample, 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    let scene = engine.record_scene(root).unwrap();
+    let glyph_runs = scene
+        .items
+        .iter()
+        .filter(|it| matches!(it, SceneItem::GlyphRun { .. }))
+        .count();
+    let text_paths = scene
+        .items
+        .iter()
+        .filter(|it| matches!(it, SceneItem::Path { .. }))
+        .count();
+    assert!(glyph_runs >= 1, "expected GlyphRun items, got 0");
+    assert_eq!(text_paths, 0, "expected 0 Path items for text node");
 }

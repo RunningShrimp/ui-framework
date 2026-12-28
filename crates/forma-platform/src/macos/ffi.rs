@@ -277,9 +277,7 @@ pub(crate) fn attach_gpu_window(
     width: u16,
     height: u16,
 ) -> Result<forma_render::GpuWindowBackend, FormaError> {
-    let source = forma_render::GpuSurfaceSource {
-        calayer_ptr: layer_ptr(layer),
-    };
+    let source = forma_render::GpuSurfaceSource::from_apple_calayer(layer_ptr(layer));
     // SAFETY: `layer` 是 `MacWindow` 持有的存活 `Retained<CAMetalLayer>`;
     // `MacWindow` 将 `gpu_backend` 声明在 `gpu_layer` 之前,且 `close()` 先清空 `gpu_backend`,
     // 确保层寿命严格覆盖 `wgpu::Surface`。

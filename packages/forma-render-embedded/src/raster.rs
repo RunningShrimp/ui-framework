@@ -570,7 +570,7 @@ impl StripRenderer {
                 &state,
                 &self.layer_stack,
             ),
-            SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
+            SceneItem::GlyphRun { .. } | SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
         }
     }
 

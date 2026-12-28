@@ -228,7 +228,37 @@ fn next_image_content_id() -> u64 {
     }
 }
 
-/// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 Paint IR)。
+/// 单个已定位字形（设备像素坐标，零生命周期借用；SPEC-V3-01-R1）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionedGlyph {
+    /// 字体内字形 ID。
+    pub glyph_id: u32,
+    /// X 坐标（设备像素）。
+    pub x: f32,
+    /// Y 基线坐标（设备像素）。
+    pub y: f32,
+}
+
+/// 连续字形运行批次，支持单色字形图集与彩色 Emoji 标识（SPEC-V3-01-R1）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphRunData {
+    /// 由 `forma-text` 共享注册表分配的单调非零字体 ID。
+    pub font_id: u64,
+    /// 字体索引（TTC 集合）。
+    pub font_index: u32,
+    /// 字号（设备像素）。
+    pub font_size: f32,
+    /// 非预乘 RGBA8 前景色（彩色字形时仅作透明度乘数）。
+    pub rgba: [u8; 4],
+    /// 是否包含彩色字形表（`COLR`/`sbix`/`CBDT`）。
+    pub is_color: bool,
+    /// 可变字体归一化轴坐标（可选；空切片不占堆）。
+    pub variations: Vec<(u32, f32)>,
+    /// 已定位字形序列。
+    pub glyphs: Vec<PositionedGlyph>,
+}
+
+/// 单条场景绘制指令(§5.2 渲染契约与 SPEC-03-R1 / SPEC-V3-01-R1 Paint IR)。
 #[derive(Clone, Debug, PartialEq)]
 pub enum SceneItem {
     /// 实心矩形(背景/分隔线/占位块)。
@@ -303,6 +333,15 @@ pub enum SceneItem {
         /// 四角半径(顺时针:左上、右上、右下、左下)。
         radii: [f32; 4],
         /// 裁剪矩形(设备像素;`None` 表示无裁剪)。
+        clip: Option<Rect>,
+    },
+    /// 连续字形运行批次（直接送往字形图集与 GPU `draw_glyphs`；SPEC-V3-01-R1）。
+    GlyphRun {
+        /// 已塑形并定位的字形批次。
+        run: GlyphRunData,
+        /// 批次保守包围盒（设备像素，用于脏区裁剪与增量重绘）。
+        bounds: Rect,
+        /// 裁剪矩形（设备像素；`None` 表示无裁剪）。
         clip: Option<Rect>,
     },
     /// 压入合成层(可选圆角裁剪、透明度与仿射变换)。
@@ -382,6 +421,14 @@ pub trait RenderBackend: Send + Sync {
     /// 窗口不符(§5.2 呈现契约)。
     fn on_resize(&mut self, width: u16, height: u16) {
         let _ = (width, height);
+    }
+    /// 注册字体字节供 [`SceneItem::GlyphRun`] 直接光栅化(默认无操作;SPEC-V3-01-R2)。
+    fn register_font_bytes(
+        &mut self,
+        _font_id: u64,
+        _bytes: alloc::sync::Arc<[u8]>,
+    ) -> Result<(), crate::FormaError> {
+        Ok(())
     }
     /// 显存水位(GPU 后端:持久纹理 + 交换链估算;§6.2 诊断面)。
     ///
@@ -1155,5 +1202,48 @@ mod tests {
             }
         }
         assert!(CpuLike.gpu_memory_bytes().is_none());
+    }
+
+    #[test]
+    fn glyph_run_scene_item_is_constructible_no_std() {
+        let item = SceneItem::GlyphRun {
+            run: GlyphRunData {
+                font_id: 42,
+                font_index: 0,
+                font_size: 16.0,
+                rgba: [10, 20, 30, 255],
+                is_color: true,
+                variations: alloc::vec![],
+                glyphs: alloc::vec![
+                    PositionedGlyph {
+                        glyph_id: 7,
+                        x: 12.0,
+                        y: 24.0,
+                    },
+                    PositionedGlyph {
+                        glyph_id: 8,
+                        x: 20.0,
+                        y: 24.0,
+                    },
+                ],
+            },
+            bounds: Rect {
+                x: 12.0,
+                y: 8.0,
+                width: 18.0,
+                height: 20.0,
+            },
+            clip: None,
+        };
+        match item {
+            SceneItem::GlyphRun { run, bounds, clip } => {
+                assert_eq!(run.font_id, 42);
+                assert!(run.is_color);
+                assert_eq!(run.glyphs.len(), 2);
+                assert_eq!(bounds.width, 18.0);
+                assert!(clip.is_none());
+            }
+            other => panic!("expected GlyphRun, got {other:?}"),
+        }
     }
 }

@@ -18,10 +18,10 @@ pub mod spec;
 
 pub use cache::{CacheStats, TextMeasurement};
 pub use editing::{next_grapheme_boundary, prev_grapheme_boundary};
-pub use engine::{StyledGlyph, StyledOutline, TextEngine};
+pub use engine::{ShapedGlyphRun, ShapedGlyphRuns, StyledGlyph, StyledOutline, TextEngine};
 pub use outline::{
-    DEFAULT_ITALIC_SKEW, FontFaceMeta, GlyphOutline, OutlineSynthesis, glyph_path,
-    glyph_path_with_synthesis, path_is_finite,
+    ColorGlyphPayload, DEFAULT_ITALIC_SKEW, FontFaceMeta, GlyphOutline, OutlineSynthesis,
+    extract_color_glyph, glyph_path, glyph_path_with_synthesis, path_is_finite,
 };
 pub use spec::{
     FontFamily, FontStack, MAX_SHAPE_CACHE_ENTRIES, ShapeKey, TextAlign, TextCacheKey,

@@ -12,7 +12,7 @@ use forma_layout::{LeafSpan, Size, Style};
 use super::FrameEngine;
 use crate::bridge::{text_spans_at_scale, text_style_at_scale};
 use crate::paint::CustomPaint;
-use crate::text_edit::{CachedSpanKey, GlyphCacheKey};
+use crate::text_edit::{CachedGlyphRun, CachedSpanKey, GlyphCacheKey};
 use crate::visual::NodeTokenInfo;
 
 impl FrameEngine {
@@ -309,6 +309,7 @@ impl FrameEngine {
     /// 替换渲染后端并标记场景需完整提交。
     pub fn set_backend(&mut self, backend: Box<dyn RenderBackend>) {
         self.backend = backend;
+        self.editor.registered_font_ids.clear();
         self.has_valid_scene = false;
         self.last_scene = None;
         self.last_scene_root = None;
@@ -686,7 +687,9 @@ impl FrameEngine {
         self.editor
             .glyph_keys
             .retain(|n, _| active.get(n).is_some());
-        self.editor.glyphs.retain(|n, _| active.get(n).is_some());
+        self.editor
+            .glyph_runs
+            .retain(|n, _| active.get(n).is_some());
         self.editor
             .glyph_colors
             .retain(|n, _| active.get(n).is_some());
@@ -721,49 +724,58 @@ impl FrameEngine {
             };
             if self.editor.glyph_keys.get(node) == Some(&key) {
                 self.editor.glyph_cache_hits = self.editor.glyph_cache_hits.saturating_add(1);
+                if let Some(runs) = self.editor.glyph_runs.get(node) {
+                    let missing: Vec<u64> = runs
+                        .iter()
+                        .map(|r| r.run.font_id)
+                        .filter(|id| !self.editor.registered_font_ids.contains(id))
+                        .collect();
+                    for font_id in missing {
+                        if let Some(bytes) = self.text.font_bytes(font_id)
+                            && self.backend.register_font_bytes(font_id, bytes).is_ok()
+                        {
+                            self.editor.registered_font_ids.push(font_id);
+                        }
+                    }
+                }
             } else {
                 self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
-                self.editor.glyphs.remove(node);
+                self.editor.glyph_runs.remove(node);
                 self.editor.glyph_colors.remove(node);
                 self.editor.text_backgrounds.remove(node);
                 self.editor.text_underlines.remove(node);
-                if leaf.spans.is_empty() {
-                    let paths = self
-                        .text
-                        .outline(&leaf.content, &spec, Some(available), (x, y));
-                    if !paths.is_empty() {
-                        self.editor.glyphs.insert(node, paths);
+                let shaped = self.text.shape_glyph_runs(
+                    &leaf.content,
+                    &spec,
+                    &span_specs,
+                    Some(available),
+                    (x, y),
+                );
+                let mut runs = Vec::with_capacity(shaped.runs.len());
+                for s in shaped.runs {
+                    let font_id = s.run.font_id;
+                    if !self.editor.registered_font_ids.contains(&font_id)
+                        && let Some(bytes) = self.text.font_bytes(font_id)
+                        && self.backend.register_font_bytes(font_id, bytes).is_ok()
+                    {
+                        self.editor.registered_font_ids.push(font_id);
                     }
-                } else {
-                    let styled = self.text.outline_styled(
-                        &leaf.content,
-                        &spec,
-                        &span_specs,
-                        Some(available),
-                        (x, y),
-                    );
-                    let mut paths = Vec::with_capacity(styled.glyphs.len());
-                    let mut colors = Vec::with_capacity(styled.glyphs.len());
-                    let mut has_custom_color = false;
-                    for g in styled.glyphs {
-                        has_custom_color |= g.color.is_some();
-                        paths.push(g.path);
-                        colors.push(g.color);
-                    }
-                    if !paths.is_empty() {
-                        self.editor.glyphs.insert(node, paths);
-                        if has_custom_color {
-                            self.editor.glyph_colors.insert(node, colors);
-                        }
-                    }
-                    if !styled.backgrounds.is_empty() {
-                        self.editor
-                            .text_backgrounds
-                            .insert(node, styled.backgrounds);
-                    }
-                    if !styled.underlines.is_empty() {
-                        self.editor.text_underlines.insert(node, styled.underlines);
-                    }
+                    runs.push(CachedGlyphRun {
+                        run: s.run,
+                        bounds: s.bounds,
+                        color_override: s.color_override,
+                    });
+                }
+                if !runs.is_empty() {
+                    self.editor.glyph_runs.insert(node, runs);
+                }
+                if !shaped.backgrounds.is_empty() {
+                    self.editor
+                        .text_backgrounds
+                        .insert(node, shaped.backgrounds);
+                }
+                if !shaped.underlines.is_empty() {
+                    self.editor.text_underlines.insert(node, shaped.underlines);
                 }
                 self.editor.glyph_keys.insert(node, key);
             }
