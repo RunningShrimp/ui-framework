@@ -11,6 +11,7 @@
 //! [`forma_kernel::FormaError::CapabilityDenied`]。
 
 pub mod fbdev;
+pub mod hotplug;
 pub mod keymap;
 
 #[cfg(all(
