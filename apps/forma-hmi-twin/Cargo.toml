@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "forma-hmi-twin"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "Forma-HMI-Twin: dual-target industrial HMI & companion console flagship app (SPEC-V3-05 R2)"
+
+[features]
+default = ["console"]
+device = ["dep:forma-render-embedded"]
+console = ["forma-runtime/embedded-latin-font", "forma-runtime/embedded-cjk-font"]
+hil = []
+
+[dependencies]
+forma-ax = { path = "../../crates/forma-ax" }
+forma-design = { path = "../../crates/forma-design" }
+forma-kernel = { path = "../../crates/forma-kernel" }
+forma-layout = { path = "../../crates/forma-layout" }
+forma-platform = { path = "../../crates/forma-platform" }
+forma-render = { path = "../../crates/forma-render" }
+forma-render-embedded = { path = "../../packages/forma-render-embedded", optional = true }
+forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
+forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
