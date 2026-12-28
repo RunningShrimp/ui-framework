@@ -67,10 +67,17 @@ fn push_baked_text(items: &mut Vec<SceneItem>, x: f32, y: f32, text: &str, color
         let gx = pen_x + f32::from(g.x_offset);
         let gy = y + f32::from(g.y_offset);
         for row in 0..g.height {
-            for col in 0..g.width {
+            let mut col = 0u8;
+            while col < g.width {
                 let alpha = HMI_CJK_16.pixel_alpha(&g, col, row);
                 if alpha == 0 {
+                    col += 1;
                     continue;
+                }
+                let start = col;
+                col += 1;
+                while col < g.width && HMI_CJK_16.pixel_alpha(&g, col, row) == alpha {
+                    col += 1;
                 }
                 let eff_a = ((u16::from(color[3]) * u16::from(alpha)) / 255) as u8;
                 if eff_a == 0 {
@@ -78,9 +85,9 @@ fn push_baked_text(items: &mut Vec<SceneItem>, x: f32, y: f32, text: &str, color
                 }
                 items.push(SceneItem::Rect {
                     rect: Rect {
-                        x: gx + f32::from(col),
+                        x: gx + f32::from(start),
                         y: gy + f32::from(row),
-                        width: 1.0,
+                        width: f32::from(col - start),
                         height: 1.0,
                     },
                     rgba: [color[0], color[1], color[2], eff_a],

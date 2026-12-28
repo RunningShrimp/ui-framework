@@ -898,22 +898,27 @@ mod fbdev_ffi {
     }
 
     impl EvdevDevice {
+        /// 以 `O_RDONLY | O_NONBLOCK` 打开指定 evdev 节点并返回原始 POSIX errno。
+        pub fn open_nonblock_raw(path: &str) -> Result<Self, i32> {
+            let c_path = CString::new(path).map_err(|_| 22)?; // EINVAL
+            // SAFETY: c_path 为有效以 NUL 结尾的 C 字符串。
+            let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_NONBLOCK) };
+            if fd < 0 {
+                // SAFETY: __errno_location 在 glibc/musl 上返回当前线程有效 errno 指针。
+                let errno = unsafe { *__errno_location() };
+                return Err(errno);
+            }
+            Ok(Self { fd })
+        }
+
         /// 以 `O_RDONLY | O_NONBLOCK` 打开指定 evdev 节点。
         ///
         /// # Errors
         /// 路径含 NUL 或设备打开失败时返回 [`FormaError::InvalidOperation`]。
         pub fn open_nonblock(path: &str) -> Result<Self, FormaError> {
-            let c_path = CString::new(path).map_err(|_| FormaError::InvalidOperation {
-                reason: "evdev 路径含非法 NUL 字节".to_owned(),
-            })?;
-            // SAFETY: c_path 为有效以 NUL 结尾的 C 字符串。
-            let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_NONBLOCK) };
-            if fd < 0 {
-                return Err(FormaError::InvalidOperation {
-                    reason: format!("打开 evdev 设备 {path} 失败"),
-                });
-            }
-            Ok(Self { fd })
+            Self::open_nonblock_raw(path).map_err(|errno| FormaError::InvalidOperation {
+                reason: format!("打开 evdev 设备 {path} 失败(errno={errno})"),
+            })
         }
 
         /// 非阻塞读取输入事件到 `out`,返回完整事件条数或原始 POSIX errno。
@@ -992,6 +997,9 @@ mod drm_ffi {
     const EOPNOTSUPP: i32 = 95;
 
     const POLLIN: c_short = 0x0001;
+    const POLLERR: c_short = 0x0008;
+    const POLLHUP: c_short = 0x0010;
+    const POLLNVAL: c_short = 0x0020;
 
     const DRM_IOCTL_BASE: u32 = b'd' as u32;
     const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
@@ -1026,6 +1034,7 @@ mod drm_ffi {
     const DRM_IOCTL_SET_CLIENT_CAP: IoctlRequest = iow::<DrmSetClientCap>(0x0D);
     const DRM_IOCTL_MODE_GETRESOURCES: IoctlRequest = iowr::<DrmModeCardRes>(0xA0);
     const DRM_IOCTL_MODE_GETCRTC: IoctlRequest = iowr::<DrmModeCrtc>(0xA1);
+    const DRM_IOCTL_MODE_SETCRTC: IoctlRequest = iowr::<DrmModeCrtc>(0xA2);
     const DRM_IOCTL_MODE_GETENCODER: IoctlRequest = iowr::<DrmModeGetEncoder>(0xA6);
     const DRM_IOCTL_MODE_GETCONNECTOR: IoctlRequest = iowr::<DrmModeGetConnector>(0xA7);
     const DRM_IOCTL_MODE_GETPROPERTY: IoctlRequest = iowr::<DrmModeGetProperty>(0xAA);
@@ -1297,6 +1306,7 @@ mod drm_ffi {
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+        #[cfg(not(target_pointer_width = "32"))]
         fn mmap(
             addr: *mut c_void,
             length: usize,
@@ -1304,6 +1314,15 @@ mod drm_ffi {
             flags: c_int,
             fd: c_int,
             offset: c_long,
+        ) -> *mut c_void;
+        #[cfg(target_pointer_width = "32")]
+        fn mmap64(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
         fn __errno_location() -> *mut c_int;
@@ -1603,7 +1622,12 @@ mod drm_ffi {
                 crtcs
                     .iter()
                     .enumerate()
-                    .find(|(idx, _)| (enc.possible_crtcs & (1u32 << *idx)) != 0)
+                    .find(|(idx, _)| {
+                        u32::try_from(*idx)
+                            .ok()
+                            .and_then(|shift| 1u32.checked_shl(shift))
+                            .is_some_and(|bit| (enc.possible_crtcs & bit) != 0)
+                    })
                     .map(|(_, &cid)| cid)
             };
             try_encoder(encoder_id)
@@ -1629,7 +1653,10 @@ mod drm_ffi {
             if unsafe { ioctl(self.fd.0, DRM_IOCTL_MODE_GETPLANERESOURCES, &mut pres) } < 0 {
                 return (0, 0);
             }
-            let crtc_bit = 1u32 << crtc_idx;
+            let crtc_bit = u32::try_from(crtc_idx)
+                .ok()
+                .and_then(|shift| 1u32.checked_shl(shift))
+                .unwrap_or(0);
             for plane_id in planes {
                 let mut plane = DrmModeGetPlane {
                     plane_id,
@@ -1776,21 +1803,44 @@ mod drm_ffi {
                 Self::destroy_dumb_handle(self.fd.0, handle);
                 return Err(err);
             }
-            let Ok(offset) = c_long::try_from(map_req.offset) else {
-                Self::remove_fb(self.fd.0, fb_id);
-                Self::destroy_dumb_handle(self.fd.0, handle);
-                return Err(DrmDriverError::Io(EINVAL));
+            #[cfg(target_pointer_width = "32")]
+            let mapped = {
+                let Ok(offset) = i64::try_from(map_req.offset) else {
+                    Self::remove_fb(self.fd.0, fb_id);
+                    Self::destroy_dumb_handle(self.fd.0, handle);
+                    return Err(DrmDriverError::Io(EINVAL));
+                };
+                // SAFETY: fd is valid, map_len > 0, offset comes directly from DRM_IOCTL_MODE_MAP_DUMB;
+                // mmap64 preserves full 64-bit DRM fake-offset on 32-bit Linux targets.
+                unsafe {
+                    mmap64(
+                        ptr::null_mut(),
+                        map_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.fd.0,
+                        offset,
+                    )
+                }
             };
-            // SAFETY: fd is valid, map_len > 0, offset comes directly from DRM_IOCTL_MODE_MAP_DUMB.
-            let mapped = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    map_len,
-                    PROT_READ | PROT_WRITE,
-                    MAP_SHARED,
-                    self.fd.0,
-                    offset,
-                )
+            #[cfg(not(target_pointer_width = "32"))]
+            let mapped = {
+                let Ok(offset) = c_long::try_from(map_req.offset) else {
+                    Self::remove_fb(self.fd.0, fb_id);
+                    Self::destroy_dumb_handle(self.fd.0, handle);
+                    return Err(DrmDriverError::Io(EINVAL));
+                };
+                // SAFETY: fd is valid, map_len > 0, offset comes directly from DRM_IOCTL_MODE_MAP_DUMB.
+                unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        map_len,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.fd.0,
+                        offset,
+                    )
+                }
             };
             if mapped.is_null() || mapped as usize == MAP_FAILED {
                 let err = map_general_errno(last_errno());
@@ -1825,6 +1875,80 @@ mod drm_ffi {
             unsafe {
                 let _ = ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut req);
             }
+        }
+
+        /// Activates `crtc_id` with `fb_id` bound to `connector_id` via `DRM_IOCTL_MODE_SETCRTC`.
+        pub(crate) fn set_crtc_raw(
+            &mut self,
+            crtc_id: u32,
+            connector_id: u32,
+            fb_id: u32,
+        ) -> Result<(), DrmDriverError> {
+            let mut crtc = DrmModeCrtc {
+                crtc_id,
+                ..DrmModeCrtc::default()
+            };
+            // SAFETY: fd is valid and crtc matches `struct drm_mode_crtc`.
+            if unsafe { ioctl(self.fd.0, DRM_IOCTL_MODE_GETCRTC, &mut crtc) } < 0 {
+                return Err(map_general_errno(last_errno()));
+            }
+            let mode = if crtc.mode_valid != 0 {
+                crtc.mode
+            } else {
+                self.query_connector_preferred_modeinfo(connector_id)?
+            };
+            let connectors = [connector_id];
+            let mut req = DrmModeCrtc {
+                set_connectors_ptr: connectors.as_ptr() as u64,
+                count_connectors: 1,
+                crtc_id,
+                fb_id,
+                x: 0,
+                y: 0,
+                gamma_size: 0,
+                mode_valid: 1,
+                mode,
+            };
+            // SAFETY: connectors stays alive for the ioctl and req matches `struct drm_mode_crtc`.
+            if unsafe { ioctl(self.fd.0, DRM_IOCTL_MODE_SETCRTC, &mut req) } < 0 {
+                return Err(map_general_errno(last_errno()));
+            }
+            Ok(())
+        }
+
+        fn query_connector_preferred_modeinfo(
+            &self,
+            connector_id: u32,
+        ) -> Result<DrmModeModeInfo, DrmDriverError> {
+            let mut conn = DrmModeGetConnector {
+                connector_id,
+                ..DrmModeGetConnector::default()
+            };
+            // SAFETY: fd is valid; first pass queries connector counts.
+            if unsafe { ioctl(self.fd.0, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn) } < 0 {
+                return Err(map_general_errno(last_errno()));
+            }
+            if conn.connection != DRM_MODE_CONNECTED || conn.count_modes == 0 {
+                return Err(DrmDriverError::Unavailable);
+            }
+            let mut modes = vec![DrmModeModeInfo::default(); conn.count_modes as usize];
+            let mut encs = vec![0u32; conn.count_encoders as usize];
+            let mut props = vec![0u32; conn.count_props as usize];
+            let mut prop_vals = vec![0u64; conn.count_props as usize];
+            conn.modes_ptr = modes.as_mut_ptr() as u64;
+            conn.encoders_ptr = encs.as_mut_ptr() as u64;
+            conn.props_ptr = props.as_mut_ptr() as u64;
+            conn.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+            // SAFETY: all arrays stay alive and match conn.count_* lengths.
+            if unsafe { ioctl(self.fd.0, DRM_IOCTL_MODE_GETCONNECTOR, &mut conn) } < 0 {
+                return Err(map_general_errno(last_errno()));
+            }
+            modes
+                .iter()
+                .find(|m| (m.mode_type & DRM_MODE_TYPE_PREFERRED) != 0)
+                .or_else(|| modes.first())
+                .copied()
+                .ok_or(DrmDriverError::Unavailable)
         }
 
         /// Submits an atomic page flip (`DRM_IOCTL_MODE_ATOMIC`), returning `AtomicUnsupported` if rejected.
@@ -1928,6 +2052,9 @@ mod drm_ffi {
             if ready == 0 {
                 return Err(DrmDriverError::Retry);
             }
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                return Err(DrmDriverError::Unavailable);
+            }
             let mut buf = [0u8; 1024];
             // SAFETY: fd is valid and buf is a writable 1024-byte stack buffer.
             let n = unsafe { read(self.fd.0, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
@@ -1941,7 +2068,9 @@ mod drm_ffi {
                 let ev = unsafe {
                     ptr::read_unaligned(bytes[offset..].as_ptr().cast::<DrmEventVblank>())
                 };
-                if ev.length < 8 || offset.saturating_add(ev.length as usize) > bytes.len() {
+                if (ev.length as usize) < size_of::<DrmEventVblank>()
+                    || offset.saturating_add(ev.length as usize) > bytes.len()
+                {
                     break;
                 }
                 if ev.ev_type == DRM_EVENT_FLIP_COMPLETE {
@@ -1979,6 +2108,7 @@ mod drm_ffi {
             assert_eq!(DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640d);
             assert_eq!(DRM_IOCTL_MODE_GETRESOURCES, 0xc040_64a0);
             assert_eq!(DRM_IOCTL_MODE_GETCRTC, 0xc068_64a1);
+            assert_eq!(DRM_IOCTL_MODE_SETCRTC, 0xc068_64a2);
             assert_eq!(DRM_IOCTL_MODE_GETENCODER, 0xc014_64a6);
             assert_eq!(DRM_IOCTL_MODE_GETCONNECTOR, 0xc050_64a7);
             assert_eq!(DRM_IOCTL_MODE_GETPROPERTY, 0xc040_64aa);

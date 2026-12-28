@@ -87,8 +87,7 @@ impl EvdevBackend for LinuxEvdevBackend {
     }
 
     fn open_nonblock(&mut self, path: &str) -> Result<u64, i32> {
-        let dev =
-            crate::linux::ffi::EvdevDevice::open_nonblock(path).map_err(|_| EVDEV_ERR_ENODEV)?;
+        let dev = crate::linux::ffi::EvdevDevice::open_nonblock_raw(path)?;
         let id = self.next_handle;
         self.next_handle = self.next_handle.wrapping_add(1).max(1);
         self.devices.insert(id, dev);
@@ -180,10 +179,12 @@ impl EvdevHotplugManager {
     }
 
     /// Registers or updates the calibration preserved for `path` across unplug/re-plug cycles.
+    ///
+    /// Updates active decoder calibration in place so in-flight touch/button state is preserved.
     pub fn set_calibration(&mut self, path: impl Into<String>, calibration: TouchAxisCalibration) {
         let key = path.into();
         if let Some(dev) = self.attached.get_mut(&key) {
-            dev.decoder = EvdevDecoder::new(calibration);
+            dev.decoder.set_calibration(calibration);
         }
         self.calibrations.insert(key, calibration);
     }
@@ -512,5 +513,59 @@ mod tests {
         let _ = mgr.poll_events(600);
         assert_eq!(mgr.attached_count(), 0);
         assert_eq!(shared.borrow().closed, vec![1, 2]);
+    }
+
+    #[test]
+    fn evdev_hotplug_set_calibration_preserves_in_flight_touch_state() {
+        let dev_path = "/dev/input/event0";
+        let mut backend = ScriptedBackend::new(vec![dev_path.into()]);
+        // First batch: BTN_TOUCH=1 + ABS_X=500 without SYN_REPORT yet.
+        backend.next_read_plan.push_back(Ok(vec![
+            RawEvdevEvent {
+                ev_type: EV_ABS,
+                code: ABS_MT_POSITION_X,
+                value: 500,
+            },
+            RawEvdevEvent {
+                ev_type: EV_KEY,
+                code: BTN_TOUCH,
+                value: 1,
+            },
+        ]));
+        let initial_cal = TouchAxisCalibration {
+            min_x: 0,
+            max_x: 1000,
+            min_y: 0,
+            max_y: 1000,
+            screen_w: 200.0,
+            screen_h: 200.0,
+        };
+        let mut mgr = EvdevHotplugManager::with_backend(Box::new(backend), initial_cal, 500);
+        assert!(mgr.poll_events(0).is_empty());
+        assert_eq!(mgr.attached_count(), 1);
+
+        // Update calibration mid-gesture; subsequent Y+SYN must still emit Down with preserved pending touch.
+        let updated_cal = TouchAxisCalibration {
+            min_x: 0,
+            max_x: 1000,
+            min_y: 0,
+            max_y: 1000,
+            screen_w: 400.0,
+            screen_h: 400.0,
+        };
+        mgr.set_calibration(dev_path, updated_cal);
+        let dev = mgr.attached.get_mut(dev_path).unwrap();
+        assert_eq!(dev.decoder.feed(EV_ABS, ABS_MT_POSITION_Y, 250), None);
+        assert_eq!(
+            dev.decoder.feed(EV_SYN, SYN_REPORT, 0),
+            Some(PlatformEvent::Pointer {
+                id: 0,
+                kind: PointerKind::Down,
+                button: 0,
+                x: 100.0,
+                y: 100.0,
+                scale: 1.0,
+            })
+        );
     }
 }

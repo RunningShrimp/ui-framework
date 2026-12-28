@@ -532,6 +532,11 @@ impl EvdevDecoder {
         }
     }
 
+    /// 更新触摸轴校准参数，同时保留进行中的触摸按下/坐标脏状态。
+    pub fn set_calibration(&mut self, calibration: TouchAxisCalibration) {
+        self.calibration = calibration;
+    }
+
     /// 喂入一条原始 `evdev` 三元组 `(ev_type, code, value)`,产出对应的 [`PlatformEvent`]。
     ///
     /// - `EV_ABS` (`ABS_MT_POSITION_X/Y` / `ABS_X/Y`) 与 `EV_KEY` (`BTN_TOUCH`) 暂存并在
@@ -819,6 +824,17 @@ pub trait DrmDriverOps {
     ) -> Result<([u32; 2], usize), DrmDriverError>;
     /// Submits an atomic page flip (`DRM_IOCTL_MODE_ATOMIC`).
     fn submit_atomic_flip(&mut self, commit: &DrmAtomicCommit) -> Result<(), DrmDriverError>;
+    /// Activates the CRTC with the initial framebuffer (`DRM_IOCTL_MODE_SETCRTC`) before flipping.
+    ///
+    /// Default no-op preserves compatibility with drivers/tests whose CRTC is already active.
+    fn set_crtc(
+        &mut self,
+        _crtc_id: u32,
+        _connector_id: u32,
+        _fb_id: u32,
+    ) -> Result<(), DrmDriverError> {
+        Ok(())
+    }
     /// Submits a legacy CRTC page flip (`DRM_IOCTL_MODE_PAGE_FLIP`).
     fn submit_legacy_page_flip(
         &mut self,
@@ -943,6 +959,12 @@ impl DrmKmsPipeline {
             .create_dumb_pair(mode.width, mode.height, 32)
             .map_err(|err| FormaError::InvalidOperation {
                 reason: format!("DRM 分配双缓冲 dumb buffer 失败: {err:?}"),
+            })?;
+        // Ensure CRTC is actively scanning out front buffer before atomic/legacy page flips.
+        driver
+            .set_crtc(mode.crtc_id, mode.connector_id, fb_ids[0])
+            .map_err(|err| FormaError::InvalidOperation {
+                reason: format!("DRM SETCRTC 激活显示管线失败: {err:?}"),
             })?;
         let flip_mode = if driver.supports_atomic() && mode.plane_id != 0 && mode.fb_prop_id != 0 {
             DrmFlipMode::Atomic
@@ -1075,6 +1097,15 @@ impl DrmDriverOps for LinuxDrmDriver {
 
     fn submit_atomic_flip(&mut self, commit: &DrmAtomicCommit) -> Result<(), DrmDriverError> {
         self.handle.submit_atomic_flip_raw(commit)
+    }
+
+    fn set_crtc(
+        &mut self,
+        crtc_id: u32,
+        connector_id: u32,
+        fb_id: u32,
+    ) -> Result<(), DrmDriverError> {
+        self.handle.set_crtc_raw(crtc_id, connector_id, fb_id)
     }
 
     fn submit_legacy_page_flip(
@@ -1455,6 +1486,7 @@ mod tests {
         struct StubDrm {
             atomic_calls: Arc<AtomicUsize>,
             legacy_calls: Arc<AtomicUsize>,
+            set_crtc_calls: Arc<AtomicUsize>,
             vblank_seq: u64,
         }
         impl DrmDriverOps for StubDrm {
@@ -1487,6 +1519,18 @@ mod tests {
                 self.atomic_calls.fetch_add(1, Ordering::Relaxed);
                 Err(DrmDriverError::AtomicUnsupported)
             }
+            fn set_crtc(
+                &mut self,
+                crtc_id: u32,
+                connector_id: u32,
+                fb_id: u32,
+            ) -> Result<(), DrmDriverError> {
+                assert_eq!(crtc_id, 20);
+                assert_eq!(connector_id, 10);
+                assert_eq!(fb_id, 101);
+                self.set_crtc_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
             fn submit_legacy_page_flip(
                 &mut self,
                 crtc_id: u32,
@@ -1516,11 +1560,13 @@ mod tests {
         // Case 1: ATOMIC rejected -> degrades cleanly to legacy PAGE_FLIP and stays latched.
         let atomic_calls = Arc::new(AtomicUsize::new(0));
         let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let set_crtc_calls = Arc::new(AtomicUsize::new(0));
         let mut backend = EmbeddedDisplayBackend::open_with_probes(
             |_| {
                 Ok(Box::new(StubDrm {
                     atomic_calls: Arc::clone(&atomic_calls),
                     legacy_calls: Arc::clone(&legacy_calls),
+                    set_crtc_calls: Arc::clone(&set_crtc_calls),
                     vblank_seq: 0,
                 }))
             },
@@ -1541,6 +1587,7 @@ mod tests {
         assert_eq!(backend.active_mode(), DrmFlipMode::LegacyPageFlip);
         assert_eq!(atomic_calls.load(Ordering::Relaxed), 1);
         assert_eq!(legacy_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(set_crtc_calls.load(Ordering::Relaxed), 1);
 
         // Case 2: Missing /dev/dri/card0 -> degrades cleanly to FbdevSurface.
         let mut fb_backend = EmbeddedDisplayBackend::open_with_probes(

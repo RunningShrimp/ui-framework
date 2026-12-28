@@ -22,6 +22,8 @@ mod ffi;
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
 mod surface;
 
+#[cfg(all(target_os = "linux", feature = "fbdev"))]
+pub use ffi::{DrmCardHandle, DumbBuffer};
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]
 pub use ffi::{GtkWidget, window_handle_from_raw};
 #[cfg(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")))]

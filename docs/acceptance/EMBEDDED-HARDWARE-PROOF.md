@@ -9,7 +9,7 @@
 | `crates/forma-render/src/embedded/` | Extracted to `packages/forma-render-embedded/src/` (`StripRenderer`, `FONT_5X7`) | Reused `StripRenderer` directly; added budget regression tests in `packages/forma-render-embedded/src/tests.rs` |
 | `forma_render_embedded::font::BitmapFont` | Not yet present in `packages/forma-render-embedded/src/font.rs` | `forma bake-font` emits standalone `#![no_std]` Rust modules defining `BitmapFont` + `BakedBitmapFont` + `binary_search_by_key` |
 | `forma-render --features embedded` | Feature removed when embedded crate split out | `.github/workflows/ci.yml` `embedded-bare-metal` targets `forma-render-embedded` alongside `forma-kernel`, `forma-layout`, `forma-design` |
-| `packages/forma-render-embedded/Cargo.toml` | `forma-kernel` dep omits `default-features = false` (pulls `std`) | Flagged outside Wave 15 exclusive ownership; required before bare-metal `thumbv7em-none-eabihf` / `riscv32imac-unknown-none-elf` link succeeds |
+| `packages/forma-render-embedded/Cargo.toml` | Previously omitted `default-features = false` on `forma-kernel` (pulled `std`) | Fixed in Fix Round 1: `forma-kernel` now uses `default-features = false` with optional `std = ["forma-kernel/std"]`; `cargo build -p forma-render-embedded --no-default-features` passes |
 | `DrmKmsPipeline` in `linux/fbdev.rs` | Absent at `9fc8df0` (only `FbdevSurface` and `EvdevDecoder` existed) | Added `DrmCardHandle` + `DumbBuffer` in `linux/ffi.rs` and safe `DrmDriverOps` / `DrmKmsCapability` / `DrmKmsPipeline` / `EmbeddedDisplayBackend` in `linux/fbdev.rs` |
 
 ## 2. Host & Linux Container Verification Results
@@ -54,4 +54,4 @@ Full source OTF size: `1,822,536 B` (`1.74 MiB`). Charset: `examples/forma-embed
 ### How to Record Physical Hardware Proof
 
 1. **Raspberry Pi**: Build `examples/forma-embedded-rpi` on-device or cross-compile for `aarch64-unknown-linux-gnu`. Record `power-on / process-exec -> first DRM VBlank flip-complete` timestamp using `clock_gettime(CLOCK_MONOTONIC)` and verify hot-unplugging `/dev/input/event*` recovers touch calibration without stalling frames.
-2. **RP2350 / ESP32-S3**: First fix `packages/forma-render-embedded/Cargo.toml` to pass `default-features = false` to `forma-kernel`. Wire board HAL `DisplaySink` + linker script + `#[global_allocator]`, record `reset-vector -> first CS-low SPI flush complete` on a logic analyzer, and attach waveform PNG/CSV plus `rust-size` output here.
+2. **RP2350 / ESP32-S3**: Wire board HAL `DisplaySink` + linker script + `#[global_allocator]`, record `reset-vector -> first CS-low SPI flush complete` on a logic analyzer, and attach waveform PNG/CSV plus `rust-size` output here.
