@@ -1,0 +1,9 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "FormaUI HarmonyOS NEXT entry HAP module.",
+  "main": "",
+  "author": "FormaUI",
+  "license": "MIT OR Apache-2.0",
+  "dependencies": {}
+}

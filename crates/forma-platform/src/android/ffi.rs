@@ -115,6 +115,28 @@ pub(crate) fn release_window(window: OpaqueWindowHandle) {
     unsafe { ANativeWindow_release(ptr) };
 }
 
+/// 将 `AndroidSurface` 持有的存活 `ANativeWindow` 挂接到 `GpuWindowBackend`。
+#[cfg(all(target_os = "android", feature = "gpu"))]
+pub(crate) fn attach_gpu_window(
+    window: OpaqueWindowHandle,
+    width: u16,
+    height: u16,
+) -> Result<forma_render::GpuWindowBackend, FormaError> {
+    if width == 0 || height == 0 {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("render-gpu-window"),
+            reason: String::from("Android SceneDirect surface size must be non-zero"),
+        });
+    }
+    let source = forma_render::GpuSurfaceSource::AndroidNativeWindow {
+        native_window_ptr: window.addr() as u64,
+    };
+    // SAFETY: `window` 为 `AndroidSurface` 持有的非空且已 `ANativeWindow_acquire` 的句柄；
+    // 调用方保证在 `close()`、`resize()` 与 `Drop` 中先析构 `GpuWindowBackend` 再调用
+    // `ANativeWindow_release`。
+    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+}
+
 /// 从裸 `ANativeWindow*` 构造安全不透明句柄(空指针返回 `None`)。
 ///
 /// # Safety

@@ -1,0 +1,319 @@
+package com.formaui.e2e;
+
+import android.app.Activity;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityNodeProvider;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+
+/**
+ * FormaUI {@link SurfaceView} bridge forwarding surface lifecycle, touch, key, IME,
+ * and TalkBack virtual accessibility nodes to the Rust cdylib over JNI.
+ */
+public final class FormaSurfaceView extends SurfaceView implements SurfaceHolder.Callback {
+    private static final int AX_FLAG_FOCUSED = 1 << 0;
+    private static final int AX_FLAG_DISABLED = 1 << 1;
+    private static final int AX_FLAG_CHECKED = 1 << 2;
+    private static final int AX_FLAG_SELECTED = 1 << 4;
+
+    private static final int IME_PHASE_UPDATED = 1;
+    private static final int IME_PHASE_ENDED = 2;
+
+    static {
+        System.loadLibrary("forma_android_e2e");
+    }
+
+    private Activity hostActivity;
+    private final AccessibilityNodeProvider axProvider;
+
+    public FormaSurfaceView(Activity hostActivity) {
+        super(hostActivity);
+        this.hostActivity = hostActivity;
+        this.axProvider = new FormaAxProvider();
+        nativeInit();
+        getHolder().addCallback(this);
+        setFocusable(true);
+        setFocusableInTouchMode(true);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+    }
+
+    void detachHost() {
+        hostActivity = null;
+    }
+
+    boolean onVsync(long frameTimeNanos) {
+        return nativeTick(frameTimeNanos);
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        Surface surface = holder.getSurface();
+        if (surface != null && surface.isValid()) {
+            nativeOnSurfaceCreated(surface);
+        }
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        Surface surface = holder.getSurface();
+        if (surface != null && surface.isValid() && width > 0 && height > 0) {
+            nativeOnSurfaceChanged(surface, width, height);
+        }
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        nativeOnSurfaceDestroyed();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int kind;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                kind = 0;
+                break;
+            case MotionEvent.ACTION_MOVE:
+                kind = 1;
+                break;
+            case MotionEvent.ACTION_UP:
+                kind = 2;
+                break;
+            case MotionEvent.ACTION_CANCEL:
+                kind = 3;
+                break;
+            default:
+                return super.onTouchEvent(event);
+        }
+        nativeOnTouch(kind, event.getX(), event.getY());
+        if (kind == 2) {
+            performClick();
+        }
+        return true;
+    }
+
+    @Override
+    public boolean performClick() {
+        return super.performClick();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        boolean shift = event != null && event.isShiftPressed();
+        return nativeOnKey(keyCode, shift, true) || super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        boolean shift = event != null && event.isShiftPressed();
+        return nativeOnKey(keyCode, shift, false) || super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return true;
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        return new BaseInputConnection(this, false) {
+            @Override
+            public boolean commitText(CharSequence text, int newCursorPosition) {
+                nativeOnTextInput(text == null ? "" : text.toString());
+                return true;
+            }
+
+            @Override
+            public boolean setComposingText(CharSequence text, int newCursorPosition) {
+                nativeOnComposition(IME_PHASE_UPDATED, text == null ? "" : text.toString());
+                return true;
+            }
+
+            @Override
+            public boolean finishComposingText() {
+                nativeOnComposition(IME_PHASE_ENDED, "");
+                return true;
+            }
+        };
+    }
+
+    @Override
+    public AccessibilityNodeProvider getAccessibilityNodeProvider() {
+        return axProvider;
+    }
+
+    private static String roleToClassName(int role) {
+        switch (role) {
+            case 0:
+                return "android.widget.Button";
+            case 1:
+                return "android.widget.EditText";
+            case 2:
+                return "android.widget.Switch";
+            case 3:
+                return "android.widget.CheckBox";
+            case 4:
+                return "android.widget.RadioButton";
+            case 6:
+                return "android.widget.SeekBar";
+            case 10:
+                return "android.widget.ImageView";
+            case 11:
+            case 12:
+                return "android.widget.TextView";
+            default:
+                return "android.view.View";
+        }
+    }
+
+    private final class FormaAxProvider extends AccessibilityNodeProvider {
+        @Override
+        @SuppressWarnings("deprecation")
+        public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
+            String[] rows = nativeGetAxNodes();
+            if (rows == null) {
+                rows = new String[0];
+            }
+            int[] screenLoc = new int[2];
+            getLocationOnScreen(screenLoc);
+            String packageName = hostActivity != null ? hostActivity.getPackageName() : "com.formaui.e2e";
+
+            if (virtualViewId == HOST_VIEW_ID) {
+                AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(FormaSurfaceView.this);
+                if (root == null) {
+                    return null;
+                }
+                FormaSurfaceView.this.onInitializeAccessibilityNodeInfo(root);
+                root.setClassName(FormaSurfaceView.class.getName());
+                root.setPackageName(packageName);
+                Rect parentRect = new Rect(0, 0, getWidth(), getHeight());
+                root.setBoundsInParent(parentRect);
+                Rect screenRect = new Rect(
+                        screenLoc[0], screenLoc[1],
+                        screenLoc[0] + getWidth(), screenLoc[1] + getHeight());
+                root.setBoundsInScreen(screenRect);
+                for (String row : rows) {
+                    int id = parseId(row);
+                    if (id >= 0) {
+                        root.addChild(FormaSurfaceView.this, id);
+                    }
+                }
+                return root;
+            }
+
+            for (String row : rows) {
+                String[] parts = row.split("\t", 8);
+                if (parts.length < 8) {
+                    continue;
+                }
+                int id;
+                int role;
+                int left;
+                int top;
+                int right;
+                int bottom;
+                int flags;
+                try {
+                    id = Integer.parseInt(parts[0]);
+                    if (id != virtualViewId) {
+                        continue;
+                    }
+                    role = Integer.parseInt(parts[1]);
+                    left = Integer.parseInt(parts[2]);
+                    top = Integer.parseInt(parts[3]);
+                    right = Integer.parseInt(parts[4]);
+                    bottom = Integer.parseInt(parts[5]);
+                    flags = Integer.parseInt(parts[6]);
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                String name = parts[7];
+                AccessibilityNodeInfo node =
+                        AccessibilityNodeInfo.obtain(FormaSurfaceView.this, virtualViewId);
+                if (node == null) {
+                    return null;
+                }
+                node.setParent(FormaSurfaceView.this);
+                node.setPackageName(packageName);
+                node.setClassName(roleToClassName(role));
+                node.setText(name);
+                node.setContentDescription(name);
+                node.setBoundsInParent(new Rect(left, top, right, bottom));
+                node.setBoundsInScreen(new Rect(
+                        screenLoc[0] + left,
+                        screenLoc[1] + top,
+                        screenLoc[0] + right,
+                        screenLoc[1] + bottom));
+                node.setEnabled((flags & AX_FLAG_DISABLED) == 0);
+                node.setFocused((flags & AX_FLAG_FOCUSED) != 0);
+                node.setSelected((flags & AX_FLAG_SELECTED) != 0);
+                boolean checkable = role == 2 || role == 3 || role == 4;
+                node.setCheckable(checkable);
+                if (checkable) {
+                    node.setChecked((flags & AX_FLAG_CHECKED) != 0);
+                }
+                node.setClickable(true);
+                node.setVisibleToUser(true);
+                node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+                node.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+                return node;
+            }
+            return null;
+        }
+
+        @Override
+        public boolean performAction(int virtualViewId, int action, Bundle arguments) {
+            if (virtualViewId == HOST_VIEW_ID) {
+                return FormaSurfaceView.this.performAccessibilityAction(action, arguments);
+            }
+            return nativePerformAxAction(virtualViewId, action);
+        }
+
+        private int parseId(String row) {
+            if (row == null) {
+                return -1;
+            }
+            int tab = row.indexOf('\t');
+            if (tab <= 0) {
+                return -1;
+            }
+            try {
+                return Integer.parseInt(row.substring(0, tab));
+            } catch (NumberFormatException ignored) {
+                return -1;
+            }
+        }
+    }
+
+    private static native void nativeInit();
+    private static native void nativeOnSurfaceCreated(Surface surface);
+    private static native void nativeOnSurfaceChanged(Surface surface, int width, int height);
+    private static native void nativeOnSurfaceDestroyed();
+    private static native boolean nativeTick(long frameTimeNanos);
+    private static native void nativeOnTouch(int kind, float x, float y);
+    private static native boolean nativeOnKey(int keycode, boolean shift, boolean pressed);
+    private static native void nativeOnTextInput(String text);
+    private static native void nativeOnComposition(int phase, String text);
+    static native void nativeOnSafeArea(float top, float right, float bottom, float left);
+    static native void nativeOnBackInvoked();
+    static native void nativeOnEnvironment(
+            boolean isDark,
+            boolean highContrast,
+            boolean reducedMotion,
+            boolean hasAccent,
+            int accentArgb);
+    private static native String[] nativeGetAxNodes();
+    private static native boolean nativePerformAxAction(int virtualViewId, int action);
+    static native void nativeShutdown();
+}

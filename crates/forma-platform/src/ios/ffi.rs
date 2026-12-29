@@ -165,6 +165,25 @@ pub unsafe fn layer_handle_from_raw(ptr: *mut c_void) -> Option<OpaqueLayerHandl
     OpaqueLayerHandle::from_raw_addr(ptr as usize)
 }
 
+/// 将 `IosSurface` 持有的 `CAMetalLayer` 安全句柄挂接到 `GpuWindowBackend`。
+///
+/// 内部寿命契约由 `ios::surface::IosSurface` 唯一维护:
+/// - `layer` 须指向当前打开窗口的存活 `CAMetalLayer`;
+/// - `IosSurface` 将 `gpu_backend` 置于首位声明,并在 `close()` / `Drop` 中先释放后端再释放窗口记录。
+#[cfg(feature = "gpu")]
+pub(crate) fn attach_gpu_window(
+    layer: OpaqueLayerHandle,
+    width: u16,
+    height: u16,
+) -> Result<forma_render::GpuWindowBackend, FormaError> {
+    let source = forma_render::GpuSurfaceSource::AppleMetalLayer {
+        layer_ptr: layer.addr() as u64,
+    };
+    // SAFETY: 宿主经 `unsafe fn layer_handle_from_raw` 保证非空 `CAMetalLayer` 在窗口存活期有效;
+    // `IosSurface` 确保 `gpu_backend` 在 `close()` / `Drop` 中先于窗口句柄销毁。
+    unsafe { forma_render::GpuWindowBackend::attach(source, width, height) }
+}
+
 /// 创建带 `IOSurface` 空属性字典的 `CVPixelBuffer` 属性表(调用方负责 `CFRelease`)。
 unsafe fn create_iosurface_properties() -> *const CFDictionary {
     unsafe {

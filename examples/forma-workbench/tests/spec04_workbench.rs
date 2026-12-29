@@ -589,13 +589,38 @@ fn evidence_manifest_zero_placeholders() {
             .as_str()
             .unwrap_or_else(|| panic!("missing status in {}", manifest_path.display()));
         let is_ga = status == "GA";
+        let is_historical_snapshot = status == "historical-stage6c-snapshot";
         // ios/manifest.json records a descriptive Preview qualifier string.
         let is_preview = status == "Preview" || status.starts_with("Preview (");
         assert!(
-            is_ga || is_preview,
+            is_ga || is_historical_snapshot || is_preview,
             "unexpected status {status:?} in {}",
             manifest_path.display()
         );
+        if let Some(superseded_by) = manifest.get("superseded_by") {
+            let rel_path = superseded_by.as_str().unwrap_or_else(|| {
+                panic!(
+                    "superseded_by must be a string in {}",
+                    manifest_path.display()
+                )
+            });
+            assert!(
+                !rel_path.trim().is_empty() && !Path::new(rel_path).is_absolute(),
+                "invalid superseded_by {rel_path:?} in {}",
+                manifest_path.display()
+            );
+            let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join(rel_path);
+            assert!(
+                target.is_file(),
+                "superseded_by target missing: {} (from {})",
+                target.display(),
+                manifest_path.display()
+            );
+        }
+        let check_artifacts = is_ga || is_historical_snapshot;
 
         if let Some(files) = manifest["files"].as_object() {
             for (name, meta) in files {
@@ -611,13 +636,13 @@ fn evidence_manifest_zero_placeholders() {
                     let _: serde_json::Value = serde_json::from_str(&body)
                         .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", file_path.display()));
                 }
-                if is_ga {
+                if check_artifacts {
                     let disk_meta = std::fs::metadata(&file_path).unwrap_or_else(|e| {
-                        panic!("missing GA artifact {}: {e}", file_path.display())
+                        panic!("missing artifact {}: {e}", file_path.display())
                     });
                     assert!(
                         disk_meta.len() > 0,
-                        "empty GA artifact {}",
+                        "empty artifact {}",
                         file_path.display()
                     );
                     if let Some(expected_bytes) = meta["bytes"].as_u64() {
@@ -630,12 +655,12 @@ fn evidence_manifest_zero_placeholders() {
                     }
                 }
             }
-        } else if is_ga {
-            panic!("GA manifest {} missing files map", manifest_path.display());
+        } else if check_artifacts {
+            panic!("manifest {} missing files map", manifest_path.display());
         }
 
         let perf_path = dir.join(manifest["perf_file"].as_str().unwrap_or("perf-runs.json"));
-        if is_ga && perf_path.exists() {
+        if check_artifacts && perf_path.exists() {
             let perf_raw = std::fs::read_to_string(&perf_path)
                 .unwrap_or_else(|e| panic!("read {}: {e}", perf_path.display()));
             assert!(

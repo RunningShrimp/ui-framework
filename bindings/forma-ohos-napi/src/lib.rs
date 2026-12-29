@@ -8,16 +8,21 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
 
 use forma_kernel::{
-    EventType, FormaError, InputSource, KeyModifiers, PointerButton, ReactiveGraph,
+    AxStates, ColorScheme, ContrastMode, DirtyFlags, EventType, FormaError, InputSource,
+    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph,
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
     HarmonySurfaceAdapter, keymap::map_harmonyos_key,
 };
+use forma_render::CpuBackend;
 use forma_runtime::{
-    ExtendedEngineInput, FrameEngine, Point, Size, UiCommandExecutor, decode_batch, encode_events,
+    ExtendedEngineInput, FrameEngine, Point, Size, Theme, UiCommandExecutor, decode_batch,
+    encode_events,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -29,6 +34,8 @@ pub struct OhosNapiSession {
     pending_extended: Vec<ExtendedEngineInput>,
     last_route: String,
     last_state_json: Vec<u8>,
+    needs_tick: bool,
+    dark_mode: bool,
 }
 
 /// Hard cap on live NAPI sessions per thread-local host.
@@ -76,6 +83,10 @@ impl OhosNapiHost {
                 "invalid session dimensions {width}x{height}"
             )));
         }
+        let bw = u16::try_from(width)
+            .map_err(|_| invalid_napi(format!("session width {width} exceeds u16::MAX")))?;
+        let bh = u16::try_from(height)
+            .map_err(|_| invalid_napi(format!("session height {height} exceeds u16::MAX")))?;
         let mut surface = HarmonySurfaceAdapter::new();
         let _ = surface.on_surface_created(width, height, surface_ptr, true)?;
         surface.on_surface_shown()?;
@@ -86,10 +97,11 @@ impl OhosNapiHost {
             .checked_add(1)
             .ok_or_else(|| invalid_napi("session ID overflow"))?;
 
-        let engine = FrameEngine::new(Size {
+        let mut engine = FrameEngine::new(Size {
             width: width as f32,
             height: height as f32,
         });
+        engine.set_backend(Box::new(CpuBackend::new(bw, bh)));
         self.sessions.insert(
             id,
             OhosNapiSession {
@@ -100,27 +112,37 @@ impl OhosNapiHost {
                 pending_extended: Vec::new(),
                 last_route: "/".to_owned(),
                 last_state_json: b"{}".to_vec(),
+                needs_tick: true,
+                dark_mode: false,
             },
         );
         Ok(id)
     }
 
-    /// Resize a live session's surface adapter and engine viewport.
+    /// Resize a live session's surface adapter, CPU render backend, and engine viewport.
     ///
     /// # Errors
-    /// Returns [`FormaError::InvalidOperation`] for unknown session ID or zero dimensions.
+    /// Returns [`FormaError::InvalidOperation`] for unknown session ID, zero dimensions,
+    /// or dimensions exceeding `u16::MAX`.
     pub fn resize_session(
         &mut self,
         session_id: u32,
         width: u32,
         height: u32,
     ) -> Result<(), FormaError> {
+        let bw = u16::try_from(width)
+            .map_err(|_| invalid_napi(format!("session width {width} exceeds u16::MAX")))?;
+        let bh = u16::try_from(height)
+            .map_err(|_| invalid_napi(format!("session height {height} exceeds u16::MAX")))?;
         let session = self.session_mut(session_id)?;
         session.surface.on_surface_resized(width, height)?;
         session.engine.set_viewport(Size {
             width: width as f32,
             height: height as f32,
-        })
+        })?;
+        session.engine.on_backend_resize(bw, bh);
+        session.needs_tick = true;
+        Ok(())
     }
 
     /// Queue a pointer event for the next [`Self::tick_session`] frame.
@@ -179,6 +201,7 @@ impl OhosNapiHost {
             at: Point { x, y },
             source: InputSource::Human,
         });
+        session.needs_tick = true;
         Ok(())
     }
 
@@ -206,7 +229,198 @@ impl OhosNapiHost {
             pressed,
             source: InputSource::Human,
         });
+        session.needs_tick = true;
         Ok(())
+    }
+
+    /// Insert committed text into the currently focused editable node.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_text_input(&mut self, session_id: u32, text: &str) -> Result<bool, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let changed = session.engine.insert_text_to_focus(text);
+        if changed {
+            mark_focus_text_dirty(session);
+        }
+        Ok(changed)
+    }
+
+    /// Begin an IME composition session on the currently focused editable node.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_composition_began(&mut self, session_id: u32) -> Result<bool, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let changed = session.engine.begin_composition_to_focus();
+        if changed {
+            mark_focus_text_dirty(session);
+        }
+        Ok(changed)
+    }
+
+    /// Update the active IME preedit text on the currently focused editable node.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_composition_updated(
+        &mut self,
+        session_id: u32,
+        preedit: &str,
+    ) -> Result<bool, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let changed = session.engine.update_composition_to_focus(preedit);
+        if changed {
+            mark_focus_text_dirty(session);
+        }
+        Ok(changed)
+    }
+
+    /// Commit final IME composition text on the currently focused editable node.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_composition_ended(
+        &mut self,
+        session_id: u32,
+        committed: &str,
+    ) -> Result<bool, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let changed = session.engine.commit_composition_to_focus(committed);
+        if changed {
+            mark_focus_text_dirty(session);
+        }
+        Ok(changed)
+    }
+
+    /// Cancel the active IME composition session on the currently focused editable node.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_composition_cancelled(&mut self, session_id: u32) -> Result<bool, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let changed = session.engine.cancel_composition_to_focus();
+        if changed {
+            mark_focus_text_dirty(session);
+        }
+        Ok(changed)
+    }
+
+    /// Register raw font bytes (SFNT/TTC) into the session's text engine and invalidate caches.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or `data` is empty.
+    pub fn register_font_data(&mut self, session_id: u32, data: Vec<u8>) -> Result<(), FormaError> {
+        if data.is_empty() {
+            return Err(invalid_napi("font data must not be empty"));
+        }
+        let session = self.session_mut(session_id)?;
+        session.engine.register_font_data(data);
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Switch the session between HarmonyOS mobile light and dark themes.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` is unknown or the theme pack
+    /// is unavailable.
+    pub fn set_dark_mode(&mut self, session_id: u32, dark: bool) -> Result<(), FormaError> {
+        let scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let theme = Theme::by_id("harmonyos-mobile", scheme, ContrastMode::Standard)
+            .ok_or_else(|| invalid_napi("built-in harmonyos-mobile theme unavailable"))?;
+        let session = self.session_mut(session_id)?;
+        session.engine.set_theme(Arc::new(theme));
+        session.dark_mode = dark;
+        session.needs_tick = true;
+        Ok(())
+    }
+
+    /// Query whether dark mode is currently enabled on the session.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn is_dark_mode(&self, session_id: u32) -> Result<bool, FormaError> {
+        Ok(self.session_ref(session_id)?.dark_mode)
+    }
+
+    /// Return the number of live accessibility nodes currently registered in the session.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn accessibility_node_count(&self, session_id: u32) -> Result<usize, FormaError> {
+        Ok(self.session_ref(session_id)?.engine.ax().len())
+    }
+
+    /// Export a compact JSON summary of the session's accessibility tree.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn accessibility_summary(&self, session_id: u32) -> Result<String, FormaError> {
+        let session = self.session_ref(session_id)?;
+        let ax = session.engine.ax();
+        let mut out = String::from("{\"count\":");
+        let _ = write!(out, "{}", ax.len());
+        out.push_str(",\"focus\":");
+        match ax.focus() {
+            Some(node) => {
+                let _ = write!(out, "{}", pack_node_id(node));
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"nodes\":[");
+        for (idx, (node, entry)) in ax.entries().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            let _ = write!(out, "{}", pack_node_id(node));
+            out.push_str(",\"role\":\"");
+            push_json_escaped(&mut out, &format!("{:?}", entry.role));
+            out.push_str("\",\"name\":\"");
+            push_json_escaped(&mut out, &entry.name);
+            out.push_str("\",\"focused\":");
+            out.push_str(if entry.states.intersects(AxStates::FOCUSED) {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"disabled\":");
+            out.push_str(if entry.states.intersects(AxStates::DISABLED) {
+                "true"
+            } else {
+                "false"
+            });
+            out.push_str(",\"rect\":");
+            match session.engine.world_rect(node).or(entry.rect) {
+                Some(r) => {
+                    let _ = write!(out, "[{},{},{},{}]", r.x, r.y, r.width, r.height);
+                }
+                None => out.push_str("null"),
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        Ok(out)
+    }
+
+    /// Render the session via `forma_render::CpuBackend` and return straight RGBA8 pixels.
+    ///
+    /// Automatically advances one P0-P7 frame first when session state changed since the last tick.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `session_id` is unknown, frame ticking fails, or readback fails.
+    pub fn render_session_rgba(&mut self, session_id: u32) -> Result<PixelBuffer, FormaError> {
+        let needs_tick = self.session_ref(session_id)?.needs_tick;
+        if needs_tick {
+            let _ = self.tick_session(session_id)?;
+        }
+        let session = self.session_mut(session_id)?;
+        session.engine.capture_rgba()
     }
 
     /// Advance a session by one P0-P7 frame, draining queued inputs and forwarding gestures.
@@ -228,6 +442,7 @@ impl OhosNapiHost {
             session
                 .engine
                 .tick_with_extended_inputs(&session.graph, root, &[], &extended)?;
+        session.needs_tick = false;
         let outcomes = session.engine.drain_gesture_outcomes();
         if !outcomes.is_empty() {
             session.executor.dispatch_gesture_outcomes(&outcomes);
@@ -243,6 +458,7 @@ impl OhosNapiHost {
         let session = self.session_mut(session_id)?;
         let cmds = decode_batch(bytes)?;
         let root_id = session.executor.apply_batch(&mut session.engine, &cmds)?;
+        session.needs_tick = true;
         Ok(u64::from(root_id.0))
     }
 
@@ -337,6 +553,12 @@ impl OhosNapiHost {
     /// Dispose a live session and release its resources.
     pub fn close_session(&mut self, session_id: u32) -> bool {
         self.sessions.remove(&session_id).is_some()
+    }
+
+    fn session_ref(&self, session_id: u32) -> Result<&OhosNapiSession, FormaError> {
+        self.sessions
+            .get(&session_id)
+            .ok_or_else(|| invalid_napi(format!("unknown session_id={session_id}")))
     }
 
     fn session_mut(&mut self, session_id: u32) -> Result<&mut OhosNapiSession, FormaError> {
@@ -514,6 +736,167 @@ pub fn close_session(session_id: u32) -> Result<bool, FormaError> {
             .map_err(|_| invalid_napi("NAPI host already borrowed"))
             .map(|mut h| h.close_session(session_id))
     })
+}
+
+/// Render a session's RGBA8 pixel buffer via `CpuBackend` (`renderSessionRgba`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, tick failure, or readback failure.
+pub fn render_session_rgba(session_id: u32) -> Result<PixelBuffer, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .render_session_rgba(session_id)
+    })
+}
+
+/// Register raw font bytes on a live session (`registerFontData`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or empty font bytes.
+pub fn register_font_data(session_id: u32, data: Vec<u8>) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .register_font_data(session_id, data)
+    })
+}
+
+/// Insert committed text into the focused node (`dispatchTextInput`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_text_input(session_id: u32, text: &str) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_text_input(session_id, text)
+    })
+}
+
+/// Begin IME composition on the focused node (`dispatchCompositionBegan`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_composition_began(session_id: u32) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_composition_began(session_id)
+    })
+}
+
+/// Update IME composition preedit text on the focused node (`dispatchCompositionUpdated`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_composition_updated(session_id: u32, preedit: &str) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_composition_updated(session_id, preedit)
+    })
+}
+
+/// Commit final IME composition text on the focused node (`dispatchCompositionEnded`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_composition_ended(session_id: u32, committed: &str) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_composition_ended(session_id, committed)
+    })
+}
+
+/// Cancel IME composition on the focused node (`dispatchCompositionCancelled`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_composition_cancelled(session_id: u32) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_composition_cancelled(session_id)
+    })
+}
+
+/// Toggle HarmonyOS dark mode theme on a live session (`setDarkMode`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or missing theme pack.
+pub fn set_dark_mode(session_id: u32, dark: bool) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .set_dark_mode(session_id, dark)
+    })
+}
+
+/// Query dark mode state on a live session (`isDarkMode`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn is_dark_mode(session_id: u32) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .is_dark_mode(session_id)
+    })
+}
+
+/// Return the accessibility node count on a live session (`accessibilityNodeCount`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn accessibility_node_count(session_id: u32) -> Result<usize, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .accessibility_node_count(session_id)
+    })
+}
+
+/// Export the accessibility tree JSON summary for a live session (`accessibilitySummary`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn accessibility_summary(session_id: u32) -> Result<String, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .accessibility_summary(session_id)
+    })
+}
+
+fn mark_focus_text_dirty(session: &mut OhosNapiSession) {
+    if let Some(node) = session.engine.ax().focus() {
+        let _ = session
+            .engine
+            .mark_node_dirty(node, DirtyFlags::TEXT | DirtyFlags::PAINT);
+    }
+    session.needs_tick = true;
+}
+
+fn pack_node_id(node: NodeId) -> u64 {
+    (u64::from(node.index) << 32) | u64::from(node.generation)
+}
+
+fn push_json_escaped(out: &mut String, input: &str) {
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -714,6 +1097,63 @@ mod ohos_exports {
         let refs: Vec<&str> = allowed_routes.iter().map(String::as_str).collect();
         super::restore_continuity_fhmc(session_id, bytes.as_ref(), &refs).map_err(to_napi_err)
     }
+
+    #[napi(js_name = "renderSessionRgba")]
+    pub fn js_render_session_rgba(session_id: u32) -> Result<ArrayBuffer> {
+        let pixels = super::render_session_rgba(session_id).map_err(to_napi_err)?;
+        Ok(ArrayBuffer::from(pixels.rgba))
+    }
+
+    #[napi(js_name = "registerFontData")]
+    pub fn js_register_font_data(session_id: u32, bytes: ArrayBuffer) -> Result<()> {
+        super::register_font_data(session_id, bytes.as_ref().to_vec()).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchTextInput")]
+    pub fn js_dispatch_text_input(session_id: u32, text: String) -> Result<bool> {
+        super::dispatch_text_input(session_id, &text).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchCompositionBegan")]
+    pub fn js_dispatch_composition_began(session_id: u32) -> Result<bool> {
+        super::dispatch_composition_began(session_id).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchCompositionUpdated")]
+    pub fn js_dispatch_composition_updated(session_id: u32, preedit: String) -> Result<bool> {
+        super::dispatch_composition_updated(session_id, &preedit).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchCompositionEnded")]
+    pub fn js_dispatch_composition_ended(session_id: u32, committed: String) -> Result<bool> {
+        super::dispatch_composition_ended(session_id, &committed).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchCompositionCancelled")]
+    pub fn js_dispatch_composition_cancelled(session_id: u32) -> Result<bool> {
+        super::dispatch_composition_cancelled(session_id).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "setDarkMode")]
+    pub fn js_set_dark_mode(session_id: u32, dark: bool) -> Result<()> {
+        super::set_dark_mode(session_id, dark).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "isDarkMode")]
+    pub fn js_is_dark_mode(session_id: u32) -> Result<bool> {
+        super::is_dark_mode(session_id).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "accessibilityNodeCount")]
+    pub fn js_accessibility_node_count(session_id: u32) -> Result<u32> {
+        let count = super::accessibility_node_count(session_id).map_err(to_napi_err)?;
+        u32::try_from(count).map_err(|_| Error::from_reason("accessibility node count overflow"))
+    }
+
+    #[napi(js_name = "accessibilitySummary")]
+    pub fn js_accessibility_summary(session_id: u32) -> Result<String> {
+        super::accessibility_summary(session_id).map_err(to_napi_err)
+    }
 }
 
 #[cfg(test)]
@@ -878,5 +1318,225 @@ mod tests {
         assert!(resize_session(sid, 100, 100).is_err());
         assert!(dispatch_pointer(sid, 0, 1.0, 1.0, 0).is_err());
         assert!(dispatch_key(sid, KEYCODE_ENTER, 0, true).is_err());
+    }
+
+    #[test]
+    fn napi_session_renders_styled_fuic_v2_rgba_and_registers_font_data() {
+        use forma_kernel::Role;
+        use forma_runtime::{ColorSpec, Insets, ModifierMode, ModifierOp, RadiusSpec, SizeSpec};
+
+        let mut host = OhosNapiHost::new();
+        let sid = host.create_session(160, 80, 0xF00D).unwrap();
+        let root = CommandNodeId(1);
+        let card = CommandNodeId(2);
+        let label = CommandNodeId(3);
+        let fuic = encode_batch(&[
+            UiCommand::CreateNode {
+                id: root,
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::Width(SizeSpec::Fixed(160.0)),
+                    ModifierOp::Height(SizeSpec::Fixed(80.0)),
+                    ModifierOp::Padding(Insets {
+                        top: 8.0,
+                        right: 8.0,
+                        bottom: 8.0,
+                        left: 8.0,
+                    }),
+                    ModifierOp::Gap(6.0),
+                    ModifierOp::Background(ColorSpec::Literal([240, 244, 248, 255])),
+                ],
+            },
+            UiCommand::CreateNode {
+                id: card,
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: card,
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::Width(SizeSpec::Fixed(96.0)),
+                    ModifierOp::Height(SizeSpec::Fixed(24.0)),
+                    ModifierOp::Background(ColorSpec::Literal([37, 99, 235, 255])),
+                    ModifierOp::CornerRadius(RadiusSpec::Explicit([4.0, 4.0, 4.0, 4.0])),
+                ],
+            },
+            UiCommand::CreateNode {
+                id: label,
+                kind: NodeKind::Text,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: label,
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::Foreground(ColorSpec::Literal([15, 23, 42, 255])),
+                    ModifierOp::AxRole(Role::Text),
+                    ModifierOp::AxName(String::from("FormaOHOS")),
+                ],
+            },
+            UiCommand::SetText {
+                id: label,
+                text: String::from("FormaOHOS"),
+                role_discriminant: 4,
+                multiline: false,
+            },
+            UiCommand::InsertChild {
+                parent: root,
+                child: card,
+                index: None,
+            },
+            UiCommand::InsertChild {
+                parent: root,
+                child: label,
+                index: None,
+            },
+            UiCommand::Commit { root },
+        ])
+        .unwrap();
+
+        host.submit_fuic_v2(sid, &fuic).unwrap();
+        let before = host.render_session_rgba(sid).unwrap();
+        assert_eq!(before.width, 160);
+        assert_eq!(before.height, 80);
+        assert_eq!(before.rgba.len(), 160 * 80 * 4);
+        let first_px = [
+            before.rgba[0],
+            before.rgba[1],
+            before.rgba[2],
+            before.rgba[3],
+        ];
+        assert!(
+            before
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px != &first_px),
+            "expected non-uniform RGBA pixels for styled FUIC v2 batch"
+        );
+
+        assert!(host.register_font_data(sid, Vec::new()).is_err());
+        let font =
+            include_bytes!("../../../crates/forma-text/assets/NotoSans-Regular.ttf").to_vec();
+        host.register_font_data(sid, font).unwrap();
+        let after = host.render_session_rgba(sid).unwrap();
+        assert_eq!(after.width, 160);
+        assert_eq!(after.height, 80);
+        assert_eq!(after.rgba.len(), 160 * 80 * 4);
+        let after_first = [after.rgba[0], after.rgba[1], after.rgba[2], after.rgba[3]];
+        assert!(
+            after
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px != &after_first),
+            "expected non-uniform RGBA pixels after register_font_data"
+        );
+        assert!(host.close_session(sid));
+    }
+
+    #[test]
+    fn napi_session_ime_dark_mode_accessibility_and_thread_local_exports() {
+        use forma_kernel::Role;
+        use forma_platform::harmonyos::keymap::KEYCODE_TAB;
+        use forma_runtime::{ModifierMode, ModifierOp, SizeSpec};
+
+        let sid = create_session(240, 120, 0xBEEF).unwrap();
+        assert!(!is_dark_mode(sid).unwrap());
+        set_dark_mode(sid, true).unwrap();
+        assert!(is_dark_mode(sid).unwrap());
+        set_dark_mode(sid, false).unwrap();
+        assert!(!is_dark_mode(sid).unwrap());
+
+        let root = CommandNodeId(1);
+        let input = CommandNodeId(2);
+        let fuic = encode_batch(&[
+            UiCommand::CreateNode {
+                id: root,
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::Width(SizeSpec::Fixed(240.0)),
+                    ModifierOp::Height(SizeSpec::Fixed(120.0)),
+                ],
+            },
+            UiCommand::CreateNode {
+                id: input,
+                kind: NodeKind::Input,
+                key: None,
+            },
+            UiCommand::SetModifiers {
+                id: input,
+                mode: ModifierMode::Replace,
+                ops: vec![
+                    ModifierOp::Width(SizeSpec::Fixed(200.0)),
+                    ModifierOp::Height(SizeSpec::Fixed(40.0)),
+                    ModifierOp::AxRole(Role::TextInput),
+                    ModifierOp::AxName(String::from("Search \"field\"")),
+                ],
+            },
+            UiCommand::SetText {
+                id: input,
+                text: String::new(),
+                role_discriminant: 4,
+                multiline: false,
+            },
+            UiCommand::InsertChild {
+                parent: root,
+                child: input,
+                index: None,
+            },
+            UiCommand::Commit { root },
+        ])
+        .unwrap();
+
+        submit_fuic_v2(sid, &fuic).unwrap();
+        dispatch_key(sid, KEYCODE_TAB, 0, true).unwrap();
+        let _ = tick_session(sid).unwrap();
+
+        // Focus now sits on the TextInput node; IME lifecycle mutates focused editor cleanly.
+        assert!(dispatch_composition_began(sid).unwrap());
+        assert!(dispatch_composition_updated(sid, "ni").unwrap());
+        assert!(dispatch_composition_ended(sid, "你").unwrap());
+        assert!(dispatch_composition_began(sid).unwrap());
+        assert!(dispatch_composition_updated(sid, "ha").unwrap());
+        assert!(dispatch_composition_cancelled(sid).unwrap());
+        assert!(dispatch_text_input(sid, "好").unwrap());
+
+        let rendered = render_session_rgba(sid).unwrap();
+        assert_eq!(rendered.width, 240);
+        assert_eq!(rendered.height, 120);
+
+        let ax_count = accessibility_node_count(sid).unwrap();
+        assert!(ax_count >= 1, "expected registered ax node, got {ax_count}");
+        let ax_json = accessibility_summary(sid).unwrap();
+        assert!(ax_json.contains("\"count\":"), "ax_json={ax_json}");
+        assert!(ax_json.contains("TextInput"), "ax_json={ax_json}");
+        assert!(
+            ax_json.contains("Search \\\"field\\\""),
+            "ax_json={ax_json}"
+        );
+
+        assert!(register_font_data(sid, Vec::new()).is_err());
+        assert!(create_session(u32::from(u16::MAX) + 1, 64, 1).is_err());
+        assert!(resize_session(sid, u32::from(u16::MAX) + 1, 64).is_err());
+        assert!(close_session(sid).unwrap());
+        assert!(render_session_rgba(sid).is_err());
+        assert!(dispatch_text_input(sid, "x").is_err());
+        assert!(is_dark_mode(sid).is_err());
+        assert!(accessibility_node_count(sid).is_err());
+        assert!(accessibility_summary(sid).is_err());
     }
 }

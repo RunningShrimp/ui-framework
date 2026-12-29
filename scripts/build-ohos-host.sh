@@ -1,0 +1,669 @@
+#!/usr/bin/env bash
+# Build (and optionally sign + smoke-test) the HarmonyOS NEXT Stage-model ArkTS + XComponent host
+# (`examples/forma-ohos-host`) backed by `bindings/forma-ohos-napi`.
+#
+# Zero checked-in keys/certs/passwords (`SPEC-V3-03-R4`); all ephemeral certs and scratch workdirs
+# live strictly outside the repository and are cleaned up on EXIT.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+HOST_DIR="$REPO_ROOT/examples/forma-ohos-host"
+NAPI_MANIFEST="$REPO_ROOT/bindings/forma-ohos-napi/Cargo.toml"
+NAPI_LOCK="$REPO_ROOT/bindings/forma-ohos-napi/Cargo.lock"
+DEVECO_ROOT="${DEVECO_STUDIO_HOME:-/Applications/DevEco-Studio.app/Contents}"
+
+OUT_DIR="/tmp/forma-ohos-host-build"
+SIGN_AND_TEST=0
+EMU_NAME="Mate 90 Pro"
+EMU_PORT="10002"
+BUNDLE_NAME="com.forma.ohoshost"
+COMPAT_API="12"
+RUN_WAIT_SECS=20
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/build-ohos-host.sh [--out <dir>] [--bundle <name>] [--compat-api <api>]
+  scripts/build-ohos-host.sh --sign-and-test --emulator <name> [--hdc-port <port>] [--out <dir>] [--bundle <name>] [--compat-api <api>]
+
+Options:
+  --out <dir>            Output directory for entry-unsigned.hap (and entry-signed.hap in --sign-and-test)
+                         (default: /tmp/forma-ohos-host-build)
+  --sign-and-test        Generate ephemeral external dev certs, sign HAP, boot emulator, install, launch,
+                         verify FORMA_OHOS_HOST_READY + FORMA_OHOS_SURFACE_CREATED + FORMA_OHOS_FRAME_PRESENTED,
+                         uninstall, and stop emulator
+  --emulator <name>      DevEco emulator name (default: "Mate 90 Pro")
+  --hdc-port <port>      Local hdc TCP port (default: 10002)
+  --bundle <name>        Bundle name (default: com.forma.ohoshost)
+  --compat-api <api>     Compatible API version (default: 12)
+  -h, --help             Show this help
+
+Environment:
+  DEVECO_STUDIO_HOME     DevEco Studio Contents dir (default: /Applications/DevEco-Studio.app/Contents)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --out requires a directory" >&2; exit 2; }
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --sign-and-test)
+      SIGN_AND_TEST=1
+      shift
+      ;;
+    --emulator)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --emulator requires a value" >&2; exit 2; }
+      EMU_NAME="$2"
+      shift 2
+      ;;
+    --hdc-port)
+      [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "ERROR: --hdc-port requires a numeric port" >&2; exit 2; }
+      EMU_PORT="$2"
+      shift 2
+      ;;
+    --bundle)
+      [[ $# -ge 2 && "$2" =~ ^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$ ]] || {
+        echo "ERROR: --bundle must match reverse-DNS format: ${2:-<empty>}" >&2
+        exit 2
+      }
+      BUNDLE_NAME="$2"
+      shift 2
+      ;;
+    --compat-api)
+      [[ $# -ge 2 && "$2" =~ ^[0-9]+$ ]] || { echo "ERROR: --compat-api requires a numeric API" >&2; exit 2; }
+      COMPAT_API="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+EMULATOR="$DEVECO_ROOT/tools/emulator/Emulator"
+HDC="$DEVECO_ROOT/sdk/default/openharmony/toolchains/hdc"
+RESTOOL="$DEVECO_ROOT/sdk/default/openharmony/toolchains/restool"
+PACK_JAR="$DEVECO_ROOT/sdk/default/openharmony/toolchains/lib/app_packing_tool.jar"
+ES2ABC="$DEVECO_ROOT/sdk/default/openharmony/ets/build-tools/ets-loader/bin/ark/build-mac/bin/es2abc"
+LLVM_BIN="$DEVECO_ROOT/sdk/default/openharmony/native/llvm/bin"
+CLANG="$LLVM_BIN/clang"
+CLANGXX="$LLVM_BIN/clang++"
+LLVM_AR="$LLVM_BIN/llvm-ar"
+LLVM_STRIP="$LLVM_BIN/llvm-strip"
+SYSROOT="$DEVECO_ROOT/sdk/default/openharmony/native/sysroot"
+JAVA_BIN="${JAVA_HOME:-$DEVECO_ROOT/jbr/Contents/Home}/bin/java"
+if [[ ! -x "$JAVA_BIN" ]]; then
+  JAVA_BIN="$(command -v java || true)"
+fi
+
+for tool in "$RESTOOL" "$ES2ABC" "$CLANG" "$CLANGXX" "$LLVM_AR" "$LLVM_STRIP" "$JAVA_BIN"; do
+  if [[ -z "$tool" || ! -x "$tool" ]]; then
+    echo "ERROR: required executable not found: ${tool:-<empty>}" >&2
+    exit 1
+  fi
+done
+if [[ ! -f "$PACK_JAR" ]]; then
+  echo "ERROR: app_packing_tool.jar not found at '$PACK_JAR'" >&2
+  exit 1
+fi
+for host_cmd in cargo python3; do
+  command -v "$host_cmd" >/dev/null 2>&1 || { echo "ERROR: $host_cmd not found in PATH" >&2; exit 1; }
+done
+
+if [[ "$SIGN_AND_TEST" -eq 1 ]]; then
+  for tool in "$EMULATOR" "$HDC"; do
+    if [[ ! -x "$tool" ]]; then
+      echo "ERROR: required emulator tool not found: $tool" >&2
+      exit 1
+    fi
+  done
+  # RAM safety guard: refuse to boot HarmonyOS emulator alongside any running Parallels VM.
+  if command -v prlctl >/dev/null 2>&1; then
+    PRL_STATE="$(prlctl list -a 2>/dev/null || true)"
+    if echo "$PRL_STATE" | awk 'NR>1 {print $2}' | grep -qx 'running'; then
+      echo "ERROR: at least one Parallels VM is running; suspend it before booting '$EMU_NAME'." >&2
+      echo "$PRL_STATE" >&2
+      exit 1
+    fi
+  fi
+fi
+
+HAD_NAPI_LOCK=0
+if [[ -f "$NAPI_LOCK" ]]; then
+  HAD_NAPI_LOCK=1
+fi
+
+TMP_BASE="${TMPDIR:-/tmp}"
+WORK_DIR="$(mktemp -d "${TMP_BASE%/}/forma-ohos-host.XXXXXX")"
+CERTS_DIR=""
+PKG_DIR="$WORK_DIR/pkg"
+TARGET="127.0.0.1:${EMU_PORT}"
+EMU_PID=""
+STARTED_EMU=0
+
+stop_emulator() {
+  "$EMULATOR" -stop "$EMU_NAME" >/dev/null 2>&1 || true
+  for _ in $(seq 1 20); do
+    local emu_details is_running
+    emu_details="$("$EMULATOR" -list -details 2>/dev/null || true)"
+    is_running="$(printf '%s' "$emu_details" | python3 -c '
+import json, sys
+target = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+if isinstance(data, list):
+    for entry in data:
+        if isinstance(entry, dict) and entry.get("name") == target:
+            val = entry.get("isRunning")
+            if isinstance(val, bool):
+                print("true" if val else "false")
+            elif val is not None:
+                print(str(val).strip().lower())
+            break
+' "$EMU_NAME" 2>/dev/null || true)"
+    if [[ "$is_running" == "false" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ -n "$EMU_PID" ]]; then
+    kill "$EMU_PID" >/dev/null 2>&1 || true
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  set +e
+  if [[ "$SIGN_AND_TEST" -eq 1 && -x "$HDC" ]]; then
+    "$HDC" -t "$TARGET" shell "rm -f /data/local/tmp/forma_ohos_probe.txt /data/local/tmp/forma_ohos_host.hap" >/dev/null 2>&1 || true
+    "$HDC" -t "$TARGET" uninstall "$BUNDLE_NAME" >/dev/null 2>&1 || true
+    "$HDC" tconn "$TARGET" -remove >/dev/null 2>&1 || true
+  fi
+  if [[ "$STARTED_EMU" -eq 1 && -x "$EMULATOR" ]]; then
+    stop_emulator
+  fi
+  if [[ -n "$CERTS_DIR" && -d "$CERTS_DIR" ]]; then
+    rm -rf "$CERTS_DIR"
+  fi
+  if [[ -d "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
+  if [[ "$HAD_NAPI_LOCK" -eq 0 && -f "$NAPI_LOCK" ]]; then
+    rm -f "$NAPI_LOCK"
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+mkdir -p "$OUT_DIR" "$PKG_DIR/ets" "$PKG_DIR/libs/arm64-v8a" "$WORK_DIR/res-in" "$WORK_DIR/res-out"
+
+cat > "$WORK_DIR/ohos-clang.sh" <<EOF
+#!/usr/bin/env bash
+exec "${CLANG}" --target=aarch64-linux-ohos --sysroot="${SYSROOT}" "\$@"
+EOF
+chmod +x "$WORK_DIR/ohos-clang.sh"
+
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_OHOS_LINKER="$WORK_DIR/ohos-clang.sh"
+export CC_aarch64_unknown_linux_ohos="$WORK_DIR/ohos-clang.sh"
+export CXX_aarch64_unknown_linux_ohos="$CLANGXX"
+export AR_aarch64_unknown_linux_ohos="$LLVM_AR"
+
+echo "=== [1/4] Building libforma_ohos_napi.so (aarch64-unknown-linux-ohos cdylib) ==="
+cargo rustc --offline --manifest-path "$NAPI_MANIFEST" \
+  --release --lib --crate-type cdylib \
+  --target aarch64-unknown-linux-ohos
+cp "$REPO_ROOT/bindings/forma-ohos-napi/target/aarch64-unknown-linux-ohos/release/libforma_ohos_napi.so" \
+  "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
+"$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_napi.so"
+
+echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue) ==="
+"$CLANGXX" --target=aarch64-linux-ohos --sysroot="$SYSROOT" \
+  -std=c++17 -shared -fPIC -O2 -Wall -Wextra -Werror \
+  -o "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so" \
+  "$HOST_DIR/entry/src/main/cpp/forma_xcomponent_napi.cpp" \
+  -lace_ndk.z -lace_napi.z -lnative_window -lhilog_ndk.z -ldl
+"$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so"
+
+echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
+cat > "$WORK_DIR/EntryAbility.js" <<EOF
+import UIAbility from '@ohos:app.ability.UIAbility';
+import hilog from '@ohos:hilog';
+import window from '@ohos:window';
+
+const LOG_DOMAIN = 0xF026;
+const LOG_TAG = 'FORMA_OHOS';
+
+function loadFormaHost() {
+  try {
+    let mod = globalThis.requireNapi('forma_ohos_host', true, '${BUNDLE_NAME}/entry');
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      mod = globalThis.requireNapi('forma_ohos_host', true);
+    }
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      mod = globalThis.requireNapi('forma_ohos_host');
+    }
+    return mod;
+  } catch (err) {
+    hilog.error(LOG_DOMAIN, LOG_TAG, 'requireNapi(forma_ohos_host) failed: %{public}s', String(err));
+    return undefined;
+  }
+}
+
+function avoidAreaTypeName(areaType) {
+  if (window && window.AvoidAreaType) {
+    if (areaType === window.AvoidAreaType.TYPE_SYSTEM) return 'system';
+    if (areaType === window.AvoidAreaType.TYPE_CUTOUT) return 'cutout';
+    if (areaType === window.AvoidAreaType.TYPE_KEYBOARD) return 'ime';
+    if (areaType === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) return 'navigation';
+  }
+  return 'system';
+}
+
+export default class EntryAbility extends UIAbility {
+  onCreate(want, launchParam) {
+    this.formaHost = loadFormaHost();
+    hilog.warn(LOG_DOMAIN, LOG_TAG, 'EntryAbility onCreate reason=%{public}d', launchParam ? launchParam.launchReason : -1);
+    if (this.formaHost && want && want.parameters && want.parameters.fhmc instanceof ArrayBuffer) {
+      const ok = this.formaHost.restoreContinuity(want.parameters.fhmc);
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FHMC restore ok=%{public}s', String(ok));
+    }
+  }
+
+  onContinue(wantParam) {
+    if (!this.formaHost || typeof this.formaHost.exportContinuity !== 'function') {
+      return 1;
+    }
+    const packet = this.formaHost.exportContinuity();
+    if (packet && packet.byteLength > 0) {
+      wantParam.fhmc = packet;
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FHMC export bytes=%{public}d', packet.byteLength);
+      return 0;
+    }
+    return 1;
+  }
+
+  onConfigurationUpdate(newConfig) {
+    if (!this.formaHost || !newConfig) return;
+    const isDark = newConfig.colorMode === 0;
+    this.formaHost.setDarkMode(isDark);
+  }
+
+  onWindowStageCreate(windowStage) {
+    if (this.formaHost && this.context && this.context.config) {
+      this.formaHost.setDarkMode(this.context.config.colorMode === 0);
+    }
+    try {
+      windowStage.getMainWindow((err, win) => {
+        if (err && err.code !== 0) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'getMainWindow failed code=%{public}d', err.code);
+          return;
+        }
+        if (!win) return;
+        this.mainWindow = win;
+        const sendArea = (areaType, area) => {
+          if (!this.formaHost || !area) return;
+          const payload = JSON.stringify({
+            type: avoidAreaTypeName(areaType),
+            top: area.topRect ? area.topRect.height : 0,
+            right: area.rightRect ? area.rightRect.width : 0,
+            bottom: area.bottomRect ? area.bottomRect.height : 0,
+            left: area.leftRect ? area.leftRect.width : 0
+          });
+          this.formaHost.onAvoidArea(payload);
+        };
+        try {
+          if (window && window.AvoidAreaType) {
+            [
+              window.AvoidAreaType.TYPE_SYSTEM,
+              window.AvoidAreaType.TYPE_CUTOUT,
+              window.AvoidAreaType.TYPE_KEYBOARD,
+              window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR
+            ].forEach((t) => {
+              try { sendArea(t, win.getWindowAvoidArea(t)); } catch (_) {}
+            });
+          }
+          win.on('avoidAreaChange', (data) => {
+            if (data) sendArea(data.type, data.area);
+          });
+          win.on('windowSizeChange', (size) => {
+            if (this.formaHost && size) {
+              this.formaHost.onWindowResize(size.width, size.height);
+            }
+          });
+        } catch (err2) {
+          hilog.error(LOG_DOMAIN, LOG_TAG, 'window listener setup failed: %{public}s', String(err2));
+        }
+      });
+    } catch (err) {
+      hilog.error(LOG_DOMAIN, LOG_TAG, 'getMainWindow threw: %{public}s', String(err));
+    }
+
+    windowStage.loadContent('pages/Index', (err) => {
+      if (err && err.code !== 0) {
+        hilog.error(LOG_DOMAIN, LOG_TAG, 'loadContent failed code=%{public}d', err.code);
+        return;
+      }
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_PAGE_LOADED');
+    });
+  }
+
+  onWindowStageDestroy() {
+    if (this.mainWindow) {
+      try {
+        this.mainWindow.off('avoidAreaChange');
+        this.mainWindow.off('windowSizeChange');
+      } catch (_) {}
+      this.mainWindow = undefined;
+    }
+  }
+}
+EOF
+
+cat > "$WORK_DIR/Index.js" <<'EOF'
+import hilog from '@ohos:hilog';
+
+const LOG_DOMAIN = 0xF026;
+const LOG_TAG = 'FORMA_OHOS';
+
+if (!('finalizeConstruction' in ViewPU.prototype)) {
+  Reflect.set(ViewPU.prototype, 'finalizeConstruction', () => {});
+}
+
+class Index extends ViewPU {
+  constructor(parent, params, __localStorage, elmtId = -1, paramsLambda = undefined, extraInfo) {
+    super(parent, __localStorage, elmtId, extraInfo);
+    if (typeof paramsLambda === 'function') {
+      this.paramsGenerator_ = paramsLambda;
+    }
+    this.setInitiallyProvidedValue(params);
+    this.finalizeConstruction();
+  }
+  setInitiallyProvidedValue(params) {}
+  updateStateVars(params) {}
+  purgeVariableDependenciesOnElmtId(rmElmtId) {}
+  aboutToBeDeleted() {
+    SubscriberManager.Get().delete(this.id__());
+    this.aboutToBeDeletedInternal();
+  }
+  initialRender() {
+    this.observeComponentCreation2((elmtId, isInitialRender) => {
+      Column.create();
+      Column.width('100%');
+      Column.height('100%');
+      Column.expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM]);
+    }, Column);
+    this.observeComponentCreation2((elmtId, isInitialRender) => {
+      XComponent.create({
+        id: 'forma_surface',
+        type: XComponentType.SURFACE,
+        libraryname: 'forma_ohos_host'
+      });
+      XComponent.width('100%');
+      XComponent.height('100%');
+      XComponent.onLoad(() => {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_XCOMPONENT_ONLOAD');
+      });
+      XComponent.onDestroy(() => {
+        hilog.warn(LOG_DOMAIN, LOG_TAG, 'FORMA_OHOS_XCOMPONENT_ONDESTROY');
+      });
+    }, XComponent);
+    XComponent.pop();
+    Column.pop();
+  }
+  rerender() {
+    this.updateDirtyElements();
+  }
+}
+
+loadDocument(new Index(undefined, {}));
+EOF
+
+cat > "$WORK_DIR/filesInfo.txt" <<EOF
+$WORK_DIR/EntryAbility.js;ets/entryability/EntryAbility;esm;ets/entryability/EntryAbility.js;entry
+$WORK_DIR/Index.js;ets/pages/Index;esm;ets/pages/Index.js;entry
+EOF
+
+"$ES2ABC" @"$WORK_DIR/filesInfo.txt" --module --merge-abc \
+  --target-api-version "$COMPAT_API" \
+  --output "$PKG_DIR/ets/modules.abc"
+
+cp -R "$HOST_DIR/entry/src/main/resources" "$WORK_DIR/res-in/resources"
+
+cat > "$WORK_DIR/module.json" <<EOF
+{
+  "app": {
+    "bundleName": "${BUNDLE_NAME}",
+    "vendor": "formaui",
+    "versionCode": 1000000,
+    "versionName": "1.0.0",
+    "icon": "\$media:app_icon",
+    "label": "\$string:app_name",
+    "apiReleaseType": "Release",
+    "compileSdkVersion": "26.0.1.130",
+    "compileSdkType": "HarmonyOS",
+    "targetAPIVersion": ${COMPAT_API},
+    "minAPIVersion": ${COMPAT_API}
+  },
+  "module": {
+    "name": "entry",
+    "type": "entry",
+    "packageName": "entry",
+    "compileMode": "esmodule",
+    "description": "\$string:entry_desc",
+    "mainElement": "EntryAbility",
+    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deliveryWithInstall": true,
+    "installationFree": false,
+    "pages": "\$profile:main_pages",
+    "abilities": [
+      {
+        "name": "EntryAbility",
+        "srcEntry": "./ets/entryability/EntryAbility.js",
+        "description": "\$string:entry_desc",
+        "icon": "\$media:app_icon",
+        "label": "\$string:ability_label",
+        "startWindowIcon": "\$media:app_icon",
+        "startWindowBackground": "\$color:start_window_background",
+        "exported": true,
+        "continuable": true,
+        "skills": [
+          {
+            "entities": ["entity.system.home"],
+            "actions": ["action.system.home"]
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+
+"$RESTOOL" -i "$WORK_DIR/res-in" -j "$WORK_DIR/module.json" -p "$BUNDLE_NAME" \
+  -o "$WORK_DIR/res-out" -r "$WORK_DIR/res-out/ResourceTable.h" -f
+cp -R "$WORK_DIR/res-out/resources" "$PKG_DIR/resources"
+cp "$WORK_DIR/res-out/resources.index" "$PKG_DIR/resources.index"
+python3 - "$WORK_DIR/res-out/module.json" "$PKG_DIR/module.json" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["module"]["compileMode"] = "esmodule"
+data["module"]["packageName"] = "entry"
+with open(sys.argv[2], "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+PY
+
+cat > "$PKG_DIR/pack.info" <<EOF
+{
+  "summary": {
+    "app": {
+      "bundleName": "${BUNDLE_NAME}",
+      "bundleType": "app",
+      "version": { "code": 1000000, "name": "1.0.0" }
+    },
+    "modules": [
+      {
+        "mainAbility": "EntryAbility",
+        "deviceType": ["phone", "tablet", "2in1"],
+        "abilities": [{ "name": "EntryAbility", "label": "\$string:ability_label" }],
+        "extensionAbilities": [],
+        "distro": {
+          "moduleType": "entry",
+          "installationFree": false,
+          "deliveryWithInstall": true,
+          "moduleName": "entry"
+        },
+        "apiVersion": { "compatible": ${COMPAT_API}, "releaseType": "Release", "target": ${COMPAT_API} }
+      }
+    ]
+  },
+  "packages": [
+    {
+      "deviceType": ["phone", "tablet", "2in1"],
+      "moduleType": "entry",
+      "deliveryWithInstall": true,
+      "name": "entry-default"
+    }
+  ]
+}
+EOF
+
+echo "=== [4/4] Packing unsigned HAP ==="
+UNSIGNED_HAP="$OUT_DIR/entry-unsigned.hap"
+"$JAVA_BIN" -jar "$PACK_JAR" \
+  --mode hap \
+  --json-path "$PKG_DIR/module.json" \
+  --resources-path "$PKG_DIR/resources" \
+  --index-path "$PKG_DIR/resources.index" \
+  --ets-path "$PKG_DIR/ets" \
+  --lib-path "$PKG_DIR/libs" \
+  --pack-info-path "$PKG_DIR/pack.info" \
+  --out-path "$UNSIGNED_HAP" \
+  --force true
+
+echo "Built unsigned HAP: $UNSIGNED_HAP"
+if [[ "$SIGN_AND_TEST" -eq 0 ]]; then
+  exit 0
+fi
+
+echo "=== [sign-and-test] Booting emulator '$EMU_NAME' (port $EMU_PORT) ==="
+"$HDC" tconn "$TARGET" -remove >/dev/null 2>&1 || true
+"$HDC" tconn "$TARGET" >/dev/null 2>&1 || true
+BOOT="$("$HDC" -t "$TARGET" shell "param get bootevent.boot.completed; echo RC=\$?" 2>/dev/null || true)"
+if ! echo "$BOOT" | grep -q 'true'; then
+  STARTED_EMU=1
+  "$EMULATOR" -start "$EMU_NAME" -noWindow -hdcPort "$EMU_PORT" >"$WORK_DIR/emulator.log" 2>&1 &
+  EMU_PID=$!
+  for i in $(seq 1 90); do
+    "$HDC" tconn "$TARGET" >/dev/null 2>&1 || true
+    BOOT="$("$HDC" -t "$TARGET" shell "param get bootevent.boot.completed; echo RC=\$?" 2>/dev/null || true)"
+    if echo "$BOOT" | grep -q 'true'; then
+      echo "Emulator booted at poll $i"
+      break
+    fi
+    if [[ "$i" -eq 90 ]]; then
+      echo "ERROR: emulator boot timed out" >&2
+      exit 1
+    fi
+    sleep 2
+  done
+fi
+
+printf 'probe\n' > "$WORK_DIR/probe.txt"
+python3 - "$HDC" "$TARGET" "$WORK_DIR/probe.txt" <<'PY'
+import subprocess, sys, time
+hdc, target, src = sys.argv[1], sys.argv[2], sys.argv[3]
+for attempt in range(1, 7):
+    try:
+        r = subprocess.run([hdc, "-t", target, "file", "send", src, "/data/local/tmp/forma_ohos_probe.txt"],
+                           capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and "finish" in r.stdout.lower():
+            sys.exit(0)
+    except subprocess.TimeoutExpired:
+        pass
+    subprocess.run([hdc, "tconn", target, "-remove"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    subprocess.run([hdc, "tconn", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+sys.exit(1)
+PY
+
+UDID_RAW="$("$HDC" -t "$TARGET" shell "bm get -u; echo RC=\$?")"
+UDID="$(echo "$UDID_RAW" | grep -E '^[0-9A-Fa-f]{32,}$' | head -n 1 | tr -d '\r\n')"
+if [[ -z "$UDID" ]]; then
+  echo "ERROR: failed to extract device UDID from: $UDID_RAW" >&2
+  exit 1
+fi
+
+CERTS_DIR="$(mktemp -d "${TMP_BASE%/}/forma-ohos-host-certs.XXXXXX")"
+"$SCRIPT_DIR/ohos-package-release.sh" --gen-dev-certs "$CERTS_DIR" \
+  --mode self-signed --bundle "$BUNDLE_NAME" --udid "$UDID" >/dev/null
+(
+  # shellcheck disable=SC1091
+  source "$CERTS_DIR/dev-sign.env"
+  "$SCRIPT_DIR/ohos-package-release.sh" \
+    --unsigned-hap "$UNSIGNED_HAP" \
+    --out "$OUT_DIR" \
+    --module entry \
+    --compat-api "$COMPAT_API" >/dev/null
+)
+
+SIGNED_HAP="$OUT_DIR/entry-signed.hap"
+python3 - "$HDC" "$TARGET" "$SIGNED_HAP" <<'PY'
+import subprocess, sys
+r = subprocess.run([sys.argv[1], "-t", sys.argv[2], "file", "send", sys.argv[3], "/data/local/tmp/forma_ohos_host.hap"],
+                   capture_output=True, text=True, timeout=60)
+print(r.stdout.strip())
+if r.returncode != 0 or "finish" not in r.stdout.lower():
+    print(r.stderr.strip(), file=sys.stderr)
+    sys.exit(1)
+PY
+
+INSTALL_OUT="$("$HDC" -t "$TARGET" shell "bm install -p /data/local/tmp/forma_ohos_host.hap; echo RC=\$?")"
+echo "$INSTALL_OUT"
+"$HDC" -t "$TARGET" shell "rm -f /data/local/tmp/forma_ohos_host.hap /data/local/tmp/forma_ohos_probe.txt; echo RC=\$?" >/dev/null
+if ! echo "$INSTALL_OUT" | grep -q 'install bundle successfully'; then
+  echo "ERROR: bm install failed" >&2
+  exit 1
+fi
+
+"$HDC" -t "$TARGET" shell "hilog -b I; hilog -G 16M; hilog -r; echo RC=\$?" >/dev/null
+START_OUT="$("$HDC" -t "$TARGET" shell "aa start -a EntryAbility -b $BUNDLE_NAME; echo RC=\$?")"
+echo "$START_OUT"
+if ! echo "$START_OUT" | grep -q 'start ability successfully'; then
+  echo "ERROR: aa start failed" >&2
+  exit 1
+fi
+
+HILOG_OUT=""
+ALL_OK=0
+for _ in $(seq 1 "$RUN_WAIT_SECS"); do
+  sleep 1
+  HILOG_OUT="$("$HDC" -t "$TARGET" shell "hilog -x | grep 'FORMA_OHOS'; echo RC=\$?" || true)"
+  if echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_HOST_READY' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_SURFACE_CREATED' \
+    && echo "$HILOG_OUT" | grep -q 'FORMA_OHOS_FRAME_PRESENTED'; then
+    ALL_OK=1
+    break
+  fi
+done
+
+echo "$HILOG_OUT"
+if [[ "$ALL_OK" -ne 1 ]]; then
+  echo "ERROR: missing required FORMA_OHOS lifecycle markers in hilog" >&2
+  exit 1
+fi
+
+echo "PASS: FORMA_OHOS_HOST_READY, FORMA_OHOS_SURFACE_CREATED, and FORMA_OHOS_FRAME_PRESENTED observed on $EMU_NAME"
