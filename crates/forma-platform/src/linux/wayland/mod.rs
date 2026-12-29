@@ -1,0 +1,772 @@
+//! 轻量 Linux Wayland 桌面后端（基于 `wayland-client 0.31` + `wayland-protocols 0.32`）。
+//!
+//! 职责边界：
+//! - 零 `unsafe`：全部 Wayland 协议通信经由 `wayland-client` 与 `wayland-protocols` (`xdg_shell`)，
+//!   `wl_shm` 双缓冲通过 `XDG_RUNTIME_DIR` 下创建后立即 `unlink` 的匿名临时文件 + `std::io::{Seek, Write}` 实现；
+//! - 协议状态机（`WaylandConfigureState` / `WaylandSeatState` / `DoubleBufferTracker` /
+//!   `resolve_wayland_socket_path` / `validate_xdg_runtime_dir`）、`wl_shm` 缓冲生命周期、
+//!   `zwp_text_input_v3` IME 桥接、有界剪贴板与 AT-SPI2 反向动作分派在所有宿主平台均可编译与单测；
+//! - 未配置 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或未启用
+//!   `target_os = "linux" + linux-wayland` 时，[`WaylandWindowSurface::connect_display`]
+//!   显式返回 [`FormaError::CapabilityDenied`]，绝不伪造成功。
+
+mod state;
+#[cfg(test)]
+mod tests;
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+mod wire;
+
+use forma_kernel::{
+    FileDialogRequest, FormaError, KeyModifiers, NodeId, PointerButton, Rect, TouchBatch,
+};
+use forma_runtime::native::NativeEvent;
+use forma_runtime::{
+    AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
+    PresentTarget, ShellEvent, Size, Surface, WindowId, WindowSpec,
+};
+
+use crate::ImeBridgeState;
+use crate::VsyncScheduler;
+use crate::common::blit::checked_packed_rgba_frame;
+use crate::common::surface_core::SurfaceCore;
+
+use state::{WaylandSeatState, resolve_wayland_socket_path};
+
+/// 仅在 wire 提交成功后更新本地 CPU 备份与 `commit_count`，并清空脏区防无界增长。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+fn commit_cpu_backup_after_wire(
+    shm: &mut WaylandShmBuffer,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    damage: &[Rect],
+    wire_result: Result<(), FormaError>,
+) -> Result<(), FormaError> {
+    wire_result?;
+    shm.commit_rgba_with_damage(rgba, width, height, damage, false)
+}
+
+/// Wayland 全局协议绑定状态（`wl_compositor` / `xdg_wm_base` / `wl_seat` / `zwp_text_input_v3` / `wl_data_device_manager`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaylandProtocolState {
+    /// `wl_compositor` 已绑定。
+    pub compositor: bool,
+    /// `xdg_wm_base` 已绑定。
+    pub xdg_wm_base: bool,
+    /// `wl_seat` 已绑定。
+    pub seat: bool,
+    /// `zwp_text_input_v3` 已绑定。
+    pub text_input_v3: bool,
+    /// `wl_data_device_manager` 已绑定。
+    pub data_device_manager: bool,
+    /// 逻辑宽度（dp）。
+    pub logical_width: u32,
+    /// 逻辑高度（dp）。
+    pub logical_height: u32,
+    /// 缓冲缩放倍率（`>= 1`）。
+    pub scale_factor: u32,
+}
+
+impl WaylandProtocolState {
+    /// 构造默认已就绪的桌面协议绑定快照。
+    #[must_use]
+    pub const fn desktop_defaults(width: u32, height: u32, scale_factor: u32) -> Self {
+        Self {
+            compositor: true,
+            xdg_wm_base: true,
+            seat: true,
+            text_input_v3: true,
+            data_device_manager: true,
+            logical_width: if width == 0 { 1 } else { width },
+            logical_height: if height == 0 { 1 } else { height },
+            scale_factor: if scale_factor == 0 { 1 } else { scale_factor },
+        }
+    }
+
+    /// 计算物理像素尺寸 `(width * scale, height * scale)`（饱和防溢出）。
+    #[must_use]
+    pub const fn physical_size(self) -> (u32, u32) {
+        let scale = if self.scale_factor == 0 {
+            1
+        } else {
+            self.scale_factor
+        };
+        (
+            self.logical_width.saturating_mul(scale),
+            self.logical_height.saturating_mul(scale),
+        )
+    }
+
+    /// 核心显示协议是否完备。
+    #[must_use]
+    pub const fn is_ready(self) -> bool {
+        self.compositor && self.xdg_wm_base
+    }
+}
+
+/// 轻量 `wl_shm` 像素缓冲生命周期与脏区队列（无 GTK4/GLib/Pango 依赖）。
+#[derive(Debug, Default)]
+pub struct WaylandShmBuffer {
+    width: u32,
+    height: u32,
+    stride: usize,
+    pixels: Vec<u8>,
+    damage: Vec<Rect>,
+    commit_count: u64,
+}
+
+impl WaylandShmBuffer {
+    /// 构造指定物理像素尺寸的 SHM 缓冲。
+    ///
+    /// # Errors
+    /// 尺寸为 0 或字节数溢出时返回 [`FormaError::InvalidOperation`]。
+    pub fn new(width: u32, height: u32) -> Result<Self, FormaError> {
+        let mut buf = Self::default();
+        buf.resize(width, height)?;
+        Ok(buf)
+    }
+
+    /// 重新分配缓冲尺寸并清空旧脏区（保留已分配容量以减少堆抖动）。
+    ///
+    /// # Errors
+    /// 尺寸为 0 或字节数溢出时返回 [`FormaError::InvalidOperation`]。
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), FormaError> {
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland SHM stride overflow".to_owned(),
+            })?;
+        let total = usize::try_from(height)
+            .ok()
+            .and_then(|h| stride.checked_mul(h))
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Wayland SHM buffer size overflow".to_owned(),
+            })?;
+        if width == 0 || height == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "Wayland SHM dimensions must be non-zero".to_owned(),
+            });
+        }
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        self.pixels.resize(total, 0);
+        self.damage.clear();
+        Ok(())
+    }
+
+    /// 上传一帧 RGBA8 像素并记录脏区。
+    ///
+    /// # Errors
+    /// 输入帧尺寸/字节长度非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn commit_rgba(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        damage: &[Rect],
+    ) -> Result<(), FormaError> {
+        self.commit_rgba_with_damage(rgba, width, height, damage, true)
+    }
+
+    fn commit_rgba_with_damage(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        damage: &[Rect],
+        queue_damage: bool,
+    ) -> Result<(), FormaError> {
+        let (stride, expected) = checked_packed_rgba_frame("Wayland", width, height, rgba.len())?;
+        if self.width != width || self.height != height || self.stride != stride {
+            self.resize(width, height)?;
+        }
+        self.pixels[..expected].copy_from_slice(&rgba[..expected]);
+        if queue_damage {
+            if damage.is_empty() {
+                self.damage.push(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: width as f32,
+                    height: height as f32,
+                });
+            } else {
+                self.damage.extend_from_slice(damage);
+            }
+        } else {
+            // Wire present already forwards damage directly; clear to avoid unbounded Vec growth.
+            self.damage.clear();
+        }
+        self.commit_count = self.commit_count.saturating_add(1);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_damage_len(&self) -> usize {
+        self.damage.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// 取走待提交给 `wl_surface.damage_buffer` 的脏矩形。
+    pub fn take_damage(&mut self) -> Vec<Rect> {
+        core::mem::take(&mut self.damage)
+    }
+
+    /// 当前物理像素尺寸。
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// 当前行字节跨距。
+    #[must_use]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// 缓冲字节总数。
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.pixels.len()
+    }
+
+    /// 累计提交帧数。
+    #[must_use]
+    pub const fn commit_count(&self) -> u64 {
+        self.commit_count
+    }
+}
+
+/// 轻量 Wayland 窗口表面（纯安全 `wayland-client` + `xdg_shell`，双缓冲 `wl_shm` 呈现）。
+pub struct WaylandWindowSurface {
+    core: SurfaceCore<WaylandShmBuffer>,
+    protocol: WaylandProtocolState,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    wire: Option<wire::WaylandClient>,
+    wire_frames_committed: u64,
+    ime: ImeBridgeState,
+    vsync: VsyncScheduler,
+    seat: WaylandSeatState,
+    active_touches: TouchBatch,
+    clipboard: Option<String>,
+    clipboard_authorized: bool,
+    file_dialog_authorized: bool,
+    pending_ax_actions: Vec<(NodeId, AxAction)>,
+    pending_ime_events: Vec<ImeEvent>,
+}
+
+impl Default for WaylandWindowSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaylandWindowSurface {
+    /// 构造未连接的 Wayland 表面（`capabilities()` 为 [`PlatformCapabilities::NONE`]）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            core: SurfaceCore::new(),
+            protocol: WaylandProtocolState::default(),
+            #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+            wire: None,
+            wire_frames_committed: 0,
+            ime: ImeBridgeState::new(),
+            vsync: VsyncScheduler::new(60),
+            seat: WaylandSeatState::new(),
+            active_touches: TouchBatch::new(),
+            clipboard: None,
+            clipboard_authorized: true,
+            file_dialog_authorized: false,
+            pending_ax_actions: Vec::new(),
+            pending_ime_events: Vec::new(),
+        }
+    }
+
+    /// 尝试按环境变量（`WAYLAND_DISPLAY` / `XDG_RUNTIME_DIR`）连接真实 Wayland compositor。
+    ///
+    /// # Errors
+    /// 未检测到 `WAYLAND_DISPLAY`、socket 不可达、缺少必需全局协议或当前目标未启用
+    /// `target_os = "linux" + linux-wayland` 时返回 [`FormaError::CapabilityDenied`]。
+    pub fn connect_display() -> Result<Self, FormaError> {
+        let display = std::env::var("WAYLAND_DISPLAY").ok();
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+        Self::connect_display_with(display.as_deref(), runtime_dir.as_deref())
+    }
+
+    /// 使用显式 `display` 与 `runtime_dir` 连接真实 Wayland compositor（便于无全局状态单测）。
+    ///
+    /// # Errors
+    /// 参数为空、相对路径缺少 `runtime_dir`、socket 不可达、缺少 `wl_compositor` / `wl_shm` /
+    /// `xdg_wm_base` 或未启用 `target_os = "linux" + linux-wayland` 时返回
+    /// [`FormaError::CapabilityDenied`]。
+    pub fn connect_display_with(
+        display: Option<&str>,
+        runtime_dir: Option<&str>,
+    ) -> Result<Self, FormaError> {
+        let (display_name, socket_path) = resolve_wayland_socket_path(display, runtime_dir)?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let _ = display_name;
+            let (wire, proto) = wire::WaylandClient::connect_and_bind(&socket_path)?;
+            let mut surface = Self::new();
+            surface.protocol = proto;
+            surface.wire = Some(wire);
+            Ok(surface)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                format!(
+                    "Wayland client transport requires target_os=linux and feature linux-wayland (display='{display_name}', socket='{}')",
+                    socket_path.display()
+                ),
+            ))
+        }
+    }
+
+    /// 是否已连接到真实 Wayland compositor 并完成核心全局协议绑定。
+    #[must_use]
+    pub fn is_compositor_connected(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            self.wire.is_some()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            false
+        }
+    }
+
+    /// 已成功通过真实 Wayland wire (`wl_shm` + `wl_surface.commit`) 提交的帧数。
+    #[must_use]
+    pub fn wire_frames_committed(&self) -> u64 {
+        self.wire_frames_committed
+    }
+
+    /// 当前协议绑定状态快照。
+    #[must_use]
+    pub const fn protocol_state(&self) -> WaylandProtocolState {
+        self.protocol
+    }
+
+    /// 排空累积的原生指针/滚轮/按键事件（供 `tick_with_inputs` 消费）。
+    pub fn take_native_events(&mut self) -> Vec<NativeEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
+        self.core.drain_native()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn disconnect_wire(&mut self) {
+        self.wire = None;
+        self.protocol = WaylandProtocolState::default();
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+    fn pump_wire_events(&mut self) {
+        let Some(wire) = self.wire.as_mut() else {
+            return;
+        };
+        let dispatch_res = wire.dispatch_nonblocking();
+        for ev in wire.state.shell_events.drain(..) {
+            if let ShellEvent::Resized {
+                id,
+                width,
+                height,
+                scale_factor,
+            } = ev
+                && let Some(entry) = self.core.get_mut(id)
+            {
+                entry.width = width;
+                entry.height = height;
+                entry.scale_factor = scale_factor;
+            }
+            self.core.push_event(ev);
+        }
+        for ev in wire.state.native_events.drain(..) {
+            self.core.push_native(ev);
+        }
+        if dispatch_res.is_err() {
+            self.disconnect_wire();
+        }
+    }
+
+    /// 更新 `zwp_text_input_v3` 预编辑文本（空串取消组合并保持 Undo 干净）。
+    pub fn push_ime_preedit(&mut self, text: &str, cursor_utf16: u32) {
+        let ev = self.ime.set_preedit(text, cursor_utf16);
+        self.pending_ime_events.push(ev);
+    }
+
+    /// 提交 `zwp_text_input_v3` 最终文本。
+    pub fn push_ime_commit(&mut self, text: &str) {
+        let ev = self.ime.commit(text);
+        self.pending_ime_events.push(ev);
+    }
+
+    /// 更新候选窗光标矩形（`zwp_text_input_v3.set_cursor_rectangle`）。
+    pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
+        self.ime.set_cursor_rect(rect);
+    }
+
+    /// 排空 IME 事件队列。
+    #[must_use]
+    pub fn take_ime_events(&mut self) -> Vec<ImeEvent> {
+        core::mem::take(&mut self.pending_ime_events)
+    }
+
+    /// 注入键盘修饰键快照。
+    pub fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.seat.set_modifiers(modifiers);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.state.seat_state.set_modifiers(modifiers);
+        }
+    }
+
+    /// 最近一次修饰键位掩码。
+    #[must_use]
+    pub const fn last_modifiers(&self) -> KeyModifiers {
+        self.seat.modifiers()
+    }
+
+    /// 注入指针按键快照。
+    pub fn set_pointer_button(&mut self, button: PointerButton) {
+        self.seat.set_pointer_button(button);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_mut() {
+            wire.state.seat_state.set_pointer_button(button);
+        }
+    }
+
+    /// 最近一次指针按键。
+    #[must_use]
+    pub const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.seat.last_pointer_button()
+    }
+
+    /// 更新有界多指触控快照（最多 10 点）。
+    pub fn set_touch_batch(&mut self, batch: TouchBatch) {
+        self.active_touches = batch;
+    }
+
+    /// 最近一次触控快照。
+    #[must_use]
+    pub const fn active_touches(&self) -> TouchBatch {
+        self.active_touches
+    }
+
+    /// 读取剪贴板文本（受授权开关保护）。
+    #[must_use]
+    pub fn read_clipboard(&self) -> Option<String> {
+        self.clipboard_authorized
+            .then(|| self.clipboard.clone())
+            .flatten()
+    }
+
+    /// 写入剪贴板文本（强制授权与 `<= 4 MiB` 上限校验）。
+    ///
+    /// # Errors
+    /// 未授权或载荷超限时返回 [`FormaError`]。
+    pub fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
+        crate::guard_clipboard_write(self.clipboard_authorized, text)?;
+        self.clipboard = Some(text.to_owned());
+        Ok(())
+    }
+
+    /// 设置剪贴板授权状态。
+    pub fn set_clipboard_authorized(&mut self, authorized: bool) {
+        self.clipboard_authorized = authorized;
+    }
+
+    /// 打开 XDG Portal 文件对话框（默认拒绝未授权上下文）。
+    ///
+    /// # Errors
+    /// 未授权或当前无 Portal 会话时返回 [`FormaError::CapabilityDenied`]。
+    pub fn open_file_dialog(&self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
+        crate::guard_file_dialog(self.file_dialog_authorized, req)?;
+        Err(forma_runtime::capability_denied(
+            "file_dialog",
+            "XDG desktop portal transport pending-hardware",
+        ))
+    }
+
+    /// 接收 AT-SPI2 `Action::DoAction` 反向调用并过滤过期节点 ID。
+    pub fn handle_atspi_action(
+        &mut self,
+        node_id: u64,
+        action_index: i32,
+        live_nodes: &[u64],
+    ) -> bool {
+        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {
+            return false;
+        };
+        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {
+            return false;
+        };
+        self.pending_ax_actions.push(resolved);
+        true
+    }
+
+    /// 排空已确认有效的 AT-SPI2 反向语义动作。
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        core::mem::take(&mut self.pending_ax_actions)
+    }
+
+    /// 按 Wayland 帧回调节拍检查是否应提交下一帧。
+    #[must_use]
+    pub const fn should_present(&self, now_ns: u64) -> bool {
+        self.vsync.should_present(now_ns)
+    }
+
+    /// 标记帧提交时间戳并返回下一理想截止时间。
+    pub fn mark_presented(&mut self, now_ns: u64) -> u64 {
+        self.vsync.mark_presented(now_ns)
+    }
+
+    /// 调整指定窗口 SHM 缓冲与逻辑尺寸。
+    ///
+    /// # Errors
+    /// 窗口不存在或尺寸非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn resize_window(
+        &mut self,
+        id: WindowId,
+        width: u32,
+        height: u32,
+        scale_factor: u32,
+    ) -> Result<(), FormaError> {
+        let scale = scale_factor.max(1);
+        let entry = self.core.get_mut(id).filter(|w| w.open).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: format!("Wayland window {id:?} not open"),
+            }
+        })?;
+        let phys_w = width.max(1).saturating_mul(scale);
+        let phys_h = height.max(1).saturating_mul(scale);
+        entry.handle.resize(phys_w, phys_h)?;
+        entry.width = width.max(1);
+        entry.height = height.max(1);
+        entry.scale_factor = scale as f32;
+        let (resized_w, resized_h, resized_scale) = (entry.width, entry.height, entry.scale_factor);
+        if self.is_compositor_connected() {
+            self.protocol.logical_width = resized_w;
+            self.protocol.logical_height = resized_h;
+            self.protocol.scale_factor = scale;
+        } else {
+            self.protocol = WaylandProtocolState::desktop_defaults(width, height, scale);
+        }
+        self.core.push_event(ShellEvent::Resized {
+            id,
+            width: resized_w,
+            height: resized_h,
+            scale_factor: resized_scale,
+        });
+        Ok(())
+    }
+
+    /// 取走指定窗口挂起的脏区矩形（供 `wl_surface.damage_buffer` 消费）。
+    pub fn take_window_damage(&mut self, id: WindowId) -> Vec<Rect> {
+        self.core
+            .get_mut(id)
+            .map(|w| w.handle.take_damage())
+            .unwrap_or_default()
+    }
+}
+
+impl Surface for WaylandWindowSurface {
+    fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            if self.wire.is_none() {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            }
+            let scale = spec.scale_factor.round().max(1.0) as u32;
+            let phys_w = spec.width.max(1).saturating_mul(scale);
+            let phys_h = spec.height.max(1).saturating_mul(scale);
+            let placeholder = WaylandShmBuffer::default();
+            let wire = self.wire.as_mut();
+            let id = self
+                .core
+                .insert_window_with(placeholder, spec, true, |win_id| {
+                    let Some(wire) = wire else {
+                        return Err(forma_runtime::capability_denied(
+                            "shell.linux.wayland",
+                            "WaylandWindowSurface is not connected to a compositor",
+                        ));
+                    };
+                    wire.create_toplevel(
+                        win_id,
+                        &spec.title,
+                        spec.width,
+                        spec.height,
+                        spec.scale_factor,
+                    )?;
+                    WaylandShmBuffer::new(phys_w, phys_h)
+                })?;
+            self.protocol.logical_width = spec.width.max(1);
+            self.protocol.logical_height = spec.height.max(1);
+            self.protocol.scale_factor = scale;
+            Ok(id)
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = spec;
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+    }
+
+    fn poll(&mut self) -> Vec<ShellEvent> {
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        self.pump_wire_events();
+        self.core.drain_events()
+    }
+
+    fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
+        let was_open = self.core.close_window_checked(id, "Wayland")?.is_some();
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if was_open && let Some(wire) = self.wire.as_mut() {
+            wire.destroy_window(id);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        let _ = was_open;
+        Ok(())
+    }
+
+    fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
+        let _ = self.core.set_title_checked(id, title, "Wayland")?;
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        if let Some(wire) = self.wire.as_ref() {
+            wire.set_title(id, title);
+        }
+        Ok(())
+    }
+
+    fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        self.core.request_redraw_checked(id, "Wayland")
+    }
+
+    fn size(&self, id: WindowId) -> Option<Size<f32>> {
+        self.core.size(id)
+    }
+
+    fn scale_factor(&self, id: WindowId) -> Option<f32> {
+        self.core.scale_factor(id)
+    }
+
+    fn is_open(&self, id: WindowId) -> bool {
+        self.core.is_open(id)
+    }
+
+    fn capabilities(&self) -> PlatformCapabilities {
+        if self.is_compositor_connected() {
+            PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+        } else {
+            PlatformCapabilities::NONE
+        }
+    }
+}
+
+impl PresentTarget for WaylandWindowSurface {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        self.core.size(window)
+    }
+
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
+        let (pixels, damage) = match frame {
+            PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
+            PresentFrame::SceneDirect { .. } => {
+                return Err(forma_runtime::capability_denied(
+                    "platform.linux.wayland",
+                    "WaylandWindowSurface falls back to wl_shm when GPU compositor is unavailable",
+                ));
+            }
+        };
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let (stride, expected) = checked_packed_rgba_frame(
+                "Wayland",
+                pixels.width,
+                pixels.height,
+                pixels.rgba.len(),
+            )?;
+            if !self.core.is_open(window) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("Wayland window {window:?} not open"),
+                });
+            }
+            let (wire_result, disconnected) = if let Some(wire) = self.wire.as_mut() {
+                let res = wire.commit_shm_frame(
+                    window,
+                    &pixels.rgba[..expected],
+                    pixels.width,
+                    pixels.height,
+                    stride,
+                    &damage,
+                );
+                (res, wire.is_disconnected())
+            } else {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
+            if disconnected {
+                self.disconnect_wire();
+            }
+            let entry = self
+                .core
+                .get_mut(window)
+                .filter(|w| w.open)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("Wayland window {window:?} not open"),
+                })?;
+            commit_cpu_backup_after_wire(
+                &mut entry.handle,
+                &pixels.rgba,
+                pixels.width,
+                pixels.height,
+                &damage,
+                wire_result,
+            )?;
+            self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
+            if damage.is_empty() {
+                Ok(PresentOutcome::PresentedFull)
+            } else {
+                Ok(PresentOutcome::PresentedPartial {
+                    rects: u32::try_from(damage.len()).unwrap_or(u32::MAX),
+                })
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = (window, &pixels, &damage);
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+    }
+}

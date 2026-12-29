@@ -1,0 +1,766 @@
+//! 跨平台 Wayland 协议状态机、输入映射与 SHM 缓冲池释放追踪。
+
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+use forma_kernel::Rect;
+use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_runtime::native::{NativeEvent, NativeKey};
+use forma_runtime::{ShellEvent, WindowId};
+
+// Linux evdev keycodes and mouse button codes received over wl_seat.
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+mod seat_consts {
+    pub(super) const BTN_LEFT: u32 = 0x110;
+    pub(in crate::linux::wayland) const BTN_RIGHT: u32 = 0x111;
+    pub(super) const BTN_MIDDLE: u32 = 0x112;
+    pub(super) const BTN_SIDE: u32 = 0x113;
+    pub(super) const BTN_EXTRA: u32 = 0x114;
+
+    pub(super) const EVDEV_KEY_ESC: u32 = 1;
+    pub(super) const EVDEV_KEY_BACKSPACE: u32 = 14;
+    pub(in crate::linux::wayland) const EVDEV_KEY_TAB: u32 = 15;
+    pub(super) const EVDEV_KEY_ENTER: u32 = 28;
+    pub(super) const EVDEV_KEY_LEFTCTRL: u32 = 29;
+    pub(super) const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+    pub(super) const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
+    pub(super) const EVDEV_KEY_LEFTALT: u32 = 56;
+    pub(super) const EVDEV_KEY_SPACE: u32 = 57;
+    pub(super) const EVDEV_KEY_RIGHTCTRL: u32 = 97;
+    pub(super) const EVDEV_KEY_RIGHTALT: u32 = 100;
+    pub(super) const EVDEV_KEY_HOME: u32 = 102;
+    pub(super) const EVDEV_KEY_UP: u32 = 103;
+    pub(super) const EVDEV_KEY_LEFT: u32 = 105;
+    pub(super) const EVDEV_KEY_RIGHT: u32 = 106;
+    pub(super) const EVDEV_KEY_END: u32 = 107;
+    pub(super) const EVDEV_KEY_DOWN: u32 = 108;
+    pub(super) const EVDEV_KEY_DELETE: u32 = 111;
+    pub(in crate::linux::wayland) const EVDEV_KEY_LEFTMETA: u32 = 125;
+    pub(super) const EVDEV_KEY_RIGHTMETA: u32 = 126;
+
+    // Standard XKB modifier indices emitted in wl_keyboard.modifiers on desktop layouts.
+    pub(in crate::linux::wayland) const XKB_MOD_SHIFT: u32 = 1 << 0;
+    pub(in crate::linux::wayland) const XKB_MOD_CTRL: u32 = 1 << 2;
+    pub(super) const XKB_MOD_ALT: u32 = 1 << 3;
+    pub(super) const XKB_MOD_SUPER: u32 = 1 << 6;
+}
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(unused_imports)
+)]
+use seat_consts::*;
+#[cfg(test)]
+pub(super) use seat_consts::{
+    BTN_RIGHT, EVDEV_KEY_LEFTMETA, EVDEV_KEY_TAB, XKB_MOD_CTRL, XKB_MOD_SHIFT,
+};
+
+const DEFAULT_REPEAT_RATE: i32 = 25;
+const DEFAULT_REPEAT_DELAY_MS: i32 = 600;
+
+/// 校验并返回可用的 `XDG_RUNTIME_DIR` 绝对路径（拒绝空串、相对路径与 `..` 遍历）。
+///
+/// # Errors
+/// 缺失、为空、非绝对路径或含 `..` 分量时返回 [`FormaError::CapabilityDenied`]。
+pub(super) fn validate_xdg_runtime_dir(runtime_dir: Option<&str>) -> Result<PathBuf, FormaError> {
+    let Some(raw) = runtime_dir.filter(|s| !s.trim().is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "XDG_RUNTIME_DIR is unset; cannot allocate Wayland SHM pool",
+        ));
+    };
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must be an absolute path"),
+        ));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("XDG_RUNTIME_DIR '{raw}' must not contain '..' traversal"),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+pub(super) fn resolve_wayland_socket_path(
+    display: Option<&str>,
+    runtime_dir: Option<&str>,
+) -> Result<(String, PathBuf), FormaError> {
+    let Some(display) = display.filter(|d| !d.trim().is_empty()) else {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            "WAYLAND_DISPLAY is unset; Wayland compositor unavailable",
+        ));
+    };
+    let display_path = Path::new(display);
+    if display_path.is_absolute() {
+        if display_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                format!(
+                    "Invalid absolute WAYLAND_DISPLAY '{display}': path traversal ('..') is forbidden"
+                ),
+            ));
+        }
+        return Ok((display.to_owned(), display_path.to_path_buf()));
+    }
+    let mut comps = display_path.components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(forma_runtime::capability_denied(
+            "shell.linux.wayland",
+            format!("Invalid relative WAYLAND_DISPLAY '{display}': must be a single path segment"),
+        ));
+    }
+    let runtime_path = validate_xdg_runtime_dir(runtime_dir)?;
+    Ok((display.to_owned(), runtime_path.join(display_path)))
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) fn clip_damage_rect(
+    rect: Rect,
+    width: i32,
+    height: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return None;
+    }
+    let max_w = width as f32;
+    let max_h = height as f32;
+    let x0 = rect.x.floor().clamp(0.0, max_w) as i32;
+    let y0 = rect.y.floor().clamp(0.0, max_h) as i32;
+    let x1 = (rect.x + rect.width).ceil().clamp(0.0, max_w) as i32;
+    let y1 = (rect.y + rect.height).ceil().clamp(0.0, max_h) as i32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some((x0, y0, w, h))
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) fn rgba_to_argb8888_into(rgba: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(rgba.len());
+    let (pixels, _) = rgba.as_chunks::<4>();
+    for px in pixels {
+        // Little-endian WL_SHM_FORMAT_ARGB8888 stores bytes as [B, G, R, A].
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+}
+
+/// 将 Linux evdev 按键码映射为平台无关 [`NativeKey`]；未知键返回 `None`。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn evdev_key_to_native(keycode: u32) -> Option<NativeKey> {
+    match keycode {
+        EVDEV_KEY_ESC => Some(NativeKey::Escape),
+        EVDEV_KEY_BACKSPACE => Some(NativeKey::Backspace),
+        EVDEV_KEY_TAB => Some(NativeKey::Tab),
+        EVDEV_KEY_ENTER => Some(NativeKey::Enter),
+        EVDEV_KEY_SPACE => Some(NativeKey::Space),
+        EVDEV_KEY_HOME => Some(NativeKey::Home),
+        EVDEV_KEY_UP => Some(NativeKey::ArrowUp),
+        EVDEV_KEY_LEFT => Some(NativeKey::ArrowLeft),
+        EVDEV_KEY_RIGHT => Some(NativeKey::ArrowRight),
+        EVDEV_KEY_END => Some(NativeKey::End),
+        EVDEV_KEY_DOWN => Some(NativeKey::ArrowDown),
+        EVDEV_KEY_DELETE => Some(NativeKey::Delete),
+        _ => None,
+    }
+}
+
+/// 无 `libxkbcommon` 时的基础 US-QWERTY evdev → 可打印 ASCII 字符回退映射。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn evdev_key_to_ascii(keycode: u32, shift: bool) -> Option<char> {
+    let pair: (char, char) = match keycode {
+        2 => ('1', '!'),
+        3 => ('2', '@'),
+        4 => ('3', '#'),
+        5 => ('4', '$'),
+        6 => ('5', '%'),
+        7 => ('6', '^'),
+        8 => ('7', '&'),
+        9 => ('8', '*'),
+        10 => ('9', '('),
+        11 => ('0', ')'),
+        12 => ('-', '_'),
+        13 => ('=', '+'),
+        16 => ('q', 'Q'),
+        17 => ('w', 'W'),
+        18 => ('e', 'E'),
+        19 => ('r', 'R'),
+        20 => ('t', 'T'),
+        21 => ('y', 'Y'),
+        22 => ('u', 'U'),
+        23 => ('i', 'I'),
+        24 => ('o', 'O'),
+        25 => ('p', 'P'),
+        26 => ('[', '{'),
+        27 => (']', '}'),
+        30 => ('a', 'A'),
+        31 => ('s', 'S'),
+        32 => ('d', 'D'),
+        33 => ('f', 'F'),
+        34 => ('g', 'G'),
+        35 => ('h', 'H'),
+        36 => ('j', 'J'),
+        37 => ('k', 'K'),
+        38 => ('l', 'L'),
+        39 => (';', ':'),
+        40 => ('\'', '"'),
+        41 => ('`', '~'),
+        43 => ('\\', '|'),
+        44 => ('z', 'Z'),
+        45 => ('x', 'X'),
+        46 => ('c', 'C'),
+        47 => ('v', 'V'),
+        48 => ('b', 'B'),
+        49 => ('n', 'N'),
+        50 => ('m', 'M'),
+        51 => (',', '<'),
+        52 => ('.', '>'),
+        53 => ('/', '?'),
+        _ => return None,
+    };
+    Some(if shift { pair.1 } else { pair.0 })
+}
+
+/// 将 Linux evdev 指针按键码映射为 [`PointerButton`]。
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+#[must_use]
+pub(super) const fn map_wayland_pointer_button(button: u32) -> PointerButton {
+    match button {
+        BTN_LEFT => PointerButton::Primary,
+        BTN_RIGHT => PointerButton::Secondary,
+        BTN_MIDDLE => PointerButton::Middle,
+        BTN_SIDE => PointerButton::Back,
+        BTN_EXTRA => PointerButton::Forward,
+        _ => PointerButton::Primary,
+    }
+}
+
+/// 双缓冲 `wl_shm_pool` 槽位释放追踪器（以 `generation` 隔离旧池过期 `release` 事件）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DoubleBufferTracker {
+    in_use: [bool; 2],
+    generation: u64,
+    next_preferred: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl Default for DoubleBufferTracker {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl DoubleBufferTracker {
+    #[must_use]
+    pub(super) const fn new(generation: u64) -> Self {
+        Self {
+            in_use: [false, false],
+            generation,
+            next_preferred: 0,
+        }
+    }
+
+    /// 返回当前池代际号。
+    #[must_use]
+    pub(super) const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    /// 重置为下一代际并清空占用状态。
+    #[cfg(test)]
+    pub(super) fn rotate_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.in_use = [false, false];
+        self.next_preferred = 0;
+    }
+
+    /// 选择并占用一个空闲槽位；两槽均在占用中时返回 `None`。
+    pub(super) fn acquire_free_slot(&mut self) -> Option<usize> {
+        let first = self.next_preferred & 1;
+        let second = first ^ 1;
+        for slot in [first, second] {
+            if !self.in_use[slot] {
+                self.in_use[slot] = true;
+                self.next_preferred = slot ^ 1;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// 处理 `wl_buffer.release`：仅当 `generation` 与当前池一致时归还槽位。
+    pub(super) fn release_slot(&mut self, slot: usize, generation: u64) -> bool {
+        if generation != self.generation || slot >= 2 {
+            return false;
+        }
+        self.in_use[slot] = false;
+        true
+    }
+
+    /// 查询槽位是否仍被 compositor 持有。
+    #[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+    #[must_use]
+    pub(super) const fn is_in_use(self, slot: usize) -> bool {
+        if slot >= 2 { false } else { self.in_use[slot] }
+    }
+}
+
+/// 退休 `wl_shm_pool` 有界队列上限，防止快速 resize 风暴无界积压内存/fd。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) const MAX_RETIRED_SHM_POOLS: usize = 4;
+
+/// 判定 Wayland socket `std::io::ErrorKind` 是否为不可恢复断连错误。
+///
+/// `wayland-backend` 在读入缓冲遇到任意非 `WouldBlock` 错误时会永久记录 `last_error`，
+/// 因此仅 `WouldBlock` 视作连接仍可继续使用。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[must_use]
+pub(super) const fn is_fatal_wayland_io_kind(kind: std::io::ErrorKind) -> bool {
+    !matches!(kind, std::io::ErrorKind::WouldBlock)
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+struct RetiredPoolEntry<B, P> {
+    tracker: DoubleBufferTracker,
+    buffers: [Option<B>; 2],
+    pool: Option<P>,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolEntry<B, P> {
+    fn has_live_busy_buffer(&self) -> bool {
+        (0..2).any(|slot| self.tracker.is_in_use(slot) && self.buffers[slot].is_some())
+    }
+
+    fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for slot in &mut self.buffers {
+            if let Some(buf) = slot.take() {
+                on_destroy_buf(buf);
+            }
+        }
+        if let Some(pool) = self.pool.take() {
+            on_destroy_pool(pool);
+        }
+    }
+}
+
+/// 有界退休 SHM 池队列：在 `wl_buffer.release` 到达前保留在用缓冲与底层池句柄。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+pub(super) struct RetiredPoolQueue<B, P> {
+    entries: Vec<RetiredPoolEntry<B, P>>,
+    max_len: usize,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl<B, P> RetiredPoolQueue<B, P> {
+    #[must_use]
+    pub(super) const fn new(max_len: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max_len,
+        }
+    }
+
+    #[must_use]
+    pub(super) fn can_retire(&self) -> bool {
+        self.entries.len() < self.max_len
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 尝试退休一个池：无在用缓冲时立即销毁；仍有在用缓冲时入队等待 `release`。
+    /// 队列已满且仍有在用缓冲时返回 `Err`（调用方应施加背压而非提前销毁）。
+    pub(super) fn try_retire(
+        &mut self,
+        tracker: DoubleBufferTracker,
+        mut buffers: [Option<B>; 2],
+        pool: P,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> Result<(), (DoubleBufferTracker, [Option<B>; 2], P)> {
+        let has_busy = (0..2).any(|slot| tracker.is_in_use(slot) && buffers[slot].is_some());
+        if !has_busy {
+            for slot in &mut buffers {
+                if let Some(buf) = slot.take() {
+                    on_destroy_buf(buf);
+                }
+            }
+            on_destroy_pool(pool);
+            return Ok(());
+        }
+        if self.entries.len() >= self.max_len {
+            return Err((tracker, buffers, pool));
+        }
+        for (slot, buf_slot) in buffers.iter_mut().enumerate() {
+            if !tracker.is_in_use(slot)
+                && let Some(buf) = buf_slot.take()
+            {
+                on_destroy_buf(buf);
+            }
+        }
+        self.entries.push(RetiredPoolEntry {
+            tracker,
+            buffers,
+            pool: Some(pool),
+        });
+        Ok(())
+    }
+
+    /// 处理退休池的 `wl_buffer.release`：按 `(generation, slot)` 与 `matches_buf` 匹配并销毁。
+    /// 若该池所有在用缓冲均已释放，则立即销毁底层池并移除记录。
+    pub(super) fn release(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        matches_buf: impl Fn(&B) -> bool,
+        mut on_destroy_buf: impl FnMut(B),
+        on_destroy_pool: impl FnOnce(P),
+    ) -> bool {
+        let Some(idx) = self.entries.iter().position(|entry| {
+            entry.tracker.generation() == generation
+                && slot < 2
+                && entry.tracker.is_in_use(slot)
+                && entry.buffers[slot].as_ref().is_some_and(&matches_buf)
+        }) else {
+            return false;
+        };
+        let entry = &mut self.entries[idx];
+        if !entry.tracker.release_slot(slot, generation) {
+            return false;
+        }
+        if let Some(buf) = entry.buffers[slot].take() {
+            on_destroy_buf(buf);
+        }
+        if !entry.has_live_busy_buffer() {
+            if let Some(pool) = entry.pool.take() {
+                on_destroy_pool(pool);
+            }
+            let _ = self.entries.swap_remove(idx);
+        }
+        true
+    }
+
+    /// 表面销毁或连接关闭时清理全部退休缓冲与池。
+    pub(super) fn destroy_all(
+        &mut self,
+        mut on_destroy_buf: impl FnMut(B),
+        mut on_destroy_pool: impl FnMut(P),
+    ) {
+        for mut entry in self.entries.drain(..) {
+            entry.destroy_all(&mut on_destroy_buf, &mut on_destroy_pool);
+        }
+    }
+}
+
+/// `xdg_wm_base` / `xdg_surface` / `xdg_toplevel` 协议状态机（纯安全可测）。
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaylandConfigureState {
+    pending_size: Option<(u32, u32)>,
+    last_ack_serial: Option<u32>,
+    #[cfg(test)]
+    last_pong_serial: Option<u32>,
+    close_requested: bool,
+    configured: bool,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "linux-wayland"), test))]
+impl WaylandConfigureState {
+    /// 响应 `xdg_wm_base.ping`，记录并返回应回复的 `pong(serial)`。
+    #[cfg(test)]
+    pub(super) fn on_ping(&mut self, serial: u32) -> u32 {
+        self.last_pong_serial = Some(serial);
+        serial
+    }
+
+    /// 缓存 `xdg_toplevel.configure(width, height)` 建议尺寸（0 表示由客户端自定）。
+    pub(super) fn on_toplevel_configure(&mut self, width: i32, height: i32) {
+        if width > 0 && height > 0 {
+            self.pending_size = Some((width as u32, height as u32));
+        }
+    }
+
+    /// 处理 `xdg_surface.configure(serial)`：返回需 `ack_configure` 的序列号与可选新尺寸。
+    pub(super) fn on_surface_configure(&mut self, serial: u32) -> (u32, Option<(u32, u32)>) {
+        self.last_ack_serial = Some(serial);
+        self.configured = true;
+        (serial, self.pending_size.take())
+    }
+
+    /// 标记 compositor 请求关闭顶层窗口。
+    pub(super) fn on_close(&mut self) {
+        self.close_requested = true;
+    }
+
+    #[cfg(test)]
+    pub(super) const fn last_ack_serial(&self) -> Option<u32> {
+        self.last_ack_serial
+    }
+
+    #[cfg(test)]
+    pub(super) const fn last_pong_serial(&self) -> Option<u32> {
+        self.last_pong_serial
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_configured(&self) -> bool {
+        self.configured
+    }
+
+    #[cfg(test)]
+    pub(super) const fn is_close_requested(&self) -> bool {
+        self.close_requested
+    }
+}
+
+/// `wl_seat` 指针/键盘/修饰键/按键重复状态机（将 Wayland 输入翻译为 [`ShellEvent`] / [`NativeEvent`]）。
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct WaylandSeatState {
+    pointer_focus: Option<WindowId>,
+    pointer_pos: (f32, f32),
+    last_pointer_button: Option<PointerButton>,
+    keyboard_focus: Option<WindowId>,
+    modifiers: KeyModifiers,
+    repeat_rate: i32,
+    repeat_delay_ms: i32,
+    pressed_keys: Vec<u32>,
+}
+
+impl Default for WaylandSeatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg_attr(
+    not(any(all(target_os = "linux", feature = "linux-wayland"), test)),
+    allow(dead_code)
+)]
+impl WaylandSeatState {
+    #[must_use]
+    pub(super) const fn new() -> Self {
+        Self {
+            pointer_focus: None,
+            pointer_pos: (0.0, 0.0),
+            last_pointer_button: None,
+            keyboard_focus: None,
+            modifiers: KeyModifiers::from_bits(KeyModifiers::NONE),
+            repeat_rate: DEFAULT_REPEAT_RATE,
+            repeat_delay_ms: DEFAULT_REPEAT_DELAY_MS,
+            pressed_keys: Vec::new(),
+        }
+    }
+
+    pub(super) fn on_pointer_enter(&mut self, window: WindowId, x: f64, y: f64) -> NativeEvent {
+        self.pointer_focus = Some(window);
+        self.pointer_pos = (x as f32, y as f32);
+        NativeEvent::PointerMoved {
+            id: window,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        }
+    }
+
+    pub(super) fn on_pointer_leave(&mut self, window: WindowId) {
+        if self.pointer_focus == Some(window) {
+            self.pointer_focus = None;
+        }
+    }
+
+    pub(super) fn on_pointer_motion(&mut self, x: f64, y: f64) -> Option<NativeEvent> {
+        self.pointer_pos = (x as f32, y as f32);
+        self.pointer_focus.map(|id| NativeEvent::PointerMoved {
+            id,
+            x: self.pointer_pos.0,
+            y: self.pointer_pos.1,
+        })
+    }
+
+    pub(super) fn on_pointer_button(
+        &mut self,
+        button_code: u32,
+        pressed: bool,
+    ) -> Option<NativeEvent> {
+        self.last_pointer_button = Some(map_wayland_pointer_button(button_code));
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(if pressed {
+            NativeEvent::PointerPressed { id, x, y }
+        } else {
+            NativeEvent::PointerReleased { id, x, y }
+        })
+    }
+
+    pub(super) fn on_pointer_axis(&mut self, is_vertical: bool, value: f64) -> Option<NativeEvent> {
+        if !is_vertical {
+            return None;
+        }
+        let id = self.pointer_focus?;
+        let (x, y) = self.pointer_pos;
+        Some(NativeEvent::Wheel {
+            id,
+            x,
+            y,
+            delta_y: value as f32,
+        })
+    }
+
+    pub(super) fn on_keyboard_enter(&mut self, window: WindowId) -> ShellEvent {
+        self.keyboard_focus = Some(window);
+        ShellEvent::FocusChanged {
+            id: window,
+            focused: true,
+        }
+    }
+
+    pub(super) fn on_keyboard_leave(&mut self, window: WindowId) -> Option<ShellEvent> {
+        if self.keyboard_focus == Some(window) {
+            self.keyboard_focus = None;
+            self.pressed_keys.clear();
+            Some(ShellEvent::FocusChanged {
+                id: window,
+                focused: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn on_keyboard_modifiers(&mut self, depressed: u32, latched: u32, locked: u32) {
+        let active = depressed | latched | locked;
+        let mut bits = KeyModifiers::NONE;
+        if (active & XKB_MOD_SHIFT) != 0 {
+            bits |= KeyModifiers::SHIFT;
+        }
+        if (active & XKB_MOD_CTRL) != 0 {
+            bits |= KeyModifiers::CTRL;
+        }
+        if (active & XKB_MOD_ALT) != 0 {
+            bits |= KeyModifiers::ALT;
+        }
+        if (active & XKB_MOD_SUPER) != 0 {
+            bits |= KeyModifiers::META;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(super) fn on_keyboard_repeat_info(&mut self, rate: i32, delay_ms: i32) {
+        self.repeat_rate = rate.max(0);
+        self.repeat_delay_ms = delay_ms.max(0);
+    }
+
+    /// 处理 `wl_keyboard.key` 并返回可选的 `(Option<NativeEvent>, Option<ShellEvent>)`。
+    pub(super) fn on_keyboard_key(
+        &mut self,
+        keycode: u32,
+        pressed: bool,
+    ) -> (Option<NativeEvent>, Option<ShellEvent>) {
+        self.update_modifier_from_key(keycode, pressed);
+        if pressed {
+            if !self.pressed_keys.contains(&keycode) {
+                self.pressed_keys.push(keycode);
+            }
+        } else {
+            self.pressed_keys.retain(|&k| k != keycode);
+        }
+        let Some(id) = self.keyboard_focus else {
+            return (None, None);
+        };
+        let shift = self.modifiers.contains(KeyModifiers::SHIFT);
+        let shortcut = self.modifiers.contains(KeyModifiers::CTRL)
+            || self.modifiers.contains(KeyModifiers::ALT)
+            || self.modifiers.contains(KeyModifiers::META);
+
+        let native = evdev_key_to_native(keycode).map(|key| {
+            if pressed {
+                NativeEvent::KeyPressed { id, key, shift }
+            } else {
+                NativeEvent::KeyReleased { id, key, shift }
+            }
+        });
+        let shell = if pressed && !shortcut {
+            evdev_key_to_ascii(keycode, shift).map(|ch| ShellEvent::TextInput {
+                id,
+                text: ch.to_string(),
+            })
+        } else {
+            None
+        };
+        (native, shell)
+    }
+
+    fn update_modifier_from_key(&mut self, keycode: u32, pressed: bool) {
+        let mask = match keycode {
+            EVDEV_KEY_LEFTSHIFT | EVDEV_KEY_RIGHTSHIFT => KeyModifiers::SHIFT,
+            EVDEV_KEY_LEFTCTRL | EVDEV_KEY_RIGHTCTRL => KeyModifiers::CTRL,
+            EVDEV_KEY_LEFTALT | EVDEV_KEY_RIGHTALT => KeyModifiers::ALT,
+            EVDEV_KEY_LEFTMETA | EVDEV_KEY_RIGHTMETA => KeyModifiers::META,
+            _ => return,
+        };
+        let mut bits = self.modifiers.bits();
+        if pressed {
+            bits |= mask;
+        } else {
+            bits &= !mask;
+        }
+        self.modifiers = KeyModifiers::from_bits(bits);
+    }
+
+    pub(super) const fn modifiers(&self) -> KeyModifiers {
+        self.modifiers
+    }
+
+    pub(super) fn set_modifiers(&mut self, modifiers: KeyModifiers) {
+        self.modifiers = modifiers;
+    }
+
+    pub(super) const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+
+    pub(super) fn set_pointer_button(&mut self, button: PointerButton) {
+        self.last_pointer_button = Some(button);
+    }
+
+    #[cfg(test)]
+    pub(super) const fn repeat_info(&self) -> (i32, i32) {
+        (self.repeat_rate, self.repeat_delay_ms)
+    }
+}

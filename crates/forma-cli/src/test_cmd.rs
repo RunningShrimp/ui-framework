@@ -141,7 +141,7 @@ pub fn validate(cfg: &TestConfig) -> Result<(), String> {
 /// Resolve a single DLP pack specification by ID without silent fallback.
 pub(crate) fn resolve_dlp_spec(id: &str) -> Result<PackSpec, FormaError> {
     if let Some(spec) = pack_spec(id) {
-        return Ok(spec.clone());
+        return Ok(spec);
     }
     if id == "embedded-hmi" {
         return Ok(embedded_hmi_pack());
@@ -907,7 +907,8 @@ mod tests {
     #[test]
     fn matrix_dlp_sweeps_seven_platform_dlps_by_default_and_opt_in_extras() {
         assert_eq!(DEFAULT_MATRIX_DLPS.len(), 7);
-        let builtin_ids: Vec<&str> = builtin_specs().iter().map(|s| s.id.as_str()).collect();
+        let specs = builtin_specs();
+        let builtin_ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
         for id in DEFAULT_MATRIX_DLPS {
             assert!(builtin_ids.contains(&id), "missing `{id}` in builtin_specs");
         }

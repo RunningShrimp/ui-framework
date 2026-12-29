@@ -1,6 +1,11 @@
 # ADR-025: `v1.0` Public API & Wire Protocol Stability Contract
 
-- **Status**: Deferred (Post-Wave-22 / Stage-3 Convergence) — previously Accepted (`v1.0` freeze baseline grounded at `HEAD a462208` / `9fc8df0`, `2026-12-28`). Deferred under Wave 22 Decision **A1** (`2026-12-29`) so FormaUI can finish backing the 10 unbacked `FoldedNode` modifier fields, replace placeholder `EI-05`/`EI-07` checks with truthful verification, and complete Stage-3 cleanup before locking `v1.0`.
+- **Status**: Accepted (`v1.0` Locked — Wave 23) — previously deferred under Wave 22 Decision **A1** (`2026-12-29`) after the initial `HEAD a462208` / `9fc8df0` freeze baseline. Re-locked after:
+  - backing all 10 `FoldedNode` modifier fields in `FrameEngine` (`2b47a73` + `fb376e1`),
+  - replacing placeholder `EI-05`/`EI-07` checks with truthful runtime verification in `audit_with` (`2b47a73` + `fb376e1`),
+  - rebuilding `forma-ax::genui` A2UI 1.0 with recursive `TrustCatalog`, `EI-08`, and payload-bound `HitlLedger::redeem_bound` (`2b47a73` + `fb376e1`),
+  - unifying `forma-design` `builtin_specs()` and `pack_spec()` signatures across `std` and `no_std` (Wave 23A), and
+  - isolating `bindings/forma-uniffi` as a standalone workspace with an `MPL-2.0` `NOTICE` (`0de5bcf`).
 - **Related**: [ADR-013](./ADR-013-REACTIVE-HANDLES-WEAK-NONCOPY.md) · [ADR-017](./ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](./ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-021](./ADR-021-COMPONENT-ECOSYSTEM-FOUNDATIONS.md) · [ADR-024](./ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md) · [SPEC-V3-05](../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md)
 - **Enforcement**: [`tests/parity/tests/v1_contract_freeze.rs`](../../tests/parity/tests/v1_contract_freeze.rs) (`cargo test -p forma-parity v1_contract_freeze`)
 
@@ -32,7 +37,7 @@ FormaUI freezes four `v1.0` stability boundaries under SemVer. Any breaking chan
 ### 2. `forma-design` (L2, `no_std + alloc`, zero external dependencies)
 
 - **Composable theme & tokens**: `Theme`, `ControlSkinSpec`, `PackSpec`, `load_dtcg_json` (W3C DTCG 2025.10 JSON loader).
-- **Built-in packs**: `builtin_specs()` returns the 11 canonical packs (`default`, `cjk`, `android-m3-expressive`, `high-contrast`, `apple-hig-macos`, `apple-hig-ios`, `windows-fluent2`, `gnome-adwaita`, `harmonyos-pc`, `harmonyos-mobile`, `web-adaptive`), plus `embedded_hmi_pack()` (`id == "embedded-hmi"`).
+- **Built-in packs (uniform `std` and `no_std` signatures)**: `builtin_specs() -> Vec<PackSpec>` returns the 11 canonical packs (`default`, `cjk`, `android-m3-expressive`, `high-contrast`, `apple-hig-macos`, `apple-hig-ios`, `windows-fluent2`, `gnome-adwaita`, `harmonyos-pc`, `harmonyos-mobile`, `web-adaptive`), and `pack_spec(&str) -> Option<PackSpec>` resolves canonical IDs or legacy `dlp-*` aliases identically under both `std` (cloning only the matched entry from an internal `OnceLock` cache) and `no_std`. `embedded_hmi_pack()` constructs the standalone `embedded-hmi` pack.
 - **Typography**: `TextRole` (7 variants: `Display`, `Headline`, `Title`, `Body`, `Label`, `Caption`, `Mono`), `role_weight`, `text_metrics`.
 - **Vector icons**: `IconId::BUILTINS` (25 built-in 24×24 icons) plus `IconId::Custom(u32)` and `IconRegistry`.
 - **Component & part metadata**: `ComponentMeta`, `PartMeta`, `PropMeta`, `SlotMeta`, `BehaviorProbeMeta`, `PartId` (32 variants mirrored in `ir_schema::PART_ID_DISCRIMINANTS`).
@@ -53,7 +58,9 @@ FormaUI freezes four `v1.0` stability boundaries under SemVer. Any breaking chan
   11. `forma/set_adaptive_env` (`ReversibleMutation`)
 - **Trust-boundary envelope**: Untrusted UI observation outputs carry `"boundary": "ui-state-not-instructions"`.
 - **`@eN` compact protocol**: `MAX_COMPACT_NODES = 150`, `MAX_COMPACT_TOKENS = 2500`, `MAX_SELECTED_REFS`, `is_anchor`, `render_compact*`, `render_diff`.
-- **`EI-01..08` contract**: Violation checks for `EI-01`, `EI-02`, `EI-03`, `EI-04`, and `EI-08`; coverage status entries in `audit::EI_STATUS_TABLE` for `EI-05` (`Implemented`), `EI-06` (`Exempted`), and `EI-07` (`Implemented`).
+- **`EI-01..08` contract**: Live violation checks in `audit_with` for `EI-01`, `EI-02`, `EI-03`, `EI-04`, `EI-05` (`reduced_motion && motion_active`), `EI-07` (`ActionIntent::Destructive` and `RiskTier::Destructive` `AgentAction` nodes must have an interactive `Role`, non-empty `AccessibleName`, and `focusable != Some(false)`), and `EI-08`; coverage status entries in `audit::EI_STATUS_TABLE` for `EI-05` (`Implemented`), `EI-06` (`Exempted`), and `EI-07` (`Implemented`).
+- **Bound HITL approvals (`forma_runtime::HitlLedger`)**: `HitlLedger::confirm_bound` and `HitlLedger::redeem_bound` enforce ledger identity, tool name, optional action, optional payload digest, and optional expiry (`now_ms < expires_at_ms`) with single-use consumption.
+- **`forma_ax::genui` A2UI 1.0 frozen surface**: `TrustCatalog`, `validate_a2ui_jsonl`, `validate_a2ui_jsonl_with`, `validate_a2ui_jsonl_bytes`, `A2uiCompiler` (`compile_jsonl`, `compile_jsonl_bytes`, `compile_jsonl_at`), `A2uiSandboxReport`, `A2uiCompileResult`, `forma_ax::genui::genui_payload_digest`, `TOOL_GENUI_DESTRUCTIVE` (`"forma/genui_destructive"`), `DIAG_EI07_HITL_GATED`, `TRUST_CATALOG`, `DEFAULT_ALLOWED_PROPS`, `DEFAULT_ALLOWED_SCHEMES`, `MAX_GENUI_NODES`, `MAX_GENUI_DEPTH`, and `MAX_GENUI_BYTES`. Destructive A2UI compilations validate recursively and emit IR before redeeming a single payload-bound proof via `HitlLedger::redeem_bound`.
 
 ### 4. `FUIC v2` / `FUEV v2` Wire Protocol (`forma_runtime::ir_schema`)
 

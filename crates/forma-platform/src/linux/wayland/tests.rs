@@ -1,0 +1,722 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+#[cfg(unix)]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use forma_kernel::PixelBuffer;
+use forma_runtime::native::NativeKey;
+
+use super::state::*;
+use super::*;
+
+#[test]
+fn wayland_shm_buffer_lifecycle_and_resize_zero_panic() {
+    let mut shm = WaylandShmBuffer::new(100, 50).unwrap();
+    assert_eq!(shm.size(), (100, 50));
+
+    shm.resize(240, 120).unwrap();
+    assert_eq!(shm.size(), (240, 120));
+
+    let damage_rect = Rect {
+        x: 10.0,
+        y: 20.0,
+        width: 30.0,
+        height: 15.0,
+    };
+    let rgba = vec![0xAA; 240 * 120 * 4];
+    shm.commit_rgba(&rgba, 240, 120, &[damage_rect]).unwrap();
+    assert_eq!(shm.commit_count(), 1);
+    assert_eq!(shm.take_damage(), vec![damage_rect]);
+    assert!(shm.take_damage().is_empty());
+}
+
+#[test]
+fn double_buffer_tracker_alternates_slots_and_ignores_stale_releases() {
+    let mut tracker = DoubleBufferTracker::new(1);
+    assert_eq!(tracker.acquire_free_slot(), Some(0));
+    assert_eq!(tracker.acquire_free_slot(), Some(1));
+    assert_eq!(tracker.acquire_free_slot(), None);
+    assert!(tracker.is_in_use(0) && tracker.is_in_use(1));
+
+    // Stale generation release must be ignored.
+    assert!(!tracker.release_slot(0, 0));
+    assert!(tracker.is_in_use(0));
+    assert!(!tracker.release_slot(2, 1));
+
+    assert!(tracker.release_slot(0, 1));
+    assert_eq!(tracker.acquire_free_slot(), Some(0));
+
+    tracker.rotate_generation();
+    assert_eq!(tracker.generation(), 2);
+    assert!(!tracker.release_slot(1, 1));
+    assert!(!tracker.is_in_use(0) && !tracker.is_in_use(1));
+}
+
+#[test]
+fn xdg_configure_ping_pong_and_close_state_machine() {
+    let mut cfg = WaylandConfigureState::default();
+    assert!(!cfg.is_configured());
+    assert_eq!(cfg.on_ping(42), 42);
+    assert_eq!(cfg.last_pong_serial(), Some(42));
+
+    // Zero dimensions mean client-chosen size.
+    cfg.on_toplevel_configure(0, 0);
+    let (ack1, sz1) = cfg.on_surface_configure(100);
+    assert_eq!((ack1, sz1), (100, None));
+    assert!(cfg.is_configured());
+    assert_eq!(cfg.last_ack_serial(), Some(100));
+
+    cfg.on_toplevel_configure(800, 600);
+    let (ack2, sz2) = cfg.on_surface_configure(101);
+    assert_eq!((ack2, sz2), (101, Some((800, 600))));
+
+    cfg.on_close();
+    assert!(cfg.is_close_requested());
+}
+
+#[test]
+fn wl_seat_state_maps_pointer_keyboard_modifiers_and_repeat_info() {
+    let mut seat = WaylandSeatState::new();
+    let win = WindowId(7);
+
+    // Pointer enter / motion / button / axis / leave.
+    assert_eq!(
+        seat.on_pointer_enter(win, 10.5, 20.0),
+        NativeEvent::PointerMoved {
+            id: win,
+            x: 10.5,
+            y: 20.0,
+        }
+    );
+    assert_eq!(
+        seat.on_pointer_motion(30.0, 40.0),
+        Some(NativeEvent::PointerMoved {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(
+        seat.on_pointer_button(BTN_RIGHT, true),
+        Some(NativeEvent::PointerPressed {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(seat.last_pointer_button(), Some(PointerButton::Secondary));
+    assert_eq!(
+        seat.on_pointer_button(BTN_RIGHT, false),
+        Some(NativeEvent::PointerReleased {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+        })
+    );
+    assert_eq!(
+        seat.on_pointer_axis(true, -15.0),
+        Some(NativeEvent::Wheel {
+            id: win,
+            x: 30.0,
+            y: 40.0,
+            delta_y: -15.0,
+        })
+    );
+    assert_eq!(seat.on_pointer_axis(false, 12.0), None);
+    seat.on_pointer_leave(win);
+    assert_eq!(seat.on_pointer_motion(1.0, 2.0), None);
+
+    // Keyboard enter / repeat / modifiers / key / text / leave.
+    assert_eq!(
+        seat.on_keyboard_enter(win),
+        ShellEvent::FocusChanged {
+            id: win,
+            focused: true,
+        }
+    );
+    seat.on_keyboard_repeat_info(30, 400);
+    assert_eq!(seat.repeat_info(), (30, 400));
+    seat.on_keyboard_repeat_info(-5, -10);
+    assert_eq!(seat.repeat_info(), (0, 0));
+
+    // Plain 'a' emits TextInput, no NativeEvent.
+    assert_eq!(
+        seat.on_keyboard_key(30, true),
+        (
+            None,
+            Some(ShellEvent::TextInput {
+                id: win,
+                text: "a".to_owned(),
+            })
+        )
+    );
+    // Shift + 'a' emits uppercase 'A'.
+    seat.on_keyboard_modifiers(XKB_MOD_SHIFT, 0, 0);
+    assert!(seat.modifiers().contains(KeyModifiers::SHIFT));
+    assert_eq!(
+        seat.on_keyboard_key(30, true),
+        (
+            None,
+            Some(ShellEvent::TextInput {
+                id: win,
+                text: "A".to_owned(),
+            })
+        )
+    );
+    // Shift + Tab emits NativeEvent::KeyPressed with shift=true, no TextInput.
+    assert_eq!(
+        seat.on_keyboard_key(EVDEV_KEY_TAB, true),
+        (
+            Some(NativeEvent::KeyPressed {
+                id: win,
+                key: NativeKey::Tab,
+                shift: true,
+            }),
+            None
+        )
+    );
+    // Ctrl shortcut suppresses TextInput.
+    seat.on_keyboard_modifiers(XKB_MOD_CTRL, 0, 0);
+    assert_eq!(seat.on_keyboard_key(30, true), (None, None));
+    assert_eq!(seat.on_keyboard_key(30, false), (None, None));
+
+    // Modifier key tracking via evdev keycodes.
+    seat.on_keyboard_modifiers(0, 0, 0);
+    assert_eq!(seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, true), (None, None));
+    assert!(seat.modifiers().contains(KeyModifiers::META));
+    assert_eq!(
+        seat.on_keyboard_key(EVDEV_KEY_LEFTMETA, false),
+        (None, None)
+    );
+    assert!(!seat.modifiers().contains(KeyModifiers::META));
+
+    // Unknown evdev keycode never maps to Escape.
+    assert_eq!(evdev_key_to_native(999), None);
+    assert_eq!(
+        seat.on_keyboard_leave(win),
+        Some(ShellEvent::FocusChanged {
+            id: win,
+            focused: false,
+        })
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn xdg_runtime_dir_validation_rejects_missing_relative_and_traversal() {
+    for bad in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("rel/dir"),
+        Some("/run/../tmp"),
+    ] {
+        assert!(matches!(
+            validate_xdg_runtime_dir(bad),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    assert_eq!(
+        validate_xdg_runtime_dir(Some("/run/user/1000")).unwrap(),
+        PathBuf::from("/run/user/1000")
+    );
+}
+
+#[test]
+fn rgba_to_argb8888_swaps_red_and_blue_channels() {
+    let mut out = Vec::new();
+    rgba_to_argb8888_into(&[0x11, 0x22, 0x33, 0xFF, 0xAA, 0xBB, 0xCC, 0x80], &mut out);
+    assert_eq!(out, vec![0x33, 0x22, 0x11, 0xFF, 0xCC, 0xBB, 0xAA, 0x80]);
+}
+
+#[test]
+fn clip_damage_rect_clamps_and_discards_empty_or_nonfinite() {
+    assert_eq!(
+        clip_damage_rect(
+            Rect {
+                x: -2.0,
+                y: 1.2,
+                width: 10.5,
+                height: 20.3,
+            },
+            100,
+            50
+        ),
+        Some((0, 1, 9, 21))
+    );
+    assert_eq!(
+        clip_damage_rect(
+            Rect {
+                x: f32::NAN,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            100,
+            50
+        ),
+        None
+    );
+}
+
+#[test]
+fn wayland_disconnected_surface_reports_empty_caps_and_denies_open_present() {
+    let mut surface = WaylandWindowSurface::new();
+    assert!(!surface.is_compositor_connected());
+    assert_eq!(surface.capabilities(), PlatformCapabilities::NONE);
+    assert!(surface.capabilities().is_empty());
+    assert!(matches!(
+        surface.open(&WindowSpec::new("wayland-test", 100, 50)),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.present_frame(
+            WindowId(1),
+            PresentFrame::CpuPixels {
+                pixels: Arc::new(PixelBuffer {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![0; 16],
+                }),
+                damage: Vec::new(),
+            },
+        ),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+    assert!(matches!(
+        surface.close(WindowId(99)),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        surface.set_title(WindowId(99), "x"),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert!(matches!(
+        surface.request_redraw(WindowId(99)),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[test]
+fn wayland_clipboard_ime_and_atspi_reverse_actions_behave_safely() {
+    let mut surface = WaylandWindowSurface::new();
+    surface.write_clipboard("你好 Wayland").unwrap();
+    assert_eq!(surface.read_clipboard().as_deref(), Some("你好 Wayland"));
+
+    let oversized = "z".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+    assert!(matches!(
+        surface.write_clipboard(&oversized),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+    assert_eq!(surface.read_clipboard().as_deref(), Some("你好 Wayland"));
+
+    surface.push_ime_preedit("zhong", 5);
+    surface.push_ime_commit("中");
+    surface.push_ime_preedit("ni", 2);
+    surface.push_ime_preedit("", 0);
+    let events = surface.take_ime_events();
+    assert_eq!(events.last(), Some(&ImeEvent::Cancel));
+
+    let live = [(2u64 << 32) | 5];
+    assert!(surface.handle_atspi_action(live[0], 0, &live));
+    assert!(!surface.handle_atspi_action((9u64 << 32) | 1, 0, &live));
+    assert_eq!(surface.take_semantic_actions().len(), 1);
+}
+
+#[test]
+fn wayland_connect_display_never_fakes_ok_without_socket() {
+    for (display, runtime_dir) in [
+        (None, None),
+        (Some("   "), Some("/tmp")),
+        (Some("wayland-0"), Some("   ")),
+        (Some("wayland-0"), Some("relative/dir")),
+        (Some("../wayland-0"), Some("/tmp")),
+        (Some("../../tmp/x.sock"), Some("/tmp")),
+        (Some("/tmp/../wayland-0"), Some("/tmp")),
+        (Some("sub/wayland-0"), Some("/tmp")),
+    ] {
+        assert!(
+            matches!(
+                resolve_wayland_socket_path(display, runtime_dir),
+                Err(FormaError::CapabilityDenied { .. })
+            ),
+            "expected resolve_wayland_socket_path to reject display={display:?} runtime_dir={runtime_dir:?}"
+        );
+        assert!(matches!(
+            WaylandWindowSurface::connect_display_with(display, runtime_dir),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+    assert!(matches!(
+        WaylandWindowSurface::connect_display_with(Some("nonexistent-forma-wl.sock"), Some("/tmp")),
+        Err(FormaError::CapabilityDenied { .. })
+    ));
+}
+
+#[test]
+fn wire_present_drains_damage_and_skips_state_mutation_on_failure() {
+    let mut shm = WaylandShmBuffer::new(4, 4).unwrap();
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 2.0,
+        height: 2.0,
+    };
+    let frame_ok = vec![0x33; 4 * 4 * 4];
+    for _ in 0..500 {
+        commit_cpu_backup_after_wire(&mut shm, &frame_ok, 4, 4, &[rect], Ok(())).unwrap();
+        assert_eq!(shm.pending_damage_len(), 0);
+    }
+    assert_eq!(shm.commit_count(), 500);
+    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+
+    let frame_fail = vec![0xEE; 4 * 4 * 4];
+    let err = commit_cpu_backup_after_wire(
+        &mut shm,
+        &frame_fail,
+        4,
+        4,
+        &[rect],
+        Err(FormaError::InvalidOperation {
+            reason: "simulated wire failure".to_owned(),
+        }),
+    );
+    assert!(matches!(err, Err(FormaError::InvalidOperation { .. })));
+    assert_eq!(shm.commit_count(), 500);
+    assert_eq!(shm.pending_damage_len(), 0);
+    assert!(shm.pixels().iter().all(|&b| b == 0x33));
+}
+
+#[test]
+fn retired_pool_queue_defers_destroy_until_release_and_enforces_bound() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakeBuf(u64, usize);
+    #[derive(Debug, PartialEq, Eq)]
+    struct FakePool(u64);
+
+    let mut destroyed_bufs = Vec::new();
+    let mut destroyed_pools = Vec::new();
+    let mut queue = RetiredPoolQueue::<FakeBuf, FakePool>::new(MAX_RETIRED_SHM_POOLS);
+
+    // Retire a pool with both slots busy: nothing may be destroyed yet.
+    let mut t1 = DoubleBufferTracker::new(1);
+    assert_eq!(t1.acquire_free_slot(), Some(0));
+    assert_eq!(t1.acquire_free_slot(), Some(1));
+    assert!(
+        queue
+            .try_retire(
+                t1,
+                [Some(FakeBuf(1, 0)), Some(FakeBuf(1, 1))],
+                FakePool(1),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert_eq!(queue.len(), 1);
+    assert!(destroyed_bufs.is_empty());
+    assert!(destroyed_pools.is_empty());
+
+    // Stale release for another generation or mismatched ObjectId must be ignored.
+    assert!(!queue.release(
+        0,
+        99,
+        |_| true,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert!(!queue.release(
+        0,
+        1,
+        |b| b.0 == 42,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert!(destroyed_bufs.is_empty());
+    assert!(destroyed_pools.is_empty());
+
+    // Release slot 0: destroys only slot 0 buffer; pool remains alive for slot 1.
+    assert!(queue.release(
+        0,
+        1,
+        |b| b.0 == 1 && b.1 == 0,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0)]);
+    assert!(destroyed_pools.is_empty());
+    assert_eq!(queue.len(), 1);
+
+    // Release slot 1: destroys slot 1 buffer and backing pool, removing entry.
+    assert!(queue.release(
+        1,
+        1,
+        |b| b.0 == 1 && b.1 == 1,
+        |b| destroyed_bufs.push(b),
+        |p| destroyed_pools.push(p),
+    ));
+    assert_eq!(destroyed_bufs, vec![FakeBuf(1, 0), FakeBuf(1, 1)]);
+    assert_eq!(destroyed_pools, vec![FakePool(1)]);
+    assert_eq!(queue.len(), 0);
+
+    // Pool with only slot 0 busy destroys free slot 1 immediately.
+    destroyed_bufs.clear();
+    destroyed_pools.clear();
+    let mut t2 = DoubleBufferTracker::new(2);
+    assert_eq!(t2.acquire_free_slot(), Some(0));
+    assert!(
+        queue
+            .try_retire(
+                t2,
+                [Some(FakeBuf(2, 0)), Some(FakeBuf(2, 1))],
+                FakePool(2),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert_eq!(destroyed_bufs, vec![FakeBuf(2, 1)]);
+    assert!(destroyed_pools.is_empty());
+    assert_eq!(queue.len(), 1);
+
+    // Fill queue to MAX_RETIRED_SHM_POOLS and verify backpressure without destruction.
+    for g in 3..(2 + MAX_RETIRED_SHM_POOLS as u64) {
+        let mut tg = DoubleBufferTracker::new(g);
+        assert_eq!(tg.acquire_free_slot(), Some(0));
+        assert!(
+            queue
+                .try_retire(
+                    tg,
+                    [Some(FakeBuf(g, 0)), None],
+                    FakePool(g),
+                    |b| destroyed_bufs.push(b),
+                    |p| destroyed_pools.push(p),
+                )
+                .is_ok()
+        );
+    }
+    assert!(!queue.can_retire());
+    let mut t_over = DoubleBufferTracker::new(100);
+    assert_eq!(t_over.acquire_free_slot(), Some(0));
+    assert!(
+        queue
+            .try_retire(
+                t_over,
+                [Some(FakeBuf(100, 0)), None],
+                FakePool(100),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_err()
+    );
+
+    // Idle pool with zero busy buffers still destroys immediately even when queue is full.
+    let t_idle = DoubleBufferTracker::new(101);
+    assert!(
+        queue
+            .try_retire(
+                t_idle,
+                [Some(FakeBuf(101, 0)), Some(FakeBuf(101, 1))],
+                FakePool(101),
+                |b| destroyed_bufs.push(b),
+                |p| destroyed_pools.push(p),
+            )
+            .is_ok()
+    );
+    assert!(destroyed_pools.contains(&FakePool(101)));
+
+    // Teardown cleans all remaining retired buffers and pools.
+    queue.destroy_all(|b| destroyed_bufs.push(b), |p| destroyed_pools.push(p));
+    assert_eq!(queue.len(), 0);
+    assert!(destroyed_pools.contains(&FakePool(2)));
+}
+
+#[test]
+fn wayland_io_error_classification_distinguishes_wouldblock_from_fatal() {
+    use std::io::ErrorKind;
+
+    assert!(!is_fatal_wayland_io_kind(ErrorKind::WouldBlock));
+    for fatal in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::ConnectionAborted,
+        ErrorKind::NotConnected,
+        ErrorKind::UnexpectedEof,
+        ErrorKind::Interrupted,
+        ErrorKind::Other,
+    ] {
+        assert!(
+            is_fatal_wayland_io_kind(fatal),
+            "expected {fatal:?} to be classified as fatal"
+        );
+    }
+}
+
+#[test]
+fn resize_window_rejects_closed_and_unknown_windows() {
+    let mut surface = WaylandWindowSurface::new();
+    assert!(matches!(
+        surface.resize_window(WindowId(999), 100, 100, 1),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+
+    let spec = WindowSpec::new("resize-guard", 64, 48);
+    let id = surface
+        .core
+        .insert_window(WaylandShmBuffer::new(64, 48).unwrap(), &spec, true);
+    surface.resize_window(id, 128, 96, 1).unwrap();
+    assert_eq!(
+        Surface::size(&surface, id),
+        Some(Size {
+            width: 128.0,
+            height: 96.0,
+        })
+    );
+
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+    assert!(matches!(
+        surface.resize_window(id, 200, 150, 1),
+        Err(FormaError::InvalidOperation { .. })
+    ));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[test]
+fn wayland_dispatch_error_classification_and_eof_disconnect() {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::backend::WaylandError;
+    use wayland_client::backend::protocol::ProtocolError;
+    use wayland_client::{Connection, DispatchError, Proxy};
+
+    assert!(!wire::is_fatal_wayland_error(&WaylandError::Io(
+        ErrorKind::WouldBlock.into()
+    )));
+    for kind in [
+        ErrorKind::BrokenPipe,
+        ErrorKind::ConnectionReset,
+        ErrorKind::UnexpectedEof,
+    ] {
+        assert!(wire::is_fatal_wayland_error(&WaylandError::Io(kind.into())));
+    }
+    assert!(wire::is_fatal_wayland_error(&WaylandError::Protocol(
+        ProtocolError {
+            code: 1,
+            object_id: 1,
+            object_interface: "wl_display".to_owned(),
+            message: "test".to_owned(),
+        }
+    )));
+    assert!(!wire::is_fatal_dispatch_error(&DispatchError::Backend(
+        WaylandError::Io(ErrorKind::WouldBlock.into())
+    )));
+    assert!(wire::is_fatal_dispatch_error(&DispatchError::Backend(
+        WaylandError::Io(ErrorKind::BrokenPipe.into())
+    )));
+
+    let (client_sock, server_sock) = UnixStream::pair().unwrap();
+    drop(server_sock);
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let display_id = conn.display().id();
+    assert!(wire::is_fatal_dispatch_error(&DispatchError::BadMessage {
+        sender_id: display_id,
+        interface: "wl_display",
+        opcode: 0,
+    }));
+    let guard = conn.prepare_read().unwrap();
+    let err = guard.read().unwrap_err();
+    assert!(wire::is_fatal_wayland_error(&err));
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+#[test]
+fn wayland_live_compositor_shm_roundtrip_when_display_available() {
+    if std::env::var("WAYLAND_DISPLAY")
+        .unwrap_or_default()
+        .is_empty()
+    {
+        return;
+    }
+    let mut surface = WaylandWindowSurface::connect_display().unwrap();
+    assert!(surface.is_compositor_connected());
+    assert!(surface.protocol_state().is_ready());
+    assert_eq!(
+        surface.capabilities(),
+        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+    );
+
+    let mut spec = WindowSpec::new("forma-live-wl", 320, 240);
+    spec.scale_factor = 1.0;
+    let id = surface.open(&spec).unwrap();
+
+    let frame1 = PixelBuffer {
+        width: 320,
+        height: 240,
+        rgba: vec![0x44; 320 * 240 * 4],
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame1),
+                    damage: Vec::new(),
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+
+    let frame2 = PixelBuffer {
+        width: 320,
+        height: 240,
+        rgba: vec![0x88; 320 * 240 * 4],
+    };
+    let dmg = Rect {
+        x: 16.0,
+        y: 16.0,
+        width: 64.0,
+        height: 48.0,
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame2),
+                    damage: vec![dmg],
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedPartial { rects: 1 }
+    );
+    assert_eq!(surface.wire_frames_committed(), 2);
+
+    surface.resize_window(id, 400, 300, 1).unwrap();
+    let frame3 = PixelBuffer {
+        width: 400,
+        height: 300,
+        rgba: vec![0xCC; 400 * 300 * 4],
+    };
+    assert_eq!(
+        surface
+            .present_frame(
+                id,
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(frame3),
+                    damage: Vec::new(),
+                },
+            )
+            .unwrap(),
+        PresentOutcome::PresentedFull
+    );
+    assert_eq!(surface.wire_frames_committed(), 3);
+
+    surface.set_title(id, "forma-live-wl-renamed").unwrap();
+    let _ = surface.poll();
+    let _ = surface.take_native_events();
+    surface.close(id).unwrap();
+    assert!(!surface.is_open(id));
+}
