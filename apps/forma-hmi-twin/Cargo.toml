@@ -13,15 +13,12 @@ description = "Forma-HMI-Twin: dual-target industrial HMI & companion console fl
 default = ["console"]
 device = ["dep:forma-render-embedded"]
 console = ["forma-runtime/embedded-latin-font", "forma-runtime/embedded-cjk-font"]
-hil = []
 
 [dependencies]
 forma-ax = { path = "../../crates/forma-ax" }
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
-forma-layout = { path = "../../crates/forma-layout" }
 forma-platform = { path = "../../crates/forma-platform" }
-forma-render = { path = "../../crates/forma-render" }
 forma-render-embedded = { path = "../../packages/forma-render-embedded", optional = true }
 forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
 forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }

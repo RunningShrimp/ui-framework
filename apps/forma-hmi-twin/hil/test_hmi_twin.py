@@ -71,14 +71,18 @@ class TestHmiTwinHil(unittest.TestCase):
         self.assertTrue(data["nan_rejected"])
         self.assertTrue(data["submit_oob_rejected"])
 
-    def test_hitl_blocks_missing_agent_and_replay_then_rolls_back(self) -> None:
+    def test_hitl_blocks_missing_agent_toctou_expiry_and_replay_then_rolls_back(self) -> None:
         data = self.results["hitl_lifecycle"]
         self.assertTrue(data["missing_rejected"])
+        self.assertTrue(data["toctou_rejected"])
         self.assertTrue(data["agent_rejected"])
         self.assertTrue(data["applied"])
         self.assertEqual(data["audit_hash_len"], 64)
         self.assertTrue(data["replay_rejected"])
         self.assertAlmostEqual(data["rolled_back_kp"], data["initial_kp"], places=4)
+
+        expiry = self.results["hitl_expiry"]
+        self.assertTrue(expiry["expired_rejected"])
 
     def test_fhmc_route_whitelist_and_offline_autonomous_queue(self) -> None:
         fhmc = self.results["fhmc_whitelist"]

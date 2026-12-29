@@ -2,7 +2,7 @@
 
 use forma_kernel::{ColorRole, Role};
 use forma_rust_dsl::prelude::{Card, Direction, Element, Text, View};
-use forma_rust_dsl::{Align, Justify};
+use forma_rust_dsl::{Align, EdgeInsets, Justify};
 
 use crate::domain::{TelemetrySample, TelemetryWindow};
 use crate::recipes::charts::{Gauge, LevelMeter, RealtimeSparkline};
@@ -26,6 +26,7 @@ pub fn build_gauges_page(window: &TelemetryWindow, temp_limit_c: f32) -> View {
     } else {
         ColorRole::Success
     };
+    let card_insets = EdgeInsets::symmetric(12.0, 10.0);
 
     let gauges_row = Element::new(Role::Generic, "Primary Gauges")
         .direction(Direction::Row)
@@ -34,7 +35,7 @@ pub fn build_gauges_page(window: &TelemetryWindow, temp_limit_c: f32) -> View {
         .with_gap(12.0)
         .push(
             Card::new(format!("Zone-A Temp {:.1}C", latest.temp_c))
-                .flex_grow_wrap()
+                .padding_insets(card_insets)
                 .push(
                     Gauge::new("Zone-A Temp", latest.temp_c, 0.0, 120.0)
                         .unit("C")
@@ -44,7 +45,7 @@ pub fn build_gauges_page(window: &TelemetryWindow, temp_limit_c: f32) -> View {
         )
         .push(
             Card::new(format!("Motor-1 RPM {:.0}", latest.motor_rpm))
-                .flex_grow_wrap()
+                .padding_insets(card_insets)
                 .push(
                     Gauge::new("Motor-1 RPM", latest.motor_rpm, 0.0, 3000.0)
                         .unit(" rpm")
@@ -57,7 +58,7 @@ pub fn build_gauges_page(window: &TelemetryWindow, temp_limit_c: f32) -> View {
         )
         .push(
             Card::new(format!("Load {:.0}%", latest.load_pct))
-                .flex_grow_wrap()
+                .padding_insets(card_insets)
                 .push(Text::title(format!("{:.0}%", latest.load_pct)).color_role(ColorRole::Text))
                 .push(LevelMeter::new("Motor Load", load_norm).segments(12))
                 .push(Text::caption("Motor Load").color_role(ColorRole::TextMuted)),
@@ -78,24 +79,4 @@ pub fn build_gauges_page(window: &TelemetryWindow, temp_limit_c: f32) -> View {
             .push(gauges_row)
             .push(spark_card),
     )
-}
-
-trait CardGrowExt {
-    fn flex_grow_wrap(self) -> Self;
-}
-
-impl CardGrowExt for Card {
-    fn flex_grow_wrap(self) -> Self {
-        self.padding_xy_card()
-    }
-}
-
-trait CardPadExt {
-    fn padding_xy_card(self) -> Self;
-}
-
-impl CardPadExt for Card {
-    fn padding_xy_card(self) -> Self {
-        self.padding_insets(forma_rust_dsl::EdgeInsets::symmetric(12.0, 10.0))
-    }
 }

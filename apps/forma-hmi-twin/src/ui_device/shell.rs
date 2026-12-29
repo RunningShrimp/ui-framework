@@ -1,15 +1,19 @@
 //! Embedded `800x480` 3-page device shell with rotary focus ring `1->2->3` (`HT-FD3`, `HT-NFD1..3`).
 
+use std::sync::Arc;
+
 use forma_design::{
     ColorScheme, ContrastMode, Platform, Theme, embedded_hmi_pack, enforce_hit_target,
 };
 use forma_kernel::{
-    AxStates, ColorRole, FormaError, PointerPrecision, Rect, Role, SceneItem, Size,
+    AxStates, ColorRole, FormaError, PointerPrecision, ReactiveGraph, Rect, Role, SceneItem, Size,
 };
 use forma_render_embedded::{
     BitmapTextStyle, FramebufferSink, PixelFormat, StripConfig, StripRenderer, push_bitmap_text,
 };
-use forma_rust_dsl::prelude::{Badge, BadgeTone, Direction, Element, Text, View};
+use forma_rust_dsl::prelude::{
+    Badge, BadgeTone, Direction, Element, FrameEngine, Mounted, Text, View, mount, sync_mounted,
+};
 use forma_rust_dsl::{Align, Justify};
 
 use crate::domain::{CalibrationCoordinator, DeviceMode, TwinState};
@@ -242,6 +246,39 @@ pub fn build_device_view(
     )
 }
 
+/// Mounts the `800x480` device view, ticks once, and arms the kernel approval shield
+/// on every mounted `hitl:approve:*` button so synthetic `InputSource::Agent` clicks are blocked.
+///
+/// # Errors
+/// Returns [`FormaError`] if mounting, semantic sync, or the initial frame tick fails.
+pub fn mount_device_with_shield(
+    twin: &TwinState,
+    coordinator: &CalibrationCoordinator,
+    state: &DeviceShellState,
+) -> Result<(FrameEngine, Mounted, usize), FormaError> {
+    let view = build_device_view(twin, coordinator, state);
+    let mut engine = FrameEngine::new(forma_runtime::Size {
+        width: DEVICE_WIDTH_DP,
+        height: DEVICE_HEIGHT_DP,
+    });
+    engine.set_theme(Arc::new(device_theme()));
+    let mounted = mount(&mut engine, None, &view)?;
+    sync_mounted(&mut engine, &mounted)?;
+    let protected: Vec<_> = mounted
+        .actions
+        .iter()
+        .filter(|a| a.name.starts_with("hitl:approve:"))
+        .map(|a| a.node)
+        .collect();
+    let armed = protected.len();
+    if !protected.is_empty() {
+        engine.arm_approval_shield(protected);
+    }
+    let graph = ReactiveGraph::new();
+    let _ = engine.tick(&graph, mounted.root)?;
+    Ok((engine, mounted, armed))
+}
+
 /// Strip RAM budget metrics verifying `HT-NFD1` embedded renderer invariants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StripBudgetReport {
@@ -311,26 +348,49 @@ pub fn render_strip_budget_report(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::Arc;
-
     use forma_design::apca_lc;
-    use forma_kernel::ReactiveGraph;
-    use forma_rust_dsl::prelude::{FrameEngine, mount, sync_mounted};
+    use forma_kernel::{EventType, InputSource};
+    use forma_runtime::{EngineInput, Point};
 
-    use crate::domain::AlarmSeverity;
+    use crate::domain::{AlarmSeverity, CalibrationProposal};
 
     use super::*;
+
+    fn sample_proposal(id: &str) -> CalibrationProposal {
+        CalibrationProposal {
+            proposal_id: id.to_owned(),
+            target_zone: "Zone-A".to_owned(),
+            kp: 1.8,
+            ki: 0.4,
+            kd: 0.15,
+            temp_limit_c: 83.0,
+            rationale: "Reduce overshoot".to_owned(),
+            hitl_token_id: None,
+        }
+    }
 
     #[test]
     fn device_theme_meets_apca_body_contrast_and_rotary_cycles_1_2_3() {
         let theme = device_theme();
         let resolved = theme.resolved_tokens();
-        let lc = apca_lc(
+        let lc_bg = apca_lc(
             resolved.get(ColorRole::Text),
             resolved.get(ColorRole::Background),
         )
         .abs();
-        assert!(lc >= 75.0, "expected |Lc| >= 75, got {lc}");
+        let lc_surface = apca_lc(
+            resolved.get(ColorRole::Text),
+            resolved.get(ColorRole::Surface),
+        )
+        .abs();
+        assert!(
+            lc_bg >= 75.0,
+            "expected Text/Background |Lc| >= 75, got {lc_bg}"
+        );
+        assert!(
+            lc_surface >= 75.0,
+            "expected Text/Surface |Lc| >= 75, got {lc_surface}"
+        );
 
         let mut state = DeviceShellState::default();
         assert_eq!(state.page, DevicePage::Overview);
@@ -345,50 +405,89 @@ mod tests {
     }
 
     #[test]
-    fn device_view_mounts_800x480_with_48dp_targets_and_nonblocking_offline_badge() {
+    fn device_all_three_pages_enforce_48dp_targets_and_shield_blocks_agent_click() {
         let mut twin = TwinState::seeded("edge-01", "Zone-A");
-        let _ = twin
-            .alarms
-            .raise(AlarmSeverity::Critical, "ALM-OVERTEMP", "Temp 88.5C", 100);
-        let coord = CalibrationCoordinator::default();
-        let state = DeviceShellState {
-            page: DevicePage::Alarms,
-            offline: true,
-            last_rejection: None,
-        };
+        let mut coord = CalibrationCoordinator::default();
+        let _ = coord.submit_proposal(sample_proposal("dev-1")).unwrap();
 
-        let view = build_device_view(&twin, &coord, &state);
-        let mut engine = FrameEngine::new(forma_runtime::Size {
-            width: DEVICE_WIDTH_DP,
-            height: DEVICE_HEIGHT_DP,
-        });
-        engine.set_theme(Arc::new(device_theme()));
-        let mounted = mount(&mut engine, None, &view).unwrap();
-        sync_mounted(&mut engine, &mounted).unwrap();
-        let graph = ReactiveGraph::new();
-        let _ = engine.tick(&graph, mounted.root).unwrap();
-
-        let entries: Vec<_> = engine.ax().entries().collect();
-        assert!(
-            entries
-                .iter()
-                .any(|(_, e)| e.name.contains("Local Autonomous"))
-        );
-        assert!(entries.iter().any(|(_, e)| e.name.contains("[X] CRITICAL")));
-
-        // Verify all nav tabs and alarm buttons satisfy gloved >= 48dp hit target.
-        for (node, entry) in entries {
-            if matches!(entry.role, Role::Tab | Role::Button) {
-                let rect = engine.world_rect(node).unwrap();
+        for page in DevicePage::ORDER {
+            let state = DeviceShellState {
+                page,
+                offline: true,
+                last_rejection: None,
+            };
+            let (engine, mounted, armed) = mount_device_with_shield(&twin, &coord, &state).unwrap();
+            let entries: Vec<_> = engine.ax().entries().collect();
+            assert!(
+                entries
+                    .iter()
+                    .any(|(_, e)| e.name.contains("Local Autonomous"))
+            );
+            for (node, entry) in entries {
+                if matches!(entry.role, Role::Tab | Role::Button) {
+                    let rect = engine.world_rect(node).unwrap();
+                    assert!(
+                        rect.height >= MIN_TOUCH_TARGET_DP && rect.width >= MIN_TOUCH_TARGET_DP,
+                        "page {page:?} control {:?} too small: {}x{}",
+                        entry.name,
+                        rect.width,
+                        rect.height
+                    );
+                }
+            }
+            if page == DevicePage::Calibration {
+                assert_eq!(armed, 1);
+                let approve = mounted
+                    .actions
+                    .iter()
+                    .find(|a| a.name.starts_with("hitl:approve:"))
+                    .unwrap();
+                let rect = engine.world_rect(approve.node).unwrap();
+                let mut shielded_engine = engine;
+                let graph = ReactiveGraph::new();
+                let agent_click = shielded_engine.tick_with_inputs(
+                    &graph,
+                    mounted.root,
+                    &[EngineInput {
+                        event_type: EventType::Click,
+                        source: InputSource::Agent,
+                        at: Point {
+                            x: rect.x + rect.width * 0.5,
+                            y: rect.y + rect.height * 0.5,
+                        },
+                        delta: 0.0,
+                        key: None,
+                        shift: false,
+                    }],
+                );
                 assert!(
-                    rect.height >= MIN_TOUCH_TARGET_DP && rect.width >= MIN_TOUCH_TARGET_DP,
-                    "button/tab {:?} too small: {}x{}",
-                    entry.name,
-                    rect.width,
-                    rect.height
+                    agent_click.is_err(),
+                    "device HITL shield must reject InputSource::Agent synthetic click"
                 );
             }
         }
+
+        // Under Critical interlock, device MUST omit Approve action and mark button DISABLED.
+        let _ = twin
+            .alarms
+            .raise(AlarmSeverity::Critical, "ALM-OVERTEMP", "Temp 88.5C", 100);
+        let locked_state = DeviceShellState {
+            page: DevicePage::Calibration,
+            offline: true,
+            last_rejection: Some("interlock_locked".to_owned()),
+        };
+        let (locked_engine, locked_mounted, locked_armed) =
+            mount_device_with_shield(&twin, &coord, &locked_state).unwrap();
+        assert_eq!(locked_armed, 0);
+        assert!(
+            !locked_mounted
+                .actions
+                .iter()
+                .any(|a| a.name.starts_with("hitl:approve:"))
+        );
+        assert!(locked_engine.ax().entries().any(|(_, e)| {
+            e.name.contains("Approve calibration dev-1") && e.states.intersects(AxStates::DISABLED)
+        }));
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub mod twin_state;
 pub use alarm::{AlarmBook, AlarmRecord, AlarmSeverity, DeviceMode};
 pub use calibration::{
     CALIBRATION_TOOL_NAME, CalibrationCommitResult, CalibrationCoordinator, CalibrationProposal,
-    CalibrationSnapshot, PidParams,
+    CalibrationSnapshot, DEFAULT_HITL_TTL_MS, MAX_CALIBRATION_SNAPSHOTS, PidParams,
 };
 pub use safety_limits::{BoundsViolation, SafetyBounds};
 pub use telemetry::{TelemetrySample, TelemetryWindow};

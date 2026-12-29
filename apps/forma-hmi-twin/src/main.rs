@@ -1,4 +1,9 @@
 //! Dual-target entry point for `Forma-HMI-Twin` (`--features device` / `--features console`).
+//!
+//! Runs headless `FrameEngine` mounts, `forma-render-embedded::StripRenderer` budget checks,
+//! and `--hil-scenario` regression assertions today. On-board Raspberry Pi DRM/KMS/`evdev`/
+//! `HMI_CJK_16` rendering, `< 100 ms` cold boot measurement, and HarmonyOS `onContinue`
+//! runtime delivery remain `pending-hardware` (see `README.md`).
 
 use std::process::ExitCode;
 
@@ -29,41 +34,22 @@ fn main() -> ExitCode {
 #[cfg(feature = "device")]
 fn run_target(twin: &TwinState, coordinator: &CalibrationCoordinator) -> ExitCode {
     use forma_hmi_twin::ui_device::{
-        DEVICE_HEIGHT_DP, DEVICE_WIDTH_DP, DeviceShellState, build_device_view, device_theme,
+        DEVICE_HEIGHT_DP, DEVICE_WIDTH_DP, DeviceShellState, mount_device_with_shield,
         render_strip_budget_report,
     };
-    use forma_kernel::ReactiveGraph;
-    use forma_runtime::Size;
-    use forma_rust_dsl::prelude::{FrameEngine, mount, sync_mounted};
-    use std::sync::Arc;
 
     let state = DeviceShellState::default();
-    let view = build_device_view(twin, coordinator, &state);
-    let mut engine = FrameEngine::new(Size {
-        width: DEVICE_WIDTH_DP,
-        height: DEVICE_HEIGHT_DP,
-    });
-    engine.set_theme(Arc::new(device_theme()));
-    let Ok(mounted) = mount(&mut engine, None, &view) else {
+    let Ok((_, _, armed)) = mount_device_with_shield(twin, coordinator, &state) else {
         eprintln!("device mount failed");
         return ExitCode::FAILURE;
     };
-    if sync_mounted(&mut engine, &mounted).is_err() {
-        eprintln!("device semantic sync failed");
-        return ExitCode::FAILURE;
-    }
-    let graph = ReactiveGraph::new();
-    if engine.tick(&graph, mounted.root).is_err() {
-        eprintln!("device initial tick failed");
-        return ExitCode::FAILURE;
-    }
     let temp = twin.telemetry.latest().map_or(0.0, |s| s.temp_c);
     let Ok(strip) = render_strip_budget_report(temp, twin.mode()) else {
         eprintln!("device strip renderer failed");
         return ExitCode::FAILURE;
     };
     println!(
-        "Forma-HMI-Twin [device] mounted {DEVICE_WIDTH_DP:.0}x{DEVICE_HEIGHT_DP:.0}, mode={}, mono_strip={}B, rgb565_strip={}B",
+        "Forma-HMI-Twin [device] mounted {DEVICE_WIDTH_DP:.0}x{DEVICE_HEIGHT_DP:.0}, mode={}, armed_hitl_shields={armed}, mono_strip={}B, rgb565_strip={}B",
         twin.mode().label(),
         strip.mono_128x64_strip_bytes,
         strip.rgb565_320x240_strip_bytes

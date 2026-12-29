@@ -181,15 +181,28 @@ pub fn mount_console_with_shield(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_design::allows_default_submit;
-    use forma_kernel::ActionIntent;
+    use forma_design::{allows_default_submit, apca_lc};
+    use forma_kernel::{ActionIntent, AxStates, EventType, InputSource};
+    use forma_runtime::{EngineInput, Point};
 
     use crate::domain::CalibrationProposal;
 
     use super::*;
 
     #[test]
-    fn console_four_zone_mounts_with_armed_hitl_shield_and_rollback_history() {
+    fn console_four_zone_mounts_shields_agent_clicks_and_disables_approve_on_fault() {
+        let theme = console_theme();
+        let resolved = theme.resolved_tokens();
+        let lc_surface = apca_lc(
+            resolved.get(ColorRole::Text),
+            resolved.get(ColorRole::Surface),
+        )
+        .abs();
+        assert!(
+            lc_surface >= 75.0,
+            "expected console Text/Surface |Lc| >= 75, got {lc_surface}"
+        );
+
         let mut twin = TwinState::seeded("edge-01", "Zone-A");
         let mut coord = CalibrationCoordinator::default();
 
@@ -207,16 +220,11 @@ mod tests {
         let _ = coord.submit_proposal(prop).unwrap();
 
         let state = ConsoleShellState::default();
-        let (engine, mounted, armed) = mount_console_with_shield(&twin, &coord, &state).unwrap();
+        let (mut engine, mounted, armed) =
+            mount_console_with_shield(&twin, &coord, &state).unwrap();
         assert_eq!(
             armed, 1,
             "HITL Approve button MUST have kernel shield armed"
-        );
-        assert!(
-            mounted
-                .actions
-                .iter()
-                .any(|a| a.name.starts_with("hitl:approve:"))
         );
         let names: Vec<_> = engine.ax().entries().map(|(_, e)| e.name).collect();
         assert!(names.iter().any(|n| n.contains("Pipeline Topology")));
@@ -224,7 +232,8 @@ mod tests {
         assert!(names.iter().any(|n| n.contains("Load Waveform")));
         assert!(names.iter().any(|n| n.contains("HITL Approval")));
 
-        // Verify Approve action node is registered and destructive intent forbids default_submit.
+        // Verify Approve action node is registered, destructive forbids default_submit,
+        // and kernel shield blocks InputSource::Agent synthetic click.
         let approve_ref = mounted
             .actions
             .iter()
@@ -232,8 +241,29 @@ mod tests {
             .unwrap();
         assert!(engine.ax().entries().any(|(n, _)| n == approve_ref.node));
         assert!(!allows_default_submit(ActionIntent::Destructive));
+        let rect = engine.world_rect(approve_ref.node).unwrap();
+        let graph = ReactiveGraph::new();
+        let agent_click = engine.tick_with_inputs(
+            &graph,
+            mounted.root,
+            &[EngineInput {
+                event_type: EventType::Click,
+                source: InputSource::Agent,
+                at: Point {
+                    x: rect.x + rect.width * 0.5,
+                    y: rect.y + rect.height * 0.5,
+                },
+                delta: 0.0,
+                key: None,
+                shift: false,
+            }],
+        );
+        assert!(
+            agent_click.is_err(),
+            "console HITL shield must reject InputSource::Agent synthetic click"
+        );
 
-        // Verify alarm banner appears after over-temp fault injection.
+        // Inject over-temp fault, remount, and confirm alarm banner renders & Approve is disabled.
         let _ = twin.ingest_sample(crate::domain::TelemetrySample {
             ts_ms: 10_000,
             temp_c: 89.2,
@@ -241,7 +271,24 @@ mod tests {
             current_a: 7.4,
             load_pct: 88.0,
         });
-        let (fault_view, _) = build_console_view(&twin, &coord, &state);
-        assert!(matches!(fault_view, View::Element(_)));
+        let (fault_engine, fault_mounted, fault_armed) =
+            mount_console_with_shield(&twin, &coord, &state).unwrap();
+        assert_eq!(fault_armed, 0);
+        assert!(
+            !fault_mounted
+                .actions
+                .iter()
+                .any(|a| a.name.starts_with("hitl:approve:"))
+        );
+        let fault_entries: Vec<_> = fault_engine.ax().entries().collect();
+        assert!(
+            fault_entries
+                .iter()
+                .any(|(_, e)| e.role == Role::Alert && e.name.contains("ALM-OVERTEMP")),
+            "expected mounted AlarmBanner for ALM-OVERTEMP"
+        );
+        assert!(fault_entries.iter().any(|(_, e)| {
+            e.name.contains("disabled: INTERLOCK_LOCKED") && e.states.intersects(AxStates::DISABLED)
+        }));
     }
 }

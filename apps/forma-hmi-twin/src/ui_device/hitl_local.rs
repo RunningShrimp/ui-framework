@@ -1,14 +1,14 @@
 //! Device Page 3: local HITL calibration approval without `default_submit` (`EI-07`, `HT-FD5`).
 
 use forma_design::{allows_default_submit, enforce_hit_target};
-use forma_kernel::{ActionIntent, ColorRole, PointerPrecision, Role, Size};
+use forma_kernel::{ActionIntent, AxStates, ColorRole, PointerPrecision, Role, Size};
 use forma_rust_dsl::prelude::{Badge, BadgeTone, Card, Direction, Element, Text, View};
 use forma_rust_dsl::{Align, Justify};
 
 use crate::domain::{CalibrationCoordinator, DeviceMode};
 
-/// Builds the local HITL calibration approval page enforcing gloved `>= 48dp` targets
-/// and zero `default_submit` on approval buttons (`ActionIntent::Destructive`).
+/// Builds the local HITL calibration approval page enforcing gloved `>= 48dp` targets,
+/// disabled non-actionable approval when blocked, and zero `default_submit` (`ActionIntent::Destructive`).
 #[must_use]
 pub fn build_local_hitl_page(
     coordinator: &CalibrationCoordinator,
@@ -76,7 +76,7 @@ pub fn build_local_hitl_page(
         // `EI-07`: Destructive calibration approvals MUST NEVER allow default Enter/Space submit.
         debug_assert!(!allows_default_submit(ActionIntent::Destructive));
 
-        let approve_btn = Element::new(
+        let mut approve_btn = Element::new(
             Role::Button,
             format!("Approve calibration {}", proposal.proposal_id),
         )
@@ -92,7 +92,6 @@ pub fn build_local_hitl_page(
             ColorRole::Danger
         })
         .intent(ActionIntent::Destructive)
-        .action(format!("hitl:approve:{}", req_id.0))
         .push(
             Text::new(if blocked {
                 "APPROVE (BLOCKED)"
@@ -105,6 +104,11 @@ pub fn build_local_hitl_page(
                 ColorRole::OnAccent
             }),
         );
+        if blocked {
+            approve_btn = approve_btn.states(AxStates::DISABLED);
+        } else {
+            approve_btn = approve_btn.action(format!("hitl:approve:{}", req_id.0));
+        }
 
         let reject_btn = Element::new(
             Role::Button,

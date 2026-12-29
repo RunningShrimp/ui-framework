@@ -3,8 +3,8 @@
 //! Enforced order:
 //! 1. [`DeviceMode`] interlock check (`InterlockLocked` / `EmergencyStop` rejected).
 //! 2. [`SafetyBounds`] check (including `is_finite()`, prohibiting `NaN`/`Inf`).
-//! 3. Single-use [`HitlLedger::redeem`] verification.
-//! 4. [`TransactionLog`] pre-change rollback checkpoint.
+//! 3. Proposal-bound, TTL-enforced, single-use [`HitlLedger::redeem`] verification.
+//! 4. [`TransactionLog`] pre-change rollback checkpoint (capped at [`MAX_CALIBRATION_SNAPSHOTS`]).
 //! 5. FIPS 180-4 SHA-256 hash-chained [`AuditJournal`] record (in-memory chain and optional disk sink).
 
 use std::collections::BTreeMap;
@@ -23,6 +23,12 @@ use super::safety_limits::SafetyBounds;
 
 /// Canonical MCP tool name bound to every PID calibration HITL approval proof.
 pub const CALIBRATION_TOOL_NAME: &str = "propose_pid_calibration";
+
+/// Default HITL approval token time-to-live (5 minutes, in milliseconds).
+pub const DEFAULT_HITL_TTL_MS: u64 = 300_000;
+
+/// Upper bound on retained pre-change rollback snapshots (oldest evicted first).
+pub const MAX_CALIBRATION_SNAPSHOTS: usize = 256;
 
 /// Active PID and thermal threshold controller parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,6 +103,14 @@ pub struct CalibrationSnapshot {
     pub audit_hash_hex: String,
 }
 
+/// Immutable binding recorded when a human confirms a specific proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IssuedApproval {
+    proposal_id: String,
+    proposal_digest: u64,
+    issued_at_ms: u64,
+}
+
 /// Explicit outcome of attempting to commit a [`CalibrationProposal`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum CalibrationCommitResult {
@@ -123,8 +137,15 @@ pub enum CalibrationCommitResult {
         /// Active safety mode blocking writes.
         mode: DeviceMode,
     },
-    /// Rejected at gate 3 because the single-use HITL approval proof was missing, wrong, or replayed.
+    /// Rejected at gate 3 because the single-use HITL proof was missing, mismatched (TOCTOU), or replayed.
     RejectedMissingOrReplayedHitl,
+    /// Rejected at gate 3 because the issued HITL proof exceeded its TTL or predated `now_ms`.
+    RejectedExpiredHitl,
+    /// Rejected at gate 4 or 5 because transaction checkpointing or audit journal sealing failed.
+    RejectedPersistenceOrTx {
+        /// Failure cause description.
+        reason: String,
+    },
 }
 
 /// Stateful coordinator owning active parameters, `HitlLedger`, `TransactionLog`,
@@ -134,12 +155,14 @@ pub struct CalibrationCoordinator {
     bounds: SafetyBounds,
     active: PidParams,
     hitl: HitlLedger,
+    hitl_ttl_ms: u64,
     tx_log: TransactionLog,
     audit_log: AuditLog,
     journal: Option<AuditJournal>,
     tail_hash: String,
     snapshots: BTreeMap<CheckpointId, CalibrationSnapshot>,
     pending_proposals: BTreeMap<ApprovalRequestId, CalibrationProposal>,
+    issued_proofs: BTreeMap<u64, IssuedApproval>,
 }
 
 impl Default for CalibrationCoordinator {
@@ -156,13 +179,28 @@ impl CalibrationCoordinator {
             bounds,
             active: initial,
             hitl: HitlLedger::new(),
+            hitl_ttl_ms: DEFAULT_HITL_TTL_MS,
             tx_log: TransactionLog::new(),
             audit_log: AuditLog::new(),
             journal: None,
             tail_hash: GENESIS_HASH.to_owned(),
             snapshots: BTreeMap::new(),
             pending_proposals: BTreeMap::new(),
+            issued_proofs: BTreeMap::new(),
         }
+    }
+
+    /// Overrides the HITL approval token TTL in milliseconds.
+    #[must_use]
+    pub const fn with_hitl_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.hitl_ttl_ms = ttl_ms;
+        self
+    }
+
+    /// Active HITL approval token TTL in milliseconds.
+    #[must_use]
+    pub const fn hitl_ttl_ms(&self) -> u64 {
+        self.hitl_ttl_ms
     }
 
     /// Attaches a persistent disk-backed [`AuditJournal`] under `dir`.
@@ -230,8 +268,8 @@ impl CalibrationCoordinator {
     /// Validates bounds before enqueuing a proposal for human HITL confirmation.
     ///
     /// # Errors
-    /// Returns [`CalibrationCommitResult::RejectedSafetyBounds`] when out-of-range/non-finite,
-    /// or [`FormaError`] if the HITL queue is full.
+    /// Returns [`FormaError::InvalidOperation`] when parameters are out-of-range or non-finite,
+    /// or [`FormaError::ApprovalQueueFull`] if the HITL pending queue is saturated.
     pub fn submit_proposal(
         &mut self,
         proposal: CalibrationProposal,
@@ -249,7 +287,8 @@ impl CalibrationCoordinator {
         Ok(id)
     }
 
-    /// Confirms a pending proposal strictly from [`InputSource::Human`].
+    /// Confirms a pending proposal strictly from [`InputSource::Human`], binding the
+    /// issued proof serial to that exact proposal's ID, digest, and issuance timestamp.
     ///
     /// # Errors
     /// Returns [`FormaError::HitlApprovalRequired`] if `source != InputSource::Human` or unknown.
@@ -257,15 +296,28 @@ impl CalibrationCoordinator {
         &mut self,
         request_id: ApprovalRequestId,
         source: InputSource,
+        now_ms: u64,
     ) -> Result<HitlApprovalProof, FormaError> {
         let proof = self.hitl.confirm(request_id, source)?;
-        if let Some(proposal) = self.pending_proposals.get_mut(&request_id) {
-            proposal.hitl_token_id = Some(format!("hitl-{}", proof.serial()));
-        }
+        let Some(proposal) = self.pending_proposals.remove(&request_id) else {
+            let _ = self.hitl.redeem(&proof);
+            return Err(FormaError::HitlApprovalRequired {
+                tool: CALIBRATION_TOOL_NAME.to_owned(),
+            });
+        };
+        let digest = proposal_digest(&proposal);
+        self.issued_proofs.insert(
+            proof.serial(),
+            IssuedApproval {
+                proposal_id: proposal.proposal_id,
+                proposal_digest: digest,
+                issued_at_ms: now_ms,
+            },
+        );
         Ok(proof)
     }
 
-    /// Cancels and removes a pending proposal.
+    /// Cancels and removes a pending proposal by `request_id`.
     ///
     /// # Errors
     /// Returns [`FormaError::HitlApprovalRequired`] if `request_id` is unknown.
@@ -278,9 +330,10 @@ impl CalibrationCoordinator {
     /// Executes the non-bypassable 5-step calibration commit pipeline:
     /// 1. [`DeviceMode`] interlock check.
     /// 2. [`SafetyBounds`] finiteness & hard-clamp check.
-    /// 3. Single-use [`HitlLedger::redeem`].
+    /// 3. Proposal-bound, TTL-enforced, single-use [`HitlLedger::redeem`].
     /// 4. [`TransactionLog`] rollback checkpoint creation.
     /// 5. FIPS 180-4 SHA-256 [`AuditJournal`] sealing.
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_calibration(
         &mut self,
         proposal: &CalibrationProposal,
@@ -289,6 +342,7 @@ impl CalibrationCoordinator {
         actor: &str,
         session: &str,
         tick_ns: u64,
+        now_ms: u64,
     ) -> CalibrationCommitResult {
         let digest = proposal_digest(proposal);
 
@@ -330,7 +384,7 @@ impl CalibrationCoordinator {
             };
         }
 
-        // Step 3: Single-use HITL proof bound to `CALIBRATION_TOOL_NAME`.
+        // Step 3: Proposal-bound, TTL-checked, single-use HITL proof.
         let Some(proof) = proof else {
             let _ = self.seal_audit(
                 actor,
@@ -344,7 +398,67 @@ impl CalibrationCoordinator {
             );
             return CalibrationCommitResult::RejectedMissingOrReplayedHitl;
         };
-        if proof.tool() != CALIBRATION_TOOL_NAME || self.hitl.redeem(proof).is_err() {
+        if proof.tool() != CALIBRATION_TOOL_NAME {
+            let _ = self.issued_proofs.remove(&proof.serial());
+            let _ = self.hitl.redeem(proof);
+            let _ = self.seal_audit(
+                actor,
+                session,
+                tick_ns,
+                CALIBRATION_TOOL_NAME,
+                RiskTier::Destructive,
+                AuditVerdict::Blocked,
+                None,
+                digest,
+            );
+            return CalibrationCommitResult::RejectedMissingOrReplayedHitl;
+        }
+        let Some(issued) = self.issued_proofs.remove(&proof.serial()) else {
+            let _ = self.hitl.redeem(proof);
+            let _ = self.seal_audit(
+                actor,
+                session,
+                tick_ns,
+                CALIBRATION_TOOL_NAME,
+                RiskTier::Destructive,
+                AuditVerdict::Blocked,
+                None,
+                digest,
+            );
+            return CalibrationCommitResult::RejectedMissingOrReplayedHitl;
+        };
+        // Burn proof in ledger on any mismatch/expiry so it can never be replayed.
+        if issued.proposal_id != proposal.proposal_id || issued.proposal_digest != digest {
+            let _ = self.hitl.redeem(proof);
+            let _ = self.seal_audit(
+                actor,
+                session,
+                tick_ns,
+                CALIBRATION_TOOL_NAME,
+                RiskTier::Destructive,
+                AuditVerdict::Blocked,
+                None,
+                digest,
+            );
+            return CalibrationCommitResult::RejectedMissingOrReplayedHitl;
+        }
+        if now_ms < issued.issued_at_ms
+            || now_ms.saturating_sub(issued.issued_at_ms) > self.hitl_ttl_ms
+        {
+            let _ = self.hitl.redeem(proof);
+            let _ = self.seal_audit(
+                actor,
+                session,
+                tick_ns,
+                CALIBRATION_TOOL_NAME,
+                RiskTier::Destructive,
+                AuditVerdict::Blocked,
+                None,
+                digest,
+            );
+            return CalibrationCommitResult::RejectedExpiredHitl;
+        }
+        if self.hitl.redeem(proof).is_err() {
             let _ = self.seal_audit(
                 actor,
                 session,
@@ -359,27 +473,37 @@ impl CalibrationCoordinator {
         }
 
         // Step 4: TransactionLog pre-change rollback checkpoint.
-        let Ok(handle) =
-            self.tx_log
+        let handle =
+            match self
+                .tx_log
                 .begin_reversible("forma-hmi-twin", CALIBRATION_TOOL_NAME, tick_ns)
-        else {
-            let _ = self.seal_audit(
-                actor,
-                session,
-                tick_ns,
-                CALIBRATION_TOOL_NAME,
-                RiskTier::Destructive,
-                AuditVerdict::Blocked,
-                None,
-                digest,
-            );
-            return CalibrationCommitResult::RejectedInterlock { mode };
-        };
+            {
+                Ok(h) => h,
+                Err(err) => {
+                    let _ = self.seal_audit(
+                        actor,
+                        session,
+                        tick_ns,
+                        CALIBRATION_TOOL_NAME,
+                        RiskTier::Destructive,
+                        AuditVerdict::Blocked,
+                        None,
+                        digest,
+                    );
+                    return CalibrationCommitResult::RejectedPersistenceOrTx {
+                        reason: format!("tx begin failed: {err}"),
+                    };
+                }
+            };
         let Some(checkpoint) = self.tx_log.checkpoint_of(&handle) else {
-            return CalibrationCommitResult::RejectedInterlock { mode };
+            let _ = self.tx_log.rollback(handle);
+            return CalibrationCommitResult::RejectedPersistenceOrTx {
+                reason: "tx checkpoint missing".to_owned(),
+            };
         };
 
-        // Step 5: Seal FIPS 180-4 SHA-256 audit hash before committing active params.
+        // Step 5: Seal FIPS 180-4 SHA-256 audit hash before committing active params;
+        // roll back the open transaction cleanly if persistence fails.
         let audit_hash_hex = match self.seal_audit(
             actor,
             session,
@@ -391,20 +515,24 @@ impl CalibrationCoordinator {
             digest,
         ) {
             Ok(hash) => hash,
-            Err(_) => {
+            Err(err) => {
                 let _ = self.tx_log.rollback(handle);
-                return CalibrationCommitResult::RejectedInterlock { mode };
+                return CalibrationCommitResult::RejectedPersistenceOrTx {
+                    reason: format!("audit journal write failed: {err}"),
+                };
             }
         };
 
-        if self.tx_log.commit(handle).is_err() {
-            return CalibrationCommitResult::RejectedInterlock { mode };
+        if let Err(err) = self.tx_log.commit(handle) {
+            return CalibrationCommitResult::RejectedPersistenceOrTx {
+                reason: format!("tx commit failed: {err}"),
+            };
         }
 
         let previous = self.active;
         let applied = proposal.params();
         self.active = applied;
-        self.snapshots.insert(
+        self.record_snapshot(
             checkpoint,
             CalibrationSnapshot {
                 tx_id: checkpoint.0,
@@ -414,8 +542,6 @@ impl CalibrationCoordinator {
                 audit_hash_hex: audit_hash_hex.clone(),
             },
         );
-        self.pending_proposals
-            .retain(|_, p| p.proposal_id != proposal.proposal_id);
 
         CalibrationCommitResult::Applied {
             tx_id: checkpoint.0,
@@ -423,11 +549,21 @@ impl CalibrationCoordinator {
         }
     }
 
+    fn record_snapshot(&mut self, checkpoint: CheckpointId, snapshot: CalibrationSnapshot) {
+        while self.snapshots.len() >= MAX_CALIBRATION_SNAPSHOTS {
+            let Some(oldest) = self.snapshots.keys().next().copied() else {
+                break;
+            };
+            let _ = self.snapshots.remove(&oldest);
+        }
+        self.snapshots.insert(checkpoint, snapshot);
+    }
+
     /// Restores the parameters recorded prior to `tx_id` and seals a rollback audit record.
     ///
     /// # Errors
-    /// Returns [`FormaError::InvalidOperation`] if interlocked, or [`FormaError::TransactionStale`]
-    /// if `tx_id` does not match an available rollback snapshot.
+    /// Returns [`FormaError::InvalidOperation`] if interlocked or journal write fails, or
+    /// [`FormaError::TransactionStale`] if `tx_id` does not match an available rollback snapshot.
     pub fn rollback_to(
         &mut self,
         tx_id: u64,
@@ -449,7 +585,6 @@ impl CalibrationCoordinator {
             self.tx_log
                 .begin_reversible("forma-hmi-twin", "rollback_calibration", tick_ns)?;
         let rollback_cp = self.tx_log.rollback(handle)?;
-        self.active = snapshot.previous;
         let digest = params_fnv1a(&snapshot.previous);
         let _ = self
             .seal_audit(
@@ -465,6 +600,7 @@ impl CalibrationCoordinator {
             .map_err(|err| FormaError::InvalidOperation {
                 reason: format!("audit journal write failed during rollback: {err}"),
             })?;
+        self.active = snapshot.previous;
         Ok(self.active)
     }
 
@@ -580,7 +716,7 @@ mod tests {
         // 1. Interlock blocks writes even with valid bounds.
         let p_ok = sample_proposal("prop-1", 1.8);
         assert_eq!(
-            coord.commit_calibration(&p_ok, None, DeviceMode::EmergencyStop, "op", "s1", 10),
+            coord.commit_calibration(&p_ok, None, DeviceMode::EmergencyStop, "op", "s1", 10, 100),
             CalibrationCommitResult::RejectedInterlock {
                 mode: DeviceMode::EmergencyStop
             }
@@ -589,41 +725,62 @@ mod tests {
         // 2. Bounds check blocks out-of-range & NaN.
         let p_oob = sample_proposal("prop-oob", 9.9);
         assert!(matches!(
-            coord.commit_calibration(&p_oob, None, DeviceMode::Normal, "op", "s1", 20),
+            coord.commit_calibration(&p_oob, None, DeviceMode::Normal, "op", "s1", 20, 100),
             CalibrationCommitResult::RejectedSafetyBounds { ref field, .. } if field == "kp"
         ));
         let p_nan = sample_proposal("prop-nan", f32::NAN);
         assert!(matches!(
-            coord.commit_calibration(&p_nan, None, DeviceMode::Normal, "op", "s1", 21),
+            coord.commit_calibration(&p_nan, None, DeviceMode::Normal, "op", "s1", 21, 100),
             CalibrationCommitResult::RejectedSafetyBounds { ref field, .. } if field == "kp"
         ));
 
         // 3. Missing HITL proof & Agent confirmation rejected.
         assert_eq!(
-            coord.commit_calibration(&p_ok, None, DeviceMode::Normal, "op", "s1", 30),
+            coord.commit_calibration(&p_ok, None, DeviceMode::Normal, "op", "s1", 30, 100),
             CalibrationCommitResult::RejectedMissingOrReplayedHitl
         );
         let req = coord.submit_proposal(p_ok.clone()).unwrap();
-        assert!(coord.confirm_proposal(req, InputSource::Agent).is_err());
+        assert!(
+            coord
+                .confirm_proposal(req, InputSource::Agent, 100)
+                .is_err()
+        );
 
-        // 4 + 5. Human confirmation issues single-use proof, commits, checkpoints, seals SHA-256.
-        let proof = coord.confirm_proposal(req, InputSource::Human).unwrap();
-        let (tx_id, hash) =
-            match coord.commit_calibration(&p_ok, Some(&proof), DeviceMode::Normal, "op", "s1", 40)
-            {
-                CalibrationCommitResult::Applied {
-                    tx_id,
-                    audit_hash_hex,
-                } => (tx_id, audit_hash_hex),
-                other => panic!("expected Applied, got {other:?}"),
-            };
+        // 4 + 5. Human confirmation issues proposal-bound single-use proof, commits, checkpoints, seals SHA-256.
+        let proof = coord
+            .confirm_proposal(req, InputSource::Human, 1_000)
+            .unwrap();
+        assert!(coord.pending_proposals().is_empty());
+        let (tx_id, hash) = match coord.commit_calibration(
+            &p_ok,
+            Some(&proof),
+            DeviceMode::Normal,
+            "op",
+            "s1",
+            40,
+            1_500,
+        ) {
+            CalibrationCommitResult::Applied {
+                tx_id,
+                audit_hash_hex,
+            } => (tx_id, audit_hash_hex),
+            other => panic!("expected Applied, got {other:?}"),
+        };
         assert_eq!(hash.len(), 64);
         assert_eq!(coord.active_params().kp, 1.8);
         assert_eq!(coord.tail_hash(), hash);
 
         // Replay of the same proof MUST be rejected.
         assert_eq!(
-            coord.commit_calibration(&p_ok, Some(&proof), DeviceMode::Normal, "op", "s1", 50),
+            coord.commit_calibration(
+                &p_ok,
+                Some(&proof),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                50,
+                1_600
+            ),
             CalibrationCommitResult::RejectedMissingOrReplayedHitl
         );
 
@@ -638,5 +795,123 @@ mod tests {
         assert_eq!(report.first_break, None);
         assert!(report.records >= 6);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof_for_proposal_a_cannot_commit_proposal_b_and_preserves_duplicate_pending_requests() {
+        let mut coord = CalibrationCoordinator::default();
+        let prop_a = sample_proposal("dup-id", 1.3);
+        let prop_b = sample_proposal("dup-id", 5.0);
+
+        let req_a = coord.submit_proposal(prop_a.clone()).unwrap();
+        let req_b = coord.submit_proposal(prop_b.clone()).unwrap();
+        let proof_a = coord
+            .confirm_proposal(req_a, InputSource::Human, 1_000)
+            .unwrap();
+
+        // Confirming req_a MUST remove only req_a, leaving req_b intact.
+        let remaining = coord.pending_proposals();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, req_b);
+
+        // TOCTOU: proof bound to A (kp=1.3) MUST NOT authorize B (kp=5.0).
+        assert_eq!(
+            coord.commit_calibration(
+                &prop_b,
+                Some(&proof_a),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                10,
+                1_100
+            ),
+            CalibrationCommitResult::RejectedMissingOrReplayedHitl
+        );
+        assert_eq!(coord.active_params(), PidParams::default());
+
+        // Mismatch burned proof_a, so replaying it for prop_a MUST also fail.
+        assert_eq!(
+            coord.commit_calibration(
+                &prop_a,
+                Some(&proof_a),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                11,
+                1_150
+            ),
+            CalibrationCommitResult::RejectedMissingOrReplayedHitl
+        );
+    }
+
+    #[test]
+    fn expired_or_backdated_hitl_proof_is_rejected_and_audited() {
+        let mut coord = CalibrationCoordinator::default().with_hitl_ttl_ms(5_000);
+        let prop = sample_proposal("exp-1", 1.6);
+        let req = coord.submit_proposal(prop.clone()).unwrap();
+        let proof = coord
+            .confirm_proposal(req, InputSource::Human, 10_000)
+            .unwrap();
+
+        let before = coord.audit_log().records().len();
+        assert_eq!(
+            coord.commit_calibration(
+                &prop,
+                Some(&proof),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                20,
+                15_001
+            ),
+            CalibrationCommitResult::RejectedExpiredHitl
+        );
+        assert_eq!(coord.audit_log().records().len(), before + 1);
+        assert_eq!(
+            coord.audit_log().records().last().unwrap().verdict,
+            AuditVerdict::Blocked
+        );
+
+        // Backdated clock must also be rejected.
+        let req2 = coord.submit_proposal(prop.clone()).unwrap();
+        let proof2 = coord
+            .confirm_proposal(req2, InputSource::Human, 20_000)
+            .unwrap();
+        assert_eq!(
+            coord.commit_calibration(
+                &prop,
+                Some(&proof2),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                21,
+                19_999
+            ),
+            CalibrationCommitResult::RejectedExpiredHitl
+        );
+    }
+
+    #[test]
+    fn snapshots_ring_caps_at_max_calibration_snapshots() {
+        let mut coord = CalibrationCoordinator::default();
+        for i in 0..=(MAX_CALIBRATION_SNAPSHOTS + 2) {
+            let prop = sample_proposal(&format!("cap-{i}"), 1.0 + (i as f32 * 0.005));
+            let req = coord.submit_proposal(prop.clone()).unwrap();
+            let proof = coord
+                .confirm_proposal(req, InputSource::Human, 1_000 + i as u64)
+                .unwrap();
+            let res = coord.commit_calibration(
+                &prop,
+                Some(&proof),
+                DeviceMode::Normal,
+                "op",
+                "s1",
+                i as u64,
+                1_000 + i as u64,
+            );
+            assert!(matches!(res, CalibrationCommitResult::Applied { .. }));
+        }
+        assert_eq!(coord.history().len(), MAX_CALIBRATION_SNAPSHOTS);
+        assert_eq!(coord.history()[0].tx_id, 3);
     }
 }

@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use forma_ax::{AgentActionDispatcher, AgentActionSpec, AgentToolSpec, TOOL_QUERY_TELEMETRY};
-use forma_kernel::{FormaError, RiskTier};
+use forma_kernel::{FormaError, InputSource, RiskTier};
 use forma_runtime::{ApprovalRequestId, HitlApprovalProof, PayloadValue};
 use serde_json::json;
 
 use crate::domain::{
-    CALIBRATION_TOOL_NAME, CalibrationCommitResult, CalibrationCoordinator, CalibrationProposal,
-    TwinState,
+    AlarmSeverity, CALIBRATION_TOOL_NAME, CalibrationCommitResult, CalibrationCoordinator,
+    CalibrationProposal, PidParams, TelemetrySample, TwinDeltaFrame, TwinState,
 };
 
 /// Re-exported canonical read-only telemetry MCP tool name.
@@ -17,20 +17,59 @@ pub const TOOL_QUERY_HMI_TELEMETRY: &str = TOOL_QUERY_TELEMETRY;
 /// Canonical destructive PID calibration MCP tool name.
 pub const TOOL_PROPOSE_PID_CALIBRATION: &str = CALIBRATION_TOOL_NAME;
 
-/// Bridges `TwinState` and `CalibrationCoordinator` to `forma-ax` MCP tool dispatch.
+/// Bridges `TwinState` and `CalibrationCoordinator` while keeping `twin.params`
+/// synchronized with `calibration.active_params()` on every mutation.
 #[derive(Debug)]
 pub struct HmiMcpBridge {
-    /// Twin operational state (telemetry + alarms + derived interlock).
-    pub twin: TwinState,
-    /// Non-bypassable HITL calibration coordinator.
-    pub calibration: CalibrationCoordinator,
+    twin: TwinState,
+    calibration: CalibrationCoordinator,
 }
 
 impl HmiMcpBridge {
-    /// Creates a new MCP bridge wrapping the given twin state and coordinator.
+    /// Creates a new MCP bridge and aligns `twin.params` to `calibration.active_params()`.
     #[must_use]
-    pub fn new(twin: TwinState, calibration: CalibrationCoordinator) -> Self {
+    pub fn new(mut twin: TwinState, calibration: CalibrationCoordinator) -> Self {
+        twin.params = calibration.active_params();
         Self { twin, calibration }
+    }
+
+    /// Read-only view of the synchronized [`TwinState`].
+    #[must_use]
+    pub const fn twin(&self) -> &TwinState {
+        &self.twin
+    }
+
+    /// Read-only view of the underlying [`CalibrationCoordinator`].
+    #[must_use]
+    pub const fn calibration(&self) -> &CalibrationCoordinator {
+        &self.calibration
+    }
+
+    /// Ingests a telemetry sample and emits a synchronized delta frame if finite.
+    pub fn ingest_sample(&mut self, sample: TelemetrySample) -> Option<TwinDeltaFrame> {
+        self.twin.params = self.calibration.active_params();
+        self.twin.ingest_sample(sample)
+    }
+
+    /// Raises an alarm on the twin alarm book.
+    pub fn raise_alarm(
+        &mut self,
+        severity: AlarmSeverity,
+        code: impl Into<String>,
+        message: impl Into<String>,
+        ts_ms: u64,
+    ) -> u64 {
+        self.twin.alarms.raise(severity, code, message, ts_ms)
+    }
+
+    /// Acknowledges an alarm by ID.
+    pub fn acknowledge_alarm(&mut self, id: u64) -> bool {
+        self.twin.alarms.acknowledge(id)
+    }
+
+    /// Resets acknowledged emergency stops.
+    pub fn reset_estop(&mut self) -> usize {
+        self.twin.alarms.reset_estop()
     }
 
     /// Declares the HMI tool catalog with strict least-privilege risk tiers.
@@ -51,7 +90,7 @@ impl HmiMcpBridge {
             },
             AgentToolSpec {
                 name: TOOL_PROPOSE_PID_CALIBRATION.to_owned(),
-                description: "Submit a PID/thermal threshold calibration proposal gated by SafetyBounds, DeviceMode interlock, and single-use HITL approval".to_owned(),
+                description: "Submit a PID/thermal threshold calibration proposal gated by SafetyBounds, DeviceMode interlock, and proposal-bound single-use HITL approval".to_owned(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["proposal_id", "kp", "ki", "kd", "temp_limit_c", "rationale"],
@@ -126,8 +165,23 @@ impl HmiMcpBridge {
         self.calibration.submit_proposal(proposal)
     }
 
+    /// Confirms a pending proposal strictly from [`InputSource::Human`].
+    ///
+    /// # Errors
+    /// Returns [`FormaError::HitlApprovalRequired`] if `source != InputSource::Human` or unknown.
+    pub fn confirm_proposal(
+        &mut self,
+        request_id: ApprovalRequestId,
+        source: InputSource,
+        now_ms: u64,
+    ) -> Result<HitlApprovalProof, FormaError> {
+        self.calibration
+            .confirm_proposal(request_id, source, now_ms)
+    }
+
     /// Commits a calibration proposal through the 5-step safety pipeline and mirrors
     /// active parameters into [`TwinState`].
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_calibration(
         &mut self,
         proposal: &CalibrationProposal,
@@ -135,6 +189,7 @@ impl HmiMcpBridge {
         actor: &str,
         session: &str,
         tick_ns: u64,
+        now_ms: u64,
     ) -> CalibrationCommitResult {
         let result = self.calibration.commit_calibration(
             proposal,
@@ -143,11 +198,30 @@ impl HmiMcpBridge {
             actor,
             session,
             tick_ns,
+            now_ms,
         );
         if matches!(result, CalibrationCommitResult::Applied { .. }) {
             self.twin.params = self.calibration.active_params();
         }
         result
+    }
+
+    /// Rolls back to a prior checkpoint and keeps `twin.params` synchronized.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if interlocked, checkpoint is unknown, or journal write fails.
+    pub fn rollback_to(
+        &mut self,
+        tx_id: u64,
+        actor: &str,
+        session: &str,
+        tick_ns: u64,
+    ) -> Result<PidParams, FormaError> {
+        let restored =
+            self.calibration
+                .rollback_to(tx_id, self.twin.mode(), actor, session, tick_ns)?;
+        self.twin.params = restored;
+        Ok(restored)
     }
 }
 
@@ -196,8 +270,6 @@ impl AgentActionDispatcher for HmiMcpBridge {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use forma_kernel::InputSource;
-
     use super::*;
 
     #[test]
@@ -206,6 +278,7 @@ mod tests {
             TwinState::seeded("edge-01", "Zone-A"),
             CalibrationCoordinator::default(),
         );
+        let initial_kp = bridge.calibration().active_params().kp;
         assert_eq!(
             bridge.describe(TOOL_QUERY_HMI_TELEMETRY).unwrap().risk,
             RiskTier::ReadOnly
@@ -245,11 +318,16 @@ mod tests {
         };
         let req = bridge.propose_calibration(prop.clone()).unwrap();
         let proof = bridge
-            .calibration
-            .confirm_proposal(req, InputSource::Human)
+            .confirm_proposal(req, InputSource::Human, 1_000)
             .unwrap();
-        let res = bridge.apply_calibration(&prop, Some(&proof), "eng", "mcp", 100);
-        assert!(matches!(res, CalibrationCommitResult::Applied { .. }));
-        assert_eq!(bridge.twin.params.kp, 1.6);
+        let tx_id = match bridge.apply_calibration(&prop, Some(&proof), "eng", "mcp", 100, 1_200) {
+            CalibrationCommitResult::Applied { tx_id, .. } => tx_id,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        assert_eq!(bridge.twin().params.kp, 1.6);
+
+        let restored = bridge.rollback_to(tx_id, "eng", "mcp", 101).unwrap();
+        assert_eq!(restored.kp, initial_kp);
+        assert_eq!(bridge.twin().params.kp, initial_kp);
     }
 }
