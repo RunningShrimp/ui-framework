@@ -1058,7 +1058,7 @@ mod drm_ffi {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct DrmModeModeInfo {
         clock: u32,
         hdisplay: u16,
@@ -1075,28 +1075,6 @@ mod drm_ffi {
         flags: u32,
         mode_type: u32,
         name: [u8; 32],
-    }
-
-    impl Default for DrmModeModeInfo {
-        fn default() -> Self {
-            Self {
-                clock: 0,
-                hdisplay: 0,
-                hsync_start: 0,
-                hsync_end: 0,
-                htotal: 0,
-                hskew: 0,
-                vdisplay: 0,
-                vsync_start: 0,
-                vsync_end: 0,
-                vtotal: 0,
-                vscan: 0,
-                vrefresh: 0,
-                flags: 0,
-                mode_type: 0,
-                name: [0; 32],
-            }
-        }
     }
 
     #[repr(C)]
@@ -1243,7 +1221,7 @@ mod drm_ffi {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct DrmModeGetProperty {
         values_ptr: u64,
         enum_blob_ptr: u64,
@@ -1252,20 +1230,6 @@ mod drm_ffi {
         name: [u8; 32],
         count_values: u32,
         count_enum_blobs: u32,
-    }
-
-    impl Default for DrmModeGetProperty {
-        fn default() -> Self {
-            Self {
-                values_ptr: 0,
-                enum_blob_ptr: 0,
-                prop_id: 0,
-                flags: 0,
-                name: [0; 32],
-                count_values: 0,
-                count_enum_blobs: 0,
-            }
-        }
     }
 
     #[repr(C)]
@@ -2560,7 +2524,9 @@ pub(crate) mod wayland_ffi {
             }
             // SAFETY: self exclusively owns the valid mmap region of length self.len until Drop.
             let dst = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) };
-            for (out_px, in_px) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            let (dst_pixels, _) = dst.as_chunks_mut::<4>();
+            let (src_pixels, _) = rgba.as_chunks::<4>();
+            for (out_px, in_px) in dst_pixels.iter_mut().zip(src_pixels) {
                 out_px[0] = in_px[2];
                 out_px[1] = in_px[1];
                 out_px[2] = in_px[0];
