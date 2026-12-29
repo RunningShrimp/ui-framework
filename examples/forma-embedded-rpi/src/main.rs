@@ -283,8 +283,10 @@ mod tests {
     use super::*;
 
     fn count_foreground_pixels(rgba: &[u8]) -> usize {
-        rgba.chunks_exact(4)
-            .filter(|px| *px != CLEAR_RGBA.as_slice())
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| **px != CLEAR_RGBA)
             .count()
     }
 

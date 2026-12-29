@@ -10,7 +10,7 @@
 | Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`) | **层级 1 已运行**（`podman-machine-default` Linux `7.2.7` + `vkms` + `/dev/uinput`） | 层级 2：UTM 或 `qemu-system-aarch64 -M virt,accel=hvf -cpu host -device virtio-gpu-pci` | 物理树莓派冷启动 `< 100 ms`、真实 `vc4-kms-v3d` HDMI VBlank 与 USB/I2C 触摸面板 |
 | RP2350 (Cortex-M33 / Hazard3 + SSD1306 SPI OLED) | **层级 1 已运行**（`mps2-an386` Cortex-M4 + RISC-V `virt`；本机已装 `mps2-an505`） | `mps2-an505` (Cortex-M33) -> `rp2350-emu` / `rp2350js` -> `wokwi-cli` 或 Renode SPI OLED | 真实 SPI 时钟/上电复位至首帧 CS-low 波形与 OLED 物理面板对比度 |
 | ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT) | 上游 `qemu-system-xtensa` (QEMU `11.1.4`) **不含 `esp32s3` 机型** | 官方 Espressif QEMU fork (`espressif/qemu`, `esp_lcd_qemu_rgb`)；真 SPI ST7789 走 `wokwi-cli` 或 Renode | 物理 ESP32-S3 SPI DMA 吞吐、ST7789 初始化时序与实板冷启动耗时 |
-| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | 本机未安装 DevEco Studio / `hvigorw` / `hdc` | DevEco Studio for macOS arm64 自带 `arm64_virt` 本地模拟器无头 CLI；开源补充 OpenHarmony `arm64_virt` QEMU | 商业 `.p12`/`.p7b`/`.cer` 签名证书（`scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收 |
+| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **DevEco Studio `26.0.1` 已安装**（含 5 台已部署 arm64 模拟器；`hvigorw`/`hdc`/`Emulator` 未加入 `$PATH`） | 直接调用 `/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator -noWindow` + `hvigorw` + `hdc` + `hap-sign-tool.jar`；开源补充 OpenHarmony `arm64_virt` QEMU | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-hardware`） |
 
 ## 2. 分目标方案说明
 
@@ -48,19 +48,26 @@
 
 ### 2.5 HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC)
 
-- **官方本地虚拟化**：DevEco Studio for macOS arm64 内置原生 `arm64_virt` 本地模拟器及无头 CLI（本机当前未安装 `/Applications/DevEco-Studio.app`、`hvigorw`、`hdc`）：
+- **本机已核验环境（DevEco Studio `26.0.1`）**：
+  - IDE：`/Applications/DevEco-Studio.app`（`26.0.1`）已安装；
+  - 模拟器 CLI（arm64 Mach-O）：`/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator`（`Emulator -help` 已确认支持 `-start <name> -noWindow -hdcPort <10000~16555>`、`-stop`、`-list -details`、`-screenshot`、`-uiLayout`、`-click`、`-slide`、`-foldedState`、`-rotation`、`-streamOutput`）；
+  - 构建与调试工具（当前均未加入 `$PATH`）：
+    - `/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw`
+    - `/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc`（arm64 Mach-O）
+    - `/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar`
+  - `~/.Huawei/Emulator/deployed/` 已有 **5 台已部署 arm64 模拟器**：`Mate 90 Pro`（HarmonyOS `7.0.0` / API `26.0.1`，`1280x2832`）、`Mate X8`、`Mate XT2`、`MateBook Pro`、`Pura X Max`。
   ```bash
-  /Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator -start "<name>" -noWindow -hdcPort 10000
-  hvigorw assembleHap
-  hdc install <path-to-hap>
+  /Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator -start "Mate 90 Pro" -noWindow -hdcPort 10000
+  /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw assembleHap
+  /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc install <path-to-hap>
   ```
 - **开源补充**：OpenHarmony `arm64_virt` QEMU 镜像适合验证底层 NAPI 与 OS 适配层，但不包含商业 HarmonyOS NEXT 的 HMAF/AGC 能力。
-- **商业发布签名边界**：正式上架签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`，严禁入仓。
+- **待闭环与商业发布边界**：仍需将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH`；正式上架所需的商业 AGC 签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`（严禁入仓），物理 HarmonyOS 真机签收标记 `pending-hardware`。
 
 ## 3. 推荐执行优先级
 
 1. **原生 Wayland wire transport**：在现有 `localhost/forma-wayland-vm:trixie` (`weston`) 容器上直接完成真实 socket 帧提交与 `VmRSS < 40 MB` 验收（投入产出比最高，零外部依赖/硬件依赖）。
 2. **QEMU `mps2-an505` Cortex-M33 + `rp2350-emu`**：先将 ARM 裸机验证从 `mps2-an386` 升级到 Cortex-M33，再接入 `rp2350-emu` 验证 Bootrom/XIP/DMA/SPI 行为。
 3. **`wokwi-cli` / Espressif QEMU (`ESP32-S3` + `ST7789`)**：本地用 `espressif/qemu` + `esp_lcd_qemu_rgb` 验证渲染管线，CI 用 `wokwi-cli` 覆盖真实 SPI ST7789/SSD1306 协议时序。
-4. **DevEco Studio macOS arm64 无头 CLI 模拟器**：在安装 DevEco Studio 的 macOS arm64 机器上接入 `Emulator -noWindow` + `hvigorw` + `hdc` 自动安装与冒烟脚本。
+4. **DevEco Studio `26.0.1` 无头 CLI 模拟器**：本机已就绪 5 台 arm64 模拟器（如 `Mate 90 Pro`），将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH` 后即可接入 `Emulator -noWindow` + `hvigorw` + `hdc` + `hap-sign-tool.jar` 自动安装与冒烟脚本（商业 AGC 签名证书仍由环境变量注入）。
 5. **物理实板最终签收**：完成树莓派 4B/5（冷启动 `< 100 ms` + HDMI VBlank）、RP2350 + SSD1306、ESP32-S3 + ST7789 与 HarmonyOS NEXT 真机/签名上架的最终证据归档。
