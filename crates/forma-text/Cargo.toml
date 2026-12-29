@@ -3,6 +3,12 @@ name = "forma-text"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+description = "FormaUI L1 Parley text shaping, deterministic LRU caches, grapheme editing, and embedded OFL fallback fonts"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "text-processing"]
+keywords = ["formaui", "ui", "text", "parley", "grapheme"]
 
 [features]
 default = ["cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
@@ -15,7 +21,7 @@ embedded-latin-font = []
 embedded-cjk-font = []
 
 [dependencies]
-forma-kernel = { path = "../forma-kernel" }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 # 说明:parley 0.14 的 complex-scripts 需显式开启(否则 ICU 缺 CJ 词典,告警 NotoSans 分词缺失)。
 parley = { version = "0.14.0" }
 ttf-parser = "0.25"

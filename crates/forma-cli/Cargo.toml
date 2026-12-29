@@ -1,7 +1,14 @@
 [package]
 name = "forma-cli"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "FormaUI developer and agent CLI for inspection, ergonomics audit, benchmarking, scaffolding, and packaging"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["command-line-utilities", "development-tools", "gui"]
+keywords = ["formaui", "cli", "mcp", "ui", "devtools"]
 
 [[bin]]
 name = "forma"
@@ -10,12 +17,12 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
-forma-ax = { path = "../forma-ax" }
-forma-design = { path = "../forma-design" }
-forma-runtime = { path = "../forma-runtime" }
-forma-kernel = { path = "../forma-kernel", default-features = false }
-forma-render = { path = "../forma-render" }
-forma-rust-dsl = { path = "../forma-rust-dsl" }
+forma-ax = { version = "0.1.0", path = "../forma-ax" }
+forma-design = { version = "0.1.0", path = "../forma-design" }
+forma-runtime = { version = "0.1.0", path = "../forma-runtime" }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel", default-features = false }
+forma-render = { version = "0.1.0", path = "../forma-render" }
+forma-rust-dsl = { version = "0.1.0", path = "../forma-rust-dsl" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

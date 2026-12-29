@@ -1,9 +1,14 @@
 [package]
 name = "forma-kernel"
-description = "FormaUI Rust 微内核:响应式 DAG、保留节点树、脏标记调度与扩展契约(规范 §2/§4/§5)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+description = "FormaUI L0 zero-dependency no_std microkernel with reactive DAG, retained node tree, dirty-flag scheduler, and extension contracts"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "no-std", "data-structures"]
+keywords = ["formaui", "ui", "no-std", "reactive", "scene-graph"]
 
 [features]
 default = ["std"]
