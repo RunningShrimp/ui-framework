@@ -276,8 +276,6 @@ pub struct TableCounts {
     pub shadows: usize,
     /// `custom_paint` 自定义绘制表条目数。
     pub custom_paint: usize,
-    /// `glyph_colors` 富文本字形前景色表条目数。
-    pub glyph_colors: usize,
     /// `text_backgrounds` 富文本背景高亮表条目数。
     pub text_backgrounds: usize,
     /// `text_underlines` 富文本下划线表条目数。
@@ -660,15 +658,21 @@ impl FrameEngine {
     pub fn drain_triggered_shortcuts(&mut self) -> Vec<CommandId> {
         std::mem::take(&mut self.triggered_shortcuts)
     }
-    /// 记录完整 4 位修饰键并匹配快捷键绑定(用于 `dispatch_key_v2`)。
-    pub fn dispatch_key_v2(
+    /// 记录完整 4 位修饰键并匹配快捷键绑定。
+    ///
+    /// 仅 [`InputSource::Human`] 可触发快捷键命令:`FrameEngine` 不持有
+    /// `CommandRegistry` 的 `RiskTier` 元数据,非人类合成按键不得借快捷键绕过 HITL 闸门。
+    pub fn dispatch_key_modifiers(
         &mut self,
         key_name: &str,
         modifiers: KeyModifiers,
         pressed: bool,
         source: InputSource,
     ) -> Option<CommandId> {
-        let _ = source;
+        match source {
+            InputSource::Human => {}
+            InputSource::Agent | InputSource::System => return None,
+        }
         self.last_key_modifiers = modifiers;
         if !pressed {
             return None;
@@ -752,7 +756,7 @@ impl FrameEngine {
                 } => {
                     self.last_key_modifiers = *modifiers;
                     if let Some(name) = key_name.as_deref() {
-                        let _ = self.dispatch_key_v2(name, *modifiers, *pressed, *source);
+                        let _ = self.dispatch_key_modifiers(name, *modifiers, *pressed, *source);
                     }
                     let resolved_key =
                         (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));

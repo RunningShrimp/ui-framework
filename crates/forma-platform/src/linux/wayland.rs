@@ -281,6 +281,17 @@ fn resolve_wayland_socket_path(
     };
     let display_path = Path::new(display);
     if display_path.is_absolute() {
+        if display_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                format!(
+                    "Invalid absolute WAYLAND_DISPLAY '{display}': path traversal ('..') is forbidden"
+                ),
+            ));
+        }
         return Ok((display.to_owned(), display_path.to_path_buf()));
     }
     let mut comps = display_path.components();
@@ -799,8 +810,11 @@ pub struct WaylandShmBuffer {
     pixels: Vec<u8>,
     damage: Vec<Rect>,
     commit_count: u64,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     wl_surface_id: u32,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     xdg_surface_id: u32,
+    #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
     xdg_toplevel_id: u32,
 }
 
@@ -1198,33 +1212,48 @@ impl WaylandWindowSurface {
 
 impl Surface for WaylandWindowSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
-        let scale = spec.scale_factor.round().max(1.0) as u32;
-        let phys_w = spec.width.max(1).saturating_mul(scale);
-        let phys_h = spec.height.max(1).saturating_mul(scale);
-        #[cfg_attr(
-            not(all(target_os = "linux", feature = "linux-wayland")),
-            allow(unused_mut)
-        )]
-        let mut shm = WaylandShmBuffer::new(phys_w, phys_h)?;
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        if let Some(wire) = self.wire.as_mut() {
+        let (wl_surface_id, xdg_surface_id, xdg_toplevel_id, scale) = {
+            let scale = spec.scale_factor.round().max(1.0) as u32;
+            let Some(wire) = self.wire.as_mut() else {
+                return Err(forma_runtime::capability_denied(
+                    "shell.linux.wayland",
+                    "WaylandWindowSurface is not connected to a compositor",
+                ));
+            };
             let (wl_surface_id, xdg_surface_id, xdg_toplevel_id) =
                 wire.create_toplevel(&spec.title)?;
+            (wl_surface_id, xdg_surface_id, xdg_toplevel_id, scale)
+        };
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = spec;
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
+        {
+            let phys_w = spec.width.max(1).saturating_mul(scale);
+            let phys_h = spec.height.max(1).saturating_mul(scale);
+            let mut shm = match WaylandShmBuffer::new(phys_w, phys_h) {
+                Ok(buf) => buf,
+                Err(err) => {
+                    if let Some(wire) = self.wire.as_mut() {
+                        wire.destroy_window_objects(wl_surface_id, xdg_surface_id, xdg_toplevel_id);
+                    }
+                    return Err(err);
+                }
+            };
             shm.wl_surface_id = wl_surface_id;
             shm.xdg_surface_id = xdg_surface_id;
             shm.xdg_toplevel_id = xdg_toplevel_id;
             self.protocol.logical_width = spec.width.max(1);
             self.protocol.logical_height = spec.height.max(1);
             self.protocol.scale_factor = scale;
-        } else {
-            self.protocol = WaylandProtocolState::desktop_defaults(spec.width, spec.height, scale);
+            Ok(self.core.insert_window(shm, spec, true))
         }
-        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
-        {
-            let _ = (shm.wl_surface_id, shm.xdg_surface_id, shm.xdg_toplevel_id);
-            self.protocol = WaylandProtocolState::desktop_defaults(spec.width, spec.height, scale);
-        }
-        Ok(self.core.insert_window(shm, spec, true))
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
@@ -1233,7 +1262,7 @@ impl Surface for WaylandWindowSurface {
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
-        let wire_ids = self.core.close_window(id).map(|entry| {
+        let wire_ids = self.core.close_window_checked(id, "Wayland")?.map(|entry| {
             let ids = (
                 entry.handle.wl_surface_id,
                 entry.handle.xdg_surface_id,
@@ -1252,7 +1281,7 @@ impl Surface for WaylandWindowSurface {
         }
         #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
         {
-            let _ = self.core.close_window(id);
+            let _ = self.core.close_window_checked(id, "Wayland")?;
         }
         Ok(())
     }
@@ -1290,11 +1319,11 @@ impl Surface for WaylandWindowSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS
-            | PlatformCapabilities::MULTI_WINDOW
-            | PlatformCapabilities::IME
-            | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::ACCESSIBILITY
+        if self.is_compositor_connected() {
+            PlatformCapabilities::PRESENT_PIXELS
+        } else {
+            PlatformCapabilities::NONE
+        }
     }
 }
 
@@ -1308,6 +1337,12 @@ impl PresentTarget for WaylandWindowSurface {
         window: WindowId,
         frame: PresentFrame,
     ) -> Result<PresentOutcome, FormaError> {
+        if !self.is_compositor_connected() {
+            return Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ));
+        }
         let (pixels, damage) = match frame {
             PresentFrame::CpuPixels { pixels, damage } => (pixels, damage),
             PresentFrame::SceneDirect { .. } => {
@@ -1317,6 +1352,7 @@ impl PresentTarget for WaylandWindowSurface {
                 ));
             }
         };
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         let (wl_surface_id, stride, expected) = {
             let entry = self
                 .core
@@ -1334,6 +1370,14 @@ impl PresentTarget for WaylandWindowSurface {
                 entry.handle.byte_len(),
             )
         };
+        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
+        {
+            let _ = (window, &pixels, &damage);
+            Err(forma_runtime::capability_denied(
+                "shell.linux.wayland",
+                "WaylandWindowSurface is not connected to a compositor",
+            ))
+        }
         #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         if let Some(wire) = self.wire.as_mut()
             && wl_surface_id != 0
@@ -1348,8 +1392,7 @@ impl PresentTarget for WaylandWindowSurface {
             )?;
             self.wire_frames_committed = self.wire_frames_committed.saturating_add(1);
         }
-        #[cfg(not(all(target_os = "linux", feature = "linux-wayland")))]
-        let _ = (wl_surface_id, stride, expected);
+        #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
         if damage.is_empty() {
             Ok(PresentOutcome::PresentedFull)
         } else {
@@ -1372,16 +1415,12 @@ mod tests {
 
     #[test]
     fn wayland_shm_buffer_lifecycle_and_resize_zero_panic() {
-        let mut surface = WaylandWindowSurface::new();
-        let mut spec = WindowSpec::new("wayland-test", 100, 50);
-        spec.scale_factor = 1.0;
-        let id = surface.open(&spec).unwrap();
-        assert!(surface.protocol_state().is_ready());
-        assert_eq!(surface.protocol_state().physical_size(), (100, 50));
+        let mut shm = WaylandShmBuffer::new(100, 50).unwrap();
+        assert_eq!(shm.size(), (100, 50));
 
         // Resize to 2x HiDPI 120x60 -> 240x120 physical pixels.
-        surface.resize_window(id, 120, 60, 2).unwrap();
-        assert_eq!(surface.protocol_state().physical_size(), (240, 120));
+        shm.resize(240, 120).unwrap();
+        assert_eq!(shm.size(), (240, 120));
 
         let damage_rect = Rect {
             x: 10.0,
@@ -1389,26 +1428,48 @@ mod tests {
             width: 30.0,
             height: 15.0,
         };
-        let frame = PixelBuffer {
-            width: 240,
-            height: 120,
-            rgba: vec![0xAA; 240 * 120 * 4],
-        };
-        let outcome = surface
-            .present_frame(
-                id,
-                PresentFrame::CpuPixels {
-                    pixels: Arc::new(frame),
-                    damage: vec![damage_rect],
-                },
-            )
-            .unwrap();
-        assert_eq!(outcome, PresentOutcome::PresentedPartial { rects: 1 });
-        assert_eq!(surface.take_window_damage(id), vec![damage_rect]);
-        assert!(surface.take_window_damage(id).is_empty());
+        let rgba = vec![0xAA; 240 * 120 * 4];
+        shm.commit_rgba(&rgba, 240, 120, &[damage_rect]).unwrap();
+        assert_eq!(shm.commit_count(), 1);
+        assert_eq!(shm.take_damage(), vec![damage_rect]);
+        assert!(shm.take_damage().is_empty());
+    }
 
-        surface.close(id).unwrap();
-        assert!(!surface.is_open(id));
+    #[test]
+    fn wayland_disconnected_surface_reports_empty_caps_and_denies_open_present() {
+        let mut surface = WaylandWindowSurface::new();
+        assert!(!surface.is_compositor_connected());
+        assert!(surface.capabilities().is_empty());
+        assert!(matches!(
+            surface.open(&WindowSpec::new("wayland-test", 100, 50)),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.present_frame(
+                WindowId(1),
+                PresentFrame::CpuPixels {
+                    pixels: Arc::new(PixelBuffer {
+                        width: 2,
+                        height: 2,
+                        rgba: vec![0; 16],
+                    }),
+                    damage: Vec::new(),
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            surface.close(WindowId(99)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.set_title(WindowId(99), "x"),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.request_redraw(WindowId(99)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
     }
 
     #[test]
@@ -1446,6 +1507,7 @@ mod tests {
             (Some("wayland-0"), Some("relative/dir")),
             (Some("../wayland-0"), Some("/tmp")),
             (Some("../../tmp/x.sock"), Some("/tmp")),
+            (Some("/tmp/../wayland-0"), Some("/tmp")),
             (Some("sub/wayland-0"), Some("/tmp")),
         ] {
             assert!(

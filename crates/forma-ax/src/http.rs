@@ -57,32 +57,33 @@ pub fn parse_request(buf: &[u8]) -> Result<Option<(HttpRequest, usize)>, &'stati
     let mut parts = request_line.split_whitespace();
     let method = parts.next().ok_or("缺少方法")?;
     let path = parts.next().ok_or("缺少路径")?;
-    let mut length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
-        // 明确拒绝 chunked:解析器只支持定长体,静默忽略会让调用方等不到完整报文体。
-        if name.eq_ignore_ascii_case("transfer-encoding")
-            && value.to_ascii_lowercase().contains("chunked")
-        {
-            return Err("不支持 Transfer-Encoding: chunked");
+        // Reject any Transfer-Encoding header: parser only supports fixed-length bodies.
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("不支持 Transfer-Encoding");
         }
         if name.eq_ignore_ascii_case("content-length") {
             let parsed: usize = value.trim().parse().map_err(|_| "Content-Length 非法")?;
-            if length != 0 && length != parsed {
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
                 return Err("Content-Length 冲突(重复头不一致)");
             }
-            length = parsed;
+            content_length = Some(parsed);
         }
         headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
+    let length = content_length.unwrap_or(0);
     if length > MAX_BODY_BYTES {
         return Err("请求体超限(> 1 MiB)");
     }
     let body_start = head_end + 4;
-    let consumed = body_start + length;
+    let consumed = body_start.checked_add(length).ok_or("请求体长度溢出")?;
     if buf.len() < consumed {
         return Ok(None);
     }
@@ -332,6 +333,12 @@ mod tests {
     fn conflicting_content_length_headers_are_rejected() {
         let raw = b"POST /mcp HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
         assert_eq!(parse_request(raw), Err("Content-Length 冲突(重复头不一致)"));
+        let zero_then_nonzero =
+            b"POST /mcp HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 100\r\n\r\n";
+        assert_eq!(
+            parse_request(zero_then_nonzero),
+            Err("Content-Length 冲突(重复头不一致)")
+        );
     }
 
     #[test]
@@ -387,13 +394,15 @@ mod tests {
     #[test]
     fn transfer_encoding_chunked_is_rejected_with_clear_error() {
         let raw = b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{}";
-        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding: chunked"));
+        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding"));
+        let gzip = b"POST /mcp HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n";
+        assert_eq!(parse_request(gzip), Err("不支持 Transfer-Encoding"));
     }
 
     #[test]
     fn transfer_encoding_chunked_is_case_insensitive() {
         let raw = b"POST /mcp HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n";
-        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding: chunked"));
+        assert_eq!(parse_request(raw), Err("不支持 Transfer-Encoding"));
     }
 
     #[test]

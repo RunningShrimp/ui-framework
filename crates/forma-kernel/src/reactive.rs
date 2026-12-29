@@ -115,6 +115,8 @@ struct GraphState {
     /// 标记期因求值守卫占用而延迟的下游节点(core-engine §5:标记不得静默丢失,
     /// 由最外层 `pull` 收尾时冲销)。
     pending: Vec<Rid>,
+    /// Nodes whose `Owner::dispose()` occurred while borrowed inside `pull_inner`.
+    deferred_dispose: Vec<Rid>,
     errors: Vec<FormaError>,
     /// Pre-flush Signal snapshots recorded on first write per `Rid` during `flush()`.
     flush_undo: Vec<FlushUndoEntry>,
@@ -145,6 +147,7 @@ impl GraphCore {
             state: RefCell::new(GraphState {
                 path: Vec::new(),
                 pending: Vec::new(),
+                deferred_dispose: Vec::new(),
                 errors: Vec::new(),
                 flush_undo: Vec::new(),
             }),
@@ -268,7 +271,7 @@ impl GraphCore {
             let mut topo = self.topo.borrow_mut();
             let key = if let Some(index) = topo.free.pop() {
                 let index = index as usize;
-                topo.slots[index].generation += 1;
+                topo.slots[index].generation = topo.slots[index].generation.wrapping_add(1);
                 topo.slots[index].node = Some(rc.clone());
                 Rid {
                     index: index as u32,
@@ -347,6 +350,30 @@ impl GraphCore {
         self.state.borrow_mut().errors.push(e);
     }
 
+    fn queue_pending(&self, key: Rid) {
+        let mut state = self.state.borrow_mut();
+        if !state.pending.contains(&key) {
+            state.pending.push(key);
+        }
+    }
+
+    fn queue_deferred_dispose(&self, key: Rid) {
+        let mut state = self.state.borrow_mut();
+        if !state.deferred_dispose.contains(&key) {
+            state.deferred_dispose.push(key);
+        }
+    }
+
+    fn take_deferred_dispose(&self, key: Rid) -> bool {
+        let mut state = self.state.borrow_mut();
+        if let Some(pos) = state.deferred_dispose.iter().position(|&k| k == key) {
+            state.deferred_dispose.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 在算栈快照(加可选环尖节点)构造带完整依赖环节点链的熔断错误
     /// (core-engine §4.2:熔断必须输出完整依赖环路径;§6.1 同)。
     fn cycle_error(&self, tip: Option<Rid>) -> FormaError {
@@ -412,7 +439,7 @@ impl GraphCore {
                     Ok(n) => n,
                     // 该节点正被求值(守卫占用):延迟冲销,不得丢弃标记。
                     Err(_) => {
-                        self.state.borrow_mut().pending.push(sk);
+                        self.queue_pending(sk);
                         continue;
                     }
                 };
@@ -455,7 +482,7 @@ impl GraphCore {
                     Ok(n) => n,
                     // 守卫占用:延迟冲销(降级为 Check 不损正确性,验证后仍会重算)。
                     Err(_) => {
-                        self.state.borrow_mut().pending.push(sk);
+                        self.queue_pending(sk);
                         continue;
                     }
                 };
@@ -489,7 +516,7 @@ impl GraphCore {
                 let mut node = match rc.try_borrow_mut() {
                     Ok(n) => n,
                     Err(_) => {
-                        self.state.borrow_mut().pending.push(key);
+                        self.queue_pending(key);
                         continue;
                     }
                 };
@@ -588,6 +615,15 @@ fn pull(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<(), Form
     result
 }
 
+fn finalize_disposed_node(node: &mut SlotNode) {
+    node.disposed = true;
+    node.in_dirty_queue = false;
+    node.state = NodeState::Clean;
+    node.compute = None;
+    node.eq_fn = None;
+    node.value = None;
+}
+
 fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<(), FormaError> {
     let (tag, state, disposed) = {
         let node = rc.try_borrow().map_err(|_| core.cycle_error(tip))?;
@@ -608,11 +644,24 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<()
         return Err(FormaError::Disposed);
     }
     let key = node.key;
-    if node.state == NodeState::Check && !deps_stale(core, key)? {
-        node.state = NodeState::Clean;
-        return Ok(());
+    if node.state == NodeState::Check {
+        let stale = deps_stale(core, key);
+        if core.take_deferred_dispose(key) || node.disposed {
+            finalize_disposed_node(&mut node);
+            drop(node);
+            core.free_slot(key);
+            return Err(FormaError::Disposed);
+        }
+        if !stale? {
+            node.state = NodeState::Clean;
+            return Ok(());
+        }
     }
     core.detach_deps(key);
+    // Drop deferred marks queued before this compute (e.g. from our own `deps_stale`
+    // pull cascade) so freshly computed Clean nodes are not falsely downgraded to Check.
+    // Writes occurring during `run_compute` itself enqueue after this point.
+    core.state.borrow_mut().pending.retain(|&p| p != key);
     let prev = core.current.replace(Some(key));
     core.state.borrow_mut().path.push(key);
     let old_value = node.value.take();
@@ -620,11 +669,30 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<()
     let outcome = run_compute(&mut node, old_value.as_deref(), &ctx);
     core.state.borrow_mut().path.pop();
     core.current.set(prev);
+    if core.take_deferred_dispose(key) || node.disposed {
+        let tag = node.tag;
+        finalize_disposed_node(&mut node);
+        drop(node);
+        core.free_slot(key);
+        return match outcome {
+            Ok(Ok(_)) if tag == NodeTag::Effect => Ok(()),
+            Ok(Ok(_)) => Err(FormaError::Disposed),
+            Ok(Err(e)) => {
+                core.record_error(e.clone());
+                Err(e)
+            }
+            Err(_payload) => {
+                let e = FormaError::ReactiveComputeFailed;
+                core.record_error(e.clone());
+                Err(e)
+            }
+        };
+    }
     match outcome {
         Ok(Ok((changed, new_value))) => {
             if changed {
                 node.value = new_value;
-                node.version += 1;
+                node.version = node.version.wrapping_add(1);
                 core.mark_dirty_downstream(key);
             } else {
                 node.value = old_value;
@@ -634,13 +702,13 @@ fn pull_inner(core: &Rc<GraphCore>, rc: &NodeRef, tip: Option<Rid>) -> Result<()
         }
         Ok(Err(e)) => {
             node.value = old_value;
-            node.state = NodeState::Clean;
+            node.state = NodeState::Dirty;
             core.record_error(e.clone());
             Err(e)
         }
         Err(_payload) => {
             node.value = old_value;
-            node.state = NodeState::Clean;
+            node.state = NodeState::Dirty;
             let e = FormaError::ReactiveComputeFailed;
             core.record_error(e.clone());
             Err(e)
@@ -916,7 +984,7 @@ where
                     }
                 }
                 node.value = Some(Box::new(value));
-                node.version += 1;
+                node.version = node.version.wrapping_add(1);
             }
             changed
         };
@@ -974,7 +1042,7 @@ pub(crate) struct OwnerCell {
     depth: u32,
     pub(crate) parent: Option<alloc::rc::Weak<OwnerCell>>,
     children: RefCell<Vec<Rc<OwnerCell>>>,
-    nodes: RefCell<Vec<NodeRef>>,
+    nodes: RefCell<Vec<(Rid, NodeRef)>>,
     pub(crate) env_slots: RefCell<BTreeMap<crate::env::EnvKeyId, crate::env::EnvSlot>>,
     pub(crate) disposed: Cell<bool>,
 }
@@ -1049,7 +1117,7 @@ impl Owner {
             eq_fn: Some(eq_typed::<T>),
             value: Some(Box::new(initial)),
         });
-        self.core.nodes.borrow_mut().push(core.slot_rc(key)?);
+        self.core.nodes.borrow_mut().push((key, core.slot_rc(key)?));
         Ok(Signal {
             core: Rc::downgrade(&core),
             key,
@@ -1095,7 +1163,7 @@ impl Owner {
             eq_fn: None,
             value: None,
         });
-        self.core.nodes.borrow_mut().push(core.slot_rc(key)?);
+        self.core.nodes.borrow_mut().push((key, core.slot_rc(key)?));
         Ok(Memo {
             core: Rc::downgrade(&core),
             key,
@@ -1133,7 +1201,7 @@ impl Owner {
             eq_fn: None,
             value: None,
         });
-        self.core.nodes.borrow_mut().push(core.slot_rc(key)?);
+        self.core.nodes.borrow_mut().push((key, core.slot_rc(key)?));
         Ok(Effect {
             core: Rc::downgrade(&core),
             key,
@@ -1157,19 +1225,16 @@ impl Owner {
             }
         }
         let result = if let Some(core) = self.core.graph.upgrade() {
-            let nodes: Vec<NodeRef> = self.core.nodes.borrow_mut().drain(..).collect();
-            for rc in nodes {
-                let key = rc.borrow().key;
-                {
-                    let mut node = rc.borrow_mut();
-                    node.disposed = true;
-                    node.in_dirty_queue = false;
-                    node.state = NodeState::Clean;
-                    node.compute = None;
-                    node.eq_fn = None;
-                    node.value = None;
+            let nodes: Vec<(Rid, NodeRef)> = self.core.nodes.borrow_mut().drain(..).collect();
+            for (key, rc) in nodes {
+                if let Ok(mut node) = rc.try_borrow_mut() {
+                    finalize_disposed_node(&mut node);
+                    drop(node);
+                    core.free_slot(key);
+                } else {
+                    // Self-dispose while `pull_inner` holds `RefMut`: defer until it releases.
+                    core.queue_deferred_dispose(key);
                 }
-                core.free_slot(key);
             }
             Ok(())
         } else {
@@ -1854,5 +1919,152 @@ mod tests {
             "child OwnerCell must drop immediately without leaking on root"
         );
         assert!(root.core.children.borrow().is_empty());
+    }
+
+    #[test]
+    fn self_disposing_effect_defers_cleanup_without_panic_or_slot_leak() {
+        let g = ReactiveGraph::new();
+        let root = g.owner();
+        let child = root.child().unwrap();
+        let child_for_effect = child.clone();
+        let sibling_ran = Rc::new(Cell::new(false));
+        let sibling_ran_c = sibling_ran.clone();
+        let disposed_key = Rc::new(Cell::new(None::<Rid>));
+        let e = child
+            .effect(move |_| {
+                child_for_effect.dispose()?;
+                Ok(())
+            })
+            .unwrap();
+        disposed_key.set(Some(e.key));
+        let _sibling = root
+            .effect(move |_| {
+                sibling_ran_c.set(true);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(g.flush(), Ok(()));
+        assert!(child.is_disposed());
+        assert!(sibling_ran.get(), "sibling effect must still run");
+        assert!(
+            g.core.state.borrow().deferred_dispose.is_empty(),
+            "deferred_dispose must be drained on exit from pull_inner"
+        );
+        let key = disposed_key.get().unwrap();
+        assert!(
+            g.core.topo.borrow().free.contains(&key.index),
+            "disposed effect slot must be returned to free list"
+        );
+        let fresh = root.signal(42i32).unwrap();
+        assert_eq!(fresh.key.index, key.index, "freed slot must be reusable");
+        assert_ne!(fresh.key.generation, key.generation);
+    }
+
+    #[test]
+    fn self_disposing_memo_returns_disposed_and_frees_slot() {
+        let g = ReactiveGraph::new();
+        let root = g.owner();
+        let ctx = g.context();
+        let child = root.child().unwrap();
+        let child_c = child.clone();
+        let m = child
+            .memo::<i32, _>(move |_| {
+                child_c.dispose()?;
+                Ok(7)
+            })
+            .unwrap();
+        let key = m.key;
+
+        assert_eq!(m.get(&ctx), Err(FormaError::Disposed));
+        assert!(child.is_disposed());
+        assert!(g.core.state.borrow().deferred_dispose.is_empty());
+        assert!(g.core.topo.borrow().free.contains(&key.index));
+        assert_eq!(m.get(&ctx), Err(FormaError::Disposed));
+    }
+
+    #[test]
+    fn memo_error_and_panic_stay_dirty_for_retry() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let ctx = g.context();
+        let attempts = Rc::new(Cell::new(0u32));
+        let attempts_c = attempts.clone();
+        let m_err = o
+            .memo(move |_| {
+                let n = attempts_c.get() + 1;
+                attempts_c.set(n);
+                if n == 1 {
+                    Err(FormaError::ReactiveComputeFailed)
+                } else {
+                    Ok(n as i32 * 10)
+                }
+            })
+            .unwrap();
+        assert_eq!(m_err.get(&ctx), Err(FormaError::ReactiveComputeFailed));
+        assert_eq!(
+            m_err.get(&ctx),
+            Ok(20),
+            "errored memo must stay Dirty and re-evaluate on next read"
+        );
+        assert_eq!(attempts.get(), 2);
+
+        #[cfg(feature = "std")]
+        {
+            let p_attempts = Rc::new(Cell::new(0u32));
+            let p_c = p_attempts.clone();
+            let m_panic = o
+                .memo(move |_| {
+                    let n = p_c.get() + 1;
+                    p_c.set(n);
+                    assert!(n > 1, "boom once");
+                    Ok(99i32)
+                })
+                .unwrap();
+            assert_eq!(m_panic.get(&ctx), Err(FormaError::ReactiveComputeFailed));
+            assert_eq!(
+                m_panic.get(&ctx),
+                Ok(99),
+                "panicking memo must stay Dirty and re-evaluate on next read"
+            );
+            assert_eq!(p_attempts.get(), 2);
+        }
+    }
+
+    #[test]
+    fn check_cascade_does_not_falsely_downgrade_freshly_pulled_chain() {
+        let g = ReactiveGraph::new();
+        let o = g.owner();
+        let s = o.signal(1i32).unwrap();
+        let s_c = s.clone();
+        let m1 = o.memo(move |ctx| Ok(s_c.get(ctx)? * 2)).unwrap();
+        let m1_c = m1.clone();
+        let m2 = o.memo(move |ctx| Ok(m1_c.get(ctx)? + 1)).unwrap();
+        let m2_c = m2.clone();
+        let seen = Rc::new(Cell::new(0i32));
+        let seen_c = seen.clone();
+        let runs = Rc::new(Cell::new(0u32));
+        let runs_c = runs.clone();
+        let _e = o
+            .effect(move |ctx| {
+                seen_c.set(m2_c.get(ctx)?);
+                runs_c.set(runs_c.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+
+        g.flush().unwrap();
+        assert_eq!(seen.get(), 3);
+        assert_eq!(runs.get(), 1);
+
+        s.set(5).unwrap();
+        g.flush().unwrap();
+        assert_eq!(seen.get(), 11);
+        assert_eq!(runs.get(), 2);
+        assert!(g.core.state.borrow().pending.is_empty());
+        assert!(
+            g.core.topo.borrow().dirty_effects.is_empty(),
+            "freshly pulled effect chain must stay Clean without extra Check enqueue"
+        );
     }
 }

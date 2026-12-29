@@ -177,6 +177,50 @@ pub(crate) fn build_peniko_gradient(paint: &Paint) -> Option<Gradient> {
     }
 }
 
+/// 确定性全字节 64 位哈希(4 路并行混合,确保任意单像素变更均失效缓存)。
+pub(crate) fn hash_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut s0 = u64::from(width).wrapping_mul(K) ^ bytes.len() as u64;
+    let mut s1 = u64::from(height).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut s2 = 0xbf58_476d_1ce4_e5b9_u64;
+    let mut s3 = 0x94d0_49bb_1331_11eb_u64;
+
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for chunk in chunks {
+        let w0 = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            chunk[16], chunk[17], chunk[18], chunk[19], chunk[20], chunk[21], chunk[22], chunk[23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            chunk[24], chunk[25], chunk[26], chunk[27], chunk[28], chunk[29], chunk[30], chunk[31],
+        ]);
+        s0 = (s0.rotate_left(5) ^ w0).wrapping_mul(K);
+        s1 = (s1.rotate_left(5) ^ w1).wrapping_mul(K);
+        s2 = (s2.rotate_left(5) ^ w2).wrapping_mul(K);
+        s3 = (s3.rotate_left(5) ^ w3).wrapping_mul(K);
+    }
+
+    let mut h = s0 ^ s1.rotate_left(17) ^ s2.rotate_left(31) ^ s3.rotate_left(47);
+    let (tail_words, tail_bytes) = rem.as_chunks::<8>();
+    for w in tail_words {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*w)).wrapping_mul(K);
+    }
+    for &b in tail_bytes {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
 /// 校验图片缓冲尺寸与字节长度是否一致且非空。
 #[inline]
 pub(crate) fn is_valid_image(image: &ImageBuffer) -> bool {

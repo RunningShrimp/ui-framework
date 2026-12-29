@@ -25,6 +25,9 @@ pub struct OhosNapiSession {
     last_state_json: Vec<u8>,
 }
 
+/// Hard cap on live NAPI sessions per thread-local host.
+pub const MAX_SESSIONS: usize = 64;
+
 /// Single-thread / thread-local registry of live NAPI sessions keyed by monotonic `u32` ID.
 pub struct OhosNapiHost {
     next_id: u32,
@@ -57,6 +60,11 @@ impl OhosNapiHost {
         height: u32,
         surface_ptr: u64,
     ) -> Result<u32, FormaError> {
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(invalid_napi(format!(
+                "session limit {MAX_SESSIONS} reached"
+            )));
+        }
         if width == 0 || height == 0 {
             return Err(invalid_napi(format!(
                 "invalid session dimensions {width}x{height}"
@@ -283,6 +291,28 @@ pub fn restore_continuity_fhmc(
     })
 }
 
+/// Dispose a live session through the thread-local host singleton (`closeSession`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow.
+pub fn close_session(session_id: u32) -> Result<bool, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))
+            .map(|mut h| h.close_session(session_id))
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_surface_ptr(sign: bool, ptr: u64, lossless: bool) -> Result<u64, FormaError> {
+    if sign || !lossless {
+        return Err(invalid_napi(
+            "surface_ptr must be a non-negative lossless u64 BigInt",
+        ));
+    }
+    Ok(ptr)
+}
+
 fn parse_avoid_area_json(
     json: &str,
 ) -> Result<(HarmonyAvoidAreaType, HarmonySafeInsets), FormaError> {
@@ -371,16 +401,20 @@ mod ohos_exports {
     use napi_derive_ohos::napi;
     use napi_ohos::bindgen_prelude::{ArrayBuffer, BigInt, Error, Result};
 
-    const DEFAULT_ROUTES: &[&str] = &["/", "/home", "/editor", "/settings"];
-
     fn to_napi_err(err: forma_kernel::FormaError) -> Error {
         Error::from_reason(err.to_string())
     }
 
     #[napi(js_name = "createSession")]
     pub fn js_create_session(width: u32, height: u32, surface_ptr: BigInt) -> Result<u32> {
-        let (_, ptr, _) = surface_ptr.get_u64();
-        super::create_session(width, height, ptr).map_err(to_napi_err)
+        let (sign, ptr, lossless) = surface_ptr.get_u64();
+        let validated = super::validate_surface_ptr(sign, ptr, lossless).map_err(to_napi_err)?;
+        super::create_session(width, height, validated).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "closeSession")]
+    pub fn js_close_session(session_id: u32) -> Result<bool> {
+        super::close_session(session_id).map_err(to_napi_err)
     }
 
     #[napi(js_name = "submitFuicV2")]
@@ -401,15 +435,23 @@ mod ohos_exports {
     }
 
     #[napi(js_name = "exportContinuityFhmc")]
-    pub fn js_export_continuity_fhmc(session_id: u32) -> Result<ArrayBuffer> {
-        let out = super::export_continuity_fhmc(session_id, DEFAULT_ROUTES).map_err(to_napi_err)?;
+    pub fn js_export_continuity_fhmc(
+        session_id: u32,
+        allowed_routes: Vec<String>,
+    ) -> Result<ArrayBuffer> {
+        let refs: Vec<&str> = allowed_routes.iter().map(String::as_str).collect();
+        let out = super::export_continuity_fhmc(session_id, &refs).map_err(to_napi_err)?;
         Ok(ArrayBuffer::from(out))
     }
 
     #[napi(js_name = "restoreContinuityFhmc")]
-    pub fn js_restore_continuity_fhmc(session_id: u32, bytes: ArrayBuffer) -> Result<String> {
-        super::restore_continuity_fhmc(session_id, bytes.as_ref(), DEFAULT_ROUTES)
-            .map_err(to_napi_err)
+    pub fn js_restore_continuity_fhmc(
+        session_id: u32,
+        bytes: ArrayBuffer,
+        allowed_routes: Vec<String>,
+    ) -> Result<String> {
+        let refs: Vec<&str> = allowed_routes.iter().map(String::as_str).collect();
+        super::restore_continuity_fhmc(session_id, bytes.as_ref(), &refs).map_err(to_napi_err)
     }
 }
 
@@ -487,5 +529,25 @@ mod tests {
 
         assert!(host.close_session(sid));
         assert!(host.drain_events_v2(sid).is_err());
+    }
+
+    #[test]
+    fn napi_host_enforces_max_sessions_and_validates_surface_ptr() {
+        assert_eq!(validate_surface_ptr(false, 0xCAFE, true).unwrap(), 0xCAFE);
+        assert!(validate_surface_ptr(true, 1, true).is_err());
+        assert!(validate_surface_ptr(false, 1, false).is_err());
+
+        let mut host = OhosNapiHost::new();
+        let mut ids = Vec::with_capacity(MAX_SESSIONS);
+        for i in 0..MAX_SESSIONS {
+            ids.push(host.create_session(64, 64, (i + 1) as u64).unwrap());
+        }
+        assert!(host.create_session(64, 64, 0xDEAD).is_err());
+        assert!(host.close_session(ids[0]));
+        assert!(host.create_session(64, 64, 0xBEEF).is_ok());
+
+        let singleton = create_session(64, 64, 0x1234).unwrap();
+        assert!(close_session(singleton).unwrap());
+        assert!(!close_session(singleton).unwrap());
     }
 }

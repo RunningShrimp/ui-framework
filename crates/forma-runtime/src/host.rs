@@ -729,11 +729,12 @@ mod tests {
             .hitl_ledger_mut()
             .confirm(req_other, InputSource::Human)
             .unwrap();
+        let other_serial = other_proof.serial();
         assert!(matches!(
-            host.invoke_command(&id, &rctx, agent_ctx(Some(other_proof.clone()))),
+            host.invoke_command(&id, &rctx, agent_ctx(Some(other_proof))),
             Err(FormaError::HitlApprovalRequired { .. })
         ));
-        assert!(host.hitl_ledger_mut().is_outstanding(other_proof.serial()));
+        assert!(host.hitl_ledger_mut().is_outstanding(other_serial));
         assert_eq!(runs.get(), 0);
         // 3. Valid proof succeeds exactly once; replay MUST fail without re-executing handler!
         let req = host
@@ -744,13 +745,17 @@ mod tests {
             .hitl_ledger_mut()
             .confirm(req, InputSource::Human)
             .unwrap();
+        let proof_ledger = proof.ledger_id();
+        let proof_serial = proof.serial();
         assert!(
-            host.invoke_command(&id, &rctx, agent_ctx(Some(proof.clone())))
+            host.invoke_command(&id, &rctx, agent_ctx(Some(proof)))
                 .is_ok()
         );
         assert_eq!(runs.get(), 1);
+        let replayed =
+            HitlApprovalProof::new(proof_ledger, proof_serial, String::from("workspace.delete"));
         let replay = host
-            .invoke_command(&id, &rctx, agent_ctx(Some(proof)))
+            .invoke_command(&id, &rctx, agent_ctx(Some(replayed)))
             .unwrap_err();
         assert!(matches!(replay, FormaError::HitlApprovalRequired { .. }));
         assert_eq!(

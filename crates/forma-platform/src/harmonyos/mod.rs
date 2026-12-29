@@ -7,7 +7,6 @@
 //! - [`ime_a11y`]:`OH_InputMethod` 与 `OH_ArkUI_AccessibilityProvider` 纯安全映射层;
 //! - [`desktop_2in1`]:PC `2in1` 严格 5 步沉浸式标题栏守卫与 UDMF 拖拽载荷桥;
 //! - [`continuity`]:`onContinue` `FHMC` 有界序列化编解码(上限 `128 KiB` + 路由白名单);
-//! - [`intents`]:纯 Rust HMAF `insight_intent.json` 生成器(高风险/破坏性强制 `require_hitl: true`);
 //! - [`framebuffer`]:按 stride 拷贝 RGBA8 像素与 `HarmonyFormFactor::{Mobile, Pc2In1}` 能力配置;
 //! - [`surface`]:安全逻辑——`Surface` 事件/生命周期、`present()` 回退提交与 `fence_fd` 管理;
 //! - [`keymap`]:OHOS KeyCode → `Option<NativeKey>` 纯映射(未知键返回 `None`)。
@@ -19,7 +18,6 @@ pub mod continuity;
 pub mod desktop_2in1;
 pub mod framebuffer;
 pub mod ime_a11y;
-pub mod intents;
 pub mod keymap;
 pub mod stage;
 
@@ -40,7 +38,6 @@ pub use ime_a11y::{
     OhosImeBridge, OhosImeEvent, OhosSemanticAction, map_ohos_a11y_action, map_ohos_ime_event,
     project_accesskit_to_ohos_elements,
 };
-pub use intents::{InsightIntentDescriptor, IntentRiskTier, generate_insight_intents_json};
 pub use stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,
     HarmonySurfaceHolder, HarmonySurfaceHolderState, OhosPresentPath, TitlebarAvoidRect,

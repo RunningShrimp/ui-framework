@@ -873,7 +873,6 @@ impl FrameEngine {
             border_roles: self.visual.border_roles.len(),
             shadows: self.visual.shadows.len(),
             custom_paint: self.visual.custom_paint.len(),
-            glyph_colors: self.editor.glyph_colors.len(),
             text_backgrounds: self.editor.text_backgrounds.len(),
             text_underlines: self.editor.text_underlines.len(),
             state_store_entries: self.state_store.total_entries(),

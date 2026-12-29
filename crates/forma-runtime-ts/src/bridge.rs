@@ -5,7 +5,9 @@
 use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use forma_design::dlp::Tokens;
 use forma_design::typography::{TextRole, text_metrics};
@@ -27,6 +29,54 @@ use crate::hot_reload::{ReloadReport, SIGNAL_SNAPSHOT_SCHEMA_VERSION, SignalSnap
 
 /// JS 侧节点句柄上限(实现护栏:桥接表不无限增长)。
 pub const MAX_JS_NODES: usize = 4096;
+
+/// QuickJS 堆内存上限(64 MiB)。
+const JS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// QuickJS 调用栈上限(1 MiB)。
+const JS_MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
+/// 单次 JS eval 的中断检查步数预算。
+const JS_MAX_INTERRUPT_TICKS: u64 = 50_000;
+/// 单次 JS eval 的墙钟超时(毫秒)。
+const JS_EVAL_TIMEOUT_MS: u64 = 2_000;
+
+fn monotonic_ms() -> u64 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    BOOT.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct EvalBudget {
+    deadline_ms: AtomicU64,
+    ticks: AtomicU64,
+}
+
+impl EvalBudget {
+    fn new() -> Self {
+        Self {
+            deadline_ms: AtomicU64::new(u64::MAX),
+            ticks: AtomicU64::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.ticks.store(0, Ordering::Relaxed);
+        self.deadline_ms.store(
+            monotonic_ms().saturating_add(JS_EVAL_TIMEOUT_MS),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn should_interrupt(&self) -> bool {
+        let count = self.ticks.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        count > JS_MAX_INTERRUPT_TICKS || monotonic_ms() >= self.deadline_ms.load(Ordering::Relaxed)
+    }
+}
+
+fn configure_runtime(rt: &Runtime, budget: &Arc<EvalBudget>) {
+    rt.set_memory_limit(JS_MEMORY_LIMIT_BYTES);
+    rt.set_max_stack_size(JS_MAX_STACK_SIZE_BYTES);
+    let b = Arc::clone(budget);
+    rt.set_interrupt_handler(Some(Box::new(move || b.should_interrupt())));
+}
 
 /// 生成的 `FUIC` v2 / `FUEV` v2 常量单一真相源(SSOT:`packages/forma-ts/src/generated_ir.js`)。
 const GENERATED_IR_JS: &str = include_str!("../../../packages/forma-ts/src/generated_ir.js");
@@ -523,6 +573,7 @@ fn design_surface_role(role: SurfaceRole) -> forma_design::SurfaceRole {
 pub struct TsRuntime {
     state: Rc<RefCell<BridgeState>>,
     ctx: RefCell<Option<Context>>,
+    eval_budget: Arc<EvalBudget>,
 }
 
 impl TsRuntime {
@@ -540,7 +591,16 @@ impl TsRuntime {
                 width, height, backend,
             ))),
             ctx: RefCell::new(None),
+            eval_budget: Arc::new(EvalBudget::new()),
         }
+    }
+
+    /// 宿主侧独占的人类审批确认接口(永不暴露给 QuickJS 脚本)。
+    pub fn confirm_approval(&self, request: f64) -> f64 {
+        let Ok(mut st) = self.state.try_borrow_mut() else {
+            return -1.0;
+        };
+        st.confirm_approval(request)
     }
 
     /// 探针:句柄对应的内核节点。
@@ -601,7 +661,7 @@ impl TsRuntime {
         let Some(ctx) = slot.as_ref() else {
             return Ok(SignalSnapshot::empty());
         };
-        snapshot_signals_in_ctx(ctx)
+        snapshot_signals_in_ctx(ctx, &self.eval_budget)
     }
 
     /// 将 [`SignalSnapshot`] 中键与 `type_tag` 均匹配的信号恢复至当前运行时。
@@ -610,7 +670,7 @@ impl TsRuntime {
         let Some(ctx) = slot.as_ref() else {
             return Ok(0);
         };
-        restore_signals_in_ctx(ctx, snapshot)
+        restore_signals_in_ctx(ctx, &self.eval_budget, snapshot)
     }
 
     /// 原子热重载脚本:保留匹配 `(scope_id, key, type_tag)` 的具名信号;
@@ -658,11 +718,14 @@ impl TsRuntime {
         fresh_state.engine.set_focus_ring_spec(focus_ring_spec);
         let candidate_state = Rc::new(RefCell::new(fresh_state));
 
+        let candidate_budget = Arc::new(EvalBudget::new());
         let rt = Runtime::new().map_err(js_err)?;
+        configure_runtime(&rt, &candidate_budget);
         let candidate_ctx = Context::full(&rt).map_err(js_err)?;
+        candidate_budget.reset();
         candidate_ctx.with(|ctx| install(&ctx, Rc::clone(&candidate_state)))?;
-        eval_script_in_ctx(&candidate_ctx, script)?;
-        let restored = restore_signals_in_ctx(&candidate_ctx, &snapshot)?;
+        eval_script_in_ctx(&candidate_ctx, &candidate_budget, script)?;
+        let restored = restore_signals_in_ctx(&candidate_ctx, &candidate_budget, &snapshot)?;
         if had_root && candidate_state.borrow().root.is_none() {
             return Err(FormaError::InvalidOperation {
                 reason: "hot reload script did not mount a root view".to_owned(),
@@ -672,6 +735,7 @@ impl TsRuntime {
 
         // 仅在候选脚本求值与信号恢复全部成功后原子切换,杜绝 rquickjs 闭包 Rc 撕裂。
         self.state = candidate_state;
+        self.eval_budget = candidate_budget;
         self.ctx = RefCell::new(Some(candidate_ctx));
         Ok(ReloadReport { restored, skipped })
     }
@@ -699,14 +763,16 @@ impl TsRuntime {
         let mut slot = self.ctx.borrow_mut();
         if slot.is_none() {
             let rt = Runtime::new().map_err(js_err)?;
+            configure_runtime(&rt, &self.eval_budget);
             let ctx = Context::full(&rt).map_err(js_err)?;
+            self.eval_budget.reset();
             ctx.with(|ctx| install(&ctx, Rc::clone(&self.state)))?;
             *slot = Some(ctx);
         }
         let ctx = slot.as_ref().ok_or_else(|| FormaError::InvalidOperation {
             reason: "Forma-TS context initialization failed".into(),
         })?;
-        eval_script_in_ctx(ctx, script)
+        eval_script_in_ctx(ctx, &self.eval_budget, script)
     }
 
     fn eval_value(&self, expr: &str) -> Result<usize, FormaError> {
@@ -714,6 +780,7 @@ impl TsRuntime {
         let Some(ctx) = slot.as_ref() else {
             return Ok(0);
         };
+        self.eval_budget.reset();
         ctx.with(|ctx| {
             let n = ctx.eval::<f64, _>(expr).map_err(js_err)?;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -727,7 +794,8 @@ impl TsRuntime {
     }
 }
 
-fn eval_script_in_ctx(ctx: &Context, script: &str) -> Result<(), FormaError> {
+fn eval_script_in_ctx(ctx: &Context, budget: &EvalBudget, script: &str) -> Result<(), FormaError> {
+    budget.reset();
     ctx.with(|ctx| -> Result<(), FormaError> {
         let wrapped = format!(
             "(function () {{ try {{\n{script}\n}} catch (e) {{ return String((e && e.message) || e); }} return \"\"; }})()"
@@ -744,7 +812,11 @@ fn eval_script_in_ctx(ctx: &Context, script: &str) -> Result<(), FormaError> {
     })
 }
 
-fn snapshot_signals_in_ctx(ctx: &Context) -> Result<SignalSnapshot, FormaError> {
+fn snapshot_signals_in_ctx(
+    ctx: &Context,
+    budget: &EvalBudget,
+) -> Result<SignalSnapshot, FormaError> {
+    budget.reset();
     let raw = ctx.with(|ctx| {
         ctx.eval::<String, _>("JSON.stringify(FormaTS.snapshotSignals())")
             .map_err(js_err)
@@ -764,7 +836,12 @@ fn snapshot_signals_in_ctx(ctx: &Context) -> Result<SignalSnapshot, FormaError> 
     Ok(snapshot)
 }
 
-fn restore_signals_in_ctx(ctx: &Context, snapshot: &SignalSnapshot) -> Result<usize, FormaError> {
+fn restore_signals_in_ctx(
+    ctx: &Context,
+    budget: &EvalBudget,
+    snapshot: &SignalSnapshot,
+) -> Result<usize, FormaError> {
+    budget.reset();
     let payload = serde_json::to_string(snapshot).map_err(|err| FormaError::InvalidOperation {
         reason: format!("failed to serialize SignalSnapshot: {err}"),
     })?;
@@ -794,10 +871,12 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         .set(
             "submitBatch",
             Function::new(ctx.clone(), move |buf: ArrayBuffer<'_>| -> f64 {
-                let Some(bytes) = buf.as_bytes() else {
-                    return s.borrow_mut().fail("detached ArrayBuffer");
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return -1.0;
                 };
-                let mut st = s.borrow_mut();
+                let Some(bytes) = buf.as_bytes() else {
+                    return st.fail("detached ArrayBuffer");
+                };
                 match st.submit_batch(bytes) {
                     Ok(root_id) => f64::from(root_id.0),
                     Err(err) => st.fail_err(&err),
@@ -815,7 +894,9 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
                 ctx.clone(),
                 move |ctx: Ctx<'js>| -> rquickjs::Result<ArrayBuffer<'js>> {
                     let bytes = {
-                        let mut st = s.borrow_mut();
+                        let Ok(mut st) = s.try_borrow_mut() else {
+                            return ArrayBuffer::new_copy(ctx, Vec::<u8>::new());
+                        };
                         match st.drain_events_bytes() {
                             Ok(bytes) => bytes,
                             Err(err) => {
@@ -836,7 +917,9 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         .set(
             "checkWriteGuard",
             Function::new(ctx.clone(), move || -> f64 {
-                let mut st = s.borrow_mut();
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return -1.0;
+                };
                 match st.engine.check_write_guard() {
                     Ok(()) => 0.0,
                     Err(err) => st.fail_err(&err),
@@ -845,13 +928,16 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         )
         .map_err(js_err)?;
 
-    // --- 错误读取 / 帧推进 / HITL 审批 ---
+    // --- 错误读取 / 帧推进 / HITL 审批请求(确认仅限 Rust 宿主独占 `TsRuntime::confirm_approval`) ---
     let s = Rc::clone(&state);
     forma
         .set(
             "lastError",
             Function::new(ctx.clone(), move || -> String {
-                s.borrow().last_error.clone().unwrap_or_default()
+                s.try_borrow()
+                    .ok()
+                    .and_then(|st| st.last_error.clone())
+                    .unwrap_or_default()
             }),
         )
         .map_err(js_err)?;
@@ -859,7 +945,12 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
     forma
         .set(
             "tick",
-            Function::new(ctx.clone(), move || -> f64 { s.borrow_mut().tick() }),
+            Function::new(ctx.clone(), move || -> f64 {
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return -1.0;
+                };
+                st.tick()
+            }),
         )
         .map_err(js_err)?;
     let s = Rc::clone(&state);
@@ -867,16 +958,10 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         .set(
             "requestApproval",
             Function::new(ctx.clone(), move |name: String| -> f64 {
-                s.borrow_mut().request_approval(&name)
-            }),
-        )
-        .map_err(js_err)?;
-    let s = Rc::clone(&state);
-    forma
-        .set(
-            "confirmApproval",
-            Function::new(ctx.clone(), move |request: f64| -> f64 {
-                s.borrow_mut().confirm_approval(request)
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return -1.0;
+                };
+                st.request_approval(&name)
             }),
         )
         .map_err(js_err)?;
@@ -885,8 +970,11 @@ fn install<'js>(ctx: &Ctx<'js>, state: Rc<RefCell<BridgeState>>) -> Result<(), F
         .set(
             "pendingApprovals",
             Function::new(ctx.clone(), move || -> f64 {
+                let Ok(st) = s.try_borrow() else {
+                    return -1.0;
+                };
                 #[allow(clippy::cast_precision_loss)]
-                let count = s.borrow().pending_approvals() as f64;
+                let count = st.pending_approvals() as f64;
                 count
             }),
         )
@@ -1425,6 +1513,49 @@ mod tests {
     fn unknown_approval_fails_closed() {
         let mut state = BridgeState::new(64, 48);
         assert_eq!(state.confirm_approval(99.0), -1.0);
+    }
+
+    #[test]
+    fn js_cannot_call_confirm_approval_to_self_approve() {
+        let runtime = TsRuntime::new(64, 48);
+        runtime
+            .eval(
+                r#"
+                if (typeof forma.confirmApproval !== "undefined") {
+                    throw new Error("confirmApproval must not be exposed to JS");
+                }
+                const archive = FormaTS.agentAction({
+                    name: "wipe_all",
+                    risk: "destructive",
+                    run: () => { throw new Error("must not self-execute"); },
+                });
+                let req = -1;
+                try { archive.invokeFromAgent({}); } catch (e) { req = e.request; }
+                if (req < 0) throw new Error("expected approval request");
+                let threw = false;
+                try { forma.confirmApproval(req); } catch (_) { threw = true; }
+                if (!threw) throw new Error("JS confirmApproval must throw");
+                let approveThrew = false;
+                try { archive.approve(req); } catch (_) { approveThrew = true; }
+                if (!approveThrew) throw new Error("JS archive.approve must throw");
+                if (forma.pendingApprovals() !== 1) throw new Error("pending request must remain");
+                "#,
+            )
+            .unwrap();
+        // Rust host remains the sole confirmation authority (single-use).
+        assert_eq!(runtime.confirm_approval(0.0), 0.0);
+        assert_eq!(runtime.confirm_approval(0.0), -1.0);
+    }
+
+    #[test]
+    fn js_infinite_loop_aborts_cleanly_via_interrupt_handler() {
+        let runtime = TsRuntime::new(64, 48);
+        let err = runtime.eval("while (1) {}").unwrap_err();
+        assert!(matches!(err, FormaError::InvalidOperation { .. }));
+        // Subsequent eval resets the budget and continues working cleanly.
+        runtime
+            .eval("if (2 + 2 !== 4) throw new Error('broken after interrupt');")
+            .unwrap();
     }
 
     #[test]

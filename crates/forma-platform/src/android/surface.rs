@@ -59,14 +59,26 @@ impl AndroidSurface {
         }
     }
 
-    /// 挂接宿主提供的安全不透明 `ANativeWindow` 句柄。
+    /// 挂接宿主提供的安全不透明 `ANativeWindow` 句柄(获取引用计数的独占持有权)。
     pub fn attach_window(&mut self, window: OpaqueWindowHandle) -> Result<(), FormaError> {
-        self.pending_window = Some(window);
+        ffi::acquire_window(window);
+        if let Some(prev) = self.pending_window.replace(window) {
+            ffi::release_window(prev);
+        }
         Ok(())
     }
 
-    /// 挂接输入队列(NativeActivity 的 `AInputQueue`);之后由 `pump_os` 安全排空。
+    fn detach_input_queue(&mut self) {
+        if let Some(queue) = self.queue.take()
+            && self.looper.is_some()
+        {
+            ffi::LooperHandle::detach_input_queue(queue);
+        }
+    }
+
+    /// 挂接输入队列(NativeActivity 的 `AInputQueue`);重绑前先分离旧队列。
     pub fn attach_input_queue(&mut self, queue: OpaqueInputQueueHandle) -> Result<(), FormaError> {
+        self.detach_input_queue();
         self.queue = Some(queue);
         if let Some(looper) = &self.looper {
             looper.attach_input_queue(queue, IDENT_INPUT);
@@ -125,6 +137,21 @@ impl AndroidSurface {
     }
 }
 
+impl Drop for AndroidSurface {
+    fn drop(&mut self) {
+        self.detach_input_queue();
+        if let Some(pending) = self.pending_window.take() {
+            ffi::release_window(pending);
+        }
+        for (_, entry) in self.core.iter_mut() {
+            if entry.open {
+                entry.open = false;
+                ffi::release_window(entry.handle);
+            }
+        }
+    }
+}
+
 impl Default for AndroidSurface {
     fn default() -> Self {
         Self::new()
@@ -140,6 +167,7 @@ impl Surface for AndroidSurface {
         };
         let status = ffi::set_buffers_geometry(window, spec.width, spec.height);
         if status != 0 {
+            ffi::release_window(window);
             return Err(FormaError::InvalidOperation {
                 reason: format!("ANativeWindow_setBuffersGeometry 失败({status})"),
             });
@@ -152,7 +180,13 @@ impl Surface for AndroidSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        let _ = self.core.close_window(id);
+        if let Some(window) = self.core.close_window_checked(id, "Android")? {
+            ffi::release_window(window.handle);
+            let any_open = self.core.iter_mut().any(|(_, w)| w.open);
+            if !any_open {
+                self.detach_input_queue();
+            }
+        }
         Ok(())
     }
 

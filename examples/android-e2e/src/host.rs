@@ -289,9 +289,18 @@ struct HostState {
 /// `app` must be provided by glue's `android_app_entry` with looper TLS ready.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn android_main(app: *mut AndroidApp) {
-    let state = unsafe { run_host(app) };
-    if let Err(error) = state {
-        e2e_log(&format!("e2e_fatal {error:?}"));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { run_host(app) };
+        if let Err(error) = state {
+            e2e_log(&format!("e2e_fatal {error:?}"));
+        }
+    }));
+    if outcome.is_err() {
+        // SAFETY: static C string literals avoid heap allocation or secondary panics across FFI.
+        unsafe {
+            __android_log_write(6, c"FORMA_E2E".as_ptr(), c"e2e_panic android_main".as_ptr());
+        }
+        std::process::abort();
     }
 }
 
@@ -313,8 +322,21 @@ unsafe extern "C" fn ANativeActivity_onCreate(
     saved_state: *mut c_void,
     saved_state_size: usize,
 ) {
-    // SAFETY: arguments forwarded verbatim to glue's renamed entry.
-    unsafe { forma_glue_activity_on_create(activity, saved_state, saved_state_size) }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: arguments forwarded verbatim to glue's renamed entry.
+        unsafe { forma_glue_activity_on_create(activity, saved_state, saved_state_size) }
+    }));
+    if outcome.is_err() {
+        // SAFETY: static C string literals avoid heap allocation or secondary panics across FFI.
+        unsafe {
+            __android_log_write(
+                6,
+                c"FORMA_E2E".as_ptr(),
+                c"e2e_panic ANativeActivity_onCreate".as_ptr(),
+            );
+        }
+        std::process::abort();
+    }
 }
 
 /// Host loop: bind callbacks, wait for window, drive `WorkbenchApp`, auto-finish.
@@ -556,20 +578,28 @@ fn pump_looper() {
 /// # Safety
 /// Called by glue's `process_cmd` with a valid `app`.
 unsafe extern "C" fn handle_cmd(app: *mut AndroidApp, cmd: c_int) {
-    // SAFETY: `app` is provided non-null by glue on the glue thread.
-    unsafe {
-        match cmd {
-            APP_CMD_INIT_WINDOW => {
-                HOST_WINDOW.store((*app).window, Ordering::Release);
-                HOST_ACTIVITY.store((*app).activity, Ordering::Release);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `app` is provided non-null by glue on the glue thread.
+        unsafe {
+            match cmd {
+                APP_CMD_INIT_WINDOW => {
+                    HOST_WINDOW.store((*app).window, Ordering::Release);
+                    HOST_ACTIVITY.store((*app).activity, Ordering::Release);
+                }
+                APP_CMD_TERM_WINDOW => {
+                    HOST_WINDOW.store(ptr::null_mut(), Ordering::Release);
+                }
+                APP_CMD_DESTROY => {
+                    HOST_FINISH.store(true, Ordering::Release);
+                }
+                _ => {}
             }
-            APP_CMD_TERM_WINDOW => {
-                HOST_WINDOW.store(ptr::null_mut(), Ordering::Release);
-            }
-            APP_CMD_DESTROY => {
-                HOST_FINISH.store(true, Ordering::Release);
-            }
-            _ => {}
+        }
+    }));
+    if outcome.is_err() {
+        // SAFETY: static C string literals avoid heap allocation or secondary panics across FFI.
+        unsafe {
+            __android_log_write(6, c"FORMA_E2E".as_ptr(), c"e2e_panic handle_cmd".as_ptr());
         }
     }
 }
@@ -579,73 +609,85 @@ unsafe extern "C" fn handle_cmd(app: *mut AndroidApp, cmd: c_int) {
 /// # Safety
 /// Called by glue's `process_input` with `event` valid for the call duration.
 unsafe extern "C" fn handle_input(_app: *mut AndroidApp, event: *const ndk::AInputEvent) -> c_int {
-    if event.is_null() {
-        return 0;
-    }
-    // SAFETY: `event` is non-null and read-only getters do not retain it.
-    unsafe {
-        let event_type = ndk::AInputEvent_getType(event);
-        let native = if event_type == ndk::AINPUT_EVENT_TYPE_KEY {
-            if ndk::AKeyEvent_getAction(event) == ndk::AKEY_EVENT_ACTION_DOWN {
-                map_android_key(ndk::AKeyEvent_getKeyCode(event)).map(|key| {
-                    NativeEvent::KeyPressed {
-                        id: WindowId(E2E_WINDOW_ID),
-                        key,
-                        shift: ndk::AKeyEvent_getMetaState(event) & 1 != 0,
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if event.is_null() {
+            return 0;
+        }
+        // SAFETY: `event` is non-null and read-only getters do not retain it.
+        unsafe {
+            let event_type = ndk::AInputEvent_getType(event);
+            let native = if event_type == ndk::AINPUT_EVENT_TYPE_KEY {
+                if ndk::AKeyEvent_getAction(event) == ndk::AKEY_EVENT_ACTION_DOWN {
+                    map_android_key(ndk::AKeyEvent_getKeyCode(event)).map(|key| {
+                        NativeEvent::KeyPressed {
+                            id: WindowId(E2E_WINDOW_ID),
+                            key,
+                            shift: ndk::AKeyEvent_getMetaState(event) & 1 != 0,
+                        }
+                    })
+                } else {
+                    None
+                }
+            } else if event_type == ndk::AINPUT_EVENT_TYPE_MOTION {
+                let action = ndk::AMotionEvent_getAction(event) & ndk::AMOTION_EVENT_ACTION_MASK;
+                let raw_x = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_X, 0);
+                let raw_y = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_Y, 0);
+                let dw = DISPLAY_WIDTH.load(Ordering::Acquire).max(1) as f32;
+                let dh = DISPLAY_HEIGHT.load(Ordering::Acquire).max(1) as f32;
+                let rw = RENDER_WIDTH.load(Ordering::Acquire).max(1) as f32;
+                let rh = RENDER_HEIGHT.load(Ordering::Acquire).max(1) as f32;
+                let x = raw_x * (rw / dw);
+                let y = raw_y * (rh / dh);
+                match action {
+                    ndk::AMOTION_EVENT_ACTION_DOWN => {
+                        e2e_log(&format!(
+                            "e2e_motion down raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
+                        ));
+                        Some(NativeEvent::PointerPressed {
+                            id: WindowId(E2E_WINDOW_ID),
+                            x,
+                            y,
+                        })
                     }
-                })
+                    ndk::AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved {
+                        id: WindowId(E2E_WINDOW_ID),
+                        x,
+                        y,
+                    }),
+                    ndk::AMOTION_EVENT_ACTION_UP => {
+                        e2e_log(&format!(
+                            "e2e_motion up raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
+                        ));
+                        Some(NativeEvent::PointerReleased {
+                            id: WindowId(E2E_WINDOW_ID),
+                            x,
+                            y,
+                        })
+                    }
+                    _ => None,
+                }
             } else {
                 None
-            }
-        } else if event_type == ndk::AINPUT_EVENT_TYPE_MOTION {
-            let action = ndk::AMotionEvent_getAction(event) & ndk::AMOTION_EVENT_ACTION_MASK;
-            let raw_x = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_X, 0);
-            let raw_y = ndk::AMotionEvent_getAxisValue(event, ndk::AMOTION_EVENT_AXIS_Y, 0);
-            let dw = DISPLAY_WIDTH.load(Ordering::Acquire).max(1) as f32;
-            let dh = DISPLAY_HEIGHT.load(Ordering::Acquire).max(1) as f32;
-            let rw = RENDER_WIDTH.load(Ordering::Acquire).max(1) as f32;
-            let rh = RENDER_HEIGHT.load(Ordering::Acquire).max(1) as f32;
-            let x = raw_x * (rw / dw);
-            let y = raw_y * (rh / dh);
-            match action {
-                ndk::AMOTION_EVENT_ACTION_DOWN => {
-                    e2e_log(&format!(
-                        "e2e_motion down raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
-                    ));
-                    Some(NativeEvent::PointerPressed {
-                        id: WindowId(E2E_WINDOW_ID),
-                        x,
-                        y,
-                    })
+            };
+            if let Some(native) = native {
+                if let Ok(mut queue) = HOST_EVENTS.lock() {
+                    queue.push(native);
                 }
-                ndk::AMOTION_EVENT_ACTION_MOVE => Some(NativeEvent::PointerMoved {
-                    id: WindowId(E2E_WINDOW_ID),
-                    x,
-                    y,
-                }),
-                ndk::AMOTION_EVENT_ACTION_UP => {
-                    e2e_log(&format!(
-                        "e2e_motion up raw=({raw_x:.1},{raw_y:.1}) scaled=({x:.1},{y:.1})"
-                    ));
-                    Some(NativeEvent::PointerReleased {
-                        id: WindowId(E2E_WINDOW_ID),
-                        x,
-                        y,
-                    })
-                }
-                _ => None,
+                return 1;
             }
-        } else {
-            None
-        };
-        if let Some(native) = native {
-            if let Ok(mut queue) = HOST_EVENTS.lock() {
-                queue.push(native);
+        }
+        0
+    }));
+    match outcome {
+        Ok(handled) => handled,
+        Err(_) => {
+            // SAFETY: static C string literals avoid heap allocation or secondary panics across FFI.
+            unsafe {
+                __android_log_write(6, c"FORMA_E2E".as_ptr(), c"e2e_panic handle_input".as_ptr());
             }
-            return 1;
+            0
         }
     }
-    0
 }
 
 /// Drain the callback event queue once per loop tick.

@@ -225,6 +225,10 @@ pub const EI_STATUS_TABLE: &[EiStatus] = &[
     },
 ];
 
+fn missing_accessible_name(role: Role, name: &str) -> bool {
+    role.is_interactive() && name.trim().is_empty()
+}
+
 /// 按指定最小目标尺寸审计(`Coarse` 触控传 44)。
 #[must_use]
 pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport {
@@ -237,8 +241,8 @@ pub fn audit_with(engine: &FrameEngine, min_target_px: f32) -> ErgonomicsReport 
     let mut interactive: Vec<(NodeId, Rect)> = Vec::new();
     for (node, entry) in engine.ax().entries() {
         report.checked += 1;
-        // EI-08:交互角色必须有非空可访问名(注册期已强制,此处兜底)。
-        if entry.name.is_empty() && entry.role.is_interactive() {
+        // EI-08:交互角色必须有非空可访问名(注册期已强制,此处兜底含纯空白)。
+        if missing_accessible_name(entry.role, &entry.name) {
             report.violations.push(ErgonomicsViolation {
                 invariant: "EI-08",
                 node,
@@ -797,5 +801,36 @@ mod tests {
                 .any(|v| v.invariant == "EI-08" && v.node == drag_node),
             "drag node without GestureA11yFallback must violate EI-08: {report:?}"
         );
+    }
+
+    #[test]
+    fn audit_flags_whitespace_only_accessible_name_as_ei08() {
+        let mut engine = FrameEngine::new(Size {
+            width: 400.0,
+            height: 300.0,
+        });
+        let root = engine.create_node();
+        let btn = engine.create_node();
+        engine
+            .insert_child(root, btn, forma_kernel::InsertPos::Append)
+            .unwrap();
+        let _ = engine.set_style(
+            btn,
+            Style {
+                size: Size {
+                    width: Dimension::length(40.0),
+                    height: Dimension::length(40.0),
+                },
+                ..Style::default()
+            },
+        );
+        assert!(missing_accessible_name(Role::Button, ""));
+        assert!(missing_accessible_name(Role::Button, "   \t\n"));
+        assert!(!missing_accessible_name(Role::Button, "Save"));
+        assert!(!missing_accessible_name(Role::Generic, "   "));
+        assert!(matches!(
+            engine.register_ax(btn, Role::Button, "   \t\n"),
+            Err(forma_kernel::FormaError::MissingAccessibleName { .. })
+        ));
     }
 }

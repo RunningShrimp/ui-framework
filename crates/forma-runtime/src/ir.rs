@@ -2069,14 +2069,18 @@ fn size_spec_to_dimension(spec: SizeSpec) -> Dimension {
 
 fn callback_event_to_engine_event(event: CallbackEvent) -> Option<EventType> {
     match event {
-        CallbackEvent::Click | CallbackEvent::DoubleClick | CallbackEvent::LongPress => {
-            Some(EventType::Click)
-        }
-        CallbackEvent::Input | CallbackEvent::Submit => Some(EventType::Input),
-        CallbackEvent::HoverEnter | CallbackEvent::HoverLeave | CallbackEvent::Drag => {
-            Some(EventType::PointerMove)
-        }
-        CallbackEvent::Focus | CallbackEvent::Blur => None,
+        CallbackEvent::Click => Some(EventType::Click),
+        CallbackEvent::Input => Some(EventType::Input),
+        // Events without a 1:1 `forma_kernel::EventType` variant must not be silently aliased
+        // to `Click`/`Input`/`PointerMove` (which fires bogus callbacks on unrelated input).
+        CallbackEvent::DoubleClick
+        | CallbackEvent::LongPress
+        | CallbackEvent::Submit
+        | CallbackEvent::HoverEnter
+        | CallbackEvent::HoverLeave
+        | CallbackEvent::Drag
+        | CallbackEvent::Focus
+        | CallbackEvent::Blur => None,
     }
 }
 
@@ -5282,5 +5286,33 @@ mod tests {
         let style = engine.style(exec.node_id(root).unwrap()).unwrap();
         assert_eq!(style.overflow.x, Overflow::Hidden);
         assert_eq!(style.overflow.y, Overflow::Scroll);
+    }
+
+    #[test]
+    fn callback_event_mapping_does_not_alias_distinct_events() {
+        assert_eq!(
+            callback_event_to_engine_event(CallbackEvent::Click),
+            Some(EventType::Click)
+        );
+        assert_eq!(
+            callback_event_to_engine_event(CallbackEvent::Input),
+            Some(EventType::Input)
+        );
+        for unmapped in [
+            CallbackEvent::DoubleClick,
+            CallbackEvent::LongPress,
+            CallbackEvent::Submit,
+            CallbackEvent::HoverEnter,
+            CallbackEvent::HoverLeave,
+            CallbackEvent::Drag,
+            CallbackEvent::Focus,
+            CallbackEvent::Blur,
+        ] {
+            assert_eq!(
+                callback_event_to_engine_event(unmapped),
+                None,
+                "{unmapped:?} must not alias an unrelated EventType"
+            );
+        }
     }
 }

@@ -55,6 +55,11 @@ pub(super) fn layer_clip_alpha_of(layers: &[LayerState], px: f32, py: f32) -> f3
     cov
 }
 
+const MAX_POLY_PTS_CAP: usize = 256;
+const MAX_SUBPATHS_CAP: usize = 16;
+const MAX_EDGE_XS_CAP: usize = 64;
+const MAX_LAYER_STACK_CAP: usize = 16;
+
 /// Strip-based software rasterizer with pre-allocated reusable buffers.
 ///
 /// Only a single horizontal strip (`width x strip_height`) is held in RAM at a
@@ -179,12 +184,29 @@ impl StripRenderer {
                     &mut self.encoded_strip[out_off..out_off + flush_row_bytes],
                 );
             }
-            sink.flush_strip(dx0, y0, flush_w, y1 - y0, &self.encoded_strip[..out_off])?;
+            if let Err(err) =
+                sink.flush_strip(dx0, y0, flush_w, y1 - y0, &self.encoded_strip[..out_off])
+            {
+                self.trim_scratch();
+                return Err(err);
+            }
             stats.strips_rendered = stats.strips_rendered.saturating_add(1);
             stats.bytes_flushed = stats.bytes_flushed.saturating_add(out_off);
             sy = sy_end;
         }
+        self.trim_scratch();
         Ok(stats)
+    }
+
+    fn trim_scratch(&mut self) {
+        self.poly_pts.clear();
+        self.subpaths.clear();
+        self.edge_xs.clear();
+        self.layer_stack.clear();
+        self.poly_pts.shrink_to(MAX_POLY_PTS_CAP);
+        self.subpaths.shrink_to(MAX_SUBPATHS_CAP);
+        self.edge_xs.shrink_to(MAX_EDGE_XS_CAP);
+        self.layer_stack.shrink_to(MAX_LAYER_STACK_CAP);
     }
 
     fn compute_dirty_bounds(&self, dirty_rect: Option<Rect>) -> Option<(u16, u16, u16, u16)> {

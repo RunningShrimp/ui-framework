@@ -23,14 +23,9 @@ use crate::harmonyos::ime_a11y::{
 pub type OHNativeWindow = c_void;
 /// OHOS 原生窗口缓冲句柄(不透明)。
 pub type OHNativeWindowBuffer = c_void;
-/// OHOS XComponent 句柄(不透明)。
-pub type OHXComponent = c_void;
 
 /// `OH_NativeWindow_*` 成功码。
 pub const OH_NATIVE_WINDOW_SUCCESS: i32 = 0;
-/// `OH_NativeXComponent_GetXComponentSize` 成功码。
-#[allow(dead_code)] // pending-hardware: legacy XComponent compat symbol awaiting OHOS NDK linkage.
-pub const OH_NATIVEXCOMPONENT_RESULT_SUCCESS: i32 = 0;
 /// `PROT_READ | PROT_WRITE`。
 pub const PROT_READ_WRITE: c_int = 0x3;
 /// `MAP_SHARED`。
@@ -232,17 +227,6 @@ unsafe extern "C" {
 }
 
 unsafe extern "C" {
-    /// 查询 XComponent 当前尺寸(已弃用;默认入口改用 `OH_ArkUI_SurfaceHolder`)。
-    #[deprecated(note = "use OH_ArkUI_SurfaceHolder APIs (SPEC-V3-03)")]
-    #[allow(dead_code)]
-    // pending-hardware: legacy compat extern declaration retained for migration.
-    pub fn OH_NativeXComponent_GetXComponentSize(
-        component: *mut OHXComponent,
-        window: *mut OHNativeWindow,
-        width: *mut u64,
-        height: *mut u64,
-    ) -> i32;
-
     /// POSIX `mmap`。
     pub fn mmap(
         addr: *mut c_void,
@@ -250,7 +234,7 @@ unsafe extern "C" {
         prot: c_int,
         flags: c_int,
         fd: c_int,
-        offset: isize,
+        offset: i64,
     ) -> *mut c_void;
 
     /// POSIX `munmap`。
@@ -269,76 +253,14 @@ unsafe extern "C" {
 
 /// `OH_ArkUI_SurfaceHolder` 不透明句柄。
 pub type ArkUISurfaceHolder = c_void;
-/// `OH_ArkUI_SurfaceCallback` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceCallback externs on OHOS SDK.
-pub type ArkUISurfaceCallback = c_void;
-/// `ArkUI_NodeHandle` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by ArkUI SurfaceHolder externs on OHOS SDK.
-pub type ArkUINodeHandle = c_void;
-/// `VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS` 常量。
-#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
-pub const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1_000_685_000;
-
-/// `VkSurfaceCreateInfoOHOS` ABI 结构(对齐 Vulkan `VK_OHOS_surface` 规范)。
-#[repr(C)]
-#[allow(dead_code)] // pending-hardware: awaits VK_OHOS_SURFACE device swapchain wiring.
-pub struct VkSurfaceCreateInfoOHOS {
-    /// 结构类型(`VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS`)。
-    pub s_type: i32,
-    /// 扩展链表指针。
-    pub p_next: *const c_void,
-    /// 保留标志位。
-    pub flags: u32,
-    /// 目标 `OHNativeWindow` 指针。
-    pub window: *mut OHNativeWindow,
-}
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ace_ndk.z")]
 unsafe extern "C" {
-    /// 为 XComponent 节点创建 `OH_ArkUI_SurfaceHolder`。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_Create(node: *mut ArkUINodeHandle) -> *mut ArkUISurfaceHolder;
-    /// 释放 `OH_ArkUI_SurfaceHolder`。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_Dispose(holder: *mut ArkUISurfaceHolder);
-    /// 向 `OH_ArkUI_SurfaceHolder` 注册生命周期回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceHolder_AddSurfaceCallback(
-        holder: *mut ArkUISurfaceHolder,
-        callback: *mut ArkUISurfaceCallback,
-    ) -> i32;
     /// 获取底层 `OHNativeWindow`。
     pub fn OH_ArkUI_SurfaceHolder_GetNativeWindow(
         holder: *mut ArkUISurfaceHolder,
     ) -> *mut OHNativeWindow;
-
-    /// 创建表面生命周期回调对象。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_Create() -> *mut ArkUISurfaceCallback;
-    /// 释放表面生命周期回调对象。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_Dispose(callback: *mut ArkUISurfaceCallback);
-    /// 绑定 `OnSurfaceCreated` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceCreatedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
-    );
-    /// 绑定 `OnSurfaceChanged` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceChangedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<
-            unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder, width: u64, height: u64),
-        >,
-    );
-    /// 绑定 `OnSurfaceDestroyed` 回调。
-    #[allow(dead_code)] // pending-hardware: wired from ArkTS XComponent host on OHOS SDK.
-    pub fn OH_ArkUI_SurfaceCallback_SetSurfaceDestroyedEvent(
-        callback: *mut ArkUISurfaceCallback,
-        handler: Option<unsafe extern "C" fn(holder: *mut ArkUISurfaceHolder)>,
-    );
 }
 
 /// 探测给定 `OHNativeWindow` 是否满足 `VK_OHOS_SURFACE` 建面条件。
@@ -381,9 +303,6 @@ pub unsafe fn surface_holder_native_window(
 
 /// `OH_InputMethod` 控制器不透明句柄。
 pub type InputMethodProxy = c_void;
-/// `OH_ArkUI_AccessibilityProvider` 不透明句柄。
-#[allow(dead_code)] // pending-hardware: consumed by async a11y provider extern on OHOS SDK.
-pub type ArkUIAccessibilityProvider = c_void;
 /// `ArkUI_AccessibilityElementInfo` 不透明句柄。
 pub type ArkUIAccessibilityElementInfo = c_void;
 
@@ -416,14 +335,6 @@ pub struct ArkUIA11yRect {
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ohinputmethod")]
 unsafe extern "C" {
-    /// 通知系统显示软键盘。
-    #[allow(dead_code)]
-    // pending-hardware: awaits live OH_InputMethod session hookup on device.
-    pub fn OH_InputMethodProxy_ShowKeyboard(proxy: *mut InputMethodProxy) -> i32;
-    /// 通知系统隐藏软键盘。
-    #[allow(dead_code)]
-    // pending-hardware: awaits live OH_InputMethod session hookup on device.
-    pub fn OH_InputMethodProxy_HideKeyboard(proxy: *mut InputMethodProxy) -> i32;
     /// 上报最新光标位置以驱动候选窗定位。
     pub fn OH_InputMethodProxy_NotifyCursorUpdate(
         proxy: *mut InputMethodProxy,
@@ -464,14 +375,6 @@ unsafe extern "C" {
         element: *mut ArkUIAccessibilityElementInfo,
         rect: *const ArkUIA11yRect,
     ) -> i32;
-    /// 向无障碍服务异步发送事件通知。
-    #[allow(dead_code)]
-    // pending-hardware: awaits OH_ArkUI_AccessibilityProvider callback registration on device.
-    pub fn OH_ArkUI_SendAccessibilityAsyncEvent(
-        provider: *mut ArkUIAccessibilityProvider,
-        event_info: *mut c_void,
-        callback: Option<unsafe extern "C" fn(error_code: i32)>,
-    );
 }
 
 /// 将安全 [`ImeCursorRect`] 同步给 `OH_InputMethodProxy`。
@@ -526,22 +429,42 @@ pub unsafe fn write_ohos_a11y_element(
     let text = CString::new(el.text.as_str()).map_err(|_| FormaError::InvalidOperation {
         reason: "无障碍文本含 NUL 字节".to_owned(),
     })?;
-    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效。
-    unsafe {
-        let _ = OH_ArkUI_AccessibilityElementInfoSetElementId(target, el.element_id as i64);
-        let _ = OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr());
-        let _ = OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr());
-        let _ = OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused);
-        let _ = OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled);
-        if let Some([x, y, w, h]) = el.rect {
-            let rect = ArkUIA11yRect {
-                left_top_x: x.round() as i32,
-                left_top_y: y.round() as i32,
-                right_bottom_x: (x + w).round() as i32,
-                right_bottom_y: (y + h).round() as i32,
-            };
-            let _ = OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &rect);
+    let check_rc = |name: &str, rc: i32| -> Result<(), FormaError> {
+        if rc != 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("{name} 失败({rc})"),
+            });
         }
+        Ok(())
+    };
+    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效。
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetElementId", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetElementId(target, el.element_id as i64)
+    })?;
+    check_rc(
+        "OH_ArkUI_AccessibilityElementInfoSetComponentType",
+        unsafe { OH_ArkUI_AccessibilityElementInfoSetComponentType(target, comp.as_ptr()) },
+    )?;
+    check_rc(
+        "OH_ArkUI_AccessibilityElementInfoSetAccessibilityText",
+        unsafe { OH_ArkUI_AccessibilityElementInfoSetAccessibilityText(target, text.as_ptr()) },
+    )?;
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetFocused", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetFocused(target, el.focused)
+    })?;
+    check_rc("OH_ArkUI_AccessibilityElementInfoSetEnabled", unsafe {
+        OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled)
+    })?;
+    if let Some([x, y, w, h]) = el.rect {
+        let rect = ArkUIA11yRect {
+            left_top_x: x.round() as i32,
+            left_top_y: y.round() as i32,
+            right_bottom_x: (x + w).round() as i32,
+            right_bottom_y: (y + h).round() as i32,
+        };
+        check_rc("OH_ArkUI_AccessibilityElementInfoSetScreenRect", unsafe {
+            OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &rect)
+        })?;
     }
     Ok(())
 }
@@ -570,15 +493,22 @@ pub(crate) fn wait_and_close_fence(fence_fd: i32, timeout_ms: i32) -> Result<(),
 }
 
 fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    // Preserve negative timeouts as POSIX infinite wait (`poll(..., -1)`).
+    let deadline =
+        (timeout_ms >= 0).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
     let mut pfd = PollFd {
         fd: fence_fd,
         events: POLLIN,
         revents: 0,
     };
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let wait_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let wait_ms = match deadline {
+            None => -1,
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX)
+            }
+        };
         pfd.revents = 0;
         // SAFETY: `pfd` 为栈上有效 `PollFd`,数量恒为 1。
         let rc = unsafe { poll(&mut pfd, 1, wait_ms) };
@@ -597,7 +527,7 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(EINTR) {
-            if Instant::now() < deadline {
+            if deadline.is_none_or(|dl| Instant::now() < dl) {
                 continue;
             }
             return Err(FormaError::InvalidOperation {

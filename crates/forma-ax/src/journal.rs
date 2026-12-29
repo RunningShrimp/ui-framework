@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 pub const SEGMENT_MAX_BYTES: u64 = 64 * 1024;
 /// 保留段数(轮转时删除更旧段;尺寸制保留期,上界约 512 KiB/目录)。
 pub const RETENTION_SEGMENTS: usize = 8;
-/// 链首 `prev_hash`(空链占位;保留期会裁掉链头,校验器不强校验创世)。
+/// 链首 `prev_hash`(创世占位;`seq == 0` 必须锚定此值,保留期裁头后仅校验连续性)。
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const SHA_K: [u32; 64] = [
@@ -235,15 +235,43 @@ fn list_segments(dir: &Path) -> Vec<PathBuf> {
     names.into_iter().map(|(_, path)| path).collect()
 }
 
-fn last_line_hash(path: &Path) -> Option<(String, u64)> {
-    let mut file = OpenOptions::new().read(true).open(path).ok()?;
+fn last_line_hash(path: &Path) -> std::io::Result<Option<(String, u64)>> {
+    let mut file = OpenOptions::new().read(true).open(path)?;
     let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    let line = text.lines().last()?;
-    let value: Value = serde_json::from_str(line).ok()?;
-    let hash = value.get("hash")?.as_str()?.to_owned();
-    let seq = value.get("record")?.get("seq")?.as_u64()?;
-    Some((hash, seq))
+    file.read_to_string(&mut text)?;
+    let Some(line) = text.lines().last() else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(line).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("corrupt journal tail {}: {err}", path.display()),
+        )
+    })?;
+    let hash = value
+        .get("hash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("journal tail {} missing hash", path.display()),
+            )
+        })?
+        .to_owned();
+    let parsed = JournalLine::from_value(&value).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("journal tail {} missing fields", path.display()),
+        )
+    })?;
+    let actual = sha256_hex(parsed.canonical_json().to_string().as_bytes());
+    if actual != hash {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("journal tail {} hash mismatch", path.display()),
+        ));
+    }
+    Ok(Some((hash, parsed.record.seq)))
 }
 
 fn segment_bytes(path: &Path) -> u64 {
@@ -256,6 +284,7 @@ pub struct AuditJournal {
     dir: PathBuf,
     current: Option<(PathBuf, File, u64)>,
     prev_hash: String,
+    next_seq: u64,
     segment_limit: u64,
     retention: usize,
 }
@@ -272,15 +301,21 @@ impl AuditJournal {
     /// 显式参数变体(测试/嵌入宿主用;生产缺省见 [`AuditJournal::open`])。
     ///
     /// # Errors
-    /// 目录创建失败时返回 IO 错误。
+    /// 目录创建或段尾校验失败时返回 IO 错误。
     pub fn open_with(dir: &Path, segment_limit: u64, retention: usize) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
         let segments = list_segments(dir);
-        let prev_hash = segments
-            .last()
-            .and_then(|path| last_line_hash(path))
-            .map(|(hash, _)| hash)
-            .unwrap_or_else(|| GENESIS_HASH.to_owned());
+        let mut tail: Option<(String, u64)> = None;
+        for path in segments.iter().rev() {
+            if let Some(found) = last_line_hash(path)? {
+                tail = Some(found);
+                break;
+            }
+        }
+        let (prev_hash, next_seq) = match tail {
+            Some((hash, last_seq)) => (hash, last_seq.saturating_add(1)),
+            None => (GENESIS_HASH.to_owned(), 0),
+        };
         let current = segments
             .last()
             .filter(|path| segment_bytes(path) < segment_limit)
@@ -294,9 +329,16 @@ impl AuditJournal {
             dir: dir.to_path_buf(),
             current,
             prev_hash,
+            next_seq,
             segment_limit,
             retention,
         })
+    }
+
+    /// Next monotonic sequence number assigned on append (survives reopen).
+    #[must_use]
+    pub const fn next_seq(&self) -> u64 {
+        self.next_seq
     }
 
     /// 追加一条审计记录,返回其密封哈希。
@@ -309,18 +351,20 @@ impl AuditJournal {
         session: &str,
         record: &AuditRecord,
     ) -> std::io::Result<String> {
-        // 轮转:当前段已满(或尚无段)→ 按新记录 seq 开新段,并按保留期裁旧段。
+        let journal_seq = self.next_seq;
+        // 轮转:当前段已满(或尚无段)→ 按单调 journal seq 开新段,并按保留期裁旧段。
         let need_rotate = match &self.current {
             Some((_, _, bytes)) => *bytes >= self.segment_limit,
             None => true,
         };
         if need_rotate {
-            let path = self.dir.join(segment_name(record.seq));
+            let path = self.dir.join(segment_name(journal_seq));
             let file = OpenOptions::new().create(true).append(true).open(&path)?;
             self.current = Some((path, file, 0));
             self.prune();
         }
-        let line = JournalLine::of_record(actor, session, &self.prev_hash, record);
+        let mut line = JournalLine::of_record(actor, session, &self.prev_hash, record);
+        line.record.seq = journal_seq;
         let canonical = line.canonical_json().to_string();
         let hash = sha256_hex(canonical.as_bytes());
         let mut on_disk = line.canonical_json();
@@ -331,8 +375,10 @@ impl AuditJournal {
         };
         writeln!(file, "{encoded}")?;
         file.flush()?;
+        file.sync_data()?;
         *bytes += encoded.len() as u64 + 1;
         self.prev_hash = hash.clone();
+        self.next_seq = journal_seq.saturating_add(1);
         Ok(hash)
     }
 
@@ -343,12 +389,20 @@ impl AuditJournal {
     }
 
     fn prune(&mut self) {
+        let keep = self.retention.max(1);
         let segments = list_segments(&self.dir);
-        if segments.len() <= self.retention {
+        if segments.len() <= keep {
             return;
         }
-        let excess = segments.len() - self.retention;
+        let excess = segments.len() - keep;
         for path in segments.into_iter().take(excess) {
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|(cur, _, _)| cur == &path)
+            {
+                continue;
+            }
             let _ = fs::remove_file(path);
         }
     }
@@ -419,14 +473,25 @@ pub fn verify_dir(dir: &Path) -> JournalReport {
                     first_break: Some(format!("{where_}: hash mismatch")),
                 };
             }
-            if let Some(prev) = &prev_hash
-                && parsed.prev_hash != *prev
-            {
-                return JournalReport {
-                    segments: segments.len(),
-                    records,
-                    first_break: Some(format!("{where_}: chain break")),
-                };
+            match &prev_hash {
+                Some(prev) => {
+                    if parsed.prev_hash != *prev {
+                        return JournalReport {
+                            segments: segments.len(),
+                            records,
+                            first_break: Some(format!("{where_}: chain break")),
+                        };
+                    }
+                }
+                None => {
+                    if parsed.record.seq == 0 && parsed.prev_hash != GENESIS_HASH {
+                        return JournalReport {
+                            segments: segments.len(),
+                            records,
+                            first_break: Some(format!("{where_}: genesis prev_hash mismatch")),
+                        };
+                    }
+                }
             }
             if let Some(expect) = expect_seq
                 && parsed.record.seq != expect
@@ -618,6 +683,84 @@ mod tests {
                 .is_some_and(|b| b.contains("chain break")),
             "report: {report:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_continues_seq_even_when_caller_resets_to_zero() {
+        let dir = temp_dir("reopen-seq");
+        {
+            let mut journal = AuditJournal::open(&dir).expect("open");
+            journal
+                .append("a", "s1", &record(0, "forma/inspect_tree"))
+                .expect("append 0");
+            journal
+                .append("a", "s1", &record(1, "forma/query_telemetry"))
+                .expect("append 1");
+        }
+        let mut reopened = AuditJournal::open(&dir).expect("reopen");
+        assert_eq!(reopened.next_seq(), 2);
+        reopened
+            .append("b", "s2", &record(0, "forma/inspect_tree"))
+            .expect("append reset seq");
+        let report = verify_dir(&dir);
+        assert_eq!(report.records, 3, "{report:?}");
+        assert_eq!(report.first_break, None, "{report:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_fails_closed_on_corrupt_tail() {
+        let dir = temp_dir("corrupt-tail");
+        {
+            let mut journal = AuditJournal::open(&dir).expect("open");
+            journal
+                .append("a", "s1", &record(0, "forma/inspect_tree"))
+                .expect("append");
+        }
+        let segment = list_segments(&dir).remove(0);
+        let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
+        writeln!(file, "{{not valid json").unwrap();
+        let err = AuditJournal::open(&dir).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_dir_rejects_bad_genesis_prev_hash() {
+        let dir = temp_dir("bad-genesis");
+        fs::create_dir_all(&dir).unwrap();
+        let rec = record(0, "forma/inspect_tree");
+        let line = JournalLine::of_record("a", "s1", "f".repeat(64).as_str(), &rec);
+        let hash = sha256_hex(line.canonical_json().to_string().as_bytes());
+        let mut on_disk = line.canonical_json();
+        on_disk["hash"] = json!(hash);
+        fs::write(dir.join(segment_name(0)), format!("{on_disk}\n")).unwrap();
+        let report = verify_dir(&dir);
+        assert!(
+            report
+                .first_break
+                .as_deref()
+                .is_some_and(|b| b.contains("genesis prev_hash mismatch")),
+            "report: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retention_zero_keeps_newly_opened_segment() {
+        let dir = temp_dir("ret-zero");
+        let mut journal = AuditJournal::open_with(&dir, 64, 0).expect("open");
+        for seq in 0..4u64 {
+            journal
+                .append("local", "stdio", &record(seq, "forma/inspect_tree"))
+                .expect("append");
+        }
+        let segments = list_segments(&dir);
+        assert_eq!(segments.len(), 1, "active segment must never be deleted");
+        let report = verify_dir(&dir);
+        assert_eq!(report.records, 1, "{report:?}");
+        assert_eq!(report.first_break, None, "{report:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

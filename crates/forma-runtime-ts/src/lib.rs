@@ -603,10 +603,19 @@ mod tests {
                 if (request < 0) throw new Error("no approval request");
                 if (n.get() !== 0) throw new Error("destructive ran before approval");
                 if (forma.pendingApprovals() !== 1) throw new Error("expected pending");
-                archive.approve(request);
-                if (n.get() !== 7) throw new Error("approved action did not run");
+                // JS 侧不可自批;必须由 Rust 宿主独占确认。
+                let selfApproveFailed = false;
+                try { archive.approve(request); } catch (_) { selfApproveFailed = true; }
+                if (!selfApproveFailed) throw new Error("JS self-approval must fail");
+                if (forma.pendingApprovals() !== 1) throw new Error("still pending");
+                if (request !== 0) throw new Error("expected first request id 0");
                 "#,
             )
+            .unwrap();
+        assert_eq!(runtime.confirm_approval(0.0), 0.0);
+        assert_eq!(runtime.confirm_approval(0.0), -1.0);
+        runtime
+            .eval("if (forma.pendingApprovals() !== 0) throw new Error('expected 0 pending');")
             .unwrap();
         let pixels = runtime.render().unwrap();
         let opaque = pixels

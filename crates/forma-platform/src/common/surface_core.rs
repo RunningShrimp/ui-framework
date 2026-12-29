@@ -136,7 +136,10 @@ mod inner {
 
         /// 遍历全部窗口记录(可变)。
         #[cfg_attr(
-            not(all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))),
+            not(any(
+                target_os = "android",
+                all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi"))
+            )),
             allow(dead_code)
         )]
         pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (WindowId, &mut WindowEntry<H>)> {
@@ -162,6 +165,7 @@ mod inner {
         }
 
         /// 标记窗口已关闭;仅在窗口先前处于打开态时返回其记录供平台层销毁原生句柄。
+        #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
         pub(crate) fn close_window(&mut self, id: WindowId) -> Option<&mut WindowEntry<H>> {
             let entry = self.windows.get_mut(id)?;
             if entry.open {
@@ -169,6 +173,27 @@ mod inner {
                 Some(entry)
             } else {
                 None
+            }
+        }
+
+        /// 标记已知窗口已关闭;未知窗口返回 [`FormaError::InvalidOperation`],
+        /// 已关闭窗口返回 `Ok(None)` 以保持重复关闭幂等。
+        pub(crate) fn close_window_checked(
+            &mut self,
+            id: WindowId,
+            label: &str,
+        ) -> Result<Option<&mut WindowEntry<H>>, FormaError> {
+            let entry = self
+                .windows
+                .get_mut(id)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("{label} 窗口句柄未知"),
+                })?;
+            if entry.open {
+                entry.open = false;
+                Ok(Some(entry))
+            } else {
+                Ok(None)
             }
         }
 

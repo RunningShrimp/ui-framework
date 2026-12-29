@@ -156,21 +156,39 @@ impl PresentTarget for CanvasTarget {
             return Ok(PresentOutcome::PresentedFull);
         }
         let width = usize::try_from(pixels.width).unwrap_or(0);
-        let height = usize::try_from(pixels.height).unwrap_or(0);
         for rect in &damage {
-            let x0 = (rect.x.max(0.0) as usize).min(width);
-            let y0 = (rect.y.max(0.0) as usize).min(height);
-            let x1 = ((rect.x + rect.width).max(0.0) as usize).min(width);
-            let y1 = ((rect.y + rect.height).max(0.0) as usize).min(height);
-            if x1 <= x0 || y1 <= y0 {
+            let Some((x0, y0, x1, y1)) =
+                crate::common::blit::clamp_damage_rect(Some(*rect), pixels.width, pixels.height)
+            else {
                 continue;
-            }
+            };
             let rw = x1 - x0;
             let rh = y1 - y0;
-            let mut region = Vec::with_capacity(rw * rh * 4);
+            let region_bytes = rw
+                .checked_mul(rh)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: String::from("脏区像素尺寸溢出"),
+                })?;
+            let mut region = Vec::with_capacity(region_bytes);
             for y in y0..y1 {
-                let start = (y * width + x0) * 4;
-                let end = (y * width + x1) * 4;
+                let row = y
+                    .checked_mul(width)
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: String::from("脏区行偏移溢出"),
+                    })?;
+                let start = row
+                    .checked_add(x0)
+                    .and_then(|p| p.checked_mul(4))
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: String::from("脏区起始偏移溢出"),
+                    })?;
+                let end = row
+                    .checked_add(x1)
+                    .and_then(|p| p.checked_mul(4))
+                    .ok_or_else(|| FormaError::InvalidOperation {
+                        reason: String::from("脏区结束偏移溢出"),
+                    })?;
                 region.extend_from_slice(&pixels.rgba[start..end]);
             }
             let image = web_sys::ImageData::new_with_u8_clamped_array_and_sh(

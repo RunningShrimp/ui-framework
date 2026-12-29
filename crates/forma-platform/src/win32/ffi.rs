@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, PointerButton};
 use forma_runtime::{AxAction, ImeCursorRect};
@@ -23,7 +24,8 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -166,11 +168,36 @@ pub enum RawKind {
     },
 }
 
+static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: only constructed immediately after a successful OpenClipboard call.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct GlobalLockGuard {
+    handle: *mut core::ffi::c_void,
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: only constructed immediately after a successful GlobalLock call on handle.
+        unsafe {
+            let _ = GlobalUnlock(self.handle);
+        }
+    }
+}
+
 struct UiState {
     queue: VecDeque<RawEvent>,
     windows: BTreeMap<isize, u64>,
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
-    class_registered: bool,
     ime_cursor_rect: Option<ImeCursorRect>,
 }
 
@@ -180,7 +207,6 @@ thread_local! {
             queue: VecDeque::new(),
             windows: BTreeMap::new(),
             utf16_decoders: BTreeMap::new(),
-            class_registered: false,
             ime_cursor_rect: None,
         })
     };
@@ -479,47 +505,43 @@ pub fn set_ime_cursor_rect(rect: ImeCursorRect) {
 
 /// 读取 Win32 剪贴板 `CF_UNICODETEXT`（按 `GlobalSize` 有界读取，防越界与 2 MiB ASCII 截断）。
 pub(crate) fn read_clipboard_text(hwnd: isize) -> Option<String> {
-    // SAFETY: clipboard is opened and always closed before return; GlobalSize bounds all reads.
+    // SAFETY: clipboard and GlobalLock are guarded by RAII Drop guards; GlobalSize bounds all reads.
     unsafe {
         if OpenClipboard(hwnd as HWND) == 0 {
             return None;
         }
+        let _clipboard_guard = ClipboardGuard;
         let handle = GetClipboardData(CF_UNICODETEXT);
-        let text = if handle.is_null() {
+        if handle.is_null() {
+            return None;
+        }
+        let byte_len = GlobalSize(handle);
+        if byte_len < 2 {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock_guard = GlobalLockGuard { handle };
+        // Read up to MAX_CLIPBOARD_BYTES + 1 UTF-16 code units (bounded by GlobalSize / 2)
+        // so valid 4 MiB ASCII is preserved and >4 MiB payloads are rejected rather than truncated.
+        let max_units = (byte_len / 2).min(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+        let mut units = Vec::new();
+        for idx in 0..max_units {
+            // SAFETY: idx * 2 + 2 <= byte_len; read_unaligned handles arbitrary alignment safely.
+            let unit = core::ptr::read_unaligned(ptr.add(idx * 2).cast::<u16>());
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        if units.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
             None
         } else {
-            let byte_len = GlobalSize(handle);
-            if byte_len < 2 {
-                None
-            } else {
-                let ptr = GlobalLock(handle).cast::<u8>();
-                if ptr.is_null() {
-                    None
-                } else {
-                    // Read up to MAX_CLIPBOARD_BYTES + 1 UTF-16 code units (bounded by GlobalSize / 2)
-                    // so valid 4 MiB ASCII is preserved and >4 MiB payloads are rejected rather than truncated.
-                    let max_units = (byte_len / 2).min(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
-                    let mut units = Vec::new();
-                    for idx in 0..max_units {
-                        // SAFETY: idx * 2 + 2 <= byte_len; read_unaligned handles arbitrary alignment safely.
-                        let unit = core::ptr::read_unaligned(ptr.add(idx * 2).cast::<u16>());
-                        if unit == 0 {
-                            break;
-                        }
-                        units.push(unit);
-                    }
-                    let _ = GlobalUnlock(handle);
-                    if units.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
-                        None
-                    } else {
-                        let decoded = String::from_utf16_lossy(&units);
-                        (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
-                    }
-                }
-            }
-        };
-        let _ = CloseClipboard();
-        text
+            let decoded = String::from_utf16_lossy(&units);
+            (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
+        }
     }
 }
 
@@ -545,15 +567,17 @@ pub(crate) fn write_clipboard_text(
                 reason: "GlobalAlloc failed".to_owned(),
             });
         }
-        let dst = GlobalLock(mem).cast::<u8>();
-        if dst.is_null() {
-            let _ = GlobalFree(mem);
-            return Err(FormaError::InvalidOperation {
-                reason: "GlobalLock failed".to_owned(),
-            });
+        {
+            let dst = GlobalLock(mem).cast::<u8>();
+            if dst.is_null() {
+                let _ = GlobalFree(mem);
+                return Err(FormaError::InvalidOperation {
+                    reason: "GlobalLock failed".to_owned(),
+                });
+            }
+            let _lock_guard = GlobalLockGuard { handle: mem };
+            core::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), dst, byte_len);
         }
-        core::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), dst, byte_len);
-        let _ = GlobalUnlock(mem);
 
         if OpenClipboard(hwnd as HWND) == 0 {
             let _ = GlobalFree(mem);
@@ -561,15 +585,14 @@ pub(crate) fn write_clipboard_text(
                 reason: "OpenClipboard failed".to_owned(),
             });
         }
+        let _clipboard_guard = ClipboardGuard;
         let _ = EmptyClipboard();
         if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
             let _ = GlobalFree(mem);
-            let _ = CloseClipboard();
             return Err(FormaError::InvalidOperation {
                 reason: "SetClipboardData failed".to_owned(),
             });
         }
-        let _ = CloseClipboard();
     }
     Ok(())
 }
@@ -598,7 +621,7 @@ pub(crate) fn open_file_dialog(
         units.push(0);
         Some(units)
     };
-    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST;
+    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if req.allow_multiple {
         flags |= OFN_ALLOWMULTISELECT;
     }
@@ -648,8 +671,7 @@ pub(crate) fn open_file_dialog(
 
 /// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复调用幂等)。
 pub fn init() -> Result<(), String> {
-    let already = UI.with(|ui| ui.borrow().class_registered);
-    if already {
+    if CLASS_REGISTERED.load(Ordering::Acquire) {
         return Ok(());
     }
     // SAFETY: 进程级 DPI 感知设置;若已由 manifest 设置会返回 FALSE,安全忽略。
@@ -669,10 +691,10 @@ pub fn init() -> Result<(), String> {
     class.lpszClassName = class_name.as_ptr();
     // SAFETY: class/string 生命周期覆盖调用;失败返回 0。
     let atom = unsafe { RegisterClassW(&class) };
-    if atom == 0 {
+    if atom == 0 && !CLASS_REGISTERED.load(Ordering::Acquire) {
         return Err("RegisterClassW 失败(窗口类已存在或参数非法)".to_owned());
     }
-    UI.with(|ui| ui.borrow_mut().class_registered = true);
+    CLASS_REGISTERED.store(true, Ordering::Release);
     Ok(())
 }
 

@@ -309,24 +309,26 @@ impl Surface for Win32Surface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.core.close_window(id) {
+        if let Some(window) = self.core.close_window_checked(id, "Win32")? {
             ffi::destroy(window.handle);
         }
         Ok(())
     }
 
     fn set_title(&mut self, id: WindowId, title: &str) -> Result<(), FormaError> {
-        if let Some(window) = self.core.get_mut(id) {
-            window.title = title.to_owned();
-            ffi::set_title(window.handle, title);
-        }
+        let window = self.core.set_title_checked(id, title, "Win32")?;
+        ffi::set_title(window.handle, title);
         Ok(())
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.core.get(id) {
-            ffi::invalidate(window.handle);
-        }
+        let window = self
+            .core
+            .get(id)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "Win32 窗口句柄未知".to_owned(),
+            })?;
+        ffi::invalidate(window.handle);
         Ok(())
     }
 
@@ -347,7 +349,6 @@ impl Surface for Win32Surface {
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::IME
             | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::ACCESSIBILITY
     }
 }
 

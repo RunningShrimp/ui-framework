@@ -326,7 +326,8 @@ impl MacSurface {
 
     /// 应用全局菜单树并绑定真实 [`ffi::FormaMenuTarget`] 回调。
     pub fn apply_menu(&mut self, tree: &forma_kernel::CommandTree) {
-        let menu = ffi::build_menu(self.mtm, &self.menu_target, tree);
+        let window_id = self.active.map_or(0, |w| w.0);
+        let menu = ffi::build_menu(self.mtm, &self.menu_target, window_id, tree);
         self.app.setMainMenu(Some(&menu));
     }
 
@@ -407,7 +408,18 @@ impl MacSurface {
     }
 
     fn translate(&mut self, event: &objc2_app_kit::NSEvent) {
-        let Some(id) = self.active else {
+        let target_id = ffi::event_window(event, self.mtm)
+            .and_then(|ev_win| {
+                self.windows
+                    .iter()
+                    .find(|(_, w)| {
+                        w.open
+                            && core::ptr::eq(Retained::as_ptr(&w.window), Retained::as_ptr(&ev_win))
+                    })
+                    .map(|(&raw, _)| WindowId(raw))
+            })
+            .or(self.active);
+        let Some(id) = target_id else {
             return;
         };
         let Some(window) = self.windows.get_mut(&id.0) else {
@@ -514,19 +526,44 @@ impl MacSurface {
             if is_key {
                 new_key_window = Some(id);
             }
+            let scale = ffi::window_backing_scale(&window.window);
+            let scale_changed = (scale - window.scale).abs() > f32::EPSILON;
+            if scale_changed {
+                window.scale = scale;
+            }
             let frame = window.window.frame();
             let content = window.window.contentRectForFrameRect(frame);
             let width = content.size.width as f32;
             let height = content.size.height as f32;
-            if (width - window.width).abs() > 0.5 || (height - window.height).abs() > 0.5 {
+            let size_changed =
+                (width - window.width).abs() > 0.5 || (height - window.height).abs() > 0.5;
+            if size_changed || scale_changed {
                 window.width = width;
                 window.height = height;
-                self.pending_shell.push_back(ShellEvent::Resized {
-                    id,
-                    width: width as u32,
-                    height: height as u32,
-                    scale_factor: window.scale,
-                });
+                let phys_w = (width * window.scale).round().max(1.0);
+                let phys_h = (height * window.scale).round().max(1.0);
+                if let Some(layer) = window.gpu_layer.as_ref() {
+                    ffi::set_layer_drawable_size(layer, f64::from(phys_w), f64::from(phys_h));
+                }
+                #[cfg(feature = "gpu")]
+                if let Some(backend) = window.gpu_backend.as_mut() {
+                    let bw = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
+                    let bh = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
+                    backend.resize(bw, bh);
+                }
+                if size_changed {
+                    self.pending_shell.push_back(ShellEvent::Resized {
+                        id,
+                        width: width.round().max(1.0) as u32,
+                        height: height.round().max(1.0) as u32,
+                        scale_factor: window.scale,
+                    });
+                } else {
+                    self.pending_shell.push_back(ShellEvent::ScaleChanged {
+                        id,
+                        scale_factor: window.scale,
+                    });
+                }
             }
         }
         if let Some(key_id) = new_key_window {
@@ -630,27 +667,31 @@ impl Surface for MacSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if let Some(window) = self.windows.get_mut(&id.0) {
-            if window.open {
-                // 先释放 GPU surface,再关闭持有 CAMetalLayer 的原生窗口。
-                #[cfg(feature = "gpu")]
-                {
-                    window.gpu_backend = None;
-                }
-                ffi::window_close(&window.window);
-                window.open = false;
-                window.focused = false;
+        let Some(window) = self.windows.get_mut(&id.0) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        };
+        if window.open {
+            // 先释放 GPU surface,再关闭持有 CAMetalLayer 的原生窗口。
+            #[cfg(feature = "gpu")]
+            {
+                window.gpu_backend = None;
             }
-            if self.active == Some(id) {
-                self.active = self
-                    .windows
-                    .iter()
-                    .find(|(_, w)| w.open)
-                    .map(|(&raw, _)| WindowId(raw));
-            }
-            self.pending_shell
-                .push_back(ShellEvent::CloseRequested { id });
+            ffi::window_close(&window.window);
+            ffi::clear_menu_for_window(id.0);
+            window.open = false;
+            window.focused = false;
         }
+        if self.active == Some(id) {
+            self.active = self
+                .windows
+                .iter()
+                .find(|(_, w)| w.open)
+                .map(|(&raw, _)| WindowId(raw));
+        }
+        self.pending_shell
+            .push_back(ShellEvent::CloseRequested { id });
         Ok(())
     }
 
@@ -666,6 +707,11 @@ impl Surface for MacSurface {
     }
 
     fn request_redraw(&mut self, id: WindowId) -> Result<(), FormaError> {
+        if !self.windows.contains_key(&id.0) {
+            return Err(FormaError::InvalidOperation {
+                reason: "窗口未打开".to_owned(),
+            });
+        }
         self.pending_shell
             .push_back(ShellEvent::RedrawRequested { id });
         Ok(())
@@ -691,7 +737,6 @@ impl Surface for MacSurface {
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::ACCESSIBILITY
             | PlatformCapabilities::NATIVE_MENU
-            | PlatformCapabilities::IME
             | PlatformCapabilities::CLIPBOARD;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE

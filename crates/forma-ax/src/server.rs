@@ -126,6 +126,21 @@ pub(crate) const BUILTIN_RESOURCE_URIS: [&str; 5] = [
     "forma://audit/ergonomics",
 ];
 
+/// Built-in MCP tool names that external providers may never shadow.
+pub(crate) const BUILTIN_TOOL_NAMES: [&str; 11] = [
+    TOOL_INSPECT_TREE,
+    TOOL_INSPECT_NODE,
+    TOOL_DISPATCH_INPUT,
+    TOOL_INVOKE_AGENT_ACTION,
+    TOOL_ESCALATE_TO_HUMAN,
+    TOOL_ADVANCE_CLOCK,
+    TOOL_QUERY_TELEMETRY,
+    TOOL_CAPTURE_FRAME,
+    TOOL_AUDIT_ERGONOMICS,
+    TOOL_PATCH_NODES,
+    TOOL_SET_ADAPTIVE_ENV,
+];
+
 /// MCP `resources/list` 与 `resources/read` 可暴露的宿主 UI 资源(如 `ui://...`)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiResourceSpec {
@@ -372,7 +387,12 @@ impl AxServer {
             ),
         ];
         for provider in &self.external {
-            specs.extend(provider.list_tools());
+            for spec in provider.list_tools() {
+                // External providers must never shadow built-in tools or their RiskTiers.
+                if !BUILTIN_TOOL_NAMES.contains(&spec.name.as_str()) {
+                    specs.push(spec);
+                }
+            }
         }
         specs
     }
@@ -469,6 +489,11 @@ fn external_fallback(
     tool: &str,
     payload: &PayloadValue,
 ) -> Result<PayloadValue, FormaError> {
+    if BUILTIN_TOOL_NAMES.contains(&tool) {
+        return Err(denied(format!(
+            "external provider cannot shadow built-in tool `{tool}`"
+        )));
+    }
     let call = AgentToolCall {
         tool: tool.to_string(),
         payload: payload.clone(),

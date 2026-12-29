@@ -208,11 +208,42 @@ pub(super) fn blend_px(buf: &mut [u8], off: usize, src: [u8; 4], coverage: f32) 
         return;
     }
     let inv = 1.0 - sa;
-    buf[off] = (f32::from(src[0]) * sa + f32::from(buf[off]) * inv + 0.5) as u8;
-    buf[off + 1] = (f32::from(src[1]) * sa + f32::from(buf[off + 1]) * inv + 0.5) as u8;
-    buf[off + 2] = (f32::from(src[2]) * sa + f32::from(buf[off + 2]) * inv + 0.5) as u8;
-    let da = f32::from(buf[off + 3]) / 255.0;
-    let oa = sa + da * inv;
+    let dst_a = buf[off + 3];
+    if dst_a == 255 {
+        buf[off] = (f32::from(src[0]) * sa + f32::from(buf[off]) * inv + 0.5) as u8;
+        buf[off + 1] = (f32::from(src[1]) * sa + f32::from(buf[off + 1]) * inv + 0.5) as u8;
+        buf[off + 2] = (f32::from(src[2]) * sa + f32::from(buf[off + 2]) * inv + 0.5) as u8;
+        return;
+    }
+    if dst_a == 0 {
+        buf[off] = src[0];
+        buf[off + 1] = src[1];
+        buf[off + 2] = src[2];
+        buf[off + 3] = clamp_f32(sa * 255.0 + 0.5, 0.0, 255.0) as u8;
+        return;
+    }
+    let da = f32::from(dst_a) / 255.0;
+    let dst_w = da * inv;
+    let oa = sa + dst_w;
+    if oa <= 0.0 {
+        return;
+    }
+    let inv_oa = 1.0 / oa;
+    buf[off] = clamp_f32(
+        (f32::from(src[0]) * sa + f32::from(buf[off]) * dst_w) * inv_oa + 0.5,
+        0.0,
+        255.0,
+    ) as u8;
+    buf[off + 1] = clamp_f32(
+        (f32::from(src[1]) * sa + f32::from(buf[off + 1]) * dst_w) * inv_oa + 0.5,
+        0.0,
+        255.0,
+    ) as u8;
+    buf[off + 2] = clamp_f32(
+        (f32::from(src[2]) * sa + f32::from(buf[off + 2]) * dst_w) * inv_oa + 0.5,
+        0.0,
+        255.0,
+    ) as u8;
     buf[off + 3] = clamp_f32(oa * 255.0 + 0.5, 0.0, 255.0) as u8;
 }
 
@@ -438,6 +469,37 @@ pub(super) fn raster_image_into(
     true
 }
 
+fn path_overlaps_strip_y(path: &Path, tf: [f64; 6], y0: u16, y1: u16) -> bool {
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut extend = |x: f32, y: f32| {
+        let (_, py) = transform_point(tf, x, y);
+        if py.is_finite() {
+            min_y = min_f32(min_y, py);
+            max_y = max_f32(max_y, py);
+        }
+    };
+    for cmd in &path.commands {
+        match *cmd {
+            PathCommand::MoveTo(x, y) | PathCommand::LineTo(x, y) => extend(x, y),
+            PathCommand::QuadTo(cx, cy, x, y) => {
+                extend(cx, cy);
+                extend(x, y);
+            }
+            PathCommand::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                extend(c1x, c1y);
+                extend(c2x, c2y);
+                extend(x, y);
+            }
+            PathCommand::Close => {}
+        }
+    }
+    min_y.is_finite()
+        && max_y.is_finite()
+        && ceil_f32(max_y) > f32::from(y0)
+        && floor_f32(min_y) < f32::from(y1)
+}
+
 /// Rasterizes a vector [`Path`] into the active RGBA strip buffer using 4x AA.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn raster_path_into(
@@ -453,6 +515,9 @@ pub(super) fn raster_path_into(
     layers: &[LayerState],
 ) -> bool {
     if rgba[3] == 0 || path.is_empty() {
+        return false;
+    }
+    if !path_overlaps_strip_y(path, state.transform, clip_box.1, clip_box.3) {
         return false;
     }
     flatten_path_into(path, state.transform, scratch.poly_pts, scratch.subpaths);

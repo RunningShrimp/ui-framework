@@ -39,10 +39,28 @@ pub trait FfiActionHandler: Send + Sync {
 
 type Reply<T> = SyncSender<Result<T, FormaFfiError>>;
 
+/// Maximum buffered `FUEV` events kept when no `FfiActionHandler` is attached.
+const MAX_PENDING_EVENTS: usize = 4096;
+/// Maximum live `FUIC` nodes permitted in a single `FormaSession`.
+const MAX_SESSION_NODES: usize = 16_384;
+
+enum ResolvedTickEvent {
+    Command(u64),
+    Callback(u32),
+    Drag {
+        node_id: u64,
+        phase: u8,
+        dx: f32,
+        dy: f32,
+    },
+    OverlayClosed(u64),
+    KeyShortcut(u64),
+}
+
 struct TickDispatch {
     report: FfiFrameReport,
     handler: Option<Arc<dyn FfiActionHandler>>,
-    events: Vec<UiEvent>,
+    events: Vec<ResolvedTickEvent>,
 }
 
 enum SessionCmd {
@@ -85,7 +103,7 @@ enum SessionCmd {
         modifiers: FfiModifiers,
         reply: Reply<()>,
     },
-    DispatchKeyV2 {
+    DispatchKeyModifiers {
         key_name: String,
         modifiers: u8,
         reply: Reply<()>,
@@ -189,7 +207,7 @@ impl ActorState {
             platform: plat,
             theme_mode: FfiThemeMode::Light,
             theme,
-            cmd_executor: UiCommandExecutor::new(),
+            cmd_executor: UiCommandExecutor::with_max_nodes(MAX_SESSION_NODES),
             root: None,
             action_handler: None,
             pending_events: Vec::new(),
@@ -309,12 +327,12 @@ impl ActorState {
                 self.dispatch_key(key, pressed, modifiers);
                 let _ = reply.send(Ok(()));
             }
-            SessionCmd::DispatchKeyV2 {
+            SessionCmd::DispatchKeyModifiers {
                 key_name,
                 modifiers,
                 reply,
             } => {
-                self.dispatch_key_v2(key_name, modifiers);
+                self.dispatch_key_modifiers(key_name, modifiers);
                 let _ = reply.send(Ok(()));
             }
             SessionCmd::RegisterKeyShortcut {
@@ -497,6 +515,45 @@ impl ActorState {
         Ok(())
     }
 
+    fn push_pending_event(&mut self, event: UiEvent) {
+        if self.pending_events.len() >= MAX_PENDING_EVENTS {
+            let overflow = self.pending_events.len() + 1 - MAX_PENDING_EVENTS;
+            self.pending_events.drain(0..overflow);
+        }
+        self.pending_events.push(event);
+    }
+
+    fn extend_pending_events(&mut self, events: impl IntoIterator<Item = UiEvent>) {
+        for ev in events {
+            self.push_pending_event(ev);
+        }
+    }
+
+    fn resolve_event(&self, event: &UiEvent) -> ResolvedTickEvent {
+        let resolve_node = |cmd_id| {
+            self.cmd_executor
+                .node_id(cmd_id)
+                .map_or(u64::from(cmd_id.0), pack_node_id)
+        };
+        match event {
+            UiEvent::Command(id) => ResolvedTickEvent::Command(id.0),
+            UiEvent::Callback(id) => ResolvedTickEvent::Callback(id.0),
+            UiEvent::Drag {
+                node,
+                phase,
+                dx,
+                dy,
+            } => ResolvedTickEvent::Drag {
+                node_id: resolve_node(*node),
+                phase: *phase,
+                dx: *dx,
+                dy: *dy,
+            },
+            UiEvent::OverlayClosed(node) => ResolvedTickEvent::OverlayClosed(resolve_node(*node)),
+            UiEvent::KeyShortcut(id) => ResolvedTickEvent::KeyShortcut(id.0),
+        }
+    }
+
     fn dispatch_key(&mut self, key: FfiKey, pressed: bool, modifiers: FfiModifiers) {
         let mut bits = KeyModifiers::NONE;
         if modifiers.shift {
@@ -513,13 +570,13 @@ impl ActorState {
         }
         let kernel_key = key.into();
         let key_name = format!("{kernel_key:?}");
-        if let Some(cmd) = self.engine.dispatch_key_v2(
+        if let Some(cmd) = self.engine.dispatch_key_modifiers(
             &key_name,
             KeyModifiers::from_bits(bits),
             pressed,
             InputSource::Human,
         ) {
-            self.pending_events.push(UiEvent::KeyShortcut(cmd));
+            self.push_pending_event(UiEvent::KeyShortcut(cmd));
         }
         self.pending_inputs.push(EngineInput {
             event_type: if pressed {
@@ -535,13 +592,13 @@ impl ActorState {
         });
     }
 
-    fn dispatch_key_v2(&mut self, key_name: String, modifiers: u8) {
+    fn dispatch_key_modifiers(&mut self, key_name: String, modifiers: u8) {
         let mods = KeyModifiers::from_bits(modifiers);
-        if let Some(cmd) = self
-            .engine
-            .dispatch_key_v2(&key_name, mods, true, InputSource::Human)
+        if let Some(cmd) =
+            self.engine
+                .dispatch_key_modifiers(&key_name, mods, true, InputSource::Human)
         {
-            self.pending_events.push(UiEvent::KeyShortcut(cmd));
+            self.push_pending_event(UiEvent::KeyShortcut(cmd));
         }
         let mapped_key = forma_runtime::parse_key_name(&key_name);
         if let Some(key) = mapped_key {
@@ -570,11 +627,11 @@ impl ActorState {
         // Defer foreign callbacks until after the actor replies so handlers can reenter
         // `FormaSession` without deadlocking this single-thread loop.
         let dispatch_events = if self.action_handler.is_some() {
-            let mut out = std::mem::take(&mut self.pending_events);
-            out.extend(events);
-            out
+            let mut raw = std::mem::take(&mut self.pending_events);
+            raw.extend(events);
+            raw.iter().map(|ev| self.resolve_event(ev)).collect()
         } else {
-            self.pending_events.extend(events);
+            self.extend_pending_events(events);
             Vec::new()
         };
         Ok(TickDispatch {
@@ -608,6 +665,15 @@ impl ActorState {
                     "checked": st.intersects(AxStates::CHECKED),
                     "expanded": st.intersects(AxStates::EXPANDED),
                     "selected": st.intersects(AxStates::SELECTED),
+                    "required": st.intersects(AxStates::REQUIRED),
+                    "readonly": st.intersects(AxStates::READONLY),
+                    "multiselectable": st.intersects(AxStates::MULTISELECTABLE),
+                    "invalid": st.intersects(AxStates::INVALID),
+                    "busy": st.intersects(AxStates::BUSY),
+                    "pressed": st.intersects(AxStates::PRESSED),
+                    "indeterminate": st.intersects(AxStates::INDETERMINATE),
+                    "has_popup": st.intersects(AxStates::HAS_POPUP),
+                    "modal": st.intersects(AxStates::MODAL),
                 },
                 "rect": rect,
             }));
@@ -736,8 +802,12 @@ impl FormaSession {
     }
 
     /// Queue a named key event with full `KeyModifiers` bitmask (`SHIFT=1, CTRL=2, ALT=4, META=8`).
-    pub fn dispatch_key_v2(&self, key_name: String, modifiers: u8) -> Result<(), FormaFfiError> {
-        self.call(|reply| SessionCmd::DispatchKeyV2 {
+    pub fn dispatch_key_modifiers(
+        &self,
+        key_name: String,
+        modifiers: u8,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::DispatchKeyModifiers {
             key_name,
             modifiers,
             reply,
@@ -950,22 +1020,22 @@ fn invoke_tick_dispatch(dispatch: TickDispatch) -> FfiFrameReport {
     dispatch.report
 }
 
-fn dispatch_event_to_handler(handler: &dyn FfiActionHandler, event: &UiEvent) {
+fn dispatch_event_to_handler(handler: &dyn FfiActionHandler, event: &ResolvedTickEvent) {
     match event {
-        UiEvent::Command(id) => handler.on_command(id.0),
-        UiEvent::Callback(id) => handler.on_callback(id.0),
-        UiEvent::Drag {
-            node,
+        ResolvedTickEvent::Command(id) => handler.on_command(*id),
+        ResolvedTickEvent::Callback(id) => handler.on_callback(*id),
+        ResolvedTickEvent::Drag {
+            node_id,
             phase,
             dx,
             dy,
         } => {
             let drag_phase =
                 FfiDragPhase::from_wire_byte(*phase).unwrap_or(FfiDragPhase::Cancelled);
-            handler.on_drag(u64::from(node.0), drag_phase, *dx, *dy);
+            handler.on_drag(*node_id, drag_phase, *dx, *dy);
         }
-        UiEvent::OverlayClosed(node) => handler.on_overlay_closed(u64::from(node.0)),
-        UiEvent::KeyShortcut(id) => handler.on_key_shortcut(id.0),
+        ResolvedTickEvent::OverlayClosed(node_id) => handler.on_overlay_closed(*node_id),
+        ResolvedTickEvent::KeyShortcut(id) => handler.on_key_shortcut(*id),
     }
 }
 
@@ -1101,8 +1171,8 @@ mod tests {
                 seen: Arc::clone(&seen),
             })),
             events: vec![
-                UiEvent::Callback(CallbackId(1)),
-                UiEvent::Callback(CallbackId(9)),
+                ResolvedTickEvent::Callback(1),
+                ResolvedTickEvent::Callback(9),
             ],
         };
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1166,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn uniffi_dispatch_key_v2_fires_ctrl_shift_k() {
+    fn uniffi_dispatch_key_modifiers_fires_ctrl_shift_k() {
         let session = FormaSession::new(320, 240, FfiPlatform::MacOs).unwrap();
         let bytes = encode_batch(&[
             UiCommand::CreateNode {
@@ -1199,9 +1269,110 @@ mod tests {
         session
             .register_key_shortcut("k".into(), ctrl_shift, 9001)
             .unwrap();
-        session.dispatch_key_v2("k".into(), ctrl_shift).unwrap();
+        session
+            .dispatch_key_modifiers("k".into(), ctrl_shift)
+            .unwrap();
         let _ = session.tick().unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![9001]);
+    }
+
+    #[test]
+    fn drag_and_overlay_closed_emit_packed_node_ids() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::MacOs).unwrap();
+        // Force a non-zero generation so packed NodeId differs from raw CommandNodeId.
+        let recycled = state.engine.create_node();
+        state.engine.unmount_subtree(recycled).unwrap();
+        let bytes = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let packed_root = state.apply_fuic(&bytes).unwrap();
+        let kernel_root = state.cmd_executor.node_id(CommandNodeId(1)).unwrap();
+        assert!(kernel_root.generation >= 1);
+        assert_eq!(packed_root, pack_node_id(kernel_root));
+        assert_ne!(packed_root, u64::from(CommandNodeId(1).0));
+
+        let drag_resolved = state.resolve_event(&UiEvent::Drag {
+            node: CommandNodeId(1),
+            phase: 1,
+            dx: 4.0,
+            dy: 5.0,
+        });
+        assert!(matches!(
+            drag_resolved,
+            ResolvedTickEvent::Drag { node_id, .. } if node_id == packed_root
+        ));
+        let overlay_resolved = state.resolve_event(&UiEvent::OverlayClosed(CommandNodeId(1)));
+        assert!(matches!(
+            overlay_resolved,
+            ResolvedTickEvent::OverlayClosed(node_id) if node_id == packed_root
+        ));
+    }
+
+    #[test]
+    fn export_ax_tree_json_exports_all_14_ax_state_bits() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::MacOs).unwrap();
+        let node = state.engine.create_node();
+        state
+            .engine
+            .register_ax(node, Role::Button, "AllStates")
+            .unwrap();
+        let all_bits = AxStates::FOCUSED
+            .union(AxStates::DISABLED)
+            .union(AxStates::CHECKED)
+            .union(AxStates::EXPANDED)
+            .union(AxStates::SELECTED)
+            .union(AxStates::REQUIRED)
+            .union(AxStates::READONLY)
+            .union(AxStates::MULTISELECTABLE)
+            .union(AxStates::INVALID)
+            .union(AxStates::BUSY)
+            .union(AxStates::PRESSED)
+            .union(AxStates::INDETERMINATE)
+            .union(AxStates::HAS_POPUP)
+            .union(AxStates::MODAL);
+        state.engine.set_ax_states(node, all_bits).unwrap();
+        let json_str = state.export_ax_tree_json().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        let states = &parsed["nodes"][0]["states"];
+        for key in [
+            "focused",
+            "disabled",
+            "checked",
+            "expanded",
+            "selected",
+            "required",
+            "readonly",
+            "multiselectable",
+            "invalid",
+            "busy",
+            "pressed",
+            "indeterminate",
+            "has_popup",
+            "modal",
+        ] {
+            assert_eq!(states[key].as_bool(), Some(true), "missing state {key}");
+        }
+    }
+
+    #[test]
+    fn pending_events_queue_is_capped() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::MacOs).unwrap();
+        for i in 0..(MAX_PENDING_EVENTS + 50) {
+            state.push_pending_event(UiEvent::Callback(CallbackId(i as u32)));
+        }
+        assert_eq!(state.pending_events.len(), MAX_PENDING_EVENTS);
+        assert_eq!(
+            state.pending_events.first(),
+            Some(&UiEvent::Callback(CallbackId(50)))
+        );
     }
 
     #[test]

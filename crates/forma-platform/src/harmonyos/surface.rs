@@ -218,7 +218,7 @@ impl Surface for HarmonyosSurface {
     }
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
-        if self.core.close_window(id).is_some() {
+        if self.core.close_window_checked(id, "鸿蒙")?.is_some() {
             self.adapter.on_surface_destroyed();
         }
         Ok(())

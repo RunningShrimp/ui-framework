@@ -5,13 +5,11 @@
 //! 「offscreen `render_to_texture` → `copy_texture_to_texture` → `present()`」
 //! (vello 0.9 无 `render_to_surface`,ADR-011「M5 补充」段已记录)。
 //!
-//! unsafe 纪律:全模块仅 `attach_apple` 的 `create_surface_unsafe` 与
-//! `create_pipeline_cache_if_supported` 的 `create_pipeline_cache` 两处受控 `unsafe`
-//! (`attach` / `attach_with_config` 为公开 `unsafe` 入口，其余代码保持安全)。
+//! unsafe 纪律:全模块仅 `attach_apple` 的 `create_surface_unsafe` 一处受控 `unsafe`
+//! (`attach` 为公开 `unsafe` 入口，其余代码保持安全)。
 
 // ADR-011「M5 补充」:本文件是 ADR-008 ffi 破例的受控扩展,
-// 受控 unsafe 调用点见 `attach` / `attach_with_config` / `attach_apple` /
-// `create_pipeline_cache_if_supported`;其余代码保持安全。
+// 全模块仅 `attach` / `attach_apple` 的 `create_surface_unsafe` 单点受控 unsafe。
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
@@ -106,190 +104,34 @@ impl GpuSurfaceSource {
     }
 }
 
-/// GPU 窗口管线配置（SPEC-V3-01-R3）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GpuWindowConfig {
-    /// 非 `wasm32` 目标上的 `wgpu::PipelineCache` 持久化路径。
-    #[cfg(not(target_arch = "wasm32"))]
-    pub pipeline_cache_path: Option<std::path::PathBuf>,
-    /// 是否启用可选 `vello_hybrid` 后端评估开关（当前离线基线保留默认 `vello`）。
-    pub enable_vello_hybrid: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_MAGIC: &[u8; 4] = b"FPC1";
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_VERSION: u32 = 1;
-#[cfg(not(target_arch = "wasm32"))]
-const PIPELINE_CACHE_HEADER_LEN: usize = 16;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-/// 安全加载并校验 `wgpu::PipelineCache` 文件；损坏/截断/版本不匹配时自动删除并返回 `None`。
-#[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn load_pipeline_cache_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
-    let raw = std::fs::read(path).ok()?;
-    let valid = (|| {
-        if raw.len() < PIPELINE_CACHE_HEADER_LEN {
-            return None;
-        }
-        if &raw[0..4] != PIPELINE_CACHE_MAGIC {
-            return None;
-        }
-        let version = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        if version != PIPELINE_CACHE_VERSION {
-            return None;
-        }
-        let expected_hash = u64::from_le_bytes([
-            raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
-        ]);
-        let payload = &raw[PIPELINE_CACHE_HEADER_LEN..];
-        if fnv1a_64(payload) != expected_hash {
-            return None;
-        }
-        Some(payload.to_vec())
-    })();
-    if valid.is_none() {
-        let _ = std::fs::remove_file(path);
-    }
-    valid
-}
-
-/// 将 `wgpu::PipelineCache` 载荷带魔数/版本/校验和持久化到磁盘。
-///
-/// # Errors
-/// 创建父目录或写入失败时返回 [`FormaError::InvalidOperation`]。
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_pipeline_cache_bytes(path: &std::path::Path, data: &[u8]) -> Result<(), FormaError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| FormaError::InvalidOperation {
-            reason: format!("create pipeline cache dir failed: {e}"),
-        })?;
-    }
-    let mut out = Vec::with_capacity(PIPELINE_CACHE_HEADER_LEN + data.len());
-    out.extend_from_slice(PIPELINE_CACHE_MAGIC);
-    out.extend_from_slice(&PIPELINE_CACHE_VERSION.to_le_bytes());
-    out.extend_from_slice(&fnv1a_64(data).to_le_bytes());
-    out.extend_from_slice(data);
-    std::fs::write(path, out).map_err(|e| FormaError::InvalidOperation {
-        reason: format!("write pipeline cache failed: {e}"),
-    })
-}
-
-/// 跨端 VSync 帧截止时间调度契约（60/120 Hz ProMotion/DXGI/Wayland frame callback；SPEC-V3-01-R4）。
-pub trait VsyncScheduler {
-    /// 返回下一帧目标截止时间戳（单调纳秒）。
-    fn next_frame_deadline_ns(&self) -> u64;
-    /// 请求下一周期帧回调（无硬件 VSync 时推进内部单调截止时间）。
-    fn request_frame_callback(&mut self);
-    /// 当前显示刷新率（Hz）。
-    fn refresh_rate_hz(&self) -> f32;
-}
-
-/// 无硬件 VSync 时的安全单调时钟回退调度器（默认 60 Hz，支持 120 Hz）。
-#[derive(Clone, Debug)]
-pub struct MonotonicVsyncScheduler {
-    refresh_rate_hz: f32,
-    frame_interval_ns: u64,
-    next_deadline_ns: u64,
-}
-
-impl MonotonicVsyncScheduler {
-    /// 创建单调时钟 VSync 回退调度器；非有限或非正刷新率安全退回 `60.0` Hz。
-    #[must_use]
-    pub fn new(refresh_rate_hz: f32) -> Self {
-        let hz = if refresh_rate_hz.is_finite() && refresh_rate_hz > 0.0 {
-            refresh_rate_hz.clamp(1.0, 480.0)
-        } else {
-            60.0
-        };
-        let interval = (1_000_000_000.0_f64 / f64::from(hz)).round() as u64;
-        let now = Self::monotonic_now_ns();
-        Self {
-            refresh_rate_hz: hz,
-            frame_interval_ns: interval.max(1),
-            next_deadline_ns: now.saturating_add(interval.max(1)),
-        }
-    }
-
-    fn monotonic_now_ns() -> u64 {
-        #[cfg(target_arch = "wasm32")]
-        {
-            0
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-        }
-    }
-}
-
-impl Default for MonotonicVsyncScheduler {
-    fn default() -> Self {
-        Self::new(60.0)
-    }
-}
-
-impl VsyncScheduler for MonotonicVsyncScheduler {
-    fn next_frame_deadline_ns(&self) -> u64 {
-        self.next_deadline_ns
-    }
-
-    fn request_frame_callback(&mut self) {
-        let now = Self::monotonic_now_ns();
-        let next = self.next_deadline_ns.saturating_add(self.frame_interval_ns);
-        self.next_deadline_ns = next.max(now.saturating_add(self.frame_interval_ns));
-    }
-
-    fn refresh_rate_hz(&self) -> f32 {
-        self.refresh_rate_hz
-    }
-}
-
 /// 真窗口 GPU 呈现后端(Level 0/1 的窗口执行体)。
 pub struct GpuWindowBackend {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    renderer: std::sync::Mutex<vello::Renderer>,
-    scene: vello::Scene,
+    // Field declaration order is safety-relevant: Rust drops fields top-to-bottom,
+    // so `surface` and derived GPU resources must tear down before `queue` and `device`.
     surface: wgpu::Surface<'static>,
-    config: wgpu::SurfaceConfiguration,
     /// 持久离屏纹理(M6b):增量帧只把脏区拷进来,整帧路径重建。
     offscreen: Option<wgpu::Texture>,
     /// 增量脏区复用纹理(Phase R1):尺寸匹配时避免每脏帧重新分配 GPU 纹理。
     damage_offscreen: Option<wgpu::Texture>,
-    fonts: HashMap<u64, crate::gpu::CachedFont>,
-    missing_font_count: u64,
+    /// 持久位图上传纹理:仅在尺寸变化时重建,避免每帧分配整屏 `wgpu::Texture`。
+    upload_tex: Option<wgpu::Texture>,
     blur: crate::dual_kawase::DualKawasePipelines,
-    /// 可选 `wgpu::PipelineCache`（仅适配器支持 `wgpu::Features::PIPELINE_CACHE` 且非 `wasm32` 时启用）。
-    #[cfg(not(target_arch = "wasm32"))]
-    #[allow(dead_code)]
-    pipeline_cache: Option<wgpu::PipelineCache>,
+    renderer: std::sync::Mutex<vello::Renderer>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    scene: vello::Scene,
+    config: wgpu::SurfaceConfiguration,
+    fonts: HashMap<u64, crate::gpu::CachedFont>,
+    image_cache: crate::gpu::ImageBlobCache,
+    missing_font_count: u64,
 }
 
-/// 按适配器能力请求设备与队列（若支持 `PIPELINE_CACHE` 则一并启用）。
+/// 按适配器能力请求设备与队列。
 #[cfg(target_vendor = "apple")]
 fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), FormaError> {
-    let mut required_features = wgpu::Features::empty();
-    if adapter.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        required_features |= wgpu::Features::PIPELINE_CACHE;
-    }
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("forma-gpu-window"),
-        required_features,
+        required_features: wgpu::Features::empty(),
         required_limits: wgpu::Limits::default(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::default(),
@@ -299,25 +141,6 @@ fn request_device_pair(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Q
         extension: String::from("render-gpu-window"),
         reason: format!("device request failed: {e}"),
     })
-}
-
-/// 仅在适配器支持 `wgpu::Features::PIPELINE_CACHE` 时创建管线缓存；不支持或数据无效时优雅退回 `None`。
-#[cfg(all(target_vendor = "apple", not(target_arch = "wasm32")))]
-fn create_pipeline_cache_if_supported(
-    device: &wgpu::Device,
-    initial_data: Option<&[u8]>,
-) -> Option<wgpu::PipelineCache> {
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
-        return None;
-    }
-    let desc = wgpu::PipelineCacheDescriptor {
-        label: Some("forma-gpu-window-pipeline-cache"),
-        data: initial_data,
-        fallback: true,
-    };
-    // SAFETY: `initial_data` 已通过 `load_pipeline_cache_bytes` 的魔数/版本/FNV1a-64 校验,
-    // 且 `fallback: true` 保证驱动拒绝不匹配缓存时安全新建空缓存而非未定义行为。
-    Some(unsafe { device.create_pipeline_cache(&desc) })
 }
 
 /// 计算单条脏区的夹取拷贝矩形 `(x, y, rw, rh)`(SPEC-03-R1.3 #1)。
@@ -397,53 +220,20 @@ impl GpuWindowBackend {
         width: u16,
         height: u16,
     ) -> Result<Self, FormaError> {
-        // SAFETY: 契约与调用方传入的原生句柄相同。
-        unsafe { Self::attach_with_config(source, width, height, &GpuWindowConfig::default()) }
-    }
-
-    /// 携带 [`GpuWindowConfig`] 构造表面（支持损坏自动丢弃的 `PipelineCache` 路径）。
-    ///
-    /// # Safety
-    /// 调用方须保证 `source` 中非空原生指针有效且寿命覆盖本后端。
-    ///
-    /// # Errors
-    /// 句柄无效、尺寸为 0、当前平台尚未接入对应窗口桥接或设备初始化失败时返回 `FormaError`。
-    pub unsafe fn attach_with_config(
-        source: GpuSurfaceSource,
-        width: u16,
-        height: u16,
-        cfg: &GpuWindowConfig,
-    ) -> Result<Self, FormaError> {
         if width == 0 || height == 0 {
             return Err(FormaError::InvalidOperation {
                 reason: format!("GPU surface size must be non-zero, got {width}x{height}"),
             });
         }
         let platform_name = source.validate_handle()?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let cached_pipeline_bytes = cfg
-            .pipeline_cache_path
-            .as_deref()
-            .and_then(load_pipeline_cache_bytes);
-        let _ = cfg.enable_vello_hybrid;
         match source {
             GpuSurfaceSource::AppleMetalLayer { layer_ptr } => {
                 #[cfg(target_vendor = "apple")]
                 {
-                    Self::attach_apple(
-                        layer_ptr,
-                        width,
-                        height,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        cfg.pipeline_cache_path.as_deref(),
-                        #[cfg(not(target_arch = "wasm32"))]
-                        cached_pipeline_bytes.as_deref(),
-                    )
+                    Self::attach_apple(layer_ptr, width, height)
                 }
                 #[cfg(not(target_vendor = "apple"))]
                 {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let _ = cached_pipeline_bytes;
                     let _ = layer_ptr;
                     Err(FormaError::CapabilityDenied {
                         extension: String::from("render-gpu-window"),
@@ -454,8 +244,6 @@ impl GpuWindowBackend {
                 }
             }
             other => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = cached_pipeline_bytes;
                 let _ = other;
                 Err(FormaError::CapabilityDenied {
                     extension: String::from("render-gpu-window"),
@@ -467,18 +255,9 @@ impl GpuWindowBackend {
         }
     }
 
-    /// apple(metal)目标的真实装配路径(见 `attach_with_config` 的平台分派)。
-    ///
-    /// 若适配器不支持 `wgpu::Features::PIPELINE_CACHE`（如部分 Metal/OpenGL 驱动），
-    /// `pipeline_cache` 优雅保持 `None` 且不中断窗口启动。
+    /// apple(metal)目标的真实装配路径(见 `attach` 的平台分派)。
     #[cfg(target_vendor = "apple")]
-    fn attach_apple(
-        layer_ptr: u64,
-        width: u16,
-        height: u16,
-        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_path: Option<&std::path::Path>,
-        #[cfg(not(target_arch = "wasm32"))] pipeline_cache_bytes: Option<&[u8]>,
-    ) -> Result<Self, FormaError> {
+    fn attach_apple(layer_ptr: u64, width: u16, height: u16) -> Result<Self, FormaError> {
         let instance = crate::common::create_wgpu_instance();
 
         // ADR-011「M5 补充」受控 unsafe:指针由平台 ffi 产生并保证有效。
@@ -544,34 +323,21 @@ impl GpuWindowBackend {
             &device,
             "render-gpu-window",
         )?);
-        #[cfg(not(target_arch = "wasm32"))]
-        let pipeline_cache = create_pipeline_cache_if_supported(&device, pipeline_cache_bytes);
-        #[cfg(not(target_arch = "wasm32"))]
-        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, pipeline_cache.as_ref());
-        #[cfg(target_arch = "wasm32")]
-        let blur = crate::dual_kawase::DualKawasePipelines::new(&device, None);
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(cache) = pipeline_cache.as_ref()
-            && let Some(path) = pipeline_cache_path
-            && let Some(data) = cache.get_data()
-        {
-            // Cache persistence is best-effort so read-only dirs do not block window startup.
-            let _ = save_pipeline_cache_bytes(path, &data);
-        }
+        let blur = crate::dual_kawase::DualKawasePipelines::new(&device);
         Ok(Self {
-            device,
-            queue,
-            renderer,
-            scene: vello::Scene::new(),
             surface,
-            config,
             offscreen: None,
             damage_offscreen: None,
-            fonts: HashMap::new(),
-            missing_font_count: 0,
+            upload_tex: None,
             blur,
-            #[cfg(not(target_arch = "wasm32"))]
-            pipeline_cache,
+            renderer,
+            queue,
+            device,
+            scene: vello::Scene::new(),
+            config,
+            fonts: HashMap::new(),
+            image_cache: crate::gpu::ImageBlobCache::default(),
+            missing_font_count: 0,
         })
     }
 
@@ -623,14 +389,22 @@ impl GpuWindowBackend {
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let start = std::time::Instant::now();
         let (w, h) = (self.config.width, self.config.height);
-        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
+        let upload =
+            upload_bitmap_into(&self.device, &self.queue, &mut self.upload_tex, frame, w, h)?;
         let surface_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-bitmap"),
             });
-        copy_regions(&mut encoder, &upload, &surface_tex.texture, &[(0, 0, w, h)]);
+        copy_region_at(
+            &mut encoder,
+            &upload,
+            (0, 0),
+            &surface_tex.texture,
+            (0, 0),
+            (w, h),
+        );
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -640,9 +414,8 @@ impl GpuWindowBackend {
         })
     }
 
-    /// 脏区增量上屏(M6a):只把脏矩形从上传播贝到窗口纹理;空脏区
-    /// 跳过拷贝直接 present(保留上一帧内容)。非空时逐矩形拷贝,
-    /// 不合并(合并属规划器 R-M4)。
+    /// 脏区增量上屏(M6a):空脏区直接跳过取帧与 present（绝不呈现未写入的交换链后缓冲）；
+    /// 非空时复用持久 `upload_tex` 并整帧拷入当前后缓冲，确保多缓冲交换链未触及像素不陈旧。
     ///
     /// # Errors
     /// 同 [`Self::present_bitmap`]。
@@ -652,11 +425,7 @@ impl GpuWindowBackend {
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
         let (w, h) = (self.config.width, self.config.height);
-        let regions = clipped_damage(damage, w, h);
-        if regions.is_empty() {
-            // 无变化:仍需取帧并 present 以满足交换链节奏,不拷贝任何像素。
-            let surface_tex = self.acquire_presentable()?;
-            surface_tex.present();
+        if clipped_damage(damage, w, h).is_empty() {
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -664,14 +433,22 @@ impl GpuWindowBackend {
             });
         }
         let start = std::time::Instant::now();
-        let upload = upload_bitmap(&self.device, &self.queue, frame, w, h)?;
+        let upload =
+            upload_bitmap_into(&self.device, &self.queue, &mut self.upload_tex, frame, w, h)?;
         let surface_tex = self.acquire_presentable()?;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("forma-gpu-window-bitmap-damaged"),
             });
-        copy_regions(&mut encoder, &upload, &surface_tex.texture, &regions);
+        copy_region_at(
+            &mut encoder,
+            &upload,
+            (0, 0),
+            &surface_tex.texture,
+            (0, 0),
+            (w, h),
+        );
         self.queue.submit(Some(encoder.finish()));
         surface_tex.present();
         Ok(forma_kernel::FrameStats {
@@ -709,6 +486,7 @@ impl GpuWindowBackend {
             w,
             h,
             &self.fonts,
+            &mut self.image_cache,
             &mut self.missing_font_count,
             &frame.items,
             "render-gpu-window",
@@ -751,7 +529,12 @@ impl GpuWindowBackend {
         frame: &forma_kernel::RecordedSceneFrame,
         damage: &[forma_kernel::Rect],
     ) -> Result<forma_kernel::FrameStats, FormaError> {
-        if self.offscreen.is_none()
+        let (w, h) = (self.config.width, self.config.height);
+        let offscreen_ready = matches!(
+            self.offscreen.as_ref(),
+            Some(t) if t.width() == w && t.height() == h
+        );
+        if !offscreen_ready
             || frame
                 .items
                 .iter()
@@ -760,12 +543,9 @@ impl GpuWindowBackend {
             // BackdropBlur samples neighboring pixels outside the damage bbox, so render full frame via Dual-Kawase.
             return self.present_frame(frame);
         }
-        let (w, h) = (self.config.width, self.config.height);
         let regions = clipped_damage(damage, w, h);
         let Some(bbox) = union_bbox(&regions) else {
-            // 无变化:present 保节奏,不渲染。
-            let surface_tex = self.acquire_presentable()?;
-            surface_tex.present();
+            // Skip acquire/present on empty damage so an unwritten swapchain backbuffer is never displayed.
             return Ok(forma_kernel::FrameStats {
                 raster_time_ns: 0,
                 draw_calls: 0,
@@ -802,17 +582,22 @@ impl GpuWindowBackend {
             &frame.items,
             (f64::from(bw), f64::from(bh)),
             &self.fonts,
+            &mut self.image_cache,
             &mut self.missing_font_count,
         );
         self.scene.pop_layer();
         {
             use vello::peniko::Color;
-            self.renderer
+            let mut renderer = self
+                .renderer
                 .lock()
                 .map_err(|_| FormaError::CapabilityDenied {
                     extension: String::from("render-gpu-window"),
                     reason: String::from("renderer 锁中毒"),
-                })?
+                })?;
+            self.image_cache
+                .mark_all_dirty_if_patchless(&self.scene, &mut renderer);
+            renderer
                 .render_to_texture(
                     &self.device,
                     &self.queue,
@@ -881,13 +666,17 @@ impl GpuWindowBackend {
         Some(tex.saturating_add(swap))
     }
 
-    /// 重配置交换链尺寸并失效持久离屏(M6b)。
+    /// 重配置交换链尺寸并失效持久离屏(M6b)；零尺寸（窗口最小化）时安全跳过配置。
     pub fn resize(&mut self, width: u16, height: u16) {
+        if width == 0 || height == 0 {
+            return;
+        }
         self.config.width = u32::from(width);
         self.config.height = u32::from(height);
         self.surface.configure(&self.device, &self.config);
         self.offscreen = None;
         self.damage_offscreen = None;
+        self.upload_tex = None;
         self.blur.clear_pool();
     }
 }
@@ -939,29 +728,18 @@ pub(crate) fn create_offscreen(device: &wgpu::Device, w: u32, h: u32) -> wgpu::T
     crate::common::create_offscreen_texture(device, w, h, "forma-gpu-window-offscreen")
 }
 
-/// 把若干矩形区域从上传纹理按对应源/目的原点 `(x, y)` 拷贝到窗口纹理(M6a/SPEC-03-R1.3 #1)。
-pub(crate) fn copy_regions(
-    encoder: &mut wgpu::CommandEncoder,
-    upload: &wgpu::Texture,
-    target: &wgpu::Texture,
-    regions: &[(u32, u32, u32, u32)],
-) {
-    for &(x, y, rw, rh) in regions {
-        copy_region_at(encoder, upload, (x, y), target, (x, y), (rw, rh));
-    }
-}
-
-pub(crate) fn upload_bitmap(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+/// 校验位图尺寸与字节长度，防止零尺寸或整数溢出传入 wgpu。
+fn validate_bitmap_upload(
     frame: &forma_kernel::PixelBuffer,
     width: u32,
     height: u32,
-) -> Result<wgpu::Texture, FormaError> {
-    let expect = usize::try_from(width).unwrap_or(0) * usize::try_from(height).unwrap_or(0) * 4;
-    if usize::try_from(frame.width).unwrap_or(0) != usize::try_from(width).unwrap_or(0)
-        || usize::try_from(frame.height).unwrap_or(0) != usize::try_from(height).unwrap_or(0)
-    {
+) -> Result<u32, FormaError> {
+    if width == 0 || height == 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("bitmap surface size must be non-zero, got {width}x{height}"),
+        });
+    }
+    if frame.width != width || frame.height != height {
         return Err(FormaError::InvalidOperation {
             reason: format!(
                 "bitmap {}x{} != surface {width}x{height}",
@@ -969,6 +747,13 @@ pub(crate) fn upload_bitmap(
             ),
         });
     }
+    let expect = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("bitmap dimensions overflow: {width}x{height}x4"),
+        })?;
     if frame.rgba.len() != expect {
         return Err(FormaError::InvalidOperation {
             reason: format!(
@@ -979,20 +764,43 @@ pub(crate) fn upload_bitmap(
             ),
         });
     }
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("forma-gpu-bitmap-upload"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
+    width
+        .checked_mul(4)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("bitmap row stride overflow: {width}x4"),
+        })
+}
+
+fn upload_bitmap_into(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut Option<wgpu::Texture>,
+    frame: &forma_kernel::PixelBuffer,
+    width: u32,
+    height: u32,
+) -> Result<wgpu::Texture, FormaError> {
+    let bytes_per_row = validate_bitmap_upload(frame, width, height)?;
+    let texture = match cache.as_ref() {
+        Some(t) if t.width() == width && t.height() == height => t.clone(),
+        _ => {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("forma-gpu-bitmap-upload"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            *cache = Some(t.clone());
+            t
+        }
+    };
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -1003,7 +811,7 @@ pub(crate) fn upload_bitmap(
         &frame.rgba,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(width * 4),
+            bytes_per_row: Some(bytes_per_row),
             rows_per_image: None,
         },
         wgpu::Extent3d {
@@ -1021,14 +829,34 @@ mod tests {
     use super::clipped_damage;
 
     #[test]
-    fn bitmap_upload_rejects_dimension_mismatch_without_device() {
+    fn bitmap_upload_rejects_dimension_mismatch_zero_and_overflow_without_device() {
         let frame = forma_kernel::PixelBuffer {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
         };
-        let err = upload_bitmap_stub_probe(&frame, 4, 4);
-        assert!(err.is_err());
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 4, 4),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 0, 2),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            super::validate_bitmap_upload(&frame, 2, 0),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let overflow = forma_kernel::PixelBuffer {
+            width: u32::MAX,
+            height: 2,
+            rgba: Vec::new(),
+        };
+        assert!(matches!(
+            super::validate_bitmap_upload(&overflow, u32::MAX, 2),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(super::validate_bitmap_upload(&frame, 2, 2).unwrap(), 8);
     }
 
     use super::{GpuSurfaceSource, GpuWindowBackend};
@@ -1066,12 +894,12 @@ mod tests {
 
     #[test]
     fn m5_non_apple_target_is_denied_compile_safe() {
-        // 非 apple 目标(podman Linux)在 attach 内短路返回,验证该路径
-        // 与 apple 路径同为 CapabilityDenied 语义(编译线对拍)。
-        if cfg!(target_vendor = "apple") && super::super::gpu::gpu_available() {
+        // Apple targets compile `attach_apple`, which would pass `0xDEAD` straight to
+        // `create_surface_unsafe`; never execute this probe on Apple hosts or headless VMs.
+        if cfg!(target_vendor = "apple") {
             return;
         }
-        // SAFETY: 仅在非 apple 目标或无 GPU 环境下执行,不会解引用 `0xDEAD`。
+        // SAFETY: unreachable on Apple targets; non-Apple targets return `CapabilityDenied` before dereferencing.
         let err = match unsafe {
             GpuWindowBackend::attach(GpuSurfaceSource::from_apple_calayer(0xDEAD), 8, 8)
         } {
@@ -1118,39 +946,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn corrupted_pipeline_cache_is_discarded_without_panic() {
-        let dir =
-            std::env::temp_dir().join(format!("forma-pipeline-cache-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("cache.bin");
-        std::fs::write(&path, b"not-a-valid-cache").unwrap();
-        assert!(super::load_pipeline_cache_bytes(&path).is_none());
-        assert!(!path.exists(), "corrupted cache file must be removed");
-
-        super::save_pipeline_cache_bytes(&path, b"pipeline-blob-123").unwrap();
-        assert_eq!(
-            super::load_pipeline_cache_bytes(&path),
-            Some(b"pipeline-blob-123".to_vec())
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn vsync_scheduler_fallback_returns_monotonic_deadline() {
-        use super::{MonotonicVsyncScheduler, VsyncScheduler};
-
-        let mut s60 = MonotonicVsyncScheduler::new(f32::NAN);
-        assert_eq!(s60.refresh_rate_hz(), 60.0);
-        let d1 = s60.next_frame_deadline_ns();
-        s60.request_frame_callback();
-        let d2 = s60.next_frame_deadline_ns();
-        assert!(d2 > d1, "deadline must advance monotonically");
-
-        let s120 = MonotonicVsyncScheduler::new(120.0);
-        assert_eq!(s120.refresh_rate_hz(), 120.0);
-    }
     /// 多矩形并集包围盒:离散矩形取外接框,空表返回 None。
     #[test]
     fn union_bbox_merges_to_outer_rect_or_none() {
@@ -1163,7 +958,6 @@ mod tests {
         );
     }
 
-    /// 无设备环境下的尺寸校验探针(测试用;真实上传见 [`upload_bitmap`])。
     #[test]
     fn clipped_damage_rounds_and_clamps_to_frame() {
         let r = |x: f32, y: f32, w: f32, h: f32| forma_kernel::Rect {
@@ -1244,28 +1038,17 @@ mod tests {
         assert_ne!(fonts.get(&11).unwrap().blob_id(), first_id);
 
         let mut scene = vello::Scene::new();
+        let mut image_cache = crate::gpu::ImageBlobCache::default();
         let mut missing = 0u64;
         let dc = crate::gpu::encode_items_with_fonts(
             &mut scene,
             &[],
             (64.0, 64.0),
             &fonts,
+            &mut image_cache,
             &mut missing,
         );
         assert_eq!(dc, 0);
         assert_eq!(missing, 0);
-    }
-
-    fn upload_bitmap_stub_probe(
-        frame: &forma_kernel::PixelBuffer,
-        width: u32,
-        height: u32,
-    ) -> Result<(), FormaError> {
-        if frame.width != width || frame.height != height {
-            return Err(FormaError::InvalidOperation {
-                reason: String::from("mismatch"),
-            });
-        }
-        Ok(())
     }
 }

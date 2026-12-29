@@ -927,6 +927,7 @@ pub struct DrmKmsPipeline {
     fb_ids: [u32; 2],
     pitch_bytes: usize,
     front_slot: usize,
+    pending_flip_slot: Option<usize>,
     flip_mode: DrmFlipMode,
     frame_seq: u64,
 }
@@ -977,6 +978,7 @@ impl DrmKmsPipeline {
             fb_ids,
             pitch_bytes,
             front_slot: 0,
+            pending_flip_slot: None,
             flip_mode,
             frame_seq: 0,
         })
@@ -1038,6 +1040,17 @@ impl DrmKmsPipeline {
                 ),
             });
         }
+        if let Some(pending_slot) = self.pending_flip_slot {
+            // Do not overwrite either buffer while an earlier page flip is still awaiting VBlank.
+            let _ = self
+                .driver
+                .wait_vblank(100)
+                .map_err(|err| FormaError::InvalidOperation {
+                    reason: format!("等待挂起 DRM VBlank 失败: {err:?}"),
+                })?;
+            self.front_slot = pending_slot;
+            self.pending_flip_slot = None;
+        }
         let back_slot = 1 - self.front_slot;
         self.driver
             .write_backbuffer_rgba(back_slot, width, height, rgba)
@@ -1055,6 +1068,7 @@ impl DrmKmsPipeline {
             user_data: self.frame_seq,
         };
         let _ = self.submit_flip(&commit)?;
+        self.pending_flip_slot = Some(back_slot);
         let vblank_seq =
             self.driver
                 .wait_vblank(100)
@@ -1062,6 +1076,7 @@ impl DrmKmsPipeline {
                     reason: format!("等待 DRM VBlank 失败: {err:?}"),
                 })?;
         self.front_slot = back_slot;
+        self.pending_flip_slot = None;
         Ok(vblank_seq)
     }
 }
@@ -1617,6 +1632,98 @@ mod tests {
             ),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn drm_kms_preserves_pending_flip_slot_across_vblank_timeout() {
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        struct FlakyVblankDrm {
+            wait_outcomes: Vec<Result<u64, DrmDriverError>>,
+            writes: Arc<Mutex<Vec<usize>>>,
+            flips: Arc<Mutex<Vec<u32>>>,
+        }
+        impl DrmDriverOps for FlakyVblankDrm {
+            fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+                Ok(DrmMode {
+                    width: 2,
+                    height: 1,
+                    refresh_hz: 60,
+                    connector_id: 1,
+                    crtc_id: 2,
+                    plane_id: 0,
+                    fb_prop_id: 0,
+                })
+            }
+            fn supports_atomic(&self) -> bool {
+                false
+            }
+            fn create_dumb_pair(
+                &mut self,
+                _w: u32,
+                _h: u32,
+                _bpp: u32,
+            ) -> Result<([u32; 2], usize), DrmDriverError> {
+                Ok(([10, 20], 8))
+            }
+            fn set_crtc(&mut self, _crtc: u32, _conn: u32, _fb: u32) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn submit_atomic_flip(
+                &mut self,
+                _commit: &DrmAtomicCommit,
+            ) -> Result<(), DrmDriverError> {
+                Err(DrmDriverError::AtomicUnsupported)
+            }
+            fn submit_legacy_page_flip(
+                &mut self,
+                _crtc: u32,
+                fb_id: u32,
+                _user_data: u64,
+            ) -> Result<(), DrmDriverError> {
+                self.flips.lock().unwrap().push(fb_id);
+                Ok(())
+            }
+            fn wait_vblank(&mut self, _timeout_ms: u32) -> Result<u64, DrmDriverError> {
+                self.wait_outcomes.remove(0)
+            }
+            fn write_backbuffer_rgba(
+                &mut self,
+                slot: usize,
+                _w: u32,
+                _h: u32,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                self.writes.lock().unwrap().push(slot);
+                Ok(())
+            }
+        }
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let flips = Arc::new(Mutex::new(Vec::new()));
+        let mut pipe = DrmKmsPipeline::new(Box::new(FlakyVblankDrm {
+            wait_outcomes: vec![
+                Err(DrmDriverError::Retry), // frame 1 flip queued to slot 1, wait times out
+                Err(DrmDriverError::Retry), // frame 2 blocked draining pending flip
+                Ok(1),                      // frame 3 drains slot 1 -> front=1, writes slot 0
+                Ok(2),                      // frame 3 flip to slot 0 completes
+            ],
+            writes: Arc::clone(&writes),
+            flips: Arc::clone(&flips),
+        }))
+        .unwrap();
+        let rgba = vec![0u8; 2 * 4];
+        assert!(pipe.present_rgba(2, 1, &rgba).is_err());
+        assert_eq!(*writes.lock().unwrap(), vec![1]);
+        assert_eq!(*flips.lock().unwrap(), vec![20]);
+        // Retry while VBlank still pending must not overwrite slot 1.
+        assert!(pipe.present_rgba(2, 1, &rgba).is_err());
+        assert_eq!(*writes.lock().unwrap(), vec![1]);
+        // Once VBlank resolves, slot 1 becomes front and next write targets slot 0.
+        assert_eq!(pipe.present_rgba(2, 1, &rgba).unwrap(), 2);
+        assert_eq!(*writes.lock().unwrap(), vec![1, 0]);
+        assert_eq!(*flips.lock().unwrap(), vec![20, 10]);
     }
 
     #[test]

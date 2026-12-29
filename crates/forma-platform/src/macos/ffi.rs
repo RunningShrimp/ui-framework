@@ -5,6 +5,7 @@
 
 #![allow(unsafe_code)]
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 use forma_kernel::{
     CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
@@ -26,16 +27,28 @@ use objc2_app_kit::{
     NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{
-    NSAttributedString, NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString,
-};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
 
 use crate::ImeBridgeState;
 
+struct MenuTable {
+    next_tag: isize,
+    entries: BTreeMap<isize, (u64, String)>,
+}
+
+impl MenuTable {
+    const fn new() -> Self {
+        Self {
+            next_tag: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
 thread_local! {
     static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    static MENU_TABLE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static MENU_TABLE: RefCell<MenuTable> = const { RefCell::new(MenuTable::new()) };
     static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
     static IME_STATE: RefCell<ImeBridgeState> = const { RefCell::new(ImeBridgeState::new()) };
     static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
@@ -56,8 +69,13 @@ define_class!(
         #[unsafe(method(accessibilityPerformPress))]
         fn accessibility_perform_press(&self) -> bool {
             let node_id = self.ivars().node_id.get();
-            AX_ACTIONS.with(|queue| queue.borrow_mut().push((node_id, AxAction::Press)));
-            true
+            AX_ACTIONS.with(|queue| {
+                let Ok(mut q) = queue.try_borrow_mut() else {
+                    return false;
+                };
+                q.push((node_id, AxAction::Press));
+                true
+            })
         }
     }
 );
@@ -77,90 +95,7 @@ pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
     AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
 }
 
-// Note: FormaTextInputClient is defined and ready for NSTextInputClient messaging,
-// but view attachment onto the active NSView responder chain is pending-hardware.
-define_class!(
-    #[unsafe(super = NSObject)]
-    #[thread_kind = MainThreadOnly]
-    #[name = "FormaTextInputClient"]
-    pub(crate) struct FormaTextInputClient;
-
-    impl FormaTextInputClient {
-        #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, string: &AnyObject, _replacement_range: NSRange) {
-            if let Some(text) = extract_objc_string(string) {
-                let ev = IME_STATE.with(|s| s.borrow_mut().commit(&text));
-                IME_EVENTS.with(|q| q.borrow_mut().push(ev));
-            }
-        }
-
-        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(
-            &self,
-            string: &AnyObject,
-            selected_range: NSRange,
-            _replacement_range: NSRange,
-        ) {
-            let text = extract_objc_string(string).unwrap_or_default();
-            let cursor_utf16 = selected_range.location.min(u32::MAX as usize) as u32;
-            let ev = IME_STATE.with(|s| s.borrow_mut().set_preedit(&text, cursor_utf16));
-            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
-        }
-
-        #[unsafe(method(unmarkText))]
-        fn unmark_text(&self) {
-            let ev = IME_STATE.with(|s| s.borrow_mut().cancel());
-            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
-        }
-
-        #[unsafe(method(hasMarkedText))]
-        fn has_marked_text(&self) -> bool {
-            IME_STATE.with(|s| s.borrow().is_composing())
-        }
-
-        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect_for_character_range(
-            &self,
-            _range: NSRange,
-            _actual_range: *mut NSRange,
-        ) -> NSRect {
-            let rect = IME_STATE
-                .with(|s| s.borrow().cursor_rect())
-                .unwrap_or_default();
-            NSRect {
-                origin: NSPoint {
-                    x: f64::from(rect.x),
-                    y: f64::from(rect.y),
-                },
-                size: NSSize {
-                    width: f64::from(rect.width),
-                    height: f64::from(rect.height),
-                },
-            }
-        }
-    }
-);
-
-impl FormaTextInputClient {
-    #[allow(dead_code)]
-    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc::<Self>();
-        // SAFETY: NSObject init on main thread marker.
-        unsafe { msg_send![this, init] }
-    }
-}
-
-fn extract_objc_string(obj: &AnyObject) -> Option<String> {
-    if let Some(ns) = obj.downcast_ref::<NSString>() {
-        return Some(ns.to_string());
-    }
-    if let Some(attr) = obj.downcast_ref::<NSAttributedString>() {
-        return Some(attr.string().to_string());
-    }
-    None
-}
-
-/// 更新 macOS `NSTextInputClient` 候选窗光标矩形。
+/// 更新 macOS IME 候选窗光标矩形。
 pub(crate) fn set_ime_cursor_rect(rect: ImeCursorRect) {
     IME_STATE.with(|s| s.borrow_mut().set_cursor_rect(rect));
 }
@@ -212,10 +147,18 @@ define_class!(
             if tag < 0 {
                 return;
             }
-            let idx = tag as usize;
-            let command_id = MENU_TABLE.with(|table| table.borrow().get(idx).cloned());
+            let command_id = MENU_TABLE.with(|table| {
+                table
+                    .try_borrow()
+                    .ok()
+                    .and_then(|t| t.entries.get(&tag).map(|(_, id)| id.clone()))
+            });
             if let Some(id) = command_id {
-                MENU_COMMANDS.with(|queue| queue.borrow_mut().push(id));
+                MENU_COMMANDS.with(|queue| {
+                    if let Ok(mut q) = queue.try_borrow_mut() {
+                        q.push(id);
+                    }
+                });
             }
         }
     }
@@ -293,6 +236,7 @@ fn build_items_into(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     target: &FormaMenuTarget,
+    window_id: u64,
     items: &[CommandItem],
     depth: u32,
 ) {
@@ -311,9 +255,15 @@ fn build_items_into(
         };
         let tag = MENU_TABLE.with(|table| {
             let mut table = table.borrow_mut();
-            let idx = table.len();
-            table.push(item.id.clone());
-            idx as isize
+            let mut candidate = table.next_tag;
+            while table.entries.contains_key(&candidate) {
+                candidate = candidate.checked_add(1).unwrap_or(0);
+            }
+            table.next_tag = candidate.checked_add(1).unwrap_or(0);
+            table
+                .entries
+                .insert(candidate, (window_id, item.id.clone()));
+            candidate
         });
         mi.setTag(tag);
         // SAFETY: target 由 MacSurface 持有并在菜单存活期保持有效。
@@ -332,24 +282,34 @@ fn build_items_into(
             let submenu =
                 NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&item.label));
             submenu.setAutoenablesItems(false);
-            build_items_into(mtm, &submenu, target, &item.children, depth + 1);
+            build_items_into(mtm, &submenu, target, window_id, &item.children, depth + 1);
             mi.setSubmenu(Some(&submenu));
         }
         menu.addItem(&mi);
     }
 }
 
-/// 构造应用主菜单并绑定真实动作目标回调。
+/// 构造应用主菜单并绑定真实动作目标回调;仅替换指定窗口的旧菜单项。
 pub(crate) fn build_menu(
     mtm: MainThreadMarker,
     target: &FormaMenuTarget,
+    window_id: u64,
     tree: &CommandTree,
 ) -> Retained<NSMenu> {
-    MENU_TABLE.with(|table| table.borrow_mut().clear());
+    clear_menu_for_window(window_id);
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&tree.root_label));
     menu.setAutoenablesItems(false);
-    build_items_into(mtm, &menu, target, &tree.items, 0);
+    build_items_into(mtm, &menu, target, window_id, &tree.items, 0);
     menu
+}
+
+/// 清理已关闭窗口在 `MENU_TABLE` 中注册的菜单命令映射。
+pub(crate) fn clear_menu_for_window(window_id: u64) {
+    MENU_TABLE.with(|table| {
+        if let Ok(mut t) = table.try_borrow_mut() {
+            t.entries.retain(|_, (owner, _)| *owner != window_id);
+        }
+    });
 }
 
 /// 取共享应用实例:常规激活策略 + 完成启动。
@@ -553,9 +513,52 @@ pub(crate) fn show_rgba(
             reason: "NSBitmapImageRep 位图指针为空".to_owned(),
         });
     }
-    // SAFETY: AppKit 刚成功分配 width*height*4 字节连续缓冲,frame.rgba 至少包含 expected 字节。
-    unsafe {
-        core::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), dst, expected);
+    let rep_width = rep.pixelsWide();
+    let rep_height = rep.pixelsHigh();
+    if rep_width != width || rep_height != height {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "NSBitmapImageRep 尺寸不匹配({rep_width}x{rep_height} != {width}x{height})"
+            ),
+        });
+    }
+    let row_bytes_usize = usize::try_from(row_bytes).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("NSBitmapImageRep row_bytes 非法({row_bytes})"),
+    })?;
+    let rep_stride = rep.bytesPerRow();
+    let stride = usize::try_from(rep_stride).map_err(|_| FormaError::InvalidOperation {
+        reason: format!("NSBitmapImageRep bytesPerRow 非法({rep_stride})"),
+    })?;
+    if stride < row_bytes_usize {
+        return Err(FormaError::InvalidOperation {
+            reason: format!(
+                "NSBitmapImageRep bytesPerRow({stride}) < row_bytes({row_bytes_usize})"
+            ),
+        });
+    }
+    let dst_total =
+        stride
+            .checked_mul(frame.height as usize)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: "NSBitmapImageRep 位图总字节数溢出".to_owned(),
+            })?;
+    if dst_total > isize::MAX as usize {
+        return Err(FormaError::InvalidOperation {
+            reason: "NSBitmapImageRep 位图总字节数超出 isize::MAX".to_owned(),
+        });
+    }
+    for y in 0..frame.height as usize {
+        let src_off = y * row_bytes_usize;
+        let dst_off = y * stride;
+        // SAFETY: 已校验 rep 尺寸匹配、`stride >= row_bytes`、`dst_total <= isize::MAX`
+        // 且 `frame.rgba.len() >= expected`,逐行拷贝避免 AppKit 行填充越界或错位。
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                frame.rgba[src_off..src_off + row_bytes_usize].as_ptr(),
+                dst.add(dst_off),
+                row_bytes_usize,
+            );
+        }
     }
     let image = NSImage::initWithSize(
         NSImage::alloc(),
@@ -572,6 +575,23 @@ pub(crate) fn show_rgba(
 
 pub(crate) fn event_type(event: &NSEvent) -> NSEventType {
     event.r#type()
+}
+
+pub(crate) fn event_window(event: &NSEvent, mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+    event.window(mtm)
+}
+
+pub(crate) fn set_layer_drawable_size(layer: &CAMetalLayer, width: f64, height: f64) {
+    layer.setDrawableSize(CGSize::new(width, height));
+}
+
+pub(crate) fn window_backing_scale(window: &NSWindow) -> f32 {
+    let scale = window.backingScaleFactor() as f32;
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 /// 窗口内坐标(原点左下,单位逻辑像素)。

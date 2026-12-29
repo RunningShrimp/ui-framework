@@ -39,10 +39,12 @@ pub(crate) struct GeometryIndex {
 }
 
 impl GeometryIndex {
-    /// 移除单个节点条目(原子卸载用)。
-    pub(crate) fn remove_node(&mut self, id: NodeId) {
-        self.entries.remove(id);
-        self.paint_order.retain(|node| *node != id);
+    /// 批量移除已卸载节点条目(线性 `O(|ids| + |paint_order|)`)。
+    pub(crate) fn remove_nodes(&mut self, ids: &[NodeId], removed: &NodeTable<()>) {
+        for &id in ids {
+            self.entries.remove(id);
+        }
+        self.paint_order.retain(|node| removed.get(*node).is_none());
     }
 
     /// 查询节点的世界坐标几何快照。

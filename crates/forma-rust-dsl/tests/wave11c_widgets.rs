@@ -1872,3 +1872,72 @@ fn ax_relations_reject_duplicate_referenced_target_key_atomically() {
         "failed mount on duplicate referenced ax_relation target must not leak nodes"
     );
 }
+
+#[test]
+fn destructive_auto_form_submit_button_stays_disabled_until_valid_and_confirmed() {
+    use forma_design::{FieldKind, FieldSchema, FormSchema, FormValue, SyncRule};
+    use forma_kernel::ActionIntent;
+    use forma_rust_dsl::{AutoForm, FormController, ViewContext};
+
+    let schema = FormSchema {
+        id: "purge_tenant".into(),
+        title: Some("Purge Tenant".into()),
+        fields: vec![FieldSchema {
+            path: "reason".into(),
+            label: "Reason".into(),
+            helper: None,
+            kind: FieldKind::Text {
+                multiline: false,
+                secret: false,
+                placeholder: None,
+            },
+            default_value: FormValue::Text(String::new()),
+            rules: vec![SyncRule::Required],
+            async_check_id: None,
+        }],
+        cross_rules: vec![],
+        submit_intent: ActionIntent::Destructive,
+        submit_label: "Purge".into(),
+        require_confirm_phrase: Some("PURGE".into()),
+    };
+
+    let cx = ViewContext::new(ReactiveGraph::new());
+    let controller = FormController::new(&cx, schema).unwrap();
+
+    let submit_disabled = |ctrl: &FormController| {
+        let mut engine = test_engine();
+        let view: View = AutoForm::new(ctrl.clone()).into();
+        let mounted = mount(&mut engine, None, &view).unwrap();
+        let btn = mounted
+            .semantics
+            .iter()
+            .find(|s| s.role == Role::Button && s.name == "Purge")
+            .expect("destructive submit button");
+        engine
+            .ax()
+            .states(btn.node)
+            .unwrap()
+            .intersects(AxStates::DISABLED)
+    };
+
+    // Invalid + unconfirmed -> disabled.
+    assert!(submit_disabled(&controller));
+
+    // Valid field but still unconfirmed -> disabled.
+    controller
+        .set_value("reason", FormValue::Text("retired".into()), None)
+        .unwrap();
+    assert!(submit_disabled(&controller));
+
+    // Valid field + wrong phrase -> disabled.
+    controller.set_confirm_phrase(Some("NOPE".into()));
+    assert!(submit_disabled(&controller));
+
+    // Valid field + matching confirmation phrase + human confirmation -> enabled.
+    controller.set_confirm_phrase(Some("PURGE".into()));
+    controller
+        .set_destructive_confirmed(true, InputSource::Human)
+        .unwrap();
+    assert!(controller.meta().submit_allowed);
+    assert!(!submit_disabled(&controller));
+}

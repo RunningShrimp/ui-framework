@@ -90,6 +90,29 @@ impl LooperHandle {
             AInputQueue_attachLooper(q, self.0, ident, None, ptr::null_mut());
         }
     }
+
+    /// 将输入队列从 looper 分离(与 `attach_input_queue` 配对)。
+    pub(crate) fn detach_input_queue(queue: OpaqueInputQueueHandle) {
+        let q = queue.addr() as *mut AInputQueue;
+        // SAFETY: 调用方仅对曾挂接且尚未释放的队列调用一次分离。
+        unsafe {
+            AInputQueue_detachLooper(q);
+        }
+    }
+}
+
+/// 增加 `ANativeWindow` 引用计数,确保存储句柄期间有效。
+pub(crate) fn acquire_window(window: OpaqueWindowHandle) {
+    let ptr = window.addr() as *mut ANativeWindow;
+    // SAFETY: `window` 由 `attach_window` 传入并保证在调用期间有效。
+    unsafe { ANativeWindow_acquire(ptr) };
+}
+
+/// 释放 `ANativeWindow` 引用计数(与 `acquire_window` 严格配对)。
+pub(crate) fn release_window(window: OpaqueWindowHandle) {
+    let ptr = window.addr() as *mut ANativeWindow;
+    // SAFETY: 与 `acquire_window` 严格配对调用一次。
+    unsafe { ANativeWindow_release(ptr) };
 }
 
 /// 从裸 `ANativeWindow*` 构造安全不透明句柄(空指针返回 `None`)。
@@ -128,27 +151,30 @@ pub(crate) fn drain_input_queue(
 ) {
     let q = queue.addr() as *mut AInputQueue;
     let mut event: *mut AInputEvent = ptr::null_mut();
-    // SAFETY: 必须通过 AInputQueue_getEvent + finishEvent 取用与归还事件。
+    // SAFETY: 必须通过 AInputQueue_getEvent + preDispatchEvent + finishEvent 取用与归还事件。
     while unsafe { AInputQueue_getEvent(q, &mut event) } >= 0 {
-        let translated = if !event.is_null() {
-            translate_event(event.cast_const(), id, map_key)
-        } else {
-            None
-        };
-        let handled = i32::from(translated.is_some());
-        if let Some(native) = translated {
-            out.push(native);
-        }
         if !event.is_null() {
+            // 若 IME/系统预分发消费了事件,严禁再次分发或调用 `finishEvent`。
+            if unsafe { AInputQueue_preDispatchEvent(q, event) } != 0 {
+                event = ptr::null_mut();
+                continue;
+            }
+            let translated = translate_event(event.cast_const(), id, map_key);
+            let handled = i32::from(translated.is_some());
+            if let Some(native) = translated {
+                out.push(native);
+            }
             unsafe { AInputQueue_finishEvent(q, event, handled) };
         }
         event = ptr::null_mut();
     }
 }
 
-/// 纯函数校验 Android blit 几何、stride 与源/目标缓冲容量,拒绝溢出与越界。
+/// 纯函数校验 Android blit 格式、几何、stride 与源/目标缓冲容量,拒绝格式不匹配、溢出与越界。
+#[allow(clippy::too_many_arguments)]
 fn checked_blit_span(
     has_target: bool,
+    buffer_format: i32,
     width: u32,
     height: u32,
     buffer_stride: i32,
@@ -159,6 +185,11 @@ fn checked_blit_span(
     if !has_target {
         return Err(FormaError::InvalidOperation {
             reason: "ANativeWindow_lock 返回空 bits 指针".to_owned(),
+        });
+    }
+    if buffer_format != WINDOW_FORMAT_RGBA_8888 && buffer_format != WINDOW_FORMAT_RGBX_8888 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("Android 窗口缓冲格式不支持 4bpp RGBA 拷贝(format={buffer_format})"),
         });
     }
     let stride_px = usize::try_from(buffer_stride).map_err(|_| FormaError::InvalidOperation {
@@ -236,6 +267,7 @@ pub(crate) fn blit_rows(
     let mut blit_err = None;
     match checked_blit_span(
         !target.is_null(),
+        buffer.format,
         width,
         height,
         buffer.stride,
@@ -325,6 +357,8 @@ fn translate_event(
 
 /// `WINDOW_FORMAT_RGBA_8888`。
 pub const WINDOW_FORMAT_RGBA_8888: c_int = 1;
+/// `WINDOW_FORMAT_RGBX_8888`。
+pub const WINDOW_FORMAT_RGBX_8888: c_int = 2;
 /// `LOOPER_ID_MAIN`(glue 的 cmdPollSource ident)。
 pub const LOOPER_ID_MAIN: c_int = 1;
 /// `LOOPER_ID_INPUT`(glue 的 inputPollSource ident)。
@@ -350,6 +384,10 @@ pub const AKEY_EVENT_ACTION_DOWN: c_int = 0;
 
 #[cfg_attr(target_os = "android", link(name = "android"))]
 unsafe extern "C" {
+    /// 增加 `ANativeWindow` 引用计数。
+    pub fn ANativeWindow_acquire(window: *mut ANativeWindow);
+    /// 释放 `ANativeWindow` 引用计数。
+    pub fn ANativeWindow_release(window: *mut ANativeWindow);
     /// 设置窗口缓冲几何(RGBA_8888)。
     pub fn ANativeWindow_setBuffersGeometry(
         window: *mut ANativeWindow,
@@ -391,6 +429,10 @@ unsafe extern "C" {
         callback: Option<unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int>,
         data: *mut c_void,
     );
+    /// 将输入队列从 looper 分离。
+    pub fn AInputQueue_detachLooper(queue: *mut AInputQueue);
+    /// 在应用消费前让输入法/系统预分发事件(返回非 0 时不得再调用 `finishEvent`)。
+    pub fn AInputQueue_preDispatchEvent(queue: *mut AInputQueue, event: *mut AInputEvent) -> c_int;
     /// 从输入队列取出下一个事件(返回 >= 0 表示成功)。
     pub fn AInputQueue_getEvent(queue: *mut AInputQueue, out_event: *mut *mut AInputEvent)
     -> c_int;
@@ -424,7 +466,10 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use super::{ANativeWindowBuffer, ARect, BlitSpan, checked_blit_span};
+    use super::{
+        ANativeWindowBuffer, ARect, BlitSpan, WINDOW_FORMAT_RGBA_8888, WINDOW_FORMAT_RGBX_8888,
+        checked_blit_span,
+    };
     use forma_kernel::FormaError;
     use std::mem::{offset_of, size_of};
 
@@ -445,45 +490,77 @@ mod tests {
             bottom,
         };
         assert!(matches!(
-            checked_blit_span(false, 4, 2, 4, 2, rect(0, 2), 32),
+            checked_blit_span(false, WINDOW_FORMAT_RGBA_8888, 4, 2, 4, 2, rect(0, 2), 32),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        // Reject non-4bpp formats (e.g. RGB_565 = 4 or uninitialized = 0) before copy.
+        assert!(matches!(
+            checked_blit_span(true, 4, 4, 2, 4, 2, rect(0, 2), 32),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, u32::MAX, 2, i32::MAX, 2, rect(0, 2), 32),
+            checked_blit_span(true, 0, 4, 2, 4, 2, rect(0, 2), 32),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 1, 1, i32::MAX, i32::MAX, rect(0, 1), 4),
+            checked_blit_span(
+                true,
+                WINDOW_FORMAT_RGBA_8888,
+                u32::MAX,
+                2,
+                i32::MAX,
+                2,
+                rect(0, 2),
+                32
+            ),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 4, 2, 3, 2, rect(0, 2), 32),
+            checked_blit_span(
+                true,
+                WINDOW_FORMAT_RGBA_8888,
+                1,
+                1,
+                i32::MAX,
+                i32::MAX,
+                rect(0, 1),
+                4
+            ),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 4, 2, -1, 2, rect(0, 2), 32),
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 2, 3, 2, rect(0, 2), 32),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 4, 4, 4, 2, rect(0, 4), 64),
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 2, -1, 2, rect(0, 2), 32),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 4, 2, 4, 2, rect(2, 1), 32),
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 4, 4, 2, rect(0, 4), 64),
             Err(FormaError::InvalidOperation { .. })
         ));
         assert!(matches!(
-            checked_blit_span(true, 4, 2, 4, 2, rect(0, 2), 31),
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 2, 4, 2, rect(2, 1), 32),
             Err(FormaError::InvalidOperation { .. })
         ));
+        assert!(matches!(
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 2, 4, 2, rect(0, 2), 31),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        let expected = Ok(BlitSpan {
+            row_bytes: 16,
+            stride_bytes: 32,
+            copy_y0: 0,
+            copy_y1: 2,
+        });
         assert_eq!(
-            checked_blit_span(true, 4, 2, 8, 2, rect(0, 2), 32),
-            Ok(BlitSpan {
-                row_bytes: 16,
-                stride_bytes: 32,
-                copy_y0: 0,
-                copy_y1: 2,
-            })
+            checked_blit_span(true, WINDOW_FORMAT_RGBA_8888, 4, 2, 8, 2, rect(0, 2), 32),
+            expected
+        );
+        assert_eq!(
+            checked_blit_span(true, WINDOW_FORMAT_RGBX_8888, 4, 2, 8, 2, rect(0, 2), 32),
+            expected
         );
     }
 }

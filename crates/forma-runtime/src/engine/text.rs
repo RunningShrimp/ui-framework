@@ -47,6 +47,10 @@ impl FrameEngine {
         self.scheduler.check_tree_mutation()?;
         let collected = self.scene.collect_subtree(root)?;
         let count = collected.len();
+        let mut removed = NodeTable::new();
+        for &node in &collected {
+            removed.insert(node, ());
+        }
         let mut protected_removed = false;
         let current_focus = self.ax.focus();
         for &node in &collected {
@@ -55,7 +59,6 @@ impl FrameEngine {
             self.editor.remove_node(node);
             self.state_store.remove_all_for_node(node);
             self.cache.remove_node(node);
-            self.geometry.remove_node(node);
             self.command_handlers.remove(node);
             let _ = self.ax.unregister(node);
             self.bus.remove_node_listeners(node);
@@ -67,6 +70,7 @@ impl FrameEngine {
                 protected_removed = true;
             }
         }
+        self.geometry.remove_nodes(&collected, &removed);
         if protected_removed {
             self.bus.disarm_approval_shield();
             if !self.protected_nodes.is_empty() {
@@ -75,17 +79,20 @@ impl FrameEngine {
         }
         if self
             .last_layout_root
-            .is_some_and(|r| collected.contains(&r))
+            .is_some_and(|r| removed.get(r).is_some())
         {
             self.last_layout_root = None;
         }
         if self
             .last_geometry_root
-            .is_some_and(|r| collected.contains(&r))
+            .is_some_and(|r| removed.get(r).is_some())
         {
             self.last_geometry_root = None;
         }
-        if self.last_scene_root.is_some_and(|r| collected.contains(&r)) {
+        if self
+            .last_scene_root
+            .is_some_and(|r| removed.get(r).is_some())
+        {
             self.last_scene_root = None;
             self.has_valid_scene = false;
             self.last_scene = None;
@@ -93,13 +100,13 @@ impl FrameEngine {
         let top_trap_removed = self
             .focus_trap_stack
             .last()
-            .is_some_and(|(trap, _)| collected.contains(trap));
-        let focus_cleared_by_unmount = current_focus.is_some_and(|f| collected.contains(&f));
+            .is_some_and(|(trap, _)| removed.get(*trap).is_some());
+        let focus_cleared_by_unmount = current_focus.is_some_and(|f| removed.get(f).is_some());
         let mut restored_focus: Option<NodeId> = None;
         if top_trap_removed {
             // 连续卸载栈顶焦点陷阱时,取最外层被弹出陷阱保存的打开前焦点。
             while let Some((trap, saved)) = self.focus_trap_stack.last().copied() {
-                if collected.contains(&trap) {
+                if removed.get(trap).is_some() {
                     self.focus_trap_stack.pop();
                     restored_focus = saved;
                 } else {
@@ -108,22 +115,31 @@ impl FrameEngine {
             }
         }
         self.focus_trap_stack
-            .retain(|(trap, _)| !collected.contains(trap));
+            .retain(|(trap, _)| removed.get(*trap).is_none());
         if top_trap_removed
             && (focus_cleared_by_unmount || self.ax.focus().is_none())
             && let Some(saved) = restored_focus
-            && !collected.contains(&saved)
+            && removed.get(saved).is_none()
             && self.ax.is_registered(saved)
         {
             let _ = self.ax.set_focus(Some(saved));
         }
-        self.overlay_stack
-            .retain(|entry| !collected.contains(&entry.node));
+        self.overlay_stack.retain_mut(|entry| {
+            if removed.get(entry.node).is_some() {
+                return false;
+            }
+            if entry.anchor.is_some_and(|a| removed.get(a).is_some()) {
+                entry.anchor = None;
+            }
+            true
+        });
         self.trapped_overlay_nodes
-            .retain(|node, _| !collected.contains(&node));
-        // 清理已卸载节点的积压手势结果,防止调用方拿到悬垂 NodeId。
+            .retain(|node, _| removed.get(node).is_none());
+        // 清理已卸载节点的积压手势结果与指针按键事件,防止调用方拿到悬垂 NodeId。
         self.pending_gesture_outcomes
-            .retain(|outcome| !collected.contains(&outcome.node()));
+            .retain(|outcome| removed.get(outcome.node()).is_none());
+        self.pending_pointer_buttons
+            .retain(|(hit, _, _, _)| hit.is_none_or(|n| removed.get(n).is_none()));
         self.scene.remove_subtree_nodes(root, &collected)?;
         Ok(count)
     }
@@ -697,9 +713,6 @@ impl FrameEngine {
             .glyph_runs
             .retain(|n, _| active.get(n).is_some());
         self.editor
-            .glyph_colors
-            .retain(|n, _| active.get(n).is_some());
-        self.editor
             .text_backgrounds
             .retain(|n, _| active.get(n).is_some());
         self.editor
@@ -751,7 +764,6 @@ impl FrameEngine {
             } else {
                 self.editor.glyph_cache_misses = self.editor.glyph_cache_misses.saturating_add(1);
                 self.editor.glyph_runs.remove(node);
-                self.editor.glyph_colors.remove(node);
                 self.editor.text_backgrounds.remove(node);
                 self.editor.text_underlines.remove(node);
                 let shaped = self.text.shape_glyph_runs(

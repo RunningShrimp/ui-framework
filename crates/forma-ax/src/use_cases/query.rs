@@ -72,7 +72,33 @@ pub(crate) fn inspect_tree(
             let projection =
                 projector.snapshot_from(engine.tree(), engine.ax(), None, |n| engine.hit_rect(n));
             let diff_text = match projection.diff.as_ref() {
-                Some(d) if diff && !is_empty_diff(d) => Some(d.render()),
+                Some(d) if diff && !is_empty_diff(d) => {
+                    if interactive_only {
+                        let filtered = CompactDiff {
+                            added: d
+                                .added
+                                .iter()
+                                .filter(|e| e.role.is_interactive())
+                                .cloned()
+                                .collect(),
+                            removed: d
+                                .removed
+                                .iter()
+                                .filter(|(_, r, _)| r.is_interactive())
+                                .cloned()
+                                .collect(),
+                            changed: d
+                                .changed
+                                .iter()
+                                .filter(|e| e.role.is_interactive())
+                                .cloned()
+                                .collect(),
+                        };
+                        (!is_empty_diff(&filtered)).then(|| filtered.render())
+                    } else {
+                        Some(d.render())
+                    }
+                }
                 _ => None,
             };
             (projection.snapshot, diff_text)
@@ -80,6 +106,7 @@ pub(crate) fn inspect_tree(
     };
     if interactive_only {
         snapshot.nodes.retain(|e| e.role.is_interactive());
+        snapshot.selected = snapshot.nodes.len() as u32;
     }
     let text = diff_text.clone().unwrap_or_else(|| snapshot.render());
     let mut out = untrusted(text);
@@ -404,6 +431,10 @@ pub(crate) fn query_telemetry(
     );
     watermark.insert("gpu_bytes".into(), PayloadValue::Null);
     out.insert("memory".into(), PayloadValue::Map(watermark));
+    out.insert(
+        "boundary".into(),
+        PayloadValue::Str(UI_STATE_BOUNDARY.into()),
+    );
     Ok(PayloadValue::Map(out))
 }
 
@@ -447,6 +478,10 @@ pub(crate) fn audit_ergonomics(
     out.insert(
         "violations".into(),
         PayloadValue::Str(report.violations_json()),
+    );
+    out.insert(
+        "boundary".into(),
+        PayloadValue::Str(UI_STATE_BOUNDARY.into()),
     );
     Ok(PayloadValue::Map(out))
 }

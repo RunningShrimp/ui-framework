@@ -611,6 +611,8 @@ mod fbdev_ffi {
     pub const O_RDONLY: c_int = 0;
     /// POSIX `O_RDWR`。
     pub const O_RDWR: c_int = 2;
+    /// Linux `O_CLOEXEC`(常规架构 x86/x86_64/arm/aarch64/riscv)。
+    pub const O_CLOEXEC: c_int = 0x80000;
     /// Linux `O_NONBLOCK`(常规架构 x86/x86_64/arm/aarch64/riscv)。
     pub const O_NONBLOCK: c_int = 0x800;
 
@@ -802,7 +804,7 @@ mod fbdev_ffi {
                 reason: "fbdev 路径含非法 NUL 字节".to_owned(),
             })?;
             // SAFETY: c_path 为有效以 NUL 结尾的 C 字符串。
-            let fd = unsafe { open(c_path.as_ptr(), O_RDWR) };
+            let fd = unsafe { open(c_path.as_ptr(), O_RDWR | O_CLOEXEC) };
             if fd < 0 {
                 return Err(FormaError::InvalidOperation {
                     reason: format!("打开 fbdev 设备 {path} 失败"),
@@ -823,13 +825,13 @@ mod fbdev_ffi {
                 });
             }
             let map_len = fix.smem_len as usize;
-            if map_len == 0 {
+            if map_len == 0 || map_len > isize::MAX as usize {
                 // SAFETY: fd 有效。
                 unsafe {
                     let _ = close(fd);
                 }
                 return Err(FormaError::InvalidOperation {
-                    reason: format!("fbdev {path} 显存长度为 0"),
+                    reason: format!("fbdev {path} 显存长度非法({map_len})"),
                 });
             }
             // SAFETY: fd 有效,map_len > 0,offset 为 0,共享可读写映射。
@@ -876,8 +878,8 @@ mod fbdev_ffi {
         /// 借用显存映射的可变字节切片。
         #[must_use]
         pub fn as_mut_slice(&mut self) -> &mut [u8] {
-            // SAFETY: map_ptr 在 open 时由 mmap 成功返回且生命周期绑定 self,
-            // 仅通过 &mut self 暴露独占可变引用,Drop 前不 munmap。
+            // SAFETY: map_ptr 在 open 时由 mmap 成功返回且 `0 < map_len <= isize::MAX`,
+            // 生命周期绑定 self,仅通过 &mut self 暴露独占可变引用,Drop 前不 munmap。
             unsafe { std::slice::from_raw_parts_mut(self.map_ptr, self.map_len) }
         }
     }
@@ -899,11 +901,11 @@ mod fbdev_ffi {
     }
 
     impl EvdevDevice {
-        /// 以 `O_RDONLY | O_NONBLOCK` 打开指定 evdev 节点并返回原始 POSIX errno。
+        /// 以 `O_RDONLY | O_NONBLOCK | O_CLOEXEC` 打开指定 evdev 节点并返回原始 POSIX errno。
         pub fn open_nonblock_raw(path: &str) -> Result<Self, i32> {
             let c_path = CString::new(path).map_err(|_| 22)?; // EINVAL
             // SAFETY: c_path 为有效以 NUL 结尾的 C 字符串。
-            let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_NONBLOCK) };
+            let fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_NONBLOCK | O_CLOEXEC) };
             if fd < 0 {
                 // SAFETY: __errno_location 在 glibc/musl 上返回当前线程有效 errno 指针。
                 let errno = unsafe { *__errno_location() };
@@ -1247,6 +1249,13 @@ mod drm_ffi {
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default)]
+    struct DrmEvent {
+        ev_type: u32,
+        length: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
     struct DrmEventVblank {
         ev_type: u32,
         length: u32,
@@ -1401,8 +1410,8 @@ mod drm_ffi {
         /// Exclusive mutable slice view over the mapped dumb buffer.
         #[must_use]
         pub fn as_mut_slice(&mut self) -> &mut [u8] {
-            // SAFETY: map_ptr was returned by a successful mmap of length map_len, remains valid
-            // until Drop, and &mut self enforces exclusive aliasing because DumbBuffer is non-Clone.
+            // SAFETY: map_ptr was returned by a successful mmap with `0 < map_len <= isize::MAX`,
+            // remains valid until Drop, and &mut self enforces exclusive aliasing because DumbBuffer is non-Clone.
             unsafe { std::slice::from_raw_parts_mut(self.map_ptr, self.map_len) }
         }
     }
@@ -1738,7 +1747,7 @@ mod drm_ffi {
                 Self::destroy_dumb_handle(self.fd.0, handle);
                 DrmDriverError::Io(EINVAL)
             })?;
-            if map_len == 0 {
+            if map_len == 0 || map_len > isize::MAX as usize {
                 Self::destroy_dumb_handle(self.fd.0, handle);
                 return Err(DrmDriverError::Io(EINVAL));
             }
@@ -2027,29 +2036,81 @@ mod drm_ffi {
                 return Err(map_general_errno(last_errno()));
             }
             let bytes = &buf[..n as usize];
-            let mut offset = 0usize;
-            while offset + size_of::<DrmEventVblank>() <= bytes.len() {
-                // SAFETY: slice has at least size_of::<DrmEventVblank>() bytes; read_unaligned avoids alignment UB.
-                let ev = unsafe {
+            parse_vblank_flip_sequence(bytes).ok_or(DrmDriverError::Io(EIO))
+        }
+    }
+
+    fn parse_vblank_flip_sequence(bytes: &[u8]) -> Option<u64> {
+        let mut offset = 0usize;
+        while offset + size_of::<DrmEvent>() <= bytes.len() {
+            // SAFETY: slice has at least size_of::<DrmEvent>() bytes; read_unaligned avoids alignment UB.
+            let ev = unsafe { ptr::read_unaligned(bytes[offset..].as_ptr().cast::<DrmEvent>()) };
+            let ev_len = ev.length as usize;
+            if ev_len < size_of::<DrmEvent>()
+                || offset
+                    .checked_add(ev_len)
+                    .is_none_or(|end| end > bytes.len())
+            {
+                break;
+            }
+            if ev.ev_type == DRM_EVENT_FLIP_COMPLETE && ev_len >= size_of::<DrmEventVblank>() {
+                // SAFETY: ev_len >= size_of::<DrmEventVblank>() and offset + ev_len <= bytes.len().
+                let vb = unsafe {
                     ptr::read_unaligned(bytes[offset..].as_ptr().cast::<DrmEventVblank>())
                 };
-                if (ev.length as usize) < size_of::<DrmEventVblank>()
-                    || offset.saturating_add(ev.length as usize) > bytes.len()
-                {
-                    break;
-                }
-                if ev.ev_type == DRM_EVENT_FLIP_COMPLETE {
-                    return Ok(u64::from(ev.sequence));
-                }
-                offset += ev.length as usize;
+                return Some(u64::from(vb.sequence));
             }
-            Err(DrmDriverError::Io(EIO))
+            offset += ev_len;
         }
+        None
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn parse_vblank_skips_smaller_events_and_rejects_malformed_lengths() {
+            let mut stream = Vec::new();
+            // 24-byte event (e.g. drm_event_crtc_sequence) must be skipped, not abort the loop.
+            let other = DrmEvent {
+                ev_type: 0x03,
+                length: 24,
+            };
+            stream.extend_from_slice(&other.ev_type.to_ne_bytes());
+            stream.extend_from_slice(&other.length.to_ne_bytes());
+            stream.extend_from_slice(&[0u8; 16]);
+            // Followed by a 32-byte DRM_EVENT_FLIP_COMPLETE with sequence 77.
+            let flip = DrmEventVblank {
+                ev_type: DRM_EVENT_FLIP_COMPLETE,
+                length: size_of::<DrmEventVblank>() as u32,
+                user_data: 1,
+                tv_sec: 2,
+                tv_usec: 3,
+                sequence: 77,
+                crtc_id: 9,
+            };
+            stream.extend_from_slice(&flip.ev_type.to_ne_bytes());
+            stream.extend_from_slice(&flip.length.to_ne_bytes());
+            stream.extend_from_slice(&flip.user_data.to_ne_bytes());
+            stream.extend_from_slice(&flip.tv_sec.to_ne_bytes());
+            stream.extend_from_slice(&flip.tv_usec.to_ne_bytes());
+            stream.extend_from_slice(&flip.sequence.to_ne_bytes());
+            stream.extend_from_slice(&flip.crtc_id.to_ne_bytes());
+            assert_eq!(parse_vblank_flip_sequence(&stream), Some(77));
+
+            // Guard against ev.length < size_of::<DrmEvent>() (infinite loop).
+            let mut bad_small = [0u8; 16];
+            bad_small[0..4].copy_from_slice(&0x03u32.to_ne_bytes());
+            bad_small[4..8].copy_from_slice(&4u32.to_ne_bytes());
+            assert_eq!(parse_vblank_flip_sequence(&bad_small), None);
+
+            // Guard against ev.length exceeding buffer bounds.
+            let mut bad_oob = [0u8; 16];
+            bad_oob[0..4].copy_from_slice(&0x03u32.to_ne_bytes());
+            bad_oob[4..8].copy_from_slice(&64u32.to_ne_bytes());
+            assert_eq!(parse_vblank_flip_sequence(&bad_oob), None);
+        }
 
         #[test]
         fn drm_uapi_struct_sizes_and_ioctl_numbers_match_linux_headers() {
@@ -2099,6 +2160,7 @@ pub use drm_ffi::*;
 #[cfg(all(target_os = "linux", feature = "linux-wayland"))]
 pub(crate) mod wayland_ffi {
     use std::ffi::{c_char, c_int, c_long, c_short, c_uint, c_ulong, c_void};
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     use std::mem::size_of;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -2108,8 +2170,10 @@ pub(crate) mod wayland_ffi {
     use forma_kernel::FormaError;
 
     /// Linux `SOL_SOCKET`.
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const SOL_SOCKET: c_int = 1;
     /// Linux `SCM_RIGHTS`.
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const SCM_RIGHTS: c_int = 1;
     /// Linux `MSG_NOSIGNAL` (prevent SIGPIPE on closed compositor socket).
     const MSG_NOSIGNAL: c_int = 0x4000;
@@ -2136,23 +2200,29 @@ pub(crate) mod wayland_ffi {
     /// Bounded poll timeout for compositor replies (milliseconds).
     const RECV_TIMEOUT_MS: c_int = 2000;
 
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const fn cmsg_align(len: usize) -> usize {
         let align = size_of::<usize>();
         (len + align - 1) & !(align - 1)
     }
 
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const CMSG_HDR_ALIGNED: usize = cmsg_align(size_of::<CMsgHdr>());
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const CMSG_FD_LEN: usize = CMSG_HDR_ALIGNED + size_of::<c_int>();
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     const CMSG_FD_SPACE: usize = CMSG_HDR_ALIGNED + cmsg_align(size_of::<c_int>());
 
     /// `<sys/uio.h>` `struct iovec`.
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     #[repr(C)]
     struct IoVec {
         iov_base: *mut c_void,
         iov_len: usize,
     }
 
-    /// `<sys/socket.h>` `struct msghdr` (Linux glibc ABI).
+    /// `<sys/socket.h>` `struct msghdr` (64-bit Linux glibc ABI only).
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     #[repr(C)]
     struct MsgHdr {
         msg_name: *mut c_void,
@@ -2164,7 +2234,8 @@ pub(crate) mod wayland_ffi {
         msg_flags: c_int,
     }
 
-    /// `<sys/socket.h>` `struct cmsghdr` (Linux glibc ABI).
+    /// `<sys/socket.h>` `struct cmsghdr` (64-bit Linux glibc ABI only).
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     #[repr(C)]
     struct CMsgHdr {
         cmsg_len: usize,
@@ -2173,9 +2244,11 @@ pub(crate) mod wayland_ffi {
     }
 
     /// Properly aligned control-message buffer for a single `SCM_RIGHTS` file descriptor.
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     #[repr(C, align(8))]
     struct AlignedFdCmsg([u8; CMSG_FD_SPACE]);
 
+    #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
     impl AlignedFdCmsg {
         fn new_fd(fd: c_int) -> Self {
             let mut buf = Self([0u8; CMSG_FD_SPACE]);
@@ -2208,6 +2281,7 @@ pub(crate) mod wayland_ffi {
 
     unsafe extern "C" {
         fn send(sockfd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+        #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
         fn sendmsg(sockfd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
         fn recv(sockfd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
         fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
@@ -2276,54 +2350,65 @@ pub(crate) mod wayland_ffi {
             }
             let sock = self.stream.as_raw_fd();
             if let Some(attach_fd) = fd {
-                if attach_fd < 0 {
-                    return Err(FormaError::InvalidOperation {
-                        reason: format!("Wayland SCM_RIGHTS invalid fd={attach_fd}"),
-                    });
+                #[cfg(not(all(target_env = "gnu", target_pointer_width = "64")))]
+                {
+                    let _ = attach_fd;
+                    return Err(forma_runtime::capability_denied(
+                        "shell.linux.wayland",
+                        "Wayland SCM_RIGHTS sendmsg ABI is only supported on 64-bit glibc Linux",
+                    ));
                 }
-                let mut offset = 0usize;
-                let mut pending_fd = Some(attach_fd);
-                while offset < data.len() {
-                    let chunk = &data[offset..];
-                    let mut iov = IoVec {
-                        iov_base: chunk.as_ptr().cast_mut().cast::<c_void>(),
-                        iov_len: chunk.len(),
-                    };
-                    let mut cmsg_buf = pending_fd.map(AlignedFdCmsg::new_fd);
-                    let (msg_control, msg_controllen) = match cmsg_buf.as_mut() {
-                        Some(buf) => (buf.0.as_mut_ptr().cast::<c_void>(), CMSG_FD_SPACE),
-                        None => (ptr::null_mut(), 0),
-                    };
-                    let msg = MsgHdr {
-                        msg_name: ptr::null_mut(),
-                        msg_namelen: 0,
-                        msg_iov: &raw mut iov,
-                        msg_iovlen: 1,
-                        msg_control,
-                        msg_controllen,
-                        msg_flags: 0,
-                    };
-                    // SAFETY: sock is a live UnixStream fd; iov and cmsg_buf remain valid for sendmsg.
-                    let n = unsafe { sendmsg(sock, &raw const msg, MSG_NOSIGNAL) };
-                    if n < 0 {
-                        let errno = last_errno();
-                        if errno == EINTR {
-                            continue;
+                #[cfg(all(target_env = "gnu", target_pointer_width = "64"))]
+                {
+                    if attach_fd < 0 {
+                        return Err(FormaError::InvalidOperation {
+                            reason: format!("Wayland SCM_RIGHTS invalid fd={attach_fd}"),
+                        });
+                    }
+                    let mut offset = 0usize;
+                    let mut pending_fd = Some(attach_fd);
+                    while offset < data.len() {
+                        let chunk = &data[offset..];
+                        let mut iov = IoVec {
+                            iov_base: chunk.as_ptr().cast_mut().cast::<c_void>(),
+                            iov_len: chunk.len(),
+                        };
+                        let mut cmsg_buf = pending_fd.map(AlignedFdCmsg::new_fd);
+                        let (msg_control, msg_controllen) = match cmsg_buf.as_mut() {
+                            Some(buf) => (buf.0.as_mut_ptr().cast::<c_void>(), CMSG_FD_SPACE),
+                            None => (ptr::null_mut(), 0),
+                        };
+                        let msg = MsgHdr {
+                            msg_name: ptr::null_mut(),
+                            msg_namelen: 0,
+                            msg_iov: &raw mut iov,
+                            msg_iovlen: 1,
+                            msg_control,
+                            msg_controllen,
+                            msg_flags: 0,
+                        };
+                        // SAFETY: sock is a live UnixStream fd; iov and cmsg_buf remain valid for sendmsg.
+                        let n = unsafe { sendmsg(sock, &raw const msg, MSG_NOSIGNAL) };
+                        if n < 0 {
+                            let errno = last_errno();
+                            if errno == EINTR {
+                                continue;
+                            }
+                            return Err(FormaError::InvalidOperation {
+                                reason: format!("Wayland sendmsg failed (errno={errno})"),
+                            });
                         }
-                        return Err(FormaError::InvalidOperation {
-                            reason: format!("Wayland sendmsg failed (errno={errno})"),
-                        });
+                        if n == 0 {
+                            return Err(FormaError::InvalidOperation {
+                                reason: "Wayland sendmsg wrote 0 bytes".to_owned(),
+                            });
+                        }
+                        offset += n as usize;
+                        // Attach SCM_RIGHTS only on the first chunk accepted by the kernel.
+                        pending_fd = None;
                     }
-                    if n == 0 {
-                        return Err(FormaError::InvalidOperation {
-                            reason: "Wayland sendmsg wrote 0 bytes".to_owned(),
-                        });
-                    }
-                    offset += n as usize;
-                    // Attach SCM_RIGHTS only on the first chunk accepted by the kernel.
-                    pending_fd = None;
+                    return Ok(());
                 }
-                return Ok(());
             }
 
             let mut offset = 0usize;

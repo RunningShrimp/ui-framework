@@ -54,7 +54,10 @@ pub use forma_design::{
 pub use forma_kernel::RenderBackend;
 pub use forma_layout::{LeafSpan, Point, Size};
 pub use headless::HeadlessShell;
-pub use hitl::{ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_PENDING_APPROVALS};
+pub use hitl::{
+    ApprovalRequestId, HitlApprovalProof, HitlLedger, MAX_OUTSTANDING_APPROVALS,
+    MAX_PENDING_APPROVALS,
+};
 pub use host::{HostLoopConfig, HostTickReport, UnifiedHostLoop};
 pub use input::{
     DOUBLE_TAP_WINDOW_NS, DRAG_THRESHOLD_COARSE_DP, DRAG_THRESHOLD_FINE_DP, EDGE_SWIPE_ZONE_DP,

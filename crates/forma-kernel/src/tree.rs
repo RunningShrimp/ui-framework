@@ -105,7 +105,7 @@ impl NodeArena {
         };
         self.slots[index as usize].row = Some(NodeRow::empty());
         self.live += 1;
-        self.scene_epoch += 1;
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         NodeId {
             index,
             generation: self.slots[index as usize].generation,
@@ -187,13 +187,13 @@ impl NodeArena {
     /// 句柄失效按"否"处理(与 [`Self::row`] 的严格校验互补,供成环检测短路)。
     #[must_use]
     pub fn is_ancestor(&self, maybe_ancestor: NodeId, node: NodeId) -> bool {
-        if maybe_ancestor == node {
-            return true;
-        }
         let mut cur = match self.parent(node) {
             Ok(p) => p,
             Err(_) => return false,
         };
+        if maybe_ancestor == node {
+            return true;
+        }
         while let Some(p) = cur {
             if p == maybe_ancestor {
                 return true;
@@ -237,17 +237,19 @@ impl NodeArena {
         }
         self.detach_internal(child);
         self.link_child(parent, child, pos);
-        self.revision += 1;
-        self.scene_epoch += 1;
+        self.revision = self.revision.wrapping_add(1);
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         Ok(())
     }
 
     /// 把节点从父链摘下(子树保持完整,节点本身保留)。
     pub fn detach(&mut self, id: NodeId) -> Result<(), FormaError> {
-        let _ = self.row(id)?;
+        if self.row(id)?.parent.is_none() {
+            return Ok(());
+        }
         self.detach_internal(id);
-        self.revision += 1;
-        self.scene_epoch += 1;
+        self.revision = self.revision.wrapping_add(1);
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -257,13 +259,13 @@ impl NodeArena {
         let mut to_free = Vec::new();
         self.collect_subtree(id, &mut to_free);
         self.detach_internal(id);
-        self.revision += 1;
-        self.scene_epoch += 1;
+        self.revision = self.revision.wrapping_add(1);
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         let freed = to_free.len() as u32;
         for node in to_free {
             {
                 let slot = &mut self.slots[node.index as usize];
-                slot.generation += 1;
+                slot.generation = slot.generation.wrapping_add(1);
                 slot.row = None;
             }
             self.free.push(node.index);
@@ -275,9 +277,13 @@ impl NodeArena {
     /// 置脏并上行传播:`SUBTREE_DIRTY` 一路上行;`(flags & UPDATE_FLAGS)` 按掩码上行;
     /// 祖先已含等价标记时剪枝停止。`TRANSFORM_ONLY/SEMANTICS` 不上行但触发祖先 `SUBTREE_DIRTY`。
     pub fn propagate_dirty(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
+        if flags.is_empty() {
+            let _ = self.row(id)?;
+            return Ok(());
+        }
         self.row_mut(id)?.flags |= flags;
         let mask = flags & DirtyFlags::UPDATE_FLAGS;
-        self.scene_epoch += 1;
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         let mut cur = self.parent(id)?;
         while let Some(p) = cur {
             let already_marked = {
@@ -300,7 +306,7 @@ impl NodeArena {
     /// 直接置位(不传播)。
     pub fn set_flags(&mut self, id: NodeId, flags: DirtyFlags) -> Result<(), FormaError> {
         self.row_mut(id)?.flags |= flags;
-        self.scene_epoch += 1;
+        self.scene_epoch = self.scene_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -747,5 +753,25 @@ mod tests {
             cur = arena.next_sibling(id).unwrap();
         }
         assert_eq!(visited, vec![a, b, c]);
+    }
+
+    #[test]
+    fn is_ancestor_rejects_stale_identical_handle() {
+        let mut arena = NodeArena::new();
+        let node = arena.create_node();
+        arena.remove_subtree(node).unwrap();
+        assert!(!arena.is_ancestor(node, node));
+    }
+
+    #[test]
+    fn detach_already_detached_and_empty_propagate_keep_epochs_stable() {
+        let mut arena = NodeArena::new();
+        let node = arena.create_node();
+        let rev_before = arena.revision();
+        let epoch_before = arena.scene_epoch();
+        arena.detach(node).unwrap();
+        arena.propagate_dirty(node, DirtyFlags::default()).unwrap();
+        assert_eq!(arena.revision(), rev_before);
+        assert_eq!(arena.scene_epoch(), epoch_before);
     }
 }

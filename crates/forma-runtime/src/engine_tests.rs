@@ -2250,7 +2250,6 @@ fn rich_span_emits_background_colored_glyphs_and_underline_in_order() {
         "draw order: bg -> glyphs -> underline"
     );
     engine.unmount_subtree(text).unwrap();
-    assert!(engine.editor.glyph_colors.get(text).is_none());
     assert!(engine.editor.text_backgrounds.get(text).is_none());
     assert!(engine.editor.text_underlines.get(text).is_none());
 }
@@ -4838,12 +4837,11 @@ fn node_table_rejects_stale_generation_and_unmount_clears_all() {
             counts.border_roles,
             counts.shadows,
             counts.custom_paint,
-            counts.glyph_colors,
             counts.text_backgrounds,
             counts.text_underlines,
             counts.state_store_entries,
         ),
-        (1, 1, 1, 1, 1, 0, 0, 0, 1)
+        (1, 1, 1, 1, 1, 0, 0, 1)
     );
     engine.unmount_subtree(child).unwrap();
     let after = engine.table_counts();
@@ -4854,12 +4852,11 @@ fn node_table_rejects_stale_generation_and_unmount_clears_all() {
             after.border_roles,
             after.shadows,
             after.custom_paint,
-            after.glyph_colors,
             after.text_backgrounds,
             after.text_underlines,
             after.state_store_entries,
         ),
-        (0, 0, 0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0, 0, 0)
     );
     let reused = engine.create_node();
     assert_eq!(reused.index, child.index);
@@ -6373,12 +6370,68 @@ fn extended_inputs_route_modifiers_secondary_button_touch_and_ime_sequence() {
     let cmd_k_new = CommandId::from_name("palette.open_v2");
     engine.register_shortcut("k", ctrl_shift, cmd_k_new);
     assert_eq!(
-        engine.dispatch_key_v2("K", ctrl_shift, true, InputSource::Human),
+        engine.dispatch_key_modifiers("K", ctrl_shift, true, InputSource::Human),
         Some(cmd_k_new)
+    );
+    assert_eq!(
+        engine.dispatch_key_modifiers("K", ctrl_shift, true, InputSource::Agent),
+        None
+    );
+    assert_eq!(
+        engine.dispatch_key_modifiers("K", ctrl_shift, true, InputSource::System),
+        None
     );
     // Horizontal ScrollBy explicitly returns InvalidOperation instead of silent no-op.
     assert!(matches!(
         engine.apply_semantic_action(root, input, AxAction::ScrollBy { dx: 12.0, dy: 0.0 }),
         Err(FormaError::InvalidOperation { .. })
     ));
+}
+
+#[test]
+fn unmount_subtree_cleans_pointer_buttons_and_overlay_anchors() {
+    let mut engine = FrameEngine::new(viewport());
+    let root = engine.create_node();
+    let anchor = engine.create_node();
+    let other = engine.create_node();
+    let overlay = engine.create_node();
+    engine
+        .insert_child(root, anchor, InsertPos::Append)
+        .unwrap();
+    engine.insert_child(root, other, InsertPos::Append).unwrap();
+    engine
+        .insert_child(root, overlay, InsertPos::Append)
+        .unwrap();
+
+    engine.pending_pointer_buttons.push((
+        Some(anchor),
+        PointerButton::Secondary,
+        EventType::PointerDown,
+        Point { x: 1.0, y: 1.0 },
+    ));
+    engine.pending_pointer_buttons.push((
+        Some(other),
+        PointerButton::Secondary,
+        EventType::PointerDown,
+        Point { x: 2.0, y: 2.0 },
+    ));
+    engine
+        .push_overlay(OverlayEntry {
+            node: overlay,
+            kind: OverlayKind::Popover,
+            anchor: Some(anchor),
+            dismiss_on_outside: true,
+            modal_scrim: false,
+        })
+        .unwrap();
+
+    engine.unmount_subtree(anchor).unwrap();
+    let remaining_buttons = engine.drain_pointer_button_events();
+    assert_eq!(remaining_buttons.len(), 1);
+    assert_eq!(remaining_buttons[0].0, Some(other));
+    assert_eq!(engine.overlays().len(), 1);
+    assert_eq!(engine.overlays()[0].anchor, None);
+
+    engine.unmount_subtree(overlay).unwrap();
+    assert!(engine.overlays().is_empty());
 }
