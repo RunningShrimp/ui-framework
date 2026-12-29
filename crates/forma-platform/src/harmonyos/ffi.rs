@@ -16,7 +16,8 @@ use crate::OpaqueWindowHandle;
 
 use crate::harmonyos::framebuffer::copy_rgba_rows_by_stride;
 use crate::harmonyos::ime_a11y::{
-    ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action,
+    ImeCursorRect, OhosA11yElement, OhosA11yInput, map_ohos_a11y_action, packed_element_id_to_i32,
+    scale_a11y_rect_to_px,
 };
 
 /// OHOS 原生窗口句柄(不透明)。
@@ -303,52 +304,85 @@ pub unsafe fn surface_holder_native_window(
 
 /// `OH_InputMethod` 控制器不透明句柄。
 pub type InputMethodProxy = c_void;
+/// `InputMethod_CursorInfo` 不透明句柄(由 `OH_CursorInfo_Create` 分配,`OH_CursorInfo_Destroy` 释放)。
+pub type InputMethodCursorInfo = c_void;
 /// `ArkUI_AccessibilityElementInfo` 不透明句柄。
 pub type ArkUIAccessibilityElementInfo = c_void;
 
-/// OHOS `InputMethod_CursorInfo` ABI 结构。
-#[repr(C)]
-pub struct OhosCursorInfo {
-    /// 左边缘(px/vp)。
-    pub left: f64,
-    /// 顶边缘(px/vp)。
-    pub top: f64,
-    /// 光标宽。
-    pub width: f64,
-    /// 光标高。
-    pub height: f64,
-}
-
-/// OHOS `ArkUI_Rect` 无障碍矩形 ABI 结构。
+/// OHOS `ArkUI_AccessibleRect` 无障碍矩形 ABI 结构(单位:物理 `px`)。
 #[repr(C)]
 pub struct ArkUIA11yRect {
-    /// 左 X。
+    /// 左 X(px)。
     pub left_top_x: i32,
-    /// 顶 Y。
+    /// 顶 Y(px)。
     pub left_top_y: i32,
-    /// 右下 X。
+    /// 右下 X(px)。
     pub right_bottom_x: i32,
-    /// 右下 Y。
+    /// 右下 Y(px)。
     pub right_bottom_y: i32,
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+struct CursorInfoGuard(*mut InputMethodCursorInfo);
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+impl CursorInfoGuard {
+    fn new(rect: &ImeCursorRect) -> Result<Self, FormaError> {
+        // SAFETY: `OH_CursorInfo_Create` accepts plain `f64` values and returns NULL on failure.
+        let ptr = unsafe {
+            OH_CursorInfo_Create(
+                f64::from(rect.x),
+                f64::from(rect.y),
+                f64::from(rect.width),
+                f64::from(rect.height),
+            )
+        };
+        if ptr.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "OH_CursorInfo_Create 返回空指针".to_owned(),
+            });
+        }
+        Ok(Self(ptr))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+impl Drop for CursorInfoGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` came from `OH_CursorInfo_Create` and is uniquely owned here.
+            unsafe { OH_CursorInfo_Destroy(self.0) };
+            self.0 = ptr::null_mut();
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ohinputmethod")]
 unsafe extern "C" {
-    /// 上报最新光标位置以驱动候选窗定位。
+    /// 创建不透明 `InputMethod_CursorInfo` 实例(对齐 `inputmethod_cursor_info_capi.h`)。
+    pub fn OH_CursorInfo_Create(
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+    ) -> *mut InputMethodCursorInfo;
+    /// 销毁 `InputMethod_CursorInfo` 实例。
+    pub fn OH_CursorInfo_Destroy(cursor_info: *mut InputMethodCursorInfo);
+    /// 上报最新光标位置以驱动候选窗定位(对齐 `inputmethod_inputmethod_proxy_capi.h`)。
     pub fn OH_InputMethodProxy_NotifyCursorUpdate(
         proxy: *mut InputMethodProxy,
-        cursor_info: *const OhosCursorInfo,
+        cursor_info: *mut InputMethodCursorInfo,
     ) -> i32;
 }
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 #[link(name = "ace_ndk.z")]
 unsafe extern "C" {
-    /// 设置无障碍元素唯一 ID。
+    /// 设置无障碍元素唯一 ID(对齐 `native_interface_accessibility.h` 的 `int32_t`)。
     pub fn OH_ArkUI_AccessibilityElementInfoSetElementId(
         element: *mut ArkUIAccessibilityElementInfo,
-        element_id: i64,
+        element_id: i32,
     ) -> i32;
     /// 设置无障碍元素组件类型字符串。
     pub fn OH_ArkUI_AccessibilityElementInfoSetComponentType(
@@ -370,14 +404,14 @@ unsafe extern "C" {
         element: *mut ArkUIAccessibilityElementInfo,
         enabled: bool,
     ) -> i32;
-    /// 设置屏幕空间矩形。
+    /// 设置屏幕空间矩形(物理 `px`)。
     pub fn OH_ArkUI_AccessibilityElementInfoSetScreenRect(
         element: *mut ArkUIAccessibilityElementInfo,
-        rect: *const ArkUIA11yRect,
+        rect: *mut ArkUIA11yRect,
     ) -> i32;
 }
 
-/// 将安全 [`ImeCursorRect`] 同步给 `OH_InputMethodProxy`。
+/// 将安全 [`ImeCursorRect`] 经 `OH_CursorInfo_Create` 同步给 `OH_InputMethodProxy`。
 ///
 /// # Safety
 /// 调用方须保证 `proxy` 指向有效的 `InputMethodProxy`。
@@ -392,14 +426,9 @@ pub unsafe fn notify_ime_cursor_update(
         });
     }
     rect.validate()?;
-    let info = OhosCursorInfo {
-        left: f64::from(rect.x),
-        top: f64::from(rect.y),
-        width: f64::from(rect.width),
-        height: f64::from(rect.height),
-    };
-    // SAFETY: `proxy` 非空且由调用方保活,`info` 在本次调用期间驻留栈上。
-    let rc = unsafe { OH_InputMethodProxy_NotifyCursorUpdate(proxy, &info) };
+    let guard = CursorInfoGuard::new(rect)?;
+    // SAFETY: `proxy` 非空且由调用方保活,`guard.0` 由 `OH_CursorInfo_Create` 分配并在作用域结束时销毁。
+    let rc = unsafe { OH_InputMethodProxy_NotifyCursorUpdate(proxy, guard.0) };
     if rc != 0 {
         return Err(FormaError::InvalidOperation {
             reason: format!("OH_InputMethodProxy_NotifyCursorUpdate 失败({rc})"),
@@ -408,7 +437,7 @@ pub unsafe fn notify_ime_cursor_update(
     Ok(())
 }
 
-/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`。
+/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`(按 `scale_factor = 1.0`)。
 ///
 /// # Safety
 /// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
@@ -417,9 +446,34 @@ pub unsafe fn write_ohos_a11y_element(
     target: *mut ArkUIAccessibilityElementInfo,
     el: &OhosA11yElement,
 ) -> Result<(), FormaError> {
+    // SAFETY: 透传调用方的 `target` 有效性契约。
+    unsafe { write_ohos_a11y_element_scaled(target, el, 1.0) }
+}
+
+/// 将纯安全 [`OhosA11yElement`] 写入 `ArkUI_AccessibilityElementInfo`,并按 `scale_factor`
+/// 将逻辑 dp 矩形换算为物理 `px`。
+///
+/// # Safety
+/// 调用方须保证 `target` 指向有效的 `ArkUIAccessibilityElementInfo`。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+pub unsafe fn write_ohos_a11y_element_scaled(
+    target: *mut ArkUIAccessibilityElementInfo,
+    el: &OhosA11yElement,
+    scale_factor: f32,
+) -> Result<(), FormaError> {
     if target.is_null() {
         return Err(FormaError::InvalidOperation {
             reason: "ArkUIAccessibilityElementInfo 为空指针".to_owned(),
+        });
+    }
+    let element_id = packed_element_id_to_i32(el.element_id)?;
+    let scaled_rect = el
+        .rect
+        .map(|raw| scale_a11y_rect_to_px(raw, scale_factor))
+        .transpose()?;
+    if el.rect.is_none() && (!scale_factor.is_finite() || scale_factor <= 0.0) {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("OHOS 无障碍 scale_factor 非法({scale_factor}),必须为正有限数"),
         });
     }
     let comp =
@@ -437,9 +491,9 @@ pub unsafe fn write_ohos_a11y_element(
         }
         Ok(())
     };
-    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效。
+    // SAFETY: `target` 由调用方保活,`comp`/`text` 在函数作用域内有效,`element_id` 已校验为非负 `i32`。
     check_rc("OH_ArkUI_AccessibilityElementInfoSetElementId", unsafe {
-        OH_ArkUI_AccessibilityElementInfoSetElementId(target, el.element_id as i64)
+        OH_ArkUI_AccessibilityElementInfoSetElementId(target, element_id)
     })?;
     check_rc(
         "OH_ArkUI_AccessibilityElementInfoSetComponentType",
@@ -455,15 +509,15 @@ pub unsafe fn write_ohos_a11y_element(
     check_rc("OH_ArkUI_AccessibilityElementInfoSetEnabled", unsafe {
         OH_ArkUI_AccessibilityElementInfoSetEnabled(target, el.enabled)
     })?;
-    if let Some([x, y, w, h]) = el.rect {
-        let rect = ArkUIA11yRect {
-            left_top_x: x.round() as i32,
-            left_top_y: y.round() as i32,
-            right_bottom_x: (x + w).round() as i32,
-            right_bottom_y: (y + h).round() as i32,
+    if let Some([left_top_x, left_top_y, right_bottom_x, right_bottom_y]) = scaled_rect {
+        let mut rect = ArkUIA11yRect {
+            left_top_x,
+            left_top_y,
+            right_bottom_x,
+            right_bottom_y,
         };
         check_rc("OH_ArkUI_AccessibilityElementInfoSetScreenRect", unsafe {
-            OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &rect)
+            OH_ArkUI_AccessibilityElementInfoSetScreenRect(target, &mut rect)
         })?;
     }
     Ok(())
@@ -604,7 +658,7 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
     let rect =
         ImeCursorRect::new(0.0, 0.0, 2.0, 16.0).map_err(|_| "valid ImeCursorRect rejected")?;
     let el = OhosA11yElement {
-        element_id: 1,
+        element_id: 1u64 << 32,
         role: 0,
         component_type: "Button".to_owned(),
         text: "ok".to_owned(),
@@ -613,15 +667,16 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
         checked: false,
         expanded: false,
         selected: false,
-        rect: None,
+        rect: Some([10.0, 20.0, 100.0, 40.0]),
     };
     // SAFETY: Passing null explicitly verifies the null-pointer rejection guards.
-    let (win_res, sh_res, ime_res, a11y_res) = unsafe {
+    let (win_res, sh_res, ime_res, a11y_res, a11y_scaled_res) = unsafe {
         (
             window_handle_from_raw(ptr::null_mut()),
             surface_holder_native_window(ptr::null_mut()),
             notify_ime_cursor_update(ptr::null_mut(), &rect),
             write_ohos_a11y_element(ptr::null_mut(), &el),
+            write_ohos_a11y_element_scaled(ptr::null_mut(), &el, 3.0),
         )
     };
     if win_res.is_some() || sh_res.is_some() {
@@ -629,6 +684,7 @@ fn selftest_null_handle_guards() -> Result<(), &'static str> {
     }
     if !matches!(ime_res, Err(FormaError::InvalidOperation { .. }))
         || !matches!(a11y_res, Err(FormaError::InvalidOperation { .. }))
+        || !matches!(a11y_scaled_res, Err(FormaError::InvalidOperation { .. }))
     {
         return Err("null IME/a11y guard did not return InvalidOperation");
     }
@@ -654,8 +710,28 @@ fn selftest_dispatch_a11y_action_guards() -> Result<(), &'static str> {
 
     let mapped = dispatch_a11y_action_from_capi(9, a11y_action_code::CLICK, None)
         .map_err(|_| "CLICK mapping failed")?;
-    if mapped.node_id != 9 || mapped.action != OhosSemanticAction::Press {
+    if a11y_action_code::CLICK != 0x10
+        || a11y_action_code::SET_TEXT != 0x4000
+        || mapped.node_id != 9
+        || mapped.action != OhosSemanticAction::Press
+    {
         return Err("CLICK mapping mismatch");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, 0x01, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("legacy CLICK code 0x01 not rejected");
+    }
+    if packed_element_id_to_i32((9u64 << 32) | 1).ok() != Some(9)
+        || packed_element_id_to_i32(((i32::MAX as u64 + 1) << 32) | 1).is_ok()
+    {
+        return Err("packed_element_id_to_i32 guard mismatch");
+    }
+    if scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 3.0).ok() != Some([30, 60, 330, 180])
+        || scale_a11y_rect_to_px([10.0, 20.0, 100.0, 40.0], 0.0).is_ok()
+    {
+        return Err("scale_a11y_rect_to_px guard mismatch");
     }
     if !matches!(
         dispatch_a11y_action_from_capi(9, a11y_action_code::SET_TEXT, None),

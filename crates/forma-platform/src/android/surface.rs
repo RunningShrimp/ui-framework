@@ -26,8 +26,8 @@ use crate::android::keymap::map_android_key;
 /// 每帧轮询间隔(空闲时让出 CPU)。
 pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-/// `AInputQueue` 挂到 looper 时使用的 ident。
-const IDENT_INPUT: i32 = 1;
+/// `AInputQueue` 挂到 looper 时使用的 ident(避开 `LOOPER_ID_MAIN = 1`)。
+const IDENT_INPUT: i32 = 2;
 
 /// Android 平台表面(`Surface` + `PresentTarget` 的 NDK 实现)。
 pub struct AndroidSurface {
@@ -252,5 +252,76 @@ impl PresentTarget for AndroidSurface {
             }
             None => Ok(PresentOutcome::SkippedStatic),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "android"))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::sync::Arc;
+
+    use forma_kernel::RecordedSceneFrame;
+
+    use super::*;
+
+    #[test]
+    fn android_surface_ident_input_avoids_looper_id_main_collision() {
+        assert_ne!(IDENT_INPUT, ffi::LOOPER_ID_MAIN);
+        assert_eq!(IDENT_INPUT, ffi::LOOPER_ID_INPUT);
+    }
+
+    #[test]
+    fn android_surface_capabilities_only_advertise_present_pixels() {
+        let surface = AndroidSurface::new();
+        assert_eq!(surface.capabilities(), PlatformCapabilities::PRESENT_PIXELS);
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::MULTI_WINDOW)
+        );
+        assert!(!surface.capabilities().contains(PlatformCapabilities::IME));
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::CLIPBOARD)
+        );
+        assert!(
+            !surface
+                .capabilities()
+                .contains(PlatformCapabilities::SAFE_AREA)
+        );
+    }
+
+    #[test]
+    fn android_surface_rejects_unknown_window_close_and_scene_direct() {
+        let mut surface = AndroidSurface::new();
+        let unknown = WindowId(999);
+        assert!(matches!(
+            surface.close(unknown),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.open(&WindowSpec::new("android", 100, 100)),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert!(matches!(
+            surface.present_frame(
+                unknown,
+                PresentFrame::SceneDirect {
+                    scene: Arc::new(RecordedSceneFrame {
+                        frame_index: 0,
+                        items: Vec::new(),
+                    }),
+                    damage: Vec::new(),
+                    viewport: Size {
+                        width: 10.0,
+                        height: 10.0,
+                    },
+                    scale_factor: 1.0,
+                },
+            ),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
     }
 }

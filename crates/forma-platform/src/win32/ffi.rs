@@ -7,11 +7,18 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
-use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, PointerButton};
+use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, NativeBackdrop, PointerButton};
 use forma_runtime::{AxAction, ImeCursorRect};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT,
+    WPARAM,
+};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, InvalidateRect, ReleaseDC,
     SRCCOPY, ScreenToClient, StretchDIBits, ValidateRect,
@@ -45,13 +52,20 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::win32::decode::{
-    Utf16CharDecoder, decode_win32_modifiers, decode_win32_pointer_button, signed_hiword,
-    signed_loword,
+    DEFAULT_DPI, Utf16CharDecoder, classify_imm_buffer_bytes, decode_win32_modifiers,
+    decode_win32_pointer_button, dwm_backdrop_value, logical_to_physical, signed_hiword,
+    signed_loword, take_ime_end_should_cancel,
+};
+
+const _: () = {
+    assert!(dwm_backdrop_value(NativeBackdrop::None) == DWMSBT_NONE);
+    assert!(dwm_backdrop_value(NativeBackdrop::Mica) == DWMSBT_MAINWINDOW);
+    assert!(dwm_backdrop_value(NativeBackdrop::Acrylic) == DWMSBT_TRANSIENTWINDOW);
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -68,7 +82,7 @@ pub struct RawEvent {
 /// 原始事件种类。
 #[derive(Clone, Debug)]
 pub enum RawKind {
-    /// 客户区尺寸变化(逻辑 px)。
+    /// 客户区尺寸变化(物理 px)。
     Resize {
         /// 新宽。
         width: u32,
@@ -91,14 +105,14 @@ pub enum RawKind {
     Redraw,
     /// 关闭请求。
     Close,
-    /// 指针移动(客户区逻辑 px)。
+    /// 指针移动(客户区物理 px)。
     Move {
         /// x。
         x: f32,
         /// y。
         y: f32,
     },
-    /// 指针按下。
+    /// 指针按下(客户区物理 px)。
     Down {
         /// x。
         x: f32,
@@ -107,7 +121,7 @@ pub enum RawKind {
         /// 按键。
         button: PointerButton,
     },
-    /// 指针抬起。
+    /// 指针抬起(客户区物理 px)。
     Up {
         /// x。
         x: f32,
@@ -116,7 +130,7 @@ pub enum RawKind {
         /// 按键。
         button: PointerButton,
     },
-    /// 滚轮。
+    /// 滚轮(视口物理 px,垂直增量逻辑 px)。
     Wheel {
         /// 视口 x。
         x: f32,
@@ -168,7 +182,7 @@ pub enum RawKind {
     },
 }
 
-static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 struct ClipboardGuard;
 
@@ -198,6 +212,7 @@ struct UiState {
     queue: VecDeque<RawEvent>,
     windows: BTreeMap<isize, u64>,
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
+    ime_committed: BTreeMap<isize, bool>,
     ime_cursor_rect: Option<ImeCursorRect>,
 }
 
@@ -207,6 +222,7 @@ thread_local! {
             queue: VecDeque::new(),
             windows: BTreeMap::new(),
             utf16_decoders: BTreeMap::new(),
+            ime_committed: BTreeMap::new(),
             ime_cursor_rect: None,
         })
     };
@@ -239,14 +255,20 @@ unsafe extern "system" fn wnd_proc(
                 WM_SIZE => {
                     let mut rect: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rect);
-                    push(
-                        id,
-                        RawKind::Resize {
-                            width: (rect.right - rect.left).max(0) as u32,
-                            height: (rect.bottom - rect.top).max(0) as u32,
-                            dpi: GetDpiForWindow(hwnd),
-                        },
-                    );
+                    let phys_w = (rect.right - rect.left).max(0) as u32;
+                    let phys_h = (rect.bottom - rect.top).max(0) as u32;
+                    if phys_w > 0 && phys_h > 0 {
+                        let raw_dpi = GetDpiForWindow(hwnd);
+                        let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
+                        push(
+                            id,
+                            RawKind::Resize {
+                                width: phys_w,
+                                height: phys_h,
+                                dpi,
+                            },
+                        );
+                    }
                     0
                 }
                 WM_DPICHANGED => {
@@ -264,10 +286,11 @@ unsafe extern "system" fn wnd_proc(
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
+                    let raw_dpi = if dpi > 0 { dpi } else { GetDpiForWindow(hwnd) };
                     push(
                         id,
                         RawKind::Dpi {
-                            dpi: if dpi > 0 { dpi } else { GetDpiForWindow(hwnd) },
+                            dpi: if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI },
                         },
                     );
                     0
@@ -286,8 +309,9 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_CLOSE => {
+                    // Defer DestroyWindow to Win32Surface::close so hosts can veto unsaved changes
+                    // and avoid double-destroying a released or reused HWND.
                     push(id, RawKind::Close);
-                    DestroyWindow(hwnd);
                     0
                 }
                 WM_DESTROY => {
@@ -295,6 +319,7 @@ unsafe extern "system" fn wnd_proc(
                         let mut state = ui.borrow_mut();
                         state.windows.remove(&(hwnd as isize));
                         state.utf16_decoders.remove(&(hwnd as isize));
+                        state.ime_committed.remove(&(hwnd as isize));
                         state.windows.len()
                     });
                     if remaining == 0 {
@@ -354,27 +379,39 @@ unsafe extern "system" fn wnd_proc(
                     );
                     0
                 }
-                WM_KEYDOWN => {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
                     push(
                         id,
                         RawKind::KeyDown {
                             key: wparam as u32,
-                            modifiers: current_modifiers(),
+                            modifiers: current_modifiers(lparam),
                         },
                     );
-                    0
+                    // Preserve default system-key handling (e.g. Alt+F4 / Alt+Space).
+                    if msg == WM_SYSKEYDOWN {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    } else {
+                        0
+                    }
                 }
-                WM_KEYUP => {
+                WM_KEYUP | WM_SYSKEYUP => {
                     push(
                         id,
                         RawKind::KeyUp {
                             key: wparam as u32,
-                            modifiers: current_modifiers(),
+                            modifiers: current_modifiers(lparam),
                         },
                     );
-                    0
+                    if msg == WM_SYSKEYUP {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    } else {
+                        0
+                    }
                 }
                 WM_IME_STARTCOMPOSITION => {
+                    UI.with(|ui| {
+                        ui.borrow_mut().ime_committed.insert(hwnd as isize, false);
+                    });
                     apply_ime_window_position(hwnd);
                     push(id, RawKind::ImeStart);
                     DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -382,22 +419,44 @@ unsafe extern "system" fn wnd_proc(
                 WM_IME_COMPOSITION => {
                     apply_ime_window_position(hwnd);
                     let flags = lparam as u32;
-                    if (flags & GCS_COMPSTR) != 0
-                        && let Some(text) = read_imm_string(hwnd, GCS_COMPSTR)
-                    {
-                        push(id, RawKind::ImePreedit { text });
-                    }
-                    if (flags & GCS_RESULTSTR) != 0 {
-                        if let Some(text) = read_imm_string(hwnd, GCS_RESULTSTR) {
-                            push(id, RawKind::ImeCommit { text });
+                    let result_text = if (flags & GCS_RESULTSTR) != 0 {
+                        read_imm_string(hwnd, GCS_RESULTSTR).filter(|text| !text.is_empty())
+                    } else {
+                        None
+                    };
+                    let comp_text = if (flags & GCS_COMPSTR) != 0 {
+                        read_imm_string(hwnd, GCS_COMPSTR)
+                    } else {
+                        None
+                    };
+                    if let Some(text) = result_text {
+                        let has_next_comp = comp_text.as_ref().is_some_and(|c| !c.is_empty());
+                        UI.with(|ui| {
+                            ui.borrow_mut()
+                                .ime_committed
+                                .insert(hwnd as isize, !has_next_comp);
+                        });
+                        push(id, RawKind::ImeCommit { text });
+                        if let Some(comp) = comp_text.filter(|c| !c.is_empty()) {
+                            push(id, RawKind::ImePreedit { text: comp });
                         }
                         // Return 0 so DefWindowProcW does not synthesize duplicate WM_CHAR events.
                         return 0;
                     }
+                    if let Some(text) = comp_text {
+                        push(id, RawKind::ImePreedit { text });
+                    }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_IME_ENDCOMPOSITION => {
-                    push(id, RawKind::ImeEnd);
+                    let should_cancel = UI.with(|ui| {
+                        let mut state = ui.borrow_mut();
+                        let flag = state.ime_committed.entry(hwnd as isize).or_insert(false);
+                        take_ime_end_should_cancel(flag)
+                    });
+                    if should_cancel {
+                        push(id, RawKind::ImeEnd);
+                    }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 WM_GETOBJECT => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -424,11 +483,13 @@ fn vk_down(vk: u16) -> bool {
     unsafe { (GetKeyState(i32::from(vk)) & 0x8000u16 as i16) != 0 }
 }
 
-fn current_modifiers() -> KeyModifiers {
+fn current_modifiers(lparam: LPARAM) -> KeyModifiers {
+    // Bit 29 of lParam carries the Alt context flag for WM_SYSKEY* messages.
+    let alt_context = ((lparam >> 29) & 1) != 0;
     decode_win32_modifiers(
         vk_down(VK_SHIFT),
         vk_down(VK_CONTROL),
-        vk_down(VK_MENU),
+        vk_down(VK_MENU) || alt_context,
         vk_down(VK_LWIN) || vk_down(VK_RWIN),
     )
 }
@@ -441,26 +502,23 @@ unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
     }
     // SAFETY: querying byte length with null buffer first, then allocating exact UTF-16 slice.
     let bytes = unsafe { ImmGetCompositionStringW(himc, kind, null_mut(), 0) };
-    let result = if bytes > 0 {
-        let len_units = (bytes as usize) / 2;
-        let mut buf = vec![0u16; len_units];
-        // SAFETY: buffer capacity matches bytes returned by IMM32.
-        let written = unsafe {
-            ImmGetCompositionStringW(
-                himc,
-                kind,
-                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
-                (len_units * 2) as u32,
-            )
-        };
-        if written > 0 {
-            let count = (written as usize) / 2;
-            Some(String::from_utf16_lossy(&buf[..count.min(buf.len())]))
-        } else {
-            None
+    let result = match classify_imm_buffer_bytes(bytes) {
+        None => None,
+        Some(0) => Some(String::new()),
+        Some(len_units) => {
+            let mut buf = vec![0u16; len_units];
+            // SAFETY: buffer capacity matches bytes returned by IMM32.
+            let written = unsafe {
+                ImmGetCompositionStringW(
+                    himc,
+                    kind,
+                    buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                    (len_units * 2) as u32,
+                )
+            };
+            classify_imm_buffer_bytes(written)
+                .map(|count| String::from_utf16_lossy(&buf[..count.min(buf.len())]))
         }
-    } else {
-        None
     };
     // SAFETY: balances ImmGetContext above.
     unsafe {
@@ -669,9 +727,9 @@ pub(crate) fn open_file_dialog(
         .collect())
 }
 
-/// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复调用幂等)。
+/// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复/并发调用幂等)。
 pub fn init() -> Result<(), String> {
-    if CLASS_REGISTERED.load(Ordering::Acquire) {
+    if CLASS_REGISTERED.get().is_some() {
         return Ok(());
     }
     // SAFETY: 进程级 DPI 感知设置;若已由 manifest 设置会返回 FALSE,安全忽略。
@@ -689,30 +747,35 @@ pub fn init() -> Result<(), String> {
     class.hInstance = hinstance;
     class.hbrBackground = 6 as *mut core::ffi::c_void; // (COLOR_WINDOW + 1) 作为背景刷句柄
     class.lpszClassName = class_name.as_ptr();
-    // SAFETY: class/string 生命周期覆盖调用;失败返回 0。
+    // SAFETY: class/string 生命周期覆盖调用;并发注册或已存在时 GetLastError 为 ERROR_CLASS_ALREADY_EXISTS。
     let atom = unsafe { RegisterClassW(&class) };
-    if atom == 0 && !CLASS_REGISTERED.load(Ordering::Acquire) {
-        return Err("RegisterClassW 失败(窗口类已存在或参数非法)".to_owned());
+    if atom == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(format!("RegisterClassW 失败 (error={err})"));
+        }
     }
-    CLASS_REGISTERED.store(true, Ordering::Release);
+    let _ = CLASS_REGISTERED.set(());
     Ok(())
 }
 
-/// 创建窗口并登记 id;按系统 DPI 通过 `AdjustWindowRectExForDpi` 计算外框。
+/// 创建窗口并登记 id;先将逻辑尺寸按系统 DPI 缩放为物理像素,再调用 `AdjustWindowRectExForDpi` 计算外框。
 pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<isize, String> {
     let class_name = wide("FormaUIWin32Window");
     let window_name = wide(title);
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    // SAFETY: 无指针参数的进程 DPI 查询。
+    let raw_dpi = unsafe { GetDpiForSystem() };
+    let dpi = if raw_dpi > 0 { raw_dpi } else { DEFAULT_DPI };
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: width as i32,
-        bottom: height as i32,
+        right: logical_to_physical(width, dpi).min(i32::MAX as u32) as i32,
+        bottom: logical_to_physical(height, dpi).min(i32::MAX as u32) as i32,
     };
     // SAFETY: rect 为本栈合法可变指针;dpi 无效时 AdjustWindowRectExForDpi 返回 0,保留原值。
     unsafe {
-        let dpi = GetDpiForSystem().max(96);
         let _ = AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
     }
     let outer_w = (rect.right - rect.left).max(1);
@@ -787,10 +850,60 @@ pub fn invalidate(hwnd: isize) {
     unsafe { InvalidateRect(hwnd as HWND, null(), 1) };
 }
 
-/// 关闭窗口。
-pub fn destroy(hwnd: isize) {
-    // SAFETY: hwnd 来自 create_window。
+/// 关闭窗口(仅在当前线程登记表中仍匹配同一 `id` 时调用 `DestroyWindow`,避免双销毁或复用句柄误伤)。
+pub fn destroy(id: u64, hwnd: isize) {
+    let matches_live = UI.with(|ui| ui.borrow().windows.get(&hwnd).copied() == Some(id));
+    if !matches_live {
+        return;
+    }
+    // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
+    UI.with(|ui| {
+        let mut state = ui.borrow_mut();
+        if state.windows.get(&hwnd).copied() == Some(id) {
+            state.windows.remove(&hwnd);
+            state.utf16_decoders.remove(&hwnd);
+            state.ime_committed.remove(&hwnd);
+        }
+    });
+}
+
+fn set_dwm_i32_attr(hwnd: isize, attr: i32, value: i32, name: &str) -> Result<(), FormaError> {
+    // SAFETY: hwnd 由已打开窗口提供;value 在栈上存活至调用返回。
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd as HWND,
+            attr as u32,
+            (&value as *const i32).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr < 0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("DwmSetWindowAttribute({name}) failed: 0x{hr:08X}"),
+        });
+    }
+    Ok(())
+}
+
+/// 设置 Windows 11 DWM 系统背景材质(`DWMWA_SYSTEMBACKDROP_TYPE = 38`)。
+pub(crate) fn set_backdrop(hwnd: isize, backdrop: NativeBackdrop) -> Result<(), FormaError> {
+    set_dwm_i32_attr(
+        hwnd,
+        DWMWA_SYSTEMBACKDROP_TYPE,
+        dwm_backdrop_value(backdrop),
+        "DWMWA_SYSTEMBACKDROP_TYPE",
+    )
+}
+
+/// 设置 Windows 11 沉浸式深色标题栏(`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`)。
+pub(crate) fn set_dark_titlebar(hwnd: isize, dark: bool) -> Result<(), FormaError> {
+    set_dwm_i32_attr(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        i32::from(dark),
+        "DWMWA_USE_IMMERSIVE_DARK_MODE",
+    )
 }
 
 /// 把 BGRA 帧贴到窗口(StretchDIBits,32bpp 自顶向下)。

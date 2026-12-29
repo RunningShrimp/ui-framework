@@ -133,13 +133,18 @@ pub unsafe fn input_queue_handle_from_raw(ptr: *mut AInputQueue) -> Option<Opaqu
     OpaqueInputQueueHandle::from_raw_addr(ptr as usize)
 }
 
+fn checked_geometry(width: u32, height: u32) -> Option<(i32, i32)> {
+    Some((i32::try_from(width).ok()?, i32::try_from(height).ok()?))
+}
+
 /// 设置窗口缓冲几何(RGBA_8888)。
 pub(crate) fn set_buffers_geometry(window: OpaqueWindowHandle, width: u32, height: u32) -> c_int {
+    let Some((w, h)) = checked_geometry(width, height) else {
+        return -1;
+    };
     let ptr = window.addr() as *mut ANativeWindow;
     // SAFETY: `window` 由 `attach_window` 传入并保证在窗口打开期间有效。
-    unsafe {
-        ANativeWindow_setBuffersGeometry(ptr, width as i32, height as i32, WINDOW_FORMAT_RGBA_8888)
-    }
+    unsafe { ANativeWindow_setBuffersGeometry(ptr, w, h, WINDOW_FORMAT_RGBA_8888) }
 }
 
 /// 排空输入队列事件并经 `map_key` 翻译。
@@ -468,7 +473,7 @@ unsafe extern "C" {
 mod tests {
     use super::{
         ANativeWindowBuffer, ARect, BlitSpan, WINDOW_FORMAT_RGBA_8888, WINDOW_FORMAT_RGBX_8888,
-        checked_blit_span,
+        checked_blit_span, checked_geometry,
     };
     use forma_kernel::FormaError;
     use std::mem::{offset_of, size_of};
@@ -562,5 +567,12 @@ mod tests {
             checked_blit_span(true, WINDOW_FORMAT_RGBX_8888, 4, 2, 8, 2, rect(0, 2), 32),
             expected
         );
+    }
+
+    #[test]
+    fn checked_geometry_rejects_i32_overflow() {
+        assert_eq!(checked_geometry(320, 240), Some((320, 240)));
+        assert_eq!(checked_geometry(u32::MAX, 240), None);
+        assert_eq!(checked_geometry(320, (i32::MAX as u32) + 1), None);
     }
 }

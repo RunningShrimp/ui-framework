@@ -220,14 +220,53 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
         .collect()
 }
 
-/// 解析 "Cmd+X" 形式快捷键:(键等价字符,Command 修饰);其他前缀暂不支持
-/// 返回 None(E-M12m §2.3 仅 Cmd;Ctrl 等平台差异映射属后续里程碑)。
-fn parse_shortcut(shortcut: &str) -> Option<(String, bool)> {
-    let (prefix, key) = shortcut.split_once('+')?;
-    if prefix != "Cmd" || key.is_empty() || key.len() > 1 {
+/// 解析如 `"Cmd+S"`、`"Cmd+Shift+Z"`、`"Ctrl+K"`、`"Alt+Enter"` 的快捷键字符串为
+/// `(键等价字符, NSEventModifierFlags)`。
+///
+/// AppKit 会把大写 `keyEquivalent` 隐式视为包含 Shift，因此字母键统一规范化为小写，
+/// 仅在显式出现 `Shift` 修饰词时置位 `NSEventModifierFlags::Shift`。
+pub(crate) fn parse_shortcut(shortcut: &str) -> Option<(String, NSEventModifierFlags)> {
+    let mut parts: Vec<&str> = shortcut.split('+').collect();
+    if parts.len() < 2 {
         return None;
     }
-    Some((key.to_uppercase(), true))
+    // 支持 `"Cmd++"` 等加号键写法（split 后末尾为 `["", ""]`）。
+    let key_token = if parts.len() >= 3
+        && parts[parts.len() - 1].is_empty()
+        && parts[parts.len() - 2].is_empty()
+    {
+        parts.truncate(parts.len() - 2);
+        "+"
+    } else {
+        parts.pop()?
+    };
+    if parts.is_empty() || key_token.is_empty() {
+        return None;
+    }
+    let mut flags = NSEventModifierFlags::empty();
+    for mod_token in parts {
+        match mod_token.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" => flags |= NSEventModifierFlags::Command,
+            "shift" => flags |= NSEventModifierFlags::Shift,
+            "ctrl" | "control" => flags |= NSEventModifierFlags::Control,
+            "alt" | "option" | "opt" => flags |= NSEventModifierFlags::Option,
+            _ => return None,
+        }
+    }
+    if flags.is_empty() {
+        return None;
+    }
+    let key_eq = match key_token.to_ascii_lowercase().as_str() {
+        "enter" | "return" => String::from("\r"),
+        "tab" => String::from("\t"),
+        "esc" | "escape" => String::from("\u{1b}"),
+        "space" => String::from(" "),
+        "backspace" => String::from("\u{08}"),
+        "delete" | "del" => String::from("\u{7f}"),
+        _ if key_token.chars().count() == 1 => key_token.to_lowercase(),
+        _ => return None,
+    };
+    Some((key_eq, flags))
 }
 
 /// 递归构造菜单项;depth 超过 [`forma_kernel::MAX_MENU_DEPTH`] 截断
@@ -273,10 +312,10 @@ fn build_items_into(
         }
         mi.setEnabled(item.enabled);
         if let Some(shortcut) = &item.shortcut
-            && let Some((key, _)) = parse_shortcut(shortcut)
+            && let Some((key, mods)) = parse_shortcut(shortcut)
         {
             mi.setKeyEquivalent(&NSString::from_str(&key));
-            mi.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+            mi.setKeyEquivalentModifierMask(mods);
         }
         if !item.children.is_empty() {
             let submenu =
@@ -357,6 +396,9 @@ pub(crate) fn make_window(
             false,
         )
     };
+    // SAFETY: `window` 由 `Retained<NSWindow>` 独占拥有;关闭 AppKit 遗留的关窗自动释放
+    // 可避免 `close()` 后与 `Retained::drop` 发生双重释放 UB。
+    unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(title));
     window.setAcceptsMouseMovedEvents(true);
     // 内容容器:合成器背景(NSVisualEffectView)插在下层,图像视图在上层。
@@ -464,11 +506,22 @@ pub(crate) fn fit_view_to_content(view: &NSImageView, window: &NSWindow) {
     }
 }
 
+/// 把物理像素尺寸换算为 AppKit `NSImage` 的逻辑尺寸（非有限或非正缩放系数回退为 `1.0`）。
+pub(crate) fn logical_image_size(px_w: u32, px_h: u32, scale: f32) -> (f64, f64) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    (f64::from(px_w) / s, f64::from(px_h) / s)
+}
+
 /// 直接把 RGBA8 像素缓冲提交到 `NSImageView`(通过 `NSBitmapImageRep`,无逐帧 PNG 编解码)。
 pub(crate) fn show_rgba(
     view: &NSImageView,
     window: &NSWindow,
     frame: &PixelBuffer,
+    scale_factor: f32,
 ) -> Result<(), FormaError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
@@ -560,11 +613,12 @@ pub(crate) fn show_rgba(
             );
         }
     }
+    let (logical_w, logical_h) = logical_image_size(frame.width, frame.height, scale_factor);
     let image = NSImage::initWithSize(
         NSImage::alloc(),
         NSSize {
-            width: frame.width as f64,
-            height: frame.height as f64,
+            width: logical_w,
+            height: logical_h,
         },
     );
     image.addRepresentation(&rep);
@@ -585,13 +639,28 @@ pub(crate) fn set_layer_drawable_size(layer: &CAMetalLayer, width: f64, height: 
     layer.setDrawableSize(CGSize::new(width, height));
 }
 
-pub(crate) fn window_backing_scale(window: &NSWindow) -> f32 {
-    let scale = window.backingScaleFactor() as f32;
-    if scale.is_finite() && scale > 0.0 {
-        scale
+#[cfg(feature = "gpu")]
+pub(crate) fn set_layer_contents_scale(layer: &CAMetalLayer, scale: f64) {
+    layer.setContentsScale(scale);
+}
+
+/// 若 `candidate` 为有限正数则采用之，否则采用有效 `fallback`，最终兜底 `1.0`。
+pub(crate) fn resolve_scale_factor(candidate: f32, fallback: f32) -> f32 {
+    if candidate.is_finite() && candidate > 0.0 {
+        candidate
+    } else if fallback.is_finite() && fallback > 0.0 {
+        fallback
     } else {
         1.0
     }
+}
+
+pub(crate) fn window_backing_scale_raw(window: &NSWindow) -> f32 {
+    window.backingScaleFactor() as f32
+}
+
+pub(crate) fn window_backing_scale(window: &NSWindow) -> f32 {
+    resolve_scale_factor(window_backing_scale_raw(window), 1.0)
 }
 
 /// 窗口内坐标(原点左下,单位逻辑像素)。
@@ -667,6 +736,30 @@ pub(crate) fn window_visible(window: &NSWindow) -> bool {
     window.isVisible()
 }
 
+pub(crate) fn window_miniaturized(window: &NSWindow) -> bool {
+    window.isMiniaturized()
+}
+
+pub(crate) fn app_hidden(app: &NSApplication) -> bool {
+    app.isHidden()
+}
+
+/// 通过 `NSAppearance` 检测应用当前有效外观是否为深色模式（主线程调用）。
+pub(crate) fn is_dark_mode(mtm: MainThreadMarker) -> bool {
+    use objc2_app_kit::{NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+    let app = NSApplication::sharedApplication(mtm);
+    let appearance = app.effectiveAppearance();
+    // SAFETY: AppKit 外观名称常量为全局不可变 NSString。
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let names = objc2_foundation::NSArray::from_slice(&[aqua, dark_aqua]);
+    appearance
+        .bestMatchFromAppearancesWithNames(&names)
+        .map_or_else(
+            || appearance.name().to_string().contains("Dark"),
+            |matched| matched.to_string().contains("Dark"),
+        )
+}
+
 pub(crate) fn window_is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
 }
@@ -710,5 +803,74 @@ pub(crate) fn read_accessibility_snapshot(
         contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
         reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
         reduce_transparency: workspace.accessibilityDisplayShouldReduceTransparency(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NSEventModifierFlags, logical_image_size, parse_shortcut, resolve_scale_factor};
+
+    #[test]
+    fn parse_shortcut_keeps_cmd_letter_lowercase_without_implicit_shift() {
+        assert_eq!(
+            parse_shortcut("Cmd+S"),
+            Some((String::from("s"), NSEventModifierFlags::Command))
+        );
+        assert_eq!(
+            parse_shortcut("Cmd++"),
+            Some((String::from("+"), NSEventModifierFlags::Command))
+        );
+    }
+
+    #[test]
+    fn parse_shortcut_supports_multi_modifiers_and_named_keys() {
+        assert_eq!(
+            parse_shortcut("Cmd+Shift+Z"),
+            Some((
+                String::from("z"),
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift
+            ))
+        );
+        assert_eq!(
+            parse_shortcut("Ctrl+K"),
+            Some((String::from("k"), NSEventModifierFlags::Control))
+        );
+        assert_eq!(
+            parse_shortcut("Alt+Enter"),
+            Some((String::from("\r"), NSEventModifierFlags::Option))
+        );
+        assert_eq!(
+            parse_shortcut("Command+Option+Escape"),
+            Some((
+                String::from("\u{1b}"),
+                NSEventModifierFlags::Command | NSEventModifierFlags::Option
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_shortcut_rejects_invalid_specs() {
+        assert_eq!(parse_shortcut("S"), None);
+        assert_eq!(parse_shortcut("Cmd+"), None);
+        assert_eq!(parse_shortcut("Hyper+S"), None);
+        assert_eq!(parse_shortcut("Cmd+UnknownKey"), None);
+    }
+
+    #[test]
+    fn logical_image_size_divides_by_valid_scale_and_guards_invalid_values() {
+        assert_eq!(logical_image_size(800, 600, 2.0), (400.0, 300.0));
+        assert_eq!(logical_image_size(800, 600, 1.0), (800.0, 600.0));
+        assert_eq!(logical_image_size(800, 600, 0.0), (800.0, 600.0));
+        assert_eq!(logical_image_size(800, 600, -2.0), (800.0, 600.0));
+        assert_eq!(logical_image_size(800, 600, f32::NAN), (800.0, 600.0));
+        assert_eq!(logical_image_size(800, 600, f32::INFINITY), (800.0, 600.0));
+    }
+
+    #[test]
+    fn resolve_scale_factor_prefers_candidate_then_fallback_then_one() {
+        assert_eq!(resolve_scale_factor(2.0, 1.5), 2.0);
+        assert_eq!(resolve_scale_factor(0.0, 2.0), 2.0);
+        assert_eq!(resolve_scale_factor(f32::NAN, 1.5), 1.5);
+        assert_eq!(resolve_scale_factor(-1.0, 0.0), 1.0);
     }
 }

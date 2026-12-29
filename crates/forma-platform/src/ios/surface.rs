@@ -22,6 +22,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 /// iOS 平台表面(`Surface` + `PresentTarget` 的 CoreVideo 实现)。
 pub struct IosSurface {
     core: SurfaceCore<OpaqueLayerHandle>,
+    active_window: Option<WindowId>,
     pending_layer: Option<OpaqueLayerHandle>,
     /// 呈现缓存:`CVPixelBuffer`(尺寸变化时释放旧缓冲并重建;`Drop` 时释放)。
     pixel_buffer: Option<ffi::OwnedPixelBuffer>,
@@ -46,6 +47,7 @@ impl IosSurface {
     pub fn new() -> Self {
         Self {
             core: SurfaceCore::new(),
+            active_window: None,
             pending_layer: None,
             pixel_buffer: None,
             buffer_width: 0,
@@ -143,7 +145,9 @@ impl Surface for IosSurface {
                 reason: "iOS 后端需先 attach_layer(OpaqueLayerHandle)".to_owned(),
             });
         };
-        Ok(self.core.insert_window(layer, spec, true))
+        let id = self.core.insert_window(layer, spec, true);
+        self.active_window = Some(id);
+        Ok(id)
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
@@ -152,6 +156,9 @@ impl Surface for IosSurface {
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         if self.core.close_window_checked(id, "iOS")?.is_some() {
+            if self.active_window == Some(id) {
+                self.active_window = None;
+            }
             self.release_buffer();
         }
         Ok(())
@@ -207,7 +214,7 @@ impl PresentTarget for IosSurface {
                 reason: format!("iOS 窗口 {window:?} 未打开或已关闭"),
             });
         }
-        if self.core.first_id() != Some(window) {
+        if self.active_window != Some(window) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("iOS 单缓冲目标不匹配窗口 {window:?}"),
             });
@@ -408,5 +415,24 @@ mod tests {
             surface.poll(),
             vec![ShellEvent::FocusChanged { id, focused: false }]
         );
+    }
+
+    #[test]
+    fn ios_surface_reopen_after_close_presents_to_new_window() {
+        let mut surface = IosSurface::new();
+        surface.attach_layer(dummy_layer()).unwrap();
+        let first = surface.open(&WindowSpec::new("ios-1", 4, 4)).unwrap();
+        surface.close(first).unwrap();
+        assert!(!surface.is_open(first));
+        assert_eq!(surface.pixel_buffer(), None);
+
+        surface.attach_layer(dummy_layer()).unwrap();
+        let second = surface.open(&WindowSpec::new("ios-2", 6, 6)).unwrap();
+        assert_ne!(second, first);
+        assert!(surface.is_open(second));
+        let outcome = surface.present_frame(second, test_frame(6, 6)).unwrap();
+        assert_eq!(outcome, PresentOutcome::PresentedFull);
+        assert!(surface.pixel_buffer().is_some());
+        surface.close(second).unwrap();
     }
 }

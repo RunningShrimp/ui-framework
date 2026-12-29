@@ -236,7 +236,7 @@ impl MacSurface {
         }
     }
 
-    /// 更新 macOS `NSTextInputClient` 候选窗光标矩形。
+    /// 记录 IME 候选窗光标矩形到桥接状态（当前仅维护 `ImeBridgeState`，尚未挂载 `NSTextInputClient` 协议）。
     pub fn update_ime_caret_rect(&self, rect: ImeCursorRect) {
         ffi::set_ime_cursor_rect(rect);
     }
@@ -467,13 +467,15 @@ impl MacSurface {
                         key,
                         shift: ffi::event_shift(event),
                     })
-                } else {
-                    // 使用 characters() 处理 Shift 与死键组合。
+                } else if should_emit_text_input(mods) {
+                    // 使用 characters() 处理 Shift 与死键组合;Cmd/Ctrl 快捷键不得注入文本。
                     let chars = ffi::event_key_chars(event).unwrap_or_default();
                     if !chars.is_empty() && chars != " " && !chars.chars().all(char::is_control) {
                         self.pending_shell
                             .push_back(ShellEvent::TextInput { id, text: chars });
                     }
+                    None
+                } else {
                     None
                 }
             }
@@ -503,12 +505,19 @@ impl MacSurface {
                 continue;
             }
             let id = WindowId(*raw);
-            if !ffi::window_visible(&window.window) {
-                // 先释放 GPU surface,避免外部关窗后残留 swapchain。
+            let visible = ffi::window_visible(&window.window);
+            let miniaturized = ffi::window_miniaturized(&window.window);
+            let app_hidden = ffi::app_hidden(&self.app);
+            if should_treat_as_closed(visible, miniaturized, app_hidden) {
+                // 先释放 GPU surface、效果视图与菜单项,避免外部关窗后残留 swapchain 或悬垂回调。
                 #[cfg(feature = "gpu")]
                 {
                     window.gpu_backend = None;
                 }
+                if let Some(effect) = window.effect.take() {
+                    effect.removeFromSuperview();
+                }
+                ffi::clear_menu_for_window(*raw);
                 window.open = false;
                 window.focused = false;
                 if self.active == Some(id) {
@@ -543,10 +552,13 @@ impl MacSurface {
             if size_changed || scale_changed {
                 window.width = width;
                 window.height = height;
-                let phys_w = (width * window.scale).round().max(1.0);
-                let phys_h = (height * window.scale).round().max(1.0);
+                let (phys_w, phys_h) = physical_dims(width, height, window.scale);
                 if let Some(layer) = window.gpu_layer.as_ref() {
                     ffi::set_layer_drawable_size(layer, f64::from(phys_w), f64::from(phys_h));
+                    #[cfg(feature = "gpu")]
+                    if scale_changed {
+                        ffi::set_layer_contents_scale(layer, f64::from(window.scale));
+                    }
                 }
                 #[cfg(feature = "gpu")]
                 if let Some(backend) = window.gpu_backend.as_mut() {
@@ -623,7 +635,21 @@ impl MacSurface {
                 window.gpu_backend = None;
             }
         }
-        ffi::show_rgba(&window.view, &window.window, frame)
+        ffi::show_rgba(&window.view, &window.window, frame, window.scale)
+    }
+}
+
+impl Drop for MacSurface {
+    fn drop(&mut self) {
+        // `apply_menu` uses window id 0 when no active window is selected.
+        ffi::clear_menu_for_window(0);
+        for &window_id in self.windows.keys() {
+            ffi::clear_menu_for_window(window_id);
+        }
+        if MainThreadMarker::new().is_some() {
+            // Detach main menu before `menu_target` drops so menu items cannot target freed memory.
+            self.app.setMainMenu(None);
+        }
     }
 }
 
@@ -631,11 +657,16 @@ impl Surface for MacSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         let (window, container, view) =
             ffi::make_window(self.mtm, &spec.title, spec.width as f32, spec.height as f32)?;
+        let scale =
+            ffi::resolve_scale_factor(ffi::window_backing_scale_raw(&window), spec.scale_factor);
         let id = self.next_id;
         self.next_id += 1;
         #[cfg(any(feature = "cpu", feature = "gpu"))]
         let gpu_layer = if forma_render::gpu_env_requested() {
-            let layer = ffi::make_metal_layer(f64::from(spec.width), f64::from(spec.height));
+            let (phys_w, phys_h) = physical_dims(spec.width as f32, spec.height as f32, scale);
+            let layer = ffi::make_metal_layer(f64::from(phys_w), f64::from(phys_h));
+            #[cfg(feature = "gpu")]
+            ffi::set_layer_contents_scale(&layer, f64::from(scale));
             ffi::attach_layer(&view, &layer);
             Some(layer)
         } else {
@@ -656,7 +687,7 @@ impl Surface for MacSurface {
                 gpu_backend: None,
                 width: spec.width as f32,
                 height: spec.height as f32,
-                scale: spec.scale_factor,
+                scale,
                 focused,
                 open: true,
                 pending_damage: None,
@@ -681,10 +712,13 @@ impl Surface for MacSurface {
             });
         };
         if window.open {
-            // 先释放 GPU surface,再关闭持有 CAMetalLayer 的原生窗口。
+            // 先释放 GPU surface 与效果视图,再关闭持有 CAMetalLayer 的原生窗口。
             #[cfg(feature = "gpu")]
             {
                 window.gpu_backend = None;
+            }
+            if let Some(effect) = window.effect.take() {
+                effect.removeFromSuperview();
             }
             ffi::window_close(&window.window);
             ffi::clear_menu_for_window(id.0);
@@ -823,10 +857,10 @@ impl PresentTarget for MacSurface {
                                 reason: String::from("GPU 分派竞态:金属层已撤下"),
                             }
                         })?;
-                        let width =
-                            (target.width.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
-                        let height =
-                            (target.height.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
+                        let (phys_w, phys_h) =
+                            physical_dims(target.width, target.height, target.scale);
+                        let width = (phys_w as u32).min(u32::from(u16::MAX)) as u16;
+                        let height = (phys_h as u32).min(u32::from(u16::MAX)) as u16;
                         let mut backend = ffi::attach_gpu_window(layer, width, height)?;
                         for (&font_id, bytes) in &self.registered_fonts {
                             backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
@@ -884,6 +918,26 @@ impl PresentTarget for MacSurface {
         self.blit(window, &pixels)?;
         Ok(PresentOutcome::PresentedPartial { rects })
     }
+}
+
+/// 判断窗口是否应视为已关闭（最小化到程序坞或应用被隐藏不算关闭）。
+pub(crate) fn should_treat_as_closed(visible: bool, miniaturized: bool, app_hidden: bool) -> bool {
+    !visible && !miniaturized && !app_hidden
+}
+
+/// 判断给定修饰键下的按键是否应发出 `TextInput`（`Cmd`/`Ctrl` 快捷键禁止注入文本）。
+pub(crate) fn should_emit_text_input(mods: KeyModifiers) -> bool {
+    !mods.contains(KeyModifiers::META) && !mods.contains(KeyModifiers::CTRL)
+}
+
+/// 逻辑尺寸乘以缩放系数得到物理像素尺寸（非有限或非正缩放系数回退为 `1.0`）。
+fn physical_dims(width: f32, height: f32, scale: f32) -> (f32, f32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    ((width * s).round().max(1.0), (height * s).round().max(1.0))
 }
 
 /// NSEvent → 内核键位。
@@ -1144,5 +1198,45 @@ mod tests {
         assert_eq!(map_macos_key_code(None, 115), Some(NativeKey::Home));
         assert_eq!(map_macos_key_code(None, 119), Some(NativeKey::End));
         assert_eq!(map_macos_key_code(None, 0), None);
+    }
+
+    #[test]
+    fn should_treat_as_closed_ignores_minimized_and_hidden_windows() {
+        use super::should_treat_as_closed;
+
+        assert!(!should_treat_as_closed(true, false, false));
+        assert!(!should_treat_as_closed(false, true, false));
+        assert!(!should_treat_as_closed(false, false, true));
+        assert!(!should_treat_as_closed(false, true, true));
+        assert!(should_treat_as_closed(false, false, false));
+    }
+
+    #[test]
+    fn should_emit_text_input_suppresses_meta_and_ctrl_shortcuts() {
+        use super::should_emit_text_input;
+        use forma_kernel::KeyModifiers;
+
+        assert!(should_emit_text_input(KeyModifiers::default()));
+        assert!(should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::SHIFT
+        )));
+        assert!(should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::ALT
+        )));
+        assert!(should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::SHIFT | KeyModifiers::ALT
+        )));
+        assert!(!should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::META
+        )));
+        assert!(!should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::CTRL
+        )));
+        assert!(!should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::META | KeyModifiers::SHIFT
+        )));
+        assert!(!should_emit_text_input(KeyModifiers::from_bits(
+            KeyModifiers::CTRL | KeyModifiers::ALT
+        )));
     }
 }

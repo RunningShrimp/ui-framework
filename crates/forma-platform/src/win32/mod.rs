@@ -28,8 +28,8 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 
 #[cfg(not(windows))]
 mod stub {
-    use forma_kernel::FormaError;
-    use forma_runtime::capability_denied;
+    use forma_kernel::{FormaError, NativeBackdrop};
+    use forma_runtime::{WindowId, capability_denied};
 
     const EXT: &str = "shell.win32";
     const REASON: &str = "Win32 后端仅支持 Windows 目标";
@@ -45,6 +45,26 @@ mod stub {
             /// # Errors
             /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
             pub fn new() -> Result<Self, FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳 DWM 背景材质设置。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn set_backdrop(
+                &self,
+                _window: WindowId,
+                _backdrop: NativeBackdrop,
+            ) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳 DWM 深色标题栏设置。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn set_dark_titlebar(&self, _window: WindowId, _dark: bool) -> Result<(), FormaError> {
                 Err(capability_denied(EXT, REASON))
             }
         }
@@ -81,6 +101,14 @@ mod tests {
         ));
         assert!(matches!(
             s.request_redraw(WindowId(1)),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.set_backdrop(WindowId(1), forma_kernel::NativeBackdrop::Mica),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            s.set_dark_titlebar(WindowId(1), true),
             Err(FormaError::CapabilityDenied { .. })
         ));
         let buf = PixelBuffer {

@@ -1,7 +1,68 @@
 //! Win32 坐标解包、修饰键/按键/触控/UIA 映射与 UTF-16 代理对解码(纯逻辑,全平台可测)。
 
-use forma_kernel::{KeyModifiers, NodeId, PointerButton, TouchBatch, TouchPoint};
+use forma_kernel::{KeyModifiers, NativeBackdrop, NodeId, PointerButton, TouchBatch, TouchPoint};
 use forma_runtime::AxAction;
+
+/// Win32 标准 100% 缩放 DPI 基准。
+pub const DEFAULT_DPI: u32 = 96;
+
+/// 将 Win32 DPI 换算为逻辑缩放因子(`0` 回退为 `1.0`,避免除零)。
+#[must_use]
+pub fn scale_from_dpi(dpi: u32) -> f32 {
+    let eff = if dpi == 0 { DEFAULT_DPI } else { dpi };
+    eff as f32 / DEFAULT_DPI as f32
+}
+
+/// 将逻辑像素尺寸按 DPI 换算为物理像素(四舍五入,零值保持为 `0`,正值至少 `1`)。
+#[must_use]
+pub fn logical_to_physical(v: u32, dpi: u32) -> u32 {
+    if v == 0 {
+        return 0;
+    }
+    let eff = if dpi == 0 { DEFAULT_DPI } else { dpi };
+    let scaled = (f64::from(v) * f64::from(eff) / f64::from(DEFAULT_DPI)).round();
+    scaled.clamp(1.0, u32::MAX as f64) as u32
+}
+
+/// 将有符号物理像素坐标按 DPI 换算为逻辑像素(支持多屏负坐标)。
+#[must_use]
+pub fn physical_to_logical(px: i32, dpi: u32) -> f32 {
+    px as f32 / scale_from_dpi(dpi)
+}
+
+/// 解析 `ImmGetCompositionStringW` 返回的字节长度。
+///
+/// `bytes < 0` 表示无数据或错误(`None`);`bytes == 0` 返回 `Some(0)` 以表示空预编辑串,
+/// 让退格删光预编辑字符时能够及时清空组合态。
+#[must_use]
+pub const fn classify_imm_buffer_bytes(bytes: i32) -> Option<usize> {
+    if bytes < 0 {
+        None
+    } else {
+        Some((bytes as usize) / 2)
+    }
+}
+
+/// `WM_IME_ENDCOMPOSITION` 结束组合时决定是否发出取消事件。
+///
+/// 返回 `true` 表示本次结束未经过 `GCS_RESULTSTR` 提交,应发出 `Cancel`;
+/// 无论返回值如何都会将 `ime_committed` 复位为 `false`。
+#[must_use]
+pub const fn take_ime_end_should_cancel(ime_committed: &mut bool) -> bool {
+    let committed = *ime_committed;
+    *ime_committed = false;
+    !committed
+}
+
+/// 将 [`NativeBackdrop`] 映射为 Windows 11 `DWM_SYSTEMBACKDROP_TYPE` 枚举值。
+#[must_use]
+pub const fn dwm_backdrop_value(backdrop: NativeBackdrop) -> i32 {
+    match backdrop {
+        NativeBackdrop::None => 1,
+        NativeBackdrop::Mica => 2,
+        NativeBackdrop::Acrylic => 3,
+    }
+}
 
 /// 从 4 个修饰键状态构造跨端 [`KeyModifiers`]。
 #[must_use]
@@ -187,5 +248,52 @@ mod tests {
         let live = [(3u64 << 32) | 9];
         assert!(map_uia_invoke_to_semantic_action(live[0], &live).is_some());
         assert!(map_uia_invoke_to_semantic_action((7u64 << 32) | 1, &live).is_none());
+    }
+
+    #[test]
+    fn hidpi_helpers_convert_logical_and_physical_consistently() {
+        assert!((scale_from_dpi(0) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(96) - 1.0).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(120) - 1.25).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(144) - 1.5).abs() < f32::EPSILON);
+        assert!((scale_from_dpi(192) - 2.0).abs() < f32::EPSILON);
+
+        assert_eq!(logical_to_physical(0, 192), 0);
+        assert_eq!(logical_to_physical(100, 0), 100);
+        assert_eq!(logical_to_physical(100, 96), 100);
+        assert_eq!(logical_to_physical(100, 120), 125);
+        assert_eq!(logical_to_physical(100, 144), 150);
+        assert_eq!(logical_to_physical(800, 168), 1400);
+        assert_eq!(logical_to_physical(100, 192), 200);
+        assert_eq!(logical_to_physical(u32::MAX, 192), u32::MAX);
+
+        assert!((physical_to_logical(300, 0) - 300.0).abs() < f32::EPSILON);
+        assert!((physical_to_logical(300, 192) - 150.0).abs() < f32::EPSILON);
+        assert!((physical_to_logical(-150, 144) - (-100.0)).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn ime_empty_preedit_and_end_composition_commit_vs_cancel() {
+        // Error codes (< 0) return None, while 0 explicitly yields empty preedit length.
+        assert_eq!(classify_imm_buffer_bytes(-2), None);
+        assert_eq!(classify_imm_buffer_bytes(-1), None);
+        assert_eq!(classify_imm_buffer_bytes(0), Some(0));
+        assert_eq!(classify_imm_buffer_bytes(6), Some(3));
+
+        // Normal commit suppresses spurious Cancel and resets flag for next session.
+        let mut ime_committed = true;
+        assert!(!take_ime_end_should_cancel(&mut ime_committed));
+        assert!(!ime_committed);
+
+        // Uncommitted end emits Cancel.
+        assert!(take_ime_end_should_cancel(&mut ime_committed));
+        assert!(!ime_committed);
+    }
+
+    #[test]
+    fn dwm_backdrop_values_match_win11_constants() {
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::None), 1);
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::Mica), 2);
+        assert_eq!(dwm_backdrop_value(NativeBackdrop::Acrylic), 3);
     }
 }

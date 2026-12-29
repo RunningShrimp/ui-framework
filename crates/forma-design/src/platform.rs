@@ -95,7 +95,7 @@ impl Platform {
             ),
             // §5 iOS 27:TabView;Cmd(妙控键盘);弹簧;无窗口装饰;HIG 玻璃。
             Self::Ios => (
-                "dlp-apple-hig",
+                "apple-hig-ios",
                 WindowDecoration::None,
                 NativeBackdrop::Acrylic,
             ),
@@ -210,7 +210,7 @@ mod tests {
             (Platform::Windows, "dlp-windows-fluent2"),
             (Platform::LinuxGnome, "dlp-gnome-adwaita"),
             (Platform::HarmonyPc, "dlp-harmonyos-pc"),
-            (Platform::Ios, "dlp-apple-hig"),
+            (Platform::Ios, "apple-hig-ios"),
             (Platform::Android, "dlp-android-m3e"),
             (Platform::HarmonyMobile, "dlp-harmonyos-mobile"),
             (Platform::Web, "dlp-web-adaptive"),
@@ -325,7 +325,7 @@ mod tests {
             },
             ExpectedRow {
                 platform: Platform::Ios,
-                dlp_id: "dlp-apple-hig",
+                dlp_id: "apple-hig-ios",
                 button_order: ButtonOrder::PrimaryTrailing,
                 modifier: PrimaryModifier::Cmd,
                 scroll: ScrollPhysics::RubberBand,

@@ -9,18 +9,24 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use forma_kernel::FormaError;
+use forma_kernel::{
+    EventType, FormaError, InputSource, KeyModifiers, PointerButton, ReactiveGraph,
+};
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
-    HarmonySurfaceAdapter,
+    HarmonySurfaceAdapter, keymap::map_harmonyos_key,
 };
-use forma_runtime::{FrameEngine, Size, UiCommandExecutor, decode_batch, encode_events};
+use forma_runtime::{
+    ExtendedEngineInput, FrameEngine, Point, Size, UiCommandExecutor, decode_batch, encode_events,
+};
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
 pub struct OhosNapiSession {
     engine: FrameEngine,
     executor: UiCommandExecutor,
+    graph: ReactiveGraph,
     surface: HarmonySurfaceAdapter,
+    pending_extended: Vec<ExtendedEngineInput>,
     last_route: String,
     last_state_json: Vec<u8>,
 }
@@ -89,12 +95,144 @@ impl OhosNapiHost {
             OhosNapiSession {
                 engine,
                 executor: UiCommandExecutor::new(),
+                graph: ReactiveGraph::new(),
                 surface,
+                pending_extended: Vec::new(),
                 last_route: "/".to_owned(),
                 last_state_json: b"{}".to_vec(),
             },
         );
         Ok(id)
+    }
+
+    /// Resize a live session's surface adapter and engine viewport.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session ID or zero dimensions.
+    pub fn resize_session(
+        &mut self,
+        session_id: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FormaError> {
+        let session = self.session_mut(session_id)?;
+        session.surface.on_surface_resized(width, height)?;
+        session.engine.set_viewport(Size {
+            width: width as f32,
+            height: height as f32,
+        })
+    }
+
+    /// Queue a pointer event for the next [`Self::tick_session`] frame.
+    ///
+    /// `event_kind`: `0 = down`, `1 = move`, `2 = up`, `3 = cancel`.
+    /// `button`: `0 = primary`, `1 = secondary`, `2 = middle`, `3 = back`, `4 = forward`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] for unknown session, non-finite coordinates,
+    /// or unrecognized `event_kind` / `button` discriminants.
+    pub fn dispatch_pointer(
+        &mut self,
+        session_id: u32,
+        event_kind: u8,
+        x: f32,
+        y: f32,
+        button: u8,
+    ) -> Result<(), FormaError> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(invalid_napi(format!(
+                "non-finite pointer coordinates ({x}, {y})"
+            )));
+        }
+        let pointer_button = match button {
+            0 => PointerButton::Primary,
+            1 => PointerButton::Secondary,
+            2 => PointerButton::Middle,
+            3 => PointerButton::Back,
+            4 => PointerButton::Forward,
+            _ => {
+                return Err(invalid_napi(format!("unknown pointer button={button}")));
+            }
+        };
+        if event_kind == 3 {
+            let session = self.session_mut(session_id)?;
+            session
+                .pending_extended
+                .retain(|ev| !matches!(ev, ExtendedEngineInput::Pointer { .. }));
+            let _ = session.engine.cancel_pointer(0);
+            return Ok(());
+        }
+        let event_type = match event_kind {
+            0 => EventType::PointerDown,
+            1 => EventType::PointerMove,
+            2 => EventType::PointerUp,
+            _ => {
+                return Err(invalid_napi(format!(
+                    "unknown pointer event_kind={event_kind}"
+                )));
+            }
+        };
+        let session = self.session_mut(session_id)?;
+        session.pending_extended.push(ExtendedEngineInput::Pointer {
+            event_type,
+            button: pointer_button,
+            at: Point { x, y },
+            source: InputSource::Human,
+        });
+        Ok(())
+    }
+
+    /// Queue an OHOS key event for the next [`Self::tick_session`] frame.
+    ///
+    /// Unknown OHOS key codes are ignored safely rather than coerced to `Escape`.
+    ///
+    /// # Errors
+    /// Returns [`FormaError::InvalidOperation`] if `session_id` does not exist.
+    pub fn dispatch_key(
+        &mut self,
+        session_id: u32,
+        key_code: i32,
+        modifiers_bits: u8,
+        pressed: bool,
+    ) -> Result<(), FormaError> {
+        let session = self.session_mut(session_id)?;
+        let Some(native_key) = map_harmonyos_key(key_code) else {
+            return Ok(());
+        };
+        session.pending_extended.push(ExtendedEngineInput::Key {
+            key: Some(native_key.to_kernel()),
+            key_name: None,
+            modifiers: KeyModifiers::from_bits(modifiers_bits),
+            pressed,
+            source: InputSource::Human,
+        });
+        Ok(())
+    }
+
+    /// Advance a session by one P0-P7 frame, draining queued inputs and forwarding gestures.
+    ///
+    /// Returns the engine frame counter (`0` when no root node has been committed yet).
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] if `session_id` is unknown or a frame-loop invariant fails.
+    pub fn tick_session(&mut self, session_id: u32) -> Result<u64, FormaError> {
+        let session = self.session_mut(session_id)?;
+        let extended = std::mem::take(&mut session.pending_extended);
+        let Some(cmd_id) = session.executor.root_command_id() else {
+            return Ok(0);
+        };
+        let Some(root) = session.executor.node_id(cmd_id) else {
+            return Ok(0);
+        };
+        let report =
+            session
+                .engine
+                .tick_with_extended_inputs(&session.graph, root, &[], &extended)?;
+        let outcomes = session.engine.drain_gesture_outcomes();
+        if !outcomes.is_empty() {
+            session.executor.dispatch_gesture_outcomes(&outcomes);
+        }
+        Ok(report.frame)
     }
 
     /// Decode and apply a `FUIC v2` binary batch directly to the Rust `FrameEngine`.
@@ -221,6 +359,81 @@ pub fn create_session(width: u32, height: u32, surface_ptr: u64) -> Result<u32, 
         host.try_borrow_mut()
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .create_session(width, height, surface_ptr)
+    })
+}
+
+/// Resize a live session through the thread-local host singleton (`resizeSession`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or zero dimensions.
+pub fn resize_session(session_id: u32, width: u32, height: u32) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .resize_session(session_id, width, height)
+    })
+}
+
+/// Queue a pointer event through the thread-local host singleton (`dispatchPointer`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or invalid pointer parameters.
+pub fn dispatch_pointer(
+    session_id: u32,
+    event_kind: u8,
+    x: f32,
+    y: f32,
+    button: u8,
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_pointer(session_id, event_kind, x, y, button)
+    })
+}
+
+/// Queue a key event through the thread-local host singleton (`dispatchKey`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn dispatch_key(
+    session_id: u32,
+    key_code: i32,
+    modifiers_bits: u8,
+    pressed: bool,
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .dispatch_key(session_id, key_code, modifiers_bits, pressed)
+    })
+}
+
+/// Advance one frame through the thread-local host singleton (`tickSession`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or frame-loop error.
+pub fn tick_session(session_id: u32) -> Result<u64, FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .tick_session(session_id)
+    })
+}
+
+/// Update continuity route/state through the thread-local host singleton (`setContinuityState`).
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow or unknown session.
+pub fn set_continuity_state(
+    session_id: u32,
+    route: impl Into<String>,
+    state_json: Vec<u8>,
+) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .set_continuity_state(session_id, route, state_json)
     })
 }
 
@@ -417,6 +630,54 @@ mod ohos_exports {
         super::close_session(session_id).map_err(to_napi_err)
     }
 
+    #[napi(js_name = "resizeSession")]
+    pub fn js_resize_session(session_id: u32, width: u32, height: u32) -> Result<()> {
+        super::resize_session(session_id, width, height).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchPointer")]
+    pub fn js_dispatch_pointer(
+        session_id: u32,
+        event_kind: u32,
+        x: f64,
+        y: f64,
+        button: u32,
+    ) -> Result<()> {
+        let kind = u8::try_from(event_kind)
+            .map_err(|_| Error::from_reason("pointer event_kind overflow"))?;
+        let btn =
+            u8::try_from(button).map_err(|_| Error::from_reason("pointer button overflow"))?;
+        super::dispatch_pointer(session_id, kind, x as f32, y as f32, btn).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "dispatchKey")]
+    pub fn js_dispatch_key(
+        session_id: u32,
+        key_code: i32,
+        modifiers_bits: u32,
+        pressed: bool,
+    ) -> Result<()> {
+        let mods = u8::try_from(modifiers_bits)
+            .map_err(|_| Error::from_reason("key modifiers_bits overflow"))?;
+        super::dispatch_key(session_id, key_code, mods, pressed).map_err(to_napi_err)
+    }
+
+    #[napi(js_name = "tickSession")]
+    pub fn js_tick_session(session_id: u32) -> Result<u32> {
+        let frame = super::tick_session(session_id).map_err(to_napi_err)?;
+        u32::try_from(frame).map_err(|_| Error::from_reason("session frame counter overflow"))
+    }
+
+    #[napi(js_name = "setContinuityState")]
+    pub fn js_set_continuity_state(
+        session_id: u32,
+        route: String,
+        state_json: ArrayBuffer,
+    ) -> Result<()> {
+        super::set_continuity_state(session_id, route, state_json.as_ref().to_vec())
+            .map_err(to_napi_err)
+    }
+
     #[napi(js_name = "submitFuicV2")]
     pub fn js_submit_fuic_v2(session_id: u32, bytes: ArrayBuffer) -> Result<u32> {
         let root_id = super::submit_fuic_v2(session_id, bytes.as_ref()).map_err(to_napi_err)?;
@@ -549,5 +810,73 @@ mod tests {
         let singleton = create_session(64, 64, 0x1234).unwrap();
         assert!(close_session(singleton).unwrap());
         assert!(!close_session(singleton).unwrap());
+    }
+
+    #[test]
+    fn napi_session_full_roundtrip_resize_input_tick_events_and_continuity() {
+        use forma_platform::harmonyos::keymap::KEYCODE_ENTER;
+        use forma_runtime::decode_events;
+
+        let allowed = ["/", "/home", "/editor"];
+        let sid = create_session(800, 600, 0xABCD).unwrap();
+        // Tick before committing any root safely returns 0.
+        assert_eq!(tick_session(sid).unwrap(), 0);
+
+        let cmds = [
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: None,
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ];
+        let fuic = encode_batch(&cmds).unwrap();
+        assert_eq!(submit_fuic_v2(sid, &fuic).unwrap(), 1);
+
+        resize_session(sid, 1024, 768).unwrap();
+        assert!(resize_session(sid, 0, 768).is_err());
+
+        dispatch_pointer(sid, 0, 20.0, 20.0, 0).unwrap();
+        dispatch_pointer(sid, 2, 20.0, 20.0, 0).unwrap();
+        dispatch_pointer(sid, 0, 30.0, 30.0, 1).unwrap();
+        assert!(dispatch_pointer(sid, 9, 0.0, 0.0, 0).is_err());
+        assert!(dispatch_pointer(sid, 0, f32::NAN, 0.0, 0).is_err());
+        assert!(dispatch_pointer(sid, 0, 0.0, 0.0, 9).is_err());
+
+        dispatch_key(
+            sid,
+            KEYCODE_ENTER,
+            KeyModifiers::CTRL | KeyModifiers::SHIFT,
+            true,
+        )
+        .unwrap();
+        // Unknown key code must be ignored without error or bogus Escape.
+        dispatch_key(sid, 999_999, 0, true).unwrap();
+
+        let frame_after = tick_session(sid).unwrap();
+        // Cancel pointer clears queued pointer events safely without panicking.
+        dispatch_pointer(sid, 0, 10.0, 10.0, 0).unwrap();
+        dispatch_pointer(sid, 3, 10.0, 10.0, 0).unwrap();
+        let frame_next = tick_session(sid).unwrap();
+        assert_eq!(frame_next, frame_after + 1);
+
+        let events_wire = drain_events_v2(sid).unwrap();
+        let _events = decode_events(&events_wire).unwrap();
+
+        set_continuity_state(sid, "/editor", br#"{"tab":3}"#.to_vec()).unwrap();
+        let packet = export_continuity_fhmc(sid, &allowed).unwrap();
+        assert_eq!(
+            restore_continuity_fhmc(sid, &packet, &allowed).unwrap(),
+            "/editor"
+        );
+        assert!(restore_continuity_fhmc(sid, &packet, &["/home"]).is_err());
+
+        assert!(close_session(sid).unwrap());
+        assert!(tick_session(sid).is_err());
+        assert!(resize_session(sid, 100, 100).is_err());
+        assert!(dispatch_pointer(sid, 0, 1.0, 1.0, 0).is_err());
+        assert!(dispatch_key(sid, KEYCODE_ENTER, 0, true).is_err());
     }
 }

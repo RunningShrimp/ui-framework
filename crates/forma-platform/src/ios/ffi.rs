@@ -49,6 +49,11 @@ impl OwnedPixelBuffer {
         // SAFETY: 属性表在本调用内创建并在创建完成后立即 CFRelease;out 指向本栈局部。
         let status = unsafe {
             let props = create_iosurface_properties();
+            if props.is_null() {
+                return Err(FormaError::InvalidOperation {
+                    reason: "IOSurface 属性字典创建失败".to_owned(),
+                });
+            }
             let status = CVPixelBufferCreate(
                 ptr::null(),
                 width as usize,
@@ -57,9 +62,7 @@ impl OwnedPixelBuffer {
                 props,
                 &mut buffer,
             );
-            if !props.is_null() {
-                CFRelease(props.cast());
-            }
+            CFRelease(props.cast());
             status
         };
         if status != K_CVRETURN_SUCCESS || buffer.is_null() {

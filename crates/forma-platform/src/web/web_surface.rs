@@ -33,6 +33,16 @@ use crate::web::{
 
 /// 本平台表面固定单窗口句柄。
 const WINDOW_ID: WindowId = WindowId(1);
+/// 辅助队列(指针按键/修饰键/触控/环境事件)FIFO 上限,防止宿主未排空时无界增长。
+const MAX_SIDE_QUEUE_EVENTS: usize = 256;
+
+fn push_bounded<T>(queue: &mut Vec<T>, item: T) {
+    if queue.len() >= MAX_SIDE_QUEUE_EVENTS {
+        let overflow = queue.len() + 1 - MAX_SIDE_QUEUE_EVENTS;
+        queue.drain(..overflow);
+    }
+    queue.push(item);
+}
 
 type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
 type ListenerEntry = (EventTarget, &'static str, EventClosure);
@@ -50,6 +60,8 @@ struct Queues {
     key_modifiers: Vec<(EventType, Option<Key>, KeyModifiers)>,
     /// 多指触控批次队列（上限 10 点）。
     touches: Vec<TouchBatch>,
+    /// 环境偏好变更队列（`matchMedia` 事件驱动,FIFO 有界）。
+    env_events: Vec<WebEnvironmentEvent>,
 }
 
 /// Web 表面状态。
@@ -72,8 +84,6 @@ pub struct WebSurface {
     open: Rc<Cell<bool>>,
     /// 事件/输入队列(闭包与宿主共享)。
     queues: Rc<RefCell<Queues>>,
-    /// 事件驱动 `matchMedia` 监听状态机。
-    media_watcher: Rc<RefCell<MediaQueryWatcher>>,
     /// 最近一次键盘修饰键位掩码。
     last_modifiers: Rc<Cell<KeyModifiers>>,
     /// 最近一次指针按键。
@@ -165,12 +175,10 @@ impl WebSurface {
                         let x = f64::from(pointer.offset_x());
                         let y = f64::from(pointer.offset_y());
                         last_pointer_button.set(Some(button));
-                        queues.borrow_mut().pointer_buttons.push((
-                            EventType::PointerDown,
-                            button,
-                            x,
-                            y,
-                        ));
+                        push_bounded(
+                            &mut queues.borrow_mut().pointer_buttons,
+                            (EventType::PointerDown, button, x, y),
+                        );
                         push_input(&queues, EventType::PointerDown, x, y, 0.0);
                     }
                 }
@@ -184,12 +192,10 @@ impl WebSurface {
                         let x = f64::from(pointer.offset_x());
                         let y = f64::from(pointer.offset_y());
                         last_pointer_button.set(Some(button));
-                        queues.borrow_mut().pointer_buttons.push((
-                            EventType::PointerUp,
-                            button,
-                            x,
-                            y,
-                        ));
+                        push_bounded(
+                            &mut queues.borrow_mut().pointer_buttons,
+                            (EventType::PointerUp, button, x, y),
+                        );
                         push_input(&queues, EventType::PointerUp, x, y, 0.0);
                     }
                 }
@@ -226,10 +232,10 @@ impl WebSurface {
                                     });
                                 }
                             }
-                            queues
-                                .borrow_mut()
-                                .touches
-                                .push(crate::web::mapping::touch_batch(&pts));
+                            push_bounded(
+                                &mut queues.borrow_mut().touches,
+                                crate::web::mapping::touch_batch(&pts),
+                            );
                         }
                     }
                 })?;
@@ -273,11 +279,10 @@ impl WebSurface {
                             if matches!(mapped, Some(Key::Tab)) {
                                 keyboard.prevent_default();
                             }
-                            queues.borrow_mut().key_modifiers.push((
-                                EventType::KeyDown,
-                                mapped,
-                                mods,
-                            ));
+                            push_bounded(
+                                &mut queues.borrow_mut().key_modifiers,
+                                (EventType::KeyDown, mapped, mods),
+                            );
                             push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
                             let modifiers =
                                 keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
@@ -304,11 +309,10 @@ impl WebSurface {
                             );
                             let mapped = map_key(&keyboard.key());
                             last_modifiers.set(mods);
-                            queues.borrow_mut().key_modifiers.push((
-                                EventType::KeyUp,
-                                mapped,
-                                mods,
-                            ));
+                            push_bounded(
+                                &mut queues.borrow_mut().key_modifiers,
+                                (EventType::KeyUp, mapped, mods),
+                            );
                             push_key(&queues, EventType::KeyUp, mapped, keyboard.shift_key());
                         }
                     }
@@ -370,6 +374,7 @@ impl WebSurface {
                         return;
                     }
                     if let Some(input_ev) = event.dyn_ref::<InputEvent>()
+                        && !input_ev.is_composing()
                         && let Some(data) = input_ev.data()
                         && !data.is_empty()
                     {
@@ -455,14 +460,33 @@ impl WebSurface {
                     }
                     let mql_target: &EventTarget = mql.as_ref();
                     let watcher = Rc::clone(&media_watcher);
+                    let queues = Rc::clone(&queues);
                     register(&mut listeners, mql_target, "change", move |event| {
                         if let Some(ev) = event.dyn_ref::<MediaQueryListEvent>() {
-                            watcher.borrow_mut().on_change(query, ev.matches());
+                            let drained = {
+                                let mut w = watcher.borrow_mut();
+                                w.on_change(query, ev.matches());
+                                w.take_events()
+                            };
+                            let mut q = queues.borrow_mut();
+                            for item in drained {
+                                push_bounded(&mut q.env_events, item);
+                            }
                         }
                     })?;
                 }
             }
-            media_watcher.borrow_mut().init_snapshot(initial);
+            let initial_events = {
+                let mut w = media_watcher.borrow_mut();
+                w.init_snapshot(initial);
+                w.take_events()
+            };
+            {
+                let mut q = queues.borrow_mut();
+                for item in initial_events {
+                    push_bounded(&mut q.env_events, item);
+                }
+            }
             Ok(())
         })();
         if let Err(err) = attach_res {
@@ -485,7 +509,6 @@ impl WebSurface {
             focused,
             open,
             queues,
-            media_watcher,
             last_modifiers,
             last_pointer_button,
             listeners,
@@ -494,7 +517,7 @@ impl WebSurface {
 
     /// 排空由浏览器 `matchMedia` 实时 `change` 事件推送的环境偏好变更。
     pub fn take_environment_events(&mut self) -> Vec<WebEnvironmentEvent> {
-        self.media_watcher.borrow_mut().take_events()
+        std::mem::take(&mut self.queues.borrow_mut().env_events)
     }
 
     /// 最近一次键盘事件修饰键位掩码。
@@ -584,7 +607,10 @@ impl WebSurface {
 impl Surface for WebSurface {
     fn open(&mut self, spec: &WindowSpec) -> Result<WindowId, FormaError> {
         if self.open.get() {
-            return Err(invalid("窗口已打开"));
+            return Err(FormaError::CapabilityDenied {
+                extension: "platform.web".to_owned(),
+                reason: "WebSurface supports a single open window".to_owned(),
+            });
         }
         self.open.set(true);
         self.width.set(spec.width.max(1));

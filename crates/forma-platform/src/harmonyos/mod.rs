@@ -35,8 +35,9 @@ pub use desktop_2in1::{
 pub use framebuffer::{HarmonyFormFactor, copy_rgba_rows_by_stride};
 pub use ime_a11y::{
     ImeCursorRect, OhosA11yElement, OhosA11yInput, OhosAccessibilityBridge, OhosImeAction,
-    OhosImeBridge, OhosImeEvent, OhosSemanticAction, map_ohos_a11y_action, map_ohos_ime_event,
-    project_accesskit_to_ohos_elements,
+    OhosImeBridge, OhosImeEvent, OhosSemanticAction, element_id_to_i32, map_ohos_a11y_action,
+    map_ohos_ime_event, packed_element_id_to_i32, project_accesskit_to_ohos_elements,
+    scale_a11y_rect_to_px,
 };
 pub use stage::{
     HarmonyAvoidArea, HarmonyAvoidAreaType, HarmonySafeInsets, HarmonySurfaceAdapter,
@@ -45,9 +46,9 @@ pub use stage::{
 
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use ffi::{
-    ArkUIAccessibilityElementInfo, ArkUISurfaceHolder, InputMethodProxy, OHNativeWindow,
-    notify_ime_cursor_update, surface_holder_native_window, window_handle_from_raw,
-    write_ohos_a11y_element,
+    ArkUIAccessibilityElementInfo, ArkUISurfaceHolder, InputMethodCursorInfo, InputMethodProxy,
+    OHNativeWindow, notify_ime_cursor_update, surface_holder_native_window, window_handle_from_raw,
+    write_ohos_a11y_element, write_ohos_a11y_element_scaled,
 };
 #[cfg(all(target_os = "linux", target_env = "ohos"))]
 pub use surface::{HarmonyosSurface, POLL_INTERVAL};

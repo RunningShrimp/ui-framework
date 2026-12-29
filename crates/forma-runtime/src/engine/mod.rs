@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -325,10 +327,29 @@ pub struct TableCounts {
 /// 观测时钟:回纳秒(AX-M18 详设 §2.1;与仿真时钟 [`VirtualClock`] 无关)。
 pub type TelemetryClock = fn() -> u64;
 
+#[cfg(target_arch = "wasm32")]
+static WASM_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_arch = "wasm32")]
+static WASM_MONOTONIC_SET: AtomicBool = AtomicBool::new(false);
+
+/// 设置 `wasm32` 单调观测时钟(纳秒);未设置时 [`monotonic_now_ns`] 使用自增单调兜底。
+#[cfg(target_arch = "wasm32")]
+#[allow(dead_code)] // Pending re-export from `crates/forma-runtime/src/lib.rs` (outside Wave 24B5 scope).
+pub fn set_monotonic_clock_ns(ns: u64) {
+    WASM_MONOTONIC_NS.store(ns, Ordering::Relaxed);
+    WASM_MONOTONIC_SET.store(true, Ordering::Relaxed);
+}
+
 pub(crate) fn monotonic_now_ns() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
-        0
+        if WASM_MONOTONIC_SET.load(Ordering::Relaxed) {
+            WASM_MONOTONIC_NS.load(Ordering::Relaxed)
+        } else {
+            WASM_MONOTONIC_NS
+                .fetch_add(1_000, Ordering::Relaxed)
+                .saturating_add(1_000)
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

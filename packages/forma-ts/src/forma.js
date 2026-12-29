@@ -1493,6 +1493,33 @@
       lastError: function () {
         return lastErrorMessage;
       },
+      requestApproval: function (name) {
+        if (typeof wasmHost.request_approval === "function") {
+          try {
+            const rc = wasmHost.request_approval(String(name));
+            lastErrorMessage = "";
+            return typeof rc === "number" ? rc : -1;
+          } catch (err) {
+            lastErrorMessage = String((err && err.message) || err);
+            return -1;
+          }
+        }
+        lastErrorMessage = "HITL approval host unavailable for action '" + String(name) + "'";
+        return -1;
+      },
+      pendingApprovals: function () {
+        if (typeof wasmHost.pending_approvals === "function") {
+          try {
+            const count = wasmHost.pending_approvals();
+            lastErrorMessage = "";
+            return typeof count === "number" && count >= 0 ? count : 0;
+          } catch (err) {
+            lastErrorMessage = String((err && err.message) || err);
+            return 0;
+          }
+        }
+        return 0;
+      },
       dispatchEvents: dispatchEvents,
       dispatchActions: dispatchEvents,
     };

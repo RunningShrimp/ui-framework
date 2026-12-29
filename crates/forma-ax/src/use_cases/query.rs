@@ -272,7 +272,7 @@ fn cache_rate(hits: u64, misses: u64) -> PayloadValue {
 }
 
 fn resident_bytes() -> Option<u64> {
-    if !cfg!(target_os = "linux") {
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
         return None;
     }
     let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;

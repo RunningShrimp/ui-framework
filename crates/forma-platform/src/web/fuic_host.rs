@@ -72,6 +72,14 @@ impl FuicWebHost {
         let cmd_id = self.executor.root_command_id()?;
         self.executor.node_id(cmd_id)
     }
+
+    /// 检查当前帧相位是否允许写操作(委托 [`FrameEngine::check_write_guard`])。
+    ///
+    /// # Errors
+    /// 当前处于 P3–P7 禁写相位时返回 [`FormaError::GuardViolation`]。
+    pub fn check_write_guard(&self) -> Result<(), FormaError> {
+        self.engine.check_write_guard()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -141,10 +149,21 @@ mod wasm_exports {
     pub fn drain_events() -> Result<Vec<u8>, JsValue> {
         with_host(FuicWebHost::drain_events)
     }
+
+    /// 检查当前帧相位是否允许写操作(`Ok(())` 成功,禁写相位返回 `JsValue` 错误)。
+    ///
+    /// # Errors
+    /// 宿主未初始化、重入借用或处于 P3–P7 禁写相位时返回 `JsValue` 错误消息。
+    #[wasm_bindgen]
+    pub fn check_write_guard() -> Result<(), JsValue> {
+        with_host(|host| host.check_write_guard())
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm_exports::{drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host};
+pub use wasm_exports::{
+    check_write_guard, drain_events, init_fuic_web_host, submit_fuic, tick_fuic_web_host,
+};
 
 #[cfg(test)]
 mod tests {
@@ -198,6 +217,7 @@ mod tests {
         let committed = host.submit_fuic(&bytes).unwrap();
         assert_eq!(committed, root.0);
         assert!(host.root().is_some());
+        assert!(host.check_write_guard().is_ok());
 
         let inputs = [
             mapping::key(EventType::KeyDown, Some(Key::Tab), false),

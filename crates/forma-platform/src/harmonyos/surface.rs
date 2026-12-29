@@ -3,10 +3,11 @@
 //! 通过 [`HarmonySurfaceAdapter`] 驱动 `OH_ArkUI_SurfaceHolder` 生命周期、避让区与
 //! `VK_OHOS_SURFACE` GPU 直通(不可用时自动回退 `OH_NativeWindow` CPU 拷贝,`SPEC-V3-03-R1`)。
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use forma_kernel::FormaError;
-use forma_runtime::native::NativeEvent;
+use forma_kernel::{FormaError, KeyModifiers, PointerButton};
+use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
     PlatformCapabilities, PresentDecision, PresentFrame, PresentOutcome, PresentTarget, ShellEvent,
     Size, Surface, WindowId, WindowSpec,
@@ -30,11 +31,21 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 const FENCE_WAIT_TIMEOUT_MS: i32 = 1_000;
 
 /// 鸿蒙平台表面(`Surface` + `PresentTarget` 的 ArkUI SurfaceHolder / NativeWindow 实现)。
+///
+/// 每个窗口拥有独立的 [`HarmonySurfaceAdapter`],避免 PC `2in1` 多窗场景下关闭或缩放
+/// 某一窗口时破坏其他存活窗口的状态机与呈现路径。
 pub struct HarmonyosSurface {
     core: SurfaceCore<OpaqueWindowHandle>,
+    adapters: BTreeMap<u64, HarmonySurfaceAdapter>,
+    default_adapter: HarmonySurfaceAdapter,
+    last_window: Option<WindowId>,
     pending_window: Option<OpaqueWindowHandle>,
     form_factor: HarmonyFormFactor,
-    adapter: HarmonySurfaceAdapter,
+    last_modifiers: KeyModifiers,
+    last_pointer_button: Option<PointerButton>,
+    pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
+    pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
+    pending_wheel_2d: Vec<(WindowId, f32, f32, f32, f32)>,
 }
 
 impl std::fmt::Debug for HarmonyosSurface {
@@ -42,7 +53,7 @@ impl std::fmt::Debug for HarmonyosSurface {
         f.debug_struct("HarmonyosSurface")
             .field("windows", &self.core.len())
             .field("form_factor", &self.form_factor)
-            .field("present_path", &self.adapter.active_present_path())
+            .field("present_path", &self.adapter().active_present_path())
             .finish_non_exhaustive()
     }
 }
@@ -59,9 +70,16 @@ impl HarmonyosSurface {
     pub fn with_form_factor(form_factor: HarmonyFormFactor) -> Self {
         Self {
             core: SurfaceCore::new(),
+            adapters: BTreeMap::new(),
+            default_adapter: HarmonySurfaceAdapter::new(),
+            last_window: None,
             pending_window: None,
             form_factor,
-            adapter: HarmonySurfaceAdapter::new(),
+            last_modifiers: KeyModifiers::default(),
+            last_pointer_button: None,
+            pending_pointer_buttons: Vec::new(),
+            pending_key_modifiers: Vec::new(),
+            pending_wheel_2d: Vec::new(),
         }
     }
 
@@ -71,19 +89,27 @@ impl HarmonyosSurface {
         self.form_factor
     }
 
-    /// 返回内部表面适配器(生命周期状态机与避让区)。
+    /// 返回最近活跃窗口的表面适配器(无打开窗口时返回默认适配器)。
     #[must_use]
-    pub const fn adapter(&self) -> &HarmonySurfaceAdapter {
-        &self.adapter
+    pub fn adapter(&self) -> &HarmonySurfaceAdapter {
+        self.last_window
+            .and_then(|id| self.adapters.get(&id.0))
+            .unwrap_or(&self.default_adapter)
     }
 
-    /// 返回当前激活的呈现路径(`VulkanDirect` 或回退 `NativeWindowCpu`)。
+    /// 返回指定窗口的表面适配器。
     #[must_use]
-    pub const fn present_path(&self) -> Option<OhosPresentPath> {
-        self.adapter.active_present_path()
+    pub fn window_adapter(&self, window: WindowId) -> Option<&HarmonySurfaceAdapter> {
+        self.adapters.get(&window.0)
     }
 
-    /// 更新 `Window.AvoidArea` 实时避让内边距。
+    /// 返回最近活跃窗口的呈现路径(`VulkanDirect` 或回退 `NativeWindowCpu`)。
+    #[must_use]
+    pub fn present_path(&self) -> Option<OhosPresentPath> {
+        self.adapter().active_present_path()
+    }
+
+    /// 更新 `Window.AvoidArea` 实时避让内边距(同步到默认模板与全部活跃窗口)。
     ///
     /// # Errors
     /// 内边距非法时返回 [`FormaError::InvalidOperation`]。
@@ -92,10 +118,16 @@ impl HarmonyosSurface {
         area_type: HarmonyAvoidAreaType,
         insets: HarmonySafeInsets,
     ) -> Result<(), FormaError> {
-        self.adapter.avoid_area_mut().set_area(area_type, insets)
+        self.default_adapter
+            .avoid_area_mut()
+            .set_area(area_type, insets)?;
+        for adapter in self.adapters.values_mut() {
+            adapter.avoid_area_mut().set_area(area_type, insets)?;
+        }
+        Ok(())
     }
 
-    /// 将完成的 PC `2in1` 5 步沉浸式标题栏链应用到表面避让区。
+    /// 将完成的 PC `2in1` 5 步沉浸式标题栏链应用到默认模板与全部活跃窗口避让区。
     ///
     /// # Errors
     /// 配置链未完成时返回 [`FormaError::InvalidOperation`]。
@@ -103,7 +135,11 @@ impl HarmonyosSurface {
         &mut self,
         chain: &ImmersiveTitlebarChain,
     ) -> Result<(), FormaError> {
-        chain.apply_to_avoid_area(self.adapter.avoid_area_mut())
+        chain.apply_to_avoid_area(self.default_adapter.avoid_area_mut())?;
+        for adapter in self.adapters.values_mut() {
+            chain.apply_to_avoid_area(adapter.avoid_area_mut())?;
+        }
+        Ok(())
     }
 
     /// 挂接 `OH_ArkUI_SurfaceHolder` 宿主传入的安全不透明 `OHNativeWindow` 句柄。
@@ -120,10 +156,68 @@ impl HarmonyosSurface {
         }
     }
 
+    /// 宿主投递携带完整 4 位修饰键与按下/抬起状态的桌面按键(`Pc2In1` 快捷键路径)。
+    ///
+    /// 未知键码仍记录修饰键快照供快捷组合检查,但不会伪造 `NativeKey::Escape`。
+    pub fn push_key_with_modifiers(
+        &mut self,
+        id: WindowId,
+        key_code: i32,
+        modifiers: KeyModifiers,
+        pressed: bool,
+    ) {
+        let key = map_harmonyos_key(key_code);
+        self.last_modifiers = modifiers;
+        self.pending_key_modifiers
+            .push((id, key, modifiers, pressed));
+        if let Some(key) = key {
+            let shift = modifiers.contains(KeyModifiers::SHIFT);
+            let event = if pressed {
+                NativeEvent::KeyPressed { id, key, shift }
+            } else {
+                NativeEvent::KeyReleased { id, key, shift }
+            };
+            self.core.push_native(event);
+        }
+    }
+
+    /// 宿主投递已提交的文本字符输入(通过 [`ShellEvent::TextInput`] 直达焦点输入框)。
+    pub fn push_text_input(&mut self, id: WindowId, text: impl Into<String>) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.core.push_event(ShellEvent::TextInput { id, text });
+        }
+    }
+
     /// 宿主投递触控/指针按下事件。
     pub fn push_touch_down(&mut self, id: WindowId, x: f32, y: f32) {
         self.core
             .push_native(NativeEvent::PointerPressed { id, x, y });
+    }
+
+    /// 宿主投递带按键身份的鼠标/指针事件(`Primary`/`Secondary`/`Middle`/`Back`/`Forward`)。
+    ///
+    /// 仅主键同时映射至基础 [`NativeEvent`],次键等通过 [`Self::take_pointer_button_events`]
+    /// 保持完整身份避免误触发左键点击。
+    pub fn push_pointer_button(
+        &mut self,
+        id: WindowId,
+        button: PointerButton,
+        x: f32,
+        y: f32,
+        pressed: bool,
+    ) {
+        self.last_pointer_button = Some(button);
+        self.pending_pointer_buttons
+            .push((id, button, x, y, pressed));
+        if button == PointerButton::Primary {
+            let event = if pressed {
+                NativeEvent::PointerPressed { id, x, y }
+            } else {
+                NativeEvent::PointerReleased { id, x, y }
+            };
+            self.core.push_native(event);
+        }
     }
 
     /// 宿主投递触控/指针移动或悬停事件。
@@ -144,25 +238,92 @@ impl HarmonyosSurface {
             .push_native(NativeEvent::Wheel { id, x, y, delta_y });
     }
 
+    /// 宿主投递双轴滚轮/触控板平移事件(`delta_x`, `delta_y`)。
+    ///
+    /// 双轴原始增量存入 [`Self::take_wheel_2d_events`];存在垂直分量(或双零)时同步投递
+    /// 基础 [`NativeEvent::Wheel`] 兼容既有消费者。
+    pub fn push_wheel_2d(&mut self, id: WindowId, x: f32, y: f32, delta_x: f32, delta_y: f32) {
+        self.pending_wheel_2d.push((id, x, y, delta_x, delta_y));
+        if delta_y != 0.0 || delta_x == 0.0 {
+            self.core
+                .push_native(NativeEvent::Wheel { id, x, y, delta_y });
+        }
+    }
+
+    /// 最近一次记录的完整修饰键位掩码。
+    #[must_use]
+    pub const fn last_modifiers(&self) -> KeyModifiers {
+        self.last_modifiers
+    }
+
+    /// 最近一次记录的指针按键身份。
+    #[must_use]
+    pub const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+
+    /// 取走累积的带按键身份指针事件 `(window, button, x, y, pressed)`。
+    pub fn take_pointer_button_events(&mut self) -> Vec<(WindowId, PointerButton, f32, f32, bool)> {
+        std::mem::take(&mut self.pending_pointer_buttons)
+    }
+
+    /// 取走累积的带修饰键键盘事件 `(window, key, modifiers, pressed)`。
+    pub fn take_key_modifier_events(
+        &mut self,
+    ) -> Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)> {
+        std::mem::take(&mut self.pending_key_modifiers)
+    }
+
+    /// 取走累积的双轴滚轮事件 `(window, x, y, delta_x, delta_y)`。
+    pub fn take_wheel_2d_events(&mut self) -> Vec<(WindowId, f32, f32, f32, f32)> {
+        std::mem::take(&mut self.pending_wheel_2d)
+    }
+
     /// 焦点变化(宿主回调):仅推 `FocusChanged`,不隐藏表面(确保 PC `2in1` 失焦窗口仍可正常渲染)。
     pub fn set_focus(&mut self, id: WindowId, focused: bool) {
         self.core.set_focus(id, focused);
     }
 
-    /// 表面进入可见态(对应 `OnSurfaceShow`):允许后续帧提交。
+    /// 指定窗口进入可见态(对应 `OnSurfaceShow`):允许该窗口后续帧提交。
+    ///
+    /// # Errors
+    /// 窗口不存在、已关闭或状态机非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_window_surface_shown(&mut self, window: WindowId) -> Result<(), FormaError> {
+        self.adapters
+            .get_mut(&window.0)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("鸿蒙 窗口 {window:?} 未打开或已销毁"),
+            })?
+            .on_surface_shown()
+    }
+
+    /// 指定窗口进入隐藏态(对应 `OnSurfaceHide`):仅暂停该窗口帧提交。
+    ///
+    /// # Errors
+    /// 窗口不存在、已关闭或状态机非法时返回 [`FormaError::InvalidOperation`]。
+    pub fn on_window_surface_hidden(&mut self, window: WindowId) -> Result<(), FormaError> {
+        self.adapters
+            .get_mut(&window.0)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("鸿蒙 窗口 {window:?} 未打开或已销毁"),
+            })?
+            .on_surface_hidden()
+    }
+
+    /// 最近活跃窗口进入可见态(对应 `OnSurfaceShow`):允许后续帧提交。
     ///
     /// # Errors
     /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
     pub fn on_surface_shown(&mut self) -> Result<(), FormaError> {
-        self.adapter.on_surface_shown()
+        self.active_adapter_mut().on_surface_shown()
     }
 
-    /// 表面进入隐藏态(对应 `OnSurfaceHide`):暂停后续帧提交。
+    /// 最近活跃窗口进入隐藏态(对应 `OnSurfaceHide`):暂停后续帧提交。
     ///
     /// # Errors
     /// 状态机尚未创建或已销毁时返回 [`FormaError::InvalidOperation`]。
     pub fn on_surface_hidden(&mut self) -> Result<(), FormaError> {
-        self.adapter.on_surface_hidden()
+        self.active_adapter_mut().on_surface_hidden()
     }
 
     /// 将来自 `OH_ArkUI_AccessibilityProvider` 的反向动作码映射为安全输入 DTO。
@@ -178,15 +339,75 @@ impl HarmonyosSurface {
         ffi::dispatch_a11y_action_from_capi(element_id, action_code, text_arg)
     }
 
-    /// 视口变化(宿主 SurfaceHolder 尺寸回调):更新状态机尺寸并推 `Resized`。
+    /// 按窗口独立调整视口尺寸(更新该窗口状态机与尺寸并仅推送该窗口的 [`ShellEvent::Resized`])。
+    ///
+    /// # Errors
+    /// 窗口未知/已关闭或宽高为 0 时返回 [`FormaError::InvalidOperation`]。
+    pub fn resize_window(
+        &mut self,
+        window: WindowId,
+        width: u32,
+        height: u32,
+    ) -> Result<(), FormaError> {
+        let adapter =
+            self.adapters
+                .get_mut(&window.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("鸿蒙 窗口 {window:?} 未打开或已销毁"),
+                })?;
+        adapter.on_surface_resized(width, height)?;
+        let entry = self
+            .core
+            .get_mut(window)
+            .filter(|w| w.open)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: format!("鸿蒙 窗口 {window:?} 未打开或已关闭"),
+            })?;
+        entry.width = width;
+        entry.height = height;
+        let scale_factor = entry.scale_factor;
+        self.core.push_event(ShellEvent::Resized {
+            id: window,
+            width,
+            height,
+            scale_factor,
+        });
+        Ok(())
+    }
+
+    /// 视口变化(兼容单窗旧回调):单窗场景走 [`SurfaceCore::resize_all`],多窗场景逐窗委派
+    /// [`Self::resize_window`]。
     pub fn resize(&mut self, width: u32, height: u32) {
-        let _ = self.adapter.on_surface_resized(width, height);
-        self.core.resize_all(width, height, |_| {});
+        if self.adapters.is_empty() {
+            let _ = self.default_adapter.on_surface_resized(width, height);
+            return;
+        }
+        if self.adapters.len() == 1 && self.core.len() == 1 {
+            if let Some(adapter) = self.adapters.values_mut().next()
+                && adapter.on_surface_resized(width, height).is_ok()
+            {
+                self.core.resize_all(width, height, |_| {});
+            }
+            return;
+        }
+        let ids: Vec<WindowId> = self.adapters.keys().copied().map(WindowId).collect();
+        for id in ids {
+            let _ = self.resize_window(id, width, height);
+        }
     }
 
     /// 取走累积的原生事件(引擎 tick 前交给 `tick_with_inputs`)。
     pub fn take_native_events(&mut self) -> Vec<NativeEvent> {
         self.core.drain_native()
+    }
+
+    fn active_adapter_mut(&mut self) -> &mut HarmonySurfaceAdapter {
+        if let Some(id) = self.last_window
+            && let Some(adapter) = self.adapters.get_mut(&id.0)
+        {
+            return adapter;
+        }
+        &mut self.default_adapter
     }
 }
 
@@ -203,14 +424,19 @@ impl Surface for HarmonyosSurface {
                 reason: "鸿蒙后端需先 attach_window(OpaqueWindowHandle)".to_owned(),
             });
         };
-        let _ = self.adapter.on_surface_created_with_probe(
+        let mut adapter = HarmonySurfaceAdapter::new();
+        *adapter.avoid_area_mut() = *self.default_adapter.avoid_area();
+        let _ = adapter.on_surface_created_with_probe(
             spec.width,
             spec.height,
             pending.addr() as u64,
             ffi::probe_vulkan_ohos_surface,
         )?;
-        self.adapter.on_surface_shown()?;
-        Ok(self.core.insert_window(pending, spec, true))
+        adapter.on_surface_shown()?;
+        let id = self.core.insert_window(pending, spec, true);
+        self.adapters.insert(id.0, adapter);
+        self.last_window = Some(id);
+        Ok(id)
     }
 
     fn poll(&mut self) -> Vec<ShellEvent> {
@@ -219,7 +445,12 @@ impl Surface for HarmonyosSurface {
 
     fn close(&mut self, id: WindowId) -> Result<(), FormaError> {
         if self.core.close_window_checked(id, "鸿蒙")?.is_some() {
-            self.adapter.on_surface_destroyed();
+            if let Some(mut adapter) = self.adapters.remove(&id.0) {
+                adapter.on_surface_destroyed();
+            }
+            if self.last_window == Some(id) {
+                self.last_window = self.adapters.keys().next_back().copied().map(WindowId);
+            }
         }
         Ok(())
     }
@@ -269,17 +500,21 @@ impl PresentTarget for HarmonyosSurface {
                 });
             }
         };
-        let decision = self
-            .adapter
-            .plan_present((pixels.width, pixels.height), &damage);
+        let native_window = self.core.open_handle(window, "鸿蒙")?;
+        let adapter =
+            self.adapters
+                .get_mut(&window.0)
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: format!("鸿蒙 窗口 {window:?} 缺少表面适配器"),
+                })?;
+        let decision = adapter.plan_present((pixels.width, pixels.height), &damage);
         if decision == PresentDecision::Skip {
             return Ok(PresentOutcome::SkippedStatic);
         }
-        let native_window = self.core.open_handle(window, "鸿蒙")?;
-        if self.adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
+        if adapter.active_present_path() == Some(OhosPresentPath::VulkanDirect)
             && let Err(err) = ffi::probe_vulkan_ohos_surface(native_window.addr() as u64)
         {
-            self.adapter.fallback_to_cpu(err.to_string());
+            adapter.fallback_to_cpu(err.to_string());
         }
         // `ffi::flush_frame` 当前提交 `Region { rectangles: null, rect_number: 0 }`(全帧),
         // 故须如实上报 `PresentedFull`,直至局部脏区矩形直通 NativeWindow。
@@ -295,7 +530,6 @@ mod tests {
     use std::sync::Arc;
 
     use forma_kernel::{PixelBuffer, RecordedSceneFrame};
-    use forma_runtime::native::NativeKey;
 
     use super::*;
     use crate::harmonyos::ime_a11y::{OhosSemanticAction, a11y_action_code};
@@ -502,5 +736,142 @@ mod tests {
             surface.map_a11y_action(7, 0xBEEF, None),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn harmonyos_multi_window_isolates_resize_hide_and_close_per_window() {
+        let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+        let h1 = OpaqueWindowHandle::from_raw_addr(0x3000).unwrap();
+        let h2 = OpaqueWindowHandle::from_raw_addr(0x4000).unwrap();
+
+        surface.attach_window(h1).unwrap();
+        let w1 = surface.open(&WindowSpec::new("win-1", 800, 600)).unwrap();
+        surface.attach_window(h2).unwrap();
+        let w2 = surface.open(&WindowSpec::new("win-2", 1280, 720)).unwrap();
+        assert_ne!(w1, w2);
+        let _ = surface.poll();
+
+        // Resizing w1 must not touch w2.
+        surface.resize_window(w1, 1024, 768).unwrap();
+        assert!(surface.resize_window(w1, 0, 768).is_err());
+        assert_eq!(
+            Surface::size(&surface, w1),
+            Some(Size {
+                width: 1024.0,
+                height: 768.0,
+            })
+        );
+        assert_eq!(
+            Surface::size(&surface, w2),
+            Some(Size {
+                width: 1280.0,
+                height: 720.0,
+            })
+        );
+        assert_eq!(
+            surface.window_adapter(w1).unwrap().holder().surface_size(),
+            Some((1024, 768))
+        );
+        assert_eq!(
+            surface.window_adapter(w2).unwrap().holder().surface_size(),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            surface.poll(),
+            vec![ShellEvent::Resized {
+                id: w1,
+                width: 1024,
+                height: 768,
+                scale_factor: 1.0,
+            }]
+        );
+
+        // Hiding w1 skips only w1; w2 remains presentable.
+        surface.on_window_surface_hidden(w1).unwrap();
+        assert_eq!(
+            surface.present_frame(w1, test_frame(4, 4)).unwrap(),
+            PresentOutcome::SkippedStatic
+        );
+        assert!(surface.window_adapter(w2).unwrap().holder().can_present());
+
+        // Closing w1 must not destroy w2's adapter or present path.
+        surface.close(w1).unwrap();
+        assert!(!surface.is_open(w1));
+        assert!(surface.window_adapter(w1).is_none());
+        assert!(surface.resize_window(w1, 640, 480).is_err());
+        assert!(surface.is_open(w2));
+        assert_eq!(
+            surface.present_path(),
+            Some(OhosPresentPath::NativeWindowCpu)
+        );
+        assert!(surface.window_adapter(w2).unwrap().holder().can_present());
+    }
+
+    #[test]
+    fn harmonyos_desktop_inputs_preserve_modifiers_text_buttons_and_wheel_2d() {
+        let mut surface = HarmonyosSurface::with_form_factor(HarmonyFormFactor::Pc2In1);
+        let id = WindowId(42);
+        let ctrl_shift = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT);
+
+        surface.push_key_with_modifiers(id, KEYCODE_ENTER, ctrl_shift, true);
+        surface.push_key_with_modifiers(id, 999_999, ctrl_shift, false);
+        assert_eq!(surface.last_modifiers(), ctrl_shift);
+        assert_eq!(
+            surface.take_key_modifier_events(),
+            vec![
+                (id, Some(NativeKey::Enter), ctrl_shift, true),
+                (id, None, ctrl_shift, false),
+            ]
+        );
+
+        surface.push_text_input(id, "");
+        surface.push_text_input(id, "鸿蒙");
+        assert_eq!(
+            surface.poll(),
+            vec![ShellEvent::TextInput {
+                id,
+                text: "鸿蒙".to_owned(),
+            }]
+        );
+
+        surface.push_pointer_button(id, PointerButton::Secondary, 10.0, 20.0, true);
+        surface.push_pointer_button(id, PointerButton::Primary, 30.0, 40.0, true);
+        assert_eq!(surface.last_pointer_button(), Some(PointerButton::Primary));
+        assert_eq!(
+            surface.take_pointer_button_events(),
+            vec![
+                (id, PointerButton::Secondary, 10.0, 20.0, true),
+                (id, PointerButton::Primary, 30.0, 40.0, true),
+            ]
+        );
+
+        surface.push_wheel_2d(id, 5.0, 6.0, 12.0, 0.0);
+        surface.push_wheel_2d(id, 5.0, 6.0, -3.0, 24.0);
+        assert_eq!(
+            surface.take_wheel_2d_events(),
+            vec![(id, 5.0, 6.0, 12.0, 0.0), (id, 5.0, 6.0, -3.0, 24.0)]
+        );
+        // Only Primary button and vertical/zero wheel enter the legacy NativeEvent stream.
+        assert_eq!(
+            surface.take_native_events(),
+            vec![
+                NativeEvent::KeyPressed {
+                    id,
+                    key: NativeKey::Enter,
+                    shift: true,
+                },
+                NativeEvent::PointerPressed {
+                    id,
+                    x: 30.0,
+                    y: 40.0,
+                },
+                NativeEvent::Wheel {
+                    id,
+                    x: 5.0,
+                    y: 6.0,
+                    delta_y: 24.0,
+                },
+            ]
+        );
     }
 }

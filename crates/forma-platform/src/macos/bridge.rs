@@ -41,6 +41,8 @@ pub struct MacShellBridge {
     clipboard_authorized: std::sync::atomic::AtomicBool,
     /// 文件对话框是否已获授权（默认拒绝以守护最小权限）。
     file_dialog_authorized: std::sync::atomic::AtomicBool,
+    /// 最近一次在主线程采样到的 macOS 深色外观状态。
+    dark_mode: std::sync::atomic::AtomicBool,
     /// 内存剪贴板覆盖槽（仅测试使用，避免单测污染用户真实剪贴板）。
     #[cfg(test)]
     test_clipboard: Mutex<Option<String>>,
@@ -61,6 +63,7 @@ impl Default for MacShellBridge {
             ime_caret_rect: Mutex::default(),
             clipboard_authorized: std::sync::atomic::AtomicBool::new(true),
             file_dialog_authorized: std::sync::atomic::AtomicBool::new(false),
+            dark_mode: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_clipboard: Mutex::default(),
         }
@@ -175,12 +178,15 @@ impl MacShellBridge {
             .swap(0, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 轮询 NSWorkspace 无障碍偏好并 diff 入队(主线程调用);非主线程跳过,
+    /// 轮询 NSWorkspace 无障碍偏好与系统外观并 diff 入队(主线程调用);非主线程跳过,
     /// 快照留待下次泵循环(E-M12l §2.3)。
     fn drain_environment_signals_if_main(&self) {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
+        let dark = crate::macos::ffi::is_dark_mode(mtm);
+        self.dark_mode
+            .store(dark, std::sync::atomic::Ordering::Relaxed);
         let snap = crate::macos::ffi::read_accessibility_snapshot(mtm);
         let Ok(mut cache) = self.signal_cache.lock() else {
             return;
@@ -206,6 +212,17 @@ impl MacShellBridge {
             }
         }
         true
+    }
+
+    /// 查询当前 macOS 应用有效外观是否为深色模式（主线程实时读取并刷新缓存，非主线程读缓存）。
+    pub fn is_dark_mode(&self) -> bool {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let dark = crate::macos::ffi::is_dark_mode(mtm);
+            self.dark_mode
+                .store(dark, std::sync::atomic::Ordering::Relaxed);
+            return dark;
+        }
+        self.dark_mode.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 取走一次文件选择结果(按 request_id,取后即删)。
