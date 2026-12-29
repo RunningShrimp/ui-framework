@@ -224,3 +224,21 @@
 | Final Dual Gate（`gate.sh` + Podman Linux） | pending | **pending next step** | 将于 Wave 26 docs 提交后立即执行 |
 
 - **Post-Wave 26 诚实遗留边界**：物理移动/桌面/RPi 硅片签收（`pending-physical-board`）、商业 AGC 正式签名（`pending-commercial-agc`）、在 `DEPENDENCY-REGISTRY.md` 登记 `napi-ohos`/`napi-derive-ohos` 以接入完整 JS→Rust HarmonyOS 渲染、Win32 UIA 实时树、Wayland GPU `SceneDirect` + `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`、`check-android-run.sh` 自动化 `e2e_back` 注入与 `preview.case_id` 打印修复、可选 `forma-shell-web-demo` 内嵌字体资源，以及可选 `libforma_ohos_host.so` `-static-libstdc++`。
+
+## 8. Wave 27 跨平台实测增量矩阵（`796905d`）
+
+> **证据边界与独立审查**：提交链路 `f10caa4`（Wave 27A：`windows-sys` COM 特性 + 计划，`Cargo.lock` 未改动）→ `9b2df5a`（Wave 27B，`24 files, +3523/-333`）→ `796905d`（Wave 27C-Fix，`3 files, +61/-10`，关闭审查 `1548e4ea` 全部 `2 Important + 1 Nit`）；最终独立复审 **`APPROVE`**（`0 Critical / 0 Important`）。虚拟机 / 模拟器 / ARM64 Prism 转译结果**不替代**物理硅片与商业 AGC 签收（`pending-physical-board` / `pending-commercial-agc`）。
+
+| 目标 / 命令 | Commit | 结果 | 关键证据 |
+| --- | --- | --- | --- |
+| HarmonyOS `Mate 90 Pro`（API `26` 模拟器） | `796905d` | exit **`0`**（`41s`） | 签名 `.hap` `10,626,858 B`（含 `forma-platform` 默认特性嵌入 `libforma_ohos_napi.so` `10,044,256 B` [`~10.0 MB` / `9.58 MiB`] 的 Latin+CJK 字体；`-static-libstdc++` 无 `libc++_shared.so`，`libforma_ohos_host.so` 省 `845 KiB`）；**`FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend w=1280 h=2598 stride=5120 dark=0 ax=3`** |
+| HarmonyOS `MateBook Pro`（API `26` `2in1` 模拟器） | `796905d` | exit **`0`**（`56s`，重试 1 次） | 第 1 次遭遇瞬态模拟器/`hdc` 掉线，重试通过；签名 `.hap` `10,626,893 B`；**`FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend w=2090 h=1324 stride=8360 dark=0 ax=3`**；`forma-ohos-napi` 宿主机单测 **`6/0`** |
+| Windows `x86_64-pc-windows-gnu` 交叉编译 | `796905d` | exit **`0`**（0 warnings） | `forma-render --features gpu`、`forma-platform --features gpu` 均 exit `0` / 0 warnings；`forma-workbench` `x86_64-pc-windows-gnu` exit `0` |
+| `Windows 11` `10.0.26300` **ARM64 Prism 转译 `x86_64`** | `796905d` | **`140/0`**（`0.72s`） | **`win32::*` `36/0`**（`0.09s`），全部 6 个目标 COM `IRawElementProviderSimple`/AccessKit/`Win32ShellBridge` 测试 `ok`（macOS `win32` **`20/0`**）；注：Prism 为 ARM64 转译 `x86_64`，不等同于物理 x64/DX12 真机签收 |
+| macOS `forma-workbench` `SceneDirect` + HiDPI | `796905d` | **`6/0`** / **`20/0`** / PNG exit `0` | `forma-workbench --features gpu` **`6/0`**、`spec04_workbench` **`20/0`**；live `FORMA_GPU=1` exit `0`，`1120×700` PNG（`82,502 B`）；Metal `CAMetalLayer` 已挂载，因后台/无头窗口返回 `acquire failed: Occluded` 优雅回退至 `CpuPixels`（不宣称非遮挡 swapchain 直呈成功） |
+| Android 15 `pixel7_api35`（`scripts/check-android-run.sh`） | `796905d` | exit **`0`**（`74s`） | **`e2e_back count=1`**、`extracted ax-tree.json: 27 shell nodes, case=ergonomic-form-card`、**`forma-e2e.apk` `4,010,512 B`（低于 `< 7 MB` 预算 `3,329,520 B`）**、4× `0x4000` 16 KiB `PT_LOAD`、`[android-e2e] PASS: e2e_input=9` |
+| Web `scripts/check-web-e2e.sh` & `packages/forma-ts` | `796905d` | exit **`0`**（`30s`） & **`6/0`** | `raw_gz9 = 1,313,699 B`（余量 `259,165 B`）、`opt_gz9 = 1,364,810 B`（余量 `208,054 B`）、`E2E PASS`、裸 `/` 0 errors/404s、`formaLoadFont` 加固、`#case=selection-controls` `rebuilds_700ms=0` |
+| iOS & 跨平台脚本基础设施 | `796905d` | 0 warnings / **`8/8`** | `surface_core.rs` 全 5 目标零警告（含 `aarch64-apple-ios-sim --features gpu` 0 warnings）；Swift `Int.min`/半代理对修复（`swift test` **`8/8`**）；`scripts/cross-check.sh` 统一 Podman `-v forma-cc-target:/target -e CARGO_TARGET_DIR=/target`；`scripts/check-ios-rquickjs.sh` POSIX `shlex` 单引号转义 |
+| Final Dual Gate（`gate.sh` + Podman） | pending | **pending next step** | 将于 Wave 27 docs 提交后立即执行 |
+
+- **Post-Wave 27 诚实遗留边界**：物理移动/桌面/RPi 硅片签收（`pending-physical-board`）、商业 AGC 正式签名（`pending-commercial-agc`）、`napi-ohos`/`napi-derive-ohos` 登记以打通 JS→Rust 直接 NAPI 绑定（及可选默认特性解耦将 `forma-ohos-napi` `.hap` 由 ~10 MB 缩至 `<2 MB`）、`gpu_window.rs` 将 `Occluded` 视为瞬态而非永久回退 CPU、Wayland GPU `SceneDirect`，以及非遮挡原生桌面 GPU 交互验收。
