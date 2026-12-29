@@ -18,7 +18,7 @@ pub const OVERLAY_LAYERS: [(&str, &str); 5] = [
 /// Build the visual overlay controls and frame preview card.
 #[must_use]
 pub fn build_overlay_pane(state: &InspectAppState) -> View {
-    let mut toggles_row = Element::row(4.0).flex_wrap(true).align(Align::Center);
+    let mut toggles_row = Element::row(10.0).flex_wrap(true).align(Align::Center);
     for (key, label) in OVERLAY_LAYERS {
         let active = match key {
             "hit_rects" => state.overlays.hit_rects,
@@ -65,7 +65,7 @@ pub fn build_overlay_pane(state: &InspectAppState) -> View {
                         state.viewport_height as u32,
                         active_layer_summary(state.overlays),
                     ))
-                    .color_role(ColorRole::TextMuted),
+                    .color_role(ColorRole::Text),
                 ),
         );
     preview.into()

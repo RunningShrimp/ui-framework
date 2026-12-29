@@ -9,7 +9,9 @@ use forma_rust_dsl::{
 };
 
 use crate::domain::SessionPhase;
-use crate::ui::hitl_pane::{arm_hitl_shields, build_audit_pane, build_inspector_and_hitl_pane};
+use crate::ui::hitl_pane::{
+    apply_default_safe_focus, arm_hitl_shields, build_audit_pane, build_inspector_and_hitl_pane,
+};
 use crate::ui::log_pane::{build_a2ui_pane, build_calls_pane, build_logs_pane};
 use crate::ui::overlay_pane::build_overlay_pane;
 use crate::ui::palette::build_palette;
@@ -224,6 +226,14 @@ pub fn mount_inspect_app(
     let view = build_inspect_view(state);
     let mounted = mount(engine, None, &view)?;
     sync_mounted(engine, &mounted)?;
-    arm_hitl_shields(engine, &mounted, state);
+    let hitl_mounted = match state.responsive_mode() {
+        ResponsiveMode::Expanded => true,
+        ResponsiveMode::Medium => state.inspector_drawer_open,
+        ResponsiveMode::Compact => state.compact_pane == 2,
+    };
+    if hitl_mounted {
+        arm_hitl_shields(engine, &mounted, state)?;
+        let _ = apply_default_safe_focus(engine, &mounted, state);
+    }
     Ok(mounted)
 }

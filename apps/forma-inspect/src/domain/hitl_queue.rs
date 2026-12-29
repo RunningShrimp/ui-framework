@@ -1,9 +1,15 @@
 //! HITL pending approval queue with single-use anti-replay enforcement (`FI-FD5`, `EI-07`).
 
+use std::collections::BTreeSet;
+
 use forma_kernel::FormaError;
 
 /// Maximum pending HITL approval requests (matches `forma_runtime::MAX_PENDING_APPROVALS`).
 pub const MAX_PENDING_HITL: usize = 64;
+/// Maximum retained HITL items (pending + resolved history) to bound memory.
+pub const MAX_HITL_HISTORY: usize = 256;
+/// Maximum remembered consumed request IDs for replay rejection.
+pub const MAX_CONSUMED_IDS: usize = 1024;
 
 /// Resolution state for a queued HITL approval item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,27 +63,37 @@ pub struct TxCheckpointRow {
     pub state: String,
 }
 
-/// In-memory HITL queue enforcing single-use anti-replay and human confirmation.
+/// In-memory HITL queue enforcing single-use anti-replay, TOCTOU digest binding, and bounds.
 #[derive(Clone, Debug, Default)]
 pub struct HitlQueue {
     items: Vec<PendingHitlItem>,
+    consumed_ids: BTreeSet<String>,
 }
 
 impl HitlQueue {
     /// Create an empty HITL queue.
     #[must_use]
     pub const fn new() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            consumed_ids: BTreeSet::new(),
+        }
     }
 
-    /// Enqueue a new pending request, rejecting duplicates and queue saturation.
+    /// Enqueue a new pending request, rejecting duplicates, replayed IDs, and saturation.
     ///
     /// # Errors
-    /// Returns [`FormaError::InvalidOperation`] if `request_id` already exists or queue is full.
+    /// Returns [`FormaError::InvalidOperation`] if `request_id` already exists/was consumed or
+    /// queue/replay-guard bounds are reached.
     pub fn enqueue(&mut self, item: PendingHitlItem) -> Result<(), FormaError> {
-        if self.items.iter().any(|i| i.request_id == item.request_id) {
+        if self.consumed_ids.contains(&item.request_id)
+            || self.items.iter().any(|i| i.request_id == item.request_id)
+        {
             return Err(FormaError::InvalidOperation {
-                reason: format!("duplicate HITL request `{}`", item.request_id),
+                reason: format!(
+                    "duplicate or already-consumed HITL request `{}`",
+                    item.request_id
+                ),
             });
         }
         if self.pending_count() >= MAX_PENDING_HITL {
@@ -85,18 +101,31 @@ impl HitlQueue {
                 reason: format!("HITL queue saturated ({MAX_PENDING_HITL} pending)"),
             });
         }
+        if self.consumed_ids.len() >= MAX_CONSUMED_IDS {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("HITL replay ledger saturated ({MAX_CONSUMED_IDS} consumed IDs)"),
+            });
+        }
+        while self.items.len() >= MAX_HITL_HISTORY {
+            let Some(pos) = self.items.iter().position(|i| i.consumed) else {
+                break;
+            };
+            self.items.remove(pos);
+        }
         self.items.push(item);
         Ok(())
     }
 
-    /// Approve a pending request once; rejects synthetic/non-human calls and replays.
+    /// Approve a pending request once; enforces human confirmation and TOCTOU action/digest match.
     ///
     /// # Errors
     /// Returns [`FormaError::HitlApprovalRequired`] if `human_confirmed` is `false`, or
-    /// [`FormaError::InvalidOperation`] if the request is missing or already consumed.
+    /// [`FormaError::InvalidOperation`] on missing ID, replay, or action/digest mismatch.
     pub fn approve(
         &mut self,
         request_id: &str,
+        expected_action: &str,
+        expected_params_digest: &str,
         human_confirmed: bool,
     ) -> Result<PendingHitlItem, FormaError> {
         let Some(item) = self.items.iter_mut().find(|i| i.request_id == request_id) else {
@@ -109,15 +138,21 @@ impl HitlQueue {
                 tool: item.action.clone(),
             });
         }
-        if item.consumed {
+        if item.consumed || self.consumed_ids.contains(request_id) {
             return Err(FormaError::InvalidOperation {
                 reason: format!(
                     "HITL request `{request_id}` already consumed (single-use replay rejected)"
                 ),
             });
         }
+        if item.action != expected_action || item.params_digest != expected_params_digest {
+            return Err(FormaError::InvalidOperation {
+                reason: format!("HITL proposal mismatch for `{request_id}` (TOCTOU swap rejected)"),
+            });
+        }
         item.consumed = true;
         item.resolution = HitlResolution::Approved;
+        self.consumed_ids.insert(item.request_id.clone());
         Ok(item.clone())
     }
 
@@ -131,13 +166,14 @@ impl HitlQueue {
                 reason: format!("unknown HITL request `{request_id}`"),
             });
         };
-        if item.consumed {
+        if item.consumed || self.consumed_ids.contains(request_id) {
             return Err(FormaError::InvalidOperation {
                 reason: format!("HITL request `{request_id}` already consumed"),
             });
         }
         item.consumed = true;
         item.resolution = HitlResolution::Rejected;
+        self.consumed_ids.insert(item.request_id.clone());
         Ok(item.clone())
     }
 
@@ -177,19 +213,33 @@ mod tests {
     }
 
     #[test]
-    fn hitl_queue_blocks_non_human_and_rejects_single_use_replay() {
+    fn hitl_queue_blocks_non_human_toctou_and_single_use_replay() {
         let mut q = HitlQueue::new();
         assert!(q.enqueue(sample_item("req-1")).is_ok());
         assert!(matches!(
-            q.approve("req-1", false),
+            q.approve("req-1", "drop_cache", "fnv1a:9f12c4", false),
             Err(FormaError::HitlApprovalRequired { .. })
         ));
-        let approved = q.approve("req-1", true);
+        // Proposal swap (action or digest mismatch) must be rejected without consuming.
+        assert!(
+            q.approve("req-1", "other_action", "fnv1a:9f12c4", true)
+                .is_err()
+        );
+        assert!(
+            q.approve("req-1", "drop_cache", "fnv1a:000000", true)
+                .is_err()
+        );
+        assert_eq!(q.pending_count(), 1);
+        let approved = q.approve("req-1", "drop_cache", "fnv1a:9f12c4", true);
         assert!(approved.is_ok());
         assert_eq!(q.pending_count(), 0);
-        // Second redemption must fail (single-use anti-replay).
-        assert!(q.approve("req-1", true).is_err());
+        // Second redemption and re-enqueue of consumed ID must fail.
+        assert!(
+            q.approve("req-1", "drop_cache", "fnv1a:9f12c4", true)
+                .is_err()
+        );
         assert!(q.reject("req-1").is_err());
+        assert!(q.enqueue(sample_item("req-1")).is_err());
     }
 
     #[test]
@@ -197,6 +247,24 @@ mod tests {
         let mut q = HitlQueue::new();
         assert!(q.enqueue(sample_item("req-2")).is_ok());
         assert!(q.reject("req-2").is_ok());
-        assert!(q.approve("req-2", true).is_err());
+        assert!(
+            q.approve("req-2", "drop_cache", "fnv1a:9f12c4", true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn hitl_queue_bounds_history_while_preserving_replay_watermark() {
+        let mut q = HitlQueue::new();
+        for i in 0..(MAX_HITL_HISTORY + 10) {
+            let id = format!("hist-{i}");
+            let mut item = sample_item(&id);
+            item.numeric_id = i as u64;
+            assert!(q.enqueue(item).is_ok());
+            assert!(q.reject(&id).is_ok());
+        }
+        assert!(q.items().len() <= MAX_HITL_HISTORY);
+        // Even evicted oldest ID remains blocked from replay re-enqueue.
+        assert!(q.enqueue(sample_item("hist-0")).is_err());
     }
 }

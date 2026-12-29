@@ -22,6 +22,8 @@ pub enum TargetEndpoint {
     UnixSocket {
         /// Filesystem path to the socket.
         path: String,
+        /// Optional environment variable name holding the Bearer token.
+        token_env: Option<String>,
     },
     /// Loopback HTTP MCP endpoint with Bearer token sourced from an env var.
     LoopbackHttp {
@@ -46,7 +48,7 @@ impl TargetEndpoint {
     #[must_use]
     pub fn display_label(&self) -> String {
         match self {
-            Self::UnixSocket { path } => format!("unix://{path}"),
+            Self::UnixSocket { path, .. } => format!("unix://{path}"),
             Self::LoopbackHttp { addr, .. } => format!("http://{addr}"),
             Self::StdioCommand { program, .. } => format!("stdio://{program}"),
             Self::SelfLoopback => String::from("self://live-ax"),
@@ -58,8 +60,10 @@ impl TargetEndpoint {
     pub fn is_local_safe(&self) -> bool {
         match self {
             Self::LoopbackHttp { addr, .. } => validate_loopback_addr(addr).is_ok(),
-            Self::UnixSocket { path } => {
-                !path.trim().is_empty() && !path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+            Self::UnixSocket { path, .. } => {
+                !path.trim().is_empty()
+                    && path.starts_with('/')
+                    && !path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
             }
             Self::StdioCommand { program, args } => {
                 !program.trim().is_empty()

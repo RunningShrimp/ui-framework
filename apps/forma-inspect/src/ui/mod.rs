@@ -16,7 +16,7 @@ pub use ai_chat_stream_recipe::{HitlApprovalCard, ToolCallCard, ToolStatus};
 pub use shell::{build_inspect_view, mount_inspect_app};
 
 use forma_design::ToastQueueState;
-use forma_kernel::{FormaError, NodeStateKey};
+use forma_kernel::FormaError;
 use forma_runtime::{ApprovalRequestId, HitlLedger};
 use forma_syntax::{HighlightLang, IncrementalHighlighter};
 
@@ -26,10 +26,6 @@ use crate::domain::{
     ProtocolLogRecord, SessionState, ToolCallFilter, ToolCallRow, TreeNodeRecord, TxCheckpointRow,
     UI_STATE_BOUNDARY,
 };
-
-/// Persistent `NodeStateStore` key for the incremental JSONL syntax highlighter.
-pub static CODE_HIGHLIGHTER_KEY: NodeStateKey<IncrementalHighlighter> =
-    NodeStateKey::new("forma.inspect.code_highlighter");
 
 /// Center `DockTabs` active view (`FI-FD2..6`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

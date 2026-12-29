@@ -1,5 +1,6 @@
 //! SHA-256 `AuditJournal` hash-chain verification summary (`FI-FD5`).
 
+#[cfg(feature = "mcp")]
 use serde_json::{Value, json};
 
 /// Genesis `prev_hash` placeholder matching `forma_ax::journal::GENESIS_HASH`.
@@ -41,10 +42,29 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Verify an in-memory JSONL audit journal matching `forma_ax::journal::JournalLine`.
 ///
-/// Checks JSON syntax, required fields, SHA-256 content digest (when `mcp` feature is active),
-/// `prev_hash` continuity across lines, and monotonic `seq` increments.
+/// Checks JSON syntax, required fields, SHA-256 content digest, `prev_hash` continuity across
+/// lines, and monotonic `seq` increments. Without the `mcp` feature (which supplies
+/// `forma_ax::sha256_hex`), this function fails closed and returns `intact: false`.
 #[must_use]
 pub fn verify_journal_jsonl(jsonl: &str) -> JournalVerifySummary {
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = jsonl;
+        JournalVerifySummary {
+            checked_records: 0,
+            intact: false,
+            broken_at_line: Some(1),
+            reason: Some(String::from("sha256 verification requires mcp feature")),
+            head_hash_hex: GENESIS_HASH.to_owned(),
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    verify_journal_jsonl_with_sha256(jsonl)
+}
+
+#[cfg(feature = "mcp")]
+fn verify_journal_jsonl_with_sha256(jsonl: &str) -> JournalVerifySummary {
     let mut checked: u64 = 0;
     let mut prev_hash: Option<String> = None;
     let mut expect_seq: Option<u64> = None;
@@ -83,21 +103,16 @@ pub fn verify_journal_jsonl(jsonl: &str) -> JournalVerifySummary {
                 head_hash_hex: head_hash,
             };
         };
-        #[cfg(feature = "mcp")]
-        {
-            let actual = sha256_hex(canonical.as_bytes());
-            if actual != claimed {
-                return JournalVerifySummary {
-                    checked_records: checked,
-                    intact: false,
-                    broken_at_line: Some(line_no),
-                    reason: Some(String::from("sha256 hash mismatch")),
-                    head_hash_hex: head_hash,
-                };
-            }
+        let actual = sha256_hex(canonical.as_bytes());
+        if actual != claimed {
+            return JournalVerifySummary {
+                checked_records: checked,
+                intact: false,
+                broken_at_line: Some(line_no),
+                reason: Some(String::from("sha256 hash mismatch")),
+                head_hash_hex: head_hash,
+            };
         }
-        #[cfg(not(feature = "mcp"))]
-        let _ = canonical;
 
         if let Some(expected_prev) = &prev_hash
             && line_prev != *expected_prev
@@ -136,6 +151,7 @@ pub fn verify_journal_jsonl(jsonl: &str) -> JournalVerifySummary {
     }
 }
 
+#[cfg(feature = "mcp")]
 fn extract_canonical(value: &Value) -> Option<(String, u64, String)> {
     let record = value.get("record")?;
     let actor = value.get("actor")?.as_str()?;
@@ -221,5 +237,21 @@ mod tests {
         assert!(!report.intact);
         assert_eq!(report.broken_at_line, Some(2));
         assert_eq!(report.reason.as_deref(), Some("prev_hash chain break"));
+    }
+}
+
+#[cfg(all(test, not(feature = "mcp")))]
+mod tests_no_mcp {
+    use super::*;
+
+    #[test]
+    fn verify_journal_fails_closed_without_mcp_feature() {
+        let report = verify_journal_jsonl("");
+        assert!(!report.intact);
+        assert_eq!(report.broken_at_line, Some(1));
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("sha256 verification requires mcp feature")
+        );
     }
 }

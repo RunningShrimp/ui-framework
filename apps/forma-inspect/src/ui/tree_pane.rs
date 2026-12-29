@@ -35,7 +35,7 @@ pub fn build_tree_pane(state: &InspectAppState) -> View {
 
     Element::new(Role::Generic, "Semantic Tree Panel")
         .direction(Direction::Column)
-        .with_gap(6.0)
+        .with_gap(8.0)
         .padding(8.0)
         .fill_role(ColorRole::Surface)
         .border_role(1.0, ColorRole::Border)

@@ -45,6 +45,7 @@ pub fn parse_endpoint_uri(
     if let Some(path) = trimmed.strip_prefix("unix://") {
         let ep = TargetEndpoint::UnixSocket {
             path: path.to_owned(),
+            token_env: token_env.or_else(|| Some(DEFAULT_TOKEN_ENV.to_owned())),
         };
         validate_endpoint(&ep)?;
         return Ok(ep);
@@ -90,10 +91,22 @@ pub fn validate_endpoint(endpoint: &TargetEndpoint) -> Result<(), FormaError> {
             }
             Ok(())
         }
-        TargetEndpoint::UnixSocket { path } => {
-            if path.trim().is_empty() || path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        TargetEndpoint::UnixSocket { path, token_env } => {
+            if path.trim().is_empty()
+                || !path.starts_with('/')
+                || path.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+            {
                 return Err(FormaError::InvalidOperation {
-                    reason: String::from("unix socket path is empty or contains invalid bytes"),
+                    reason: String::from(
+                        "unix socket path must be an absolute path without control bytes",
+                    ),
+                });
+            }
+            if let Some(var) = token_env
+                && (var.trim().is_empty() || var.bytes().any(|b| b.is_ascii_control() || b == b' '))
+            {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from("token_env must be a valid environment variable name"),
                 });
             }
             let p = Path::new(path);
@@ -199,9 +212,12 @@ pub fn build_http_mcp_request(
         "POST /mcp HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(tok) = token
-        && !tok.bytes().any(|b| b == b'\r' || b == b'\n')
-    {
+    if let Some(tok) = token {
+        if tok.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("Bearer token contains CR/LF characters"),
+            });
+        }
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
     }
     req.push_str("\r\n");
@@ -221,7 +237,7 @@ pub fn parse_jsonrpc_response(raw: &str) -> Result<String, FormaError> {
     }
     let body = if let Some((headers, rest)) = raw.split_once("\r\n\r\n") {
         let status_line = headers.lines().next().unwrap_or_default();
-        if !status_line.contains(" 200 ") && !status_line.ends_with(" 200") {
+        if status_line.split_whitespace().nth(1) != Some("200") {
             return Err(FormaError::InvalidOperation {
                 reason: format!("HTTP MCP call failed: {status_line}"),
             });
@@ -332,10 +348,10 @@ impl LoopbackMcpClient {
                 parse_jsonrpc_response(text)
             }
             #[cfg(unix)]
-            TargetEndpoint::UnixSocket { path } => {
+            TargetEndpoint::UnixSocket { path, token_env } => {
                 let p = Path::new(&path);
                 validate_unix_mode_0600(p)?;
-                let token = read_bearer_token(Some(DEFAULT_TOKEN_ENV));
+                let token = read_bearer_token(token_env.as_deref().or(Some(DEFAULT_TOKEN_ENV)));
                 let raw_req = build_http_mcp_request("127.0.0.1", token.as_deref(), &payload)?;
                 let mut stream = std::os::unix::net::UnixStream::connect(p).map_err(|err| {
                     FormaError::InvalidOperation {
@@ -419,48 +435,12 @@ impl InspectClient for LoopbackMcpClient {
 
     fn audit_ergonomics(&mut self) -> Result<Vec<ErgonomicIssue>, FormaError> {
         let raw = self.call_tool("forma/audit_ergonomics", "{}")?;
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let list = parsed
-            .get("violations")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(list
-            .into_iter()
-            .map(|item| {
-                let node_index = item
-                    .get("node")
-                    .and_then(|n| n.get("index"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
-                ErgonomicIssue {
-                    invariant: item
-                        .get("invariant")
-                        .and_then(Value::as_str)
-                        .unwrap_or("EI-?")
-                        .to_owned(),
-                    node_eid: format!("@n{node_index}"),
-                    node_index,
-                    message: item
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    severity: String::from("warn"),
-                }
-            })
-            .collect())
+        parse_audit_ergonomics_reply(&raw)
     }
 
     fn query_telemetry(&mut self) -> Result<(f32, f32), FormaError> {
         let raw = self.call_tool("forma/query_telemetry", "{}")?;
-        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let frame_ms = parsed
-            .get("frame_ms")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32;
-        let rss_mb = parsed.get("rss_mb").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-        Ok((frame_ms, rss_mb))
+        parse_telemetry_reply(&raw)
     }
 
     fn call_tool(&mut self, tool: &str, args_json: &str) -> Result<String, FormaError> {
@@ -484,6 +464,96 @@ impl InspectClient for LoopbackMcpClient {
     }
 }
 
+/// Unwrap JSON embedded inside an MCP `tools/call` `content[0].text` block.
+///
+/// Matches `crates/forma-cli/src/attach.rs::unwrap_tool_json`, failing closed when missing or
+/// non-JSON (upstream `forma-ax/src/transport.rs:761` emits `"ok"` when `untrusted_text` is absent).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `raw` is not valid JSON or lacks a JSON payload.
+pub fn unwrap_tool_json(raw: &str) -> Result<Value, FormaError> {
+    let result: Value =
+        serde_json::from_str(raw.trim()).map_err(|err| FormaError::InvalidOperation {
+            reason: format!("invalid MCP tool reply JSON: {err}"),
+        })?;
+    if let Some(text) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+    {
+        return serde_json::from_str::<Value>(text).map_err(|err| FormaError::InvalidOperation {
+            reason: format!("MCP tool content[0].text is not valid JSON (`{text}`): {err}"),
+        });
+    }
+    Ok(result)
+}
+
+/// Parse a `forma/audit_ergonomics` reply strictly (never fails open to zero violations).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `violations` array or item fields are missing.
+pub fn parse_audit_ergonomics_reply(raw: &str) -> Result<Vec<ErgonomicIssue>, FormaError> {
+    let parsed = unwrap_tool_json(raw)?;
+    let list = parsed
+        .get("violations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("audit_ergonomics reply missing `violations` array"),
+        })?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let invariant = item
+            .get("invariant")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("audit_ergonomics violation missing `invariant`"),
+            })?;
+        let node_index = item
+            .get("node")
+            .and_then(|n| n.get("index"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("audit_ergonomics violation missing `node.index`"),
+            })? as u32;
+        let message = item.get("message").and_then(Value::as_str).ok_or_else(|| {
+            FormaError::InvalidOperation {
+                reason: String::from("audit_ergonomics violation missing `message`"),
+            }
+        })?;
+        out.push(ErgonomicIssue {
+            invariant: invariant.to_owned(),
+            node_eid: format!("@n{node_index}"),
+            node_index,
+            message: message.to_owned(),
+            severity: String::from("warn"),
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `forma/query_telemetry` reply strictly (never fails open to `(0.0, 0.0)`).
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if `frame_ms` or `rss_mb` is missing or non-numeric.
+pub fn parse_telemetry_reply(raw: &str) -> Result<(f32, f32), FormaError> {
+    let parsed = unwrap_tool_json(raw)?;
+    let frame_ms = parsed
+        .get("frame_ms")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing numeric `frame_ms`"),
+        })? as f32;
+    let rss_mb = parsed
+        .get("rss_mb")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing numeric `rss_mb`"),
+        })? as f32;
+    Ok((frame_ms, rss_mb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,8 +564,40 @@ mod tests {
         assert!(parse_endpoint_uri("tcp://10.0.0.5:9000", None).is_err());
         assert!(parse_endpoint_uri("0.0.0.0:9000", None).is_err());
         assert!(parse_endpoint_uri("ftp://127.0.0.1:21", None).is_err());
+        assert!(parse_endpoint_uri("unix://relative/socket.sock", None).is_err());
         assert!(parse_endpoint_uri("http://127.0.0.1:9000", None).is_ok());
         assert!(parse_endpoint_uri("self", None).is_ok());
+    }
+
+    #[test]
+    fn fail_closed_tool_parsers_reject_ok_text_and_missing_fields() {
+        let ok_stub = r#"{"content":[{"type":"text","text":"ok"}]}"#;
+        assert!(parse_audit_ergonomics_reply(ok_stub).is_err());
+        assert!(parse_telemetry_reply(ok_stub).is_err());
+        assert!(parse_audit_ergonomics_reply("{}").is_err());
+        assert!(parse_telemetry_reply(r#"{"frame_ms":1.5}"#).is_err());
+
+        let wrapped_audit = r#"{"content":[{"type":"text","text":"{\"violations\":[{\"invariant\":\"EI-01\",\"node\":{\"index\":7},\"message\":\"too small\"}]}"}]}"#;
+        let Ok(issues) = parse_audit_ergonomics_reply(wrapped_audit) else {
+            panic!("expected wrapped audit reply to parse");
+        };
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].invariant, "EI-01");
+        assert_eq!(issues[0].node_index, 7);
+
+        let wrapped_tel =
+            r#"{"content":[{"type":"text","text":"{\"frame_ms\":2.4,\"rss_mb\":19.5}"}]}"#;
+        assert_eq!(parse_telemetry_reply(wrapped_tel).ok(), Some((2.4, 19.5)));
+    }
+
+    #[test]
+    fn http_builder_rejects_crlf_token_and_status_parser_requires_exact_200() {
+        assert!(build_http_mcp_request("127.0.0.1:8080", Some("bad\r\ntok"), "{}").is_err());
+        assert!(
+            parse_jsonrpc_response("HTTP/1.1 404 Not Found\r\n\r\n{\"note\":\"200\"}").is_err()
+        );
+        assert!(parse_jsonrpc_response("HTTP/1.1 2000 Weird\r\n\r\n{}").is_err());
+        assert!(parse_jsonrpc_response("HTTP/1.1 200 OK\r\n\r\n{\"result\":{}}").is_ok());
     }
 
     #[cfg(unix)]
@@ -503,11 +605,23 @@ mod tests {
     fn transport_rejects_regular_file_or_symlink_as_unix_socket() {
         let tmp =
             std::env::temp_dir().join(format!("forma-inspect-sock-test-{}", std::process::id()));
+        let link =
+            std::env::temp_dir().join(format!("forma-inspect-sock-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::write(&tmp, b"not a socket");
-        let res = validate_endpoint(&TargetEndpoint::UnixSocket {
+        let _ = std::os::unix::fs::symlink(&tmp, &link);
+
+        let file_res = validate_endpoint(&TargetEndpoint::UnixSocket {
             path: tmp.to_string_lossy().into_owned(),
+            token_env: None,
         });
+        let link_res = validate_endpoint(&TargetEndpoint::UnixSocket {
+            path: link.to_string_lossy().into_owned(),
+            token_env: None,
+        });
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&tmp);
-        assert!(res.is_err());
+        assert!(file_res.is_err());
+        assert!(link_res.is_err());
     }
 }

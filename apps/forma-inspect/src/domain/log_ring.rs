@@ -8,8 +8,15 @@ use crate::domain::session::MAX_PROTOCOL_LINE_BYTES;
 
 /// Hard upper bound on retained log entries (prevents unbounded RSS growth).
 pub const MAX_LOG_RING_CAPACITY: usize = 10_000;
-/// Maximum UTF-8 byte length stored per log message (`FI-NFD1` §3.4: 512 B clamp).
+/// Maximum combined UTF-8 byte length stored per log entry (`FI-NFD1` §3.4: 512 B total).
 pub const MAX_LOG_ENTRY_BYTES: usize = 512;
+/// Maximum UTF-8 byte length stored for `timestamp`.
+pub const MAX_LOG_TIMESTAMP_BYTES: usize = 64;
+/// Maximum UTF-8 byte length stored for `source`.
+pub const MAX_LOG_SOURCE_BYTES: usize = 128;
+/// Maximum UTF-8 byte length stored for `message` (`512 - 64 - 128 = 320 B`).
+pub const MAX_LOG_MESSAGE_BYTES: usize =
+    MAX_LOG_ENTRY_BYTES - MAX_LOG_TIMESTAMP_BYTES - MAX_LOG_SOURCE_BYTES;
 
 /// Pure-domain protocol log severity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -160,11 +167,17 @@ impl BoundedLogRing {
         }
     }
 
-    /// Push a log record, clamping its message to 512 B and evicting oldest entries at capacity.
+    /// Push a log record, clamping `timestamp`/`source`/`message` within 512 B total
+    /// on UTF-8 char boundaries and evicting oldest entries at capacity.
     pub fn push(&mut self, mut record: ProtocolLogRecord) {
-        let (clamped, was_truncated) = clamp_utf8_bytes(&record.message, MAX_LOG_ENTRY_BYTES);
-        record.message = clamped;
-        record.truncated |= was_truncated;
+        let (ts, ts_cut) = clamp_utf8_bytes(&record.timestamp, MAX_LOG_TIMESTAMP_BYTES);
+        let (src, src_cut) = clamp_utf8_bytes(&record.source, MAX_LOG_SOURCE_BYTES);
+        let remaining = MAX_LOG_ENTRY_BYTES.saturating_sub(ts.len() + src.len());
+        let (msg, msg_cut) = clamp_utf8_bytes(&record.message, remaining);
+        record.timestamp = ts;
+        record.source = src;
+        record.message = msg;
+        record.truncated |= ts_cut || src_cut || msg_cut;
         if self.entries.len() == self.capacity {
             let _ = self.entries.pop_front();
             self.dropped_total = self.dropped_total.saturating_add(1);
@@ -302,7 +315,32 @@ mod tests {
         let tail = ring.tail(1);
         assert_eq!(tail[0].seq, 10_249);
         assert!(tail[0].truncated);
-        assert!(tail[0].message.len() <= MAX_LOG_ENTRY_BYTES);
+        assert!(
+            tail[0].timestamp.len() + tail[0].source.len() + tail[0].message.len()
+                <= MAX_LOG_ENTRY_BYTES
+        );
+    }
+
+    #[test]
+    fn oversized_timestamp_and_source_are_clamped_on_utf8_boundaries() {
+        let mut ring = BoundedLogRing::default();
+        ring.push(ProtocolLogRecord {
+            seq: 1,
+            timestamp: "🕒".repeat(40), // 160 UTF-8 bytes
+            source: "中".repeat(80),    // 240 UTF-8 bytes
+            message: "😀".repeat(200),  // 800 UTF-8 bytes
+            level: ProtocolLogLevel::Warn,
+            truncated: false,
+        });
+        let entry = &ring.tail(1)[0];
+        assert!(entry.truncated);
+        assert!(entry.timestamp.len() <= MAX_LOG_TIMESTAMP_BYTES);
+        assert!(entry.source.len() <= MAX_LOG_SOURCE_BYTES);
+        let total = entry.timestamp.len() + entry.source.len() + entry.message.len();
+        assert!(
+            total <= MAX_LOG_ENTRY_BYTES,
+            "total entry bytes {total} > 512"
+        );
     }
 
     #[test]

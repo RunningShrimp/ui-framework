@@ -199,8 +199,12 @@ fn bounded_log_ring_enforces_ten_thousand_cap_and_entry_clamp() {
     }
     assert_eq!(ring.len(), 10_000);
     assert_eq!(ring.dropped_total(), 500);
-    assert!(ring.tail(1)[0].truncated);
-    assert_eq!(ring.tail(1)[0].message.len(), 512);
+    let latest = &ring.tail(1)[0];
+    assert!(latest.truncated);
+    assert_eq!(
+        latest.timestamp.len() + latest.source.len() + latest.message.len(),
+        512
+    );
 }
 
 #[test]
@@ -232,6 +236,16 @@ fn hitl_ei07_blocks_agent_approval_and_default_enter_submit() {
         .iter()
         .find(|a| a.name == card.approve_action)
         .expect("approve button mounted");
+    let reject_ref = mounted
+        .actions
+        .iter()
+        .find(|a| a.name == safe_focus)
+        .expect("reject button mounted");
+    assert_eq!(
+        engine.focus(),
+        Some(reject_ref.node),
+        "EI-07: initial focus must land on Reject, never Approve"
+    );
     let _ = engine.tick(&graph, mounted.root).unwrap();
     let rect = engine.hit_rect(approve_ref.node).expect("approve hit rect");
     let center = Point {
@@ -293,8 +307,16 @@ fn hitl_single_use_token_rejects_replay() {
             consumed: false,
         })
         .unwrap();
-    assert!(queue.approve("req-99", true).is_ok());
-    assert!(queue.approve("req-99", true).is_err());
+    assert!(
+        queue
+            .approve("req-99", "clear_journal", "fnv1a:dead", true)
+            .is_ok()
+    );
+    assert!(
+        queue
+            .approve("req-99", "clear_journal", "fnv1a:dead", true)
+            .is_err()
+    );
     assert!(queue.reject("req-99").is_err());
 }
 
@@ -385,4 +407,58 @@ fn responsive_modes_a2ui_sandbox_and_sse_coalescer_work() {
     assert_eq!(sse.feed_chunk("data: a\n\n", 0).len(), 1);
     assert!(sse.feed_chunk("data: b\n\n", 5_000_000).is_empty());
     assert_eq!(sse.flush_due(34_000_000).unwrap().data, "b");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn ergonomics_audit_breakdown_by_invariant() {
+    use std::collections::BTreeMap;
+
+    let state = InspectAppState::demo().unwrap();
+    let mut engine = FrameEngine::new(Size {
+        width: 1280.0,
+        height: 800.0,
+    });
+    let graph = ReactiveGraph::new();
+    let mounted = mount_inspect_app(&mut engine, &state).unwrap();
+    let _ = engine.tick(&graph, mounted.root).unwrap();
+
+    let report = forma_ax::audit(&engine);
+    let mut by_inv: BTreeMap<&str, usize> = BTreeMap::new();
+    let app_owned_text_labels = [
+        "Frame 2.1 ms | 1280x800 | layers: hit_rects,apca",
+        "Selected: @e2",
+        "name: Self-Inspect | style: Accent",
+        "[EI-02] @e2 Ensure body text APCA |Lc| >= 75 across HighContrast preset",
+    ];
+    let app_owned_gap_controls = [
+        "Search Tree",
+        "Hit Rects",
+        "Voronoi",
+        "APCA",
+        "Focus Order",
+        "AX Tags",
+    ];
+    let mut app_owned_violations = Vec::new();
+    for v in &report.violations {
+        *by_inv.entry(v.invariant).or_insert(0) += 1;
+        let label = engine
+            .ax()
+            .entries()
+            .into_iter()
+            .find(|(n, _)| *n == v.node)
+            .map(|(_, e)| e.name.clone())
+            .unwrap_or_default();
+        if (v.invariant == "EI-02" && app_owned_text_labels.contains(&label.as_str()))
+            || (v.invariant == "EI-01" && app_owned_gap_controls.contains(&label.as_str()))
+        {
+            app_owned_violations.push(format!("{} {label}: {}", v.invariant, v.message));
+        }
+        eprintln!("EI {} node={label} msg={}", v.invariant, v.message);
+    }
+    eprintln!("EI TOTAL={} BY_INV={by_inv:?}", report.violations.len());
+    assert!(
+        app_owned_violations.is_empty(),
+        "expected 0 app-owned EI-01/EI-02 violations, found: {app_owned_violations:?}"
+    );
 }

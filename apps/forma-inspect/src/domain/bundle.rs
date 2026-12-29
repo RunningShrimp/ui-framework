@@ -72,6 +72,26 @@ fn clamp_chars(text: &str, max_chars: usize) -> (String, bool) {
     (out, true)
 }
 
+/// Return a Markdown code fence strictly longer than any backtick run in `content`.
+fn safe_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
+/// Neutralize inline backticks and newlines for single-line Markdown slots.
+fn escape_inline_md(text: &str) -> String {
+    text.replace('`', "\\`").replace(['\r', '\n'], " ")
+}
+
 /// Build a deterministic diagnostic bundle strictly below [`MAX_BUNDLE_TOKENS`] (`2,000`).
 #[must_use]
 pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput) -> DiagnosticBundle {
@@ -124,6 +144,43 @@ pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput) -> DiagnosticBundl
         }
     });
 
+    let fence = safe_fence(&diff_body);
+    let mut md = format!(
+        "# Forma-Inspect Diagnostic Bundle\nboundary: `{UI_STATE_BOUNDARY}`\ntarget: `{}`\naudit_chain: `{chain_status}` (checked={}, head=`{head_prefix}`)\n",
+        escape_inline_md(&input.target_label),
+        input.journal.checked_records
+    );
+    if let Some(line) = input.journal.broken_at_line {
+        md.push_str(&format!("broken_at_line: {line}\n"));
+    }
+    md.push_str("\n## Violations\n");
+    if input.violations.is_empty() {
+        md.push_str("- none\n");
+    } else {
+        for v in input.violations.iter().take(12) {
+            let (msg, _) = clamp_chars(&v.message, 120);
+            md.push_str(&format!(
+                "- [{}] {}: {}\n",
+                escape_inline_md(&v.invariant),
+                escape_inline_md(&v.node_eid),
+                escape_inline_md(&msg)
+            ));
+        }
+    }
+    md.push_str(&format!(
+        "\n## Compact Diff\n{fence}yaml\n{diff_body}\n{fence}\n\n## Log Tail\n"
+    ));
+    for line in &logs_out {
+        md.push_str("- ");
+        md.push_str(&escape_inline_md(line));
+        md.push('\n');
+    }
+    if md.chars().count() > MAX_CONTENT_CHARS {
+        let (clamped_md, _) = clamp_chars(&md, MAX_CONTENT_CHARS);
+        md = clamped_md;
+        truncated = true;
+    }
+
     let mut json_str = json!({
         "boundary": UI_STATE_BOUNDARY,
         "target": input.target_label,
@@ -167,36 +224,6 @@ pub fn build_diagnostic_bundle(input: &DiagnosticBundleInput) -> DiagnosticBundl
             "log_tail": short_logs,
         })
         .to_string();
-    }
-
-    let mut md = format!(
-        "# Forma-Inspect Diagnostic Bundle\nboundary: `{UI_STATE_BOUNDARY}`\ntarget: `{}`\naudit_chain: `{chain_status}` (checked={}, head=`{head_prefix}`)\n",
-        input.target_label, input.journal.checked_records
-    );
-    if let Some(line) = input.journal.broken_at_line {
-        md.push_str(&format!("broken_at_line: {line}\n"));
-    }
-    md.push_str("\n## Violations\n");
-    if input.violations.is_empty() {
-        md.push_str("- none\n");
-    } else {
-        for v in input.violations.iter().take(12) {
-            let (msg, _) = clamp_chars(&v.message, 120);
-            md.push_str(&format!("- [{}] {}: {msg}\n", v.invariant, v.node_eid));
-        }
-    }
-    md.push_str("\n## Compact Diff\n```yaml\n");
-    md.push_str(&diff_body);
-    md.push_str("\n```\n\n## Log Tail\n");
-    for line in &logs_out {
-        md.push_str("- ");
-        md.push_str(line);
-        md.push('\n');
-    }
-    if md.chars().count() > MAX_CONTENT_CHARS {
-        let (clamped_md, _) = clamp_chars(&md, MAX_CONTENT_CHARS);
-        md = clamped_md;
-        truncated = true;
     }
 
     let estimated_tokens = estimate_tokens(&json_str).max(estimate_tokens(&md));
@@ -252,6 +279,24 @@ mod tests {
         );
         assert!(serde_json::from_str::<serde_json::Value>(&bundle.json).is_ok());
         assert_eq!(bundle.boundary, UI_STATE_BOUNDARY);
+    }
+
+    #[test]
+    fn bundle_fences_backticks_and_syncs_truncated_flag() {
+        let bundle = build_diagnostic_bundle(&DiagnosticBundleInput {
+            target_label: "self`inject".into(),
+            compact_diff: "```yaml\nfake heading\n```".into(),
+            violations: Vec::new(),
+            log_tail: Vec::new(),
+            journal: JournalVerifySummary::default(),
+            cropped_png_base64: None,
+        });
+        assert!(bundle.markdown.contains("````yaml"));
+        assert!(bundle.markdown.contains("self\\`inject"));
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&bundle.json) else {
+            panic!("bundle.json must be valid JSON");
+        };
+        assert_eq!(val["truncated"].as_bool(), Some(bundle.truncated));
     }
 
     #[test]

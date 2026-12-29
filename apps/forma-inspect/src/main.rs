@@ -236,6 +236,33 @@ fn run_attach(uri: &str, tool: Option<&str>, args_json: &str) -> Result<String, 
     Ok(wrap_untrusted_state(&raw))
 }
 
+/// Resolve required non-empty Bearer token for `--self-mcp` (fails closed when missing/blank).
+#[cfg(any(feature = "mcp", test))]
+fn resolve_self_mcp_token(raw: Option<&str>) -> Result<String, FormaError> {
+    let Some(tok) = raw else {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("forma-inspect"),
+            reason: String::from(
+                "FORMA_ATTACH_TOKEN must be set to a non-empty value for --self-mcp",
+            ),
+        });
+    };
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("forma-inspect"),
+            reason: String::from("FORMA_ATTACH_TOKEN cannot be empty or whitespace for --self-mcp"),
+        });
+    }
+    if trimmed.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(FormaError::CapabilityDenied {
+            extension: String::from("forma-inspect"),
+            reason: String::from("FORMA_ATTACH_TOKEN must not contain CR/LF characters"),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[cfg(feature = "mcp")]
 fn run_self_mcp(
     addr_str: &str,
@@ -246,14 +273,18 @@ fn run_self_mcp(
     use std::time::{Duration, Instant};
 
     forma_inspect::domain::validate_loopback_addr(addr_str)?;
-    let port: u16 = addr_str
+    let (_, port_str) = addr_str
         .rsplit_once(':')
-        .and_then(|(_, p)| p.parse().ok())
-        .unwrap_or(0);
-    let token = std::env::var("FORMA_ATTACH_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("forma-inspect-{}", std::process::id()));
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: format!("missing port in `{addr_str}`"),
+        })?;
+    let port: u16 = port_str
+        .parse()
+        .map_err(|err| FormaError::InvalidOperation {
+            reason: format!("invalid port `{port_str}` in `{addr_str}`: {err}"),
+        })?;
+    let env_token = std::env::var("FORMA_ATTACH_TOKEN").ok();
+    let token = resolve_self_mcp_token(env_token.as_deref())?;
 
     let mut state = InspectAppState::demo()?;
     state.viewport_width = width;
@@ -265,9 +296,7 @@ fn run_self_mcp(
 
     let mut host = forma_inspect::self_ax::SelfAxHost::start_loopback(port, &token)?;
     if let Some(bound) = host.tcp_addr() {
-        println!(
-            "self-mcp listening on http://{bound} (token from FORMA_ATTACH_TOKEN or ephemeral)"
-        );
+        println!("self-mcp listening on http://{bound} (authenticated via FORMA_ATTACH_TOKEN)");
     }
     let started = Instant::now();
     let mut polls = 0usize;
@@ -337,5 +366,24 @@ fn main() -> ExitCode {
             eprintln!("forma-inspect error: {err:?}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_mcp_token_fails_closed_when_unset_blank_or_crlf() {
+        assert!(resolve_self_mcp_token(None).is_err());
+        assert!(resolve_self_mcp_token(Some("")).is_err());
+        assert!(resolve_self_mcp_token(Some("   \t ")).is_err());
+        assert!(resolve_self_mcp_token(Some("tok\r\ninjected")).is_err());
+        assert_eq!(
+            resolve_self_mcp_token(Some("  secret-token-123  "))
+                .ok()
+                .as_deref(),
+            Some("secret-token-123")
+        );
     }
 }

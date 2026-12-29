@@ -20,12 +20,20 @@ pub struct SseEvent {
     pub timestamp_ns: u64,
 }
 
+/// Maximum cumulative byte size buffered for a single SSE frame.
+pub const MAX_SSE_FRAME_BYTES: usize = MAX_PROTOCOL_LINE_BYTES;
+/// Maximum number of `data:` lines accepted in a single SSE frame.
+pub const MAX_SSE_DATA_LINES: usize = 256;
+
 /// Stateful SSE line decoder and 30 Hz frame coalescer.
 #[derive(Clone, Debug, Default)]
 pub struct SseCoalescer {
     line_buf: String,
     current_event: String,
     current_data: Vec<String>,
+    current_data_bytes: usize,
+    oversized_frame: bool,
+    dropped_oversized_frames: u64,
     pending: Option<SseEvent>,
     last_emit_ns: Option<u64>,
     emitted_count: u64,
@@ -40,6 +48,9 @@ impl SseCoalescer {
             line_buf: String::new(),
             current_event: String::new(),
             current_data: Vec::new(),
+            current_data_bytes: 0,
+            oversized_frame: false,
+            dropped_oversized_frames: 0,
             pending: None,
             last_emit_ns: None,
             emitted_count: 0,
@@ -61,8 +72,17 @@ impl SseCoalescer {
                 {
                     emitted.push(out);
                 }
-            } else if self.line_buf.len() < MAX_PROTOCOL_LINE_BYTES {
-                self.line_buf.push(ch);
+            } else if !self.oversized_frame {
+                // Check final UTF-8 byte length BEFORE pushing so oversized lines drop the frame.
+                if self.line_buf.len().saturating_add(ch.len_utf8()) > MAX_SSE_FRAME_BYTES {
+                    self.oversized_frame = true;
+                    self.line_buf.clear();
+                    self.current_data.clear();
+                    self.current_data_bytes = 0;
+                    self.current_event.clear();
+                } else {
+                    self.line_buf.push(ch);
+                }
             }
         }
         emitted
@@ -70,8 +90,17 @@ impl SseCoalescer {
 
     fn process_line(&mut self, line: &str, now_ns: u64) -> Option<SseEvent> {
         if line.is_empty() {
+            if self.oversized_frame {
+                self.oversized_frame = false;
+                self.current_event.clear();
+                self.current_data.clear();
+                self.current_data_bytes = 0;
+                self.dropped_oversized_frames = self.dropped_oversized_frames.saturating_add(1);
+                return None;
+            }
             if self.current_data.is_empty() {
                 self.current_event.clear();
+                self.current_data_bytes = 0;
                 return None;
             }
             let event = if self.current_event.is_empty() {
@@ -80,19 +109,33 @@ impl SseCoalescer {
                 std::mem::take(&mut self.current_event)
             };
             let data = std::mem::take(&mut self.current_data).join("\n");
+            self.current_data_bytes = 0;
             return Some(SseEvent {
                 event,
                 data,
                 timestamp_ns: now_ns,
             });
         }
-        if line.starts_with(':') {
+        if self.oversized_frame || line.starts_with(':') {
             return None;
         }
         if let Some(rest) = line.strip_prefix("event:") {
             self.current_event = rest.trim().to_owned();
         } else if let Some(rest) = line.strip_prefix("data:") {
-            self.current_data.push(rest.trim_start().to_owned());
+            let trimmed = rest.trim_start();
+            let next_bytes = self
+                .current_data_bytes
+                .saturating_add(trimmed.len())
+                .saturating_add(usize::from(!self.current_data.is_empty()));
+            if self.current_data.len() >= MAX_SSE_DATA_LINES || next_bytes > MAX_SSE_FRAME_BYTES {
+                self.oversized_frame = true;
+                self.current_data.clear();
+                self.current_data_bytes = 0;
+                self.current_event.clear();
+            } else {
+                self.current_data_bytes = next_bytes;
+                self.current_data.push(trimmed.to_owned());
+            }
         }
         None
     }
@@ -143,6 +186,12 @@ impl SseCoalescer {
     pub const fn coalesced_count(&self) -> u64 {
         self.coalesced_count
     }
+
+    /// Total frames dropped due to exceeding byte or line-count limits.
+    #[must_use]
+    pub const fn dropped_oversized_frames(&self) -> u64 {
+        self.dropped_oversized_frames
+    }
 }
 
 #[cfg(test)]
@@ -167,5 +216,26 @@ mod tests {
         let flushed = coalescer.flush_due(40_000_000);
         assert_eq!(flushed.as_ref().map(|e| e.data.as_str()), Some("three"));
         assert_eq!(coalescer.emitted_count(), 2);
+    }
+
+    #[test]
+    fn sse_drops_oversized_line_and_excess_data_lines_cleanly() {
+        let mut coalescer = SseCoalescer::new();
+        let huge = format!("data: {}\n\n", "a".repeat(MAX_SSE_FRAME_BYTES + 8));
+        assert!(coalescer.feed_chunk(&huge, 0).is_empty());
+        assert_eq!(coalescer.dropped_oversized_frames(), 1);
+
+        let mut many_lines = String::new();
+        for _ in 0..=MAX_SSE_DATA_LINES {
+            many_lines.push_str("data: x\n");
+        }
+        many_lines.push('\n');
+        assert!(coalescer.feed_chunk(&many_lines, 50_000_000).is_empty());
+        assert_eq!(coalescer.dropped_oversized_frames(), 2);
+
+        // Subsequent valid frame must still decode normally.
+        let valid = coalescer.feed_chunk("data: ok\n\n", 100_000_000);
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].data, "ok");
     }
 }

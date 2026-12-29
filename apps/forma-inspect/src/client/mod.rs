@@ -7,10 +7,13 @@ use forma_kernel::FormaError;
 
 use crate::domain::{ErgonomicIssue, TargetEndpoint};
 
-pub use sse::{SSE_MIN_INTERVAL_NS, SseCoalescer, SseEvent};
+pub use sse::{
+    MAX_SSE_DATA_LINES, MAX_SSE_FRAME_BYTES, SSE_MIN_INTERVAL_NS, SseCoalescer, SseEvent,
+};
 pub use transport::{
     ATTACH_PROTOCOL_VERSION, LoopbackMcpClient, MCP_PROTOCOL_VERSION, build_http_mcp_request,
-    parse_endpoint_uri, parse_jsonrpc_response, read_bearer_token, validate_endpoint,
+    parse_audit_ergonomics_reply, parse_endpoint_uri, parse_jsonrpc_response,
+    parse_telemetry_reply, read_bearer_token, unwrap_tool_json, validate_endpoint,
 };
 
 /// Abstract inspection client trait decoupled from UI rendering (`FI-FD1`).

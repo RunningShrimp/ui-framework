@@ -1,6 +1,6 @@
 //! Inspector drawer, EI-01..08 issues, `HitlApprovalCard` (`EI-07`), and Audit Journal pane (`FI-FD4`, `FI-FD5`).
 
-use forma_kernel::{ColorRole, RiskTier, Role};
+use forma_kernel::{ColorRole, FormaError, NodeId, RiskTier, Role};
 use forma_runtime::{ApprovalRequestId, FrameEngine};
 use forma_rust_dsl::{
     AlertBanner, Align, Badge, BadgeTone, Card, DataTable, Direction, Element, Mounted,
@@ -26,7 +26,7 @@ pub fn build_inspector_and_hitl_pane(state: &InspectAppState) -> View {
         .push(Text::title("Inspector").color_role(ColorRole::Text))
         .push(
             Text::caption(format!("Selected: {}", state.selected_node_eid))
-                .color_role(ColorRole::TextMuted),
+                .color_role(ColorRole::Text),
         );
     if let Some(node) = find_node(&state.tree_roots, &state.selected_node_eid) {
         props = props
@@ -39,7 +39,7 @@ pub fn build_inspector_and_hitl_pane(state: &InspectAppState) -> View {
             )
             .push(
                 Text::caption(format!("name: {} | style: {}", node.name, node.style_role))
-                    .color_role(ColorRole::TextMuted),
+                    .color_role(ColorRole::Text),
             );
     }
     panel = panel.push(props);
@@ -85,7 +85,7 @@ pub fn build_inspector_and_hitl_pane(state: &InspectAppState) -> View {
                 "[{}] {} {}",
                 issue.invariant, issue.node_eid, issue.message
             ))
-            .color_role(ColorRole::TextMuted),
+            .color_role(ColorRole::Text),
         );
     }
     panel = panel.push(ei_card);
@@ -141,14 +141,48 @@ pub fn build_hitl_card(item: &PendingHitlItem) -> HitlApprovalCard {
     .approved(item.resolution == HitlResolution::Approved)
 }
 
-/// Arm the kernel `EI-07` approval shield on every mounted HITL Approve button.
-pub fn arm_hitl_shields(engine: &mut FrameEngine, mounted: &Mounted, state: &InspectAppState) {
+/// Arm the kernel `EI-07` approval shield on every mounted pending HITL Approve button.
+///
+/// # Errors
+/// Returns [`FormaError::InvalidOperation`] if any pending HITL item's approve button is missing
+/// from `mounted` so unshielded approval controls fail closed.
+pub fn arm_hitl_shields(
+    engine: &mut FrameEngine,
+    mounted: &Mounted,
+    state: &InspectAppState,
+) -> Result<(), FormaError> {
     for item in &state.hitl_queue.items() {
         if item.resolution == HitlResolution::Pending {
             let card = build_hitl_card(item);
-            let _ = card.arm_shield(engine, mounted);
+            if !card.arm_shield(engine, mounted) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!(
+                        "failed to arm EI-07 approval shield for HITL request `{}`",
+                        item.request_id
+                    ),
+                });
+            }
         }
     }
+    Ok(())
+}
+
+/// Actively move initial keyboard focus onto the safe Reject button of the first pending HITL
+/// item (`EI-07`: focus MUST never default to Approve).
+pub fn apply_default_safe_focus(
+    engine: &mut FrameEngine,
+    mounted: &Mounted,
+    state: &InspectAppState,
+) -> Option<NodeId> {
+    let pending = state
+        .hitl_queue
+        .items()
+        .into_iter()
+        .find(|item| item.resolution == HitlResolution::Pending)?;
+    let safe_action = default_safe_focus_action(&pending);
+    let reject_ref = mounted.actions.iter().find(|a| a.name == safe_action)?;
+    engine.set_focus(Some(reject_ref.node)).ok()?;
+    Some(reject_ref.node)
 }
 
 /// Return the safe default focus action name for a HITL item (`EI-07`: NEVER approve).
