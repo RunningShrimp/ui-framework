@@ -492,16 +492,35 @@ pub fn unwrap_tool_json(raw: &str) -> Result<Value, FormaError> {
 
 /// Parse a `forma/audit_ergonomics` reply strictly (never fails open to zero violations).
 ///
+/// Accepts `violations` either as a JSON array or as a stringified JSON array (the wire shape
+/// emitted by `forma-ax::use_cases::query::audit_ergonomics`).
+///
 /// # Errors
-/// Returns [`FormaError::InvalidOperation`] if `violations` array or item fields are missing.
+/// Returns [`FormaError::InvalidOperation`] if `violations` is missing, malformed, or lacks
+/// required item fields (`invariant`, `node.index`, `message`).
 pub fn parse_audit_ergonomics_reply(raw: &str) -> Result<Vec<ErgonomicIssue>, FormaError> {
     let parsed = unwrap_tool_json(raw)?;
-    let list = parsed
-        .get("violations")
-        .and_then(Value::as_array)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: String::from("audit_ergonomics reply missing `violations` array"),
-        })?;
+    let owned_list;
+    let list: &[Value] = match parsed.get("violations") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::String(encoded)) => {
+            owned_list = serde_json::from_str::<Vec<Value>>(encoded).map_err(|err| {
+                FormaError::InvalidOperation {
+                    reason: format!(
+                        "audit_ergonomics reply `violations` string is not a JSON array: {err}"
+                    ),
+                }
+            })?;
+            owned_list.as_slice()
+        }
+        _ => {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from(
+                    "audit_ergonomics reply missing `violations` array or stringified array",
+                ),
+            });
+        }
+    };
     let mut out = Vec::with_capacity(list.len());
     for item in list {
         let invariant = item
@@ -510,13 +529,19 @@ pub fn parse_audit_ergonomics_reply(raw: &str) -> Result<Vec<ErgonomicIssue>, Fo
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: String::from("audit_ergonomics violation missing `invariant`"),
             })?;
-        let node_index = item
+        let node_index_u64 = item
             .get("node")
             .and_then(|n| n.get("index"))
             .and_then(Value::as_u64)
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: String::from("audit_ergonomics violation missing `node.index`"),
-            })? as u32;
+            })?;
+        let node_index =
+            u32::try_from(node_index_u64).map_err(|_| FormaError::InvalidOperation {
+                reason: format!(
+                    "audit_ergonomics violation `node.index` out of range: {node_index_u64}"
+                ),
+            })?;
         let message = item.get("message").and_then(Value::as_str).ok_or_else(|| {
             FormaError::InvalidOperation {
                 reason: String::from("audit_ergonomics violation missing `message`"),
@@ -533,24 +558,101 @@ pub fn parse_audit_ergonomics_reply(raw: &str) -> Result<Vec<ErgonomicIssue>, Fo
     Ok(out)
 }
 
+fn finite_non_neg_f32(value: f64, label: &str) -> Result<f32, FormaError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("query_telemetry `{label}` must be finite and non-negative"),
+        });
+    }
+    let narrowed = value as f32;
+    if !narrowed.is_finite() || narrowed < 0.0 {
+        return Err(FormaError::InvalidOperation {
+            reason: format!("query_telemetry `{label}` overflowed finite f32 range"),
+        });
+    }
+    Ok(narrowed)
+}
+
 /// Parse a `forma/query_telemetry` reply strictly (never fails open to `(0.0, 0.0)`).
 ///
+/// Accepts both direct `{ frame_ms, rss_mb }` replies and the `forma-ax::query_telemetry` wire
+/// shape (`frame_ns.{last|mean}` in nanoseconds and `rss_bytes`, allowing `rss_bytes: null` only
+/// when `rss_supported` is explicitly `false`).
+///
 /// # Errors
-/// Returns [`FormaError::InvalidOperation`] if `frame_ms` or `rss_mb` is missing or non-numeric.
+/// Returns [`FormaError::InvalidOperation`] if timing or RSS fields are missing, invalid, negative,
+/// or non-finite.
 pub fn parse_telemetry_reply(raw: &str) -> Result<(f32, f32), FormaError> {
     let parsed = unwrap_tool_json(raw)?;
-    let frame_ms = parsed
-        .get("frame_ms")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: String::from("query_telemetry reply missing numeric `frame_ms`"),
-        })? as f32;
-    let rss_mb = parsed
-        .get("rss_mb")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| FormaError::InvalidOperation {
-            reason: String::from("query_telemetry reply missing numeric `rss_mb`"),
-        })? as f32;
+    let frame_ms = if let Some(raw_ms) = parsed.get("frame_ms") {
+        let ms = raw_ms
+            .as_f64()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("query_telemetry reply has non-numeric `frame_ms`"),
+            })?;
+        finite_non_neg_f32(ms, "frame_ms")?
+    } else if let Some(frame_ns) = parsed.get("frame_ns").and_then(Value::as_object) {
+        let ns_value = match frame_ns.get("last") {
+            Some(v) if !v.is_null() => Some(v),
+            _ => frame_ns.get("mean").filter(|v| !v.is_null()),
+        };
+        let ns = ns_value
+            .and_then(Value::as_f64)
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from(
+                    "query_telemetry reply `frame_ns` missing numeric `last` or `mean`",
+                ),
+            })?;
+        if !ns.is_finite() || ns < 0.0 {
+            return Err(FormaError::InvalidOperation {
+                reason: String::from("query_telemetry `frame_ns` must be finite and non-negative"),
+            });
+        }
+        finite_non_neg_f32(ns / 1_000_000.0, "frame_ns")?
+    } else {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing numeric `frame_ms` or `frame_ns`"),
+        });
+    };
+
+    let rss_mb = if let Some(raw_mb) = parsed.get("rss_mb") {
+        let mb = raw_mb
+            .as_f64()
+            .ok_or_else(|| FormaError::InvalidOperation {
+                reason: String::from("query_telemetry reply has non-numeric `rss_mb`"),
+            })?;
+        finite_non_neg_f32(mb, "rss_mb")?
+    } else if let Some(raw_bytes) = parsed.get("rss_bytes") {
+        if raw_bytes.is_null() {
+            if parsed.get("rss_supported").and_then(Value::as_bool) == Some(false) {
+                0.0
+            } else {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "query_telemetry reply has null `rss_bytes` without `rss_supported: false`",
+                    ),
+                });
+            }
+        } else {
+            let bytes = raw_bytes
+                .as_f64()
+                .ok_or_else(|| FormaError::InvalidOperation {
+                    reason: String::from("query_telemetry reply has non-numeric `rss_bytes`"),
+                })?;
+            if !bytes.is_finite() || bytes < 0.0 {
+                return Err(FormaError::InvalidOperation {
+                    reason: String::from(
+                        "query_telemetry `rss_bytes` must be finite and non-negative",
+                    ),
+                });
+            }
+            finite_non_neg_f32(bytes / (1024.0 * 1024.0), "rss_bytes")?
+        }
+    } else {
+        return Err(FormaError::InvalidOperation {
+            reason: String::from("query_telemetry reply missing numeric `rss_mb` or `rss_bytes`"),
+        });
+    };
     Ok((frame_ms, rss_mb))
 }
 
@@ -588,6 +690,65 @@ mod tests {
         let wrapped_tel =
             r#"{"content":[{"type":"text","text":"{\"frame_ms\":2.4,\"rss_mb\":19.5}"}]}"#;
         assert_eq!(parse_telemetry_reply(wrapped_tel).ok(), Some((2.4, 19.5)));
+    }
+
+    #[test]
+    fn audit_parser_accepts_stringified_violations_and_rejects_malformed_shapes() {
+        let wire_audit = r#"{"content":[{"type":"text","text":"{\"checked\":4,\"violations\":\"[{\\\"invariant\\\":\\\"EI-01\\\",\\\"node\\\":{\\\"index\\\":9,\\\"generation\\\":0},\\\"message\\\":\\\"target too small\\\"}]\"}"}]}"#;
+        let Ok(issues) = parse_audit_ergonomics_reply(wire_audit) else {
+            panic!("expected stringified violations array to parse");
+        };
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].invariant, "EI-01");
+        assert_eq!(issues[0].node_index, 9);
+        assert_eq!(issues[0].message, "target too small");
+
+        let empty_wire =
+            r#"{"content":[{"type":"text","text":"{\"checked\":2,\"violations\":\"[]\"}"}]}"#;
+        assert_eq!(parse_audit_ergonomics_reply(empty_wire).ok(), Some(vec![]));
+
+        let invalid_json_str =
+            r#"{"content":[{"type":"text","text":"{\"violations\":\"[broken\"}"}]}"#;
+        assert!(parse_audit_ergonomics_reply(invalid_json_str).is_err());
+
+        let object_str = r#"{"content":[{"type":"text","text":"{\"violations\":\"{}\"}"}]}"#;
+        assert!(parse_audit_ergonomics_reply(object_str).is_err());
+
+        let missing_fields = r#"{"content":[{"type":"text","text":"{\"violations\":\"[{\\\"invariant\\\":\\\"EI-01\\\"}]\"}"}]}"#;
+        assert!(parse_audit_ergonomics_reply(missing_fields).is_err());
+    }
+
+    #[test]
+    fn telemetry_parser_accepts_forma_ax_wire_shape_and_fails_closed() {
+        let wire_with_rss = r#"{"content":[{"type":"text","text":"{\"frame_ns\":{\"last\":2500000,\"mean\":1500000},\"rss_bytes\":2097152,\"rss_supported\":true}"}]}"#;
+        assert_eq!(parse_telemetry_reply(wire_with_rss).ok(), Some((2.5, 2.0)));
+
+        let wire_mean_fallback = r#"{"content":[{"type":"text","text":"{\"frame_ns\":{\"mean\":1250000},\"rss_bytes\":0,\"rss_supported\":true}"}]}"#;
+        assert_eq!(
+            parse_telemetry_reply(wire_mean_fallback).ok(),
+            Some((1.25, 0.0))
+        );
+
+        let wire_rss_unsupported = r#"{"content":[{"type":"text","text":"{\"frame_ns\":{\"last\":0},\"rss_bytes\":null,\"rss_supported\":false}"}]}"#;
+        assert_eq!(
+            parse_telemetry_reply(wire_rss_unsupported).ok(),
+            Some((0.0, 0.0))
+        );
+
+        let null_rss_supported_true = r#"{"content":[{"type":"text","text":"{\"frame_ns\":{\"last\":1000000},\"rss_bytes\":null,\"rss_supported\":true}"}]}"#;
+        assert!(parse_telemetry_reply(null_rss_supported_true).is_err());
+
+        let null_rss_flag_omitted = r#"{"content":[{"type":"text","text":"{\"frame_ns\":{\"last\":1000000},\"rss_bytes\":null}"}]}"#;
+        assert!(parse_telemetry_reply(null_rss_flag_omitted).is_err());
+
+        let negative_frame = r#"{"frame_ms":-0.5,"rss_mb":1.0}"#;
+        assert!(parse_telemetry_reply(negative_frame).is_err());
+
+        let negative_ns = r#"{"frame_ns":{"last":-100.0},"rss_bytes":null,"rss_supported":false}"#;
+        assert!(parse_telemetry_reply(negative_ns).is_err());
+
+        let overflow_f32 = r#"{"frame_ms":1e40,"rss_mb":1.0}"#;
+        assert!(parse_telemetry_reply(overflow_f32).is_err());
     }
 
     #[test]
