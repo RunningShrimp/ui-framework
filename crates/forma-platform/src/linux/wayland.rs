@@ -2833,6 +2833,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn xdg_runtime_dir_validation_rejects_missing_relative_and_traversal() {
         for bad in [
             None,
