@@ -71,3 +71,56 @@
 3. **`wokwi-cli` / Espressif QEMU (`ESP32-S3` + `ST7789`)**：本地用 `espressif/qemu` + `esp_lcd_qemu_rgb` 验证渲染管线，CI 用 `wokwi-cli` 覆盖真实 SPI ST7789/SSD1306 协议时序。
 4. **DevEco Studio `26.0.1` 无头 CLI 模拟器**：本机已就绪 5 台 arm64 模拟器（如 `Mate 90 Pro`），将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH` 后即可接入 `Emulator -noWindow` + `hvigorw` + `hdc` + `hap-sign-tool.jar` 自动安装与冒烟脚本（商业 AGC 签名证书仍由环境变量注入）。
 5. **物理实板最终签收**：完成树莓派 4B/5（冷启动 `< 100 ms` + HDMI VBlank）、RP2350 + SSD1306、ESP32-S3 + ST7789 与 HarmonyOS NEXT 真机/签名上架的最终证据归档。
+
+## 4. Parallels Desktop 27.1.0 本地三虚机实测矩阵
+
+> **证据边界**：以下数据均为 Parallels Desktop `27.1.0` 本地虚拟机与指令转译（`RosettaLinux` / Windows Prism）实测结果，不替代 [`EMBEDDED-HARDWARE-PROOF.md`](./EMBEDDED-HARDWARE-PROOF.md) 第 5 节的物理实板签收（`pending-hardware`）。全部 3 台虚机在测试完成后均已干净恢复为 `suspended` 状态。
+
+### 4.1 宿主与虚机规格总览
+
+| 虚机名称 | Guest OS / 内核 | 架构 / 规格 | 图形与运行环境 | 汇总结果 |
+| --- | --- | --- | --- | --- |
+| `Ubuntu 26.04 ARM64` | `Linux 7.0.0-48-generic` | `aarch64`，2 vCPU / 4 GiB | `virtio-pci` DRM `/dev/dri/card1` + live GNOME Wayland `/run/user/1000/wayland-0`；虚机内 `rustc 1.93.1` | `forma-embedded-rpi` exit `0`（`FbdevFallback`）；`forma-platform` `18/18`；`forma-inspect` headless OK + e2e `10/10`；`forma-hmi-twin` `console` `12/12` + `device` `15/15` |
+| `Ubuntu 26.04 (with Rosetta)` | `Linux 7.0.0-29-generic` | `aarch64`（`dpkg foreign: amd64`），2 vCPU / 4 GiB | `/proc/sys/fs/binfmt_misc/RosettaLinux` 启用 | 6 个静态 `x86-64` PIE 测试二进制：**`276 passed, 0 failed`** |
+| `Windows 11` | `Microsoft Windows NT 10.0.26300.0` | `ARM64` 宿主 + Prism `x86-64`，4 vCPU / 6 GiB | 系统自带 DLL（含 `dwrite.dll`、`combase.dll`、`KERNEL32.dll`、`ws2_32.dll`） | `C:\Temp\forma-win-test\` 实跑：**`225 passed, 0 failed`** + `forma-inspect` headless OK |
+
+### 4.2 分虚机逐项实测明细
+
+#### `Ubuntu 26.04 ARM64`
+
+执行预构建的 `rust:1.99-trixie` Linux `aarch64` 二进制（拷入虚机 `/tmp/forma-arm64-test`）：
+
+- `forma-embedded-rpi`：`mode=FbdevFallback dims=1024x768 font_flash=20086B strips=48 evdev=11 host_first_frame=76.84ms`（exit `0`；GNOME Wayland 占用 `/dev/dri/card1` DRM master，挂载 11 个真实 `/dev/input/event*` 设备）。
+- `forma-platform`（`fbdev` + `wayland`，live `WAYLAND_DISPLAY=wayland-0`）：`18 passed; 0 failed`（`0.00s`）。
+- `forma-inspect`（`3,806,776 B`）：`ldd` 零 `libgtk-4` / `libglib-2` / `libpango-1` 依赖；headless 输出 OK（`mode=Expanded | anchors=52 | tokens=1169 | ei_violations=47`），`max_rss_kb=12,756 (12.46 MiB)`；`forma_inspect_e2e`：`10 passed; 0 failed`（`0.20s`）。
+- `forma-hmi-twin`：`console` `12 passed; 0 failed`（`0.11s`），`device` `15 passed; 0 failed`（`0.12s`）。
+
+#### `Ubuntu 26.04 (with Rosetta)`
+
+通过 `x86_64-unknown-linux-musl` + sysroot `rust-lld`（`ld.lld`）交叉编译生成 6 个真实的 `ELF 64-bit LSB pie executable, x86-64, static-pie linked` 测试二进制，在 `RosettaLinux` 下直接实跑，合计 **`276 passed, 0 failed`**：
+
+| 测试二进制 | 结果 | 耗时 |
+| --- | --- | --- |
+| `forma_design_x86_64` | `107 passed; 0 failed` | — |
+| `spec03_design_x86_64` | `3 passed; 0 failed` | — |
+| `forma_kernel_x86_64` | `124 passed; 0 failed` | `0.10s` |
+| `forma_layout_x86_64` | `14 passed; 0 failed` | `0.00s` |
+| `forma_render_embedded_x86_64` | `8 passed; 0 failed` | `0.45s` |
+| `forma_render_x86_64`（`vello_cpu`） | `20 passed; 0 failed` | `0.12s` |
+
+#### `Windows 11`
+
+在 macOS 宿主使用 `mingw-w64 14.0.0_3` / `x86_64-w64-mingw32-gcc 16.2.0` 交叉构建 `+crt-static` stripped PE32+ `x86-64` 控制台 EXE，仅依赖系统自带 DLL（含 `dwrite.dll`、`combase.dll`、`KERNEL32.dll`、`ws2_32.dll`），拷入 `C:\Temp\forma-win-test\` 在 Prism `x86-64` 下实跑，合计 **`225 passed, 0 failed` + `forma-inspect` headless OK**：
+
+| 测试可执行文件 | 结果 | 耗时 |
+| --- | --- | --- |
+| `forma_kernel_test.exe` | `124 passed; 0 failed` | `0.24s` |
+| `forma_platform_test.exe`（含 Win32 单元测试） | `75 passed; 0 failed` | `0.25s` |
+| `forma_hmi_twin_test.exe`（`device`） | `15 passed; 0 failed` | `0.78s` |
+| `forma_inspect_bin_test.exe` | `1 passed; 0 failed` | `0.01s` |
+| `forma-inspect`（headless 二进制） | `forma-inspect headless OK \| mode=Expanded \| anchors=52 \| tokens=1169 \| ei_violations=47` | — |
+| `forma_inspect_e2e_test.exe` | `10 passed; 0 failed` | `1.30s` |
+
+> **已知说明**：
+> - `forma-platform` 的 Windows 测试已包含在全量 75 项 `forma_platform_test.exe` 运行中并通过；后续按 `windows` 过滤重跑时触发了 Parallels CLI 的 `PrlJob_GetResult: Invalid argument` 怪癖。
+> - `x86_64-pc-windows-gnu` 交叉编译发现的 `crates/forma-ax/src/live.rs:12` 未使用 `Path` 导入警告已在本分支（`feat/wave16-pd-vm-evidence`）通过 `#[cfg(unix)]` 门控修复。
