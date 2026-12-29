@@ -146,6 +146,14 @@ impl MacShellBridge {
         }
         self.drain_pickers_if_main();
         self.drain_environment_signals_if_main();
+        if let Some(rect) = self.take_ime_caret_rect() {
+            surface.update_ime_caret_rect(forma_runtime::ImeCursorRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            });
+        }
         // AccessKit 更新按 FIFO 主线程生效(E-M12n §2.2);本里程碑消费点
         // 先落生效序语义,NSAccessibility 元素映射在 E-M12o 挂点追加。
         for update in self.take_accesskit_updates() {
@@ -288,15 +296,10 @@ impl OsShellBridge for MacShellBridge {
     }
 
     fn update_ime_caret_rect(&self, rect: Rect) {
+        // Queue for main-thread drain_into so cross-thread calls never miss thread-local IME_STATE.
         if let Ok(mut slot) = self.ime_caret_rect.lock() {
             *slot = Some(rect);
         }
-        crate::macos::ffi::set_ime_cursor_rect(forma_runtime::ImeCursorRect {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        });
     }
 
     fn read_clipboard(&self) -> Option<String> {
@@ -312,7 +315,8 @@ impl OsShellBridge for MacShellBridge {
         }
         #[cfg(not(test))]
         {
-            crate::macos::ffi::read_pasteboard_text()
+            let mtm = objc2::MainThreadMarker::new()?;
+            crate::macos::ffi::read_pasteboard_text(mtm)
         }
     }
 
@@ -330,7 +334,13 @@ impl OsShellBridge for MacShellBridge {
         }
         #[cfg(not(test))]
         {
-            crate::macos::ffi::write_pasteboard_text(text)
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return Err(forma_runtime::capability_denied(
+                    "clipboard",
+                    "NSPasteboard requires the main thread",
+                ));
+            };
+            crate::macos::ffi::write_pasteboard_text(mtm, text)
         }
     }
 

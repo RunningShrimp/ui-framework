@@ -363,6 +363,7 @@ pub struct FrameEngine {
     triggered_shortcuts: Vec<CommandId>,
     last_key_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
+    pending_pointer_buttons: Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)>,
     active_touches: TouchBatch,
     last_ime_cursor_rect: Option<ImeCursorRect>,
     telemetry: PhaseHistogram,
@@ -413,6 +414,7 @@ impl FrameEngine {
             triggered_shortcuts: Vec::new(),
             last_key_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
+            pending_pointer_buttons: Vec::new(),
             active_touches: TouchBatch::new(),
             last_ime_cursor_rect: None,
             telemetry: PhaseHistogram::default(),
@@ -624,12 +626,18 @@ impl FrameEngine {
     pub fn last_pointer_button(&self) -> Option<PointerButton> {
         self.last_pointer_button
     }
+    /// 排空非主键/显式按键指针事件队列 `(hit_target, button, event_type, at)`（如右键菜单触发）。
+    pub fn drain_pointer_button_events(
+        &mut self,
+    ) -> Vec<(Option<NodeId>, PointerButton, EventType, Point<f32>)> {
+        std::mem::take(&mut self.pending_pointer_buttons)
+    }
     /// 最近一次多指触控快照(最多 10 点)。
     #[must_use]
     pub fn active_touches(&self) -> TouchBatch {
         self.active_touches
     }
-    /// 注册跨端键名快捷键绑定(大小写无关匹配,SPEC-V3-02-R1)。
+    /// 注册跨端键名快捷键绑定(大小写无关匹配;相同键与修饰键覆盖旧绑定,SPEC-V3-02-R1)。
     pub fn register_shortcut(
         &mut self,
         key_name: impl Into<String>,
@@ -637,8 +645,16 @@ impl FrameEngine {
         command: CommandId,
     ) {
         let normalized = key_name.into().to_ascii_lowercase();
-        self.shortcut_bindings
-            .push((normalized, modifiers, command));
+        if let Some((_, _, slot)) = self
+            .shortcut_bindings
+            .iter_mut()
+            .find(|(name, mods, _)| *name == normalized && *mods == modifiers)
+        {
+            *slot = command;
+        } else {
+            self.shortcut_bindings
+                .push((normalized, modifiers, command));
+        }
     }
     /// 排空已触发的快捷键命令 ID。
     pub fn drain_triggered_shortcuts(&mut self) -> Vec<CommandId> {
@@ -693,7 +709,15 @@ impl FrameEngine {
                 self.set_focus(Some(node_id))?;
                 Ok(true)
             }
-            AxAction::ScrollBy { dx: _, dy } => self.scroll_from_hit(node_id, dy, f32::EPSILON),
+            AxAction::ScrollBy { dx, dy } => {
+                if dx.is_finite() && dx != 0.0 {
+                    return Err(FormaError::InvalidOperation {
+                        reason: "horizontal ScrollBy (dx != 0) is not yet supported in FrameEngine"
+                            .to_owned(),
+                    });
+                }
+                self.scroll_from_hit(node_id, dy, f32::EPSILON)
+            }
             AxAction::SetValue(text) => {
                 let Some((font_size, weight, line_height_px)) = self
                     .scene
@@ -763,6 +787,11 @@ impl FrameEngine {
                             key: None,
                             shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
                         });
+                    } else {
+                        // Preserve non-primary button events (e.g. Secondary right-click) with hit target.
+                        let hit = self.hit_test_scrolled(root, *at).ok().flatten();
+                        self.pending_pointer_buttons
+                            .push((hit, *button, *event_type, *at));
                     }
                 }
                 ExtendedEngineInput::Touch(batch) => {
@@ -1299,7 +1328,9 @@ impl FrameEngine {
     }
 }
 
-fn parse_key_name(name: &str) -> Option<Key> {
+/// 将跨端键名字符串解析为内核导航/编辑 [`Key`]（非导航字符键返回 `None`）。
+#[must_use]
+pub fn parse_key_name(name: &str) -> Option<Key> {
     match name {
         "Tab" | "tab" => Some(Key::Tab),
         "Enter" | "enter" | "Return" => Some(Key::Enter),

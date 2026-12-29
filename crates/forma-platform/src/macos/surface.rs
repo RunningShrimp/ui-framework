@@ -80,6 +80,10 @@ pub struct MacSurface {
     last_modifiers: KeyModifiers,
     /// 最近一次指针事件按键。
     last_pointer_button: Option<PointerButton>,
+    /// 逐事件保留的指针按键快照。
+    pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
+    /// 逐事件保留的键盘修饰键快照。
+    pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     /// 挂起的 VoiceOver 反向动作队列。
     pending_ax_actions: Vec<(forma_kernel::NodeId, AxAction)>,
     /// 挂起的 IME 事件队列。
@@ -174,6 +178,7 @@ fn node_screen_frame(container: [f64; 4], rect: Option<[f32; 4]>) -> [f64; 4] {
 
 /// 把 AX 元素表转成 `NSAccessibilityElement` 列表(集中 unsafe 写入至 `ffi`)。
 fn build_ax_elements(
+    mtm: MainThreadMarker,
     elements: &[AxElement],
     frame: objc2_foundation::NSRect,
 ) -> Vec<Retained<NSAccessibilityElement>> {
@@ -187,14 +192,14 @@ fn build_ax_elements(
         .iter()
         .map(|e| {
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
-            let el = ffi::FormaAxElement::new(e.id);
+            let el = ffi::FormaAxElement::new(mtm, e.id);
             el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
             el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
             el.setAccessibilityFrame(objc2_foundation::NSRect::new(
                 objc2_foundation::NSPoint::new(fx, fy),
                 objc2_foundation::NSSize::new(fw, fh),
             ));
-            // SAFETY: FormaAxElement inherits directly from NSAccessibilityElement.
+            // FormaAxElement inherits directly from NSAccessibilityElement.
             let base: Retained<NSAccessibilityElement> = objc2::rc::Retained::into_super(el);
             base
         })
@@ -221,6 +226,8 @@ impl MacSurface {
             ax_focus: None,
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
+            pending_pointer_buttons: Vec::new(),
+            pending_key_modifiers: Vec::new(),
             pending_ax_actions: Vec::new(),
             pending_ime_events: Vec::new(),
         }
@@ -260,6 +267,18 @@ impl MacSurface {
     #[must_use]
     pub const fn last_pointer_button(&self) -> Option<PointerButton> {
         self.last_pointer_button
+    }
+
+    /// 排空逐事件保留的指针按键队列 `(window, button, x, y, pressed)`。
+    pub fn take_pointer_button_events(&mut self) -> Vec<(WindowId, PointerButton, f32, f32, bool)> {
+        core::mem::take(&mut self.pending_pointer_buttons)
+    }
+
+    /// 排空逐事件保留的键盘修饰键队列 `(window, key, modifiers, pressed)`。
+    pub fn take_key_modifier_events(
+        &mut self,
+    ) -> Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)> {
+        core::mem::take(&mut self.pending_key_modifiers)
     }
 
     /// 排空已触发的原生菜单命令 ID。
@@ -360,7 +379,7 @@ impl MacSurface {
             return;
         };
         let frame = win.window.convertRectToScreen(win.container.bounds());
-        let elements = build_ax_elements(&self.ax_elements, frame);
+        let elements = build_ax_elements(self.mtm, &self.ax_elements, frame);
         ffi::set_accessibility_children(&win.container, &elements);
     }
 
@@ -401,11 +420,15 @@ impl MacSurface {
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
-                self.last_pointer_button = Some(ffi::event_button(event));
+                let button = ffi::event_button(event);
+                self.last_pointer_button = Some(button);
+                self.pending_pointer_buttons.push((id, button, x, y, true));
                 Some(NativeEvent::PointerPressed { id, x, y })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-                self.last_pointer_button = Some(ffi::event_button(event));
+                let button = ffi::event_button(event);
+                self.last_pointer_button = Some(button);
+                self.pending_pointer_buttons.push((id, button, x, y, false));
                 Some(NativeEvent::PointerReleased { id, x, y })
             }
             NSEventType::LeftMouseDragged
@@ -419,8 +442,11 @@ impl MacSurface {
                 delta_y: ffi::event_scroll_y(event),
             }),
             NSEventType::KeyDown => {
-                self.last_modifiers = ffi::event_modifiers(event);
-                if let Some(key) = map_key(event) {
+                let mods = ffi::event_modifiers(event);
+                self.last_modifiers = mods;
+                let mapped = map_key(event);
+                self.pending_key_modifiers.push((id, mapped, mods, true));
+                if let Some(key) = mapped {
                     Some(NativeEvent::KeyPressed {
                         id,
                         key,
@@ -437,8 +463,11 @@ impl MacSurface {
                 }
             }
             NSEventType::KeyUp => {
-                self.last_modifiers = ffi::event_modifiers(event);
-                map_key(event).map(|key| NativeEvent::KeyReleased {
+                let mods = ffi::event_modifiers(event);
+                self.last_modifiers = mods;
+                let mapped = map_key(event);
+                self.pending_key_modifiers.push((id, mapped, mods, false));
+                mapped.map(|key| NativeEvent::KeyReleased {
                     id,
                     key,
                     shift: ffi::event_shift(event),

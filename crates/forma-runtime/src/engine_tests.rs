@@ -6360,8 +6360,25 @@ fn extended_inputs_route_modifiers_secondary_button_touch_and_ime_sequence() {
     assert_eq!(engine.drain_triggered_shortcuts(), vec![cmd_k]);
     assert_eq!(engine.last_key_modifiers(), ctrl_shift);
     assert_eq!(engine.last_pointer_button(), Some(PointerButton::Secondary));
+    let ptr_events = engine.drain_pointer_button_events();
+    assert_eq!(ptr_events.len(), 1);
+    assert_eq!(ptr_events[0].1, PointerButton::Secondary);
+    assert_eq!(ptr_events[0].2, EventType::PointerDown);
     assert_eq!(engine.active_touches().len(), 10);
     assert_eq!(engine.leaf_text(input).unwrap().content, "中");
     assert!(engine.undo_text(input));
     assert_eq!(engine.leaf_text(input).unwrap().content, "");
+
+    // Re-registering the same chord replaces the previous command instead of shadowing it.
+    let cmd_k_new = CommandId::from_name("palette.open_v2");
+    engine.register_shortcut("k", ctrl_shift, cmd_k_new);
+    assert_eq!(
+        engine.dispatch_key_v2("K", ctrl_shift, true, InputSource::Human),
+        Some(cmd_k_new)
+    );
+    // Horizontal ScrollBy explicitly returns InvalidOperation instead of silent no-op.
+    assert!(matches!(
+        engine.apply_semantic_action(root, input, AxAction::ScrollBy { dx: 12.0, dy: 0.0 }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
 }

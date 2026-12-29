@@ -47,6 +47,7 @@ pub(crate) struct FormaAxElementIvars {
 
 define_class!(
     #[unsafe(super = NSAccessibilityElement)]
+    #[thread_kind = MainThreadOnly]
     #[ivars = FormaAxElementIvars]
     #[name = "FormaAxElement"]
     pub(crate) struct FormaAxElement;
@@ -62,11 +63,11 @@ define_class!(
 );
 
 impl FormaAxElement {
-    pub(crate) fn new(node_id: u64) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(FormaAxElementIvars {
+    pub(crate) fn new(mtm: MainThreadMarker, node_id: u64) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(FormaAxElementIvars {
             node_id: Cell::new(node_id),
         });
-        // SAFETY: NSAccessibilityElement inherits NSObject init; ivars are initialized above.
+        // SAFETY: NSAccessibilityElement inherits NSObject init; ivars are initialized above on main thread.
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -76,6 +77,8 @@ pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
     AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
 }
 
+// Note: FormaTextInputClient is defined and ready for NSTextInputClient messaging,
+// but view attachment onto the active NSView responder chain is pending-hardware.
 define_class!(
     #[unsafe(super = NSObject)]
     #[thread_kind = MainThreadOnly]
@@ -167,9 +170,9 @@ pub(crate) fn take_ime_events() -> Vec<ImeEvent> {
     IME_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
-/// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`）。
+/// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`，仅限主线程）。
 #[allow(dead_code)]
-pub(crate) fn read_pasteboard_text() -> Option<String> {
+pub(crate) fn read_pasteboard_text(_mtm: MainThreadMarker) -> Option<String> {
     let pasteboard = NSPasteboard::generalPasteboard();
     // SAFETY: NSPasteboardTypeString is an immutable AppKit global string constant.
     let string_type = unsafe { NSPasteboardTypeString };
@@ -179,9 +182,9 @@ pub(crate) fn read_pasteboard_text() -> Option<String> {
         .filter(|s| s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES)
 }
 
-/// 写入系统剪贴板纯文本（强制 `<= 4 MiB` 校验）。
+/// 写入系统剪贴板纯文本（强制 `<= 4 MiB` 校验，仅限主线程）。
 #[allow(dead_code)]
-pub(crate) fn write_pasteboard_text(text: &str) -> Result<(), FormaError> {
+pub(crate) fn write_pasteboard_text(_mtm: MainThreadMarker, text: &str) -> Result<(), FormaError> {
     crate::guard_clipboard_write(true, text)?;
     let pasteboard = NSPasteboard::generalPasteboard();
     let _ = pasteboard.clearContents();
@@ -254,6 +257,11 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
     let urls = panel.URLs();
     urls.iter()
         .filter_map(|url| url.path().map(|path| path.to_string()))
+        .map(|path| {
+            std::fs::canonicalize(&path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(path)
+        })
         .filter(|path| {
             req.extensions.is_empty()
                 || std::path::Path::new(path)
@@ -262,6 +270,7 @@ pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogReque
                     .is_some_and(|ext| {
                         req.extensions
                             .iter()
+                            .map(|allowed| allowed.trim_start_matches('.'))
                             .any(|allowed| allowed.eq_ignore_ascii_case(ext))
                     })
         })

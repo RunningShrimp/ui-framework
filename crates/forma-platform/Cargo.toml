@@ -24,7 +24,8 @@ gtk = ["gtk-ffi"]
 linux-wayland = []
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
-# Web 瘦身配置:不内联大字体与 CJ 分词词典(配合 `--no-default-features --features web-slim`)。
+# Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
+# Linked `.wasm` `wasm-opt -Oz` < 1.5 MiB 验收状态: pending-tooling（本地未安装 `wasm-opt`）。
 web-slim = []
 # 透传 forma-runtime/forma-text 的 CJK 词典分词;wasm 宿主可 `default-features = false` 瘦身。
 cjk-segmentation = ["forma-runtime/cjk-segmentation"]
@@ -84,6 +85,9 @@ web-sys = { version = "0.3", features = [
     "Node",
     "MediaQueryList",
     "MediaQueryListEvent",
+    "Touch",
+    "TouchEvent",
+    "TouchList",
 ] }
 
 [[test]]

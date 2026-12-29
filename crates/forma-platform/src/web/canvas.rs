@@ -211,27 +211,38 @@ pub fn probe_webgpu_available() -> bool {
     !gpu.is_null() && !gpu.is_undefined()
 }
 
-/// WebGPU 优先呈现目标：探测到 `navigator.gpu` 时标记就绪，缺失时无感回退至 [`CanvasTarget`] 2D。
+/// WebGPU 探测包装目标：探测 `navigator.gpu` 并暴露 [`Self::webgpu_detected`]；
+/// 在原生 `wgpu` WebGPU 呈现管线接入前（`pending-hardware`），[`Self::active_backend`] 如实报告
+/// [`WebRenderBackendKind::Canvas2d`] 并无感回退至 [`CanvasTarget`] 2D。
 pub struct WebGpuCanvasTarget {
+    webgpu_detected: bool,
     active_backend: crate::web::WebRenderBackendKind,
     fallback: CanvasTarget,
 }
 
 impl WebGpuCanvasTarget {
-    /// 绑定画布并探测 WebGPU 可用性；无 `navigator.gpu` 时自动退回 Canvas2D。
+    /// 绑定画布并探测 WebGPU 可用性；当前始终回退 Canvas2D 以保证零白屏与零未捕获 Promise 异常。
     ///
     /// # Errors
     /// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。
     pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
-        let has_webgpu = probe_webgpu_available();
+        let webgpu_detected = probe_webgpu_available();
         let fallback = CanvasTarget::attach(canvas_id)?;
         Ok(Self {
-            active_backend: crate::web::select_web_render_backend(has_webgpu),
+            webgpu_detected,
+            // Honest status until real wgpu WebGPU surface/pipeline rendering is wired (pending-hardware).
+            active_backend: crate::web::WebRenderBackendKind::Canvas2d,
             fallback,
         })
     }
 
-    /// 当前选中的渲染后端类别。
+    /// 浏览器是否同步探测到了 `navigator.gpu`。
+    #[must_use]
+    pub const fn webgpu_detected(&self) -> bool {
+        self.webgpu_detected
+    }
+
+    /// 当前实际用于呈现的渲染后端类别（目前恒为 `Canvas2d`）。
     #[must_use]
     pub const fn active_backend(&self) -> crate::web::WebRenderBackendKind {
         self.active_backend

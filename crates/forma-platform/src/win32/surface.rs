@@ -27,6 +27,8 @@ pub struct Win32Surface {
     ime: crate::ImeBridgeState,
     last_modifiers: KeyModifiers,
     last_pointer_button: Option<PointerButton>,
+    pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
+    pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_ime_events: Vec<ImeEvent>,
     pending_ax_actions: Vec<(u64, AxAction)>,
     clipboard_authorized: bool,
@@ -43,6 +45,8 @@ impl Win32Surface {
             ime: crate::ImeBridgeState::new(),
             last_modifiers: KeyModifiers::default(),
             last_pointer_button: None,
+            pending_pointer_buttons: Vec::new(),
+            pending_key_modifiers: Vec::new(),
             pending_ime_events: Vec::new(),
             pending_ax_actions: Vec::new(),
             clipboard_authorized: true,
@@ -88,6 +92,18 @@ impl Win32Surface {
         self.last_pointer_button
     }
 
+    /// 排空逐事件保留的指针按键队列 `(window, button, x, y, pressed)`。
+    pub fn take_pointer_button_events(&mut self) -> Vec<(WindowId, PointerButton, f32, f32, bool)> {
+        core::mem::take(&mut self.pending_pointer_buttons)
+    }
+
+    /// 排空逐事件保留的键盘修饰键队列 `(window, key, modifiers, pressed)`。
+    pub fn take_key_modifier_events(
+        &mut self,
+    ) -> Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)> {
+        core::mem::take(&mut self.pending_key_modifiers)
+    }
+
     /// 读取系统剪贴板文本。
     #[must_use]
     pub fn read_clipboard(&self, id: WindowId) -> Option<String> {
@@ -100,13 +116,12 @@ impl Win32Surface {
 
     /// 写入系统剪贴板文本（强制 4 MiB 与授权校验）。
     pub fn write_clipboard(&self, id: WindowId, text: &str) -> Result<(), FormaError> {
-        crate::guard_clipboard_write(self.clipboard_authorized, text)?;
         let hwnd = self
             .handle(id)
             .ok_or_else(|| FormaError::InvalidOperation {
                 reason: "Win32 window handle not open".to_owned(),
             })?;
-        ffi::write_clipboard_text(hwnd, text)
+        ffi::write_clipboard_text(hwnd, text, self.clipboard_authorized)
     }
 
     /// 打开 Win32 原生文件对话框（默认拒绝未授权上下文）。
@@ -179,10 +194,12 @@ impl Win32Surface {
             }
             ffi::RawKind::Down { x, y, button } => {
                 self.last_pointer_button = Some(button);
+                self.pending_pointer_buttons.push((id, button, x, y, true));
                 native_event = Some(NativeEvent::PointerPressed { id, x, y });
             }
             ffi::RawKind::Up { x, y, button } => {
                 self.last_pointer_button = Some(button);
+                self.pending_pointer_buttons.push((id, button, x, y, false));
                 native_event = Some(NativeEvent::PointerReleased { id, x, y });
             }
             ffi::RawKind::Wheel { x, y, delta_y } => {
@@ -190,7 +207,10 @@ impl Win32Surface {
             }
             ffi::RawKind::KeyDown { key, modifiers } => {
                 self.last_modifiers = modifiers;
-                if let Some(key) = map_key(key) {
+                let mapped = map_key(key);
+                self.pending_key_modifiers
+                    .push((id, mapped, modifiers, true));
+                if let Some(key) = mapped {
                     native_event = Some(NativeEvent::KeyPressed {
                         id,
                         key,
@@ -200,7 +220,10 @@ impl Win32Surface {
             }
             ffi::RawKind::KeyUp { key, modifiers } => {
                 self.last_modifiers = modifiers;
-                if let Some(key) = map_key(key) {
+                let mapped = map_key(key);
+                self.pending_key_modifiers
+                    .push((id, mapped, modifiers, false));
+                if let Some(key) = mapped {
                     native_event = Some(NativeEvent::KeyReleased {
                         id,
                         key,

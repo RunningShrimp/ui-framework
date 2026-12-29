@@ -543,21 +543,7 @@ impl ActorState {
         {
             self.pending_events.push(UiEvent::KeyShortcut(cmd));
         }
-        let mapped_key = match key_name.as_str() {
-            "Tab" | "tab" => Some(forma_kernel::Key::Tab),
-            "Enter" | "enter" | "Return" => Some(forma_kernel::Key::Enter),
-            "Space" | "space" | " " => Some(forma_kernel::Key::Space),
-            "Escape" | "escape" | "Esc" => Some(forma_kernel::Key::Escape),
-            "ArrowUp" | "Up" => Some(forma_kernel::Key::ArrowUp),
-            "ArrowDown" | "Down" => Some(forma_kernel::Key::ArrowDown),
-            "ArrowLeft" | "Left" => Some(forma_kernel::Key::ArrowLeft),
-            "ArrowRight" | "Right" => Some(forma_kernel::Key::ArrowRight),
-            "Home" | "home" => Some(forma_kernel::Key::Home),
-            "End" | "end" => Some(forma_kernel::Key::End),
-            "Backspace" | "backspace" => Some(forma_kernel::Key::Backspace),
-            "Delete" | "delete" => Some(forma_kernel::Key::Delete),
-            _ => None,
-        };
+        let mapped_key = forma_runtime::parse_key_name(&key_name);
         if let Some(key) = mapped_key {
             self.pending_inputs.push(EngineInput {
                 event_type: EventType::KeyDown,

@@ -35,10 +35,11 @@ pub use fuic_host::FuicWebHost;
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典）。
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；linked `.wasm` `wasm-opt -Oz` 验收为 `pending-tooling`）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
-/// Web 端统一优先使用 `forma_design::icons::IconRegistry` 矢量路径而非 OS 符号字体（防 tofu 缺字）。
+/// 集成契约常量：Web 宿主/渲染器应通过 `forma_design::icons::IconRegistry` 矢量路径渲染 UI 图标，
+/// 禁止依赖 OS 字体绘制 `⌘`/`⌥`/`✓` 等易产生 tofu 的符号。
 pub const WEB_PREFER_VECTOR_ICONS: bool = true;
 
 /// Web 渲染后端选择结果（WebGPU 优先，缺失时无感回退 Canvas2D）。

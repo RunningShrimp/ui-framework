@@ -19,7 +19,9 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
 };
@@ -354,15 +356,17 @@ unsafe extern "system" fn wnd_proc(
                 WM_IME_COMPOSITION => {
                     apply_ime_window_position(hwnd);
                     let flags = lparam as u32;
-                    if (flags & GCS_COMPSTR) != 0 {
-                        if let Some(text) = read_imm_string(hwnd, GCS_COMPSTR) {
-                            push(id, RawKind::ImePreedit { text });
-                        }
+                    if (flags & GCS_COMPSTR) != 0
+                        && let Some(text) = read_imm_string(hwnd, GCS_COMPSTR)
+                    {
+                        push(id, RawKind::ImePreedit { text });
                     }
                     if (flags & GCS_RESULTSTR) != 0 {
                         if let Some(text) = read_imm_string(hwnd, GCS_RESULTSTR) {
                             push(id, RawKind::ImeCommit { text });
                         }
+                        // Return 0 so DefWindowProcW does not synthesize duplicate WM_CHAR events.
+                        return 0;
                     }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
@@ -473,9 +477,9 @@ pub fn set_ime_cursor_rect(rect: ImeCursorRect) {
     UI.with(|ui| ui.borrow_mut().ime_cursor_rect = Some(rect));
 }
 
-/// 读取 Win32 剪贴板 `CF_UNICODETEXT`（受 4 MiB 上限保护）。
-pub fn read_clipboard_text(hwnd: isize) -> Option<String> {
-    // SAFETY: clipboard is opened and always closed before return.
+/// 读取 Win32 剪贴板 `CF_UNICODETEXT`（按 `GlobalSize` 有界读取，防越界与 2 MiB ASCII 截断）。
+pub(crate) fn read_clipboard_text(hwnd: isize) -> Option<String> {
+    // SAFETY: clipboard is opened and always closed before return; GlobalSize bounds all reads.
     unsafe {
         if OpenClipboard(hwnd as HWND) == 0 {
             return None;
@@ -484,24 +488,34 @@ pub fn read_clipboard_text(hwnd: isize) -> Option<String> {
         let text = if handle.is_null() {
             None
         } else {
-            let ptr = GlobalLock(handle) as *const u16;
-            if ptr.is_null() {
+            let byte_len = GlobalSize(handle);
+            if byte_len < 2 {
                 None
             } else {
-                let mut units = Vec::new();
-                let max_units = forma_kernel::MAX_CLIPBOARD_BYTES / 2;
-                let mut idx = 0usize;
-                while idx < max_units {
-                    let ch = *ptr.add(idx);
-                    if ch == 0 {
-                        break;
+                let ptr = GlobalLock(handle).cast::<u8>();
+                if ptr.is_null() {
+                    None
+                } else {
+                    // Read up to MAX_CLIPBOARD_BYTES + 1 UTF-16 code units (bounded by GlobalSize / 2)
+                    // so valid 4 MiB ASCII is preserved and >4 MiB payloads are rejected rather than truncated.
+                    let max_units = (byte_len / 2).min(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+                    let mut units = Vec::new();
+                    for idx in 0..max_units {
+                        // SAFETY: idx * 2 + 2 <= byte_len; read_unaligned handles arbitrary alignment safely.
+                        let unit = core::ptr::read_unaligned(ptr.add(idx * 2).cast::<u16>());
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
                     }
-                    units.push(ch);
-                    idx += 1;
+                    let _ = GlobalUnlock(handle);
+                    if units.len() > forma_kernel::MAX_CLIPBOARD_BYTES {
+                        None
+                    } else {
+                        let decoded = String::from_utf16_lossy(&units);
+                        (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
+                    }
                 }
-                let _ = GlobalUnlock(handle);
-                let decoded = String::from_utf16_lossy(&units);
-                (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
             }
         };
         let _ = CloseClipboard();
@@ -509,9 +523,13 @@ pub fn read_clipboard_text(hwnd: isize) -> Option<String> {
     }
 }
 
-/// 写入 Win32 剪贴板 `CF_UNICODETEXT`（强制授权与 4 MiB 上限）。
-pub fn write_clipboard_text(hwnd: isize, text: &str) -> Result<(), FormaError> {
-    crate::guard_clipboard_write(true, text)?;
+/// 写入 Win32 剪贴板 `CF_UNICODETEXT`（先分配后清空，强制授权与 4 MiB 上限）。
+pub(crate) fn write_clipboard_text(
+    hwnd: isize,
+    text: &str,
+    authorized: bool,
+) -> Result<(), FormaError> {
+    crate::guard_clipboard_write(authorized, text)?;
     let units = wide(text);
     let byte_len = units
         .len()
@@ -519,31 +537,31 @@ pub fn write_clipboard_text(hwnd: isize, text: &str) -> Result<(), FormaError> {
         .ok_or_else(|| FormaError::InvalidOperation {
             reason: "clipboard UTF-16 byte length overflow".to_owned(),
         })?;
-    // SAFETY: clipboard handle lifecycle adheres strictly to Win32 SetClipboardData ownership transfer.
+    // SAFETY: buffer is fully prepared before OpenClipboard/EmptyClipboard so failures never wipe existing data.
     unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if mem.is_null() {
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalAlloc failed".to_owned(),
+            });
+        }
+        let dst = GlobalLock(mem).cast::<u8>();
+        if dst.is_null() {
+            let _ = GlobalFree(mem);
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalLock failed".to_owned(),
+            });
+        }
+        core::ptr::copy_nonoverlapping(units.as_ptr().cast::<u8>(), dst, byte_len);
+        let _ = GlobalUnlock(mem);
+
         if OpenClipboard(hwnd as HWND) == 0 {
+            let _ = GlobalFree(mem);
             return Err(FormaError::InvalidOperation {
                 reason: "OpenClipboard failed".to_owned(),
             });
         }
         let _ = EmptyClipboard();
-        let mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-        if mem.is_null() {
-            let _ = CloseClipboard();
-            return Err(FormaError::InvalidOperation {
-                reason: "GlobalAlloc failed".to_owned(),
-            });
-        }
-        let dst = GlobalLock(mem) as *mut u16;
-        if dst.is_null() {
-            let _ = GlobalFree(mem);
-            let _ = CloseClipboard();
-            return Err(FormaError::InvalidOperation {
-                reason: "GlobalLock failed".to_owned(),
-            });
-        }
-        core::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
-        let _ = GlobalUnlock(mem);
         if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
             let _ = GlobalFree(mem);
             let _ = CloseClipboard();
@@ -556,22 +574,44 @@ pub fn write_clipboard_text(hwnd: isize, text: &str) -> Result<(), FormaError> {
     Ok(())
 }
 
-/// 打开 Win32 原生文件对话框（`GetOpenFileNameW`）。
-pub fn open_file_dialog(hwnd: isize, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
+/// 打开 Win32 原生文件对话框（`GetOpenFileNameW`，支持扩展名筛选与多选路径规范拼接）。
+pub(crate) fn open_file_dialog(
+    hwnd: isize,
+    req: &FileDialogRequest,
+) -> Result<Vec<String>, FormaError> {
     let mut buf = vec![0u16; 32_768];
     let title = wide(&req.title);
+    let cleaned_exts: Vec<String> = req
+        .extensions
+        .iter()
+        .map(|ext| ext.trim_start_matches('.').to_owned())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    let filter_units = if cleaned_exts.is_empty() {
+        None
+    } else {
+        let patterns: Vec<String> = cleaned_exts.iter().map(|ext| format!("*.{ext}")).collect();
+        let mut units: Vec<u16> = "Allowed Files".encode_utf16().collect();
+        units.push(0);
+        units.extend(patterns.join(";").encode_utf16());
+        units.push(0);
+        units.push(0);
+        Some(units)
+    };
     let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST;
     if req.allow_multiple {
         flags |= OFN_ALLOWMULTISELECT;
     }
+    // SAFETY: OPENFILENAMEW is a plain C struct; zeroed initializes all optional pointers and flags to null/0.
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = hwnd as HWND;
+    ofn.lpstrFilter = filter_units.as_ref().map_or(null(), |u| u.as_ptr());
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
     ofn.Flags = flags;
-    // SAFETY: all pointers reference stack/vec buffers alive across GetOpenFileNameW.
+    // SAFETY: all pointers reference local buffers alive across GetOpenFileNameW.
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
     if ok == 0 {
         return Ok(Vec::new());
@@ -581,13 +621,28 @@ pub fn open_file_dialog(hwnd: isize, req: &FileDialogRequest) -> Result<Vec<Stri
         .take_while(|slice| !slice.is_empty())
         .map(String::from_utf16_lossy)
         .collect();
-    if parts.len() <= 1 {
-        return Ok(parts);
-    }
-    let dir = &parts[0];
-    Ok(parts[1..]
-        .iter()
-        .map(|name| format!("{dir}\\{name}"))
+    let joined = if parts.len() <= 1 {
+        parts
+    } else {
+        let dir = parts[0].trim_end_matches(['\\', '/']);
+        parts[1..]
+            .iter()
+            .map(|name| format!("{dir}\\{name}"))
+            .collect()
+    };
+    Ok(joined
+        .into_iter()
+        .filter(|path| {
+            cleaned_exts.is_empty()
+                || std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        cleaned_exts
+                            .iter()
+                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                    })
+        })
         .collect())
 }
 
