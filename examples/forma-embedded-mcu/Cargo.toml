@@ -10,7 +10,7 @@ description = "FormaUI RP2350 / ESP32-S3 no_std StripRenderer + baked 1bpp CJK f
 
 [lib]
 name = "hmi_cjk_16"
-path = "src/generated_font.rs"
+path = "src/lib.rs"
 
 [[bin]]
 name = "forma-embedded-mcu"
@@ -20,4 +20,4 @@ path = "src/main.rs"
 forma-design = { path = "../../crates/forma-design", default-features = false }
 forma-kernel = { path = "../../crates/forma-kernel", default-features = false }
 forma-layout = { path = "../../crates/forma-layout", default-features = false }
-forma-render-embedded = { path = "../../packages/forma-render-embedded" }
+forma-render-embedded = { path = "../../packages/forma-render-embedded", default-features = false }

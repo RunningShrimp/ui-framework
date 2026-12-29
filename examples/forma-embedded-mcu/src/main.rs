@@ -1,96 +1,88 @@
-//! RP2350 / ESP32-S3 `no_std` OLED (`128x64` Mono1bpp) reference demo (`SPEC-V3-04-R5`).
+//! RP2350 / ESP32-S3 `no_std` OLED (`128x64` Mono1bpp) & ST7789 (`320x240` RGB565) demo (`SPEC-V3-04-R5`).
 //!
 //! Replaces the 1.74 MiB Noto Sans SC OTF with the baked `7,980 B` 1bpp `HMI_CJK_16` subset
-//! and streams 8-row strips (`<= 128 B` encoded strip buffer) through `StripRenderer`.
+//! and streams bounded horizontal strips through `Ssd1306SpiSink` and `St7789SpiSink`.
 #![cfg_attr(target_os = "none", no_std, no_main)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
-use alloc::vec::Vec;
+use forma_kernel::FormaError;
+use forma_render_embedded::StripRenderStats;
+#[cfg(not(target_os = "none"))]
+use hmi_cjk_16::HMI_CJK_16;
+use hmi_cjk_16::spi_panel::{SpiBus, Ssd1306SpiSink, render_ssd1306_scene};
+#[cfg(not(target_os = "none"))]
+use hmi_cjk_16::spi_panel::{St7789SpiSink, render_st7789_scene};
 
-use forma_kernel::{FormaError, Rect, SceneItem};
-use forma_render_embedded::{
-    FramebufferSink, PixelFormat, StripConfig, StripRenderStats, StripRenderer,
-};
-use hmi_cjk_16::{BitmapFont, HMI_CJK_16};
+struct NoopSpiBus;
 
-const WIDTH: u16 = 128;
-const HEIGHT: u16 = 64;
-const STRIP_HEIGHT: u16 = 8;
+impl SpiBus for NoopSpiBus {
+    fn cs_low(&mut self) {}
+    fn cs_high(&mut self) {}
+    fn dc_command(&mut self) {}
+    fn dc_data(&mut self) {}
+    fn write_bytes(&mut self, _data: &[u8]) -> Result<(), FormaError> {
+        Ok(())
+    }
+}
 
-fn push_mono_text(items: &mut Vec<SceneItem>, x: f32, y: f32, text: &str) {
-    let mut pen_x = x;
-    for ch in text.chars() {
-        let Some(g) = HMI_CJK_16.glyph(ch) else {
-            pen_x += 6.0;
-            continue;
-        };
-        let gx = pen_x + f32::from(g.x_offset);
-        let gy = y + f32::from(g.y_offset);
-        for row in 0..g.height {
-            let mut col = 0u8;
-            while col < g.width {
-                if HMI_CJK_16.pixel_alpha(&g, col, row) > 0 {
-                    let start = col;
-                    col += 1;
-                    while col < g.width && HMI_CJK_16.pixel_alpha(&g, col, row) > 0 {
-                        col += 1;
-                    }
-                    items.push(SceneItem::Rect {
-                        rect: Rect {
-                            x: gx + f32::from(start),
-                            y: gy + f32::from(row),
-                            width: f32::from(col - start),
-                            height: 1.0,
-                        },
-                        rgba: [255, 255, 255, 255],
-                        clip: None,
-                    });
-                } else {
-                    col += 1;
-                }
-            }
-        }
-        pen_x += f32::from(g.advance_x.max(1));
+#[cfg(not(target_os = "none"))]
+#[derive(Default)]
+struct HostSpiBus {
+    writes: usize,
+}
+
+#[cfg(not(target_os = "none"))]
+impl SpiBus for HostSpiBus {
+    fn cs_low(&mut self) {}
+    fn cs_high(&mut self) {}
+    fn dc_command(&mut self) {}
+    fn dc_data(&mut self) {}
+    fn write_bytes(&mut self, _data: &[u8]) -> Result<(), FormaError> {
+        self.writes = self.writes.saturating_add(1);
+        Ok(())
     }
 }
 
 /// Renders one `128x64` Mono1bpp OLED frame and returns `(strip_bytes, stats)`.
 pub fn render_oled_frame() -> Result<(usize, StripRenderStats), FormaError> {
-    let mut renderer = StripRenderer::new(StripConfig {
-        width: WIDTH,
-        height: HEIGHT,
-        strip_height: STRIP_HEIGHT,
-        format: PixelFormat::Mono1Bpp,
-    });
-    let mut sink = FramebufferSink::new(WIDTH, HEIGHT, PixelFormat::Mono1Bpp);
-    let mut items = Vec::new();
-    items.push(SceneItem::Rect {
-        rect: Rect {
-            x: 0.0,
-            y: 0.0,
-            width: f32::from(WIDTH),
-            height: 2.0,
-        },
-        rgba: [255, 255, 255, 255],
-        clip: None,
-    });
-    push_mono_text(&mut items, 4.0, 12.0, "温度24C");
-    push_mono_text(&mut items, 4.0, 36.0, "湿度52%");
-    let stats = renderer.render_items(&items, [0, 0, 0, 255], None, &mut sink)?;
-    Ok((renderer.strip_buffer_bytes(), stats))
+    let mut sink = Ssd1306SpiSink::new(NoopSpiBus);
+    render_ssd1306_scene(&mut sink)
 }
 
 #[cfg(not(target_os = "none"))]
 fn main() -> Result<(), FormaError> {
-    let (strip_bytes, stats) = render_oled_frame()?;
+    let mut ssd_sink = Ssd1306SpiSink::new(HostSpiBus::default());
+    let (ssd_strip, ssd_stats) = render_ssd1306_scene(&mut ssd_sink)?;
+    let ssd_spi = ssd_sink.stats();
     println!(
-        "forma-embedded-mcu (host simulation): strip={}B font_flash={}B strips={} flushed={}B",
-        strip_bytes,
+        "forma-embedded-mcu ssd1306 (host simulation): strip={}B font_flash={}B strips={} flushed={}B cmd={}B data={}B tx={} writes={} crc32=0x{:08x}",
+        ssd_strip,
         HMI_CJK_16.flash_bytes(),
-        stats.strips_rendered,
-        stats.bytes_flushed,
+        ssd_stats.strips_rendered,
+        ssd_stats.bytes_flushed,
+        ssd_spi.cmd_bytes,
+        ssd_spi.data_bytes,
+        ssd_spi.transactions,
+        ssd_sink.bus().writes,
+        ssd_spi.crc32,
+    );
+
+    let mut tft_sink = St7789SpiSink::new(HostSpiBus::default());
+    let (tft_strip, tft_stats) = render_st7789_scene(&mut tft_sink)?;
+    let tft_spi = tft_sink.stats();
+    println!(
+        "forma-embedded-mcu st7789 (host simulation): strip={}B font_flash={}B strips={} flushed={}B cmd={}B data={}B tx={} writes={} crc32=0x{:08x}",
+        tft_strip,
+        HMI_CJK_16.flash_bytes(),
+        tft_stats.strips_rendered,
+        tft_stats.bytes_flushed,
+        tft_spi.cmd_bytes,
+        tft_spi.data_bytes,
+        tft_spi.transactions,
+        tft_sink.bus().writes,
+        tft_spi.crc32,
     );
     Ok(())
 }
