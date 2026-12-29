@@ -101,6 +101,7 @@ CLANGXX="$LLVM_BIN/clang++"
 LLVM_AR="$LLVM_BIN/llvm-ar"
 LLVM_STRIP="$LLVM_BIN/llvm-strip"
 SYSROOT="$DEVECO_ROOT/sdk/default/openharmony/native/sysroot"
+LIBCXX_SHARED="$DEVECO_ROOT/sdk/default/openharmony/native/llvm/lib/aarch64-linux-ohos/libc++_shared.so"
 JAVA_BIN="${JAVA_HOME:-$DEVECO_ROOT/jbr/Contents/Home}/bin/java"
 if [[ ! -x "$JAVA_BIN" ]]; then
   JAVA_BIN="$(command -v java || true)"
@@ -114,6 +115,10 @@ for tool in "$RESTOOL" "$ES2ABC" "$CLANG" "$CLANGXX" "$LLVM_AR" "$LLVM_STRIP" "$
 done
 if [[ ! -f "$PACK_JAR" ]]; then
   echo "ERROR: app_packing_tool.jar not found at '$PACK_JAR'" >&2
+  exit 1
+fi
+if [[ ! -f "$LIBCXX_SHARED" ]]; then
+  echo "ERROR: libc++_shared.so not found at '$LIBCXX_SHARED'" >&2
   exit 1
 fi
 for host_cmd in cargo python3; do
@@ -237,6 +242,9 @@ echo "=== [2/4] Building libforma_ohos_host.so (OH_NativeXComponent + NAPI glue)
   "$HOST_DIR/entry/src/main/cpp/forma_xcomponent_napi.cpp" \
   -lace_ndk.z -lace_napi.z -lnative_window -lhilog_ndk.z -ldl
 "$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libforma_ohos_host.so"
+# libforma_ohos_host.so links against libc++_shared.so; OHOS HAPs must bundle it.
+install -m 0755 "$LIBCXX_SHARED" "$PKG_DIR/libs/arm64-v8a/libc++_shared.so"
+"$LLVM_STRIP" "$PKG_DIR/libs/arm64-v8a/libc++_shared.so"
 
 echo "=== [3/4] Compiling ArkTS bytecode (es2abc) + resources (restool) ==="
 cat > "$WORK_DIR/EntryAbility.js" <<EOF
@@ -255,6 +263,9 @@ function loadFormaHost() {
     }
     if (!mod || typeof mod.onAvoidArea !== 'function') {
       mod = globalThis.requireNapi('forma_ohos_host');
+    }
+    if (!mod || typeof mod.onAvoidArea !== 'function') {
+      hilog.warn(LOG_DOMAIN, LOG_TAG, 'requireNapi(forma_ohos_host) returned %{public}s', String(mod));
     }
     return mod;
   } catch (err) {
@@ -662,6 +673,8 @@ done
 
 echo "$HILOG_OUT"
 if [[ "$ALL_OK" -ne 1 ]]; then
+  echo "=== diagnostic hilog ===" >&2
+  "$HDC" -t "$TARGET" shell "hilog -x | grep -E 'NativeModuleManager|dlopen|forma_ohos_host|Error|JSERROR|FORMA_OHOS' | tail -n 200; echo RC=\$?" >&2 || true
   echo "ERROR: missing required FORMA_OHOS lifecycle markers in hilog" >&2
   exit 1
 fi
