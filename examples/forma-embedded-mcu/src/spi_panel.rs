@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::ToString;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use forma_kernel::{FormaError, Rect, SceneItem};
@@ -65,6 +64,109 @@ const HMI_CARD_W: f32 = 288.0;
 const HMI_CARD_H: f32 = 160.0;
 const SSD1306_LINES: [&str; 2] = ["温度24C", "湿度52%"];
 const ST7789_LINES: [&str; 4] = ["FormaUI HMI", "温度: 24C", "湿度: 52%", "设定: OK"];
+const MERGE_SCRATCH: usize = 96;
+
+#[derive(Clone, Copy)]
+struct BgRectSpec {
+    rect: Rect,
+    rgba: [u8; 4],
+}
+
+#[derive(Clone, Copy)]
+struct TextRunSpec<'a> {
+    x: i32,
+    y: i32,
+    text: &'a str,
+    color: [u8; 4],
+    fallback_advance: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SpanEntry {
+    x: i16,
+    w: i16,
+    y_end: i16,
+    rgba: [u8; 4],
+}
+
+const SSD1306_BG_RECTS: [BgRectSpec; 1] = [BgRectSpec {
+    rect: Rect {
+        x: 0.0,
+        y: 0.0,
+        width: SSD1306_WIDTH as f32,
+        height: 2.0,
+    },
+    rgba: [255, 255, 255, 255],
+}];
+
+const SSD1306_TEXT_RUNS: [TextRunSpec<'static>; 2] = [
+    TextRunSpec {
+        x: 4,
+        y: 12,
+        text: SSD1306_LINES[0],
+        color: [255, 255, 255, 255],
+        fallback_advance: 6,
+    },
+    TextRunSpec {
+        x: 4,
+        y: 36,
+        text: SSD1306_LINES[1],
+        color: [255, 255, 255, 255],
+        fallback_advance: 6,
+    },
+];
+
+const ST7789_BG_RECTS: [BgRectSpec; 2] = [
+    BgRectSpec {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: ST7789_WIDTH as f32,
+            height: HMI_STATUS_BAR_HEIGHT,
+        },
+        rgba: [24, 34, 52, 255],
+    },
+    BgRectSpec {
+        rect: Rect {
+            x: HMI_CARD_X,
+            y: HMI_CARD_Y,
+            width: HMI_CARD_W,
+            height: HMI_CARD_H,
+        },
+        rgba: [28, 38, 56, 255],
+    },
+];
+
+const ST7789_TEXT_RUNS: [TextRunSpec<'static>; 4] = [
+    TextRunSpec {
+        x: 20,
+        y: 12,
+        text: ST7789_LINES[0],
+        color: [235, 242, 255, 255],
+        fallback_advance: 8,
+    },
+    TextRunSpec {
+        x: 32,
+        y: 88,
+        text: ST7789_LINES[1],
+        color: [120, 210, 255, 255],
+        fallback_advance: 8,
+    },
+    TextRunSpec {
+        x: 32,
+        y: 128,
+        text: ST7789_LINES[2],
+        color: [140, 240, 190, 255],
+        fallback_advance: 8,
+    },
+    TextRunSpec {
+        x: 32,
+        y: 168,
+        text: ST7789_LINES[3],
+        color: [240, 245, 255, 255],
+        fallback_advance: 8,
+    },
+];
 
 /// Minimal blocking SPI panel bus interface (`no_std`, zero external HAL dependency).
 pub trait SpiBus {
@@ -416,53 +518,295 @@ impl<B: SpiBus> DisplaySink for St7789SpiSink<B> {
     }
 }
 
-fn push_baked_text(
-    items: &mut Vec<SceneItem>,
-    x: f32,
-    y: f32,
-    text: &str,
-    color: [u8; 4],
-    fallback_advance: f32,
+fn for_each_run_row_span(
+    run: TextRunSpec<'_>,
+    strip_y0: i32,
+    strip_y1: i32,
+    mut emit: impl FnMut(i32, i32, i32, [u8; 4]),
 ) {
-    let mut pen_x = x;
-    for ch in text.chars() {
-        let Some(g) = HMI_CJK_16.glyph(ch) else {
-            pen_x += fallback_advance;
-            continue;
-        };
-        let gx = pen_x + f32::from(g.x_offset);
-        let gy = y + f32::from(g.y_offset);
-        for row in 0..g.height {
-            let mut col = 0u8;
-            while col < g.width {
-                let alpha = HMI_CJK_16.pixel_alpha(&g, col, row);
-                if alpha == 0 {
+    let mut line_min_y = i32::MAX;
+    let mut line_max_y = i32::MIN;
+    for ch in run.text.chars() {
+        if let Some(g) = HMI_CJK_16.glyph(ch)
+            && g.height > 0
+        {
+            let gy = run.y.saturating_add(i32::from(g.y_offset));
+            line_min_y = line_min_y.min(gy);
+            line_max_y = line_max_y.max(gy.saturating_add(i32::from(g.height)));
+        }
+    }
+    let y_start = strip_y0.max(line_min_y);
+    let y_end = strip_y1.min(line_max_y);
+    if y_start >= y_end {
+        return;
+    }
+
+    for y in y_start..y_end {
+        let mut pen_x = run.x;
+        let mut pending: Option<(i32, i32, [u8; 4])> = None;
+        for ch in run.text.chars() {
+            let Some(g) = HMI_CJK_16.glyph(ch) else {
+                pen_x = pen_x.saturating_add(run.fallback_advance);
+                continue;
+            };
+            let gy = run.y.saturating_add(i32::from(g.y_offset));
+            let g_bottom = gy.saturating_add(i32::from(g.height));
+            if y >= gy && y < g_bottom {
+                let gx = pen_x.saturating_add(i32::from(g.x_offset));
+                let row = (y - gy) as u8;
+                let mut col = 0u8;
+                while col < g.width {
+                    let alpha = HMI_CJK_16.pixel_alpha(&g, col, row);
+                    if alpha == 0 {
+                        col += 1;
+                        continue;
+                    }
+                    let col_start = col;
                     col += 1;
-                    continue;
+                    while col < g.width && HMI_CJK_16.pixel_alpha(&g, col, row) == alpha {
+                        col += 1;
+                    }
+                    let eff_a = ((u16::from(run.color[3]) * u16::from(alpha)) / 255) as u8;
+                    if eff_a == 0 {
+                        continue;
+                    }
+                    let sx = gx.saturating_add(i32::from(col_start));
+                    let ex = gx.saturating_add(i32::from(col));
+                    let rgba = [run.color[0], run.color[1], run.color[2], eff_a];
+                    if let Some((px, pe, prgba)) = pending {
+                        // Guard both bounds so negative x_offset glyphs cannot bridge disjoint spans.
+                        if sx <= pe && ex >= px && rgba == prgba {
+                            pending = Some((px.min(sx), pe.max(ex), prgba));
+                        } else {
+                            emit(y, px, pe, prgba);
+                            pending = Some((sx, ex, rgba));
+                        }
+                    } else {
+                        pending = Some((sx, ex, rgba));
+                    }
                 }
-                let start = col;
-                col += 1;
-                while col < g.width && HMI_CJK_16.pixel_alpha(&g, col, row) == alpha {
-                    col += 1;
-                }
-                let eff_a = ((u16::from(color[3]) * u16::from(alpha)) / 255) as u8;
-                if eff_a == 0 {
-                    continue;
-                }
-                items.push(SceneItem::Rect {
-                    rect: Rect {
-                        x: gx + f32::from(start),
-                        y: gy + f32::from(row),
-                        width: f32::from(col - start),
-                        height: 1.0,
-                    },
-                    rgba: [color[0], color[1], color[2], eff_a],
-                    clip: None,
-                });
+            }
+            pen_x = pen_x.saturating_add(i32::from(g.advance_x.max(1)));
+        }
+        if let Some((px, pe, prgba)) = pending {
+            emit(y, px, pe, prgba);
+        }
+    }
+}
+
+fn emit_span_2d(
+    items: &mut Vec<SceneItem>,
+    search_start: usize,
+    y: i32,
+    sx: i32,
+    ex: i32,
+    rgba: [u8; 4],
+) {
+    if ex <= sx {
+        return;
+    }
+    let xf = sx as f32;
+    let wf = (ex - sx) as f32;
+    let yf = y as f32;
+    if let Some(tail) = items.get_mut(search_start..) {
+        for item in tail.iter_mut().rev() {
+            if let SceneItem::Rect {
+                rect,
+                rgba: r_rgba,
+                clip: None,
+            } = item
+                && rect.x == xf
+                && rect.width == wf
+                && (rect.y + rect.height) == yf
+                && *r_rgba == rgba
+            {
+                rect.height += 1.0;
+                return;
             }
         }
-        pen_x += f32::from(g.advance_x.max(1));
     }
+    items.push(SceneItem::Rect {
+        rect: Rect {
+            x: xf,
+            y: yf,
+            width: wf,
+            height: 1.0,
+        },
+        rgba,
+        clip: None,
+    });
+}
+
+fn push_baked_text_strip(
+    items: &mut Vec<SceneItem>,
+    run: TextRunSpec<'_>,
+    strip_y0: i32,
+    strip_y1: i32,
+) {
+    let search_start = items.len();
+    for_each_run_row_span(run, strip_y0, strip_y1, |y, sx, ex, rgba| {
+        emit_span_2d(items, search_start, y, sx, ex, rgba);
+    });
+}
+
+fn rect_overlaps_strip(rect: Rect, sy: u16, sy_end: u16) -> bool {
+    rect.y < f32::from(sy_end) && rect.y + rect.height > f32::from(sy)
+}
+
+fn count_merged_run_spans(
+    run: TextRunSpec<'_>,
+    strip_y0: i32,
+    strip_y1: i32,
+    scratch: &mut [SpanEntry; MERGE_SCRATCH],
+) -> usize {
+    let mut len = 0usize;
+    let mut total_row_spans = 0usize;
+    let mut overflow = false;
+    for_each_run_row_span(run, strip_y0, strip_y1, |y, sx, ex, rgba| {
+        if ex <= sx {
+            return;
+        }
+        total_row_spans = total_row_spans.saturating_add(1);
+        if overflow {
+            return;
+        }
+        let (Ok(x16), Ok(w16), Ok(y16), Ok(y_end16)) = (
+            i16::try_from(sx),
+            i16::try_from(ex - sx),
+            i16::try_from(y),
+            i16::try_from(y.saturating_add(1)),
+        ) else {
+            overflow = true;
+            return;
+        };
+        if y_end16 <= y16 {
+            overflow = true;
+            return;
+        }
+        if let Some(active) = scratch.get_mut(..len) {
+            for entry in active.iter_mut().rev() {
+                if entry.x == x16 && entry.w == w16 && entry.y_end == y16 && entry.rgba == rgba {
+                    entry.y_end = y_end16;
+                    return;
+                }
+            }
+        }
+        if let Some(slot) = scratch.get_mut(len) {
+            *slot = SpanEntry {
+                x: x16,
+                w: w16,
+                y_end: y_end16,
+                rgba,
+            };
+            len += 1;
+        } else {
+            overflow = true;
+        }
+    });
+    if overflow { total_row_spans } else { len }
+}
+
+fn max_strip_items(
+    height: u16,
+    strip_height: u16,
+    bg_rects: &[BgRectSpec],
+    text_runs: &[TextRunSpec<'_>],
+) -> usize {
+    if height == 0 || strip_height == 0 {
+        return 0;
+    }
+    let mut scratch = [SpanEntry {
+        x: 0,
+        w: 0,
+        y_end: 0,
+        rgba: [0; 4],
+    }; MERGE_SCRATCH];
+    let mut max_cap = 0usize;
+    let mut sy = 0u16;
+    while sy < height {
+        let sy_end = sy.saturating_add(strip_height).min(height);
+        let mut strip_count = bg_rects
+            .iter()
+            .filter(|bg| rect_overlaps_strip(bg.rect, sy, sy_end))
+            .count();
+        for &run in text_runs {
+            strip_count = strip_count.saturating_add(count_merged_run_spans(
+                run,
+                i32::from(sy),
+                i32::from(sy_end),
+                &mut scratch,
+            ));
+        }
+        max_cap = max_cap.max(strip_count);
+        sy = sy_end;
+    }
+    max_cap
+}
+
+fn fill_strip_items(
+    items: &mut Vec<SceneItem>,
+    bg_rects: &[BgRectSpec],
+    text_runs: &[TextRunSpec<'_>],
+    sy: u16,
+    sy_end: u16,
+) {
+    items.clear();
+    for bg in bg_rects {
+        if rect_overlaps_strip(bg.rect, sy, sy_end) {
+            items.push(SceneItem::Rect {
+                rect: bg.rect,
+                rgba: bg.rgba,
+                clip: None,
+            });
+        }
+    }
+    for &run in text_runs {
+        push_baked_text_strip(items, run, i32::from(sy), i32::from(sy_end));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_scene_strips(
+    renderer: &mut StripRenderer,
+    sink: &mut impl DisplaySink,
+    width: u16,
+    height: u16,
+    strip_height: u16,
+    clear_rgba: [u8; 4],
+    bg_rects: &[BgRectSpec],
+    text_runs: &[TextRunSpec<'_>],
+) -> Result<StripRenderStats, FormaError> {
+    let mut stats = StripRenderStats::default();
+    if width == 0 || height == 0 || strip_height == 0 {
+        return Ok(stats);
+    }
+    let max_cap = max_strip_items(height, strip_height, bg_rects, text_runs);
+    let mut items = Vec::with_capacity(max_cap);
+    let mut sy = 0u16;
+    while sy < height {
+        let sy_end = sy.saturating_add(strip_height).min(height);
+        fill_strip_items(&mut items, bg_rects, text_runs, sy, sy_end);
+        let strip_stats = renderer.render_items(
+            &items,
+            clear_rgba,
+            Some(Rect {
+                x: 0.0,
+                y: f32::from(sy),
+                width: f32::from(width),
+                height: f32::from(sy_end - sy),
+            }),
+            sink,
+        )?;
+        stats.strips_rendered = stats
+            .strips_rendered
+            .saturating_add(strip_stats.strips_rendered);
+        stats.bytes_flushed = stats
+            .bytes_flushed
+            .saturating_add(strip_stats.bytes_flushed);
+        stats.draw_calls = stats.draw_calls.saturating_add(strip_stats.draw_calls);
+        sy = sy_end;
+    }
+    Ok(stats)
 }
 
 /// Initializes `sink` and renders the reference `128x64` `Mono1Bpp` OLED scene.
@@ -476,33 +820,16 @@ pub fn render_ssd1306_scene<B: SpiBus>(
         strip_height: SSD1306_STRIP_HEIGHT,
         format: PixelFormat::Mono1Bpp,
     });
-    let mut items = vec![SceneItem::Rect {
-        rect: Rect {
-            x: 0.0,
-            y: 0.0,
-            width: f32::from(SSD1306_WIDTH),
-            height: 2.0,
-        },
-        rgba: [255, 255, 255, 255],
-        clip: None,
-    }];
-    push_baked_text(
-        &mut items,
-        4.0,
-        12.0,
-        SSD1306_LINES[0],
-        [255, 255, 255, 255],
-        6.0,
-    );
-    push_baked_text(
-        &mut items,
-        4.0,
-        36.0,
-        SSD1306_LINES[1],
-        [255, 255, 255, 255],
-        6.0,
-    );
-    let stats = renderer.render_items(&items, [0, 0, 0, 255], None, sink)?;
+    let stats = render_scene_strips(
+        &mut renderer,
+        sink,
+        SSD1306_WIDTH,
+        SSD1306_HEIGHT,
+        SSD1306_STRIP_HEIGHT,
+        [0, 0, 0, 255],
+        &SSD1306_BG_RECTS,
+        &SSD1306_TEXT_RUNS,
+    )?;
     Ok((renderer.strip_buffer_bytes(), stats))
 }
 
@@ -517,61 +844,16 @@ pub fn render_st7789_scene<B: SpiBus>(
         strip_height: ST7789_STRIP_HEIGHT,
         format: PixelFormat::Rgb565Le,
     });
-    let mut items = vec![
-        SceneItem::Rect {
-            rect: Rect {
-                x: 0.0,
-                y: 0.0,
-                width: f32::from(ST7789_WIDTH),
-                height: HMI_STATUS_BAR_HEIGHT,
-            },
-            rgba: [24, 34, 52, 255],
-            clip: None,
-        },
-        SceneItem::Rect {
-            rect: Rect {
-                x: HMI_CARD_X,
-                y: HMI_CARD_Y,
-                width: HMI_CARD_W,
-                height: HMI_CARD_H,
-            },
-            rgba: [28, 38, 56, 255],
-            clip: None,
-        },
-    ];
-    push_baked_text(
-        &mut items,
-        20.0,
-        12.0,
-        ST7789_LINES[0],
-        [235, 242, 255, 255],
-        8.0,
-    );
-    push_baked_text(
-        &mut items,
-        32.0,
-        88.0,
-        ST7789_LINES[1],
-        [120, 210, 255, 255],
-        8.0,
-    );
-    push_baked_text(
-        &mut items,
-        32.0,
-        128.0,
-        ST7789_LINES[2],
-        [140, 240, 190, 255],
-        8.0,
-    );
-    push_baked_text(
-        &mut items,
-        32.0,
-        168.0,
-        ST7789_LINES[3],
-        [240, 245, 255, 255],
-        8.0,
-    );
-    let stats = renderer.render_items(&items, HMI_CLEAR_RGBA, None, sink)?;
+    let stats = render_scene_strips(
+        &mut renderer,
+        sink,
+        ST7789_WIDTH,
+        ST7789_HEIGHT,
+        ST7789_STRIP_HEIGHT,
+        HMI_CLEAR_RGBA,
+        &ST7789_BG_RECTS,
+        &ST7789_TEXT_RUNS,
+    )?;
     Ok((renderer.strip_buffer_bytes(), stats))
 }
 
@@ -580,6 +862,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use alloc::vec;
 
     struct MockSpiBus {
         cs_asserted: bool,
@@ -801,5 +1084,122 @@ mod tests {
         assert_eq!(tft_data.bus().cs_low_count, 1);
         assert_eq!(tft_data.bus().cs_high_count, 1);
         assert_eq!(tft_data.stats().data_bytes, 0);
+    }
+
+    #[test]
+    fn strip_scoped_2d_span_merge_bounds_peak_items_and_avoids_reallocation() {
+        let ssd_max = max_strip_items(
+            SSD1306_HEIGHT,
+            SSD1306_STRIP_HEIGHT,
+            &SSD1306_BG_RECTS,
+            &SSD1306_TEXT_RUNS,
+        );
+        let tft_max = max_strip_items(
+            ST7789_HEIGHT,
+            ST7789_STRIP_HEIGHT,
+            &ST7789_BG_RECTS,
+            &ST7789_TEXT_RUNS,
+        );
+        assert!(ssd_max > 0 && ssd_max <= 64, "ssd_max={ssd_max}");
+        assert!(tft_max > 0 && tft_max <= 64, "tft_max={tft_max}");
+
+        for (height, strip_h, bg, runs, max_cap) in [
+            (
+                SSD1306_HEIGHT,
+                SSD1306_STRIP_HEIGHT,
+                &SSD1306_BG_RECTS[..],
+                &SSD1306_TEXT_RUNS[..],
+                ssd_max,
+            ),
+            (
+                ST7789_HEIGHT,
+                ST7789_STRIP_HEIGHT,
+                &ST7789_BG_RECTS[..],
+                &ST7789_TEXT_RUNS[..],
+                tft_max,
+            ),
+        ] {
+            let mut items = Vec::with_capacity(max_cap);
+            let mut peak = 0usize;
+            let mut sy = 0u16;
+            while sy < height {
+                let sy_end = sy.saturating_add(strip_h).min(height);
+                fill_strip_items(&mut items, bg, runs, sy, sy_end);
+                assert!(
+                    items.len() <= max_cap,
+                    "strip [{sy}, {sy_end}) emitted {} > pre-sized {max_cap}",
+                    items.len()
+                );
+                assert_eq!(items.capacity(), max_cap);
+                peak = peak.max(items.len());
+                sy = sy_end;
+            }
+            assert_eq!(peak, max_cap);
+        }
+    }
+
+    #[test]
+    fn horizontal_cross_glyph_and_vertical_span_merge_work() {
+        let color = [255, 255, 255, 255];
+
+        // Adjacent '_' glyphs touch horizontally (width=9, advance=9, x_offset=0).
+        let mut horiz = Vec::new();
+        let underscore_run = TextRunSpec {
+            x: 10,
+            y: 0,
+            text: "__",
+            color,
+            fallback_advance: 8,
+        };
+        push_baked_text_strip(&mut horiz, underscore_run, 0, 40);
+        assert_eq!(horiz.len(), 1);
+        match &horiz[0] {
+            SceneItem::Rect { rect, rgba, clip } => {
+                assert_eq!(rect.x, 10.0);
+                assert_eq!(rect.width, 18.0);
+                assert!(rect.height >= 1.0);
+                assert_eq!(*rgba, color);
+                assert!(clip.is_none());
+            }
+            other => panic!("expected merged SceneItem::Rect, got {other:?}"),
+        }
+
+        // 'I' has a tall uniform vertical stem that merges across consecutive rows.
+        let mut vert = Vec::new();
+        let stem_run = TextRunSpec {
+            x: 4,
+            y: 0,
+            text: "I",
+            color,
+            fallback_advance: 8,
+        };
+        push_baked_text_strip(&mut vert, stem_run, 0, 40);
+        assert!(
+            vert.iter().any(|item| matches!(
+                item,
+                SceneItem::Rect { rect, .. } if rect.height > 1.0
+            )),
+            "expected vertical stem merge with height > 1.0, got {vert:?}"
+        );
+
+        // Strip outside glyph vertical bounds emits nothing.
+        let mut skipped = Vec::new();
+        push_baked_text_strip(&mut skipped, stem_run, 40, 50);
+        assert!(skipped.is_empty());
+
+        // Synthetic touching horizontal spans on same row merge into one Rect.
+        let mut synthetic = Vec::new();
+        emit_span_2d(&mut synthetic, 0, 5, 10, 14, color);
+        emit_span_2d(&mut synthetic, 0, 6, 10, 14, color);
+        assert_eq!(synthetic.len(), 1);
+        match &synthetic[0] {
+            SceneItem::Rect { rect, .. } => {
+                assert_eq!(rect.x, 10.0);
+                assert_eq!(rect.y, 5.0);
+                assert_eq!(rect.width, 4.0);
+                assert_eq!(rect.height, 2.0);
+            }
+            other => panic!("expected merged SceneItem::Rect, got {other:?}"),
+        }
     }
 }
