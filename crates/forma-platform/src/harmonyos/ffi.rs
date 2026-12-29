@@ -540,122 +540,193 @@ fn wait_fence_fd(fence_fd: i32, timeout_ms: i32) -> Result<(), FormaError> {
     }
 }
 
+/// 在 OHOS AppSpawn (`normal_hap`) 进程内运行单条 `harmonyos::ffi` 自检用例。
+///
+/// 返回 `1` = 通过,`0` = 失败,`-1` = 索引越界(供 `scripts/test-ohos-hap.sh` 经 `dlopen`
+/// 在 SELinux 禁止 `execve` 的沙箱内实测 FFI 守卫)。
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+#[unsafe(no_mangle)]
+pub extern "C" fn forma_ohos_run_ffi_selftest(index: u32) -> i32 {
+    let res = match index {
+        0 => selftest_wait_and_close_fence_negative_fd(),
+        1 => selftest_wait_fence_fd_negative_fd_times_out(),
+        2 => selftest_null_handle_guards(),
+        3 => selftest_dispatch_a11y_action_guards(),
+        4 => selftest_stride_and_buffer_validation(),
+        _ => return -1,
+    };
+    i32::from(res.is_ok())
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn selftest_wait_and_close_fence_negative_fd() -> Result<(), &'static str> {
+    if wait_and_close_fence(-1, 0).is_err() {
+        return Err("wait_and_close_fence(-1, 0) returned Err");
+    }
+    if wait_and_close_fence(-42, -1).is_err() {
+        return Err("wait_and_close_fence(-42, -1) returned Err");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn selftest_wait_fence_fd_negative_fd_times_out() -> Result<(), &'static str> {
+    let Err(err) = wait_fence_fd(-1, 1) else {
+        return Err("wait_fence_fd(-1, 1) unexpectedly succeeded");
+    };
+    if !matches!(err, FormaError::InvalidOperation { .. }) {
+        return Err("wait_fence_fd(-1, 1) returned wrong error variant");
+    }
+    if !err.to_string().contains("超时") {
+        return Err("wait_fence_fd(-1, 1) error message missing timeout text");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn selftest_null_handle_guards() -> Result<(), &'static str> {
+    let rect =
+        ImeCursorRect::new(0.0, 0.0, 2.0, 16.0).map_err(|_| "valid ImeCursorRect rejected")?;
+    let el = OhosA11yElement {
+        element_id: 1,
+        role: 0,
+        component_type: "Button".to_owned(),
+        text: "ok".to_owned(),
+        focused: false,
+        enabled: true,
+        checked: false,
+        expanded: false,
+        selected: false,
+        rect: None,
+    };
+    // SAFETY: Passing null explicitly verifies the null-pointer rejection guards.
+    let (win_res, sh_res, ime_res, a11y_res) = unsafe {
+        (
+            window_handle_from_raw(ptr::null_mut()),
+            surface_holder_native_window(ptr::null_mut()),
+            notify_ime_cursor_update(ptr::null_mut(), &rect),
+            write_ohos_a11y_element(ptr::null_mut(), &el),
+        )
+    };
+    if win_res.is_some() || sh_res.is_some() {
+        return Err("null handle unexpectedly returned Some");
+    }
+    if !matches!(ime_res, Err(FormaError::InvalidOperation { .. }))
+        || !matches!(a11y_res, Err(FormaError::InvalidOperation { .. }))
+    {
+        return Err("null IME/a11y guard did not return InvalidOperation");
+    }
+    if !matches!(
+        probe_vulkan_ohos_surface(0),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        probe_vulkan_ohos_surface(0x1000),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("probe_vulkan_ohos_surface did not return InvalidOperation");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn selftest_dispatch_a11y_action_guards() -> Result<(), &'static str> {
+    use crate::harmonyos::ime_a11y::{OhosSemanticAction, a11y_action_code};
+
+    let mapped = dispatch_a11y_action_from_capi(9, a11y_action_code::CLICK, None)
+        .map_err(|_| "CLICK mapping failed")?;
+    if mapped.node_id != 9 || mapped.action != OhosSemanticAction::Press {
+        return Err("CLICK mapping mismatch");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, a11y_action_code::SET_TEXT, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("SET_TEXT without text not rejected");
+    }
+    if !matches!(
+        dispatch_a11y_action_from_capi(9, 0xDEAD, None),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("unknown a11y action code not rejected");
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_env = "ohos"))]
+fn selftest_stride_and_buffer_validation() -> Result<(), &'static str> {
+    copy_rgba_rows_by_stride(&[], 0, 0, &mut [], 0).map_err(|_| "zero-sized copy failed")?;
+
+    let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut unaligned_dst = vec![0xCCu8; 20];
+    copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 10)
+        .map_err(|_| "unaligned stride copy failed")?;
+    if unaligned_dst[0..8] != src[0..8]
+        || unaligned_dst[8..10] != [0xCC, 0xCC]
+        || unaligned_dst[10..18] != src[8..16]
+        || unaligned_dst[18..20] != [0xCC, 0xCC]
+    {
+        return Err("unaligned stride copy corrupted bytes");
+    }
+
+    let mut aligned_dst = vec![0x55u8; 128];
+    copy_rgba_rows_by_stride(&src, 2, 2, &mut aligned_dst, 64)
+        .map_err(|_| "64-byte aligned stride copy failed")?;
+    if aligned_dst[0..8] != src[0..8]
+        || aligned_dst[64..72] != src[8..16]
+        || aligned_dst[63] != 0x55
+    {
+        return Err("64-byte aligned stride copy corrupted bytes");
+    }
+
+    if !matches!(
+        copy_rgba_rows_by_stride(&src, u32::MAX, 1, &mut aligned_dst, 64),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, u32::MAX, &mut aligned_dst, 64),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 7),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src[..15], 2, 2, &mut unaligned_dst, 10),
+        Err(FormaError::InvalidOperation { .. })
+    ) || !matches!(
+        copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst[..19], 10),
+        Err(FormaError::InvalidOperation { .. })
+    ) {
+        return Err("invalid stride/buffer case was not rejected");
+    }
+    Ok(())
+}
+
 #[cfg(all(test, target_os = "linux", target_env = "ohos"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::harmonyos::ime_a11y::{OhosSemanticAction, a11y_action_code};
 
     #[test]
     fn wait_and_close_fence_negative_fd_is_immediate_noop() {
-        assert!(wait_and_close_fence(-1, 0).is_ok());
-        assert!(wait_and_close_fence(-42, -1).is_ok());
+        assert_eq!(selftest_wait_and_close_fence_negative_fd(), Ok(()));
     }
 
     #[test]
     fn wait_fence_fd_negative_fd_times_out_without_blocking() {
-        let err = wait_fence_fd(-1, 1).unwrap_err();
-        assert!(matches!(err, FormaError::InvalidOperation { .. }));
-        assert!(err.to_string().contains("超时"));
+        assert_eq!(selftest_wait_fence_fd_negative_fd_times_out(), Ok(()));
     }
 
     #[test]
     fn null_handle_guards_reject_null_pointers_with_error() {
-        // SAFETY: Passing null explicitly verifies the null-pointer rejection guards.
-        unsafe {
-            assert_eq!(window_handle_from_raw(ptr::null_mut()), None);
-            assert_eq!(surface_holder_native_window(ptr::null_mut()), None);
-
-            let rect = ImeCursorRect::new(0.0, 0.0, 2.0, 16.0).unwrap();
-            assert!(matches!(
-                notify_ime_cursor_update(ptr::null_mut(), &rect),
-                Err(FormaError::InvalidOperation { .. })
-            ));
-
-            let el = OhosA11yElement {
-                element_id: 1,
-                role: 0,
-                component_type: "Button".to_owned(),
-                text: "ok".to_owned(),
-                focused: false,
-                enabled: true,
-                checked: false,
-                expanded: false,
-                selected: false,
-                rect: None,
-            };
-            assert!(matches!(
-                write_ohos_a11y_element(ptr::null_mut(), &el),
-                Err(FormaError::InvalidOperation { .. })
-            ));
-        }
-        assert!(matches!(
-            probe_vulkan_ohos_surface(0),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            probe_vulkan_ohos_surface(0x1000),
-            Err(FormaError::InvalidOperation { .. })
-        ));
+        assert_eq!(selftest_null_handle_guards(), Ok(()));
     }
 
     #[test]
     fn dispatch_a11y_action_rejects_unknown_code_and_missing_text() {
-        let mapped = dispatch_a11y_action_from_capi(9, a11y_action_code::CLICK, None).unwrap();
-        assert_eq!(mapped.node_id, 9);
-        assert_eq!(mapped.action, OhosSemanticAction::Press);
-        assert!(matches!(
-            dispatch_a11y_action_from_capi(9, a11y_action_code::SET_TEXT, None),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            dispatch_a11y_action_from_capi(9, 0xDEAD, None),
-            Err(FormaError::InvalidOperation { .. })
-        ));
+        assert_eq!(selftest_dispatch_a11y_action_guards(), Ok(()));
     }
 
     #[test]
     fn stride_and_buffer_dimension_validation_handles_alignment_edge_cases() {
-        // Zero-sized frame with empty buffers succeeds.
-        copy_rgba_rows_by_stride(&[], 0, 0, &mut [], 0).unwrap();
-
-        // Odd/unaligned stride (10 bytes for 8-byte row) preserves trailing padding bytes.
-        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mut unaligned_dst = vec![0xCCu8; 20];
-        copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 10).unwrap();
-        assert_eq!(&unaligned_dst[0..8], &src[0..8]);
-        assert_eq!(&unaligned_dst[8..10], &[0xCC, 0xCC]);
-        assert_eq!(&unaligned_dst[10..18], &src[8..16]);
-        assert_eq!(&unaligned_dst[18..20], &[0xCC, 0xCC]);
-
-        // 64-byte cache-line aligned stride.
-        let mut aligned_dst = vec![0x55u8; 128];
-        copy_rgba_rows_by_stride(&src, 2, 2, &mut aligned_dst, 64).unwrap();
-        assert_eq!(&aligned_dst[0..8], &src[0..8]);
-        assert_eq!(&aligned_dst[64..72], &src[8..16]);
-        assert_eq!(aligned_dst[63], 0x55);
-
-        // Overflow, stride < row_bytes, and short buffers rejected.
-        assert!(matches!(
-            copy_rgba_rows_by_stride(&src, u32::MAX, 1, &mut aligned_dst, 64),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            copy_rgba_rows_by_stride(&src, 2, u32::MAX, &mut aligned_dst, 64),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst, 7),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            copy_rgba_rows_by_stride(&src[..15], 2, 2, &mut unaligned_dst, 10),
-            Err(FormaError::InvalidOperation { .. })
-        ));
-        assert!(matches!(
-            copy_rgba_rows_by_stride(&src, 2, 2, &mut unaligned_dst[..19], 10),
-            Err(FormaError::InvalidOperation { .. })
-        ));
+        assert_eq!(selftest_stride_and_buffer_validation(), Ok(()));
     }
 }
