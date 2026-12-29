@@ -1,0 +1,7 @@
+name: FormaUI ESP32-S3 ST7789 SPI frame flush verification
+version: 1
+author: FormaUI
+steps:
+  # Assert StripRenderer strip buffer and frame flush serial telemetry.
+  - wait-serial: "strip=128B"
+  - wait-serial: "flushed="

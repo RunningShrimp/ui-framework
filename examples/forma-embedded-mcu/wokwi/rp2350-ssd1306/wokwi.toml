@@ -1,0 +1,11 @@
+# Wokwi RP2350 (ARM Cortex-M33) + SSD1306 128x64 OLED simulation config.
+# Requires WOKWI_CLI_TOKEN in the environment (never commit tokens):
+#   wokwi-cli examples/forma-embedded-mcu/wokwi/rp2350-ssd1306 --scenario scenario.yml --timeout 30000
+
+[wokwi]
+version = 1
+target = "rp2350"
+# Board-HAL firmware output path (placeholder until an RP2350 HAL binary target is linked;
+# core no_std crates cross-compile for thumbv8m.main-none-eabihf in CI).
+firmware = "../../target/thumbv8m.main-none-eabihf/release/forma-embedded-mcu.uf2"
+elf = "../../target/thumbv8m.main-none-eabihf/release/forma-embedded-mcu"

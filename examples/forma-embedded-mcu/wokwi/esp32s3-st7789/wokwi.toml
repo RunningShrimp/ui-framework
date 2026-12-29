@@ -1,0 +1,10 @@
+# Wokwi ESP32-S3 + ST7789 SPI TFT simulation config.
+# Requires WOKWI_CLI_TOKEN in the environment (never commit tokens):
+#   wokwi-cli examples/forma-embedded-mcu/wokwi/esp32s3-st7789 --scenario scenario.yml --timeout 30000
+
+[wokwi]
+version = 1
+target = "esp32-s3"
+# ESP-IDF / Rust board-HAL firmware output path (placeholder until an ESP32-S3 HAL binary is built).
+firmware = "../../target/xtensa-esp32s3-espidf/release/forma-embedded-mcu.bin"
+elf = "../../target/xtensa-esp32s3-espidf/release/forma-embedded-mcu"
