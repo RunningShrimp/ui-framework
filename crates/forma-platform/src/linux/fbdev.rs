@@ -1222,6 +1222,15 @@ impl EmbeddedDisplayBackend {
         }
     }
 
+    /// Returns the active display surface dimensions `(width, height)` in pixels.
+    #[must_use]
+    pub fn dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::DrmKms(pipeline) => (pipeline.mode().width, pipeline.mode().height),
+            Self::Fbdev(fb) => (fb.geometry().width, fb.geometry().height),
+        }
+    }
+
     /// Presents an RGBA8 frame matching the active display geometry.
     ///
     /// # Errors
@@ -1608,5 +1617,94 @@ mod tests {
             ),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn embedded_display_backend_reports_dimensions_for_drm_and_fbdev() {
+        struct ModeOnlyDrm {
+            width: u32,
+            height: u32,
+        }
+        impl DrmDriverOps for ModeOnlyDrm {
+            fn query_preferred_mode(&mut self) -> Result<DrmMode, DrmDriverError> {
+                Ok(DrmMode {
+                    width: self.width,
+                    height: self.height,
+                    refresh_hz: 60,
+                    connector_id: 1,
+                    crtc_id: 2,
+                    plane_id: 3,
+                    fb_prop_id: 4,
+                })
+            }
+            fn supports_atomic(&self) -> bool {
+                true
+            }
+            fn create_dumb_pair(
+                &mut self,
+                width: u32,
+                _height: u32,
+                _bpp: u32,
+            ) -> Result<([u32; 2], usize), DrmDriverError> {
+                Ok(([11, 12], (width * 4) as usize))
+            }
+            fn submit_atomic_flip(
+                &mut self,
+                _commit: &DrmAtomicCommit,
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn set_crtc(
+                &mut self,
+                _crtc_id: u32,
+                _connector_id: u32,
+                _fb_id: u32,
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn submit_legacy_page_flip(
+                &mut self,
+                _crtc_id: u32,
+                _fb_id: u32,
+                _user_data: u64,
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+            fn wait_vblank(&mut self, _timeout_ms: u32) -> Result<u64, DrmDriverError> {
+                Ok(1)
+            }
+            fn write_backbuffer_rgba(
+                &mut self,
+                _slot: usize,
+                _width: u32,
+                _height: u32,
+                _rgba: &[u8],
+            ) -> Result<(), DrmDriverError> {
+                Ok(())
+            }
+        }
+
+        let drm_backend = EmbeddedDisplayBackend::open_with_probes(
+            |_| {
+                Ok(Box::new(ModeOnlyDrm {
+                    width: 1024,
+                    height: 768,
+                }))
+            },
+            |_| {
+                Err(FormaError::InvalidOperation {
+                    reason: "unused".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(drm_backend.dimensions(), (1024, 768));
+
+        let fb_backend = EmbeddedDisplayBackend::open_with_probes(
+            |_| Err(DrmDriverError::Unavailable),
+            |_| FbdevSurface::from_memory(320, 240, 320 * 4, FbPixelLayout::Xrgb8888),
+        )
+        .unwrap();
+        assert_eq!(fb_backend.dimensions(), (320, 240));
     }
 }

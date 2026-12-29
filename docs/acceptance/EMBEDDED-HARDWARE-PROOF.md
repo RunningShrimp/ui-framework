@@ -47,7 +47,7 @@ Full source OTF size: `1,822,536 B` (`1.74 MiB`). Charset: `examples/forma-embed
 
 ## VM & QEMU Emulation Verification (Non-Physical Hardware)
 
-> **Evidence boundary**: All measurements in this section come from virtual machines, kernel virtual devices (`vkms` / `uinput`), containers, QEMU bare-metal emulation, or local CLI dry-runs. They do **not** replace physical board proof in Section 5 (`pending-hardware`) or HarmonyOS DevEco signing (`pending-sdk`).
+> **Evidence boundary**: All measurements in this section come from virtual machines, kernel virtual devices (`vkms` / `uinput`), containers, QEMU bare-metal emulation, or local CLI dry-runs. They do **not** replace physical board proof in Section 5 (`pending-hardware`) or HarmonyOS DevEco signing (`pending-sdk`). See [VM-AND-EMULATOR-SOLUTIONS.md](./VM-AND-EMULATOR-SOLUTIONS.md) for the Apple Silicon (`arm64`) VM and emulator roadmap covering all 5 `pending-hardware` / `pending-sdk` targets.
 
 | Surface | Environment | Measured Result | Notes / Known Gaps |
 | --- | --- | --- | --- |
