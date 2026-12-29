@@ -4,7 +4,7 @@
 //! 修复 `text_edit_target` 的逆序 DFS Bug(保证返回文档序首个文本叶子)。
 
 use forma_kernel::{
-    AccessibilityTree, DirtyFlags, Key, NodeArena, NodeId, NodeTable, Path, Rect, Role,
+    AccessibilityTree, DirtyFlags, GlyphRunData, Key, NodeArena, NodeId, NodeTable, Rect, Role,
 };
 use forma_layout::LeafSpan;
 
@@ -135,6 +135,14 @@ pub(crate) struct GlyphCacheKey {
     pub(crate) available_bits: u32,
 }
 
+/// 缓存的单个字形运行批次及其可选富文本色覆盖与包围盒（SPEC-V3-01-R2）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CachedGlyphRun {
+    pub(crate) run: GlyphRunData,
+    pub(crate) bounds: Rect,
+    pub(crate) color_override: Option<[u8; 4]>,
+}
+
 /// 文本编辑与字形缓存服务。
 #[derive(Default)]
 pub(crate) struct TextEditorService {
@@ -162,9 +170,13 @@ pub(crate) struct TextEditorService {
     pub(crate) glyph_cache_hits: u64,
     /// 字形轮廓缓存未命中(重塑)累计。
     pub(crate) glyph_cache_misses: u64,
-    /// 文本节点字形轮廓缓存(节点 → 世界坐标路径)。
-    pub(crate) glyphs: NodeTable<Vec<Path>>,
-    /// 富文本字形前景色覆盖(与 `glyphs` 等长;仅含 Span 颜色的节点存在)。
+    /// 文本节点字形运行批次缓存(节点 → `GlyphRunData`,零 `Path` 克隆;SPEC-V3-01-R2)。
+    pub(crate) glyph_runs: NodeTable<Vec<CachedGlyphRun>>,
+    /// 已向当前渲染后端注册的 `font_id` 集合（切换后端时清空）。
+    pub(crate) registered_font_ids: Vec<u64>,
+    /// `backend.register_font_bytes` 失败累计次数（诊断计数，避免静默吞错）。
+    pub(crate) font_register_failures: u64,
+    /// 富文本字形前景色覆盖(兼容 `TableCounts` 与既有卸载断言;已并入 `glyph_runs`)。
     pub(crate) glyph_colors: NodeTable<Vec<Option<[u8; 4]>>>,
     /// 富文本 Span 背景高亮矩形(节点 → 世界坐标矩形与 RGBA8)。
     pub(crate) text_backgrounds: NodeTable<Vec<(Rect, [u8; 4])>>,
@@ -189,7 +201,7 @@ impl TextEditorService {
         self.last_edit.remove(node);
         self.composition.remove(node);
         self.glyph_keys.remove(node);
-        self.glyphs.remove(node);
+        self.glyph_runs.remove(node);
         self.glyph_colors.remove(node);
         self.text_backgrounds.remove(node);
         self.text_underlines.remove(node);

@@ -1,14 +1,19 @@
 [package]
 name = "forma-runtime-ts"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "FormaUI Forma-TS 宿主运行时 M1(零 JIT QuickJS-NG 嵌入 + 句柄桥;core-engine §2.3)"
+license.workspace = true
+description = "FormaUI L3 Forma-TS QuickJS-NG host runtime with isomorphic handle bridge and FUIC v2 decoding"
+repository = "https://github.com/RunningShrimp/ui-framework"
+readme = "../../README.md"
+categories = ["gui", "api-bindings"]
+keywords = ["formaui", "ui", "typescript", "quickjs", "runtime"]
 
 [dependencies]
-forma-design = { path = "../forma-design" }
-forma-runtime = { path = "../forma-runtime" }
-forma-kernel = { path = "../forma-kernel" }
+forma-design = { version = "0.1.0", path = "../forma-design" }
+forma-runtime = { version = "0.1.0", path = "../forma-runtime" }
+forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 # M6:TS 直跑管线(oxc 解析并重渲 JS,类型随 AST 丢弃 → 脚本模式 eval)详见
 # PHASE-4-FORMA-TS-M6-PRODUCT-SURFACE.md;dev-dependencies 为示例/测试专用。
 # oxc 0.126:swc_fast_ts_strip 与本仓 serde 地板(zerovec ^1.0.220)冲突的替代路线。
@@ -20,10 +25,10 @@ serde_json = "1.0"
 workspace = true
 
 [dev-dependencies]
-forma-layout = { path = "../forma-layout" }
-forma-render = { path = "../forma-render" }
+forma-layout = { version = "0.1.0", path = "../forma-layout" }
+forma-render = { version = "0.1.0", path = "../forma-render" }
 # M7:窗口宿主示例组合 MacSurface(不搬引擎,详设 PHASE-4-FORMA-TS-M7-WINDOW-HOST.md)。
-forma-platform = { path = "../forma-platform" }
+forma-platform = { version = "0.1.0", path = "../forma-platform" }
 oxc_allocator = "=0.126.0"
 oxc_codegen = "=0.126.0"
 oxc_parser = "=0.126.0"

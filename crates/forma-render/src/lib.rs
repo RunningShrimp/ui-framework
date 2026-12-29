@@ -13,6 +13,8 @@ pub(crate) mod common;
 #[cfg(feature = "vello-cpu")]
 pub mod ladder;
 
+#[cfg(feature = "gpu")]
+pub(crate) mod dual_kawase;
 // ADR-011:GPU 后端(Level 0/1 执行体),仅 `gpu` 特性编译。
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -22,11 +24,16 @@ pub mod gpu;
 pub mod gpu_window;
 
 #[cfg(feature = "gpu")]
-pub use gpu_window::{GpuSurfaceSource, GpuWindowBackend};
+pub use gpu_window::{
+    GpuSurfaceSource, GpuWindowBackend, GpuWindowConfig, MonotonicVsyncScheduler, VsyncScheduler,
+};
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use gpu_window::{load_pipeline_cache_bytes, save_pipeline_cache_bytes};
 
 #[cfg(feature = "vello-cpu")]
 mod cpu_backend {
-    use std::sync::Mutex;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use crate::common;
     use forma_kernel::{
@@ -34,11 +41,13 @@ mod cpu_backend {
         RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities, SceneItem,
     };
     use vello_cpu::{
-        ImageSource, Level, PixelFormat, Pixmap, RasterizerSettings, RenderContext, RenderMode,
-        RenderSettings, ResetOptions, Resources, TargetInit,
+        Glyph, ImageSource, Level, PixelFormat, Pixmap, RasterizerSettings, RenderContext,
+        RenderMode, RenderSettings, ResetOptions, Resources, TargetInit,
         color::{AlphaColor, PremulRgba8},
         kurbo::{Affine, Stroke as KurboStroke},
-        peniko::{Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler},
+        peniko::{
+            Blob, Fill, FontData, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageSampler,
+        },
     };
 
     /// `ImageSource` 缓存上限(有界 LRU,避免常驻内存无限增长)。
@@ -174,6 +183,13 @@ mod cpu_backend {
         RenderContext::new_with(width, height, settings)
     }
 
+    /// 缓存原始字节与稳定 `Blob` 句柄,避免每次绘制 `GlyphRun` 分配新 `Blob::id()` 击穿 `glifo` 图集缓存。
+    #[derive(Debug)]
+    struct CachedFont {
+        bytes: Arc<[u8]>,
+        blob: Blob<u8>,
+    }
+
     /// `RenderContext` 含 `OnceCell` 与 `Box<dyn Dispatcher>`(非 `Sync`),
     /// 归入 `Mutex` 以满足 `RenderBackend: Send + Sync`;热路径经 `get_mut()` 零锁访问。
     #[derive(Debug)]
@@ -183,6 +199,8 @@ mod cpu_backend {
         damage_ctx: Option<RenderContext>,
         damage_pixmap: Option<Pixmap>,
         image_cache: ImageSourceCache,
+        fonts: HashMap<u64, CachedFont>,
+        missing_font_count: u64,
     }
 
     /// Vello CPU 无头后端。
@@ -208,9 +226,50 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
+                    fonts: HashMap::new(),
+                    missing_font_count: 0,
                 }),
                 frames: 0,
             }
+        }
+
+        /// 注册字体原始字节供 `SceneItem::GlyphRun` 通过 `glifo` 字形图集直接光栅化。
+        ///
+        /// # Errors
+        /// `font_id == 0` 或字节不是合法 SFNT/TTC 字体时返回 [`FormaError::InvalidOperation`]。
+        pub fn register_font_bytes(
+            &mut self,
+            font_id: u64,
+            bytes: Arc<[u8]>,
+        ) -> Result<(), FormaError> {
+            if font_id == 0 || !common::is_valid_font_bytes(&bytes, 0) {
+                return Err(FormaError::InvalidOperation {
+                    reason: format!("invalid font bytes for font_id={font_id}"),
+                });
+            }
+            let scratch = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if scratch
+                .fonts
+                .get(&font_id)
+                .is_some_and(|existing| Arc::ptr_eq(&existing.bytes, &bytes))
+            {
+                return Ok(());
+            }
+            let blob = common::shared_blob(&bytes);
+            scratch.fonts.insert(font_id, CachedFont { bytes, blob });
+            Ok(())
+        }
+
+        /// 因缺失 `font_id` 而被安全跳过的 `GlyphRun` 累计次数（诊断计数，SPEC-V3-01-R2）。
+        #[must_use]
+        pub fn missing_font_count(&self) -> u64 {
+            self.scratch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .missing_font_count
         }
 
         /// 调整画布尺寸(窗口 resize 时重建画布与上下文缓冲)。
@@ -265,7 +324,10 @@ mod cpu_backend {
         /// 绘制单条非模糊/非层切换场景项;返回是否实际产生一次绘制调用。
         fn paint_item(
             ctx: &mut RenderContext,
+            resources: &mut Resources,
             image_cache: &mut ImageSourceCache,
+            fonts: &HashMap<u64, CachedFont>,
+            missing_font_count: &mut u64,
             item: &SceneItem,
         ) -> bool {
             match item {
@@ -444,6 +506,54 @@ mod cpu_backend {
                     }
                     true
                 }
+                SceneItem::GlyphRun { run, bounds, clip } => {
+                    if !common::is_valid_rect(*bounds)
+                        || run.glyphs.is_empty()
+                        || !run.font_size.is_finite()
+                        || run.font_size <= 0.0
+                        || run.rgba[3] == 0
+                    {
+                        return false;
+                    }
+                    let Some(cached_font) = fonts.get(&run.font_id) else {
+                        *missing_font_count = missing_font_count.saturating_add(1);
+                        return false;
+                    };
+                    if !common::is_valid_font_bytes(&cached_font.bytes, run.font_index) {
+                        *missing_font_count = missing_font_count.saturating_add(1);
+                        return false;
+                    }
+                    let font = FontData::new(cached_font.blob.clone(), run.font_index);
+                    let coords = common::to_normalized_coords(&run.variations);
+                    let glyphs: Vec<Glyph> = run
+                        .glyphs
+                        .iter()
+                        .filter(|g| g.x.is_finite() && g.y.is_finite())
+                        .map(|g| Glyph {
+                            id: g.glyph_id,
+                            x: g.x,
+                            y: g.y,
+                        })
+                        .collect();
+                    if glyphs.is_empty() {
+                        return false;
+                    }
+                    let clip_rect = clip.map(common::to_kurbo_rect);
+                    if let Some(clip_rect) = clip_rect {
+                        ctx.push_clip_rect(&clip_rect);
+                    }
+                    ctx.set_paint(common::to_color(run.rgba));
+                    let _ = ctx
+                        .glyph_run(resources, &font)
+                        .font_size(run.font_size)
+                        .atlas_cache(true)
+                        .normalized_coords(&coords)
+                        .fill_glyphs(glyphs.into_iter());
+                    if clip_rect.is_some() {
+                        ctx.pop_clip();
+                    }
+                    true
+                }
                 SceneItem::PushLayer { .. } | SceneItem::PopLayer => false,
             }
         }
@@ -530,7 +640,14 @@ mod cpu_backend {
                         draw_calls = draw_calls.saturating_add(1);
                     }
                     other => {
-                        if Self::paint_item(&mut scratch.ctx, &mut scratch.image_cache, other) {
+                        if Self::paint_item(
+                            &mut scratch.ctx,
+                            &mut scratch.resources,
+                            &mut scratch.image_cache,
+                            &scratch.fonts,
+                            &mut scratch.missing_font_count,
+                            other,
+                        ) {
                             draw_calls = draw_calls.saturating_add(1);
                         }
                     }
@@ -631,7 +748,14 @@ mod cpu_backend {
                     if !item_intersects(item, x0, y0, x1, y1) {
                         continue;
                     }
-                    if Self::paint_item(ctx, &mut scratch.image_cache, item) {
+                    if Self::paint_item(
+                        ctx,
+                        &mut scratch.resources,
+                        &mut scratch.image_cache,
+                        &scratch.fonts,
+                        &mut scratch.missing_font_count,
+                        item,
+                    ) {
                         draw_calls = draw_calls.saturating_add(1);
                     }
                 }
@@ -1088,6 +1212,14 @@ mod cpu_backend {
 
         fn on_resize(&mut self, width: u16, height: u16) {
             self.resize(width, height);
+        }
+
+        fn register_font_bytes(
+            &mut self,
+            font_id: u64,
+            bytes: Arc<[u8]>,
+        ) -> Result<(), FormaError> {
+            CpuBackend::register_font_bytes(self, font_id, bytes)
         }
 
         fn sample_luminance_stats(&self, region: Rect) -> Option<LuminanceStats> {
@@ -2026,6 +2158,8 @@ mod cpu_backend {
                     damage_ctx: None,
                     damage_pixmap: None,
                     image_cache: ImageSourceCache::default(),
+                    fonts: HashMap::new(),
+                    missing_font_count: 0,
                 }),
                 frames: 0,
             };
@@ -2162,6 +2296,256 @@ mod cpu_backend {
                 .unwrap();
             assert!(stats_ov.draw_calls >= 4);
             assert_eq!(overlap.readback_rgba(None).unwrap(), want);
+        }
+
+        fn build_test_colr_font() -> Vec<u8> {
+            let push_u16 = |out: &mut Vec<u8>, v: u16| out.extend_from_slice(&v.to_be_bytes());
+            let push_i16 = |out: &mut Vec<u8>, v: i16| out.extend_from_slice(&v.to_be_bytes());
+            let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_be_bytes());
+            let rect_glyf = |x0: i16, y0: i16, x1: i16, y1: i16| -> Vec<u8> {
+                let mut g = Vec::new();
+                push_i16(&mut g, 1);
+                push_i16(&mut g, x0);
+                push_i16(&mut g, y0);
+                push_i16(&mut g, x1);
+                push_i16(&mut g, y1);
+                push_u16(&mut g, 3);
+                push_u16(&mut g, 0);
+                g.extend_from_slice(&[1, 1, 1, 1]);
+                push_i16(&mut g, x0);
+                push_i16(&mut g, x1 - x0);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, x0 - x1);
+                push_i16(&mut g, y0);
+                push_i16(&mut g, 0);
+                push_i16(&mut g, y1 - y0);
+                push_i16(&mut g, y0 - y1);
+                while g.len() % 4 != 0 {
+                    g.push(0);
+                }
+                g
+            };
+            let g2 = rect_glyf(0, 0, 500, 800);
+            let g3 = rect_glyf(500, 0, 1000, 800);
+            let mut glyf = Vec::new();
+            glyf.extend_from_slice(&g2);
+            let o3 = glyf.len() as u32;
+            glyf.extend_from_slice(&g3);
+            let o4 = glyf.len() as u32;
+            let mut loca = Vec::new();
+            for off in [0u32, 0, 0, o3, o4] {
+                push_u32(&mut loca, off);
+            }
+            let mut head = vec![0u8; 54];
+            head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+            head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+            head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+            head[42..44].copy_from_slice(&800i16.to_be_bytes());
+            head[50..52].copy_from_slice(&1i16.to_be_bytes());
+            let mut hhea = vec![0u8; 36];
+            hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+            hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+            hhea[34..36].copy_from_slice(&4u16.to_be_bytes());
+            let mut maxp = Vec::new();
+            push_u32(&mut maxp, 0x0001_0000);
+            push_u16(&mut maxp, 4);
+            maxp.resize(32, 0);
+            let mut hmtx = Vec::new();
+            for lsb in [0i16, 0, 0, 500] {
+                push_u16(&mut hmtx, 1000);
+                push_i16(&mut hmtx, lsb);
+            }
+            let mut cpal = Vec::new();
+            push_u16(&mut cpal, 0);
+            push_u16(&mut cpal, 2);
+            push_u16(&mut cpal, 1);
+            push_u16(&mut cpal, 2);
+            push_u32(&mut cpal, 14);
+            push_u16(&mut cpal, 0);
+            cpal.extend_from_slice(&[0, 0, 255, 255]); // red (BGRA)
+            cpal.extend_from_slice(&[255, 0, 0, 255]); // blue (BGRA)
+            let mut colr = Vec::new();
+            push_u16(&mut colr, 0);
+            push_u16(&mut colr, 1);
+            push_u32(&mut colr, 14);
+            push_u32(&mut colr, 20);
+            push_u16(&mut colr, 2);
+            push_u16(&mut colr, 1);
+            push_u16(&mut colr, 0);
+            push_u16(&mut colr, 2);
+            push_u16(&mut colr, 2);
+            push_u16(&mut colr, 0);
+            push_u16(&mut colr, 3);
+            push_u16(&mut colr, 1);
+            let tables: [(&[u8; 4], &[u8]); 8] = [
+                (b"COLR", &colr),
+                (b"CPAL", &cpal),
+                (b"glyf", &glyf),
+                (b"head", &head),
+                (b"hhea", &hhea),
+                (b"hmtx", &hmtx),
+                (b"loca", &loca),
+                (b"maxp", &maxp),
+            ];
+            let mut font = Vec::new();
+            push_u32(&mut font, 0x0001_0000);
+            push_u16(&mut font, tables.len() as u16);
+            push_u16(&mut font, 128);
+            push_u16(&mut font, 3);
+            push_u16(&mut font, 0);
+            let mut offset = 12 + tables.len() * 16;
+            for (tag, data) in tables {
+                font.extend_from_slice(tag);
+                push_u32(&mut font, 0);
+                push_u32(&mut font, offset as u32);
+                push_u32(&mut font, data.len() as u32);
+                offset += (data.len() + 3) & !3;
+            }
+            for (_, data) in tables {
+                font.extend_from_slice(data);
+                while font.len() % 4 != 0 {
+                    font.push(0);
+                }
+            }
+            font
+        }
+
+        #[test]
+        fn cpu_backend_renders_glyph_run_and_skips_unknown_font() {
+            let mut backend = CpuBackend::new(64, 64);
+            let font_bytes: Arc<[u8]> = Arc::from(build_test_colr_font());
+            backend.register_font_bytes(7, font_bytes).unwrap();
+            assert!(
+                backend
+                    .register_font_bytes(8, Arc::from(b"garbage".as_slice()))
+                    .is_err()
+            );
+
+            let valid_run = SceneItem::GlyphRun {
+                run: forma_kernel::GlyphRunData {
+                    font_id: 7,
+                    font_index: 0,
+                    font_size: 40.0,
+                    rgba: [255, 255, 255, 255],
+                    is_color: true,
+                    variations: Vec::new(),
+                    glyphs: vec![forma_kernel::PositionedGlyph {
+                        glyph_id: 1,
+                        x: 8.0,
+                        y: 48.0,
+                    }],
+                },
+                bounds: Rect {
+                    x: 8.0,
+                    y: 8.0,
+                    width: 48.0,
+                    height: 48.0,
+                },
+                clip: None,
+            };
+            let missing_run = SceneItem::GlyphRun {
+                run: forma_kernel::GlyphRunData {
+                    font_id: 999_999,
+                    font_index: 0,
+                    font_size: 20.0,
+                    rgba: [0, 255, 0, 255],
+                    is_color: false,
+                    variations: Vec::new(),
+                    glyphs: vec![forma_kernel::PositionedGlyph {
+                        glyph_id: 1,
+                        x: 4.0,
+                        y: 24.0,
+                    }],
+                },
+                bounds: Rect {
+                    x: 4.0,
+                    y: 4.0,
+                    width: 24.0,
+                    height: 24.0,
+                },
+                clip: None,
+            };
+            let frame = RecordedSceneFrame {
+                frame_index: 0,
+                items: vec![
+                    SceneItem::Rect {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 64.0,
+                            height: 64.0,
+                        },
+                        rgba: [20, 20, 20, 255],
+                        clip: None,
+                    },
+                    valid_run,
+                    missing_run,
+                ],
+            };
+            let stats = backend.submit_frame(&frame).unwrap();
+            assert_eq!(stats.draw_calls, 2);
+            assert_eq!(backend.missing_font_count(), 1);
+            let buf = backend.readback_rgba(None).unwrap();
+            let mut saw_red = false;
+            let mut saw_blue = false;
+            for px in buf.rgba.as_chunks::<4>().0 {
+                if px[0] > 180 && px[2] < 80 {
+                    saw_red = true;
+                }
+                if px[2] > 180 && px[0] < 80 {
+                    saw_blue = true;
+                }
+            }
+            assert!(
+                saw_red && saw_blue,
+                "COLR glyph must render both red-dominant and blue-dominant pixels (saw_red={saw_red}, saw_blue={saw_blue})"
+            );
+        }
+
+        #[test]
+        fn register_font_bytes_preserves_stable_blob_id_for_atlas_cache() {
+            let mut backend = CpuBackend::new(64, 64);
+            let font_a: Arc<[u8]> = Arc::from(build_test_colr_font());
+            let font_b: Arc<[u8]> = Arc::from(build_test_colr_font());
+
+            backend.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+            let first_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+
+            // Re-registering the same Arc must reuse the existing Blob so glifo's atlas cache hits.
+            backend.register_font_bytes(7, Arc::clone(&font_a)).unwrap();
+            let same_arc_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+            assert_eq!(first_id, same_arc_id);
+
+            // Replacing a font_id with a distinct allocation must mint a new Blob id so stale glyphs are not served.
+            backend.register_font_bytes(7, font_b).unwrap();
+            let replaced_id = backend
+                .scratch
+                .get_mut()
+                .unwrap()
+                .fonts
+                .get(&7)
+                .unwrap()
+                .blob
+                .id();
+            assert_ne!(first_id, replaced_id);
         }
     }
 }

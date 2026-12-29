@@ -1,4 +1,57 @@
-//! Win32 坐标解包与 UTF-16 代理对解码(纯逻辑,全平台可测)。
+//! Win32 坐标解包、修饰键/按键/触控/UIA 映射与 UTF-16 代理对解码(纯逻辑,全平台可测)。
+
+use forma_kernel::{KeyModifiers, NodeId, PointerButton, TouchBatch, TouchPoint};
+use forma_runtime::AxAction;
+
+/// 从 4 个修饰键状态构造跨端 [`KeyModifiers`]。
+#[must_use]
+pub const fn decode_win32_modifiers(
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) -> KeyModifiers {
+    let mut bits = KeyModifiers::NONE;
+    if shift {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if ctrl {
+        bits |= KeyModifiers::CTRL;
+    }
+    if alt {
+        bits |= KeyModifiers::ALT;
+    }
+    if meta {
+        bits |= KeyModifiers::META;
+    }
+    KeyModifiers::from_bits(bits)
+}
+
+/// 将 Win32 鼠标消息码映射为跨端 [`PointerButton`]。
+#[must_use]
+pub const fn decode_win32_pointer_button(msg: u32) -> Option<PointerButton> {
+    match msg {
+        0x0201 | 0x0202 => Some(PointerButton::Primary),
+        0x0204 | 0x0205 => Some(PointerButton::Secondary),
+        0x0207 | 0x0208 => Some(PointerButton::Middle),
+        _ => None,
+    }
+}
+
+/// 将 Win32 触点切片装入有界 [`TouchBatch`]（最多 10 点，超出安全截断）。
+#[must_use]
+pub fn decode_win32_touch_points(points: &[TouchPoint]) -> TouchBatch {
+    TouchBatch::from_slice(points)
+}
+
+/// 将 Win32 UI Automation `IInvokeProvider::Invoke` 反向调用映射为语义动作（忽略过期 ID）。
+#[must_use]
+pub fn map_uia_invoke_to_semantic_action(
+    runtime_id: u64,
+    live_nodes: &[u64],
+) -> Option<(NodeId, AxAction)> {
+    crate::resolve_a11y_reverse_action(runtime_id, live_nodes, AxAction::Press)
+}
 
 /// 从 Win32 `LPARAM` 提取有符号低 16 位(X 坐标,支持多屏/拖动负值)。
 #[must_use]
@@ -94,5 +147,45 @@ mod tests {
         assert!(should_keep_pumped_event(true, true));
         assert!(should_keep_pumped_event(false, true));
         assert!(!should_keep_pumped_event(false, false));
+    }
+
+    #[test]
+    fn win32_modifiers_right_click_touch_and_uia_invoke_map_cleanly() {
+        let mods = decode_win32_modifiers(true, true, false, true);
+        assert_eq!(
+            mods.bits(),
+            KeyModifiers::SHIFT | KeyModifiers::CTRL | KeyModifiers::META
+        );
+        assert_eq!(
+            decode_win32_pointer_button(0x0201),
+            Some(PointerButton::Primary)
+        );
+        assert_eq!(
+            decode_win32_pointer_button(0x0204),
+            Some(PointerButton::Secondary)
+        );
+        assert_eq!(
+            decode_win32_pointer_button(0x0205),
+            Some(PointerButton::Secondary)
+        );
+        assert_eq!(
+            decode_win32_pointer_button(0x0207),
+            Some(PointerButton::Middle)
+        );
+        assert_eq!(decode_win32_pointer_button(0x0001), None);
+
+        let pts: Vec<TouchPoint> = (0..12)
+            .map(|id| TouchPoint {
+                id,
+                x: id as f32,
+                y: 0.0,
+                pressure: 1.0,
+            })
+            .collect();
+        assert_eq!(decode_win32_touch_points(&pts).len(), 10);
+
+        let live = [(3u64 << 32) | 9];
+        assert!(map_uia_invoke_to_semantic_action(live[0], &live).is_some());
+        assert!(map_uia_invoke_to_semantic_action((7u64 << 32) | 1, &live).is_none());
     }
 }

@@ -1,6 +1,8 @@
 # ADR-H03: 架构边界治理采用垂直切片 + diff/audit 双模式 + 单调棘轮基线
 
-状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §3/§8.2、AGENTS.md §2 红线
+状态:Superseded by ADR-018 / ADR-024 (2026-12-28) · 原状态:已采纳(2026-12-12,Round 263) · 关联:ai-native §3/§8.2、AGENTS.md §2 红线
+
+> **历史归档说明**：原 `crates/forma-harness/src/arch_gate.rs` 已迁出删除；现行 L0–L4 DAG、依赖登记与 `unsafe` 边界门禁统一由 `crates/forma-cli/src/arch_lint.rs`（`cargo run -q -p forma-cli -- arch-lint`）基于 `cargo metadata` 执行。
 
 ## 背景
 内核六层 DAG 与切片边界靠文档约定必然概率性遵循并腐化;一刀切全仓硬阻断则让存量历史债淹没内环,Agent 无法聚焦本次改动。

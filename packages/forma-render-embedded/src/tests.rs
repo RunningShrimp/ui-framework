@@ -322,3 +322,106 @@ fn bitmap_font_rom_size_measure_and_coalesced_spans() {
         items.len()
     );
 }
+
+#[test]
+fn mono1bpp_128x64_strip_buffer_fits_128_bytes() {
+    let mut renderer = StripRenderer::new(StripConfig {
+        width: 128,
+        height: 64,
+        strip_height: 8,
+        format: PixelFormat::Mono1Bpp,
+    });
+    assert!(
+        renderer.strip_buffer_bytes() <= 128,
+        "expected <= 128 B OLED strip buffer, got {}",
+        renderer.strip_buffer_bytes()
+    );
+    let mut sink = FramebufferSink::new(128, 64, PixelFormat::Mono1Bpp);
+    let mut items = vec![SceneItem::Rect {
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 128.0,
+            height: 16.0,
+        },
+        rgba: [255, 255, 255, 255],
+        clip: None,
+    }];
+    push_bitmap_text(&mut items, 8.0, 24.0, "OLED OK", BitmapTextStyle::default());
+    let stats = renderer
+        .render_items(&items, [0, 0, 0, 255], None, &mut sink)
+        .unwrap();
+    assert_eq!(stats.strips_rendered, 8);
+    assert_eq!(stats.bytes_flushed, 128 * 64 / 8);
+}
+
+#[test]
+fn rgb565_320x240_10row_strip_fits_8kib_and_exceeds_30fps() {
+    extern crate std;
+
+    let mut renderer = StripRenderer::new(StripConfig {
+        width: 320,
+        height: 240,
+        strip_height: 10,
+        format: PixelFormat::Rgb565Le,
+    });
+    assert!(
+        renderer.strip_buffer_bytes() <= 6_400,
+        "expected <= 6400 B (<= 8 KiB) RGB565 10-row strip buffer, got {}",
+        renderer.strip_buffer_bytes()
+    );
+    let mut sink = FramebufferSink::new(320, 240, PixelFormat::Rgb565Le);
+    let mut items = vec![
+        SceneItem::Rect {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 36.0,
+            },
+            rgba: [24, 32, 48, 255],
+            clip: None,
+        },
+        SceneItem::RoundedRect {
+            rect: Rect {
+                x: 16.0,
+                y: 48.0,
+                width: 288.0,
+                height: 144.0,
+            },
+            radii: [12.0; 4],
+            fill: Paint::Solid([32, 44, 66, 255]),
+            border: Some(Stroke {
+                width: 1.5,
+                color: [96, 160, 255, 255],
+            }),
+            clip: None,
+        },
+    ];
+    push_bitmap_text(
+        &mut items,
+        32.0,
+        12.0,
+        "FORMA 320x240",
+        BitmapTextStyle {
+            scale: 2,
+            color: [240, 245, 255, 255],
+            letter_spacing: 1,
+        },
+    );
+
+    let frames = 60usize;
+    let start = std::time::Instant::now();
+    for _ in 0..frames {
+        let stats = renderer
+            .render_items(&items, [12, 16, 24, 255], None, &mut sink)
+            .unwrap();
+        assert_eq!(stats.strips_rendered, 24);
+    }
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    let fps = frames as f64 / elapsed_secs.max(1e-6);
+    assert!(
+        fps >= 30.0,
+        "expected >= 30.0 FPS across 60 full 320x240 RGB565 frames, got {fps:.2} FPS ({elapsed_secs:.3}s)"
+    );
+}

@@ -577,8 +577,8 @@ fn text_selection_draws_overlay_after_glyphs() {
     let glyph_pos = scene
         .items
         .iter()
-        .position(|item| matches!(item, SceneItem::Path { .. }))
-        .expect("字形路径存在");
+        .position(|item| matches!(item, SceneItem::GlyphRun { .. }))
+        .expect("字形运行批次存在");
     let overlay_pos = scene
             .items
             .iter()
@@ -637,8 +637,8 @@ fn text_caret_draws_after_glyphs() {
     let glyph_pos = scene
         .items
         .iter()
-        .position(|item| matches!(item, SceneItem::Path { .. }))
-        .expect("字形路径存在");
+        .position(|item| matches!(item, SceneItem::GlyphRun { .. }))
+        .expect("字形运行批次存在");
     let caret_pos = scene
         .items
         .iter()
@@ -1641,16 +1641,14 @@ fn scroll_offset_translates_glyph_paths() {
     engine.tick(&graph, root).unwrap();
 
     let first_y = |engine: &FrameEngine| -> f32 {
-        let path = engine
+        engine
             .editor
-            .glyphs
+            .glyph_runs
             .get(row_a)
-            .and_then(|paths| paths.first())
-            .expect("row_a 应有字形路径");
-        match path.commands.first() {
-            Some(forma_kernel::PathCommand::MoveTo(_, y)) => *y,
-            _ => panic!("首条指令应为 MoveTo"),
-        }
+            .and_then(|runs| runs.first())
+            .and_then(|r| r.run.glyphs.first())
+            .map(|g| g.y)
+            .expect("row_a 应有字形运行批次")
     };
     let before = first_y(&engine);
 
@@ -2240,8 +2238,8 @@ fn rich_span_emits_background_colored_glyphs_and_underline_in_order() {
     let fg_pos = frame
         .items
         .iter()
-        .position(|it| matches!(it, SceneItem::Path { rgba, .. } if rgba == &fg))
-        .expect("colored glyph path emitted");
+        .position(|it| matches!(it, SceneItem::GlyphRun { run, .. } if run.rgba == fg))
+        .expect("colored glyph run emitted");
     let ul_pos = frame
         .items
         .iter()
@@ -2982,29 +2980,12 @@ fn line_height_fixture(line_height: Option<f32>) -> (FrameEngine, NodeId, NodeId
     (engine, root, text)
 }
 
-/// 每个字形轮廓的最高点,按行聚类(同一行内字形顶点差 < 0.5px)后的行顶序列。
+/// 每个字形运行的顶边,按行聚类(同一行内字形顶差 < 0.5px)后的行顶序列。
 fn glyph_line_tops(engine: &FrameEngine, text: NodeId) -> Vec<f32> {
     let mut tops: Vec<f32> = Vec::new();
-    if let Some(paths) = engine.editor.glyphs.get(text) {
-        for path in paths {
-            let mut min_y = f32::MAX;
-            for command in &path.commands {
-                let ys: Vec<f32> = match command {
-                    forma_kernel::PathCommand::MoveTo(_, y)
-                    | forma_kernel::PathCommand::LineTo(_, y) => vec![*y],
-                    forma_kernel::PathCommand::QuadTo(_, y1, _, y2) => vec![*y1, *y2],
-                    forma_kernel::PathCommand::CubicTo(_, y1, _, y2, _, y3) => {
-                        vec![*y1, *y2, *y3]
-                    }
-                    forma_kernel::PathCommand::Close => Vec::new(),
-                };
-                for y in ys {
-                    min_y = min_y.min(y);
-                }
-            }
-            if min_y < f32::MAX {
-                tops.push(min_y);
-            }
+    if let Some(runs) = engine.editor.glyph_runs.get(text) {
+        for entry in runs {
+            tops.push(entry.bounds.y);
         }
     }
     tops.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -6091,4 +6072,313 @@ fn check_write_guard_tracks_frame_scheduler_phase() {
     );
     engine.end_frame_guard();
     assert_eq!(engine.check_write_guard(), Ok(()));
+}
+
+#[test]
+fn record_node_items_emits_glyph_run_for_200_char_cjk_latin() {
+    let mut engine = FrameEngine::new(Size {
+        width: 640.0,
+        height: 480.0,
+    });
+    let graph = ReactiveGraph::new();
+    let root = engine.create_node();
+    let text = engine.create_node();
+    engine.insert_child(root, text, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(640.0),
+                    height: Dimension::length(480.0),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            text,
+            forma_layout::Style {
+                size: Size {
+                    width: Dimension::length(560.0),
+                    height: Dimension::auto(),
+                },
+                ..forma_layout::Style::default()
+            },
+        )
+        .unwrap();
+    let sample = "中文混排EnglishText渲染性能验证GlyphRun批处理".repeat(7);
+    assert!(sample.chars().count() >= 200);
+    engine.set_leaf_text(text, sample, 14.0, 400, None);
+    engine.tick(&graph, root).unwrap();
+    let scene = engine.record_scene(root).unwrap();
+    let glyph_runs = scene
+        .items
+        .iter()
+        .filter(|it| matches!(it, SceneItem::GlyphRun { .. }))
+        .count();
+    let text_paths = scene
+        .items
+        .iter()
+        .filter(|it| matches!(it, SceneItem::Path { .. }))
+        .count();
+    assert!(glyph_runs >= 1, "expected GlyphRun items, got 0");
+    assert_eq!(text_paths, 0, "expected 0 Path items for text node");
+}
+
+#[test]
+fn p7_auto_syncs_accesskit_v3_bounds_on_node_move() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(200.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            btn,
+            Style {
+                size: Size {
+                    width: Dimension::length(80.0),
+                    height: Dimension::length(32.0),
+                },
+                margin: forma_layout::Rect {
+                    left: forma_layout::LengthPercentageAuto::length(10.0),
+                    top: forma_layout::LengthPercentageAuto::length(10.0),
+                    right: forma_layout::LengthPercentageAuto::length(0.0),
+                    bottom: forma_layout::LengthPercentageAuto::length(0.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine.register_ax(btn, Role::Button, "Save").unwrap();
+    engine.tick(&graph, root).unwrap();
+    let before = engine.ax().entry(btn).unwrap().rect.unwrap();
+
+    engine
+        .set_style_mut(btn, |s| {
+            s.margin.left = forma_layout::LengthPercentageAuto::length(60.0);
+        })
+        .unwrap();
+    engine.tick(&graph, root).unwrap();
+    let after = engine.ax().entry(btn).unwrap().rect.unwrap();
+    assert!(
+        ((after.x - before.x) - 50.0).abs() < 0.5,
+        "expected bounds.x +50.0, got {} -> {}",
+        before.x,
+        after.x
+    );
+    let encoded = engine.take_encoded_ax_update().unwrap();
+    assert_eq!(encoded[0], 3);
+}
+
+#[test]
+fn p7_emits_ime_cursor_rect_within_1px() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 400.0,
+        height: 200.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine
+        .set_style(
+            root,
+            Style {
+                size: Size {
+                    width: Dimension::length(400.0),
+                    height: Dimension::length(200.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine
+        .set_style(
+            input,
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(32.0),
+                },
+                ..Style::default()
+            },
+        )
+        .unwrap();
+    engine.register_ax(input, Role::TextInput, "Query").unwrap();
+    engine.set_leaf_text(input, "hello", 14.0, 400, None);
+    engine.set_text_caret(input, 5);
+    engine.set_focus(Some(input)).unwrap();
+    engine.tick(&graph, root).unwrap();
+
+    let (_, expected) = engine.focused_caret_rect().expect("caret rect");
+    let emitted = engine.ime_cursor_rect().expect("emitted ime cursor rect");
+    assert!((emitted.x - expected.x).abs() <= 1.0);
+    assert!((emitted.y - expected.y).abs() <= 1.0);
+    assert!((emitted.height - expected.height).abs() <= 1.0);
+}
+
+#[test]
+fn semantic_action_press_dispatches_and_ignores_stale_node_id() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 200.0,
+        height: 100.0,
+    });
+    let root = engine.create_node();
+    let btn = engine.create_node();
+    engine.insert_child(root, btn, InsertPos::Append).unwrap();
+    engine.register_ax(btn, Role::Button, "Run").unwrap();
+    let clicks = Arc::new(AtomicU32::new(0));
+    let clicks_cb = Arc::clone(&clicks);
+    engine
+        .add_listener(
+            btn,
+            EventType::Click,
+            forma_kernel::EventPhase::Target,
+            move |_| {
+                clicks_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+
+    let stale = NodeId {
+        index: 999,
+        generation: 42,
+    };
+    assert!(
+        !engine
+            .apply_semantic_action(root, stale, AxAction::Press)
+            .unwrap()
+    );
+    assert_eq!(clicks.load(Ordering::Relaxed), 0);
+
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[ExtendedEngineInput::SemanticAction {
+                node_id: btn,
+                action: AxAction::Press,
+            }],
+        )
+        .unwrap();
+    assert_eq!(clicks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn extended_inputs_route_modifiers_secondary_button_touch_and_ime_sequence() {
+    let graph = ReactiveGraph::new();
+    let mut engine = FrameEngine::new(Size {
+        width: 320.0,
+        height: 160.0,
+    });
+    let root = engine.create_node();
+    let input = engine.create_node();
+    engine.insert_child(root, input, InsertPos::Append).unwrap();
+    engine.register_ax(input, Role::TextInput, "CJK").unwrap();
+    engine.set_leaf_text(input, "", 14.0, 400, None);
+    engine.set_focus(Some(input)).unwrap();
+
+    let cmd_k = CommandId::from_name("palette.open");
+    let ctrl_shift = KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::SHIFT);
+    engine.register_shortcut("k", ctrl_shift, cmd_k);
+
+    let mut raw_touches = Vec::new();
+    for id in 0..12u32 {
+        raw_touches.push(forma_kernel::TouchPoint {
+            id,
+            x: id as f32,
+            y: 1.0,
+            pressure: 1.0,
+        });
+    }
+    let touches = forma_kernel::TouchBatch::from_slice(&raw_touches);
+
+    engine
+        .tick_with_extended_inputs(
+            &graph,
+            root,
+            &[],
+            &[
+                ExtendedEngineInput::Key {
+                    key: None,
+                    key_name: Some("K".into()),
+                    modifiers: ctrl_shift,
+                    pressed: true,
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::Pointer {
+                    event_type: EventType::PointerDown,
+                    button: PointerButton::Secondary,
+                    at: Point { x: 10.0, y: 10.0 },
+                    source: InputSource::Human,
+                },
+                ExtendedEngineInput::Touch(touches),
+                ExtendedEngineInput::ImePreedit {
+                    text: "zhong".into(),
+                    cursor_utf16: 5,
+                },
+                ExtendedEngineInput::ImePreedit {
+                    text: "中".into(),
+                    cursor_utf16: 1,
+                },
+                ExtendedEngineInput::ImeCommit { text: "中".into() },
+                ExtendedEngineInput::ImePreedit {
+                    text: "ni".into(),
+                    cursor_utf16: 2,
+                },
+                ExtendedEngineInput::ImePreedit {
+                    text: String::new(),
+                    cursor_utf16: 0,
+                },
+            ],
+        )
+        .unwrap();
+
+    assert_eq!(engine.drain_triggered_shortcuts(), vec![cmd_k]);
+    assert_eq!(engine.last_key_modifiers(), ctrl_shift);
+    assert_eq!(engine.last_pointer_button(), Some(PointerButton::Secondary));
+    let ptr_events = engine.drain_pointer_button_events();
+    assert_eq!(ptr_events.len(), 1);
+    assert_eq!(ptr_events[0].1, PointerButton::Secondary);
+    assert_eq!(ptr_events[0].2, EventType::PointerDown);
+    assert_eq!(engine.active_touches().len(), 10);
+    assert_eq!(engine.leaf_text(input).unwrap().content, "中");
+    assert!(engine.undo_text(input));
+    assert_eq!(engine.leaf_text(input).unwrap().content, "");
+
+    // Re-registering the same chord replaces the previous command instead of shadowing it.
+    let cmd_k_new = CommandId::from_name("palette.open_v2");
+    engine.register_shortcut("k", ctrl_shift, cmd_k_new);
+    assert_eq!(
+        engine.dispatch_key_v2("K", ctrl_shift, true, InputSource::Human),
+        Some(cmd_k_new)
+    );
+    // Horizontal ScrollBy explicitly returns InvalidOperation instead of silent no-op.
+    assert!(matches!(
+        engine.apply_semantic_action(root, input, AxAction::ScrollBy { dx: 12.0, dy: 0.0 }),
+        Err(FormaError::InvalidOperation { .. })
+    ));
 }

@@ -99,12 +99,12 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 └───────────────────────────────────────────┬──────────────────────────────────────────────┘
                                             ▼
 ┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│               FormaUI AI-Native Harness 控制面（crates/forma-harness）                    │
+│      FormaUI AI-Native 控制面（已按 ADR-018 收敛至 forma-ax + forma-cli）                │
 │  ┌─────────────────────┐  ┌─────────────────────┐  ┌──────────────────────────────────┐  │
 │  │  垂直切片边界门禁     │  │  行为优先无头测试引擎 │  │  沙箱编排与三级检查点引擎         │  │
-│  │  crates/forma-arch- │  │  crates/forma-test  │  │  · Git Worktree 并发池           │  │
-│  │  lint + @formaui/   │  │  · VirtualClock     │  │  · Docker / Microsandbox 隔离    │  │
-│  │  lint               │  │  · vello_cpu 光栅   │  │  · Shadow Ref / Kernel / Session │  │
+│  │  forma-cli arch-lint│  │  forma-cli test     │  │  · Git Worktree 并发池           │  │
+│  │  （原 forma-arch-   │  │  （原 forma-test    │  │  · Docker / Microsandbox 隔离    │  │
+│  │  lint 已收敛）      │  │  已收敛）           │  │  · Shadow Ref / Kernel / Session │  │
 │  │  · --mode diff/audit│  │  · 5 DLP 四轴矩阵   │  │  · 步数/Token/重复指纹熔断器      │  │
 │  │  · Ratchet Baseline │  │  · EI-01~08 断言器  │  │  · Doer / Reviewer 双上下文分离   │  │
 │  └──────────┬──────────┘  └──────────┬──────────┘  └────────────────┬─────────────────┘  │
@@ -124,17 +124,15 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 
 **新增工具链 Crate 与既有 Monorepo 依赖边界对齐**：
 
-> 勘误（2026-12-13，评审 M-7）：`crates/forma-arch-lint`、`crates/forma-test` 为规划期独立 crate 名，从未落地；实际落点为 `forma-harness` 静态门禁（`arch_gate` 模块）与 `forma-cli` 无头子命令（`arch-lint` / `check` / `test` / `suite`）。下表已按实际落点更正；正文其余处（含 §2.3 架构图、Phase 交付清单）出现 `forma-arch-lint` / `forma-test` 字样一律按本勘误读作实际落点。
+> 勘误与归档（2026-12-28，ADR-018 / ADR-024）：`crates/forma-harness`、`crates/forma-arch-lint` 与 `crates/forma-test` 均为已删除/未落地的历史规划名（仅供归档溯源）。现行 L4 唯一落点为 `crates/forma-ax`（MCP JSON-RPC 2.0 工具面、`LiveAxBridge`、`TransactionLog`、`AuditJournal`、`EI-01..08` 审计）与 `crates/forma-cli`（13 命令无头 CLI，含 `arch-lint`、`test`、`bench`、`size-report`、`codegen-ir`）。下表已按现行实现更新。
 
 | 新增/扩展包 | 所属层级 | 允许依赖范围 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| `crates/forma-harness` | L6 Harness 控制面 | `forma-kernel`（只读/事务接口）、`forma-ax` | 会话状态机、观察折叠器、步数/预算熔断、三级检查点编排、升级简报生成 |
-| `forma-harness::arch_gate`（经 `forma-cli arch-lint/check` 子命令暴露） | L6 静态门禁 | 独立静态分析，零渲染依赖 | `--mode diff / audit` 架构拓扑检查、垂直切片隔离、棘轮基线比对与收紧 |
-| `crates/forma-ax`（扩展） | L6 运行态协议 | `forma-kernel`（只读视图 + 受限 `ActionDispatcher`）、`forma-layout`/`forma-text`/`forma-design`/`forma-render`/`forma-engine`（快照渲染只读面，dev 含 `forma-rust-dsl`；ADR-015） | 应用内嵌 MCP Server、`@eN` 紧凑快照/Diff、UI-as-API、A2UI 沙箱与 HITL 审批盾 |
-| `crates/forma-cli`（无头 CLI + `test`/`suite` 子命令，经 `forma-harness` 语义检查；ADR-015 两行合一） | L6 无头 CLI 与测试引擎 | `forma-harness`、`forma-ax`、`forma-engine`、`forma-kernel`、`forma-layout`、`forma-render` | 统一 `forma` 无头子命令分发、锁文件 `llms.txt` 生成与 CI 退出码封装 |
-| `packages/@formaui/lint` | TS 静态插件 | Oxlint 插件 API + Rust 单源生成的 Token/原语 Schema | Forma-TS 内环 `< 150 ms` 语义原语、Token、无障碍与切片导入规则校验 |
+| `crates/forma-ax` | L4 运行态协议与治理面 | `forma-kernel`、`forma-layout`、`forma-text`、`forma-design`、`forma-render`、`forma-runtime` | 应用内嵌 MCP Server（11 核心工具 + 单一 JSON-RPC 2.0）、`@eN` 紧凑快照/Diff、`LiveAxBridge`、`TransactionLog`、`AuditJournal`、A2UI 沙箱与 HITL 审批盾 |
+| `crates/forma-cli`（含 `arch-lint` / `test` / `bench` 子命令） | L4 无头 CLI 与静态门禁 | `forma-ax`、`forma-runtime`、`forma-kernel`、`forma-layout`、`forma-text`、`forma-render`、`forma-design` | 统一 `forma` 13 命令无头分发、`cargo metadata` 依赖/unsafe 门禁、`--matrix-dlp` 测试引擎与 `codegen-ir --check` |
+| `packages/@formaui/lint`（历史规划，未落地） | TS 静态插件 | — | 规划期条目；现行 `Forma-TS` 协议漂移校验由 `forma-cli codegen-ir --check` 承担 |
 
-> 勘误（2026-12-13，评审 M-4/M-5，ADR-015）：依赖面按「表即现实」全量枚举进 `forma-harness::arch_gate` 对拍表；`forma-ax` 全栈只读视图与 `forma-cli` 直依 `forma-engine` 为溯源豁免，外部依赖增补见 `docs/design/DEPENDENCY-REGISTRY.md`。
+> 勘误（2026-12-28，ADR-018）：依赖边界与外部依赖全量登记见 `docs/design/DEPENDENCY-REGISTRY.md`，并由 `forma-cli arch-lint`（`cargo metadata`）强制校验；原 `forma-harness::arch_gate` 已退役。
 ### 1.4 五步自治控制闭环与“最后再并行”铁律
 
 所有通过 FormaUI Harness 执行的自治研发任务，严格受控于确定性有限状态机——**Constrain（约束）→ Inform（告知）→ Verify（验证）→ Correct（修正）→ Escalate（有界升级）**：
@@ -184,14 +182,14 @@ FormaUI 严格区分三层治理职责，绝不把应当由确定性工具强制
 
 ### 2.1 双接口架构原理：为什么必须 MCP + Headless CLI 同源共生
 
-遵循业界“AI Agent 需要两套互补接口（MCP 与 CLI）”的架构规律，FormaUI 将 **MCP 协议**与 **无头 CLI（`forma`）** 设计为同一 `forma-harness` 内核的两种零漂移投影：
+遵循业界“AI Agent 需要两套互补接口（MCP 与 CLI）”的架构规律，FormaUI 将 **MCP 协议**与 **无头 CLI（`forma`）** 收敛在 L4 `forma-ax` + `forma-cli` 同源投影上（`ADR-018` / `ADR-024`，原 `forma-harness` 已归档删除）：
 
 | 对比维度 | **MCP 接口（`forma-ax` / `forma mcp`）** | **无头 CLI 接口（`forma <cmd> --headless --json`）** |
 | :--- | :--- | :--- |
 | **核心适用场景** | 交互式编码 Agent（Claude Code / Cursor / OpenHands）、长周期多轮探索、运行态应用实时自省、UI-as-API 工具调用 | CI/CD 自动化流水线、Git Pre-commit/Pre-push Hook、Cron 巡检、纯 Shell 编排器与无状态批处理 |
 | **传输与会话模型** | 有状态会话：`stdio`（本地沙箱默认，零端口暴露）或 `Streamable HTTP`（远程容器调试）；内置观察折叠与 `@eN` 增量 Diff 状态 | 无状态单次调用：`stdout` 输出纯结构化 JSON/JSONL，`stderr` 仅写诊断日志，靠确定性退出码表达结论 |
 | **默认权限姿态** | 启动时通过 `CapabilityProfile` 锁定只读或沙箱写权限；调用 `Destructive` 工具必经内核 HITL 审批盾 | 默认安全非交互（对齐 `claude -p` / `codex exec` / `agent -p`）：无 TTY 时严禁弹窗等待输入，写盘或修改基线需显式 `--apply` / `--force` |
-| **单源同构保证** | 所有 MCP Tool 的 `input_schema`、执行处理器与 `FormaDiagnosticEnvelope` 直接复用 `forma-harness` Rust Trait | 每个 CLI 子命令仅为同一 Rust Request Struct 的 `clap` 参数绑定层，保证 `forma audit --json` 与 MCP `audit_ergonomics` 产出字节级同构 JSON |
+| **单源同构保证** | 所有 MCP Tool 的 `input_schema`、执行处理器与安全边界统一在 `forma-ax`（11 核心工具 + `ui-state-not-instructions` 信封）定义 | 每个 CLI 子命令（`forma-cli`）复用同一 `forma-ax` / `forma-runtime` 执行路径与确定性退出码 `0..6` |
 
 ### 2.2 面向大模型认知的五大 ACI 硬约束
 
@@ -473,7 +471,7 @@ required_invariants = ["EI-01", "EI-02", "EI-03", "EI-04", "EI-07", "EI-08"]
 - **类型检查不捕获行为 Bug**：Evil Martians 实测表明，类型工具消耗 20%–28% 额外运行时间却未能捕获任何测试套件漏掉的缺陷，99% 的失败集中在**交互状态流转、竞态、焦点丢失、权限拦截缺失与自适应破版**。
 - **脆性实现测试扼杀重构**：断言内部私有变量名或全屏逐像素字节完全一致的测试，在微调字体 Hinting 或升级 DLP Token 时会大面积误报，迫使 Agent 在无意义的“更新快照”循环中烧光 Token。
 
-因此，FormaUI 测试引擎 (`crates/forma-test`) 确立三大原则：**① 面向语义意图交互（通过 Role / `AccessibleName` / `@eN` 驱动，不碰私有状态）**；**② 零显示器位级可复现（纯内存 `VirtualClock` + `vello_cpu`）**；**③ 把 `EI-01 ~ EI-08` 与四轴自适应直接固化为可执行的自动化不变量断言**。
+因此，FormaUI 测试引擎（历史名 `crates/forma-test`，现已收敛至 `forma-ax` + `forma-cli test`）确立三大原则：**① 面向语义意图交互（通过 Role / `AccessibleName` / `@eN` 驱动，不碰私有状态）**；**② 零显示器位级可复现（纯内存 `VirtualClock` + `vello_cpu`）**；**③ 把 `EI-01 ~ EI-08` 与四轴自适应直接固化为可执行的自动化不变量断言**。
 
 ### 4.2 无头确定性内核底座：`VirtualClock` + `vello_cpu` + `MockOsShellBridge`
 
@@ -697,7 +695,7 @@ feat(workspace-settings): add destructive archive confirmation with HITL guard
 Forma-Agent-Session: sess-20261209-9a4f
 Agent-Authored: true
 Agent-Model: <model-id>
-Harness-Version: forma-harness@0.4.2
+Harness-Version: forma-ax+forma-cli@0.1.0 (historical: forma-harness@0.4.2 removed per ADR-018)
 Harness-Steps: 9
 Harness-Tokens: 31400
 Harness-Self-Heals: 1
@@ -839,12 +837,12 @@ Reviewer-Agent: passed-1st-round
 
 | ADR 编号 | 决策主题 | 最终选型 | 放弃方案及否决原因 |
 | :--- | :--- | :--- | :--- |
-| **ADR-H01** | Agent 交互协议形态 | **同源双接口（MCP + 无头 CLI 共享 `forma-harness` 内核）** | 仅提供 MCP（CI/Git Hook 集成笨重）；仅提供 CLI（丢失运行态实时自省、长会话观察折叠与 UI-as-API 工具挂载） |
-| **ADR-H02** | 代码智能与编辑方式 | **内嵌式局部滑窗 + 符号图 + 前置 Lint 拒写的原子行/AST 编辑** | 旁路可选 LSP 插件（实证易被模型绕开）；全文件覆写（高截断与行号漂移风险）；无限分页 grep（诱发强迫性探索，解决率降 3.7pp） |
-| **ADR-H03** | 架构边界治理机制 | **垂直切片拓扑 + `--mode diff / audit` 双模式 + 单调棘轮基线（带 TTL 与防篡改守卫）** | 仅靠文档约定（概率性遵循、必然腐化）；一刀切全仓硬阻断（存量历史债淹没内环，干扰 Agent 聚焦） |
-| **ADR-H04** | 无头自动化测试策略 | **行为优先（语义定位器）+ `VirtualClock` + `vello_cpu` 四轴 `EI` 矩阵 + 感知 SSIM** | 押注复杂类型体操（实证耗时 <1% 却拖慢 1.4–2.6× 且漏行为 Bug）；拉起真实桌面/模拟器逐像素比对（慢、脆、无法在轻容器跑通） |
-| **ADR-H05** | 沙箱、回滚与审校机制 | **Worktree + 断网 Microsandbox + 三级检查点 + 四维熔断 + Doer/Reviewer 上下文分离** | 单 Agent 自改自审直接操作主分支（确认偏差、Doom Loop 烧光预算且破坏本地状态） |
-| **ADR-H06** | 治理演进与并行策略 | **六大 AX 指标驱动元环 + `FormaBench-50` 多模型对照 + Parallelize Last 四级解锁** | 无度量盲目堆砌规则（引发过约束反降 HCE）；未建好裁判与回滚即开多路并发（重演“关灯工厂”缺陷雪崩） |
+| **ADR-H01**（**Superseded by ADR-018 / ADR-024**） | Agent 交互协议形态 | **同源双接口（现由 `forma-ax` + `forma-cli` 承载；历史规划 `forma-harness` 已归档删除）** | 仅提供 MCP（CI/Git Hook 集成笨重）；仅提供 CLI（丢失运行态实时自省、长会话观察折叠与 UI-as-API 工具挂载） |
+| **ADR-H02**（**Superseded by ADR-018 / ADR-024**） | 代码智能与编辑方式 | 历史归档：规划期内嵌符号图与原子行/AST 编辑未保留独立 crate；现由宿主 Agent 工具 + `forma-cli` 门禁承担 | 旁路可选 LSP 插件；全文件覆写；无限分页 grep |
+| **ADR-H03**（**Superseded by ADR-018 / ADR-024**） | 架构边界治理机制 | 历史归档：现行 L0–L4 DAG 与 `unsafe` 门禁由 `forma-cli arch-lint`（`cargo metadata`）执行 | 仅靠文档约定 |
+| **ADR-H04**（**Superseded by ADR-018 / ADR-024**） | 无头自动化测试策略 | 行为优先延续落地：现由 `forma-cli test --matrix-dlp` + `VirtualClock` + `vello_cpu` 执行 | 类型体操；拉起真机逐像素比对 |
+| **ADR-H05**（**Superseded by ADR-018 / ADR-024**） | 沙箱、回滚与审校机制 | 运行时事务与审批由 `forma-ax`（`TransactionLog`/`AuditJournal`/`escalate_to_human`）承担；worktree 与独立 Reviewer 由宿主工作流执行 | 单 Agent 自改自审直接操作主分支 |
+| **ADR-H06**（**Superseded by ADR-018 / ADR-024**） | 治理演进与并行策略 | 历史归档：现行基准与门禁由 `forma-cli bench` / `size-report` / `arch-lint` 提供 | 无度量盲目堆砌规则；未建好裁判即开多路并发 |
 
 ### 8.3 分阶段交付里程碑与全局治理验收红线
 

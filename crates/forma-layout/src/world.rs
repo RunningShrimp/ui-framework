@@ -100,6 +100,45 @@ impl LayoutWorld<'_, '_> {
         *slot = Some((parent, cur_idx, cur));
         Some(cur)
     }
+
+    /// 计算以 `root` 为根的布局并按 `scale_factor` 对齐至物理像素网格(`SPEC-V3-01-R6`)。
+    ///
+    /// 非法/非正/非有限的 `scale_factor` 安全归一化为 `1.0`,避免产生 `NaN` 或除零。
+    pub fn compute_with_scale(
+        &mut self,
+        root: NodeId,
+        available_w: f32,
+        available_h: f32,
+        scale_factor: f32,
+    ) -> Result<(), FormaError> {
+        self.tree.flags(root)?;
+        self.broken.set(false);
+        // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
+        // set_unrounded_layout 写回(compute_cached_layout 不做这两件事)。
+        compute_root_layout(
+            self,
+            pack(root),
+            Size {
+                width: AvailableSpace::Definite(available_w),
+                height: AvailableSpace::Definite(available_h),
+            },
+        );
+        let scale = if scale_factor > 0.0 && scale_factor.is_finite() {
+            scale_factor
+        } else {
+            1.0
+        };
+        if scale != 1.0 {
+            round_layout_scaled(self, root, scale);
+        } else {
+            round_layout(self, pack(root));
+        }
+
+        if self.broken.get() {
+            return Err(FormaError::StaleNode);
+        }
+        Ok(())
+    }
 }
 
 impl TraversePartialTree for LayoutWorld<'_, '_> {
@@ -541,26 +580,7 @@ pub fn run_layout_with_text_dpr(
         child_cursor: RefCell::new(None),
         broken: Cell::new(false),
     };
-    // 根入口必须是 compute_root_layout:它负责根的 padding/border 解析与
-    // set_unrounded_layout 写回(compute_cached_layout 不做这两件事)。
-    compute_root_layout(
-        &mut world,
-        pack(root),
-        Size {
-            width: AvailableSpace::Definite(viewport.width),
-            height: AvailableSpace::Definite(viewport.height),
-        },
-    );
-    if scale_factor > 0.0 && scale_factor.is_finite() && scale_factor != 1.0 {
-        round_layout_scaled(&mut world, root, scale_factor);
-    } else {
-        round_layout(&mut world, pack(root));
-    }
-
-    if world.broken.get() {
-        return Err(FormaError::StaleNode);
-    }
-    Ok(())
+    world.compute_with_scale(root, viewport.width, viewport.height, scale_factor)
 }
 
 #[cfg(test)]
@@ -1162,5 +1182,108 @@ mod tests {
             TaffyNodeId::new(u64::MAX)
         );
         assert!(world.broken.get());
+    }
+
+    #[test]
+    fn compute_with_scale_snaps_to_physical_pixels_and_guards_invalid_dpr() {
+        let mut tree = NodeArena::new();
+        let mut styles = StyleTable::new();
+        let root = tree.create_node();
+        styles.insert(
+            root,
+            Style {
+                display: Display::Flex,
+                flex_direction: FlexDirection::Row,
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(60.0),
+                },
+                ..Style::default()
+            },
+        );
+        let mut children = Vec::new();
+        for _ in 0..3 {
+            let c = tree.create_node();
+            tree.insert_child(root, c, InsertPos::Append).unwrap();
+            styles.insert(
+                c,
+                Style {
+                    flex_grow: 1.0,
+                    margin: taffy::Rect {
+                        left: taffy::LengthPercentageAuto::length(0.0),
+                        right: taffy::LengthPercentageAuto::length(0.0),
+                        top: taffy::LengthPercentageAuto::length(10.3),
+                        bottom: taffy::LengthPercentageAuto::length(0.0),
+                    },
+                    size: Size {
+                        width: Dimension::auto(),
+                        height: Dimension::length(20.6),
+                    },
+                    ..Style::default()
+                },
+            );
+            children.push(c);
+        }
+
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            let mut cache = LayoutCacheTable::new();
+            let mut world = LayoutWorld {
+                tree: &tree,
+                styles: &styles,
+                default_style: Style::default(),
+                cache: &mut cache,
+                leaf_bridge: None,
+                child_cursor: RefCell::new(None),
+                broken: Cell::new(false),
+            };
+            world.compute_with_scale(root, 100.0, 60.0, scale).unwrap();
+            for &child in &children {
+                let layout = cache.final_layout(child).unwrap();
+                for v in [
+                    layout.location.x,
+                    layout.location.y,
+                    layout.size.width,
+                    layout.size.height,
+                ] {
+                    assert!(v.is_finite(), "scale={scale} produced non-finite value {v}");
+                    let phys = v * scale;
+                    assert!(
+                        (phys - round_f32(phys)).abs() < 1e-3,
+                        "scale={scale}: logical={v} -> physical={phys} not aligned"
+                    );
+                }
+            }
+        }
+
+        for bad_scale in [0.0_f32, -2.0, f32::NAN, f32::INFINITY] {
+            let mut cache = LayoutCacheTable::new();
+            let mut world = LayoutWorld {
+                tree: &tree,
+                styles: &styles,
+                default_style: Style::default(),
+                cache: &mut cache,
+                leaf_bridge: None,
+                child_cursor: RefCell::new(None),
+                broken: Cell::new(false),
+            };
+            world
+                .compute_with_scale(root, 100.0, 60.0, bad_scale)
+                .unwrap();
+            let layout = cache.final_layout(children[0]).unwrap();
+            for v in [
+                layout.location.x,
+                layout.location.y,
+                layout.size.width,
+                layout.size.height,
+            ] {
+                assert!(v.is_finite(), "bad_scale={bad_scale} produced {v}");
+                assert!(
+                    (v - round_f32(v)).abs() < 1e-3,
+                    "bad_scale={bad_scale}: expected 1.0dp fallback, got {v}"
+                );
+            }
+            assert_eq!(layout.size.width, 33.0);
+            assert_eq!(layout.location.y, 10.0);
+        }
     }
 }

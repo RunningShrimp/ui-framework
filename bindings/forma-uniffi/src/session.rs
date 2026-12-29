@@ -6,7 +6,8 @@ use std::thread::{self, JoinHandle};
 
 use forma_design::{ColorScheme, ContrastMode, Platform, Theme};
 use forma_kernel::{
-    AdaptiveEnvironment, AxStates, DirtyFlags, EventType, InputSource, NodeId, ReactiveGraph, Role,
+    AdaptiveEnvironment, AxStates, CommandId, DirtyFlags, EventType, InputSource, KeyModifiers,
+    NodeId, ReactiveGraph, Role,
 };
 use forma_layout::{Point, Size};
 use forma_render::{CpuBackend, encode_png};
@@ -82,6 +83,17 @@ enum SessionCmd {
         key: FfiKey,
         pressed: bool,
         modifiers: FfiModifiers,
+        reply: Reply<()>,
+    },
+    DispatchKeyV2 {
+        key_name: String,
+        modifiers: u8,
+        reply: Reply<()>,
+    },
+    RegisterKeyShortcut {
+        key_name: String,
+        modifiers: u8,
+        command_id: u64,
         reply: Reply<()>,
     },
     DispatchTextInput {
@@ -297,6 +309,27 @@ impl ActorState {
                 self.dispatch_key(key, pressed, modifiers);
                 let _ = reply.send(Ok(()));
             }
+            SessionCmd::DispatchKeyV2 {
+                key_name,
+                modifiers,
+                reply,
+            } => {
+                self.dispatch_key_v2(key_name, modifiers);
+                let _ = reply.send(Ok(()));
+            }
+            SessionCmd::RegisterKeyShortcut {
+                key_name,
+                modifiers,
+                command_id,
+                reply,
+            } => {
+                self.engine.register_shortcut(
+                    key_name,
+                    KeyModifiers::from_bits(modifiers),
+                    CommandId(command_id),
+                );
+                let _ = reply.send(Ok(()));
+            }
             SessionCmd::DispatchTextInput { text, reply } => {
                 let changed = self.engine.insert_text_to_focus(&text);
                 if changed {
@@ -465,8 +498,29 @@ impl ActorState {
     }
 
     fn dispatch_key(&mut self, key: FfiKey, pressed: bool, modifiers: FfiModifiers) {
-        // Non-shift shortcut modifiers stay accepted at the FFI boundary until EngineInput carries Modifiers.
-        let _ = (modifiers.ctrl, modifiers.alt, modifiers.meta);
+        let mut bits = KeyModifiers::NONE;
+        if modifiers.shift {
+            bits |= KeyModifiers::SHIFT;
+        }
+        if modifiers.ctrl {
+            bits |= KeyModifiers::CTRL;
+        }
+        if modifiers.alt {
+            bits |= KeyModifiers::ALT;
+        }
+        if modifiers.meta {
+            bits |= KeyModifiers::META;
+        }
+        let kernel_key = key.into();
+        let key_name = format!("{kernel_key:?}");
+        if let Some(cmd) = self.engine.dispatch_key_v2(
+            &key_name,
+            KeyModifiers::from_bits(bits),
+            pressed,
+            InputSource::Human,
+        ) {
+            self.pending_events.push(UiEvent::KeyShortcut(cmd));
+        }
         self.pending_inputs.push(EngineInput {
             event_type: if pressed {
                 EventType::KeyDown
@@ -476,9 +530,30 @@ impl ActorState {
             source: InputSource::Human,
             at: self.last_pointer,
             delta: 0.0,
-            key: Some(key.into()),
+            key: Some(kernel_key),
             shift: modifiers.shift,
         });
+    }
+
+    fn dispatch_key_v2(&mut self, key_name: String, modifiers: u8) {
+        let mods = KeyModifiers::from_bits(modifiers);
+        if let Some(cmd) = self
+            .engine
+            .dispatch_key_v2(&key_name, mods, true, InputSource::Human)
+        {
+            self.pending_events.push(UiEvent::KeyShortcut(cmd));
+        }
+        let mapped_key = forma_runtime::parse_key_name(&key_name);
+        if let Some(key) = mapped_key {
+            self.pending_inputs.push(EngineInput {
+                event_type: EventType::KeyDown,
+                source: InputSource::Human,
+                at: self.last_pointer,
+                delta: 0.0,
+                key: Some(key),
+                shift: mods.contains(KeyModifiers::SHIFT),
+            });
+        }
     }
 
     fn tick(&mut self) -> Result<TickDispatch, FormaFfiError> {
@@ -645,11 +720,7 @@ impl FormaSession {
         self.call(|reply| SessionCmd::DispatchPointer { phase, x, y, reply })
     }
 
-    /// Queue a typed keyboard event for the next `tick()`.
-    ///
-    /// `modifiers.shift` is forwarded directly to `EngineInput::shift`. Non-shift shortcut
-    /// modifiers (`ctrl`, `alt`, `meta`) are reserved and will be forwarded when `EngineInput`
-    /// carries `Modifiers`.
+    /// Queue a typed keyboard event for the next `tick()`, forwarding all 4 modifier flags.
     pub fn dispatch_key(
         &self,
         key: FfiKey,
@@ -660,6 +731,30 @@ impl FormaSession {
             key,
             pressed,
             modifiers,
+            reply,
+        })
+    }
+
+    /// Queue a named key event with full `KeyModifiers` bitmask (`SHIFT=1, CTRL=2, ALT=4, META=8`).
+    pub fn dispatch_key_v2(&self, key_name: String, modifiers: u8) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::DispatchKeyV2 {
+            key_name,
+            modifiers,
+            reply,
+        })
+    }
+
+    /// Register a keyboard shortcut mapping `(key_name, modifiers)` to a command ID.
+    pub fn register_key_shortcut(
+        &self,
+        key_name: String,
+        modifiers: u8,
+        command_id: u64,
+    ) -> Result<(), FormaFfiError> {
+        self.call(|reply| SessionCmd::RegisterKeyShortcut {
+            key_name,
+            modifiers,
+            command_id,
             reply,
         })
     }
@@ -1068,5 +1163,72 @@ mod tests {
         let dispatch = state.tick().unwrap();
         assert!(dispatch.events.is_empty());
         assert!(state.pending_events.is_empty());
+    }
+
+    #[test]
+    fn uniffi_dispatch_key_v2_fires_ctrl_shift_k() {
+        let session = FormaSession::new(320, 240, FfiPlatform::MacOs).unwrap();
+        let bytes = encode_batch(&[
+            UiCommand::CreateNode {
+                id: CommandNodeId(1),
+                kind: NodeKind::View,
+                key: Some("root".into()),
+            },
+            UiCommand::Commit {
+                root: CommandNodeId(1),
+            },
+        ])
+        .unwrap();
+        let _ = session.apply_fuic(bytes).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        struct ShortcutHandler(Arc<Mutex<Vec<u64>>>);
+        impl FfiActionHandler for ShortcutHandler {
+            fn on_command(&self, _command_id: u64) {}
+            fn on_callback(&self, _callback_id: u32) {}
+            fn on_drag(&self, _node_id: u64, _phase: FfiDragPhase, _dx: f32, _dy: f32) {}
+            fn on_overlay_closed(&self, _node_id: u64) {}
+            fn on_key_shortcut(&self, command_id: u64) {
+                self.0.lock().unwrap().push(command_id);
+            }
+        }
+        session
+            .set_action_handler(Some(Arc::new(ShortcutHandler(Arc::clone(&seen)))))
+            .unwrap();
+
+        let ctrl_shift = KeyModifiers::CTRL | KeyModifiers::SHIFT;
+        session
+            .register_key_shortcut("k".into(), ctrl_shift, 9001)
+            .unwrap();
+        session.dispatch_key_v2("k".into(), ctrl_shift).unwrap();
+        let _ = session.tick().unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![9001]);
+    }
+
+    #[test]
+    fn dispatch_key_forwards_non_shift_modifiers_to_engine() {
+        let mut state = ActorState::new(320, 240, FfiPlatform::MacOs).unwrap();
+        state.engine.register_shortcut(
+            "Tab",
+            KeyModifiers::from_bits(KeyModifiers::CTRL | KeyModifiers::ALT),
+            CommandId(77),
+        );
+        state.dispatch_key(
+            FfiKey::Tab,
+            true,
+            FfiModifiers {
+                shift: false,
+                ctrl: true,
+                alt: true,
+                meta: false,
+            },
+        );
+        assert_eq!(
+            state.engine.last_key_modifiers().bits(),
+            KeyModifiers::CTRL | KeyModifiers::ALT
+        );
+        assert_eq!(
+            state.pending_events,
+            vec![UiEvent::KeyShortcut(CommandId(77))]
+        );
     }
 }

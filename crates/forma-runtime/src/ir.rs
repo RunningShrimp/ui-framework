@@ -11,8 +11,9 @@ use std::rc::Rc;
 use forma_design::{BoxShadowSpec, SpringSpec};
 use forma_kernel::{
     Affine2D, AxStates, ColorScheme, CommandId, ContrastMode, Density, EventPhase, EventType,
-    FormaError, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId, NodeTable, Paint,
-    Path, PathCommand, Rect, Role, RoundedClip, SceneItem, Stroke,
+    FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId,
+    NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role, RoundedClip, SceneItem,
+    Stroke,
 };
 use forma_layout::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -1016,6 +1017,27 @@ fn encode_scene_item(w: &mut WireWriter, item: &SceneItem) -> Result<(), FormaEr
                 w.finite_f64(coeff, "transform")?;
             }
         }
+        SceneItem::GlyphRun { run, bounds, clip } => {
+            w.u8(8);
+            w.u64(run.font_id);
+            w.u32(run.font_index);
+            w.non_neg_f32(run.font_size, "glyph_run.font_size")?;
+            w.bytes4(run.rgba);
+            w.u8(u8::from(run.is_color));
+            w.len_u32(run.variations.len(), "glyph_run.variations")?;
+            for &(axis, val) in &run.variations {
+                w.u32(axis);
+                w.finite_f32(val, "glyph_run.variation")?;
+            }
+            w.len_u32(run.glyphs.len(), "glyph_run.glyphs")?;
+            for g in &run.glyphs {
+                w.u32(g.glyph_id);
+                w.finite_f32(g.x, "glyph_run.x")?;
+                w.finite_f32(g.y, "glyph_run.y")?;
+            }
+            encode_rect(w, *bounds)?;
+            w.opt(*clip, encode_rect)?;
+        }
         SceneItem::PopLayer => w.u8(7),
     }
     Ok(())
@@ -1191,6 +1213,46 @@ fn decode_scene_item(r: &mut WireReader<'_>) -> Result<SceneItem, FormaError> {
             })
         }
         7 => Ok(SceneItem::PopLayer),
+        8 => {
+            let font_id = r.u64()?;
+            let font_index = r.u32()?;
+            let font_size = r.non_neg_f32("glyph_run.font_size")?;
+            let rgba = r.bytes4()?;
+            let is_color = match r.u8()? {
+                0 => false,
+                1 => true,
+                b => return Err(invalid_ir(format!("invalid bool byte {b}"))),
+            };
+            let var_count = r.read_count(8, "glyph_run.variations")?;
+            let mut variations = capped_vec(var_count);
+            for _ in 0..var_count {
+                variations.push((r.u32()?, r.finite_f32("glyph_run.variation")?));
+            }
+            let glyph_count = r.read_count(12, "glyph_run.glyphs")?;
+            let mut glyphs = capped_vec(glyph_count);
+            for _ in 0..glyph_count {
+                glyphs.push(PositionedGlyph {
+                    glyph_id: r.u32()?,
+                    x: r.finite_f32("glyph_run.x")?,
+                    y: r.finite_f32("glyph_run.y")?,
+                });
+            }
+            let bounds = decode_rect(r)?;
+            let clip = r.opt(decode_rect)?;
+            Ok(SceneItem::GlyphRun {
+                run: GlyphRunData {
+                    font_id,
+                    font_index,
+                    font_size,
+                    rgba,
+                    is_color,
+                    variations,
+                    glyphs,
+                },
+                bounds,
+                clip,
+            })
+        }
         b => Err(invalid_ir(format!("invalid SceneItem tag {b}"))),
     }
 }
@@ -3638,6 +3700,23 @@ mod tests {
                 }),
                 opacity: 0.9,
                 transform: Affine2D::IDENTITY,
+            },
+            SceneItem::GlyphRun {
+                run: GlyphRunData {
+                    font_id: 1,
+                    font_index: 0,
+                    font_size: 14.0,
+                    rgba: [10, 20, 30, 255],
+                    is_color: false,
+                    variations: vec![(0, 0.25)],
+                    glyphs: vec![PositionedGlyph {
+                        glyph_id: 42,
+                        x: 4.0,
+                        y: 16.0,
+                    }],
+                },
+                bounds: rect,
+                clip: None,
             },
             SceneItem::PopLayer,
         ];
