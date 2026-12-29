@@ -1,0 +1,38 @@
+FormaUI UniFFI Bindings — Third-Party License & Isolation Notice
+=================================================================
+
+This directory (`bindings/forma-uniffi`) is intentionally isolated as a
+standalone Cargo workspace, excluded from the root FormaUI `Cargo.toml`
+workspace members and root `Cargo.lock` (Wave 22 Decision A5, 2026-12-29).
+
+Why Isolated
+------------
+The FormaUI core workspace (`crates/*`, `packages/*`, `examples/*`, `tests/*`)
+is licensed under `MIT OR Apache-2.0` with no copyleft dependencies in its
+default dependency graph.
+
+`forma-uniffi` depends on `uniffi = "0.33.0"`, which transitively pulls in
+9 crates licensed under the **Mozilla Public License 2.0 (MPL-2.0)** — a
+file-level weak copyleft license:
+
+- `uniffi` 0.33.0 (`MPL-2.0`)
+- `uniffi_bindgen` 0.33.0 (`MPL-2.0`)
+- `uniffi_core` 0.33.0 (`MPL-2.0`)
+- `uniffi_internal_macros` 0.33.0 (`MPL-2.0`)
+- `uniffi_macros` 0.33.0 (`MPL-2.0`)
+- `uniffi_meta` 0.33.0 (`MPL-2.0`)
+- `uniffi_parse_rs` 0.33.0 (`MPL-2.0`)
+- `uniffi_pipeline` 0.33.0 (`MPL-2.0`)
+- `uniffi_udl` 0.33.0 (`MPL-2.0`)
+
+Distribution Guidance
+---------------------
+- The FormaUI source files in `bindings/forma-uniffi` are licensed under
+  `MIT OR Apache-2.0` (matching the rest of the repository).
+- If you only need a pure `MIT OR Apache-2.0` dependency closure, do not build
+  or distribute `bindings/forma-uniffi`.
+- If you distribute binaries or libraries built from `bindings/forma-uniffi`,
+  you must comply with `MPL-2.0` for the `uniffi*` crates (including making
+  available the source code of any modifications made to `MPL-2.0` files).
+- No crate under `crates/` may depend on `forma-uniffi` (enforced by
+  `forma-cli arch-lint`).

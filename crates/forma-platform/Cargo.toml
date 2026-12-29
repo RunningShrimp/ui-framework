@@ -20,8 +20,8 @@ cpu = ["dep:forma-render"]
 gpu = ["dep:forma-render", "forma-render?/gpu"]
 gtk-ffi = []
 gtk = ["gtk-ffi"]
-# 轻量 Linux Wayland 后端(零 GTK4/GLib/Pango 链接,零新增外依)。
-linux-wayland = []
+# 轻量 Linux Wayland 后端(可选 wayland-client / wayland-protocols,零 GTK4/GLib/Pango 链接)。
+linux-wayland = ["dep:wayland-client", "dep:wayland-protocols"]
 # 嵌入式 Linux `/dev/fb0` + `evdev` 直驱后端(零 X11/Wayland/GTK4,零新增外依)。
 fbdev = []
 # Web 瘦身配置:配合 `--no-default-features --features web-slim` 禁用内联大字体与 CJ 词典。
@@ -39,6 +39,10 @@ embedded-cjk-font = ["forma-runtime/embedded-cjk-font"]
 forma-kernel = { version = "0.1.0", path = "../forma-kernel" }
 forma-runtime = { version = "0.1.0", path = "../forma-runtime", default-features = false }
 forma-render = { version = "0.1.0", path = "../forma-render", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

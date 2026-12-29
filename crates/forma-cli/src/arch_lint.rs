@@ -30,7 +30,7 @@ const CRATE_RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "forma-platform",
-        "forma-kernel forma-render forma-runtime js-sys objc2 objc2-app-kit objc2-core-foundation objc2-foundation objc2-quartz-core wasm-bindgen web-sys windows-sys",
+        "forma-kernel forma-render forma-runtime js-sys objc2 objc2-app-kit objc2-core-foundation objc2-foundation objc2-quartz-core wasm-bindgen wayland-client wayland-protocols web-sys windows-sys",
         "",
     ),
     (
@@ -121,6 +121,7 @@ const STANDALONE_MANIFESTS: &[&str] = &[
     "apps/forma-inspect/Cargo.toml",
     "apps/forma-hmi-twin/Cargo.toml",
     "bindings/forma-ohos-napi/Cargo.toml",
+    "bindings/forma-uniffi/Cargo.toml",
     "examples/forma-embedded-mcu/Cargo.toml",
     "examples/forma-embedded-rpi/Cargo.toml",
 ];

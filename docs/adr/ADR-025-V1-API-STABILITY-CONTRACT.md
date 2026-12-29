@@ -1,6 +1,6 @@
 # ADR-025: `v1.0` Public API & Wire Protocol Stability Contract
 
-- **Status**: Accepted (`v1.0` freeze baseline grounded at `HEAD a462208` / `9fc8df0`, `2026-12-28`)
+- **Status**: Deferred (Post-Wave-22 / Stage-3 Convergence) — previously Accepted (`v1.0` freeze baseline grounded at `HEAD a462208` / `9fc8df0`, `2026-12-28`). Deferred under Wave 22 Decision **A1** (`2026-12-29`) so FormaUI can finish backing the 10 unbacked `FoldedNode` modifier fields, replace placeholder `EI-05`/`EI-07` checks with truthful verification, and complete Stage-3 cleanup before locking `v1.0`.
 - **Related**: [ADR-013](./ADR-013-REACTIVE-HANDLES-WEAK-NONCOPY.md) · [ADR-017](./ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](./ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-021](./ADR-021-COMPONENT-ECOSYSTEM-FOUNDATIONS.md) · [ADR-024](./ADR-024-ERGONOMIC-V2-RADICAL-REDESIGN.md) · [SPEC-V3-05](../sdd/v3/SPEC-V3-05-FLAGSHIP-APPS-OSS-RELEASE-AND-V1-FREEZE.md)
 - **Enforcement**: [`tests/parity/tests/v1_contract_freeze.rs`](../../tests/parity/tests/v1_contract_freeze.rs) (`cargo test -p forma-parity v1_contract_freeze`)
 

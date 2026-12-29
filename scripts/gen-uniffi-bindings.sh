@@ -20,14 +20,16 @@ case "$(uname -s)" in
         ;;
 esac
 
-LIB_PATH="$ROOT/target/$PROFILE/libforma_uniffi.$LIB_EXT"
+MANIFEST="$ROOT/bindings/forma-uniffi/Cargo.toml"
+TARGET_BASE="${CARGO_TARGET_DIR:-$ROOT/bindings/forma-uniffi/target}"
+LIB_PATH="$TARGET_BASE/$PROFILE/libforma_uniffi.$LIB_EXT"
 OUT_BASE="$ROOT/bindings/forma-uniffi/generated"
 
 echo "==> Building forma-uniffi ($PROFILE)..."
 if [[ -n "$CARGO_FLAG" ]]; then
-    cargo build -p forma-uniffi "$CARGO_FLAG"
+    cargo build --manifest-path "$MANIFEST" "$CARGO_FLAG"
 else
-    cargo build -p forma-uniffi
+    cargo build --manifest-path "$MANIFEST"
 fi
 
 if [[ ! -f "$LIB_PATH" ]]; then
@@ -40,7 +42,7 @@ mkdir -p "$OUT_BASE/swift" "$OUT_BASE/kotlin" "$OUT_BASE/python"
 
 for lang in swift kotlin python; do
     echo "==> Generating $lang bindings..."
-    cargo run -q -p forma-uniffi --features cli --bin uniffi-bindgen -- \
+    cargo run -q --manifest-path "$MANIFEST" --features cli --bin uniffi-bindgen -- \
         generate \
         --library "$LIB_PATH" \
         --language "$lang" \
