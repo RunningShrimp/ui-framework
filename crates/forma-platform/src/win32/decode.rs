@@ -3,16 +3,216 @@
 use std::collections::VecDeque;
 
 use forma_kernel::{
-    ColorScheme, ContrastMode, EnvironmentSignal, KeyModifiers, NativeBackdrop, NodeId,
-    PointerButton, TouchBatch, TouchPoint,
+    AxStates, ColorScheme, ContrastMode, EnvironmentSignal, FormaError, KeyModifiers,
+    NativeBackdrop, NodeId, PointerButton, Role, TouchBatch, TouchPoint,
 };
 use forma_runtime::AxAction;
+
+use crate::common::accesskit_decode::{decode_tree_update, merge_ax_update};
 
 /// Win32 标准 100% 缩放 DPI 基准。
 pub const DEFAULT_DPI: u32 = 96;
 
 /// Win32 环境偏好变化事件队列容量上限(FIFO,队满丢弃最旧)。
 pub const MAX_ENV_EVENT_QUEUE: usize = 256;
+
+/// Win32 UIA 反向语义动作队列容量上限(FIFO,队满丢弃最旧)。
+pub const MAX_AX_ACTION_QUEUE: usize = 256;
+
+/// UIA `UIA_WindowControlTypeId` 常量值(与 `windows-sys` 编译期断言一致)。
+pub const UIA_WINDOW_CONTROL_TYPE_ID: i32 = 50032;
+
+/// 映射后的 Win32 UI Automation 元素快照。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Win32AxElement {
+    /// 打包节点 ID(`index << 32 | generation`)。
+    pub id: u64,
+    /// `forma_kernel::Role as u8` 原始角色字节。
+    pub role: u8,
+    /// UIA `ControlType` 常量 ID(`UIA_*ControlTypeId`)。
+    pub control_type_id: i32,
+    /// 无障碍名称(UTF-8)。
+    pub name: String,
+    /// 原始 `AxStates` 位集。
+    pub states: u16,
+    /// 是否聚焦。
+    pub focused: bool,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 是否勾选/选中。
+    pub checked: bool,
+    /// 行动意图(`ActionIntent as u8`)。
+    pub intent: u8,
+    /// 节点逻辑矩形 `[x, y, width, height]`(左上原点逻辑像素)。
+    pub rect: Option<[f32; 4]>,
+}
+
+/// 将 `forma_kernel::Role as u8` 映射为 UIA `UIA_*ControlTypeId` 常量。
+///
+/// UIA 没有独立 Switch 控件类型，按 Chromium/AccessKit 惯例映射为 `UIA_ButtonControlTypeId`；
+/// 未知角色回退 `UIA_GroupControlTypeId`。
+#[must_use]
+pub const fn uia_control_type_id(role: u8) -> i32 {
+    if role == Role::Button as u8 || role == Role::Switch as u8 {
+        50000 // UIA_ButtonControlTypeId
+    } else if role == Role::TextInput as u8 {
+        50004 // UIA_EditControlTypeId
+    } else if role == Role::Checkbox as u8 {
+        50002 // UIA_CheckBoxControlTypeId
+    } else if role == Role::Radio as u8 {
+        50013 // UIA_RadioButtonControlTypeId
+    } else if role == Role::Link as u8 {
+        50005 // UIA_HyperlinkControlTypeId
+    } else if role == Role::Slider as u8 {
+        50015 // UIA_SliderControlTypeId
+    } else if role == Role::Tab as u8 {
+        50019 // UIA_TabItemControlTypeId
+    } else if role == Role::TabPanel as u8 {
+        50033 // UIA_PaneControlTypeId
+    } else if role == Role::Dialog as u8 {
+        UIA_WINDOW_CONTROL_TYPE_ID // UIA_WindowControlTypeId
+    } else if role == Role::Image as u8 {
+        50006 // UIA_ImageControlTypeId
+    } else if role == Role::Text as u8 || role == Role::Heading as u8 {
+        50020 // UIA_TextControlTypeId
+    } else if role == Role::List as u8 {
+        50008 // UIA_ListControlTypeId
+    } else if role == Role::ListItem as u8 {
+        50007 // UIA_ListItemControlTypeId
+    } else if role == Role::ProgressBar as u8 {
+        50012 // UIA_ProgressBarControlTypeId
+    } else if role == Role::Menu as u8 {
+        50009 // UIA_MenuControlTypeId
+    } else if role == Role::MenuItem as u8 {
+        50011 // UIA_MenuItemControlTypeId
+    } else if role == Role::Tree as u8 {
+        50023 // UIA_TreeControlTypeId
+    } else if role == Role::Grid as u8 {
+        50028 // UIA_DataGridControlTypeId
+    } else if role == Role::ComboBox as u8 {
+        50003 // UIA_ComboBoxControlTypeId
+    } else if role == Role::Tooltip as u8 {
+        50022 // UIA_ToolTipControlTypeId
+    } else if role == Role::TabList as u8 {
+        50018 // UIA_TabControlTypeId
+    } else if role == Role::Status as u8 {
+        50017 // UIA_StatusBarControlTypeId
+    } else {
+        // Navigation, Generic, Alert, and out-of-range discriminants fall back to Group.
+        50026 // UIA_GroupControlTypeId
+    }
+}
+
+/// 单次 AccessKit v3 增量合并产生的 UIA 通知提示。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AxUpdateDelta {
+    /// 元素列表或属性发生变化(应触发 `UIA_LayoutInvalidatedEventId`)。
+    pub layout_changed: bool,
+    /// 焦点节点发生变化(应触发 `UIA_AutomationFocusChangedEventId`)。
+    pub focus_changed: bool,
+}
+
+/// Win32 UIA 语义树状态容器(纯逻辑,全平台可测)。
+#[derive(Clone, Debug, Default)]
+pub struct Win32HostAxState {
+    elements: Vec<Win32AxElement>,
+    focus: Option<u64>,
+    semantic_actions: VecDeque<(u64, AxAction)>,
+}
+
+impl Win32HostAxState {
+    /// 构造空语义树状态。
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            elements: Vec::new(),
+            focus: None,
+            semantic_actions: VecDeque::new(),
+        }
+    }
+
+    /// 解码并增量应用一条 AccessKit v3 语义更新载荷。
+    ///
+    /// # Errors
+    /// 载荷版本不符、截断、非法 UTF-8 或含非有限浮点矩形时返回 [`FormaError::InvalidOperation`],
+    /// 且不修改既有状态。
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<AxUpdateDelta, FormaError> {
+        let Some(decoded) = decode_tree_update(bytes) else {
+            return Err(FormaError::InvalidOperation {
+                reason: "AccessKit v3 语义更新载荷非法".to_owned(),
+            });
+        };
+        let prev_elements = self.elements.clone();
+        let prev_focus = self.focus;
+        merge_ax_update(
+            &mut self.elements,
+            &mut self.focus,
+            &decoded,
+            |node| Win32AxElement {
+                id: node.id,
+                role: node.role,
+                control_type_id: uia_control_type_id(node.role),
+                name: node.name.clone(),
+                states: node.states,
+                focused: (node.states & AxStates::FOCUSED.bits()) != 0,
+                enabled: (node.states & AxStates::DISABLED.bits()) == 0,
+                checked: (node.states & AxStates::CHECKED.bits()) != 0,
+                intent: node.intent,
+                rect: node.rect,
+            },
+            |el| el.id,
+        );
+        Ok(AxUpdateDelta {
+            layout_changed: self.elements != prev_elements,
+            focus_changed: self.focus != prev_focus,
+        })
+    }
+
+    /// 返回当前无障碍元素快照列表。
+    #[must_use]
+    pub fn elements(&self) -> Vec<Win32AxElement> {
+        self.elements.clone()
+    }
+
+    /// 返回当前无障碍焦点节点 ID。
+    #[must_use]
+    pub const fn focus(&self) -> Option<u64> {
+        self.focus
+    }
+
+    /// 返回当前聚焦且仍存活的元素快照(owned)。
+    #[must_use]
+    pub fn focused_element(&self) -> Option<Win32AxElement> {
+        let focused_id = self.focus?;
+        self.elements.iter().find(|el| el.id == focused_id).cloned()
+    }
+
+    /// 入队一条 UIA 反向语义动作(有界 FIFO,容量 [`MAX_AX_ACTION_QUEUE`])。
+    pub fn push_semantic_action(&mut self, raw_node_id: u64, action: AxAction) {
+        push_bounded_fifo(
+            &mut self.semantic_actions,
+            (raw_node_id, action),
+            MAX_AX_ACTION_QUEUE,
+        );
+    }
+
+    /// 排空并校验 UIA 反向语义动作队列,过滤掉已注销节点 ID。
+    #[must_use]
+    pub fn take_semantic_actions(&mut self, live_nodes: &[u64]) -> Vec<(NodeId, AxAction)> {
+        self.semantic_actions
+            .drain(..)
+            .filter_map(|(raw_id, action)| {
+                crate::resolve_a11y_reverse_action(raw_id, live_nodes, action)
+            })
+            .collect()
+    }
+
+    /// 清空全部元素与焦点状态(不丢弃外部已排队动作)。
+    pub fn clear(&mut self) {
+        self.elements.clear();
+        self.focus = None;
+    }
+}
 
 /// Win32 `SPI_SETHIGHCONTRAST` 常量值(与 `windows-sys` 编译期断言一致)。
 pub const SPI_SETHIGHCONTRAST_CODE: u32 = 67;
@@ -507,5 +707,131 @@ mod tests {
             format_menu_label("Save & Exit", Some("Ctrl+S")),
             "Save && Exit\tCtrl+S"
         );
+    }
+
+    #[test]
+    fn uia_control_type_id_maps_all_roles_and_falls_back_to_group() {
+        let cases = [
+            (Role::Button as u8, 50000),
+            (Role::TextInput as u8, 50004),
+            (Role::Switch as u8, 50000),
+            (Role::Checkbox as u8, 50002),
+            (Role::Radio as u8, 50013),
+            (Role::Link as u8, 50005),
+            (Role::Slider as u8, 50015),
+            (Role::Tab as u8, 50019),
+            (Role::TabPanel as u8, 50033),
+            (Role::Dialog as u8, 50032),
+            (Role::Image as u8, 50006),
+            (Role::Text as u8, 50020),
+            (Role::Heading as u8, 50020),
+            (Role::List as u8, 50008),
+            (Role::ListItem as u8, 50007),
+            (Role::Navigation as u8, 50026),
+            (Role::Generic as u8, 50026),
+            (Role::ProgressBar as u8, 50012),
+            (Role::Alert as u8, 50026),
+            (Role::Menu as u8, 50009),
+            (Role::MenuItem as u8, 50011),
+            (Role::Tree as u8, 50023),
+            (Role::Grid as u8, 50028),
+            (Role::ComboBox as u8, 50003),
+            (Role::Tooltip as u8, 50022),
+            (Role::TabList as u8, 50018),
+            (Role::Status as u8, 50017),
+            (255u8, 50026),
+        ];
+        for (role, expected) in cases {
+            assert_eq!(uia_control_type_id(role), expected, "role={role}");
+        }
+    }
+
+    #[test]
+    fn win32_host_ax_state_merges_v3_updates_rejects_corrupt_and_bounds_actions() {
+        use forma_kernel::{AccessibilityTree, Rect};
+
+        let mut tree = AccessibilityTree::default();
+        let n1 = NodeId {
+            index: 1,
+            generation: 2,
+        };
+        let n2 = NodeId {
+            index: 2,
+            generation: 3,
+        };
+        let packed1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+        let packed2 = (u64::from(n2.index) << 32) | u64::from(n2.generation);
+
+        tree.register(n1, Role::Button, "Save").unwrap();
+        tree.update_rect(
+            n1,
+            Rect {
+                x: 4.0,
+                y: 8.0,
+                width: 80.0,
+                height: 32.0,
+            },
+        )
+        .unwrap();
+        tree.register(n2, Role::TextInput, "Search").unwrap();
+        tree.set_focus(Some(n2)).unwrap();
+        let initial = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        let mut state = Win32HostAxState::new();
+        let delta = state.apply_accesskit(&initial).expect("valid v3");
+        assert!(delta.layout_changed);
+        assert!(delta.focus_changed);
+        assert_eq!(state.focus(), Some(packed2));
+        let focused = state.focused_element().expect("focused element");
+        assert_eq!(focused.id, packed2);
+        assert_eq!(focused.control_type_id, 50004);
+        assert_eq!(focused.name, "Search");
+        assert!(focused.enabled);
+        let btn = state
+            .elements()
+            .into_iter()
+            .find(|e| e.id == packed1)
+            .unwrap();
+        assert_eq!(btn.control_type_id, 50000);
+        assert_eq!(btn.rect, Some([4.0, 8.0, 80.0, 32.0]));
+
+        // Corrupt payload must return Err without mutating existing state.
+        assert!(matches!(
+            state.apply_accesskit(&[0xFF, 0x00]),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(state.elements().len(), 2);
+        assert_eq!(state.focus(), Some(packed2));
+
+        // Removing the focused node clears focus and emits both delta flags.
+        tree.unregister(n2).unwrap();
+        let remove = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let delta2 = state.apply_accesskit(&remove).expect("remove v3");
+        assert!(delta2.layout_changed);
+        assert!(delta2.focus_changed);
+        assert_eq!(state.focus(), None);
+        assert_eq!(state.elements().len(), 1);
+
+        // Bounded FIFO of 256 semantic actions drops oldest and filters stale IDs.
+        for i in 0..(MAX_AX_ACTION_QUEUE + 4) {
+            let target = if i == MAX_AX_ACTION_QUEUE + 3 {
+                packed2 // stale removed node
+            } else {
+                packed1
+            };
+            state.push_semantic_action(target, AxAction::Press);
+        }
+        let actions = state.take_semantic_actions(&[packed1]);
+        assert_eq!(actions.len(), MAX_AX_ACTION_QUEUE - 1);
+        assert!(
+            actions
+                .iter()
+                .all(|(id, a)| *id == n1 && *a == AxAction::Press)
+        );
+        assert!(state.take_semantic_actions(&[packed1]).is_empty());
+
+        state.clear();
+        assert!(state.elements().is_empty());
+        assert_eq!(state.focus(), None);
     }
 }

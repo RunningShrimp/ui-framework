@@ -481,6 +481,7 @@ public final class FormaMetalView: UIView, UITextInput {
     ) -> UITextPosition? {
         switch direction {
         case .left, .up:
+            guard offset != Int.min else { return nil }
             return self.position(from: position, offset: -offset)
         case .right, .down:
             return self.position(from: position, offset: offset)

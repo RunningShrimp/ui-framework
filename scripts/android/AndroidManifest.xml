@@ -9,7 +9,8 @@
 
     <application
         android:label="FormaUI E2E"
-        android:hasCode="true">
+        android:hasCode="true"
+        android:enableOnBackInvokedCallback="true">
         <activity
             android:name=".FormaActivity"
             android:label="FormaUI E2E"

@@ -118,10 +118,7 @@ mod inner {
         }
 
         /// 取出首个窗口 ID(单窗宿主便利方法)。
-        #[cfg_attr(
-            not(any(target_os = "android", target_os = "ios", test)),
-            allow(dead_code)
-        )]
+        #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
         #[must_use]
         pub(crate) fn first_id(&self) -> Option<WindowId> {
             self.windows.first_id()
@@ -165,7 +162,7 @@ mod inner {
         }
 
         /// 标记窗口已关闭;仅在窗口先前处于打开态时返回其记录供平台层销毁原生句柄。
-        #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) fn close_window(&mut self, id: WindowId) -> Option<&mut WindowEntry<H>> {
             let entry = self.windows.get_mut(id)?;
             if entry.open {
@@ -229,7 +226,15 @@ mod inner {
         }
 
         /// 批量更新窗口几何并在首窗口上推送 [`ShellEvent::Resized`]。
-        #[cfg_attr(not(any(not(windows), test)), allow(dead_code))]
+        #[cfg_attr(
+            not(any(
+                target_os = "android",
+                all(target_os = "linux", target_env = "ohos"),
+                all(target_os = "linux", any(feature = "gtk", feature = "gtk-ffi")),
+                test
+            )),
+            allow(dead_code)
+        )]
         pub(crate) fn resize_all(&mut self, width: u32, height: u32, mut on_each: impl FnMut(&H)) {
             let mut first = None;
             for (id, window) in self.windows.iter_mut() {

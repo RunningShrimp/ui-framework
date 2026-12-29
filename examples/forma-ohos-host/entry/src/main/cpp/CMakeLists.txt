@@ -15,6 +15,10 @@ target_compile_options(forma_ohos_host PRIVATE
     -fPIC
 )
 
+target_link_options(forma_ohos_host PRIVATE
+    -static-libstdc++
+)
+
 target_link_libraries(forma_ohos_host PUBLIC
     libace_ndk.z.so
     libace_napi.z.so

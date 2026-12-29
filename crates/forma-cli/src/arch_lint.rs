@@ -536,16 +536,18 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Exempt paths for `unsafe` (ADR-008/011/018: strictly isolated to `<os>/ffi.rs`, `gpu_window.rs`, and `android-e2e`).
+/// Exempt paths for `unsafe` (ADR-008/011/018: strictly isolated to `<os>/ffi.rs`, `gpu_window.rs`, `android-e2e`, and `forma-ohos-napi/src/capi.rs`).
 fn is_unsafe_exempt(rel: &str) -> bool {
     (rel.starts_with("crates/forma-platform/src/") && rel.ends_with("/ffi.rs"))
         || rel == "crates/forma-render/src/gpu_window.rs"
         || rel.starts_with("examples/android-e2e/src/")
+        || rel == "bindings/forma-ohos-napi/src/capi.rs"
 }
 
 fn is_ffi_raw_exempt(rel: &str) -> bool {
     (rel.starts_with("crates/forma-platform/src/") && rel.ends_with("/ffi.rs"))
         || rel.starts_with("examples/android-e2e/src/")
+        || rel == "bindings/forma-ohos-napi/src/capi.rs"
 }
 
 struct PubItemState {

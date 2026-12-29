@@ -52,7 +52,10 @@ if [[ -z "${LIBCLANG_PATH:-}" ]]; then
   exit 1
 fi
 
-BINDGEN_IOS_ARGS="--target=arm64-apple-ios17.0-simulator -isysroot $SDK_PATH"
+# Single-quote SDK_PATH with POSIX escaping because bindgen parses
+# BINDGEN_EXTRA_CLANG_ARGS via shlex::split (spaces otherwise split the path).
+ESCAPED_SDK_PATH="$(printf '%s' "$SDK_PATH" | sed "s/'/'\\\\''/g")"
+BINDGEN_IOS_ARGS="--target=arm64-apple-ios17.0-simulator -isysroot '${ESCAPED_SDK_PATH}'"
 if [[ -n "${BINDGEN_EXTRA_CLANG_ARGS:-}" ]]; then
   export BINDGEN_EXTRA_CLANG_ARGS="$BINDGEN_EXTRA_CLANG_ARGS $BINDGEN_IOS_ARGS"
 else

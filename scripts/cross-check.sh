@@ -65,7 +65,8 @@ if command -v podman >/dev/null 2>&1; then
   # (33 分钟仅 14s CPU);卷内(VM 原生存储)编译正常,且 registry 跨次复用。
   podman run --rm -v "$PWD:/work" \
     -v forma-cc-registry:/usr/local/cargo/registry \
-    -v forma-cc-target:/work/target \
+    -v forma-cc-target:/target \
+    -e CARGO_TARGET_DIR=/target \
     -w /work docker.io/library/rust:1.99-trixie \
     cargo check -q -p "${LINUX_EXTRA[0]}" --features gtk-ffi
   SLOTS=$((SLOTS + ${#LINUX_EXTRA[@]}))

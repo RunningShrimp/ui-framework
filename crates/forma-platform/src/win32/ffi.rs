@@ -7,16 +7,18 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use forma_kernel::{
     CommandItem, CommandTree, FileDialogRequest, FormaError, KeyModifiers, MAX_MENU_DEPTH,
-    NativeBackdrop, PointerButton,
+    NativeBackdrop, PointerButton, Role,
 };
 use forma_runtime::{AxAction, ImeCursorRect};
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, GlobalFree, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    E_NOINTERFACE, E_OUTOFMEMORY, E_POINTER, ERROR_CLASS_ALREADY_EXISTS, ERROR_SUCCESS,
+    GetLastError, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, S_OK, SysAllocString,
+    VARIANT_FALSE, VARIANT_TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -34,7 +36,22 @@ use windows_sys::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_EMPTY, VT_I4};
+use windows_sys::Win32::UI::Accessibility::{
+    HCF_HIGHCONTRASTON, HIGHCONTRASTW, ProviderOptions, ProviderOptions_ServerSideProvider,
+    ProviderOptions_UseComThreading, UIA_AutomationFocusChangedEventId, UIA_AutomationIdPropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+    UIA_LayoutInvalidatedEventId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID,
+    UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_StatusBarControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+    UIA_ToolTipControlTypeId, UIA_TreeControlTypeId, UIA_WindowControlTypeId,
+    UiaHostProviderFromHwnd, UiaRaiseAutomationEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
     OPENFILENAMEW,
@@ -63,14 +80,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
+use windows_sys::core::{GUID, HRESULT};
 
 use crate::win32::decode::{
-    DEFAULT_DPI, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, SPI_SETANIMATION_CODE,
-    SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, Utf16CharDecoder,
-    classify_imm_buffer_bytes, classify_setting_change, decode_apps_use_light_theme,
-    decode_win32_modifiers, decode_win32_pointer_button, decode_wm_command_menu_id,
-    dwm_backdrop_value, format_menu_label, logical_to_physical, push_bounded_fifo,
-    setting_change_events, signed_hiword, signed_loword, take_ime_end_should_cancel,
+    AxUpdateDelta, DEFAULT_DPI, EnvironmentEvent, MAX_ENV_EVENT_QUEUE, SPI_SETANIMATION_CODE,
+    SPI_SETCLIENTAREAANIMATION_CODE, SPI_SETHIGHCONTRAST_CODE, UIA_WINDOW_CONTROL_TYPE_ID,
+    Utf16CharDecoder, Win32HostAxState, classify_imm_buffer_bytes, classify_setting_change,
+    decode_apps_use_light_theme, decode_win32_modifiers, decode_win32_pointer_button,
+    decode_wm_command_menu_id, dwm_backdrop_value, format_menu_label, logical_to_physical,
+    push_bounded_fifo, setting_change_events, signed_hiword, signed_loword,
+    take_ime_end_should_cancel, uia_control_type_id,
 };
 
 const _: () = {
@@ -80,7 +99,444 @@ const _: () = {
     assert!(SPI_SETHIGHCONTRAST_CODE == SPI_SETHIGHCONTRAST);
     assert!(SPI_SETANIMATION_CODE == SPI_SETANIMATION);
     assert!(SPI_SETCLIENTAREAANIMATION_CODE == SPI_SETCLIENTAREAANIMATION);
+    assert!(UIA_WINDOW_CONTROL_TYPE_ID == UIA_WindowControlTypeId);
+    assert!(uia_control_type_id(Role::Button as u8) == UIA_ButtonControlTypeId);
+    assert!(uia_control_type_id(Role::Switch as u8) == UIA_ButtonControlTypeId);
+    assert!(uia_control_type_id(Role::TextInput as u8) == UIA_EditControlTypeId);
+    assert!(uia_control_type_id(Role::Checkbox as u8) == UIA_CheckBoxControlTypeId);
+    assert!(uia_control_type_id(Role::Radio as u8) == UIA_RadioButtonControlTypeId);
+    assert!(uia_control_type_id(Role::Link as u8) == UIA_HyperlinkControlTypeId);
+    assert!(uia_control_type_id(Role::Slider as u8) == UIA_SliderControlTypeId);
+    assert!(uia_control_type_id(Role::Tab as u8) == UIA_TabItemControlTypeId);
+    assert!(uia_control_type_id(Role::TabPanel as u8) == UIA_PaneControlTypeId);
+    assert!(uia_control_type_id(Role::Dialog as u8) == UIA_WindowControlTypeId);
+    assert!(uia_control_type_id(Role::Image as u8) == UIA_ImageControlTypeId);
+    assert!(uia_control_type_id(Role::Text as u8) == UIA_TextControlTypeId);
+    assert!(uia_control_type_id(Role::Heading as u8) == UIA_TextControlTypeId);
+    assert!(uia_control_type_id(Role::List as u8) == UIA_ListControlTypeId);
+    assert!(uia_control_type_id(Role::ListItem as u8) == UIA_ListItemControlTypeId);
+    assert!(uia_control_type_id(Role::Navigation as u8) == UIA_GroupControlTypeId);
+    assert!(uia_control_type_id(Role::Generic as u8) == UIA_GroupControlTypeId);
+    assert!(uia_control_type_id(Role::ProgressBar as u8) == UIA_ProgressBarControlTypeId);
+    assert!(uia_control_type_id(Role::Alert as u8) == UIA_GroupControlTypeId);
+    assert!(uia_control_type_id(Role::Menu as u8) == UIA_MenuControlTypeId);
+    assert!(uia_control_type_id(Role::MenuItem as u8) == UIA_MenuItemControlTypeId);
+    assert!(uia_control_type_id(Role::Tree as u8) == UIA_TreeControlTypeId);
+    assert!(uia_control_type_id(Role::Grid as u8) == UIA_DataGridControlTypeId);
+    assert!(uia_control_type_id(Role::ComboBox as u8) == UIA_ComboBoxControlTypeId);
+    assert!(uia_control_type_id(Role::Tooltip as u8) == UIA_ToolTipControlTypeId);
+    assert!(uia_control_type_id(Role::TabList as u8) == UIA_TabControlTypeId);
+    assert!(uia_control_type_id(Role::Status as u8) == UIA_StatusBarControlTypeId);
 };
+
+// Standard COM interface IDs (IUnknown and IRawElementProviderSimple from UIAutomationCore.idl).
+const IID_IUNKNOWN: GUID = GUID::from_u128(0x0000_0000_0000_0000_C000_0000_0000_0046);
+const IID_IRAW_ELEMENT_PROVIDER_SIMPLE: GUID =
+    GUID::from_u128(0xD6DD_68D1_86FD_4332_8666_9ABE_DEA2_D24C);
+
+#[derive(Clone, Debug)]
+struct Win32UiaSnapshot {
+    hwnd: isize,
+    window_title: String,
+    has_focused_name: bool,
+    name: String,
+    control_type_id: i32,
+    automation_id: String,
+    is_enabled: bool,
+    is_keyboard_focusable: bool,
+    has_keyboard_focus: bool,
+}
+
+impl Win32UiaSnapshot {
+    fn for_window(hwnd: isize, title: &str) -> Self {
+        Self {
+            hwnd,
+            window_title: title.to_owned(),
+            has_focused_name: false,
+            name: title.to_owned(),
+            control_type_id: UIA_WindowControlTypeId,
+            automation_id: "forma-window".to_owned(),
+            is_enabled: true,
+            is_keyboard_focusable: true,
+            has_keyboard_focus: false,
+        }
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.window_title = title.to_owned();
+        if !self.has_focused_name {
+            self.name = title.to_owned();
+        }
+    }
+
+    fn apply_ax_state(&mut self, ax_state: &Win32HostAxState) {
+        if let Some(el) = ax_state.focused_element() {
+            let has_name = !el.name.is_empty();
+            self.has_focused_name = has_name;
+            self.name = if has_name {
+                el.name
+            } else {
+                self.window_title.clone()
+            };
+            self.control_type_id = el.control_type_id;
+            self.automation_id = format!("forma-ax-{}", el.id);
+            self.is_enabled = el.enabled;
+            self.is_keyboard_focusable = el.enabled;
+            self.has_keyboard_focus = el.enabled;
+        } else {
+            self.has_focused_name = false;
+            self.name = self.window_title.clone();
+            self.control_type_id = UIA_WindowControlTypeId;
+            self.automation_id = "forma-window".to_owned();
+            self.is_enabled = true;
+            self.is_keyboard_focusable = true;
+            self.has_keyboard_focus = false;
+        }
+    }
+}
+
+static UIA_SNAPSHOTS: OnceLock<Mutex<BTreeMap<isize, Arc<Mutex<Win32UiaSnapshot>>>>> =
+    OnceLock::new();
+
+fn uia_snapshots() -> &'static Mutex<BTreeMap<isize, Arc<Mutex<Win32UiaSnapshot>>>> {
+    UIA_SNAPSHOTS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn register_uia_snapshot(hwnd: isize, title: &str) {
+    if let Ok(mut map) = uia_snapshots().lock() {
+        map.insert(
+            hwnd,
+            Arc::new(Mutex::new(Win32UiaSnapshot::for_window(hwnd, title))),
+        );
+    }
+}
+
+fn uia_snapshot_for(hwnd: isize) -> Option<Arc<Mutex<Win32UiaSnapshot>>> {
+    uia_snapshots().lock().ok()?.get(&hwnd).cloned()
+}
+
+fn clear_uia_snapshot(hwnd: isize) {
+    let removed = uia_snapshots()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&hwnd));
+    if let Some(snapshot) = removed
+        && let Ok(mut guard) = snapshot.lock()
+    {
+        // Zero hwnd inside the shared snapshot so any surviving COM client sees a detached provider.
+        guard.hwnd = 0;
+    }
+}
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+fn empty_variant() -> VARIANT {
+    // SAFETY: all-zero VARIANT is a valid VT_EMPTY (0) with zeroed reserved fields and payload.
+    let mut variant: VARIANT = unsafe { std::mem::zeroed() };
+    variant.Anonymous.Anonymous.vt = VT_EMPTY;
+    variant
+}
+
+fn set_variant_bstr(out: &mut VARIANT, value: &str) -> HRESULT {
+    let units = wide(value);
+    // SAFETY: units is a NUL-terminated UTF-16 buffer alive during SysAllocString.
+    let bstr = unsafe { SysAllocString(units.as_ptr()) };
+    if bstr.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    out.Anonymous.Anonymous.vt = VT_BSTR;
+    out.Anonymous.Anonymous.Anonymous.bstrVal = bstr;
+    S_OK
+}
+
+fn set_variant_i4(out: &mut VARIANT, value: i32) {
+    out.Anonymous.Anonymous.vt = VT_I4;
+    out.Anonymous.Anonymous.Anonymous.lVal = value;
+}
+
+fn set_variant_bool(out: &mut VARIANT, value: bool) {
+    out.Anonymous.Anonymous.vt = VT_BOOL;
+    out.Anonymous.Anonymous.Anonymous.boolVal = if value { VARIANT_TRUE } else { VARIANT_FALSE };
+}
+
+#[repr(C)]
+struct IRawElementProviderSimpleVtbl {
+    query_interface: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        riid: *const GUID,
+        ppv_object: *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    add_ref: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(this: *mut core::ffi::c_void) -> u32,
+    get_provider_options: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        p_ret_val: *mut ProviderOptions,
+    ) -> HRESULT,
+    get_pattern_provider: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        pattern_id: UIA_PATTERN_ID,
+        p_ret_val: *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+    get_property_value: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        property_id: UIA_PROPERTY_ID,
+        p_ret_val: *mut VARIANT,
+    ) -> HRESULT,
+    get_host_raw_element_provider: unsafe extern "system" fn(
+        this: *mut core::ffi::c_void,
+        p_ret_val: *mut *mut core::ffi::c_void,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct UiaElementProvider {
+    lp_vtbl: *const IRawElementProviderSimpleVtbl,
+    ref_count: AtomicU32,
+    snapshot: Arc<Mutex<Win32UiaSnapshot>>,
+}
+
+static UIA_PROVIDER_VTBL: IRawElementProviderSimpleVtbl = IRawElementProviderSimpleVtbl {
+    query_interface: uia_query_interface,
+    add_ref: uia_add_ref,
+    release: uia_release,
+    get_provider_options: uia_get_provider_options,
+    get_pattern_provider: uia_get_pattern_provider,
+    get_property_value: uia_get_property_value,
+    get_host_raw_element_provider: uia_get_host_raw_element_provider,
+};
+
+fn new_uia_provider_with_snapshot(
+    snapshot: Arc<Mutex<Win32UiaSnapshot>>,
+) -> *mut UiaElementProvider {
+    Box::into_raw(Box::new(UiaElementProvider {
+        lp_vtbl: &raw const UIA_PROVIDER_VTBL,
+        ref_count: AtomicU32::new(1),
+        snapshot,
+    }))
+}
+
+fn create_uia_provider(hwnd: isize) -> *mut UiaElementProvider {
+    let snapshot = uia_snapshot_for(hwnd)
+        .unwrap_or_else(|| Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, ""))));
+    new_uia_provider_with_snapshot(snapshot)
+}
+
+unsafe fn release_uia_provider(provider: *mut UiaElementProvider) {
+    // SAFETY: caller transfers one owned COM reference created by new_uia_provider_with_snapshot.
+    unsafe {
+        let _ = uia_release(provider.cast());
+    }
+}
+
+struct UiaProviderGuard(*mut UiaElementProvider);
+
+impl UiaProviderGuard {
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0.cast()
+    }
+}
+
+impl Drop for UiaProviderGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: UiaProviderGuard owns the initial refcount=1 allocation exclusively.
+            unsafe {
+                release_uia_provider(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+unsafe extern "system" fn uia_query_interface(
+    this: *mut core::ffi::c_void,
+    riid: *const GUID,
+    ppv_object: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if ppv_object.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: ppv_object was checked non-null; COM requires clearing out-param before returning.
+    unsafe {
+        *ppv_object = null_mut();
+    }
+    if this.is_null() || riid.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: riid was checked non-null and points to a valid GUID for the call duration.
+    let target = unsafe { &*riid };
+    if guid_eq(target, &IID_IUNKNOWN) || guid_eq(target, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE) {
+        // SAFETY: this is a valid live UiaElementProvider pointer.
+        let _ = unsafe { uia_add_ref(this) };
+        // SAFETY: ppv_object was checked non-null.
+        unsafe {
+            *ppv_object = this;
+        }
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn uia_add_ref(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
+    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+    provider
+        .ref_count
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
+}
+
+unsafe extern "system" fn uia_release(this: *mut core::ffi::c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: caller upholds COM contract that `this` points to a live UiaElementProvider.
+    let prev = unsafe {
+        let provider = &*this.cast::<UiaElementProvider>();
+        provider.ref_count.fetch_sub(1, Ordering::Release)
+    };
+    if prev == 1 {
+        // Synchronize-with prior Release decrements before destroying the allocation.
+        fence(Ordering::Acquire);
+        // SAFETY: refcount reached zero, so this thread holds exclusive ownership of the Box.
+        unsafe {
+            drop(Box::from_raw(this.cast::<UiaElementProvider>()));
+        }
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "system" fn uia_get_provider_options(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut ProviderOptions,
+) -> HRESULT {
+    if this.is_null() || p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null.
+    unsafe {
+        *p_ret_val = ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn uia_get_pattern_provider(
+    this: *mut core::ffi::c_void,
+    _pattern_id: UIA_PATTERN_ID,
+    p_ret_val: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null.
+    unsafe {
+        *p_ret_val = null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    S_OK
+}
+
+unsafe extern "system" fn uia_get_property_value(
+    this: *mut core::ffi::c_void,
+    property_id: UIA_PROPERTY_ID,
+    p_ret_val: *mut VARIANT,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null; initialize to VT_EMPTY before early returns.
+    let out = unsafe {
+        *p_ret_val = empty_variant();
+        &mut *p_ret_val
+    };
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller guarantees `this` is a live UiaElementProvider.
+    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+    let Ok(snap) = provider.snapshot.lock().map(|g| g.clone()) else {
+        return S_OK;
+    };
+    if property_id == UIA_NamePropertyId {
+        set_variant_bstr(out, &snap.name)
+    } else if property_id == UIA_ControlTypePropertyId {
+        set_variant_i4(out, snap.control_type_id);
+        S_OK
+    } else if property_id == UIA_AutomationIdPropertyId {
+        set_variant_bstr(out, &snap.automation_id)
+    } else if property_id == UIA_IsEnabledPropertyId {
+        set_variant_bool(out, snap.is_enabled);
+        S_OK
+    } else if property_id == UIA_IsKeyboardFocusablePropertyId {
+        set_variant_bool(out, snap.is_keyboard_focusable);
+        S_OK
+    } else if property_id == UIA_HasKeyboardFocusPropertyId {
+        set_variant_bool(out, snap.has_keyboard_focus);
+        S_OK
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn uia_get_host_raw_element_provider(
+    this: *mut core::ffi::c_void,
+    p_ret_val: *mut *mut core::ffi::c_void,
+) -> HRESULT {
+    if p_ret_val.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: p_ret_val was checked non-null.
+    unsafe {
+        *p_ret_val = null_mut();
+    }
+    if this.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: caller guarantees `this` is a live UiaElementProvider.
+    let provider = unsafe { &*this.cast::<UiaElementProvider>() };
+    let hwnd = provider.snapshot.lock().map(|g| g.hwnd).unwrap_or(0);
+    if hwnd == 0 {
+        return S_OK;
+    }
+    // SAFETY: hwnd is non-zero and cleared on WM_DESTROY/destroy; p_ret_val was checked non-null.
+    unsafe { UiaHostProviderFromHwnd(hwnd as HWND, p_ret_val) }
+}
+
+/// 同步指定窗口的 UIA 快照并在窗口存活时按需发送 UIA 焦点/布局事件。
+pub(crate) fn sync_uia_snapshot(hwnd: isize, ax_state: &Win32HostAxState, delta: AxUpdateDelta) {
+    let Some(snapshot) = uia_snapshot_for(hwnd) else {
+        return;
+    };
+    if let Ok(mut guard) = snapshot.lock() {
+        guard.apply_ax_state(ax_state);
+    }
+    if is_hwnd_live(hwnd) && (delta.focus_changed || delta.layout_changed) {
+        let provider = UiaProviderGuard(new_uia_provider_with_snapshot(snapshot));
+        if delta.focus_changed {
+            // SAFETY: provider is a live COM IRawElementProviderSimple held by UiaProviderGuard.
+            unsafe {
+                let _ =
+                    UiaRaiseAutomationEvent(provider.as_ptr(), UIA_AutomationFocusChangedEventId);
+            }
+        }
+        if delta.layout_changed {
+            // SAFETY: provider is a live COM IRawElementProviderSimple held by UiaProviderGuard.
+            unsafe {
+                let _ = UiaRaiseAutomationEvent(provider.as_ptr(), UIA_LayoutInvalidatedEventId);
+            }
+        }
+    }
+}
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -383,6 +839,7 @@ unsafe extern "system" fn wnd_proc(
                     0
                 }
                 WM_DESTROY => {
+                    clear_uia_snapshot(hwnd as isize);
                     let remaining = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
                         let key = hwnd as isize;
@@ -568,7 +1025,19 @@ unsafe extern "system" fn wnd_proc(
                     }
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
-                WM_GETOBJECT => DefWindowProcW(hwnd, msg, wparam, lparam),
+                WM_GETOBJECT => {
+                    if (lparam as i32) == UiaRootObjectId {
+                        let provider = create_uia_provider(hwnd as isize);
+                        let res =
+                            UiaReturnRawElementProvider(hwnd, wparam, lparam, provider.cast());
+                        // SAFETY: UiaReturnRawElementProvider takes its own COM AddRef on
+                        // `provider` before returning, so release our initial allocation ref.
+                        release_uia_provider(provider);
+                        res
+                    } else {
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
+                }
                 WM_CHAR => {
                     let decoded = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
@@ -1145,6 +1614,7 @@ pub fn create_window(title: &str, width: u32, height: u32, id: u64) -> Result<is
     UI.with(|ui| {
         ui.borrow_mut().windows.insert(hwnd as isize, id);
     });
+    register_uia_snapshot(hwnd as isize, title);
     Ok(hwnd as isize)
 }
 
@@ -1184,6 +1654,11 @@ pub fn set_title(hwnd: isize, title: &str) {
     let text = wide(title);
     // SAFETY: hwnd 有效且字符串以 NUL 结尾。
     unsafe { SetWindowTextW(hwnd as HWND, text.as_ptr()) };
+    if let Some(snapshot) = uia_snapshot_for(hwnd)
+        && let Ok(mut guard) = snapshot.lock()
+    {
+        guard.set_title(title);
+    }
 }
 
 /// 请求重绘(下一帧 WM_PAINT)。
@@ -1213,6 +1688,7 @@ pub fn destroy(id: u64, hwnd: isize) {
     }
     // SAFETY: hwnd 当前仍登记在线程本地窗口表且归属同一窗口 id,未释放任何 RefCell 借用。
     unsafe { DestroyWindow(hwnd as HWND) };
+    clear_uia_snapshot(hwnd);
     UI.with(|ui| {
         let mut state = ui.borrow_mut();
         if state.windows.get(&hwnd).copied() == Some(id) {
@@ -1327,4 +1803,288 @@ pub fn present_bgra(hwnd: isize, bgra: &[u8], width: u32, height: u32) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use forma_kernel::{AccessibilityTree, NodeId};
+    use windows_sys::Win32::Foundation::SysFreeString;
+    use windows_sys::Win32::System::Variant::VariantClear;
+
+    use super::*;
+
+    unsafe fn read_bstr(bstr: *const u16) -> String {
+        assert!(!bstr.is_null());
+        let mut units = Vec::new();
+        for idx in 0..512usize {
+            // SAFETY: SysAllocString always produces a NUL-terminated UTF-16 buffer.
+            let unit = unsafe { core::ptr::read_unaligned(bstr.add(idx)) };
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    #[test]
+    fn uia_provider_query_interface_and_refcount_balance() {
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Test")));
+        let provider = new_uia_provider_with_snapshot(snapshot);
+        let raw = provider.cast::<core::ffi::c_void>();
+
+        // Null out-ptr must fail with E_POINTER.
+        assert_eq!(
+            unsafe { uia_query_interface(raw, &IID_IUNKNOWN, null_mut()) },
+            E_POINTER
+        );
+        // Null riid must clear out-ptr and fail with E_POINTER.
+        let mut out: *mut core::ffi::c_void = raw;
+        assert_eq!(
+            unsafe { uia_query_interface(raw, null(), &mut out) },
+            E_POINTER
+        );
+        assert!(out.is_null());
+
+        // IUnknown succeeds and increments refcount to 2.
+        assert_eq!(
+            unsafe { uia_query_interface(raw, &IID_IUNKNOWN, &mut out) },
+            S_OK
+        );
+        assert_eq!(out, raw);
+        assert_eq!(unsafe { uia_release(out) }, 1);
+
+        // IRawElementProviderSimple succeeds and increments refcount to 2.
+        let mut out_simple: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { uia_query_interface(raw, &IID_IRAW_ELEMENT_PROVIDER_SIMPLE, &mut out_simple) },
+            S_OK
+        );
+        assert_eq!(out_simple, raw);
+        assert_eq!(unsafe { uia_release(out_simple) }, 1);
+
+        // Bogus IID clears out-ptr and returns E_NOINTERFACE.
+        let bogus = GUID::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let mut out_bogus: *mut core::ffi::c_void = raw;
+        assert_eq!(
+            unsafe { uia_query_interface(raw, &bogus, &mut out_bogus) },
+            E_NOINTERFACE
+        );
+        assert!(out_bogus.is_null());
+
+        // Balanced AddRef/Release frees on transition to 0.
+        assert_eq!(unsafe { uia_add_ref(raw) }, 2);
+        assert_eq!(unsafe { uia_release(raw) }, 1);
+        assert_eq!(unsafe { uia_release(raw) }, 0);
+    }
+
+    #[test]
+    fn uia_provider_options_patterns_and_host_provider_guards() {
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Opts")));
+        let guard = UiaProviderGuard(new_uia_provider_with_snapshot(snapshot));
+        let raw = guard.as_ptr();
+
+        assert_eq!(
+            unsafe { uia_get_provider_options(raw, null_mut()) },
+            E_POINTER
+        );
+        let mut opts: ProviderOptions = 0;
+        assert_eq!(unsafe { uia_get_provider_options(raw, &mut opts) }, S_OK);
+        assert_eq!(
+            opts,
+            ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading
+        );
+
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, 10000, null_mut()) },
+            E_POINTER
+        );
+        let mut pattern: *mut core::ffi::c_void = raw;
+        assert_eq!(
+            unsafe { uia_get_pattern_provider(raw, 10000, &mut pattern) },
+            S_OK
+        );
+        assert!(pattern.is_null());
+
+        assert_eq!(
+            unsafe { uia_get_host_raw_element_provider(raw, null_mut()) },
+            E_POINTER
+        );
+        let mut host: *mut core::ffi::c_void = raw;
+        assert_eq!(
+            unsafe { uia_get_host_raw_element_provider(raw, &mut host) },
+            S_OK
+        );
+        assert!(host.is_null());
+    }
+
+    #[test]
+    fn uia_provider_property_values_cover_window_fallback_and_focused_element() {
+        let snapshot = Arc::new(Mutex::new(Win32UiaSnapshot::for_window(0, "Forma Window")));
+        let guard = UiaProviderGuard(new_uia_provider_with_snapshot(Arc::clone(&snapshot)));
+        let raw = guard.as_ptr();
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_NamePropertyId, null_mut()) },
+            E_POINTER
+        );
+
+        // Window fallback properties.
+        let mut var = empty_variant();
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_NamePropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_BSTR);
+            assert_eq!(
+                read_bstr(var.Anonymous.Anonymous.Anonymous.bstrVal),
+                "Forma Window"
+            );
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_ControlTypePropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_I4);
+            assert_eq!(
+                var.Anonymous.Anonymous.Anonymous.lVal,
+                UIA_WindowControlTypeId
+            );
+        }
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_AutomationIdPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_BSTR);
+            let bstr = var.Anonymous.Anonymous.Anonymous.bstrVal;
+            assert_eq!(read_bstr(bstr), "forma-window");
+            SysFreeString(bstr);
+        }
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_IsEnabledPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_BOOL);
+            assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_TRUE);
+        }
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_HasKeyboardFocusPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_BOOL);
+            assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_FALSE);
+        }
+
+        // Unknown property returns S_OK with VT_EMPTY.
+        assert_eq!(unsafe { uia_get_property_value(raw, -1, &mut var) }, S_OK);
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.vt, VT_EMPTY);
+        }
+
+        // Focused enabled element overrides Name, ControlType, AutomationId, and HasKeyboardFocus.
+        let mut tree = AccessibilityTree::default();
+        let n1 = NodeId {
+            index: 7,
+            generation: 2,
+        };
+        let packed = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+        tree.register(n1, Role::Button, "Submit").unwrap();
+        tree.set_focus(Some(n1)).unwrap();
+        let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        let mut ax = Win32HostAxState::new();
+        ax.apply_accesskit(&bytes).unwrap();
+        snapshot.lock().unwrap().apply_ax_state(&ax);
+
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_NamePropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(
+                read_bstr(var.Anonymous.Anonymous.Anonymous.bstrVal),
+                "Submit"
+            );
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_ControlTypePropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(
+                var.Anonymous.Anonymous.Anonymous.lVal,
+                UIA_ButtonControlTypeId
+            );
+        }
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_AutomationIdPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(
+                read_bstr(var.Anonymous.Anonymous.Anonymous.bstrVal),
+                format!("forma-ax-{packed}")
+            );
+            assert_eq!(VariantClear(&mut var), S_OK);
+        }
+        assert_eq!(
+            unsafe { uia_get_property_value(raw, UIA_HasKeyboardFocusPropertyId, &mut var) },
+            S_OK
+        );
+        unsafe {
+            assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_TRUE);
+        }
+
+        // Disabled focused element reports FALSE for enabled/focusable/has-focus.
+        tree.update_states(n1, forma_kernel::AxStates::DISABLED)
+            .unwrap();
+        let disabled_bytes =
+            forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        ax.apply_accesskit(&disabled_bytes).unwrap();
+        snapshot.lock().unwrap().apply_ax_state(&ax);
+        for prop_id in [
+            UIA_IsEnabledPropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+        ] {
+            assert_eq!(
+                unsafe { uia_get_property_value(raw, prop_id, &mut var) },
+                S_OK
+            );
+            unsafe {
+                assert_eq!(var.Anonymous.Anonymous.vt, VT_BOOL);
+                assert_eq!(var.Anonymous.Anonymous.Anonymous.boolVal, VARIANT_FALSE);
+            }
+        }
+    }
+
+    #[test]
+    fn uia_snapshot_clear_detaches_hwnd_for_surviving_provider() {
+        let synthetic_hwnd: isize = -0x5A5A;
+        register_uia_snapshot(synthetic_hwnd, "Detaching");
+        let provider = UiaProviderGuard(create_uia_provider(synthetic_hwnd));
+        assert!(uia_snapshot_for(synthetic_hwnd).is_some());
+
+        clear_uia_snapshot(synthetic_hwnd);
+        assert!(uia_snapshot_for(synthetic_hwnd).is_none());
+
+        let mut host: *mut core::ffi::c_void = provider.as_ptr();
+        assert_eq!(
+            unsafe { uia_get_host_raw_element_provider(provider.as_ptr(), &mut host) },
+            S_OK
+        );
+        assert!(host.is_null());
+    }
 }

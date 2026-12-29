@@ -26,131 +26,130 @@ namespace {
 constexpr unsigned int kLogDomain = 0xF026;
 constexpr const char* kLogTag = "FORMA_OHOS";
 constexpr uint64_t kMaxSurfaceDim = 8192;
+constexpr uint64_t kHalfScaleThreshold = 1024;
 constexpr size_t kMaxAvoidAreaJsonLen = 4096;
 constexpr size_t kMaxContinuityBytes = 128 * 1024;
-constexpr size_t kFhmcHeaderLen = 12;
-constexpr size_t kFhmcChecksumLen = 8;
 constexpr int kFenceTimeoutMs = 1000;
 
 #define FORMA_LOGW(...) ((void)OH_LOG_Print(LOG_APP, LOG_WARN, kLogDomain, kLogTag, __VA_ARGS__))
 #define FORMA_LOGE(...) ((void)OH_LOG_Print(LOG_APP, LOG_ERROR, kLogDomain, kLogTag, __VA_ARGS__))
 
+struct RustOhosApi {
+    int32_t (*create)(uint32_t width, uint32_t height, uint64_t surface_ptr) = nullptr;
+    int32_t (*close)(uint32_t session_id) = nullptr;
+    int32_t (*resize)(uint32_t session_id, uint32_t width, uint32_t height) = nullptr;
+    int32_t (*pointer)(uint32_t session_id, uint8_t kind, float x, float y, uint8_t button) = nullptr;
+    int64_t (*tick)(uint32_t session_id) = nullptr;
+    int32_t (*set_dark_mode)(uint32_t session_id, uint8_t dark) = nullptr;
+    int32_t (*on_avoid_area)(uint32_t session_id, const uint8_t* json_ptr, size_t json_len) = nullptr;
+    int32_t (*mount_demo)(uint32_t session_id, uint8_t dark) = nullptr;
+    int64_t (*render_rgba)(uint32_t session_id, uint8_t* out_buf, size_t out_cap, uint32_t* out_w, uint32_t* out_h) = nullptr;
+    int64_t (*export_fhmc)(uint32_t session_id, uint8_t* out_buf, size_t out_cap) = nullptr;
+    int32_t (*restore_fhmc)(uint32_t session_id, const uint8_t* data_ptr, size_t data_len) = nullptr;
+    int64_t (*ax_count)(uint32_t session_id) = nullptr;
+};
+
 struct HostState {
     OHNativeWindow* window = nullptr;
+    uint32_t session_id = 0;
     uint64_t width = 0;
     uint64_t height = 0;
+    uint32_t render_w = 0;
+    uint32_t render_h = 0;
     bool dark_mode = false;
-    bool ready_logged = false;
     bool rust_so_loaded = false;
     uint64_t frames_presented = 0;
     uint64_t touch_events = 0;
-    std::string last_avoid_area = "{}";
-    std::string route = "/";
-    std::vector<uint8_t> state_json = {'{', '}'};
+    int64_t last_ax_count = 0;
+    std::string pending_avoid_area;
 };
 
+std::once_flag g_rust_init_once;
+RustOhosApi g_rust_api;
+bool g_rust_api_ready = false;
+
 // Lock order: always acquire g_draw_mutex before g_mutex (never reverse).
-// Holding g_draw_mutex across PresentInitialFrame blocks OnSurfaceDestroyedCB
-// until in-flight draws finish (avoiding non-thread-safe OHNativeWindow refcount
-// calls) while keeping g_mutex free during poll(fence_fd).
+// Holding g_draw_mutex across Rust session/draw calls blocks OnSurfaceDestroyedCB
+// until in-flight draws finish (avoiding non-thread-safe OHNativeWindow calls and
+// use-after-close of session_id) while keeping g_mutex free during rendering/poll.
 std::mutex g_draw_mutex;
 std::mutex g_mutex;
 HostState g_state;
 
-uint64_t Fnv1a64(const uint8_t* data, size_t len) {
-    uint64_t hash = 0xcbf29ce484222325ULL;
-    for (size_t i = 0; i < len; ++i) {
-        hash ^= static_cast<uint64_t>(data[i]);
-        hash *= 0x0100000001b3ULL;
+template <typename Fn>
+bool LoadSym(void* handle, const char* name, Fn* out) {
+    dlerror();
+    void* sym = dlsym(handle, name);
+    if (sym == nullptr) {
+        const char* err = dlerror();
+        FORMA_LOGE("dlsym(%{public}s) failed: %{public}s", name, err ? err : "null");
+        return false;
     }
-    return hash;
+    static_assert(sizeof(Fn) == sizeof(void*), "function pointer size mismatch");
+    std::memcpy(out, &sym, sizeof(Fn));
+    return true;
 }
 
-std::vector<uint8_t> EncodeFhmcPacket(const std::string& route, const std::vector<uint8_t>& state_json) {
-    if (route.size() > std::numeric_limits<uint16_t>::max()) {
-        return {};
-    }
-    if (state_json.size() > kMaxContinuityBytes) {
-        return {};
-    }
-    const size_t total = kFhmcHeaderLen + route.size() + state_json.size() + kFhmcChecksumLen;
-    if (total > kMaxContinuityBytes) {
-        return {};
-    }
-    std::vector<uint8_t> out(total, 0);
-    out[0] = 'F';
-    out[1] = 'H';
-    out[2] = 'M';
-    out[3] = 'C';
-    // version = 1 (little-endian u16)
-    out[4] = 1;
-    out[5] = 0;
-    const uint16_t route_len = static_cast<uint16_t>(route.size());
-    out[6] = static_cast<uint8_t>(route_len & 0xFFU);
-    out[7] = static_cast<uint8_t>((route_len >> 8) & 0xFFU);
-    const uint32_t state_len = static_cast<uint32_t>(state_json.size());
-    out[8] = static_cast<uint8_t>(state_len & 0xFFU);
-    out[9] = static_cast<uint8_t>((state_len >> 8) & 0xFFU);
-    out[10] = static_cast<uint8_t>((state_len >> 16) & 0xFFU);
-    out[11] = static_cast<uint8_t>((state_len >> 24) & 0xFFU);
-
-    size_t offset = kFhmcHeaderLen;
-    if (!route.empty()) {
-        std::memcpy(out.data() + offset, route.data(), route.size());
-        offset += route.size();
-    }
-    if (!state_json.empty()) {
-        std::memcpy(out.data() + offset, state_json.data(), state_json.size());
-        offset += state_json.size();
-    }
-    const uint64_t sum = Fnv1a64(out.data(), offset);
-    for (size_t i = 0; i < kFhmcChecksumLen; ++i) {
-        out[offset + i] = static_cast<uint8_t>((sum >> (i * 8)) & 0xFFU);
-    }
-    return out;
+const RustOhosApi* EnsureRustApiLoaded() {
+    std::call_once(g_rust_init_once, []() {
+        dlerror();
+        void* handle = dlopen("libforma_ohos_napi.so", RTLD_LAZY);
+        if (handle == nullptr) {
+            const char* err = dlerror();
+            FORMA_LOGE("dlopen(libforma_ohos_napi.so) failed: %{public}s", err ? err : "unknown");
+            FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=0");
+            return;
+        }
+        RustOhosApi api = {};
+        const bool ok =
+            LoadSym(handle, "forma_ohos_session_create", &api.create) &&
+            LoadSym(handle, "forma_ohos_session_close", &api.close) &&
+            LoadSym(handle, "forma_ohos_session_resize", &api.resize) &&
+            LoadSym(handle, "forma_ohos_session_pointer", &api.pointer) &&
+            LoadSym(handle, "forma_ohos_session_tick", &api.tick) &&
+            LoadSym(handle, "forma_ohos_session_set_dark_mode", &api.set_dark_mode) &&
+            LoadSym(handle, "forma_ohos_session_on_avoid_area", &api.on_avoid_area) &&
+            LoadSym(handle, "forma_ohos_session_mount_demo", &api.mount_demo) &&
+            LoadSym(handle, "forma_ohos_session_render_rgba", &api.render_rgba) &&
+            LoadSym(handle, "forma_ohos_session_export_fhmc", &api.export_fhmc) &&
+            LoadSym(handle, "forma_ohos_session_restore_fhmc", &api.restore_fhmc) &&
+            LoadSym(handle, "forma_ohos_session_ax_count", &api.ax_count);
+        if (ok) {
+            g_rust_api = api;
+            g_rust_api_ready = true;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.rust_so_loaded = true;
+        }
+        FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=%{public}d", ok ? 1 : 0);
+    });
+    return g_rust_api_ready ? &g_rust_api : nullptr;
 }
 
-bool ValidateAndParseFhmc(const uint8_t* data, size_t len, std::string* out_route, std::vector<uint8_t>* out_state) {
-    if (data == nullptr || out_route == nullptr || out_state == nullptr) {
+void ComputeRenderSize(uint64_t surface_w, uint64_t surface_h, uint32_t* out_w, uint32_t* out_h) {
+    uint64_t rw = surface_w;
+    uint64_t rh = surface_h;
+    if (std::max(surface_w, surface_h) > kHalfScaleThreshold) {
+        rw = std::max<uint64_t>(1, surface_w / 2);
+        rh = std::max<uint64_t>(1, surface_h / 2);
+    }
+    *out_w = static_cast<uint32_t>(rw);
+    *out_h = static_cast<uint32_t>(rh);
+}
+
+bool ComputeRgbaBytes(uint32_t width, uint32_t height, size_t* out_bytes) {
+    if (width == 0 || height == 0 || out_bytes == nullptr) {
         return false;
     }
-    if (len < kFhmcHeaderLen + kFhmcChecksumLen || len > kMaxContinuityBytes) {
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > std::numeric_limits<size_t>::max() / 4) {
         return false;
     }
-    if (std::memcmp(data, "FHMC", 4) != 0) {
+    const size_t row_bytes = w * 4;
+    if (h > std::numeric_limits<size_t>::max() / row_bytes) {
         return false;
     }
-    const uint16_t version = static_cast<uint16_t>(data[4]) | (static_cast<uint16_t>(data[5]) << 8);
-    if (version != 1) {
-        return false;
-    }
-    const size_t route_len =
-        static_cast<size_t>(data[6]) | (static_cast<size_t>(data[7]) << 8);
-    const size_t state_len =
-        static_cast<size_t>(data[8]) |
-        (static_cast<size_t>(data[9]) << 8) |
-        (static_cast<size_t>(data[10]) << 16) |
-        (static_cast<size_t>(data[11]) << 24);
-    const size_t body_end = len - kFhmcChecksumLen;
-    if (route_len > body_end - kFhmcHeaderLen) {
-        return false;
-    }
-    if (state_len != body_end - kFhmcHeaderLen - route_len) {
-        return false;
-    }
-    uint64_t stored_sum = 0;
-    for (size_t i = 0; i < kFhmcChecksumLen; ++i) {
-        stored_sum |= static_cast<uint64_t>(data[body_end + i]) << (i * 8);
-    }
-    if (Fnv1a64(data, body_end) != stored_sum) {
-        return false;
-    }
-    const std::string route(reinterpret_cast<const char*>(data + kFhmcHeaderLen), route_len);
-    if (route.empty() || route[0] != '/' || route.find("..") != std::string::npos) {
-        return false;
-    }
-    *out_route = route;
-    out_state->assign(data + kFhmcHeaderLen + route_len, data + body_end);
+    *out_bytes = row_bytes * h;
     return true;
 }
 
@@ -170,69 +169,72 @@ bool WaitAndCloseFence(int fence_fd) {
     return ok;
 }
 
-void FillPixel(uint8_t* px, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    px[0] = r;
-    px[1] = g;
-    px[2] = b;
-    px[3] = a;
-}
-
-void RenderFormaInitialFrame(uint8_t* dst, size_t width, size_t height, size_t stride, bool dark_mode) {
-    const uint8_t bg_r = dark_mode ? 15 : 241;
-    const uint8_t bg_g = dark_mode ? 23 : 245;
-    const uint8_t bg_b = dark_mode ? 42 : 249;
-
-    const uint8_t bar_r = dark_mode ? 30 : 37;
-    const uint8_t bar_g = dark_mode ? 58 : 99;
-    const uint8_t bar_b = dark_mode ? 138 : 235;
-
-    const uint8_t card_r = dark_mode ? 30 : 255;
-    const uint8_t card_g = dark_mode ? 41 : 255;
-    const uint8_t card_b = dark_mode ? 59 : 255;
-
-    const uint8_t accent_r = dark_mode ? 56 : 14;
-    const uint8_t accent_g = dark_mode ? 189 : 165;
-    const uint8_t accent_b = dark_mode ? 248 : 233;
-
-    const size_t header_h = std::min<size_t>(height / 8, 96);
-    const size_t card_x0 = width / 8;
-    const size_t card_x1 = width - card_x0;
-    const size_t card_y0 = std::min<size_t>(height / 4, height);
-    const size_t card_y1 = std::min<size_t>((height * 3) / 4, height);
-    const size_t stripe_y0 = card_y0 + (card_y1 - card_y0) / 5;
-    const size_t stripe_y1 = std::min<size_t>(stripe_y0 + 18, card_y1);
-
-    for (size_t y = 0; y < height; ++y) {
-        uint8_t* row = dst + y * stride;
-        const bool in_header = y < header_h;
-        const bool in_card_y = (y >= card_y0 && y < card_y1);
-        const bool in_stripe_y = (y >= stripe_y0 && y < stripe_y1);
-        for (size_t x = 0; x < width; ++x) {
-            uint8_t* px = row + x * 4;
-            if (in_header) {
-                FillPixel(px, bar_r, bar_g, bar_b, 255);
-            } else if (in_card_y && x >= card_x0 && x < card_x1) {
-                const bool border =
-                    (x < card_x0 + 2 || x + 2 >= card_x1 || y < card_y0 + 2 || y + 2 >= card_y1);
-                if (border) {
-                    FillPixel(px, accent_r, accent_g, accent_b, 255);
-                } else if (in_stripe_y && x >= card_x0 + 24 && x + 24 < card_x1) {
-                    FillPixel(px, accent_r, accent_g, accent_b, 255);
-                } else {
-                    FillPixel(px, card_r, card_g, card_b, 255);
-                }
-            } else {
-                FillPixel(px, bg_r, bg_g, bg_b, 255);
-            }
+void BlitRgbaScaled(const uint8_t* src,
+                    size_t src_w,
+                    size_t src_h,
+                    uint8_t* dst,
+                    size_t dst_w,
+                    size_t dst_h,
+                    size_t dst_stride) {
+    if (src_w == dst_w && src_h == dst_h) {
+        const size_t row_bytes = dst_w * 4;
+        for (size_t y = 0; y < dst_h; ++y) {
+            std::memcpy(dst + y * dst_stride, src + y * row_bytes, row_bytes);
+        }
+        return;
+    }
+    const size_t src_row_bytes = src_w * 4;
+    std::vector<size_t> x_map(dst_w);
+    for (size_t x = 0; x < dst_w; ++x) {
+        x_map[x] = ((x * src_w) / dst_w) * 4;
+    }
+    for (size_t y = 0; y < dst_h; ++y) {
+        const size_t sy = (y * src_h) / dst_h;
+        const uint8_t* src_row = src + sy * src_row_bytes;
+        uint8_t* dst_row = dst + y * dst_stride;
+        for (size_t x = 0; x < dst_w; ++x) {
+            std::memcpy(dst_row + x * 4, src_row + x_map[x], 4);
         }
     }
 }
 
-bool PresentInitialFrame(OHNativeWindow* window, uint64_t width, uint64_t height, bool dark_mode) {
-    if (window == nullptr || width == 0 || height == 0 || width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
-        FORMA_LOGE("PresentInitialFrame invalid args w=%{public}llu h=%{public}llu",
+bool PresentRustFrame(OHNativeWindow* window,
+                      uint64_t width,
+                      uint64_t height,
+                      uint32_t session_id,
+                      uint32_t render_w,
+                      uint32_t render_h,
+                      bool dark_mode,
+                      int64_t* out_ax_count) {
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    if (api == nullptr || window == nullptr || session_id == 0 ||
+        width == 0 || height == 0 || width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+        FORMA_LOGE("PresentRustFrame invalid args sid=%{public}u w=%{public}llu h=%{public}llu",
+                   session_id,
                    static_cast<unsigned long long>(width),
                    static_cast<unsigned long long>(height));
+        return false;
+    }
+
+    size_t rgba_cap = 0;
+    if (!ComputeRgbaBytes(render_w, render_h, &rgba_cap)) {
+        FORMA_LOGE("PresentRustFrame render size overflow %ux%u", render_w, render_h);
+        return false;
+    }
+    std::vector<uint8_t> rgba(rgba_cap);
+    uint32_t src_w = 0;
+    uint32_t src_h = 0;
+    const int64_t rendered = api->render_rgba(session_id, rgba.data(), rgba.size(), &src_w, &src_h);
+    size_t expected_bytes = 0;
+    if (rendered <= 0 || src_w == 0 || src_h == 0 ||
+        src_w > kMaxSurfaceDim || src_h > kMaxSurfaceDim ||
+        !ComputeRgbaBytes(src_w, src_h, &expected_bytes) ||
+        static_cast<size_t>(rendered) != expected_bytes ||
+        expected_bytes > rgba.size()) {
+        FORMA_LOGE("render_rgba failed rc=%{public}lld src=%{public}ux%{public}u",
+                   static_cast<long long>(rendered),
+                   src_w,
+                   src_h);
         return false;
     }
 
@@ -271,18 +273,32 @@ bool PresentInitialFrame(OHNativeWindow* window, uint64_t width, uint64_t height
     }
 
     BufferHandle* handle = OH_NativeWindow_GetBufferHandleFromNative(buffer);
-    if (handle == nullptr || handle->stride <= 0 || handle->size <= 0) {
+    if (handle == nullptr || handle->stride <= 0 || handle->size <= 0 ||
+        handle->width <= 0 || handle->height <= 0) {
         (void)OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
         FORMA_LOGE("BufferHandle invalid");
         return false;
     }
 
+    const bool fmt_ok =
+        (handle->format == static_cast<int32_t>(NATIVEBUFFER_PIXEL_FMT_RGBA_8888)) ||
+        (handle->format == static_cast<int32_t>(NATIVEBUFFER_PIXEL_FMT_RGBX_8888));
     const size_t w = static_cast<size_t>(width);
     const size_t h = static_cast<size_t>(height);
-    if (w > std::numeric_limits<size_t>::max() / 4) {
+    if (!fmt_ok ||
+        static_cast<uint64_t>(handle->width) < width ||
+        static_cast<uint64_t>(handle->height) < height ||
+        w > std::numeric_limits<size_t>::max() / 4) {
         (void)OH_NativeWindow_NativeWindowAbortBuffer(window, buffer);
+        FORMA_LOGE("BufferHandle mismatch fmt=%{public}d bw=%{public}d bh=%{public}d req=%{public}llu x %{public}llu",
+                   handle->format,
+                   handle->width,
+                   handle->height,
+                   static_cast<unsigned long long>(width),
+                   static_cast<unsigned long long>(height));
         return false;
     }
+
     const size_t row_bytes = w * 4;
     const size_t stride = static_cast<size_t>(handle->stride);
     const size_t map_len = static_cast<size_t>(handle->size);
@@ -313,7 +329,7 @@ bool PresentInitialFrame(OHNativeWindow* window, uint64_t width, uint64_t height
         did_mmap = true;
     }
 
-    RenderFormaInitialFrame(dst, w, h, stride, dark_mode);
+    BlitRgbaScaled(rgba.data(), static_cast<size_t>(src_w), static_cast<size_t>(src_h), dst, w, h, stride);
     if (did_mmap) {
         munmap(dst, map_len);
     }
@@ -327,12 +343,73 @@ bool PresentInitialFrame(OHNativeWindow* window, uint64_t width, uint64_t height
         return false;
     }
 
-    FORMA_LOGW("FORMA_OHOS_FRAME_PRESENTED w=%{public}llu h=%{public}llu stride=%{public}d dark=%{public}d",
+    const int64_t ax_count = api->ax_count(session_id);
+    if (out_ax_count != nullptr) {
+        *out_ax_count = ax_count;
+    }
+    FORMA_LOGW("FORMA_OHOS_FRAME_PRESENTED source=rust_cpu_backend w=%{public}llu h=%{public}llu stride=%{public}d dark=%{public}d ax=%{public}lld",
                static_cast<unsigned long long>(width),
                static_cast<unsigned long long>(height),
                handle->stride,
-               dark_mode ? 1 : 0);
+               dark_mode ? 1 : 0,
+               static_cast<long long>(ax_count));
     return true;
+}
+
+uint32_t EnsureSessionCreatedLocked(const RustOhosApi* api,
+                                    OHNativeWindow* window,
+                                    uint64_t width,
+                                    uint64_t height,
+                                    bool dark_mode,
+                                    uint32_t* out_rw,
+                                    uint32_t* out_rh) {
+    // Caller must hold g_draw_mutex (and NOT g_mutex).
+    uint32_t old_sid = 0;
+    std::string pending_avoid;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        old_sid = g_state.session_id;
+        g_state.session_id = 0;
+        pending_avoid = g_state.pending_avoid_area;
+        g_state.pending_avoid_area.clear();
+    }
+    if (old_sid != 0) {
+        (void)api->close(old_sid);
+    }
+
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    ComputeRenderSize(width, height, &rw, &rh);
+    const uint64_t surface_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(window));
+    const int32_t created = api->create(rw, rh, surface_ptr);
+    if (created <= 0) {
+        FORMA_LOGE("forma_ohos_session_create failed rc=%{public}d", created);
+        return 0;
+    }
+    const uint32_t sid = static_cast<uint32_t>(created);
+    const int32_t mount_rc = api->mount_demo(sid, dark_mode ? 1 : 0);
+    if (mount_rc != 0) {
+        FORMA_LOGE("forma_ohos_session_mount_demo failed rc=%{public}d", mount_rc);
+        (void)api->close(sid);
+        return 0;
+    }
+    if (!pending_avoid.empty()) {
+        const int32_t avoid_rc =
+            api->on_avoid_area(sid, reinterpret_cast<const uint8_t*>(pending_avoid.data()), pending_avoid.size());
+        if (avoid_rc != 0) {
+            FORMA_LOGW("replaying pending AvoidArea returned %{public}d", avoid_rc);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.session_id = sid;
+        g_state.render_w = rw;
+        g_state.render_h = rh;
+    }
+    *out_rw = rw;
+    *out_rh = rh;
+    return sid;
 }
 
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
@@ -352,24 +429,32 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
         return;
     }
 
+    const RustOhosApi* api = EnsureRustApiLoaded();
     auto* native_window = static_cast<OHNativeWindow*>(window);
     std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-    OHNativeWindow* target = nullptr;
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.window = native_window;
         g_state.width = width;
         g_state.height = height;
-        target = g_state.window;
         dark_mode = g_state.dark_mode;
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_CREATED w=%{public}llu h=%{public}llu",
                static_cast<unsigned long long>(width),
                static_cast<unsigned long long>(height));
-    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
+    if (api == nullptr) {
+        return;
+    }
+
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    const uint32_t sid = EnsureSessionCreatedLocked(api, native_window, width, height, dark_mode, &rw, &rh);
+    int64_t ax_count = 0;
+    if (sid != 0 && PresentRustFrame(native_window, width, height, sid, rw, rh, dark_mode, &ax_count)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
+        g_state.last_ax_count = ax_count;
     }
 }
 
@@ -384,34 +469,68 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
         width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
         return;
     }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
     auto* native_window = static_cast<OHNativeWindow*>(window);
     std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
-    OHNativeWindow* target = nullptr;
+    uint32_t sid = 0;
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.window = native_window;
         g_state.width = width;
         g_state.height = height;
-        target = g_state.window;
+        sid = g_state.session_id;
         dark_mode = g_state.dark_mode;
     }
-    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
+    if (api == nullptr) {
+        return;
+    }
+
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    if (sid == 0) {
+        sid = EnsureSessionCreatedLocked(api, native_window, width, height, dark_mode, &rw, &rh);
+    } else {
+        ComputeRenderSize(width, height, &rw, &rh);
+        const int32_t rc = api->resize(sid, rw, rh);
+        if (rc != 0) {
+            FORMA_LOGE("forma_ohos_session_resize failed rc=%{public}d", rc);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.render_w = rw;
+        g_state.render_h = rh;
+    }
+
+    int64_t ax_count = 0;
+    if (sid != 0 && PresentRustFrame(native_window, width, height, sid, rw, rh, dark_mode, &ax_count)) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.frames_presented += 1;
+        g_state.last_ax_count = ax_count;
     }
 }
 
 void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     (void)component;
+    const RustOhosApi* api = EnsureRustApiLoaded();
     std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_state.window == window || window == nullptr) {
+            sid = g_state.session_id;
+            g_state.session_id = 0;
             g_state.window = nullptr;
             g_state.width = 0;
             g_state.height = 0;
+            g_state.render_w = 0;
+            g_state.render_h = 0;
+            g_state.last_ax_count = 0;
         }
+    }
+    if (api != nullptr && sid != 0) {
+        (void)api->close(sid);
     }
     FORMA_LOGW("FORMA_OHOS_SURFACE_DESTROYED");
 }
@@ -427,11 +546,59 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
     if (!std::isfinite(touch.x) || !std::isfinite(touch.y)) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_state.touch_events += 1;
-    if (touch.type == OH_NATIVEXCOMPONENT_DOWN ||
-        touch.type == OH_NATIVEXCOMPONENT_UP ||
-        touch.type == OH_NATIVEXCOMPONENT_CANCEL) {
+
+    uint8_t kind = 0;
+    bool should_tick = false;
+    switch (touch.type) {
+        case OH_NATIVEXCOMPONENT_DOWN:
+            kind = 0;
+            should_tick = true;
+            break;
+        case OH_NATIVEXCOMPONENT_MOVE:
+            kind = 1;
+            break;
+        case OH_NATIVEXCOMPONENT_UP:
+            kind = 2;
+            should_tick = true;
+            break;
+        case OH_NATIVEXCOMPONENT_CANCEL:
+            kind = 3;
+            should_tick = true;
+            break;
+        default:
+            return;
+    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
+    uint64_t surf_w = 0;
+    uint64_t surf_h = 0;
+    uint32_t rw = 0;
+    uint32_t rh = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_state.touch_events += 1;
+        sid = g_state.session_id;
+        surf_w = g_state.width;
+        surf_h = g_state.height;
+        rw = g_state.render_w;
+        rh = g_state.render_h;
+    }
+
+    float sx = touch.x;
+    float sy = touch.y;
+    if (surf_w > 0 && surf_h > 0 && rw > 0 && rh > 0) {
+        sx = touch.x * (static_cast<float>(rw) / static_cast<float>(surf_w));
+        sy = touch.y * (static_cast<float>(rh) / static_cast<float>(surf_h));
+    }
+    if (api != nullptr && sid != 0) {
+        (void)api->pointer(sid, kind, sx, sy, 0);
+        if (should_tick) {
+            (void)api->tick(sid);
+        }
+    }
+    if (should_tick) {
         FORMA_LOGW("FORMA_OHOS_TOUCH type=%{public}d x=%{public}.1f y=%{public}.1f",
                    static_cast<int>(touch.type),
                    touch.x,
@@ -445,6 +612,14 @@ OH_NativeXComponent_Callback g_xc_callback = {
     .OnSurfaceDestroyed = OnSurfaceDestroyedCB,
     .DispatchTouchEvent = DispatchTouchEventCB,
 };
+
+void ClearPendingException(napi_env env) {
+    bool pending = false;
+    if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
+        napi_value exc = nullptr;
+        (void)napi_get_and_clear_last_exception(env, &exc);
+    }
+}
 
 napi_value MakeBool(napi_env env, bool value) {
     napi_value out = nullptr;
@@ -461,7 +636,8 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
         return MakeBool(env, false);
     }
     size_t len = 0;
-    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok || len > kMaxAvoidAreaJsonLen) {
+    if (napi_get_value_string_utf8(env, args[0], nullptr, 0, &len) != napi_ok ||
+        len == 0 || len > kMaxAvoidAreaJsonLen) {
         return MakeBool(env, false);
     }
     std::string buf(len + 1, '\0');
@@ -470,11 +646,23 @@ napi_value JsOnAvoidArea(napi_env env, napi_callback_info info) {
         return MakeBool(env, false);
     }
     buf.resize(written);
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.last_avoid_area = buf;
+        sid = g_state.session_id;
+        if (sid == 0) {
+            g_state.pending_avoid_area = std::move(buf);
+            return MakeBool(env, true);
+        }
     }
-    return MakeBool(env, true);
+    if (api == nullptr) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->on_avoid_area(sid, reinterpret_cast<const uint8_t*>(buf.data()), buf.size());
+    return MakeBool(env, rc == 0);
 }
 
 napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
@@ -495,21 +683,40 @@ napi_value JsOnWindowResize(napi_env env, napi_callback_info info) {
         h_raw > static_cast<double>(kMaxSurfaceDim)) {
         return MakeBool(env, false);
     }
+
     const uint64_t width = static_cast<uint64_t>(w_raw);
     const uint64_t height = static_cast<uint64_t>(h_raw);
+    const RustOhosApi* api = EnsureRustApiLoaded();
     std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
     OHNativeWindow* target = nullptr;
+    uint32_t sid = 0;
     bool dark_mode = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.width = width;
         g_state.height = height;
         target = g_state.window;
+        sid = g_state.session_id;
         dark_mode = g_state.dark_mode;
     }
-    if (target != nullptr && PresentInitialFrame(target, width, height, dark_mode)) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.frames_presented += 1;
+    if (api != nullptr && sid != 0) {
+        uint32_t rw = 0;
+        uint32_t rh = 0;
+        ComputeRenderSize(width, height, &rw, &rh);
+        if (api->resize(sid, rw, rh) != 0) {
+            return MakeBool(env, false);
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.render_w = rw;
+            g_state.render_h = rh;
+        }
+        int64_t ax_count = 0;
+        if (target != nullptr && PresentRustFrame(target, width, height, sid, rw, rh, dark_mode, &ax_count)) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.frames_presented += 1;
+            g_state.last_ax_count = ax_count;
+        }
     }
     return MakeBool(env, true);
 }
@@ -524,47 +731,71 @@ napi_value JsSetDarkMode(napi_env env, napi_callback_info info) {
     if (napi_get_value_bool(env, args[0], &dark) != napi_ok) {
         return MakeBool(env, false);
     }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
     std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
     OHNativeWindow* target = nullptr;
+    uint32_t sid = 0;
     uint64_t width = 0;
     uint64_t height = 0;
+    uint32_t rw = 0;
+    uint32_t rh = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.dark_mode = dark;
         target = g_state.window;
+        sid = g_state.session_id;
         width = g_state.width;
         height = g_state.height;
+        rw = g_state.render_w;
+        rh = g_state.render_h;
     }
-    if (target != nullptr && width > 0 && height > 0 && PresentInitialFrame(target, width, height, dark)) {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.frames_presented += 1;
+    if (api != nullptr && sid != 0) {
+        if (api->set_dark_mode(sid, dark ? 1 : 0) != 0) {
+            return MakeBool(env, false);
+        }
+        int64_t ax_count = 0;
+        if (target != nullptr && width > 0 && height > 0 &&
+            PresentRustFrame(target, width, height, sid, rw, rh, dark, &ax_count)) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_state.frames_presented += 1;
+            g_state.last_ax_count = ax_count;
+        }
     }
     return MakeBool(env, true);
 }
 
 napi_value JsExportContinuity(napi_env env, napi_callback_info info) {
     (void)info;
-    std::string route;
-    std::vector<uint8_t> state_json;
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        route = g_state.route;
-        state_json = g_state.state_json;
+        sid = g_state.session_id;
     }
-    const std::vector<uint8_t> packet = EncodeFhmcPacket(route, state_json);
-    if (packet.empty()) {
+    if (api == nullptr || sid == 0) {
         napi_value undef = nullptr;
         (void)napi_get_undefined(env, &undef);
         return undef;
     }
+
+    std::vector<uint8_t> packet(kMaxContinuityBytes);
+    const int64_t n = api->export_fhmc(sid, packet.data(), packet.size());
+    if (n <= 0 || static_cast<size_t>(n) > packet.size()) {
+        napi_value undef = nullptr;
+        (void)napi_get_undefined(env, &undef);
+        return undef;
+    }
+    const size_t out_len = static_cast<size_t>(n);
     void* out_data = nullptr;
     napi_value ab = nullptr;
-    if (napi_create_arraybuffer(env, packet.size(), &out_data, &ab) != napi_ok || out_data == nullptr) {
+    if (napi_create_arraybuffer(env, out_len, &out_data, &ab) != napi_ok || out_data == nullptr) {
         napi_value undef = nullptr;
         (void)napi_get_undefined(env, &undef);
         return undef;
     }
-    std::memcpy(out_data, packet.data(), packet.size());
+    std::memcpy(out_data, packet.data(), out_len);
     return ab;
 }
 
@@ -580,20 +811,23 @@ napi_value JsRestoreContinuity(napi_env env, napi_callback_info info) {
     }
     void* raw = nullptr;
     size_t byte_len = 0;
-    if (napi_get_arraybuffer_info(env, args[0], &raw, &byte_len) != napi_ok) {
+    if (napi_get_arraybuffer_info(env, args[0], &raw, &byte_len) != napi_ok ||
+        raw == nullptr || byte_len == 0 || byte_len > kMaxContinuityBytes) {
         return MakeBool(env, false);
     }
-    std::string route;
-    std::vector<uint8_t> state_json;
-    if (!ValidateAndParseFhmc(static_cast<const uint8_t*>(raw), byte_len, &route, &state_json)) {
-        return MakeBool(env, false);
-    }
+
+    const RustOhosApi* api = EnsureRustApiLoaded();
+    std::lock_guard<std::mutex> draw_lock(g_draw_mutex);
+    uint32_t sid = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_state.route = std::move(route);
-        g_state.state_json = std::move(state_json);
+        sid = g_state.session_id;
     }
-    return MakeBool(env, true);
+    if (api == nullptr || sid == 0) {
+        return MakeBool(env, false);
+    }
+    const int32_t rc = api->restore_fhmc(sid, static_cast<const uint8_t*>(raw), byte_len);
+    return MakeBool(env, rc == 0);
 }
 
 napi_value JsGetStatus(napi_env env, napi_callback_info info) {
@@ -603,12 +837,13 @@ napi_value JsGetStatus(napi_env env, napi_callback_info info) {
         std::lock_guard<std::mutex> lock(g_mutex);
         std::snprintf(buf,
                       sizeof(buf),
-                      "{\"w\":%llu,\"h\":%llu,\"dark\":%s,\"frames\":%llu,\"touches\":%llu,\"rustSo\":%s}",
+                      "{\"w\":%llu,\"h\":%llu,\"dark\":%s,\"frames\":%llu,\"touches\":%llu,\"ax\":%lld,\"rustSo\":%s}",
                       static_cast<unsigned long long>(g_state.width),
                       static_cast<unsigned long long>(g_state.height),
                       g_state.dark_mode ? "true" : "false",
                       static_cast<unsigned long long>(g_state.frames_presented),
                       static_cast<unsigned long long>(g_state.touch_events),
+                      static_cast<long long>(g_state.last_ax_count),
                       g_state.rust_so_loaded ? "true" : "false");
     }
     napi_value out = nullptr;
@@ -637,8 +872,9 @@ napi_value Init(napi_env env, napi_value exports) {
 
     // Bind native XComponent callbacks when loaded via XComponent({ libraryname: 'forma_ohos_host' }).
     napi_value export_instance = nullptr;
-    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &export_instance) == napi_ok &&
-        export_instance != nullptr) {
+    if (napi_get_named_property(env, exports, OH_NATIVE_XCOMPONENT_OBJ, &export_instance) != napi_ok) {
+        ClearPendingException(env);
+    } else if (export_instance != nullptr) {
         OH_NativeXComponent* native_xc = nullptr;
         const napi_status unwrap_rc =
             napi_unwrap(env, export_instance, reinterpret_cast<void**>(&native_xc));
@@ -648,33 +884,12 @@ napi_value Init(napi_env env, napi_value exports) {
                 FORMA_LOGE("OH_NativeXComponent_RegisterCallback failed rc=%{public}d", reg_rc);
             }
         } else {
-            bool pending = false;
-            if (napi_is_exception_pending(env, &pending) == napi_ok && pending) {
-                napi_value exc = nullptr;
-                (void)napi_get_and_clear_last_exception(env, &exc);
-            }
+            ClearPendingException(env);
         }
     }
 
-    bool should_log_ready = false;
-    bool rust_loaded = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_state.ready_logged) {
-            g_state.ready_logged = true;
-            should_log_ready = true;
-        }
-    }
-    if (should_log_ready) {
-        dlerror();
-        void* rust_handle = dlopen("libforma_ohos_napi.so", RTLD_LAZY);
-        rust_loaded = (rust_handle != nullptr);
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_state.rust_so_loaded = rust_loaded;
-        }
-        FORMA_LOGW("FORMA_OHOS_HOST_READY rust_so=%{public}d", rust_loaded ? 1 : 0);
-    }
+    // Resolve libforma_ohos_napi.so C-ABI symbols unlocked before any surface callback runs.
+    (void)EnsureRustApiLoaded();
 
     return exports;
 }

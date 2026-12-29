@@ -18,6 +18,19 @@ use forma_runtime::{Surface, WindowId};
 use crate::win32::Win32Surface;
 use crate::win32::decode::{EnvironmentEvent, MAX_ENV_EVENT_QUEUE, push_bounded_fifo};
 
+/// 按 FIFO 顺序将桥接排空的 AccessKit v3 载荷逐条转发给目标回调。
+pub(crate) fn forward_accesskit_updates(
+    updates: Vec<AccessKitTreeUpdate>,
+    mut apply: impl FnMut(&[u8]) -> Result<(), FormaError>,
+) -> usize {
+    let mut count = 0;
+    for update in updates {
+        let _ = apply(&update.serialized);
+        count += 1;
+    }
+    count
+}
+
 /// Win32 无障碍偏好快照(`SPI_GETHIGHCONTRAST` + `SPI_GETCLIENTAREAANIMATION`)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Win32SignalSnapshot {
@@ -154,8 +167,9 @@ impl Win32ShellBridge {
                 height: rect.height,
             });
         }
-        // Drain AccessKit updates in FIFO order so backpressure matches MacShellBridge.
-        let _updates = self.take_accesskit_updates();
+        // Forward AccessKit updates in FIFO order so Win32 UIA mirrors MacShellBridge parity.
+        let updates = self.take_accesskit_updates();
+        let _ = forward_accesskit_updates(updates, |bytes| surface.apply_accesskit(bytes));
     }
 
     /// 查询最近采样的 Win32 深色模式状态(Windows 下实时读取注册表并刷新缓存)。
@@ -684,5 +698,59 @@ mod tests {
         let signals = bridge.take_environment_signals();
         assert_eq!(signals.len(), MAX_ENV_EVENT_QUEUE);
         assert!(bridge.take_environment_signals().is_empty());
+    }
+
+    #[test]
+    fn drain_into_forwards_accesskit_updates_in_fifo_order() {
+        use crate::win32::decode::Win32HostAxState;
+        use forma_kernel::{AccessibilityTree, NodeId, Role};
+
+        let mut tree = AccessibilityTree::default();
+        let n1 = NodeId {
+            index: 1,
+            generation: 1,
+        };
+        let n2 = NodeId {
+            index: 2,
+            generation: 1,
+        };
+        let packed2 = (u64::from(n2.index) << 32) | u64::from(n2.generation);
+
+        tree.register(n1, Role::Button, "OK").unwrap();
+        let bytes1 = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+        tree.register(n2, Role::TextInput, "Email").unwrap();
+        tree.set_focus(Some(n2)).unwrap();
+        let bytes2 = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        let bridge = Win32ShellBridge::default();
+        bridge.push_accesskit_update(&AccessKitTreeUpdate {
+            serialized: bytes1.clone(),
+        });
+        bridge.push_accesskit_update(&AccessKitTreeUpdate {
+            serialized: bytes2.clone(),
+        });
+
+        let mut host_ax = Win32HostAxState::new();
+        let forwarded = forward_accesskit_updates(bridge.take_accesskit_updates(), |bytes| {
+            host_ax.apply_accesskit(bytes).map(|_| ())
+        });
+        assert_eq!(forwarded, 2);
+        assert_eq!(host_ax.elements().len(), 2);
+        assert_eq!(host_ax.focus(), Some(packed2));
+
+        // Verify drain_into empties the bridge queue and forwards into Win32Surface.
+        bridge.push_accesskit_update(&AccessKitTreeUpdate { serialized: bytes1 });
+        bridge.push_accesskit_update(&AccessKitTreeUpdate { serialized: bytes2 });
+        #[cfg(windows)]
+        let mut surface = Win32Surface::default();
+        #[cfg(not(windows))]
+        let mut surface = Win32Surface;
+        bridge.drain_into(&mut surface);
+        assert!(bridge.take_accesskit_updates().is_empty());
+        #[cfg(windows)]
+        {
+            assert_eq!(surface.accessibility_elements().len(), 2);
+            assert_eq!(surface.accessibility_focus(), Some(packed2));
+        }
     }
 }

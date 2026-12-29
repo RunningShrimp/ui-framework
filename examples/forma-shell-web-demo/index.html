@@ -72,8 +72,6 @@
         const fontUrl = new URLSearchParams(window.location.search).get("font");
         if (fontUrl) {
           void window.formaLoadFont(fontUrl);
-        } else {
-          void window.formaLoadFont("./fonts/NotoSans-Regular.ttf");
         }
         const loop = () => {
           try { m.tick(); } catch (e) { console.error("FormaUI tick failed:", e); }

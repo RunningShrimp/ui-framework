@@ -19,7 +19,8 @@ mod surface;
 
 pub use bridge::Win32ShellBridge;
 pub use decode::{
-    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Utf16CharDecoder, signed_hiword, signed_loword,
+    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Utf16CharDecoder, Win32AxElement, signed_hiword,
+    signed_loword, uia_control_type_id,
 };
 
 #[cfg(windows)]
@@ -33,10 +34,10 @@ pub const PLATFORM_SUPPORTED: bool = cfg!(windows);
 
 #[cfg(not(windows))]
 mod stub {
-    use forma_kernel::{CommandTree, FormaError, NativeBackdrop};
-    use forma_runtime::{ImeCursorRect, WindowId, capability_denied};
+    use forma_kernel::{CommandTree, FormaError, NativeBackdrop, NodeId};
+    use forma_runtime::{AxAction, ImeCursorRect, WindowId, capability_denied};
 
-    use super::decode::EnvironmentEvent;
+    use super::decode::{EnvironmentEvent, Win32AxElement};
 
     const EXT: &str = "shell.win32";
     const REASON: &str = "Win32 后端仅支持 Windows 目标";
@@ -120,6 +121,38 @@ mod stub {
             /// 空壳 IME 候选窗光标矩形更新。
             pub fn update_ime_caret_rect(&mut self, _rect: ImeCursorRect) {}
 
+            /// 空壳 AccessKit v3 语义更新应用。
+            ///
+            /// # Errors
+            /// 非 Windows 目标恒返回 [`FormaError::CapabilityDenied`]。
+            pub fn apply_accesskit(&mut self, _bytes: &[u8]) -> Result<(), FormaError> {
+                Err(capability_denied(EXT, REASON))
+            }
+
+            /// 空壳无障碍元素快照(非 Windows 目标恒返回空切片)。
+            #[must_use]
+            pub fn accessibility_elements(&self) -> Vec<Win32AxElement> {
+                Vec::new()
+            }
+
+            /// 空壳无障碍焦点查询(非 Windows 目标恒返回 `None`)。
+            #[must_use]
+            pub fn accessibility_focus(&self) -> Option<u64> {
+                None
+            }
+
+            /// 空壳 UIA 反向语义动作入队(非 Windows 目标为 no-op)。
+            pub fn push_semantic_action(&mut self, _raw_node_id: u64, _action: AxAction) {}
+
+            /// 空壳 UIA 反向语义动作排空(非 Windows 目标恒返回空列表)。
+            #[must_use]
+            pub fn take_semantic_actions(
+                &mut self,
+                _live_nodes: &[u64],
+            ) -> Vec<(NodeId, AxAction)> {
+                Vec::new()
+            }
+
             /// 空壳窗口句柄查询。
             #[must_use]
             pub fn handle(&self, _id: WindowId) -> Option<isize> {
@@ -190,6 +223,14 @@ mod tests {
             Err(FormaError::CapabilityDenied { .. })
         ));
         assert!(s.take_menu_commands().is_empty());
+        assert!(matches!(
+            s.apply_accesskit(&[]),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+        assert!(s.accessibility_elements().is_empty());
+        assert_eq!(s.accessibility_focus(), None);
+        s.push_semantic_action(1, forma_runtime::AxAction::Press);
+        assert!(s.take_semantic_actions(&[1]).is_empty());
         assert_eq!(s.handle(WindowId(1)), None);
         assert_eq!(s.first_open_window(), None);
         let buf = PixelBuffer {

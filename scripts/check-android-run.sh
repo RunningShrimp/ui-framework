@@ -253,6 +253,11 @@ step "capture after.png (Preview tab 0 Dark DTCG)"
 "$ADB" exec-out screencap -p > "$EVIDENCE_DIR/after.png"
 cp "$EVIDENCE_DIR/after.png" "$EVIDENCE_DIR/android-e2e.png"
 
+# Step 6: Android 15 Predictive Back (OnBackInvokedCallback)
+step "inject system Back keyevent (4)"
+"$ADB" shell input keyevent 4
+wait_for_log 'e2e_back count=' 'predictive back callback' 5
+
 # Capture full FORMA_E2E logcat before exit/stop.
 "$ADB" logcat -d -s FORMA_E2E:I > "$EVIDENCE_DIR/logcat.txt"
 cp "$EVIDENCE_DIR/logcat.txt" "$EVIDENCE_DIR/interaction-log.txt"
@@ -286,7 +291,7 @@ obj = json.loads(dumps[-1])
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(obj, f, indent=2, ensure_ascii=False)
     f.write("\n")
-print(f"extracted ax-tree.json: {obj['shell']['node_count']} shell nodes, case={obj['preview'].get('active_case')}")
+print(f"extracted ax-tree.json: {obj['shell']['node_count']} shell nodes, case={obj['preview'].get('case_id')}")
 PY
 
 # Wait cleanly for app auto-finish (or stop gracefully).

@@ -367,13 +367,14 @@ public struct FormaImeState: Equatable, Sendable {
         markedText = nil
     }
 
-    /// Moves the caret to a UTF-16 offset clamped to the current text length.
+    /// Moves the caret to a UTF-16 offset clamped to the current text length,
+    /// ignoring mid-surrogate offsets.
     public mutating func setCursorUtf16Offset(_ offset: Int) {
         let full = currentText
         let utf16 = full.utf16
         let clamped = min(max(offset, 0), utf16.count)
         let rawIndex = utf16.index(utf16.startIndex, offsetBy: clamped)
-        let split = String.Index(rawIndex, within: full) ?? full.endIndex
+        guard let split = String.Index(rawIndex, within: full) else { return }
 
         beforeCursor = String(full[..<split])
         afterCursor = String(full[split...])
@@ -387,7 +388,7 @@ public struct FormaImeState: Equatable, Sendable {
         let utf16 = full.utf16
         let total = utf16.count
         guard range.location <= total else { return nil }
-        let safeLen = min(max(range.length, 0), total - range.location)
+        let safeLen = min(range.length, total - range.location)
         let endOffset = range.location + safeLen
 
         let rawStart = utf16.index(utf16.startIndex, offsetBy: range.location)

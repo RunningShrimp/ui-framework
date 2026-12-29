@@ -6,14 +6,16 @@
 
 #![deny(unsafe_code)]
 
+mod capi;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use forma_kernel::{
-    AxStates, ColorScheme, ContrastMode, DirtyFlags, EventType, FormaError, InputSource,
-    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect,
+    AxStates, ColorRole, ColorScheme, ContrastMode, DirtyFlags, EventType, FormaError, InputSource,
+    KeyModifiers, NodeId, PixelBuffer, PointerButton, ReactiveGraph, Rect, Role,
 };
 use forma_platform::harmonyos::{
     CONTINUITY_VERSION, ContinuityEnvelope, HarmonyAvoidAreaType, HarmonySafeInsets,
@@ -21,8 +23,10 @@ use forma_platform::harmonyos::{
 };
 use forma_render::CpuBackend;
 use forma_runtime::{
-    ExtendedEngineInput, FrameEngine, Point, Size, Theme, UiCommandExecutor, decode_batch,
-    encode_events,
+    BorderSpec, CallbackEvent, ColorSpec, CommandNodeId, ExtendedEngineInput, FrameEngine, Insets,
+    LayoutAlign, LayoutDirection, LayoutJustify, ModifierMode, ModifierOp, Point, RadiusSpec, Size,
+    SizeSpec, Theme, UiCommand, UiCommandExecutor, decode_batch, encode_batch, encode_events,
+    ir_schema::NodeKind,
 };
 
 /// Single ArkTS-hosted FormaUI session backed by the Rust microkernel SSOT.
@@ -36,6 +40,8 @@ pub struct OhosNapiSession {
     last_state_json: Vec<u8>,
     needs_tick: bool,
     dark_mode: bool,
+    demo_root: Option<CommandNodeId>,
+    next_demo_id: u32,
 }
 
 /// Hard cap on live NAPI sessions per thread-local host.
@@ -114,6 +120,8 @@ impl OhosNapiHost {
                 last_state_json: b"{}".to_vec(),
                 needs_tick: true,
                 dark_mode: false,
+                demo_root: None,
+                next_demo_id: 1,
             },
         );
         Ok(id)
@@ -134,14 +142,20 @@ impl OhosNapiHost {
             .map_err(|_| invalid_napi(format!("session width {width} exceeds u16::MAX")))?;
         let bh = u16::try_from(height)
             .map_err(|_| invalid_napi(format!("session height {height} exceeds u16::MAX")))?;
-        let session = self.session_mut(session_id)?;
-        session.surface.on_surface_resized(width, height)?;
-        session.engine.set_viewport(Size {
-            width: width as f32,
-            height: height as f32,
-        })?;
-        session.engine.on_backend_resize(bw, bh);
-        session.needs_tick = true;
+        let (remount_demo, dark) = {
+            let session = self.session_mut(session_id)?;
+            session.surface.on_surface_resized(width, height)?;
+            session.engine.set_viewport(Size {
+                width: width as f32,
+                height: height as f32,
+            })?;
+            session.engine.on_backend_resize(bw, bh);
+            session.needs_tick = true;
+            (session.demo_root.is_some(), session.dark_mode)
+        };
+        if remount_demo {
+            self.mount_demo(session_id, dark)?;
+        }
         Ok(())
     }
 
@@ -457,6 +471,36 @@ impl OhosNapiHost {
         Ok(u64::from(root_id.0))
     }
 
+    /// Mount (or re-mount) the styled HarmonyOS host demo scene via `FUIC v2`.
+    ///
+    /// Colors bind to `ColorRole` tokens resolved from the `harmonyos-mobile` light/dark
+    /// theme so subsequent [`Self::set_dark_mode`] calls repaint light/dark pixels cleanly.
+    ///
+    /// # Errors
+    /// Returns [`FormaError`] for unknown session ID, theme lookup failure, ID overflow,
+    /// or `FUIC v2` encoding/execution failure.
+    pub fn mount_demo(&mut self, session_id: u32, dark: bool) -> Result<(), FormaError> {
+        self.set_dark_mode(session_id, dark)?;
+        let (viewport, prev_root, base_id) = {
+            let session = self.session_mut(session_id)?;
+            let next_base = session
+                .next_demo_id
+                .checked_add(DEMO_NODE_COUNT)
+                .ok_or_else(|| invalid_napi("demo CommandNodeId overflow"))?;
+            let start = session.next_demo_id;
+            session.next_demo_id = next_base;
+            (session.engine.viewport(), session.demo_root, start)
+        };
+
+        let cmds = build_demo_fuic_commands(viewport, prev_root, base_id);
+        let root_id = CommandNodeId(base_id);
+        let fuic = encode_batch(&cmds)?;
+        let _ = self.submit_fuic_v2(session_id, &fuic)?;
+        let session = self.session_mut(session_id)?;
+        session.demo_root = Some(root_id);
+        Ok(())
+    }
+
     /// Drain pending `FUEV v2` events encoded as deterministic wire bytes.
     ///
     /// # Errors
@@ -663,6 +707,18 @@ pub fn submit_fuic_v2(session_id: u32, bytes: &[u8]) -> Result<u64, FormaError> 
         host.try_borrow_mut()
             .map_err(|_| invalid_napi("NAPI host already borrowed"))?
             .submit_fuic_v2(session_id, bytes)
+    })
+}
+
+/// Mount the styled HarmonyOS host demo scene through the thread-local host singleton.
+///
+/// # Errors
+/// Returns [`FormaError`] on re-entrant borrow, unknown session, or `FUIC v2` failure.
+pub fn mount_demo(session_id: u32, dark: bool) -> Result<(), FormaError> {
+    HOST.with(|host| {
+        host.try_borrow_mut()
+            .map_err(|_| invalid_napi("NAPI host already borrowed"))?
+            .mount_demo(session_id, dark)
     })
 }
 
@@ -988,6 +1044,405 @@ fn parse_inset_number(val: &str, label: &str) -> Result<f32, FormaError> {
         )));
     }
     Ok(parsed)
+}
+
+const DEMO_NODE_COUNT: u32 = 13;
+
+fn role_color(role: ColorRole) -> ColorSpec {
+    ColorSpec::Role {
+        role,
+        fallback: None,
+    }
+}
+
+fn uniform_insets(px: f32) -> Insets {
+    Insets {
+        top: px,
+        right: px,
+        bottom: px,
+        left: px,
+    }
+}
+
+fn uniform_radius(px: f32) -> RadiusSpec {
+    RadiusSpec::Explicit([px, px, px, px])
+}
+
+fn build_demo_fuic_commands(
+    viewport: Size<f32>,
+    prev_root: Option<CommandNodeId>,
+    base_id: u32,
+) -> Vec<UiCommand> {
+    use forma_kernel::CommandId;
+
+    let w = viewport.width.max(64.0);
+    let h = viewport.height.max(64.0);
+    let pad = (w.min(h) * 0.05).clamp(8.0, 28.0);
+    let gap = (w.min(h) * 0.03).clamp(6.0, 18.0);
+    let content_w = (w - pad * 2.0).max(32.0);
+    let usable_h = (h - pad * 2.0).max(32.0);
+
+    let header_h = (usable_h * 0.14).clamp(24.0, 76.0);
+    let card_h = (usable_h - header_h - gap).max(24.0);
+    let c_pad = (card_h * 0.08).clamp(6.0, 24.0);
+    let inner_w = (content_w - c_pad * 2.0).max(20.0);
+    let inner_h = (card_h - c_pad * 2.0).max(16.0);
+    let bar_h = (inner_h * 0.08).clamp(6.0, 18.0);
+    let cta_h = (inner_h * 0.24).clamp(24.0, 52.0);
+    let tile_h = (inner_h - bar_h - cta_h - gap * 2.0).max(18.0);
+    let tile_w = ((inner_w - gap) * 0.5).max(12.0);
+    let t_pad = (tile_h * 0.12).clamp(4.0, 16.0);
+    let tile_bar_w = (tile_w - t_pad * 2.0).max(8.0) * 0.65;
+    let small_bar_h = (tile_h * 0.16).clamp(4.0, 12.0);
+    let badge_w = (content_w * 0.16).clamp(16.0, 64.0);
+    let badge_h = (header_h * 0.34).clamp(6.0, 18.0);
+    let h_pad = (header_h * 0.22).clamp(6.0, 20.0);
+    let footer_w = (content_w * 0.36).max(24.0);
+
+    let root = CommandNodeId(base_id);
+    let header = CommandNodeId(base_id + 1);
+    let title = CommandNodeId(base_id + 2);
+    let badge = CommandNodeId(base_id + 3);
+    let card = CommandNodeId(base_id + 4);
+    let accent_bar = CommandNodeId(base_id + 5);
+    let tiles_row = CommandNodeId(base_id + 6);
+    let tile_a = CommandNodeId(base_id + 7);
+    let tile_a_bar = CommandNodeId(base_id + 8);
+    let tile_a_label = CommandNodeId(base_id + 9);
+    let tile_b = CommandNodeId(base_id + 10);
+    let tile_b_bar = CommandNodeId(base_id + 11);
+    let cta_btn = CommandNodeId(base_id + 12);
+
+    let mut cmds = Vec::with_capacity(42);
+    if let Some(old_root) = prev_root {
+        cmds.push(UiCommand::RemoveSubtree { id: old_root });
+    }
+
+    cmds.extend([
+        UiCommand::CreateNode {
+            id: root,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: root,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Column),
+                ModifierOp::Align {
+                    items: Some(LayoutAlign::Center),
+                    justify: Some(LayoutJustify::Start),
+                    align_self: None,
+                },
+                ModifierOp::Width(SizeSpec::Fixed(w)),
+                ModifierOp::Height(SizeSpec::Fixed(h)),
+                ModifierOp::Padding(uniform_insets(pad)),
+                ModifierOp::Gap(gap),
+                ModifierOp::Background(role_color(ColorRole::Background)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: header,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: header,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Row),
+                ModifierOp::Align {
+                    items: Some(LayoutAlign::Center),
+                    justify: Some(LayoutJustify::SpaceBetween),
+                    align_self: None,
+                },
+                ModifierOp::Width(SizeSpec::Fixed(content_w)),
+                ModifierOp::Height(SizeSpec::Fixed(header_h)),
+                ModifierOp::Padding(Insets {
+                    top: 0.0,
+                    right: h_pad,
+                    bottom: 0.0,
+                    left: h_pad,
+                }),
+                ModifierOp::Background(role_color(ColorRole::Accent)),
+                ModifierOp::CornerRadius(uniform_radius(12.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: title,
+            kind: NodeKind::Text,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: title,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Foreground(role_color(ColorRole::OnAccent)),
+                ModifierOp::AxRole(Role::Heading),
+                ModifierOp::AxName(String::from("FormaUI HarmonyOS")),
+            ],
+        },
+        UiCommand::SetText {
+            id: title,
+            text: String::from("FormaUI HarmonyOS"),
+            role_discriminant: 1,
+            multiline: false,
+        },
+        UiCommand::CreateNode {
+            id: badge,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: badge,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(badge_w)),
+                ModifierOp::Height(SizeSpec::Fixed(badge_h)),
+                ModifierOp::Background(role_color(ColorRole::OnAccent)),
+                ModifierOp::CornerRadius(uniform_radius(6.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: card,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: card,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Column),
+                ModifierOp::Align {
+                    items: Some(LayoutAlign::Start),
+                    justify: Some(LayoutJustify::SpaceBetween),
+                    align_self: None,
+                },
+                ModifierOp::Width(SizeSpec::Fixed(content_w)),
+                ModifierOp::Height(SizeSpec::Fixed(card_h)),
+                ModifierOp::Padding(uniform_insets(c_pad)),
+                ModifierOp::Gap(gap),
+                ModifierOp::Background(role_color(ColorRole::Surface)),
+                ModifierOp::Border(BorderSpec::role(2.0, ColorRole::Border)),
+                ModifierOp::CornerRadius(uniform_radius(16.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: accent_bar,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: accent_bar,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed((inner_w * 0.45).max(16.0))),
+                ModifierOp::Height(SizeSpec::Fixed(bar_h)),
+                ModifierOp::Background(role_color(ColorRole::Accent)),
+                ModifierOp::CornerRadius(uniform_radius(4.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: tiles_row,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tiles_row,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Row),
+                ModifierOp::Width(SizeSpec::Fixed(inner_w)),
+                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Gap(gap),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: tile_a,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tile_a,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Column),
+                ModifierOp::Width(SizeSpec::Fixed(tile_w)),
+                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Padding(uniform_insets(t_pad)),
+                ModifierOp::Gap(6.0),
+                ModifierOp::Background(role_color(ColorRole::Elevated)),
+                ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border)),
+                ModifierOp::CornerRadius(uniform_radius(10.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: tile_a_bar,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tile_a_bar,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(tile_bar_w)),
+                ModifierOp::Height(SizeSpec::Fixed(small_bar_h)),
+                ModifierOp::Background(role_color(ColorRole::Success)),
+                ModifierOp::CornerRadius(uniform_radius(3.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: tile_a_label,
+            kind: NodeKind::Text,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tile_a_label,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Foreground(role_color(ColorRole::Text)),
+                ModifierOp::AxRole(Role::Text),
+                ModifierOp::AxName(String::from("CpuBackend Live")),
+            ],
+        },
+        UiCommand::SetText {
+            id: tile_a_label,
+            text: String::from("CpuBackend Live"),
+            role_discriminant: 3,
+            multiline: false,
+        },
+        UiCommand::CreateNode {
+            id: tile_b,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tile_b,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Direction(LayoutDirection::Column),
+                ModifierOp::Width(SizeSpec::Fixed(tile_w)),
+                ModifierOp::Height(SizeSpec::Fixed(tile_h)),
+                ModifierOp::Padding(uniform_insets(t_pad)),
+                ModifierOp::Gap(6.0),
+                ModifierOp::Background(role_color(ColorRole::Elevated)),
+                ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border)),
+                ModifierOp::CornerRadius(uniform_radius(10.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: tile_b_bar,
+            kind: NodeKind::View,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: tile_b_bar,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Width(SizeSpec::Fixed(tile_bar_w)),
+                ModifierOp::Height(SizeSpec::Fixed(small_bar_h)),
+                ModifierOp::Background(role_color(ColorRole::Info)),
+                ModifierOp::CornerRadius(uniform_radius(3.0)),
+            ],
+        },
+        UiCommand::CreateNode {
+            id: cta_btn,
+            kind: NodeKind::Button,
+            key: None,
+        },
+        UiCommand::SetModifiers {
+            id: cta_btn,
+            mode: ModifierMode::Replace,
+            ops: vec![
+                ModifierOp::Align {
+                    items: Some(LayoutAlign::Center),
+                    justify: Some(LayoutJustify::Center),
+                    align_self: None,
+                },
+                ModifierOp::Width(SizeSpec::Fixed(footer_w.max(inner_w * 0.6))),
+                ModifierOp::Height(SizeSpec::Fixed(cta_h)),
+                ModifierOp::Background(role_color(ColorRole::Accent)),
+                ModifierOp::Border(BorderSpec::role(1.0, ColorRole::Border)),
+                ModifierOp::CornerRadius(uniform_radius(12.0)),
+                ModifierOp::AxRole(Role::Button),
+                ModifierOp::AxName(String::from("Explore FormaUI")),
+                ModifierOp::Command(CommandId(1)),
+            ],
+        },
+        UiCommand::BindCommand {
+            id: cta_btn,
+            command: CommandId(1),
+            event: CallbackEvent::Click,
+        },
+        UiCommand::SetText {
+            id: cta_btn,
+            text: String::from("Explore FormaUI"),
+            role_discriminant: 4,
+            multiline: false,
+        },
+        UiCommand::InsertChild {
+            parent: header,
+            child: title,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: header,
+            child: badge,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: tile_a,
+            child: tile_a_bar,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: tile_a,
+            child: tile_a_label,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: tile_b,
+            child: tile_b_bar,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: tiles_row,
+            child: tile_a,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: tiles_row,
+            child: tile_b,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: card,
+            child: accent_bar,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: card,
+            child: tiles_row,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: card,
+            child: cta_btn,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: root,
+            child: header,
+            index: None,
+        },
+        UiCommand::InsertChild {
+            parent: root,
+            child: card,
+            index: None,
+        },
+        UiCommand::Commit { root },
+    ]);
+    cmds
 }
 
 fn invalid_napi(reason: impl Into<String>) -> FormaError {

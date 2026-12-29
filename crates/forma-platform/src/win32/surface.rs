@@ -19,8 +19,8 @@ use forma_runtime::{
 use crate::common::blit::convert_rgba_to_bgra_opaque;
 use crate::common::surface_core::SurfaceCore;
 use crate::win32::decode::{
-    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, physical_to_logical, push_bounded_fifo, scale_from_dpi,
-    take_ime_end_should_cancel,
+    EnvironmentEvent, MAX_ENV_EVENT_QUEUE, Win32AxElement, Win32HostAxState, physical_to_logical,
+    push_bounded_fifo, scale_from_dpi, take_ime_end_should_cancel,
 };
 use crate::win32::ffi;
 
@@ -50,7 +50,7 @@ pub struct Win32Surface {
     pending_pointer_buttons: Vec<(WindowId, PointerButton, f32, f32, bool)>,
     pending_key_modifiers: Vec<(WindowId, Option<NativeKey>, KeyModifiers, bool)>,
     pending_ime_events: Vec<ImeEvent>,
-    pending_ax_actions: Vec<(u64, AxAction)>,
+    ax_state: Win32HostAxState,
     pending_menu_commands: Vec<String>,
     env_events: VecDeque<EnvironmentEvent>,
     registered_fonts: BTreeMap<u64, std::sync::Arc<[u8]>>,
@@ -74,7 +74,7 @@ impl Default for Win32Surface {
             pending_pointer_buttons: Vec::new(),
             pending_key_modifiers: Vec::new(),
             pending_ime_events: Vec::new(),
-            pending_ax_actions: Vec::new(),
+            ax_state: Win32HostAxState::new(),
             pending_menu_commands: Vec::new(),
             env_events: VecDeque::new(),
             registered_fonts: BTreeMap::new(),
@@ -207,18 +207,45 @@ impl Win32Surface {
         core::mem::take(&mut self.pending_ime_events)
     }
 
+    /// 应用一条 AccessKit v3 语义树增量更新并同步 Win32 UIA 快照与事件。
+    ///
+    /// # Errors
+    /// 载荷非法时返回 [`FormaError::InvalidOperation`],且不修改既有语义状态。
+    pub fn apply_accesskit(&mut self, bytes: &[u8]) -> Result<(), FormaError> {
+        let delta = self.ax_state.apply_accesskit(bytes)?;
+        if let Some(hwnd) = self
+            .first_open_window()
+            .and_then(|id| self.open_windows.get(&id.0).copied())
+        {
+            ffi::sync_uia_snapshot(hwnd, &self.ax_state, delta);
+        }
+        Ok(())
+    }
+
+    /// 返回当前 UIA 无障碍元素快照列表(owned)。
+    #[must_use]
+    pub fn accessibility_elements(&self) -> Vec<Win32AxElement> {
+        self.ax_state.elements()
+    }
+
+    /// 返回当前 UIA 无障碍焦点节点 ID。
+    #[must_use]
+    pub const fn accessibility_focus(&self) -> Option<u64> {
+        self.ax_state.focus()
+    }
+
+    /// 入队一条 UIA 反向语义动作(有界 256 FIFO)。
+    pub fn push_semantic_action(&mut self, raw_node_id: u64, action: AxAction) {
+        self.ax_state.push_semantic_action(raw_node_id, action);
+    }
+
     /// 排空 UIA 反向语义动作队列。
     #[must_use]
     pub fn take_semantic_actions(
         &mut self,
         live_nodes: &[u64],
     ) -> Vec<(forma_kernel::NodeId, AxAction)> {
-        core::mem::take(&mut self.pending_ax_actions)
-            .into_iter()
-            .filter_map(|(node_id, action)| {
-                crate::resolve_a11y_reverse_action(node_id, live_nodes, action)
-            })
-            .collect()
+        self.ax_state.take_semantic_actions(live_nodes)
     }
 
     /// 最近一次键盘事件携带的修饰键掩码。
@@ -460,7 +487,7 @@ impl Win32Surface {
                 self.pending_menu_commands.push(command_id);
             }
             ffi::RawKind::SemanticAction { node_id, action } => {
-                self.pending_ax_actions.push((node_id, action));
+                self.ax_state.push_semantic_action(node_id, action);
             }
         }
         if let Some(ev) = shell_event {
@@ -519,6 +546,9 @@ impl Surface for Win32Surface {
             }
             self.open_windows.remove(&id.0);
             self.ime_states.remove(&id.0);
+            if self.open_windows.is_empty() {
+                self.ax_state.clear();
+            }
             ffi::destroy(id.0, hwnd);
         }
         Ok(())
@@ -554,7 +584,8 @@ impl Surface for Win32Surface {
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::IME
             | PlatformCapabilities::CLIPBOARD
-            | PlatformCapabilities::NATIVE_MENU;
+            | PlatformCapabilities::NATIVE_MENU
+            | PlatformCapabilities::ACCESSIBILITY;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
@@ -746,6 +777,7 @@ mod tests {
         assert!(caps.contains(PlatformCapabilities::IME));
         assert!(caps.contains(PlatformCapabilities::CLIPBOARD));
         assert!(caps.contains(PlatformCapabilities::NATIVE_MENU));
+        assert!(caps.contains(PlatformCapabilities::ACCESSIBILITY));
         assert!(!caps.contains(PlatformCapabilities::SAFE_AREA));
         assert_eq!(
             caps.contains(PlatformCapabilities::GPU_SURFACE),
@@ -1284,5 +1316,43 @@ mod tests {
             surface.apply_menu(WindowId(77), &tree),
             Err(FormaError::InvalidOperation { .. })
         ));
+    }
+
+    #[test]
+    fn win32_surface_apply_accesskit_and_semantic_actions_roundtrip() {
+        use forma_kernel::{AccessibilityTree, NodeId, Role};
+
+        let mut surface = Win32Surface::default();
+        let spec = WindowSpec::new("uia-surface", 320, 240);
+        let id = surface.core.insert_window(0x4001, &spec, true);
+        surface.open_windows.insert(id.0, 0x4001);
+
+        let mut tree = AccessibilityTree::default();
+        let n1 = NodeId {
+            index: 1,
+            generation: 5,
+        };
+        let packed1 = (u64::from(n1.index) << 32) | u64::from(n1.generation);
+        tree.register(n1, Role::Button, "Run").unwrap();
+        tree.set_focus(Some(n1)).unwrap();
+        let bytes = forma_runtime::encode_tree_update(&tree.take_tree_update().unwrap(), &tree);
+
+        surface.apply_accesskit(&bytes).expect("apply valid v3");
+        assert_eq!(surface.accessibility_elements().len(), 1);
+        assert_eq!(surface.accessibility_elements()[0].name, "Run");
+        assert_eq!(surface.accessibility_focus(), Some(packed1));
+
+        surface.push_semantic_action(packed1, AxAction::Press);
+        surface.push_semantic_action((99u64 << 32) | 1, AxAction::Press);
+        assert_eq!(
+            surface.take_semantic_actions(&[packed1]),
+            vec![(n1, AxAction::Press)]
+        );
+        assert!(surface.take_semantic_actions(&[packed1]).is_empty());
+
+        // Closing the final open window clears stale AX elements.
+        assert!(surface.close(id).is_ok());
+        assert!(surface.accessibility_elements().is_empty());
+        assert_eq!(surface.accessibility_focus(), None);
     }
 }

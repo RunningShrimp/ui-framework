@@ -26,7 +26,7 @@ use forma_platform::android::{
 };
 use forma_runtime::native::{NativeEvent, input_event};
 use forma_runtime::{
-    AxAction, EngineInput, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
+    AxAction, EngineInput, ImeEvent, PresentFrame, PresentTarget, Surface, WindowId, WindowSpec,
 };
 use forma_workbench::{UseCaseCatalog, WorkbenchApp};
 
@@ -395,6 +395,7 @@ struct HostState {
     metrics: ViewportMetrics,
     last_signature: StateSignature,
     prev_ax_nodes: BTreeSet<NodeId>,
+    search_query: String,
     started: Instant,
     last_present: Instant,
 }
@@ -557,6 +558,7 @@ fn boot(
         metrics,
         last_signature,
         prev_ax_nodes: BTreeSet::new(),
+        search_query: String::new(),
         started: now,
         last_present: now,
     };
@@ -798,6 +800,18 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
             // `pending_events` before appending, so pending events always precede surface events.
             let mut drained = std::mem::take(&mut rt.pending_events);
             drained.extend(host.surface.take_native_events());
+            // Drain IME and environment FIFOs every frame so neither 256-entry queue backs up.
+            let mut search_changed = false;
+            for event in host.surface.take_ime_events() {
+                if let ImeEvent::Commit(text) = event {
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !filtered.is_empty() {
+                        host.search_query.push_str(&filtered);
+                        search_changed = true;
+                    }
+                }
+            }
+            let _env_events = host.surface.take_environment_events();
             let inputs: Vec<EngineInput> = drained.iter().filter_map(input_event).collect();
             let had_inputs = !inputs.is_empty();
             let step: Result<bool, FormaError> = (|| {
@@ -805,7 +819,11 @@ unsafe extern "system" fn Java_com_formaui_e2e_FormaSurfaceView_nativeTick(
                     e2e_log(&format!("e2e_input n={} {:?}", inputs.len(), inputs));
                     host.app.dispatch_shell_inputs(&inputs)?;
                 }
+                if search_changed {
+                    host.app.set_search_query(&host.search_query)?;
+                }
                 let should_present = had_inputs
+                    || search_changed
                     || rt.dirty
                     || host.last_present.elapsed() >= HEARTBEAT_PRESENT_INTERVAL;
                 if should_present {

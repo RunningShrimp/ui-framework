@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Wave 27B4: Reproducible Web < 1.5 MiB bundle budget + Chrome CDP E2E + forma-ts test gate.
+#
+# Preconditions: wasm32-unknown-unknown Rust target, wasm-bindgen, wasm-opt (PATH or Homebrew),
+# python3, node >= 22, npm, and Chrome/Chromium (CHROME_BIN or standard path).
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+MAX_GZ_BYTES=1572864 # 1.5 MiB
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/forma-web-e2e.XXXXXX")
+SERVER_PID=""
+CHROME_PID=""
+
+step() { echo "[web-e2e] $*"; }
+die() { echo "[web-e2e] FAIL: $*" >&2; exit 1; }
+
+cleanup() {
+  if [[ -n "$CHROME_PID" ]]; then
+    kill "$CHROME_PID" >/dev/null 2>&1 || true
+    wait "$CHROME_PID" 2>/dev/null || true
+    CHROME_PID=""
+  fi
+  if [[ -n "$SERVER_PID" ]]; then
+    kill "$SERVER_PID" >/dev/null 2>&1 || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+# ── Resolve required host tools ──
+WASM_BINDGEN=$(command -v wasm-bindgen || true)
+[[ -n "$WASM_BINDGEN" ]] || die "wasm-bindgen not found in PATH"
+
+WASM_OPT=$(command -v wasm-opt || true)
+if [[ -z "$WASM_OPT" && -x /opt/homebrew/bin/wasm-opt ]]; then
+  WASM_OPT=/opt/homebrew/bin/wasm-opt
+fi
+[[ -n "$WASM_OPT" ]] || die "wasm-opt not found in PATH or /opt/homebrew/bin/wasm-opt"
+
+CHROME="${CHROME_BIN:-}"
+if [[ -z "$CHROME" ]]; then
+  for candidate in \
+    google-chrome \
+    chromium \
+    chromium-browser \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+    if [[ -x "$candidate" ]]; then
+      CHROME="$candidate"
+      break
+    elif command -v "$candidate" >/dev/null 2>&1; then
+      CHROME=$(command -v "$candidate")
+      break
+    fi
+  done
+fi
+[[ -n "$CHROME" ]] || die "Chrome/Chromium not found (set CHROME_BIN)"
+
+command -v python3 >/dev/null 2>&1 || die "python3 not found"
+command -v node >/dev/null 2>&1 || die "node not found"
+command -v npm >/dev/null 2>&1 || die "npm not found"
+
+cd "$REPO_ROOT"
+
+# ── 1. Build wasm32 release-small, run wasm-bindgen & wasm-opt -Oz ──
+step "1/5 build forma-shell-web-demo (wasm32-unknown-unknown, release-small)"
+cargo build -p forma-shell-web-demo --lib --profile release-small --target wasm32-unknown-unknown
+
+RAW_WASM_IN="$TARGET_DIR/wasm32-unknown-unknown/release-small/forma_shell_web_demo.wasm"
+[[ -f "$RAW_WASM_IN" ]] || die "built wasm missing: $RAW_WASM_IN"
+
+step "2/5 wasm-bindgen + wasm-opt -Oz + gzip -9 budget (< $MAX_GZ_BYTES bytes / 1.5 MiB)"
+mkdir -p "$WORK/pkg" "$WORK/fonts" "$WORK/chrome-profile"
+"$WASM_BINDGEN" --target web --out-dir "$WORK/pkg" "$RAW_WASM_IN"
+
+BG_WASM="$WORK/pkg/forma_shell_web_demo_bg.wasm"
+OPT_WASM="$WORK/forma_shell_web_demo_opt.wasm"
+[[ -f "$BG_WASM" ]] || die "wasm-bindgen output missing: $BG_WASM"
+
+"$WASM_OPT" -Oz \
+  --enable-bulk-memory-opt \
+  --enable-nontrapping-float-to-int \
+  --enable-sign-ext \
+  --enable-mutable-globals \
+  --enable-reference-types \
+  --enable-multivalue \
+  -o "$OPT_WASM" \
+  "$BG_WASM"
+
+RAW_BYTES=$(wc -c < "$BG_WASM" | tr -d ' ')
+OPT_BYTES=$(wc -c < "$OPT_WASM" | tr -d ' ')
+RAW_GZ9=$(gzip -9 -c "$BG_WASM" | wc -c | tr -d ' ')
+OPT_GZ9=$(gzip -9 -c "$OPT_WASM" | wc -c | tr -d ' ')
+RAW_HEADROOM=$((MAX_GZ_BYTES - RAW_GZ9))
+OPT_HEADROOM=$((MAX_GZ_BYTES - OPT_GZ9))
+
+step "wasm sizes: raw=${RAW_BYTES} B (gz9=${RAW_GZ9} B, headroom=${RAW_HEADROOM} B); opt=${OPT_BYTES} B (gz9=${OPT_GZ9} B, headroom=${OPT_HEADROOM} B)"
+if (( RAW_GZ9 >= MAX_GZ_BYTES )); then
+  die "raw_gz9 ($RAW_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
+fi
+if (( OPT_GZ9 >= MAX_GZ_BYTES )); then
+  die "opt_gz9 ($OPT_GZ9) >= $MAX_GZ_BYTES (1.5 MiB)"
+fi
+
+# Serve the optimized artifact to Chrome.
+cp "$OPT_WASM" "$BG_WASM"
+cp "$REPO_ROOT/examples/forma-shell-web-demo/index.html" "$WORK/index.html"
+cp "$REPO_ROOT/crates/forma-text/assets/NotoSans-Regular.ttf" "$WORK/fonts/NotoSans-Regular.ttf"
+
+# ── 2. Start local static server + headless Chrome on ephemeral localhost ports ──
+step "3/5 launch static server & headless Chrome"
+read -r HTTP_PORT CDP_PORT < <(python3 -c '
+import socket
+s1 = socket.socket(); s1.bind(("127.0.0.1", 0))
+s2 = socket.socket(); s2.bind(("127.0.0.1", 0))
+print(s1.getsockname()[1], s2.getsockname()[1])
+s1.close(); s2.close()
+')
+
+python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
+SERVER_PID=$!
+
+"$CHROME" \
+  --headless=new \
+  --disable-gpu \
+  --no-sandbox \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-background-networking \
+  --user-data-dir="$WORK/chrome-profile" \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port="$CDP_PORT" \
+  about:blank >/dev/null 2>&1 &
+CHROME_PID=$!
+
+python3 - "$HTTP_PORT" "$CDP_PORT" <<'PY'
+import sys, time, urllib.request
+http_port, cdp_port = sys.argv[1], sys.argv[2]
+for url, label in [
+    (f"http://127.0.0.1:{http_port}/index.html", "static server"),
+    (f"http://127.0.0.1:{cdp_port}/json/version", "Chrome CDP"),
+]:
+    ok = False
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(url, timeout=1) as resp:
+                if resp.status == 200:
+                    ok = True
+                    break
+        except Exception:
+            time.sleep(0.1)
+    if not ok:
+        sys.stderr.write(f"timed out waiting for {label}: {url}\n")
+        sys.exit(1)
+PY
+
+# ── 3. Run existing CDP E2E + extra font/hash/console assertions ──
+step "4/5 run tests/e2e/e2e.mjs + CDP hardening/hash/console checks"
+E2E_OUT=$(E2E_URL="http://127.0.0.1:${HTTP_PORT}/?font=./fonts/NotoSans-Regular.ttf" \
+  CDP_PORT="$CDP_PORT" \
+  node "$REPO_ROOT/tests/e2e/e2e.mjs")
+echo "$E2E_OUT"
+echo "$E2E_OUT" | grep -q "E2E PASS" || die "tests/e2e/e2e.mjs did not print E2E PASS"
+
+HTTP_PORT="$HTTP_PORT" CDP_PORT="$CDP_PORT" node --input-type=module <<'JS'
+const httpPort = Number(process.env.HTTP_PORT);
+const cdpPort = Number(process.env.CDP_PORT);
+const timeoutMs = 20000;
+const baseUrl = `http://127.0.0.1:${httpPort}`;
+
+let ws;
+let nextId = 1;
+const pending = new Map();
+const events = [];
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function send(method, params = {}, sessionId = undefined) {
+  const id = nextId++;
+  const payload = { id, method, params };
+  if (sessionId) payload.sessionId = sessionId;
+  ws.send(JSON.stringify(payload));
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    setTimeout(() => {
+      if (pending.has(id)) {
+        pending.delete(id);
+        reject(new Error(`CDP ${method} timed out (${timeoutMs}ms)`));
+      }
+    }, timeoutMs);
+  });
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+async function evaluate(sessionId, expression) {
+  const res = await send(
+    "Runtime.evaluate",
+    { expression, returnByValue: true, awaitPromise: true },
+    sessionId,
+  );
+  if (res.exceptionDetails) {
+    throw new Error(`evaluate failed: ${res.exceptionDetails.text}`);
+  }
+  return res.result.value;
+}
+
+async function waitFor(sessionId, expr, label) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await evaluate(sessionId, expr)) return;
+    await sleep(100);
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}
+
+async function openTrackedTab(url) {
+  const bucket = { consoleErrors: [], pageErrors: [], logErrors: [], badHttp: [] };
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  events.push({ sessionId, bucket });
+  await send("Page.enable", {}, sessionId);
+  await send("Runtime.enable", {}, sessionId);
+  await send("Network.enable", {}, sessionId);
+  await send("Log.enable", {}, sessionId);
+  await send("Page.navigate", { url }, sessionId);
+  await waitFor(
+    sessionId,
+    "window.__forma_boot === 'ready' && typeof window.__forma !== 'undefined'",
+    `ready on ${url}`,
+  );
+  return { targetId, sessionId, bucket };
+}
+
+function assertClean(label, bucket) {
+  assert(
+    bucket.consoleErrors.length === 0,
+    `${label} console.error count=${bucket.consoleErrors.length}: ${JSON.stringify(bucket.consoleErrors)}`,
+  );
+  assert(
+    bucket.pageErrors.length === 0,
+    `${label} pageerror count=${bucket.pageErrors.length}: ${JSON.stringify(bucket.pageErrors)}`,
+  );
+  assert(
+    bucket.logErrors.length === 0,
+    `${label} browser error log count=${bucket.logErrors.length}: ${JSON.stringify(bucket.logErrors)}`,
+  );
+  assert(
+    bucket.badHttp.length === 0,
+    `${label} HTTP >=400 count=${bucket.badHttp.length}: ${JSON.stringify(bucket.badHttp)}`,
+  );
+}
+
+try {
+  const ver = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
+  const { webSocketDebuggerUrl } = await ver.json();
+  ws = new WebSocket(webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    ws.onopen = resolve;
+    ws.onerror = (ev) => reject(new Error(`CDP connect failed: ${ev.message ?? ev}`));
+  });
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(`${msg.error.message} (${msg.error.code})`));
+      else resolve(msg.result);
+      return;
+    }
+    const entry = events.find((e) => e.sessionId === msg.sessionId);
+    if (!entry) return;
+    if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") {
+      entry.bucket.consoleErrors.push(msg.params.args.map((a) => a.value ?? a.description).join(" "));
+    } else if (msg.method === "Runtime.exceptionThrown") {
+      entry.bucket.pageErrors.push(msg.params.exceptionDetails.text);
+    } else if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error") {
+      entry.bucket.logErrors.push(`${msg.params.entry.source}: ${msg.params.entry.text}`);
+    } else if (msg.method === "Network.responseReceived" && msg.params.response.status >= 400) {
+      entry.bucket.badHttp.push(`${msg.params.response.status} ${msg.params.response.url}`);
+    }
+  };
+
+  // A) Bare `/` without `?font=` must not fetch ./fonts/NotoSans-Regular.ttf or log 404/errors.
+  const bare = await openTrackedTab(`${baseUrl}/`);
+  await sleep(400);
+  assertClean("bare /", bare.bucket);
+  await send("Target.closeTarget", { targetId: bare.targetId });
+  console.log("PASS bare / (0 console errors, 0 pageerrors, 0 HTTP>=400)");
+
+  // B) Font loader hardening on `/?font=./fonts/NotoSans-Regular.ttf`.
+  const fontTab = await openTrackedTab(`${baseUrl}/?font=./fonts/NotoSans-Regular.ttf`);
+  const sameOriginOk = await evaluate(fontTab.sessionId, "window.formaLoadFont('./fonts/NotoSans-Regular.ttf')");
+  assert(sameOriginOk === true, `same-origin formaLoadFont expected true, got ${sameOriginOk}`);
+  const crossOriginRejected = await evaluate(fontTab.sessionId, "window.formaLoadFont('https://example.com/font.ttf')");
+  assert(crossOriginRejected === false, `cross-origin formaLoadFont expected false, got ${crossOriginRejected}`);
+  const dataUrlRejected = await evaluate(fontTab.sessionId, "window.formaLoadFont('data:font/ttf;base64,AAAA')");
+  assert(dataUrlRejected === false, `data URL formaLoadFont expected false, got ${dataUrlRejected}`);
+  await sleep(200);
+  assertClean("font hardening", fontTab.bucket);
+  await send("Target.closeTarget", { targetId: fontTab.targetId });
+  console.log("PASS formaLoadFont hardening (same-origin=true, https-cross-origin=false, data=false)");
+
+  // C) `#case=selection-controls` canonicalizes and produces 0 rebuilds over 700ms.
+  const hashTab = await openTrackedTab(`${baseUrl}/#case=selection-controls`);
+  await waitFor(
+    hashTab.sessionId,
+    `(() => {
+      const s = JSON.parse(window.__forma.debug_stats());
+      const p = JSON.parse(window.__forma.debug_present_stats());
+      return s.active_case === 'selection-controls' && window.location.hash === s.hash && p.skipped >= 1;
+    })()`,
+    "hash canonicalization on #case=selection-controls",
+  );
+  const beforeStats = await evaluate(hashTab.sessionId, "JSON.parse(window.__forma.debug_stats())");
+  const beforePresent = await evaluate(hashTab.sessionId, "JSON.parse(window.__forma.debug_present_stats())");
+  await sleep(700);
+  const afterStats = await evaluate(hashTab.sessionId, "JSON.parse(window.__forma.debug_stats())");
+  const afterPresent = await evaluate(hashTab.sessionId, "JSON.parse(window.__forma.debug_present_stats())");
+  const rebuildDelta = afterPresent.full - beforePresent.full;
+  assert(afterStats.active_case === "selection-controls", `expected selection-controls, got ${afterStats.active_case}`);
+  assert(afterStats.hash === beforeStats.hash, `hash drifted: ${beforeStats.hash} -> ${afterStats.hash}`);
+  assert(afterStats.instance_id === beforeStats.instance_id, `instance rebuilt: ${beforeStats.instance_id} -> ${afterStats.instance_id}`);
+  assert(rebuildDelta === 0, `expected 0 rebuilds over 700ms, got ${rebuildDelta}`);
+  assertClean("#case=selection-controls", hashTab.bucket);
+  await send("Target.closeTarget", { targetId: hashTab.targetId });
+  console.log(`PASS #case=selection-controls canonical=${afterStats.hash} rebuilds_700ms=${rebuildDelta} console_errors=0 pageerrors=0`);
+} finally {
+  ws?.close();
+}
+JS
+
+# ── 4. Run packages/forma-ts tests ──
+step "5/5 npm --prefix packages/forma-ts test"
+npm --prefix "$REPO_ROOT/packages/forma-ts" test
+
+step "PASS"

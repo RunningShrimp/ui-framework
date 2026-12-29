@@ -224,6 +224,38 @@ struct FormaIosHostTests {
         #expect(ime.currentText == "a!Z")
     }
 
+    @Test("setCursorUtf16Offset ignores mid-surrogate offsets without altering cursor or marked text")
+    func imeSetCursorUtf16OffsetIgnoresMidSurrogate() {
+        var ime = FormaImeState()
+        ime.commitText("a😀b")
+        // Move to a valid non-end boundary first so a jump to full.endIndex would be caught.
+        ime.setCursorUtf16Offset(1)
+        #expect(ime.selectedUtf16Range == NSRange(location: 1, length: 0))
+
+        // UTF-16 offset 2 splits the emoji surrogate pair (1..<3) and must be ignored.
+        ime.setCursorUtf16Offset(2)
+        #expect(ime.selectedUtf16Range == NSRange(location: 1, length: 0))
+        #expect(ime.currentText == "a😀b")
+
+        // Active marked text must also remain untouched when offset is mid-surrogate.
+        ime.setCursorUtf16Offset(4)
+        ime.beginComposition("!")
+        ime.setCursorUtf16Offset(2)
+        #expect(ime.markedText == "!")
+        #expect(ime.markedUtf16Range == NSRange(location: 4, length: 1))
+        #expect(ime.selectedUtf16Range == NSRange(location: 5, length: 0))
+
+        // Valid boundaries and clamped out-of-range offsets continue to work normally.
+        ime.setCursorUtf16Offset(3)
+        #expect(ime.markedText == nil)
+        #expect(ime.selectedUtf16Range == NSRange(location: 3, length: 0))
+        #expect(ime.currentText == "a😀b!")
+        ime.setCursorUtf16Offset(-5)
+        #expect(ime.selectedUtf16Range == NSRange(location: 0, length: 0))
+        ime.setCursorUtf16Offset(Int.max)
+        #expect(ime.selectedUtf16Range == NSRange(location: 5, length: 0))
+    }
+
     @Test("VoiceOver projection preserves parent chain, focus, values, disabled propagation, and cycles")
     func voiceOverNodeProjectionAndActivation() throws {
         let registry = FormaSceneRegistry()
