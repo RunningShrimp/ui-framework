@@ -198,3 +198,20 @@ test -z "$(git grep -nE '/Users/[^/<>]+/' docs/research/FORMAUI-CRITICAL-ARCHITE
 ```
 
 > 附加要求：内核 `no_std` 构建（`cargo build -p forma-kernel --no-default-features`）、GPU 检查（`cargo check -p forma-render --features gpu`）与 `wasm32-unknown-unknown` 交叉构建亦须随 `ci.yml` 保持全绿。
+
+---
+
+## 9. Wave 22 战略决策与实测发现（2026-12-29 锁定）
+
+以下 5 项决策已由用户通过对话（`2026-12-29`）正式锁定，作为 **Wave 22** 的执行基准：
+
+- **A1**：顺延 `ADR-025` `v1.0` 冻结至阶段三收口后（允许打破双轨、诚实校准 `EI-05`/`EI-07` 并补齐 `FrameEngine` 存储字段）。
+- **A2**：保持 8 端同步演进（继续在全平台并行补齐能力与测试）。
+- **A3**：放弃手写 2k 行无输入 `wayland.rs`，登记并引入 `wayland-client`（纯 Rust Wayland 路线，彻底脱钩 GTK4 215MB RSS）。
+- **A4**：在 `forma-ax` 重建精简递归默认拒绝的 `genui.rs`（~400 LOC，复用 `forma-inspect` 已加固规则 + 接入 `HitlLedger`），兑现 A2UI 1.0 卖点。
+- **A5**：物理隔离 `bindings/forma-uniffi` 出根 `Cargo.toml` 默认工作区（保留独立 CI 任务 + 明确 `MPL-2.0` NOTICE），保持核心仓纯 `MIT OR Apache-2.0`。
+
+### Wave 21 实测 6 环境验证发现
+
+- `tests/e2e/e2e.mjs` 缺少 `Emulation.setDeviceMetricsOverride(1280, 900)`，导致 headless Chrome 默认 `756x469` 裁切 `1120x700` Workbench 画布（`wb:theme` 位于 `801, 23`）——**已在本次补丁中修复**。
+- `scripts/check-android.sh` 失败，原因系 `rquickjs-sys 0.9.0` 未随包携带预生成的 `aarch64-linux-android.rs` 绑定——**已登记跟踪至 Wave 22 修复**。

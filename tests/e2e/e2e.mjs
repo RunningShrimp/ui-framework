@@ -86,6 +86,11 @@ async function main() {
   await connect();
   const { targetId } = await send("Target.createTarget", { url: URL_UNDER_TEST });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  await send(
+    "Emulation.setDeviceMetricsOverride",
+    { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false },
+    sessionId,
+  );
   await send("Page.enable", {}, sessionId);
   await send("Runtime.enable", {}, sessionId);
 
