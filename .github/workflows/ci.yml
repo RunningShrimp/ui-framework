@@ -77,6 +77,16 @@ jobs:
           echo "forma-kernel LOC: $total / 15000"
           [ "$total" -le 15000 ]
 
+      # JS/E2E syntax smoke (no browser required).
+      - name: js syntax check
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          node --check tests/e2e/e2e.mjs
+          for f in packages/forma-ts/src/*.js; do
+            node --check "$f"
+          done
+
       # Linux/macOS 额外跑 no_std、GPU 与 wasm 门禁;Windows 无 wasm32 target,跳过。
       - name: no_std kernel
         if: runner.os != 'Windows'
@@ -87,9 +97,10 @@ jobs:
         if: runner.os != 'Windows'
         run: cargo check -p forma-render --features gpu
 
+      # --nocapture surfaces SKIPPED (no GPU adapter) diagnostics visibly in CI logs.
       - name: gpu test (forma-render)
         if: runner.os != 'Windows'
-        run: cargo test -p forma-render --features gpu
+        run: cargo test -p forma-render --features gpu -- --nocapture
 
       - name: wasm32 web
         if: runner.os != 'Windows'

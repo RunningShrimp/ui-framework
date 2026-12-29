@@ -11,9 +11,9 @@ use std::rc::Rc;
 use forma_design::{BoxShadowSpec, SpringSpec};
 use forma_kernel::{
     Affine2D, AxStates, ColorScheme, CommandId, ContrastMode, Density, EventPhase, EventType,
-    FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, KeyChord, ListenerId, NodeId,
-    NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role, RoundedClip, SceneItem,
-    Stroke,
+    FormaError, GlyphRunData, ImageBuffer, ImageFit, InsertPos, Key, KeyChord, KeyModifiers,
+    ListenerId, NodeId, NodeTable, Paint, Path, PathCommand, PositionedGlyph, Rect, Role,
+    RoundedClip, SceneItem, Stroke,
 };
 use forma_layout::{
     AlignItems, Dimension, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
@@ -2145,6 +2145,7 @@ pub struct UiCommandExecutor {
     listeners: NodeTable<Vec<ListenerId>>,
     gesture_dispatch: NodeTable<Vec<GestureDispatchEntry>>,
     hit_slop: NodeTable<Insets>,
+    unapplied_modifiers: NodeTable<Vec<&'static str>>,
     env_scopes: NodeTable<Vec<EnvOverride>>,
     command_bindings: NodeTable<Vec<(CommandId, CallbackEvent)>>,
     custom_paint_callbacks: BTreeMap<CallbackId, CustomPaintFn>,
@@ -2221,6 +2222,7 @@ impl UiCommandExecutor {
             listeners: NodeTable::new(),
             gesture_dispatch: NodeTable::new(),
             hit_slop: NodeTable::new(),
+            unapplied_modifiers: NodeTable::new(),
             env_scopes: NodeTable::new(),
             command_bindings: NodeTable::new(),
             custom_paint_callbacks: BTreeMap::new(),
@@ -2394,6 +2396,14 @@ impl UiCommandExecutor {
         self.env_scopes.get(node).cloned()
     }
 
+    /// 返回节点最近一次应用时因 `FrameEngine` 尚无对应后端存储而未生效的修饰字段名列表。
+    #[must_use]
+    pub fn unapplied_modifiers(&self, node: NodeId) -> &[&'static str] {
+        self.unapplied_modifiers
+            .get(node)
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// 计算强制满足 `EI-01` 最小点击目标下限的有效命中矩形:
     /// `max(rect_dim + slop, min_hit_floor_px)`(中心对齐补齐)。
     #[must_use]
@@ -2454,7 +2464,7 @@ impl UiCommandExecutor {
         for cmd in validated {
             match cmd {
                 ValidatedCommand::CreateNode { id, kind } => {
-                    let node = engine.create_node();
+                    let node = engine.try_create_node()?;
                     self.id_to_node.insert(id, node);
                     self.node_to_id.insert(node, id);
                     self.node_kinds.insert(id, kind);
@@ -3000,6 +3010,7 @@ impl UiCommandExecutor {
             engine.set_custom_paint(node, None);
             engine.set_action_intent(node, None)?;
             self.hit_slop.remove(node);
+            self.unapplied_modifiers.remove(node);
             Style::default()
         } else {
             engine.style(node).unwrap_or_default()
@@ -3329,6 +3340,68 @@ impl UiCommandExecutor {
             self.env_scopes.insert(node, folded.env_overrides);
         }
 
+        // `FrameEngine` registers shortcuts globally (no per-node unregister API yet).
+        for (chord, command) in folded.shortcuts {
+            engine.register_shortcut(
+                key_chord_name(chord.key),
+                key_chord_modifiers(chord),
+                command,
+            );
+        }
+
+        let mut unapplied: Vec<&'static str> = if mode == ModifierMode::Append {
+            self.unapplied_modifiers
+                .get(node)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut record = |name: &'static str| {
+            if !unapplied.contains(&name) {
+                unapplied.push(name);
+            }
+        };
+        if !folded.transitions.is_empty() {
+            record("transitions");
+        }
+        // `min_hit_floor_px` is already enforced dynamically by `FrameEngine` hit-testing and `effective_hit_rect`.
+        if folded.min_hit_floor_px > engine.adaptive_environment().primary_pointer.min_hit_px() {
+            record("min_hit_floor_px");
+        }
+        if folded.content_clamp_ch.is_some() {
+            record("content_clamp_ch");
+        }
+        if (folded.opacity - 1.0).abs() > f32::EPSILON {
+            record("opacity");
+        }
+        if folded.z_index.is_some() {
+            record("z_index");
+        }
+        if !folded.when_state.is_empty() {
+            record("when_state");
+        }
+        if !folded.agent_actions.is_empty() {
+            record("agent_actions");
+        }
+        if folded.cursor.is_some() {
+            record("cursor");
+        }
+        if folded.ax_live.is_some() {
+            record("ax_live");
+        }
+        if folded.focus_order.is_some() {
+            record("focus_order");
+        }
+        if folded.focusable.is_some() {
+            record("focusable");
+        }
+        if !unapplied.is_empty() {
+            self.unapplied_modifiers.insert(node, unapplied);
+        } else {
+            self.unapplied_modifiers.remove(node);
+        }
+
         Ok(())
     }
 
@@ -3434,11 +3507,47 @@ impl UiCommandExecutor {
             self.listeners.remove(node);
             self.gesture_dispatch.remove(node);
             self.hit_slop.remove(node);
+            self.unapplied_modifiers.remove(node);
             self.env_scopes.remove(node);
             self.command_bindings.remove(node);
         }
         Ok(())
     }
+}
+
+fn key_chord_name(key: Key) -> &'static str {
+    match key {
+        Key::Tab => "tab",
+        Key::Enter => "enter",
+        Key::Space => "space",
+        Key::Escape => "escape",
+        Key::ArrowUp => "arrowup",
+        Key::ArrowDown => "arrowdown",
+        Key::ArrowLeft => "arrowleft",
+        Key::ArrowRight => "arrowright",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+    }
+}
+
+fn key_chord_modifiers(chord: KeyChord) -> KeyModifiers {
+    let mut bits = KeyModifiers::NONE;
+    if chord.primary {
+        bits |= if cfg!(target_os = "macos") {
+            KeyModifiers::META
+        } else {
+            KeyModifiers::CTRL
+        };
+    }
+    if chord.shift {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if chord.alt {
+        bits |= KeyModifiers::ALT;
+    }
+    KeyModifiers::from_bits(bits)
 }
 
 #[cfg(test)]
@@ -5314,5 +5423,190 @@ mod tests {
                 "{unmapped:?} must not alias an unrelated EventType"
             );
         }
+    }
+
+    #[test]
+    fn create_node_batch_rejects_guarded_phase() {
+        use forma_kernel::FramePhase;
+
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        engine.begin_frame_guard().unwrap();
+        engine
+            .advance_phase_guard(FramePhase::ReactiveFlush)
+            .unwrap();
+        engine
+            .advance_phase_guard(FramePhase::TreeAdaptiveResolve)
+            .unwrap();
+        engine
+            .advance_phase_guard(FramePhase::LayoutTextCoPass)
+            .unwrap();
+
+        let root = CommandNodeId(1);
+        let err = exec
+            .apply_batch(
+                &mut engine,
+                &[
+                    UiCommand::CreateNode {
+                        id: root,
+                        kind: NodeKind::View,
+                        key: None,
+                    },
+                    UiCommand::Commit { root },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FormaError::GuardViolation(FramePhase::LayoutTextCoPass)
+        );
+        assert_eq!(exec.node_count(), 0);
+        engine.end_frame_guard();
+    }
+
+    #[test]
+    fn shortcut_modifier_wires_into_frame_engine() {
+        use forma_kernel::InputSource;
+
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+        let cmd = CommandId::from_name("file.confirm");
+        let chord = KeyChord {
+            primary: true,
+            shift: true,
+            alt: true,
+            key: Key::Enter,
+        };
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: vec![ModifierOp::Shortcut {
+                        chord,
+                        command: cmd,
+                    }],
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let root_node = exec.node_id(root).unwrap();
+        assert!(!exec.unapplied_modifiers(root_node).contains(&"shortcuts"));
+        let expected_mods = key_chord_modifiers(chord);
+        assert_eq!(
+            engine.dispatch_key_modifiers("Enter", expected_mods, true, InputSource::Human),
+            Some(cmd)
+        );
+        assert_eq!(engine.drain_triggered_shortcuts(), vec![cmd]);
+    }
+
+    #[test]
+    fn unapplied_modifiers_tracks_unbacked_fields_and_clears_on_replace_and_remove() {
+        let mut engine = test_engine();
+        let mut exec = UiCommandExecutor::new();
+        let root = CommandNodeId(1);
+        let unbacked_ops = vec![
+            ModifierOp::ContentClamp { max_ch: 64 },
+            ModifierOp::Opacity(0.5),
+            ModifierOp::ZIndex(3),
+            ModifierOp::WhenState {
+                state: VisualStateSelector::Hovered,
+                ops: vec![ModifierOp::Opacity(0.8)],
+            },
+            ModifierOp::AgentAction {
+                name: "export".into(),
+                description: "Export report".into(),
+                risk: RiskTier::ReadOnly,
+            },
+            ModifierOp::Cursor(CursorKind::Pointer),
+            ModifierOp::AxLive(LiveRegion::Polite),
+            ModifierOp::FocusOrder(1),
+            ModifierOp::Focusable(true),
+            ModifierOp::Transition(ModifierTransition::LinearMs {
+                property_mask: TRANSITION_OPACITY,
+                duration_ms: 150,
+            }),
+        ];
+
+        exec.apply_batch(
+            &mut engine,
+            &[
+                UiCommand::CreateNode {
+                    id: root,
+                    kind: NodeKind::View,
+                    key: None,
+                },
+                UiCommand::SetModifiers {
+                    id: root,
+                    mode: ModifierMode::Replace,
+                    ops: unbacked_ops,
+                },
+                UiCommand::Commit { root },
+            ],
+        )
+        .unwrap();
+
+        let root_node = exec.node_id(root).unwrap();
+        let expected = [
+            "transitions",
+            "content_clamp_ch",
+            "opacity",
+            "z_index",
+            "when_state",
+            "agent_actions",
+            "cursor",
+            "ax_live",
+            "focus_order",
+            "focusable",
+        ];
+        assert_eq!(exec.unapplied_modifiers(root_node), &expected);
+
+        // Append with overlapping unbacked field must not duplicate entries.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![ModifierOp::Opacity(0.25)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &expected);
+
+        // Replace with backed-only modifier clears unapplied list (and does not report min_hit_floor_px).
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Replace,
+                ops: vec![ModifierOp::Width(SizeSpec::Fixed(100.0))],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
+
+        // RemoveSubtree clears recorded unapplied modifiers.
+        exec.apply_batch(
+            &mut engine,
+            &[UiCommand::SetModifiers {
+                id: root,
+                mode: ModifierMode::Append,
+                ops: vec![ModifierOp::Cursor(CursorKind::Grab)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &["cursor"]);
+        exec.apply_batch(&mut engine, &[UiCommand::RemoveSubtree { id: root }])
+            .unwrap();
+        assert_eq!(exec.unapplied_modifiers(root_node), &[] as &[&str]);
     }
 }

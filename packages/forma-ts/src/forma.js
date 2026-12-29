@@ -1545,7 +1545,6 @@
     }
 
     function approve(id) {
-      pending.delete(id);
       throw new Error(
         "HITL approval request " + id + " must be confirmed by the Rust host, not from JS"
       );

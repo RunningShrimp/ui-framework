@@ -31,6 +31,7 @@ use crate::{CliError, EXIT_AUTH, EXIT_IO, EXIT_OK, EXIT_USAGE};
 pub const HTTP_DEFAULT_ADDR: &str = "127.0.0.1:9345";
 const MAX_HTTP_REQUEST_BYTES: usize =
     forma_ax::http::MAX_HEADER_BYTES + forma_ax::http::MAX_BODY_BYTES + 4;
+const MAX_RPC_LINES_PER_BODY: usize = 16;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_CONNS: usize = 16;
 const MAX_SSE_SUBSCRIBERS: usize = 8;
@@ -197,6 +198,20 @@ fn flush_proxy_journal(
     Ok(())
 }
 
+fn collect_rpc_lines(body: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(MAX_RPC_LINES_PER_BODY + 1)
+        .collect();
+    if lines.len() > MAX_RPC_LINES_PER_BODY {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
 fn error_json(id: Value, code: i32, message: impl Into<String>) -> String {
     json!({
         "jsonrpc": "2.0",
@@ -286,8 +301,11 @@ impl LiveMcpSession {
     }
 
     fn handle_rpc_batch(&mut self, body: &str) -> String {
+        let Some(lines) = collect_rpc_lines(body) else {
+            return error_json(Value::Null, -32600, "too many json-rpc lines");
+        };
         let mut replies = Vec::new();
-        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for line in lines {
             let maybe_reply = {
                 let mut ctx = AxContext {
                     graph: &self.graph,
@@ -846,8 +864,16 @@ fn owner_loop(
                 let out = match &mut backend {
                     OwnerBackend::Local(session) => session.handle_rpc_batch(&body),
                     OwnerBackend::Proxy(proxy) => {
+                        let Some(lines) = collect_rpc_lines(&body) else {
+                            let _ = reply.send(Ok(error_json(
+                                Value::Null,
+                                -32600,
+                                "too many json-rpc lines",
+                            )));
+                            continue;
+                        };
                         let mut replies = Vec::new();
-                        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        for line in lines {
                             if let Some(r) = proxy.handle_json_rpc_line(line) {
                                 replies.push(r);
                             }
@@ -1022,6 +1048,14 @@ fn serve_connection(mut stream: TcpStream, owner: &Sender<McpCommand>, guard: &H
         );
         return;
     };
+    if collect_rpc_lines(&body).is_none() {
+        reply(
+            &mut stream,
+            "413 Payload Too Large",
+            br#"{"error":"too many json-rpc lines"}"#,
+        );
+        return;
+    }
     let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<String, CliError>>(1);
     if owner
         .send(McpCommand::Rpc {
@@ -1804,5 +1838,39 @@ done
         let second_frame = String::from_utf8(rx.try_recv().unwrap()).unwrap();
         assert!(second_frame.contains("disabled"), "{second_frame}");
         assert_eq!(live.semantics_gen, 2);
+    }
+
+    #[test]
+    fn http_server_rejects_rpc_batch_exceeding_line_limit_with_413() {
+        let cfg = McpServeConfig {
+            profile: Some(SessionProfile::ReadOnly),
+            transport: McpTransportKind::Http,
+            http_addr: "127.0.0.1:0".into(),
+            target: AttachTarget::Story {
+                id: "list".into(),
+                driver: None,
+            },
+            ..McpServeConfig::default()
+        };
+        let handle = start_http_server(&cfg, "batch-secret".into()).unwrap();
+        let addr = handle.local_addr();
+        let host = format!("{}:{}", addr.ip(), addr.port());
+        let too_many_lines = (0..=MAX_RPC_LINES_PER_BODY)
+            .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"method":"ping"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer batch-secret\r\nContent-Length: {}\r\n\r\n{too_many_lines}",
+            too_many_lines.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 413 Payload Too Large"),
+            "expected 413 for >{MAX_RPC_LINES_PER_BODY} lines, got {resp}"
+        );
+        drop(handle);
     }
 }

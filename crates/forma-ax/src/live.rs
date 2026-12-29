@@ -808,6 +808,7 @@ fn handle_incoming_connection(mut stream: ClientStream, ctx: ReaderCtx, _guard: 
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        .take(MAX_RPC_LINES_PER_BODY + 1)
         .map(str::to_owned)
         .collect();
     if lines.len() > MAX_RPC_LINES_PER_BODY {
@@ -917,6 +918,31 @@ fn socket_parent_dir(path: &Path) -> &Path {
 }
 
 #[cfg(unix)]
+fn is_allowed_os_symlink(path: &Path, owner: u32) -> bool {
+    // Only top-level root-owned compatibility symlinks directly under `/`
+    // (e.g. macOS `/var -> private/var`, `/tmp -> private/tmp`) are permitted.
+    if owner != 0 {
+        return false;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        return false;
+    };
+    let mut components = abs.components();
+    matches!(
+        (components.next(), components.next(), components.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(_)),
+            None
+        )
+    )
+}
+
+#[cfg(unix)]
 fn validate_unix_ancestors(dir: &Path, my_uid: u32) -> Result<(), FormaError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -946,13 +972,14 @@ fn validate_unix_ancestors(dir: &Path, my_uid: u32) -> Result<(), FormaError> {
         let mode = meta.permissions().mode();
         let ft = meta.file_type();
         if ft.is_symlink() {
-            // Allow root-owned OS compatibility symlinks (e.g. macOS /var -> /private/var),
-            // but reject user-owned or third-party symlink ancestors.
-            if owner != 0 {
+            // Allow only top-level root-owned OS compatibility symlinks directly under `/`
+            // (e.g. macOS /var -> private/var, /tmp -> private/tmp), rejecting deeper or
+            // non-root symlink ancestors even when running as uid 0.
+            if !is_allowed_os_symlink(ancestor, owner) {
                 return Err(FormaError::CapabilityDenied {
                     extension: "ax".into(),
                     reason: format!(
-                        "unix socket ancestor {} is a non-root symlink",
+                        "unix socket ancestor {} is not an allowed top-level root symlink",
                         ancestor.display()
                     ),
                 });
@@ -1072,16 +1099,37 @@ fn bind_unix_socket(
                     }
                 }
             };
-            if meta.file_type().is_symlink() && meta.uid() != 0 {
+            let ft = meta.file_type();
+            // Resolve only top-level root-owned OS compatibility symlinks (e.g. macOS
+            // /var -> private/var, /tmp -> private/tmp) before checking directory ownership
+            // and mode, since symlink mode is 0777 on Linux.
+            let dir_meta = if ft.is_symlink() {
+                if !is_allowed_os_symlink(parent, meta.uid()) {
+                    return Err(FormaError::CapabilityDenied {
+                        extension: "ax".into(),
+                        reason: format!(
+                            "unix socket ancestor {} is not an allowed top-level root symlink",
+                            parent.display()
+                        ),
+                    });
+                }
+                std::fs::metadata(parent).map_err(|e| FormaError::InvalidOperation {
+                    reason: format!("stat unix socket ancestor {} failed: {e}", parent.display()),
+                })?
+            } else {
+                meta
+            };
+            if !dir_meta.file_type().is_dir() {
                 return Err(FormaError::CapabilityDenied {
                     extension: "ax".into(),
                     reason: format!(
-                        "unix socket ancestor {} is a non-root symlink",
+                        "unix socket ancestor {} is not a directory",
                         parent.display()
                     ),
                 });
             }
-            if meta.permissions().mode() & 0o022 != 0 && meta.permissions().mode() & 0o1000 == 0 {
+            let dir_mode = dir_meta.permissions().mode();
+            if dir_mode & 0o022 != 0 && dir_mode & 0o1000 == 0 {
                 return Err(FormaError::CapabilityDenied {
                     extension: "ax".into(),
                     reason: format!(
@@ -1090,6 +1138,17 @@ fn bind_unix_socket(
                     ),
                 });
             }
+            let my_uid = probe_current_uid(parent)?;
+            if dir_meta.uid() != 0 && dir_meta.uid() != my_uid {
+                return Err(FormaError::CapabilityDenied {
+                    extension: "ax".into(),
+                    reason: format!(
+                        "unix socket ancestor {} is not owned by root or current user",
+                        parent.display()
+                    ),
+                });
+            }
+            validate_unix_ancestors(parent, my_uid)?;
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -1989,6 +2048,51 @@ mod tests {
             profile: SessionProfile::ReadOnly,
         });
         assert!(matches!(err, Err(FormaError::CapabilityDenied { .. })));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_allows_only_top_level_root_os_symlinks() {
+        assert!(is_allowed_os_symlink(Path::new("/var"), 0));
+        assert!(is_allowed_os_symlink(Path::new("/tmp"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var"), 1000));
+        assert!(!is_allowed_os_symlink(Path::new("/tmp/fxa-1/sym"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var/sym"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/"), 0));
+        assert!(!is_allowed_os_symlink(Path::new("/var/../tmp"), 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_refuses_mkdir_under_world_writable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "fxw-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let safe_parent = base.join("safe");
+        let missing_dir = safe_parent.join("nested");
+        std::fs::create_dir_all(&safe_parent).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&safe_parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = LiveAxBridge::from_config(LiveAxConfig {
+            tcp_addr: None,
+            unix_socket: Some(missing_dir.join("ax.sock")),
+            bearer_token: "ww-token".into(),
+            profile: SessionProfile::ReadOnly,
+        });
+        assert!(matches!(err, Err(FormaError::CapabilityDenied { .. })));
+        assert!(
+            !missing_dir.exists(),
+            "must not create socket directory under world-writable non-sticky ancestor"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

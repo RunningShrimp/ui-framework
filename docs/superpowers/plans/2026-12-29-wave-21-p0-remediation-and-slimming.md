@@ -78,7 +78,7 @@ Wave 21D (只读终审 + 全量门禁 + 提交)
 - [ ] **P0-3**：将 `live.rs` 同步读写与 `poll_once` 拆离 UI 主线程（I/O 线程 + 有界通道，UI 单帧预算上限 ≤ 2ms）；为 `body_str.lines()` 批处理加硬条数上限（如 16）。
 - [ ] **P0-3**：`http.rs:76-81` 将 `length: usize` 改为 `Option<usize>`，严拒首个为 `0` 后跟非 `0` 的重复 `Content-Length` 头。
 - [ ] **P0-3**：Unix socket 创建使用目录 `0700`、`O_NOFOLLOW` / 拒绝符号链接，并在 `Drop` 中校验 `(dev, ino)` 匹配后才 unlink。
-- [ ] **P0-7a**：修正 `audit.rs` 中虚报的 `EI-05`/`EI-07` `implemented` 状态与证据描述（与真实实现对齐，不留虚假声明）。
+- [ ] **P0-7a**：修正 `audit.rs` 中虚报的 `EI-05`/`EI-07` `implemented` 状态与证据描述（与真实实现对齐，不留虚假声明）。**（Wave 21 对账：`crates/forma-ax/src/audit.rs` 中 `EI_STATUS_TABLE` 的 `EI-05`/`EI-07` 状态位翻转已刻意延期，待人类就 `ADR-025` / `tests/parity/tests/v1_contract_freeze.rs` 作出决策。）**
 
 ### 4.3 B2 任务清单（`forma-kernel` + `forma-runtime` + `forma-runtime-ts`）
 - [ ] **P0-5**：修复 `reactive.rs:608,1145-1186` `Owner::dispose()` 自释放 panic（计算中标记延迟释放，出栈后回收 `core.free_slot(key)` 并清空 `env_slots`）；补行为测试验证零 panic、槽位完全回收。
@@ -99,7 +99,7 @@ Wave 21D (只读终审 + 全量门禁 + 提交)
 ### 4.5 B4 任务清单（GPU 文本、IR v2 与 UniFFI 句柄）
 - [ ] **P0-4g**：修复 `gpu_window.rs:1071-1081` 无头 Apple 环境下伪造 `0xDEAD` 指针崩溃的问题（以安全空指针或能力拒绝路径验证，不再解引用魔数地址）。
 - [ ] **P0-6a**：接通 `gpu_window.rs:588` `register_font_bytes` 调用链，使 `SceneDirect` 窗口 GPU 管线真实绘制 `GlyphRun` 文本；补充断言像素非空白的测试。
-- [ ] **P0-6b**：修复 `ir.rs:2070-2081,2975-3330` 静默丢弃的 13 个 `Modifier` 字段与错误事件映射（`DoubleClick`/`LongPress`/`HoverEnter`/`HoverLeave`/`Drag`/`Focus`/`Blur` 独立映射或按规范显式报错）。
+- [ ] **P0-6b**：修复 `ir.rs:2070-2081,2975-3330` 静默丢弃的 13 个 `Modifier` 字段与错误事件映射（`DoubleClick`/`LongPress`/`HoverEnter`/`HoverLeave`/`Drag`/`Focus`/`Blur` 独立映射或按规范显式报错）。**（Wave 21 对账：`ir.rs` 接线已具备 `FrameEngine` 存储的 `FoldedNode` 字段，并对尚无 `FrameEngine` 存储的字段暴露 `unapplied_modifiers()` 诊断；完整引擎侧存储延期至 Stage 2/3。）**
 - [ ] **P0-6c**：修复 `bindings/forma-uniffi/src/session.rs:961-965` 的 `CommandNodeId` 与打包 `NodeId` 混淆，建立权威映射并在 `on_drag`/`on_overlay_closed` 传递一致句柄。
 
 ### 4.6 B5 任务清单（CLI、配方、A2UI 校验器与 CI）
@@ -157,12 +157,13 @@ Wave 21D (只读终审 + 全量门禁 + 提交)
 
 以下事项涉及公共 API 破坏、外依引入、仓库边界重组或协议取舍，**必须先获人类书面批准与对应 ADR 变更**：
 
-1. **`ADR-025` v1.0 冻结契约重审**：决定是否解冻以清理冗余/借用生命周期 API 及历史包袱。
+1. **`ADR-025` v1.0 冻结契约重审**：决定是否解冻以清理冗余/借用生命周期 API 及历史包袱（含 `crates/forma-ax/src/audit.rs` 中 `EI-05`/`EI-07` 的 `EI_STATUS_TABLE` 状态翻转，因 `tests/parity/tests/v1_contract_freeze.rs` 锁定为 `EiState::Implemented` 而延期）。
 2. **`forma-rust-dsl` v1 41 字段兼容轨移除**（预计净减 `8,000–11,000` prod LOC）。
 3. **`UnifiedHostLoop` 彻底替换旧宿主循环**（统一桌面/移动/Web/测试驱动入口）。
 4. **DRM/fbdev 独立抽离 + Wayland 后端替换**（评估是否引入成熟 `wayland-client` 外依并登记 `DEPENDENCY-REGISTRY.md`）。
 5. **`forma-uniffi` `MPL-2.0` 工作区隔离**（与 Apache/MIT 核心发布 workspace 物理隔离并建立三端对拍矩阵）。
 6. **A2UI 1.0 `genui.rs` 决策**：实装完整递归默认拒绝编译器，或从 `ADR-024`/文档/`audit.rs` 正式撤回。
+7. **`FUIC v2` 剩余 `FoldedNode` 字段的 `FrameEngine` 存储**：当前 `ir.rs` 仅接线已有引擎存储的字段并通过 `unapplied_modifiers()` 暴露未应用字段诊断；是否及如何扩充引擎存储延期至 Stage 2/3 决定。
 
 ---
 

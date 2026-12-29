@@ -979,6 +979,7 @@ mod drm_ffi {
     use std::mem::size_of;
     use std::ptr;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use forma_kernel::FormaError;
 
@@ -2012,31 +2013,65 @@ mod drm_ffi {
         }
 
         pub(crate) fn wait_vblank_raw(&self, timeout_ms: u32) -> Result<u64, DrmDriverError> {
-            let timeout = c_int::try_from(timeout_ms).unwrap_or(c_int::MAX);
+            let start = Instant::now();
+            let total = Duration::from_millis(u64::from(timeout_ms));
             let mut pfd = PollFd {
                 fd: self.fd.0,
                 events: POLLIN,
                 revents: 0,
             };
-            // SAFETY: pfd points to one valid PollFd struct for nfds=1.
-            let ready = unsafe { poll(&mut pfd, 1, timeout) };
-            if ready < 0 {
-                return Err(map_general_errno(last_errno()));
-            }
-            if ready == 0 {
-                return Err(DrmDriverError::Retry);
-            }
-            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                return Err(DrmDriverError::Unavailable);
-            }
             let mut buf = [0u8; 1024];
-            // SAFETY: fd is valid and buf is a writable 1024-byte stack buffer.
-            let n = unsafe { read(self.fd.0, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
-            if n < 0 {
-                return Err(map_general_errno(last_errno()));
+            loop {
+                let remaining = total.saturating_sub(start.elapsed());
+                let timeout_i32 = c_int::try_from(remaining.as_millis()).unwrap_or(c_int::MAX);
+                // Wait at least 1 ms when sub-millisecond budget remains so poll does not busy-spin.
+                let timeout = if timeout_i32 == 0 && !remaining.is_zero() {
+                    1
+                } else {
+                    timeout_i32
+                };
+                pfd.revents = 0;
+                // SAFETY: pfd points to one valid PollFd struct for nfds=1.
+                let ready = unsafe { poll(&mut pfd, 1, timeout) };
+                if ready < 0 {
+                    let errno = last_errno();
+                    if errno == EINTR {
+                        if start.elapsed() >= total {
+                            return Err(DrmDriverError::Retry);
+                        }
+                        continue;
+                    }
+                    return Err(map_general_errno(errno));
+                }
+                if ready == 0 {
+                    return Err(DrmDriverError::Retry);
+                }
+                if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                    return Err(DrmDriverError::Unavailable);
+                }
+                // SAFETY: fd is valid and buf is a writable 1024-byte stack buffer.
+                let n = unsafe { read(self.fd.0, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+                if n < 0 {
+                    let errno = last_errno();
+                    if errno == EINTR || errno == EAGAIN {
+                        if start.elapsed() >= total {
+                            return Err(DrmDriverError::Retry);
+                        }
+                        continue;
+                    }
+                    return Err(map_general_errno(errno));
+                }
+                if n == 0 {
+                    return Err(DrmDriverError::Unavailable);
+                }
+                let bytes = &buf[..n as usize];
+                if let Some(seq) = parse_vblank_flip_sequence(bytes) {
+                    return Ok(seq);
+                }
+                if start.elapsed() >= total {
+                    return Err(DrmDriverError::Retry);
+                }
             }
-            let bytes = &buf[..n as usize];
-            parse_vblank_flip_sequence(bytes).ok_or(DrmDriverError::Io(EIO))
         }
     }
 

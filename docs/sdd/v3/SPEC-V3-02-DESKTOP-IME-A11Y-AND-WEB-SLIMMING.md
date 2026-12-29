@@ -28,7 +28,7 @@
 | 删除 / 替换目标 | 所在位置 | 替代方案 | ADR-017 理由 |
 | --- | --- | --- | --- |
 | `OsShellBridge` 剪贴板空桩默认忽略 | `crates/forma-platform/src/{macos,win32,linux}/` 宿主桥 | 原生 `NSPasteboard` / Win32 Clipboard / Wayland+GTK4 剪贴板实现 | 消除静默失效，保留内核级 `CapabilityDenied` 作为无头/受限沙箱默认 |
-| 仅 `shift: bool` 的按键接口 | `bindings/forma-uniffi/src/session.rs:886` | 新增 `dispatch_key_v2(key_name, modifiers: u8)`（保留旧方法薄转发标注废弃） | 对齐桌面快捷键 `Cmd/Ctrl+K`、`Ctrl+Shift+P` 等高频场景 |
+| 仅 `shift: bool` 的按键接口 | `bindings/forma-uniffi/src/session.rs:886` | 新增 `dispatch_key_modifiers(key_name, modifiers: u8)`（保留旧方法薄转发标注废弃） | 对齐桌面快捷键 `Cmd/Ctrl+K`、`Ctrl+Shift+P` 等高频场景 |
 | Linux 强制绑定 GTK4 作为唯一桌面后端 | `crates/forma-platform/src/linux/` | 引入轻量 Wayland（`wl_surface` + `xdg_toplevel` + `wgpu`/SHM）后端，`gtk4` 改为可选 feature | 将实时 RSS 从 `215.9 MB` 压至 `< 40 MB` |
 | Web 默认内联全量 2.33 MiB 字体到 WASM | `crates/forma-platform/src/web/` 与 `forma-text` feature | `web-slim` feature：禁用内嵌大字体，改为按需异步加载外部/子集字体 + `wasm-opt -Oz` | 将 gzip 包体从 `5.34 MB` 压至 `< 1.5 MB` |
 
@@ -98,7 +98,7 @@ fn open_file_dialog(&mut self, _req: &FileDialogRequest) -> Result<alloc::vec::V
 
 ## 4. 规范性需求（Normative Requirements）
 
-- **SPEC-V3-02-R1**：`forma-kernel`/`forma-runtime`/`forma-platform`（macOS/Win32/Linux/Web）MUST 统一透传 `KeyModifiers`（`SHIFT`/`CTRL`/`ALT`/`META`）、`PointerButton::Secondary`（右键菜单触发）与多指 `TouchPoint`（上限 10 点）；`forma-uniffi` MUST 新增 `dispatch_key_v2(key_name: String, modifiers: u8)`。
+- **SPEC-V3-02-R1**：`forma-kernel`/`forma-runtime`/`forma-platform`（macOS/Win32/Linux/Web）MUST 统一透传 `KeyModifiers`（`SHIFT`/`CTRL`/`ALT`/`META`）、`PointerButton::Secondary`（右键菜单触发）与多指 `TouchPoint`（上限 10 点）；`forma-uniffi` MUST 新增 `dispatch_key_modifiers(key_name: String, modifiers: u8)`。
 - **SPEC-V3-02-R2**：macOS（`NSTextInputClient`）、Win32（`WM_IME_STARTCOMPOSITION`/`WM_IME_COMPOSITION`）与 Linux（`GtkIMContext` 与 Wayland `zwp_text_input_v3`）MUST 完整支持中文/日文/韩文 IME 预编辑（preedit）、提交（commit）与基于 P7 `ImeCursorRect` 的候选窗定位。
 - **SPEC-V3-02-R3**：三大桌面 `OsShellBridge` 实现 MUST 接通真实系统剪贴板（`read_clipboard`/`write_clipboard`）与原生文件对话框（`open_file_dialog`），且剪贴板文本 MUST 执行大小上限检查（默认 `<= 4 MiB`）与能力授权校验（非授信来源拒绝写入）。
 - **SPEC-V3-02-R4**：`FrameEngine` P7 MUST 自动同步 AccessKit v3 节点包围盒；Win32 MUST 提供原生 UI Automation（UIA）树与 `IInvokeProvider`；Linux MUST 提供 AT-SPI2 树与 `Action::DoAction`；macOS MUST 接通 `NSAccessibilityPerformPress` 等反向动作回调并驱动 `EngineInput::SemanticAction`。
@@ -110,7 +110,7 @@ fn open_file_dialog(&mut self, _req: &FileDialogRequest) -> Result<alloc::vec::V
 ## 5. 可证伪验收标准（Falsifiable Acceptance Criteria）
 
 - **SPEC-V3-02-AC1**： macOS/Win32/Linux 键位映射单测覆盖 `Ctrl+K`、`Meta+Shift+P`、`Alt+ArrowLeft` 及右键 `PointerButton::Secondary` 完整往返，且 `TouchPoint` 超过 10 点时安全截断不 panic。
-- **SPEC-V3-02-AC2**：`FormaSession::dispatch_key_v2("k", KeyModifiers::CTRL | KeyModifiers::SHIFT)` 在 UniFFI 单测中正确触发对应快捷键命令。
+- **SPEC-V3-02-AC2**：`FormaSession::dispatch_key_modifiers("k", KeyModifiers::CTRL | KeyModifiers::SHIFT)` 在 UniFFI 单测中正确触发对应快捷键命令。
 - **SPEC-V3-02-AC3**：三大桌面 IME 状态机测试验证中文拼音 `preedit="zhong"` → `preedit="中"` → `commit="中"` 序列不丢失字符、不破坏 Undo 历史，且 P7 `ImeCursorRect` 与光标屏幕坐标误差 `<= 1.0 px`。
 - **SPEC-V3-02-AC4**：桌面剪贴板测试验证 ASCII 与 UTF-8 中文往返一致；超过 `4 MiB` 载荷返回 `FormaError` 拒写；无授权上下文调用 `open_file_dialog` 返回 `CapabilityDenied`。
 - **SPEC-V3-02-AC5**：P7 自动同步测试：移动节点 `x` 坐标 `+50 px` 后无需手动调用刷新，AccessKit v3 导出的包围盒 `bounds.x` 同步增加 `50.0`（误差 `< 0.5 px`）。

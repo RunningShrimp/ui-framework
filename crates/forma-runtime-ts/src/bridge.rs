@@ -489,7 +489,7 @@ impl BridgeState {
         }
     }
 
-    /// `confirmApproval(id)` → 0 / -1(人工确认并一次性核销)。
+    /// Rust 宿主专属审批确认并一次性核销(0 / -1;不向 JS 暴露 `confirmApproval(id)`)。
     pub fn confirm_approval(&mut self, request: f64) -> f64 {
         if !request.is_finite() || request < 0.0 {
             return self.fail("invalid approval request id");

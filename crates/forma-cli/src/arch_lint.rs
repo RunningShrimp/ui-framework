@@ -116,8 +116,16 @@ fn push_v(
     });
 }
 
-/// Run `cargo metadata --format-version 1 --no-deps` and validate the workspace.
-pub fn run_arch_lint(workspace_root: &Path) -> Result<ArchLintReport, FormaError> {
+/// Standalone `[workspace]` manifests validated for external dependency registry coverage.
+const STANDALONE_MANIFESTS: &[&str] = &[
+    "apps/forma-inspect/Cargo.toml",
+    "apps/forma-hmi-twin/Cargo.toml",
+    "bindings/forma-ohos-napi/Cargo.toml",
+    "examples/forma-embedded-mcu/Cargo.toml",
+    "examples/forma-embedded-rpi/Cargo.toml",
+];
+
+fn run_cargo_metadata(manifest_path: &Path) -> Result<String, FormaError> {
     let out = Command::new("cargo")
         .args([
             "metadata",
@@ -126,18 +134,127 @@ pub fn run_arch_lint(workspace_root: &Path) -> Result<ArchLintReport, FormaError
             "--no-deps",
             "--manifest-path",
         ])
-        .arg(workspace_root.join("Cargo.toml"))
+        .arg(manifest_path)
         .output()
         .map_err(|e| err_op(format!("cargo metadata failed: {e}")))?;
     if !out.status.success() {
         return Err(err_op(format!(
-            "cargo metadata failed: {}",
+            "cargo metadata failed for {}: {}",
+            manifest_path.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let json =
-        String::from_utf8(out.stdout).map_err(|e| err_op(format!("metadata not utf-8: {e}")))?;
-    lint_metadata_json_inner(&json, workspace_root, true)
+    String::from_utf8(out.stdout).map_err(|e| err_op(format!("metadata not utf-8: {e}")))
+}
+
+/// Run `cargo metadata --format-version 1 --no-deps` and validate the workspace.
+pub fn run_arch_lint(workspace_root: &Path) -> Result<ArchLintReport, FormaError> {
+    let json = run_cargo_metadata(&workspace_root.join("Cargo.toml"))?;
+    let mut report = lint_metadata_json_inner(&json, workspace_root, true)?;
+    let canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let registry_path = canon.join("docs/design/DEPENDENCY-REGISTRY.md");
+    if registry_path.is_file() {
+        let md = std::fs::read_to_string(&registry_path)
+            .map_err(|e| err_op(format!("read {}: {e}", registry_path.display())))?;
+        let registered = parse_dependency_registry(&md);
+        for rel_manifest in STANDALONE_MANIFESTS {
+            let manifest_path = workspace_root.join(rel_manifest);
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let standalone_json = run_cargo_metadata(&manifest_path)?;
+            lint_standalone_manifest_json(
+                &standalone_json,
+                workspace_root,
+                &registered,
+                &mut report.violations,
+            )?;
+        }
+        report.violations.sort_by(|a, b| {
+            (&a.crate_name, &a.rule, &a.file, a.line, &a.detail).cmp(&(
+                &b.crate_name,
+                &b.rule,
+                &b.file,
+                b.line,
+                &b.detail,
+            ))
+        });
+    }
+    Ok(report)
+}
+
+fn lint_standalone_manifest_json(
+    metadata_json: &str,
+    workspace_root: &Path,
+    registered: &BTreeSet<(String, String)>,
+    violations: &mut Vec<ArchViolation>,
+) -> Result<(), FormaError> {
+    let canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let doc: Value = serde_json::from_str(metadata_json)
+        .map_err(|e| err_op(format!("invalid metadata json: {e}")))?;
+    let member_ids: BTreeSet<&str> = doc
+        .get("workspace_members")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err_op("metadata missing workspace_members"))?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let packages = doc
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err_op("metadata missing packages"))?;
+    for pkg in packages {
+        let id = pkg.get("id").and_then(Value::as_str).unwrap_or_default();
+        if !member_ids.contains(id) {
+            continue;
+        }
+        let name = pkg.get("name").and_then(Value::as_str).unwrap_or_default();
+        let mp = Path::new(
+            pkg.get("manifest_path")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        let rel = mp
+            .strip_prefix(&canon)
+            .or_else(|_| mp.strip_prefix(workspace_root))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| rel_path(&canon, mp));
+        for dep in pkg
+            .get("dependencies")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(real) = dep.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let is_intra_repo = dep
+                .get("path")
+                .and_then(Value::as_str)
+                .map(Path::new)
+                .is_some_and(|p| {
+                    let p_canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                    p_canon.starts_with(&canon) || p.starts_with(workspace_root)
+                });
+            if !is_intra_repo && !registered.contains(&(name.to_owned(), real.to_owned())) {
+                push_v(
+                    violations,
+                    name,
+                    "unregistered-external-dep",
+                    format!(
+                        "external dependency `{real}` of `{name}` is not registered in docs/design/DEPENDENCY-REGISTRY.md"
+                    ),
+                    &rel,
+                    0,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate synthetic or real `cargo metadata --format-version 1 --no-deps` JSON plus source scan.
@@ -1718,5 +1835,43 @@ mod tests {
             report.violations
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arch_lint_checks_standalone_manifest_external_deps_and_allows_intra_repo_paths() {
+        let root = temp_dir("standalone-manifest");
+        let kernel_dir = root.join("crates/forma-kernel");
+        std::fs::create_dir_all(&kernel_dir).unwrap();
+        let outside_dir = temp_dir("outside-dep");
+        let registered = parse_dependency_registry(
+            "| crate | 宿主 crate | 理由 |\n| --- | --- | --- |\n| `serde_json` | forma-inspect (`apps/forma-inspect`) | json |\n",
+        );
+        let meta = serde_json::json!({
+            "workspace_members": ["id-inspect"],
+            "packages": [{
+                "id": "id-inspect",
+                "name": "forma-inspect",
+                "manifest_path": root.join("apps/forma-inspect/Cargo.toml"),
+                "dependencies": [
+                    { "name": "forma-kernel", "path": kernel_dir },
+                    { "name": "serde_json", "kind": null },
+                    { "name": "evil-dep", "kind": null },
+                    { "name": "outside-dep", "path": outside_dir }
+                ]
+            }]
+        });
+        let mut violations = Vec::new();
+        lint_standalone_manifest_json(&meta.to_string(), &root, &registered, &mut violations)
+            .unwrap();
+        let unreg: Vec<&str> = violations
+            .iter()
+            .filter(|v| v.rule == "unregistered-external-dep")
+            .map(|v| v.detail.as_str())
+            .collect();
+        assert_eq!(unreg.len(), 2, "{violations:#?}");
+        assert!(unreg.iter().any(|d| d.contains("`evil-dep`")));
+        assert!(unreg.iter().any(|d| d.contains("`outside-dep`")));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

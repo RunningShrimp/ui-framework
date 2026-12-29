@@ -604,16 +604,12 @@ impl MacSurface {
                         })?;
                 let width = u16::try_from(frame.width).unwrap_or(u16::MAX);
                 let height = u16::try_from(frame.height).unwrap_or(u16::MAX);
-                window.gpu_backend =
-                    ffi::attach_gpu_window(layer, width, height)
-                        .ok()
-                        .map(|mut backend| {
-                            for (&font_id, bytes) in &self.registered_fonts {
-                                let _ = backend
-                                    .register_font_bytes(font_id, std::sync::Arc::clone(bytes));
-                            }
-                            backend
-                        });
+                if let Ok(mut backend) = ffi::attach_gpu_window(layer, width, height) {
+                    for (&font_id, bytes) in &self.registered_fonts {
+                        backend.register_font_bytes(font_id, std::sync::Arc::clone(bytes))?;
+                    }
+                    window.gpu_backend = Some(backend);
+                }
             }
             let damage = window.pending_damage.take();
             if let Some(backend) = window.gpu_backend.as_mut() {

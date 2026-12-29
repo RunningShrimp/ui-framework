@@ -1060,6 +1060,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_backend_roundtrips_rect");
             return;
         }
         let mut backend = super::GpuBackend::new(64, 64).expect("device");
@@ -1112,6 +1113,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_luminance_matches_cpu_within_tolerance");
             return;
         }
         let frame = RecordedSceneFrame {
@@ -1159,6 +1161,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): m3_gpu_scrim_alpha_blend_matches_cpu");
             return;
         }
         // Scrim = 黑底上 32% 白遮罩(SCRAM_ALPHA,extension.rs);GPU 与 CPU
@@ -1212,6 +1215,9 @@ mod tests {
     #[test]
     fn m3_gpu_backend_requires_submitted_frame_for_readback() {
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): m3_gpu_backend_requires_submitted_frame_for_readback"
+            );
             return;
         }
         let mut backend = super::GpuBackend::new(16, 16).expect("device");
@@ -1235,6 +1241,7 @@ mod tests {
         use forma_kernel::{RecordedSceneFrame, Rect, SceneItem};
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): gpu_submit_frame_defers_readback_until_requested");
             return;
         }
         let mut backend = super::GpuBackend::new(32, 32).expect("device");
@@ -1281,6 +1288,9 @@ mod tests {
         };
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): paint_ir_gpu_renders_all_variants_and_reuses_buffers"
+            );
             return;
         }
         let img = ImageBuffer::new(
@@ -1472,6 +1482,7 @@ mod tests {
         assert_eq!(missing, 1);
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): gpu_backend_tracks_missing_font_id");
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
@@ -1531,6 +1542,9 @@ mod tests {
         assert_eq!(missing, 0);
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_backend_encodes_glyph_run_without_path_fallback"
+            );
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
@@ -1592,6 +1606,7 @@ mod tests {
         assert_eq!(crate::dual_kawase::dual_kawase_iterations(100.0), 5);
 
         if !super::gpu_available() {
+            eprintln!("SKIPPED (no GPU adapter): dual_kawase_blur_reduces_checkerboard_variance");
             return;
         }
         let mut items = Vec::new();
@@ -1708,6 +1723,9 @@ mod tests {
         assert_ne!(first_id, replaced_id);
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_cached_font_preserves_stable_blob_id_for_atlas_cache"
+            );
             return;
         }
         let mut gpu = super::GpuBackend::new(64, 64).expect("device");
@@ -1734,6 +1752,9 @@ mod tests {
             Err(FormaError::InvalidOperation { .. })
         ));
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): gpu_backend_rejects_zero_dimensions_without_panic"
+            );
             return;
         }
         let mut gpu = super::GpuBackend::new(32, 32).expect("device");
@@ -1747,6 +1768,9 @@ mod tests {
         use forma_kernel::Rect;
 
         if !super::gpu_available() {
+            eprintln!(
+                "SKIPPED (no GPU adapter): dual_kawase_translucent_composite_preserves_alpha_without_double_blend"
+            );
             return;
         }
         let gpu = super::GpuBackend::new(16, 16).expect("device");

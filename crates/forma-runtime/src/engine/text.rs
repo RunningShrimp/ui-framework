@@ -25,6 +25,12 @@ impl FrameEngine {
         self.scene.create_node()
     }
 
+    /// 在允许树结构变更的相位内创建节点(P3–P7 返回 `GuardViolation`)。
+    pub fn try_create_node(&mut self) -> Result<NodeId, FormaError> {
+        self.scheduler.check_tree_mutation()?;
+        Ok(self.scene.create_node())
+    }
+
     /// 插入子节点。
     pub fn insert_child(
         &mut self,
@@ -1012,5 +1018,57 @@ impl FrameEngine {
         let node = self.focused_text_target()?;
         let rect = self.editor.caret_rects.get(node).copied()?;
         Some((node, rect))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use forma_kernel::FramePhase;
+
+    use super::*;
+
+    #[test]
+    fn try_create_node_rejects_p3_through_p7_and_allows_other_phases() {
+        let mut engine = FrameEngine::new(Size {
+            width: 100.0,
+            height: 100.0,
+        });
+        let initial_node = engine.try_create_node().unwrap();
+        assert!(engine.tree().flags(initial_node).is_ok());
+
+        for guarded in [
+            FramePhase::LayoutTextCoPass,
+            FramePhase::ErgonomicGeometryGuard,
+            FramePhase::IncrementalPaintScene,
+            FramePhase::GpuSubmitHeadless,
+            FramePhase::SemanticSyncTelemetry,
+        ] {
+            let mut phase_engine = FrameEngine::new(Size {
+                width: 100.0,
+                height: 100.0,
+            });
+            phase_engine.begin_frame_guard().unwrap();
+            for phase in [
+                FramePhase::ReactiveFlush,
+                FramePhase::TreeAdaptiveResolve,
+                FramePhase::LayoutTextCoPass,
+                FramePhase::ErgonomicGeometryGuard,
+                FramePhase::IncrementalPaintScene,
+                FramePhase::GpuSubmitHeadless,
+                FramePhase::SemanticSyncTelemetry,
+            ] {
+                phase_engine.advance_phase_guard(phase).unwrap();
+                if phase == guarded {
+                    break;
+                }
+            }
+            assert_eq!(
+                phase_engine.try_create_node(),
+                Err(FormaError::GuardViolation(guarded))
+            );
+            phase_engine.end_frame_guard();
+            assert!(phase_engine.try_create_node().is_ok());
+        }
     }
 }

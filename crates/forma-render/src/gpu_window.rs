@@ -895,8 +895,23 @@ mod tests {
     #[test]
     fn m5_non_apple_target_is_denied_compile_safe() {
         // Apple targets compile `attach_apple`, which would pass `0xDEAD` straight to
-        // `create_surface_unsafe`; never execute this probe on Apple hosts or headless VMs.
+        // `create_surface_unsafe`; verify non-Apple source denial instead of returning empty.
         if cfg!(target_vendor = "apple") {
+            // SAFETY: Win32Hwnd is always rejected with `CapabilityDenied` on Apple targets.
+            let err = match unsafe {
+                GpuWindowBackend::attach(
+                    GpuSurfaceSource::Win32Hwnd {
+                        hwnd: 1,
+                        hinstance: 1,
+                    },
+                    8,
+                    8,
+                )
+            } {
+                Err(e) => e,
+                Ok(_) => panic!("non-Apple surface source must be denied on Apple target"),
+            };
+            assert!(matches!(err, FormaError::CapabilityDenied { .. }));
             return;
         }
         // SAFETY: unreachable on Apple targets; non-Apple targets return `CapabilityDenied` before dereferencing.
