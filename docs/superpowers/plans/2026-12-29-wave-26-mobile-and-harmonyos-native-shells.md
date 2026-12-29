@@ -1,6 +1,7 @@
 # Wave 26 实施计划：移动端与 HarmonyOS 原生壳层收敛（iOS / Android / HarmonyOS NEXT）
 
-> **基线**: `b230684`（自 `feat/wave25-desktop-web-embedded-capabilities` 切出分支 `feat/wave26-mobile-and-harmonyos-native-shells`）
+> **基线**: `b230684`（自 `feat/wave25-desktop-web-embedded-capabilities` 切出分支 `feat/wave26-mobile-and-harmonyos-native-shells`，当前 `HEAD` `8d2745b`）
+> **状态**: 26A（`fa6aa14`）/ 26B（`33f8f3e`）/ 26C-Fix（`8583506`，复审 **`APPROVE`**）/ 26C-OHOS（`8d2745b`）已完成并经真模拟器验证；**Final Dual Gate（`gate.sh` + Podman Linux）待本 docs 提交后立即执行**。模拟器/仿真器结果不替代真机硅片或商业 AGC 签收（`pending-physical-board` / `pending-commercial-agc`）。
 > **前置波次**: [Wave 25 计划](2026-12-29-wave-25-desktop-web-embedded-capabilities.md)
 > **关联规范**: [SPEC-V3-03](../../sdd/v3/SPEC-V3-03-HARMONYOS-NEXT-NATIVE-AND-MULTILANG-API.md) · [ADR-004](../../adr/ADR-004-mobile-and-harmonyos-all-scenario-architecture.md) · [ADR-017](../../adr/ADR-017-CODE-IS-A-LIABILITY.md) · [ADR-018](../../adr/ADR-018-RADICAL-REFACTOR-AND-BOUNDARY-CONSOLIDATION.md) · [ADR-025](../../adr/ADR-025-V1-API-STABILITY-CONTRACT.md)
 
@@ -36,7 +37,7 @@ flowchart LR
 
 ---
 
-## Wave 26A：清单准备、GPU 探测与证据审计（本提交）
+## Wave 26A：清单准备、GPU 探测与证据审计（`fa6aa14`）
 
 ### 1. 分支与清单改动
 - 自 `b230684` 创建并切至分支 `feat/wave26-mobile-and-harmonyos-native-shells`。
@@ -129,3 +130,49 @@ flowchart LR
 - 临时构建产物（未签名/调试 APK、HAP、`.xcframework`、截图草稿、日志转储）不得散落提交至仓库根目录或 `examples/`、`bindings/` 下；仅经审查的必要证据写入 `docs/acceptance/evidence/` 且须标注环境来源（模拟器/真机）。
 - 任何 `cargo` 离线检查在独立子工作区（`bindings/forma-ohos-napi`、`examples/forma-embedded-mcu`、`examples/forma-embedded-rpi`）生成的临时 `Cargo.lock` 必须在收尾前删除。
 - 模拟器结果不得替代物理真机 GPU/性能签收或商业 AGC 签名签收（保持诚实状态标记）。
+
+---
+
+## Wave 26B & Wave 26C：交付汇总与模拟器实测验收
+
+### 1. 提交链路与独立复审
+- **`fa6aa14`**（Wave 26A，`3 files, +146/-3`）：计划文档、清单准备、GPU 探测（`ios-sim` 与 `android` 均 exit `0`）、`evidence/` 审计。
+- **`33f8f3e`**（Wave 26B，`54 files, +7648/-592`）：5 路并行交付 iOS、Android、HarmonyOS、UniFFI 与证据对齐，以及 `scripts/gen-uniffi-bindings.sh` 与 `scripts/build-ios-xcframework.sh` 的 `uniffi.toml` 修复。
+- **`8583506`**（Wave 26C-Fix，`10 files, +233/-66`）：关闭审查 `966c431f` 的 `2 Critical + 7 Important` 及 `arch-lint` `[pub-raw-pointer]`；最终独立复审结论 **`APPROVE`**（`0 Critical / 0 Important`）。
+- **`8d2745b`**（Wave 26C-OHOS，`scripts/build-ohos-host.sh`，`1 file, +13/-0`）：向 `.hap` 打包 `libc++_shared.so`（`1,262,504 B`）并补齐 `requireNapi` / 超时 `hilog` 诊断。
+
+### 2. 分平台交付与实测结果（非真机/非商业 AGC 签收）
+- **iOS（`27.2` Simulator `iPhone 18 Pro` / Xcode `27.3` / Swift `6.4.4`）**：
+  - `crates/forma-platform/src/ios/`：Metal `SceneDirect`（`GpuWindowBackend::attach`，`gpu_backend` drop-first）、`UITextInput` IME、`IosSafeInsets`、`set_scale_factor`、256 FIFO 环境与语义动作队列、VoiceOver AccessKit 桥接、`push_touch_*` 有限值与 active-open 守卫。
+  - `examples/forma-ios-host`：Swift 6 `UIWindowScene` + `CAMetalLayer` + `CADisplayLink` + `UITextInput` + VoiceOver 包（`swift test` **`7/7`**，`iphonesimulator` Swift 6 `-typecheck` 0 warnings）。
+  - `scripts/check-ios-rquickjs.sh`：exit **`0`**（`forma-runtime-ts` `rquickjs/bindgen` on `aarch64-apple-ios-sim`）。
+  - `scripts/build-ios-xcframework.sh --sim-only`：exit **`0`**（`FormaUniffi.xcframework`：含 `libforma_uniffi.a` `42M`、`Headers/FormaUniFFIFFI.h`、`Headers/module.modulemap`、`swift/FormaUniFFI.swift`）。
+  - Live `iPhone 18 Pro`（`8583506`）：`forma-platform` **`135 passed, 0 failed, 0 ignored`**（`2.30s`），**`ios::*` `22/22`**。
+- **Android 15（`pixel7_api35` / NDK `27.2.12479018`）**：
+  - `crates/forma-platform/src/android/`：`SceneDirect` GPU（`gpu_backends` 按窗口同步尺寸，并在 `ANativeWindow_release` 前 drop）、JNI 就绪的触摸/按键/IME/Predictive Back/`AndroidSafeInsets`/Material You `DynamicAccentChanged`/256 FIFO 环境与 AccessKit 桥接。
+  - `examples/android-e2e`：从 `NativeActivity` 升级为纯 Java `FormaActivity` + `FormaSurfaceView`（`Choreographer`、`WindowInsets`、`OnBackInvokedCallback`、`BaseInputConnection`、`AccessibilityNodeProvider`、Material You `system_accent1_500`、`NativeWindowGuard` RAII、`MAX_JNI_UTF16_LEN`、严格 FIFO 事件排空、按 NDK 27.2 `jni.h` 核验的 vtable 下标）。
+  - `scripts/check-android.sh`：exit **`0`**（`forma-runtime-ts` `rquickjs/bindgen` on `aarch64-linux-android`）。
+  - `scripts/check-android-run.sh`（`8583506`）：exit **`0`**（`1m19s`），**10 步交互式移动 Workbench v2 PASS**；`libforma_android_e2e.so` `3,982,328 B`，`classes.dex` `14,892 B`，**`forma-e2e.apk` `4,006,416 B`**（`~3.82 MiB`，低于 `< 7 MB` = `7,340,032 B` 预算 `3,333,616 B`）；全部 4 个 `PT_LOAD` 段满足 `0x4000`（16 KiB）对齐；`e2e_env dark=false hc=false reduced=false accent=Some([96, 118, 172, 255])`；`e2e_safe_area top=51.8 right=0.0 bottom=24.0 left=0.0`。（注：本次自动化运行未注入 `e2e_back` 返回键事件。）
+  - Live `pixel7_api35`（`8583506`）：`forma-platform` **`124 passed, 0 failed, 0 ignored`**（`0.48s`），**`android::*` `23/23`**。
+- **HarmonyOS NEXT（API `26`，`Mate 90 Pro` Mobile & `MateBook Pro` PC `2in1`）**：
+  - `bindings/forma-ohos-napi`：`#![deny(unsafe_code)]`、`CpuBackend` `render_session_rgba`、`register_font_data`、IME、深色模式、带有限矩形守卫的 `accessibility_summary`（**`5/0`**）。
+  - `examples/forma-ohos-host` + `scripts/build-ohos-host.sh`：Stage 模型 ArkTS `XComponent` + `hvigor` 工程（`phone`/`tablet`/`2in1`，`"continuable": true`，`g_draw_mutex` -> `g_mutex` 锁序消除 `OHNativeWindow*` UAF，`onContinue` `REJECT (1)`，`napi_unwrap` 异常清除，打包 `libc++_shared.so` `1,262,504 B`，签名 `.hap` `~1.70 MB`）。**诚实边界**：`forma_xcomponent_napi.cpp` 当前通过 `OH_NativeWindow` 渲染首帧，完整 JS→Rust 渲染待在 `docs/design/DEPENDENCY-REGISTRY.md` 登记 `napi-ohos`/`napi-derive-ohos`。
+  - `forma-runtime-ts` OHOS `rquickjs/bindgen` 探测：exit **`0`**（`19.60s`）。
+  - Live `MateBook Pro` `scripts/test-ohos-hap.sh`（`8583506`）：exit **`0`**（`80s`），**`DLSYM_SUMMARY ok=5/5`**，**`FORMA_TEST_RESULT passed=26 failed=0 exec_rc=127 sym_ok=5/5`**，`JS_RUNPROBE rc=0`。
+  - Live `Mate 90 Pro` `scripts/build-ohos-host.sh --sign-and-test`（`8d2745b`）：exit **`0`** — `FORMA_OHOS_HOST_READY rust_so=1`、`FORMA_OHOS_SURFACE_CREATED w=1280 h=2598`、`FORMA_OHOS_FRAME_PRESENTED w=1280 h=2598 stride=5120 dark=0`、`FORMA_OHOS_XCOMPONENT_ONLOAD`。
+  - Live `MateBook Pro` `scripts/build-ohos-host.sh --sign-and-test`（`8d2745b`）：exit **`0`** — `FORMA_OHOS_HOST_READY rust_so=1`、`FORMA_OHOS_SURFACE_CREATED w=2091 h=1324`、`FORMA_OHOS_FRAME_PRESENTED w=2091 h=1324 stride=8364 dark=0`、`FORMA_OHOS_XCOMPONENT_ONLOAD`。
+- **UniFFI 与证据口径对齐**：
+  - 修复 `scripts/gen-uniffi-bindings.sh` 与 `scripts/build-ios-xcframework.sh`，在 `bindings/forma-uniffi` 内运行 `uniffi-bindgen`（正确读取 `uniffi.toml`，零宿主符号链接）。全新 v0.33.0 绑定校验通过：`forma-uniffi` **`29/0`**，Swift `FormaUniFFI` typecheck OK，Python import OK，根 `Cargo.lock` `uniffi == 0`。
+  - 全部 8 份 `docs/acceptance/evidence/*/manifest.json` 已更新为 `"status": "historical-stage6c-snapshot"` 与 `"superseded_by": "docs/research/FORMAUI-8-PLATFORM-AUDIT-2026-12-29.md"`（8/8 合法 JSON）；`spec04_workbench.rs`（**`20/0`**）继续保留完整产物体积/SHA/性能校验。
+
+### 3. Final Dual Gate 与诚实遗留边界
+- **Final Dual Gate（`gate.sh` + Podman Linux）**：**pending**（紧随本 docs 对账提交后立即执行）。
+- **Post-Wave 26 仍开放边界**：
+  - 物理移动/桌面/RPi 真机硅片签收（`pending-physical-board`）；
+  - 商业 AGC 正式签名（`pending-commercial-agc`）；
+  - 在 `DEPENDENCY-REGISTRY.md` 登记 `napi-ohos`/`napi-derive-ohos` 以接入完整 JS→Rust HarmonyOS 渲染（当前 `forma_xcomponent_napi.cpp` 经 `OH_NativeWindow` 渲染首帧）；
+  - Win32 UIA 实时树；
+  - Wayland GPU `SceneDirect` 与 `WorkbenchApp` `RecordedSceneFrame`/`set_scale_factor`；
+  - `scripts/check-android-run.sh` 自动化返回键（`e2e_back`）注入与 `preview.case_id` 打印修复；
+  - 可选：`examples/forma-shell-web-demo` 内嵌字体资源；
+  - 可选：`libforma_ohos_host.so` 改用 `-static-libstdc++`。
