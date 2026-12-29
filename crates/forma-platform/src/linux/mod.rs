@@ -13,6 +13,9 @@
 pub mod fbdev;
 pub mod hotplug;
 pub mod keymap;
+pub mod wayland;
+
+pub use wayland::{WaylandProtocolState, WaylandShmBuffer, WaylandWindowSurface};
 
 #[cfg(all(
     target_os = "linux",

@@ -54,12 +54,14 @@ pub use events::{
 pub use extension::{
     AccessKitTreeUpdate, AdaptiveEnvironment, Affine2D, BackendKind, COARSE_MIN_HIT_DP,
     COLOR_ROLE_COUNT, ColorRole, ColorScheme, CommandItem, CommandTree, ContrastMode,
-    EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST, FilePickerRequest,
-    FrameStats, GlyphRunData, ImageBuffer, ImageFit, LuminanceStats, MAX_MENU_DEPTH,
-    MAX_PENDING_ACCESSKIT_UPDATES, NativeBackdrop, OsShellBridge, Paint, PickerFuture, PixelBuffer,
-    PointerPrecision, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend, RenderCapabilities,
-    ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA, SceneItem, Size,
-    Stroke, SurfaceRole, WindowChromeSpec, contrast_ratio,
+    EnvSignalSink, EnvironmentSignal, FINE_MIN_HIT_DP, FOCUS_RING_MIN_CONTRAST, FileDialogRequest,
+    FilePickerRequest, FrameStats, GlyphRunData, ImageBuffer, ImageFit, KeyModifiers,
+    LuminanceStats, MAX_CLIPBOARD_BYTES, MAX_MENU_DEPTH, MAX_PENDING_ACCESSKIT_UPDATES,
+    MAX_TOUCH_POINTS, NativeBackdrop, OsShellBridge, Paint, PickerFuture, PixelBuffer,
+    PointerButton, PointerPrecision, PositionedGlyph, RecordedSceneFrame, Rect, RenderBackend,
+    RenderCapabilities, ResolvedMaterial, ResolvedTokenSet, RiskTier, RoundedClip, SCRIM_ALPHA,
+    SceneItem, Size, Stroke, SurfaceRole, TouchBatch, TouchPoint, WindowChromeSpec, contrast_ratio,
+    validate_clipboard_text,
 };
 
 /// P1 冲刺最大重入深度(core-engine §4.1;超出即熔断 `ReactiveCycleDetected`)。

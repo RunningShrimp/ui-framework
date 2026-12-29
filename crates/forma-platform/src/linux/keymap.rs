@@ -4,8 +4,86 @@
 //!
 //! 常量取 X11 keysym 标准值(`GDK_KEY_*` 与之同值,`gdkkeysyms.h`)。
 
+use forma_kernel::{KeyModifiers, PointerButton};
+use forma_runtime::AxAction;
 use forma_runtime::WindowId;
 use forma_runtime::native::{NativeEvent, NativeKey};
+
+/// `GDK_SHIFT_MASK`。
+pub const GDK_SHIFT_MASK: u32 = 1 << 0;
+/// `GDK_CONTROL_MASK`。
+pub const GDK_CONTROL_MASK: u32 = 1 << 2;
+/// `GDK_MOD1_MASK`（Alt）。
+pub const GDK_MOD1_MASK: u32 = 1 << 3;
+/// `GDK_SUPER_MASK`（Meta / Super）。
+pub const GDK_SUPER_MASK: u32 = 1 << 26;
+/// `GDK_META_MASK`（Meta）。
+pub const GDK_META_MASK: u32 = 1 << 28;
+
+/// 将 GDK 修饰位掩码映射为跨端 [`KeyModifiers`]。
+#[must_use]
+pub const fn decode_gdk_modifiers(state: u32) -> KeyModifiers {
+    let mut bits = KeyModifiers::NONE;
+    if (state & GDK_SHIFT_MASK) != 0 {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if (state & GDK_CONTROL_MASK) != 0 {
+        bits |= KeyModifiers::CTRL;
+    }
+    if (state & GDK_MOD1_MASK) != 0 {
+        bits |= KeyModifiers::ALT;
+    }
+    if (state & (GDK_SUPER_MASK | GDK_META_MASK)) != 0 {
+        bits |= KeyModifiers::META;
+    }
+    KeyModifiers::from_bits(bits)
+}
+
+/// 将 GDK 鼠标按钮编号映射为跨端 [`PointerButton`]。
+#[must_use]
+pub const fn map_linux_pointer_button(button: u32) -> PointerButton {
+    match button {
+        1 => PointerButton::Primary,
+        2 => PointerButton::Middle,
+        3 => PointerButton::Secondary,
+        8 => PointerButton::Back,
+        9 => PointerButton::Forward,
+        _ => PointerButton::Primary,
+    }
+}
+
+/// 将 AT-SPI2 `org.a11y.atspi.Action::DoAction` 索引映射为 [`AxAction`]。
+#[must_use]
+pub const fn map_atspi_action(action_index: i32) -> Option<AxAction> {
+    match action_index {
+        0 => Some(AxAction::Press),
+        1 => Some(AxAction::Focus),
+        _ => None,
+    }
+}
+
+/// 将 GDK `keyval` 与修饰位掩码映射为 `(key_name, KeyModifiers)`（覆盖 `Ctrl+K` / `Meta+Shift+P` / `Alt+ArrowLeft`）。
+#[must_use]
+pub fn translate_linux_shortcut(keyval: u32, state: u32) -> Option<(String, KeyModifiers)> {
+    let modifiers = decode_gdk_modifiers(state);
+    let name = match keyval {
+        GDK_KEY_TAB => "Tab".to_owned(),
+        GDK_KEY_RETURN => "Enter".to_owned(),
+        GDK_KEY_SPACE => "Space".to_owned(),
+        GDK_KEY_ESCAPE => "Escape".to_owned(),
+        GDK_KEY_LEFT => "ArrowLeft".to_owned(),
+        GDK_KEY_UP => "ArrowUp".to_owned(),
+        GDK_KEY_RIGHT => "ArrowRight".to_owned(),
+        GDK_KEY_DOWN => "ArrowDown".to_owned(),
+        GDK_KEY_BACKSPACE => "Backspace".to_owned(),
+        GDK_KEY_DELETE => "Delete".to_owned(),
+        GDK_KEY_HOME => "Home".to_owned(),
+        GDK_KEY_END => "End".to_owned(),
+        0x21..=0x7E => (keyval as u8 as char).to_ascii_lowercase().to_string(),
+        _ => return None,
+    };
+    Some((name, modifiers))
+}
 
 /// GTK4 事件控制器采集的原始跨线程无依赖事件(纯数据,全平台可测)。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,5 +315,32 @@ mod tests {
                 y: 52.0,
             })
         );
+    }
+
+    #[test]
+    fn keymap_roundtrips_ctrl_meta_alt_and_right_click() {
+        assert_eq!(
+            translate_linux_shortcut(u32::from(b'k'), GDK_CONTROL_MASK),
+            Some(("k".to_owned(), KeyModifiers::from_bits(KeyModifiers::CTRL)))
+        );
+        assert_eq!(
+            translate_linux_shortcut(u32::from(b'P'), GDK_SUPER_MASK | GDK_SHIFT_MASK),
+            Some((
+                "p".to_owned(),
+                KeyModifiers::from_bits(KeyModifiers::META | KeyModifiers::SHIFT)
+            ))
+        );
+        assert_eq!(
+            translate_linux_shortcut(GDK_KEY_LEFT, GDK_MOD1_MASK),
+            Some((
+                "ArrowLeft".to_owned(),
+                KeyModifiers::from_bits(KeyModifiers::ALT)
+            ))
+        );
+        assert_eq!(map_linux_pointer_button(3), PointerButton::Secondary);
+        assert_eq!(map_linux_pointer_button(1), PointerButton::Primary);
+        assert_eq!(map_atspi_action(0), Some(AxAction::Press));
+        assert_eq!(map_atspi_action(1), Some(AxAction::Focus));
+        assert_eq!(map_atspi_action(99), None);
     }
 }

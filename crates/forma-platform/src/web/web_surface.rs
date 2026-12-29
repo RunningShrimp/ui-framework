@@ -10,7 +10,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use forma_kernel::{AccessibilityTree, EventType, FormaError, Key, NodeId};
+use forma_kernel::{
+    AccessibilityTree, EventType, FormaError, Key, KeyModifiers, NodeId, PointerButton, TouchBatch,
+    TouchPoint,
+};
 use forma_runtime::{
     EngineInput, PlatformCapabilities, ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
@@ -19,10 +22,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     CompositionEvent, EventTarget, HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent,
-    PointerEvent, WheelEvent,
+    MediaQueryListEvent, PointerEvent, TouchEvent, WheelEvent,
 };
 
 use crate::web::aria_mirror::{build_aria_mirror, sync_aria_dom};
+use crate::web::{
+    MEDIA_QUERY_DARK, MEDIA_QUERY_FORCED_COLORS, MEDIA_QUERY_HIGH_CONTRAST,
+    MEDIA_QUERY_REDUCED_MOTION, MediaQuerySnapshot, MediaQueryWatcher, WebEnvironmentEvent,
+};
 
 /// 本平台表面固定单窗口句柄。
 const WINDOW_ID: WindowId = WindowId(1);
@@ -37,6 +44,12 @@ struct Queues {
     events: Vec<ShellEvent>,
     /// 引擎输入(指针/键/滚轮)。
     inputs: Vec<EngineInput>,
+    /// 逐事件保留的指针按键快照（防止同帧多次事件互相覆盖）。
+    pointer_buttons: Vec<(EventType, PointerButton, f64, f64)>,
+    /// 逐事件保留的键盘修饰键快照。
+    key_modifiers: Vec<(EventType, Option<Key>, KeyModifiers)>,
+    /// 多指触控批次队列（上限 10 点）。
+    touches: Vec<TouchBatch>,
 }
 
 /// Web 表面状态。
@@ -59,6 +72,12 @@ pub struct WebSurface {
     open: Rc<Cell<bool>>,
     /// 事件/输入队列(闭包与宿主共享)。
     queues: Rc<RefCell<Queues>>,
+    /// 事件驱动 `matchMedia` 监听状态机。
+    media_watcher: Rc<RefCell<MediaQueryWatcher>>,
+    /// 最近一次键盘修饰键位掩码。
+    last_modifiers: Rc<Cell<KeyModifiers>>,
+    /// 最近一次指针按键。
+    last_pointer_button: Rc<Cell<Option<PointerButton>>>,
     /// 已注册监听器列表(`Drop` 时精确移除,零泄漏)。
     listeners: Vec<ListenerEntry>,
 }
@@ -125,234 +144,336 @@ impl WebSurface {
         let open = Rc::new(Cell::new(true));
         let composing = Rc::new(Cell::new(false));
         let queues = Rc::new(RefCell::new(Queues::default()));
+        let media_watcher = Rc::new(RefCell::new(MediaQueryWatcher::new()));
+        let last_modifiers = Rc::new(Cell::new(KeyModifiers::default()));
+        let last_pointer_button = Rc::new(Cell::new(None));
 
         let mut listeners: Vec<ListenerEntry> = Vec::new();
-        let canvas_target: &EventTarget = canvas.as_ref();
-        let ime_target: &EventTarget = ime_input.as_ref();
+        let attach_res: Result<(), FormaError> = (|| {
+            let canvas_target: &EventTarget = canvas.as_ref();
+            let ime_target: &EventTarget = ime_input.as_ref();
 
-        register(&mut listeners, canvas_target, "pointerdown", {
-            let queues = Rc::clone(&queues);
-            let ime_input = ime_input.clone();
-            move |event: web_sys::Event| {
-                // 点击画布时聚焦隐藏 <input>,确保浏览器弹出中文 IME 候选窗。
-                let _ = ime_input.focus();
-                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
-                    push_input(
-                        &queues,
-                        EventType::PointerDown,
-                        f64::from(pointer.offset_x()),
-                        f64::from(pointer.offset_y()),
-                        0.0,
-                    );
-                }
-            }
-        })?;
-        register(&mut listeners, canvas_target, "pointerup", {
-            let queues = Rc::clone(&queues);
-            move |event: web_sys::Event| {
-                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
-                    push_input(
-                        &queues,
-                        EventType::PointerUp,
-                        f64::from(pointer.offset_x()),
-                        f64::from(pointer.offset_y()),
-                        0.0,
-                    );
-                }
-            }
-        })?;
-        register(&mut listeners, canvas_target, "pointermove", {
-            let queues = Rc::clone(&queues);
-            move |event: web_sys::Event| {
-                if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
-                    push_input(
-                        &queues,
-                        EventType::PointerMove,
-                        f64::from(pointer.offset_x()),
-                        f64::from(pointer.offset_y()),
-                        0.0,
-                    );
-                }
-            }
-        })?;
-        register(&mut listeners, canvas_target, "wheel", {
-            let queues = Rc::clone(&queues);
-            move |event: web_sys::Event| {
-                if let Some(wheel) = event.dyn_ref::<WheelEvent>() {
-                    push_input(
-                        &queues,
-                        EventType::Wheel,
-                        f64::from(wheel.offset_x()),
-                        f64::from(wheel.offset_y()),
-                        wheel.delta_y() as f32,
-                    );
-                }
-            }
-        })?;
-
-        // 键盘事件同时在画布与隐藏 IME <input> 上监听;IME <input> 由 input/composition
-        // 事件提交文本,避免与 keydown 重复投递 TextInput。
-        for (target, is_ime_input) in [(canvas_target, false), (ime_target, true)] {
-            register(&mut listeners, target, "keydown", {
+            register(&mut listeners, canvas_target, "pointerdown", {
                 let queues = Rc::clone(&queues);
-                let composing = Rc::clone(&composing);
+                let ime_input = ime_input.clone();
+                let last_pointer_button = Rc::clone(&last_pointer_button);
                 move |event: web_sys::Event| {
-                    if composing.get() {
-                        return;
-                    }
-                    if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
-                        let key = keyboard.key();
-                        let mapped = map_key(&key);
-                        if matches!(mapped, Some(Key::Tab)) {
-                            keyboard.prevent_default();
-                        }
-                        push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
-                        let modifiers =
-                            keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
-                        if !is_ime_input && key.chars().count() == 1 && key != " " && !modifiers {
-                            queues.borrow_mut().events.push(ShellEvent::TextInput {
-                                id: WINDOW_ID,
-                                text: key,
-                            });
-                        }
+                    // 点击画布时聚焦隐藏 <input>,确保浏览器弹出中文 IME 候选窗。
+                    let _ = ime_input.focus();
+                    if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                        let button = crate::web::mapping::pointer_button(pointer.button());
+                        let x = f64::from(pointer.offset_x());
+                        let y = f64::from(pointer.offset_y());
+                        last_pointer_button.set(Some(button));
+                        queues.borrow_mut().pointer_buttons.push((
+                            EventType::PointerDown,
+                            button,
+                            x,
+                            y,
+                        ));
+                        push_input(&queues, EventType::PointerDown, x, y, 0.0);
                     }
                 }
             })?;
-            register(&mut listeners, target, "keyup", {
+            register(&mut listeners, canvas_target, "pointerup", {
+                let queues = Rc::clone(&queues);
+                let last_pointer_button = Rc::clone(&last_pointer_button);
+                move |event: web_sys::Event| {
+                    if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                        let button = crate::web::mapping::pointer_button(pointer.button());
+                        let x = f64::from(pointer.offset_x());
+                        let y = f64::from(pointer.offset_y());
+                        last_pointer_button.set(Some(button));
+                        queues.borrow_mut().pointer_buttons.push((
+                            EventType::PointerUp,
+                            button,
+                            x,
+                            y,
+                        ));
+                        push_input(&queues, EventType::PointerUp, x, y, 0.0);
+                    }
+                }
+            })?;
+            register(&mut listeners, canvas_target, "pointermove", {
                 let queues = Rc::clone(&queues);
                 move |event: web_sys::Event| {
-                    if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
-                        push_key(
+                    if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                        push_input(
                             &queues,
-                            EventType::KeyUp,
-                            map_key(&keyboard.key()),
-                            keyboard.shift_key(),
+                            EventType::PointerMove,
+                            f64::from(pointer.offset_x()),
+                            f64::from(pointer.offset_y()),
+                            0.0,
                         );
                     }
                 }
             })?;
-        }
-
-        // 隐藏 <input> 上的 IME 组合监听(真实浏览器唯一可靠入口)。
-        register(&mut listeners, ime_target, "compositionstart", {
-            let queues = Rc::clone(&queues);
-            let composing = Rc::clone(&composing);
-            move |_event: web_sys::Event| {
-                composing.set(true);
-                queues
-                    .borrow_mut()
-                    .events
-                    .push(ShellEvent::CompositionBegan { id: WINDOW_ID });
+            for touch_event_name in ["touchstart", "touchmove", "touchend"] {
+                register(&mut listeners, canvas_target, touch_event_name, {
+                    let queues = Rc::clone(&queues);
+                    move |event: web_sys::Event| {
+                        if let Some(touch_ev) = event.dyn_ref::<TouchEvent>() {
+                            let list = touch_ev.touches();
+                            let count = list.length().min(forma_kernel::MAX_TOUCH_POINTS as u32);
+                            let mut pts = Vec::with_capacity(count as usize);
+                            for idx in 0..count {
+                                if let Some(t) = list.item(idx) {
+                                    pts.push(TouchPoint {
+                                        id: t.identifier() as u32,
+                                        x: t.client_x() as f32,
+                                        y: t.client_y() as f32,
+                                        pressure: t.force(),
+                                    });
+                                }
+                            }
+                            queues
+                                .borrow_mut()
+                                .touches
+                                .push(crate::web::mapping::touch_batch(&pts));
+                        }
+                    }
+                })?;
             }
-        })?;
-        register(&mut listeners, ime_target, "compositionupdate", {
-            let queues = Rc::clone(&queues);
-            move |event: web_sys::Event| {
-                if let Some(composition) = event.dyn_ref::<CompositionEvent>() {
+            register(&mut listeners, canvas_target, "wheel", {
+                let queues = Rc::clone(&queues);
+                move |event: web_sys::Event| {
+                    if let Some(wheel) = event.dyn_ref::<WheelEvent>() {
+                        push_input(
+                            &queues,
+                            EventType::Wheel,
+                            f64::from(wheel.offset_x()),
+                            f64::from(wheel.offset_y()),
+                            wheel.delta_y() as f32,
+                        );
+                    }
+                }
+            })?;
+
+            // 键盘事件同时在画布与隐藏 IME <input> 上监听;IME <input> 由 input/composition
+            // 事件提交文本,避免与 keydown 重复投递 TextInput。
+            for (target, is_ime_input) in [(canvas_target, false), (ime_target, true)] {
+                register(&mut listeners, target, "keydown", {
+                    let queues = Rc::clone(&queues);
+                    let composing = Rc::clone(&composing);
+                    let last_modifiers = Rc::clone(&last_modifiers);
+                    move |event: web_sys::Event| {
+                        if composing.get() {
+                            return;
+                        }
+                        if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                            let mods = crate::web::mapping::key_modifiers(
+                                keyboard.shift_key(),
+                                keyboard.ctrl_key(),
+                                keyboard.alt_key(),
+                                keyboard.meta_key(),
+                            );
+                            last_modifiers.set(mods);
+                            let key = keyboard.key();
+                            let mapped = map_key(&key);
+                            if matches!(mapped, Some(Key::Tab)) {
+                                keyboard.prevent_default();
+                            }
+                            queues.borrow_mut().key_modifiers.push((
+                                EventType::KeyDown,
+                                mapped,
+                                mods,
+                            ));
+                            push_key(&queues, EventType::KeyDown, mapped, keyboard.shift_key());
+                            let modifiers =
+                                keyboard.ctrl_key() || keyboard.alt_key() || keyboard.meta_key();
+                            if !is_ime_input && key.chars().count() == 1 && key != " " && !modifiers
+                            {
+                                queues.borrow_mut().events.push(ShellEvent::TextInput {
+                                    id: WINDOW_ID,
+                                    text: key,
+                                });
+                            }
+                        }
+                    }
+                })?;
+                register(&mut listeners, target, "keyup", {
+                    let queues = Rc::clone(&queues);
+                    let last_modifiers = Rc::clone(&last_modifiers);
+                    move |event: web_sys::Event| {
+                        if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                            let mods = crate::web::mapping::key_modifiers(
+                                keyboard.shift_key(),
+                                keyboard.ctrl_key(),
+                                keyboard.alt_key(),
+                                keyboard.meta_key(),
+                            );
+                            let mapped = map_key(&keyboard.key());
+                            last_modifiers.set(mods);
+                            queues.borrow_mut().key_modifiers.push((
+                                EventType::KeyUp,
+                                mapped,
+                                mods,
+                            ));
+                            push_key(&queues, EventType::KeyUp, mapped, keyboard.shift_key());
+                        }
+                    }
+                })?;
+            }
+
+            // 隐藏 <input> 上的 IME 组合监听(真实浏览器唯一可靠入口)。
+            register(&mut listeners, ime_target, "compositionstart", {
+                let queues = Rc::clone(&queues);
+                let composing = Rc::clone(&composing);
+                move |_event: web_sys::Event| {
+                    composing.set(true);
                     queues
                         .borrow_mut()
                         .events
-                        .push(ShellEvent::CompositionUpdated {
+                        .push(ShellEvent::CompositionBegan { id: WINDOW_ID });
+                }
+            })?;
+            register(&mut listeners, ime_target, "compositionupdate", {
+                let queues = Rc::clone(&queues);
+                move |event: web_sys::Event| {
+                    if let Some(composition) = event.dyn_ref::<CompositionEvent>() {
+                        queues
+                            .borrow_mut()
+                            .events
+                            .push(ShellEvent::CompositionUpdated {
+                                id: WINDOW_ID,
+                                text: composition.data().unwrap_or_default(),
+                            });
+                    }
+                }
+            })?;
+            register(&mut listeners, ime_target, "compositionend", {
+                let queues = Rc::clone(&queues);
+                let composing = Rc::clone(&composing);
+                let ime_input = ime_input.clone();
+                move |event: web_sys::Event| {
+                    composing.set(false);
+                    let text = event
+                        .dyn_ref::<CompositionEvent>()
+                        .and_then(|composition| composition.data())
+                        .unwrap_or_default();
+                    ime_input.set_value("");
+                    queues
+                        .borrow_mut()
+                        .events
+                        .push(ShellEvent::CompositionEnded {
                             id: WINDOW_ID,
-                            text: composition.data().unwrap_or_default(),
+                            text,
                         });
                 }
-            }
-        })?;
-        register(&mut listeners, ime_target, "compositionend", {
-            let queues = Rc::clone(&queues);
-            let composing = Rc::clone(&composing);
-            let ime_input = ime_input.clone();
-            move |event: web_sys::Event| {
-                composing.set(false);
-                let text = event
-                    .dyn_ref::<CompositionEvent>()
-                    .and_then(|composition| composition.data())
-                    .unwrap_or_default();
-                ime_input.set_value("");
-                queues
-                    .borrow_mut()
-                    .events
-                    .push(ShellEvent::CompositionEnded {
-                        id: WINDOW_ID,
-                        text,
-                    });
-            }
-        })?;
-        register(&mut listeners, ime_target, "input", {
-            let queues = Rc::clone(&queues);
-            let composing = Rc::clone(&composing);
-            let ime_input = ime_input.clone();
-            move |event: web_sys::Event| {
-                if composing.get() {
-                    return;
+            })?;
+            register(&mut listeners, ime_target, "input", {
+                let queues = Rc::clone(&queues);
+                let composing = Rc::clone(&composing);
+                let ime_input = ime_input.clone();
+                move |event: web_sys::Event| {
+                    if composing.get() {
+                        return;
+                    }
+                    if let Some(input_ev) = event.dyn_ref::<InputEvent>()
+                        && let Some(data) = input_ev.data()
+                        && !data.is_empty()
+                    {
+                        queues.borrow_mut().events.push(ShellEvent::TextInput {
+                            id: WINDOW_ID,
+                            text: data,
+                        });
+                        ime_input.set_value("");
+                    }
                 }
-                if let Some(input_ev) = event.dyn_ref::<InputEvent>()
-                    && let Some(data) = input_ev.data()
-                    && !data.is_empty()
-                {
-                    queues.borrow_mut().events.push(ShellEvent::TextInput {
-                        id: WINDOW_ID,
-                        text: data,
-                    });
-                    ime_input.set_value("");
-                }
-            }
-        })?;
+            })?;
 
-        let window_target: &EventTarget = window.as_ref();
-        register(&mut listeners, window_target, "resize", {
-            let queues = Rc::clone(&queues);
-            let canvas = canvas.clone();
-            let width = Rc::clone(&width);
-            let height = Rc::clone(&height);
-            let scale = Rc::clone(&scale);
-            move |_event: web_sys::Event| {
-                let w = canvas.client_width().max(1) as u32;
-                let h = canvas.client_height().max(1) as u32;
-                let s = sanitize_scale(window_scale());
-                width.set(w);
-                height.set(h);
-                scale.set(s);
-                queues.borrow_mut().events.push(ShellEvent::Resized {
-                    id: WINDOW_ID,
-                    width: w,
-                    height: h,
-                    scale_factor: s as f32,
-                });
+            let window_target: &EventTarget = window.as_ref();
+            register(&mut listeners, window_target, "resize", {
+                let queues = Rc::clone(&queues);
+                let canvas = canvas.clone();
+                let width = Rc::clone(&width);
+                let height = Rc::clone(&height);
+                let scale = Rc::clone(&scale);
+                move |_event: web_sys::Event| {
+                    let w = canvas.client_width().max(1) as u32;
+                    let h = canvas.client_height().max(1) as u32;
+                    let s = sanitize_scale(window_scale());
+                    width.set(w);
+                    height.set(h);
+                    scale.set(s);
+                    queues.borrow_mut().events.push(ShellEvent::Resized {
+                        id: WINDOW_ID,
+                        width: w,
+                        height: h,
+                        scale_factor: s as f32,
+                    });
+                }
+            })?;
+            register(&mut listeners, window_target, "focus", {
+                let queues = Rc::clone(&queues);
+                let focused = Rc::clone(&focused);
+                move |_event: web_sys::Event| {
+                    focused.set(true);
+                    queues.borrow_mut().events.push(ShellEvent::FocusChanged {
+                        id: WINDOW_ID,
+                        focused: true,
+                    });
+                }
+            })?;
+            register(&mut listeners, window_target, "blur", {
+                let queues = Rc::clone(&queues);
+                let focused = Rc::clone(&focused);
+                move |_event: web_sys::Event| {
+                    focused.set(false);
+                    queues.borrow_mut().events.push(ShellEvent::FocusChanged {
+                        id: WINDOW_ID,
+                        focused: false,
+                    });
+                }
+            })?;
+            register(&mut listeners, window_target, "beforeunload", {
+                let queues = Rc::clone(&queues);
+                move |_event: web_sys::Event| {
+                    queues
+                        .borrow_mut()
+                        .events
+                        .push(ShellEvent::CloseRequested { id: WINDOW_ID });
+                }
+            })?;
+
+            // 实时事件驱动 matchMedia 监听（无轮询空转，Drop 精确解绑）。
+            let mut initial = MediaQuerySnapshot::default();
+            for query in [
+                MEDIA_QUERY_DARK,
+                MEDIA_QUERY_REDUCED_MOTION,
+                MEDIA_QUERY_HIGH_CONTRAST,
+                MEDIA_QUERY_FORCED_COLORS,
+            ] {
+                if let Ok(Some(mql)) = window.match_media(query) {
+                    let matched = mql.matches();
+                    match query {
+                        MEDIA_QUERY_DARK => initial.dark_scheme = matched,
+                        MEDIA_QUERY_REDUCED_MOTION => initial.reduced_motion = matched,
+                        MEDIA_QUERY_HIGH_CONTRAST => initial.high_contrast = matched,
+                        MEDIA_QUERY_FORCED_COLORS => initial.forced_colors = matched,
+                        _ => {}
+                    }
+                    let mql_target: &EventTarget = mql.as_ref();
+                    let watcher = Rc::clone(&media_watcher);
+                    register(&mut listeners, mql_target, "change", move |event| {
+                        if let Some(ev) = event.dyn_ref::<MediaQueryListEvent>() {
+                            watcher.borrow_mut().on_change(query, ev.matches());
+                        }
+                    })?;
+                }
             }
-        })?;
-        register(&mut listeners, window_target, "focus", {
-            let queues = Rc::clone(&queues);
-            let focused = Rc::clone(&focused);
-            move |_event: web_sys::Event| {
-                focused.set(true);
-                queues.borrow_mut().events.push(ShellEvent::FocusChanged {
-                    id: WINDOW_ID,
-                    focused: true,
-                });
+            media_watcher.borrow_mut().init_snapshot(initial);
+            Ok(())
+        })();
+        if let Err(err) = attach_res {
+            for (target, name, closure) in listeners.drain(..) {
+                let _ = target
+                    .remove_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
             }
-        })?;
-        register(&mut listeners, window_target, "blur", {
-            let queues = Rc::clone(&queues);
-            let focused = Rc::clone(&focused);
-            move |_event: web_sys::Event| {
-                focused.set(false);
-                queues.borrow_mut().events.push(ShellEvent::FocusChanged {
-                    id: WINDOW_ID,
-                    focused: false,
-                });
-            }
-        })?;
-        register(&mut listeners, window_target, "beforeunload", {
-            let queues = Rc::clone(&queues);
-            move |_event: web_sys::Event| {
-                queues
-                    .borrow_mut()
-                    .events
-                    .push(ShellEvent::CloseRequested { id: WINDOW_ID });
-            }
-        })?;
+            ime_input.remove();
+            aria_container.remove();
+            return Err(err);
+        }
 
         Ok(Self {
             canvas,
@@ -364,8 +485,43 @@ impl WebSurface {
             focused,
             open,
             queues,
+            media_watcher,
+            last_modifiers,
+            last_pointer_button,
             listeners,
         })
+    }
+
+    /// 排空由浏览器 `matchMedia` 实时 `change` 事件推送的环境偏好变更。
+    pub fn take_environment_events(&mut self) -> Vec<WebEnvironmentEvent> {
+        self.media_watcher.borrow_mut().take_events()
+    }
+
+    /// 最近一次键盘事件修饰键位掩码。
+    #[must_use]
+    pub fn last_modifiers(&self) -> KeyModifiers {
+        self.last_modifiers.get()
+    }
+
+    /// 最近一次指针事件按键。
+    #[must_use]
+    pub fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button.get()
+    }
+
+    /// 排空逐事件保留的指针按键快照。
+    pub fn take_pointer_button_events(&mut self) -> Vec<(EventType, PointerButton, f64, f64)> {
+        std::mem::take(&mut self.queues.borrow_mut().pointer_buttons)
+    }
+
+    /// 排空逐事件保留的键盘修饰键快照。
+    pub fn take_key_modifier_events(&mut self) -> Vec<(EventType, Option<Key>, KeyModifiers)> {
+        std::mem::take(&mut self.queues.borrow_mut().key_modifiers)
+    }
+
+    /// 排空逐事件保留的有界多指触控批次队列。
+    pub fn take_touch_batches(&mut self) -> Vec<TouchBatch> {
+        std::mem::take(&mut self.queues.borrow_mut().touches)
     }
 
     /// 同步内核 [`AccessibilityTree`] 到隐藏 DOM/ARIA 镜像容器。

@@ -9,7 +9,7 @@
 | `wgpu` / `vello` | forma-render | core-engine §6.2 降级阶梯 Level 0/1 执行体 + ADR-011:GPU 2D 后端(vello 与 vello_cpu 同场景图语义,双后端行为对拍成本最低);均为可选依赖统一挂 `gpu` 特性,默认特性零感知 |
 | `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
-| `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline` |
+| `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline`+`text`(Wave 12 启用 `text` 支持原生 `GlyphRun` 绘制) |
 | `png` | forma-render | 治理规范 §2.3 族 4:PNG 编码(纯 Rust,确定性字节;ax 的 capture_frame 与示例 `forma-embedded-demo` 复用 render::encode_png) |
 | `wasm-bindgen` / `web-sys` / `js-sys` | forma-platform / forma-shell-web-demo | 总纲 L213-216 + core-engine §5.2:Web 平台后端(Canvas2D 呈现),仅在 wasm32 目标编译;平台栈不进宿主构建,库层零 `unsafe` |
 | `objc2-quartz-core` | forma-platform | E-M12j:背景视图圆角(CALayer.cornerRadius),仅 macOS 目标编译;ADR-008/018 受控 `unsafe` 破例区(`src/macos/ffi.rs`) |
@@ -25,6 +25,8 @@
 | `serde_json` | forma-uniffi (`bindings/forma-uniffi`) | ADR-019:`bindings/forma-uniffi/src/session.rs` 的 AX 树 JSON 导出;纯 Rust 无 FFI,严格隔离于 `crates/` 11 核心 crate 之外 |
 | `clap` | forma-cli | Wave R4 / CLI 参数解析(`derive`):替换手写命令行解析,复用 `Cargo.lock` 已锁版本(`v4.6.10`),纯 Rust 无 FFI;仅 L4 CLI 层引入,kernel 红线不动 |
 | `base64` | forma-ax / forma-cli | Wave R4 / RFC 4648 Base64 编解码:替换手写编解码实现,复用 `Cargo.lock` 已锁版本(`v0.22.1`),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
+
+> **Wave 13 依赖说明（SPEC-V3-02）**：零新增外部 crate；复用既有 `objc2-app-kit`（`NSPasteboard`/`NSTextInputClient`）、`objc2-foundation`（`NSRange`/`NSAttributedString`）、`windows-sys`（`Win32_System_DataExchange`/`Win32_System_Memory`/`Win32_UI_Accessibility`/`Win32_UI_Controls_Dialogs`/`Win32_UI_Input_Ime`）与 `web-sys`（`MediaQueryList`/`MediaQueryListEvent`）条件特性。`linux-wayland`、AT-SPI2 与 WebGPU 探测采用纯安全状态机/协议骨架与零新增依赖回退路径（系统级 Wayland/UIA/AT-SPI2 实机联动标记 `pending-hardware`）。
 
 > **已退役依赖（ADR-018）**：`forma-harness` 专用外部依赖 `syn`（原 AST 抽取语义检查）已移出登记表，随 `forma-harness` 在 Wave 1 一并退役。
 

@@ -192,3 +192,85 @@ impl PresentTarget for CanvasTarget {
         })
     }
 }
+
+/// 同步探测浏览器是否存在 `navigator.gpu`（绝不触发未捕获 Promise 拒绝）。
+#[must_use]
+pub fn probe_webgpu_available() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
+        return false;
+    };
+    if navigator.is_null() || navigator.is_undefined() {
+        return false;
+    }
+    let Ok(gpu) = js_sys::Reflect::get(&navigator, &JsValue::from_str("gpu")) else {
+        return false;
+    };
+    !gpu.is_null() && !gpu.is_undefined()
+}
+
+/// WebGPU 探测包装目标：探测 `navigator.gpu` 并暴露 [`Self::webgpu_detected`]；
+/// 在原生 `wgpu` WebGPU 呈现管线接入前（`pending-hardware`），[`Self::active_backend`] 如实报告
+/// [`WebRenderBackendKind::Canvas2d`] 并无感回退至 [`CanvasTarget`] 2D。
+pub struct WebGpuCanvasTarget {
+    webgpu_detected: bool,
+    active_backend: crate::web::WebRenderBackendKind,
+    fallback: CanvasTarget,
+}
+
+impl WebGpuCanvasTarget {
+    /// 绑定画布并探测 WebGPU 可用性；当前始终回退 Canvas2D 以保证零白屏与零未捕获 Promise 异常。
+    ///
+    /// # Errors
+    /// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。
+    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
+        let webgpu_detected = probe_webgpu_available();
+        let fallback = CanvasTarget::attach(canvas_id)?;
+        Ok(Self {
+            webgpu_detected,
+            // Honest status until real wgpu WebGPU surface/pipeline rendering is wired (pending-hardware).
+            active_backend: crate::web::WebRenderBackendKind::Canvas2d,
+            fallback,
+        })
+    }
+
+    /// 浏览器是否同步探测到了 `navigator.gpu`。
+    #[must_use]
+    pub const fn webgpu_detected(&self) -> bool {
+        self.webgpu_detected
+    }
+
+    /// 当前实际用于呈现的渲染后端类别（目前恒为 `Canvas2d`）。
+    #[must_use]
+    pub const fn active_backend(&self) -> crate::web::WebRenderBackendKind {
+        self.active_backend
+    }
+
+    /// 设置后备画布像素尺寸。
+    pub fn set_backing_size(&self, width: u32, height: u32) {
+        self.fallback.set_backing_size(width, height);
+    }
+
+    /// 获取底层 `<canvas>` 引用。
+    #[must_use]
+    pub fn canvas(&self) -> &HtmlCanvasElement {
+        self.fallback.canvas()
+    }
+}
+
+impl PresentTarget for WebGpuCanvasTarget {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        self.fallback.size(window)
+    }
+
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        // 无原生 wgpu WebGPU 管线时统一无感退回 Canvas2D，确保零白屏与零未捕获 Promise 异常。
+        self.fallback.present_frame(window, frame)
+    }
+}
