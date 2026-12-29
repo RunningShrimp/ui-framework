@@ -192,3 +192,74 @@ impl PresentTarget for CanvasTarget {
         })
     }
 }
+
+/// 同步探测浏览器是否存在 `navigator.gpu`（绝不触发未捕获 Promise 拒绝）。
+#[must_use]
+pub fn probe_webgpu_available() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(navigator) = js_sys::Reflect::get(&window, &JsValue::from_str("navigator")) else {
+        return false;
+    };
+    if navigator.is_null() || navigator.is_undefined() {
+        return false;
+    }
+    let Ok(gpu) = js_sys::Reflect::get(&navigator, &JsValue::from_str("gpu")) else {
+        return false;
+    };
+    !gpu.is_null() && !gpu.is_undefined()
+}
+
+/// WebGPU 优先呈现目标：探测到 `navigator.gpu` 时标记就绪，缺失时无感回退至 [`CanvasTarget`] 2D。
+pub struct WebGpuCanvasTarget {
+    active_backend: crate::web::WebRenderBackendKind,
+    fallback: CanvasTarget,
+}
+
+impl WebGpuCanvasTarget {
+    /// 绑定画布并探测 WebGPU 可用性；无 `navigator.gpu` 时自动退回 Canvas2D。
+    ///
+    /// # Errors
+    /// Canvas2D 回退上下文亦无法创建时返回 `JsValue` 错误。
+    pub fn attach(canvas_id: &str) -> Result<Self, JsValue> {
+        let has_webgpu = probe_webgpu_available();
+        let fallback = CanvasTarget::attach(canvas_id)?;
+        Ok(Self {
+            active_backend: crate::web::select_web_render_backend(has_webgpu),
+            fallback,
+        })
+    }
+
+    /// 当前选中的渲染后端类别。
+    #[must_use]
+    pub const fn active_backend(&self) -> crate::web::WebRenderBackendKind {
+        self.active_backend
+    }
+
+    /// 设置后备画布像素尺寸。
+    pub fn set_backing_size(&self, width: u32, height: u32) {
+        self.fallback.set_backing_size(width, height);
+    }
+
+    /// 获取底层 `<canvas>` 引用。
+    #[must_use]
+    pub fn canvas(&self) -> &HtmlCanvasElement {
+        self.fallback.canvas()
+    }
+}
+
+impl PresentTarget for WebGpuCanvasTarget {
+    fn size(&self, window: WindowId) -> Option<Size<f32>> {
+        self.fallback.size(window)
+    }
+
+    fn present_frame(
+        &mut self,
+        window: WindowId,
+        frame: PresentFrame,
+    ) -> Result<PresentOutcome, FormaError> {
+        // 无原生 wgpu WebGPU 管线时统一无感退回 Canvas2D，确保零白屏与零未捕获 Promise 异常。
+        self.fallback.present_frame(window, frame)
+    }
+}

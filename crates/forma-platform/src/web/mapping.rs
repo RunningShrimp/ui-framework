@@ -5,8 +5,47 @@
 //!
 //! 规范锚点:core-engine §4.1 P0(输入源)、EI-07(输入来源 HITL 分流)。
 
-use forma_kernel::{EventType, InputSource, Key};
+use forma_kernel::{
+    EventType, InputSource, Key, KeyModifiers, PointerButton, TouchBatch, TouchPoint,
+};
 use forma_runtime::{EngineInput, Point};
+
+/// 将 DOM `MouseEvent.button` 编号映射为跨端 [`PointerButton`]。
+#[must_use]
+pub const fn pointer_button(button: i16) -> PointerButton {
+    match button {
+        1 => PointerButton::Middle,
+        2 => PointerButton::Secondary,
+        3 => PointerButton::Back,
+        4 => PointerButton::Forward,
+        _ => PointerButton::Primary,
+    }
+}
+
+/// 将 DOM 修饰键布尔组映射为跨端 [`KeyModifiers`]。
+#[must_use]
+pub const fn key_modifiers(shift: bool, ctrl: bool, alt: bool, meta: bool) -> KeyModifiers {
+    let mut bits = KeyModifiers::NONE;
+    if shift {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if ctrl {
+        bits |= KeyModifiers::CTRL;
+    }
+    if alt {
+        bits |= KeyModifiers::ALT;
+    }
+    if meta {
+        bits |= KeyModifiers::META;
+    }
+    KeyModifiers::from_bits(bits)
+}
+
+/// 将多指触控切片封装为有界 [`TouchBatch`]（最多 10 点）。
+#[must_use]
+pub fn touch_batch(points: &[TouchPoint]) -> TouchBatch {
+    TouchBatch::from_slice(points)
+}
 
 /// 指针/点击类输入(坐标取事件相对画布的 CSS px;逻辑 px 与布局单位一致)。
 #[must_use]
@@ -90,5 +129,25 @@ mod tests {
         assert_eq!(input.at.x, 0.0);
         assert_eq!(input.at.y, 0.0);
         assert_eq!(input.delta, 0.0);
+    }
+
+    #[test]
+    fn dom_pointer_button_modifiers_and_touch_batch_map_cleanly() {
+        assert_eq!(pointer_button(0), PointerButton::Primary);
+        assert_eq!(pointer_button(2), PointerButton::Secondary);
+        assert_eq!(pointer_button(1), PointerButton::Middle);
+        assert_eq!(
+            key_modifiers(true, true, false, true).bits(),
+            KeyModifiers::SHIFT | KeyModifiers::CTRL | KeyModifiers::META
+        );
+        let pts: Vec<TouchPoint> = (0..12)
+            .map(|id| TouchPoint {
+                id,
+                x: id as f32,
+                y: 0.0,
+                pressure: 1.0,
+            })
+            .collect();
+        assert_eq!(touch_batch(&pts).len(), 10);
     }
 }

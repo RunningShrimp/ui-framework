@@ -17,9 +17,10 @@ use std::time::Instant;
 use forma_design::{MotionPhysicsTable, Theme};
 use forma_kernel::{
     AccessibilityTree, ActionIntent, BackendKind, ColorRole, CommandId, EventBus, EventType,
-    FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, LAYOUT_HYSTERESIS_DP,
-    MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome, ReactiveGraph,
-    RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, VirtualClock, run_layout_passes,
+    FormaError, FramePhase, FrameScheduler, FrameStats, InputSource, Key, KeyModifiers,
+    LAYOUT_HYSTERESIS_DP, MAX_LAYOUT_PASSES, NodeArena, NodeId, NodeTable, PassOutcome,
+    PointerButton, ReactiveGraph, RecordedSceneFrame, Rect, RenderBackend, SurfaceRole, TouchBatch,
+    VirtualClock, run_layout_passes,
 };
 use forma_layout::{
     LayoutCacheTable, LeafText, Point, Size, Style, StyleTable, run_layout_with_text,
@@ -110,6 +111,87 @@ pub struct EngineInput {
     pub key: Option<Key>,
     /// Shift 按住(Tab 反向遍历/文本扩展选区;其余事件忽略)。
     pub shift: bool,
+}
+
+/// P7 发布的焦点文本输入法光标矩形(世界逻辑 px,SPEC-V3-02-R2)。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ImeCursorRect {
+    /// 左边缘 X。
+    pub x: f32,
+    /// 顶边缘 Y。
+    pub y: f32,
+    /// 光标宽度。
+    pub width: f32,
+    /// 光标高度。
+    pub height: f32,
+}
+
+/// 跨端无障碍反向语义动作(VoiceOver / UIA / AT-SPI2 统一注入,SPEC-V3-02-R4)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum AxAction {
+    /// 触发点击 / 默认激活。
+    Press,
+    /// 请求语义焦点。
+    Focus,
+    /// 滚动偏移增量(逻辑 px)。
+    ScrollBy {
+        /// 水平增量。
+        dx: f32,
+        /// 垂直增量。
+        dy: f32,
+    },
+    /// 直接设置可编辑文本节点值。
+    SetValue(String),
+}
+
+/// 扩展输入变体(与既有 [`EngineInput`] 并存以保持零破坏兼容,SPEC-V3-02-R1/R2/R4)。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtendedEngineInput {
+    /// 携带完整 4 位修饰键与可选键名的键盘事件。
+    Key {
+        /// 映射后的内核键位(非导航键可为 `None`)。
+        key: Option<Key>,
+        /// 归一化键名(如 `"k"`、`"p"`、`"Tab"`)。
+        key_name: Option<String>,
+        /// 完整修饰键位掩码(`SHIFT`/`CTRL`/`ALT`/`META`)。
+        modifiers: KeyModifiers,
+        /// `true` 为按下,`false` 为抬起。
+        pressed: bool,
+        /// 输入来源。
+        source: InputSource,
+    },
+    /// 携带显式按键身份的指针事件(支持右键菜单 `PointerButton::Secondary`)。
+    Pointer {
+        /// 指针事件类型。
+        event_type: EventType,
+        /// 指针按键。
+        button: PointerButton,
+        /// 视口坐标(逻辑 px)。
+        at: Point<f32>,
+        /// 输入来源。
+        source: InputSource,
+    },
+    /// 有界多指触控快照(上限 10 点)。
+    Touch(TouchBatch),
+    /// 输入法预编辑更新(空串表示取消组合并保持 Undo 历史干净)。
+    ImePreedit {
+        /// 预编辑文本。
+        text: String,
+        /// 光标 UTF-16 偏移。
+        cursor_utf16: u32,
+    },
+    /// 输入法最终提交文本。
+    ImeCommit {
+        /// 提交文本。
+        text: String,
+    },
+    /// 原生辅助技术反向语义动作。
+    SemanticAction {
+        /// 目标节点句柄(失效或未注册时安全忽略)。
+        node_id: NodeId,
+        /// 语义动作。
+        action: AxAction,
+    },
 }
 
 /// 单帧执行报告(详设 §6)。
@@ -277,6 +359,12 @@ pub struct FrameEngine {
     overlay_stack: Vec<OverlayEntry>,
     trapped_overlay_nodes: NodeTable<()>,
     command_handlers: NodeTable<Vec<CommandId>>,
+    shortcut_bindings: Vec<(String, KeyModifiers, CommandId)>,
+    triggered_shortcuts: Vec<CommandId>,
+    last_key_modifiers: KeyModifiers,
+    last_pointer_button: Option<PointerButton>,
+    active_touches: TouchBatch,
+    last_ime_cursor_rect: Option<ImeCursorRect>,
     telemetry: PhaseHistogram,
     telemetry_clock: TelemetryClock,
 }
@@ -321,6 +409,12 @@ impl FrameEngine {
             overlay_stack: Vec::new(),
             trapped_overlay_nodes: NodeTable::new(),
             command_handlers: NodeTable::new(),
+            shortcut_bindings: Vec::new(),
+            triggered_shortcuts: Vec::new(),
+            last_key_modifiers: KeyModifiers::default(),
+            last_pointer_button: None,
+            active_touches: TouchBatch::new(),
+            last_ime_cursor_rect: None,
             telemetry: PhaseHistogram::default(),
             telemetry_clock: monotonic_now_ns,
         }
@@ -515,6 +609,189 @@ impl FrameEngine {
     pub fn check_write_guard(&self) -> Result<(), FormaError> {
         self.scheduler.check_tree_mutation()
     }
+    /// 焦点文本域的 P7 输入法光标矩形(世界逻辑 px,SPEC-V3-02-R2)。
+    #[must_use]
+    pub fn ime_cursor_rect(&self) -> Option<ImeCursorRect> {
+        self.last_ime_cursor_rect
+    }
+    /// 最近一次键盘输入携带的完整修饰键位掩码。
+    #[must_use]
+    pub fn last_key_modifiers(&self) -> KeyModifiers {
+        self.last_key_modifiers
+    }
+    /// 最近一次指针输入携带的按键。
+    #[must_use]
+    pub fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+    /// 最近一次多指触控快照(最多 10 点)。
+    #[must_use]
+    pub fn active_touches(&self) -> TouchBatch {
+        self.active_touches
+    }
+    /// 注册跨端键名快捷键绑定(大小写无关匹配,SPEC-V3-02-R1)。
+    pub fn register_shortcut(
+        &mut self,
+        key_name: impl Into<String>,
+        modifiers: KeyModifiers,
+        command: CommandId,
+    ) {
+        let normalized = key_name.into().to_ascii_lowercase();
+        self.shortcut_bindings
+            .push((normalized, modifiers, command));
+    }
+    /// 排空已触发的快捷键命令 ID。
+    pub fn drain_triggered_shortcuts(&mut self) -> Vec<CommandId> {
+        std::mem::take(&mut self.triggered_shortcuts)
+    }
+    /// 记录完整 4 位修饰键并匹配快捷键绑定(用于 `dispatch_key_v2`)。
+    pub fn dispatch_key_v2(
+        &mut self,
+        key_name: &str,
+        modifiers: KeyModifiers,
+        pressed: bool,
+        source: InputSource,
+    ) -> Option<CommandId> {
+        let _ = source;
+        self.last_key_modifiers = modifiers;
+        if !pressed {
+            return None;
+        }
+        let normalized = key_name.to_ascii_lowercase();
+        let matched = self
+            .shortcut_bindings
+            .iter()
+            .find(|(name, mods, _)| *name == normalized && *mods == modifiers)
+            .map(|(_, _, cmd)| *cmd);
+        if let Some(cmd) = matched {
+            self.triggered_shortcuts.push(cmd);
+        }
+        matched
+    }
+    /// 执行一条来自辅助技术的反向语义动作;未注册或过期 `NodeId` 安全忽略返回 `Ok(false)`。
+    pub fn apply_semantic_action(
+        &mut self,
+        root: NodeId,
+        node_id: NodeId,
+        action: AxAction,
+    ) -> Result<bool, FormaError> {
+        if !self.ax.is_registered(node_id) || self.scene.tree.flags(node_id).is_err() {
+            return Ok(false);
+        }
+        let _ = root;
+        match action {
+            AxAction::Press => {
+                self.bus.dispatch(
+                    &self.scene.tree,
+                    EventType::Click,
+                    InputSource::System,
+                    node_id,
+                )?;
+                Ok(true)
+            }
+            AxAction::Focus => {
+                self.set_focus(Some(node_id))?;
+                Ok(true)
+            }
+            AxAction::ScrollBy { dx: _, dy } => self.scroll_from_hit(node_id, dy, f32::EPSILON),
+            AxAction::SetValue(text) => {
+                let Some((font_size, weight, line_height_px)) = self
+                    .scene
+                    .leaf_texts
+                    .get(node_id)
+                    .map(|l| (l.font_size, l.weight, l.line_height_px))
+                else {
+                    return Ok(false);
+                };
+                self.set_leaf_text(node_id, text, font_size, weight, line_height_px);
+                Ok(true)
+            }
+        }
+    }
+    /// 带基础输入与扩展输入队列驱动一帧(零破坏并行入口,SPEC-V3-02-R1/R2/R4)。
+    pub fn tick_with_extended_inputs(
+        &mut self,
+        graph: &ReactiveGraph,
+        root: NodeId,
+        inputs: &[EngineInput],
+        extended: &[ExtendedEngineInput],
+    ) -> Result<TickReport, FormaError> {
+        let mut combined = inputs.to_vec();
+        for item in extended {
+            match item {
+                ExtendedEngineInput::Key {
+                    key,
+                    key_name,
+                    modifiers,
+                    pressed,
+                    source,
+                } => {
+                    self.last_key_modifiers = *modifiers;
+                    if let Some(name) = key_name.as_deref() {
+                        let _ = self.dispatch_key_v2(name, *modifiers, *pressed, *source);
+                    }
+                    let resolved_key =
+                        (*key).or_else(|| key_name.as_deref().and_then(parse_key_name));
+                    if let Some(k) = resolved_key {
+                        combined.push(EngineInput {
+                            event_type: if *pressed {
+                                EventType::KeyDown
+                            } else {
+                                EventType::KeyUp
+                            },
+                            source: *source,
+                            at: Point { x: 0.0, y: 0.0 },
+                            delta: 0.0,
+                            key: Some(k),
+                            shift: modifiers.contains(KeyModifiers::SHIFT),
+                        });
+                    }
+                }
+                ExtendedEngineInput::Pointer {
+                    event_type,
+                    button,
+                    at,
+                    source,
+                } => {
+                    self.last_pointer_button = Some(*button);
+                    if *button == PointerButton::Primary {
+                        combined.push(EngineInput {
+                            event_type: *event_type,
+                            source: *source,
+                            at: *at,
+                            delta: 0.0,
+                            key: None,
+                            shift: self.last_key_modifiers.contains(KeyModifiers::SHIFT),
+                        });
+                    }
+                }
+                ExtendedEngineInput::Touch(batch) => {
+                    self.active_touches = *batch;
+                }
+                ExtendedEngineInput::ImePreedit {
+                    text,
+                    cursor_utf16: _,
+                } => {
+                    if text.is_empty() {
+                        let _ = self.cancel_composition_to_focus();
+                    } else {
+                        let _ = self.update_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::ImeCommit { text } => {
+                    if !self.commit_composition_to_focus(text) && self.begin_composition_to_focus()
+                    {
+                        let _ = self.commit_composition_to_focus(text);
+                    }
+                }
+                ExtendedEngineInput::SemanticAction { node_id, action } => {
+                    let _ = self.apply_semantic_action(root, *node_id, action.clone())?;
+                }
+            }
+        }
+        self.tick_with_inputs(graph, root, &combined)
+    }
+
     /// 帧生命周期控制:检查是否允许进入新帧(供单元测试验证守卫)。
     pub fn begin_frame_guard(&mut self) -> Result<FramePhase, FormaError> {
         self.scheduler.begin_frame()
@@ -894,6 +1171,28 @@ impl FrameEngine {
                 })
             })?;
         }
+        // P7 自动发布焦点文本光标矩形供系统 IME 候选窗定位(SPEC-V3-02-R2)。
+        self.last_ime_cursor_rect = self
+            .focused_caret_rect()
+            .map(|(_, rect)| ImeCursorRect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+            .or_else(|| {
+                let focus = self.ax.focus()?;
+                if self.ax.role(focus) != Ok(forma_kernel::Role::TextInput) {
+                    return None;
+                }
+                let entry = self.geometry.get(focus)?;
+                Some(ImeCursorRect {
+                    x: entry.world_rect.x,
+                    y: entry.world_rect.y,
+                    width: 1.0,
+                    height: entry.world_rect.height,
+                })
+            });
 
         let reactive_error_details = graph.drain_errors();
         let reactive_errors = reactive_error_details.len();
@@ -997,6 +1296,24 @@ impl FrameEngine {
             self.scene.paint_dirty = true;
         }
         Ok((relayout, layout_passes))
+    }
+}
+
+fn parse_key_name(name: &str) -> Option<Key> {
+    match name {
+        "Tab" | "tab" => Some(Key::Tab),
+        "Enter" | "enter" | "Return" => Some(Key::Enter),
+        "Space" | "space" | " " => Some(Key::Space),
+        "Escape" | "escape" | "Esc" => Some(Key::Escape),
+        "ArrowUp" | "Up" => Some(Key::ArrowUp),
+        "ArrowDown" | "Down" => Some(Key::ArrowDown),
+        "ArrowLeft" | "Left" => Some(Key::ArrowLeft),
+        "ArrowRight" | "Right" => Some(Key::ArrowRight),
+        "Home" | "home" => Some(Key::Home),
+        "End" | "end" => Some(Key::End),
+        "Backspace" | "backspace" => Some(Key::Backspace),
+        "Delete" | "delete" => Some(Key::Delete),
+        _ => None,
     }
 }
 

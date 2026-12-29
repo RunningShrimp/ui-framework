@@ -10,7 +10,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use forma_kernel::{AccessibilityTree, EventType, FormaError, Key, NodeId};
+use forma_kernel::{
+    AccessibilityTree, EventType, FormaError, Key, KeyModifiers, NodeId, PointerButton,
+};
 use forma_runtime::{
     EngineInput, PlatformCapabilities, ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
@@ -19,10 +21,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     CompositionEvent, EventTarget, HtmlCanvasElement, HtmlInputElement, InputEvent, KeyboardEvent,
-    PointerEvent, WheelEvent,
+    MediaQueryListEvent, PointerEvent, WheelEvent,
 };
 
 use crate::web::aria_mirror::{build_aria_mirror, sync_aria_dom};
+use crate::web::{
+    MEDIA_QUERY_DARK, MEDIA_QUERY_FORCED_COLORS, MEDIA_QUERY_HIGH_CONTRAST,
+    MEDIA_QUERY_REDUCED_MOTION, MediaQuerySnapshot, MediaQueryWatcher, WebEnvironmentEvent,
+};
 
 /// 本平台表面固定单窗口句柄。
 const WINDOW_ID: WindowId = WindowId(1);
@@ -59,6 +65,12 @@ pub struct WebSurface {
     open: Rc<Cell<bool>>,
     /// 事件/输入队列(闭包与宿主共享)。
     queues: Rc<RefCell<Queues>>,
+    /// 事件驱动 `matchMedia` 监听状态机。
+    media_watcher: Rc<RefCell<MediaQueryWatcher>>,
+    /// 最近一次键盘修饰键位掩码。
+    last_modifiers: Rc<Cell<KeyModifiers>>,
+    /// 最近一次指针按键。
+    last_pointer_button: Rc<Cell<Option<PointerButton>>>,
     /// 已注册监听器列表(`Drop` 时精确移除,零泄漏)。
     listeners: Vec<ListenerEntry>,
 }
@@ -125,6 +137,9 @@ impl WebSurface {
         let open = Rc::new(Cell::new(true));
         let composing = Rc::new(Cell::new(false));
         let queues = Rc::new(RefCell::new(Queues::default()));
+        let media_watcher = Rc::new(RefCell::new(MediaQueryWatcher::new()));
+        let last_modifiers = Rc::new(Cell::new(KeyModifiers::default()));
+        let last_pointer_button = Rc::new(Cell::new(None));
 
         let mut listeners: Vec<ListenerEntry> = Vec::new();
         let canvas_target: &EventTarget = canvas.as_ref();
@@ -133,10 +148,13 @@ impl WebSurface {
         register(&mut listeners, canvas_target, "pointerdown", {
             let queues = Rc::clone(&queues);
             let ime_input = ime_input.clone();
+            let last_pointer_button = Rc::clone(&last_pointer_button);
             move |event: web_sys::Event| {
                 // 点击画布时聚焦隐藏 <input>,确保浏览器弹出中文 IME 候选窗。
                 let _ = ime_input.focus();
                 if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                    last_pointer_button
+                        .set(Some(crate::web::mapping::pointer_button(pointer.button())));
                     push_input(
                         &queues,
                         EventType::PointerDown,
@@ -149,8 +167,11 @@ impl WebSurface {
         })?;
         register(&mut listeners, canvas_target, "pointerup", {
             let queues = Rc::clone(&queues);
+            let last_pointer_button = Rc::clone(&last_pointer_button);
             move |event: web_sys::Event| {
                 if let Some(pointer) = event.dyn_ref::<PointerEvent>() {
+                    last_pointer_button
+                        .set(Some(crate::web::mapping::pointer_button(pointer.button())));
                     push_input(
                         &queues,
                         EventType::PointerUp,
@@ -196,11 +217,19 @@ impl WebSurface {
             register(&mut listeners, target, "keydown", {
                 let queues = Rc::clone(&queues);
                 let composing = Rc::clone(&composing);
+                let last_modifiers = Rc::clone(&last_modifiers);
                 move |event: web_sys::Event| {
                     if composing.get() {
                         return;
                     }
                     if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                        let mods = crate::web::mapping::key_modifiers(
+                            keyboard.shift_key(),
+                            keyboard.ctrl_key(),
+                            keyboard.alt_key(),
+                            keyboard.meta_key(),
+                        );
+                        last_modifiers.set(mods);
                         let key = keyboard.key();
                         let mapped = map_key(&key);
                         if matches!(mapped, Some(Key::Tab)) {
@@ -220,8 +249,15 @@ impl WebSurface {
             })?;
             register(&mut listeners, target, "keyup", {
                 let queues = Rc::clone(&queues);
+                let last_modifiers = Rc::clone(&last_modifiers);
                 move |event: web_sys::Event| {
                     if let Some(keyboard) = event.dyn_ref::<KeyboardEvent>() {
+                        last_modifiers.set(crate::web::mapping::key_modifiers(
+                            keyboard.shift_key(),
+                            keyboard.ctrl_key(),
+                            keyboard.alt_key(),
+                            keyboard.meta_key(),
+                        ));
                         push_key(
                             &queues,
                             EventType::KeyUp,
@@ -354,6 +390,34 @@ impl WebSurface {
             }
         })?;
 
+        // 实时事件驱动 matchMedia 监听（无轮询空转，Drop 精确解绑）。
+        let mut initial = MediaQuerySnapshot::default();
+        for query in [
+            MEDIA_QUERY_DARK,
+            MEDIA_QUERY_REDUCED_MOTION,
+            MEDIA_QUERY_HIGH_CONTRAST,
+            MEDIA_QUERY_FORCED_COLORS,
+        ] {
+            if let Ok(Some(mql)) = window.match_media(query) {
+                let matched = mql.matches();
+                match query {
+                    MEDIA_QUERY_DARK => initial.dark_scheme = matched,
+                    MEDIA_QUERY_REDUCED_MOTION => initial.reduced_motion = matched,
+                    MEDIA_QUERY_HIGH_CONTRAST => initial.high_contrast = matched,
+                    MEDIA_QUERY_FORCED_COLORS => initial.forced_colors = matched,
+                    _ => {}
+                }
+                let mql_target: &EventTarget = mql.as_ref();
+                let watcher = Rc::clone(&media_watcher);
+                register(&mut listeners, mql_target, "change", move |event| {
+                    if let Some(ev) = event.dyn_ref::<MediaQueryListEvent>() {
+                        watcher.borrow_mut().on_change(query, ev.matches());
+                    }
+                })?;
+            }
+        }
+        media_watcher.borrow_mut().init_snapshot(initial);
+
         Ok(Self {
             canvas,
             ime_input,
@@ -364,8 +428,28 @@ impl WebSurface {
             focused,
             open,
             queues,
+            media_watcher,
+            last_modifiers,
+            last_pointer_button,
             listeners,
         })
+    }
+
+    /// 排空由浏览器 `matchMedia` 实时 `change` 事件推送的环境偏好变更。
+    pub fn take_environment_events(&mut self) -> Vec<WebEnvironmentEvent> {
+        self.media_watcher.borrow_mut().take_events()
+    }
+
+    /// 最近一次键盘事件修饰键位掩码。
+    #[must_use]
+    pub fn last_modifiers(&self) -> KeyModifiers {
+        self.last_modifiers.get()
+    }
+
+    /// 最近一次指针事件按键。
+    #[must_use]
+    pub fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button.get()
     }
 
     /// 同步内核 [`AccessibilityTree`] 到隐藏 DOM/ARIA 镜像容器。

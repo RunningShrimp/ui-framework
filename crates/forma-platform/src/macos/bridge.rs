@@ -9,13 +9,13 @@ use std::sync::Mutex;
 
 use forma_kernel::{
     AccessKitTreeUpdate, CommandTree, ContrastMode, EnvSignalSink, EnvironmentSignal,
-    FilePickerRequest, NativeBackdrop, OsShellBridge, PickerFuture, Rect, WindowChromeSpec,
+    FileDialogRequest, FilePickerRequest, FormaError, NativeBackdrop, OsShellBridge, PickerFuture,
+    Rect, WindowChromeSpec,
 };
 
 use crate::macos::surface::MacSurface;
 
 /// macOS 桥接:跨线程收集意图,主线程消费。
-#[derive(Default)]
 pub struct MacShellBridge {
     /// 挂起的合成器背景意图(区域、圆角、材质)。
     backdrops: Mutex<BackdropQueue>,
@@ -35,6 +35,36 @@ pub struct MacShellBridge {
     accesskit_updates: Mutex<Vec<AccessKitTreeUpdate>>,
     /// 累计丢弃的 AccessKit 更新数(遥测,一次性取走)。
     dropped_accesskit_updates: std::sync::atomic::AtomicU64,
+    /// 最近一次 P7 同步的 IME 光标矩形(供候选窗定位)。
+    ime_caret_rect: Mutex<Option<Rect>>,
+    /// 剪贴板写入是否已获授权（默认对交互壳层放行；沙箱/非授信上下文可关闭）。
+    clipboard_authorized: std::sync::atomic::AtomicBool,
+    /// 文件对话框是否已获授权（默认拒绝以守护最小权限）。
+    file_dialog_authorized: std::sync::atomic::AtomicBool,
+    /// 内存剪贴板覆盖槽（仅测试使用，避免单测污染用户真实剪贴板）。
+    #[cfg(test)]
+    test_clipboard: Mutex<Option<String>>,
+}
+
+impl Default for MacShellBridge {
+    fn default() -> Self {
+        Self {
+            backdrops: Mutex::default(),
+            picker_requests: Mutex::default(),
+            picker_counter: Mutex::default(),
+            picker_results: Mutex::default(),
+            menu_requests: Mutex::default(),
+            signal_cache: Mutex::default(),
+            pending_signals: Mutex::default(),
+            accesskit_updates: Mutex::default(),
+            dropped_accesskit_updates: std::sync::atomic::AtomicU64::new(0),
+            ime_caret_rect: Mutex::default(),
+            clipboard_authorized: std::sync::atomic::AtomicBool::new(true),
+            file_dialog_authorized: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_clipboard: Mutex::default(),
+        }
+    }
 }
 
 /// AppKit 无障碍偏好快照(E-M12l §2.1 三开关)。
@@ -190,6 +220,26 @@ impl MacShellBridge {
         }
     }
 
+    /// 设置剪贴板授权状态（非授信 Agent 上下文应设为 `false`）。
+    #[allow(dead_code)]
+    pub fn set_clipboard_authorized(&self, authorized: bool) {
+        self.clipboard_authorized
+            .store(authorized, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 设置原生文件对话框授权状态。
+    #[allow(dead_code)]
+    pub fn set_file_dialog_authorized(&self, authorized: bool) {
+        self.file_dialog_authorized
+            .store(authorized, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 取走最近一次更新的 IME 光标矩形。
+    #[allow(dead_code)]
+    pub fn take_ime_caret_rect(&self) -> Option<Rect> {
+        self.ime_caret_rect.lock().ok().and_then(|mut g| g.take())
+    }
+
     /// 取走最后一条菜单请求(菜单是覆盖式状态,连续同步只保留最新)。
     pub fn take_last_menu(&self) -> Option<CommandTree> {
         let mut q = self.menu_requests.lock().ok()?;
@@ -237,7 +287,66 @@ impl OsShellBridge for MacShellBridge {
         PickerFuture { request_id: id }
     }
 
-    fn update_ime_caret_rect(&self, _rect: Rect) {}
+    fn update_ime_caret_rect(&self, rect: Rect) {
+        if let Ok(mut slot) = self.ime_caret_rect.lock() {
+            *slot = Some(rect);
+        }
+        crate::macos::ffi::set_ime_cursor_rect(forma_runtime::ImeCursorRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        });
+    }
+
+    fn read_clipboard(&self) -> Option<String> {
+        if !self
+            .clipboard_authorized
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        #[cfg(test)]
+        {
+            self.test_clipboard.lock().ok().and_then(|g| g.clone())
+        }
+        #[cfg(not(test))]
+        {
+            crate::macos::ffi::read_pasteboard_text()
+        }
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> Result<(), FormaError> {
+        let authorized = self
+            .clipboard_authorized
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::guard_clipboard_write(authorized, text)?;
+        #[cfg(test)]
+        {
+            if let Ok(mut slot) = self.test_clipboard.lock() {
+                *slot = Some(text.to_owned());
+            }
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            crate::macos::ffi::write_pasteboard_text(text)
+        }
+    }
+
+    fn open_file_dialog(&mut self, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
+        let authorized = self
+            .file_dialog_authorized
+            .load(std::sync::atomic::Ordering::Relaxed);
+        crate::guard_file_dialog(authorized, req)?;
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return Err(forma_runtime::capability_denied(
+                "file_dialog",
+                "NSOpenPanel requires the main thread",
+            ));
+        };
+        Ok(crate::macos::ffi::run_open_panel_dialog(mtm, req))
+    }
 
     fn push_accesskit_update(&self, update: &AccessKitTreeUpdate) {
         // 背压策略(E-M12n §2.1):队满丢最旧 + 计数,推送线程永不阻塞。
@@ -451,5 +560,56 @@ mod tests {
         }
         assert_eq!(bridge.take_accesskit_dropped(), 2);
         assert_eq!(bridge.take_accesskit_dropped(), 0, "计数一次性取走");
+    }
+
+    #[test]
+    fn clipboard_roundtrips_utf8_and_rejects_over_4mib() {
+        let mut bridge = MacShellBridge::default();
+        bridge.set_clipboard_authorized(true);
+        let sample = "中文剪贴板 UTF-8 ✓";
+        bridge.write_clipboard(sample).unwrap();
+        assert_eq!(bridge.read_clipboard().as_deref(), Some(sample));
+
+        let oversized = "x".repeat(forma_kernel::MAX_CLIPBOARD_BYTES + 1);
+        assert!(matches!(
+            bridge.write_clipboard(&oversized),
+            Err(FormaError::InvalidOperation { .. })
+        ));
+        assert_eq!(
+            bridge.read_clipboard().as_deref(),
+            Some(sample),
+            "oversized write must leave clipboard unchanged"
+        );
+    }
+
+    #[test]
+    fn open_file_dialog_denies_unauthorized_context() {
+        let mut bridge = MacShellBridge::default();
+        let req = FileDialogRequest {
+            title: "Open".to_owned(),
+            allow_multiple: false,
+            extensions: vec!["rs".to_owned()],
+        };
+        assert!(matches!(
+            bridge.open_file_dialog(&req),
+            Err(FormaError::CapabilityDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn macos_a11y_reverse_press_dispatches_target_and_ignores_stale_node_id() {
+        let live = [(42u64 << 32) | 3];
+        assert!(
+            crate::resolve_a11y_reverse_action(live[0], &live, forma_runtime::AxAction::Press)
+                .is_some()
+        );
+        assert!(
+            crate::resolve_a11y_reverse_action(
+                (99u64 << 32) | 1,
+                &live,
+                forma_runtime::AxAction::Press
+            )
+            .is_none()
+        );
     }
 }

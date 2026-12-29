@@ -4,29 +4,196 @@
 //! 安全层(surface)只以安全函数调用这里。
 
 #![allow(unsafe_code)]
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-use forma_kernel::{CommandItem, CommandTree, FilePickerRequest, FormaError, PixelBuffer};
+use forma_kernel::{
+    CommandItem, CommandTree, FileDialogRequest, FilePickerRequest, FormaError, KeyModifiers,
+    PixelBuffer, PointerButton,
+};
+use forma_runtime::{AxAction, ImeCursorRect, ImeEvent};
 use objc2::AllocAnyThread;
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, sel};
+use objc2::{DefinedClass, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSBitmapFormat,
-    NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem, NSModalResponseOK,
-    NSOpenPanel, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowStyleMask,
+    NSAccessibilityElement, NSApplication, NSApplicationActivationPolicy, NSBackingStoreType,
+    NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSImage, NSImageScaling, NSImageView, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowStyleMask,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSAttributedString, NSDate, NSDefaultRunLoopMode, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 use objc2_quartz_core::CAMetalLayer;
+
+use crate::ImeBridgeState;
 
 thread_local! {
     static MENU_COMMANDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static MENU_TABLE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static AX_ACTIONS: RefCell<Vec<(u64, AxAction)>> = const { RefCell::new(Vec::new()) };
+    static IME_STATE: RefCell<ImeBridgeState> = const { RefCell::new(ImeBridgeState::new()) };
+    static IME_EVENTS: RefCell<Vec<ImeEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct FormaAxElementIvars {
+    node_id: Cell<u64>,
+}
+
+define_class!(
+    #[unsafe(super = NSAccessibilityElement)]
+    #[ivars = FormaAxElementIvars]
+    #[name = "FormaAxElement"]
+    pub(crate) struct FormaAxElement;
+
+    impl FormaAxElement {
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            let node_id = self.ivars().node_id.get();
+            AX_ACTIONS.with(|queue| queue.borrow_mut().push((node_id, AxAction::Press)));
+            true
+        }
+    }
+);
+
+impl FormaAxElement {
+    pub(crate) fn new(node_id: u64) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(FormaAxElementIvars {
+            node_id: Cell::new(node_id),
+        });
+        // SAFETY: NSAccessibilityElement inherits NSObject init; ivars are initialized above.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// 排空 VoiceOver 反向动作回调队列。
+pub(crate) fn take_ax_actions() -> Vec<(u64, AxAction)> {
+    AX_ACTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()))
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FormaTextInputClient"]
+    pub(crate) struct FormaTextInputClient;
+
+    impl FormaTextInputClient {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _replacement_range: NSRange) {
+            if let Some(text) = extract_objc_string(string) {
+                let ev = IME_STATE.with(|s| s.borrow_mut().commit(&text));
+                IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(
+            &self,
+            string: &AnyObject,
+            selected_range: NSRange,
+            _replacement_range: NSRange,
+        ) {
+            let text = extract_objc_string(string).unwrap_or_default();
+            let cursor_utf16 = selected_range.location.min(u32::MAX as usize) as u32;
+            let ev = IME_STATE.with(|s| s.borrow_mut().set_preedit(&text, cursor_utf16));
+            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            let ev = IME_STATE.with(|s| s.borrow_mut().cancel());
+            IME_EVENTS.with(|q| q.borrow_mut().push(ev));
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            IME_STATE.with(|s| s.borrow().is_composing())
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect_for_character_range(
+            &self,
+            _range: NSRange,
+            _actual_range: *mut NSRange,
+        ) -> NSRect {
+            let rect = IME_STATE
+                .with(|s| s.borrow().cursor_rect())
+                .unwrap_or_default();
+            NSRect {
+                origin: NSPoint {
+                    x: f64::from(rect.x),
+                    y: f64::from(rect.y),
+                },
+                size: NSSize {
+                    width: f64::from(rect.width),
+                    height: f64::from(rect.height),
+                },
+            }
+        }
+    }
+);
+
+impl FormaTextInputClient {
+    #[allow(dead_code)]
+    pub(crate) fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc::<Self>();
+        // SAFETY: NSObject init on main thread marker.
+        unsafe { msg_send![this, init] }
+    }
+}
+
+fn extract_objc_string(obj: &AnyObject) -> Option<String> {
+    if let Some(ns) = obj.downcast_ref::<NSString>() {
+        return Some(ns.to_string());
+    }
+    if let Some(attr) = obj.downcast_ref::<NSAttributedString>() {
+        return Some(attr.string().to_string());
+    }
+    None
+}
+
+/// 更新 macOS `NSTextInputClient` 候选窗光标矩形。
+pub(crate) fn set_ime_cursor_rect(rect: ImeCursorRect) {
+    IME_STATE.with(|s| s.borrow_mut().set_cursor_rect(rect));
+}
+
+/// 排空 macOS IME 预编辑/提交/取消事件队列。
+pub(crate) fn take_ime_events() -> Vec<ImeEvent> {
+    IME_EVENTS.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+/// 读取系统剪贴板纯文本（`NSPasteboard::generalPasteboard`）。
+#[allow(dead_code)]
+pub(crate) fn read_pasteboard_text() -> Option<String> {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    // SAFETY: NSPasteboardTypeString is an immutable AppKit global string constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    pasteboard
+        .stringForType(string_type)
+        .map(|s| s.to_string())
+        .filter(|s| s.len() <= forma_kernel::MAX_CLIPBOARD_BYTES)
+}
+
+/// 写入系统剪贴板纯文本（强制 `<= 4 MiB` 校验）。
+#[allow(dead_code)]
+pub(crate) fn write_pasteboard_text(text: &str) -> Result<(), FormaError> {
+    crate::guard_clipboard_write(true, text)?;
+    let pasteboard = NSPasteboard::generalPasteboard();
+    let _ = pasteboard.clearContents();
+    // SAFETY: NSPasteboardTypeString is an immutable AppKit global string constant.
+    let string_type = unsafe { NSPasteboardTypeString };
+    if pasteboard.setString_forType(&NSString::from_str(text), string_type) {
+        Ok(())
+    } else {
+        Err(FormaError::InvalidOperation {
+            reason: "NSPasteboard setString failed".to_owned(),
+        })
+    }
 }
 
 define_class!(
@@ -65,7 +232,18 @@ pub(crate) fn take_menu_commands() -> Vec<String> {
 
 /// 弹一次原生打开面板并返回选中的文件路径(取消/失败返回空表)。
 pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> Vec<String> {
+    let dialog_req = FileDialogRequest {
+        title: String::from("Open"),
+        allow_multiple: req.allow_multiple,
+        extensions: Vec::new(),
+    };
+    run_open_panel_dialog(mtm, &dialog_req)
+}
+
+/// 弹一次带标题与扩展名过滤的原生 `NSOpenPanel`（取消/失败返回空表）。
+pub(crate) fn run_open_panel_dialog(mtm: MainThreadMarker, req: &FileDialogRequest) -> Vec<String> {
     let panel = NSOpenPanel::openPanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(&req.title)));
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(req.allow_multiple);
@@ -76,6 +254,17 @@ pub(crate) fn run_open_panel(mtm: MainThreadMarker, req: &FilePickerRequest) -> 
     let urls = panel.URLs();
     urls.iter()
         .filter_map(|url| url.path().map(|path| path.to_string()))
+        .filter(|path| {
+            req.extensions.is_empty()
+                || std::path::Path::new(path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        req.extensions
+                            .iter()
+                            .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+                    })
+        })
         .collect()
 }
 
@@ -406,6 +595,43 @@ pub(crate) fn event_shift(event: &NSEvent) -> bool {
     event
         .modifierFlags()
         .contains(objc2_app_kit::NSEventModifierFlags::Shift)
+}
+
+/// 解析 AppKit 全部 4 个标准修饰键为跨端 [`KeyModifiers`]。
+pub(crate) fn event_modifiers(event: &NSEvent) -> KeyModifiers {
+    let flags = event.modifierFlags();
+    let mut bits = KeyModifiers::NONE;
+    if flags.contains(NSEventModifierFlags::Shift) {
+        bits |= KeyModifiers::SHIFT;
+    }
+    if flags.contains(NSEventModifierFlags::Control) {
+        bits |= KeyModifiers::CTRL;
+    }
+    if flags.contains(NSEventModifierFlags::Option) {
+        bits |= KeyModifiers::ALT;
+    }
+    if flags.contains(NSEventModifierFlags::Command) {
+        bits |= KeyModifiers::META;
+    }
+    KeyModifiers::from_bits(bits)
+}
+
+/// 解析 AppKit 鼠标事件按键为跨端 [`PointerButton`]。
+pub(crate) fn event_button(event: &NSEvent) -> PointerButton {
+    match event.r#type() {
+        NSEventType::RightMouseDown
+        | NSEventType::RightMouseUp
+        | NSEventType::RightMouseDragged => PointerButton::Secondary,
+        NSEventType::OtherMouseDown
+        | NSEventType::OtherMouseUp
+        | NSEventType::OtherMouseDragged => match event.buttonNumber() {
+            2 => PointerButton::Middle,
+            3 => PointerButton::Back,
+            4 => PointerButton::Forward,
+            _ => PointerButton::Middle,
+        },
+        _ => PointerButton::Primary,
+    }
 }
 
 pub(crate) fn window_visible(window: &NSWindow) -> bool {

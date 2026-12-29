@@ -8,27 +8,49 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use forma_kernel::{FileDialogRequest, FormaError, KeyModifiers, PointerButton};
+use forma_runtime::{AxAction, ImeCursorRect};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, InvalidateRect, ReleaseDC,
     SRCCOPY, ScreenToClient, StretchDIBits, ValidateRect,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
     GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
+use windows_sys::Win32::UI::Input::Ime::{
+    CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, ImmGetCompositionStringW,
+    ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetClientRect, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    TranslateMessage, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_GETOBJECT,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-use crate::win32::decode::{Utf16CharDecoder, signed_hiword, signed_loword};
+use crate::win32::decode::{
+    Utf16CharDecoder, decode_win32_modifiers, decode_win32_pointer_button, signed_hiword,
+    signed_loword,
+};
+
+const CF_UNICODETEXT: u32 = 13;
 
 /// 平台原始事件(窗口过程输出,安全层负责语义翻译)。
 #[derive(Clone, Debug)]
@@ -78,6 +100,8 @@ pub enum RawKind {
         x: f32,
         /// y。
         y: f32,
+        /// 按键。
+        button: PointerButton,
     },
     /// 指针抬起。
     Up {
@@ -85,6 +109,8 @@ pub enum RawKind {
         x: f32,
         /// y。
         y: f32,
+        /// 按键。
+        button: PointerButton,
     },
     /// 滚轮。
     Wheel {
@@ -95,24 +121,46 @@ pub enum RawKind {
         /// 垂直增量(px)。
         delta_y: f32,
     },
-    /// 键按下(虚拟键码)。
+    /// 键按下(虚拟键码 + 全修饰键)。
     KeyDown {
         /// 虚拟键码。
         key: u32,
-        /// Shift 组合。
-        shift: bool,
+        /// 修饰键位掩码。
+        modifiers: KeyModifiers,
     },
-    /// 键抬起。
+    /// 键抬起(虚拟键码 + 全修饰键)。
     KeyUp {
         /// 虚拟键码。
         key: u32,
-        /// Shift 组合。
-        shift: bool,
+        /// 修饰键位掩码。
+        modifiers: KeyModifiers,
     },
     /// 可打印字符。
     Char {
         /// 字符。
         ch: char,
+    },
+    /// IME 开始组合。
+    ImeStart,
+    /// IME 预编辑文本更新。
+    ImePreedit {
+        /// 预编辑文本。
+        text: String,
+    },
+    /// IME 最终提交文本。
+    ImeCommit {
+        /// 提交文本。
+        text: String,
+    },
+    /// IME 结束组合。
+    ImeEnd,
+    /// UIA 反向语义动作请求。
+    #[allow(dead_code)] // Constructed by COM IInvokeProvider vtable (pending-hardware).
+    SemanticAction {
+        /// 目标打包节点 ID。
+        node_id: u64,
+        /// 动作。
+        action: AxAction,
     },
 }
 
@@ -121,6 +169,7 @@ struct UiState {
     windows: BTreeMap<isize, u64>,
     utf16_decoders: BTreeMap<isize, Utf16CharDecoder>,
     class_registered: bool,
+    ime_cursor_rect: Option<ImeCursorRect>,
 }
 
 thread_local! {
@@ -130,6 +179,7 @@ thread_local! {
             windows: BTreeMap::new(),
             utf16_decoders: BTreeMap::new(),
             class_registered: false,
+            ime_cursor_rect: None,
         })
     };
 }
@@ -234,22 +284,26 @@ unsafe extern "system" fn wnd_proc(
                     );
                     0
                 }
-                WM_LBUTTONDOWN => {
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                    let button = decode_win32_pointer_button(msg).unwrap_or(PointerButton::Primary);
                     push(
                         id,
                         RawKind::Down {
                             x: signed_loword(lparam) as f32,
                             y: signed_hiword(lparam) as f32,
+                            button,
                         },
                     );
                     0
                 }
-                WM_LBUTTONUP => {
+                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                    let button = decode_win32_pointer_button(msg).unwrap_or(PointerButton::Primary);
                     push(
                         id,
                         RawKind::Up {
                             x: signed_loword(lparam) as f32,
                             y: signed_hiword(lparam) as f32,
+                            button,
                         },
                     );
                     0
@@ -277,7 +331,7 @@ unsafe extern "system" fn wnd_proc(
                         id,
                         RawKind::KeyDown {
                             key: wparam as u32,
-                            shift: shift_down(),
+                            modifiers: current_modifiers(),
                         },
                     );
                     0
@@ -287,11 +341,36 @@ unsafe extern "system" fn wnd_proc(
                         id,
                         RawKind::KeyUp {
                             key: wparam as u32,
-                            shift: shift_down(),
+                            modifiers: current_modifiers(),
                         },
                     );
                     0
                 }
+                WM_IME_STARTCOMPOSITION => {
+                    apply_ime_window_position(hwnd);
+                    push(id, RawKind::ImeStart);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_IME_COMPOSITION => {
+                    apply_ime_window_position(hwnd);
+                    let flags = lparam as u32;
+                    if (flags & GCS_COMPSTR) != 0 {
+                        if let Some(text) = read_imm_string(hwnd, GCS_COMPSTR) {
+                            push(id, RawKind::ImePreedit { text });
+                        }
+                    }
+                    if (flags & GCS_RESULTSTR) != 0 {
+                        if let Some(text) = read_imm_string(hwnd, GCS_RESULTSTR) {
+                            push(id, RawKind::ImeCommit { text });
+                        }
+                    }
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_IME_ENDCOMPOSITION => {
+                    push(id, RawKind::ImeEnd);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+                WM_GETOBJECT => DefWindowProcW(hwnd, msg, wparam, lparam),
                 WM_CHAR => {
                     let decoded = UI.with(|ui| {
                         let mut state = ui.borrow_mut();
@@ -310,9 +389,206 @@ unsafe extern "system" fn wnd_proc(
     .unwrap_or(0)
 }
 
-fn shift_down() -> bool {
-    // SAFETY: GetKeyState 只读线程输入状态,无指针参数。
-    unsafe { (GetKeyState(i32::from(VK_SHIFT)) & 0x8000u16 as i16) != 0 }
+fn vk_down(vk: u16) -> bool {
+    // SAFETY: GetKeyState reads thread keyboard state with no pointer arguments.
+    unsafe { (GetKeyState(i32::from(vk)) & 0x8000u16 as i16) != 0 }
+}
+
+fn current_modifiers() -> KeyModifiers {
+    decode_win32_modifiers(
+        vk_down(VK_SHIFT),
+        vk_down(VK_CONTROL),
+        vk_down(VK_MENU),
+        vk_down(VK_LWIN) || vk_down(VK_RWIN),
+    )
+}
+
+unsafe fn read_imm_string(hwnd: HWND, kind: u32) -> Option<String> {
+    // SAFETY: caller runs inside wnd_proc with a valid live HWND.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_null() {
+        return None;
+    }
+    // SAFETY: querying byte length with null buffer first, then allocating exact UTF-16 slice.
+    let bytes = unsafe { ImmGetCompositionStringW(himc, kind, null_mut(), 0) };
+    let result = if bytes > 0 {
+        let len_units = (bytes as usize) / 2;
+        let mut buf = vec![0u16; len_units];
+        // SAFETY: buffer capacity matches bytes returned by IMM32.
+        let written = unsafe {
+            ImmGetCompositionStringW(
+                himc,
+                kind,
+                buf.as_mut_ptr().cast::<core::ffi::c_void>(),
+                (len_units * 2) as u32,
+            )
+        };
+        if written > 0 {
+            let count = (written as usize) / 2;
+            Some(String::from_utf16_lossy(&buf[..count.min(buf.len())]))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: balances ImmGetContext above.
+    unsafe {
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+    result
+}
+
+unsafe fn apply_ime_window_position(hwnd: HWND) {
+    let Some(rect) = UI.with(|ui| ui.borrow().ime_cursor_rect) else {
+        return;
+    };
+    // SAFETY: caller provides a live HWND on the window thread.
+    let himc = unsafe { ImmGetContext(hwnd) };
+    if himc.is_null() {
+        return;
+    }
+    let form = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: rect.x.round() as i32,
+            y: (rect.y + rect.height).round() as i32,
+        },
+        rcArea: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+    };
+    // SAFETY: form lives for the duration of the call; himc is valid and released immediately.
+    unsafe {
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// 更新 Win32 IME 候选窗光标矩形。
+pub fn set_ime_cursor_rect(rect: ImeCursorRect) {
+    UI.with(|ui| ui.borrow_mut().ime_cursor_rect = Some(rect));
+}
+
+/// 读取 Win32 剪贴板 `CF_UNICODETEXT`（受 4 MiB 上限保护）。
+pub fn read_clipboard_text(hwnd: isize) -> Option<String> {
+    // SAFETY: clipboard is opened and always closed before return.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let text = if handle.is_null() {
+            None
+        } else {
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                None
+            } else {
+                let mut units = Vec::new();
+                let max_units = forma_kernel::MAX_CLIPBOARD_BYTES / 2;
+                let mut idx = 0usize;
+                while idx < max_units {
+                    let ch = *ptr.add(idx);
+                    if ch == 0 {
+                        break;
+                    }
+                    units.push(ch);
+                    idx += 1;
+                }
+                let _ = GlobalUnlock(handle);
+                let decoded = String::from_utf16_lossy(&units);
+                (decoded.len() <= forma_kernel::MAX_CLIPBOARD_BYTES).then_some(decoded)
+            }
+        };
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+/// 写入 Win32 剪贴板 `CF_UNICODETEXT`（强制授权与 4 MiB 上限）。
+pub fn write_clipboard_text(hwnd: isize, text: &str) -> Result<(), FormaError> {
+    crate::guard_clipboard_write(true, text)?;
+    let units = wide(text);
+    let byte_len = units
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| FormaError::InvalidOperation {
+            reason: "clipboard UTF-16 byte length overflow".to_owned(),
+        })?;
+    // SAFETY: clipboard handle lifecycle adheres strictly to Win32 SetClipboardData ownership transfer.
+    unsafe {
+        if OpenClipboard(hwnd as HWND) == 0 {
+            return Err(FormaError::InvalidOperation {
+                reason: "OpenClipboard failed".to_owned(),
+            });
+        }
+        let _ = EmptyClipboard();
+        let mem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if mem.is_null() {
+            let _ = CloseClipboard();
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalAlloc failed".to_owned(),
+            });
+        }
+        let dst = GlobalLock(mem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(mem);
+            let _ = CloseClipboard();
+            return Err(FormaError::InvalidOperation {
+                reason: "GlobalLock failed".to_owned(),
+            });
+        }
+        core::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+        let _ = GlobalUnlock(mem);
+        if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+            let _ = GlobalFree(mem);
+            let _ = CloseClipboard();
+            return Err(FormaError::InvalidOperation {
+                reason: "SetClipboardData failed".to_owned(),
+            });
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+/// 打开 Win32 原生文件对话框（`GetOpenFileNameW`）。
+pub fn open_file_dialog(hwnd: isize, req: &FileDialogRequest) -> Result<Vec<String>, FormaError> {
+    let mut buf = vec![0u16; 32_768];
+    let title = wide(&req.title);
+    let mut flags = OFN_EXPLORER | OFN_FILEMUSTEXIST;
+    if req.allow_multiple {
+        flags |= OFN_ALLOWMULTISELECT;
+    }
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd as HWND;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = flags;
+    // SAFETY: all pointers reference stack/vec buffers alive across GetOpenFileNameW.
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<String> = buf
+        .split(|&u| u == 0)
+        .take_while(|slice| !slice.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    if parts.len() <= 1 {
+        return Ok(parts);
+    }
+    let dir = &parts[0];
+    Ok(parts[1..]
+        .iter()
+        .map(|name| format!("{dir}\\{name}"))
+        .collect())
 }
 
 /// 初始化:设置 Per-Monitor V2 DPI 感知并注册窗口类(重复调用幂等)。

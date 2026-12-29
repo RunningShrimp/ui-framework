@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use forma_kernel::FormaError;
+use forma_kernel::{FormaError, KeyModifiers, NodeId, PointerButton, TouchBatch};
 use forma_runtime::native::NativeEvent;
 use forma_runtime::{
-    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, Surface,
-    WindowId, WindowSpec,
+    AxAction, ImeCursorRect, PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget,
+    ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
 
 use crate::OpaqueWindowHandle;
@@ -23,6 +23,11 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(8);
 pub struct LinuxSurface {
     core: SurfaceCore<ffi::GtkWindowHandles>,
     last_pointer: (f32, f32),
+    last_modifiers: KeyModifiers,
+    last_pointer_button: Option<PointerButton>,
+    active_touches: TouchBatch,
+    ime: crate::ImeBridgeState,
+    pending_ax_actions: Vec<(NodeId, AxAction)>,
     pending_window: Option<OpaqueWindowHandle>,
     initialized: bool,
 }
@@ -43,9 +48,83 @@ impl LinuxSurface {
         Self {
             core: SurfaceCore::new(),
             last_pointer: (0.0, 0.0),
+            last_modifiers: KeyModifiers::default(),
+            last_pointer_button: None,
+            active_touches: TouchBatch::new(),
+            ime: crate::ImeBridgeState::new(),
+            pending_ax_actions: Vec::new(),
             pending_window: None,
             initialized: false,
         }
+    }
+
+    /// 宿主投递带完整 GDK 修饰位的按键。
+    pub fn push_keyval_with_modifiers(&mut self, id: WindowId, keyval: u32, state: u32) {
+        let modifiers = crate::linux::keymap::decode_gdk_modifiers(state);
+        self.last_modifiers = modifiers;
+        if let Some(key) = map_linux_key(keyval) {
+            self.core.push_native(NativeEvent::KeyPressed {
+                id,
+                key,
+                shift: modifiers.contains(KeyModifiers::SHIFT),
+            });
+        }
+    }
+
+    /// 宿主投递显式指针按键编号（3 = 右键）。
+    pub fn push_pointer_button(&mut self, button: u32) {
+        self.last_pointer_button = Some(crate::linux::keymap::map_linux_pointer_button(button));
+    }
+
+    /// 宿主更新有界多指触控快照（上限 10 点）。
+    pub fn push_touch_batch(&mut self, batch: TouchBatch) {
+        self.active_touches = batch;
+    }
+
+    /// 更新 `GtkIMContext` 候选窗光标矩形。
+    pub fn update_ime_caret_rect(&mut self, rect: ImeCursorRect) {
+        self.ime.set_cursor_rect(rect);
+    }
+
+    /// 注入 AT-SPI2 反向动作（忽略过期节点 ID）。
+    pub fn handle_atspi_action(
+        &mut self,
+        node_id: u64,
+        action_index: i32,
+        live_nodes: &[u64],
+    ) -> bool {
+        let Some(action) = crate::linux::keymap::map_atspi_action(action_index) else {
+            return false;
+        };
+        let Some(resolved) = crate::resolve_a11y_reverse_action(node_id, live_nodes, action) else {
+            return false;
+        };
+        self.pending_ax_actions.push(resolved);
+        true
+    }
+
+    /// 排空已确认有效的 AT-SPI2 反向语义动作。
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(NodeId, AxAction)> {
+        core::mem::take(&mut self.pending_ax_actions)
+    }
+
+    /// 最近一次键盘事件修饰键位掩码。
+    #[must_use]
+    pub const fn last_modifiers(&self) -> KeyModifiers {
+        self.last_modifiers
+    }
+
+    /// 最近一次指针按键。
+    #[must_use]
+    pub const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
+    }
+
+    /// 最近一次多指触控快照。
+    #[must_use]
+    pub const fn active_touches(&self) -> TouchBatch {
+        self.active_touches
     }
 
     /// 挂接宿主提供的安全不透明 `GtkWidget` 句柄。
@@ -209,7 +288,10 @@ impl Surface for LinuxSurface {
     }
 
     fn capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::PRESENT_PIXELS | PlatformCapabilities::MULTI_WINDOW
+        PlatformCapabilities::PRESENT_PIXELS
+            | PlatformCapabilities::MULTI_WINDOW
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::ACCESSIBILITY
     }
 }
 

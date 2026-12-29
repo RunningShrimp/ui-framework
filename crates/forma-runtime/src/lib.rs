@@ -44,8 +44,8 @@ pub use compute::{
     TaskPriority,
 };
 pub use engine::{
-    EngineInput, FrameEngine, MemoryWatermark, OverlayEntry, OverlayKind, TableCounts,
-    TelemetryClock, TickReport,
+    AxAction, EngineInput, ExtendedEngineInput, FrameEngine, ImeCursorRect, MemoryWatermark,
+    OverlayEntry, OverlayKind, TableCounts, TelemetryClock, TickReport,
 };
 pub use forma_design::{
     BoxShadowSpec, ControlSkinSpec, FocusKind, FocusRingSpec, MotionPhysicsTable, SpringSpec,

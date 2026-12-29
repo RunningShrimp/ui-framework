@@ -10,13 +10,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
-use forma_kernel::{FormaError, NativeBackdrop, PixelBuffer, Rect};
+use forma_kernel::{FormaError, KeyModifiers, NativeBackdrop, PixelBuffer, PointerButton, Rect};
 use forma_runtime::native::{NativeEvent, NativeKey};
 use forma_runtime::{
-    PlatformCapabilities, PresentFrame, PresentOutcome, PresentTarget, ShellEvent, Size, Surface,
-    WindowId, WindowSpec,
+    AxAction, ImeCursorRect, ImeEvent, PlatformCapabilities, PresentFrame, PresentOutcome,
+    PresentTarget, ShellEvent, Size, Surface, WindowId, WindowSpec,
 };
-use objc2::AnyThread;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -77,6 +76,14 @@ pub struct MacSurface {
     ax_elements: Vec<AxElement>,
     /// 当前无障碍焦点节点 ID。
     ax_focus: Option<u64>,
+    /// 最近一次键盘事件修饰键掩码。
+    last_modifiers: KeyModifiers,
+    /// 最近一次指针事件按键。
+    last_pointer_button: Option<PointerButton>,
+    /// 挂起的 VoiceOver 反向动作队列。
+    pending_ax_actions: Vec<(forma_kernel::NodeId, AxAction)>,
+    /// 挂起的 IME 事件队列。
+    pending_ime_events: Vec<ImeEvent>,
 }
 
 /// 映射后的 macOS 无障碍元素属性(E-M12q §2;rect 为 f32 故只实现 `PartialEq`)。
@@ -180,14 +187,16 @@ fn build_ax_elements(
         .iter()
         .map(|e| {
             let [fx, fy, fw, fh] = node_screen_frame(container, e.rect);
-            let el = NSAccessibilityElement::init(NSAccessibilityElement::alloc());
+            let el = ffi::FormaAxElement::new(e.id);
             el.setAccessibilityRole(Some(&objc2_foundation::NSString::from_str(e.role)));
             el.setAccessibilityLabel(Some(&objc2_foundation::NSString::from_str(&e.label)));
             el.setAccessibilityFrame(objc2_foundation::NSRect::new(
                 objc2_foundation::NSPoint::new(fx, fy),
                 objc2_foundation::NSSize::new(fw, fh),
             ));
-            el
+            // SAFETY: FormaAxElement inherits directly from NSAccessibilityElement.
+            let base: Retained<NSAccessibilityElement> = objc2::rc::Retained::into_super(el);
+            base
         })
         .collect()
 }
@@ -210,7 +219,47 @@ impl MacSurface {
             accesskit_snapshot: false,
             ax_elements: Vec::new(),
             ax_focus: None,
+            last_modifiers: KeyModifiers::default(),
+            last_pointer_button: None,
+            pending_ax_actions: Vec::new(),
+            pending_ime_events: Vec::new(),
         }
+    }
+
+    /// 更新 macOS `NSTextInputClient` 候选窗光标矩形。
+    pub fn update_ime_caret_rect(&self, rect: ImeCursorRect) {
+        ffi::set_ime_cursor_rect(rect);
+    }
+
+    /// 排空已触发的 VoiceOver 反向动作（已过滤过期节点 ID）。
+    #[must_use]
+    pub fn take_semantic_actions(&mut self) -> Vec<(forma_kernel::NodeId, AxAction)> {
+        let live: Vec<u64> = self.ax_elements.iter().map(|e| e.id).collect();
+        for (raw_id, action) in ffi::take_ax_actions() {
+            if let Some(resolved) = crate::resolve_a11y_reverse_action(raw_id, &live, action) {
+                self.pending_ax_actions.push(resolved);
+            }
+        }
+        core::mem::take(&mut self.pending_ax_actions)
+    }
+
+    /// 排空已采集的 macOS IME 预编辑/提交/取消事件。
+    #[must_use]
+    pub fn take_ime_events(&mut self) -> Vec<ImeEvent> {
+        self.pending_ime_events.extend(ffi::take_ime_events());
+        core::mem::take(&mut self.pending_ime_events)
+    }
+
+    /// 最近一次键盘事件携带的完整修饰键位掩码。
+    #[must_use]
+    pub const fn last_modifiers(&self) -> KeyModifiers {
+        self.last_modifiers
+    }
+
+    /// 最近一次指针事件携带的按键。
+    #[must_use]
+    pub const fn last_pointer_button(&self) -> Option<PointerButton> {
+        self.last_pointer_button
     }
 
     /// 排空已触发的原生菜单命令 ID。
@@ -349,11 +398,20 @@ impl MacSurface {
         let (x, y_up) = ffi::event_point(event);
         let y = height - y_up;
         let native = match ffi::event_type(event) {
-            NSEventType::LeftMouseDown => Some(NativeEvent::PointerPressed { id, x, y }),
-            NSEventType::LeftMouseUp => Some(NativeEvent::PointerReleased { id, x, y }),
-            NSEventType::LeftMouseDragged | NSEventType::MouseMoved => {
-                Some(NativeEvent::PointerMoved { id, x, y })
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => {
+                self.last_pointer_button = Some(ffi::event_button(event));
+                Some(NativeEvent::PointerPressed { id, x, y })
             }
+            NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
+                self.last_pointer_button = Some(ffi::event_button(event));
+                Some(NativeEvent::PointerReleased { id, x, y })
+            }
+            NSEventType::LeftMouseDragged
+            | NSEventType::RightMouseDragged
+            | NSEventType::OtherMouseDragged
+            | NSEventType::MouseMoved => Some(NativeEvent::PointerMoved { id, x, y }),
             NSEventType::ScrollWheel => Some(NativeEvent::Wheel {
                 id,
                 x,
@@ -361,6 +419,7 @@ impl MacSurface {
                 delta_y: ffi::event_scroll_y(event),
             }),
             NSEventType::KeyDown => {
+                self.last_modifiers = ffi::event_modifiers(event);
                 if let Some(key) = map_key(event) {
                     Some(NativeEvent::KeyPressed {
                         id,
@@ -377,11 +436,14 @@ impl MacSurface {
                     None
                 }
             }
-            NSEventType::KeyUp => map_key(event).map(|key| NativeEvent::KeyReleased {
-                id,
-                key,
-                shift: ffi::event_shift(event),
-            }),
+            NSEventType::KeyUp => {
+                self.last_modifiers = ffi::event_modifiers(event);
+                map_key(event).map(|key| NativeEvent::KeyReleased {
+                    id,
+                    key,
+                    shift: ffi::event_shift(event),
+                })
+            }
             _ => None,
         };
         if let Some(native) = native {
@@ -596,7 +658,9 @@ impl Surface for MacSurface {
         let base = PlatformCapabilities::PRESENT_PIXELS
             | PlatformCapabilities::MULTI_WINDOW
             | PlatformCapabilities::ACCESSIBILITY
-            | PlatformCapabilities::NATIVE_MENU;
+            | PlatformCapabilities::NATIVE_MENU
+            | PlatformCapabilities::IME
+            | PlatformCapabilities::CLIPBOARD;
         if cfg!(feature = "gpu") {
             base | PlatformCapabilities::GPU_SURFACE
         } else {
