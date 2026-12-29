@@ -815,7 +815,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for DispatchState {
                 }
             }
             zwp_text_input_v3::Event::Leave { surface } => {
-                if let Some(&win_id) = state.surface_to_window.get(&surface.id()) {
+                if let Some(&win_id) = state.surface_to_window.get(&surface.id())
+                    && state.text_input_state.focused_window() == Some(win_id)
+                {
                     let (shell, ime) = state.text_input_state.on_leave(win_id);
                     state.shell_events.extend(shell);
                     state.ime_events.extend(ime);
@@ -1349,7 +1351,9 @@ impl WaylandClient {
 
     pub(super) fn destroy_window(&mut self, window_id: WindowId) {
         self.state.output_tracker.unregister_window(window_id);
-        let _ = self.state.text_input_state.on_leave(window_id);
+        let (shell, ime) = self.state.text_input_state.on_leave(window_id);
+        self.state.shell_events.extend(shell);
+        self.state.ime_events.extend(ime);
         if let Some(mut win) = self.state.windows.remove(&window_id.0) {
             self.state.unregister_surface(&win.wl_surface);
             win.destroy();

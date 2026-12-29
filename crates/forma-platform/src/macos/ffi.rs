@@ -249,6 +249,10 @@ fn ime_cursor_rect_for_window(window_id: u64) -> ImeCursorRect {
 fn handle_insert_text(window_id: u64, text: &str) {
     let was_composing = ime_has_marked_text(window_id);
     if was_composing {
+        if text.is_empty() {
+            handle_unmark_text(window_id);
+            return;
+        }
         let ev = MAC_IME_STATES.with(|states| {
             let Ok(mut map) = states.try_borrow_mut() else {
                 return None;
@@ -429,8 +433,14 @@ define_class!(
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
             _range: NSRange,
-            _actual_range: NSRangePointer,
+            actual_range: NSRangePointer,
         ) -> *mut NSAttributedString {
+            if !actual_range.is_null() {
+                // SAFETY: caller guarantees `actual_range` is writable when non-null per NSTextInputClient.
+                unsafe {
+                    actual_range.write(NSRange::new(NSNotFound as usize, 0));
+                }
+            }
             core::ptr::null_mut()
         }
 
@@ -557,6 +567,10 @@ pub fn ime_probe_conforms_to_client(view: &NSView) -> bool {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `setMarkedText:selectedRange:replacementRange:`。
 #[doc(hidden)]
 pub fn ime_probe_set_marked_text(view: &NSView, text: &str, cursor_utf16: usize, attributed: bool) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     let ns = NSString::from_str(text);
     let selected = NSRange::new(cursor_utf16, 0);
     let replacement = NSRange::new(NSNotFound as usize, 0);
@@ -589,6 +603,10 @@ pub fn ime_probe_set_marked_text(view: &NSView, text: &str, cursor_utf16: usize,
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `insertText:replacementRange:`。
 #[doc(hidden)]
 pub fn ime_probe_insert_text(view: &NSView, text: &str, attributed: bool) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     let ns = NSString::from_str(text);
     let replacement = NSRange::new(NSNotFound as usize, 0);
     if attributed {
@@ -618,6 +636,10 @@ pub fn ime_probe_insert_text(view: &NSView, text: &str, attributed: bool) {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `unmarkText`。
 #[doc(hidden)]
 pub fn ime_probe_unmark_text(view: &NSView) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     // SAFETY: dispatches `NSTextInputClient::unmarkText`.
     unsafe {
         let _: () = msg_send![view, unmarkText];
@@ -627,6 +649,10 @@ pub fn ime_probe_unmark_text(view: &NSView) {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `hasMarkedText`。
 #[doc(hidden)]
 pub fn ime_probe_has_marked_text(view: &NSView) -> bool {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     // SAFETY: dispatches `NSTextInputClient::hasMarkedText`.
     unsafe { msg_send![view, hasMarkedText] }
 }
@@ -634,6 +660,10 @@ pub fn ime_probe_has_marked_text(view: &NSView) -> bool {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `markedRange`。
 #[doc(hidden)]
 pub fn ime_probe_marked_range(view: &NSView) -> (usize, usize) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     // SAFETY: dispatches `NSTextInputClient::markedRange`.
     let range: NSRange = unsafe { msg_send![view, markedRange] };
     (range.location, range.length)
@@ -642,6 +672,10 @@ pub fn ime_probe_marked_range(view: &NSView) -> (usize, usize) {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `selectedRange`。
 #[doc(hidden)]
 pub fn ime_probe_selected_range(view: &NSView) -> (usize, usize) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     // SAFETY: dispatches `NSTextInputClient::selectedRange`.
     let range: NSRange = unsafe { msg_send![view, selectedRange] };
     (range.location, range.length)
@@ -650,6 +684,10 @@ pub fn ime_probe_selected_range(view: &NSView) -> (usize, usize) {
 /// 仅供 `tests/macos_ime.rs` 向视图派发 `firstRectForCharacterRange:actualRange:`。
 #[doc(hidden)]
 pub fn ime_probe_first_rect(view: &NSView, loc: usize, len: usize) -> ([f64; 4], (usize, usize)) {
+    assert!(
+        ime_probe_conforms_to_client(view),
+        "view must conform to NSTextInputClient"
+    );
     let range = NSRange::new(loc, len);
     let mut actual = NSRange::new(NSNotFound as usize, 0);
     let ptr: NSRangePointer = &mut actual;
@@ -1779,6 +1817,12 @@ mod tests {
         handle_set_marked_text(win_a, "", 0);
         assert!(!ime_has_marked_text(win_a));
 
+        // Empty commit mid-composition cancels instead of committing "".
+        handle_set_marked_text(win_a, "拼", 1);
+        assert!(ime_has_marked_text(win_a));
+        handle_insert_text(win_a, "");
+        assert!(!ime_has_marked_text(win_a));
+
         // Non-composing insertText emits TextInput; unmarkText while idle is a no-op.
         handle_insert_text(win_b, "a");
         handle_unmark_text(win_b);
@@ -1796,6 +1840,15 @@ mod tests {
                     }
                 ),
                 (win_a, MacImeDispatch::CompositionCancelled),
+                (win_a, MacImeDispatch::CompositionBegan),
+                (
+                    win_a,
+                    MacImeDispatch::CompositionUpdated {
+                        preedit: String::from("拼"),
+                        cursor_utf16: 1,
+                    }
+                ),
+                (win_a, MacImeDispatch::CompositionCancelled),
                 (win_b, MacImeDispatch::TextInput(String::from("a"))),
             ]
         );
@@ -1804,6 +1857,9 @@ mod tests {
             vec![
                 ImeEvent::Begin,
                 ImeEvent::Preedit(String::from("你好")),
+                ImeEvent::Cancel,
+                ImeEvent::Begin,
+                ImeEvent::Preedit(String::from("拼")),
                 ImeEvent::Cancel,
             ]
         );

@@ -63,6 +63,10 @@ mod imp {
             !image_view.acceptsFirstResponder(),
             "NSImageView subview should not intercept firstResponder"
         );
+        assert!(
+            !ime_probe_conforms_to_client(&image_view),
+            "NSImageView subview must not conform to NSTextInputClient"
+        );
 
         // 1. CJK composition "你好" via NSString.
         ime_probe_set_marked_text(&container, "你好", 1, false);

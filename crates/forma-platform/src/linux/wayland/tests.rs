@@ -1112,6 +1112,7 @@ fn zwp_text_input_v3_leave_cancels_composition_and_clamps_cursors_and_rect() {
 
     // Leaving a different window is a no-op.
     assert_eq!(ime.on_leave(win_b), (Vec::new(), Vec::new()));
+    assert_eq!(ime.focused_window(), Some(win_a));
     assert!(ime.is_composing());
 
     // Leaving the focused window while composing cancels and clears pending state.
