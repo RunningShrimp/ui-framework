@@ -6,7 +6,8 @@
 | `ttf-parser` | forma-text | core-engine §4.4 文本栈:TrueType 字形轮廓提取(outline.rs 的 `Face::parse`/`OutlineBuilder`,无 std 依赖面),纯 Rust 无 FFI |
 | `unicode-segmentation` | forma-text | UAX #29 字素簇边界切分(`crates/forma-text/src/editing.rs`),纯 Rust 无 FFI(`Cargo.lock` v1.14.0) |
 | `pollster` | forma-render | ADR-011 M2b:wgpu `request_adapter/request_device` 是 async,测试与同步入口需 `pollster::block_on`(零依赖极简 executor);仅 `gpu` 特性编译,默认零感知 |
-| `wgpu` / `vello` | forma-render | core-engine §6.2 降级阶梯 Level 0/1 执行体 + ADR-011:GPU 2D 后端(vello 与 vello_cpu 同场景图语义,双后端行为对拍成本最低);均为可选依赖统一挂 `gpu` 特性,默认特性零感知 |
+| `wgpu` / `vello` | forma-render | core-engine §6.2 降级阶梯 Level 0/1 执行体 + ADR-011:GPU 2D 后端(vello 与 vello_cpu 同场景图语义,双后端行为对拍成本最低);均为可选依赖统一挂 `gpu` 特性,默认特性零感知。Wave 25A 启用 `wgpu` 的 `dx12` 特性(Windows `x86_64-pc-windows-gnu` 编译通过),新增传递依赖 `range-alloc` `0.1.5`(`MIT OR Apache-2.0`,仅 `[target."cfg(windows)".dependencies]`) |
+| `range-alloc` | forma-render(经 `wgpu` → `wgpu-hal` `dx12` 传递) | Wave 25A:Windows DX12 后端显存区间分配器(`range-alloc 0.1.5`, `MIT OR Apache-2.0`, `https://github.com/gfx-rs/range-alloc`);仅挂 `gpu` 特性且仅在 `cfg(windows)` 目标编译 |
 | `taffy` | forma-layout | core-engine §4.4 + 总纲 L77:Block/Flexbox/Grid 布局求解,纯 Rust 零 FFI,支持按树 Trait 零拷贝接入;kernel 红线不动,仅布局层引入 |
 | `serde_json` | forma-ax | AI-native §2.2 + ADR-006:JSON-RPC 2.0 / MCP 协议编解码(传输层),纯 Rust 无 FFI;仅 L4 层引入,kernel 红线不动 |
 | `vello_cpu` | forma-render | 总纲 §4.5 + ADR-003:纯 Rust CPU 光栅(无 GPU 环境确定性渲染/CI 截图),默认特性关闭仅启 `std`+`u8_pipeline`+`text`(Wave 12 启用 `text` 支持原生 `GlyphRun` 绘制) |
@@ -16,7 +17,7 @@
 | `windows-sys` | forma-platform | ADR-008/018:Win32 原生窗口后端(仅 `cfg(windows)` 编译;非 Windows 目标空壳),受控 `unsafe` 破例(`src/win32/ffi.rs`) |
 | `serde` | forma-runtime-ts | ADR-004 + ai-native §2.3:`createNode` 的 JSON props 解码与工具参数序列化(derive,纯 Rust) |
 | `serde` / `serde_json` | forma-cli | ADR-018 + SPEC-01:`arch-lint` 解析 `cargo metadata` JSON、`bench`/`inspect`/`audit` 结构化 JSON 输出,纯 Rust 无 FFI;仅 L4 CLI 层引入,kernel 红线不动 |
-| `wayland-client` / `wayland-protocols` | forma-platform | Wave 22 A3:纯 Rust Linux Wayland 客户端后端与 `xdg-shell` 等官方协议扩展(`wayland-client 0.31`, MIT; `wayland-protocols 0.32`, MIT, `features = ["client"]`),替代手写零输入 Wayland 骨架并脱钩 GTK4;仅 `[target.'cfg(target_os = "linux")'.dependencies]` 可选依赖,挂 `linux-wayland` 特性,默认零感知 |
+| `wayland-client` / `wayland-protocols` | forma-platform | Wave 22 A3 / Wave 25A:纯 Rust Linux Wayland 客户端后端与 `xdg-shell` / `xdg-decoration-unstable-v1` 等官方协议扩展(`wayland-client 0.31`, MIT; `wayland-protocols 0.32`, MIT, `features = ["client", "unstable"]`,Wave 25A 启用 `unstable` 以接入 `zxdg_decoration_manager_v1`),替代手写零输入 Wayland 骨架并脱钩 GTK4;仅 `[target.'cfg(target_os = "linux")'.dependencies]` 可选依赖,挂 `linux-wayland` 特性,默认零感知 |
 | `rquickjs` | forma-runtime-ts | ADR-004 + ai-native §2.3:Forma-TS 行为仿真 JS 执行器(QuickJS 纯 Rust 绑定);仅 runtime 层引入,kernel 红线不动(ADR-015)。Wave 22 A2 / Wave 24A:因 `rquickjs-sys 0.9.0` 未随包携带 `aarch64-linux-android`、`aarch64-apple-ios(-sim)`、`aarch64-unknown-linux-ohos` 与 `aarch64-pc-windows-msvc` 预生成绑定,在 `[target.'cfg(any(target_os = "android", target_os = "ios", target_env = "ohos", all(target_os = "windows", target_arch = "aarch64")))'.dependencies]` 启用 `features = ["bindgen"]`(仅构建期传递引入 `bindgen 0.69`, `BSD-3-Clause`,不影响 macOS/Linux x86_64/arm64 与 Windows x86_64 目标) |
 | `serde_json` | forma-runtime-ts | ai-native §2.3:JS 执行器输入/输出信封 JSON 编解码;仅 runtime 层引入(ADR-015) |
 | `oxc_allocator` / `oxc_parser` / `oxc_semantic` / `oxc_transformer` / `oxc_codegen` / `oxc_span` | forma-runtime-ts | M6 产品面:TS 直跑示例经 oxc 解析+typescript transform 剥型+codegen 重渲 JS 后交 QuickJS 求值;仅 dev-dependencies(示例与测试消费,不进库公共面),kernel 红线不动(PHASE-4-FORMA-TS-M6;swc 路线因 swc_common→serde 地板冲突废弃,见详设决策 4 与风险段) |

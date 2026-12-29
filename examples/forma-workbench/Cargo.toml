@@ -7,21 +7,40 @@ description = "Self-hosted FormaUI multi-platform Widgetbook workbench (SPEC-04-
 publish = false
 
 [features]
-default = ["ts"]
+default = ["ts", "cpu", "cjk-segmentation", "embedded-latin-font", "embedded-cjk-font"]
+cpu = ["forma-platform/cpu"]
+gpu = ["forma-platform/gpu", "forma-render/gpu"]
 ts = ["dep:forma-runtime-ts"]
 gtk = ["forma-platform/gtk"]
+linux-wayland = ["forma-platform/linux-wayland"]
+cjk-segmentation = [
+    "forma-platform/cjk-segmentation",
+    "forma-runtime/cjk-segmentation",
+    "forma-rust-dsl/cjk-segmentation",
+    "forma-text/cjk-segmentation",
+]
+embedded-latin-font = [
+    "forma-platform/embedded-latin-font",
+    "forma-runtime/embedded-latin-font",
+    "forma-text/embedded-latin-font",
+]
+embedded-cjk-font = [
+    "forma-platform/embedded-cjk-font",
+    "forma-runtime/embedded-cjk-font",
+    "forma-text/embedded-cjk-font",
+]
 
 [dependencies]
 forma-design = { path = "../../crates/forma-design" }
 forma-kernel = { path = "../../crates/forma-kernel" }
 forma-layout = { path = "../../crates/forma-layout" }
-forma-platform = { path = "../../crates/forma-platform" }
+forma-platform = { path = "../../crates/forma-platform", default-features = false }
 forma-render = { path = "../../crates/forma-render" }
-forma-runtime = { path = "../../crates/forma-runtime" }
-forma-rust-dsl = { path = "../../crates/forma-rust-dsl" }
+forma-runtime = { path = "../../crates/forma-runtime", default-features = false }
+forma-rust-dsl = { path = "../../crates/forma-rust-dsl", default-features = false }
 forma-runtime-ts = { path = "../../crates/forma-runtime-ts", optional = true }
 forma-syntax = { path = "../../packages/forma-syntax" }
-forma-text = { path = "../../crates/forma-text" }
+forma-text = { path = "../../crates/forma-text", default-features = false }
 serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
