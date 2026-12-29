@@ -35,7 +35,7 @@ pub use fuic_host::FuicWebHost;
 
 use forma_kernel::{ColorScheme, ContrastMode, EnvironmentSignal};
 
-/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；linked `.wasm` `wasm-opt -Oz` 验收为 `pending-tooling`）。
+/// 当前编译是否启用 `web-slim` 瘦身模式（禁用内联大字体与分词词典；`wasm-opt -Oz` / binaryen 134 核心探针实测 `opt_gzip9 = 824,262 B`，`~0.79 MiB < 1.5 MiB`；完整 `examples/forma-shell-web-demo` 为 `5,863,273 B` gzip）。
 pub const WEB_SLIM_ENABLED: bool = cfg!(feature = "web-slim");
 
 /// 集成契约常量：Web 宿主/渲染器应通过 `forma_design::icons::IconRegistry` 矢量路径渲染 UI 图标，
