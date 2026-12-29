@@ -6,21 +6,23 @@
 
 | 目标平台 | 本机 (`macOS arm64`) 当前状态 | 推荐 VM / 仿真方案 | 仍需真实硬件 / 外部凭据的边界 |
 | --- | --- | --- | --- |
-| 原生 Linux Wayland socket 传输 | **100% 本地可闭环**（已建 `localhost/forma-wayland-vm:trixie`） | 在 `crates/forma-platform/src/linux/wayland.rs` 补齐 Unix socket + Wayland wire protocol，直连容器内 `weston 14.0.2-1` headless socket | 无硬件阻塞；实机 GPU 合成、多显示器分数缩放与真输入法候选窗仍建议桌面实测 |
+| 原生 Linux Wayland socket 传输 | **已闭环并实测通过**（`weston 14.0.2-1` live socket，`5/5` tests in `0.01s`，`11.09 MiB` RSS，零 `libgtk-4`/`libglib-2`/`libpango-1` 链接） | 零外依 Unix socket + `wl_shm`（`memfd_create` + `SCM_RIGHTS` + `xdg-shell` + `wl_buffer.release`）已落地 `crates/forma-platform/src/linux/{ffi,wayland}.rs` | 无硬件阻塞；实机 GPU/DMA-BUF 合成、多显示器分数缩放与物理输入法候选窗仍属桌面后续实测 |
 | Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`) | **层级 1 已运行**（`podman-machine-default` Linux `7.2.7` + `vkms` + `/dev/uinput`） | 层级 2：UTM 或 `qemu-system-aarch64 -M virt,accel=hvf -cpu host -device virtio-gpu-pci` | 物理树莓派冷启动 `< 100 ms`、真实 `vc4-kms-v3d` HDMI VBlank 与 USB/I2C 触摸面板 |
-| RP2350 (Cortex-M33 / Hazard3 + SSD1306 SPI OLED) | **层级 1 已运行**（`mps2-an386` Cortex-M4 + RISC-V `virt`；本机已装 `mps2-an505`） | `mps2-an505` (Cortex-M33) -> `rp2350-emu` / `rp2350js` -> `wokwi-cli` 或 Renode SPI OLED | 真实 SPI 时钟/上电复位至首帧 CS-low 波形与 OLED 物理面板对比度 |
-| ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT) | 上游 `qemu-system-xtensa` (QEMU `11.1.4`) **不含 `esp32s3` 机型** | 官方 Espressif QEMU fork (`espressif/qemu`, `esp_lcd_qemu_rgb`)；真 SPI ST7789 走 `wokwi-cli` 或 Renode | 物理 ESP32-S3 SPI DMA 吞吐、ST7789 初始化时序与实板冷启动耗时 |
-| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **DevEco Studio `26.0.1` 已安装**（含 5 台已部署 arm64 模拟器；`hvigorw`/`hdc`/`Emulator` 未加入 `$PATH`） | 直接调用 `/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator -noWindow` + `hvigorw` + `hdc` + `hap-sign-tool.jar`；开源补充 OpenHarmony `arm64_virt` QEMU | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-hardware`） |
+| RP2350 (Cortex-M33 / Hazard3 + SSD1306 SPI OLED) | **层级 1 已实测通过**（`mps2-an505` Cortex-M33 `thumbv8m.main-none-eabihf`，`ELF=143,988 B`，`crc32=0x6af62b04`；CI 已接线 `thumbv8m.main-none-eabihf`） | Wokwi 配置已落仓 `examples/forma-embedded-mcu/wokwi/rp2350-ssd1306/`（`board-pi-pico-2` + `board-ssd1306`）；进阶可接 `rp2350-emu` / `rp2350js` 或 Renode SPI OLED | 真实 SPI 时钟/上电复位至首帧 CS-low 波形与 OLED 物理面板对比度（`pending-hardware`） |
+| ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT) | 上游 `qemu-system-xtensa` (QEMU `11.1.4`) **不含 `esp32s3` 机型**；Wokwi 配置已落仓 | 官方 Espressif QEMU fork (`espressif/qemu`, `esp_lcd_qemu_rgb`)；Wokwi `examples/forma-embedded-mcu/wokwi/esp32s3-st7789/`（`board-esp32-s3-devkitc-1` + `wokwi-ili9341` SPI TFT 替代；Wokwi 无内置 `board-st7789`）或 Renode | 物理 ESP32-S3 SPI DMA 吞吐、ST7789 初始化时序与实板冷启动耗时（`pending-hardware`） |
+| HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC) | **`Mate 90 Pro` headless CLI 已实测通过**（`OpenHarmony-7.0.0.130` / API `26`，`324 passed, 0 failed` 含 `forma_ohos_napi` `1/0` 与 `13/13 harmonyos::*`，`-screenshot` `392,894 B` PNG，`-uiLayout` `16` 行） | 直接调用 `/Applications/DevEco-Studio.app/Contents/tools/emulator/Emulator -noWindow -hdcPort 10000` + `clang --target=aarch64-linux-ohos` + `hvigorw` + `hdc` + `hap-sign-tool.jar` | 将工具加入 `$PATH`、商业 AGC `.p12`/`.p7b`/`.cer` 签名证书（`pending-sdk`，注入 `scripts/ohos-package-release.sh`）、真机 NAPI/HMAF/AGC 验收（`pending-hardware`） |
 
 ## 2. 分目标方案说明
 
-### 2.1 原生 Linux Wayland socket 传输（非硬件阻塞）
+### 2.1 原生 Linux Wayland socket 传输（已闭环并实测通过）
 
-- **现状**：本地已构建 `localhost/forma-wayland-vm:trixie`，内含 `weston 14.0.2-1 --backend=headless-backend.so --socket=wayland-0`。
-- **闭环路径**：当前 `crates/forma-platform/src/linux/wayland.rs` 仅含协议状态机骨架，尚未接入真实 Unix socket 传输。补齐真实 Unix socket 与 Wayland wire protocol 即可 100% 本地闭环，支持以下两条实现路线之一：
-  1. 零新增外依：实现最小 `wl_display` / `wl_registry` / `wl_compositor` / `wl_shm` / `xdg_wm_base` 线协议，配合 `memfd_create` 与 `SCM_RIGHTS` `sendmsg` 传递共享内存缓冲 fd；
-  2. 先在 `docs/design/DEPENDENCY-REGISTRY.md` 登记 `wayland-client` 后接入官方客户端库。
-- **验收目标**：直连 `weston` headless 容器完成真实帧提交、`xdg_surface` configure 往返，并实测客户端 `VmRSS < 40 MB`。
+- **现状**：Wave 17 已在 `crates/forma-platform/src/linux/{ffi,wayland}.rs` 实现**零新增外依**的原生 Unix socket + `wl_shm` 线协议传输（`wl_display` / `wl_registry` / `wl_compositor` / `wl_shm` / `xdg_wm_base`，配合 `memfd_create` 与 `SCM_RIGHTS` 传递共享内存 fd、`xdg-shell` configure 往返及 `wl_buffer.release` 生命周期管理）。
+- **安全与边界**：`unsafe` 严格隔离在 `crates/forma-platform/src/linux/ffi.rs`；socket 路径执行目录穿越校验；仅在收到 compositor `wl_buffer.release` 后才发送 `wl_buffer.destroy`；无任何 `libgtk-4` / `libglib-2` / `libpango-1` 动态链接。
+- **实测验收**：直连 `localhost/forma-wayland-vm:trixie` 容器内 `weston 14.0.2-1 --backend=headless-backend.so --socket=wayland-0` 实跑通过：
+  - Wayland 测试：**`5/5` 通过**（`0.01s`，含真实 SHM 往返测试 `wayland_live_compositor_shm_roundtrip_when_display_available`）；
+  - 编译与依赖：`RUSTFLAGS="-D warnings"` 零警告；`ldd` 确认 **0** GTK/GLib/Pango 链接；
+  - 内存占用：测试进程 `wayland_test_max_rss_kb=11360`（**`11.09 MiB`**，远低于 `40 MB` 阈值；`weston` `15.4 MiB`）。
+- **后续桌面/硬件项**：GPU/DMA-BUF 零拷贝合成、多显示器分数缩放与物理输入法候选窗留作桌面后续跟进。
 
 ### 2.2 Raspberry Pi 4B / 5 (`DRM/KMS` + `evdev`)
 
@@ -30,20 +32,20 @@
 
 ### 2.3 RP2350 (ARM Cortex-M33 / Hazard3 + SSD1306 SPI OLED)
 
-- **层级 1（已运行）**：当前通过 `qemu-system-arm -M mps2-an386`（Cortex-M4）与 `qemu-system-riscv32 -M virt` 验证 `Mono1Bpp` 条带光栅一致性（双架构 `crc32=0x6af62b04`）。可直接升级至本机已安装的 `qemu-system-arm -M mps2-an505`（Cortex-M33，`thumbv8m.main-none-eabihf`），贴近 RP2350 的 ARMv8-M 指令集。
+- **层级 1（已实测通过 + CI 已接线）**：已通过 `qemu-system-arm -M mps2-an386`（Cortex-M4，`ELF=144,320 B`）、**`qemu-system-arm -M mps2-an505`（Cortex-M33，`thumbv8m.main-none-eabihf`，`ELF=143,988 B`）** 与 `qemu-system-riscv32 -M virt`（`ELF=99,692 B`）完成三架构 `Mono1Bpp` 条带光栅一致性验证，**三方逐字节 `crc32=0x6af62b04` 完全一致**；`.github/workflows/ci.yml` 已接线 `thumbv8m.main-none-eabihf` 裸机交叉构建检查。
 - **层级 2（RP2350 专用外设仿真）**：
   - `rp2350-emu`：纯 Rust 实现，包含双核 M33 / Bootrom / XIP / PIO / DMA / SPI0-1 外设；
   - `rp2350js`：覆盖 M33 + Hazard3、GDB 调试桩与 SPI hook。
 - **层级 3（可视化 SPI OLED / CI 自动化）**：
-  - `wokwi-cli`：原生支持 `target = "rp2350"` + `board-ssd1306` 与 YAML 自动化场景脚本（需要 `WOKWI_CLI_TOKEN`）；
+  - `wokwi-cli`：已落仓 `examples/forma-embedded-mcu/wokwi/rp2350-ssd1306/`（严格 `{version, firmware, elf}` `wokwi.toml` schema，使用 `board-pi-pico-2` + `board-ssd1306` 部件与 `scenario.yml`，用法见 `examples/forma-embedded-mcu/README.md`；CI 实跑需 `WOKWI_CLI_TOKEN`）；
   - **Renode**：支持 macOS arm64 原生运行，可通过 `.repl` / `.resc` 描述硬件并挂载 SPI OLED analyzer 做 CI 断言。
 
 ### 2.4 ESP32-S3 (Xtensa LX7 + ST7789 SPI TFT)
 
 - **本机已核验事实**：Homebrew 上游 `qemu-system-xtensa`（QEMU `11.1.4`）机型列表仅含 `kc705` / `lx200` / `lx60` / `ml605` / `sim` / `virt` / `none`，**不含 `esp32s3` 机型**，无法直接跑 ESP32-S3 固件。
 - **官方本地仿真**：使用 Espressif QEMU fork（`espressif/qemu`），通过 ESP-IDF 的 `idf_tools.py install qemu-xtensa` 安装 macOS arm64 预编译版。该 fork 不模拟物理 ST7789 SPI 芯片，显示验证需走 `esp_lcd_qemu_rgb` 虚拟帧缓冲，并在无头 CI 中配合 `SDL_VIDEODRIVER=dummy`。
-- **真 ST7789 SPI 仿真 / CI 方案**：
-  - `wokwi-cli`：原生支持 `board-esp32-s3-devkit-1` + `board-st7789` SPI 连线，支持 `--expect-text` / `--scenario` 自动化校验（需要 `WOKWI_CLI_TOKEN`）；
+- **SPI TFT 仿真 / CI 方案（配置已落仓）**：
+  - `wokwi-cli`：已落仓 `examples/forma-embedded-mcu/wokwi/esp32s3-st7789/`，使用 `board-esp32-s3-devkitc-1` + `wokwi-ili9341`（SPI TFT 替代部件；Wokwi 无内置 `board-st7789` 部件），遵循严格 `wokwi.toml` schema（仅含 `{version, firmware, elf}`，不含 `target` 字段），配套 `scenario.yml` 与 `examples/forma-embedded-mcu/README.md`（CI 实跑需要 `WOKWI_CLI_TOKEN`）；
   - **Renode**：可在 Xtensa LX7 模型上挂接自定义 SPI TFT 外设模型。
 
 ### 2.5 HarmonyOS NEXT (API 12+ / Stage / NAPI / AGC)
@@ -61,16 +63,27 @@
   /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw assembleHap
   /Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc install <path-to-hap>
   ```
+- **Wave 17 无头 CLI E2E 实测结果（`Mate 90 Pro`）**：
+  - 运行环境：`Emulator -start "Mate 90 Pro" -noWindow -hdcPort 10000`（`OpenHarmony-7.0.0.130`，`Linux 5.10.210 aarch64 Toybox`，API `26`，`model=emulator`）；
+  - 构建与传输：`clang --target=aarch64-linux-ohos` + `lld`（`ld-musl-aarch64.so.1`）交叉编译，经 `hdc file send` 上传执行；
+  - 测试结果：6 个二进制合计 **`324 passed, 0 failed`**：
+    - `forma_design_ohos`：`107 passed; 0 failed`（`0.01s`）
+    - `spec03_design_ohos`：`3 passed; 0 failed`（`0.00s`）
+    - `forma_kernel_ohos`：`124 passed; 0 failed`（`0.06s`）
+    - `forma_layout_ohos`：`14 passed; 0 failed`（`0.00s`）
+    - `forma_ohos_napi_ohos`：`1 passed; 0 failed`（`0.00s`）
+    - `forma_platform_ohos`：`75 passed; 0 failed`（`0.01s`，含 `13/13 harmonyos::*`）
+  - 交互探针：`-screenshot` 输出 `392,894 B` PNG，`-uiLayout` 返回 `16` 行布局树；结束后确认全部 5 台模拟器已停止（`"isRunning": "false"`）。
 - **开源补充**：OpenHarmony `arm64_virt` QEMU 镜像适合验证底层 NAPI 与 OS 适配层，但不包含商业 HarmonyOS NEXT 的 HMAF/AGC 能力。
-- **待闭环与商业发布边界**：仍需将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH`；正式上架所需的商业 AGC 签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`（严禁入仓），物理 HarmonyOS 真机签收标记 `pending-hardware`。
+- **待闭环与商业发布边界**：仍需将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH`；正式上架所需的商业 AGC 签名证书（`.p12` / `.p7b` / `.cer`）继续仅通过环境变量注入 `scripts/ohos-package-release.sh`（严禁入仓，`pending-sdk`），物理 HarmonyOS 真机签收标记 `pending-hardware`。
 
 ## 3. 推荐执行优先级
 
-1. **原生 Wayland wire transport**：在现有 `localhost/forma-wayland-vm:trixie` (`weston`) 容器上直接完成真实 socket 帧提交与 `VmRSS < 40 MB` 验收（投入产出比最高，零外部依赖/硬件依赖）。
-2. **QEMU `mps2-an505` Cortex-M33 + `rp2350-emu`**：先将 ARM 裸机验证从 `mps2-an386` 升级到 Cortex-M33，再接入 `rp2350-emu` 验证 Bootrom/XIP/DMA/SPI 行为。
-3. **`wokwi-cli` / Espressif QEMU (`ESP32-S3` + `ST7789`)**：本地用 `espressif/qemu` + `esp_lcd_qemu_rgb` 验证渲染管线，CI 用 `wokwi-cli` 覆盖真实 SPI ST7789/SSD1306 协议时序。
-4. **DevEco Studio `26.0.1` 无头 CLI 模拟器**：本机已就绪 5 台 arm64 模拟器（如 `Mate 90 Pro`），将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH` 后即可接入 `Emulator -noWindow` + `hvigorw` + `hdc` + `hap-sign-tool.jar` 自动安装与冒烟脚本（商业 AGC 签名证书仍由环境变量注入）。
-5. **物理实板最终签收**：完成树莓派 4B/5（冷启动 `< 100 ms` + HDMI VBlank）、RP2350 + SSD1306、ESP32-S3 + ST7789 与 HarmonyOS NEXT 真机/签名上架的最终证据归档。
+1. **原生 Wayland wire transport（已完成）**：已在 `localhost/forma-wayland-vm:trixie` (`weston 14.0.2-1`) 完成零外依 Unix socket + `wl_shm` 真实帧提交验收（`5/5` passed，`11.09 MiB` RSS，零 GTK/GLib/Pango 链接）。
+2. **QEMU `mps2-an505` Cortex-M33 + CI + Wokwi（部分完成）**：已完成 `mps2-an505` 实测（`ELF=143,988 B`，三方 `crc32=0x6af62b04`）、`.github/workflows/ci.yml` `thumbv8m.main-none-eabihf` 接线及 `rp2350-ssd1306` Wokwi 配置；后续可按需接入 `rp2350-emu` 验证 Bootrom/XIP/DMA/SPI 行为及 CI `WOKWI_CLI_TOKEN` 实跑。
+3. **`wokwi-cli` / Espressif QEMU (`ESP32-S3` + SPI TFT)（Wokwi 配置已就绪）**：已落仓 `examples/forma-embedded-mcu/wokwi/esp32s3-st7789/`（`board-esp32-s3-devkitc-1` + `wokwi-ili9341`）；后续可接入 `WOKWI_CLI_TOKEN` 与本地 `espressif/qemu` + `esp_lcd_qemu_rgb` 进一步覆盖显示与协议时序。
+4. **DevEco Studio `26.0.1` 无头 CLI 模拟器（E2E 实测已通过）**：已完成 `Mate 90 Pro` `-noWindow -hdcPort 10000` 全量交叉测试（`324 passed, 0 failed`）及截图/布局探针；后续待将 `hvigorw` / `hdc` / `Emulator` 加入 `$PATH` 并由环境变量注入商业 AGC 签名证书（`pending-sdk`）。
+5. **物理实板与商业凭据最终签收（待办）**：完成树莓派 4B/5（冷启动 `< 100 ms` + HDMI VBlank）、RP2350 + SSD1306、ESP32-S3 + ST7789、商业 AGC 签名（`pending-sdk`）与 HarmonyOS NEXT 真机（`pending-hardware`）的最终证据归档。
 
 ## 4. Parallels Desktop 27.1.0 本地三虚机实测矩阵
 
